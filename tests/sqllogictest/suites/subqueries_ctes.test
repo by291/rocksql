@@ -444,11 +444,11 @@ FROM accounts a
 WHERE EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
 ORDER BY a.id
 ----
-Sort (keys=[id ASC NULLS LAST]) (cost=9732.89 rows=1000)
-  -> Projection (id, name) (cost=4750.00 rows=1000)
-    -> HashJoin [SEMI] (keys=[cust_id = id], build_first=false, rf_build=[rf#0]) (cost=4700.00 rows=1000)
-      -> SeqScan on orders (cols=[cust_id]) (cost=1000.00 rows=1000)
-      -> SeqScan on accounts (cols=[id, name], rf=[rf#0(id)]) (cost=1000.00 rows=1000)
+Sort (keys=[id ASC NULLS LAST]) (cost=10045.39 rows=1000)
+  -> Projection (id, name) (cost=5062.50 rows=1000)
+    -> HashJoin [SEMI] (keys=[cust_id = id], build_first=false, rf_build=[rf#0]) (cost=5012.50 rows=1000)
+      -> SeqScan on orders (cols=[cust_id]) (cost=1031.25 rows=1000)
+      -> SeqScan on accounts (cols=[id, name], rf=[rf#0(id)]) (cost=1281.25 rows=1000)
 
 query IT nosort
 SELECT a.id, a.name
@@ -466,11 +466,11 @@ FROM accounts a
 WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.cust_id = a.id)
 ORDER BY a.id NULLS LAST
 ----
-Sort (keys=[id ASC NULLS LAST]) (cost=4500.00 rows=0)
-  -> Projection (id, name) (cost=4500.00 rows=0)
-    -> HashJoin [ANTI] (keys=[cust_id = id], build_first=false) (cost=4500.00 rows=0)
-      -> SeqScan on orders (cols=[cust_id]) (cost=1000.00 rows=1000)
-      -> SeqScan on accounts (cols=[id, name]) (cost=1000.00 rows=1000)
+Sort (keys=[id ASC NULLS LAST]) (cost=4812.50 rows=0)
+  -> Projection (id, name) (cost=4812.50 rows=0)
+    -> HashJoin [ANTI] (keys=[cust_id = id], build_first=false) (cost=4812.50 rows=0)
+      -> SeqScan on orders (cols=[cust_id]) (cost=1031.25 rows=1000)
+      -> SeqScan on accounts (cols=[id, name]) (cost=1281.25 rows=1000)
 
 query IT nosort
 SELECT a.id, a.name

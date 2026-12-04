@@ -150,6 +150,8 @@ struct LeafEntry {
   std::unique_ptr<LogicalPlanNode> node;
   CostEstimate est;
   LogicalColumnStatMap stat_map;
+  double row_width_bytes = 64.0;
+  bool parallel_eligible = false;
 };
 
 struct PlanTreeShape {
@@ -161,6 +163,8 @@ struct PlanTreeShape {
   std::vector<size_t> leaf_order;
   std::set<size_t> leaf_set;
   CostEstimate est;
+  double row_width_bytes = 64.0;
+  bool parallel_eligible = false;
 };
 
 // Forward declaration for mutual recursion across optimization barriers.
@@ -265,6 +269,10 @@ void CollectInnerJoinRegion(
   leaf_ctx.logical_props = &leaf_deriver;
   entry.est = CostModel::EstimateLogicalPlan(*opt_leaf, leaf_ctx);
   entry.stat_map = leaf_deriver.Derive(*opt_leaf).column_stats;
+  entry.row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
+      opt_leaf->schema, opt_leaf->bindings, entry.stat_map);
+  entry.parallel_eligible =
+      CostModel::LogicalSubtreeHasParallelSource(*opt_leaf, &leaf_ctx);
   entry.node = std::move(opt_leaf);
   leaves->push_back(std::move(entry));
 }
@@ -272,16 +280,21 @@ void CollectInnerJoinRegion(
 // Computes the best join cost (minimum of baseline HashJoin/MergeJoin/NLJ and
 // INLJ when enabled and either side is a single indexable base-table leaf) for
 // joining `left` and `right` across all newly satisfied join edges. Sets
-// `*out_flip_children = true` when INLJ prefers driving from `right` into
-// `left`.
+// `*out_flip_children = true` when width-aware HashJoin build-side orientation
+// or INLJ prefers placing `right` on `children[0]`, and reports whether the
+// resulting join node's probe pipeline remains parallel-eligible.
 CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
                                const PlanTreeShape& right,
                                const std::vector<LeafEntry>& leaves,
                                const std::vector<JoinEdge>& edges,
                                const RegionEcInfo& ec_info,
                                const OptimizerContext& ctx, bool* out_connected,
-                               bool* out_flip_children) {
+                               bool* out_flip_children,
+                               bool* out_parallel_eligible) {
   *out_flip_children = false;
+  if (out_parallel_eligible != nullptr) {
+    *out_parallel_eligible = false;
+  }
 
   std::set<size_t> union_leaves = left.leaf_set;
   union_leaves.insert(right.leaf_set.begin(), right.leaf_set.end());
@@ -348,6 +361,10 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
   join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
   join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
+  join_ctx.left_width_bytes = left.row_width_bytes;
+  join_ctx.right_width_bytes = right.row_width_bytes;
+  join_ctx.left_parallel_eligible = left.parallel_eligible;
+  join_ctx.right_parallel_eligible = right.parallel_eligible;
 
   *out_connected = touches_both;
   if (!touches_both) {
@@ -361,6 +378,22 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   CostEstimate best_est = CostModel::EstimateLogicalJoinBaseline(
       JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
       any_equi, ctx.config, any_null_safe_equi, &join_ctx);
+
+  // Align logical child orientation and downstream probe-pipeline parallelism
+  // with width-/spill-aware HashJoin build selection.
+  if (any_equi && ctx.config.toggles.enable_hashjoin) {
+    bool left_is_build = true;
+    bool spilled = false;
+    (void)CostModel::EstimateHashJoinStepCost(
+        JoinType::INNER, left.est, right.est, best_est.rows, ctx.config.cost,
+        &join_ctx, std::nullopt, &left_is_build, &spilled);
+    *out_flip_children = !left_is_build;
+    if (out_parallel_eligible != nullptr) {
+      const bool probe_par =
+          left_is_build ? right.parallel_eligible : left.parallel_eligible;
+      *out_parallel_eligible = !spilled && probe_par;
+    }
+  }
 
   const bool inlj_allowed = ctx.config.toggles.enable_inlj &&
                             ctx.config.toggles.enable_nestloop &&
@@ -390,6 +423,9 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
         inlj_cost.has_value() && *inlj_cost < best_est.cost) {
       best_est.cost = *inlj_cost;
       *out_flip_children = false;
+      if (out_parallel_eligible != nullptr) {
+        *out_parallel_eligible = false;
+      }
     }
   }
 
@@ -402,6 +438,9 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
         inlj_cost.has_value() && *inlj_cost < best_est.cost) {
       best_est.cost = *inlj_cost;
       *out_flip_children = true;
+      if (out_parallel_eligible != nullptr) {
+        *out_parallel_eligible = false;
+      }
     }
   }
 
@@ -609,6 +648,12 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       fresh_ctx.logical_props = &fresh_deriver;
       leaves[lid].est = CostModel::EstimateLogicalPlan(*leaves[lid].node, fresh_ctx);
       leaves[lid].stat_map = fresh_deriver.Derive(*leaves[lid].node).column_stats;
+      leaves[lid].row_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
+          leaves[lid].node->schema, leaves[lid].node->bindings,
+          leaves[lid].stat_map);
+      leaves[lid].parallel_eligible =
+          CostModel::LogicalSubtreeHasParallelSource(*leaves[lid].node,
+                                                     &fresh_ctx);
     }
   }
 
@@ -629,6 +674,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       leaf_s.leaf_order = {i};
       leaf_s.leaf_set = {i};
       leaf_s.est = leaves[i].est;
+      leaf_s.row_width_bytes = leaves[i].row_width_bytes;
+      leaf_s.parallel_eligible = leaves[i].parallel_eligible;
       shapes.push_back(std::move(leaf_s));
       dp_shape[1u << i] = static_cast<int>(shapes.size() - 1);
     }
@@ -649,6 +696,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
         int best_left = -1;
         int best_right = -1;
         bool best_connected = false;
+        bool best_parallel_eligible = false;
         CostEstimate best_est{};
 
         for (uint32_t sub = (mask - 1u) & mask; sub > 0;
@@ -663,8 +711,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 
           int l_idx = dp_shape[sub];
           int r_idx = dp_shape[other];
-          // Orient smaller estimated cardinality on left (`children[0]`) so
-          // DP plans match HashJoin build-side orientation deterministically.
+          // Canonical tie-break ordering before evaluating both build
+          // orientations inside `EvaluateJoinSplit`.
           if (shapes[static_cast<size_t>(r_idx)].est.rows <
               shapes[static_cast<size_t>(l_idx)].est.rows) {
             std::swap(l_idx, r_idx);
@@ -674,9 +722,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
           const PlanTreeShape& r_shape = shapes[static_cast<size_t>(r_idx)];
           bool edge_bridges = false;
           bool flip_children = false;
+          bool split_par = false;
           const CostEstimate join_est = EvaluateJoinSplit(
               l_shape, r_shape, leaves, edges, ec_info, ctx, &edge_bridges,
-              &flip_children);
+              &flip_children, &split_par);
           const bool split_connected =
               l_shape.is_connected && r_shape.is_connected && edge_bridges;
           if (require_connected && !split_connected) {
@@ -688,26 +737,31 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
             best_left = flip_children ? r_idx : l_idx;
             best_right = flip_children ? l_idx : r_idx;
             best_connected = split_connected;
+            best_parallel_eligible = split_par;
             best_est = join_est;
           }
         }
 
         if (best_left >= 0 && best_right >= 0) {
+          const PlanTreeShape& bl = shapes[static_cast<size_t>(best_left)];
+          const PlanTreeShape& br = shapes[static_cast<size_t>(best_right)];
           PlanTreeShape combined;
           combined.is_leaf = false;
           combined.is_connected = best_connected;
           combined.left_idx = best_left;
           combined.right_idx = best_right;
           combined.est = best_est;
-          combined.leaf_order =
-              shapes[static_cast<size_t>(best_left)].leaf_order;
-          const auto& r_ord = shapes[static_cast<size_t>(best_right)].leaf_order;
-          combined.leaf_order.insert(combined.leaf_order.end(), r_ord.begin(),
-                                     r_ord.end());
-          combined.leaf_set = shapes[static_cast<size_t>(best_left)].leaf_set;
-          combined.leaf_set.insert(
-              shapes[static_cast<size_t>(best_right)].leaf_set.begin(),
-              shapes[static_cast<size_t>(best_right)].leaf_set.end());
+          combined.row_width_bytes = std::max(
+              CostModel::kTupleHeaderOverheadBytes,
+              bl.row_width_bytes + br.row_width_bytes -
+                  CostModel::kTupleHeaderOverheadBytes);
+          combined.parallel_eligible = best_parallel_eligible;
+          combined.leaf_order = bl.leaf_order;
+          combined.leaf_order.insert(combined.leaf_order.end(),
+                                     br.leaf_order.begin(),
+                                     br.leaf_order.end());
+          combined.leaf_set = bl.leaf_set;
+          combined.leaf_set.insert(br.leaf_set.begin(), br.leaf_set.end());
           shapes.push_back(std::move(combined));
           dp_shape[mask] = static_cast<int>(shapes.size() - 1);
         }
@@ -728,6 +782,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       leaf_s.leaf_order = {i};
       leaf_s.leaf_set = {i};
       leaf_s.est = leaves[i].est;
+      leaf_s.row_width_bytes = leaves[i].row_width_bytes;
+      leaf_s.parallel_eligible = leaves[i].parallel_eligible;
       shapes.push_back(std::move(leaf_s));
       active.push_back(shapes.size() - 1);
     }
@@ -743,6 +799,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       size_t best_c_right = 0;
       size_t best_a_left = 0;
       size_t best_a_right = 0;
+      bool best_c_par = false;
+      bool best_a_par = false;
       bool found_connected = false;
       CostEstimate best_c_est{};
       CostEstimate best_a_est{};
@@ -757,9 +815,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 
           bool edge_bridges = false;
           bool flip_children = false;
+          bool split_par = false;
           const CostEstimate je = EvaluateJoinSplit(
               shapes[li], shapes[rj], leaves, edges, ec_info, ctx,
-              &edge_bridges, &flip_children);
+              &edge_bridges, &flip_children, &split_par);
           const size_t oriented_left = flip_children ? rj : li;
           const size_t oriented_right = flip_children ? li : rj;
           const bool split_connected =
@@ -772,6 +831,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
             best_cj = j;
             best_c_left = oriented_left;
             best_c_right = oriented_right;
+            best_c_par = split_par;
             best_c_est = je;
           }
           if (je.cost < best_any_cost) {
@@ -780,6 +840,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
             best_aj = j;
             best_a_left = oriented_left;
             best_a_right = oriented_right;
+            best_a_par = split_par;
             best_a_est = je;
           }
         }
@@ -791,7 +852,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
 
       // Preserve the exact driver/inner orientation chosen by
       // `EvaluateJoinSplit` (avoiding a post-selection row-count swap that
-      // would clobber INLJ orientation).
+      // would clobber width-aware HashJoin or INLJ orientation).
       const size_t li = found_connected ? best_c_left : best_a_left;
       const size_t rj = found_connected ? best_c_right : best_a_right;
 
@@ -801,6 +862,11 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       combined.left_idx = static_cast<int>(li);
       combined.right_idx = static_cast<int>(rj);
       combined.est = pick_est;
+      combined.row_width_bytes = std::max(
+          CostModel::kTupleHeaderOverheadBytes,
+          shapes[li].row_width_bytes + shapes[rj].row_width_bytes -
+              CostModel::kTupleHeaderOverheadBytes);
+      combined.parallel_eligible = found_connected ? best_c_par : best_a_par;
       combined.leaf_order = shapes[li].leaf_order;
       combined.leaf_order.insert(combined.leaf_order.end(),
                                  shapes[rj].leaf_order.begin(),

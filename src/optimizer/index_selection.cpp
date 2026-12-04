@@ -687,8 +687,13 @@ void FinalizeCandidateEval(
                           static_cast<double>(eval->spec.ranges.size()));
     }
     eval->est_scan_rows = est_rows;
+    const double table_width =
+        CostModel::EstimateTableRowWidthBytes(table, tbl_stats);
+    const double index_width =
+        CostModel::EstimateIndexKeyWidthBytes(table, eval->spec, tbl_stats);
     eval->est_cost = CostModel::EstimateIndexScanCost(
-        est_rows, eval->no_extra_lookup, eval->spec.ranges.size(), cost_params);
+        est_rows, eval->no_extra_lookup, eval->spec.ranges.size(), cost_params,
+        eval->is_pk_point, table_width, index_width);
   }
 }
 
@@ -1102,12 +1107,15 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   // Cost-based SeqScan vs IndexScan cutoff when TableStats is available:
-  // compare `SeqScan (N * seq_page_cost [+ disable_cost])` vs `IndexScan`,
-  // while always keeping single-row PK point lookups (`est_rows <= 1`).
+  // compare width- and parallel-aware `SeqScan` vs `IndexScan`, while always
+  // keeping single-row PK point lookups (`est_rows <= 1`).
   if (has_stats) {
+    const double table_width =
+        CostModel::EstimateTableRowWidthBytes(*get.table, tbl_stats);
     const double seq_cost =
         CostModel::EstimateSeqScanCost(static_cast<double>(tbl_stats->row_count),
-                                       cost_params) +
+                                       cost_params, table_width,
+                                       ctx.config.max_parallel_workers) +
         (ctx.config.toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
     const bool always_prefer_pk =
         best->is_pk_point && best->spec.ranges.size() == 1 &&
@@ -1594,9 +1602,17 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     }
 
     const bool has_residual = !inner_res_list.empty() || !join_res_list.empty();
+    const std::optional<TableStats> inner_tbl_stats =
+        (catalog != nullptr) ? catalog->GetTableStats(inner.table->table_id)
+                             : std::nullopt;
+    const double inner_table_width =
+        CostModel::EstimateTableRowWidthBytes(*inner.table, inner_tbl_stats);
+    const double inner_index_width = CostModel::EstimateIndexKeyWidthBytes(
+        *inner.table, spec, inner_tbl_stats);
     const double cost = CostModel::EstimateInljCost(
         outer_est, per_probe_rows, no_extra_lookup, spec.ranges.size(),
-        out_rows, has_residual, cost_params);
+        out_rows, has_residual, cost_params, inner_table_width,
+        inner_index_width);
 
     if (!best.has_value() || cost < best->estimated_cost) {
       InljCandidateResult cand;
@@ -1714,6 +1730,18 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
   join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
   join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
   join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
+  const LogicalProperties& l_props = deriver.Derive(*join.children[0]);
+  const LogicalProperties& r_props = deriver.Derive(*join.children[1]);
+  join_ctx.left_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
+      join.children[0]->schema, join.children[0]->bindings,
+      l_props.column_stats);
+  join_ctx.right_width_bytes = CostModel::EstimateSchemaRowWidthBytes(
+      join.children[1]->schema, join.children[1]->bindings,
+      r_props.column_stats);
+  join_ctx.left_parallel_eligible =
+      CostModel::LogicalSubtreeHasParallelSource(*join.children[0], &eval_ctx);
+  join_ctx.right_parallel_eligible =
+      CostModel::LogicalSubtreeHasParallelSource(*join.children[1], &eval_ctx);
   return CostModel::EstimateLogicalJoinBaseline(
       join.join_type, l_est, r_est, join.condition.get(), combined_stats,
       has_equi, ctx.config, has_null_safe_equi, &join_ctx);

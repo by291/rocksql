@@ -506,7 +506,10 @@ TEST(StatsCostUnitTest,
   EXPECT_NEAR(lim_seq_est.rows, 10.0, 1e-6);
   EXPECT_LT(lim_seq_est.cost, 50.0);
 
-  // Blocking `Sort` beneath `LIMIT 10` MUST retain full `Sort` startup cost.
+  // Blocking `Sort` beneath `LIMIT 10` is priced as a bounded `TopN` heap
+  // (parity with `PhysicalTopNNode`): it retains 100% blocking startup cost
+  // (`startup_cost == cost`), stays cheaper than a full `Sort`, and remains
+  // far more expensive than streaming `LIMIT 10` over `SeqScan`.
   auto seq_get2 = std::make_unique<LogicalGet>(
       tbl, std::vector<uint32_t>{0},
       std::vector<ColumnSchema>{{"id", LogicalType{TypeId::INT4}}}, 1);
@@ -522,7 +525,8 @@ TEST(StatsCostUnitTest,
       std::move(sort_node));
   const CostEstimate lim_sort_est =
       CostModel::EstimateLogicalPlan(*lim_over_sort, nullptr);
-  EXPECT_NEAR(lim_sort_est.cost, sort_est.cost, 1e-6);
+  EXPECT_NEAR(lim_sort_est.startup_cost, lim_sort_est.cost, 1e-6);
+  EXPECT_LT(lim_sort_est.cost, sort_est.cost);
   EXPECT_GT(lim_sort_est.cost, lim_seq_est.cost * 10.0);
 }
 

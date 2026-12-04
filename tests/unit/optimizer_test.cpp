@@ -630,15 +630,34 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
     EXPECT_NE(FindNodeKind(p.get(), PhysicalPlanKind::INDEX_SCAN), nullptr);
   }
 
-  // 2b. Covering 80% range (`SELECT id FROM events WHERE score >= 1 AND score <= 800`):
-  //     8000*1.2 + 2 = 9602 < SeqScan 10000 -> picks covering IndexScan!
+  // 2b. Covering range scan vs SeqScan:
+  //     - With default 2-worker parallel SeqScan (`cost ≈ 6714`), a 40%
+  //       covering range (`4000*1.2 + 2 = 4802`) picks covering IndexScan while
+  //       an 80% covering range (`9602 > 6714`) picks parallel SeqScan.
+  //     - With sequential SeqScan (`max_parallel_workers = 1`, `cost = 10000`),
+  //       even the 80% covering range (`9602 < 10000`) picks covering IndexScan!
   {
-    auto p = plan_phys(
-        "SELECT id FROM events WHERE score >= 1 AND score <= 800");
-    const auto* idx = static_cast<const PhysicalIndexScanNode*>(
-        FindNodeKind(p.get(), PhysicalPlanKind::INDEX_SCAN));
-    ASSERT_NE(idx, nullptr);
-    EXPECT_TRUE(idx->spec.is_covering);
+    auto p40 = plan_phys(
+        "SELECT id FROM events WHERE score >= 1 AND score <= 400");
+    const auto* idx40 = static_cast<const PhysicalIndexScanNode*>(
+        FindNodeKind(p40.get(), PhysicalPlanKind::INDEX_SCAN));
+    ASSERT_NE(idx40, nullptr);
+    EXPECT_TRUE(idx40->spec.is_covering);
+
+    auto stmts = Parser::Parse(
+                     "SELECT id FROM events WHERE score >= 1 AND score <= 800")
+                     .value();
+    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    OptimizerContext seq_ctx;
+    seq_ctx.catalog = db->catalog();
+    seq_ctx.config.max_parallel_workers = 1;
+    auto log80 = Planner::OptimizeLogicalPlan(
+        Planner::CreateLogicalPlan(*bound).value(), seq_ctx);
+    auto p80 = Planner::CreatePhysicalPlan(*log80, seq_ctx).value();
+    const auto* idx80 = static_cast<const PhysicalIndexScanNode*>(
+        FindNodeKind(p80.get(), PhysicalPlanKind::INDEX_SCAN));
+    ASSERT_NE(idx80, nullptr);
+    EXPECT_TRUE(idx80->spec.is_covering);
   }
 
   // 2c. Without stats (`catalog == nullptr`), falls back cleanly to RBO.

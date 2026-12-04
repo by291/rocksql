@@ -125,14 +125,20 @@ class CostModel {
   // Computes the output row count and cost of a sequential scan vs an index
   // scan over `table` using `catalog` stats (if present). `range_count`
   // charges per-range RocksDB seek overhead (`2.0 * max(1, range_count)`).
+  // Trailing width/LSM/parallel parameters default to narrow sequential
+  // baseline values so existing 2/4-arg callers stay bit-identical.
   [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
                                                   const Catalog* catalog);
   [[nodiscard]] static double EstimateSeqScanCost(
       double table_rows,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      double row_width_bytes = 64.0,
+      uint32_t max_parallel_workers = 1) noexcept;
   [[nodiscard]] static double EstimateIndexScanCost(
       double est_rows, bool no_extra_lookup, size_t range_count = 1,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      bool is_pk_point_get = false, double table_width_bytes = 64.0,
+      double index_width_bytes = 64.0) noexcept;
 
   // Estimates combined selectivity across all `IndexScanRange`s in `spec`
   // (using inclusion-exclusion independence across ranges and prefix-length
@@ -149,7 +155,9 @@ class CostModel {
       const CostEstimate& outer_est, double per_probe_inner_rows,
       bool inner_no_extra_lookup, size_t inner_range_count, double out_rows,
       bool has_residual_filter = false,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      double inner_table_width_bytes = 64.0,
+      double inner_index_width_bytes = 64.0) noexcept;
 
   // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
   [[nodiscard]] static double EstimateInljPerProbeRows(
@@ -238,17 +246,25 @@ class CostModel {
 
   // Estimates full `Sort` cost (`rows * log2(max(2, rows)) *
   // sort_comparison_cost`) above a child subtree, charging 100% of total cost
-  // as `startup_cost` (pipeline breaker).
+  // as `startup_cost` (pipeline breaker). Includes base-16 external sort spill
+  // cliffs when `work_mem_bytes > 0` and parallel worker speedup when eligible.
   [[nodiscard]] static CostEstimate EstimateSortCost(
       const CostEstimate& child_est,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      double row_width_bytes = 64.0, uint64_t work_mem_bytes = 0,
+      uint32_t max_parallel_workers = 1,
+      bool child_parallel_eligible = false) noexcept;
 
   // Estimates bounded `TopN` heap cost (`rows * log2(max(2, fetch_rows)) *
   // topn_heap_comparison_cost` when `fetch_rows < child_est.rows`, falling back
-  // to `EstimateSortCost`).
+  // to external `EstimateSortCost` when `min(rows, fetch_rows)` exceeds
+  // `work_mem_bytes`).
   [[nodiscard]] static CostEstimate EstimateTopNHeapCost(
       const CostEstimate& child_est, double fetch_rows,
-      const CostParameters& params = kDefaultCostParameters) noexcept;
+      const CostParameters& params = kDefaultCostParameters,
+      double row_width_bytes = 64.0, uint64_t work_mem_bytes = 0,
+      uint32_t max_parallel_workers = 1,
+      bool child_parallel_eligible = false) noexcept;
 
   // Estimates effective cost of pulling at most `fetch_rows` from a child
   // subtree, preserving full `startup_cost` and prorating streaming run cost
@@ -265,9 +281,58 @@ class CostModel {
       double out_rows,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Estimates `HashJoin` step cost (width-aware build-side orientation,
+  // base-16 Grace-Hash spill cliffs, and parallel build/in-memory-probe
+  // speedup + `CombineWorkerSinks`). When `forced_left_is_build` is unset and
+  // join type is not right-pinned, evaluates both build orientations and picks
+  // the cheaper one (tie-breaking equal costs by `left_est.rows <=
+  // right_est.rows`), writing the chosen orientation to `*out_left_is_build`
+  // and spill status to `*out_spilled`.
+  [[nodiscard]] static CostEstimate EstimateHashJoinStepCost(
+      JoinType join_type, const CostEstimate& left_est,
+      const CostEstimate& right_est, double out_rows,
+      const CostParameters& params = kDefaultCostParameters,
+      const JoinCostContext* join_ctx = nullptr,
+      std::optional<bool> forced_left_is_build = std::nullopt,
+      bool* out_left_is_build = nullptr, bool* out_spilled = nullptr) noexcept;
+
+  // Estimates `HashAgg` cost with `out_rows`-gated base-16 partitioned spill
+  // cliffs and parallel speedup + `CombineWorkerSinks` (disabled when
+  // `has_distinct_agg == true`, matching `HashAggSink::HasDistinctAgg()`).
+  [[nodiscard]] static CostEstimate EstimateHashAggCost(
+      const CostEstimate& child_est, double out_rows, size_t set_count,
+      bool has_distinct_agg, double out_width_bytes, double child_width_bytes,
+      uint64_t work_mem_bytes, uint32_t max_parallel_workers,
+      bool child_parallel_eligible,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // Estimates `Distinct` cost with `out_rows`-gated base-16 partitioned spill
+  // cliffs and parallel worker speedup + `CombineWorkerSinks`.
+  [[nodiscard]] static CostEstimate EstimateDistinctCost(
+      const CostEstimate& child_est, double out_rows, double row_width_bytes,
+      uint64_t work_mem_bytes, uint32_t max_parallel_workers,
+      bool child_parallel_eligible,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // Returns `true` iff `node` feeds a parallelizable pipeline source strictly
+  // matching `Pipeline::CanParallelizePipeline()` (`GET`/`SEQ_SCAN`/`CTE_SCAN`,
+  // passing through safe `FILTER`/`PROJECTION`/`SUBQUERY` and in-memory
+  // non-build-outer `HASH_JOIN` probe pipelines). When `ctx != nullptr`,
+  // `HASH_JOIN` also verifies the build side does not spill under `work_mem`.
+  [[nodiscard]] static bool LogicalSubtreeHasParallelSource(
+      const LogicalPlanNode& node, const OptimizerContext* ctx = nullptr);
+  [[nodiscard]] static bool PhysicalSubtreeHasParallelSource(
+      const PhysicalPlanNode& node, const OptimizerContext* ctx = nullptr);
+
   // ---------------------------------------------------------------------------
   // Row-Width & Index-Key-Width Estimation (Phase 4.3b)
   // ---------------------------------------------------------------------------
+
+  // Returns the width-scaling multiplier `>= 1.0` for `row_width_bytes`
+  // relative to `params.baseline_row_width_bytes`.
+  [[nodiscard]] static double WidthFactor(
+      double row_width_bytes,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
 
   // Per-row envelope overhead (MVCC key/value framing + tuple header bytes).
   static constexpr double kTupleHeaderOverheadBytes = 24.0;

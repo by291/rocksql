@@ -74,6 +74,18 @@ struct CostParameters {
   // on an unindexed table, or all join operators disabled simultaneously).
   double disable_cost = 1.0e10;
 
+  // PostgreSQL-compatible parallel cost GUCs (exposed via SET/SHOW/RESET):
+  double parallel_setup_cost = 1000.0;  // Worker spawn & barrier setup overhead
+  double parallel_tuple_cost = 0.1;     // Per-tuple worker->coordinator combine
+
+  // Calibrated Phase 4.3b storage, width, spill, and parallelism weights:
+  double baseline_row_width_bytes = 64.0;  // Reference narrow OLTP tuple width
+  double row_width_cost_weight = 0.5;      // Width scaling slope above baseline
+  double point_get_cost = 1.5;             // RocksDB Bloom PK Point-Get cost
+  double spill_io_penalty = 3.0;           // External spill write+read penalty
+  double parallel_efficiency = 0.75;       // Amdahl efficiency per extra worker
+  double min_parallel_rows = 4096.0;       // Min rows before parallel speedup
+
   bool operator==(const CostParameters&) const = default;
 };
 

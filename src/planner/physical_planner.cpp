@@ -430,7 +430,8 @@ Status ResolveIndexScanSpecRanges(IndexScanSpec* spec,
 double ComputeEffectiveOrderedCost(
     const PhysicalPlanNode& node, bool satisfies_order,
     std::optional<double> enclosing_limit_rows,
-    const CostParameters& cost_params) noexcept {
+    const LowerContext& lctx) {
+  const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const CostEstimate est{node.estimated_rows, node.estimated_cost,
                          node.estimated_startup_cost};
   if (satisfies_order) {
@@ -441,12 +442,22 @@ double ComputeEffectiveOrderedCost(
     return est.cost;
   }
 
+  const auto srcs = CostModel::ResolvePhysicalColumnSources(node, lctx.opt_ctx);
+  const double row_width =
+      CostModel::EstimateSchemaRowWidthBytes(node.schema, srcs);
+  const bool child_par =
+      CostModel::PhysicalSubtreeHasParallelSource(node, &lctx.opt_ctx);
   if (enclosing_limit_rows.has_value()) {
-    return CostModel::EstimateTopNHeapCost(est, *enclosing_limit_rows,
-                                           cost_params)
+    return CostModel::EstimateTopNHeapCost(
+               est, *enclosing_limit_rows, cost_params, row_width,
+               lctx.opt_ctx.config.work_mem_bytes,
+               lctx.opt_ctx.config.max_parallel_workers, child_par)
         .cost;
   }
-  return CostModel::EstimateSortCost(est, cost_params).cost;
+  return CostModel::EstimateSortCost(
+             est, cost_params, row_width, lctx.opt_ctx.config.work_mem_bytes,
+             lctx.opt_ctx.config.max_parallel_workers, child_par)
+      .cost;
 }
 
 // Lowers a `LogicalIndexScan` (optionally wrapped by `enclosing_filter`),
@@ -618,7 +629,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
 
   double best_cost =
       ComputeEffectiveOrderedCost(*base_node, base_satisfies_order,
-                                  enclosing_limit_rows, cost_params) +
+                                  enclosing_limit_rows, lctx) +
       (toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
   LoweredPlan best_plan{std::move(base_node), std::move(base_props)};
 
@@ -709,8 +720,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
       }
 
       const double cand_cost = ComputeEffectiveOrderedCost(
-          *cand_node, /*satisfies_order=*/true, enclosing_limit_rows,
-          cost_params);
+          *cand_node, /*satisfies_order=*/true, enclosing_limit_rows, lctx);
       if (cand_cost < best_cost) {
         best_cost = cand_cost;
         best_plan = LoweredPlan{std::move(cand_node), std::move(cand_props)};
@@ -1141,8 +1151,24 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     return m;
   }();
 
-  auto effective_join_cost = [&](const CostEstimate& est,
-                                 bool satisfies) -> double {
+  const auto left_phys_srcs =
+      CostModel::ResolvePhysicalColumnSources(*left_base.node, lctx.opt_ctx);
+  const auto right_phys_srcs =
+      CostModel::ResolvePhysicalColumnSources(*right_base.node, lctx.opt_ctx);
+  const double left_row_width = CostModel::EstimateSchemaRowWidthBytes(
+      left_base.node->schema, left_phys_srcs);
+  const double right_row_width = CostModel::EstimateSchemaRowWidthBytes(
+      right_base.node->schema, right_phys_srcs);
+  const double join_out_width = std::max(
+      CostModel::kTupleHeaderOverheadBytes,
+      left_row_width + right_row_width - CostModel::kTupleHeaderOverheadBytes);
+  const bool left_par_eligible = CostModel::PhysicalSubtreeHasParallelSource(
+      *left_base.node, &lctx.opt_ctx);
+  const bool right_par_eligible = CostModel::PhysicalSubtreeHasParallelSource(
+      *right_base.node, &lctx.opt_ctx);
+
+  auto effective_join_cost = [&](const CostEstimate& est, bool satisfies,
+                                 bool output_parallel_eligible) -> double {
     if (!required_order.Empty()) {
       if (satisfies) {
         return enclosing_limit_rows.has_value()
@@ -1152,10 +1178,18 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
                    : est.cost;
       }
       return enclosing_limit_rows.has_value()
-                 ? CostModel::EstimateTopNHeapCost(est, *enclosing_limit_rows,
-                                                   cost_params)
+                 ? CostModel::EstimateTopNHeapCost(
+                       est, *enclosing_limit_rows, cost_params, join_out_width,
+                       lctx.opt_ctx.config.work_mem_bytes,
+                       lctx.opt_ctx.config.max_parallel_workers,
+                       output_parallel_eligible)
                        .cost
-                 : CostModel::EstimateSortCost(est, cost_params).cost;
+                 : CostModel::EstimateSortCost(
+                       est, cost_params, join_out_width,
+                       lctx.opt_ctx.config.work_mem_bytes,
+                       lctx.opt_ctx.config.max_parallel_workers,
+                       output_parallel_eligible)
+                       .cost;
     }
     return enclosing_limit_rows.has_value()
                ? CostModel::EstimateBoundedLimitCost(est, *enclosing_limit_rows)
@@ -1180,12 +1214,28 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   join_ctx.snapshot_read_ts = lctx.opt_ctx.snapshot_read_ts;
   join_ctx.work_mem_bytes = lctx.opt_ctx.config.work_mem_bytes;
   join_ctx.max_parallel_workers = lctx.opt_ctx.config.max_parallel_workers;
+  join_ctx.left_width_bytes = left_row_width;
+  join_ctx.right_width_bytes = right_row_width;
+  join_ctx.left_parallel_eligible = left_par_eligible;
+  join_ctx.right_parallel_eligible = right_par_eligible;
   const CostEstimate hash_est = CostModel::EstimateLogicalJoinStep(
       join.join_type, l_base_est, r_base_est, join.condition.get(),
       combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
       &join_ctx);
+  bool hash_build_is_left = true;
+  bool hash_spilled = false;
+  (void)CostModel::EstimateHashJoinStepCost(
+      join.join_type, l_base_est, r_base_est, hash_est.rows, cost_params,
+      &join_ctx, std::nullopt, &hash_build_is_left, &hash_spilled);
+  const bool hash_build_outer =
+      (join.join_type == JoinType::FULL) ||
+      (join.join_type == JoinType::LEFT && hash_build_is_left) ||
+      (join.join_type == JoinType::RIGHT && !hash_build_is_left);
+  const bool hash_probe_par =
+      !hash_build_outer && !hash_spilled &&
+      (hash_build_is_left ? right_par_eligible : left_par_eligible);
   const double hash_eff_cost =
-      effective_join_cost(hash_est, /*satisfies=*/false) +
+      effective_join_cost(hash_est, /*satisfies=*/false, hash_probe_par) +
       base_seqscan_penalty +
       (toggles.enable_hashjoin ? 0.0 : cost_params.disable_cost);
 
@@ -1311,12 +1361,18 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     const bool r_needs_sort =
         !right_all_direct_cols || !OrderSatisfies(r_ref_props, right_merge_req);
 
+    const bool l_ref_par =
+        CostModel::PhysicalSubtreeHasParallelSource(l_ref_node, &lctx.opt_ctx);
+    const bool r_ref_par =
+        CostModel::PhysicalSubtreeHasParallelSource(r_ref_node, &lctx.opt_ctx);
     const CostEstimate l_mj_est =
         l_needs_sort ? CostModel::EstimateSortCost(
                            CostEstimate{l_ref_node.estimated_rows,
                                         l_ref_node.estimated_cost,
                                         l_ref_node.estimated_startup_cost},
-                           cost_params)
+                           cost_params, left_row_width,
+                           lctx.opt_ctx.config.work_mem_bytes,
+                           lctx.opt_ctx.config.max_parallel_workers, l_ref_par)
                      : CostEstimate{l_ref_node.estimated_rows,
                                     l_ref_node.estimated_cost,
                                     l_ref_node.estimated_startup_cost};
@@ -1325,7 +1381,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
                            CostEstimate{r_ref_node.estimated_rows,
                                         r_ref_node.estimated_cost,
                                         r_ref_node.estimated_startup_cost},
-                           cost_params)
+                           cost_params, right_row_width,
+                           lctx.opt_ctx.config.work_mem_bytes,
+                           lctx.opt_ctx.config.max_parallel_workers, r_ref_par)
                      : CostEstimate{r_ref_node.estimated_rows,
                                     r_ref_node.estimated_cost,
                                     r_ref_node.estimated_startup_cost};
@@ -1339,7 +1397,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         required_order.Empty() || OrderSatisfies(mj_props, required_order);
 
     const double merge_eff_cost =
-        effective_join_cost(mj_est, mj_satisfies) +
+        effective_join_cost(mj_est, mj_satisfies,
+                            /*output_parallel_eligible=*/false) +
         seqscan_penalty(&l_ref_node) + seqscan_penalty(&r_ref_node) +
         (toggles.enable_mergejoin ? 0.0 : cost_params.disable_cost);
 
@@ -1360,7 +1419,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg,
         &join_ctx);
     nlj_eff_cost =
-        effective_join_cost(nlj_est, /*satisfies=*/false) +
+        effective_join_cost(nlj_est, /*satisfies=*/false,
+                            /*output_parallel_eligible=*/false) +
         base_seqscan_penalty +
         (toggles.enable_nestloop ? 0.0 : cost_params.disable_cost);
   }
@@ -1455,11 +1515,11 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   // For `SEMI` / `ANTI` / `MARK` / `SINGLE`, `children[0]` is ALWAYS Build
   // (subquery / logical right), `children[1]` is ALWAYS Probe (outer / logical
   // left), and `output_build_first = false`.
-  // For `INNER` / `OUTER`, choose the smaller estimated input as Build.
+  // For `INNER` / `OUTER`, use the width- and `work_mem`-aware build
+  // orientation chosen by `EstimateHashJoinStepCost` (which naturally falls
+  // back to `left_rows <= right_rows` when both sides fit in memory).
   const bool build_is_left =
-      is_right_build_pinned
-          ? false
-          : (left_phys->estimated_rows <= right_phys->estimated_rows);
+      is_right_build_pinned ? false : hash_build_is_left;
 
   JoinType phys_jt = join.join_type;
   bool output_build_first = true;
@@ -1980,12 +2040,25 @@ Result<LoweredPlan> LowerLogicalNode(
             SelectivityConfigFrom(lctx.opt_ctx.config));
         const bool no_extra =
             !inner_phys->spec.index.has_value() || inner_phys->spec.is_covering;
+        const bool is_pk_point_get = !inner_phys->spec.index.has_value() &&
+                                     inner_phys->spec.AllPointLookups();
+        const std::optional<TableStats> inner_tbl_stats =
+            (lctx.opt_ctx.catalog != nullptr)
+                ? lctx.opt_ctx.catalog->GetTableStats(
+                      inner_phys->table->table_id)
+                : std::nullopt;
+        const double inner_table_width = CostModel::EstimateTableRowWidthBytes(
+            *inner_phys->table, inner_tbl_stats);
+        const double inner_index_width = CostModel::EstimateIndexKeyWidthBytes(
+            *inner_phys->table, inner_phys->spec, inner_tbl_stats);
         inner_phys->estimated_rows = per_probe_rows;
         inner_phys->estimated_cost = CostModel::EstimateIndexScanCost(
             per_probe_rows, no_extra, inner_phys->spec.ranges.size(),
-            cost_params);
+            cost_params, is_pk_point_get, inner_table_width, inner_index_width);
+        const double seek_unit = is_pk_point_get ? cost_params.point_get_cost
+                                                 : cost_params.index_seek_cost;
         inner_phys->estimated_startup_cost =
-            cost_params.index_seek_cost *
+            seek_unit *
             static_cast<double>(
                 std::max<size_t>(1, inner_phys->spec.ranges.size()));
       }

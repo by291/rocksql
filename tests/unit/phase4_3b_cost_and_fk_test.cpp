@@ -391,5 +391,311 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
   }
 }
 
+// =============================================================================
+// Task 3: Row-Width LSM, `work_mem` Spill Cliffs, Build Orientation & DOP
+// =============================================================================
+
+TEST(Phase43bCostAndFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
+  const auto dir = MakeFreshDir("task3_width_lsm");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  // Wide table: 500 rows with 2,000-byte payload (`~2040B` total row width).
+  // `k` has 3 values (selectivity 33.3%, ~167 rows):
+  //   - Without row-width awareness: covering IndexScan = 167 * 1.2 + 2 = 202.4
+  //     vs SeqScan = 500 -> already wins at 33%, so test selectivity 90%
+  //     (`k < 9` out of 0..9 -> 450 rows!):
+  //       * Without width: covering IndexScan = 450 * 1.2 + 2 = 542 > SeqScan 500!
+  //       * With width: SeqScan = 500 * WidthFactor(2040) ~= 8,218 >> covering
+  //         IndexScan = 450 * 1.2 + 2 = 542 -> covering IndexScan WINS!
+  ExecOk(*sess,
+         "CREATE TABLE wide_docs ("
+         "  id INT PRIMARY KEY,"
+         "  k INT NOT NULL,"
+         "  payload TEXT NOT NULL"
+         ")");
+  ExecOk(*sess, "CREATE INDEX idx_wide_k ON wide_docs (k)");
+  ExecOk(*sess,
+         "INSERT INTO wide_docs "
+         "SELECT g, g % 10, repeat('p', 2000) "
+         "FROM generate_series(1, 500) AS g");
+  ExecOk(*sess, "ANALYZE wide_docs");
+
+  auto explain_text = [&](const std::string& sql) {
+    QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
+    std::string out;
+    for (const auto& r : qr.rows) {
+      if (!r.empty() && !r[0].IsNull()) {
+        out += r[0].GetText() + "\n";
+      }
+    }
+    return out;
+  };
+
+  // Covering query projecting only `(id, k)` with 90% selectivity (`k < 9`):
+  // must choose covering `IndexScan` over wide-row `SeqScan`!
+  const std::string cov_plan =
+      explain_text("SELECT id, k FROM wide_docs WHERE k < 9");
+  EXPECT_NE(cov_plan.find("IndexScan"), std::string::npos) << cov_plan;
+  EXPECT_NE(cov_plan.find("idx_wide_k"), std::string::npos) << cov_plan;
+
+  // Non-covering query projecting `payload` with 90% selectivity: must stay
+  // `SeqScan` (random lookup on wide rows is strictly more expensive).
+  const std::string noncov_plan =
+      explain_text("SELECT id, payload FROM wide_docs WHERE k < 9");
+  EXPECT_NE(noncov_plan.find("SeqScan"), std::string::npos) << noncov_plan;
+  EXPECT_EQ(noncov_plan.find("IndexScan"), std::string::npos) << noncov_plan;
+
+  // PK Point-Get (`is_pk_point_get = true`) is strictly cheaper than iterator
+  // range seek (`point_get_cost = 1.5 < index_seek_cost = 2.0`).
+  const CostParameters def;
+  const double pk_get = CostModel::EstimateIndexScanCost(
+      1.0, /*no_extra_lookup=*/true, /*range_count=*/1, def,
+      /*is_pk_point_get=*/true, 64.0, 64.0);
+  const double idx_seek = CostModel::EstimateIndexScanCost(
+      1.0, /*no_extra_lookup=*/true, /*range_count=*/1, def,
+      /*is_pk_point_get=*/false, 64.0, 64.0);
+  EXPECT_LT(pk_get, idx_seek);
+}
+
+TEST(Phase43bCostAndFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
+  const auto dir = MakeFreshDir("task3_spill_cliffs");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  // 1. Width-aware HashJoin build-side orientation under `work_mem = '64kB'`:
+  //    - `wide_small`: 100 rows x ~1,500B (~155 KiB > 64 KiB -> SPILLS as Build)
+  //    - `narrow_more`: 150 rows x ~32B (~12 KiB <= 64 KiB -> FITS in memory!)
+  //    Row-count-only orientation picks `wide_small` as Build (and spills);
+  //    Phase 4.3b flips Build side to `narrow_more`!
+  ExecOk(*sess,
+         "CREATE TABLE wide_small ("
+         "  id INT PRIMARY KEY,"
+         "  k INT NOT NULL,"
+         "  blob TEXT NOT NULL"
+         ")");
+  ExecOk(*sess,
+         "INSERT INTO wide_small "
+         "SELECT g, g % 50, repeat('w', 1500) "
+         "FROM generate_series(1, 100) AS g");
+
+  ExecOk(*sess,
+         "CREATE TABLE narrow_more ("
+         "  id INT PRIMARY KEY,"
+         "  k INT NOT NULL"
+         ")");
+  ExecOk(*sess,
+         "INSERT INTO narrow_more "
+         "SELECT g, g % 50 FROM generate_series(1, 150) AS g");
+
+  // 2. Pre-sorted indexed join tables where `work_mem = '64kB'` causes
+  //    HashJoin build spill so indexed MergeJoin wins over spilled HashJoin.
+  ExecOk(*sess,
+         "CREATE TABLE sj_a (id INT PRIMARY KEY, payload TEXT NOT NULL)");
+  ExecOk(*sess,
+         "CREATE TABLE sj_b (id INT PRIMARY KEY, payload TEXT NOT NULL)");
+  ExecOk(*sess,
+         "INSERT INTO sj_a SELECT g, repeat('a', 600) "
+         "FROM generate_series(1, 300) AS g");
+  ExecOk(*sess,
+         "INSERT INTO sj_b SELECT g, repeat('b', 600) "
+         "FROM generate_series(1, 300) AS g");
+
+  ExecOk(*sess, "ANALYZE wide_small");
+  ExecOk(*sess, "ANALYZE narrow_more");
+  ExecOk(*sess, "ANALYZE sj_a");
+  ExecOk(*sess, "ANALYZE sj_b");
+
+  auto explain_text = [&](const std::string& sql) {
+    QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
+    std::string out;
+    for (const auto& r : qr.rows) {
+      if (!r.empty() && !r[0].IsNull()) {
+        out += r[0].GetText() + "\n";
+      }
+    }
+    return out;
+  };
+
+  auto first_scan_table = [](const std::string& explain) {
+    std::regex re(R"((?:SeqScan|IndexScan)\s+on\s+([a-zA-Z0-9_]+))");
+    std::smatch m;
+    return std::regex_search(explain, m, re) ? m[1].str() : std::string{};
+  };
+
+  const std::string orient_q =
+      "SELECT ws.id, ws.blob, nm.id "
+      "FROM wide_small ws JOIN narrow_more nm ON ws.k = nm.k";
+
+  // With default 4 MiB work_mem: both fit in memory -> smaller row count
+  // (`wide_small`, 100 rows) is Build side.
+  const std::string plan_4m = explain_text(orient_q);
+  EXPECT_NE(plan_4m.find("HashJoin"), std::string::npos) << plan_4m;
+  EXPECT_EQ(first_scan_table(plan_4m), "wide_small") << plan_4m;
+
+  // Under `work_mem = '64kB'`: `wide_small` spills (~155 KiB > 64 KiB) while
+  // `narrow_more` fits (~12 KiB <= 64 KiB) -> flips Build side to `narrow_more`!
+  ExecOk(*sess, "SET work_mem = '64kB'");
+  const std::string plan_64k = explain_text(orient_q);
+  EXPECT_NE(plan_64k.find("HashJoin"), std::string::npos) << plan_64k;
+  EXPECT_EQ(first_scan_table(plan_64k), "narrow_more") << plan_64k;
+
+  // Pre-sorted PK join `sj_a JOIN sj_b ON sj_a.id = sj_b.id` under `64kB`:
+  // both sides are PK-ordered and > 180 KiB (HashJoin spills), so MergeJoin
+  // wins cleanly!
+  ExecOk(*sess, "SET enable_inlj = off");
+  const std::string mj_plan = explain_text(
+      "SELECT a.id, a.payload, b.payload FROM sj_a a JOIN sj_b b ON a.id = b.id");
+  EXPECT_NE(mj_plan.find("MergeJoin"), std::string::npos) << mj_plan;
+  ExecOk(*sess, "RESET ALL");
+
+  // 3. Direct formula checks: `HashAgg` `out_rows` spill trigger + `TopN`
+  //    heap spill fallback.
+  const CostParameters def;
+  const CostEstimate big_child{50000.0, 50000.0, 0.0};
+  // Low-cardinality `GROUP BY` (`out_rows = 10` on 50k rows): 10 * 128B << 64KiB
+  // -> zero spill penalty (same cost at 64 KiB as at 64 MiB)!
+  const CostEstimate low_agg_64k = CostModel::EstimateHashAggCost(
+      big_child, 10.0, 1, /*has_distinct_agg=*/false, 64.0, 64.0,
+      64ULL * 1024ULL, /*max_parallel_workers=*/1, false, def);
+  const CostEstimate low_agg_64m = CostModel::EstimateHashAggCost(
+      big_child, 10.0, 1, /*has_distinct_agg=*/false, 64.0, 64.0,
+      64ULL * 1024ULL * 1024ULL, /*max_parallel_workers=*/1, false, def);
+  EXPECT_DOUBLE_EQ(low_agg_64k.cost, low_agg_64m.cost);
+
+  // High-cardinality `GROUP BY` (`out_rows = 5000`): 5000 * 128B = 640 KiB >
+  // 64 KiB -> spill cliff makes 64 KiB strictly more expensive than 64 MiB!
+  const CostEstimate hi_agg_64k = CostModel::EstimateHashAggCost(
+      big_child, 5000.0, 1, /*has_distinct_agg=*/false, 64.0, 64.0,
+      64ULL * 1024ULL, /*max_parallel_workers=*/1, false, def);
+  const CostEstimate hi_agg_64m = CostModel::EstimateHashAggCost(
+      big_child, 5000.0, 1, /*has_distinct_agg=*/false, 64.0, 64.0,
+      64ULL * 1024ULL * 1024ULL, /*max_parallel_workers=*/1, false, def);
+  EXPECT_GT(hi_agg_64k.cost, hi_agg_64m.cost * 1.5);
+
+  // `TopN` with `fetch_k = 2000` x `200B` (`~448 KiB > 64 KiB`) falls back to
+  // external Sort cost (`> in-memory TopN`).
+  const CostEstimate topn_64k = CostModel::EstimateTopNHeapCost(
+      big_child, 2000.0, def, 200.0, 64ULL * 1024ULL, 1, false);
+  const CostEstimate topn_64m = CostModel::EstimateTopNHeapCost(
+      big_child, 2000.0, def, 200.0, 64ULL * 1024ULL * 1024ULL, 1, false);
+  EXPECT_GT(topn_64k.cost, topn_64m.cost * 2.0);
+}
+
+TEST(Phase43bCostAndFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
+  const auto dir = MakeFreshDir("task3_parallel_gucs");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  // 1. GUC lifecycle (`SET`, `SET LOCAL`, `SHOW`, `RESET`, `RESET ALL`,
+  //    savepoint rollback, and `22023` rejection) for `parallel_setup_cost`
+  //    and `parallel_tuple_cost`.
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_setup_cost").rows[0][0].GetText(),
+            "1000");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_tuple_cost").rows[0][0].GetText(),
+            "0.1");
+
+  ExecOk(*sess, "SET parallel_setup_cost = 250");
+  ExecOk(*sess, "SET parallel_tuple_cost = 0.05");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_setup_cost").rows[0][0].GetText(),
+            "250");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_tuple_cost").rows[0][0].GetText(),
+            "0.05");
+
+  EXPECT_EQ(sess->Execute("SET parallel_setup_cost = -1").status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      sess->Execute("SET parallel_tuple_cost = 'NaN'").status().sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+
+  ExecOk(*sess, "BEGIN");
+  ExecOk(*sess, "SAVEPOINT sp1");
+  ExecOk(*sess, "SET LOCAL parallel_setup_cost = 50");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_setup_cost").rows[0][0].GetText(),
+            "50");
+  ExecOk(*sess, "ROLLBACK TO SAVEPOINT sp1");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_setup_cost").rows[0][0].GetText(),
+            "250");
+  ExecOk(*sess, "COMMIT");
+
+  ExecOk(*sess, "RESET ALL");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_setup_cost").rows[0][0].GetText(),
+            "1000");
+  EXPECT_EQ(ExecOk(*sess, "SHOW parallel_tuple_cost").rows[0][0].GetText(),
+            "0.1");
+
+  // 2. Parallel DOP speedup on large (`>= 4096` rows) `SeqScan` and `HashAgg`,
+  //    vs sequential `COUNT(DISTINCT ...)` and `LIMIT 10` startup safety.
+  ExecOk(*sess, "CREATE TABLE par_t (id INT PRIMARY KEY, grp INT NOT NULL)");
+  ExecOk(*sess,
+         "INSERT INTO par_t SELECT g, g % 20 "
+         "FROM generate_series(1, 20000) AS g");
+  ExecOk(*sess, "ANALYZE par_t");
+
+  auto extract_total_cost = [&](const std::string& sql) -> double {
+    QueryResult qr = ExecOk(*sess, "EXPLAIN " + sql);
+    std::regex re(R"(cost=[0-9]+(?:\.[0-9]+)?\.\.([0-9]+(?:\.[0-9]+)?))");
+    for (const auto& r : qr.rows) {
+      if (r.empty() || r[0].IsNull()) continue;
+      std::smatch m;
+      const std::string line = r[0].GetText();
+      if (std::regex_search(line, m, re)) {
+        return std::stod(m[1].str());
+      }
+    }
+    return -1.0;
+  };
+
+  const std::string agg_q = "SELECT grp, COUNT(*) FROM par_t GROUP BY grp";
+  ExecOk(*sess, "SET max_parallel_workers_per_gather = 0");
+  const double seq_agg_cost = extract_total_cost(agg_q);
+  ExecOk(*sess, "SET max_parallel_workers_per_gather = 4");
+  const double par_agg_cost = extract_total_cost(agg_q);
+  EXPECT_LT(par_agg_cost, seq_agg_cost * 0.65);
+
+  // `COUNT(DISTINCT grp)` cannot parallelize `HashAggSink` (still gets scan
+  // speedup, NOT HashAgg CPU speedup!). Verify direct helper respects
+  // `has_distinct_agg = true`.
+  const CostParameters def;
+  const CostEstimate ch_par{20000.0, 10000.0, 0.0};
+  const CostEstimate agg_nodist = CostModel::EstimateHashAggCost(
+      ch_par, 20.0, 1, /*has_distinct_agg=*/false, 64.0, 64.0,
+      4ULL * 1024ULL * 1024ULL, /*max_parallel_workers=*/4, true, def);
+  const CostEstimate agg_dist = CostModel::EstimateHashAggCost(
+      ch_par, 20.0, 1, /*has_distinct_agg=*/true, 64.0, 64.0,
+      4ULL * 1024ULL * 1024ULL, /*max_parallel_workers=*/4, true, def);
+  EXPECT_LT(agg_nodist.cost, agg_dist.cost);
+
+  // `LIMIT 10` over large `SeqScan` must have `startup_cost == 0.0` (never
+  // polluted by `parallel_setup_cost = 1000.0`).
+  auto parsed = Parser::Parse("SELECT id FROM par_t LIMIT 10");
+  ASSERT_TRUE(parsed.ok());
+  auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+  ASSERT_TRUE(bound.ok());
+  auto lp = Planner::CreateLogicalPlan(*bound.value());
+  ASSERT_TRUE(lp.ok());
+  OptimizerContext octx;
+  octx.catalog = db->catalog();
+  octx.config.max_parallel_workers = 4;
+  auto phys = Planner::CreatePhysicalPlan(*lp.value(), octx);
+  ASSERT_TRUE(phys.ok());
+  EXPECT_DOUBLE_EQ(phys.value()->estimated_startup_cost, 0.0);
+}
+
 }  // namespace
 }  // namespace rocksql

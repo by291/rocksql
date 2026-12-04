@@ -733,6 +733,12 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   if (stmt.name == "random_page_cost") {
     return apply_optimizer_cost_guc(&CostParameters::random_page_cost);
   }
+  if (stmt.name == "parallel_setup_cost") {
+    return apply_optimizer_cost_guc(&CostParameters::parallel_setup_cost);
+  }
+  if (stmt.name == "parallel_tuple_cost") {
+    return apply_optimizer_cost_guc(&CostParameters::parallel_tuple_cost);
+  }
 
   if (stmt.name == "application_name") {
     const std::string new_val =
@@ -862,6 +868,12 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = fmt::format("{:g}", gucs_.effective.optimizer.cost.seq_page_cost);
   } else if (stmt.name == "random_page_cost") {
     val = fmt::format("{:g}", gucs_.effective.optimizer.cost.random_page_cost);
+  } else if (stmt.name == "parallel_setup_cost") {
+    val =
+        fmt::format("{:g}", gucs_.effective.optimizer.cost.parallel_setup_cost);
+  } else if (stmt.name == "parallel_tuple_cost") {
+    val =
+        fmt::format("{:g}", gucs_.effective.optimizer.cost.parallel_tuple_cost);
   } else if (stmt.name == "application_name") {
     val = gucs_.effective.application_name;
   } else if (stmt.name == "search_path") {

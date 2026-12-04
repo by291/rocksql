@@ -2512,40 +2512,17 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     }
   }
 
-  double step_cost = 0.0;
-  double startup_cost = 0.0;
   if (is_hash_join) {
-    const bool is_right_pinned =
-        (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
-         join_type == JoinType::MARK || join_type == JoinType::SINGLE);
-    const bool left_is_build = !is_right_pinned && (l_rows <= r_rows);
-    const CostEstimate& build_est = left_is_build ? left_est : right_est;
-    const CostEstimate& probe_est = left_is_build ? right_est : left_est;
-    const double build_rows =
-        is_right_pinned ? r_rows : std::min(l_rows, r_rows);
-    const double probe_rows =
-        is_right_pinned ? l_rows : std::max(l_rows, r_rows);
-    step_cost = left_est.cost + right_est.cost +
-                build_rows * params.hash_build_row_cost +
-                probe_rows * params.hash_probe_row_cost +
-                out_rows * params.join_output_row_cost;
-    const bool build_outer =
-        (join_type == JoinType::FULL) ||
-        (join_type == JoinType::LEFT && left_is_build) ||
-        (join_type == JoinType::RIGHT && !left_is_build);
-    startup_cost =
-        build_outer ? step_cost
-                    : (build_est.cost +
-                       build_rows * params.hash_build_row_cost +
-                       probe_est.startup_cost);
-  } else {
-    step_cost = left_est.cost + right_est.cost +
-                l_rows * r_rows * params.nlj_pair_cost;
-    const bool right_outer =
-        (join_type == JoinType::RIGHT || join_type == JoinType::FULL);
-    startup_cost =
-        right_outer ? step_cost : (right_est.cost + left_est.startup_cost);
+    return CostModel::EstimateHashJoinStepCost(join_type, left_est, right_est,
+                                               out_rows, params, join_ctx);
   }
+
+  const double step_cost = left_est.cost + right_est.cost +
+                           l_rows * r_rows * params.nlj_pair_cost;
+  const bool right_outer =
+      (join_type == JoinType::RIGHT || join_type == JoinType::FULL);
+  const double startup_cost =
+      right_outer ? step_cost : (right_est.cost + left_est.startup_cost);
 
   return CostEstimate{out_rows, step_cost, std::min(startup_cost, step_cost)};
 }
