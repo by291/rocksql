@@ -153,7 +153,10 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
         ]
 
     # 4. EXPLAIN ANALYZE over multi-pipeline query reports actual rows and
-    #    per-operator + total timing across Limit/Sort/Distinct/HashAgg/HashJoin.
+    #    per-operator + total timing across TopN/HashAgg/HashJoin (Phase 4.2b
+    #    eliminates the redundant `Distinct` above `GROUP BY tier_label`),
+    #    while a genuinely non-unique `SELECT DISTINCT` preserves `Distinct`
+    #    telemetry.
     explain_analyze_sql = (
         "EXPLAIN ANALYZE "
         "SELECT DISTINCT "
@@ -170,9 +173,9 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
 
     rc4, out4 = server.run_psql(explain_analyze_sql)
     assert rc4 == 0, out4
+    assert "Distinct" not in out4, out4
     for expected in (
         "TopN",
-        "Distinct",
         "HashAgg",
         "HashJoin",
         "actual rows=",
@@ -186,15 +189,27 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
         ea_text = "\n".join(
             row[0] for row in conn.execute(explain_analyze_sql).fetchall()
         )
+        assert "Distinct" not in ea_text, ea_text
         for expected in (
             "TopN",
-            "Distinct",
             "HashAgg",
             "HashJoin",
             "actual rows=3 ",
             "Execution Time:",
         ):
             assert expected in ea_text, ea_text
+
+        ea_distinct_text = "\n".join(
+            row[0]
+            for row in conn.execute(f"EXPLAIN ANALYZE {distinct_sql}").fetchall()
+        )
+        for expected in (
+            "Distinct",
+            "actual rows=4 ",
+            "time=",
+            "Execution Time:",
+        ):
+            assert expected in ea_distinct_text, ea_distinct_text
 
     # 5. ANALYZE CBO statistics drive HashJoin build-side selection: before
     #    ANALYZE both tables share the default 1000-row estimate (keeping LEFT
