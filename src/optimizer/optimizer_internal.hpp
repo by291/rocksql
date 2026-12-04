@@ -43,6 +43,14 @@ namespace rocksql::optimizer_detail {
 // function or nested `BoundSubqueryExpr`.
 [[nodiscard]] bool ExprHasVolatileOrSubquery(const BoundExpr* expr) noexcept;
 
+// Returns true iff every reference to a binding in `non_exact_bindings`
+// (non-exact types like `FLOAT8`, `INTERVAL`, `JSONB`) appears ONLY as a direct
+// operand of SQL equality-congruent operators (`=`, `<>`, `<`, `<=`, `>`, `>=`,
+// `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, and boolean `AND`/`OR`/`NOT`).
+[[nodiscard]] bool IsCongruentForSqlEquality(
+    const BoundExpr* expr,
+    const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept;
+
 // Position-independent `ColumnBinding` substitution replacing every local
 // `BoundColumnRefExpr` matching `mapping` (and depth-1 `BoundOuterColRefExpr`
 // inside correlated subqueries, lifting depth appropriately) with a clone of

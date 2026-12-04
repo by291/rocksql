@@ -315,86 +315,11 @@ bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
   });
 }
 
-// Returns true iff every reference to a binding in `non_exact_bindings`
-// (columns of non-exact types like `FLOAT8`, `INTERVAL`, or `JSONB`, where
-// distinct physical representations can compare SQL-equal such as `-0.0` vs
-// `+0.0` or `'1 day'` vs `'24 hours'`) appears ONLY as a direct operand of SQL
-// equality-congruent operators (`=`, `<>`, `<`, `<=`, `>`, `>=`,
-// `IS [NOT] DISTINCT FROM`, `IS [NOT] NULL`, and boolean `AND`/`OR`/`NOT`).
-//
-// This blocks representation-sensitive predicates like `f::TEXT = '-0'` from
-// pushing across `LogicalAggregate`, `LogicalDistinct`, or `LogicalSetOp`
-// while allowing safe SQL comparisons like `f > 0.0` to push freely.
+// Forward to `optimizer_detail::IsCongruentForSqlEquality`.
 bool IsCongruentForSqlEquality(
     const BoundExpr* expr,
     const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept {
-  if (expr == nullptr || non_exact_bindings.empty()) {
-    return true;
-  }
-
-  auto references_non_exact = [&](const BoundExpr* sub) noexcept {
-    if (sub == nullptr) {
-      return false;
-    }
-    return AnyBoundExpr(*sub, [&](const BoundExpr& n) {
-      if (n.kind == BoundExprKind::COLUMN_REF) {
-        return non_exact_bindings.contains(
-            static_cast<const BoundColumnRefExpr&>(n).binding);
-      }
-      return false;
-    });
-  };
-
-  if (!references_non_exact(expr)) {
-    return true;
-  }
-
-  switch (expr->kind) {
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-      for (const auto& arg : b.args) {
-        if (!IsCongruentForSqlEquality(arg.get(), non_exact_bindings)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
-      if (nt.arg != nullptr && nt.arg->kind == BoundExprKind::COLUMN_REF) {
-        return true;
-      }
-      return IsCongruentForSqlEquality(nt.arg.get(), non_exact_bindings);
-    }
-
-    case BoundExprKind::BINARY: {
-      const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
-      const bool is_sql_cmp =
-          (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
-           bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
-           bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE ||
-           bin.op == BinaryOp::IS_DISTINCT_FROM ||
-           bin.op == BinaryOp::IS_NOT_DISTINCT_FROM);
-      if (!is_sql_cmp) {
-        return false;
-      }
-
-      auto operand_ok = [&](const BoundExpr* side) noexcept {
-        if (side == nullptr) {
-          return false;
-        }
-        if (side->kind == BoundExprKind::COLUMN_REF) {
-          return true;
-        }
-        return !references_non_exact(side);
-      };
-      return operand_ok(bin.left.get()) && operand_ok(bin.right.get());
-    }
-
-    default:
-      return false;
-  }
+  return optimizer_detail::IsCongruentForSqlEquality(expr, non_exact_bindings);
 }
 
 bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
@@ -1910,6 +1835,82 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 }
 
 }  // namespace
+
+namespace optimizer_detail {
+
+bool IsCongruentForSqlEquality(
+    const BoundExpr* expr,
+    const std::unordered_set<ColumnBinding>& non_exact_bindings) noexcept {
+  if (expr == nullptr || non_exact_bindings.empty()) {
+    return true;
+  }
+
+  auto references_non_exact = [&](const BoundExpr* sub) noexcept {
+    if (sub == nullptr) {
+      return false;
+    }
+    return AnyBoundExpr(*sub, [&](const BoundExpr& n) {
+      if (n.kind == BoundExprKind::COLUMN_REF) {
+        return non_exact_bindings.contains(
+            static_cast<const BoundColumnRefExpr&>(n).binding);
+      }
+      return false;
+    });
+  };
+
+  if (!references_non_exact(expr)) {
+    return true;
+  }
+
+  switch (expr->kind) {
+    case BoundExprKind::BOOL: {
+      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+      for (const auto& arg : b.args) {
+        if (!IsCongruentForSqlEquality(arg.get(), non_exact_bindings)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
+      if (nt.arg != nullptr && nt.arg->kind == BoundExprKind::COLUMN_REF) {
+        return true;
+      }
+      return IsCongruentForSqlEquality(nt.arg.get(), non_exact_bindings);
+    }
+
+    case BoundExprKind::BINARY: {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
+      const bool is_sql_cmp =
+          (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
+           bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
+           bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE ||
+           bin.op == BinaryOp::IS_DISTINCT_FROM ||
+           bin.op == BinaryOp::IS_NOT_DISTINCT_FROM);
+      if (!is_sql_cmp) {
+        return false;
+      }
+
+      auto operand_ok = [&](const BoundExpr* side) noexcept {
+        if (side == nullptr) {
+          return false;
+        }
+        if (side->kind == BoundExprKind::COLUMN_REF) {
+          return true;
+        }
+        return !references_non_exact(side);
+      };
+      return operand_ok(bin.left.get()) && operand_ok(bin.right.get());
+    }
+
+    default:
+      return false;
+  }
+}
+
+}  // namespace optimizer_detail
 
 std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
     std::unique_ptr<LogicalPlanNode> plan) {

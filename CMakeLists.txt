@@ -81,6 +81,7 @@ add_library(rocksql_core STATIC
   src/optimizer/index_selection.cpp
   src/optimizer/in_list_rewrite.cpp
   src/optimizer/constraint_rewrites.cpp
+  src/optimizer/eager_aggregation.cpp
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
   src/optimizer/logical_properties.cpp
@@ -234,6 +235,7 @@ if(BUILD_TESTING)
     tests/unit/phase4_3b_cost_and_fk_test.cpp
     tests/unit/phase4_4a_physical_opt_test.cpp
     tests/unit/phase4_4b_dphyp_and_pareto_test.cpp
+    tests/unit/phase4_5a_eager_agg_and_topn_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

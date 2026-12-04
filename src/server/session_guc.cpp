@@ -679,6 +679,19 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   if (stmt.name == "enable_inlj") {
     return apply_optimizer_bool_guc(&OptimizerToggles::enable_inlj);
   }
+  if (stmt.name == "enable_eager_aggregation") {
+    return apply_optimizer_bool_guc(
+        &OptimizerToggles::enable_eager_aggregation);
+  }
+  if (stmt.name == "enable_partitioned_topn") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_partitioned_topn);
+  }
+  if (stmt.name == "enable_cost_based_cte") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_cost_based_cte);
+  }
+  if (stmt.name == "enable_multi_index_scan") {
+    return apply_optimizer_bool_guc(&OptimizerToggles::enable_multi_index_scan);
+  }
 
   auto apply_optimizer_cfg_bool_guc = [&](bool OptimizerConfig::* field)
       -> Result<QueryResult> {
@@ -860,6 +873,18 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = gucs_.effective.optimizer.toggles.enable_nestloop ? "on" : "off";
   } else if (stmt.name == "enable_inlj") {
     val = gucs_.effective.optimizer.toggles.enable_inlj ? "on" : "off";
+  } else if (stmt.name == "enable_eager_aggregation") {
+    val = gucs_.effective.optimizer.toggles.enable_eager_aggregation ? "on"
+                                                                     : "off";
+  } else if (stmt.name == "enable_partitioned_topn") {
+    val = gucs_.effective.optimizer.toggles.enable_partitioned_topn ? "on"
+                                                                    : "off";
+  } else if (stmt.name == "enable_cost_based_cte") {
+    val = gucs_.effective.optimizer.toggles.enable_cost_based_cte ? "on"
+                                                                  : "off";
+  } else if (stmt.name == "enable_multi_index_scan") {
+    val = gucs_.effective.optimizer.toggles.enable_multi_index_scan ? "on"
+                                                                    : "off";
   } else if (stmt.name == "enable_extended_stats") {
     val = gucs_.effective.optimizer.enable_extended_stats ? "on" : "off";
   } else if (stmt.name == "enable_exponential_backoff") {

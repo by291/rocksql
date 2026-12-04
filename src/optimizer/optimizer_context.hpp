@@ -104,6 +104,10 @@ struct OptimizerToggles {
   bool enable_nestloop = true;
   bool enable_inlj = true;
   bool enable_runtime_filter = true;
+  bool enable_eager_aggregation = true;
+  bool enable_partitioned_topn = true;
+  bool enable_cost_based_cte = true;
+  bool enable_multi_index_scan = true;
 
   bool operator==(const OptimizerToggles&) const = default;
 };
@@ -161,6 +165,10 @@ struct OptimizerStats {
   bool rewrite_converged = true;
   uint32_t join_dp_csg_cmp_pairs = 0;
   bool join_dp_used_fallback = false;
+  uint32_t eager_agg_rewrites = 0;
+  uint32_t partitioned_topn_rewrites = 0;
+  uint32_t cte_inlined_count = 0;
+  uint32_t multi_index_scans_selected = 0;
 };
 
 // Authoritative context passed to optimizer passes, `CostModel`, and physical
