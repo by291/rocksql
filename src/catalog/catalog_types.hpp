@@ -534,6 +534,9 @@ inline constexpr size_t kMaxHistogramBuckets = 100;
 // so oversized blobs never bloat `cf_meta["stats:<table_id>"]`.
 inline constexpr size_t kMaxStatStringBytes = 1024;
 
+// Upper sanity bound for persisted `ColumnStats::avg_width` (16 MiB).
+inline constexpr int32_t kMaxColumnAvgWidthBytes = 1 << 24;
+
 // Most-Common-Value summary entry stored in `ColumnStats::mcv`.
 // `freq` is the estimated fraction of ALL table rows (including NULLs) equal
 // to `value`, so `0.0 < freq <= 1.0` and `sum(mcv.freq) <= 1.0 - null_frac`.
@@ -561,6 +564,12 @@ struct ColumnStats {
   // canonical ascending `KeyCodec::EncodeValueAsc` byte order (`B + 1` bounds
   // for `B` buckets, `2 <= size <= kMaxHistogramBuckets + 1`, or empty).
   std::vector<Value> histogram_bounds = {};
+
+  // Average non-NULL byte width collected by `ANALYZE` (PostgreSQL `stawidth`),
+  // measuring full payload length even for wide varlens `> 1024B`. `0` means
+  // unpopulated (e.g., pre-Phase-4.3b persisted stats) and falls back to
+  // `CostModel::DefaultTypeWidthBytes`.
+  int32_t avg_width = 0;
 
   bool operator==(const ColumnStats&) const = default;
 };

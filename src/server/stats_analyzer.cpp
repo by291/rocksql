@@ -30,6 +30,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/value.hpp"
+#include "optimizer/cost_model.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_iterator.hpp"
@@ -69,9 +70,72 @@ bool IsEligibleForValueSummary(const Value& val) noexcept {
   }
 }
 
+// Returns the estimated stored byte width of one non-NULL `Value` for
+// `ColumnStats::avg_width` accumulation (including wide varlens `> 1024B` so
+// wide-table cost scaling accurately reflects true RocksDB payload size).
+uint64_t EstimateValueByteWidth(const Value& val, int depth = 0) noexcept {
+  constexpr uint64_t kMaxSingleValueWidth = 1ULL << 20;
+  if (val.IsNull()) {
+    return 1;
+  }
+  switch (val.Type().id) {
+    case TypeId::BOOLEAN:
+      return 1;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return 4;
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return 8;
+    case TypeId::UUID:
+    case TypeId::INTERVAL:
+    case TypeId::NUMERIC:
+      return 16;
+    case TypeId::TEXT:
+      return std::min<uint64_t>(kMaxSingleValueWidth, val.GetText().size());
+    case TypeId::BYTEA:
+      return std::min<uint64_t>(kMaxSingleValueWidth, val.GetBytea().size());
+    case TypeId::JSONB:
+      return std::min<uint64_t>(kMaxSingleValueWidth, val.GetJsonb().size());
+    case TypeId::ARRAY: {
+      if (depth >= 4) {
+        return 64;
+      }
+      uint64_t total = 4;
+      for (const Value& elem : val.GetArray()) {
+        total += EstimateValueByteWidth(elem, depth + 1) + 1;
+        if (total >= kMaxSingleValueWidth) {
+          return kMaxSingleValueWidth;
+        }
+      }
+      return total;
+    }
+    case TypeId::STRUCT: {
+      if (depth >= 4) {
+        return 64;
+      }
+      uint64_t total = 4;
+      for (const Value& field : val.GetStruct()) {
+        total += EstimateValueByteWidth(field, depth + 1) + 1;
+        if (total >= kMaxSingleValueWidth) {
+          return kMaxSingleValueWidth;
+        }
+      }
+      return total;
+    }
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 8;
+  }
+  return 8;
+}
+
 struct ColumnStatsAccumulator {
   uint64_t null_count = 0;
   uint64_t non_null_count = 0;
+  uint64_t total_width_bytes = 0;
 
   std::unordered_set<std::string> distinct_keys;
   bool distinct_capped = false;
@@ -776,6 +840,7 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
       }
 
       ++acc.non_null_count;
+      acc.total_width_bytes += EstimateValueByteWidth(val);
       encoded_key.clear();
       KeyCodec::EncodeValueAsc(val, &encoded_key);
 
@@ -892,6 +957,15 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 
     const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
     BuildMcvAndHistogram(acc.sample, non_null_frac, cs.ndv, &cs);
+
+    if (acc.non_null_count > 0) {
+      const double avg = static_cast<double>(acc.total_width_bytes) /
+                         static_cast<double>(acc.non_null_count);
+      cs.avg_width = static_cast<int32_t>(std::clamp<int64_t>(
+          std::llround(avg), 1, 1LL << 20));
+    } else {
+      cs.avg_width = CostModel::DefaultTypeWidthBytes(table.columns[c].type);
+    }
 
     stats.column_stats.push_back(std::move(cs));
   }

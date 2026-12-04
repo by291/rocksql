@@ -1813,4 +1813,153 @@ CostEstimate CostModel::EstimateMergeJoinCost(
                       std::min(startup_cost, total_cost)};
 }
 
+// -----------------------------------------------------------------------------
+// Row-Width & Index-Key-Width Estimation (Phase 4.3b)
+// -----------------------------------------------------------------------------
+
+int32_t CostModel::DefaultTypeWidthBytes(const LogicalType& type) noexcept {
+  switch (type.id) {
+    case TypeId::BOOLEAN:
+      return 1;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return 4;
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return 8;
+    case TypeId::UUID:
+    case TypeId::INTERVAL:
+    case TypeId::NUMERIC:
+      return 16;
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      return 32;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return 64;
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 8;
+  }
+  return 8;
+}
+
+double CostModel::EstimateTableRowWidthBytes(
+    const TableCatalogEntry& table,
+    const std::optional<TableStats>& tbl_stats) noexcept {
+  double width = kTupleHeaderOverheadBytes;
+  for (const ColumnDef& col : table.columns) {
+    if (table.has_hidden_rowid && col.name == "_rowid") {
+      width += 8.0;
+      continue;
+    }
+    double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
+    double null_frac = 0.0;
+    if (tbl_stats.has_value()) {
+      if (const ColumnStats* cs = FindColumnStats(*tbl_stats, col.col_id);
+          cs != nullptr) {
+        if (cs->avg_width > 0) {
+          col_w = static_cast<double>(cs->avg_width);
+        }
+        null_frac = std::clamp(cs->null_frac, 0.0, 1.0);
+      }
+    }
+    width += std::max(1.0, (1.0 - null_frac) * col_w);
+  }
+  return width;
+}
+
+double CostModel::EstimateIndexKeyWidthBytes(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const std::optional<TableStats>& tbl_stats) noexcept {
+  if (!spec.index.has_value()) {
+    return EstimateTableRowWidthBytes(table, tbl_stats);
+  }
+
+  // Secondary RocksDB index entries store `(index key columns, distinct PK
+  // columns)` without wide non-indexed payload columns.
+  std::vector<uint32_t> entry_cols;
+  entry_cols.reserve(spec.index->key_columns.size() +
+                     table.pk_col_indices.size());
+  for (const IndexColumnDef& kc : spec.index->key_columns) {
+    if (std::find(entry_cols.begin(), entry_cols.end(), kc.col_idx) ==
+        entry_cols.end()) {
+      entry_cols.push_back(kc.col_idx);
+    }
+  }
+  for (uint32_t pk_idx : table.pk_col_indices) {
+    if (std::find(entry_cols.begin(), entry_cols.end(), pk_idx) ==
+        entry_cols.end()) {
+      entry_cols.push_back(pk_idx);
+    }
+  }
+
+  double width = kTupleHeaderOverheadBytes;
+  for (uint32_t col_idx : entry_cols) {
+    if (col_idx >= table.columns.size()) {
+      width += 8.0;
+      continue;
+    }
+    const ColumnDef& col = table.columns[col_idx];
+    double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
+    double null_frac = 0.0;
+    if (tbl_stats.has_value()) {
+      if (const ColumnStats* cs = FindColumnStats(*tbl_stats, col.col_id);
+          cs != nullptr) {
+        if (cs->avg_width > 0) {
+          col_w = static_cast<double>(cs->avg_width);
+        }
+        null_frac = std::clamp(cs->null_frac, 0.0, 1.0);
+      }
+    }
+    width += std::max(1.0, (1.0 - null_frac) * col_w);
+  }
+  return width;
+}
+
+double CostModel::EstimateSchemaRowWidthBytes(
+    const std::vector<ColumnSchema>& schema,
+    const std::vector<ColumnStatSource>& col_sources) noexcept {
+  double width = kTupleHeaderOverheadBytes;
+  for (size_t i = 0; i < schema.size(); ++i) {
+    double col_w = static_cast<double>(DefaultTypeWidthBytes(schema[i].type));
+    double null_frac = 0.0;
+    if (i < col_sources.size() && col_sources[i].col_stats.has_value()) {
+      const ColumnStats& cs = *col_sources[i].col_stats;
+      if (cs.avg_width > 0) {
+        col_w = static_cast<double>(cs.avg_width);
+      }
+      null_frac = std::clamp(cs.null_frac, 0.0, 1.0);
+    }
+    width += std::max(1.0, (1.0 - null_frac) * col_w);
+  }
+  return width;
+}
+
+double CostModel::EstimateSchemaRowWidthBytes(
+    const std::vector<ColumnSchema>& schema,
+    const std::vector<ColumnBinding>& bindings,
+    const LogicalColumnStatMap& col_sources) noexcept {
+  double width = kTupleHeaderOverheadBytes;
+  for (size_t i = 0; i < schema.size(); ++i) {
+    double col_w = static_cast<double>(DefaultTypeWidthBytes(schema[i].type));
+    double null_frac = 0.0;
+    if (i < bindings.size()) {
+      if (const auto it = col_sources.find(bindings[i]);
+          it != col_sources.end() && it->second.col_stats.has_value()) {
+        const ColumnStats& cs = *it->second.col_stats;
+        if (cs.avg_width > 0) {
+          col_w = static_cast<double>(cs.avg_width);
+        }
+        null_frac = std::clamp(cs.null_frac, 0.0, 1.0);
+      }
+    }
+    width += std::max(1.0, (1.0 - null_frac) * col_w);
+  }
+  return width;
+}
+
 }  // namespace rocksql

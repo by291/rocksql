@@ -246,6 +246,44 @@ class CostModel {
       const CostEstimate& left_est, const CostEstimate& right_est,
       double out_rows,
       const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // ---------------------------------------------------------------------------
+  // Row-Width & Index-Key-Width Estimation (Phase 4.3b)
+  // ---------------------------------------------------------------------------
+
+  // Per-row envelope overhead (MVCC key/value framing + tuple header bytes).
+  static constexpr double kTupleHeaderOverheadBytes = 24.0;
+
+  // Returns the default non-NULL byte width for `type` when `ColumnStats` is
+  // absent or `ColumnStats::avg_width <= 0`.
+  [[nodiscard]] static int32_t DefaultTypeWidthBytes(
+      const LogicalType& type) noexcept;
+
+  // Estimates full base-table row width in bytes using `TableStats::column_stats`
+  // `avg_width` (weighted by `1 - null_frac`, falling back to type defaults).
+  [[nodiscard]] static double EstimateTableRowWidthBytes(
+      const TableCatalogEntry& table,
+      const std::optional<TableStats>& tbl_stats) noexcept;
+
+  // Estimates RocksDB index entry width in bytes for `spec` (key columns +
+  // distinct primary-key columns for secondary indexes, or full table width for
+  // PK scans), independent of wide non-indexed payload columns.
+  [[nodiscard]] static double EstimateIndexKeyWidthBytes(
+      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const std::optional<TableStats>& tbl_stats) noexcept;
+
+  // Estimates output tuple width in bytes for a physical operator schema +
+  // resolved positional `ColumnStatSource` vector.
+  [[nodiscard]] static double EstimateSchemaRowWidthBytes(
+      const std::vector<ColumnSchema>& schema,
+      const std::vector<ColumnStatSource>& col_sources) noexcept;
+
+  // Estimates output tuple width in bytes for a logical operator schema +
+  // `ColumnBinding` list + `LogicalColumnStatMap`.
+  [[nodiscard]] static double EstimateSchemaRowWidthBytes(
+      const std::vector<ColumnSchema>& schema,
+      const std::vector<ColumnBinding>& bindings,
+      const LogicalColumnStatMap& col_sources) noexcept;
 };
 
 }  // namespace rocksql

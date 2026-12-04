@@ -1361,6 +1361,11 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
           SqlState::INTERNAL_ERROR,
           "Catalog: invalid null_frac in ColumnStats");
     }
+    if (cs.avg_width < 0 || cs.avg_width > kMaxColumnAvgWidthBytes) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: out-of-range avg_width in ColumnStats");
+    }
 
     ColumnStats clean_cs = cs;
     if (Status st =
@@ -1658,6 +1663,10 @@ Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
         col_obj["histogram_bounds"] = std::move(hist_arr);
       }
 
+      if (cs.avg_width > 0) {
+        col_obj["avg_width"] = cs.avg_width;
+      }
+
       cols_json.push_back(std::move(col_obj));
     }
 
@@ -1873,6 +1882,24 @@ Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
         }
       }
 
+      // Optional `avg_width` (absent or null in pre-Phase-4.3b persisted stats).
+      int32_t avg_width = 0;
+      if (const auto w_it = cs_json.find("avg_width");
+          w_it != cs_json.end() && !w_it->is_null()) {
+        if (!w_it->is_number_integer()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: persisted 'avg_width' field must be an integer");
+        }
+        const int64_t raw_w = w_it->get<int64_t>();
+        if (raw_w < 0 || raw_w > static_cast<int64_t>(kMaxColumnAvgWidthBytes)) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Catalog: out-of-range 'avg_width' in persisted stats");
+        }
+        avg_width = static_cast<int32_t>(raw_w);
+      }
+
       stats.column_stats.push_back(ColumnStats{
           col_id.value(),
           null_frac,
@@ -1881,6 +1908,7 @@ Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
           std::move(max_val).value(),
           std::move(mcv),
           std::move(histogram_bounds),
+          avg_width,
       });
     }
 
