@@ -39,7 +39,8 @@ struct CostEstimate {
 
 // Describes one column slot in an operator's input schema back to its optional
 // base table statistics so predicates/joins over `BoundColumnRefExpr` can look
-// up `TableStats` and `ColumnStats` cleanly through filters and joins.
+// up `TableStats`, `ColumnStats`, and `ExtendedStatData` cleanly through
+// filters and joins.
 struct ColumnStatSource {
   LogicalType col_type{TypeId::INVALID};
   std::optional<TableStats> table_stats;
@@ -47,8 +48,16 @@ struct ColumnStatSource {
 
   // Non-empty when an upstream equality filter or single-range index prefix
   // has pinned this column to a specific non-NULL constant `Value` (so
-  // EC-propagated equi-joins on both sides do not double-count selectivity).
+  // EC-propagated equi-joins on both sides do not double-count selectivity and
+  // split `IndexScan + Filter` computes conditional multi-column selectivity).
   std::optional<Value> pinned_constant;
+
+  // Scan-instance identity (`scan_instance_id`, `table_id`, `col_id`) isolating
+  // self-joins (`t t1 JOIN t t2`), outer-join nullable sides (`scan_instance_id
+  // == 0`), and `UNION`/`SET_OP` boundaries during multi-column estimation.
+  uint64_t scan_instance_id = 0;
+  uint32_t table_id = 0;
+  uint32_t col_id = 0;
 };
 
 // Position-independent logical column statistics lookup keyed by
@@ -86,15 +95,17 @@ class CostModel {
   // input columns described by `col_sources`.
   [[nodiscard]] static double EstimateSelectivity(
       const BoundExpr* predicate,
-      const std::vector<ColumnStatSource>& col_sources);
+      const std::vector<ColumnStatSource>& col_sources,
+      SelectivityConfig sel_cfg = {});
 
   // Estimates selectivity for a list of AND-conjuncts, tightening any
   // lower/upper bounds targeting the same column into a single `[low, high]`
-  // range fraction so `col >= 20 AND col < 30` yields `(30 - 20) / (max - min)`
-  // instead of independent multiplication.
+  // range fraction and applying multi-column extended stats + exponential
+  // backoff across distinct columns of the same scan instance.
   [[nodiscard]] static double EstimateAndConjunctsSelectivity(
       const std::vector<const BoundExpr*>& conjuncts,
-      const std::vector<ColumnStatSource>& col_sources);
+      const std::vector<ColumnStatSource>& col_sources,
+      SelectivityConfig sel_cfg = {});
 
   // Computes the output row count and cost of a sequential scan vs an index
   // scan over `table` using `catalog` stats (if present). `range_count`
@@ -113,7 +124,7 @@ class CostModel {
   // scaling for TEXT prefix ranges).
   [[nodiscard]] static double EstimateIndexSpecSelectivity(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      const Catalog* catalog);
+      const Catalog* catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
   // out_rows * join_output_row_cost`) given outer cardinality/cost, per-probe
@@ -128,7 +139,7 @@ class CostModel {
   // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
   [[nodiscard]] static double EstimateInljPerProbeRows(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      const Catalog* catalog);
+      const Catalog* catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).
@@ -143,18 +154,21 @@ class CostModel {
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
       const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
-      const CostParameters& params = kDefaultCostParameters);
+      const CostParameters& params = kDefaultCostParameters,
+      SelectivityConfig sel_cfg = {});
 
   // Estimates selectivity in `[0.0, 1.0]` for a logical predicate evaluated
   // against `LogicalColumnStatMap` (keyed by `ColumnBinding`).
   [[nodiscard]] static double EstimateLogicalSelectivity(
-      const BoundExpr* predicate, const LogicalColumnStatMap& col_sources);
+      const BoundExpr* predicate, const LogicalColumnStatMap& col_sources,
+      SelectivityConfig sel_cfg = {});
 
   // Estimates selectivity for a list of logical AND-conjuncts keyed by
   // `ColumnBinding`, merging same-column range intervals cleanly.
   [[nodiscard]] static double EstimateLogicalAndConjunctsSelectivity(
       const std::vector<const BoundExpr*>& conjuncts,
-      const LogicalColumnStatMap& col_sources);
+      const LogicalColumnStatMap& col_sources,
+      SelectivityConfig sel_cfg = {});
 
   // Resolves logical column statistics keyed by `ColumnBinding` for any
   // `LogicalPlanNode` subtree (reusing `ctx.logical_props` when attached and
@@ -177,7 +191,8 @@ class CostModel {
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
       const LogicalColumnStatMap& combined_sources, bool is_hash_join,
-      const CostParameters& params = kDefaultCostParameters);
+      const CostParameters& params = kDefaultCostParameters,
+      SelectivityConfig sel_cfg = {});
 
   // Toggle-aware logical join baseline cost for candidate comparisons in
   // `join_order` and `index_selection` (when `enable_hashjoin == false`, prices

@@ -386,7 +386,8 @@ std::unique_ptr<LogicalPlanNode> TryEliminateOuterJoin(
   // Precondition 3: Nullable side matches AT MOST ONE row per preserved row
   // (`max_one_row` OR equi-join on a `UniqueKey` — including PG `NULLS
   // DISTINCT` unique keys under SQL `=`, since NULL never matches under `=`).
-  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props,
+                                 SelectivityConfigFrom(ctx.config));
   const LogicalProperties& n_props = deriver.Derive(*nullable);
 
   if (n_props.max_one_row) {
@@ -691,7 +692,8 @@ std::unique_ptr<LogicalPlanNode> TryEliminateFkInnerJoin(
     return node;
   }
 
-  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props,
+                                 SelectivityConfigFrom(ctx.config));
 
   // Try both orientations: `(child=left, parent=right)` and
   // `(child=right, parent=left)`.
@@ -903,7 +905,8 @@ std::unique_ptr<LogicalPlanNode> TryEliminateRedundantDistinct(
     return node;
   }
 
-  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props,
+                                 SelectivityConfigFrom(ctx.config));
   const LogicalProperties& child_props = deriver.Derive(*node->children[0]);
 
   const BindingSet out_set(node->bindings.begin(), node->bindings.end());
@@ -963,7 +966,8 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
     return node;
   }
 
-  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props,
+                                 SelectivityConfigFrom(ctx.config));
   const LogicalProperties& child_props = deriver.Derive(*agg.children[0]);
 
   std::vector<std::optional<ColumnBinding>> gb_col_bindings(g_cnt);
@@ -2481,7 +2485,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         }
 
         LogicalPropertyDeriver prod_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                            cte_props);
+                                            cte_props,
+                                            SelectivityConfigFrom(ctx.config));
         cte_props->cte_producers[anc.cte_id] = CteProducerProperties{
             prod_deriver.Derive(*anc.children[0]), anc.children[0]->bindings};
 
@@ -2522,7 +2527,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         }
 
         LogicalPropertyDeriver base_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                            cte_props);
+                                            cte_props,
+                                            SelectivityConfigFrom(ctx.config));
         LogicalProperties wt_props = base_deriver.Derive(*ru.children[0]);
         wt_props.unique_keys.clear();
         wt_props.functional_dependencies.clear();

@@ -258,7 +258,8 @@ void CollectInnerJoinRegion(
 
   LeafEntry entry;
   LogicalPropertyDeriver leaf_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                      ctx.cte_props);
+                                      ctx.cte_props,
+                                      SelectivityConfigFrom(ctx.config));
   (void)leaf_deriver.Derive(*opt_leaf);
   OptimizerContext leaf_ctx = ctx;
   leaf_ctx.logical_props = &leaf_deriver;
@@ -594,7 +595,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeInnerJoinRegion(
       // Leaf was mutated in place: construct a fresh uncached deriver (preserving
       // `ctx.cte_props`) so neither cost nor column stats read stale entries.
       LogicalPropertyDeriver fresh_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                           ctx.cte_props);
+                                           ctx.cte_props,
+                                           SelectivityConfigFrom(ctx.config));
       (void)fresh_deriver.Derive(*leaves[lid].node);
       OptimizerContext fresh_ctx = ctx;
       fresh_ctx.logical_props = &fresh_deriver;
@@ -876,7 +878,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
           }
           if (anc.children[0] != nullptr) {
             LogicalPropertyDeriver prod_deriver(
-                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
+                SelectivityConfigFrom(ctx.config));
             scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
                 prod_deriver.Derive(*anc.children[0]),
                 anc.children[0]->bindings};
@@ -937,7 +940,8 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
             scoped_rec_ctes = *ctx.cte_props;
           }
           LogicalPropertyDeriver anc_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                             ctx.cte_props);
+                                             ctx.cte_props,
+                                             SelectivityConfigFrom(ctx.config));
           const LogicalProperties& anc_props = anc_deriver.Derive(*child);
           LogicalProperties wt_props;
           wt_props.estimated_rows = anc_props.estimated_rows;

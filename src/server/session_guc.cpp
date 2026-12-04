@@ -680,6 +680,34 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
     return apply_optimizer_bool_guc(&OptimizerToggles::enable_inlj);
   }
 
+  auto apply_optimizer_cfg_bool_guc = [&](bool OptimizerConfig::* field)
+      -> Result<QueryResult> {
+    bool new_val = reset_gucs_.optimizer.*field;
+    if (!stmt.is_default && !stmt.is_reset) {
+      auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+      if (!parsed.ok()) {
+        return parsed.status();
+      }
+      new_val = parsed.value();
+    }
+    if (persist_session) {
+      gucs_.session.optimizer.*field = new_val;
+    }
+    if (apply_effective) {
+      gucs_.effective.optimizer.*field = new_val;
+    }
+    return QueryResult{.command_tag = tag};
+  };
+
+  if (stmt.name == "enable_extended_stats") {
+    return apply_optimizer_cfg_bool_guc(
+        &OptimizerConfig::enable_extended_stats);
+  }
+  if (stmt.name == "enable_exponential_backoff") {
+    return apply_optimizer_cfg_bool_guc(
+        &OptimizerConfig::enable_exponential_backoff);
+  }
+
   auto apply_optimizer_cost_guc = [&](double CostParameters::* field)
       -> Result<QueryResult> {
     double new_val = reset_gucs_.optimizer.cost.*field;
@@ -826,6 +854,10 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = gucs_.effective.optimizer.toggles.enable_nestloop ? "on" : "off";
   } else if (stmt.name == "enable_inlj") {
     val = gucs_.effective.optimizer.toggles.enable_inlj ? "on" : "off";
+  } else if (stmt.name == "enable_extended_stats") {
+    val = gucs_.effective.optimizer.enable_extended_stats ? "on" : "off";
+  } else if (stmt.name == "enable_exponential_backoff") {
+    val = gucs_.effective.optimizer.enable_exponential_backoff ? "on" : "off";
   } else if (stmt.name == "seq_page_cost") {
     val = fmt::format("{:g}", gucs_.effective.optimizer.cost.seq_page_cost);
   } else if (stmt.name == "random_page_cost") {

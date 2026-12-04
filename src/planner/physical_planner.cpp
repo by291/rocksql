@@ -637,7 +637,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   for (const std::optional<IndexCatalogEntry>& idx_opt : candidates) {
     auto base_cand = BuildIndexCandidateForOrder(
         get, filter_pred, idx_opt, ScanDirection::FORWARD, std::nullopt,
-        lctx.opt_ctx.catalog, cost_params);
+        lctx.opt_ctx.catalog, cost_params,
+        SelectivityConfigFrom(lctx.opt_ctx.config));
     if (!base_cand.has_value()) {
       continue;
     }
@@ -1172,9 +1173,10 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       seqscan_penalty(left_base.node.get()) +
       seqscan_penalty(right_base.node.get());
 
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(lctx.opt_ctx.config);
   const CostEstimate hash_est = CostModel::EstimateLogicalJoinStep(
       join.join_type, l_base_est, r_base_est, join.condition.get(),
-      combined_stat_map, /*is_hash_join=*/true, cost_params);
+      combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg);
   const double hash_eff_cost =
       effective_join_cost(hash_est, /*satisfies=*/false) +
       base_seqscan_penalty +
@@ -1348,7 +1350,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   if (!toggles.enable_hashjoin) {
     const CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
         join.join_type, l_base_est, r_base_est, join.condition.get(),
-        combined_stat_map, /*is_hash_join=*/false, cost_params);
+        combined_stat_map, /*is_hash_join=*/false, cost_params, sel_cfg);
     nlj_eff_cost =
         effective_join_cost(nlj_est, /*satisfies=*/false) +
         base_seqscan_penalty +
@@ -1970,7 +1972,8 @@ Result<LoweredPlan> LowerLogicalNode(
       if (inner_phys->table != nullptr) {
         const CostParameters& cost_params = lctx.opt_ctx.config.cost;
         const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
-            *inner_phys->table, inner_phys->spec, lctx.opt_ctx.catalog);
+            *inner_phys->table, inner_phys->spec, lctx.opt_ctx.catalog,
+            SelectivityConfigFrom(lctx.opt_ctx.config));
         const bool no_extra =
             !inner_phys->spec.index.has_value() || inner_phys->spec.is_covering;
         inner_phys->estimated_rows = per_probe_rows;
@@ -3080,7 +3083,8 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
   // logical tree so all `ResolveLogicalColumnStatMap` and row-parity queries
   // during lowering are O(1) cache hits with full CTE propagation.
   LogicalPropertyDeriver root_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                      ctx.cte_props);
+                                      ctx.cte_props,
+                                      SelectivityConfigFrom(ctx.config));
   (void)root_deriver.Derive(logical);
   OptimizerContext lower_opt_ctx = ctx;
   lower_opt_ctx.logical_props = &root_deriver;

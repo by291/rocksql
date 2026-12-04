@@ -633,6 +633,9 @@ void AppendCompositeJoinKeys(const std::vector<UniqueKey>& left_keys,
 }
 
 // Builds `LogicalColumnStatMap` for a base-table scan (`GET` / `INDEX_SCAN`).
+// Stamps every projected column with a non-zero `scan_instance_id` derived
+// from `table_index` so self-joins (`t t1 JOIN t t2`) never cross-contaminate
+// single-scan multi-column MCV / dependency / backoff statistics.
 LogicalColumnStatMap BuildBaseScanStatMap(
     uint64_t table_index, const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices, const Catalog* catalog,
@@ -643,9 +646,11 @@ LogicalColumnStatMap BuildBaseScanStatMap(
     ApplyIndexSpecPinnedConstants(table, *spec, projected_col_indices,
                                   &sources);
   }
+  const uint64_t scan_id = (table_index + 1u) & 0x7FFFFFFFFFFFFFFFULL;
   out.reserve(projected_col_indices.size());
   for (size_t i = 0; i < projected_col_indices.size() && i < sources.size();
        ++i) {
+    sources[i].scan_instance_id = (scan_id == 0) ? 1u : scan_id;
     out.emplace(ColumnBinding{table_index, projected_col_indices[i]},
                 std::move(sources[i]));
   }
@@ -1021,8 +1026,10 @@ LogicalProperties RemapLogicalPropertiesByPosition(
 
 LogicalPropertyDeriver::LogicalPropertyDeriver(
     const Catalog* catalog, uint64_t snapshot_read_ts,
-    const CteLogicalPropertiesMap* outer_ctes)
-    : catalog_(catalog), snapshot_read_ts_(snapshot_read_ts) {
+    const CteLogicalPropertiesMap* outer_ctes, SelectivityConfig sel_cfg)
+    : catalog_(catalog),
+      snapshot_read_ts_(snapshot_read_ts),
+      sel_cfg_(sel_cfg) {
   if (outer_ctes != nullptr) {
     active_ctes_ = *outer_ctes;
   }
@@ -1097,7 +1104,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       const double base_rows =
           CostModel::EstimateSeqScanRows(*scan.table, catalog_);
       const double sel = CostModel::EstimateIndexSpecSelectivity(
-          *scan.table, scan.spec, catalog_);
+          *scan.table, scan.spec, catalog_, sel_cfg_);
       double est_rows = base_rows * sel;
       if (scan.spec.AllPointLookups()) {
         est_rows =
@@ -1261,8 +1268,24 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       const auto& cs = static_cast<const LogicalCteScan&>(node);
       if (const auto it = active_ctes_.cte_producers.find(cs.cte_id);
           it != active_ctes_.cte_producers.end()) {
-        return RemapLogicalPropertiesByPosition(
+        LogicalProperties remapped = RemapLogicalPropertiesByPosition(
             it->second.props, it->second.output_bindings, cs.bindings);
+
+        // Assign fresh per-consumer `scan_instance_id`s for every non-zero
+        // producer scan instance so CTE self-joins (`c c1 JOIN c c2`) remain
+        // strictly isolated while columns from the same CTE scan stay grouped.
+        std::unordered_map<uint64_t, uint64_t> id_remap;
+        for (auto& [_, src] : remapped.column_stats) {
+          if (src.scan_instance_id == 0) {
+            continue;
+          }
+          auto [rit, inserted] = id_remap.try_emplace(src.scan_instance_id, 0u);
+          if (inserted) {
+            rit->second = 0x8000000000000000ULL | (++next_cte_scan_remap_id_);
+          }
+          src.scan_instance_id = rit->second;
+        }
+        return remapped;
       }
       LogicalProperties fallback;
       fallback.estimated_rows = 100.0;
@@ -1307,7 +1330,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         out.estimated_rows = std::max(1.0, anchor_props.estimated_rows * 10.0);
       }
 
-      // Inherit anchor column stats (without pinned constants) positionally.
+      // Inherit anchor column stats (without pinned constants or scan instance
+      // correlation IDs) positionally.
       const size_t n_anc =
           std::min(ru.children[0]->bindings.size(), ru.bindings.size());
       for (size_t i = 0; i < n_anc; ++i) {
@@ -1316,6 +1340,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             it != anchor_props.column_stats.end()) {
           ColumnStatSource src = it->second;
           src.pinned_constant.reset();
+          src.scan_instance_id = 0;
           out.column_stats.emplace(ru.bindings[i], std::move(src));
         }
       }
@@ -1367,8 +1392,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         return props;
       }
 
-      const double sel =
-          EstimateSelectivityLogical(filter.predicate.get(), props.column_stats);
+      const double sel = EstimateSelectivityLogical(
+          filter.predicate.get(), props.column_stats, sel_cfg_);
       props.estimated_rows = props.estimated_rows * sel;
       ApplyFilterPinnedConstantsLogical(filter.predicate.get(),
                                         &props.column_stats);
@@ -1672,7 +1697,8 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         out.estimated_rows =
             EstimateJoinStepLogical(join.join_type, l_est, r_est,
                                     join.condition.get(), combined_for_est,
-                                    /*is_hash_join=*/true)
+                                    /*is_hash_join=*/true,
+                                    kDefaultCostParameters, sel_cfg_)
                 .rows;
       }
 
@@ -1881,11 +1907,11 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
         out.estimated_rows = out.known_empty ? 0.0 : outer.estimated_rows;
       } else {
         const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
-            *inner_scan.table, inner_scan.spec, catalog_);
+            *inner_scan.table, inner_scan.spec, catalog_, sel_cfg_);
         double residual_sel = 1.0;
         if (inlj.inner_residual_filter != nullptr) {
           residual_sel *= EstimateSelectivityLogical(
-              inlj.inner_residual_filter.get(), inner.column_stats);
+              inlj.inner_residual_filter.get(), inner.column_stats, sel_cfg_);
         }
         if (inlj.residual_condition != nullptr) {
           LogicalColumnStatMap combined = outer.column_stats;
@@ -1893,7 +1919,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
             combined.emplace(b, src);
           }
           residual_sel *= EstimateSelectivityLogical(
-              inlj.residual_condition.get(), combined);
+              inlj.residual_condition.get(), combined, sel_cfg_);
         }
         const double matched_rows = outer.estimated_rows * per_probe_rows *
                                     std::clamp(residual_sel, 0.0, 1.0);
@@ -2447,6 +2473,13 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
 
       LogicalProperties out = RemapLogicalPropertiesByPosition(
           left, s.children[0]->bindings, s.bindings);
+
+      // Set operations (`INTERSECT` / `EXCEPT`) alter joint multi-column
+      // distributions across branches; clear `scan_instance_id` so downstream
+      // operators do not reuse single-table extended stats over set-op outputs.
+      for (auto& [_, src] : out.column_stats) {
+        src.scan_instance_id = 0;
+      }
 
       if (is_intersect) {
         out.known_empty = left.known_empty || right.known_empty;

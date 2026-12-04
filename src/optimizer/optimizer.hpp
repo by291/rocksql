@@ -192,6 +192,7 @@ struct OrderedIndexCandidate {
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
     std::optional<bool> unique_nulls_first, const Catalog* catalog,
-    const CostParameters& cost_params = kDefaultCostParameters);
+    const CostParameters& cost_params = kDefaultCostParameters,
+    SelectivityConfig sel_cfg = {});
 
 }  // namespace rocksql

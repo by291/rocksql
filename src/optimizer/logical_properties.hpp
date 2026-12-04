@@ -158,7 +158,8 @@ class LogicalPropertyDeriver {
   explicit LogicalPropertyDeriver(
       const Catalog* catalog,
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max(),
-      const CteLogicalPropertiesMap* outer_ctes = nullptr);
+      const CteLogicalPropertiesMap* outer_ctes = nullptr,
+      SelectivityConfig sel_cfg = {});
 
   // Returns cached `LogicalProperties` for `node`, deriving bottom-up on first
   // visit and hitting the O(1) cache on subsequent lookups. Visits ALL child
@@ -177,7 +178,9 @@ class LogicalPropertyDeriver {
   const Catalog* catalog_ = nullptr;
   uint64_t snapshot_read_ts_ = std::numeric_limits<uint64_t>::max();
   CteLogicalPropertiesMap active_ctes_;
+  SelectivityConfig sel_cfg_{};
   std::unordered_map<const LogicalPlanNode*, LogicalProperties> cache_;
+  uint64_t next_cte_scan_remap_id_ = 0;
   uint64_t cache_hits_ = 0;
   uint64_t cache_misses_ = 0;
 };

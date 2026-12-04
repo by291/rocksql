@@ -34,15 +34,20 @@ using namespace optimizer_detail;
 
 std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     const PhysicalPlanNode& node, const Catalog* catalog,
-    const PhysicalCteStatsMap* cte_stats) {
+    const PhysicalCteStatsMap* cte_stats, uint64_t* next_scan_id) {
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
       if (scan.table == nullptr) {
         return {};
       }
-      return BuildScanColumnSources(*scan.table, scan.projected_col_indices,
-                                    catalog);
+      auto srcs = BuildScanColumnSources(*scan.table, scan.projected_col_indices,
+                                         catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      return srcs;
     }
 
     case PhysicalPlanKind::INDEX_SCAN: {
@@ -53,6 +58,10 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       auto srcs =
           BuildScanColumnSources(*scan.table, scan.projected_col_indices,
                                  catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
       ApplyIndexSpecPinnedConstants(*scan.table, scan.spec,
                                     scan.projected_col_indices, &srcs);
       return srcs;
@@ -67,7 +76,10 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::SET_OP: {
       if (!node.children.empty() && node.children[0] != nullptr) {
         auto srcs = ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
+        for (ColumnStatSource& s : srcs) {
+          s.scan_instance_id = 0;
+        }
         srcs.resize(node.schema.size());
         return srcs;
       }
@@ -80,6 +92,17 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         if (const auto it = cte_stats->cte_producers.find(cs.cte_id);
             it != cte_stats->cte_producers.end()) {
           auto srcs = it->second.col_sources;
+          std::unordered_map<uint64_t, uint64_t> id_remap;
+          for (ColumnStatSource& s : srcs) {
+            if (s.scan_instance_id == 0) {
+              continue;
+            }
+            auto [rit, inserted] = id_remap.try_emplace(s.scan_instance_id, 0u);
+            if (inserted) {
+              rit->second = ++(*next_scan_id);
+            }
+            s.scan_instance_id = rit->second;
+          }
           srcs.resize(node.schema.size());
           return srcs;
         }
@@ -103,7 +126,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::RECURSIVE_UNION: {
       if (!node.children.empty() && node.children[0] != nullptr) {
         auto srcs = ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
         ClearPinnedConstantsPhysical(&srcs);
         srcs.resize(node.schema.size());
         return srcs;
@@ -115,8 +138,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       const auto& anc = static_cast<const PhysicalCteAnchorNode&>(node);
       if (anc.children.size() >= 2 && anc.children[0] != nullptr &&
           anc.children[1] != nullptr) {
-        auto prod_srcs = ResolvePhysicalColumnSourcesImpl(*anc.children[0],
-                                                          catalog, cte_stats);
+        auto prod_srcs = ResolvePhysicalColumnSourcesImpl(
+            *anc.children[0], catalog, cte_stats, next_scan_id);
         PhysicalCteStatsMap extended;
         if (cte_stats != nullptr) {
           extended = *cte_stats;
@@ -124,7 +147,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         extended.cte_producers[anc.cte_id] = PhysicalCteStats{
             anc.children[0]->estimated_rows, std::move(prod_srcs)};
         return ResolvePhysicalColumnSourcesImpl(*anc.children[1], catalog,
-                                                &extended);
+                                                &extended, next_scan_id);
       }
       return std::vector<ColumnStatSource>(node.schema.size());
     }
@@ -132,8 +155,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::FILTER: {
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       if (!filter.children.empty() && filter.children[0] != nullptr) {
-        auto srcs = ResolvePhysicalColumnSourcesImpl(*filter.children[0],
-                                                     catalog, cte_stats);
+        auto srcs = ResolvePhysicalColumnSourcesImpl(
+            *filter.children[0], catalog, cte_stats, next_scan_id);
         ApplyFilterPinnedConstantsPhysical(filter.predicate.get(), &srcs);
         return srcs;
       }
@@ -147,7 +170,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::LOCK_ROWS:
       if (!node.children.empty() && node.children[0] != nullptr) {
         return ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
-                                                cte_stats);
+                                                cte_stats, next_scan_id);
       }
       return std::vector<ColumnStatSource>(node.schema.size());
 
@@ -155,7 +178,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       std::vector<ColumnStatSource> srcs;
       if (!node.children.empty() && node.children[0] != nullptr) {
         srcs = ResolvePhysicalColumnSourcesImpl(*node.children[0], catalog,
-                                                cte_stats);
+                                                cte_stats, next_scan_id);
       }
       srcs.resize(node.schema.size());
       return srcs;
@@ -165,8 +188,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
       std::vector<ColumnStatSource> child_srcs;
       if (!proj.children.empty() && proj.children[0] != nullptr) {
-        child_srcs = ResolvePhysicalColumnSourcesImpl(*proj.children[0],
-                                                      catalog, cte_stats);
+        child_srcs = ResolvePhysicalColumnSourcesImpl(
+            *proj.children[0], catalog, cte_stats, next_scan_id);
       }
       std::vector<ColumnStatSource> out(proj.expressions.size());
       for (size_t i = 0; i < proj.expressions.size(); ++i) {
@@ -184,8 +207,8 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
       std::vector<ColumnStatSource> child_srcs;
       if (!agg.children.empty() && agg.children[0] != nullptr) {
-        child_srcs = ResolvePhysicalColumnSourcesImpl(*agg.children[0], catalog,
-                                                      cte_stats);
+        child_srcs = ResolvePhysicalColumnSourcesImpl(
+            *agg.children[0], catalog, cte_stats, next_scan_id);
       }
       std::vector<ColumnStatSource> out(agg.schema.size());
       for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
@@ -205,10 +228,10 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
           hj.children[1] == nullptr) {
         return std::vector<ColumnStatSource>(hj.schema.size());
       }
-      auto build_srcs = ResolvePhysicalColumnSourcesImpl(*hj.children[0],
-                                                         catalog, cte_stats);
-      auto probe_srcs = ResolvePhysicalColumnSourcesImpl(*hj.children[1],
-                                                         catalog, cte_stats);
+      auto build_srcs = ResolvePhysicalColumnSourcesImpl(
+          *hj.children[0], catalog, cte_stats, next_scan_id);
+      auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
+          *hj.children[1], catalog, cte_stats, next_scan_id);
       if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI) {
         return probe_srcs;
       }
@@ -242,12 +265,12 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         return std::vector<ColumnStatSource>(mj.schema.size());
       }
       auto l_srcs = ResolvePhysicalColumnSourcesImpl(*mj.children[0], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (mj.join_type == JoinType::SEMI || mj.join_type == JoinType::ANTI) {
         return l_srcs;
       }
       auto r_srcs = ResolvePhysicalColumnSourcesImpl(*mj.children[1], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (mj.join_type == JoinType::LEFT || mj.join_type == JoinType::FULL) {
         ClearPinnedConstantsPhysical(&r_srcs);
       }
@@ -265,7 +288,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         return std::vector<ColumnStatSource>(nlj.schema.size());
       }
       auto l_srcs = ResolvePhysicalColumnSourcesImpl(*nlj.children[0], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (nlj.join_type == JoinType::SEMI || nlj.join_type == JoinType::ANTI) {
         return l_srcs;
       }
@@ -274,7 +297,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         return l_srcs;
       }
       auto r_srcs = ResolvePhysicalColumnSourcesImpl(*nlj.children[1], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (nlj.join_type == JoinType::LEFT || nlj.join_type == JoinType::FULL ||
           nlj.join_type == JoinType::SINGLE) {
         ClearPinnedConstantsPhysical(&r_srcs);
@@ -293,7 +316,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         return std::vector<ColumnStatSource>(dj.schema.size());
       }
       auto l_srcs = ResolvePhysicalColumnSourcesImpl(*dj.children[0], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (dj.join_type == JoinType::SEMI || dj.join_type == JoinType::ANTI) {
         return l_srcs;
       }
@@ -302,7 +325,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         return l_srcs;
       }
       auto r_srcs = ResolvePhysicalColumnSourcesImpl(*dj.children[1], catalog,
-                                                     cte_stats);
+                                                     cte_stats, next_scan_id);
       if (dj.join_type == JoinType::LEFT || dj.join_type == JoinType::SINGLE) {
         ClearPinnedConstantsPhysical(&r_srcs);
       }
@@ -317,14 +340,14 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
           inlj.children[1] == nullptr) {
         return std::vector<ColumnStatSource>(inlj.schema.size());
       }
-      auto outer_srcs = ResolvePhysicalColumnSourcesImpl(*inlj.children[0],
-                                                         catalog, cte_stats);
+      auto outer_srcs = ResolvePhysicalColumnSourcesImpl(
+          *inlj.children[0], catalog, cte_stats, next_scan_id);
       if (inlj.join_type == JoinType::SEMI ||
           inlj.join_type == JoinType::ANTI) {
         return outer_srcs;
       }
-      auto inner_srcs = ResolvePhysicalColumnSourcesImpl(*inlj.children[1],
-                                                         catalog, cte_stats);
+      auto inner_srcs = ResolvePhysicalColumnSourcesImpl(
+          *inlj.children[1], catalog, cte_stats, next_scan_id);
       if (inlj.join_type == JoinType::LEFT || inlj.join_type == JoinType::FULL) {
         ClearPinnedConstantsPhysical(&inner_srcs);
       }
@@ -347,6 +370,14 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
   }
 
   return {};
+}
+
+std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesRoot(
+    const PhysicalPlanNode& node, const Catalog* catalog,
+    const PhysicalCteStatsMap* cte_stats) {
+  uint64_t next_scan_id = 0;
+  return ResolvePhysicalColumnSourcesImpl(node, catalog, cte_stats,
+                                          &next_scan_id);
 }
 
 // Extracts a non-negative compile-time constant integer from a `LIMIT` or
@@ -420,15 +451,18 @@ CostEstimate EstimateLimitCost(const CostEstimate& child_est,
 
 double CostModel::EstimateSelectivity(
     const BoundExpr* predicate,
-    const std::vector<ColumnStatSource>& col_sources) {
-  return optimizer_detail::EstimateSelectivityPhysical(predicate, col_sources);
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateSelectivityPhysical(predicate, col_sources,
+                                                       sel_cfg);
 }
 
 double CostModel::EstimateAndConjunctsSelectivity(
     const std::vector<const BoundExpr*>& conjuncts,
-    const std::vector<ColumnStatSource>& col_sources) {
-  return optimizer_detail::EstimateAndConjunctsSelectivityPhysical(conjuncts,
-                                                                   col_sources);
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+      conjuncts, col_sources, sel_cfg);
 }
 
 double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
@@ -458,7 +492,8 @@ double CostModel::EstimateIndexScanCost(
 
 double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
                                                const IndexScanSpec& spec,
-                                               const Catalog* catalog) {
+                                               const Catalog* catalog,
+                                               SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
   }
@@ -487,7 +522,7 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
   double fail_prob = 1.0;
   for (const IndexScanRange& rng : spec.ranges) {
     const double rng_sel = EstimateSingleRangeSelectivity(
-        table, key_cols, rng, tbl_stats, base_rows);
+        table, key_cols, rng, tbl_stats, base_rows, sel_cfg);
     fail_prob *= (1.0 - rng_sel);
   }
   return std::clamp(1.0 - fail_prob, 0.0, 1.0);
@@ -495,7 +530,8 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
 
 double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
                                            const IndexScanSpec& spec,
-                                           const Catalog* catalog) {
+                                           const Catalog* catalog,
+                                           SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
   }
@@ -506,7 +542,7 @@ double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
 
   double sel = 0.0;
   if (has_stats) {
-    sel = EstimateIndexSpecSelectivity(table, spec, catalog);
+    sel = EstimateIndexSpecSelectivity(table, spec, catalog, sel_cfg);
   } else {
     // Without table statistics, apply per-prefix equality selectivity (`0.1^m`)
     // so selective FK/PK equality probes accurately beat full-table HashJoin
@@ -561,10 +597,10 @@ CostEstimate CostModel::EstimateJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
-    const CostParameters& params) {
+    const CostParameters& params, SelectivityConfig sel_cfg) {
   return optimizer_detail::EstimateJoinStepPhysical(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params);
+      params, sel_cfg);
 }
 
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
@@ -581,7 +617,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     // `CTE_ANCHOR` / `RECURSIVE_UNION` scopes and descendant `column_stats`
     // are cached once across the entire recursive cost walk.
     LogicalPropertyDeriver local_deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                         ctx.cte_props);
+                                         ctx.cte_props,
+                                         SelectivityConfigFrom(ctx.config));
     (void)local_deriver.Derive(node);
     OptimizerContext cached_ctx = ctx;
     cached_ctx.logical_props = &local_deriver;
@@ -832,7 +869,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
-                                     has_equi, params);
+                                     has_equi, params,
+                                     SelectivityConfigFrom(ctx.config));
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -864,8 +902,9 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return outer_est;
       }
 
-      const double per_probe_rows =
-          EstimateInljPerProbeRows(*inner_scan.table, inner_scan.spec, catalog);
+      const double per_probe_rows = EstimateInljPerProbeRows(
+          *inner_scan.table, inner_scan.spec, catalog,
+          SelectivityConfigFrom(ctx.config));
       const LogicalProperties& self_props = deriver.Derive(node);
       const bool no_extra =
           !inner_scan.spec.index.has_value() || inner_scan.spec.is_covering;
@@ -967,6 +1006,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                              const OptimizerContext& ctx) {
   const Catalog* catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
 
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
@@ -989,8 +1029,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{1.0, params.index_seek_cost};
       }
       const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
-      const double sel =
-          EstimateIndexSpecSelectivity(*scan.table, scan.spec, catalog);
+      const double sel = EstimateIndexSpecSelectivity(*scan.table, scan.spec,
+                                                      catalog, sel_cfg);
       double est_rows = base_rows * sel;
       if (scan.spec.AllPointLookups()) {
         est_rows = std::min(est_rows,
@@ -1118,10 +1158,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const PhysicalPlanNode& ch = *filter.children[0];
-      const auto col_srcs =
-          ResolvePhysicalColumnSourcesImpl(ch, catalog, ctx.physical_cte_stats);
+      const auto col_srcs = ResolvePhysicalColumnSourcesRoot(
+          ch, catalog, ctx.physical_cte_stats);
       const double sel =
-          EstimateSelectivity(filter.predicate.get(), col_srcs);
+          EstimateSelectivity(filter.predicate.get(), col_srcs, sel_cfg);
       return CostEstimate{ch.estimated_rows * sel,
                           ch.estimated_cost + ch.estimated_rows * 0.1,
                           ch.estimated_startup_cost};
@@ -1151,11 +1191,14 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                probe.estimated_startup_cost};
 
       // Reconstruct equi-pair selectivity over build_keys & probe_keys plus
-      // optional residual condition over `hj.schema`.
+      // optional residual condition over `hj.schema`. Share one monotonic
+      // `next_scan_id` counter across both children so self-joins remain
+      // strictly isolated.
+      uint64_t next_scan_id = 0;
       auto build_srcs = ResolvePhysicalColumnSourcesImpl(
-          build, catalog, ctx.physical_cte_stats);
+          build, catalog, ctx.physical_cte_stats, &next_scan_id);
       auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
-          probe, catalog, ctx.physical_cte_stats);
+          probe, catalog, ctx.physical_cte_stats, &next_scan_id);
 
       double total_sel = 1.0;
       const size_t n_keys = std::min(hj.build_keys.size(), hj.probe_keys.size());
@@ -1183,13 +1226,13 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                            probe_srcs.end());
           cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
                            build_srcs.end());
-          total_sel *=
-              EstimateSelectivity(hj.residual_condition.get(), cond_srcs);
+          total_sel *= EstimateSelectivity(hj.residual_condition.get(),
+                                           cond_srcs, sel_cfg);
         } else {
-          const auto out_srcs = ResolvePhysicalColumnSourcesImpl(
+          const auto out_srcs = ResolvePhysicalColumnSourcesRoot(
               hj, catalog, ctx.physical_cte_stats);
-          total_sel *=
-              EstimateSelectivity(hj.residual_condition.get(), out_srcs);
+          total_sel *= EstimateSelectivity(hj.residual_condition.get(),
+                                           out_srcs, sel_cfg);
         }
       }
 
@@ -1238,10 +1281,11 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate r_est{right.estimated_rows, right.estimated_cost,
                                right.estimated_startup_cost};
 
+      uint64_t next_scan_id = 0;
       auto left_srcs = ResolvePhysicalColumnSourcesImpl(
-          left, catalog, ctx.physical_cte_stats);
+          left, catalog, ctx.physical_cte_stats, &next_scan_id);
       auto right_srcs = ResolvePhysicalColumnSourcesImpl(
-          right, catalog, ctx.physical_cte_stats);
+          right, catalog, ctx.physical_cte_stats, &next_scan_id);
 
       double total_sel = 1.0;
       const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
@@ -1265,8 +1309,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         cond_srcs.reserve(left_srcs.size() + right_srcs.size());
         cond_srcs.insert(cond_srcs.end(), left_srcs.begin(), left_srcs.end());
         cond_srcs.insert(cond_srcs.end(), right_srcs.begin(), right_srcs.end());
-        total_sel *=
-            EstimateSelectivity(mj.residual_condition.get(), cond_srcs);
+        total_sel *= EstimateSelectivity(mj.residual_condition.get(), cond_srcs,
+                                         sel_cfg);
       }
 
       const double inner_rows = l_est.rows * r_est.rows * total_sel;
@@ -1299,13 +1343,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate r_est{nlj.children[1]->estimated_rows,
                                nlj.children[1]->estimated_cost,
                                nlj.children[1]->estimated_startup_cost};
+      uint64_t next_scan_id = 0;
       auto combined = ResolvePhysicalColumnSourcesImpl(
-          *nlj.children[0], catalog, ctx.physical_cte_stats);
+          *nlj.children[0], catalog, ctx.physical_cte_stats, &next_scan_id);
       auto r_srcs = ResolvePhysicalColumnSourcesImpl(
-          *nlj.children[1], catalog, ctx.physical_cte_stats);
+          *nlj.children[1], catalog, ctx.physical_cte_stats, &next_scan_id);
       combined.insert(combined.end(), r_srcs.begin(), r_srcs.end());
       return EstimateJoinStep(nlj.join_type, l_est, r_est, nlj.condition.get(),
-                              combined, /*is_hash_join=*/false, params);
+                              combined, /*is_hash_join=*/false, params,
+                              sel_cfg);
     }
 
     case PhysicalPlanKind::DEPENDENT_JOIN: {
@@ -1349,23 +1395,24 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return outer_est;
       }
 
-      const double per_probe_rows =
-          EstimateInljPerProbeRows(*inner_scan.table, inner_scan.spec, catalog);
+      const double per_probe_rows = EstimateInljPerProbeRows(
+          *inner_scan.table, inner_scan.spec, catalog, sel_cfg);
       double residual_sel = 1.0;
       if (inlj.inner_residual_filter != nullptr) {
-        const auto inner_srcs = ResolvePhysicalColumnSourcesImpl(
+        const auto inner_srcs = ResolvePhysicalColumnSourcesRoot(
             inner_scan, catalog, ctx.physical_cte_stats);
-        residual_sel *=
-            EstimateSelectivity(inlj.inner_residual_filter.get(), inner_srcs);
+        residual_sel *= EstimateSelectivity(inlj.inner_residual_filter.get(),
+                                            inner_srcs, sel_cfg);
       }
       if (inlj.residual_condition != nullptr) {
+        uint64_t next_scan_id = 0;
         auto combined = ResolvePhysicalColumnSourcesImpl(
-            *inlj.children[0], catalog, ctx.physical_cte_stats);
+            *inlj.children[0], catalog, ctx.physical_cte_stats, &next_scan_id);
         auto inner_srcs = ResolvePhysicalColumnSourcesImpl(
-            inner_scan, catalog, ctx.physical_cte_stats);
+            inner_scan, catalog, ctx.physical_cte_stats, &next_scan_id);
         combined.insert(combined.end(), inner_srcs.begin(), inner_srcs.end());
-        residual_sel *=
-            EstimateSelectivity(inlj.residual_condition.get(), combined);
+        residual_sel *= EstimateSelectivity(inlj.residual_condition.get(),
+                                            combined, sel_cfg);
       }
 
       const double matched_rows =
@@ -1405,7 +1452,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       if (agg.group_by.empty()) {
         return CostEstimate{static_cast<double>(set_count), total, total};
       }
-      const auto ch_srcs = ResolvePhysicalColumnSourcesImpl(
+      const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
           ch, catalog, ctx.physical_cte_stats);
       auto estimate_set_ndv = [&](const std::vector<size_t>& indices) {
         double est = 1.0;
@@ -1537,15 +1584,17 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 // -----------------------------------------------------------------------------
 
 double CostModel::EstimateLogicalSelectivity(
-    const BoundExpr* predicate, const LogicalColumnStatMap& col_sources) {
-  return optimizer_detail::EstimateSelectivityLogical(predicate, col_sources);
+    const BoundExpr* predicate, const LogicalColumnStatMap& col_sources,
+    SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateSelectivityLogical(predicate, col_sources,
+                                                      sel_cfg);
 }
 
 double CostModel::EstimateLogicalAndConjunctsSelectivity(
     const std::vector<const BoundExpr*>& conjuncts,
-    const LogicalColumnStatMap& col_sources) {
-  return optimizer_detail::EstimateAndConjunctsSelectivityLogical(conjuncts,
-                                                                  col_sources);
+    const LogicalColumnStatMap& col_sources, SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateAndConjunctsSelectivityLogical(
+      conjuncts, col_sources, sel_cfg);
 }
 
 LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
@@ -1554,7 +1603,8 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
     return ctx.logical_props->Derive(node).column_stats;
   }
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                 ctx.cte_props);
+                                 ctx.cte_props,
+                                 SelectivityConfigFrom(ctx.config));
   return deriver.Derive(node).column_stats;
 }
 
@@ -1567,7 +1617,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
 
 std::vector<ColumnStatSource> CostModel::ResolvePhysicalColumnSources(
     const PhysicalPlanNode& node, const OptimizerContext& ctx) {
-  return ResolvePhysicalColumnSourcesImpl(node, ctx.catalog,
+  return ResolvePhysicalColumnSourcesRoot(node, ctx.catalog,
                                           ctx.physical_cte_stats);
 }
 
@@ -1575,10 +1625,10 @@ CostEstimate CostModel::EstimateLogicalJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool is_hash_join,
-    const CostParameters& params) {
+    const CostParameters& params, SelectivityConfig sel_cfg) {
   return optimizer_detail::EstimateJoinStepLogical(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
-      params);
+      params, sel_cfg);
 }
 
 CostEstimate CostModel::EstimateLogicalJoinBaseline(
@@ -1587,10 +1637,11 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
     const LogicalColumnStatMap& combined_sources, bool has_equi,
     const OptimizerConfig& cfg, bool has_null_safe_equi) {
   const CostParameters& params = cfg.cost;
+  const SelectivityConfig sel_cfg = SelectivityConfigFrom(cfg);
   if (!has_equi) {
     CostEstimate nlj_est = EstimateLogicalJoinStep(
         join_type, left_est, right_est, condition, combined_sources,
-        /*is_hash_join=*/false, params);
+        /*is_hash_join=*/false, params, sel_cfg);
     if (!cfg.toggles.enable_nestloop) {
       nlj_est.cost += params.disable_cost;
     }
@@ -1599,7 +1650,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
 
   CostEstimate hash_est = EstimateLogicalJoinStep(
       join_type, left_est, right_est, condition, combined_sources,
-      /*is_hash_join=*/true, params);
+      /*is_hash_join=*/true, params, sel_cfg);
   if (cfg.toggles.enable_hashjoin) {
     return hash_est;
   }
@@ -1613,7 +1664,7 @@ CostEstimate CostModel::EstimateLogicalJoinBaseline(
 
   CostEstimate nlj_est = EstimateLogicalJoinStep(
       join_type, left_est, right_est, condition, combined_sources,
-      /*is_hash_join=*/false, params);
+      /*is_hash_join=*/false, params, sel_cfg);
   const double nlj_penalized =
       nlj_est.cost + (cfg.toggles.enable_nestloop ? 0.0 : params.disable_cost);
   if (nlj_penalized < best.cost) {

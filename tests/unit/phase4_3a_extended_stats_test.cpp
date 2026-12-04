@@ -28,10 +28,16 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/status.hpp"
+#include "optimizer/cost_model.hpp"
+#include "optimizer/logical_properties.hpp"
+#include "optimizer/optimizer.hpp"
+#include "optimizer/selectivity_estimator.hpp"
+#include "planner/logical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
@@ -693,6 +699,319 @@ TEST(Phase43aExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
     EXPECT_LE(big_stats->extended_stats[0].ndistinct[0].ndv, 230u);
     ASSERT_GE(big_stats->extended_stats[0].dependencies.size(), 1u);
     EXPECT_NEAR(big_stats->extended_stats[0].dependencies[0].degree, 1.0, 1e-6);
+  }
+}
+
+// =============================================================================
+// Task 4: GUCs, `scan_instance_id` & Multi-Column Selectivity Engine
+// =============================================================================
+
+TEST(Phase43aExtendedStatsTest,
+     MultiColSelectivityMcvDepsBackoffSplitIndexAndSelfJoin) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("multi_col_selectivity");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 1. Session GUCs `enable_extended_stats` and `enable_exponential_backoff`.
+  {
+    auto show1 = ExecOk(*sess, "SHOW enable_extended_stats");
+    ASSERT_EQ(show1.rows.size(), 1u);
+    EXPECT_EQ(show1.rows[0][0].GetText(), "on");
+
+    auto show2 = ExecOk(*sess, "SHOW enable_exponential_backoff");
+    ASSERT_EQ(show2.rows.size(), 1u);
+    EXPECT_EQ(show2.rows[0][0].GetText(), "on");
+
+    ExecOk(*sess, "SET enable_extended_stats = off");
+    ExecOk(*sess, "SET enable_exponential_backoff = off");
+    EXPECT_EQ(ExecOk(*sess, "SHOW enable_extended_stats").rows[0][0].GetText(),
+              "off");
+    EXPECT_EQ(
+        ExecOk(*sess, "SHOW enable_exponential_backoff").rows[0][0].GetText(),
+        "off");
+
+    ExecOk(*sess, "RESET enable_extended_stats");
+    ExecOk(*sess, "RESET enable_exponential_backoff");
+    EXPECT_EQ(ExecOk(*sess, "SHOW enable_extended_stats").rows[0][0].GetText(),
+              "on");
+    EXPECT_EQ(
+        ExecOk(*sess, "SHOW enable_exponential_backoff").rows[0][0].GetText(),
+        "on");
+  }
+
+  // 2. Build a table with:
+  //    - Correlated MCV `(city, prov)` (`('Shanghai','Shanghai')` 40%,
+  //      `('Beijing','Beijing')` 30%, `(NULL,NULL)` 10%, tail 20%)
+  //    - Dependencies-only `(d1, d2, d3)` (`d1 -> d2 -> d3` exact chain)
+  //    - Unannotated columns `(u1, u2, u3)` for exponential backoff
+  ExecOk(*sess,
+         "CREATE TABLE sel_t ("
+         "  id INT PRIMARY KEY, "
+         "  city TEXT, "
+         "  prov TEXT, "
+         "  score INT, "
+         "  d1 INT, "
+         "  d2 INT, "
+         "  d3 INT, "
+         "  u1 INT, "
+         "  u2 INT, "
+         "  u3 INT"
+         ")");
+  {
+    std::string sql = "INSERT INTO sel_t VALUES ";
+    for (int i = 0; i < 500; ++i) {
+      if (i > 0) sql += ",";
+      std::string city_s, prov_s;
+      if (i < 200) {
+        city_s = "'Shanghai'";
+        prov_s = "'Shanghai'";
+      } else if (i < 350) {
+        city_s = "'Beijing'";
+        prov_s = "'Beijing'";
+      } else if (i < 400) {
+        city_s = "NULL";
+        prov_s = "NULL";
+      } else {
+        const int c = (i - 400) % 10;
+        city_s = "'c" + std::to_string(c) + "'";
+        prov_s = "'p" + std::to_string(c / 2) + "'";
+      }
+      const int score = (i < 200) ? 80 : 20;
+      const int d1 = i % 20;
+      const int d2 = d1 / 2;   // 10 values, d1 -> d2 (degree 1.0)
+      const int d3 = d2 / 2;   // 5 values, d2 -> d3 (degree 1.0)
+      const int u1 = i % 10;   // s = 0.1
+      const int u2 = (i / 10) % 5;  // s = 0.2
+      const int u3 = (i / 50) % 2;  // s = 0.5
+      sql += "(" + std::to_string(i) + "," + city_s + "," + prov_s + "," +
+             std::to_string(score) + "," + std::to_string(d1) + "," +
+             std::to_string(d2) + "," + std::to_string(d3) + "," +
+             std::to_string(u1) + "," + std::to_string(u2) + "," +
+             std::to_string(u3) + ")";
+    }
+    ExecOk(*sess, sql);
+  }
+
+  ExecOk(*sess, "CREATE STATISTICS st_mcv (mcv) ON city, prov, score FROM sel_t");
+  ExecOk(*sess, "CREATE STATISTICS st_dep (dependencies) ON d1, d2, d3 FROM sel_t");
+  ExecOk(*sess, "ANALYZE sel_t");
+
+  auto tbl = db->catalog()->GetTable("public", "sel_t").value();
+  std::vector<uint32_t> all_cols;
+  for (uint32_t i = 0; i < tbl->columns.size(); ++i) {
+    all_cols.push_back(i);
+  }
+  auto srcs = optimizer_detail::BuildScanColumnSources(*tbl, all_cols,
+                                                       db->catalog());
+  for (auto& s : srcs) {
+    s.scan_instance_id = 1;
+  }
+
+  auto make_eq = [&](uint32_t col_idx, Value val) {
+    auto col_t = tbl->columns[col_idx].type;
+    auto lhs = std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{1, col_idx}, col_idx, col_t, tbl->columns[col_idx].name);
+    auto rhs = std::make_unique<BoundConstantExpr>(std::move(val));
+    return std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, std::move(lhs),
+        std::move(rhs));
+  };
+
+  auto make_cmp = [&](uint32_t col_idx, BinaryOp op, Value val) {
+    auto col_t = tbl->columns[col_idx].type;
+    auto lhs = std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{1, col_idx}, col_idx, col_t, tbl->columns[col_idx].name);
+    auto rhs = std::make_unique<BoundConstantExpr>(std::move(val));
+    return std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN}, std::move(lhs), std::move(rhs));
+  };
+
+  auto make_is_null = [&](uint32_t col_idx) {
+    auto col_t = tbl->columns[col_idx].type;
+    auto arg = std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{1, col_idx}, col_idx, col_t, tbl->columns[col_idx].name);
+    return std::make_unique<BoundNullTestExpr>(NullTestOp::IS_NULL,
+                                               std::move(arg));
+  };
+
+  const optimizer_detail::SelectivityConfig cfg_all{true, true};
+  const optimizer_detail::SelectivityConfig cfg_no_ext{false, true};
+  const optimizer_detail::SelectivityConfig cfg_indep{false, false};
+
+  // (a) MCV correlated hit (`city='Shanghai' AND prov='Shanghai'`) == 0.40,
+  //     impossible combo (`city='Shanghai' AND prov='Beijing'`) == 0.0,
+  //     mixed equality + range (`city='Shanghai' AND score > 50`) == 0.40,
+  //     and NULL tuple (`city IS NULL AND prov IS NULL`) == 0.10.
+  {
+    auto c_sh = make_eq(1, Value::MakeText("Shanghai"));
+    auto p_sh = make_eq(2, Value::MakeText("Shanghai"));
+    auto p_bj = make_eq(2, Value::MakeText("Beijing"));
+    auto sc_gt = make_cmp(3, BinaryOp::GT, Value::MakeInt4(50));
+    auto c_null = make_is_null(1);
+    auto p_null = make_is_null(2);
+
+    const double sel_sh =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {c_sh.get(), p_sh.get()}, srcs, cfg_all);
+    EXPECT_NEAR(sel_sh, 0.40, 0.02);
+
+    const double sel_sh_indep =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {c_sh.get(), p_sh.get()}, srcs, cfg_indep);
+    EXPECT_NEAR(sel_sh_indep, 0.16, 0.02);
+
+    const double sel_imp =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {c_sh.get(), p_bj.get()}, srcs, cfg_all);
+    EXPECT_NEAR(sel_imp, 0.0, 0.01);
+
+    const double sel_mix =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {c_sh.get(), sc_gt.get()}, srcs, cfg_all);
+    EXPECT_NEAR(sel_mix, 0.40, 0.02);
+
+    const double sel_null =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {c_null.get(), p_null.get()}, srcs, cfg_all);
+    EXPECT_NEAR(sel_null, 0.10, 0.02);
+  }
+
+  // (b) Dependencies chain `d1 = 4 AND d2 = 2 AND d3 = 1`:
+  //     `d1` has sel 0.05; `d1 -> d2` (1.0) and `d2 -> d3` (1.0) => 0.05 (not
+  //     0.05 * 0.10 * 0.20 = 0.001).
+  {
+    auto e1 = make_eq(4, Value::MakeInt4(4));
+    auto e2 = make_eq(5, Value::MakeInt4(2));
+    auto e3 = make_eq(6, Value::MakeInt4(1));
+
+    const double sel_dep =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e1.get(), e2.get(), e3.get()}, srcs, cfg_all);
+    EXPECT_NEAR(sel_dep, 0.05, 0.005);
+
+    const double sel_indep =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e1.get(), e2.get(), e3.get()}, srcs, cfg_indep);
+    EXPECT_NEAR(sel_indep, 0.001, 0.0005);
+  }
+
+  // (c) Exponential backoff on unannotated `(u1, u2, u3)` (`0.1, 0.2, 0.5`):
+  //     `0.1 * 0.2^(1/2) * 0.5^(1/4)` vs independent `0.1 * 0.2 * 0.5 = 0.01`.
+  {
+    auto e_u1 = make_eq(7, Value::MakeInt4(1));
+    auto e_u2 = make_eq(8, Value::MakeInt4(1));
+    auto e_u3 = make_eq(9, Value::MakeInt4(1));
+
+    const double expected_bo =
+        0.1 * std::pow(0.2, 0.5) * std::pow(0.5, 0.25);
+    const double sel_bo =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e_u1.get(), e_u2.get(), e_u3.get()}, srcs, cfg_no_ext);
+    EXPECT_NEAR(sel_bo, expected_bo, 0.005);
+
+    const double sel_ind =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e_u1.get(), e_u2.get(), e_u3.get()}, srcs, cfg_indep);
+    EXPECT_NEAR(sel_ind, 0.01, 0.002);
+  }
+
+  // (d) Split `IndexScan(city='Shanghai')` + residual `Filter(prov='Shanghai')`
+  //     conditional parity (Review Focus #4): pinned `city='Shanghai'` on `srcs`
+  //     must yield conditional `P(prov='Shanghai' | city='Shanghai') == 1.0`.
+  {
+    auto pinned_srcs = srcs;
+    pinned_srcs[1].pinned_constant = Value::MakeText("Shanghai");
+    auto p_sh = make_eq(2, Value::MakeText("Shanghai"));
+    const double cond_mcv =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {p_sh.get()}, pinned_srcs, cfg_all);
+    EXPECT_NEAR(cond_mcv, 1.0, 0.02);
+
+    // Same for dependencies: pinned `d1 = 4` + residual `d2 = 2` => 1.0.
+    auto dep_pinned = srcs;
+    dep_pinned[4].pinned_constant = Value::MakeInt4(4);
+    auto e2 = make_eq(5, Value::MakeInt4(2));
+    const double cond_dep =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e2.get()}, dep_pinned, cfg_all);
+    EXPECT_NEAR(cond_dep, 1.0, 0.02);
+
+    // Same for backoff: pinned `u1 = 1` (0.1) + residual `u2 = 1` (0.2) =>
+    // `backoff(0.1, 0.2) / 0.1 == 0.2^(1/2)`.
+    auto bo_pinned = srcs;
+    bo_pinned[7].pinned_constant = Value::MakeInt4(1);
+    auto e_u2 = make_eq(8, Value::MakeInt4(1));
+    const double cond_bo =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {e_u2.get()}, bo_pinned, cfg_no_ext);
+    EXPECT_NEAR(cond_bo, std::pow(0.2, 0.5), 0.01);
+  }
+
+  // (e) Composite `IndexScan` (`EstimateSingleRangeSelectivity`) consistency,
+  //     including dynamic `INLJ` `eq_prefix_exprs` on `(d1, d2)`.
+  {
+    auto tbl_stats = db->catalog()->GetTableStats(tbl->table_id);
+    ASSERT_TRUE(tbl_stats.has_value());
+
+    IndexScanRange const_rng;
+    const_rng.eq_prefix_exprs.push_back(
+        std::make_unique<BoundConstantExpr>(Value::MakeText("Shanghai")));
+    const_rng.eq_prefix_exprs.push_back(
+        std::make_unique<BoundConstantExpr>(Value::MakeText("Shanghai")));
+    const double idx_mcv_sel =
+        optimizer_detail::EstimateSingleRangeSelectivity(
+            *tbl, {1, 2}, const_rng, tbl_stats, 500.0, cfg_all);
+    EXPECT_NEAR(idx_mcv_sel, 0.40, 0.02);
+
+    // Dynamic `INLJ` probe (`d1 = outer.x AND d2 = outer.y`): uses `d1 -> d2`.
+    IndexScanRange dyn_rng;
+    dyn_rng.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{99, 0}, 0, LogicalType{TypeId::INT4}, "x"));
+    dyn_rng.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        ColumnBinding{99, 1}, 1, LogicalType{TypeId::INT4}, "y"));
+    const double idx_dyn_sel =
+        optimizer_detail::EstimateSingleRangeSelectivity(
+            *tbl, {4, 5}, dyn_rng, tbl_stats, 500.0, cfg_all);
+    EXPECT_NEAR(idx_dyn_sel, 0.05, 0.005);
+  }
+
+  // (f) Self-join & outer-join nullable-side isolation (Review Focus #2):
+  //     `t1.city = 'Shanghai' AND t2.city = 'Beijing'` across two distinct
+  //     `scan_instance_id`s MUST NOT falsely contradict (`0.0`) or apply
+  //     single-table MCV/backoff across `t1` and `t2`.
+  {
+    std::vector<ColumnStatSource> sj_srcs;
+    sj_srcs.push_back(srcs[1]);  // slot 0: t1.city (scan_instance_id = 1)
+    ColumnStatSource t2_city = srcs[1];
+    t2_city.scan_instance_id = 2;  // slot 1: t2.city (scan_instance_id = 2)
+    sj_srcs.push_back(t2_city);
+
+    auto t1_eq = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(ColumnBinding{1, 1}, 0,
+                                             LogicalType{TypeId::TEXT}, "city"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("Shanghai")));
+    auto t2_eq = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(ColumnBinding{2, 1}, 1,
+                                             LogicalType{TypeId::TEXT}, "city"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("Beijing")));
+
+    const double sj_sel =
+        optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+            {t1_eq.get(), t2_eq.get()}, sj_srcs, cfg_all);
+    EXPECT_NEAR(sj_sel, 0.40 * 0.30, 0.01);
+
+    // `ClearPinnedConstantsPhysical` clears `scan_instance_id` to `0`.
+    optimizer_detail::ClearPinnedConstantsPhysical(&sj_srcs);
+    EXPECT_EQ(sj_srcs[0].scan_instance_id, 0u);
+    EXPECT_EQ(sj_srcs[1].scan_instance_id, 0u);
   }
 }
 

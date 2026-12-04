@@ -644,7 +644,7 @@ void FinalizeCandidateEval(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
   const bool all_points = eval->spec.AllPointLookups();
   eval->is_pk_point = eval->is_pk && all_points;
   eval->is_unique_point = !eval->is_pk && index.has_value() &&
@@ -679,8 +679,8 @@ void FinalizeCandidateEval(
   }
 
   if (tbl_stats.has_value()) {
-    const double sel =
-        CostModel::EstimateIndexSpecSelectivity(table, eval->spec, catalog);
+    const double sel = CostModel::EstimateIndexSpecSelectivity(
+        table, eval->spec, catalog, sel_cfg);
     double est_rows = static_cast<double>(tbl_stats->row_count) * sel;
     if (all_points) {
       est_rows = std::min(est_rows,
@@ -702,7 +702,7 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
   const bool unique_candidate = !index.has_value() || index->is_unique;
   SingleRangeExtraction ext =
       ExtractSingleRangeForKeyCols(key_cols, unique_candidate, extracted);
@@ -721,7 +721,7 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                         parent_needed_table_cols, tbl_stats, catalog,
-                        cost_params);
+                        cost_params, sel_cfg);
   return eval;
 }
 
@@ -749,7 +749,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
   if (branch_combos.empty()) {
     return std::nullopt;
   }
@@ -869,7 +869,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     }
     FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                           parent_needed_table_cols, tbl_stats, catalog,
-                          cost_params);
+                          cost_params, sel_cfg);
     return eval;
   }
 
@@ -893,7 +893,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                         parent_needed_table_cols, tbl_stats, catalog,
-                        cost_params);
+                        cost_params, sel_cfg);
   return eval;
 }
 
@@ -1037,10 +1037,12 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       }
     }
 
+    const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx.config);
+
     // 1. Baseline single-range candidate from top-level non-OR predicates.
     accept_if_better(EvaluateSingleRangeCandidate(
         *get.table, idx_opt, key_cols, conjuncts, extracted, get,
-        parent_needed_table_cols, tbl_stats, catalog, cost_params));
+        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg));
 
     // 2. Single-OR multi-range candidates (`IN`, `NOT BETWEEN`, same-index `OR`).
     for (const TopOrInfo& info : top_ors) {
@@ -1052,7 +1054,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, idx_opt, key_cols, conjuncts, extracted,
           {info.conjunct_idx}, combos, get, parent_needed_table_cols,
-          tbl_stats, catalog, cost_params));
+          tbl_stats, catalog, cost_params, sel_cfg));
     }
 
     // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
@@ -1075,7 +1077,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
           accept_if_better(EvaluateMultiRangeCandidate(
               *get.table, idx_opt, key_cols, conjuncts, extracted,
               {top_ors[i].conjunct_idx, top_ors[j].conjunct_idx}, combos, get,
-              parent_needed_table_cols, tbl_stats, catalog, cost_params));
+              parent_needed_table_cols, tbl_stats, catalog, cost_params,
+              sel_cfg));
         }
       }
     }
@@ -1564,8 +1567,8 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
       spec.is_covering = no_extra_lookup;
     }
 
-    const double per_probe_rows =
-        CostModel::EstimateInljPerProbeRows(*inner.table, spec, catalog);
+    const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
+        *inner.table, spec, catalog, SelectivityConfigFrom(ctx.config));
 
     double out_rows = 0.0;
     if (override_out_rows.has_value()) {
@@ -1636,7 +1639,8 @@ CostEstimate EstimateJoinBaselineForInlj(const LogicalJoin& join,
                                          CostEstimate* out_left_est,
                                          CostEstimate* out_right_est) {
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts,
-                                 ctx.cte_props);
+                                 ctx.cte_props,
+                                 SelectivityConfigFrom(ctx.config));
   (void)deriver.Derive(join);
   OptimizerContext eval_ctx = ctx;
   eval_ctx.logical_props = &deriver;
@@ -2187,7 +2191,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
           }
           if (anc.children[0] != nullptr) {
             LogicalPropertyDeriver prod_deriver(
-                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
+                SelectivityConfigFrom(ctx.config));
             scoped_ctes.cte_producers[anc.cte_id] = CteProducerProperties{
                 prod_deriver.Derive(*anc.children[0]),
                 anc.children[0]->bindings};
@@ -2224,7 +2229,8 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               scoped_rec_ctes = *ctx.cte_props;
             }
             LogicalPropertyDeriver anc_deriver(
-                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props);
+                ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
+                SelectivityConfigFrom(ctx.config));
             const LogicalProperties& anc_props = anc_deriver.Derive(*ch);
             LogicalProperties wt_props;
             wt_props.estimated_rows = anc_props.estimated_rows;
@@ -2308,7 +2314,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
     std::optional<bool> unique_nulls_first, const Catalog* catalog,
-    const CostParameters& cost_params) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg) {
   if (get.table == nullptr) {
     return std::nullopt;
   }
@@ -2380,7 +2386,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
 
     accept_if_better(EvaluateSingleRangeCandidate(
         *get.table, index, key_cols, conjuncts, extracted, get,
-        needed_table_cols, tbl_stats, catalog, cost_params));
+        needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg));
 
     for (const TopOrInfo& info : top_ors) {
       std::vector<std::vector<const BoundExpr*>> combos;
@@ -2391,7 +2397,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, index, key_cols, conjuncts, extracted,
           {info.conjunct_idx}, combos, get, needed_table_cols, tbl_stats,
-          catalog, cost_params));
+          catalog, cost_params, sel_cfg));
     }
   }
 

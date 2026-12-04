@@ -23,28 +23,34 @@
 
 namespace rocksql::optimizer_detail {
 
+using SelectivityConfig = rocksql::SelectivityConfig;
+
 [[nodiscard]] const ColumnStats* FindColumnStats(const TableStats& tbl_stats,
                                                  uint32_t col_id) noexcept;
 
 [[nodiscard]] double EstimateSelectivityPhysical(
     const BoundExpr* predicate,
-    const std::vector<ColumnStatSource>& col_sources);
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] double EstimateAndConjunctsSelectivityPhysical(
     const std::vector<const BoundExpr*>& conjuncts,
-    const std::vector<ColumnStatSource>& col_sources);
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] double EstimateSelectivityLogical(
-    const BoundExpr* predicate, const LogicalColumnStatMap& col_sources);
+    const BoundExpr* predicate, const LogicalColumnStatMap& col_sources,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] double EstimateAndConjunctsSelectivityLogical(
     const std::vector<const BoundExpr*>& conjuncts,
-    const LogicalColumnStatMap& col_sources);
+    const LogicalColumnStatMap& col_sources,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] double EstimateSingleRangeSelectivity(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
     const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
-    double base_rows);
+    double base_rows, SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] double EstimateEquiJoinPairSelectivity(
     const ColumnStatSource* l_src, const ColumnStatSource* r_src,
@@ -54,13 +60,15 @@ namespace rocksql::optimizer_detail {
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
-    const CostParameters& params = kDefaultCostParameters);
+    const CostParameters& params = kDefaultCostParameters,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] CostEstimate EstimateJoinStepLogical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
     const LogicalColumnStatMap& combined_sources, bool is_hash_join,
-    const CostParameters& params = kDefaultCostParameters);
+    const CostParameters& params = kDefaultCostParameters,
+    SelectivityConfig sel_cfg = {});
 
 [[nodiscard]] std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,

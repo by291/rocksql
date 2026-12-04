@@ -92,6 +92,16 @@ struct OptimizerToggles {
   bool operator==(const OptimizerToggles&) const = default;
 };
 
+// Selectivity estimation feature toggles threaded from `OptimizerConfig` into
+// `SelectivityEstimator`, `CostModel`, `IndexSelection`, and
+// `LogicalPropertyDeriver`.
+struct SelectivityConfig {
+  bool enable_extended_stats = true;
+  bool enable_exponential_backoff = true;
+
+  bool operator==(const SelectivityConfig&) const = default;
+};
+
 // Immutable per-statement optimizer configuration snapshot (value-comparable
 // for `PreparedStatement` Generic Plan Cache invalidation).
 struct OptimizerConfig {
@@ -109,8 +119,19 @@ struct OptimizerConfig {
   // pruning, and 3VL CHECK-constraint contradiction pruning).
   bool enable_constraint_rewrites = true;
 
+  // Enables Phase 4.3a multi-column extended statistics (`mcv`, `dependencies`,
+  // `ndistinct`) and exponential-backoff multi-predicate selectivity fallback.
+  bool enable_extended_stats = true;
+  bool enable_exponential_backoff = true;
+
   bool operator==(const OptimizerConfig&) const = default;
 };
+
+[[nodiscard]] inline constexpr SelectivityConfig SelectivityConfigFrom(
+    const OptimizerConfig& cfg) noexcept {
+  return SelectivityConfig{cfg.enable_extended_stats,
+                           cfg.enable_exponential_backoff};
+}
 
 // Optional lightweight diagnostics populated by `Optimizer::Optimize` when
 // `OptimizerContext::stats != nullptr`.
