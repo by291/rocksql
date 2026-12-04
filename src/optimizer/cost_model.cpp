@@ -53,6 +53,157 @@ bool HasUnsafeParallelExpr(const BoundExpr* expr) {
   });
 }
 
+// Mirrors `ForEachPhysicalNodeExpr` for `LogicalAggregate` / `PhysicalHashAgg`.
+bool HasUnsafeAggExpr(
+    const std::vector<std::unique_ptr<BoundExpr>>& group_by,
+    const std::vector<std::unique_ptr<BoundAggExpr>>& aggregates) {
+  for (const auto& g : group_by) {
+    if (HasUnsafeParallelExpr(g.get())) {
+      return true;
+    }
+  }
+  for (const auto& a : aggregates) {
+    if (HasUnsafeParallelExpr(a.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Mirrors `ForEachPhysicalNodeExpr` for `SORT` and `TOP_N` nodes.
+bool HasUnsafeOrderExpr(const std::vector<BoundOrderByItem>& order_by,
+                        const BoundExpr* limit_expr,
+                        const BoundExpr* offset_expr) {
+  for (const BoundOrderByItem& item : order_by) {
+    if (HasUnsafeParallelExpr(item.expr.get())) {
+      return true;
+    }
+  }
+  return HasUnsafeParallelExpr(limit_expr) ||
+         HasUnsafeParallelExpr(offset_expr);
+}
+
+// Mirrors `ForEachPhysicalNodeExpr` for `LogicalJoin`.
+bool HasUnsafeLogicalJoinExpr(const LogicalJoin& join) {
+  return HasUnsafeParallelExpr(join.condition.get()) ||
+         HasUnsafeParallelExpr(join.mark_test_expr.get());
+}
+
+// Mirrors `ForEachPhysicalNodeExpr` for `PhysicalHashJoinNode`.
+bool HasUnsafePhysicalHashJoinExpr(const PhysicalHashJoinNode& hj) {
+  for (const auto& k : hj.build_keys) {
+    if (HasUnsafeParallelExpr(k.get())) {
+      return true;
+    }
+  }
+  for (const auto& k : hj.probe_keys) {
+    if (HasUnsafeParallelExpr(k.get())) {
+      return true;
+    }
+  }
+  return HasUnsafeParallelExpr(hj.residual_condition.get()) ||
+         HasUnsafeParallelExpr(hj.mark_test_expr.get());
+}
+
+// Returns `true` iff `join` has at least one equi-join key spanning its left
+// and right inputs (and thus lowers to `HashJoin` rather than sequential NLJ).
+bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
+  if (join.children.size() < 2 || join.children[0] == nullptr ||
+      join.children[1] == nullptr) {
+    return false;
+  }
+
+  const std::unordered_set<ColumnBinding> left_bindings(
+      join.children[0]->bindings.begin(), join.children[0]->bindings.end());
+  const std::unordered_set<ColumnBinding> right_bindings(
+      join.children[1]->bindings.begin(), join.children[1]->bindings.end());
+
+  if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
+    std::vector<const BoundExpr*> conjuncts;
+    CollectAndConjunctViews(join.condition.get(), &conjuncts);
+    for (const BoundExpr* c : conjuncts) {
+      if (c == nullptr || c->kind != BoundExprKind::BINARY) {
+        continue;
+      }
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+      if (bin.op != BinaryOp::EQ &&
+          bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
+        continue;
+      }
+      std::unordered_set<ColumnBinding> lset;
+      std::unordered_set<ColumnBinding> rset;
+      CollectReferencedBindings(bin.left.get(), &lset);
+      CollectReferencedBindings(bin.right.get(), &rset);
+
+      auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
+                       const std::unordered_set<ColumnBinding>& side) {
+        return !refs.empty() &&
+               std::all_of(refs.begin(), refs.end(),
+                           [&](const ColumnBinding& b) {
+                             return side.contains(b);
+                           });
+      };
+      if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
+          (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
+        return true;
+      }
+    }
+  }
+
+  if (join.join_type == JoinType::MARK && join.condition == nullptr &&
+      join.mark_null_aware && join.mark_test_expr != nullptr &&
+      join.mark_test_expr->kind == BoundExprKind::BINARY) {
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*join.mark_test_expr);
+    if (bin.op == BinaryOp::EQ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Projects `PhysicalHashAggNode` output column stat sources from already
+// resolved `child_srcs` (shared between `ResolvePhysicalColumnSourcesImpl` and
+// `EstimatePhysicalNode(HASH_AGG)` to eliminate redundant subtree re-walks).
+std::vector<ColumnStatSource> ProjectHashAggColumnSources(
+    const PhysicalHashAggNode& agg,
+    const std::vector<ColumnStatSource>& child_srcs) {
+  std::unordered_set<size_t> common_gb_indices;
+  if (agg.grouping_sets.empty()) {
+    for (size_t i = 0; i < agg.group_by.size(); ++i) {
+      common_gb_indices.insert(i);
+    }
+  } else {
+    common_gb_indices.insert(agg.grouping_sets[0].begin(),
+                             agg.grouping_sets[0].end());
+    for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
+      std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
+                                     agg.grouping_sets[s].end());
+      for (auto it = common_gb_indices.begin();
+           it != common_gb_indices.end();) {
+        if (!cur.contains(*it)) {
+          it = common_gb_indices.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+
+  std::vector<ColumnStatSource> out(agg.schema.size());
+  for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
+    if (!common_gb_indices.contains(i)) {
+      continue;
+    }
+    if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
+      if (ref->col_idx < child_srcs.size()) {
+        out[i] = ProjectColumnStatSource(agg.group_by[i].get(),
+                                         child_srcs[ref->col_idx]);
+      }
+    }
+  }
+  return out;
+}
+
 // Computes effective parallel worker degree (DOP) for an operator processing
 // `work_rows` under `max_parallel_workers`, matching the `min_parallel_rows`
 // threshold before parallel speedup engages.
@@ -98,10 +249,14 @@ std::optional<TableStats> LookupTableStats(const TableCatalogEntry* table,
   return catalog->GetTableStats(table->table_id);
 }
 
-// Estimates the physical row width of `node` using its output schema and
-// resolved `ColumnStatSource`s.
+// Estimates the physical row width of `node`, using its O(1) bottom-up cached
+// `estimated_row_width_bytes` when populated by `AnnotateNodeCost` to avoid
+// `O(N^2)` subtree re-walks on deep physical join spines.
 double EstimatePhysicalOutputWidth(const PhysicalPlanNode& node,
                                    const OptimizerContext& ctx) {
+  if (node.estimated_row_width_bytes > 0.0) {
+    return node.estimated_row_width_bytes;
+  }
   const auto srcs = CostModel::ResolvePhysicalColumnSources(node, ctx);
   return CostModel::EstimateSchemaRowWidthBytes(node.schema, srcs);
 }
@@ -298,47 +453,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         child_srcs = ResolvePhysicalColumnSourcesImpl(
             *agg.children[0], catalog, cte_stats, next_scan_id);
       }
-
-      // Compute the intersection of active `group_by` indices across all
-      // grouping sets (matching `LogicalPropertyDeriver::ComputeNode(AGGREGATE)`):
-      // columns omitted by any grouping set are NULL-padded and MUST NOT
-      // propagate base-table `col_stats`, `pinned_constant`, or
-      // `scan_instance_id`.
-      std::unordered_set<size_t> common_gb_indices;
-      if (agg.grouping_sets.empty()) {
-        for (size_t i = 0; i < agg.group_by.size(); ++i) {
-          common_gb_indices.insert(i);
-        }
-      } else {
-        common_gb_indices.insert(agg.grouping_sets[0].begin(),
-                                 agg.grouping_sets[0].end());
-        for (size_t s = 1; s < agg.grouping_sets.size(); ++s) {
-          std::unordered_set<size_t> cur(agg.grouping_sets[s].begin(),
-                                         agg.grouping_sets[s].end());
-          for (auto it = common_gb_indices.begin();
-               it != common_gb_indices.end();) {
-            if (!cur.contains(*it)) {
-              it = common_gb_indices.erase(it);
-            } else {
-              ++it;
-            }
-          }
-        }
-      }
-
-      std::vector<ColumnStatSource> out(agg.schema.size());
-      for (size_t i = 0; i < agg.group_by.size() && i < out.size(); ++i) {
-        if (!common_gb_indices.contains(i)) {
-          continue;
-        }
-        if (const auto* ref = UnwrapCastColumnRef(agg.group_by[i].get())) {
-          if (ref->col_idx < child_srcs.size()) {
-            out[i] = ProjectColumnStatSource(agg.group_by[i].get(),
-                                             child_srcs[ref->col_idx]);
-          }
-        }
-      }
-      return out;
+      return ProjectHashAggColumnSources(agg, child_srcs);
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
@@ -1001,56 +1116,8 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         combined_stats.emplace(b, src);
       }
 
-      const std::unordered_set<ColumnBinding> left_bindings(
-          join.children[0]->bindings.begin(), join.children[0]->bindings.end());
-      const std::unordered_set<ColumnBinding> right_bindings(
-          join.children[1]->bindings.begin(), join.children[1]->bindings.end());
-
-      // Detect whether at least one equi-join pair spans left and right so DP
-      // join ordering prices HashJoin vs NestedLoopJoin accurately.
-      bool has_equi = false;
-      if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
-        std::vector<const BoundExpr*> conjuncts;
-        CollectAndConjunctViews(join.condition.get(), &conjuncts);
-        for (const BoundExpr* c : conjuncts) {
-          if (c == nullptr || c->kind != BoundExprKind::BINARY) {
-            continue;
-          }
-          const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
-          if (bin.op != BinaryOp::EQ &&
-              bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
-            continue;
-          }
-          std::unordered_set<ColumnBinding> lset;
-          std::unordered_set<ColumnBinding> rset;
-          CollectReferencedBindings(bin.left.get(), &lset);
-          CollectReferencedBindings(bin.right.get(), &rset);
-
-          auto all_in = [](const std::unordered_set<ColumnBinding>& refs,
-                           const std::unordered_set<ColumnBinding>& side) {
-            return !refs.empty() &&
-                   std::all_of(refs.begin(), refs.end(),
-                               [&](const ColumnBinding& b) {
-                                 return side.contains(b);
-                               });
-          };
-          if ((all_in(lset, left_bindings) && all_in(rset, right_bindings)) ||
-              (all_in(lset, right_bindings) && all_in(rset, left_bindings))) {
-            has_equi = true;
-            break;
-          }
-        }
-      }
-      if (!has_equi && join.join_type == JoinType::MARK &&
-          join.condition == nullptr && join.mark_null_aware &&
-          join.mark_test_expr != nullptr &&
-          join.mark_test_expr->kind == BoundExprKind::BINARY) {
-        const auto& bin =
-            static_cast<const BoundBinaryExpr&>(*join.mark_test_expr);
-        if (bin.op == BinaryOp::EQ) {
-          has_equi = true;
-        }
-      }
+      const bool has_equi = LogicalJoinHasEquiKey(join);
+      const bool unsafe_join_expr = HasUnsafeLogicalJoinExpr(join);
       JoinCostContext join_ctx;
       join_ctx.catalog = catalog;
       join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
@@ -1061,8 +1128,10 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       join_ctx.right_width_bytes =
           EstimateLogicalOutputWidth(*join.children[1], deriver);
       join_ctx.left_parallel_eligible =
+          !unsafe_join_expr &&
           LogicalSubtreeHasParallelSource(*join.children[0], &ctx);
       join_ctx.right_parallel_eligible =
+          !unsafe_join_expr &&
           LogicalSubtreeHasParallelSource(*join.children[1], &ctx);
       return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
                                      join.condition.get(), combined_stats,
@@ -1137,6 +1206,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const double child_width =
           EstimateLogicalOutputWidth(*agg.children[0], deriver);
       const bool child_par =
+          !HasUnsafeAggExpr(agg.group_by, agg.aggregates) &&
           LogicalSubtreeHasParallelSource(*agg.children[0], &ctx);
       return EstimateHashAggCost(child_est, self_props.estimated_rows,
                                  set_count, has_distinct_agg, out_width,
@@ -1155,6 +1225,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       const double sort_width =
           EstimateLogicalOutputWidth(*sort.children[0], deriver);
       const bool child_par =
+          !HasUnsafeOrderExpr(sort.order_by, nullptr, nullptr) &&
           LogicalSubtreeHasParallelSource(*sort.children[0], &ctx);
       return EstimateSortCost(child_est, params, sort_width,
                               ctx.config.work_mem_bytes,
@@ -1167,12 +1238,45 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
 
-      // Maintain parity with `PhysicalTopNNode`: when `LogicalLimit` wraps a
-      // `LogicalSort` with constant `LIMIT`/`OFFSET`, price via
-      // `EstimateTopNHeapCost` (including `work_mem` fallback to external Sort).
-      if (lim.children[0]->kind == LogicalPlanKind::SORT &&
-          !lim.children[0]->children.empty() &&
-          lim.children[0]->children[0] != nullptr) {
+      // Maintain parity with `LowerLogicalNode(LIMIT)` -> `PhysicalTopNNode`:
+      // recognize BOTH Pattern 1 `LogicalLimit(LogicalSort(X))` and Pattern 2
+      // `LogicalLimit(StripProjection(LogicalSort(X)))` where `StripProjection`
+      // projects pure `BoundColumnRefExpr`s over `sort->bindings`.
+      const LogicalSort* fused_sort = nullptr;
+      bool has_strip_proj = false;
+      if (lim.children[0]->kind == LogicalPlanKind::SORT) {
+        fused_sort = static_cast<const LogicalSort*>(lim.children[0].get());
+      } else if (lim.children[0]->kind == LogicalPlanKind::PROJECTION) {
+        const auto* proj =
+            static_cast<const LogicalProjection*>(lim.children[0].get());
+        if (proj->children.size() == 1 && proj->children[0] != nullptr &&
+            proj->children[0]->kind == LogicalPlanKind::SORT) {
+          const auto* inner_sort =
+              static_cast<const LogicalSort*>(proj->children[0].get());
+          std::unordered_set<ColumnBinding> sort_binding_set(
+              inner_sort->bindings.begin(), inner_sort->bindings.end());
+          bool all_strip_refs = true;
+          for (const auto& e : proj->expressions) {
+            if (e == nullptr || e->kind != BoundExprKind::COLUMN_REF) {
+              all_strip_refs = false;
+              break;
+            }
+            const auto& ref = static_cast<const BoundColumnRefExpr&>(*e);
+            if (!ref.binding.IsValid() ||
+                !sort_binding_set.contains(ref.binding)) {
+              all_strip_refs = false;
+              break;
+            }
+          }
+          if (all_strip_refs) {
+            fused_sort = inner_sort;
+            has_strip_proj = true;
+          }
+        }
+      }
+
+      if (fused_sort != nullptr && !fused_sort->children.empty() &&
+          fused_sort->children[0] != nullptr) {
         const auto const_limit = ExtractConstLimitValue(lim.limit.get());
         const auto const_offset =
             (lim.offset == nullptr) ? std::optional<int64_t>{0}
@@ -1181,19 +1285,24 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           if (*const_limit == 0) {
             return CostEstimate{0.0, 0.0, 0.0};
           }
-          const LogicalPlanNode& sort_input = *lim.children[0]->children[0];
+          const LogicalPlanNode& sort_input = *fused_sort->children[0];
           const CostEstimate input_est = EstimateLogicalPlan(sort_input, ctx);
           const double fetch_k = static_cast<double>(*const_offset) +
                                  static_cast<double>(*const_limit);
           const double topn_width =
               EstimateLogicalOutputWidth(sort_input, deriver);
           const bool child_par =
+              !HasUnsafeOrderExpr(fused_sort->order_by, lim.limit.get(),
+                                  lim.offset.get()) &&
               LogicalSubtreeHasParallelSource(sort_input, &ctx);
           CostEstimate heap_est = EstimateTopNHeapCost(
               input_est, fetch_k, params, topn_width, ctx.config.work_mem_bytes,
               ctx.config.max_parallel_workers, child_par);
           const LogicalProperties& self_props = deriver.Derive(node);
           heap_est.rows = self_props.estimated_rows;
+          if (has_strip_proj) {
+            heap_est.cost += heap_est.rows * 0.05;
+          }
           return heap_est;
         }
       }
@@ -1566,15 +1675,18 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
       join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
       join_ctx.left_width_bytes =
-          EstimateSchemaRowWidthBytes(build.schema, build_srcs);
+          (build.estimated_row_width_bytes > 0.0)
+              ? build.estimated_row_width_bytes
+              : EstimateSchemaRowWidthBytes(build.schema, build_srcs);
       join_ctx.right_width_bytes =
-          EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
-      const bool unsafe_residual =
-          HasUnsafeParallelExpr(hj.residual_condition.get());
+          (probe.estimated_row_width_bytes > 0.0)
+              ? probe.estimated_row_width_bytes
+              : EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
+      const bool unsafe_hj_expr = HasUnsafePhysicalHashJoinExpr(hj);
       join_ctx.left_parallel_eligible =
-          !unsafe_residual && PhysicalSubtreeHasParallelSource(build, &ctx);
+          !unsafe_hj_expr && PhysicalSubtreeHasParallelSource(build, &ctx);
       join_ctx.right_parallel_eligible =
-          !unsafe_residual && PhysicalSubtreeHasParallelSource(probe, &ctx);
+          !unsafe_hj_expr && PhysicalSubtreeHasParallelSource(probe, &ctx);
       return EstimateHashJoinStepCost(hj.join_type, b_est, p_est, out_rows,
                                       params, &join_ctx,
                                       /*forced_left_is_build=*/true);
@@ -1782,12 +1894,16 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           agg.grouping_sets.empty() ? 1 : agg.grouping_sets.size();
       const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
           ch, catalog, ctx.physical_cte_stats);
-      const double child_width = EstimateSchemaRowWidthBytes(ch.schema, ch_srcs);
-      const auto agg_srcs = ResolvePhysicalColumnSourcesRoot(
-          agg, catalog, ctx.physical_cte_stats);
+      const double child_width =
+          (ch.estimated_row_width_bytes > 0.0)
+              ? ch.estimated_row_width_bytes
+              : EstimateSchemaRowWidthBytes(ch.schema, ch_srcs);
+      const auto agg_srcs = ProjectHashAggColumnSources(agg, ch_srcs);
       const double out_width = EstimateSchemaRowWidthBytes(agg.schema, agg_srcs);
       const bool has_distinct_agg = AggListHasDistinct(agg.aggregates);
-      const bool child_par = PhysicalSubtreeHasParallelSource(ch, &ctx);
+      const bool child_par =
+          !HasUnsafeAggExpr(agg.group_by, agg.aggregates) &&
+          PhysicalSubtreeHasParallelSource(ch, &ctx);
 
       if (agg.group_by.empty()) {
         return EstimateHashAggCost(
@@ -1830,12 +1946,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::SORT: {
-      if (node.children.empty() || node.children[0] == nullptr) {
+      const auto& sort = static_cast<const PhysicalSortNode&>(node);
+      if (sort.children.empty() || sort.children[0] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const PhysicalPlanNode& ch = *node.children[0];
+      const PhysicalPlanNode& ch = *sort.children[0];
       const double sort_width = EstimatePhysicalOutputWidth(ch, ctx);
-      const bool child_par = PhysicalSubtreeHasParallelSource(ch, &ctx);
+      const bool child_par =
+          !HasUnsafeOrderExpr(sort.order_by, nullptr, nullptr) &&
+          PhysicalSubtreeHasParallelSource(ch, &ctx);
       return EstimateSortCost(
           CostEstimate{ch.estimated_rows, ch.estimated_cost,
                        ch.estimated_startup_cost},
@@ -1852,7 +1971,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
       const double topn_width = EstimatePhysicalOutputWidth(ch, ctx);
-      const bool child_par = PhysicalSubtreeHasParallelSource(ch, &ctx);
+      const bool child_par =
+          !HasUnsafeOrderExpr(topn.order_by, topn.limit.get(),
+                              topn.offset.get()) &&
+          PhysicalSubtreeHasParallelSource(ch, &ctx);
 
       const auto const_limit = ExtractConstLimitValue(topn.limit.get());
       const auto const_offset =
@@ -2141,9 +2263,15 @@ CostEstimate CostModel::EstimateTopNHeapCost(
   const double k = std::max(1.0, fetch_rows);
   const double out_rows = std::min(rows, std::max(0.0, fetch_rows));
 
-  // Match `TopNSink::FALLBACK_SORT`: if the bounded heap itself exceeds
-  // `work_mem_bytes`, TopN spills via external Sort rather than staying an
-  // in-memory heap.
+  // Match `TopNSink::FALLBACK_SORT`: switch unconditionally to external Sort
+  // whenever `fetch_rows > kMaxTopNHeapRows` (`100000`, matching
+  // `TopNState::kMaxTopNHeapRows`) OR the bounded heap exceeds `work_mem_bytes`.
+  if (fetch_rows > kMaxTopNHeapRows) {
+    const CostEstimate sort_est = EstimateSortCost(
+        child_est, params, row_width_bytes, work_mem_bytes,
+        max_parallel_workers, child_parallel_eligible);
+    return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
+  }
   if (work_mem_bytes > 0 && rows > 0.0) {
     constexpr double kTopNRowOverheadBytes = 24.0;
     const double heap_mem =
@@ -2238,7 +2366,7 @@ CostEstimate CostModel::EstimateHashJoinStepCost(
         spilled = true;
         const double ratio = build_mem / limit_bytes;
         const double passes =
-            1.0 + std::max(0.0, std::floor(std::log(ratio) / std::log(16.0)));
+            std::max(1.0, std::ceil(std::log(ratio) / std::log(16.0)));
         spill_cost =
             (build_rows * WidthFactor(build_width, params) +
              probe_rows * WidthFactor(probe_width, params)) *
@@ -2362,7 +2490,7 @@ CostEstimate CostModel::EstimateHashAggCost(
     if (mem_bytes > limit_bytes) {
       const double ratio = mem_bytes / limit_bytes;
       const double passes =
-          1.0 + std::max(0.0, std::floor(std::log(ratio) / std::log(16.0)));
+          std::max(1.0, std::ceil(std::log(ratio) / std::log(16.0)));
       spill_cost = child_rows * WidthFactor(child_width_bytes, params) *
                    params.spill_io_penalty * passes;
     }
@@ -2402,7 +2530,7 @@ CostEstimate CostModel::EstimateDistinctCost(
     if (mem_bytes > limit_bytes) {
       const double ratio = mem_bytes / limit_bytes;
       const double passes =
-          1.0 + std::max(0.0, std::floor(std::log(ratio) / std::log(16.0)));
+          std::max(1.0, std::ceil(std::log(ratio) / std::log(16.0)));
       spill_cost = child_rows * WidthFactor(row_width_bytes, params) *
                    params.spill_io_penalty * passes;
     }
@@ -2412,12 +2540,26 @@ CostEstimate CostModel::EstimateDistinctCost(
   return CostEstimate{clamped_out, total, total};
 }
 
+bool CostModel::ExprHasUnsafeParallel(const BoundExpr* expr) {
+  return HasUnsafeParallelExpr(expr);
+}
+
 bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
                                                 const OptimizerContext* ctx) {
   switch (node.kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::CTE_SCAN:
       return true;
+
+    case LogicalPlanKind::CTE_ANCHOR: {
+      // `PipelineBuilder` compiles `children[0]` into an upstream pipeline and
+      // tail-recurses into `children[1]`, placing the consumer directly in the
+      // current pipeline.
+      if (node.children.size() < 2 || node.children[1] == nullptr) {
+        return false;
+      }
+      return LogicalSubtreeHasParallelSource(*node.children[1], ctx);
+    }
 
     case LogicalPlanKind::FILTER: {
       const auto& f = static_cast<const LogicalFilter&>(node);
@@ -2452,13 +2594,14 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
       const auto& j = static_cast<const LogicalJoin&>(node);
       if (j.children.size() < 2 || j.children[0] == nullptr ||
           j.children[1] == nullptr || j.join_type == JoinType::CROSS ||
-          j.join_type == JoinType::FULL ||
-          HasUnsafeParallelExpr(j.condition.get())) {
+          j.join_type == JoinType::FULL || HasUnsafeLogicalJoinExpr(j) ||
+          !LogicalJoinHasEquiKey(j)) {
         return false;
       }
-      // Without context we cannot determine build/probe orientation or spill
-      // status accurately; conservatively check when `ctx != nullptr`.
-      if (ctx == nullptr || ctx->logical_props == nullptr) {
+      // Without context or when `HashJoin` is disabled, we cannot guarantee
+      // in-memory `HashJoin` lowering.
+      if (ctx == nullptr || ctx->logical_props == nullptr ||
+          !ctx->config.toggles.enable_hashjoin) {
         return false;
       }
       const LogicalProperties& l_props =
@@ -2469,11 +2612,17 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
           j.children[0]->schema, j.children[0]->bindings, l_props.column_stats);
       const double r_w = EstimateSchemaRowWidthBytes(
           j.children[1]->schema, j.children[1]->bindings, r_props.column_stats);
+      const bool left_par =
+          LogicalSubtreeHasParallelSource(*j.children[0], ctx);
+      const bool right_par =
+          LogicalSubtreeHasParallelSource(*j.children[1], ctx);
       JoinCostContext jc;
       jc.work_mem_bytes = ctx->config.work_mem_bytes;
       jc.max_parallel_workers = ctx->config.max_parallel_workers;
       jc.left_width_bytes = l_w;
       jc.right_width_bytes = r_w;
+      jc.left_parallel_eligible = left_par;
+      jc.right_parallel_eligible = right_par;
       bool left_is_build = true;
       bool spilled = false;
       (void)EstimateHashJoinStepCost(
@@ -2487,9 +2636,7 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
       if (build_outer || spilled) {
         return false;
       }
-      const LogicalPlanNode& probe_child =
-          left_is_build ? *j.children[1] : *j.children[0];
-      return LogicalSubtreeHasParallelSource(probe_child, ctx);
+      return left_is_build ? right_par : left_par;
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN:
@@ -2497,7 +2644,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::WORK_TABLE_SCAN:
-    case LogicalPlanKind::CTE_ANCHOR:
     case LogicalPlanKind::RECURSIVE_UNION:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::SET_OP:
@@ -2523,6 +2669,13 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::SEQ_SCAN:
     case PhysicalPlanKind::CTE_SCAN:
       return true;
+
+    case PhysicalPlanKind::CTE_ANCHOR: {
+      if (node.children.size() < 2 || node.children[1] == nullptr) {
+        return false;
+      }
+      return PhysicalSubtreeHasParallelSource(*node.children[1], ctx);
+    }
 
     case PhysicalPlanKind::FILTER: {
       const auto& f = static_cast<const PhysicalFilterNode&>(node);
@@ -2554,13 +2707,8 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
       }
       const bool build_outer =
           (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
-      if (build_outer || HasUnsafeParallelExpr(hj.residual_condition.get())) {
+      if (build_outer || HasUnsafePhysicalHashJoinExpr(hj)) {
         return false;
-      }
-      for (const auto& k : hj.probe_keys) {
-        if (HasUnsafeParallelExpr(k.get())) {
-          return false;
-        }
       }
       if (ctx != nullptr && ctx->config.work_mem_bytes > 0) {
         constexpr double kHashJoinBuildOverheadBytes = 48.0;
@@ -2579,7 +2727,6 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:
     case PhysicalPlanKind::WORK_TABLE_SCAN:
-    case PhysicalPlanKind::CTE_ANCHOR:
     case PhysicalPlanKind::RECURSIVE_UNION:
     case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::SET_OP:

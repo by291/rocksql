@@ -389,6 +389,81 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
   node->estimated_rows = est.rows;
   node->estimated_cost = est.cost;
   node->estimated_startup_cost = est.startup_cost;
+
+  // Cache bottom-up output row width in O(1) from child cached widths when
+  // possible so parent joins / sorts / `PhysicalSubtreeHasParallelSource` never
+  // re-walk descendant subtrees at O(N^2) cost.
+  switch (node->kind) {
+    case PhysicalPlanKind::FILTER:
+    case PhysicalPlanKind::SORT:
+    case PhysicalPlanKind::TOP_N:
+    case PhysicalPlanKind::LIMIT:
+    case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::LOCK_ROWS:
+      if (!node->children.empty() && node->children[0] != nullptr &&
+          node->children[0]->estimated_row_width_bytes > 0.0) {
+        node->estimated_row_width_bytes =
+            node->children[0]->estimated_row_width_bytes;
+        return;
+      }
+      break;
+
+    case PhysicalPlanKind::CTE_ANCHOR:
+      if (node->children.size() >= 2 && node->children[1] != nullptr &&
+          node->children[1]->estimated_row_width_bytes > 0.0) {
+        node->estimated_row_width_bytes =
+            node->children[1]->estimated_row_width_bytes;
+        return;
+      }
+      break;
+
+    case PhysicalPlanKind::HASH_JOIN:
+    case PhysicalPlanKind::MERGE_JOIN:
+    case PhysicalPlanKind::NESTED_LOOP_JOIN:
+    case PhysicalPlanKind::DEPENDENT_JOIN:
+    case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
+      if (node->children.size() >= 2 && node->children[0] != nullptr &&
+          node->children[1] != nullptr &&
+          node->children[0]->estimated_row_width_bytes > 0.0 &&
+          node->children[1]->estimated_row_width_bytes > 0.0) {
+        JoinType jt = JoinType::INNER;
+        bool semi_uses_right = false;
+        if (node->kind == PhysicalPlanKind::HASH_JOIN) {
+          jt = static_cast<const PhysicalHashJoinNode*>(node)->join_type;
+          semi_uses_right = true;
+        } else if (node->kind == PhysicalPlanKind::MERGE_JOIN) {
+          jt = static_cast<const PhysicalMergeJoinNode*>(node)->join_type;
+        } else if (node->kind == PhysicalPlanKind::NESTED_LOOP_JOIN) {
+          jt = static_cast<const PhysicalNestedLoopJoinNode*>(node)->join_type;
+        } else if (node->kind == PhysicalPlanKind::DEPENDENT_JOIN) {
+          jt = static_cast<const PhysicalDependentJoinNode*>(node)->join_type;
+        } else if (node->kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN) {
+          jt = static_cast<const PhysicalIndexNestedLoopJoinNode*>(node)
+                   ->join_type;
+        }
+        const double w0 = node->children[0]->estimated_row_width_bytes;
+        const double w1 = node->children[1]->estimated_row_width_bytes;
+        if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+          node->estimated_row_width_bytes = semi_uses_right ? w1 : w0;
+        } else if (jt == JoinType::MARK) {
+          node->estimated_row_width_bytes = (semi_uses_right ? w1 : w0) + 1.0;
+        } else {
+          node->estimated_row_width_bytes = std::max(
+              CostModel::kTupleHeaderOverheadBytes,
+              w0 + w1 - CostModel::kTupleHeaderOverheadBytes);
+        }
+        return;
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  const auto srcs = CostModel::ResolvePhysicalColumnSources(*node, lctx.opt_ctx);
+  node->estimated_row_width_bytes =
+      CostModel::EstimateSchemaRowWidthBytes(node->schema, srcs);
 }
 
 // Validates and eagerly compiles every bound expression inside `spec->ranges`
@@ -442,9 +517,12 @@ double ComputeEffectiveOrderedCost(
     return est.cost;
   }
 
-  const auto srcs = CostModel::ResolvePhysicalColumnSources(node, lctx.opt_ctx);
   const double row_width =
-      CostModel::EstimateSchemaRowWidthBytes(node.schema, srcs);
+      (node.estimated_row_width_bytes > 0.0)
+          ? node.estimated_row_width_bytes
+          : CostModel::EstimateSchemaRowWidthBytes(
+                node.schema,
+                CostModel::ResolvePhysicalColumnSources(node, lctx.opt_ctx));
   const bool child_par =
       CostModel::PhysicalSubtreeHasParallelSource(node, &lctx.opt_ctx);
   if (enclosing_limit_rows.has_value()) {
@@ -1151,21 +1229,32 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     return m;
   }();
 
-  const auto left_phys_srcs =
-      CostModel::ResolvePhysicalColumnSources(*left_base.node, lctx.opt_ctx);
-  const auto right_phys_srcs =
-      CostModel::ResolvePhysicalColumnSources(*right_base.node, lctx.opt_ctx);
-  const double left_row_width = CostModel::EstimateSchemaRowWidthBytes(
-      left_base.node->schema, left_phys_srcs);
-  const double right_row_width = CostModel::EstimateSchemaRowWidthBytes(
-      right_base.node->schema, right_phys_srcs);
+  const double left_row_width =
+      (left_base.node->estimated_row_width_bytes > 0.0)
+          ? left_base.node->estimated_row_width_bytes
+          : CostModel::EstimateSchemaRowWidthBytes(
+                left_base.node->schema,
+                CostModel::ResolvePhysicalColumnSources(*left_base.node,
+                                                        lctx.opt_ctx));
+  const double right_row_width =
+      (right_base.node->estimated_row_width_bytes > 0.0)
+          ? right_base.node->estimated_row_width_bytes
+          : CostModel::EstimateSchemaRowWidthBytes(
+                right_base.node->schema,
+                CostModel::ResolvePhysicalColumnSources(*right_base.node,
+                                                        lctx.opt_ctx));
   const double join_out_width = std::max(
       CostModel::kTupleHeaderOverheadBytes,
       left_row_width + right_row_width - CostModel::kTupleHeaderOverheadBytes);
-  const bool left_par_eligible = CostModel::PhysicalSubtreeHasParallelSource(
-      *left_base.node, &lctx.opt_ctx);
-  const bool right_par_eligible = CostModel::PhysicalSubtreeHasParallelSource(
-      *right_base.node, &lctx.opt_ctx);
+  const bool unsafe_join_expr =
+      CostModel::ExprHasUnsafeParallel(join.condition.get()) ||
+      CostModel::ExprHasUnsafeParallel(join.mark_test_expr.get());
+  const bool left_par_eligible =
+      !unsafe_join_expr &&
+      CostModel::PhysicalSubtreeHasParallelSource(*left_base.node, &lctx.opt_ctx);
+  const bool right_par_eligible =
+      !unsafe_join_expr && CostModel::PhysicalSubtreeHasParallelSource(
+                               *right_base.node, &lctx.opt_ctx);
 
   auto effective_join_cost = [&](const CostEstimate& est, bool satisfies,
                                  bool output_parallel_eligible) -> double {

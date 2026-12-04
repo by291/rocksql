@@ -375,6 +375,12 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
   }
 
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
+  const bool unsafe_cond =
+      CostModel::ExprHasUnsafeParallel(combined_cond.get());
+  if (unsafe_cond) {
+    join_ctx.left_parallel_eligible = false;
+    join_ctx.right_parallel_eligible = false;
+  }
   CostEstimate best_est = CostModel::EstimateLogicalJoinBaseline(
       JoinType::INNER, left.est, right.est, combined_cond.get(), combined_stats,
       any_equi, ctx.config, any_null_safe_equi, &join_ctx);
@@ -391,7 +397,7 @@ CostEstimate EvaluateJoinSplit(const PlanTreeShape& left,
     if (out_parallel_eligible != nullptr) {
       const bool probe_par =
           left_is_build ? right.parallel_eligible : left.parallel_eligible;
-      *out_parallel_eligible = !spilled && probe_par;
+      *out_parallel_eligible = !unsafe_cond && !spilled && probe_par;
     }
   }
 

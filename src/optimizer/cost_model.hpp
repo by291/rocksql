@@ -314,6 +314,16 @@ class CostModel {
       bool child_parallel_eligible,
       const CostParameters& params = kDefaultCostParameters) noexcept;
 
+  // Maximum bounded heap rows matching `TopNState::kMaxTopNHeapRows` in
+  // `src/execution/operators/sort_topn_operators.hpp` (beyond which `TopNSink`
+  // switches unconditionally to `Mode::FALLBACK_SORT`).
+  static constexpr double kMaxTopNHeapRows = 100000.0;
+
+  // Returns `true` iff `expr` contains a nested subquery or `VOLATILE` scalar
+  // function that disqualifies parallel pipeline execution (matching
+  // `Pipeline::CanParallelizePipeline()`).
+  [[nodiscard]] static bool ExprHasUnsafeParallel(const BoundExpr* expr);
+
   // Returns `true` iff `node` feeds a parallelizable pipeline source strictly
   // matching `Pipeline::CanParallelizePipeline()` (`GET`/`SEQ_SCAN`/`CTE_SCAN`,
   // passing through safe `FILTER`/`PROJECTION`/`SUBQUERY` and in-memory

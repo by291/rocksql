@@ -860,5 +860,198 @@ TEST(Phase43bCostAndFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
   }
 }
 
+TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
+  const auto dir = MakeFreshDir("review_hardening");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE rh_a (id INT PRIMARY KEY, k INT NOT NULL, "
+         "payload TEXT NOT NULL)");
+  ExecOk(*sess,
+         "CREATE TABLE rh_b (id INT PRIMARY KEY, k INT NOT NULL, "
+         "FOREIGN KEY (k) REFERENCES rh_a(id))");
+  ExecOk(*sess,
+         "INSERT INTO rh_a SELECT g, g, 'p_' || g::TEXT "
+         "FROM generate_series(1, 10000) AS g");
+  ExecOk(*sess,
+         "INSERT INTO rh_b SELECT g, ((g - 1) % 10000) + 1 "
+         "FROM generate_series(1, 10000) AS g");
+  ExecOk(*sess, "ANALYZE rh_a");
+  ExecOk(*sess, "ANALYZE rh_b");
+
+  auto plan_logical = [&](const std::string& sql, OptimizerContext& octx,
+                          bool optimize = true) {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    EXPECT_TRUE(bound.ok());
+    auto lp = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(lp.ok());
+    if (!optimize) {
+      return std::move(lp).value();
+    }
+    return Planner::OptimizeLogicalPlan(std::move(lp).value(), octx);
+  };
+
+  // 1. Important 1: Non-equi `LogicalJoin` lowers to sequential NLJ and MUST
+  //    report `LogicalSubtreeHasParallelSource == false`.
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    octx.config.max_parallel_workers = 4;
+    auto lp = plan_logical(
+        "SELECT a.id, b.id FROM rh_a a JOIN rh_b b ON a.k < b.k", octx);
+    LogicalPropertyDeriver deriver(db->catalog());
+    (void)deriver.Derive(*lp);
+    octx.logical_props = &deriver;
+    EXPECT_FALSE(CostModel::LogicalSubtreeHasParallelSource(*lp, &octx));
+  }
+
+  // 2. Important 2: Volatile expressions on `HashAgg` / `Sort` / `HashJoin`
+  //    disable parallel worker speedup (matching `Pipeline::CanParallelizePipeline`).
+  {
+    const std::string vol_agg =
+        "SELECT COUNT(*) FILTER (WHERE random() < 0.5) FROM rh_a";
+    OptimizerContext ctx_seq;
+    ctx_seq.catalog = db->catalog();
+    ctx_seq.config.max_parallel_workers = 1;
+    OptimizerContext ctx_par = ctx_seq;
+    ctx_par.config.max_parallel_workers = 4;
+
+    auto lp_vol = plan_logical(vol_agg, ctx_par);
+    auto phys_seq = Planner::CreatePhysicalPlan(*lp_vol, ctx_seq).value();
+    auto phys_par = Planner::CreatePhysicalPlan(*lp_vol, ctx_par).value();
+    // Only the underlying `SeqScan` (if separate) differs; the `HashAgg`
+    // operator's own step cost (`agg.cost - child.cost`) must NOT receive
+    // parallel speedup when `random()` is present in `aggregates`.
+    const PhysicalPlanNode* agg_seq = phys_seq.get();
+    const PhysicalPlanNode* agg_par = phys_par.get();
+    while (agg_seq->kind != PhysicalPlanKind::HASH_AGG &&
+           !agg_seq->children.empty()) {
+      agg_seq = agg_seq->children[0].get();
+    }
+    while (agg_par->kind != PhysicalPlanKind::HASH_AGG &&
+           !agg_par->children.empty()) {
+      agg_par = agg_par->children[0].get();
+    }
+    ASSERT_EQ(agg_seq->kind, PhysicalPlanKind::HASH_AGG);
+    ASSERT_EQ(agg_par->kind, PhysicalPlanKind::HASH_AGG);
+    const double step_seq =
+        agg_seq->estimated_cost - agg_seq->children[0]->estimated_cost;
+    const double step_par =
+        agg_par->estimated_cost - agg_par->children[0]->estimated_cost;
+    EXPECT_NEAR(step_par, step_seq, 1e-6);
+  }
+
+  // 3. Important 3: `LogicalLimit(StripProjection(LogicalSort(X)))` prices via
+  //    `TopN` (not full `Sort`), and `fetch_rows > 100000` (`kMaxTopNHeapRows`)
+  //    falls back to `EstimateSortCost`.
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto lp_lim = plan_logical(
+        "SELECT payload FROM rh_a ORDER BY k LIMIT 10", octx);
+    auto lp_sort = plan_logical("SELECT payload FROM rh_a ORDER BY k", octx);
+    const CostEstimate est_lim = CostModel::EstimateLogicalPlan(*lp_lim, octx);
+    const CostEstimate est_sort =
+        CostModel::EstimateLogicalPlan(*lp_sort, octx);
+    EXPECT_LT(est_lim.cost, est_sort.cost * 0.6);
+
+    const CostParameters def;
+    const CostEstimate big_ch{500000.0, 500000.0, 0.0};
+    const CostEstimate topn_over_cap = CostModel::EstimateTopNHeapCost(
+        big_ch, 150000.0, def, 64.0, 1024ULL * 1024ULL * 1024ULL, 1, false);
+    const CostEstimate full_sort = CostModel::EstimateSortCost(
+        big_ch, def, 64.0, 1024ULL * 1024ULL * 1024ULL, 1, false);
+    EXPECT_DOUBLE_EQ(topn_over_cap.cost, full_sort.cost);
+  }
+
+  // 4. Important 4: `CTE_ANCHOR` delegates parallel source eligibility to its
+  //    consumer (`children[1]`), matching `PipelineBuilder`.
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    octx.config.max_parallel_workers = 4;
+    auto lp_cte = plan_logical(
+        "WITH c AS MATERIALIZED (SELECT id, k FROM rh_a) "
+        "SELECT id, k FROM c",
+        octx);
+    LogicalPropertyDeriver deriver(db->catalog());
+    (void)deriver.Derive(*lp_cte);
+    octx.logical_props = &deriver;
+    EXPECT_TRUE(CostModel::LogicalSubtreeHasParallelSource(*lp_cte, &octx));
+    auto phys_cte = Planner::CreatePhysicalPlan(*lp_cte, octx).value();
+    EXPECT_TRUE(CostModel::PhysicalSubtreeHasParallelSource(*phys_cte, &octx));
+  }
+
+  // 5. Minor 1: `unnest(ARRAY['NaN'::float8, 'NaN'::float8])` treats `NaN == NaN`
+  //    canonically (`ndv == 1`, NOT unique).
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto lp = plan_logical(
+        "SELECT x FROM unnest(ARRAY['NaN'::float8, 'NaN'::float8]) AS x", octx);
+    LogicalPropertyDeriver deriver(db->catalog());
+    const LogicalProperties props = deriver.Derive(*lp);
+    EXPECT_NEAR(props.estimated_rows, 2.0, 1e-6);
+    EXPECT_TRUE(props.unique_keys.empty());
+    ASSERT_FALSE(props.column_stats.empty());
+    EXPECT_EQ(props.column_stats.begin()->second.col_stats->ndv, 1u);
+  }
+
+  // 6. Minor 2: Exact base-16 boundary (`ratio == 16.0` -> 1 pass,
+  //    `ratio == 16.5` -> 2 passes).
+  {
+    const CostParameters def;
+    const CostEstimate child{10000.0, 10000.0, 0.0};
+    // `out_rows = 16000`, `width = 64B`, `overhead = 64B` => `mem = 2048000B`.
+    // At `work_mem = 128000B`, `ratio == 16.0` (exact 1 pass);
+    // at `work_mem = 120000B`, `ratio == 17.07` (2 passes).
+    const CostEstimate at_16 = CostModel::EstimateHashAggCost(
+        child, 16000.0, 1, false, 64.0, 64.0, 128000ULL, 1, false, def);
+    const CostEstimate above_16 = CostModel::EstimateHashAggCost(
+        child, 16000.0, 1, false, 64.0, 64.0, 120000ULL, 1, false, def);
+    const CostEstimate in_mem = CostModel::EstimateHashAggCost(
+        child, 16000.0, 1, false, 64.0, 64.0, 10000000ULL, 1, false, def);
+    // 1-pass spill delta is `10000 * 1.0 * 3.0 * 1 = 30000`;
+    // 2-pass spill delta is `10000 * 1.0 * 3.0 * 2 = 60000`.
+    EXPECT_NEAR(at_16.cost - in_mem.cost, 30000.0, 1e-6);
+    EXPECT_NEAR(above_16.cost - in_mem.cost, 60000.0, 1e-6);
+  }
+
+  // 7. Minor 3: Unfolded `generate_series(1, NULL)` (with lossless `CAST`
+  //    wrappers before constant folding) marks `known_empty = true`.
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto raw_lp = plan_logical(
+        "SELECT g FROM generate_series(1, NULL) AS g", octx, /*optimize=*/false);
+    LogicalPropertyDeriver deriver(db->catalog());
+    const LogicalProperties props = deriver.Derive(*raw_lp);
+    EXPECT_TRUE(props.known_empty);
+    EXPECT_DOUBLE_EQ(props.estimated_rows, 0.0);
+  }
+
+  // 8. Minor 4: Duplicate FK equi-join pair (`b.k = a.id AND b.k = a.id`)
+  //    does NOT square FK-PK selectivity.
+  {
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto raw_lp = plan_logical(
+        "SELECT b.id, a.payload FROM rh_b b JOIN rh_a a "
+        "ON b.k = a.id AND b.k = a.id",
+        octx, /*optimize=*/false);
+    LogicalPropertyDeriver deriver(db->catalog());
+    const LogicalProperties props = deriver.Derive(*raw_lp);
+    EXPECT_NEAR(props.estimated_rows, 10000.0, 1.0);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

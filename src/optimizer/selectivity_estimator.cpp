@@ -3180,9 +3180,20 @@ double EstimateEquiJoinPairsSelectivity(
 
     struct FkCandidateMatch {
       std::vector<size_t> pair_indices;
+      size_t fk_arity = 0;
+      uint64_t child_scan = 0;
+      uint64_t parent_scan = 0;
       uint32_t fk_id = 0;
       double selectivity = 1.0;
     };
+
+    struct AppliedFkKey {
+      uint64_t child_scan = 0;
+      uint64_t parent_scan = 0;
+      uint32_t fk_id = 0;
+      bool operator==(const AppliedFkKey&) const = default;
+    };
+    std::vector<AppliedFkKey> applied_fks;
 
     // Greedily consume the largest-arity matching FK constraint (tie-broken by
     // lowest `fk_id`) until no unconsumed non-null-safe FK group remains.
@@ -3247,6 +3258,12 @@ double EstimateEquiJoinPairsSelectivity(
             continue;
           }
 
+          const AppliedFkKey afk{gkey.child_scan, gkey.parent_scan, fk.fk_id};
+          if (std::find(applied_fks.begin(), applied_fks.end(), afk) !=
+              applied_fks.end()) {
+            continue;
+          }
+
           std::vector<size_t> matched_indices;
           matched_indices.reserve(fk.col_ids.size());
           double child_non_null = 1.0;
@@ -3254,32 +3271,36 @@ double EstimateEquiJoinPairsSelectivity(
           bool all_matched = true;
 
           for (size_t k = 0; k < fk.col_ids.size(); ++k) {
-            const DirectedPair* hit = nullptr;
+            const DirectedPair* first_hit = nullptr;
             for (const DirectedPair& dp : gpairs) {
               if (dp.child_src->col_id == fk.col_ids[k] &&
                   dp.parent_src->col_id == fk.ref_col_ids[k]) {
-                hit = &dp;
-                break;
+                if (first_hit == nullptr) {
+                  first_hit = &dp;
+                }
+                // Consume every duplicate copy of the exact same FK-PK pair
+                // (`b.k = a.id AND b.k = a.id`) so Stage 2 / Stage 3 never
+                // square referential selectivity.
+                matched_indices.push_back(dp.pair_idx);
               }
             }
-            if (hit == nullptr) {
+            if (first_hit == nullptr) {
               all_matched = false;
               break;
             }
-            matched_indices.push_back(hit->pair_idx);
 
             // PostgreSQL `MATCH SIMPLE`: a child row joins only if every FK
             // column is non-NULL (a column pinned to a non-NULL constant has
             // effective null_frac = 0).
-            if (!hit->child_src->pinned_constant.has_value() &&
-                hit->child_src->col_stats.has_value()) {
+            if (!first_hit->child_src->pinned_constant.has_value() &&
+                first_hit->child_src->col_stats.has_value()) {
               child_non_null *=
-                  (1.0 - std::clamp(hit->child_src->col_stats->null_frac, 0.0,
-                                    1.0));
+                  (1.0 - std::clamp(first_hit->child_src->col_stats->null_frac,
+                                    0.0, 1.0));
             }
             if (parent_tbl_stats == nullptr &&
-                hit->parent_src->table_stats.has_value()) {
-              parent_tbl_stats = &(*hit->parent_src->table_stats);
+                first_hit->parent_src->table_stats.has_value()) {
+              parent_tbl_stats = &(*first_hit->parent_src->table_stats);
             }
           }
 
@@ -3310,12 +3331,13 @@ double EstimateEquiJoinPairsSelectivity(
 
           const bool better =
               !best_match.has_value() ||
-              matched_indices.size() > best_match->pair_indices.size() ||
-              (matched_indices.size() == best_match->pair_indices.size() &&
+              fk.col_ids.size() > best_match->fk_arity ||
+              (fk.col_ids.size() == best_match->fk_arity &&
                fk.fk_id < best_match->fk_id);
           if (better) {
-            best_match = FkCandidateMatch{std::move(matched_indices), fk.fk_id,
-                                          sel_fk};
+            best_match = FkCandidateMatch{std::move(matched_indices),
+                                          fk.col_ids.size(), gkey.child_scan,
+                                          gkey.parent_scan, fk.fk_id, sel_fk};
           }
         }
       }
@@ -3324,6 +3346,8 @@ double EstimateEquiJoinPairsSelectivity(
         break;
       }
 
+      applied_fks.push_back(AppliedFkKey{
+          best_match->child_scan, best_match->parent_scan, best_match->fk_id});
       total_sel *= best_match->selectivity;
       for (size_t idx : best_match->pair_indices) {
         consumed[idx] = true;
@@ -3754,11 +3778,13 @@ ConstIntArg ExtractConstIntArg(const BoundExpr* expr) noexcept {
 }
 
 // Estimates the non-NULL serialized byte width of a constant `Value` (matching
-// `stats_analyzer.cpp` `avg_width` conventions).
+// `stats_analyzer.cpp` `avg_width` conventions, including nested `ARRAY` and
+// `STRUCT` payloads).
 int32_t EstimateConstValueWidth(const Value& v) noexcept {
   if (v.IsNull()) {
     return 0;
   }
+  constexpr uint64_t kMaxNestedWidth = 1ULL << 20;
   switch (v.Type().id) {
     case TypeId::TEXT:
       return static_cast<int32_t>(
@@ -3769,6 +3795,26 @@ int32_t EstimateConstValueWidth(const Value& v) noexcept {
     case TypeId::JSONB:
       return static_cast<int32_t>(
           std::min<size_t>(v.GetJsonb().size(), 1u << 20));
+    case TypeId::ARRAY: {
+      uint64_t sum = 4;
+      for (const Value& elem : v.GetArray()) {
+        sum += static_cast<uint64_t>(EstimateConstValueWidth(elem)) + 1u;
+        if (sum >= kMaxNestedWidth) {
+          return static_cast<int32_t>(kMaxNestedWidth);
+        }
+      }
+      return static_cast<int32_t>(sum);
+    }
+    case TypeId::STRUCT: {
+      uint64_t sum = 4;
+      for (const Value& field : v.GetStruct()) {
+        sum += static_cast<uint64_t>(EstimateConstValueWidth(field)) + 1u;
+        if (sum >= kMaxNestedWidth) {
+          return static_cast<int32_t>(kMaxNestedWidth);
+        }
+      }
+      return static_cast<int32_t>(sum);
+    }
     default:
       return CostModel::DefaultTypeWidthBytes(v.Type());
   }
@@ -3811,7 +3857,8 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
 
   size_t null_count = 0;
   uint64_t total_width = 0;
-  std::vector<const Value*> distinct_non_nulls;
+  std::unordered_set<std::string> distinct_keys;
+  distinct_keys.reserve(n);
   const Value* min_v = nullptr;
   const Value* max_v = nullptr;
 
@@ -3824,16 +3871,15 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
       ++null_count;
       continue;
     }
-    total_width += static_cast<uint64_t>(std::max(1, EstimateConstValueWidth(elem)));
-    bool seen = false;
-    for (const Value* prev : distinct_non_nulls) {
-      if (*prev == elem) {
-        seen = true;
-        break;
-      }
-    }
-    if (!seen) {
-      distinct_non_nulls.push_back(&elem);
+    total_width +=
+        static_cast<uint64_t>(std::max(1, EstimateConstValueWidth(elem)));
+    // Use canonical MemComparable encoding for sortable scalar types so
+    // deduplication is O(M) and treats IEEE `NaN == NaN` consistently with
+    // `Distinct` / `HashAgg` / `CompareCanonicalAsc`.
+    if (IsSortableScalarType(elem.Type().id)) {
+      distinct_keys.insert(EncodeCanonicalAsc(elem));
+    } else {
+      distinct_keys.insert(elem.ToPgText());
     }
     if (sortable && elem.Type() == col_type) {
       if (min_v == nullptr || CompareCanonicalAsc(elem, *min_v) < 0) {
@@ -3846,8 +3892,7 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
   }
 
   out->col0_non_null = (null_count == 0);
-  out->col0_unique =
-      (n > 0 && null_count == 0 && distinct_non_nulls.size() == n);
+  out->col0_unique = (n > 0 && null_count == 0 && distinct_keys.size() == n);
 
   if (!schema.empty()) {
     ColumnStatSource src;
@@ -3857,7 +3902,7 @@ void PopulateUnnestConstElementsStats(const std::vector<Value>& elems,
       ColumnStats cs;
       cs.col_id = 0;
       cs.null_frac = static_cast<double>(null_count) / static_cast<double>(n);
-      cs.ndv = static_cast<uint64_t>(distinct_non_nulls.size());
+      cs.ndv = static_cast<uint64_t>(distinct_keys.size());
       if (min_v != nullptr) {
         cs.min_val = *min_v;
       }
@@ -3925,10 +3970,12 @@ TableFuncEstimate EstimateTableFuncProperties(
             ? ExtractConstIntArg(args[2].get())
             : ConstIntArg{/*is_const=*/true, /*is_null=*/false, 1};
 
-    // Preserve runtime errors in any sibling argument before marking empty.
+    // Preserve runtime errors in any sibling argument before marking empty,
+    // unwrapping lossless `INT4 -> INT8` / `SQL_NULL` casts inserted by
+    // `BindGenerateSeries` so unfolded `generate_series(1, NULL)` still prunes.
     const bool any_arg_fault =
         std::any_of(args.begin(), args.end(), [](const auto& a) {
-          return MayRaiseRuntimeError(a.get());
+          return MayRaiseRuntimeError(UnwrapLosslessTableFuncArgCast(a.get()));
         });
 
     if ((start_arg.is_const && start_arg.is_null) ||

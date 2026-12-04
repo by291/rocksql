@@ -87,6 +87,9 @@ struct PhysicalPlanNode {
   double estimated_rows = 0.0;
   double estimated_cost = 0.0;
   double estimated_startup_cost = 0.0;
+  // Cached bottom-up output row width in bytes populated by `AnnotateNodeCost`
+  // (`0.0` when unset) so parent operators avoid `O(N^2)` subtree re-walks.
+  double estimated_row_width_bytes = 0.0;
 
   PhysicalPlanNode(PhysicalPlanKind k, std::vector<ColumnSchema> out_schema)
       : kind(k), schema(std::move(out_schema)) {}
