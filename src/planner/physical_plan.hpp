@@ -157,15 +157,21 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
   IndexScanSpec spec;
   std::vector<uint32_t> projected_col_indices;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
+  // Optional per-batch row cap (`0` = default `kStandardVectorSize`). Set to
+  // `1` by `Index-Only MIN/MAX` when no residual filter sits above the scan so
+  // `PhysicalIndexScan` performs a true single-key seek + at most 1 row read.
+  size_t max_batch_rows = 0;
 
   PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                         IndexScanSpec scan_spec,
                         std::vector<uint32_t> col_indices,
-                        std::vector<ColumnSchema> out_schema)
+                        std::vector<ColumnSchema> out_schema,
+                        size_t batch_rows_hint = 0)
       : PhysicalPlanNode(PhysicalPlanKind::INDEX_SCAN, std::move(out_schema)),
         table(std::move(tbl)),
         spec(std::move(scan_spec)),
-        projected_col_indices(std::move(col_indices)) {}
+        projected_col_indices(std::move(col_indices)),
+        max_batch_rows(batch_rows_hint) {}
 };
 
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and

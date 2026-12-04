@@ -750,5 +750,253 @@ TEST(Phase44aPhysicalOptTest,
   std::filesystem::remove_all(dir, ec);
 }
 
+// =============================================================================
+// Task 4: Storage-Level NULL Exclusion & `Index-Only MIN/MAX` Single-Seek
+// =============================================================================
+
+namespace {
+
+std::string ExplainAnalyzeText(Session& sess, const std::string& sql) {
+  QueryResult qr = ExecOk(sess, "EXPLAIN ANALYZE " + sql);
+  std::string out;
+  for (const auto& r : qr.rows) {
+    if (!r.empty() && !r[0].IsNull()) {
+      out += r[0].GetText();
+      out += '\n';
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(Phase44aPhysicalOptTest,
+     IndexOnlyMinMaxSingleSeekNullExclusionCompositeAndSafety) {
+  const auto dir = MakeFreshDir("task4_index_minmax");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess,
+         "CREATE TABLE metrics ("
+         "  id INT PRIMARY KEY,"
+         "  v_asc INT,"
+         "  v_desc INT,"
+         "  u_single INT UNIQUE,"
+         "  u_a INT,"
+         "  u_b_null INT,"
+         "  u_b_nn INT NOT NULL,"
+         "  grp INT,"
+         "  score INT,"
+         "  UNIQUE (u_a, u_b_null),"
+         "  UNIQUE (u_a, u_b_nn)"
+         ")");
+  ExecOk(*sess, "CREATE INDEX idx_v_asc ON metrics (v_asc)");
+  ExecOk(*sess, "CREATE INDEX idx_v_desc ON metrics (v_desc DESC)");
+  ExecOk(*sess, "CREATE INDEX idx_grp ON metrics (grp)");
+  ExecOk(*sess, "CREATE INDEX idx_grp_score ON metrics (grp, score)");
+
+  // Insert 2,500 rows: 2,000 NULLs + 500 non-NULLs on `v_asc`/`v_desc`/
+  // `u_single` so any scan that fails to exclude NULLs at storage level will
+  // read thousands of rows instead of `actual rows=1`.
+  ExecOk(*sess,
+         "INSERT INTO metrics "
+         "SELECT g,"
+         "  CASE WHEN g <= 2000 THEN NULL ELSE (g - 2000) * 3 END,"
+         "  CASE WHEN g <= 2000 THEN NULL ELSE (g - 2000) * 5 END,"
+         "  CASE WHEN g <= 2000 THEN NULL ELSE g END,"
+         "  g,"
+         "  CASE WHEN g = 1 THEN NULL ELSE g END,"
+         "  g,"
+         "  g % 20,"
+         "  CASE WHEN g % 3 = 0 THEN NULL ELSE (g * 11) % 1000 END "
+         "FROM generate_series(1, 2500) g");
+  // Row with `u_a = -999, u_b_null = NULL` lives in `0x00` of
+  // `UNIQUE(u_a, u_b_null)` and MUST NOT be skipped by `MIN(u_a)`.
+  ExecOk(*sess,
+         "INSERT INTO metrics VALUES "
+         "(9999, NULL, NULL, NULL, -999, NULL, 9999, 7, NULL)");
+  ExecOk(*sess, "ANALYZE metrics");
+
+  auto verify_equiv_scalar = [&](const std::string& sql) -> Value {
+    ExecOk(*sess, "SET enable_indexscan = on");
+    const QueryResult opt_res = ExecOk(*sess, sql);
+    ExecOk(*sess, "SET enable_indexscan = off");
+    const QueryResult base_res = ExecOk(*sess, sql);
+    ExecOk(*sess, "SET enable_indexscan = on");
+    EXPECT_EQ(opt_res.rows.size(), 1u) << sql;
+    EXPECT_EQ(base_res.rows.size(), 1u) << sql;
+    EXPECT_EQ(SortedRowText(opt_res), SortedRowText(base_res)) << sql;
+    return opt_res.rows[0][0];
+  };
+
+  // 1. Primary Key `MIN(id)` & `MAX(id)` -> `Limit(1) -> IndexScan` with
+  //    exact `actual rows=1`.
+  {
+    const std::string min_sql = "SELECT MIN(id) FROM metrics";
+    const std::string min_ea = ExplainAnalyzeText(*sess, min_sql);
+    EXPECT_NE(min_ea.find("Limit (limit=1)"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("IndexScan on metrics using PRIMARY"),
+              std::string::npos)
+        << min_ea;
+    EXPECT_NE(min_ea.find("actual rows=1 "), std::string::npos) << min_ea;
+    EXPECT_EQ(verify_equiv_scalar(min_sql).GetInt4(), 1);
+
+    const std::string max_sql = "SELECT MAX(id) FROM metrics";
+    const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
+    EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("backward"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("actual rows=1 "), std::string::npos) << max_ea;
+    EXPECT_EQ(verify_equiv_scalar(max_sql).GetInt4(), 9999);
+  }
+
+  // 2. Nullable `ASC` secondary index with 2,001 NULLs -> storage NULL
+  //    exclusion yields exact `actual rows=1` on `IndexScan`!
+  {
+    const std::string min_sql = "SELECT MIN(v_asc) FROM metrics";
+    const std::string min_ea = ExplainAnalyzeText(*sess, min_sql);
+    EXPECT_NE(min_ea.find("Limit (limit=1)"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("idx_v_asc"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("actual rows=1 "), std::string::npos) << min_ea;
+    EXPECT_EQ(verify_equiv_scalar(min_sql).GetInt4(), 3);
+
+    const std::string max_sql = "SELECT MAX(v_asc) FROM metrics";
+    const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
+    EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("backward"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("actual rows=1 "), std::string::npos) << max_ea;
+    EXPECT_EQ(verify_equiv_scalar(max_sql).GetInt4(), 1500);
+  }
+
+  // 3. Nullable `DESC` secondary index (`idx_v_desc`) with 2,001 NULLs ->
+  //    `MAX` scans forward (`0xFF` skips `0xFE` NULLs), `MIN` scans backward,
+  //    both with exact `actual rows=1`!
+  {
+    const std::string max_sql = "SELECT MAX(v_desc) FROM metrics";
+    const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
+    EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("idx_v_desc"), std::string::npos) << max_ea;
+    EXPECT_EQ(max_ea.find("backward"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("actual rows=1 "), std::string::npos) << max_ea;
+    EXPECT_EQ(verify_equiv_scalar(max_sql).GetInt4(), 2500);
+
+    const std::string min_sql = "SELECT MIN(v_desc) FROM metrics";
+    const std::string min_ea = ExplainAnalyzeText(*sess, min_sql);
+    EXPECT_NE(min_ea.find("Limit (limit=1)"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("idx_v_desc"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("backward"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("actual rows=1 "), std::string::npos) << min_ea;
+    EXPECT_EQ(verify_equiv_scalar(min_sql).GetInt4(), 5);
+  }
+
+  // 4. Single-column nullable `UNIQUE` index -> skips `0x00` NULL partition,
+  //    exact `actual rows=1`!
+  {
+    const std::string min_sql = "SELECT MIN(u_single) FROM metrics";
+    const std::string min_ea = ExplainAnalyzeText(*sess, min_sql);
+    EXPECT_NE(min_ea.find("Limit (limit=1)"), std::string::npos) << min_ea;
+    EXPECT_NE(min_ea.find("actual rows=1 "), std::string::npos) << min_ea;
+    EXPECT_EQ(verify_equiv_scalar(min_sql).GetInt4(), 2001);
+
+    const std::string max_sql = "SELECT MAX(u_single) FROM metrics";
+    const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
+    EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("actual rows=1 "), std::string::npos) << max_ea;
+    EXPECT_EQ(verify_equiv_scalar(max_sql).GetInt4(), 2500);
+  }
+
+  // 5. Multi-column `UNIQUE` safety: `UNIQUE(u_a, u_b_nn)` (where trailing
+  //    `u_b_nn` is `NOT NULL`) IS safe and finds `-999` cleanly with `Limit(1)`;
+  //    meanwhile a table having ONLY `UNIQUE(u_a, u_b_null)` (trailing nullable)
+  //    MUST NOT skip `0x00` and MUST still return `-999`!
+  {
+    EXPECT_EQ(verify_equiv_scalar("SELECT MIN(u_a) FROM metrics").GetInt4(),
+              -999);
+
+    ExecOk(*sess,
+           "CREATE TABLE nullable_comp_u ("
+           "  id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b)"
+           ")");
+    ExecOk(*sess,
+           "INSERT INTO nullable_comp_u "
+           "SELECT g, g, g FROM generate_series(1, 500) g");
+    ExecOk(*sess, "INSERT INTO nullable_comp_u VALUES (999, -42, NULL)");
+    ExecOk(*sess, "ANALYZE nullable_comp_u");
+
+    const std::string sql = "SELECT MIN(a) FROM nullable_comp_u";
+    const std::string plan = ExplainText(*sess, sql);
+    EXPECT_EQ(plan.find("Limit (limit=1)"), std::string::npos) << plan;
+    EXPECT_EQ(verify_equiv_scalar(sql).GetInt4(), -42);
+  }
+
+  // 6. Composite prefix `WHERE grp = 7` (even when Pass 5 already produced
+  //    `LogicalIndexScan` on `idx_grp`!) reconstructs predicates and picks
+  //    `idx_grp_score` with `Limit(1)` and `actual rows=1`!
+  {
+    const std::string max_sql =
+        "SELECT MAX(score) FROM metrics WHERE grp = 7";
+    const std::string max_ea = ExplainAnalyzeText(*sess, max_sql);
+    EXPECT_NE(max_ea.find("Limit (limit=1)"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("idx_grp_score"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("backward"), std::string::npos) << max_ea;
+    EXPECT_NE(max_ea.find("actual rows=1 "), std::string::npos) << max_ea;
+    (void)verify_equiv_scalar(max_sql);
+
+    const std::string bounded_min_sql =
+        "SELECT MIN(score) FROM metrics WHERE grp = 7 AND score > 50";
+    const std::string bounded_ea = ExplainAnalyzeText(*sess, bounded_min_sql);
+    EXPECT_NE(bounded_ea.find("Limit (limit=1)"), std::string::npos)
+        << bounded_ea;
+    EXPECT_NE(bounded_ea.find("idx_grp_score"), std::string::npos)
+        << bounded_ea;
+    (void)verify_equiv_scalar(bounded_min_sql);
+  }
+
+  // 7. Empty table and all-NULL column return single row `[NULL]`.
+  {
+    ExecOk(*sess, "CREATE TABLE empty_m (id INT PRIMARY KEY, v INT)");
+    ExecOk(*sess, "CREATE INDEX idx_empty_v ON empty_m (v)");
+    EXPECT_TRUE(verify_equiv_scalar("SELECT MIN(v) FROM empty_m").IsNull());
+    EXPECT_TRUE(verify_equiv_scalar("SELECT MAX(id) FROM empty_m").IsNull());
+
+    ExecOk(*sess,
+           "INSERT INTO empty_m SELECT g, NULL FROM generate_series(1, 50) g");
+    ExecOk(*sess, "ANALYZE empty_m");
+    EXPECT_TRUE(verify_equiv_scalar("SELECT MIN(v) FROM empty_m").IsNull());
+    EXPECT_TRUE(verify_equiv_scalar("SELECT MAX(v) FROM empty_m").IsNull());
+  }
+
+  // 8. Disqualification safety:
+  //    - Multi-range `IN` is disqualified from `Index-Only MIN/MAX`.
+  //    - Faulting filter `1 / (id - 500)` MUST still raise `22012` instead of
+  //      being swallowed by `LIMIT 1`.
+  //    - `enable_indexscan = off` disables `Index-Only MIN/MAX`.
+  {
+    const std::string in_sql =
+        "SELECT MAX(score) FROM metrics WHERE grp IN (1, 2)";
+    const std::string in_plan = ExplainText(*sess, in_sql);
+    EXPECT_EQ(in_plan.find("Limit (limit=1)"), std::string::npos) << in_plan;
+    (void)verify_equiv_scalar(in_sql);
+
+    auto div_res = sess->Execute(
+        "SELECT MIN(id) FROM metrics WHERE (1 / (id - 500)) >= 0");
+    EXPECT_FALSE(div_res.ok());
+    EXPECT_EQ(div_res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    ExecOk(*sess, "SET enable_indexscan = off");
+    const std::string off_plan =
+        ExplainText(*sess, "SELECT MIN(v_asc) FROM metrics");
+    EXPECT_EQ(off_plan.find("Limit (limit=1)"), std::string::npos) << off_plan;
+    ExecOk(*sess, "SET enable_indexscan = on");
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+}
+
 }  // namespace
 }  // namespace rocksql

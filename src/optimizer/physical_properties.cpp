@@ -767,8 +767,10 @@ PhysicalProperties DeriveIndexScanProperties(
       for (const IndexScanRange& rng : spec.ranges) {
         const size_t matched =
             rng.eq_prefix_exprs.size() +
-            ((rng.range_low.has_value() || rng.range_high.has_value()) ? 1u
-                                                                       : 0u);
+            ((rng.range_low.has_value() || rng.range_high.has_value() ||
+              rng.exclude_range_col_nulls)
+                 ? 1u
+                 : 0u);
         if (matched < index_key_count) {
           all_ranges_full_prefix = false;
           break;
@@ -788,7 +790,8 @@ PhysicalProperties DeriveIndexScanProperties(
               props.non_null_bindings.insert(it->second);
             }
           }
-          if ((rng.range_low.has_value() || rng.range_high.has_value()) &&
+          if ((rng.range_low.has_value() || rng.range_high.has_value() ||
+               rng.exclude_range_col_nulls) &&
               rng.eq_prefix_exprs.size() < index_key_count) {
             const uint32_t rcol =
                 idx.key_columns[rng.eq_prefix_exprs.size()].col_idx;
@@ -834,7 +837,8 @@ PhysicalProperties DeriveIndexScanProperties(
         props.non_null_bindings.insert(it->second);
       }
     }
-    if ((rng.range_low.has_value() || rng.range_high.has_value()) &&
+    if ((rng.range_low.has_value() || rng.range_high.has_value() ||
+         rng.exclude_range_col_nulls) &&
         rng.eq_prefix_exprs.size() < index_key_count) {
       const uint32_t rcol = key_cols[rng.eq_prefix_exprs.size()].col_idx;
       if (const auto it = col_to_binding.find(rcol);
@@ -847,7 +851,10 @@ PhysicalProperties DeriveIndexScanProperties(
     for (const IndexScanRange& rng : spec.ranges) {
       const size_t constrained =
           rng.eq_prefix_exprs.size() +
-          ((rng.range_low.has_value() || rng.range_high.has_value()) ? 1u : 0u);
+          ((rng.range_low.has_value() || rng.range_high.has_value() ||
+            rng.exclude_range_col_nulls)
+               ? 1u
+               : 0u);
       min_constrained = std::min(min_constrained, constrained);
     }
     for (size_t i = 0; i < min_constrained; ++i) {

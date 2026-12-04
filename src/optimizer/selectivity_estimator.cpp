@@ -2736,7 +2736,8 @@ double EstimateSingleRangeSelectivity(
   // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
   // covers 100% of the index regardless of whether table stats exist yet.
   if (!rng.is_point_lookup && rng.eq_prefix_exprs.empty() &&
-      !rng.range_low.has_value() && !rng.range_high.has_value()) {
+      !rng.range_low.has_value() && !rng.range_high.has_value() &&
+      !rng.exclude_range_col_nulls) {
     return 1.0;
   }
 
@@ -2761,6 +2762,14 @@ double EstimateSingleRangeSelectivity(
   if (!tbl_stats.has_value() || tbl_stats->row_count == 0) {
     if (rng.is_point_lookup) {
       return 0.01;
+    }
+    if (!rng.range_low.has_value() && !rng.range_high.has_value() &&
+        rng.eq_prefix_exprs.empty() && rng.exclude_range_col_nulls) {
+      if (!key_cols.empty() && key_cols[0] < table.columns.size() &&
+          !table.columns[key_cols[0]].nullable) {
+        return 1.0;
+      }
+      return 0.95;
     }
     if (rng.range_low.has_value() || rng.range_high.has_value()) {
       if (auto text_sel = TryEstimateTextPrefixRangeSelectivity(
@@ -2927,6 +2936,22 @@ double EstimateSingleRangeSelectivity(
     }
 
     items.push_back(std::move(rng_item));
+  } else if (rng.exclude_range_col_nulls && range_pos < key_cols.size()) {
+    const uint32_t col_idx = key_cols[range_pos];
+    const bool valid_col = (col_idx < table.columns.size());
+    const ColumnStats* cs =
+        valid_col ? FindColumnStats(filtered_stats, table.columns[col_idx].col_id)
+                  : nullptr;
+    TableClauseItem nn_item;
+    if (valid_col) {
+      nn_item.col_ids = {table.columns[col_idx].col_id};
+    }
+    nn_item.single_sel =
+        (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0)
+                        : ((valid_col && !table.columns[col_idx].nullable)
+                               ? 1.0
+                               : 0.95);
+    items.push_back(std::move(nn_item));
   }
 
   double sel = 1.0;

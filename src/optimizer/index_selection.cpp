@@ -426,6 +426,7 @@ bool IsSafelySkippableEmptyBranch(
 bool AreIndexScanRangesIdentical(const IndexScanRange& a,
                                  const IndexScanRange& b) noexcept {
   if (a.is_point_lookup != b.is_point_lookup ||
+      a.exclude_range_col_nulls != b.exclude_range_col_nulls ||
       a.eq_prefix_exprs.size() != b.eq_prefix_exprs.size() ||
       a.range_low.has_value() != b.range_low.has_value() ||
       a.range_high.has_value() != b.range_high.has_value()) {

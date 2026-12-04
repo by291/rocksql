@@ -514,6 +514,7 @@ class SignatureHasher {
             MixBool(r.range_high->inclusive);
           }
           MixBool(r.is_point_lookup);
+          MixBool(r.exclude_range_col_nulls);
         }
         break;
       }

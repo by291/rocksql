@@ -597,6 +597,10 @@ std::string FormatIndexConditions(
           FormatBoundExpr(rng.range_high->expr.get(), bound_expr_schema, false,
                           subplan_labels)));
     }
+    if (!rng.range_low.has_value() && !rng.range_high.has_value() &&
+        rng.exclude_range_col_nulls && range_pos < key_col_indices.size()) {
+      parts.push_back(fmt::format("{} IS NOT NULL", col_name_for(range_pos)));
+    }
 
     if (parenthesize_multi && parts.size() > 1) {
       return fmt::format("({})", fmt::join(parts, ", "));

@@ -84,8 +84,23 @@ void AppendOrderedKeyValue(const Value& val, bool is_desc, std::string* out) {
 std::pair<std::string, std::string> BuildRangeForBasePrefix(
     const std::string& base_prefix,
     const std::optional<ResolvedRangeBound>& range_low,
-    const std::optional<ResolvedRangeBound>& range_high, bool rcol_is_desc) {
+    const std::optional<ResolvedRangeBound>& range_high, bool rcol_is_desc,
+    bool exclude_range_col_nulls = false) {
   if (!range_low.has_value() && !range_high.has_value()) {
+    if (exclude_range_col_nulls) {
+      if (!rcol_is_desc) {
+        // `ASC` column: non-NULLs start with `0x00`, NULLs start with `0x01`.
+        // `[base_prefix, base_prefix + '\x01')` excludes NULLs at storage seek.
+        std::string end_key = base_prefix;
+        end_key.push_back(static_cast<char>(KeyCodec::kNullMarker));
+        return {base_prefix, std::move(end_key)};
+      }
+      // `DESC` column: NULLs start with `0xFE`, non-NULLs start with `0xFF`.
+      // `[base_prefix + '\xFF', PrefixUpperBound(base_prefix))` skips NULLs.
+      std::string start_key = base_prefix;
+      start_key.push_back(static_cast<char>(~KeyCodec::kNonNullMarker));
+      return {std::move(start_key), KeyCodec::PrefixUpperBound(base_prefix)};
+    }
     return {base_prefix, KeyCodec::PrefixUpperBound(base_prefix)};
   }
 
@@ -163,7 +178,7 @@ PhysicalIndexScan::PhysicalIndexScan(
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node)
+    const PhysicalPlanNode* plan_node, size_t max_batch_rows)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
@@ -171,7 +186,8 @@ PhysicalIndexScan::PhysicalIndexScan(
       exec_ctx_(exec_ctx),
       rf_probes_(std::move(rf_probes)),
       telemetry_(telemetry),
-      plan_node_(plan_node) {
+      plan_node_(plan_node),
+      max_batch_rows_(max_batch_rows) {
   if (table_ == nullptr) {
     return;
   }
@@ -303,6 +319,7 @@ Status PhysicalIndexScan::EnsureBoundsEvaluated() {
   for (const IndexScanRange& rng : spec_.ranges) {
     ResolvedRange resolved;
     resolved.is_point_lookup = rng.is_point_lookup;
+    resolved.exclude_range_col_nulls = rng.exclude_range_col_nulls;
     resolved.eq_prefix.reserve(rng.eq_prefix_exprs.size());
 
     bool branch_has_null = false;
@@ -631,8 +648,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     initialized_ = true;
   }
 
+  const size_t batch_cap =
+      (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
+                            : kStandardVectorSize;
   size_t row_count = 0;
-  while (row_count < kStandardVectorSize && point_cursor_ < point_keys_.size()) {
+  while (row_count < batch_cap && point_cursor_ < point_keys_.size()) {
     const std::string& key = point_keys_[point_cursor_++];
 
     // Primary Key point lookup: single `txn_->Get(pk_key)` directly on `cf_data`.
@@ -808,15 +828,19 @@ Status PhysicalIndexScan::InitRangeScans() {
     }
 
     const size_t matched_prefix = rng.eq_prefix.size() + (has_range ? 1u : 0u);
-    const bool rcol_is_desc = has_range ? idx_is_desc_[rng.eq_prefix.size()]
-                                        : false;
+    const bool exclude_nulls =
+        rng.exclude_range_col_nulls && (rng.eq_prefix.size() < key_col_count);
+    const bool rcol_is_desc =
+        (has_range || exclude_nulls) ? idx_is_desc_[rng.eq_prefix.size()]
+                                     : false;
 
     // Unique indexes partition rows into `0x00` (any key column is NULL, with
     // PK suffix) and `0x01` (all key columns non-NULL). Emit `0x00` whenever
     // at least one key column is unconstrained (`matched_prefix < key_col_count`)
-    // AND at least one key column is nullable in the catalog.
+    // AND at least one key column is nullable in the catalog AND NULL exclusion
+    // is not explicitly requested (`!exclude_nulls`).
     if (idx.is_unique && matched_prefix < key_col_count &&
-        !all_index_cols_not_null()) {
+        !all_index_cols_not_null() && !exclude_nulls) {
       std::string null_part_prefix =
           KeyCodec::EncodeIndexPrefix(table_->table_id, idx.index_id);
       null_part_prefix.push_back(
@@ -835,8 +859,14 @@ Status PhysicalIndexScan::InitRangeScans() {
     const std::string main_prefix = KeyCodec::EncodeIndexSearchPrefix(
         table_->table_id, idx.index_id, idx.is_unique, rng.eq_prefix,
         idx_is_desc_);
+    // For single-column unique indexes with empty prefix, `main_prefix` is
+    // already the `0x01` non-NULL partition so no extra NULL marker byte is
+    // needed; for all other indexes, narrow to non-NULLs on `key_cols[eq_len]`.
+    const bool narrow_main_non_null =
+        exclude_nulls && !(split_single_col_unique && rng.eq_prefix.empty());
     auto [main_start, main_end] = BuildRangeForBasePrefix(
-        main_prefix, rng.range_low, rng.range_high, rcol_is_desc);
+        main_prefix, rng.range_low, rng.range_high, rcol_is_desc,
+        narrow_main_non_null);
     push_if_non_empty(&main_ranges, std::move(main_start), std::move(main_end));
   }
 
@@ -949,9 +979,11 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     return iter_->status();
   }
 
+  const size_t batch_cap =
+      (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
+                            : kStandardVectorSize;
   size_t row_count = 0;
-  while (row_count < kStandardVectorSize && iter_ != nullptr &&
-         iter_->Valid()) {
+  while (row_count < batch_cap && iter_ != nullptr && iter_->Valid()) {
     if (!spec_.index.has_value()) {
       // Primary Key range scan: rows live directly at `iter_->Value()`.
       if (Status st = DecodeLiveRowToChunk(

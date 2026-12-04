@@ -200,7 +200,8 @@ class PhysicalIndexScan final : public PhysicalSource {
                     const ExecContext* exec_ctx = nullptr,
                     std::vector<RuntimeFilterProbeSpec> rf_probes = {},
                     detail::PipelineTelemetryTable* telemetry = nullptr,
-                    const PhysicalPlanNode* plan_node = nullptr);
+                    const PhysicalPlanNode* plan_node = nullptr,
+                    size_t max_batch_rows = 0);
 
   ~PhysicalIndexScan() override;
 
@@ -225,6 +226,7 @@ class PhysicalIndexScan final : public PhysicalSource {
     std::optional<ResolvedRangeBound> range_low;
     std::optional<ResolvedRangeBound> range_high;
     bool is_point_lookup = false;
+    bool exclude_range_col_nulls = false;
   };
 
   // Resets scan cursor state and installs pre-evaluated `ranges` for a fresh
@@ -286,6 +288,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
   bool covering_slots_valid_ = true;
+  size_t max_batch_rows_ = 0;
 };
 
 // Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row

@@ -81,6 +81,11 @@ struct IndexScanRange {
   std::optional<IndexKeyBound> range_low;
   std::optional<IndexKeyBound> range_high;
   bool is_point_lookup = false;
+  // When true, excludes SQL NULLs on the range column `key_cols[eq_prefix.size()]`
+  // at the RocksDB storage boundary (`ASC`: `[base, base+'\x01')`; `DESC`:
+  // `[base+'\xFF', PrefixUpperBound(base))`; unique: skips `0x00` NULL
+  // partition). Used by `Index-Only MIN/MAX` single-seek scans.
+  bool exclude_range_col_nulls = false;
 
   IndexScanRange() = default;
   IndexScanRange(const IndexScanRange&) = delete;
@@ -101,6 +106,7 @@ struct IndexScanRange {
       copy.range_high = range_high->Clone();
     }
     copy.is_point_lookup = is_point_lookup;
+    copy.exclude_range_col_nulls = exclude_range_col_nulls;
     return copy;
   }
 };
@@ -162,7 +168,8 @@ struct IndexScanSpec {
     }
     const IndexScanRange& r = ranges[0];
     return !r.is_point_lookup && r.eq_prefix_exprs.empty() &&
-           !r.range_low.has_value() && !r.range_high.has_value();
+           !r.range_low.has_value() && !r.range_high.has_value() &&
+           !r.exclude_range_col_nulls;
   }
 
   [[nodiscard]] IndexScanSpec Clone() const {
