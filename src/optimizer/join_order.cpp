@@ -386,6 +386,15 @@ struct DpPlanEntry {
   // plus bitmask of all interesting orders (`0 .. K-1`) satisfied by `props`.
   PhysicalProperties props;
   uint32_t satisfied_order_mask = 0;
+
+  // Base scan leaves reachable from this subplan's output strictly through
+  // RF-propagating `HASH_JOIN` pipelines (matching `TraceProbeColumnToScan` in
+  // `physical_optimizer.cpp`), mapped to their remaining reducible scan cost.
+  // Cleared to empty on `MERGE_JOIN`, `INLJ`, `NESTED_LOOP`, and `FULL` joins.
+  std::unordered_map<size_t, double> rf_traceable_leaves;
+  // Expected Runtime Filter pruning savings credited on this `HASH_JOIN` so
+  // Stage 3 (`SelectIndexesInPlan`) honors `PREFER_HASH_WITH_RF`.
+  double rf_expected_savings = 0.0;
 };
 
 // =============================================================================
@@ -552,6 +561,188 @@ OrderSpec BuildOrderSpecFromKeyExprs(
 }
 
 // =============================================================================
+// Expected Runtime Filter Pruning Benefit (`TraceProbeColumnToScan`-Aligned)
+// =============================================================================
+
+constexpr double kRfSavingsWeight = 0.5;
+constexpr double kRfMinSelectivity = 0.05;
+constexpr double kRfMaxBeneficialSelectivity = 0.85;
+// Minimum probe-side cardinality before crediting Runtime Filter Bloom/MinMax
+// pruning (avoids overriding OLTP point-lookup `INLJ` plans on tiny probes).
+constexpr double kRfMinProbeRows = 256.0;
+
+struct RfBenefitResult {
+  double savings = 0.0;
+  size_t target_leaf = 0;
+  double rf_sel = 1.0;
+  bool active = false;
+};
+
+double EstimateExprDistinctCount(const BoundExpr* expr, double side_rows,
+                                 const LogicalColumnStatMap& stats) noexcept {
+  const double clamped_rows = std::max(1.0, side_rows);
+  if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
+    const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
+    const auto it = stats.find(cref.binding);
+    if (it != stats.end() && it->second.col_stats.has_value() &&
+        it->second.col_stats->ndv > 0) {
+      return std::min(clamped_rows,
+                      static_cast<double>(it->second.col_stats->ndv));
+    }
+  }
+  return clamped_rows;
+}
+
+// Estimates expected Runtime Filter Bloom/MinMax pruning benefit for one
+// `HashJoin` orientation (`build_entry` -> `probe_entry`), strictly matching:
+//   - `physical_optimizer.cpp:3994-4015` (`INNER`, `SEMI` right-build, and
+//     Build-outer `LEFT`; direct non-volatile same-type `BoundColumnRefExpr`
+//     probe key; non-null-safe `BinaryOp::EQ`);
+//   - `runtime_filter.cpp:428-436` (`work_mem_bytes`-aware Bloom saturation
+//     gate: `max_bloom_bits = min(2 MiB, max(64 KiB, work_mem / 4)) * 8`,
+//     active only when `build_rows <= max_bloom_bits / 2`);
+//   - `TraceProbeColumnToScan` (`probe_entry.rf_traceable_leaves`), scoping
+//     savings strictly to the targeted probe leaf's remaining scan cost plus
+//     hash-probe CPU cost.
+RfBenefitResult EstimateRuntimeFilterBenefit(
+    JoinType join_type, bool left_is_build, bool spilled,
+    const DpPlanEntry& build_entry, const DpPlanEntry& probe_entry,
+    const std::vector<std::unique_ptr<BoundExpr>>& cond_exprs,
+    const JoinHypergraph& hg, const LogicalColumnStatMap& combined_stats,
+    const OptimizerContext& ctx) {
+  RfBenefitResult best;
+  if (!ctx.config.toggles.enable_runtime_filter ||
+      !ctx.config.toggles.enable_hashjoin || spilled) {
+    return best;
+  }
+
+  // Strictly eligible physical HashJoin types:
+  //   - `INNER` (either orientation)
+  //   - `SEMI` (right = Build, left = Probe: `!left_is_build`)
+  //   - Build-outer `LEFT` (`left_is_build`: filtering Probe-side right rows
+  //     is sound; filtering Probe-side left rows in physical `RIGHT` is NOT!)
+  const bool eligible_join =
+      (join_type == JoinType::INNER) ||
+      (join_type == JoinType::SEMI && !left_is_build) ||
+      (join_type == JoinType::LEFT && left_is_build);
+  if (!eligible_join || probe_entry.rf_traceable_leaves.empty() ||
+      build_entry.est.rows <= 0.0 ||
+      probe_entry.est.rows < kRfMinProbeRows) {
+    return best;
+  }
+
+  // Bloom non-saturation gate matching `src/execution/runtime_filter.cpp:428`.
+  const size_t max_bloom_bytes = std::min<size_t>(
+      2ULL * 1024ULL * 1024ULL,
+      std::max<size_t>(64ULL * 1024ULL,
+                       static_cast<size_t>(ctx.config.work_mem_bytes / 4ULL)));
+  const double max_bloom_bits = static_cast<double>(max_bloom_bytes) * 8.0;
+  if (build_entry.est.rows > max_bloom_bits / 2.0) {
+    return best;
+  }
+
+  auto side_mask_of = [&](const BoundExpr* e, NodeSet* out_m) -> bool {
+    std::unordered_set<ColumnBinding> refs;
+    CollectReferencedBindings(e, &refs);
+    if (refs.empty()) {
+      return false;
+    }
+    NodeSet acc = 0;
+    for (const ColumnBinding& b : refs) {
+      const auto it = hg.binding_to_leaf.find(b);
+      if (it == hg.binding_to_leaf.end()) {
+        return false;
+      }
+      acc |= SingleBit(it->second);
+    }
+    *out_m = acc;
+    return acc != 0;
+  };
+
+  for (const auto& pred : cond_exprs) {
+    if (pred == nullptr || pred->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*pred);
+    if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
+        bin.right == nullptr) {
+      continue;
+    }
+    if (bin.left->return_type.id == TypeId::SQL_NULL ||
+        bin.left->return_type.id == TypeId::INVALID ||
+        bin.left->return_type != bin.right->return_type) {
+      continue;
+    }
+    if (ExprHasVolatileOrSubquery(bin.left.get()) ||
+        ExprHasVolatileOrSubquery(bin.right.get())) {
+      continue;
+    }
+
+    NodeSet lm = 0;
+    NodeSet rm = 0;
+    if (!side_mask_of(bin.left.get(), &lm) ||
+        !side_mask_of(bin.right.get(), &rm)) {
+      continue;
+    }
+
+    const BoundExpr* build_expr = nullptr;
+    const BoundExpr* probe_expr = nullptr;
+    if (IsSubset(lm, build_entry.visible_leaves) &&
+        IsSubset(rm, probe_entry.visible_leaves)) {
+      build_expr = bin.left.get();
+      probe_expr = bin.right.get();
+    } else if (IsSubset(rm, build_entry.visible_leaves) &&
+               IsSubset(lm, probe_entry.visible_leaves)) {
+      build_expr = bin.right.get();
+      probe_expr = bin.left.get();
+    } else {
+      continue;
+    }
+
+    // `AttachRuntimeFiltersRec` requires a direct `BoundColumnRefExpr` on the
+    // probe side tracing cleanly to an RF-eligible base scan leaf.
+    if (probe_expr->kind != BoundExprKind::COLUMN_REF) {
+      continue;
+    }
+    const auto& p_col = static_cast<const BoundColumnRefExpr&>(*probe_expr);
+    const auto leaf_it = hg.binding_to_leaf.find(p_col.binding);
+    if (leaf_it == hg.binding_to_leaf.end()) {
+      continue;
+    }
+    const size_t target_lid = leaf_it->second;
+    const auto trace_it = probe_entry.rf_traceable_leaves.find(target_lid);
+    if (trace_it == probe_entry.rf_traceable_leaves.end() ||
+        trace_it->second <= 0.0) {
+      continue;
+    }
+
+    const double build_ndv = EstimateExprDistinctCount(
+        build_expr, build_entry.est.rows, combined_stats);
+    const double probe_ndv = EstimateExprDistinctCount(
+        probe_expr, probe_entry.est.rows, combined_stats);
+    const double rf_sel = std::clamp(
+        build_ndv / std::max(1.0, probe_ndv), kRfMinSelectivity, 1.0);
+    if (rf_sel >= kRfMaxBeneficialSelectivity) {
+      continue;
+    }
+
+    const double reducible_cost =
+        trace_it->second +
+        probe_entry.est.rows * ctx.config.cost.hash_probe_row_cost;
+    const double cand_savings =
+        reducible_cost * (1.0 - rf_sel) * kRfSavingsWeight;
+    if (cand_savings > best.savings) {
+      best.savings = cand_savings;
+      best.target_leaf = target_lid;
+      best.rf_sel = rf_sel;
+      best.active = true;
+    }
+  }
+
+  return best;
+}
+
+// =============================================================================
 // Component Solver: Property-Aware Pareto DPhyp + GOO & Linearized DP Fallback
 // =============================================================================
 
@@ -709,6 +900,9 @@ struct HypergraphDpSolver {
       base_e.props = DeriveExistingLeafProperties(leaf.node.get());
       base_e.satisfied_order_mask =
           order_cat.ComputeSatisfiedMask(base_e.props, /*use_region_ec=*/true);
+      if (leaf.rf_eligible && leaf.base_scan_cost > 0.0) {
+        base_e.rf_traceable_leaves[i] = leaf.base_scan_cost;
+      }
       InsertParetoPlan(std::move(base_e));
 
       // 2. Order-providing / selective `IndexScan` candidates for `LogicalGet`
@@ -807,6 +1001,9 @@ struct HypergraphDpSolver {
           idx_e.parallel_eligible = false;  // IndexScan is single-threaded.
           idx_e.props = std::move(cand_props);
           idx_e.satisfied_order_mask = sat_mask;
+          if (leaf.rf_eligible && cand_est.cost > 0.0) {
+            idx_e.rf_traceable_leaves[i] = cand_est.cost;
+          }
           InsertParetoPlan(std::move(idx_e));
         }
       }
@@ -861,6 +1058,15 @@ struct HypergraphDpSolver {
                            &merge_left_keys, &merge_right_keys);
     }
 
+    // Retain cloned conjuncts for Runtime Filter analysis before combining
+    // `cond_exprs` into `combined_cond`.
+    std::vector<std::unique_ptr<BoundExpr>> rf_cond_exprs;
+    if (any_equi && ctx.config.toggles.enable_runtime_filter &&
+        split.join_type != JoinType::CROSS &&
+        split.join_type != JoinType::FULL) {
+      rf_cond_exprs = CloneExprList(cond_exprs);
+    }
+
     auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
     const LogicalColumnStatMap combined_stats =
         CollectVisibleStats(hg, left_vis | right_vis);
@@ -890,7 +1096,7 @@ struct HypergraphDpSolver {
     };
 
     // -------------------------------------------------------------------------
-    // 1. HashJoin (on cheapest inputs `l_best_idx`, `r_best_idx`)
+    // 1. HashJoin (+ Expected Runtime Filter Pruning Benefit)
     // -------------------------------------------------------------------------
     if (any_equi && split.join_type != JoinType::CROSS) {
       const DpPlanEntry& l_best = pool[l_best_idx];
@@ -907,31 +1113,98 @@ struct HypergraphDpSolver {
       join_ctx.right_parallel_eligible =
           !unsafe_cond && r_best.parallel_eligible;
 
-      bool left_is_build = true;
-      bool spilled = false;
-      std::optional<bool> forced_build;
+      // Test eligible build orientations so RF pruning benefit can guide
+      // Build/Probe selection (e.g. picking a selective dimension as Build to
+      // Bloom-prune a large fact scan on Probe).
+      std::vector<std::optional<bool>> orient_candidates;
       if (split.join_type == JoinType::SEMI ||
           split.join_type == JoinType::ANTI) {
-        forced_build = false;
+        orient_candidates.push_back(false);  // Right is always Build.
+      } else if (split.join_type == JoinType::INNER ||
+                 split.join_type == JoinType::LEFT) {
+        orient_candidates.push_back(true);
+        orient_candidates.push_back(false);
+      } else {
+        orient_candidates.push_back(std::nullopt);
       }
 
-      CostEstimate hj_est = CostModel::EstimateHashJoinStepCost(
-          split.join_type, l_best.est, r_best.est, out_rows, ctx.config.cost,
-          &join_ctx, forced_build, &left_is_build, &spilled);
-      if (!ctx.config.toggles.enable_hashjoin) {
-        hj_est.cost += ctx.config.cost.disable_cost;
-        hj_est.startup_cost += ctx.config.cost.disable_cost;
+      CostEstimate best_hj_est{};
+      best_hj_est.cost = std::numeric_limits<double>::infinity();
+      bool best_left_is_build = true;
+      bool best_spilled = false;
+      RfBenefitResult best_rf{};
+
+      for (const std::optional<bool>& forced_build : orient_candidates) {
+        bool left_is_build = true;
+        bool spilled = false;
+        CostEstimate hj_est = CostModel::EstimateHashJoinStepCost(
+            split.join_type, l_best.est, r_best.est, out_rows, ctx.config.cost,
+            &join_ctx, forced_build, &left_is_build, &spilled);
+
+        const DpPlanEntry& build_e = left_is_build ? l_best : r_best;
+        const DpPlanEntry& probe_e = left_is_build ? r_best : l_best;
+        RfBenefitResult rf = EstimateRuntimeFilterBenefit(
+            split.join_type, left_is_build, spilled, build_e, probe_e,
+            rf_cond_exprs, hg, combined_stats, ctx);
+
+        double applied_savings = 0.0;
+        if (rf.active && rf.savings > 0.0) {
+          const double min_cost = build_e.est.cost + 0.01;
+          const double max_deductible = std::max(0.0, hj_est.cost - min_cost);
+          applied_savings = std::min(rf.savings, max_deductible);
+          hj_est.cost -= applied_savings;
+          rf.savings = applied_savings;
+        }
+
+        if (!ctx.config.toggles.enable_hashjoin) {
+          hj_est.cost += ctx.config.cost.disable_cost;
+          hj_est.startup_cost += ctx.config.cost.disable_cost;
+        }
+
+        if (hj_est.cost < best_hj_est.cost) {
+          best_hj_est = hj_est;
+          best_left_is_build = left_is_build;
+          best_spilled = spilled;
+          best_rf = rf;
+        }
       }
 
-      DpPlanEntry hj = make_base_entry(l_best_idx, r_best_idx,
-                                       DpJoinAlgo::HASH_JOIN);
-      hj.est = hj_est;
+      DpPlanEntry hj =
+          make_base_entry(l_best_idx, r_best_idx, DpJoinAlgo::HASH_JOIN);
+      hj.est = best_hj_est;
+      hj.rf_expected_savings = best_rf.active ? best_rf.savings : 0.0;
       if (IsInnerOrCrossJoin(split.join_type)) {
-        hj.flip_children = !left_is_build;
+        hj.flip_children = !best_left_is_build;
       }
-      const bool probe_par =
-          left_is_build ? r_best.parallel_eligible : l_best.parallel_eligible;
-      hj.parallel_eligible = !unsafe_cond && !spilled && probe_par;
+      const bool probe_par = best_left_is_build ? r_best.parallel_eligible
+                                                : l_best.parallel_eligible;
+      hj.parallel_eligible = !unsafe_cond && !best_spilled && probe_par;
+
+      // Propagate `rf_traceable_leaves` strictly matching
+      // `TraceProbeColumnToScan` (`physical_optimizer.cpp:3957-3978`):
+      //   - `INNER`: both sides propagate
+      //   - `LEFT` / `SEMI` / `ANTI`: ONLY preserved left side propagates
+      //   - `FULL`: cleared (empty)
+      if (split.join_type == JoinType::INNER) {
+        hj.rf_traceable_leaves = l_best.rf_traceable_leaves;
+        for (const auto& [lid, cost] : r_best.rf_traceable_leaves) {
+          hj.rf_traceable_leaves[lid] = cost;
+        }
+      } else if (split.join_type == JoinType::LEFT ||
+                 split.join_type == JoinType::SEMI ||
+                 split.join_type == JoinType::ANTI) {
+        hj.rf_traceable_leaves = l_best.rf_traceable_leaves;
+      }
+      // Discount the targeted leaf's remaining scan cost proportionally so
+      // stacked runtime filters on the same base table model diminishing
+      // returns rather than double-counting 100% scan savings.
+      if (best_rf.active) {
+        if (auto it = hj.rf_traceable_leaves.find(best_rf.target_leaf);
+            it != hj.rf_traceable_leaves.end()) {
+          it->second *= best_rf.rf_sel;
+        }
+      }
+
       // HashJoin destroys input ordering (`satisfied_order_mask = 0`).
       InsertParetoPlan(std::move(hj));
     }
@@ -1685,7 +1958,8 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
   }
 
   // Emit Stage 3 alignment hint when DPhyp chose `MergeJoin` or `INLJ`
-  // specifically to satisfy a downstream ordering requirement.
+  // specifically to satisfy a downstream ordering requirement, or chose
+  // `HashJoin` with expected Runtime Filter pruning savings over `INLJ`.
   if (parent_uses_my_order) {
     if (e.algo == DpJoinAlgo::MERGE_JOIN) {
       join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_MERGE;
@@ -1693,6 +1967,9 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalPlanFromDp(
       join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_INLJ;
       join_node->order_hint_credit = inherited_sort_credit;
     }
+  } else if (e.algo == DpJoinAlgo::HASH_JOIN && e.rf_expected_savings > 0.0) {
+    join_node->order_hint = LogicalJoin::JoinOrderHint::PREFER_HASH_WITH_RF;
+    join_node->order_hint_credit = e.rf_expected_savings;
   }
 
   return join_node;
