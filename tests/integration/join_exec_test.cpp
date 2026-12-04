@@ -645,9 +645,12 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     EXPECT_EQ(nested_right_outer.value().rows[1][0].GetInt4(), 43);
     EXPECT_EQ(nested_right_outer.value().rows[1][1].GetInt4(), 43);
 
+    // Project `e2.tag` so Phase 4.2b's redundant `LEFT JOIN` elimination does
+    // not legally drop `e2` (whose PK `e2.id` would otherwise be unused),
+    // keeping both join branches intact for bushy execution testing.
     auto bushy = RunJoinQuery(
         db.get(),
-        "SELECT rhs.id, e1.tag "
+        "SELECT rhs.id, e1.tag, e2.tag "
         "FROM (lhs RIGHT JOIN rhs ON lhs.k = rhs.k) "
         "JOIN (extra e1 LEFT JOIN extra e2 ON e1.id = e2.id AND e2.id > 100) "
         "  ON rhs.id = e1.id "

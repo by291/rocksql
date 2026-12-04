@@ -6,11 +6,12 @@
 // `LogicalProperties` and catalog constraints (`PK`, `UNIQUE`, `FK`,
 // `NOT NULL`, `CHECK`):
 //
-//   - Top-down demand analysis computes `needed_bindings` (including `CTE_SCAN`
+//   - Top-down demand analysis computes `needed_above` (including `CTE_SCAN`
 //     multi-consumer demand, `LOCK_ROWS` PK bindings, `LogicalDependentJoin`
 //     correlated bindings, `LogicalUpdate`/`LogicalDelete` target & `RETURNING`
 //     bindings, and conservative `BoundSubqueryExpr` protection), plus
-//     `preserve_all` and `parent_requires_positional_order`.
+//     `preserve_all`, `parent_requires_positional_order`, and
+//     `non_substitutable` binding barriers.
 //   - Scoped `CteLogicalPropertiesMap` tracks `CTE_ANCHOR -> CTE_SCAN` and
 //     `RECURSIVE_UNION -> WORK_TABLE_SCAN` producer properties across every
 //     local `LogicalPropertyDeriver` invocation so mutated subtrees never
@@ -25,6 +26,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -42,11 +45,19 @@ namespace rocksql {
 namespace {
 
 using BindingSet = std::unordered_set<ColumnBinding>;
-using CteNeededColsMap =
-    std::unordered_map<uint64_t, std::unordered_set<size_t>>;
+
+// Maps an eliminated parent key binding (`r_bind`) to its replacement child FK
+// column reference (`c_bind`, type, name) for upward expression substitution.
+struct BindingReplacement {
+  ColumnBinding target_binding;
+  LogicalType type;
+  std::string col_name;
+};
+using BindingReplacementMap =
+    std::unordered_map<ColumnBinding, BindingReplacement>;
 
 // -----------------------------------------------------------------------------
-// Shared Expression Safety & Binding Collection Helpers
+// Shared Expression Safety, Substitution & Binding Collection Helpers
 // -----------------------------------------------------------------------------
 
 bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
@@ -66,6 +77,12 @@ bool ExprContainsVolatile(const BoundExpr* expr) noexcept {
            }
            return false;
          });
+}
+
+bool ExprIsPureAndFaultFree(const BoundExpr* expr) noexcept {
+  return expr == nullptr ||
+         (!ExprContainsVolatile(expr) && !ExprContainsSubquery(expr) &&
+          !optimizer_detail::MayRaiseRuntimeError(expr));
 }
 
 // Conservative check: returns true iff `node` or any descendant owns a
@@ -95,6 +112,33 @@ bool SubtreeHasSubqueryExpr(const LogicalPlanNode* node) noexcept {
   return false;
 }
 
+// Applies `replacements` to every `BoundExpr` owned by `node` in place using
+// `optimizer_detail::SubstituteColumnBindings`.
+void ApplyBindingReplacementsToNode(LogicalPlanNode* node,
+                                    const BindingReplacementMap& replacements) {
+  if (node == nullptr || replacements.empty()) {
+    return;
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> ref_holders;
+  ref_holders.reserve(replacements.size());
+  std::unordered_map<ColumnBinding, const BoundExpr*> sub_map;
+  sub_map.reserve(replacements.size());
+
+  for (const auto& [old_b, rep] : replacements) {
+    ref_holders.push_back(std::make_unique<BoundColumnRefExpr>(
+        rep.target_binding, rep.type, rep.col_name));
+    sub_map.emplace(old_b, ref_holders.back().get());
+  }
+
+  ForEachLogicalNodeExprMut(*node, [&](std::unique_ptr<BoundExpr>& expr) {
+    if (expr != nullptr) {
+      expr = optimizer_detail::SubstituteColumnBindings(std::move(expr),
+                                                        sub_map);
+    }
+  });
+}
+
 // Collects all `LogicalCteScan` consumer column positions needed for
 // `target_cte_id` inside `node`. If any consumer sits inside a subtree with a
 // surviving `BoundSubqueryExpr`, marks ALL producer positions as needed.
@@ -119,8 +163,6 @@ void CollectCteConsumerNeededPositions(const LogicalPlanNode* node,
     return;
   }
 
-  // Gather local expression references for this operator so children see full
-  // ancestor demand.
   BindingSet child_needed = needed_above;
   ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
     CollectReferencedBindings(&expr, &child_needed);
@@ -164,6 +206,654 @@ void CollectCteConsumerNeededPositions(const LogicalPlanNode* node,
     CollectCteConsumerNeededPositions(ch.get(), target_cte_id, child_needed,
                                       child_preserve, out_cols);
   }
+}
+
+// -----------------------------------------------------------------------------
+// Rewrite 1: Redundant `LEFT` & Symmetric `RIGHT JOIN` Elimination
+// -----------------------------------------------------------------------------
+//
+// Returns true iff `agg_expr` cannot overflow or raise a runtime error during
+// accumulation/finalization (`min`, `max`, `bool_and`, `bool_or`, `any_value`).
+// `SUM`, `AVG`, `COUNT`, `STRING_AGG`, and `ARRAY_AGG` are excluded because
+// they may throw `22003 NUMERIC_OUT_OF_RANGE` or allocate unboundedly.
+bool AggExprIsNonOverflowingAndPure(const BoundAggExpr* agg) noexcept {
+  if (agg == nullptr || agg->func == nullptr) {
+    return false;
+  }
+
+  const std::string_view name = agg->func->name;
+  const bool safe_fn = (name == "min" || name == "max" ||
+                        name == "bool_and" || name == "bool_or" ||
+                        name == "any_value");
+  if (!safe_fn) {
+    return false;
+  }
+
+  if (!ExprIsPureAndFaultFree(agg->filter_expr.get())) {
+    return false;
+  }
+  for (const auto& arg : agg->args) {
+    if (!ExprIsPureAndFaultFree(arg.get())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff dropping `node` (the nullable side of a `LEFT`/`RIGHT`
+// join) cannot suppress any runtime error (`22012`, `22003`, `21000`, invalid
+// cast) or alter `VOLATILE` side-effect invocation counts (`nextval()`).
+bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::GET:
+    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::SUBQUERY:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::JOIN:
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
+      break;
+
+    case LogicalPlanKind::AGGREGATE: {
+      const auto& agg = static_cast<const LogicalAggregate&>(*node);
+      for (const auto& gb : agg.group_by) {
+        if (!ExprIsPureAndFaultFree(gb.get())) {
+          return false;
+        }
+      }
+      for (const auto& a : agg.aggregates) {
+        if (!AggExprIsNonOverflowingAndPure(a.get())) {
+          return false;
+        }
+      }
+      for (const auto& ch : agg.children) {
+        if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::TABLE_FUNC:
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::DEPENDENT_JOIN:
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::LOCK_ROWS:
+    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE:
+      return false;
+  }
+
+  bool ok = true;
+  ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
+    if (ok && !ExprIsPureAndFaultFree(&expr)) {
+      ok = false;
+    }
+  });
+  if (!ok) {
+    return false;
+  }
+
+  for (const auto& ch : node->children) {
+    if (!SubtreeIsPureAndFaultFreeForJoinElim(ch.get())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<LogicalPlanNode> TryEliminateOuterJoin(
+    std::unique_ptr<LogicalPlanNode> node, const BindingSet& needed_above,
+    bool preserve_all, bool parent_requires_positional_order,
+    const OptimizerContext& ctx, const CteLogicalPropertiesMap& cte_props) {
+  if (node == nullptr || node->kind != LogicalPlanKind::JOIN || preserve_all ||
+      parent_requires_positional_order) {
+    return node;
+  }
+
+  auto& join = static_cast<LogicalJoin&>(*node);
+  if (join.children.size() < 2 || join.children[0] == nullptr ||
+      join.children[1] == nullptr) {
+    return node;
+  }
+  if (join.join_type != JoinType::LEFT && join.join_type != JoinType::RIGHT) {
+    return node;
+  }
+
+  const size_t preserved_idx = (join.join_type == JoinType::LEFT) ? 0 : 1;
+  const size_t nullable_idx = 1 - preserved_idx;
+  const LogicalPlanNode* preserved = join.children[preserved_idx].get();
+  const LogicalPlanNode* nullable = join.children[nullable_idx].get();
+
+  // Precondition 1: Zero nullable-side bindings referenced above `join`.
+  for (const ColumnBinding& nb : nullable->bindings) {
+    if (needed_above.contains(nb)) {
+      return node;
+    }
+  }
+
+  // Precondition 2: Join condition and nullable subtree are completely pure,
+  // non-volatile, subquery-free, and fault-free.
+  if (!ExprIsPureAndFaultFree(join.condition.get()) ||
+      !SubtreeIsPureAndFaultFreeForJoinElim(nullable)) {
+    return node;
+  }
+
+  // Precondition 3: Nullable side matches AT MOST ONE row per preserved row
+  // (`max_one_row` OR equi-join on a `UniqueKey` — including PG `NULLS
+  // DISTINCT` unique keys under SQL `=`, since NULL never matches under `=`).
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+  const LogicalProperties& n_props = deriver.Derive(*nullable);
+
+  if (n_props.max_one_row) {
+    return std::move(join.children[preserved_idx]);
+  }
+
+  const BindingSet p_bindings(preserved->bindings.begin(),
+                              preserved->bindings.end());
+  const BindingSet n_bindings(nullable->bindings.begin(),
+                              nullable->bindings.end());
+
+  std::vector<const BoundExpr*> conjuncts;
+  CollectAndConjunctViews(join.condition.get(), &conjuncts);
+
+  BindingSet matched_eq_n_cols;
+  BindingSet matched_indf_n_cols;
+
+  auto expr_is_p_only_or_const = [&](const BoundExpr* e) -> bool {
+    if (e == nullptr || !ExprIsPureAndFaultFree(e)) {
+      return false;
+    }
+    BindingSet refs;
+    CollectReferencedBindings(e, &refs);
+    for (const ColumnBinding& r : refs) {
+      if (n_bindings.contains(r) || !p_bindings.contains(r)) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  for (const BoundExpr* conj : conjuncts) {
+    if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*conj);
+    if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
+      continue;
+    }
+
+    auto try_extract = [&](const BoundExpr* n_side,
+                           const BoundExpr* p_side) -> bool {
+      if (n_side == nullptr || n_side->kind != BoundExprKind::COLUMN_REF) {
+        return false;
+      }
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*n_side);
+      if (!n_bindings.contains(ref.binding) ||
+          !expr_is_p_only_or_const(p_side)) {
+        return false;
+      }
+      if (bin.op == BinaryOp::EQ) {
+        matched_eq_n_cols.insert(ref.binding);
+      }
+      matched_indf_n_cols.insert(ref.binding);
+      return true;
+    };
+
+    if (!try_extract(bin.left.get(), bin.right.get())) {
+      (void)try_extract(bin.right.get(), bin.left.get());
+    }
+  }
+
+  if (n_props.HasUniqueKeySubsetOf(matched_eq_n_cols,
+                                   /*require_strict=*/false) ||
+      n_props.HasUniqueKeySubsetOf(matched_indf_n_cols,
+                                   /*require_strict=*/true)) {
+    return std::move(join.children[preserved_idx]);
+  }
+
+  return node;
+}
+
+// -----------------------------------------------------------------------------
+// Rewrite 2: Redundant `INNER JOIN` Elimination (`FK + NOT NULL`)
+// -----------------------------------------------------------------------------
+
+struct UnfilteredParentScan {
+  const TableCatalogEntry* table = nullptr;
+  // Maps output `ColumnBinding` of `R` -> parent `ColumnDef::col_id`, strictly
+  // for direct `BoundColumnRefExpr` passthrough columns (no casts/expressions).
+  std::unordered_map<ColumnBinding, uint32_t> binding_to_col_id;
+};
+
+// Verifies that `node` is an unfiltered, pure, fault-free base-table scan
+// (`LogicalGet`, optionally wrapped only by passthrough `LogicalSubquery` /
+// `LogicalProjection` whose expressions are ALL pure & fault-free).
+std::optional<UnfilteredParentScan> TraceUnfilteredParentBaseScan(
+    const LogicalPlanNode* node) {
+  if (node == nullptr) {
+    return std::nullopt;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::GET: {
+      const auto& get = static_cast<const LogicalGet&>(*node);
+      if (get.table == nullptr) {
+        return std::nullopt;
+      }
+      UnfilteredParentScan out;
+      out.table = get.table.get();
+      for (size_t i = 0; i < get.bindings.size() &&
+                         i < get.projected_col_indices.size();
+           ++i) {
+        const uint32_t col_idx = get.projected_col_indices[i];
+        if (col_idx < get.table->columns.size()) {
+          out.binding_to_col_id.emplace(get.bindings[i],
+                                        get.table->columns[col_idx].col_id);
+        }
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return std::nullopt;
+      }
+      auto inner = TraceUnfilteredParentBaseScan(node->children[0].get());
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+      const auto& inner_b = node->children[0]->bindings;
+      if (node->bindings.size() != inner_b.size()) {
+        return std::nullopt;
+      }
+
+      UnfilteredParentScan out;
+      out.table = inner->table;
+      for (size_t i = 0; i < node->bindings.size(); ++i) {
+        if (const auto it = inner->binding_to_col_id.find(inner_b[i]);
+            it != inner->binding_to_col_id.end()) {
+          out.binding_to_col_id.emplace(node->bindings[i], it->second);
+        }
+      }
+      return out;
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(*node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
+        return std::nullopt;
+      }
+      // Every expression in the wrapper projection — including currently
+      // unreferenced columns (since Stage 2 precedes Stage 4 `ColumnPruner`)
+      // — MUST be pure, non-volatile, subquery-free, and fault-free.
+      for (const auto& e : proj.expressions) {
+        if (!ExprIsPureAndFaultFree(e.get())) {
+          return std::nullopt;
+        }
+      }
+      auto inner = TraceUnfilteredParentBaseScan(proj.children[0].get());
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+
+      UnfilteredParentScan out;
+      out.table = inner->table;
+      for (size_t i = 0;
+           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+        const BoundExpr* e = proj.expressions[i].get();
+        if (e != nullptr && e->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(*e);
+          if (const auto it = inner->binding_to_col_id.find(ref.binding);
+              it != inner->binding_to_col_id.end()) {
+            out.binding_to_col_id.emplace(proj.bindings[i], it->second);
+          }
+        }
+      }
+      return out;
+    }
+
+    default:
+      return std::nullopt;
+  }
+}
+
+struct BaseColumnOrigin {
+  const TableCatalogEntry* table = nullptr;
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  uint32_t col_id = 0;
+};
+
+// Traces an output `ColumnBinding` on `node` directly through
+// `BoundColumnRefExpr` passthroughs to its originating base `LogicalGet` and
+// persistent `ColumnDef::col_id`.
+std::optional<BaseColumnOrigin> TraceBaseColumnOrigin(
+    const LogicalPlanNode* node, ColumnBinding target) {
+  if (node == nullptr || !target.IsValid()) {
+    return std::nullopt;
+  }
+
+  switch (node->kind) {
+    case LogicalPlanKind::GET: {
+      const auto& get = static_cast<const LogicalGet&>(*node);
+      if (get.table == nullptr || target.table_index != get.table_index) {
+        return std::nullopt;
+      }
+      if (target.column_index >= get.table->columns.size()) {
+        return std::nullopt;
+      }
+      return BaseColumnOrigin{
+          get.table.get(), get.table_index,
+          get.table->columns[target.column_index].col_id};
+    }
+
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::LOCK_ROWS:
+      return !node->children.empty()
+                 ? TraceBaseColumnOrigin(node->children[0].get(), target)
+                 : std::nullopt;
+
+    case LogicalPlanKind::SUBQUERY: {
+      if (node->children.empty() || node->children[0] == nullptr) {
+        return std::nullopt;
+      }
+      const auto& inner_b = node->children[0]->bindings;
+      for (size_t i = 0; i < node->bindings.size() && i < inner_b.size(); ++i) {
+        if (node->bindings[i] == target) {
+          return TraceBaseColumnOrigin(node->children[0].get(), inner_b[i]);
+        }
+      }
+      return std::nullopt;
+    }
+
+    case LogicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const LogicalProjection&>(*node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
+        return std::nullopt;
+      }
+      for (size_t i = 0;
+           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+        if (proj.bindings[i] == target) {
+          const BoundExpr* e = proj.expressions[i].get();
+          if (e != nullptr && e->kind == BoundExprKind::COLUMN_REF) {
+            return TraceBaseColumnOrigin(
+                proj.children[0].get(),
+                static_cast<const BoundColumnRefExpr&>(*e).binding);
+          }
+          return std::nullopt;
+        }
+      }
+      return std::nullopt;
+    }
+
+    case LogicalPlanKind::JOIN: {
+      const auto& j = static_cast<const LogicalJoin&>(*node);
+      if (j.children.size() < 2) {
+        return std::nullopt;
+      }
+      if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
+        if (auto l = TraceBaseColumnOrigin(j.children[0].get(), target);
+            l.has_value()) {
+          return l;
+        }
+        return TraceBaseColumnOrigin(j.children[1].get(), target);
+      }
+      if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
+          j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
+          j.join_type == JoinType::SINGLE) {
+        return TraceBaseColumnOrigin(j.children[0].get(), target);
+      }
+      if (j.join_type == JoinType::RIGHT) {
+        return TraceBaseColumnOrigin(j.children[1].get(), target);
+      }
+      return std::nullopt;
+    }
+
+    case LogicalPlanKind::CTE_ANCHOR:
+      return (node->children.size() >= 2)
+                 ? TraceBaseColumnOrigin(node->children[1].get(), target)
+                 : std::nullopt;
+
+    default:
+      return std::nullopt;
+  }
+}
+
+std::unique_ptr<LogicalPlanNode> TryEliminateFkInnerJoin(
+    std::unique_ptr<LogicalPlanNode> node, const BindingSet& needed_above,
+    const BindingSet& non_substitutable, bool block_all_substitutions,
+    bool preserve_all, bool parent_requires_positional_order,
+    const OptimizerContext& ctx, const CteLogicalPropertiesMap& cte_props,
+    BindingReplacementMap* out_subs) {
+  if (node == nullptr || node->kind != LogicalPlanKind::JOIN || preserve_all ||
+      parent_requires_positional_order) {
+    return node;
+  }
+
+  auto& join = static_cast<LogicalJoin&>(*node);
+  if (join.join_type != JoinType::INNER || join.children.size() < 2 ||
+      join.children[0] == nullptr || join.children[1] == nullptr ||
+      join.condition == nullptr) {
+    return node;
+  }
+
+  std::vector<const BoundExpr*> conjuncts;
+  CollectAndConjunctViews(join.condition.get(), &conjuncts);
+  if (conjuncts.empty()) {
+    return node;
+  }
+
+  LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
+
+  // Try both orientations: `(child=left, parent=right)` and
+  // `(child=right, parent=left)`.
+  for (size_t parent_idx = 1; parent_idx < 2 || parent_idx == 0;
+       parent_idx = (parent_idx == 1) ? 0 : 2) {
+    const size_t child_idx = 1 - parent_idx;
+    const LogicalPlanNode* child_side = join.children[child_idx].get();
+    const LogicalPlanNode* parent_side = join.children[parent_idx].get();
+
+    // 1. Parent side `R` MUST be an unfiltered, pure, fault-free base scan
+    //    whose `min_compatible_read_ts` is visible to `ctx.snapshot_read_ts`.
+    auto parent_scan = TraceUnfilteredParentBaseScan(parent_side);
+    if (!parent_scan.has_value() || parent_scan->table == nullptr ||
+        parent_scan->table->min_compatible_read_ts > ctx.snapshot_read_ts) {
+      continue;
+    }
+
+    const BindingSet c_bindings(child_side->bindings.begin(),
+                                child_side->bindings.end());
+    const BindingSet r_bindings(parent_side->bindings.begin(),
+                                parent_side->bindings.end());
+
+    // 2. Every single conjunct in `J.condition` MUST be a direct
+    //    `BoundColumnRefExpr` strict `=` equality between `C` and `R` with
+    //    exact identical `LogicalType` (zero casts, zero residual filters).
+    struct EquiPair {
+      ColumnBinding c_bind;
+      ColumnBinding r_bind;
+      LogicalType type;
+      std::string c_name;
+      uint32_t r_col_id = 0;
+      BaseColumnOrigin c_origin;
+    };
+
+    std::vector<EquiPair> pairs;
+    pairs.reserve(conjuncts.size());
+    bool all_exact_fk_eq = true;
+
+    for (const BoundExpr* conj : conjuncts) {
+      if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
+        all_exact_fk_eq = false;
+        break;
+      }
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*conj);
+      if (bin.op != BinaryOp::EQ || bin.left == nullptr ||
+          bin.right == nullptr ||
+          bin.left->kind != BoundExprKind::COLUMN_REF ||
+          bin.right->kind != BoundExprKind::COLUMN_REF) {
+        all_exact_fk_eq = false;
+        break;
+      }
+
+      const auto& lref = static_cast<const BoundColumnRefExpr&>(*bin.left);
+      const auto& rref = static_cast<const BoundColumnRefExpr&>(*bin.right);
+      if (lref.return_type != rref.return_type) {
+        all_exact_fk_eq = false;
+        break;
+      }
+
+      const BoundColumnRefExpr* c_ref = nullptr;
+      const BoundColumnRefExpr* r_ref = nullptr;
+      if (c_bindings.contains(lref.binding) &&
+          r_bindings.contains(rref.binding)) {
+        c_ref = &lref;
+        r_ref = &rref;
+      } else if (c_bindings.contains(rref.binding) &&
+                 r_bindings.contains(lref.binding)) {
+        c_ref = &rref;
+        r_ref = &lref;
+      } else {
+        all_exact_fk_eq = false;
+        break;
+      }
+
+      const auto r_cid_it = parent_scan->binding_to_col_id.find(r_ref->binding);
+      if (r_cid_it == parent_scan->binding_to_col_id.end()) {
+        all_exact_fk_eq = false;
+        break;
+      }
+
+      auto c_orig = TraceBaseColumnOrigin(child_side, c_ref->binding);
+      if (!c_orig.has_value() || c_orig->table == nullptr) {
+        all_exact_fk_eq = false;
+        break;
+      }
+
+      pairs.push_back(EquiPair{c_ref->binding, r_ref->binding,
+                               c_ref->return_type, c_ref->col_name,
+                               r_cid_it->second, *c_orig});
+    }
+
+    if (!all_exact_fk_eq || pairs.empty()) {
+      continue;
+    }
+
+    // All equi-join child columns MUST come from the same base scan instance
+    // (`(child_table, child_table_index)`).
+    const TableCatalogEntry* child_table = pairs[0].c_origin.table;
+    const uint64_t child_tbl_idx = pairs[0].c_origin.table_index;
+    bool same_child_scan = true;
+    for (const EquiPair& ep : pairs) {
+      if (ep.c_origin.table != child_table ||
+          ep.c_origin.table_index != child_tbl_idx) {
+        same_child_scan = false;
+        break;
+      }
+    }
+    if (!same_child_scan || child_table->foreign_keys.empty()) {
+      continue;
+    }
+
+    // 3. Match against a snapshot-visible validated `ForeignKeyConstraintDef`.
+    const LogicalProperties& c_props = deriver.Derive(*child_side);
+    const LogicalProperties& r_props = deriver.Derive(*parent_side);
+
+    for (const ForeignKeyConstraintDef& fk : child_table->foreign_keys) {
+      if (fk.created_commit_ts > ctx.snapshot_read_ts ||
+          fk.ref_table_id != parent_scan->table->table_id ||
+          fk.col_ids.empty() || fk.col_ids.size() != fk.ref_col_ids.size() ||
+          fk.col_ids.size() != pairs.size()) {
+        continue;
+      }
+
+      // Verify exact 1:1 correspondence between `pairs` and `(fk.col_ids,
+      // fk.ref_col_ids)`, plus `IsNonNull(c_bind)` for every FK column.
+      std::unordered_map<ColumnBinding, const EquiPair*> r_to_pair;
+      BindingSet matched_r_cols;
+      bool fk_matched = true;
+
+      for (size_t k = 0; k < fk.col_ids.size(); ++k) {
+        const EquiPair* hit = nullptr;
+        for (const EquiPair& ep : pairs) {
+          if (ep.c_origin.col_id == fk.col_ids[k] &&
+              ep.r_col_id == fk.ref_col_ids[k]) {
+            hit = &ep;
+            break;
+          }
+        }
+        if (hit == nullptr || !c_props.IsNonNull(hit->c_bind)) {
+          fk_matched = false;
+          break;
+        }
+        r_to_pair.emplace(hit->r_bind, hit);
+        matched_r_cols.insert(hit->r_bind);
+      }
+      if (!fk_matched) {
+        continue;
+      }
+
+      // Defense-in-depth: parent join columns MUST form a unique key of `R`.
+      if (!r_props.HasUniqueKeySubsetOf(matched_r_cols,
+                                        /*require_strict=*/false)) {
+        continue;
+      }
+
+      // 4. Verify every referenced `R` binding is a matched FK key column that
+      //    is safe to substitute (`IsExactFdType`, not blocked by `RETURNING` /
+      //    `DEPENDENT_JOIN` / `BoundSubqueryExpr`).
+      BindingReplacementMap pending_subs;
+      bool refs_ok = true;
+      for (const ColumnBinding& rb : parent_side->bindings) {
+        if (!needed_above.contains(rb)) {
+          continue;
+        }
+        const auto pit = r_to_pair.find(rb);
+        if (pit == r_to_pair.end()) {
+          // Non-key parent column is referenced above -> cannot eliminate.
+          refs_ok = false;
+          break;
+        }
+        if (block_all_substitutions || non_substitutable.contains(rb) ||
+            !IsExactFdType(pit->second->type)) {
+          refs_ok = false;
+          break;
+        }
+        pending_subs.emplace(
+            rb, BindingReplacement{pit->second->c_bind, pit->second->type,
+                                   pit->second->c_name});
+      }
+      if (!refs_ok) {
+        continue;
+      }
+
+      for (auto& [k, v] : pending_subs) {
+        out_subs->emplace(k, std::move(v));
+      }
+      return std::move(join.children[child_idx]);
+    }
+  }
+
+  return node;
 }
 
 // -----------------------------------------------------------------------------
@@ -231,7 +921,6 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
     return node;
   }
 
-  // Sanity check layout: `[group_by..., aggregates...]` matches schema/bindings.
   const size_t g_cnt = agg.group_by.size();
   const size_t a_cnt = agg.aggregates.size();
   if (agg.schema.size() != g_cnt + a_cnt ||
@@ -248,13 +937,11 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
   LogicalPropertyDeriver deriver(ctx.catalog, ctx.snapshot_read_ts, &cte_props);
   const LogicalProperties& child_props = deriver.Derive(*agg.children[0]);
 
-  // Identify direct pure `BoundColumnRefExpr` grouping items.
   std::vector<std::optional<ColumnBinding>> gb_col_bindings(g_cnt);
   for (size_t i = 0; i < g_cnt; ++i) {
     const BoundExpr* e = agg.group_by[i].get();
     if (e != nullptr && e->kind == BoundExprKind::COLUMN_REF &&
-        !ExprContainsVolatile(e) && !ExprContainsSubquery(e) &&
-        !optimizer_detail::MayRaiseRuntimeError(e)) {
+        ExprIsPureAndFaultFree(e)) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*e);
       if (ref.binding.IsValid()) {
         gb_col_bindings[i] = ref.binding;
@@ -262,8 +949,6 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
     }
   }
 
-  // Greedy right-to-left pruning: keep left-most determinant keys (e.g. PK in
-  // `GROUP BY d.id, d.name, d.region`), and never shrink below 1 grouping key.
   std::vector<bool> kept(g_cnt, true);
   size_t kept_count = g_cnt;
 
@@ -301,8 +986,6 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
     return node;
   }
 
-  // Save original positional `(schema, bindings)` if the parent requires exact
-  // positional column alignment.
   const std::vector<ColumnSchema> orig_schema = agg.schema;
   const std::vector<ColumnBinding> orig_bindings = agg.bindings;
 
@@ -320,15 +1003,12 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
   new_agg_schema.reserve(a_cnt + (g_cnt - kept_count));
   new_agg_bindings.reserve(a_cnt + (g_cnt - kept_count));
 
-  // Carry existing aggregates first.
   for (size_t i = 0; i < a_cnt; ++i) {
     new_aggs.push_back(std::move(agg.aggregates[i]));
     new_agg_schema.push_back(std::move(agg.schema[g_cnt + i]));
     new_agg_bindings.push_back(agg.bindings[g_cnt + i]);
   }
 
-  // Partition grouping keys into kept keys, `ANY_VALUE` carriers, and dropped
-  // unreferenced keys.
   for (size_t i = 0; i < g_cnt; ++i) {
     if (kept[i]) {
       new_group_by.push_back(std::move(agg.group_by[i]));
@@ -375,8 +1055,6 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
     return node;
   }
 
-  // Restore exact original positional `(schema, bindings)` layout for
-  // positional parents (`SUBQUERY`, `UNION`, `SET_OP`, `DISTINCT`, root, etc.).
   std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
   proj_exprs.reserve(orig_bindings.size());
   for (size_t i = 0; i < orig_bindings.size(); ++i) {
@@ -394,8 +1072,10 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
 
 std::unique_ptr<LogicalPlanNode> RewriteNode(
     std::unique_ptr<LogicalPlanNode> node, const BindingSet& needed_above,
+    const BindingSet& non_substitutable, bool block_all_substitutions,
     bool preserve_all, bool parent_requires_positional_order,
-    const OptimizerContext& ctx, CteLogicalPropertiesMap* cte_props) {
+    const OptimizerContext& ctx, CteLogicalPropertiesMap* cte_props,
+    BindingReplacementMap* out_subs) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -404,14 +1084,22 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::PROJECTION: {
       auto& proj = static_cast<LogicalProjection&>(*node);
       BindingSet child_needed;
+      bool has_subq = false;
       for (const auto& e : proj.expressions) {
         CollectReferencedBindings(e.get(), &child_needed);
+        if (ExprContainsSubquery(e.get())) {
+          has_subq = true;
+        }
       }
-      const bool child_preserve = SubtreeHasSubqueryExpr(&proj);
+
       if (!proj.children.empty() && proj.children[0] != nullptr) {
+        BindingReplacementMap child_subs;
         proj.children[0] = RewriteNode(
-            std::move(proj.children[0]), child_needed, child_preserve,
-            /*parent_requires_positional_order=*/false, ctx, cte_props);
+            std::move(proj.children[0]), child_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
+            /*parent_requires_positional_order=*/false, ctx, cte_props,
+            &child_subs);
+        ApplyBindingReplacementsToNode(&proj, child_subs);
       }
       return node;
     }
@@ -420,14 +1108,20 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       auto& filt = static_cast<LogicalFilter&>(*node);
       BindingSet child_needed = needed_above;
       CollectReferencedBindings(filt.predicate.get(), &child_needed);
-      const bool child_preserve =
-          preserve_all || ExprContainsSubquery(filt.predicate.get());
+      const bool has_subq = ExprContainsSubquery(filt.predicate.get());
+
       if (!filt.children.empty() && filt.children[0] != nullptr) {
+        BindingReplacementMap child_subs;
         filt.children[0] = RewriteNode(
-            std::move(filt.children[0]), child_needed, child_preserve,
-            parent_requires_positional_order, ctx, cte_props);
+            std::move(filt.children[0]), child_needed, non_substitutable,
+            block_all_substitutions || has_subq, preserve_all || has_subq,
+            parent_requires_positional_order, ctx, cte_props, &child_subs);
+        ApplyBindingReplacementsToNode(&filt, child_subs);
         filt.schema = filt.children[0]->schema;
         filt.bindings = filt.children[0]->bindings;
+        for (auto& [k, v] : child_subs) {
+          out_subs->emplace(k, std::move(v));
+        }
       }
       return node;
     }
@@ -435,15 +1129,26 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT: {
       BindingSet child_needed = needed_above;
+      bool has_subq = false;
       ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
+        if (ExprContainsSubquery(&expr)) {
+          has_subq = true;
+        }
       });
+
       if (!node->children.empty() && node->children[0] != nullptr) {
+        BindingReplacementMap child_subs;
         node->children[0] = RewriteNode(
-            std::move(node->children[0]), child_needed, preserve_all,
-            parent_requires_positional_order, ctx, cte_props);
+            std::move(node->children[0]), child_needed, non_substitutable,
+            block_all_substitutions || has_subq, preserve_all || has_subq,
+            parent_requires_positional_order, ctx, cte_props, &child_subs);
+        ApplyBindingReplacementsToNode(node.get(), child_subs);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
+        for (auto& [k, v] : child_subs) {
+          out_subs->emplace(k, std::move(v));
+        }
       }
       return node;
     }
@@ -451,9 +1156,14 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
       BindingSet child_needed = needed_above;
+      bool has_subq = false;
       ForEachLogicalNodeExpr(win, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
+        if (ExprContainsSubquery(&expr)) {
+          has_subq = true;
+        }
       });
+
       if (!win.children.empty() && win.children[0] != nullptr) {
         const size_t old_child_cols = win.children[0]->bindings.size();
         std::vector<ColumnSchema> win_schemas;
@@ -466,9 +1176,13 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
                               win.bindings.end());
         }
 
+        BindingReplacementMap child_subs;
         win.children[0] = RewriteNode(
-            std::move(win.children[0]), child_needed, preserve_all,
-            /*parent_requires_positional_order=*/false, ctx, cte_props);
+            std::move(win.children[0]), child_needed, non_substitutable,
+            block_all_substitutions || has_subq, preserve_all || has_subq,
+            /*parent_requires_positional_order=*/false, ctx, cte_props,
+            &child_subs);
+        ApplyBindingReplacementsToNode(&win, child_subs);
 
         win.schema = win.children[0]->schema;
         win.bindings = win.children[0]->bindings;
@@ -476,6 +1190,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
                           win_schemas.end());
         win.bindings.insert(win.bindings.end(), win_bindings.begin(),
                             win_bindings.end());
+        for (auto& [k, v] : child_subs) {
+          out_subs->emplace(k, std::move(v));
+        }
       }
       return node;
     }
@@ -490,11 +1207,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             child_needed.insert(inner_b[i]);
           }
         }
-        // `LogicalSubquery` remaps outer bindings to inner child bindings by
-        // position, so its direct child MUST preserve positional column order.
+        BindingReplacementMap child_subs;
         sub.children[0] = RewriteNode(
-            std::move(sub.children[0]), child_needed, preserve_all,
-            /*parent_requires_positional_order=*/true, ctx, cte_props);
+            std::move(sub.children[0]), child_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/false, preserve_all,
+            /*parent_requires_positional_order=*/true, ctx, cte_props,
+            &child_subs);
       }
       return node;
     }
@@ -502,9 +1220,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::DISTINCT: {
       if (!node->children.empty() && node->children[0] != nullptr) {
         BindingSet child_needed(node->bindings.begin(), node->bindings.end());
+        BindingReplacementMap child_subs;
         node->children[0] = RewriteNode(
-            std::move(node->children[0]), child_needed, /*preserve_all=*/true,
-            /*parent_requires_positional_order=*/true, ctx, cte_props);
+            std::move(node->children[0]), child_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/true, /*preserve_all=*/true,
+            /*parent_requires_positional_order=*/true, ctx, cte_props,
+            &child_subs);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
@@ -514,14 +1235,22 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       BindingSet child_needed;
+      bool has_subq = false;
       ForEachLogicalNodeExpr(agg, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
+        if (ExprContainsSubquery(&expr)) {
+          has_subq = true;
+        }
       });
+
       if (!agg.children.empty() && agg.children[0] != nullptr) {
+        BindingReplacementMap child_subs;
         agg.children[0] = RewriteNode(
-            std::move(agg.children[0]), child_needed,
-            SubtreeHasSubqueryExpr(&agg),
-            /*parent_requires_positional_order=*/false, ctx, cte_props);
+            std::move(agg.children[0]), child_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
+            /*parent_requires_positional_order=*/false, ctx, cte_props,
+            &child_subs);
+        ApplyBindingReplacementsToNode(&agg, child_subs);
       }
       return TryPruneGroupByFunctionalDeps(
           std::move(node), needed_above, preserve_all,
@@ -531,20 +1260,26 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     case LogicalPlanKind::JOIN: {
       auto& join = static_cast<LogicalJoin&>(*node);
       BindingSet child_needed = needed_above;
+      bool has_subq = false;
       ForEachLogicalNodeExpr(join, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
+        if (ExprContainsSubquery(&expr)) {
+          has_subq = true;
+        }
       });
-      const bool child_preserve =
-          preserve_all || ExprContainsSubquery(join.condition.get()) ||
-          ExprContainsSubquery(join.mark_test_expr.get());
 
+      BindingReplacementMap child_subs;
       for (auto& ch : join.children) {
         if (ch != nullptr) {
-          ch = RewriteNode(std::move(ch), child_needed, child_preserve,
+          ch = RewriteNode(std::move(ch), child_needed, non_substitutable,
+                           block_all_substitutions || has_subq,
+                           preserve_all || has_subq,
                            /*parent_requires_positional_order=*/false, ctx,
-                           cte_props);
+                           cte_props, &child_subs);
         }
       }
+      ApplyBindingReplacementsToNode(&join, child_subs);
+
       if (join.children.size() >= 2 && join.children[0] != nullptr &&
           join.children[1] != nullptr) {
         join.schema = LogicalJoin::JoinOutputSchema(
@@ -554,29 +1289,73 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             join.join_type, join.children[0]->bindings,
             join.children[1]->bindings, join.mark_binding);
       }
-      return node;
+
+      // Attempt Rewrite 1 (`LEFT` / `RIGHT` elimination) and Rewrite 2
+      // (`FK + NOT NULL` `INNER` elimination) after children have been
+      // simplified.
+      BindingReplacementMap self_subs;
+      std::unique_ptr<LogicalPlanNode> out = TryEliminateOuterJoin(
+          std::move(node), needed_above, preserve_all,
+          parent_requires_positional_order, ctx, *cte_props);
+      if (out != nullptr && out->kind == LogicalPlanKind::JOIN) {
+        out = TryEliminateFkInnerJoin(
+            std::move(out), needed_above, non_substitutable,
+            block_all_substitutions, preserve_all,
+            parent_requires_positional_order, ctx, *cte_props, &self_subs);
+      }
+
+      // Compose transitive substitutions: if `child_subs` mapped `a -> b` and
+      // `self_subs` mapped `b -> c`, resolve `a -> c`.
+      for (auto& [old_b, rep] : child_subs) {
+        if (const auto it = self_subs.find(rep.target_binding);
+            it != self_subs.end()) {
+          rep = it->second;
+        }
+        out_subs->emplace(old_b, std::move(rep));
+      }
+      for (auto& [old_b, rep] : self_subs) {
+        out_subs->emplace(old_b, std::move(rep));
+      }
+      return out;
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
       auto& dj = static_cast<LogicalDependentJoin&>(*node);
       BindingSet child_needed = needed_above;
+      BindingSet child_non_sub = non_substitutable;
+      bool has_subq = false;
       ForEachLogicalNodeExpr(dj, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
+        if (ExprContainsSubquery(&expr)) {
+          has_subq = true;
+        }
       });
+      // `dj.correlated_bindings` are read by `dj.children[1]` via
+      // `BoundOuterColRefExpr`: mark them needed AND non-substitutable so
+      // join elimination never breaks `LATERAL` outer references.
       for (const ColumnBinding& cb : dj.correlated_bindings) {
         child_needed.insert(cb);
+        child_non_sub.insert(cb);
       }
+
       if (dj.children.size() >= 2) {
+        BindingReplacementMap child_subs;
         if (dj.children[0] != nullptr) {
           dj.children[0] = RewriteNode(
-              std::move(dj.children[0]), child_needed, preserve_all,
-              /*parent_requires_positional_order=*/false, ctx, cte_props);
+              std::move(dj.children[0]), child_needed, child_non_sub,
+              block_all_substitutions || has_subq, preserve_all || has_subq,
+              /*parent_requires_positional_order=*/false, ctx, cte_props,
+              &child_subs);
         }
         if (dj.children[1] != nullptr) {
+          BindingReplacementMap rhs_subs;
           dj.children[1] = RewriteNode(
-              std::move(dj.children[1]), child_needed, /*preserve_all=*/true,
-              /*parent_requires_positional_order=*/false, ctx, cte_props);
+              std::move(dj.children[1]), child_needed, child_non_sub,
+              /*block_all_substitutions=*/true, /*preserve_all=*/true,
+              /*parent_requires_positional_order=*/false, ctx, cte_props,
+              &rhs_subs);
         }
+        ApplyBindingReplacementsToNode(&dj, child_subs);
         if (dj.children[0] != nullptr && dj.children[1] != nullptr) {
           dj.schema = LogicalJoin::JoinOutputSchema(
               dj.join_type, dj.children[0]->schema, dj.children[1]->schema,
@@ -584,6 +1363,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           dj.bindings = LogicalJoin::JoinOutputBindings(
               dj.join_type, dj.children[0]->bindings,
               dj.children[1]->bindings, dj.mark_binding);
+        }
+        for (auto& [k, v] : child_subs) {
+          out_subs->emplace(k, std::move(v));
         }
       }
       return node;
@@ -593,9 +1375,6 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       auto& anc = static_cast<LogicalCteAnchor&>(*node);
       if (anc.children.size() >= 2 && anc.children[0] != nullptr &&
           anc.children[1] != nullptr) {
-        // Compute consumer-needed column positions across the CTE body so
-        // joins inside the producer are never eliminated if any consumer reads
-        // their columns.
         std::unordered_set<size_t> prod_needed_pos;
         const bool body_has_subq = SubtreeHasSubqueryExpr(anc.children[1].get());
         CollectCteConsumerNeededPositions(anc.children[1].get(), anc.cte_id,
@@ -610,15 +1389,14 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           }
         }
 
-        // CTE producer output columns are remapped by position onto
-        // `LogicalCteScan`, so preserve producer positional order.
+        BindingReplacementMap prod_subs;
         anc.children[0] = RewriteNode(
-            std::move(anc.children[0]), prod_needed,
+            std::move(anc.children[0]), prod_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/body_has_subq,
             preserve_all || body_has_subq,
-            /*parent_requires_positional_order=*/true, ctx, cte_props);
+            /*parent_requires_positional_order=*/true, ctx, cte_props,
+            &prod_subs);
 
-        // Register fresh producer `LogicalProperties` into scoped `cte_props`
-        // while rewriting the CTE consumer body.
         auto prev_it = cte_props->cte_producers.find(anc.cte_id);
         std::optional<CteProducerProperties> saved_prev;
         if (prev_it != cte_props->cte_producers.end()) {
@@ -631,8 +1409,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             prod_deriver.Derive(*anc.children[0]), anc.children[0]->bindings};
 
         anc.children[1] = RewriteNode(
-            std::move(anc.children[1]), needed_above, preserve_all,
-            parent_requires_positional_order, ctx, cte_props);
+            std::move(anc.children[1]), needed_above, non_substitutable,
+            block_all_substitutions, preserve_all,
+            parent_requires_positional_order, ctx, cte_props, out_subs);
 
         if (saved_prev.has_value()) {
           cte_props->cte_producers[anc.cte_id] = std::move(*saved_prev);
@@ -652,9 +1431,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           ru.children[1] != nullptr) {
         BindingSet base_needed(ru.children[0]->bindings.begin(),
                                ru.children[0]->bindings.end());
+        BindingReplacementMap dummy_subs;
         ru.children[0] = RewriteNode(
-            std::move(ru.children[0]), base_needed, /*preserve_all=*/true,
-            /*parent_requires_positional_order=*/true, ctx, cte_props);
+            std::move(ru.children[0]), base_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/true, /*preserve_all=*/true,
+            /*parent_requires_positional_order=*/true, ctx, cte_props,
+            &dummy_subs);
 
         auto prev_it = cte_props->work_table_producers.find(ru.cte_id);
         std::optional<CteProducerProperties> saved_prev;
@@ -674,8 +1456,10 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         BindingSet rec_needed(ru.children[1]->bindings.begin(),
                               ru.children[1]->bindings.end());
         ru.children[1] = RewriteNode(
-            std::move(ru.children[1]), rec_needed, /*preserve_all=*/true,
-            /*parent_requires_positional_order=*/true, ctx, cte_props);
+            std::move(ru.children[1]), rec_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/true, /*preserve_all=*/true,
+            /*parent_requires_positional_order=*/true, ctx, cte_props,
+            &dummy_subs);
 
         if (saved_prev.has_value()) {
           cte_props->work_table_producers[ru.cte_id] = std::move(*saved_prev);
@@ -691,9 +1475,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       for (auto& ch : node->children) {
         if (ch != nullptr) {
           BindingSet ch_needed(ch->bindings.begin(), ch->bindings.end());
-          ch = RewriteNode(std::move(ch), ch_needed, /*preserve_all=*/true,
+          BindingReplacementMap dummy_subs;
+          ch = RewriteNode(std::move(ch), ch_needed, /*non_substitutable=*/{},
+                           /*block_all_substitutions=*/true,
+                           /*preserve_all=*/true,
                            /*parent_requires_positional_order=*/true, ctx,
-                           cte_props);
+                           cte_props, &dummy_subs);
         }
       }
       return node;
@@ -710,27 +1497,170 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       if (!lr.children.empty() && lr.children[0] != nullptr) {
         // Conservatively protect locked tables (`preserve_all = true`) so row
         // locks are never silently dropped by join elimination.
+        BindingReplacementMap dummy_subs;
         lr.children[0] = RewriteNode(
-            std::move(lr.children[0]), child_needed, /*preserve_all=*/true,
-            parent_requires_positional_order, ctx, cte_props);
+            std::move(lr.children[0]), child_needed, /*non_substitutable=*/{},
+            /*block_all_substitutions=*/true, /*preserve_all=*/true,
+            parent_requires_positional_order, ctx, cte_props, &dummy_subs);
         lr.schema = lr.children[0]->schema;
         lr.bindings = lr.children[0]->bindings;
       }
       return node;
     }
 
-    case LogicalPlanKind::INSERT:
-    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::UPDATE: {
+      auto& upd = static_cast<LogicalUpdate&>(*node);
+      if (upd.children.empty() || upd.children[0] == nullptr ||
+          upd.table == nullptr) {
+        return node;
+      }
+
+      const size_t user_cols = upd.table->has_hidden_rowid
+                                   ? (upd.table->columns.size() - 1)
+                                   : upd.table->columns.size();
+
+      // Target table columns (including hidden `_rowid`) are always needed and
+      // never eliminable/substitutable.
+      BindingSet child_needed;
+      BindingSet child_non_sub;
+      for (size_t c = 0; c < upd.table->columns.size(); ++c) {
+        const ColumnBinding tb{upd.table_index, static_cast<uint32_t>(c)};
+        child_needed.insert(tb);
+        child_non_sub.insert(tb);
+      }
+
+      // Collect bindings referenced by `SET` assignments and EPQ `WHERE`.
+      bool has_subq = ExprContainsSubquery(upd.where_predicate.get());
+      CollectReferencedBindings(upd.where_predicate.get(), &child_needed);
+      for (const BoundUpdateAssignment& a : upd.assignments) {
+        CollectReferencedBindings(a.value.get(), &child_needed);
+        if (ExprContainsSubquery(a.value.get())) {
+          has_subq = true;
+        }
+      }
+
+      // For `UPDATE ... FROM ... RETURNING`: `PhysicalUpdate` emits post-`SET`
+      // `new_row` for `[0..user_cols)` while `extra_returning_bindings`
+      // (`bindings[user_cols..]`) emits pre-update `FROM` rows. Therefore, any
+      // `extra_returning_binding` referenced by `RETURNING` (`needed_above`)
+      // MUST be marked both needed AND non-substitutable (blocking `p.id ->
+      // c.pid` substitution into `RETURNING`!).
+      if (upd.has_from_clause && upd.has_returning &&
+          upd.bindings.size() > user_cols) {
+        for (size_t i = user_cols; i < upd.bindings.size(); ++i) {
+          if (needed_above.contains(upd.bindings[i])) {
+            child_needed.insert(upd.bindings[i]);
+            child_non_sub.insert(upd.bindings[i]);
+          }
+        }
+      }
+
+      BindingReplacementMap child_subs;
+      upd.children[0] = RewriteNode(
+          std::move(upd.children[0]), child_needed, child_non_sub,
+          /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
+          /*parent_requires_positional_order=*/false, ctx, cte_props,
+          &child_subs);
+      ApplyBindingReplacementsToNode(&upd, child_subs);
+
+      // Compact `LogicalUpdate::bindings`/`schema` suffix (`[user_cols..]`) so
+      // `PhysicalPlanner` never looks up an eliminated `FROM` binding in
+      // `extra_returning_bindings`.
+      if (upd.has_from_clause && upd.has_returning &&
+          upd.bindings.size() > user_cols &&
+          upd.schema.size() == upd.bindings.size()) {
+        const BindingSet live_child_bindings(
+            upd.children[0]->bindings.begin(), upd.children[0]->bindings.end());
+        std::vector<ColumnSchema> new_schema(upd.schema.begin(),
+                                             upd.schema.begin() + user_cols);
+        std::vector<ColumnBinding> new_bindings(
+            upd.bindings.begin(), upd.bindings.begin() + user_cols);
+        for (size_t i = user_cols; i < upd.bindings.size(); ++i) {
+          if (live_child_bindings.contains(upd.bindings[i])) {
+            new_schema.push_back(upd.schema[i]);
+            new_bindings.push_back(upd.bindings[i]);
+          }
+        }
+        upd.schema = std::move(new_schema);
+        upd.bindings = std::move(new_bindings);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::DELETE: {
+      auto& del = static_cast<LogicalDelete&>(*node);
+      if (del.children.empty() || del.children[0] == nullptr ||
+          del.table == nullptr) {
+        return node;
+      }
+
+      const size_t user_cols = del.table->has_hidden_rowid
+                                   ? (del.table->columns.size() - 1)
+                                   : del.table->columns.size();
+
+      BindingSet child_needed;
+      BindingSet child_non_sub;
+      for (size_t c = 0; c < del.table->columns.size(); ++c) {
+        const ColumnBinding tb{del.table_index, static_cast<uint32_t>(c)};
+        child_needed.insert(tb);
+        child_non_sub.insert(tb);
+      }
+
+      const bool has_subq = ExprContainsSubquery(del.where_predicate.get());
+      CollectReferencedBindings(del.where_predicate.get(), &child_needed);
+
+      if (del.has_from_clause && del.has_returning &&
+          del.bindings.size() > user_cols) {
+        for (size_t i = user_cols; i < del.bindings.size(); ++i) {
+          if (needed_above.contains(del.bindings[i])) {
+            child_needed.insert(del.bindings[i]);
+            child_non_sub.insert(del.bindings[i]);
+          }
+        }
+      }
+
+      BindingReplacementMap child_subs;
+      del.children[0] = RewriteNode(
+          std::move(del.children[0]), child_needed, child_non_sub,
+          /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
+          /*parent_requires_positional_order=*/false, ctx, cte_props,
+          &child_subs);
+      ApplyBindingReplacementsToNode(&del, child_subs);
+
+      if (del.has_from_clause && del.has_returning &&
+          del.bindings.size() > user_cols &&
+          del.schema.size() == del.bindings.size()) {
+        const BindingSet live_child_bindings(
+            del.children[0]->bindings.begin(), del.children[0]->bindings.end());
+        std::vector<ColumnSchema> new_schema(del.schema.begin(),
+                                             del.schema.begin() + user_cols);
+        std::vector<ColumnBinding> new_bindings(
+            del.bindings.begin(), del.bindings.begin() + user_cols);
+        for (size_t i = user_cols; i < del.bindings.size(); ++i) {
+          if (live_child_bindings.contains(del.bindings[i])) {
+            new_schema.push_back(del.schema[i]);
+            new_bindings.push_back(del.bindings[i]);
+          }
+        }
+        del.schema = std::move(new_schema);
+        del.bindings = std::move(new_bindings);
+      }
+      return node;
+    }
+
+    case LogicalPlanKind::INSERT: {
       BindingSet child_needed = needed_above;
       ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
         CollectReferencedBindings(&expr, &child_needed);
       });
       for (auto& ch : node->children) {
         if (ch != nullptr) {
-          ch = RewriteNode(std::move(ch), child_needed, /*preserve_all=*/true,
+          BindingReplacementMap dummy_subs;
+          ch = RewriteNode(std::move(ch), child_needed, /*non_substitutable=*/{},
+                           /*block_all_substitutions=*/true,
+                           /*preserve_all=*/true,
                            /*parent_requires_positional_order=*/true, ctx,
-                           cte_props);
+                           cte_props, &dummy_subs);
         }
       }
       return node;
@@ -761,9 +1691,11 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
   // Root query output requires all root bindings in exact positional order.
   BindingSet root_needed(plan->bindings.begin(), plan->bindings.end());
   CteLogicalPropertiesMap cte_props;
-  return RewriteNode(std::move(plan), root_needed, /*preserve_all=*/false,
-                     /*parent_requires_positional_order=*/true, ctx,
-                     &cte_props);
+  BindingReplacementMap root_subs;
+  return RewriteNode(std::move(plan), root_needed, /*non_substitutable=*/{},
+                     /*block_all_substitutions=*/false, /*preserve_all=*/false,
+                     /*parent_requires_positional_order=*/true, ctx, &cte_props,
+                     &root_subs);
 }
 
 }  // namespace rocksql

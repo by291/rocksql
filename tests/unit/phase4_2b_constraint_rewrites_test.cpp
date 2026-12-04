@@ -530,5 +530,356 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
+// =============================================================================
+// Task 4: Redundant `LEFT` / `RIGHT JOIN` & `FK + NOT NULL` `INNER JOIN`
+// =============================================================================
+
+TEST(Phase42bConstraintRewritesTest,
+     RedundantLeftRightAndFkInnerJoinElimination) {
+  DbConfig cfg;
+  cfg.data_dir = MakeFreshDir("join_elim");
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE regions (id INT PRIMARY KEY, rname TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE customers ("
+         "  id INT PRIMARY KEY, "
+         "  region_id INT NOT NULL REFERENCES regions(id), "
+         "  code TEXT UNIQUE, "
+         "  cname TEXT, "
+         "  active BOOLEAN, "
+         "  z INT"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE orders ("
+         "  id INT PRIMARY KEY, "
+         "  cust_id INT NOT NULL REFERENCES customers(id), "
+         "  opt_cust_id INT REFERENCES customers(id), "
+         "  cust_code TEXT, "
+         "  amt INT, "
+         "  y INT"
+         ")");
+  ExecOk(*sess, "CREATE TABLE big_t (id INT PRIMARY KEY, g INT, big_v BIGINT)");
+  ExecOk(*sess, "CREATE SEQUENCE join_vol_seq START 1");
+
+  // Composite FK & self-FK & identical-scale NUMERIC FK & mismatched NUMERIC FK.
+  ExecOk(*sess,
+         "CREATE TABLE comp_p (k1 INT, k2 INT, label TEXT, PRIMARY KEY (k1, k2))");
+  ExecOk(*sess,
+         "CREATE TABLE comp_c ("
+         "  id INT PRIMARY KEY, "
+         "  p1 INT NOT NULL, "
+         "  p2 INT NOT NULL, "
+         "  FOREIGN KEY (p1, p2) REFERENCES comp_p(k1, k2)"
+         ")");
+  ExecOk(*sess,
+         "CREATE TABLE emp_tree ("
+         "  id INT PRIMARY KEY, "
+         "  mgr_id INT REFERENCES emp_tree(id)"
+         ")");
+  ExecOk(*sess, "CREATE TABLE num_p (k NUMERIC(10, 2) PRIMARY KEY, tag TEXT)");
+  ExecOk(*sess,
+         "CREATE TABLE num_c (id INT PRIMARY KEY, "
+         "pk NUMERIC(10, 2) NOT NULL REFERENCES num_p(k))");
+  ExecOk(*sess, "CREATE TABLE fp_p (k DOUBLE PRECISION PRIMARY KEY)");
+  ExecOk(*sess,
+         "CREATE TABLE fp_c (id INT PRIMARY KEY, "
+         "fk DOUBLE PRECISION NOT NULL REFERENCES fp_p(k))");
+
+  ExecOk(*sess, "INSERT INTO regions VALUES (1, 'west'), (2, 'east')");
+  ExecOk(*sess,
+         "INSERT INTO customers VALUES "
+         "(1, 1, 'C1', 'Alice', TRUE, 0), "
+         "(2, 2, 'C2', 'Bob', FALSE, 1)");
+  ExecOk(*sess,
+         "INSERT INTO orders VALUES "
+         "(10, 1, 1, 'C1', 50, 0), "
+         "(11, 2, NULL, 'C2', 75, 1)");
+  ExecOk(*sess,
+         "INSERT INTO big_t VALUES "
+         "(1, 1, 9223372036854775800), (2, 1, 100)");
+  ExecOk(*sess, "INSERT INTO comp_p VALUES (1, 10, 'p1'), (2, 20, 'p2')");
+  ExecOk(*sess, "INSERT INTO comp_c VALUES (100, 1, 10), (101, 2, 20)");
+  ExecOk(*sess, "INSERT INTO emp_tree VALUES (1, 1), (2, 1)");
+  ExecOk(*sess, "INSERT INTO num_p VALUES (1.50, 'ok')");
+  ExecOk(*sess, "INSERT INTO num_c VALUES (1, 1.50)");
+  ExecOk(*sess, "INSERT INTO fp_p VALUES (0.0)");
+  ExecOk(*sess, "INSERT INTO fp_c VALUES (1, -0.0)");
+
+  OptimizerContext ctx;
+  ctx.catalog = db->catalog();
+  ctx.config.enable_constraint_rewrites = true;
+
+  // --- Rewrite 1: Redundant `LEFT` & `RIGHT JOIN` positive cases -------------
+  {
+    auto opt_left_pk = OptimizeSql(
+        *db,
+        "SELECT o.id, o.amt FROM orders o LEFT JOIN customers c "
+        "ON o.cust_id = c.id",
+        ctx);
+    ASSERT_NE(opt_left_pk, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_left_pk.get(), LogicalPlanKind::JOIN), nullptr);
+
+    auto opt_right_pk = OptimizeSql(
+        *db,
+        "SELECT o.id FROM customers c RIGHT JOIN orders o ON c.id = o.cust_id",
+        ctx);
+    ASSERT_NE(opt_right_pk, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_right_pk.get(), LogicalPlanKind::JOIN),
+              nullptr);
+
+    // Nullable `UNIQUE` (`NULLS DISTINCT`) still qualifies under SQL `=`.
+    auto opt_left_uq = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o LEFT JOIN customers c "
+        "ON o.cust_code = c.code",
+        ctx);
+    ASSERT_NE(opt_left_uq, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_left_uq.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // `max_one_row` RHS (`LIMIT 1`).
+    auto opt_left_lim = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o "
+        "LEFT JOIN (SELECT id FROM customers LIMIT 1) sub ON TRUE",
+        ctx);
+    ASSERT_NE(opt_left_lim, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_left_lim.get(), LogicalPlanKind::JOIN),
+              nullptr);
+  }
+
+  // --- Rewrite 1: Negative guards (referenced col, non-unique, fault/vol) ----
+  {
+    // Referenced right column -> join KEPT.
+    auto opt_ref = OptimizeSql(
+        *db,
+        "SELECT o.id, c.cname FROM orders o LEFT JOIN customers c "
+        "ON o.cust_id = c.id",
+        ctx);
+    EXPECT_NE(FindFirstNode(opt_ref.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Non-unique right column -> join KEPT.
+    auto opt_nonuq = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o LEFT JOIN customers c "
+        "ON o.cust_id = c.region_id",
+        ctx);
+    EXPECT_NE(FindFirstNode(opt_nonuq.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Faulting `ON` -> join KEPT, raises `22012`.
+    auto err_on = sess->Execute(
+        "SELECT o.id FROM orders o LEFT JOIN customers c "
+        "ON o.cust_id = c.id AND 10 / o.y > 1");
+    ASSERT_FALSE(err_on.ok());
+    EXPECT_EQ(err_on.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // Overflowing aggregate in RHS -> join KEPT, raises `22003` (Review Focus #3).
+    auto err_agg = sess->Execute(
+        "SELECT o.id FROM orders o "
+        "LEFT JOIN (SELECT g, SUM(big_v) AS s FROM big_t GROUP BY g) sub "
+        "ON o.cust_id = sub.g");
+    ASSERT_FALSE(err_agg.ok());
+    EXPECT_EQ(err_agg.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // `VOLATILE` RHS -> join KEPT, sequence advances.
+    auto r_vol = ExecOk(
+        *sess,
+        "SELECT o.id FROM orders o "
+        "LEFT JOIN (SELECT id FROM customers WHERE nextval('join_vol_seq') > 0) s "
+        "ON o.cust_id = s.id");
+    EXPECT_EQ(r_vol.rows.size(), 2u);
+    auto seq_after = ExecOk(*sess, "SELECT nextval('join_vol_seq')");
+    EXPECT_GE(seq_after.rows[0][0].GetInt8(), 3);
+
+    // `FOR UPDATE OF c` on FK `INNER JOIN` -> join KEPT (`LOCK_ROWS` protects
+    // locked parent rows from join elimination).
+    auto opt_lock = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o JOIN customers c "
+        "ON o.cust_id = c.id FOR UPDATE OF c",
+        ctx);
+    ASSERT_NE(opt_lock, nullptr);
+    EXPECT_NE(FindFirstNode(opt_lock.get(), LogicalPlanKind::JOIN), nullptr);
+  }
+
+  // --- Rewrite 2: Redundant `INNER JOIN` (`FK + NOT NULL`) positive cases ----
+  {
+    // Single-column FK + schema `NOT NULL` -> join eliminated.
+    auto opt_fk = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o JOIN customers c ON o.cust_id = c.id", ctx);
+    ASSERT_NE(opt_fk, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_fk.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Parent key column substituted into `SELECT` and `ORDER BY`, preserving
+    // column alias `cid`.
+    const std::string sub_sql =
+        "SELECT o.id, c.id AS cid FROM orders o JOIN customers c "
+        "ON o.cust_id = c.id ORDER BY c.id";
+    auto opt_sub = OptimizeSql(*db, sub_sql, ctx);
+    ASSERT_NE(opt_sub, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_sub.get(), LogicalPlanKind::JOIN), nullptr);
+    auto res_sub = ExecOk(*sess, sub_sql);
+    ASSERT_EQ(res_sub.rows.size(), 2u);
+    ASSERT_EQ(res_sub.columns.size(), 2u);
+    EXPECT_EQ(res_sub.columns[1].name, "cid");
+    EXPECT_EQ(res_sub.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(res_sub.rows[1][1].GetInt4(), 2);
+
+    // Nullable FK made non-null by `WHERE o.opt_cust_id IS NOT NULL`.
+    auto opt_nn_pred = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o JOIN customers c ON o.opt_cust_id = c.id "
+        "WHERE o.opt_cust_id IS NOT NULL",
+        ctx);
+    ASSERT_NE(opt_nn_pred, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_nn_pred.get(), LogicalPlanKind::JOIN), nullptr);
+    auto res_nn = ExecOk(
+        *sess,
+        "SELECT o.id FROM orders o JOIN customers c ON o.opt_cust_id = c.id "
+        "WHERE o.opt_cust_id IS NOT NULL");
+    ASSERT_EQ(res_nn.rows.size(), 1u);
+    EXPECT_EQ(res_nn.rows[0][0].GetInt4(), 10);
+
+    // Composite 2-column FK.
+    auto opt_comp = OptimizeSql(
+        *db,
+        "SELECT c.id, p.k2 FROM comp_c c JOIN comp_p p "
+        "ON c.p1 = p.k1 AND c.p2 = p.k2",
+        ctx);
+    ASSERT_NE(opt_comp, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_comp.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Self-referential FK with `WHERE e.mgr_id IS NOT NULL`.
+    auto opt_self = OptimizeSql(
+        *db,
+        "SELECT e.id FROM emp_tree e JOIN emp_tree m ON e.mgr_id = m.id "
+        "WHERE e.mgr_id IS NOT NULL",
+        ctx);
+    ASSERT_NE(opt_self, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_self.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Identical-scale `NUMERIC(10, 2)` FK substitution allowed.
+    auto opt_num = OptimizeSql(
+        *db,
+        "SELECT c.id, p.k FROM num_c c JOIN num_p p ON c.pk = p.k", ctx);
+    ASSERT_NE(opt_num, nullptr);
+    EXPECT_EQ(FindFirstNode(opt_num.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // 2-hop FK chain (`orders -> customers -> regions`) eliminates BOTH joins
+    // across Stage 2 fixed-point iterations!
+    OptimizerStats st_2hop;
+    OptimizerContext ctx_2hop = ctx;
+    ctx_2hop.stats = &st_2hop;
+    auto opt_2hop = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o "
+        "JOIN customers c ON o.cust_id = c.id "
+        "JOIN regions r ON c.region_id = r.id",
+        ctx_2hop);
+    ASSERT_NE(opt_2hop, nullptr);
+    EXPECT_TRUE(st_2hop.rewrite_converged);
+    EXPECT_EQ(FindFirstNode(opt_2hop.get(), LogicalPlanKind::JOIN), nullptr);
+  }
+
+  // --- Rewrite 2: Negative guards (nullable FK, filtered parent, faults, DML) -
+  {
+    // Nullable FK without `IS NOT NULL` -> join KEPT, filters out NULL row.
+    auto opt_null_fk = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o JOIN customers c ON o.opt_cust_id = c.id",
+        ctx);
+    EXPECT_NE(FindFirstNode(opt_null_fk.get(), LogicalPlanKind::JOIN), nullptr);
+    auto res_null_fk = ExecOk(
+        *sess,
+        "SELECT o.id FROM orders o JOIN customers c ON o.opt_cust_id = c.id");
+    ASSERT_EQ(res_null_fk.rows.size(), 1u);
+    EXPECT_EQ(res_null_fk.rows[0][0].GetInt4(), 10);
+
+    // Filtered parent (`c.active = TRUE`) -> join KEPT.
+    auto opt_filt_p = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o JOIN customers c ON o.cust_id = c.id "
+        "WHERE c.active = TRUE",
+        ctx);
+    EXPECT_NE(FindFirstNode(opt_filt_p.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Referenced parent non-key column -> join KEPT.
+    auto opt_nonkey = OptimizeSql(
+        *db,
+        "SELECT o.id, c.cname FROM orders o JOIN customers c "
+        "ON o.cust_id = c.id",
+        ctx);
+    EXPECT_NE(FindFirstNode(opt_nonkey.get(), LogicalPlanKind::JOIN), nullptr);
+
+    // Faulting wrapper projection on parent -> join KEPT (not eliminated by
+    // Rewrite 2; tested directly at the logical optimizer level before Stage 4
+    // column pruning drops unused projection expressions, AND via `WHERE`
+    // filter at runtime).
+    auto opt_pproj = OptimizeSql(
+        *db,
+        "SELECT o.id FROM orders o "
+        "JOIN (SELECT id, 10 / z AS bad FROM customers) c "
+        "ON o.cust_id = c.id",
+        ctx);
+    ASSERT_NE(opt_pproj, nullptr);
+    EXPECT_NE(FindFirstNode(opt_pproj.get(), LogicalPlanKind::JOIN), nullptr);
+
+    auto err_pproj = sess->Execute(
+        "SELECT o.id FROM orders o "
+        "JOIN (SELECT id FROM customers WHERE 10 / z > 0) c "
+        "ON o.cust_id = c.id");
+    ASSERT_FALSE(err_pproj.ok());
+    EXPECT_EQ(err_pproj.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+
+    // `FLOAT8` parent key referenced (`-0.0` vs `0.0` observable via `::TEXT`):
+    // join KEPT so `p.k::TEXT` returns `'0'` rather than `'-0'`.
+    auto res_fp = ExecOk(
+        *sess,
+        "SELECT p.k::TEXT FROM fp_c c JOIN fp_p p ON c.fk = p.k");
+    ASSERT_EQ(res_fp.rows.size(), 1u);
+    EXPECT_EQ(res_fp.rows[0][0].GetText(), "0");
+
+    // `UPDATE ... FROM ... RETURNING` pre- vs post-update barrier (Review Focus #2):
+    // `p.id` MUST return pre-update `1`, NOT post-update `2`!
+    auto upd_ret = ExecOk(
+        *sess,
+        "UPDATE orders SET cust_id = 2 FROM customers c "
+        "WHERE orders.cust_id = c.id AND orders.id = 10 "
+        "RETURNING orders.cust_id, c.id");
+    ASSERT_EQ(upd_ret.rows.size(), 1u);
+    EXPECT_EQ(upd_ret.rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(upd_ret.rows[0][1].GetInt4(), 1);
+
+    // `UPDATE ... FROM ... RETURNING` NOT referencing `c`: clean execution
+    // without missing `extra_returning_bindings` crash.
+    auto upd_unref = ExecOk(
+        *sess,
+        "UPDATE orders SET amt = 99 FROM customers c "
+        "WHERE orders.cust_id = c.id AND orders.id = 11 "
+        "RETURNING orders.id, orders.amt");
+    ASSERT_EQ(upd_unref.rows.size(), 1u);
+    EXPECT_EQ(upd_unref.rows[0][0].GetInt4(), 11);
+    EXPECT_EQ(upd_unref.rows[0][1].GetInt4(), 99);
+
+    // `LATERAL` / `LogicalDependentJoin` referencing parent key via
+    // `correlated_bindings` -> join KEPT and executes cleanly.
+    auto res_lat = ExecOk(
+        *sess,
+        "SELECT o.id, lat.v FROM orders o JOIN customers c ON o.cust_id = c.id "
+        "CROSS JOIN LATERAL (SELECT c.id + 100 AS v LIMIT 1) lat "
+        "ORDER BY o.id");
+    ASSERT_EQ(res_lat.rows.size(), 2u);
+    EXPECT_EQ(res_lat.rows[0][1].GetInt4(), 102);
+    EXPECT_EQ(res_lat.rows[1][1].GetInt4(), 102);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
