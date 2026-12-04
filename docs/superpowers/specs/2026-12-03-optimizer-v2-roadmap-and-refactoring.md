@@ -29,11 +29,11 @@ The core IR (`ColumnBinding` + strict acyclic layering) is sound and does not ne
 - [x] `LogicalProperties` derivation & cache (`estimated_rows`, column stats, `CTE_ANCHOR -> CTE_SCAN` stats/constraint propagation, `unique_keys`, `non_null_bindings`, `functional_dependencies`)
 
 ### 2. Logical Rewrites & Semantic Optimization (RBO)
-- [ ] Cross-`LogicalAggregate` predicate pushdown (`HAVING`/outer filters referencing only the intersection of all `GROUPING SETS`)
-- [ ] Cross-`UNION` / `SET_OP` and single-consumer `CTE` predicate pushdown
-- [ ] Equivalence-class range/inequality propagation (`a = b AND a >= C => b >= C`)
-- [ ] `OR` common-factor extraction (CNF Factoring)
-- [ ] Large `IN (...)` list rewrite to `Hash Semi Join (Values)` (beyond `kMaxIndexOrBranches = 1024`)
+- [x] Cross-`LogicalAggregate` predicate pushdown (`HAVING`/outer filters referencing only the intersection of all `GROUPING SETS`)
+- [x] Cross-`UNION` / `SET_OP` and single-consumer `CTE` predicate pushdown
+- [x] Equivalence-class range/inequality propagation (`a = b AND a >= C => b >= C`)
+- [x] `OR` common-factor extraction (CNF Factoring)
+- [x] Large `IN (...)` list rewrite to `Hash Semi Join (Values)` (beyond `kMaxIndexOrBranches = 1024`)
 - [ ] Redundant `LEFT JOIN` elimination (right PK/Unique + zero right-column references)
 - [ ] Redundant `INNER JOIN` elimination (validated `FK + NOT NULL` + zero parent non-key references)
 - [ ] Redundant `DISTINCT` elimination & `GROUP BY` functional-dependency key pruning (using `unique_keys` & FDs)
@@ -140,7 +140,7 @@ flowchart TD
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **4.1a** | `OptimizerContext`, `CostParameters` & Iterative Rewrite Group | B1, B4-a | `[x]` Done | [Spec](2026-12-03-p4-1a-optimizer-context-and-rewrite-loop-design.md) / [Plan](../plans/2026-12-03-p4-1a-optimizer-context-and-rewrite-loop.md) | Shipped & verified (`a3f95c9`..`5e57caa`, 613+77 tests) |
 | **4.1b** | `LogicalProperties` Derivation Cache & CTE Stats/Constraint Propagation | B3 | `[x]` Done | [Spec](2026-12-04-p4-1b-logical-properties-and-cte-propagation-design.md) / [Plan](../plans/2026-12-04-p4-1b-logical-properties-and-cte-propagation.md) | Shipped (`4eb7c3e`..`b028ca0`; passed independent `pro` Builder Check & Code Review) |
-| **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[ ]` Pending | — | Can interleave with 4.1b/4.3a |
+| **4.2a** | Cross-Boundary Predicate Pushdown, EC Ranges & `OR`/`IN` Rewrites | — | `[x]` Done | [Spec](2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites-design.md) / [Plan](../plans/2026-12-04-p4-2a-cross-boundary-pushdown-and-rewrites.md) | Shipped (`547a6f0`..`19c7a86`; passed `pro` Builder Check) |
 | **4.2b** | Constraint-Driven Semantic Rewrites (Join / Distinct / GroupBy / Check) | — | `[ ]` Pending | — | Depends on 4.1b `unique_keys`/FD |
 | **4.3a** | Extended Multi-Column Statistics | — | `[ ]` Pending | — | Independent |
 | **4.3b** | FK-PK Cardinality & Width / Spill / DOP Cost Model | B4-b | `[ ]` Pending | — | Cost foundation for 4.4b |
