@@ -406,17 +406,39 @@ class UndoSpillLog {
 };
 
 // =============================================================================
-// SequentialSpillFile — Buffered Append-Only Record Stream + Multi-Pass Reader
+// SequentialSpillFile — Framed LZ4-Compressed Append-Only Stream + Reader
 // =============================================================================
 //
-// On-disk record encoding:
+// On-disk framed block encoding (one frame per `Flush()` or oversized record):
+//   [frame_flags: uint8 (0 = raw, 1 = lz4)]
+//   [raw_len:     uint32 LE]
+//   [stored_len:  uint32 LE]
+//   [payload:     stored_len bytes]
+//
+// Inside each uncompressed frame buffer (`raw_len` bytes), records are packed
+// sequentially as:
 //   [payload_len: uint32 LE][payload_bytes]
+//
+// Invariants:
+//   - Automatic raw fallback: whenever compression is disabled or LZ4 output is
+//     not strictly smaller than `raw_len`, the block is written verbatim with
+//     `frame_flags = kFrameFlagRaw` (`stored_len == raw_len`), bounding worst-
+//     case overhead on incompressible data to 9 bytes per 64 KiB frame.
+//   - Exact range-reader boundaries: `Flush()` always completes the current
+//     frame on disk, so `CurrentWriteOffset()` returns exact frame-aligned file
+//     offsets for multi-run `NewRangeReader(start_offset, end_offset)` cursors
+//     (used by external K-way merge `Sort`).
+// =============================================================================
 class SequentialSpillFile {
  public:
   static constexpr size_t kIoBufferBytes = 64 * 1024;
+  static constexpr size_t kFrameHeaderBytes = 9;
+  static constexpr uint8_t kFrameFlagRaw = 0x00;
+  static constexpr uint8_t kFrameFlagLz4 = 0x01;
+  static constexpr size_t kMaxFrameRawBytes = 256ULL * 1024ULL * 1024ULL;
 
-  // Forward-only buffered `pread()` reader iterating over all flushed records
-  // from offset 0 to `flushed_disk_bytes_`.
+  // Forward-only buffered `pread()` reader iterating over all flushed framed
+  // blocks in `[start_offset, end_offset)` and yielding decoded records.
   class Reader {
    public:
     Reader() = default;
@@ -443,15 +465,21 @@ class SequentialSpillFile {
     friend class SequentialSpillFile;
 
     void Advance();
+    [[nodiscard]] bool LoadNextFrame();
 
     detail::PreadBuffer reader_;
+    std::vector<uint8_t> compressed_buf_;
+    std::vector<uint8_t> frame_buf_;
+    size_t frame_pos_ = 0;
+    size_t frame_len_ = 0;
     std::string cur_payload_;
     Status status_;
     bool valid_ = false;
   };
 
   SequentialSpillFile() = default;
-  SequentialSpillFile(std::string spill_dir, std::string file_prefix);
+  SequentialSpillFile(std::string spill_dir, std::string file_prefix,
+                      bool enable_compression = true);
   ~SequentialSpillFile() noexcept;
 
   SequentialSpillFile(const SequentialSpillFile&) = delete;
@@ -459,48 +487,68 @@ class SequentialSpillFile {
   SequentialSpillFile(SequentialSpillFile&& other) noexcept;
   SequentialSpillFile& operator=(SequentialSpillFile&& other) noexcept;
 
-  void Configure(std::string spill_dir, std::string file_prefix) noexcept;
+  void Configure(std::string spill_dir, std::string file_prefix,
+                 bool enable_compression = true) noexcept;
 
   [[nodiscard]] Status AppendRecord(std::string_view payload);
   [[nodiscard]] Status Flush();
 
   [[nodiscard]] size_t RecordCount() const noexcept { return record_count_; }
+
+  // Actual on-disk bytes written across all flushed frames (compressed + 9B
+  // frame headers).
   [[nodiscard]] uint64_t TotalDiskBytes() const noexcept {
     return flushed_disk_bytes_;
   }
 
-  // Returns the current logical write offset including any buffered but not
-  // yet flushed bytes. Used by external `Sort` to delimit contiguous runs
-  // appended into a single `SequentialSpillFile` (1 fd across all runs).
+  // Logical pre-compression bytes across all flushed frames (sum of `raw_len`).
+  [[nodiscard]] uint64_t TotalUncompressedBytes() const noexcept {
+    return logical_uncompressed_bytes_;
+  }
+
+  [[nodiscard]] bool compression_enabled() const noexcept {
+    return enable_compression_;
+  }
+
+  // Returns the exact frame-aligned on-disk byte offset of all flushed frames.
+  // Callers delimiting multi-run ranges for `NewRangeReader()` (such as
+  // external `Sort`) must call `Flush()` before capturing `end_offset`.
   [[nodiscard]] uint64_t CurrentWriteOffset() const noexcept {
-    return flushed_disk_bytes_ + static_cast<uint64_t>(write_buf_.size());
+    return flushed_disk_bytes_;
   }
 
   [[nodiscard]] const std::string& file_path() const noexcept {
     return file_path_;
   }
 
-  // Flushes any buffered tail bytes and returns a positional-`pread()` reader
-  // starting at the first record. Multiple readers may coexist safely.
+  // Flushes any buffered tail bytes into a final frame and returns a
+  // positional-`pread()` reader starting at offset 0. Multiple readers may
+  // coexist safely.
   [[nodiscard]] Reader NewReader();
 
   // Flushes any buffered tail bytes and returns a positional-`pread()` reader
-  // bounded strictly to `[start_offset, end_offset)`. Returns a clean exhausted
-  // reader (`!Valid()`, `status().ok()`) when `start_offset == end_offset`, or
-  // an error-latched reader when the range is invalid.
+  // bounded strictly to the frame-aligned range `[start_offset, end_offset)`.
+  // Returns a clean exhausted reader (`!Valid()`, `status().ok()`) when
+  // `start_offset == end_offset`, or an error-latched reader when invalid.
   [[nodiscard]] Reader NewRangeReader(uint64_t start_offset,
                                       uint64_t end_offset);
 
   void Reset() noexcept;
 
  private:
+  [[nodiscard]] Status WriteFramedBlock(const uint8_t* raw_data,
+                                        size_t raw_len);
+
   std::string spill_dir_;
   std::string file_prefix_;
   std::string file_path_;
   int fd_ = -1;
+  bool enable_compression_ = true;
   uint64_t flushed_disk_bytes_ = 0;
+  uint64_t logical_uncompressed_bytes_ = 0;
   size_t record_count_ = 0;
   std::vector<uint8_t> write_buf_;
+  std::vector<uint8_t> compress_scratch_;
 };
 
 }  // namespace rocksql

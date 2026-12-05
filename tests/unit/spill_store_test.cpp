@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -844,6 +845,302 @@ TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
     EXPECT_FALSE(cursor.status().ok());
     EXPECT_EQ(cursor.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
+}
+
+// =============================================================================
+// Phase 5.1a — Framed LZ4 Block Compression in SequentialSpillFile
+// =============================================================================
+
+namespace {
+
+// Deterministic pseudo-random payload generator producing high-entropy bytes
+// that LZ4 cannot compress smaller than their raw length.
+std::string MakeIncompressiblePayload(size_t len, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::string out(len, '\0');
+  for (size_t i = 0; i < len; ++i) {
+    out[i] = static_cast<char>(rng() & 0xFFu);
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(SpillStoreTest, SequentialSpillFileLz4CompressionSavesDiskBytes) {
+  ScopedTempDir tmp("seq_lz4_compress");
+  SequentialSpillFile seq(tmp.path().string(), "lz4_rep",
+                          /*enable_compression=*/true);
+  EXPECT_TRUE(seq.compression_enabled());
+
+  std::vector<std::string> expected;
+  expected.reserve(2000);
+  for (int i = 0; i < 2000; ++i) {
+    expected.push_back("row_" + std::to_string(i) + "_" +
+                       std::string(120, static_cast<char>('a' + (i % 4))));
+    ASSERT_TRUE(seq.AppendRecord(expected.back()).ok());
+  }
+  ASSERT_TRUE(seq.Flush().ok());
+
+  // Highly repetitive payloads must compress to well under half their logical
+  // pre-compression byte size.
+  EXPECT_EQ(seq.RecordCount(), expected.size());
+  EXPECT_GT(seq.TotalUncompressedBytes(), 0u);
+  EXPECT_LT(seq.TotalDiskBytes(), seq.TotalUncompressedBytes() / 2);
+
+  auto reader = seq.NewReader();
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  size_t idx = 0;
+  while (reader.Valid()) {
+    ASSERT_LT(idx, expected.size());
+    EXPECT_EQ(reader.Payload(), expected[idx]);
+    ++idx;
+    reader.Next();
+  }
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  EXPECT_EQ(idx, expected.size());
+}
+
+TEST(SpillStoreTest, SequentialSpillFileIncompressibleFallbackToRaw) {
+  ScopedTempDir tmp("seq_lz4_incomp");
+  SequentialSpillFile seq(tmp.path().string(), "lz4_rand",
+                          /*enable_compression=*/true);
+
+  // Fill slightly more than two 64 KiB frames with high-entropy bytes so every
+  // flushed frame falls back to `kFrameFlagRaw` rather than bloating.
+  std::vector<std::string> expected;
+  for (uint32_t i = 0; i < 40; ++i) {
+    expected.push_back(MakeIncompressiblePayload(4000, 1000u + i));
+    ASSERT_TRUE(seq.AppendRecord(expected.back()).ok());
+  }
+  ASSERT_TRUE(seq.Flush().ok());
+
+  // Worst-case overhead is strictly 9 bytes per flushed frame (<= 4 frames).
+  EXPECT_GT(seq.TotalUncompressedBytes(), 0u);
+  EXPECT_LE(seq.TotalDiskBytes(), seq.TotalUncompressedBytes() + 64u);
+
+  auto reader = seq.NewReader();
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  size_t idx = 0;
+  while (reader.Valid()) {
+    ASSERT_LT(idx, expected.size());
+    EXPECT_EQ(reader.Payload(), expected[idx]);
+    ++idx;
+    reader.Next();
+  }
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  EXPECT_EQ(idx, expected.size());
+}
+
+TEST(SpillStoreTest, SequentialSpillFileCompressionDisabledMode) {
+  ScopedTempDir tmp("seq_lz4_disabled");
+  SequentialSpillFile seq;
+  seq.Configure(tmp.path().string(), "lz4_off", /*enable_compression=*/false);
+  EXPECT_FALSE(seq.compression_enabled());
+
+  std::vector<std::string> expected;
+  for (int i = 0; i < 500; ++i) {
+    expected.push_back(std::string(200, 'X'));
+    ASSERT_TRUE(seq.AppendRecord(expected.back()).ok());
+  }
+  ASSERT_TRUE(seq.Flush().ok());
+
+  // With compression disabled, every frame is raw (`stored_len == raw_len`),
+  // so disk bytes strictly equal uncompressed bytes plus 9B frame headers.
+  EXPECT_GE(seq.TotalDiskBytes(), seq.TotalUncompressedBytes());
+  EXPECT_LE(seq.TotalDiskBytes(), seq.TotalUncompressedBytes() + 64u);
+
+  auto reader = seq.NewReader();
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  size_t idx = 0;
+  while (reader.Valid()) {
+    ASSERT_LT(idx, expected.size());
+    EXPECT_EQ(reader.Payload(), expected[idx]);
+    ++idx;
+    reader.Next();
+  }
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  EXPECT_EQ(idx, expected.size());
+}
+
+TEST(SpillStoreTest,
+     SequentialSpillFileOversizedCompressedAndIncompressibleRecords) {
+  ScopedTempDir tmp("seq_lz4_oversized");
+  SequentialSpillFile seq(tmp.path().string(), "lz4_big",
+                          /*enable_compression=*/true);
+
+  std::vector<std::string> expected;
+  expected.push_back("head_small");
+  expected.push_back(std::string(200 * 1024, 'R'));  // > 64 KiB compressible
+  expected.push_back("middle_small");
+  expected.push_back(MakeIncompressiblePayload(100 * 1024, 42u));  // > 64 KiB
+  expected.push_back("tail_small");
+
+  for (const std::string& rec : expected) {
+    ASSERT_TRUE(seq.AppendRecord(rec).ok());
+  }
+  ASSERT_TRUE(seq.Flush().ok());
+
+  // The 200 KiB repetitive record compresses down to ~1 KiB, so overall file
+  // size stays well below 150 KiB despite > 300 KiB logical payload.
+  EXPECT_GT(seq.TotalUncompressedBytes(), 300u * 1024u);
+  EXPECT_LT(seq.TotalDiskBytes(), 150u * 1024u);
+
+  auto reader = seq.NewReader();
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  size_t idx = 0;
+  while (reader.Valid()) {
+    ASSERT_LT(idx, expected.size());
+    EXPECT_EQ(reader.Payload(), expected[idx]);
+    ++idx;
+    reader.Next();
+  }
+  ASSERT_TRUE(reader.status().ok()) << reader.status().message();
+  EXPECT_EQ(idx, expected.size());
+}
+
+TEST(SpillStoreTest, SequentialSpillFileCompressedMultiRunRangeReader) {
+  ScopedTempDir tmp("seq_lz4_multirun");
+  SequentialSpillFile seq(tmp.path().string(), "sort_runs",
+                          /*enable_compression=*/true);
+
+  struct RunRange {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    std::vector<std::string> records;
+  };
+
+  // Mirror external `Sort`: append 3 distinct runs separated by `Flush()`,
+  // capturing frame-aligned `[start_offset, end_offset)` bounds via
+  // `CurrentWriteOffset()`.
+  std::vector<RunRange> runs(3);
+  for (size_t r = 0; r < runs.size(); ++r) {
+    runs[r].start = seq.CurrentWriteOffset();
+    for (int i = 0; i < 400; ++i) {
+      std::string payload = "run_" + std::to_string(r) + "_row_" +
+                            std::to_string(i) + "_" +
+                            std::string(200, static_cast<char>('a' + r));
+      runs[r].records.push_back(payload);
+      ASSERT_TRUE(seq.AppendRecord(payload).ok());
+    }
+    ASSERT_TRUE(seq.Flush().ok());
+    runs[r].end = seq.CurrentWriteOffset();
+    EXPECT_GT(runs[r].end, runs[r].start);
+  }
+
+  EXPECT_LT(seq.TotalDiskBytes(), seq.TotalUncompressedBytes() / 2);
+
+  // Open all 3 range readers concurrently (interleaving `Next()` calls just
+  // like K-way merge sort) and verify exact isolation per run.
+  std::vector<SequentialSpillFile::Reader> readers;
+  std::vector<size_t> cursors(runs.size(), 0);
+  for (const RunRange& run : runs) {
+    readers.push_back(seq.NewRangeReader(run.start, run.end));
+    ASSERT_TRUE(readers.back().status().ok())
+        << readers.back().status().message();
+  }
+
+  bool any_valid = true;
+  while (any_valid) {
+    any_valid = false;
+    for (size_t r = 0; r < runs.size(); ++r) {
+      if (!readers[r].Valid()) {
+        continue;
+      }
+      any_valid = true;
+      ASSERT_LT(cursors[r], runs[r].records.size());
+      EXPECT_EQ(readers[r].Payload(), runs[r].records[cursors[r]]);
+      ++cursors[r];
+      readers[r].Next();
+    }
+  }
+
+  for (size_t r = 0; r < runs.size(); ++r) {
+    EXPECT_TRUE(readers[r].status().ok()) << readers[r].status().message();
+    EXPECT_EQ(cursors[r], runs[r].records.size());
+  }
+}
+
+TEST(SpillStoreTest, SequentialSpillFileCorruptFrameRejectedBeforeAllocation) {
+  ScopedTempDir tmp("seq_lz4_corrupt");
+
+  // Helper that writes a valid compressed file, patches bytes at `offset`,
+  // and verifies `NewReader()` cleanly latches `INTERNAL_ERROR`.
+  auto expect_corrupt_error = [&](const std::function<void(std::string*)>& mut) {
+    SequentialSpillFile seq(tmp.path().string(), "corrupt",
+                            /*enable_compression=*/true);
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_TRUE(seq.AppendRecord(std::string(128, 'A')).ok());
+    }
+    ASSERT_TRUE(seq.Flush().ok());
+
+    const std::string path = seq.file_path();
+    std::string raw_file;
+    {
+      std::ifstream in(path, std::ios::binary);
+      raw_file.assign(std::istreambuf_iterator<char>(in),
+                      std::istreambuf_iterator<char>());
+    }
+    ASSERT_GT(raw_file.size(), SequentialSpillFile::kFrameHeaderBytes + 4u);
+
+    mut(&raw_file);
+    {
+      std::ofstream out(path, std::ios::binary | std::ios::trunc);
+      out.write(raw_file.data(), static_cast<std::streamsize>(raw_file.size()));
+    }
+
+    auto reader = seq.NewReader();
+    while (reader.Valid()) {
+      reader.Next();
+    }
+    EXPECT_FALSE(reader.Valid());
+    EXPECT_FALSE(reader.status().ok());
+    EXPECT_EQ(reader.status().sql_state(), SqlState::INTERNAL_ERROR);
+  };
+
+  // (a) Invalid frame flag byte (`0x7F`).
+  expect_corrupt_error([](std::string* bytes) { (*bytes)[0] = 0x7F; });
+
+  // (b) Maliciously huge `raw_len = 0xFFFFFFFF` and `stored_len = 0x7FFFFFFF`:
+  //     must fail validation BEFORE any multi-GiB `vector::resize()`.
+  expect_corrupt_error([](std::string* bytes) {
+    (*bytes)[1] = '\xFF';
+    (*bytes)[2] = '\xFF';
+    (*bytes)[3] = '\xFF';
+    (*bytes)[4] = '\xFF';
+    (*bytes)[5] = '\xFF';
+    (*bytes)[6] = '\xFF';
+    (*bytes)[7] = '\xFF';
+    (*bytes)[8] = '\x7F';
+  });
+
+  // (c) Valid header + corrupted LZ4 compressed payload bytes.
+  expect_corrupt_error([](std::string* bytes) {
+    for (size_t i = SequentialSpillFile::kFrameHeaderBytes;
+         i < bytes->size(); ++i) {
+      (*bytes)[i] = static_cast<char>(~static_cast<uint8_t>((*bytes)[i]));
+    }
+  });
+}
+
+TEST(SpillStoreTest, SequentialSpillFileRejectsPayloadAboveMaxFrameMinus4) {
+  ScopedTempDir tmp("seq_lz4_limit");
+  SequentialSpillFile seq(tmp.path().string(), "limit",
+                          /*enable_compression=*/true);
+
+  // Verify the frame raw-byte cap and construct a non-owning `string_view`
+  // whose length exceeds `kMaxFrameRawBytes - 4` without allocating 256 MiB
+  // (`AppendRecord` must reject on length before dereferencing data).
+  static_assert(SequentialSpillFile::kMaxFrameRawBytes ==
+                256ULL * 1024ULL * 1024ULL);
+  const char dummy = 'x';
+  const std::string_view oversized_view(
+      &dummy, SequentialSpillFile::kMaxFrameRawBytes - 3u);
+
+  const Status st = seq.AppendRecord(oversized_view);
+  EXPECT_FALSE(st.ok());
+  EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
+  EXPECT_EQ(seq.RecordCount(), 0u);
+  EXPECT_TRUE(seq.file_path().empty());
 }
 
 }  // namespace

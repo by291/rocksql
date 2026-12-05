@@ -6,6 +6,7 @@
 
 #include <fcntl.h>
 #include <fmt/format.h>
+#include <lz4.h>
 #include <spdlog/spdlog.h>
 #include <unistd.h>
 
@@ -1354,9 +1355,11 @@ void UndoSpillLog::Reset() noexcept {
 // =============================================================================
 
 SequentialSpillFile::SequentialSpillFile(std::string spill_dir,
-                                         std::string file_prefix)
+                                         std::string file_prefix,
+                                         bool enable_compression)
     : spill_dir_(std::move(spill_dir)),
-      file_prefix_(std::move(file_prefix)) {}
+      file_prefix_(std::move(file_prefix)),
+      enable_compression_(enable_compression) {}
 
 SequentialSpillFile::~SequentialSpillFile() noexcept { Reset(); }
 
@@ -1365,38 +1368,125 @@ SequentialSpillFile::SequentialSpillFile(SequentialSpillFile&& other) noexcept
       file_prefix_(std::move(other.file_prefix_)),
       file_path_(std::move(other.file_path_)),
       fd_(std::exchange(other.fd_, -1)),
+      enable_compression_(other.enable_compression_),
       flushed_disk_bytes_(std::exchange(other.flushed_disk_bytes_, 0)),
+      logical_uncompressed_bytes_(
+          std::exchange(other.logical_uncompressed_bytes_, 0)),
       record_count_(std::exchange(other.record_count_, 0)),
-      write_buf_(std::move(other.write_buf_)) {}
+      write_buf_(std::move(other.write_buf_)),
+      compress_scratch_(std::move(other.compress_scratch_)) {}
 
 SequentialSpillFile& SequentialSpillFile::operator=(
     SequentialSpillFile&& other) noexcept {
   if (this == &other) {
     return *this;
   }
+
   Reset();
   spill_dir_ = std::move(other.spill_dir_);
   file_prefix_ = std::move(other.file_prefix_);
   file_path_ = std::move(other.file_path_);
   fd_ = std::exchange(other.fd_, -1);
+  enable_compression_ = other.enable_compression_;
   flushed_disk_bytes_ = std::exchange(other.flushed_disk_bytes_, 0);
+  logical_uncompressed_bytes_ =
+      std::exchange(other.logical_uncompressed_bytes_, 0);
   record_count_ = std::exchange(other.record_count_, 0);
   write_buf_ = std::move(other.write_buf_);
+  compress_scratch_ = std::move(other.compress_scratch_);
   return *this;
 }
 
 void SequentialSpillFile::Configure(std::string spill_dir,
-                                    std::string file_prefix) noexcept {
+                                    std::string file_prefix,
+                                    bool enable_compression) noexcept {
   Reset();
   spill_dir_ = std::move(spill_dir);
   file_prefix_ = std::move(file_prefix);
+  enable_compression_ = enable_compression;
+}
+
+Status SequentialSpillFile::WriteFramedBlock(const uint8_t* raw_data,
+                                             size_t raw_len) {
+  if (raw_len == 0) {
+    return Status::Ok();
+  }
+
+  if (fd_ < 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequentialSpillFile::WriteFramedBlock called without open fd");
+  }
+
+  if (raw_len > kMaxFrameRawBytes) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequentialSpillFile frame exceeds maximum raw block size");
+  }
+
+  // Attempt LZ4 block compression with destination capacity capped at
+  // `raw_len - 1`: if the block is incompressible, LZ4 aborts early and we
+  // emit an exact raw frame with zero space bloat beyond the 9B frame header.
+  uint8_t flags = kFrameFlagRaw;
+  const uint8_t* payload_ptr = raw_data;
+  size_t stored_len = raw_len;
+
+  if (enable_compression_ && raw_len > 1 &&
+      raw_len <= static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
+    const size_t max_useful_comp = raw_len - 1;
+    if (compress_scratch_.size() < max_useful_comp) {
+      compress_scratch_.resize(max_useful_comp);
+    }
+
+    const int comp_bytes = LZ4_compress_default(
+        reinterpret_cast<const char*>(raw_data),
+        reinterpret_cast<char*>(compress_scratch_.data()),
+        static_cast<int>(raw_len), static_cast<int>(max_useful_comp));
+    if (comp_bytes > 0 && static_cast<size_t>(comp_bytes) < raw_len) {
+      flags = kFrameFlagLz4;
+      payload_ptr = compress_scratch_.data();
+      stored_len = static_cast<size_t>(comp_bytes);
+    }
+  }
+
+  uint8_t frame_hdr[kFrameHeaderBytes];
+  frame_hdr[0] = flags;
+  EncodeU32Le(static_cast<uint32_t>(raw_len), frame_hdr + 1);
+  EncodeU32Le(static_cast<uint32_t>(stored_len), frame_hdr + 5);
+
+  // Advance `flushed_disk_bytes_` and `logical_uncompressed_bytes_` strictly
+  // after both positional writes succeed so a partial write (e.g. ENOSPC)
+  // truncates cleanly back to `start_offset`.
+  const uint64_t start_offset = flushed_disk_bytes_;
+  if (const Status st = PwriteAll(fd_, frame_hdr, kFrameHeaderBytes,
+                                  start_offset);
+      !st.ok()) {
+    (void)FtruncateAll(fd_, start_offset);
+    return st;
+  }
+
+  if (const Status st = PwriteAll(fd_, payload_ptr, stored_len,
+                                  start_offset + kFrameHeaderBytes);
+      !st.ok()) {
+    (void)FtruncateAll(fd_, start_offset);
+    return st;
+  }
+
+  flushed_disk_bytes_ =
+      start_offset + static_cast<uint64_t>(kFrameHeaderBytes + stored_len);
+  logical_uncompressed_bytes_ += static_cast<uint64_t>(raw_len);
+  return Status::Ok();
 }
 
 Status SequentialSpillFile::AppendRecord(std::string_view payload) {
-  if (payload.size() > std::numeric_limits<uint32_t>::max()) {
+  // Reserve 4 bytes for the inner `[payload_len: uint32 LE]` record header so
+  // `rec_size = 4 + payload.size()` can never overflow `uint32_t` or exceed
+  // `kMaxFrameRawBytes` (and therefore always stays well under
+  // `LZ4_MAX_INPUT_SIZE`).
+  if (payload.size() > kMaxFrameRawBytes - 4u) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "SequentialSpillFile record exceeds uint32 length limit");
+        "SequentialSpillFile record exceeds maximum frame raw byte limit");
   }
 
   if (fd_ < 0) {
@@ -1413,29 +1503,26 @@ Status SequentialSpillFile::AppendRecord(std::string_view payload) {
 
   const size_t rec_size = sizeof(header) + payload.size();
   if (rec_size > kIoBufferBytes) {
+    // Flush any pending 64 KiB batch into its own frame first, then write the
+    // oversized single record as one self-contained frame.
     if (const Status st = Flush(); !st.ok()) {
       return st;
     }
 
-    // Track `start_offset` and advance `flushed_disk_bytes_` only after both
-    // writes succeed so a partial failure (e.g. ENOSPC between header and
-    // payload) truncates cleanly back to the pre-record boundary.
-    const uint64_t start_offset = flushed_disk_bytes_;
-    if (const Status st = PwriteAll(fd_, header, sizeof(header), start_offset);
-        !st.ok()) {
-      (void)FtruncateAll(fd_, start_offset);
-      return st;
-    }
+    std::vector<uint8_t> oversized_raw;
+    oversized_raw.reserve(rec_size);
+    oversized_raw.insert(oversized_raw.end(), header, header + sizeof(header));
     if (!payload.empty()) {
-      if (const Status st = PwriteAll(fd_, payload.data(), payload.size(),
-                                      start_offset + sizeof(header));
-          !st.ok()) {
-        (void)FtruncateAll(fd_, start_offset);
-        return st;
-      }
+      const auto* bytes = reinterpret_cast<const uint8_t*>(payload.data());
+      oversized_raw.insert(oversized_raw.end(), bytes, bytes + payload.size());
     }
 
-    flushed_disk_bytes_ = start_offset + static_cast<uint64_t>(rec_size);
+    if (const Status st =
+            WriteFramedBlock(oversized_raw.data(), oversized_raw.size());
+        !st.ok()) {
+      return st;
+    }
+
     ++record_count_;
     return Status::Ok();
   }
@@ -1459,17 +1546,12 @@ Status SequentialSpillFile::Flush() {
   if (write_buf_.empty()) {
     return Status::Ok();
   }
-  if (fd_ < 0) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "SequentialSpillFile::Flush called without open fd");
-  }
 
-  const Status st =
-      PwriteAll(fd_, write_buf_.data(), write_buf_.size(), flushed_disk_bytes_);
-  if (!st.ok()) {
+  if (const Status st = WriteFramedBlock(write_buf_.data(), write_buf_.size());
+      !st.ok()) {
     return st;
   }
-  flushed_disk_bytes_ += write_buf_.size();
+
   write_buf_.clear();
   return Status::Ok();
 }
@@ -1480,6 +1562,7 @@ SequentialSpillFile::Reader SequentialSpillFile::NewReader() {
     reader.status_ = flush_st;
     return reader;
   }
+
   if (flushed_disk_bytes_ == 0 || fd_ < 0) {
     return reader;
   }
@@ -1529,39 +1612,151 @@ void SequentialSpillFile::Reader::Next() {
   Advance();
 }
 
-void SequentialSpillFile::Reader::Advance() {
+bool SequentialSpillFile::Reader::LoadNextFrame() {
   if (PreadBufAtEof(reader_)) {
     valid_ = false;
-    return;
+    return false;
   }
 
-  uint8_t header[4];
+  uint8_t frame_hdr[kFrameHeaderBytes];
   const Status hdr_st =
-      PreadBufReadExact(&reader_, header, sizeof(header), kIoBufferBytes);
+      PreadBufReadExact(&reader_, frame_hdr, kFrameHeaderBytes, kIoBufferBytes);
   if (!hdr_st.ok()) {
     status_ = hdr_st;
     valid_ = false;
-    return;
+    return false;
   }
 
-  const uint32_t payload_len = DecodeU32Le(header);
-  cur_payload_.resize(payload_len);
-  const Status body_st = PreadBufReadExact(&reader_, cur_payload_.data(),
-                                           payload_len, kIoBufferBytes);
-  if (!body_st.ok()) {
-    status_ = body_st;
+  const uint8_t flags = frame_hdr[0];
+  const uint32_t raw_len = DecodeU32Le(frame_hdr + 1);
+  const uint32_t stored_len = DecodeU32Le(frame_hdr + 5);
+
+  // Validate frame header fields strictly BEFORE any buffer allocation so a
+  // corrupted or truncated spill file cannot trigger multi-GiB `resize()` OOM.
+  if (flags != kFrameFlagRaw && flags != kFrameFlagLz4) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill frame: unknown compression flag {}", flags);
+    valid_ = false;
+    return false;
+  }
+
+  if (raw_len == 0 || static_cast<size_t>(raw_len) > kMaxFrameRawBytes) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "corrupted spill frame: invalid raw length {}", raw_len);
+    valid_ = false;
+    return false;
+  }
+
+  const uint64_t remaining = PreadBufRemaining(reader_);
+  if (static_cast<uint64_t>(stored_len) > remaining) {
+    status_ = Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "truncated spill frame: stored length {} exceeds remaining {} bytes",
+        stored_len, remaining);
+    valid_ = false;
+    return false;
+  }
+
+  if (flags == kFrameFlagRaw) {
+    if (stored_len != raw_len) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted raw spill frame: stored_len {} != raw_len {}", stored_len,
+          raw_len);
+      valid_ = false;
+      return false;
+    }
+
+    frame_buf_.resize(raw_len);
+    const Status body_st = PreadBufReadExact(&reader_, frame_buf_.data(),
+                                             raw_len, kIoBufferBytes);
+    if (!body_st.ok()) {
+      status_ = body_st;
+      valid_ = false;
+      return false;
+    }
+  } else {
+    if (stored_len == 0 || stored_len >= raw_len) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted lz4 spill frame: invalid stored_len {} for raw_len {}",
+          stored_len, raw_len);
+      valid_ = false;
+      return false;
+    }
+
+    compressed_buf_.resize(stored_len);
+    const Status body_st = PreadBufReadExact(&reader_, compressed_buf_.data(),
+                                             stored_len, kIoBufferBytes);
+    if (!body_st.ok()) {
+      status_ = body_st;
+      valid_ = false;
+      return false;
+    }
+
+    frame_buf_.resize(raw_len);
+    const int decoded = LZ4_decompress_safe(
+        reinterpret_cast<const char*>(compressed_buf_.data()),
+        reinterpret_cast<char*>(frame_buf_.data()),
+        static_cast<int>(stored_len), static_cast<int>(raw_len));
+    if (decoded != static_cast<int>(raw_len)) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted lz4 spill frame: decompression failed (got {}, expected "
+          "{})",
+          decoded, raw_len);
+      valid_ = false;
+      return false;
+    }
+  }
+
+  frame_pos_ = 0;
+  frame_len_ = raw_len;
+  return true;
+}
+
+void SequentialSpillFile::Reader::Advance() {
+  if (frame_pos_ == frame_len_) {
+    if (!LoadNextFrame()) {
+      return;
+    }
+  }
+
+  if (frame_len_ - frame_pos_ < 4u) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "truncated spill record header inside decompressed frame");
     valid_ = false;
     return;
   }
 
+  const uint32_t payload_len = DecodeU32Le(frame_buf_.data() + frame_pos_);
+  frame_pos_ += 4u;
+
+  if (static_cast<size_t>(payload_len) > frame_len_ - frame_pos_) {
+    status_ = Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "truncated spill record payload inside decompressed frame");
+    valid_ = false;
+    return;
+  }
+
+  cur_payload_.assign(
+      reinterpret_cast<const char*>(frame_buf_.data() + frame_pos_),
+      payload_len);
+  frame_pos_ += payload_len;
   valid_ = true;
 }
 
 void SequentialSpillFile::Reset() noexcept {
   CloseAndUnlink(&fd_, &file_path_);
   flushed_disk_bytes_ = 0;
+  logical_uncompressed_bytes_ = 0;
   record_count_ = 0;
   write_buf_.clear();
+  compress_scratch_.clear();
 }
 
 }  // namespace rocksql

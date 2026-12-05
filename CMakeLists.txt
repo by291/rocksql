@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(CTest)
 
 find_package(RocksDB CONFIG REQUIRED)
+find_package(lz4 CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
@@ -178,6 +179,7 @@ target_link_libraries(rocksql_core
     spdlog::spdlog
     fmt::fmt
   PRIVATE
+    lz4::lz4
     CLI11::CLI11
     asio::asio
 )
