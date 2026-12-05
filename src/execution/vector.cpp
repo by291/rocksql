@@ -5,7 +5,9 @@
 #include "execution/vector.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <numeric>
 
 namespace rocksql {
 namespace {
@@ -222,6 +224,28 @@ void VectorBuffer::EnsureListChildCapacity(size_t required_size) {
 // Vector
 // -----------------------------------------------------------------------------
 
+namespace {
+
+// Process-wide immutable zero-allocation selection tables for normal
+// `<= kStandardVectorSize` (1024) batches in `Vector::ToUnifiedFormat()`.
+const std::array<uint32_t, kStandardVectorSize>& IdentitySelTable() noexcept {
+  static const auto kTable = []() {
+    std::array<uint32_t, kStandardVectorSize> arr{};
+    for (size_t i = 0; i < kStandardVectorSize; ++i) {
+      arr[i] = static_cast<uint32_t>(i);
+    }
+    return arr;
+  }();
+  return kTable;
+}
+
+const std::array<uint32_t, kStandardVectorSize>& ZeroSelTable() noexcept {
+  static const std::array<uint32_t, kStandardVectorSize> kTable{};
+  return kTable;
+}
+
+}  // namespace
+
 Vector::Vector(LogicalType type, size_t capacity)
     : type_(type),
       vector_type_(VectorType::FLAT),
@@ -232,6 +256,89 @@ Vector::Vector(const Value& constant_value)
       vector_type_(VectorType::CONSTANT),
       buffer_(std::make_shared<VectorBuffer>(constant_value.Type(), 1)) {
   SetConstant(constant_value);
+}
+
+void Vector::ToUnifiedFormat(size_t count, UnifiedVectorFormat* out) const {
+  assert(out != nullptr);
+
+  // Detached (`ReleaseSharedRef()` or moved-from) vectors have no backing
+  // buffer: surface an invalid all-NULL view safely without dereferencing.
+  if (buffer_ == nullptr) {
+    out->type = LogicalType{TypeId::INVALID};
+    out->vector_type = VectorType::FLAT;
+    out->data = nullptr;
+    out->validity = nullptr;
+    out->all_valid = false;
+    if (count <= kStandardVectorSize) {
+      out->sel = IdentitySelTable().data();
+    } else {
+      out->owned_sel.resize(count);
+      std::iota(out->owned_sel.begin(), out->owned_sel.end(), uint32_t{0});
+      out->sel = out->owned_sel.data();
+    }
+    return;
+  }
+
+  out->type = type_;
+  out->vector_type = vector_type_;
+  out->validity = &buffer_->validity;
+
+  // Unpack raw typed payload pointer ONCE via `std::visit` so tight caller
+  // loops never invoke `std::get_if` per row.
+  out->data = std::visit(
+      [](const auto& vec) -> const void* {
+        using StorageT = std::decay_t<decltype(vec)>;
+        if constexpr (std::is_same_v<StorageT, std::monostate>) {
+          return nullptr;
+        } else {
+          return static_cast<const void*>(vec.data());
+        }
+      },
+      buffer_->data);
+
+  if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID) {
+    out->all_valid = false;
+  } else if (vector_type_ == VectorType::CONSTANT) {
+    out->all_valid =
+        (buffer_->capacity > 0) && buffer_->validity.RowIsValid(0);
+  } else {
+    out->all_valid = buffer_->validity.AllValid();
+  }
+
+  switch (vector_type_) {
+    case VectorType::CONSTANT:
+      if (count <= kStandardVectorSize) {
+        out->sel = ZeroSelTable().data();
+      } else {
+        out->owned_sel.assign(count, uint32_t{0});
+        out->sel = out->owned_sel.data();
+      }
+      return;
+
+    case VectorType::FLAT:
+      assert(count == 0 || buffer_->capacity >= count);
+      if (count <= kStandardVectorSize) {
+        out->sel = IdentitySelTable().data();
+      } else {
+        // Always overwrite `owned_sel` via `std::iota` in case `*out` was
+        // previously bound to a `CONSTANT` vector over `> kStandardVectorSize`.
+        out->owned_sel.resize(count);
+        std::iota(out->owned_sel.begin(), out->owned_sel.end(), uint32_t{0});
+        out->sel = out->owned_sel.data();
+      }
+      return;
+
+    case VectorType::DICTIONARY:
+      if (!sel_.indices.empty()) {
+        assert(sel_.indices.size() >= count);
+        out->sel = sel_.indices.data();
+      } else {
+        // An empty `DICTIONARY` selection is only valid for a 0-row slice.
+        assert(count == 0);
+        out->sel = IdentitySelTable().data();
+      }
+      return;
+  }
 }
 
 void Vector::Reset() {
@@ -255,6 +362,10 @@ void Vector::Reset(size_t new_capacity) {
 
 void Vector::EnsureCapacity(size_t required_capacity) {
   assert(vector_type_ != VectorType::DICTIONARY);
+  if (buffer_ == nullptr) {
+    buffer_ = std::make_shared<VectorBuffer>(type_, required_capacity);
+    return;
+  }
   if (required_capacity <= buffer_->capacity) {
     return;
   }
@@ -357,7 +468,8 @@ void Vector::Flatten(size_t count) {
 }
 
 bool Vector::IsNull(size_t idx) const noexcept {
-  if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID) {
+  if (type_.id == TypeId::SQL_NULL || type_.id == TypeId::INVALID ||
+      buffer_ == nullptr) {
     return true;
   }
   return !buffer_->validity.RowIsValid(PhysicalIndex(idx));

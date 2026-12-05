@@ -105,6 +105,52 @@ enum class VectorType {
   DICTIONARY
 };
 
+// Zero-branch read-only view unifying `FLAT`, `CONSTANT`, and `DICTIONARY`
+// `Vector` layouts for tight expression and operator loops.
+//
+// Invariants:
+//   - `sel` always points to an array of at least `count` physical indices
+//     (`kIdentitySel` for `FLAT`, `kZeroSel` for `CONSTANT`, `sel_.indices`
+//     for non-empty `DICTIONARY`, or `owned_sel` when `count >
+//     kStandardVectorSize`).
+//   - `data` points directly to the flat typed payload array inside
+//     `VectorBuffer::data` (eliminating per-row `std::get_if`), or `nullptr`
+//     for `STRUCT` / `SQL_NULL` / `INVALID` / detached (`buffer_ == nullptr`)
+//     vectors.
+//   - `all_valid` is true iff the vector has a valid non-`SQL_NULL` type and
+//     guarantees no NULL entries across its backing buffer (or row 0 for
+//     `CONSTANT`), letting hot loops skip `ValidityMask` bit tests entirely.
+//   - Lifetime: borrows `buffer_` and `sel_` from the source `Vector` and
+//     remains valid until that `Vector` is mutated, reset, or destroyed.
+struct UnifiedVectorFormat {
+  const uint32_t* sel = nullptr;
+  const void* data = nullptr;
+  const ValidityMask* validity = nullptr;
+  LogicalType type{TypeId::INVALID};
+  VectorType vector_type = VectorType::FLAT;
+  bool all_valid = true;
+
+  // Owned selection buffer allocated ONLY when `count > kStandardVectorSize`
+  // on a `FLAT` or `CONSTANT` vector. Normal `<= 1024`-row batches incur zero
+  // heap allocations.
+  std::vector<uint32_t> owned_sel;
+
+  [[nodiscard]] uint32_t get_index(size_t i) const noexcept { return sel[i]; }
+
+  [[nodiscard]] bool IsValid(size_t phys_idx) const noexcept {
+    if (type.id == TypeId::SQL_NULL || type.id == TypeId::INVALID ||
+        validity == nullptr) {
+      return false;
+    }
+    return all_valid || validity->RowIsValid(phys_idx);
+  }
+
+  template <typename T>
+  [[nodiscard]] const T* GetData() const noexcept {
+    return static_cast<const T*>(data);
+  }
+};
+
 // Offset + length descriptor into a parent `ARRAY` vector's flat `list_child`.
 struct ListEntry {
   uint32_t offset = 0;
@@ -175,10 +221,16 @@ class Vector {
 
   [[nodiscard]] LogicalType type() const noexcept { return type_; }
   [[nodiscard]] VectorType vector_type() const noexcept { return vector_type_; }
-  [[nodiscard]] size_t capacity() const noexcept { return buffer_->capacity; }
+  [[nodiscard]] size_t capacity() const noexcept {
+    return buffer_ ? buffer_->capacity : 0;
+  }
   [[nodiscard]] const SelectionVector& selection() const noexcept {
     return sel_;
   }
+
+  // Populates `*out` with a zero-branch unified read view over `count` logical
+  // rows. Normal `<= kStandardVectorSize` batches incur zero heap allocations.
+  void ToUnifiedFormat(size_t count, UnifiedVectorFormat* out) const;
 
   [[nodiscard]] ValidityMask& validity() {
     assert(vector_type_ != VectorType::DICTIONARY);
@@ -222,6 +274,19 @@ class Vector {
 
   // Returns true if this vector's buffer or any nested child buffer is shared.
   [[nodiscard]] bool HasSharedBuffer() const noexcept;
+
+  // Drops `buffer_` strictly when it is currently shared (`HasSharedBuffer()`),
+  // leaving privately owned (`use_count == 1`) buffers resident for zero-alloc
+  // in-place reuse across chunks. Prevents persistent `ExpressionState` and
+  // operator scratch vectors from pinning upstream `DataChunk` buffers and
+  // triggering per-chunk CoW reallocations on upstream `Reset()`.
+  void ReleaseSharedRef() noexcept {
+    if (buffer_ != nullptr && HasSharedBuffer()) {
+      buffer_.reset();
+      vector_type_ = VectorType::FLAT;
+      sel_.clear();
+    }
+  }
 
   // Zero-copy slice in place:
   //   - `FLAT`       -> transitions to `DICTIONARY` holding `sel[0..count-1]`
