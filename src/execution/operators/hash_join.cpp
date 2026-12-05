@@ -2252,10 +2252,11 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
   if (track_spilled_rf && state_->spilled_rf_states.empty()) {
     state_->spilled_rf_states.reserve(state_->rf_builds.size());
     for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+      const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       auto rf = std::make_shared<RuntimeFilterState>(
           spec.filter_id, state_->key_types[spec.build_key_idx],
-          exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
-      rf->BeginIncrementalSpilled(state_->tracker.work_mem_bytes());
+          exec_ctx_->memory_manager, rf_wm);
+      rf->BeginIncrementalSpilled(rf_wm);
       state_->spilled_rf_states.push_back(std::move(rf));
     }
   }
@@ -2588,22 +2589,23 @@ Status HashJoinBuildSink::Finalize() {
           rf = std::make_shared<RuntimeFilterState>(
               state_->rf_builds[idx].filter_id,
               state_->key_types[state_->rf_builds[idx].build_key_idx],
-              exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
+              exec_ctx_->memory_manager,
+              state_->tracker.EffectiveWorkMemBytes());
         }
         rf->total_build_rows = state_->total_build_rows;
         rf->published = true;
         exec_ctx_->runtime_filters->Publish(rf->filter_id, std::move(rf));
       }
     } else if (state_->build_tuples != nullptr) {
+      const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
         auto rf = std::make_shared<RuntimeFilterState>(
             spec.filter_id, state_->key_types[spec.build_key_idx],
-            exec_ctx_->memory_manager, state_->tracker.work_mem_bytes());
+            exec_ctx_->memory_manager, rf_wm);
         rf->BuildFromInMemoryBuild(
             state_->build_layout, *state_->build_tuples, spec.build_key_idx,
             state_->total_build_rows, state_->key_buckets.size(),
-            state_->null_safe_keys, state_->key_types.size(),
-            state_->tracker.work_mem_bytes());
+            state_->null_safe_keys, state_->key_types.size(), rf_wm);
         exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(rf));
       }
     }
@@ -2751,11 +2753,12 @@ Status HashJoinState::CombineBuildStates(
     }
     if (track_spilled_rf && spilled_rf_states.empty()) {
       spilled_rf_states.reserve(rf_builds.size());
+      const uint64_t rf_wm = tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : rf_builds) {
         auto rf = std::make_shared<RuntimeFilterState>(
             spec.filter_id, key_types[spec.build_key_idx],
-            exec_ctx->memory_manager, tracker.work_mem_bytes());
-        rf->BeginIncrementalSpilled(tracker.work_mem_bytes());
+            exec_ctx->memory_manager, rf_wm);
+        rf->BeginIncrementalSpilled(rf_wm);
         spilled_rf_states.push_back(std::move(rf));
       }
     }
@@ -3253,7 +3256,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
 
   // Estimate combined in-memory hash + tuple working set against `work_mem`.
   const uint64_t est_ht_bytes = combined_rows * 40ULL;
-  const uint64_t wm = state_->tracker.work_mem_bytes();
+  const uint64_t wm = state_->tracker.EffectiveWorkMemBytes();
   const bool must_spill =
       any_spilled ||
       (!state_->spill_dir.empty() && wm > 0 &&
@@ -4185,10 +4188,16 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
     const uint64_t parent_wm = (parent_->exec_ctx != nullptr)
                                    ? parent_->exec_ctx->work_mem_bytes
                                    : kDefaultWorkMemBytes;
+    const bool has_global_arbitration =
+        parent_->exec_ctx != nullptr &&
+        parent_->exec_ctx->memory_manager != nullptr &&
+        parent_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
     const uint64_t worker_wm =
-        (parent_wm > 0)
-            ? std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w)
-            : 0;
+        (parent_wm == 0)
+            ? 0
+            : (has_global_arbitration
+                   ? parent_wm
+                   : std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w));
 
     local_state_ = std::make_shared<HashJoinState>(
         parent_->exec_ctx, parent_->telemetry, parent_->plan_node, worker_wm);

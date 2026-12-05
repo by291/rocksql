@@ -2264,7 +2264,7 @@ TupleDataCollection::TupleDataCollection(RowLayout layout,
   size_t target_heap = kHeapBlockBytes;
   uint64_t effective_budget = 0;
   if (tracker_ != nullptr) {
-    effective_budget = tracker_->work_mem_bytes();
+    effective_budget = tracker_->EffectiveWorkMemBytes();
     if (tracker_->manager() != nullptr &&
         tracker_->manager()->MaxQueryMemoryBytes() > 0) {
       const uint64_t global_cap = tracker_->manager()->MaxQueryMemoryBytes();
@@ -2826,12 +2826,14 @@ void TupleDataCollection::RebindTracker(MemoryTracker* new_tracker) noexcept {
   }
 
   if (tracked_bytes_ > 0) {
-    // Reserve on `new_tracker` before releasing from `tracker_` so a shared
-    // parent `MemoryManager` never transiently under-counts live RAM.
-    if (new_tracker != nullptr) {
+    if (tracker_ != nullptr && new_tracker != nullptr) {
+      // Zero-spike in-place byte handoff when both trackers share the same
+      // `MemoryManager`, avoiding 2x `PeakBytes()` inflation during parallel
+      // finalize transfers.
+      tracker_->TransferBytesTo(new_tracker, tracked_bytes_);
+    } else if (new_tracker != nullptr) {
       new_tracker->Reserve(tracked_bytes_);
-    }
-    if (tracker_ != nullptr) {
+    } else if (tracker_ != nullptr) {
       tracker_->Release(tracked_bytes_);
     }
   }

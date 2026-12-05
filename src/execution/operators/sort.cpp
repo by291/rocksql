@@ -1051,7 +1051,7 @@ Result<bool> SortSink::CombineAndFinalizeParallel(
   // `work_mem` (when `spill_dir` is available).
   const uint64_t radix_overhead =
       total_rows * (2ULL * sizeof(SortKeyEntry) + sizeof(uint64_t));
-  const uint64_t wm = state_->tracker.work_mem_bytes();
+  const uint64_t wm = state_->tracker.EffectiveWorkMemBytes();
   const bool must_spill =
       any_spilled ||
       (!state_->spill_dir.empty() && wm > 0 &&

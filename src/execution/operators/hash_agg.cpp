@@ -2821,9 +2821,19 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
                                  ? state_->exec_ctx->work_mem_bytes
                                  : kDefaultWorkMemBytes;
+  const bool has_global_arbitration =
+      state_->exec_ctx != nullptr &&
+      state_->exec_ctx->memory_manager != nullptr &&
+      state_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
+  // When global `MemoryManager` arbitration is active, pass `parent_wm`
+  // directly so `MemoryManager` divides `pool / N` once instead of double-
+  // dividing `(parent_wm / part_w) / N`.
   const uint64_t part_work_mem =
-      (parent_wm > 0) ? std::max<uint64_t>(kMinWorkMemBytes, parent_wm / part_w)
-                      : 0;
+      (parent_wm == 0)
+          ? 0
+          : (has_global_arbitration
+                 ? parent_wm
+                 : std::max<uint64_t>(kMinWorkMemBytes, parent_wm / part_w));
 
   std::array<std::unique_ptr<HashAggState>, HashAggState::kNumPartitions>
       part_states;
@@ -4105,10 +4115,16 @@ HashAggSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
                                  ? state_->exec_ctx->work_mem_bytes
                                  : kDefaultWorkMemBytes;
+  const bool has_global_arbitration =
+      state_->exec_ctx != nullptr &&
+      state_->exec_ctx->memory_manager != nullptr &&
+      state_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
   gs->worker_work_mem_bytes =
-      (parent_wm > 0)
-          ? std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w)
-          : 0;
+      (parent_wm == 0)
+          ? 0
+          : (has_global_arbitration
+                 ? parent_wm
+                 : std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w));
   gs->pending_partitions = std::move(state_->pending_partitions);
   state_->pending_partitions.clear();
   return gs;
