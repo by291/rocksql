@@ -5,8 +5,10 @@
 // Implements `SortState`, `SortSink`, and `SortSource`:
 //   - Packs `[sort_keys..., payload_cols...]` into a single compact block-
 //     allocated `TupleDataCollection` tracked by `MemoryTracker`.
-//   - Fast in-memory path: sorts a `uint64_t` `row_id` permutation via
-//     `std::stable_sort` and gathers payload columns straight into output
+//   - Fast in-memory & run-flush path: encodes 16-byte PG-exact normalized
+//     sort prefixes (`RowLayout::EncodeSortPrefix16`) and sorts `SortKeyEntry`
+//     via stable MSD 8-bit Radix Sort (`SortTupleIdsRadix`) with exact tie-
+//     breaking fallback, then gathers payload columns column-major into output
 //     `DataChunk`s with zero `Value` boxing.
 //   - External spill path: whenever resident memory exceeds `work_mem` (or
 //     `MemoryManager::max_query_memory_bytes`), sorts and flushes an immutable

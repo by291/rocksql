@@ -7,9 +7,12 @@
 //   - Stores group keys compactly in `TupleDataCollection` and indexes groups
 //     via `LinearProbingHashTable` (eliminating `std::unordered_map<string>`
 //     and per-group `std::vector<Value>` boxing).
-//   - Packs all aggregate states for each group into one over-aligned byte
-//     buffer (`std::align_val_t`) tracked accurately in `MemoryTracker`, with
-//     deterministic RAII `destroy` hooks on completion, cancel, or error.
+//   - Packs all aggregate states for each group into pointer-stable,
+//     over-aligned slots allocated from progressive `AggStateArena` blocks
+//     (4 KiB -> 64 KiB cap) tracked accurately in `MemoryTracker`, dispatches
+//     vectorized `AggregateFunction::update_batch`/`combine_batch` kernels
+//     column-major (with automatic scalar fallback), and invokes deterministic
+//     RAII `destroy` hooks strictly before arena teardown.
 //   - Partition-Freeze Spill: when `num_group_cols > 0` and resident memory
 //     exceeds `work_mem` (or `max_query_memory_bytes`), freezes the active
 //     in-memory hash table so hot existing groups continue updating in place

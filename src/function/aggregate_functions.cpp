@@ -404,7 +404,9 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
       if (!ReadPod(sv, &v)) {
         return Status::Error(SqlState::INTERNAL_ERROR, "truncated NUMERIC");
       }
-      return Value::MakeNumeric(v, prec, scale);
+      const LogicalType num_t =
+          NormalizeNumericSpec(LogicalType{TypeId::NUMERIC, prec, scale});
+      return Value::MakeNumeric(v, num_t.precision, num_t.scale);
     }
     case TypeId::INTERVAL: {
       PgInterval v{};
@@ -1839,7 +1841,18 @@ Status UpdateMinMaxState(const AggregateExecSpec& /*spec*/,
   }
 
   auto* st = reinterpret_cast<MinMaxState*>(state);
-  Value v = arg_vecs[0]->GetValue(row_idx);
+  const Vector& arg_vec = *arg_vecs[0];
+  Value v = [&]() {
+    if (arg_vec.type().id == TypeId::NUMERIC && arg_vec.type().precision == 0) {
+      // Normalize unparameterized `NUMERIC(0, 0)` strictly before calling
+      // `Value::MakeNumeric` so Debug-build `precision >= 1` assertions hold
+      // identically to `UpdateMinMaxBatch`.
+      const LogicalType num_t = NormalizeNumericSpec(arg_vec.type());
+      return Value::MakeNumeric(arg_vec.GetNumeric(row_idx), num_t.precision,
+                                num_t.scale);
+    }
+    return arg_vec.GetValue(row_idx);
+  }();
   if (!st->val.has_value()) {
     st->val = std::move(v);
     return Status::Ok();
@@ -2040,66 +2053,15 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
           [](double x) { return Value::MakeFloat8(x); });
 
     case TypeId::NUMERIC: {
-      if (vec.type().precision > 0) {
-        const uint8_t prec = vec.type().precision;
-        const uint8_t scale = vec.type().scale;
-        return minmax_primitive.template operator()<Int128>(
-            cmp_ordered, [](const Value& v) { return v.GetNumeric(); },
-            [prec, scale](Int128 x) {
-              return Value::MakeNumeric(x, prec, scale);
-            });
-      }
-
-      // Unparameterized `NUMERIC(0, 0)` cannot call `Value::MakeNumeric`
-      // (which asserts `precision >= 1`); materialize winning rows through
-      // `vec.GetValue(r)` so `Value::type()` matches scalar `UpdateMinMaxState`
-      // bit-for-bit without normalizing `(0, 0)` to `(18, 6)`.
-      const auto* data = fmt.GetData<Int128>();
-      if (group_states == nullptr) {
-        bool found = false;
-        Int128 best = 0;
-        size_t best_r = 0;
-
-        for (size_t i = 0; i < count; ++i) {
-          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
-          const uint32_t phys = sel[r];
-          if (!all_valid && !fmt.IsValid(phys)) {
-            continue;
-          }
-          const Int128 v = data[phys];
-          if (!found || is_better(cmp_ordered(v, best))) {
-            best = v;
-            best_r = r;
-            found = true;
-          }
-        }
-
-        if (found) {
-          auto* st =
-              reinterpret_cast<MinMaxState*>(single_state + state_offset);
-          if (!st->val.has_value() ||
-              is_better(cmp_ordered(best, st->val->GetNumeric()))) {
-            st->val = vec.GetValue(best_r);
-          }
-        }
-        return Status::Ok();
-      }
-
-      for (size_t i = 0; i < count; ++i) {
-        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
-        const uint32_t phys = sel[r];
-        if (!all_valid && !fmt.IsValid(phys)) {
-          continue;
-        }
-        auto* st =
-            reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
-        const Int128 v = data[phys];
-        if (!st->val.has_value() ||
-            is_better(cmp_ordered(v, st->val->GetNumeric()))) {
-          st->val = vec.GetValue(r);
-        }
-      }
-      return Status::Ok();
+      // Normalize unparameterized `NUMERIC(0, 0)` strictly before calling
+      // `Value::MakeNumeric` so Debug-build `precision >= 1` assertions hold
+      // identically to scalar `UpdateMinMaxState`.
+      const LogicalType num_t = NormalizeNumericSpec(vec.type());
+      return minmax_primitive.template operator()<Int128>(
+          cmp_ordered, [](const Value& v) { return v.GetNumeric(); },
+          [num_t](Int128 x) {
+            return Value::MakeNumeric(x, num_t.precision, num_t.scale);
+          });
     }
 
     case TypeId::INTERVAL:
