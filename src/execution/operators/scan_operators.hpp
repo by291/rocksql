@@ -35,6 +35,7 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/runtime_filter.hpp"
+#include "execution/tuple_utils.hpp"
 #include "function/table_function.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
@@ -49,6 +50,12 @@ struct SeqScanGlobalState;
 
 // Sequential MVCC table scan decoding only the column indices retained after
 // Planner column pruning directly from `TxnIterator` into columnar `Vector`s.
+// Supports:
+//   - PK-prefix Min/Max Runtime Filter range narrowing (including parallel
+//     Mode A split-key clipping and disjoint empty-range short-circuit).
+//   - Two-stage late materialization over both HashJoin Runtime Filters and
+//     EXPLAIN-preserving fused pure `PhysicalFilter` predicates (decoding
+//     deferred payload columns only for surviving rows).
 class PhysicalSeqScan final : public PhysicalSource {
  public:
   PhysicalSeqScan(std::shared_ptr<const TableCatalogEntry> table,
@@ -57,7 +64,10 @@ class PhysicalSeqScan final : public PhysicalSource {
                   std::vector<RuntimeFilterProbeSpec> rf_probes = {},
                   const ExecContext* exec_ctx = nullptr,
                   detail::PipelineTelemetryTable* telemetry = nullptr,
-                  const PhysicalPlanNode* plan_node = nullptr);
+                  const PhysicalPlanNode* plan_node = nullptr,
+                  std::unique_ptr<BoundExpr> pushed_filter = nullptr,
+                  const PhysicalPlanNode* filter_plan_node = nullptr,
+                  bool preserve_order = false);
 
   ~PhysicalSeqScan() override;
 
@@ -69,10 +79,23 @@ class PhysicalSeqScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
+  [[nodiscard]] bool preserve_order() const noexcept { return preserve_order_; }
+  [[nodiscard]] bool has_pushed_filter() const noexcept {
+    return pushed_filter_ != nullptr;
+  }
+  [[nodiscard]] const PhysicalPlanNode* scan_plan_node() const noexcept {
+    return plan_node_;
+  }
+  [[nodiscard]] const PhysicalPlanNode* pushed_filter_plan_node()
+      const noexcept {
+    return filter_plan_node_;
+  }
+
   // Initializes shared parallel morsel state on the coordinator thread
-  // (checking Runtime Filter empty short-circuit, registering SSI read range
-  // ONCE via `RecordSsiReadRange`, and selecting Mode A multi-SST interior
-  // splits vs Mode B value-only batched morsels).
+  // (checking Runtime Filter empty & disjoint PK-prefix short-circuits,
+  // registering SSI read range ONCE via `RecordSsiReadRange`, selecting Mode A
+  // narrowed multi-SST interior splits vs Mode B value-only batched morsels,
+  // and building the two-stage late-materialization plan).
   [[nodiscard]] Result<std::shared_ptr<SeqScanGlobalState>> CreateGlobalState(
       uint32_t num_workers) const;
 
@@ -83,10 +106,12 @@ class PhysicalSeqScan final : public PhysicalSource {
   struct ActiveRuntimeFilter {
     std::shared_ptr<const RuntimeFilterState> state;
     uint32_t probe_col_idx = 0;
+    uint32_t table_col_idx = 0;
   };
 
  private:
   void ResolveRuntimeFilters();
+  void FlushFusedTelemetry() noexcept;
 
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<uint32_t> projected_col_indices_;
@@ -98,9 +123,31 @@ class PhysicalSeqScan final : public PhysicalSource {
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
 
+  // Optional EXPLAIN-preserving fused pure `PhysicalFilter` predicate owned by
+  // this scan for two-stage late materialization. When non-null, `Pipeline`
+  // receives `source_plan_node = nullptr` and this scan flushes disjoint
+  // `scan_ms` vs `filter_eval_ms` stats via `AddStatsBatch()` in `Close()`.
+  std::unique_ptr<BoundExpr> pushed_filter_;
+  const PhysicalPlanNode* filter_plan_node_ = nullptr;
+  bool preserve_order_ = false;
+
   std::vector<ActiveRuntimeFilter> active_rfs_;
   bool rf_short_circuited_ = false;
   std::string rf_jsonb_scratch_;
+
+  // Two-stage late-materialization plan built once after RF resolution.
+  std::vector<ProjectedColumnTarget> early_targets_;
+  std::vector<ProjectedColumnTarget> late_targets_;
+  bool use_two_stage_ = false;
+  std::vector<std::string> raw_batch_;
+
+  // Lock-free local telemetry counters flushed once when `pushed_filter_ !=
+  // nullptr`.
+  uint64_t local_scan_rows_ = 0;
+  double local_scan_ms_ = 0.0;
+  uint64_t local_filter_rows_ = 0;
+  double local_filter_ms_ = 0.0;
+  bool telemetry_flushed_ = false;
 
   // Initialized lazily on the first `GetData()` call so constructor remains
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
@@ -132,6 +179,14 @@ struct SeqScanGlobalState {
   const ExecContext* exec_ctx = nullptr;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
+
+  // Immutable fused filter + late-materialization plan shared lock-free across
+  // all parallel `SeqScanWorkerSource` threads.
+  std::unique_ptr<BoundExpr> pushed_filter;
+  const PhysicalPlanNode* filter_plan_node = nullptr;
+  std::vector<ProjectedColumnTarget> early_targets;
+  std::vector<ProjectedColumnTarget> late_targets;
+  bool use_two_stage = false;
 
   std::vector<PhysicalSeqScan::ActiveRuntimeFilter> active_rfs;
   bool short_circuited = false;

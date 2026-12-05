@@ -355,15 +355,17 @@ Status CollectProbeOperatorChunks(PhysicalOperator* probe_op,
   return Status::Ok();
 }
 
-Status DecodeLiveRowToChunk(std::string_view raw_val,
-                            std::span<const LogicalType> full_schema,
-                            std::span<const uint32_t> projected_col_indices,
-                            DataChunk* dst,
-                            size_t dst_row) {
-  if (dst == nullptr || dst->column_count() != projected_col_indices.size()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "DecodeLiveRowToChunk: null chunk or column count mismatch");
+namespace {
+
+// Shared zero-allocation cell decoder writing one `RowCodec` cell directly
+// into `vec` at row `dst_row`. Reused by both `DecodeLiveRowToChunk` (single
+// stage) and `DecodeLiveRowColumnsToChunk` (two-stage late materialization).
+[[nodiscard]] Status DecodeRowCellToVector(Vector* vec, size_t dst_row,
+                                           LogicalType col_type, bool is_null,
+                                           std::string_view cell) {
+  if (is_null) {
+    vec->SetNull(dst_row);
+    return Status::Ok();
   }
 
   auto read_u32_le = [](const char* p) noexcept -> uint32_t {
@@ -389,148 +391,203 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
     return value;
   };
 
+  switch (col_type.id) {
+    case TypeId::BOOLEAN: {
+      if (cell.size() != 1) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid BOOLEAN payload length");
+      }
+      const uint8_t b = static_cast<uint8_t>(cell[0]);
+      if (b != 0x00 && b != 0x01) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid BOOLEAN byte");
+      }
+      vec->SetBool(dst_row, b == 0x01);
+      return Status::Ok();
+    }
+
+    case TypeId::INT4:
+      if (cell.size() != 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INT4 payload length");
+      }
+      vec->SetInt4(dst_row, static_cast<int32_t>(read_u32_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::INT8:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INT8 payload length");
+      }
+      vec->SetInt8(dst_row, static_cast<int64_t>(read_u64_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid FLOAT8 payload length");
+      }
+      vec->SetFloat8(dst_row, std::bit_cast<double>(read_u64_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::TEXT:
+      vec->SetText(dst_row, cell);
+      return Status::Ok();
+
+    case TypeId::NUMERIC:
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid NUMERIC payload length");
+      }
+      vec->SetNumeric(dst_row, static_cast<Int128>(read_u128_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::DATE:
+      if (cell.size() != 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid DATE payload length");
+      }
+      vec->SetDate(dst_row, static_cast<int32_t>(read_u32_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::TIMESTAMP:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid TIMESTAMP payload length");
+      }
+      vec->SetTimestamp(dst_row,
+                        static_cast<int64_t>(read_u64_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::TIMESTAMPTZ:
+      if (cell.size() != 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid TIMESTAMPTZ payload length");
+      }
+      vec->SetTimestampTz(dst_row,
+                          static_cast<int64_t>(read_u64_le(cell.data())));
+      return Status::Ok();
+
+    case TypeId::INTERVAL: {
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid INTERVAL payload length");
+      }
+      PgInterval iv;
+      iv.months = static_cast<int32_t>(read_u32_le(cell.data()));
+      iv.days = static_cast<int32_t>(read_u32_le(cell.data() + 4));
+      iv.usecs = static_cast<int64_t>(read_u64_le(cell.data() + 8));
+      vec->SetInterval(dst_row, iv);
+      return Status::Ok();
+    }
+
+    case TypeId::UUID: {
+      if (cell.size() != 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "RowCodec: invalid UUID payload length");
+      }
+      PgUuid uuid;
+      std::memcpy(uuid.bytes.data(), cell.data(), 16);
+      vec->SetUuid(dst_row, uuid);
+      return Status::Ok();
+    }
+
+    case TypeId::BYTEA:
+      vec->SetBytea(dst_row, cell);
+      return Status::Ok();
+
+    case TypeId::JSONB:
+      vec->SetJsonb(dst_row, cell);
+      return Status::Ok();
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      auto decoded = RowCodec::DecodeCompositeCell(col_type, cell);
+      if (!decoded.ok()) {
+        return decoded.status();
+      }
+      vec->SetValue(dst_row, decoded.value());
+      return Status::Ok();
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RowCodec: non-null column has SQL_NULL/INVALID schema type");
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "RowCodec: unknown column TypeId");
+}
+
+}  // namespace
+
+Status DecodeLiveRowToChunk(std::string_view raw_val,
+                            std::span<const LogicalType> full_schema,
+                            std::span<const uint32_t> projected_col_indices,
+                            DataChunk* dst, size_t dst_row) {
+  if (dst == nullptr || dst->column_count() != projected_col_indices.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DecodeLiveRowToChunk: null chunk or column count mismatch");
+  }
+
   return RowCodec::ForEachProjectedCell(
       raw_val, full_schema, projected_col_indices,
       [&](size_t out_c, LogicalType col_type, bool is_null,
           std::string_view cell) -> Status {
-        Vector& vec = dst->data(out_c);
-        if (is_null) {
-          vec.SetNull(dst_row);
-          return Status::Ok();
-        }
+        return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
+                                     is_null, cell);
+      });
+}
 
-        switch (col_type.id) {
-          case TypeId::BOOLEAN: {
-            if (cell.size() != 1) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid BOOLEAN payload length");
-            }
-            const uint8_t b = static_cast<uint8_t>(cell[0]);
-            if (b != 0x00 && b != 0x01) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid BOOLEAN byte");
-            }
-            vec.SetBool(dst_row, b == 0x01);
-            return Status::Ok();
-          }
+Status DecodeLiveRowColumnsToChunk(
+    std::string_view raw_val, std::span<const LogicalType> full_schema,
+    std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
+    size_t dst_row) {
+  if (dst == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "DecodeLiveRowColumnsToChunk: null chunk");
+  }
 
-          case TypeId::INT4:
-            if (cell.size() != 4) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid INT4 payload length");
-            }
-            vec.SetInt4(dst_row, static_cast<int32_t>(read_u32_le(cell.data())));
-            return Status::Ok();
+  // Validate target output slots before touching any vector buffers.
+  const size_t dst_cols = dst->column_count();
+  for (const ProjectedColumnTarget& t : targets) {
+    if (t.out_col_idx >= dst_cols) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "DecodeLiveRowColumnsToChunk: target out_col_idx out of bounds");
+    }
+  }
 
-          case TypeId::INT8:
-            if (cell.size() != 8) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid INT8 payload length");
-            }
-            vec.SetInt8(dst_row, static_cast<int64_t>(read_u64_le(cell.data())));
-            return Status::Ok();
+  // Avoid heap allocation on the common path (`<= 64` columns per stage) while
+  // still delegating to `RowCodec::ForEachProjectedCell` so row headers are
+  // always validated even when `targets.empty()`.
+  constexpr size_t kStackCap = 64;
+  uint32_t stack_cols[kStackCap];
+  std::vector<uint32_t> heap_cols;
+  std::span<const uint32_t> table_cols;
 
-          case TypeId::FLOAT8:
-            if (cell.size() != 8) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid FLOAT8 payload length");
-            }
-            vec.SetFloat8(dst_row,
-                          std::bit_cast<double>(read_u64_le(cell.data())));
-            return Status::Ok();
+  if (targets.size() <= kStackCap) {
+    for (size_t i = 0; i < targets.size(); ++i) {
+      stack_cols[i] = targets[i].table_col_idx;
+    }
+    table_cols = std::span<const uint32_t>(stack_cols, targets.size());
+  } else {
+    heap_cols.resize(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+      heap_cols[i] = targets[i].table_col_idx;
+    }
+    table_cols = heap_cols;
+  }
 
-          case TypeId::TEXT:
-            vec.SetText(dst_row, cell);
-            return Status::Ok();
-
-          case TypeId::NUMERIC:
-            if (cell.size() != 16) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid NUMERIC payload length");
-            }
-            vec.SetNumeric(dst_row,
-                           static_cast<Int128>(read_u128_le(cell.data())));
-            return Status::Ok();
-
-          case TypeId::DATE:
-            if (cell.size() != 4) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid DATE payload length");
-            }
-            vec.SetDate(dst_row, static_cast<int32_t>(read_u32_le(cell.data())));
-            return Status::Ok();
-
-          case TypeId::TIMESTAMP:
-            if (cell.size() != 8) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "RowCodec: invalid TIMESTAMP payload length");
-            }
-            vec.SetTimestamp(dst_row,
-                             static_cast<int64_t>(read_u64_le(cell.data())));
-            return Status::Ok();
-
-          case TypeId::TIMESTAMPTZ:
-            if (cell.size() != 8) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "RowCodec: invalid TIMESTAMPTZ payload length");
-            }
-            vec.SetTimestampTz(dst_row,
-                               static_cast<int64_t>(read_u64_le(cell.data())));
-            return Status::Ok();
-
-          case TypeId::INTERVAL: {
-            if (cell.size() != 16) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid INTERVAL payload length");
-            }
-            PgInterval iv;
-            iv.months = static_cast<int32_t>(read_u32_le(cell.data()));
-            iv.days = static_cast<int32_t>(read_u32_le(cell.data() + 4));
-            iv.usecs = static_cast<int64_t>(read_u64_le(cell.data() + 8));
-            vec.SetInterval(dst_row, iv);
-            return Status::Ok();
-          }
-
-          case TypeId::UUID: {
-            if (cell.size() != 16) {
-              return Status::Error(SqlState::INTERNAL_ERROR,
-                                   "RowCodec: invalid UUID payload length");
-            }
-            PgUuid uuid;
-            std::memcpy(uuid.bytes.data(), cell.data(), 16);
-            vec.SetUuid(dst_row, uuid);
-            return Status::Ok();
-          }
-
-          case TypeId::BYTEA:
-            vec.SetBytea(dst_row, cell);
-            return Status::Ok();
-
-          case TypeId::JSONB:
-            vec.SetJsonb(dst_row, cell);
-            return Status::Ok();
-
-          case TypeId::ARRAY:
-          case TypeId::STRUCT: {
-            auto decoded = RowCodec::DecodeCompositeCell(col_type, cell);
-            if (!decoded.ok()) {
-              return decoded.status();
-            }
-            vec.SetValue(dst_row, decoded.value());
-            return Status::Ok();
-          }
-
-          case TypeId::SQL_NULL:
-          case TypeId::INVALID:
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "RowCodec: non-null column has SQL_NULL/INVALID schema type");
-        }
-
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "RowCodec: unknown column TypeId");
+  return RowCodec::ForEachProjectedCell(
+      raw_val, full_schema, table_cols,
+      [&](size_t pos, LogicalType col_type, bool is_null,
+          std::string_view cell) -> Status {
+        return DecodeRowCellToVector(&dst->data(targets[pos].out_col_idx),
+                                     dst_row, col_type, is_null, cell);
       });
 }
 

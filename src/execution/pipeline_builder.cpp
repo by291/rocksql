@@ -280,6 +280,57 @@ using aqe_detail::PhysicalExprIsPureAndFaultFree;
 using aqe_detail::ShouldPreserveParallelProbe;
 using aqe_detail::SubtreeHasForbiddenAdaptiveChild;
 
+// Returns true iff `pred` can be fused into a directly-underlying
+// `PhysicalSeqScan` for EXPLAIN-preserving two-stage late materialization:
+//   - Rejects any `SUBQUERY` or `VOLATILE` scalar function so side effects,
+//     sequence increments, and nested subplan lifecycles stay strictly in
+//     `PhysicalFilter`.
+//   - Verifies every referenced `BoundColumnRefExpr::col_idx` is in-bounds
+//     (`< projected_col_count`) and that the distinct referenced column count
+//     is strictly less than `projected_col_count` (guaranteeing >= 1 deferred
+//     late column).
+[[nodiscard]] bool IsFilterSafeForSeqScanFusion(const BoundExpr& pred,
+                                                size_t projected_col_count) {
+  if (projected_col_count == 0) {
+    return false;
+  }
+
+  bool safe = true;
+  std::vector<uint8_t> referenced(projected_col_count, 0u);
+  size_t distinct_cols = 0;
+
+  VisitBoundExpr(pred, [&](const BoundExpr& e) {
+    if (!safe) {
+      return;
+    }
+    if (e.kind == BoundExprKind::SUBQUERY) {
+      safe = false;
+      return;
+    }
+    if (e.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+      if (sf.func != nullptr &&
+          sf.func->volatility == FunctionVolatility::VOLATILE) {
+        safe = false;
+        return;
+      }
+    }
+    if (e.kind == BoundExprKind::COLUMN_REF) {
+      const auto& col = static_cast<const BoundColumnRefExpr&>(e);
+      if (col.col_idx >= projected_col_count) {
+        safe = false;
+        return;
+      }
+      if (referenced[col.col_idx] == 0u) {
+        referenced[col.col_idx] = 1u;
+        ++distinct_cols;
+      }
+    }
+  });
+
+  return safe && distinct_cols < projected_col_count;
+}
+
 // Unified recursive plan-to-pipeline lowering helper:
 //   - When `allow_m3 == false` (single-pipeline `PipelineBuilder::Build`),
 //     any multi-pipeline operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
@@ -340,7 +391,8 @@ Status BuildPipelineChain(
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
       *out_source = std::make_unique<PhysicalSeqScan>(
           scan.table, scan.projected_col_indices, txn, scan.rf_probes, exec_ctx,
-          telemetry, &node);
+          telemetry, &node, /*pushed_filter=*/nullptr,
+          /*filter_plan_node=*/nullptr, scan.preserve_order);
       record_source_plan(&node);
       return Status::Ok();
     }
@@ -599,6 +651,28 @@ Status BuildPipelineChain(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: PhysicalFilterNode missing child or predicate");
       }
+
+      // EXPLAIN-preserving pure `PhysicalFilter(PhysicalSeqScan)` fusion for
+      // two-stage late materialization: fuse `filter.predicate` directly into
+      // `PhysicalSeqScan` when it leaves >= 1 deferred late column. Set
+      // `*out_source_plan = nullptr` so `Pipeline` never double-times the
+      // combined scan+filter call; `PhysicalSeqScan` / `SeqScanWorkerSource`
+      // flush disjoint `(scan_node, pre_filter_rows, scan_ms)` and
+      // `(filter_node, post_filter_rows, filter_eval_ms)` stats in `Close()`.
+      if (filter.children[0]->kind == PhysicalPlanKind::SEQ_SCAN) {
+        const auto& scan =
+            static_cast<const PhysicalSeqScanNode&>(*filter.children[0]);
+        if (IsFilterSafeForSeqScanFusion(*filter.predicate,
+                                         scan.projected_col_indices.size())) {
+          *out_source = std::make_unique<PhysicalSeqScan>(
+              scan.table, scan.projected_col_indices, txn, scan.rf_probes,
+              exec_ctx, telemetry, filter.children[0].get(),
+              filter.predicate->Clone(), &node, scan.preserve_order);
+          record_source_plan(nullptr);
+          return Status::Ok();
+        }
+      }
+
       if (Status st = BuildPipelineChain(
               *filter.children[0], txn, allow_m3, exec_ctx, telemetry,
               pipelines, out_source, out_source_plan, out_operators,

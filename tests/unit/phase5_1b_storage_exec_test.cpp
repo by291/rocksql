@@ -35,6 +35,8 @@
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/runtime_filter.hpp"
+#include "execution/tuple_utils.hpp"
 #include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -901,6 +903,429 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
   }
 
   txn_mgr.Abort(txn.get());
+}
+
+// =============================================================================
+// Task 3: `DecodeLiveRowColumnsToChunk`, PK-Prefix RF Narrowing & Late Mat
+// =============================================================================
+
+TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
+  const LogicalType int4_arr_type =
+      LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_type = LogicalType::Struct(
+      {{"a", LogicalType{TypeId::INT4}}, {"b", LogicalType{TypeId::TEXT}}});
+
+  const std::vector<LogicalType> full_schema = {
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::FLOAT8},
+      LogicalType{TypeId::TEXT},
+      LogicalType::Numeric(10, 2),
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+      int4_arr_type,
+      struct_type,
+  };
+
+  PgUuid sample_uuid;
+  for (size_t i = 0; i < 16; ++i) {
+    sample_uuid.bytes[i] = static_cast<uint8_t>(i + 1);
+  }
+
+  const std::vector<Value> row0 = {
+      Value::MakeBool(true),
+      Value::MakeInt4(-42),
+      Value::MakeInt8(9876543210LL),
+      Value::MakeFloat8(3.1415926),
+      Value::MakeText("wide_text_payload_alpha"),
+      Value::MakeNumeric(123456, 10, 2),
+      Value::MakeDate(19000),
+      Value::MakeTimestamp(1700000000123456LL),
+      Value::MakeTimestampTz(1700000000654321LL),
+      Value::MakeInterval(PgInterval{2, 5, 1234567}),
+      Value::MakeUuid(sample_uuid),
+      Value::MakeBytea(std::string("\x00\x01\xFE\xFF", 4)),
+      Value::MakeJsonb(R"({"k":"v","n":7})"),
+      Value::MakeArray(int4_arr_type,
+                       {Value::MakeInt4(10), Value::Null(TypeId::INT4),
+                        Value::MakeInt4(30)}),
+      Value::MakeStruct(struct_type,
+                        {Value::MakeInt4(99), Value::MakeText("nested")}),
+  };
+
+  std::vector<Value> row1;
+  row1.reserve(full_schema.size());
+  for (size_t i = 0; i < full_schema.size(); ++i) {
+    row1.push_back((i % 2 == 0) ? Value::Null(full_schema[i]) : row0[i]);
+  }
+
+  const std::string raw0 = RowCodec::EncodeLiveRow(1, row0);
+  const std::string raw1 = RowCodec::EncodeLiveRow(1, row1);
+
+  std::vector<uint32_t> all_cols(full_schema.size());
+  for (uint32_t i = 0; i < full_schema.size(); ++i) {
+    all_cols[i] = i;
+  }
+
+  // Reference single-stage decode.
+  DataChunk full_chunk;
+  full_chunk.Initialize(full_schema, 2);
+  ASSERT_TRUE(
+      DecodeLiveRowToChunk(raw0, full_schema, all_cols, &full_chunk, 0).ok());
+  ASSERT_TRUE(
+      DecodeLiveRowToChunk(raw1, full_schema, all_cols, &full_chunk, 1).ok());
+  full_chunk.SetCardinality(2);
+
+  // Two-stage subset decode splitting early vs late targets arbitrarily.
+  const std::vector<ProjectedColumnTarget> early_targets = {
+      {0, 0}, {1, 1}, {4, 4}, {9, 9}, {13, 13},
+  };
+  const std::vector<ProjectedColumnTarget> late_targets = {
+      {2, 2},   {3, 3},   {5, 5},   {6, 6},  {7, 7},
+      {8, 8},   {10, 10}, {11, 11}, {12, 12}, {14, 14},
+  };
+
+  DataChunk split_chunk;
+  split_chunk.Initialize(full_schema, 2);
+  ASSERT_TRUE(
+      DecodeLiveRowColumnsToChunk(raw0, full_schema, early_targets,
+                                  &split_chunk, 0)
+          .ok());
+  ASSERT_TRUE(
+      DecodeLiveRowColumnsToChunk(raw1, full_schema, early_targets,
+                                  &split_chunk, 1)
+          .ok());
+  ASSERT_TRUE(
+      DecodeLiveRowColumnsToChunk(raw0, full_schema, late_targets, &split_chunk,
+                                  0)
+          .ok());
+  ASSERT_TRUE(
+      DecodeLiveRowColumnsToChunk(raw1, full_schema, late_targets, &split_chunk,
+                                  1)
+          .ok());
+  split_chunk.SetCardinality(2);
+
+  for (size_t r = 0; r < 2; ++r) {
+    for (size_t c = 0; c < full_schema.size(); ++c) {
+      EXPECT_EQ(split_chunk.data(c).GetValue(r),
+                full_chunk.data(c).GetValue(r))
+          << "mismatch at row=" << r << ", col=" << c;
+    }
+  }
+
+  // Empty targets still validates row header & rejects tombstones/truncation.
+  const std::vector<ProjectedColumnTarget> empty_targets;
+  EXPECT_TRUE(
+      DecodeLiveRowColumnsToChunk(raw0, full_schema, empty_targets,
+                                  &split_chunk, 0)
+          .ok());
+  Status tomb_st = DecodeLiveRowColumnsToChunk(
+      RowCodec::EncodeTombstone(), full_schema, empty_targets, &split_chunk, 0);
+  EXPECT_FALSE(tomb_st.ok());
+  EXPECT_EQ(tomb_st.sql_state(), SqlState::INTERNAL_ERROR);
+
+  Status trunc_st = DecodeLiveRowColumnsToChunk(
+      "ab", full_schema, empty_targets, &split_chunk, 0);
+  EXPECT_FALSE(trunc_st.ok());
+  EXPECT_EQ(trunc_st.sql_state(), SqlState::INTERNAL_ERROR);
+}
+
+TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
+  ScopedTestTempDir tmp("seq_scan_pk_rf_narrowing");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  // Table with composite PK `(pk0 INT4, pk1 INT4)` + payload.
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 60;
+  tbl->schema_name = "public";
+  tbl->table_name = "comp_pk";
+  tbl->columns = {
+      ColumnDef(0, "pk0", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "pk1", LogicalType{TypeId::INT4}, false),
+      ColumnDef(2, "payload", LogicalType{TypeId::TEXT}, true),
+  };
+  tbl->pk_col_indices = {0, 1};
+  tbl->has_hidden_rowid = false;
+
+  // Insert 20 * 3 = 60 rows across 4 flushed SSTs so `CollectTableSplitKeys`
+  // has multiple SST boundaries for parallel Mode A clipping verification.
+  for (int batch = 0; batch < 4; ++batch) {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t pk0 = batch * 5 + 1; pk0 <= (batch + 1) * 5; ++pk0) {
+      for (int32_t pk1 = 0; pk1 < 3; ++pk1) {
+        const std::vector<Value> pk{Value::MakeInt4(pk0), Value::MakeInt4(pk1)};
+        const std::vector<Value> row{
+            Value::MakeInt4(pk0), Value::MakeInt4(pk1),
+            Value::MakeText("row_" + std::to_string(pk0) + "_" +
+                            std::to_string(pk1))};
+        ASSERT_TRUE(
+            wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                            RowCodec::EncodeLiveRow(1, row),
+                            WriteIntent::INSERT)
+                .ok());
+      }
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+    ASSERT_TRUE(
+        engine->db()
+            ->Flush(rocksdb::FlushOptions(), engine->cf_data())
+            .ok());
+  }
+
+  auto make_int4_rf = [](uint32_t id, int32_t lo, int32_t hi) {
+    auto st = std::make_shared<RuntimeFilterState>(id, LogicalType{TypeId::INT4});
+    st->total_build_rows = static_cast<uint64_t>(hi - lo + 1);
+    for (int32_t v = lo; v <= hi; ++v) {
+      st->RecordNonNullValue(Value::MakeInt4(v));
+    }
+    st->published = true;
+    return st;
+  };
+
+  auto rtxn = txn_mgr.Begin();
+
+  // 1. Single RF on leading PK column `pk0 in [6, 10]`:
+  //    MUST preserve all 3 composite `pk1` suffixes for `pk0 == 10` (15 rows).
+  {
+    auto reg = std::make_shared<RuntimeFilterRegistry>();
+    reg->Publish(1, make_int4_rf(1, 6, 10));
+    ExecContext ctx;
+    ctx.enable_runtime_filter = true;
+    ctx.runtime_filters = reg;
+
+    const std::vector<RuntimeFilterProbeSpec> probes{
+        RuntimeFilterProbeSpec{/*filter_id=*/1, /*probe_col_idx=*/0,
+                               /*table_col_idx=*/0},
+    };
+    PhysicalSeqScan scan(tbl, {0, 1, 2}, rtxn.get(), probes, &ctx);
+
+    auto seq_rows = DrainSource(&scan);
+    ASSERT_EQ(seq_rows.size(), 15u);
+    EXPECT_EQ(seq_rows.front()[0].GetInt4(), 6);
+    EXPECT_EQ(seq_rows.front()[1].GetInt4(), 0);
+    EXPECT_EQ(seq_rows.back()[0].GetInt4(), 10);
+    EXPECT_EQ(seq_rows.back()[1].GetInt4(), 2);
+
+    // Parallel `CreateGlobalState` + workers produce the exact same 15 rows.
+    auto gs_res = scan.CreateGlobalState(4);
+    ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
+    auto gs = std::move(gs_res.value());
+    EXPECT_FALSE(gs->short_circuited);
+
+    std::vector<std::pair<int32_t, int32_t>> par_keys;
+    for (uint32_t w = 0; w < 4; ++w) {
+      auto worker = scan.CreateWorkerSource(gs);
+      auto wrows = DrainSource(worker.get());
+      for (const auto& r : wrows) {
+        par_keys.emplace_back(r[0].GetInt4(), r[1].GetInt4());
+      }
+    }
+    gs->Close();
+    std::sort(par_keys.begin(), par_keys.end());
+    ASSERT_EQ(par_keys.size(), 15u);
+    EXPECT_EQ(par_keys.front(), std::make_pair(6, 0));
+    EXPECT_EQ(par_keys.back(), std::make_pair(10, 2));
+  }
+
+  // 2. Disjoint multi-RF bounds (`[1, 5]` AND `[12, 18]`):
+  //    MUST short-circuit cleanly with 0 rows in BOTH sequential `GetData()`
+  //    AND parallel `CreateGlobalState()` (`short_circuited == true`).
+  {
+    auto reg = std::make_shared<RuntimeFilterRegistry>();
+    reg->Publish(1, make_int4_rf(1, 1, 5));
+    reg->Publish(2, make_int4_rf(2, 12, 18));
+    ExecContext ctx;
+    ctx.enable_runtime_filter = true;
+    ctx.runtime_filters = reg;
+
+    const std::vector<RuntimeFilterProbeSpec> probes{
+        RuntimeFilterProbeSpec{1, 0, 0},
+        RuntimeFilterProbeSpec{2, 0, 0},
+    };
+    PhysicalSeqScan scan(tbl, {0, 1, 2}, rtxn.get(), probes, &ctx);
+
+    auto seq_rows = DrainSource(&scan);
+    EXPECT_TRUE(seq_rows.empty());
+
+    auto gs_res = scan.CreateGlobalState(4);
+    ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
+    EXPECT_TRUE(gs_res.value()->short_circuited);
+    gs_res.value()->Close();
+  }
+
+  ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
+}
+
+TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
+  ScopedTestTempDir tmp("seq_scan_two_stage_late_mat");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 61;
+  tbl->schema_name = "public";
+  tbl->table_name = "wide_tbl";
+  tbl->columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "grp", LogicalType{TypeId::INT4}, true),
+      ColumnDef(2, "big_text", LogicalType{TypeId::TEXT}, true),
+      ColumnDef(3, "big_bytea", LogicalType{TypeId::BYTEA}, true),
+  };
+  tbl->pk_col_indices = {0};
+  tbl->has_hidden_rowid = false;
+
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 20; ++id) {
+      const std::vector<Value> pk{Value::MakeInt4(id)};
+      const std::vector<Value> row{
+          Value::MakeInt4(id),
+          Value::MakeInt4(id % 4),
+          Value::MakeText("wide_" + std::to_string(id) + "_" +
+                          std::string(64, 'a')),
+          Value::MakeBytea("bin_" + std::to_string(id)),
+      };
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  auto rtxn = txn_mgr.Begin();
+
+  // Subtest A: RF-only two-stage late materialization (`pushed_filter == null`,
+  // `active_rfs` on `grp == 2`). Verifies early column compaction stays
+  // aligned with Stage-2 late columns (`id`, `big_text`, `big_bytea`).
+  {
+    auto reg = std::make_shared<RuntimeFilterRegistry>();
+    auto rf = std::make_shared<RuntimeFilterState>(1, LogicalType{TypeId::INT4});
+    rf->total_build_rows = 1;
+    rf->RecordNonNullValue(Value::MakeInt4(2));
+    rf->published = true;
+    reg->Publish(1, rf);
+
+    ExecContext ctx;
+    ctx.enable_runtime_filter = true;
+    ctx.runtime_filters = reg;
+
+    detail::PipelineTelemetryTable tel;
+    PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
+    tel.Register(&scan_node);
+
+    PhysicalSeqScan scan(tbl, {0, 1, 2, 3}, rtxn.get(),
+                         {RuntimeFilterProbeSpec{1, 1, 1}}, &ctx, &tel,
+                         &scan_node);
+    auto rows = DrainSource(&scan);
+    ASSERT_EQ(rows.size(), 5u);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int32_t expected_id = static_cast<int32_t>(i * 4 + 2);
+      EXPECT_EQ(rows[i][0].GetInt4(), expected_id);
+      EXPECT_EQ(rows[i][1].GetInt4(), 2);
+      EXPECT_EQ(rows[i][2].GetText(),
+                "wide_" + std::to_string(expected_id) + "_" +
+                    std::string(64, 'a'));
+      EXPECT_EQ(rows[i][3].GetBytea(), "bin_" + std::to_string(expected_id));
+    }
+    EXPECT_EQ(tel.records[0].rf_filtered_rows, 15u);
+  }
+
+  // Subtest B: Fused pure `PhysicalFilter` (`grp = 1`) late materialization
+  // verifying disjoint `scan_node` (`20` rows) vs `filter_node` (`5` rows)
+  // telemetry in both sequential and parallel worker execution.
+  {
+    detail::PipelineTelemetryTable tel;
+    PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
+    auto pred = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+    PhysicalFilterNode filter_node(pred->Clone(), {}, nullptr);
+    tel.Register(&scan_node);
+    tel.Register(&filter_node);
+
+    PhysicalSeqScan scan(tbl, {0, 1, 2, 3}, rtxn.get(), {}, nullptr, &tel,
+                         &scan_node, pred->Clone(), &filter_node,
+                         /*preserve_order=*/false);
+    auto rows = DrainSource(&scan);
+    ASSERT_EQ(rows.size(), 5u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(rows[4][0].GetInt4(), 17);
+    EXPECT_EQ(rows[4][2].GetText(),
+              "wide_17_" + std::string(64, 'a'));
+
+    ASSERT_EQ(tel.records.size(), 2u);
+    EXPECT_EQ(tel.records[0].actual_rows, 20u);  // scan_node (pre-filter)
+    EXPECT_EQ(tel.records[1].actual_rows, 5u);   // filter_node (post-filter)
+  }
+
+  // Subtest C: Zero-column pure filter (`1 = 0`, `early_targets.empty()`).
+  {
+    detail::PipelineTelemetryTable tel;
+    PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
+    auto false_pred = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+    PhysicalFilterNode filter_node(false_pred->Clone(), {}, nullptr);
+    tel.Register(&scan_node);
+    tel.Register(&filter_node);
+
+    PhysicalSeqScan scan(tbl, {0, 1, 2, 3}, rtxn.get(), {}, nullptr, &tel,
+                         &scan_node, false_pred->Clone(), &filter_node, false);
+    auto rows = DrainSource(&scan);
+    EXPECT_TRUE(rows.empty());
+    EXPECT_EQ(tel.records[0].actual_rows, 20u);
+    EXPECT_EQ(tel.records[1].actual_rows, 0u);
+  }
+
+  // Subtest D: Runtime fallback (`use_two_stage == false`) when `active_rfs`
+  // (col 0) + `pushed_filter` (col 1) together cover 100% of projected columns
+  // `{0, 1}`. `pushed_filter` MUST STILL be evaluated!
+  {
+    auto reg = std::make_shared<RuntimeFilterRegistry>();
+    auto rf = std::make_shared<RuntimeFilterState>(7, LogicalType{TypeId::INT4});
+    rf->total_build_rows = 10;
+    for (int32_t id = 1; id <= 10; ++id) {
+      rf->RecordNonNullValue(Value::MakeInt4(id));
+    }
+    rf->published = true;
+    reg->Publish(7, rf);
+
+    ExecContext ctx;
+    ctx.enable_runtime_filter = true;
+    ctx.runtime_filters = reg;
+
+    auto grp_eq_3 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(3)));
+
+    PhysicalSeqScan scan(tbl, {0, 1}, rtxn.get(),
+                         {RuntimeFilterProbeSpec{7, 0, 0}}, &ctx, nullptr,
+                         nullptr, std::move(grp_eq_3), nullptr, false);
+    auto rows = DrainSource(&scan);
+    // In id in [1..10], id % 4 == 3 matches only id = 3 and id = 7!
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 3);
+    EXPECT_EQ(rows[1][0].GetInt4(), 7);
+  }
+
+  ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
 }  // namespace

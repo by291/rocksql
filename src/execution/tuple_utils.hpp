@@ -111,6 +111,14 @@ void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
     std::span<const LogicalType> output_types,
     std::vector<DataChunk>* out_chunks);
 
+// Maps a table column index (`table_col_idx` in `full_schema`) to its target
+// output slot (`out_col_idx` in a `DataChunk`) for two-stage late
+// materialization.
+struct ProjectedColumnTarget {
+  uint32_t table_col_idx = 0;
+  uint32_t out_col_idx = 0;
+};
+
 // Zero-allocation `RowCodec` direct-to-`DataChunk` decoder used by `SeqScan`
 // and `IndexScan` hot paths. Validates the live row header and writes each
 // projected column directly into `dst->data(out_c)` at row `dst_row` without
@@ -119,6 +127,19 @@ void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
     std::string_view raw_val,
     std::span<const LogicalType> full_schema,
     std::span<const uint32_t> projected_col_indices,
+    DataChunk* dst,
+    size_t dst_row);
+
+// Decodes only the column subset specified by `targets` from `raw_val` into
+// `dst->data(t.out_col_idx)` at row `dst_row`, enabling two-stage late
+// materialization (Stage 1: filter/RF columns only; Stage 2: deferred payload
+// columns for surviving rows only). Validates the `RowCodec` live row header
+// even when `targets.empty()` (supporting zero-column pure filters such as
+// `WHERE 1 = 0` or `WHERE $1 > 0`).
+[[nodiscard]] Status DecodeLiveRowColumnsToChunk(
+    std::string_view raw_val,
+    std::span<const LogicalType> full_schema,
+    std::span<const ProjectedColumnTarget> targets,
     DataChunk* dst,
     size_t dst_row);
 

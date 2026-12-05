@@ -572,15 +572,21 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
   }
 
   // Strict source allow-list: `PhysicalSeqScan` (when downstream does not rely
-  // on PK ascending order) or materialized `CteScanSource`.
+  // on PK ascending order) or materialized `CteScanSource`. Check
+  // `seq_scan->preserve_order()` directly because fused `FILTER(SEQ_SCAN)`
+  // sets `source_plan_node_ = nullptr` for disjoint telemetry ownership.
   if (source_plan_node_ != nullptr &&
       source_plan_node_->kind == PhysicalPlanKind::SEQ_SCAN &&
       static_cast<const PhysicalSeqScanNode*>(source_plan_node_)
           ->preserve_order) {
     return false;
   }
+  const auto* seq_scan = dynamic_cast<const PhysicalSeqScan*>(source_.get());
+  if (seq_scan != nullptr && seq_scan->preserve_order()) {
+    return false;
+  }
   const bool valid_source =
-      (dynamic_cast<const PhysicalSeqScan*>(source_.get()) != nullptr) ||
+      (seq_scan != nullptr) ||
       (dynamic_cast<const CteScanSource*>(source_.get()) != nullptr);
   if (!valid_source) {
     return false;
@@ -633,6 +639,8 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
   // functions so side effects, sequence increments, and outer-context accesses
   // execute strictly sequentially.
   if (PlanNodeHasUnsafeParallelExpr(source_plan_node_) ||
+      (seq_scan != nullptr &&
+       PlanNodeHasUnsafeParallelExpr(seq_scan->pushed_filter_plan_node())) ||
       PlanNodeHasUnsafeParallelExpr(sink_plan_node_)) {
     return false;
   }
@@ -1230,9 +1238,19 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   // eagerly BEFORE `CombineWorkerSinksInto()` / `Finalize()`.
   close_coordinator_ops();
 
-  // Record parallelism telemetry on all participating plan nodes.
+  // Record parallelism telemetry on all participating plan nodes (recording
+  // workers on BOTH the underlying `SeqScan` node and fused `PhysicalFilter`
+  // node when filter fusion is active so `EXPLAIN ANALYZE` matches unfused
+  // execution verbatim).
   if (telemetry_ != nullptr) {
-    telemetry_->RecordWorkersUsed(source_plan_node_, effective_workers);
+    if (seq_scan != nullptr && seq_scan->has_pushed_filter()) {
+      telemetry_->RecordWorkersUsed(seq_scan->scan_plan_node(),
+                                    effective_workers);
+      telemetry_->RecordWorkersUsed(seq_scan->pushed_filter_plan_node(),
+                                    effective_workers);
+    } else {
+      telemetry_->RecordWorkersUsed(source_plan_node_, effective_workers);
+    }
     for (const PhysicalPlanNode* op_node : op_plan_nodes_) {
       telemetry_->RecordWorkersUsed(op_node, effective_workers);
     }
