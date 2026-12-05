@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <span>
@@ -96,6 +97,210 @@ struct MergeHeapGreater {
   }
 
   return true;
+}
+
+// =============================================================================
+// Stable MSD 8-Bit Radix Sort Over 16-Byte Normalized Prefixes
+// =============================================================================
+
+constexpr size_t kRadixSmallNDirectSortCutoff = 64;
+constexpr size_t kRadixSmallBucketCutoff = 32;
+
+// RAII memory-accounting guard for transient radix sort buffers so
+// `MemoryTracker` peak memory accurately records `2 * N * sizeof(SortKeyEntry)`
+// and releases exact bytes on every exit path.
+struct TrackerBytesGuard {
+  MemoryTracker* tracker = nullptr;
+  uint64_t bytes = 0;
+
+  TrackerBytesGuard(MemoryTracker* t, uint64_t b) noexcept
+      : tracker(t), bytes(b) {
+    if (tracker != nullptr && bytes > 0) {
+      tracker->Reserve(bytes);
+    }
+  }
+
+  ~TrackerBytesGuard() noexcept {
+    if (tracker != nullptr && bytes > 0) {
+      tracker->Release(bytes);
+    }
+  }
+
+  TrackerBytesGuard(const TrackerBytesGuard&) = delete;
+  TrackerBytesGuard& operator=(const TrackerBytesGuard&) = delete;
+};
+
+// Recursively sorts `entries[begin .. end)` stably using 8-bit MSD radix passes
+// over normalized prefix bytes `[byte_idx .. active_bytes)` (max recursion
+// depth <= 16).
+void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
+                  size_t end, size_t byte_idx, size_t active_bytes,
+                  bool prefix_exact, const TupleDataCollection& tuples,
+                  const RowLayout& layout,
+                  std::span<const SortOrderSpec> specs) {
+  if (end - begin <= 1) {
+    return;
+  }
+
+  // Fast skip over constant prefix bytes (e.g., identical NULL tags, common
+  // high-order integer/timestamp bytes, or shared string prefixes).
+  while (byte_idx < active_bytes) {
+    const uint8_t first = entries[begin].prefix[byte_idx];
+    bool all_same = true;
+    for (size_t i = begin + 1; i < end; ++i) {
+      if (entries[i].prefix[byte_idx] != first) {
+        all_same = false;
+        break;
+      }
+    }
+    if (!all_same) {
+      break;
+    }
+    ++byte_idx;
+  }
+
+  // Leaf check strictly BEFORE the small-bucket cutoff: guarantees that every
+  // entry in `[begin, end)` shares an identical `prefix[0 .. active_bytes)`
+  // and that the insertion-sort path below always passes `rem_bytes >= 1` to
+  // `std::memcmp`.
+  if (byte_idx == active_bytes) {
+    if (prefix_exact) {
+      // Stable MSD scatter preserves the initial strictly ascending `row_id`
+      // order (`0 .. n - 1`), so equal exact keys are already in final order!
+      return;
+    }
+
+    // Partial prefix tie-breaking: `entries[begin .. end)` already carries
+    // ascending arrival order, so `std::stable_sort` preserves exact PG
+    // stability with zero extra work for non-colliding buckets.
+    std::stable_sort(entries + begin, entries + end,
+                     [&](const SortKeyEntry& a, const SortKeyEntry& b) {
+                       return layout.CompareRows(tuples.RowPtr(a.row_id),
+                                                 tuples.RowPtr(b.row_id),
+                                                 specs) < 0;
+                     });
+    return;
+  }
+
+  // Small-bucket cutoff (`<= 32` entries): stable insertion sort comparing the
+  // remaining normalized prefix bytes first, only touching `RowPtr` when
+  // `!prefix_exact` and normalized prefixes tie.
+  const size_t len = end - begin;
+  if (len <= kRadixSmallBucketCutoff) {
+    const size_t rem_bytes = active_bytes - byte_idx;
+    auto entry_less = [&](const SortKeyEntry& a,
+                          const SortKeyEntry& b) -> bool {
+      const int pcmp =
+          std::memcmp(a.prefix + byte_idx, b.prefix + byte_idx, rem_bytes);
+      if (pcmp != 0) {
+        return pcmp < 0;
+      }
+      if (prefix_exact) {
+        return a.row_id < b.row_id;
+      }
+      const int rcmp =
+          layout.CompareRows(tuples.RowPtr(a.row_id), tuples.RowPtr(b.row_id),
+                             specs);
+      if (rcmp != 0) {
+        return rcmp < 0;
+      }
+      return a.row_id < b.row_id;
+    };
+
+    for (size_t i = begin + 1; i < end; ++i) {
+      const SortKeyEntry key = entries[i];
+      size_t j = i;
+      while (j > begin && entry_less(key, entries[j - 1])) {
+        entries[j] = entries[j - 1];
+        --j;
+      }
+      entries[j] = key;
+    }
+    return;
+  }
+
+  // MSD 256-bin counting scatter using overflow-safe `size_t` histograms.
+  size_t counts[256] = {};
+  for (size_t i = begin; i < end; ++i) {
+    ++counts[entries[i].prefix[byte_idx]];
+  }
+
+  size_t offsets[256];
+  size_t sum = 0;
+  for (size_t b = 0; b < 256; ++b) {
+    offsets[b] = sum;
+    sum += counts[b];
+  }
+
+  for (size_t i = begin; i < end; ++i) {
+    const uint8_t bucket = entries[i].prefix[byte_idx];
+    scratch[offsets[bucket]++] = entries[i];
+  }
+
+  std::memcpy(entries + begin, scratch, len * sizeof(SortKeyEntry));
+
+  size_t cur = begin;
+  for (size_t b = 0; b < 256; ++b) {
+    const size_t cnt = counts[b];
+    if (cnt > 1) {
+      MsdRadixSort(entries, scratch, cur, cur + cnt, byte_idx + 1, active_bytes,
+                   prefix_exact, tuples, layout, specs);
+    }
+    cur += cnt;
+  }
+}
+
+// Computes the exact stable sorted permutation `out_perm` over `tuples` using
+// 16-byte normalized sort prefixes and MSD 8-bit Radix Sort (falling back to
+// direct `std::stable_sort` for tiny runs `<= 64` or 0-byte plans).
+void SortTupleIdsRadix(const TupleDataCollection& tuples,
+                       const RowLayout& layout,
+                       std::span<const SortOrderSpec> specs,
+                       MemoryTracker* tracker,
+                       std::vector<uint64_t>* out_perm) {
+  const size_t n = static_cast<size_t>(tuples.RowCount());
+  out_perm->resize(n);
+  std::iota(out_perm->begin(), out_perm->end(), uint64_t{0});
+
+  const SortPrefixPlan plan = layout.BuildSortPrefixPlan(specs);
+
+  // O(N) short-circuit for trivial sorts (`<= 1` row, empty ORDER BY, or
+  // all-equal `ORDER BY NULL` plans where `active_bytes == 0 && prefix_exact`).
+  if (n <= 1 || specs.empty() ||
+      (plan.active_bytes == 0 && plan.prefix_exact)) {
+    return;
+  }
+
+  if (n <= kRadixSmallNDirectSortCutoff || plan.active_bytes == 0) {
+    std::stable_sort(out_perm->begin(), out_perm->end(),
+                     [&](uint64_t lhs, uint64_t rhs) {
+                       return layout.CompareRows(tuples.RowPtr(lhs),
+                                                 tuples.RowPtr(rhs), specs) < 0;
+                     });
+    return;
+  }
+
+  const uint64_t radix_bytes =
+      static_cast<uint64_t>(2ULL * n * sizeof(SortKeyEntry));
+  TrackerBytesGuard mem_guard(tracker, radix_bytes);
+
+  std::vector<SortKeyEntry> entries(n);
+  std::vector<SortKeyEntry> scratch(n);
+
+  // Sequential single-pass prefix encoding across contiguous 64 KiB DataBlocks.
+  for (size_t i = 0; i < n; ++i) {
+    layout.EncodeSortPrefix16(tuples.RowPtr(static_cast<uint64_t>(i)), specs,
+                              plan, entries[i].prefix);
+    entries[i].row_id = static_cast<uint64_t>(i);
+  }
+
+  MsdRadixSort(entries.data(), scratch.data(), /*begin=*/0, /*end=*/n,
+               /*byte_idx=*/0, plan.active_bytes, plan.prefix_exact, tuples,
+               layout, specs);
+
+  for (size_t i = 0; i < n; ++i) {
+    (*out_perm)[i] = entries[i].row_id;
+  }
 }
 
 }  // namespace
@@ -211,18 +416,13 @@ Status SortSink::FlushInMemoryRun() {
   }
 
   const uint64_t n = state_->in_mem_tuples->RowCount();
-  std::vector<uint64_t> perm(static_cast<size_t>(n));
-  std::iota(perm.begin(), perm.end(), uint64_t{0});
+  std::vector<uint64_t> perm;
 
   const TupleDataCollection& tuples = *state_->in_mem_tuples;
   const RowLayout& layout = state_->layout;
   const std::span<const SortOrderSpec> specs(state_->order_specs);
 
-  std::stable_sort(perm.begin(), perm.end(),
-                   [&](uint64_t lhs, uint64_t rhs) {
-                     return layout.CompareRows(tuples.RowPtr(lhs),
-                                               tuples.RowPtr(rhs), specs) < 0;
-                   });
+  SortTupleIdsRadix(tuples, layout, specs, &state_->tracker, &perm);
 
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -491,18 +691,11 @@ Status SortSink::Finalize() {
     const uint64_t n =
         (state_->in_mem_tuples != nullptr) ? state_->in_mem_tuples->RowCount()
                                            : 0;
-    state_->sorted_perm.resize(static_cast<size_t>(n));
-    std::iota(state_->sorted_perm.begin(), state_->sorted_perm.end(),
-              uint64_t{0});
-
-    if (n > 1) {
-      const TupleDataCollection& tuples = *state_->in_mem_tuples;
-      std::stable_sort(state_->sorted_perm.begin(), state_->sorted_perm.end(),
-                       [&](uint64_t lhs, uint64_t rhs) {
-                         return layout.CompareRows(tuples.RowPtr(lhs),
-                                                   tuples.RowPtr(rhs),
-                                                   specs) < 0;
-                       });
+    if (n > 0) {
+      SortTupleIdsRadix(*state_->in_mem_tuples, layout, specs, &state_->tracker,
+                        &state_->sorted_perm);
+    } else {
+      state_->sorted_perm.clear();
     }
 
     state_->total_rows = n;

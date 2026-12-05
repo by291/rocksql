@@ -578,6 +578,324 @@ int RowLayout::CompareRows(const uint8_t* lhs, const uint8_t* rhs,
   return 0;
 }
 
+SortPrefixPlan RowLayout::BuildSortPrefixPlan(
+    std::span<const SortOrderSpec> order_specs) const noexcept {
+  SortPrefixPlan plan;
+  plan.encoded_cols = 0;
+  plan.active_bytes = 0;
+  plan.prefix_exact = true;
+
+  const size_t n_cols = std::min(order_specs.size(), types_.size());
+  size_t pos = 0;
+
+  for (size_t c = 0; c < n_cols; ++c) {
+    const TypeId tid = types_[c].id;
+
+    // Check `SQL_NULL` strictly BEFORE `pos >= 16`: all rows are equal on a
+    // `SQL_NULL` key column, so trailing `SQL_NULL` columns consume 0 bytes
+    // and never invalidate `prefix_exact`.
+    if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID) {
+      plan.encoded_cols = c + 1;
+      continue;
+    }
+
+    if (pos >= SortKeyEntry::kPrefixBytes) {
+      plan.prefix_exact = false;
+      break;
+    }
+
+    const size_t rem = SortKeyEntry::kPrefixBytes - pos;
+
+    switch (tid) {
+      case TypeId::BOOLEAN: {
+        constexpr size_t kWidth = 2;  // 1B NULL tag + 1B payload
+        if (rem >= kWidth) {
+          pos += kWidth;
+          plan.encoded_cols = c + 1;
+        } else {
+          // Only 1 byte left: encode NULL tag only and stop.
+          pos += 1;
+          plan.encoded_cols = c + 1;
+          plan.prefix_exact = false;
+          c = n_cols;
+        }
+        break;
+      }
+
+      case TypeId::INT4:
+      case TypeId::DATE: {
+        constexpr size_t kWidth = 5;  // 1B NULL tag + 4B BE32
+        if (rem >= kWidth) {
+          pos += kWidth;
+          plan.encoded_cols = c + 1;
+        } else if (rem >= 2) {
+          pos = SortKeyEntry::kPrefixBytes;
+          plan.encoded_cols = c + 1;
+          plan.prefix_exact = false;
+          c = n_cols;
+        } else {
+          plan.prefix_exact = false;
+          c = n_cols;
+        }
+        break;
+      }
+
+      case TypeId::INT8:
+      case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
+      case TypeId::FLOAT8: {
+        constexpr size_t kWidth = 9;  // 1B NULL tag + 8B BE64
+        if (rem >= kWidth) {
+          pos += kWidth;
+          plan.encoded_cols = c + 1;
+        } else if (rem >= 2) {
+          pos = SortKeyEntry::kPrefixBytes;
+          plan.encoded_cols = c + 1;
+          plan.prefix_exact = false;
+          c = n_cols;
+        } else {
+          plan.prefix_exact = false;
+          c = n_cols;
+        }
+        break;
+      }
+
+      case TypeId::NUMERIC:
+      case TypeId::INTERVAL:
+      case TypeId::UUID:
+      case TypeId::TEXT:
+      case TypeId::BYTEA: {
+        // 16-byte fixed or variable-length keys consume all remaining bytes
+        // (`1B NULL tag + (rem - 1) payload prefix bytes`) and always require
+        // leaf `CompareRows` tie-breaking when prefixes match.
+        if (rem >= 2) {
+          pos = SortKeyEntry::kPrefixBytes;
+          plan.encoded_cols = c + 1;
+        }
+        plan.prefix_exact = false;
+        c = n_cols;
+        break;
+      }
+
+      case TypeId::JSONB:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        // Semantic ordering cannot be inferred from raw bytes; encode only the
+        // 1-byte NULL tag so NULLs partition cleanly in radix pass 0.
+        pos += 1;
+        plan.encoded_cols = c + 1;
+        plan.prefix_exact = false;
+        c = n_cols;
+        break;
+      }
+
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+    }
+  }
+
+  plan.active_bytes = pos;
+  return plan;
+}
+
+void RowLayout::EncodeSortPrefix16(
+    const uint8_t* row, std::span<const SortOrderSpec> order_specs,
+    const SortPrefixPlan& plan,
+    uint8_t out_prefix[SortKeyEntry::kPrefixBytes]) const noexcept {
+  // Zero-fill all 16 bytes upfront so NULL payload slots, short strings, and
+  // inactive trailing bytes `[plan.active_bytes .. 16)` are deterministic.
+  std::memset(out_prefix, 0, SortKeyEntry::kPrefixBytes);
+
+  const size_t limit =
+      std::min({plan.encoded_cols, order_specs.size(), types_.size()});
+  size_t pos = 0;
+
+  auto write_be_bytes = [&](const uint8_t* be_src, size_t payload_bytes,
+                            bool is_desc) noexcept {
+    if (is_desc) {
+      for (size_t i = 0; i < payload_bytes; ++i) {
+        out_prefix[pos + i] = static_cast<uint8_t>(be_src[i] ^ 0xFFU);
+      }
+    } else {
+      std::memcpy(out_prefix + pos, be_src, payload_bytes);
+    }
+    pos += payload_bytes;
+  };
+
+  for (size_t c = 0; c < limit; ++c) {
+    const TypeId tid = types_[c].id;
+    if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID) {
+      continue;
+    }
+
+    if (pos >= SortKeyEntry::kPrefixBytes) {
+      break;
+    }
+
+    const bool is_desc = order_specs[c].is_desc;
+    const bool nulls_first = order_specs[c].nulls_first;
+    const bool is_null = IsNull(row, c);
+    const size_t rem = SortKeyEntry::kPrefixBytes - pos;
+
+    // NULL tag is NEVER inverted by `is_desc` (matching PostgreSQL's
+    // independent `ASC`/`DESC` and `NULLS FIRST`/`NULLS LAST` semantics).
+    out_prefix[pos++] = is_null ? (nulls_first ? uint8_t{0x00} : uint8_t{0x01})
+                                : (nulls_first ? uint8_t{0x01} : uint8_t{0x00});
+    const size_t rem_payload = rem - 1;
+
+    switch (tid) {
+      case TypeId::BOOLEAN: {
+        if (rem_payload == 0) {
+          break;
+        }
+        if (!is_null) {
+          const uint8_t v = GetBool(row, c) ? uint8_t{0x01} : uint8_t{0x00};
+          out_prefix[pos] = is_desc ? static_cast<uint8_t>(v ^ 0xFFU) : v;
+        }
+        pos += 1;
+        break;
+      }
+
+      case TypeId::INT4:
+      case TypeId::DATE: {
+        const size_t take = std::min<size_t>(4, rem_payload);
+        if (!is_null) {
+          const uint32_t u =
+              static_cast<uint32_t>(GetInt4(row, c)) ^ 0x80000000U;
+          const uint8_t be[4] = {
+              static_cast<uint8_t>((u >> 24) & 0xFFU),
+              static_cast<uint8_t>((u >> 16) & 0xFFU),
+              static_cast<uint8_t>((u >> 8) & 0xFFU),
+              static_cast<uint8_t>(u & 0xFFU),
+          };
+          write_be_bytes(be, take, is_desc);
+        } else {
+          pos += take;
+        }
+        break;
+      }
+
+      case TypeId::INT8:
+      case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ: {
+        const size_t take = std::min<size_t>(8, rem_payload);
+        if (!is_null) {
+          const uint64_t u =
+              static_cast<uint64_t>(GetInt8(row, c)) ^ 0x8000000000000000ULL;
+          const uint8_t be[8] = {
+              static_cast<uint8_t>((u >> 56) & 0xFFU),
+              static_cast<uint8_t>((u >> 48) & 0xFFU),
+              static_cast<uint8_t>((u >> 40) & 0xFFU),
+              static_cast<uint8_t>((u >> 32) & 0xFFU),
+              static_cast<uint8_t>((u >> 24) & 0xFFU),
+              static_cast<uint8_t>((u >> 16) & 0xFFU),
+              static_cast<uint8_t>((u >> 8) & 0xFFU),
+              static_cast<uint8_t>(u & 0xFFU),
+          };
+          write_be_bytes(be, take, is_desc);
+        } else {
+          pos += take;
+        }
+        break;
+      }
+
+      case TypeId::FLOAT8: {
+        const size_t take = std::min<size_t>(8, rem_payload);
+        if (!is_null) {
+          const double d = GetFloat8(row, c);
+          uint64_t u = 0;
+          if (std::isnan(d)) {
+            // PG total order places all NaNs equal and strictly > +Inf.
+            u = ~uint64_t{0};
+          } else if (d == 0.0) {
+            // Normalize -0.0 and +0.0 to the exact same canonical zero key.
+            u = uint64_t{1} << 63;
+          } else {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof(bits));
+            u = ((bits >> 63) != 0) ? ~bits : (bits ^ (uint64_t{1} << 63));
+          }
+          const uint8_t be[8] = {
+              static_cast<uint8_t>((u >> 56) & 0xFFU),
+              static_cast<uint8_t>((u >> 48) & 0xFFU),
+              static_cast<uint8_t>((u >> 40) & 0xFFU),
+              static_cast<uint8_t>((u >> 32) & 0xFFU),
+              static_cast<uint8_t>((u >> 24) & 0xFFU),
+              static_cast<uint8_t>((u >> 16) & 0xFFU),
+              static_cast<uint8_t>((u >> 8) & 0xFFU),
+              static_cast<uint8_t>(u & 0xFFU),
+          };
+          write_be_bytes(be, take, is_desc);
+        } else {
+          pos += take;
+        }
+        break;
+      }
+
+      case TypeId::NUMERIC:
+      case TypeId::INTERVAL: {
+        const size_t take = std::min<size_t>(16, rem_payload);
+        if (!is_null) {
+          const Int128 signed_v = (tid == TypeId::NUMERIC)
+                                      ? GetNumeric(row, c)
+                                      : IntervalTotalUsecs(GetInterval(row, c));
+          const UInt128 u =
+              static_cast<UInt128>(signed_v) ^ (UInt128{1} << 127);
+          uint8_t be[16];
+          for (size_t i = 0; i < 16; ++i) {
+            be[i] = static_cast<uint8_t>((u >> (120 - i * 8)) & 0xFFU);
+          }
+          write_be_bytes(be, take, is_desc);
+        } else {
+          pos += take;
+        }
+        break;
+      }
+
+      case TypeId::UUID: {
+        const size_t take = std::min<size_t>(16, rem_payload);
+        if (!is_null) {
+          const PgUuid uuid = GetUuid(row, c);
+          write_be_bytes(uuid.bytes.data(), take, is_desc);
+        } else {
+          pos += take;
+        }
+        break;
+      }
+
+      case TypeId::TEXT:
+      case TypeId::BYTEA: {
+        // Copy first `min(len, rem_payload)` unsigned bytes; remaining bytes
+        // stay zero-padded. For `DESC`, XOR ALL `rem_payload` bytes (including
+        // the zero-padded tail, never flipping the NULL tag at `pos - 1`) so
+        // `"ab"` strictly precedes `"a"` while preserving embedded `\0` safety.
+        if (!is_null && rem_payload > 0) {
+          const std::string_view sv = GetStringView(row, c);
+          const size_t copy_len = std::min(sv.size(), rem_payload);
+          if (copy_len > 0) {
+            std::memcpy(out_prefix + pos, sv.data(), copy_len);
+          }
+          if (is_desc) {
+            for (size_t i = 0; i < rem_payload; ++i) {
+              out_prefix[pos + i] ^= 0xFFU;
+            }
+          }
+        }
+        pos += rem_payload;
+        break;
+      }
+
+      case TypeId::JSONB:
+      case TypeId::ARRAY:
+      case TypeId::STRUCT:
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+    }
+  }
+}
+
 int RowLayout::CompareVectorsToCompactRow(
     std::span<const Vector> key_vecs, size_t row_idx,
     const uint8_t* compact_row,
@@ -2285,11 +2603,8 @@ void TupleDataCollection::GatherToChunk(std::span<const uint64_t> row_ids,
   assert(out != nullptr);
   out->Reset();
 
-  for (size_t i = 0; i < row_ids.size(); ++i) {
-    layout_.WriteCompactRowToChunk(RowPtr(row_ids[i]), col_offset, col_count,
-                                   out, i);
-  }
-
+  GatherColumns(row_ids, col_offset, col_count, out, /*dst_row_offset=*/0,
+                /*dst_col_offset=*/0);
   out->SetCardinality(row_ids.size());
 }
 
@@ -2301,11 +2616,24 @@ void TupleDataCollection::GatherRangeToChunk(uint64_t start_row_id,
   assert(start_row_id + count <= row_count_);
   out->Reset();
 
-  for (size_t i = 0; i < count; ++i) {
-    layout_.WriteCompactRowToChunk(RowPtr(start_row_id + i), col_offset,
-                                   col_count, out, i);
+  if (count == 0) {
+    out->SetCardinality(0);
+    return;
   }
 
+  uint64_t stack_ids[kStandardVectorSize];
+  std::vector<uint64_t> heap_ids;
+  uint64_t* ids = stack_ids;
+  if (count > kStandardVectorSize) {
+    heap_ids.resize(count);
+    ids = heap_ids.data();
+  }
+  for (size_t i = 0; i < count; ++i) {
+    ids[i] = start_row_id + i;
+  }
+
+  GatherColumns(std::span<const uint64_t>(ids, count), col_offset, col_count,
+                out, /*dst_row_offset=*/0, /*dst_col_offset=*/0);
   out->SetCardinality(count);
 }
 

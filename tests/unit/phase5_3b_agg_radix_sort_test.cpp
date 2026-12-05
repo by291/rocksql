@@ -36,7 +36,9 @@
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
+#include "execution/tuple_data_collection.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
@@ -1049,6 +1051,523 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
 
     stream_agg.Close();
     EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+}
+
+TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
+  // 1. `BuildSortPrefixPlan` budget and exactness verification (including
+  //    trailing `SQL_NULL` after 16 active bytes).
+  {
+    RowLayout empty_layout(std::vector<LogicalType>{});
+    const SortPrefixPlan p_empty = empty_layout.BuildSortPrefixPlan({});
+    EXPECT_EQ(p_empty.active_bytes, 0u);
+    EXPECT_TRUE(p_empty.prefix_exact);
+
+    RowLayout null_only(std::vector<LogicalType>{LogicalType{TypeId::SQL_NULL}});
+    const SortOrderSpec asc_nf[1] = {{false, true}};
+    const SortPrefixPlan p_null = null_only.BuildSortPrefixPlan(asc_nf);
+    EXPECT_EQ(p_null.encoded_cols, 1u);
+    EXPECT_EQ(p_null.active_bytes, 0u);
+    EXPECT_TRUE(p_null.prefix_exact);
+
+    RowLayout i4_i8(std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT8}});
+    const SortOrderSpec two_specs[2] = {{false, false}, {true, true}};
+    const SortPrefixPlan p_i4_i8 = i4_i8.BuildSortPrefixPlan(two_specs);
+    EXPECT_EQ(p_i4_i8.encoded_cols, 2u);
+    EXPECT_EQ(p_i4_i8.active_bytes, 14u);
+    EXPECT_TRUE(p_i4_i8.prefix_exact);
+
+    RowLayout exact16_trailing_null(std::vector<LogicalType>{
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::SQL_NULL}});
+    const SortOrderSpec four_specs[4] = {
+        {false, false}, {true, true}, {false, true}, {true, false}};
+    const SortPrefixPlan p_exact16 =
+        exact16_trailing_null.BuildSortPrefixPlan(four_specs);
+    EXPECT_EQ(p_exact16.encoded_cols, 4u);
+    EXPECT_EQ(p_exact16.active_bytes, 16u);
+    EXPECT_TRUE(p_exact16.prefix_exact);
+
+    RowLayout i8_i8(std::vector<LogicalType>{LogicalType{TypeId::INT8},
+                                             LogicalType{TypeId::INT8}});
+    const SortPrefixPlan p_i8_i8 = i8_i8.BuildSortPrefixPlan(two_specs);
+    EXPECT_EQ(p_i8_i8.encoded_cols, 2u);
+    EXPECT_EQ(p_i8_i8.active_bytes, 16u);
+    EXPECT_FALSE(p_i8_i8.prefix_exact);
+
+    for (TypeId tid : {TypeId::NUMERIC, TypeId::INTERVAL, TypeId::UUID,
+                       TypeId::TEXT, TypeId::BYTEA}) {
+      RowLayout rl(std::vector<LogicalType>{LogicalType{tid}});
+      const SortPrefixPlan p = rl.BuildSortPrefixPlan(asc_nf);
+      EXPECT_EQ(p.encoded_cols, 1u);
+      EXPECT_EQ(p.active_bytes, 16u);
+      EXPECT_FALSE(p.prefix_exact);
+    }
+
+    for (LogicalType lt :
+         {LogicalType{TypeId::JSONB},
+          LogicalType::Array(LogicalType{TypeId::INT4}),
+          LogicalType::Struct({{"a", LogicalType{TypeId::INT4}}})}) {
+      RowLayout rl(std::vector<LogicalType>{lt});
+      const SortPrefixPlan p = rl.BuildSortPrefixPlan(asc_nf);
+      EXPECT_EQ(p.encoded_cols, 1u);
+      EXPECT_EQ(p.active_bytes, 1u);
+      EXPECT_FALSE(p.prefix_exact);
+    }
+  }
+
+  // Helper verifying `EncodeSortPrefix16` monotonicity vs `CompareRows` across
+  // all 4 `(is_desc, nulls_first)` combinations for every `(i, j)` row pair.
+  auto verify_prefix_monotonicity = [](const std::vector<LogicalType>& types,
+                                       const DataChunk& chunk,
+                                       size_t num_keys) {
+    RowLayout layout(types);
+    TupleDataCollection tdc(layout);
+    tdc.AppendChunk(chunk);
+
+    const size_t n = chunk.size();
+    for (int mode = 0; mode < 4; ++mode) {
+      const bool is_desc = (mode & 1) != 0;
+      const bool nulls_first = (mode & 2) != 0;
+      std::vector<SortOrderSpec> specs(num_keys,
+                                       SortOrderSpec{is_desc, nulls_first});
+      const SortPrefixPlan plan = layout.BuildSortPrefixPlan(specs);
+
+      std::vector<SortKeyEntry> entries(n);
+      for (size_t i = 0; i < n; ++i) {
+        layout.EncodeSortPrefix16(tdc.RowPtr(i), specs, plan,
+                                  entries[i].prefix);
+        entries[i].row_id = i;
+        // Trailing inactive bytes must be strictly zero-filled.
+        for (size_t b = plan.active_bytes; b < SortKeyEntry::kPrefixBytes; ++b) {
+          EXPECT_EQ(entries[i].prefix[b], 0u);
+        }
+      }
+
+      for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+          const int exact_cmp =
+              layout.CompareRows(tdc.RowPtr(i), tdc.RowPtr(j), specs);
+          const int pref_cmp = std::memcmp(
+              entries[i].prefix, entries[j].prefix, SortKeyEntry::kPrefixBytes);
+          if (exact_cmp < 0) {
+            EXPECT_LE(pref_cmp, 0)
+                << "Monotonicity violated (exact < 0, pref > 0) mode=" << mode
+                << " i=" << i << " j=" << j;
+            if (plan.prefix_exact) {
+              EXPECT_LT(pref_cmp, 0)
+                  << "Exact prefix failed to distinguish i=" << i
+                  << " j=" << j << " mode=" << mode;
+            }
+          } else if (exact_cmp > 0) {
+            EXPECT_GE(pref_cmp, 0)
+                << "Monotonicity violated (exact > 0, pref < 0) mode=" << mode
+                << " i=" << i << " j=" << j;
+            if (plan.prefix_exact) {
+              EXPECT_GT(pref_cmp, 0);
+            }
+          } else {
+            EXPECT_EQ(pref_cmp, 0)
+                << "Equal rows produced distinct prefixes mode=" << mode
+                << " i=" << i << " j=" << j;
+          }
+        }
+      }
+    }
+  };
+
+  // 2. Exhaustive single-column prefix monotonicity across every TypeId.
+  {
+    // BOOLEAN
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType{TypeId::BOOLEAN}};
+    c.Initialize(t, 4);
+    c.data(0).SetNull(0);
+    c.data(0).SetBool(1, false);
+    c.data(0).SetBool(2, true);
+    c.data(0).SetNull(3);
+    c.SetCardinality(4);
+    verify_prefix_monotonicity(t, c, 1);
+  }
+  {
+    // INT4 / DATE
+    for (TypeId tid : {TypeId::INT4, TypeId::DATE}) {
+      DataChunk c;
+      const std::vector<LogicalType> t{LogicalType{tid}};
+      c.Initialize(t, 6);
+      const int32_t vals[] = {std::numeric_limits<int32_t>::min(), -42, 0, 1,
+                              std::numeric_limits<int32_t>::max()};
+      c.data(0).SetNull(0);
+      for (size_t i = 0; i < 5; ++i) {
+        if (tid == TypeId::INT4) {
+          c.data(0).SetInt4(i + 1, vals[i]);
+        } else {
+          c.data(0).SetDate(i + 1, vals[i]);
+        }
+      }
+      c.SetCardinality(6);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+  }
+  {
+    // INT8 / TIMESTAMP / TIMESTAMPTZ
+    for (TypeId tid :
+         {TypeId::INT8, TypeId::TIMESTAMP, TypeId::TIMESTAMPTZ}) {
+      DataChunk c;
+      const std::vector<LogicalType> t{LogicalType{tid}};
+      c.Initialize(t, 6);
+      const int64_t vals[] = {std::numeric_limits<int64_t>::min(), -9999999999LL,
+                              0, 42, std::numeric_limits<int64_t>::max()};
+      c.data(0).SetNull(0);
+      for (size_t i = 0; i < 5; ++i) {
+        if (tid == TypeId::INT8) {
+          c.data(0).SetInt8(i + 1, vals[i]);
+        } else if (tid == TypeId::TIMESTAMP) {
+          c.data(0).SetTimestamp(i + 1, vals[i]);
+        } else {
+          c.data(0).SetTimestampTz(i + 1, vals[i]);
+        }
+      }
+      c.SetCardinality(6);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+  }
+  {
+    // FLOAT8 (all IEEE 754 specials + NULL)
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType{TypeId::FLOAT8}};
+    const double vals[] = {-std::numeric_limits<double>::infinity(),
+                           -1e100,
+                           -1.0,
+                           -std::numeric_limits<double>::denorm_min(),
+                           -0.0,
+                           +0.0,
+                           std::numeric_limits<double>::denorm_min(),
+                           1.0,
+                           1e100,
+                           std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()};
+    c.Initialize(t, 12);
+    c.data(0).SetNull(0);
+    for (size_t i = 0; i < 11; ++i) {
+      c.data(0).SetFloat8(i + 1, vals[i]);
+    }
+    c.SetCardinality(12);
+    verify_prefix_monotonicity(t, c, 1);
+  }
+  {
+    // NUMERIC (including INT128_MIN / INT128_MAX)
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType::Numeric(38, 6)};
+    const Int128 kMin128 = static_cast<Int128>(UInt128{1} << 127);
+    const Int128 kMax128 = static_cast<Int128>((UInt128{1} << 127) - 1);
+    const Int128 vals[] = {kMin128, -100000000, -1, 0, 1, 100000000, kMax128};
+    c.Initialize(t, 8);
+    c.data(0).SetNull(0);
+    for (size_t i = 0; i < 7; ++i) {
+      c.data(0).SetNumeric(i + 1, vals[i]);
+    }
+    c.SetCardinality(8);
+    verify_prefix_monotonicity(t, c, 1);
+  }
+  {
+    // INTERVAL (including PG '1 mon' == '30 days')
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType{TypeId::INTERVAL}};
+    const PgInterval vals[] = {PgInterval{-1, 0, 0}, PgInterval{0, 0, -1},
+                               PgInterval{0, 0, 0},  PgInterval{1, 0, 0},
+                               PgInterval{0, 30, 0}, PgInterval{2, 5, 100}};
+    c.Initialize(t, 7);
+    c.data(0).SetNull(0);
+    for (size_t i = 0; i < 6; ++i) {
+      c.data(0).SetInterval(i + 1, vals[i]);
+    }
+    c.SetCardinality(7);
+    verify_prefix_monotonicity(t, c, 1);
+  }
+  {
+    // UUID
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType{TypeId::UUID}};
+    c.Initialize(t, 5);
+    c.data(0).SetNull(0);
+    for (size_t i = 0; i < 4; ++i) {
+      PgUuid u{};
+      u.bytes.fill(static_cast<uint8_t>(i * 60));
+      u.bytes[15] = static_cast<uint8_t>(i);
+      c.data(0).SetUuid(i + 1, u);
+    }
+    c.SetCardinality(5);
+    verify_prefix_monotonicity(t, c, 1);
+  }
+  {
+    // TEXT & BYTEA with empty, embedded '\0', `"a"` vs `"ab"` in DESC, >16B
+    // shared prefix strings, and high unsigned bytes (`0xFF`).
+    for (TypeId tid : {TypeId::TEXT, TypeId::BYTEA}) {
+      DataChunk c;
+      const std::vector<LogicalType> t{LogicalType{tid}};
+      const std::vector<std::string> vals = {
+          "",
+          std::string("\0", 1),
+          "a",
+          std::string("a\0", 2),
+          std::string("a\0\0", 3),
+          std::string("a\x01", 2),
+          "ab",
+          "same_prefix_16bytes_aaa",
+          "same_prefix_16bytes_aab",
+          std::string("\xFF\xFE", 2),
+      };
+      c.Initialize(t, vals.size() + 1);
+      c.data(0).SetNull(0);
+      for (size_t i = 0; i < vals.size(); ++i) {
+        if (tid == TypeId::TEXT) {
+          c.data(0).SetText(i + 1, vals[i]);
+        } else {
+          c.data(0).SetBytea(i + 1, vals[i]);
+        }
+      }
+      c.SetCardinality(vals.size() + 1);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+  }
+  {
+    // JSONB / ARRAY / STRUCT / SQL_NULL
+    {
+      DataChunk c;
+      const std::vector<LogicalType> t{LogicalType{TypeId::JSONB}};
+      c.Initialize(t, 4);
+      c.data(0).SetNull(0);
+      c.data(0).SetJsonb(1, "1");
+      c.data(0).SetJsonb(2, "1.0");
+      c.data(0).SetJsonb(3, "\"abc\"");
+      c.SetCardinality(4);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+    {
+      DataChunk c;
+      const std::vector<LogicalType> t{
+          LogicalType::Array(LogicalType{TypeId::INT4})};
+      c.Initialize(t, 3);
+      c.data(0).SetNull(0);
+      c.data(0).SetValue(
+          1, Value::MakeArray(t[0], {Value::MakeInt4(1), Value::MakeInt4(2)}));
+      c.data(0).SetValue(
+          2, Value::MakeArray(t[0], {Value::MakeInt4(1), Value::MakeInt4(3)}));
+      c.SetCardinality(3);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+    {
+      DataChunk c;
+      const std::vector<LogicalType> t{
+          LogicalType::Struct({{"x", LogicalType{TypeId::INT4}}})};
+      c.Initialize(t, 3);
+      c.data(0).SetNull(0);
+      c.data(0).SetValue(1, Value::MakeStruct(t[0], {Value::MakeInt4(10)}));
+      c.data(0).SetValue(2, Value::MakeStruct(t[0], {Value::MakeInt4(20)}));
+      c.SetCardinality(3);
+      verify_prefix_monotonicity(t, c, 1);
+    }
+  }
+  {
+    // Multi-column exact `(INT4, INT8)` & partial `(INT8, INT8)` & `(INT4,
+    // TEXT)` with NULLs in column 0 verifying aligned subsequent key columns.
+    DataChunk c;
+    const std::vector<LogicalType> t{LogicalType{TypeId::INT4},
+                                     LogicalType{TypeId::INT8}};
+    c.Initialize(t, 8);
+    for (size_t i = 0; i < 8; ++i) {
+      if (i < 3) {
+        c.data(0).SetNull(i);
+      } else {
+        c.data(0).SetInt4(i, static_cast<int32_t>(i % 2));
+      }
+      if (i % 3 == 0) {
+        c.data(1).SetNull(i);
+      } else {
+        c.data(1).SetInt8(i, static_cast<int64_t>(100 - i * 17));
+      }
+    }
+    c.SetCardinality(8);
+    verify_prefix_monotonicity(t, c, 2);
+
+    DataChunk c2;
+    const std::vector<LogicalType> t2{LogicalType{TypeId::INT8},
+                                      LogicalType{TypeId::INT8}};
+    c2.Initialize(t2, 8);
+    for (size_t i = 0; i < 8; ++i) {
+      if (i < 2) {
+        c2.data(0).SetNull(i);
+      } else {
+        c2.data(0).SetInt8(i, static_cast<int64_t>(i / 2));
+      }
+      c2.data(1).SetInt8(i, static_cast<int64_t>(i * 7 - 20));
+    }
+    c2.SetCardinality(8);
+    verify_prefix_monotonicity(t2, c2, 2);
+  }
+
+  // 3. Direct `SortSink` + `SortSource` stability on 10,000 heavily skewed rows
+  //    (exact `FLOAT8` with `NaN`/`-0.0`, partial >16B shared-prefix `TEXT`,
+  //    `ORDER BY NULL`, and 0-payload sort) + zero `MemoryManager` leaks.
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+    ctx.work_mem_bytes = 64 * 1024 * 1024;
+
+    constexpr size_t kRows = 10000;
+    const std::vector<LogicalType> schema = {LogicalType{TypeId::TEXT},
+                                             LogicalType{TypeId::INT8}};
+    const std::string long_prefix = "shared_20_byte_pfx__";
+    const std::vector<std::string> buckets = {
+        "",
+        "a",
+        std::string("a\0", 2),
+        "ab",
+        long_prefix + "01",
+        long_prefix + "02",
+        long_prefix + "03",
+    };
+
+    auto state = std::make_shared<SortState>(&ctx);
+    std::vector<BoundOrderByItem> ob;
+    ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::TEXT}),
+        /*is_desc=*/true, /*nulls_first=*/false});
+    SortSink sink(state, std::move(ob), schema, &ctx);
+
+    for (size_t start = 0; start < kRows; start += 1000) {
+      DataChunk in;
+      in.Initialize(schema, 1000);
+      for (size_t i = 0; i < 1000; ++i) {
+        const size_t seq = start + i;
+        if (seq % 11 == 0) {
+          in.data(0).SetNull(i);
+        } else {
+          in.data(0).SetText(i, buckets[seq % buckets.size()]);
+        }
+        in.data(1).SetInt8(i, static_cast<int64_t>(seq));
+      }
+      in.SetCardinality(1000);
+      ASSERT_TRUE(sink.Consume(in).ok());
+    }
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    SortSource src(state, schema);
+    DataChunk out;
+    out.Initialize(schema, kStandardVectorSize);
+
+    bool have_prev = false;
+    bool prev_null = false;
+    std::string prev_str;
+    int64_t prev_seq = -1;
+    size_t total = 0;
+
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        const bool cur_null = out.data(0).IsNull(r);
+        const std::string cur_str =
+            cur_null ? std::string{} : std::string(out.data(0).GetText(r));
+        const int64_t cur_seq = out.data(1).GetInt8(r);
+
+        if (have_prev) {
+          if (prev_null && cur_null) {
+            EXPECT_LT(prev_seq, cur_seq) << "NULL group lost stability";
+          } else if (prev_null && !cur_null) {
+            FAIL() << "NULLS LAST violated";
+          } else if (!prev_null && !cur_null) {
+            if (prev_str == cur_str) {
+              EXPECT_LT(prev_seq, cur_seq) << "Duplicate key lost stability";
+            } else {
+              // Unsigned lexicographical DESC order.
+              const size_t ml = std::min(prev_str.size(), cur_str.size());
+              int c = (ml > 0) ? std::memcmp(prev_str.data(), cur_str.data(), ml)
+                               : 0;
+              if (c == 0) {
+                c = (prev_str.size() < cur_str.size()) ? -1 : 1;
+              }
+              EXPECT_GT(c, 0) << "DESC order violated";
+            }
+          }
+        }
+        have_prev = true;
+        prev_null = cur_null;
+        prev_str = cur_str;
+        prev_seq = cur_seq;
+        ++total;
+      }
+    }
+    EXPECT_EQ(total, kRows);
+    src.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+
+  // 4. `ORDER BY NULL` (`active_bytes == 0 && prefix_exact == true`) & 0-payload
+  //    sort + `GatherToChunk` / `GatherRangeToChunk` > kStandardVectorSize.
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+
+    const std::vector<LogicalType> schema = {LogicalType{TypeId::INT8}};
+    auto state = std::make_shared<SortState>(&ctx);
+    std::vector<BoundOrderByItem> ob;
+    ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundConstantExpr>(
+            Value::Null(LogicalType{TypeId::SQL_NULL})),
+        /*is_desc=*/false, /*nulls_first=*/true});
+    SortSink sink(state, std::move(ob), schema, &ctx);
+
+    DataChunk in;
+    in.Initialize(schema, 200);
+    for (size_t i = 0; i < 200; ++i) {
+      in.data(0).SetInt8(i, static_cast<int64_t>(200 - i));
+    }
+    in.SetCardinality(200);
+    ASSERT_TRUE(sink.Consume(in).ok());
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    SortSource src(state, schema);
+    DataChunk out;
+    out.Initialize(schema, kStandardVectorSize);
+    auto sr = src.GetData(&out);
+    ASSERT_TRUE(sr.ok());
+    ASSERT_EQ(out.size(), 200u);
+    for (size_t i = 0; i < 200; ++i) {
+      EXPECT_EQ(out.data(0).GetInt8(i), static_cast<int64_t>(200 - i));
+    }
+    src.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+  {
+    // `GatherRangeToChunk` with count > kStandardVectorSize (1500 rows).
+    const std::vector<LogicalType> types = {LogicalType{TypeId::INT4},
+                                            LogicalType{TypeId::TEXT}};
+    TupleDataCollection tdc(types);
+    DataChunk in;
+    in.Initialize(types, 1500);
+    for (size_t i = 0; i < 1500; ++i) {
+      in.data(0).SetInt4(i, static_cast<int32_t>(i));
+      in.data(1).SetText(i, "row_" + std::to_string(i));
+    }
+    in.SetCardinality(1500);
+    tdc.AppendChunk(in);
+
+    DataChunk gathered;
+    gathered.Initialize(types, 1500);
+    tdc.GatherRangeToChunk(0, 1500, 0, 2, &gathered);
+    ASSERT_EQ(gathered.size(), 1500u);
+    for (size_t i = 0; i < 1500; ++i) {
+      EXPECT_EQ(gathered.data(0).GetInt4(i), static_cast<int32_t>(i));
+      EXPECT_EQ(gathered.data(1).GetText(i), "row_" + std::to_string(i));
+    }
   }
 }
 

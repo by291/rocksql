@@ -60,6 +60,25 @@ struct SortOrderSpec {
   bool nulls_first = false;
 };
 
+// Fixed 24-byte normalized sort key entry pairing a 16-byte unsigned
+// lexicographical PostgreSQL total-order prefix with its compact `row_id`.
+struct SortKeyEntry {
+  static constexpr size_t kPrefixBytes = 16;
+  uint8_t prefix[kPrefixBytes];
+  uint64_t row_id;
+};
+static_assert(sizeof(SortKeyEntry) == 24);
+
+// Precomputed plan describing how leading sort key columns map into the 16-byte
+// normalized prefix of `SortKeyEntry`.
+struct SortPrefixPlan {
+  size_t encoded_cols = 0;    // Leading key columns represented in `prefix`
+  size_t active_bytes = 0;    // Populated bytes in `prefix` (`<= 16`)
+  bool prefix_exact = false;  // True iff 16B prefix is a lossless total order
+                              // across ALL `order_specs` (zero `CompareRows`
+                              // tie-breaking needed)
+};
+
 // 16-byte inline/prefix string slot stored inside `RowLayout` fixed rows for
 // `TEXT`, `BYTEA`, and `JSONB` columns.
 struct CompactStringSlot {
@@ -174,6 +193,21 @@ class RowLayout {
   [[nodiscard]] int CompareRows(
       const uint8_t* lhs, const uint8_t* rhs,
       std::span<const SortOrderSpec> order_specs) const;
+
+  // Analyzes leading key columns `[0 .. order_specs.size())` and returns the
+  // `SortPrefixPlan` describing active byte budget and lossless exactness.
+  [[nodiscard]] SortPrefixPlan BuildSortPrefixPlan(
+      std::span<const SortOrderSpec> order_specs) const noexcept;
+
+  // Encodes compact `row` into `out_prefix[0 .. SortKeyEntry::kPrefixBytes)`
+  // according to `plan` and `order_specs` so unsigned lexicographical byte
+  // order (`std::memcmp`) is strictly monotonic with `CompareRows(lhs, rhs,
+  // order_specs)`. Bytes `[plan.active_bytes .. 16)` are strictly zero-filled.
+  void EncodeSortPrefix16(const uint8_t* row,
+                          std::span<const SortOrderSpec> order_specs,
+                          const SortPrefixPlan& plan,
+                          uint8_t out_prefix[SortKeyEntry::kPrefixBytes]) const
+      noexcept;
 
   // Compares leading key vectors `key_vecs[0 .. order_specs.size())` at
   // `row_idx` directly against compact `compact_row` with zero boxing or
