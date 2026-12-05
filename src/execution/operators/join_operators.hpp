@@ -405,7 +405,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
   //     by concurrent Grace-Hash partition-pair draining with worker-scaled
   //     `work_mem = max(kMinWorkMemBytes, parent_work_mem / drain_workers)`.
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return state_ != nullptr;
+    return state_ != nullptr && state_->build_finalized;
   }
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override;

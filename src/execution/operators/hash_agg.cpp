@@ -3263,6 +3263,7 @@ class HashAggWorkerSource final : public PhysicalSource {
       worker_state_ = std::make_shared<HashAggState>(
           parent.exec_ctx, parent.telemetry, parent.plan_node,
           global_->worker_work_mem_bytes);
+      worker_state_->spill_dir = parent.spill_dir;
       worker_state_->output_types = parent.output_types;
       worker_state_->num_group_cols = parent.num_group_cols;
       worker_state_->num_grouping_funcs = parent.num_grouping_funcs;

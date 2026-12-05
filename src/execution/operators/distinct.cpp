@@ -869,6 +869,7 @@ class DistinctWorkerSource final : public PhysicalSource {
       worker_state_ = std::make_shared<DistinctState>(
           global_->state->exec_ctx, global_->state->telemetry,
           global_->state->plan_node, global_->worker_work_mem_bytes);
+      worker_state_->spill_dir = global_->state->spill_dir;
       worker_state_->layout = global_->state->layout;
       worker_state_->tuples = std::make_unique<TupleDataCollection>(
           worker_state_->layout, &worker_state_->tracker);

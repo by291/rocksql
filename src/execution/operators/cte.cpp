@@ -240,6 +240,14 @@ Status CteMaterializeSink::CombineWorkerSinks(
     }
   }
 
+  auto record_worker_peak = [&](const CteMaterializeState* ws) noexcept {
+    if (ws != nullptr && state_->telemetry != nullptr &&
+        state_->plan_node != nullptr && ws->tracker.peak_bytes() > 0) {
+      state_->telemetry->RecordMemoryStats(state_->plan_node,
+                                           ws->tracker.peak_bytes(), 0, 0);
+    }
+  };
+
   // Helper streaming one worker's rows (in-memory or spilled) directly into
   // `state_->spill_file` and releasing the worker immediately after.
   std::string ser_buf;
@@ -247,6 +255,7 @@ Status CteMaterializeSink::CombineWorkerSinks(
     if (w == nullptr || w->state_ == nullptr) {
       return Status::Ok();
     }
+    record_worker_peak(w->state_.get());
     if (!state_->spilled) {
       if (Status st = state_->SpillResidentToDisk(); !st.ok()) {
         return st;
@@ -374,6 +383,7 @@ Status CteMaterializeSink::CombineWorkerSinks(
         }
       }
     }
+    record_worker_peak(w->state_.get());
     w->state_->Cleanup();
   }
 

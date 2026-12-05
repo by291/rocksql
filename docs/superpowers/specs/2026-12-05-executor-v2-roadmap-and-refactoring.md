@@ -60,8 +60,8 @@ The core execution data structures (`DataChunk`, `RowLayout`, `TupleDataCollecti
 - [x] Prefix-encoded normalized sort keys (`8B`/`16B` memcmp-orderable prefix + `row_id`) + Radix Sort with fallback tie-breaking in `Sort` / `TopN`
 
 ### 4. Native Morsel-Driven Parallelism & DAG Scheduling
-- [ ] Native `GlobalSourceState`/`LocalSourceState`, `GlobalSinkState`/`LocalSinkState`, `LocalOperatorState`, and `Sink`/`Combine`/`Finalize` contracts on `PhysicalSource`/`PhysicalOperator`/`PhysicalSink` (removing all `dynamic_cast` parallel allow-lists from `pipeline.cpp`)
-- [ ] Full-operator parallel source & streaming coverage: `PhysicalIndexScan` (multi-range/split), `HashAggSource`, `SortSource`, `Union`, `Window` (partition-sharded parallelism), and spilled `HashJoin` partition-parallel probe/drain
+- [x] Native `GlobalSourceState`/`LocalSourceState`, `GlobalSinkState`/`LocalSinkState`, `LocalOperatorState`, and `Sink`/`Combine`/`Finalize` contracts on `PhysicalSource`/`PhysicalOperator`/`PhysicalSink` (removing all `dynamic_cast` parallel allow-lists from `pipeline.cpp`)
+- [x] Full-operator parallel source & streaming coverage: `PhysicalIndexScan` (multi-range/split), `HashAggSource`, `SortSource`, `Union`, `Window` (partition-sharded parallelism), and spilled `HashJoin` partition-parallel probe/drain
 - [ ] Radix-Partitioned Parallel Sinks & multi-threaded Parallel Finalize for `HashAgg`, `HashJoinBuildSink`, and `SortSink` (eliminating single-threaded `CombineWorkerSinks` bottleneck)
 - [ ] Dependency-driven `PipelineExecutor` DAG Event Scheduler (executing independent build / `UNION` / CTE branches concurrently)
 - [ ] Bounded parallel Gather/Exchange sink enabling intra-query parallelism for `PullNextChunk()` streaming portals with Wire backpressure

@@ -317,7 +317,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   //     `RocksEngine::CollectRangeSplitKeys`), falling back zero-overhead to
   //     sequential when `EffectiveWorkers <= 1` (Guardrails G1 & G2).
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return !preserve_order_ && max_batch_rows_ == 0;
+    return !preserve_order_ && max_batch_rows_ == 0 && txn_ != nullptr &&
+           table_ != nullptr;
   }
   [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
   CreateGlobalSourceState(const ParallelSourceRequest& req) override;

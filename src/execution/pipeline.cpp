@@ -1450,6 +1450,8 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
           return Status::Ok();
         };
 
+        size_t down_drain_start = 0;
+
         while (true) {
           if (ctx != nullptr) {
             if (Status st = ctx->CheckCancelled(); !st.ok()) {
@@ -1492,9 +1494,79 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
             }
           }
 
-          if (finished_cutoff > 0 ||
-              status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+          if (finished_cutoff > 0) {
+            down_drain_start = std::max(down_drain_start, finished_cutoff);
             break;
+          }
+          if (status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+            break;
+          }
+        }
+
+        // Drain any downstream worker-local-drain operators after `drain_op`
+        // finishes emitting, mirroring Step 5's worker-local drain loop.
+        for (size_t d_idx = down_drain_start;
+             d_idx < stg.downstream_ops.size(); ++d_idx) {
+          if (!stg.downstream_ops[d_idx]->NeedsWorkerLocalDrain()) {
+            continue;
+          }
+
+          while (true) {
+            if (ctx != nullptr) {
+              if (Status st = ctx->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
+
+            for (size_t j = down_chunks.size(); j-- > d_idx;) {
+              down_chunks[j].Reset();
+            }
+
+            DataChunk& out_chunk = down_chunks[d_idx];
+            const size_t global_idx = concurrent_drain_op_idx + 1 + d_idx;
+            Result<OperatorResult> op_drain = OperatorResult::FINISHED;
+            if (track_telemetry && global_idx < op_plan_nodes_.size() &&
+                op_plan_nodes_[global_idx] != nullptr) {
+              const auto t0 = std::chrono::steady_clock::now();
+              op_drain = stg.downstream_ops[d_idx]->Drain(&out_chunk);
+              const auto t1 = std::chrono::steady_clock::now();
+              local_down_ms[d_idx] +=
+                  std::chrono::duration<double, std::milli>(t1 - t0).count();
+              if (op_drain.ok()) {
+                local_down_rows[d_idx] +=
+                    static_cast<uint64_t>(out_chunk.size());
+              }
+            } else {
+              op_drain = stg.downstream_ops[d_idx]->Drain(&out_chunk);
+            }
+
+            if (!op_drain.ok()) {
+              return op_drain.status();
+            }
+
+            const OperatorResult status_tag = op_drain.value();
+            size_t sub_cutoff = 0;
+            if (out_chunk.size() > 0) {
+              if (Status st = push_down(push_down, d_idx + 1, out_chunk,
+                                        &sub_cutoff);
+                  !st.ok()) {
+                return st;
+              }
+            }
+
+            if (sub_cutoff > 0) {
+              down_drain_start = std::max(down_drain_start, sub_cutoff);
+              if (down_drain_start > d_idx) {
+                break;
+              }
+            }
+            if (status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+              break;
+            }
+          }
+
+          if (down_drain_start > d_idx + 1) {
+            d_idx = down_drain_start - 1;
           }
         }
 

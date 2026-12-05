@@ -3393,6 +3393,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
 
     local_state_ = std::make_shared<HashJoinState>(
         parent_->exec_ctx, parent_->telemetry, parent_->plan_node, worker_wm);
+    local_state_->spill_dir = parent_->spill_dir;
     local_state_->join_type = parent_->join_type;
     local_state_->build_outer = parent_->build_outer;
     local_state_->probe_outer = parent_->probe_outer;

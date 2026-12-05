@@ -439,6 +439,11 @@ TEST(Phase54aIntegrationTest,
       // MARK (disjunctive `IN` decorrelates to `HashJoin [MARK]`)
       "SELECT COUNT(*), SUM(l.id) FROM hj_l l "
       "WHERE l.k IN (SELECT r.k FROM hj_r r) OR l.id <= 10",
+      // SINGLE (correlated scalar subquery in projection decorrelates to
+      // `HashJoin [SINGLE]`)
+      "SELECT COUNT(*), SUM(COALESCE(s, -1)) FROM ("
+      "  SELECT (SELECT r.id FROM hj_r r WHERE r.id = l.k) AS s FROM hj_l l"
+      ") sub",
   };
 
   for (const std::string& sql : queries) {
