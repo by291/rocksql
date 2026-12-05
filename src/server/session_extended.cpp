@@ -752,10 +752,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     }
 
     if (!is_streamable) {
-      const uint64_t rows =
-          !non_streaming.rows.empty()
-              ? static_cast<uint64_t>(non_streaming.rows.size())
-              : non_streaming.rows_affected;
+      const uint64_t n = non_streaming.TotalRowCount();
+      const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
       LogQueryComplete("extended", sql, last_txn_id_, non_streaming.command_tag,
                        rows, elapsed_ms());
 
@@ -764,6 +762,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
         if (is_rollback_to_savepoint) {
           if (auto surviving = portals_.find(portal_name);
               surviving != portals_.end()) {
+            surviving->second.ResetMaterializedState();
             surviving->second.executed = true;
             surviving->second.materialized_result.command_tag = tag;
           }
@@ -775,9 +774,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
         return out;
       }
 
+      portal.ResetMaterializedState();
       portal.materialized_result = std::move(non_streaming);
       portal.executed = true;
-      portal.row_cursor = 0;
     } else {
       portal.stream = std::move(open_res).value();
       portal.columns = portal.stream->columns;
@@ -826,8 +825,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       AbortStreamingState(owned_st.get(),
                           /*fail_in_txn=*/!owned_st->is_idle_autocommit);
       owned_st.reset();
-      portal.materialized_result = {};
-      portal.row_cursor = 0;
+      portal.ResetMaterializedState();
       portal.failed_status = err;
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         // Call LAST: `AbortForTermination()` clears `portals_` and frees
@@ -910,8 +908,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     if (!fin_res.ok()) {
       Status err = fin_res.status();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
-        live->second.materialized_result = {};
-        live->second.row_cursor = 0;
+        live->second.ResetMaterializedState();
         live->second.failed_status = err;
       }
       LogQueryError("extended", portal_sql, last_txn_id_, err, elapsed_ms());
@@ -919,10 +916,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     }
 
     const std::string tag = std::move(fin_res).value();
+    portal.ResetMaterializedState();
     portal.materialized_result.columns = std::move(cols);
-    portal.materialized_result.rows.clear();
     portal.materialized_result.command_tag = tag;
-    portal.row_cursor = 0;
     portal.executed = true;
     portal.failed_status.reset();
 
@@ -936,6 +932,55 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   // ---------------------------------------------------------------------------
   // Materialized / Exhausted Portal Fallback Path
   // ---------------------------------------------------------------------------
+  PortalExecuteResult out;
+  out.columns = portal.materialized_result.columns;
+
+  if (!portal.materialized_result.chunks.empty()) {
+    const auto& chunks = portal.materialized_result.chunks;
+
+    while (portal.chunk_cursor < chunks.size() &&
+           (max_rows == 0 || out.rows.size() < static_cast<size_t>(max_rows))) {
+      const DataChunk& chunk = chunks[portal.chunk_cursor];
+      if (portal.row_in_chunk_cursor >= chunk.size()) {
+        ++portal.chunk_cursor;
+        portal.row_in_chunk_cursor = 0;
+        continue;
+      }
+
+      const size_t avail = chunk.size() - portal.row_in_chunk_cursor;
+      const size_t take =
+          (max_rows == 0)
+              ? avail
+              : std::min(avail,
+                         static_cast<size_t>(max_rows) - out.rows.size());
+      out.rows.reserve(out.rows.size() + take);
+      for (size_t i = 0; i < take; ++i) {
+        out.rows.push_back(
+            ExtractChunkRow(chunk, portal.row_in_chunk_cursor + i, {}));
+      }
+
+      portal.row_in_chunk_cursor += take;
+      if (portal.row_in_chunk_cursor >= chunk.size()) {
+        ++portal.chunk_cursor;
+        portal.row_in_chunk_cursor = 0;
+      }
+    }
+
+    while (portal.chunk_cursor < chunks.size() &&
+           chunks[portal.chunk_cursor].size() == 0) {
+      ++portal.chunk_cursor;
+    }
+
+    out.suspended = (portal.chunk_cursor < chunks.size());
+    if (!out.suspended) {
+      out.command_tag = portal.materialized_result.command_tag;
+      // Immediately free resident materialized chunks & `MemoryTracker` at EOF
+      // while retaining `columns` + `command_tag` for PG re-execute semantics.
+      portal.ReleaseMaterializedPayload();
+    }
+    return out;
+  }
+
   const auto& all_rows = portal.materialized_result.rows;
   const size_t total = all_rows.size();
   const size_t start = std::min(portal.row_cursor, total);
@@ -944,8 +989,6 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       (max_rows == 0) ? remaining : std::min<size_t>(max_rows, remaining);
   const size_t end = start + count;
 
-  PortalExecuteResult out;
-  out.columns = portal.materialized_result.columns;
   out.rows.reserve(count);
   for (size_t i = start; i < end; ++i) {
     out.rows.push_back(all_rows[i]);
@@ -955,6 +998,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   out.suspended = (portal.row_cursor < total);
   if (!out.suspended) {
     out.command_tag = portal.materialized_result.command_tag;
+    portal.materialized_tracker.reset();
   }
 
   return out;
@@ -1094,10 +1138,8 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     }
 
     if (!is_streamable) {
-      const uint64_t rows =
-          !non_streaming.rows.empty()
-              ? static_cast<uint64_t>(non_streaming.rows.size())
-              : non_streaming.rows_affected;
+      const uint64_t n = non_streaming.TotalRowCount();
+      const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
       LogQueryComplete("extended", sql, last_txn_id_, non_streaming.command_tag,
                        rows, elapsed_ms());
 
@@ -1106,6 +1148,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         if (is_rollback_to_savepoint) {
           if (auto surviving = portals_.find(portal_name);
               surviving != portals_.end()) {
+            surviving->second.ResetMaterializedState();
             surviving->second.executed = true;
             surviving->second.materialized_result.command_tag = tag;
           }
@@ -1117,9 +1160,9 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         return WireStreamBatch{.wire_bytes = pkt.TakeData(), .finished = true};
       }
 
+      portal.ResetMaterializedState();
       portal.materialized_result = std::move(non_streaming);
       portal.executed = true;
-      portal.row_cursor = 0;
     } else {
       portal.stream = std::move(open_res).value();
       portal.columns = portal.stream->columns;
@@ -1158,8 +1201,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
       AbortStreamingState(owned_st.get(),
                           /*fail_in_txn=*/!owned_st->is_idle_autocommit);
       owned_st.reset();
-      portal.materialized_result = {};
-      portal.row_cursor = 0;
+      portal.ResetMaterializedState();
       portal.failed_status = err;
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         // Call LAST: `AbortForTermination()` clears `portals_` and frees
@@ -1271,8 +1313,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     if (!fin_res.ok()) {
       Status err = fin_res.status();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
-        live->second.materialized_result = {};
-        live->second.row_cursor = 0;
+        live->second.ResetMaterializedState();
         live->second.failed_status = err;
       }
       disarm_activity();
@@ -1281,10 +1322,9 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     }
 
     const std::string tag = std::move(fin_res).value();
+    portal.ResetMaterializedState();
     portal.materialized_result.columns = std::move(cols);
-    portal.materialized_result.rows.clear();
     portal.materialized_result.command_tag = tag;
-    portal.row_cursor = 0;
     portal.executed = true;
     portal.failed_status.reset();
 
@@ -1299,28 +1339,78 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
   // ---------------------------------------------------------------------------
   // Materialized / Exhausted Portal Wire-Batched Fallback Path
   // ---------------------------------------------------------------------------
-  const auto& all_rows = portal.materialized_result.rows;
-  const size_t total = all_rows.size();
-
   wire_detail::PacketBuffer pkt;
   pkt.Reserve(256);
   size_t batch_rows = 0;
+  bool at_eof = false;
 
-  while (portal.row_cursor < total &&
-         batch_rows < session_detail::kWireStreamBatchMaxRows &&
-         pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
-         (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
-    wire_detail::AppendDataRow(&pkt, all_rows[portal.row_cursor]);
-    ++portal.row_cursor;
-    ++batch_rows;
-    ++fetched_so_far;
+  if (!portal.materialized_result.chunks.empty()) {
+    // Zero-copy columnar wire batching over materialized portal chunks.
+    const auto& chunks = portal.materialized_result.chunks;
+
+    while (portal.chunk_cursor < chunks.size() &&
+           batch_rows < session_detail::kWireStreamBatchMaxRows &&
+           pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
+           (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
+      const DataChunk& chunk = chunks[portal.chunk_cursor];
+      if (portal.row_in_chunk_cursor >= chunk.size()) {
+        ++portal.chunk_cursor;
+        portal.row_in_chunk_cursor = 0;
+        continue;
+      }
+
+      const size_t avail = chunk.size() - portal.row_in_chunk_cursor;
+      size_t limit_rows =
+          session_detail::kWireStreamBatchMaxRows - batch_rows;
+      if (max_rows > 0) {
+        const size_t rem_for_exec = static_cast<size_t>(
+            static_cast<uint64_t>(max_rows) - fetched_so_far);
+        limit_rows = std::min(limit_rows, rem_for_exec);
+      }
+
+      const size_t take = std::min(avail, limit_rows);
+      wire_detail::AppendDataChunkRows(
+          &pkt, chunk, portal.row_in_chunk_cursor,
+          portal.row_in_chunk_cursor + take,
+          gucs_.effective.timezone_spec.get());
+
+      portal.row_in_chunk_cursor += take;
+      batch_rows += take;
+      fetched_so_far += take;
+
+      if (portal.row_in_chunk_cursor >= chunk.size()) {
+        ++portal.chunk_cursor;
+        portal.row_in_chunk_cursor = 0;
+      }
+    }
+
+    while (portal.chunk_cursor < chunks.size() &&
+           chunks[portal.chunk_cursor].size() == 0) {
+      ++portal.chunk_cursor;
+    }
+    at_eof = (portal.chunk_cursor >= chunks.size());
+  } else {
+    const auto& all_rows = portal.materialized_result.rows;
+    const size_t total = all_rows.size();
+
+    while (portal.row_cursor < total &&
+           batch_rows < session_detail::kWireStreamBatchMaxRows &&
+           pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
+           (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
+      wire_detail::AppendDataRow(&pkt, all_rows[portal.row_cursor],
+                                 gucs_.effective.timezone_spec.get());
+      ++portal.row_cursor;
+      ++batch_rows;
+      ++fetched_so_far;
+    }
+
+    at_eof = (portal.row_cursor >= total);
   }
 
   if (rows_fetched_this_execute != nullptr) {
     *rows_fetched_this_execute = fetched_so_far;
   }
 
-  const bool at_eof = (portal.row_cursor >= total);
   const bool hit_max_rows =
       (max_rows > 0 && fetched_so_far >= static_cast<uint64_t>(max_rows));
 
@@ -1335,8 +1425,12 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         .wire_bytes = pkt.TakeData(), .finished = true, .suspended = true};
   }
 
-  wire_detail::AppendCommandComplete(&pkt,
-                                     portal.materialized_result.command_tag);
+  const std::string tag = portal.materialized_result.command_tag;
+  // Release resident chunks & `MemoryTracker` immediately on EOF while keeping
+  // `columns` + `command_tag` so subsequent re-executions return 0 rows + tag.
+  portal.ReleaseMaterializedPayload();
+
+  wire_detail::AppendCommandComplete(&pkt, tag);
   disarm_activity();
   return WireStreamBatch{
       .wire_bytes = pkt.TakeData(), .finished = true, .suspended = false};
@@ -1349,8 +1443,7 @@ void Session::AbortActivePortalExecute(const std::string& portal_name) noexcept 
           std::move(it->second.stream);
       AbortStreamingState(owned_st.get(), /*fail_in_txn=*/false);
       owned_st.reset();
-      it->second.materialized_result = {};
-      it->second.row_cursor = 0;
+      it->second.ResetMaterializedState();
       it->second.failed_status = Status::Error(
           SqlState::QUERY_CANCELED, "portal execution aborted");
     }

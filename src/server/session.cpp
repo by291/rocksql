@@ -926,6 +926,23 @@ Session::Portal::~Portal() = default;
 Session::Portal::Portal(Portal&&) noexcept = default;
 Session::Portal& Session::Portal::operator=(Portal&&) noexcept = default;
 
+void Session::Portal::ResetMaterializedState() noexcept {
+  materialized_result = {};
+  row_cursor = 0;
+  chunk_cursor = 0;
+  row_in_chunk_cursor = 0;
+  materialized_tracker.reset();
+}
+
+void Session::Portal::ReleaseMaterializedPayload() noexcept {
+  materialized_result.chunks.clear();
+  materialized_result.rows.clear();
+  row_cursor = 0;
+  chunk_cursor = 0;
+  row_in_chunk_cursor = 0;
+  materialized_tracker.reset();
+}
+
 void Session::BeginStreamingStatementActivity(std::string_view sql_text) {
   if (activity_ != nullptr) {
     activity_->BeginStatementExecution(gucs_.effective.statement_timeout_ms);
@@ -1219,9 +1236,8 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
     if (ShouldLogQueryComplete(ms)) {
       uint64_t total_rows = 0;
       for (const QueryResult& res : results) {
-        total_rows +=
-            !res.rows.empty() ? static_cast<uint64_t>(res.rows.size())
-                              : res.rows_affected;
+        const uint64_t n = res.TotalRowCount();
+        total_rows += (n > 0) ? n : res.rows_affected;
       }
 
       if (results.size() == 1) {
@@ -1981,7 +1997,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 Result<QueryResult> Session::ExecutePlanInTxn(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+    bool prefer_chunks) {
   auto prepared_res =
       PreparePlanForExecution(stmt, txn, param_type_hints, exec_ctx, plan_cache);
   if (!prepared_res.ok()) {
@@ -2048,7 +2065,12 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
 
   result.columns = prepared.physical_plan->schema;
-  result.rows = exec->TakeResultRows();
+  if (prefer_chunks) {
+    result.chunks = exec->TakeResultChunks();
+  } else {
+    result.rows = exec->TakeResultRows();
+  }
+
   if (prepared.bound_kind == BoundStmtKind::INSERT) {
     result.rows_affected = exec->rows_affected();
     result.command_tag = fmt::format("INSERT 0 {}", result.rows_affected);
@@ -2059,7 +2081,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
     result.rows_affected = exec->rows_affected();
     result.command_tag = fmt::format("DELETE {}", result.rows_affected);
   } else {
-    result.command_tag = fmt::format("SELECT {}", result.rows.size());
+    result.command_tag = fmt::format("SELECT {}", result.TotalRowCount());
   }
   return result;
 }

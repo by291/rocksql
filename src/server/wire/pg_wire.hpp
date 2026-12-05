@@ -170,8 +170,11 @@ class PgWire {
 
   // Emits Simple Query `RowDescription` ('T') + `DataRow` ('D') frames when
   // `res.columns` is non-empty, followed unconditionally by `CommandComplete`
-  // ('C').
-  [[nodiscard]] static Status SendQueryResult(int fd, const QueryResult& res);
+  // ('C'). When `res.chunks` is non-empty, encodes directly from columnar
+  // `DataChunk`s with zero `Value` boxing; `tz` overrides thread-local timezone
+  // formatting for `TIMESTAMPTZ`.
+  [[nodiscard]] static Status SendQueryResult(int fd, const QueryResult& res,
+                                              const TimeZoneSpec* tz = nullptr);
 
   // Emits Extended Query `Execute` ('E') output: zero or more `DataRow` ('D')
   // frames (NEVER `RowDescription` 'T'), followed by either `EmptyQueryResponse`

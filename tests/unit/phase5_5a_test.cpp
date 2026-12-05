@@ -9,17 +9,25 @@
 //   - Task 2: Chunk memory estimation (`EstimateChunkMemoryBytes`), owned
 //             coalescing (`AppendChunkRows`), memory-tracked chunk-backed
 //             `QueryResultSink`, and zero-spike `CombineWorkerSinks`.
+//   - Task 3: Zero-copy chunk-backed `QueryResult`, PG Wire encoding parity,
+//             and memory-tracked suspended materialized `Portal`s with EOF
+//             cleanup.
 // =============================================================================
 
 #include <gtest/gtest.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
@@ -27,6 +35,9 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/tuple_utils.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+#include "server/wire/pg_wire.hpp"
 
 namespace rocksql {
 namespace {
@@ -422,6 +433,217 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
     EXPECT_EQ(combined[1].data(0).GetInt4(0), 2000);
     EXPECT_EQ(combined[2].size(), 500u);
     EXPECT_EQ(combined[2].data(0).GetInt4(0), 3000);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Task 3: Zero-Copy Chunk PG Wire Parity & Materialized Portal Memory Cleanup
+// -----------------------------------------------------------------------------
+
+TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
+  // 1. Byte-for-byte PG Wire parity between `QueryResult::chunks` and
+  //    `QueryResult::rows` across scalar, varlen, numeric, TIMESTAMPTZ (with
+  //    explicit non-UTC timezone), ARRAY, and NULLs.
+  {
+    const auto tz = TimeZoneSpec::MakeFixed("+08:00", 8 * 3600, "CST");
+    const LogicalType kArrInt4 = LogicalType::Array(LogicalType{TypeId::INT4});
+    const std::vector<LogicalType> kTypes = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+        LogicalType::Numeric(10, 2),
+        LogicalType{TypeId::TIMESTAMPTZ},
+        kArrInt4,
+    };
+    const std::vector<ColumnSchema> kCols = {
+        ColumnSchema{"id", kTypes[0]},
+        ColumnSchema{"txt", kTypes[1]},
+        ColumnSchema{"num", kTypes[2]},
+        ColumnSchema{"ts", kTypes[3]},
+        ColumnSchema{"arr", kTypes[4]},
+    };
+
+    auto build_chunk = [&](int32_t base_id, size_t n) {
+      DataChunk chunk;
+      chunk.Initialize(kTypes, n);
+      for (size_t i = 0; i < n; ++i) {
+        const int32_t id = base_id + static_cast<int32_t>(i);
+        chunk.data(0).SetInt4(i, id);
+        if (id % 4 == 0) {
+          chunk.data(1).SetNull(i);
+          chunk.data(2).SetNull(i);
+          chunk.data(3).SetNull(i);
+          chunk.data(4).SetNull(i);
+        } else {
+          chunk.data(1).SetText(i, "val_" + std::to_string(id));
+          chunk.data(2).SetNumeric(i, static_cast<Int128>(id) * 100 + 75);
+          chunk.data(3).SetTimestampTz(i, 750000000000000LL + id * 1000000LL);
+          chunk.data(4).SetArray(
+              i, {Value::MakeInt4(id), Value::Null(TypeId::INT4),
+                  Value::MakeInt4(id * 10)});
+        }
+      }
+      chunk.SetCardinality(n);
+      return chunk;
+    };
+
+    QueryResult chunk_res;
+    chunk_res.columns = kCols;
+    chunk_res.chunks.push_back(build_chunk(1, 25));
+    chunk_res.chunks.push_back(build_chunk(26, 30));
+    chunk_res.command_tag = "SELECT 55";
+    EXPECT_EQ(chunk_res.TotalRowCount(), 55u);
+
+    QueryResult row_res;
+    row_res.columns = kCols;
+    for (const DataChunk& c : chunk_res.chunks) {
+      for (size_t r = 0; r < c.size(); ++r) {
+        row_res.rows.push_back(ExtractChunkRow(c, r, kTypes));
+      }
+    }
+    row_res.command_tag = "SELECT 55";
+    EXPECT_EQ(row_res.TotalRowCount(), 55u);
+
+    auto capture_wire = [&](const QueryResult& qr) -> std::string {
+      int fds[2] = {-1, -1};
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+      std::string bytes;
+      std::thread reader([&]() {
+        char buf[4096];
+        for (;;) {
+          ssize_t n = ::read(fds[0], buf, sizeof(buf));
+          if (n <= 0) {
+            break;
+          }
+          bytes.append(buf, static_cast<size_t>(n));
+        }
+      });
+
+      EXPECT_TRUE(PgWire::SendQueryResult(fds[1], qr, tz.get()).ok());
+      ::shutdown(fds[1], SHUT_WR);
+      reader.join();
+      ::close(fds[0]);
+      ::close(fds[1]);
+      return bytes;
+    };
+
+    const std::string wire_from_chunks = capture_wire(chunk_res);
+    const std::string wire_from_rows = capture_wire(row_res);
+    ASSERT_FALSE(wire_from_chunks.empty());
+    EXPECT_EQ(wire_from_chunks, wire_from_rows);
+  }
+
+  // 2. Suspended in-txn streaming portal materialized via interleaved DML:
+  //    tracked in `MemoryManager::CurrentBytes() > 0` while suspended, then
+  //    immediately drops to `CurrentBytes() == 0` upon reaching EOF in
+  //    `FetchPortalWireBatch()` (even BEFORE `ClosePortal()`), and re-executing
+  //    the exhausted portal yields 0 rows + `SELECT <N>` command tag.
+  {
+    const auto unique_tag =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path db_dir =
+        std::filesystem::temp_directory_path() /
+        ("rocksql_p55a_portal_test_" + unique_tag);
+    std::filesystem::remove_all(db_dir);
+
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup{db_dir};
+
+    DbConfig cfg;
+    cfg.data_dir = db_dir.string();
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    std::unique_ptr<Database> db = std::move(db_res).value();
+
+    auto sess = db->CreateSession();
+    ASSERT_TRUE(sess->Execute(
+                        "CREATE TABLE t (id INT PRIMARY KEY, payload TEXT)")
+                    .ok());
+
+    // Insert 40 rows with substantial text payloads so materialized portal RAM
+    // is unmistakably non-zero in `MemoryManager`.
+    ASSERT_TRUE(
+        sess->Execute(
+                "INSERT INTO t "
+                "SELECT g, repeat('z', 256) || g::TEXT "
+                "FROM generate_series(1, 40) AS g")
+            .ok());
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    ASSERT_TRUE(sess->Execute("BEGIN").ok());
+    ASSERT_TRUE(sess->Parse("s1", "SELECT id, payload FROM t ORDER BY id", {})
+                    .ok());
+    ASSERT_TRUE(sess->Bind("p1", "s1", {}, {}, {}).ok());
+
+    // Fetch first 5 rows -> portal suspends in live streaming state.
+    uint64_t fetched = 0;
+    auto batch1 = sess->FetchPortalWireBatch("p1", /*max_rows=*/5,
+                                             /*is_first_batch=*/true, &fetched);
+    ASSERT_TRUE(batch1.ok()) << batch1.status().message();
+    EXPECT_TRUE(batch1.value().finished);
+    EXPECT_TRUE(batch1.value().suspended);
+    EXPECT_EQ(fetched, 5u);
+
+    // Interleaved DML inside the same transaction triggers
+    // `MaterializeSuspendedInTxnPortals()`, draining remaining 35 rows into
+    // memory-tracked `DataChunk`s.
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO t VALUES (999, 'interleaved')").ok());
+    EXPECT_GT(db->memory_manager()->CurrentBytes(), 0u);
+
+    // Fetch 10 more rows from materialized chunks -> still suspended & tracked.
+    uint64_t fetched2 = 0;
+    auto batch2 = sess->FetchPortalWireBatch("p1", /*max_rows=*/10,
+                                             /*is_first_batch=*/true,
+                                             &fetched2);
+    ASSERT_TRUE(batch2.ok()) << batch2.status().message();
+    EXPECT_TRUE(batch2.value().finished);
+    EXPECT_TRUE(batch2.value().suspended);
+    EXPECT_EQ(fetched2, 10u);
+    EXPECT_GT(db->memory_manager()->CurrentBytes(), 0u);
+
+    // Fetch remaining 25 rows to EOF (`max_rows = 0`).
+    uint64_t fetched3 = 0;
+    bool first = true;
+    std::string final_wire;
+    for (;;) {
+      auto b = sess->FetchPortalWireBatch("p1", /*max_rows=*/0, first,
+                                          &fetched3);
+      ASSERT_TRUE(b.ok()) << b.status().message();
+      first = false;
+      final_wire.append(b.value().wire_bytes);
+      if (b.value().finished) {
+        EXPECT_FALSE(b.value().suspended);
+        break;
+      }
+    }
+    EXPECT_EQ(fetched3, 25u);
+    EXPECT_NE(final_wire.find("SELECT 40"), std::string::npos);
+
+    // CRITICAL: Immediately upon EOF (BEFORE `ClosePortal()`), materialized
+    // chunks and `materialized_tracker` MUST be released (`CurrentBytes == 0`).
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    // Re-executing the exhausted portal MUST still return 0 rows + `SELECT 40`.
+    uint64_t re_fetched = 0;
+    auto re_exec = sess->FetchPortalWireBatch("p1", /*max_rows=*/0,
+                                              /*is_first_batch=*/true,
+                                              &re_fetched);
+    ASSERT_TRUE(re_exec.ok()) << re_exec.status().message();
+    EXPECT_TRUE(re_exec.value().finished);
+    EXPECT_FALSE(re_exec.value().suspended);
+    EXPECT_EQ(re_fetched, 0u);
+    EXPECT_NE(re_exec.value().wire_bytes.find("SELECT 40"), std::string::npos);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    ASSERT_TRUE(sess->ClosePortal("p1").ok());
+    ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
   }
 }
 

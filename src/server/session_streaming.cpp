@@ -528,18 +528,66 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
 
-  // Accumulate all remaining rows into a local buffer so a mid-stream error
-  // never strands partial rows inside `portal.materialized_result`.
+  // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
+  // accounted in a local `MemoryTracker` (`work_mem = 0`) so:
+  //   1. Zero `ExtractChunkRow()` `Value` boxing happens during materialization.
+  //   2. A mid-stream error or `AbortForTermination()` automatically destroys
+  //      `local_tracker` and releases 100% of tracked bytes without stranding
+  //      partial rows inside `portal.materialized_result`.
   std::vector<ColumnSchema> columns = st->columns;
-  std::vector<std::vector<Value>> drained_rows;
+  std::vector<LogicalType> col_types;
+  col_types.reserve(columns.size());
+  for (const ColumnSchema& col : columns) {
+    col_types.push_back(col.type);
+  }
+
+  auto local_tracker = std::make_unique<MemoryTracker>(
+      db_ != nullptr ? db_->memory_manager() : nullptr, /*work_mem_bytes=*/0);
+  std::vector<DataChunk> drained_chunks;
+  uint64_t last_chunk_tracked_bytes = 0;
+
+  auto append_slice = [&](const DataChunk& src, size_t start_row,
+                          size_t count) {
+    if (count == 0) {
+      return;
+    }
+
+    if (col_types.empty() && src.column_count() > 0) {
+      col_types = src.types();
+    }
+
+    if (!drained_chunks.empty() &&
+        drained_chunks.back().size() + count <=
+            drained_chunks.back().capacity()) {
+      AppendChunkRows(&drained_chunks.back(), src, start_row, count);
+      const uint64_t new_bytes = EstimateChunkMemoryBytes(drained_chunks.back());
+      if (new_bytes >= last_chunk_tracked_bytes) {
+        local_tracker->Reserve(new_bytes - last_chunk_tracked_bytes);
+      } else {
+        local_tracker->Release(last_chunk_tracked_bytes - new_bytes);
+      }
+      last_chunk_tracked_bytes = new_bytes;
+      return;
+    }
+
+    const size_t new_cap =
+        (drained_chunks.empty() && count < 256u)
+            ? count
+            : std::max<size_t>(kStandardVectorSize, count);
+    DataChunk owned;
+    owned.Initialize(col_types, new_cap);
+    AppendChunkRows(&owned, src, start_row, count);
+
+    const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
+    local_tracker->Reserve(chunk_bytes);
+    last_chunk_tracked_bytes = chunk_bytes;
+    drained_chunks.push_back(std::move(owned));
+  };
 
   // First append any unread residual rows from `current_chunk`.
   if (st->chunk_cursor < st->current_chunk.size()) {
     const size_t rem = st->current_chunk.size() - st->chunk_cursor;
-    drained_rows.reserve(rem);
-    for (size_t r = st->chunk_cursor; r < st->current_chunk.size(); ++r) {
-      drained_rows.push_back(ExtractChunkRow(st->current_chunk, r, {}));
-    }
+    append_slice(st->current_chunk, st->chunk_cursor, rem);
     st->total_rows_emitted += rem;
     st->chunk_cursor = st->current_chunk.size();
   }
@@ -559,8 +607,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
         AbortForTermination();
       } else if (auto live = portals_.find(portal_name);
                  live != portals_.end()) {
-        live->second.materialized_result = {};
-        live->second.row_cursor = 0;
+        live->second.ResetMaterializedState();
         live->second.failed_status = err;
       }
       return err;
@@ -572,10 +619,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     }
 
     const size_t n = chunk.size();
-    drained_rows.reserve(drained_rows.size() + n);
-    for (size_t r = 0; r < n; ++r) {
-      drained_rows.push_back(ExtractChunkRow(chunk, r, {}));
-    }
+    append_slice(chunk, /*start_row=*/0, n);
     st->total_rows_emitted += n;
   }
 
@@ -586,18 +630,20 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     // Re-lookup `portal_name` because `FinishStreamingState` may have called
     // `AbortForTermination()` and cleared `portals_`.
     if (auto live = portals_.find(portal_name); live != portals_.end()) {
-      live->second.materialized_result = {};
-      live->second.row_cursor = 0;
+      live->second.ResetMaterializedState();
       live->second.failed_status = err;
     }
     return err;
   }
 
   if (auto live = portals_.find(portal_name); live != portals_.end()) {
+    live->second.ResetMaterializedState();
     live->second.materialized_result.columns = std::move(columns);
-    live->second.materialized_result.rows = std::move(drained_rows);
+    live->second.materialized_result.chunks = std::move(drained_chunks);
     live->second.materialized_result.command_tag = std::move(fin_res).value();
-    live->second.row_cursor = 0;
+    if (!live->second.materialized_result.chunks.empty()) {
+      live->second.materialized_tracker = std::move(local_tracker);
+    }
     live->second.executed = true;
     live->second.failed_status.reset();
   }
@@ -796,10 +842,8 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
   if (!is_streamable) {
     const double ms = elapsed_ms();
     if (ShouldLogQueryComplete(ms)) {
-      const uint64_t rows =
-          !non_streaming.rows.empty()
-              ? static_cast<uint64_t>(non_streaming.rows.size())
-              : non_streaming.rows_affected;
+      const uint64_t n = non_streaming.TotalRowCount();
+      const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
       LogQueryComplete("simple", sql, last_txn_id_,
                        non_streaming.command_tag, rows, ms);
     }

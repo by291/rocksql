@@ -78,7 +78,9 @@
 #include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/memory_manager.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/psp_dispatcher.hpp"
 #include "planner/logical_plan.hpp"
@@ -116,7 +118,25 @@ struct QueryResult {
   std::string command_tag;
   std::vector<ColumnSchema> columns;
   std::vector<std::vector<Value>> rows;
+
+  // Owned columnar chunks populated on zero-copy PG Wire and suspended Portal
+  // materialization paths. When non-empty, wire encoders stream directly from
+  // `chunks` via `AppendDataChunkRows()` with zero `Value` boxing.
+  std::vector<DataChunk> chunks;
   uint64_t rows_affected = 0;
+
+  // Returns the total logical row count regardless of whether this result is
+  // backed by `chunks` or legacy row-major `rows`.
+  [[nodiscard]] uint64_t TotalRowCount() const noexcept {
+    if (!chunks.empty()) {
+      uint64_t total = 0;
+      for (const DataChunk& chunk : chunks) {
+        total += static_cast<uint64_t>(chunk.size());
+      }
+      return total;
+    }
+    return static_cast<uint64_t>(rows.size());
+  }
 };
 
 // Metadata returned by `Session::DescribeStatement` and `DescribePortal`.
@@ -517,6 +537,21 @@ class Session {
     std::unique_ptr<StreamingQueryState> stream;
     QueryResult materialized_result;
     size_t row_cursor = 0;
+    size_t chunk_cursor = 0;
+    size_t row_in_chunk_cursor = 0;
+
+    // Non-spillable tracker accounting for `materialized_result.chunks` while
+    // this portal is suspended; released immediately at EOF (`!suspended`), on
+    // error/abort, on re-bind, or on `ClosePortal()` / `~Portal()`.
+    std::unique_ptr<MemoryTracker> materialized_tracker;
+
+    // Clears all materialized state (results, cursors, and tracked RAM).
+    void ResetMaterializedState() noexcept;
+
+    // Releases materialized row/chunk buffers and `materialized_tracker` once
+    // the portal reaches EOF while retaining `columns` and `command_tag` for
+    // PostgreSQL re-execute semantics (0 rows + `SELECT <N>`).
+    void ReleaseMaterializedPayload() noexcept;
   };
 
   [[nodiscard]] OptimizerContext BuildOptimizerContext(
@@ -632,7 +667,8 @@ class Session {
       const ast::Statement& stmt, Transaction* txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr,
-      PlanCacheState* plan_cache = nullptr);
+      PlanCacheState* plan_cache = nullptr,
+      bool prefer_chunks = false);
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 

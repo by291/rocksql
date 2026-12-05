@@ -848,19 +848,40 @@ Result<FrontendMessage> PgWire::ReadMessage(int fd) {
   return FrontendMessage{UnknownMsg{msg_type}};
 }
 
-Status PgWire::SendQueryResult(int fd, const QueryResult& res) {
+Status PgWire::SendQueryResult(int fd, const QueryResult& res,
+                               const TimeZoneSpec* tz) {
   PacketBuffer buf;
   buf.Reserve(256);
 
   if (!res.columns.empty()) {
     AppendRowDescription(&buf, res.columns);
 
-    for (const std::vector<Value>& row : res.rows) {
-      AppendDataRow(&buf, row);
+    if (!res.chunks.empty()) {
+      // Zero-copy columnar encoding path: emit `DataRow` frames directly from
+      // owned `DataChunk`s in bounded slices without boxing `Value`s.
+      constexpr size_t kSliceRows = 64;
+      for (const DataChunk& chunk : res.chunks) {
+        const size_t n = chunk.size();
+        for (size_t off = 0; off < n;) {
+          const size_t end = std::min(n, off + kSliceRows);
+          wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
+          off = end;
 
-      if (buf.size() >= kFlushThresholdBytes) {
-        if (Status st = buf.Flush(fd); !st.ok()) {
-          return st;
+          if (buf.size() >= kFlushThresholdBytes) {
+            if (Status st = buf.Flush(fd); !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
+    } else {
+      for (const std::vector<Value>& row : res.rows) {
+        AppendDataRow(&buf, row, tz);
+
+        if (buf.size() >= kFlushThresholdBytes) {
+          if (Status st = buf.Flush(fd); !st.ok()) {
+            return st;
+          }
         }
       }
     }
@@ -1199,12 +1220,32 @@ asio::awaitable<Status> SendQueryResult(AsyncStream& stream,
   if (!res.columns.empty()) {
     AppendRowDescription(&buf, res.columns);
 
-    for (const std::vector<Value>& row : res.rows) {
-      AppendDataRow(&buf, row, tz);
+    if (!res.chunks.empty()) {
+      // Zero-copy columnar encoding path: emit `DataRow` frames directly from
+      // owned `DataChunk`s in bounded slices without boxing `Value`s.
+      constexpr size_t kSliceRows = 64;
+      for (const DataChunk& chunk : res.chunks) {
+        const size_t n = chunk.size();
+        for (size_t off = 0; off < n;) {
+          const size_t end = std::min(n, off + kSliceRows);
+          wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
+          off = end;
 
-      if (buf.size() >= kFlushThresholdBytes) {
-        if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
-          co_return st;
+          if (buf.size() >= kFlushThresholdBytes) {
+            if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
+              co_return st;
+            }
+          }
+        }
+      }
+    } else {
+      for (const std::vector<Value>& row : res.rows) {
+        AppendDataRow(&buf, row, tz);
+
+        if (buf.size() >= kFlushThresholdBytes) {
+          if (Status st = co_await AsyncFlushPacket(stream, &buf); !st.ok()) {
+            co_return st;
+          }
         }
       }
     }
