@@ -669,7 +669,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         gucs_.effective.enable_aqe,
         gucs_.effective.optimizer.cost.min_parallel_rows,
         gucs_.effective.optimizer.toggles.enable_hashjoin,
-        gucs_.effective.optimizer.toggles.enable_seqscan);
+        gucs_.effective.optimizer.toggles.enable_seqscan,
+        gucs_.effective.enable_spill_compression);
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
         *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
@@ -1458,7 +1459,14 @@ Result<QueryResult> Session::ExecuteAnalyze(
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
       gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{});
+                       : std::string_view{},
+      /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter,
+      gucs_.effective.enable_aqe,
+      gucs_.effective.optimizer.cost.min_parallel_rows,
+      gucs_.effective.optimizer.toggles.enable_hashjoin,
+      gucs_.effective.optimizer.toggles.enable_seqscan,
+      gucs_.effective.enable_spill_compression);
 
   for (size_t i = 0; i < targets.size(); ++i) {
     const auto& table = targets[i];
@@ -1758,7 +1766,8 @@ Result<QueryResult> Session::ExecuteExplain(
       gucs_.effective.enable_aqe,
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan);
+      gucs_.effective.optimizer.toggles.enable_seqscan,
+      gucs_.effective.enable_spill_compression);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

@@ -75,10 +75,10 @@ void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t row
   records[idx].elapsed_ms += elapsed_ms;
 }
 
-void PipelineTelemetryTable::RecordMemoryStats(const PhysicalPlanNode* node,
-                                               uint64_t peak_memory_bytes,
-                                               uint64_t spilled_bytes_delta,
-                                               uint32_t spill_runs_delta) {
+void PipelineTelemetryTable::RecordMemoryStats(
+    const PhysicalPlanNode* node, uint64_t peak_memory_bytes,
+    uint64_t spilled_bytes_delta, uint32_t spill_runs_delta,
+    uint64_t spilled_uncompressed_bytes_delta) {
   if (node == nullptr) {
     return;
   }
@@ -88,6 +88,9 @@ void PipelineTelemetryTable::RecordMemoryStats(const PhysicalPlanNode* node,
   records[idx].peak_memory_bytes =
       std::max(records[idx].peak_memory_bytes, peak_memory_bytes);
   records[idx].spilled_bytes += spilled_bytes_delta;
+  records[idx].spilled_uncompressed_bytes +=
+      (spilled_uncompressed_bytes_delta > 0) ? spilled_uncompressed_bytes_delta
+                                             : spilled_bytes_delta;
   records[idx].spill_runs += spill_runs_delta;
 }
 

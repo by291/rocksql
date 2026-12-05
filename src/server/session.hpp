@@ -295,6 +295,9 @@ class Session {
   [[nodiscard]] bool effective_enable_psp_cache() const noexcept {
     return gucs_.effective.enable_psp_cache;
   }
+  [[nodiscard]] bool effective_enable_spill_compression() const noexcept {
+    return gucs_.effective.enable_spill_compression;
+  }
   [[nodiscard]] const OptimizerConfig& effective_optimizer_config()
       const noexcept {
     return gucs_.effective.optimizer;
@@ -318,6 +321,7 @@ class Session {
     PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
     bool enable_aqe = true;
     bool enable_psp_cache = true;
+    bool enable_spill_compression = true;
     std::string timezone = "UTC";
     std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
 
@@ -330,7 +334,9 @@ class Session {
              search_path == o.search_path &&
              plan_cache_mode == o.plan_cache_mode &&
              enable_aqe == o.enable_aqe &&
-             enable_psp_cache == o.enable_psp_cache && timezone == o.timezone;
+             enable_psp_cache == o.enable_psp_cache &&
+             enable_spill_compression == o.enable_spill_compression &&
+             timezone == o.timezone;
     }
   };
 

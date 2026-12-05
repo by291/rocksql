@@ -55,7 +55,7 @@ Status CteMaterializeState::SpillResidentToDisk() {
     return Status::Ok();
   }
 
-  spill_file.Configure(spill_dir, "cte_mat");
+  spill_file.Configure(spill_dir, "cte_mat", SpillCompressionEnabled(exec_ctx));
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -106,7 +106,8 @@ Status CteMaterializeState::SpillResidentToDisk() {
 
 void CteMaterializeState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void CteMaterializeState::Cleanup() noexcept {
@@ -189,7 +190,8 @@ Status CteMaterializeSink::Finalize() {
       state_->Cleanup();
       return st;
     }
-    state_->tracker.RecordSpill(state_->spill_file.TotalDiskBytes(), 1);
+    state_->tracker.RecordSpill(state_->spill_file.TotalDiskBytes(), 1,
+                                state_->spill_file.TotalUncompressedBytes());
   }
 
   state_->finalized = true;
@@ -521,7 +523,7 @@ Status WorkingTableState::SpillResidentToDisk() {
     return Status::Ok();
   }
 
-  spill_file.Configure(spill_dir, "cte_wt");
+  spill_file.Configure(spill_dir, "cte_wt", SpillCompressionEnabled(exec_ctx));
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -641,7 +643,8 @@ Status WorkingTableState::FinalizeForRead() {
     if (Status st = spill_file.Flush(); !st.ok()) {
       return st;
     }
-    tracker->RecordSpill(spill_file.TotalDiskBytes(), 1);
+    tracker->RecordSpill(spill_file.TotalDiskBytes(), 1,
+                         spill_file.TotalUncompressedBytes());
   }
   finalized = true;
   ReportTelemetry();
@@ -656,7 +659,8 @@ void WorkingTableState::ReportTelemetry() noexcept {
     return;
   }
   ReportSpillTelemetry(telemetry, plan_node, *tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void WorkingTableState::Cleanup() noexcept {
@@ -887,13 +891,14 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
     return Status::Ok();
   }
 
+  const bool compress = SpillCompressionEnabled(exec_ctx_);
   seen_partitions_.resize(kNumPartitions);
   cand_partitions_.resize(kNumPartitions);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     seen_partitions_[p].Configure(spill_dir_,
-                                  "rec_seen_" + std::to_string(p));
+                                  "rec_seen_" + std::to_string(p), compress);
     cand_partitions_[p].Configure(spill_dir_,
-                                  "rec_cand_" + std::to_string(p));
+                                  "rec_cand_" + std::to_string(p), compress);
   }
 
   const uint64_t seen_rows =
@@ -924,7 +929,7 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
       if (Status st = sf.Flush(); !st.ok()) {
         return st;
       }
-      tracker_.RecordSpill(sf.TotalDiskBytes(), 1);
+      tracker_.RecordSpill(sf.TotalDiskBytes(), 1, sf.TotalUncompressedBytes());
     }
   }
 
@@ -1102,17 +1107,20 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
     const uint32_t next_depth = depth + 1;
     const uint64_t next_seed = RecursiveHashSeed(next_depth);
 
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
     std::vector<SequentialSpillFile> sub_seen(kNumPartitions);
     std::vector<SequentialSpillFile> sub_cand(kNumPartitions);
     for (size_t s = 0; s < kNumPartitions; ++s) {
       sub_seen[s].Configure(
           spill_dir_,
           "rec_subseen_d" + std::to_string(next_depth) + "_" +
-              std::to_string(s));
+              std::to_string(s),
+          compress);
       sub_cand[s].Configure(
           spill_dir_,
           "rec_subcand_d" + std::to_string(next_depth) + "_" +
-              std::to_string(s));
+              std::to_string(s),
+          compress);
     }
 
     RowLayout::RowBuffer row_buf;
@@ -1228,12 +1236,15 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
 }
 
 Status RecursiveUnionSource::DedupSpilledIteration() {
+  const bool compress = SpillCompressionEnabled(exec_ctx_);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     if (cand_partitions_[p].RecordCount() == 0) {
       continue;
     }
 
     const uint64_t before_disk_bytes = seen_partitions_[p].TotalDiskBytes();
+    const uint64_t before_uncompressed_bytes =
+        seen_partitions_[p].TotalUncompressedBytes();
     if (Status st = DedupPartitionRecursive(
             &seen_partitions_[p], &cand_partitions_[p], &seen_partitions_[p],
             /*depth=*/0);
@@ -1244,15 +1255,23 @@ Status RecursiveUnionSource::DedupSpilledIteration() {
     // Reset consumed candidate file immediately and flush newly appended
     // records in `seen_partitions_[p]`.
     cand_partitions_[p].Reset();
-    cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p));
+    cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p),
+                                  compress);
 
     if (seen_partitions_[p].RecordCount() > 0) {
       if (Status st = seen_partitions_[p].Flush(); !st.ok()) {
         return st;
       }
       const uint64_t after_disk_bytes = seen_partitions_[p].TotalDiskBytes();
+      const uint64_t after_uncompressed_bytes =
+          seen_partitions_[p].TotalUncompressedBytes();
       if (after_disk_bytes > before_disk_bytes) {
-        tracker_.RecordSpill(after_disk_bytes - before_disk_bytes, 1);
+        const uint64_t delta_uncompressed =
+            (after_uncompressed_bytes > before_uncompressed_bytes)
+                ? (after_uncompressed_bytes - before_uncompressed_bytes)
+                : 0;
+        tracker_.RecordSpill(after_disk_bytes - before_disk_bytes, 1,
+                             delta_uncompressed);
       }
     }
   }
@@ -1470,7 +1489,8 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
 
 void RecursiveUnionSource::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
-                       &reported_spilled_bytes_, &reported_spill_runs_);
+                       &reported_spilled_bytes_, &reported_spill_runs_,
+                       &reported_spilled_uncompressed_bytes_);
 }
 
 void RecursiveUnionSource::Close() noexcept {

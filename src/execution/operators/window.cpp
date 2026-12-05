@@ -1720,7 +1720,8 @@ PhysicalWindowOperator::~PhysicalWindowOperator() noexcept { Close(); }
 
 void PhysicalWindowOperator::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
-                       &reported_spilled_bytes_, &reported_spill_runs_);
+                       &reported_spilled_bytes_, &reported_spill_runs_,
+                       &reported_spilled_uncompressed_bytes_);
 }
 
 void PhysicalWindowOperator::ResetEmitState() noexcept {
@@ -1781,7 +1782,8 @@ Status PhysicalWindowOperator::SpillActivePartition() {
   }
 
   active_spill_file_ = SequentialSpillFile(
-      spill_dir_, fmt::format("window_p{}", ++spill_seq_));
+      spill_dir_, fmt::format("window_p{}", ++spill_seq_),
+      SpillCompressionEnabled(exec_ctx_));
 
   const uint64_t resident =
       (active_tuples_ != nullptr) ? active_tuples_->RowCount() : 0;
@@ -2242,7 +2244,8 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
     active_spill_file_.Reset();
     return st;
   }
-  tracker_.RecordSpill(active_spill_file_.TotalDiskBytes(), 1);
+  tracker_.RecordSpill(active_spill_file_.TotalDiskBytes(), 1,
+                       active_spill_file_.TotalUncompressedBytes());
   ReportTelemetry();
 
   emit_spill_file_ = std::move(active_spill_file_);

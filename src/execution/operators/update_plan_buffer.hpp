@@ -54,7 +54,8 @@ struct PhysicalUpdate::UpdatePlanBuffer {
 
   UpdatePlanBuffer(const TableCatalogEntry* table, Transaction* txn,
                    bool modifies_pk,
-                   std::span<const size_t> affected_index_indices);
+                   std::span<const size_t> affected_index_indices,
+                   bool enable_spill_compression = true);
 
   ~UpdatePlanBuffer() noexcept;
 

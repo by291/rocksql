@@ -25,12 +25,20 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "txn/spill_store.hpp"
 
 namespace rocksql {
 
 struct PhysicalPlanNode;
+
+// Returns true iff spill block LZ4 compression is enabled in `exec_ctx`
+// (defaults to `true` when `exec_ctx == nullptr` in standalone unit tests).
+[[nodiscard]] inline bool SpillCompressionEnabled(
+    const ExecContext* exec_ctx) noexcept {
+  return exec_ctx == nullptr || exec_ctx->enable_spill_compression;
+}
 
 inline constexpr size_t kDefaultSpillPartitions = 16;
 inline constexpr uint32_t kDefaultMaxSpillDepth = 4;
@@ -54,7 +62,8 @@ inline constexpr size_t kSpillCancelCheckStride = 1024;
 inline void InitSpillPartitionFiles(
     std::vector<SequentialSpillFile>* out, std::string_view spill_dir,
     std::string_view prefix, uint32_t depth = 0,
-    size_t num_partitions = kDefaultSpillPartitions) {
+    size_t num_partitions = kDefaultSpillPartitions,
+    bool enable_compression = true) {
   for (SequentialSpillFile& part : *out) {
     part.Reset();
   }
@@ -62,7 +71,8 @@ inline void InitSpillPartitionFiles(
   out->reserve(num_partitions);
   for (size_t p = 0; p < num_partitions; ++p) {
     out->emplace_back(std::string(spill_dir),
-                      fmt::format("{}_d{}_p{}", prefix, depth, p));
+                      fmt::format("{}_d{}_p{}", prefix, depth, p),
+                      enable_compression);
   }
 }
 
@@ -109,8 +119,10 @@ class SpillPartitionSet {
 
   void Init(std::string_view spill_dir, std::string_view prefix,
             uint32_t depth = 0,
-            size_t num_partitions = kDefaultSpillPartitions) {
-    InitSpillPartitionFiles(&files_, spill_dir, prefix, depth, num_partitions);
+            size_t num_partitions = kDefaultSpillPartitions,
+            bool enable_compression = true) {
+    InitSpillPartitionFiles(&files_, spill_dir, prefix, depth, num_partitions,
+                            enable_compression);
   }
 
   [[nodiscard]] Status FlushAll() { return FlushSpillPartitionFiles(&files_); }
@@ -136,20 +148,21 @@ class SpillPartitionSet {
   std::vector<SequentialSpillFile> files_;
 };
 
-// Idempotently reports peak memory and unreported spill byte/run deltas from
-// `tracker` into `telemetry` for `plan_node`.
+// Idempotently reports peak memory and unreported spill byte/run/uncompressed
+// deltas from `tracker` into `telemetry` for `plan_node`.
 template <typename TelemetryTable>
-inline void ReportSpillTelemetry(TelemetryTable* telemetry,
-                                 const PhysicalPlanNode* plan_node,
-                                 const MemoryTracker& tracker,
-                                 uint64_t* reported_spilled_bytes,
-                                 uint32_t* reported_spill_runs) noexcept {
+inline void ReportSpillTelemetry(
+    TelemetryTable* telemetry, const PhysicalPlanNode* plan_node,
+    const MemoryTracker& tracker, uint64_t* reported_spilled_bytes,
+    uint32_t* reported_spill_runs,
+    uint64_t* reported_spilled_uncompressed_bytes = nullptr) noexcept {
   if (telemetry == nullptr || plan_node == nullptr) {
     return;
   }
 
   const uint64_t total_spilled = tracker.spilled_bytes();
   const uint32_t total_runs = tracker.spill_count();
+  const uint64_t total_uncompressed = tracker.spilled_uncompressed_bytes();
   const uint64_t spilled_delta = (total_spilled >= *reported_spilled_bytes)
                                      ? (total_spilled - *reported_spilled_bytes)
                                      : 0;
@@ -157,13 +170,25 @@ inline void ReportSpillTelemetry(TelemetryTable* telemetry,
                                   ? (total_runs - *reported_spill_runs)
                                   : 0;
 
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0) {
+  uint64_t uncompressed_delta = spilled_delta;
+  if (reported_spilled_uncompressed_bytes != nullptr) {
+    uncompressed_delta =
+        (total_uncompressed >= *reported_spilled_uncompressed_bytes)
+            ? (total_uncompressed - *reported_spilled_uncompressed_bytes)
+            : 0;
+  }
+
+  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0 ||
+      uncompressed_delta > 0) {
     telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
-                                 runs_delta);
+                                 runs_delta, uncompressed_delta);
   }
 
   *reported_spilled_bytes = total_spilled;
   *reported_spill_runs = total_runs;
+  if (reported_spilled_uncompressed_bytes != nullptr) {
+    *reported_spilled_uncompressed_bytes = total_uncompressed;
+  }
 }
 
 }  // namespace rocksql

@@ -50,6 +50,7 @@ struct OperatorTelemetry {
   uint64_t loops = 0;
   uint64_t peak_memory_bytes = 0;
   uint64_t spilled_bytes = 0;
+  uint64_t spilled_uncompressed_bytes = 0;
   uint32_t spill_runs = 0;
   uint32_t workers_used = 0;
   uint64_t rf_filtered_rows = 0;

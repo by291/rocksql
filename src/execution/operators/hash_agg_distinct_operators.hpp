@@ -83,6 +83,7 @@ struct DistinctState {
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;
   bool finalized = false;
@@ -296,6 +297,7 @@ struct HashAggState {
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;
   bool resident_flushed_to_partial = false;

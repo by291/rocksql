@@ -114,6 +114,7 @@ struct SortState {
 
   uint64_t total_rows = 0;
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
   bool closed = false;
@@ -288,6 +289,7 @@ struct TopNState {
   std::unique_ptr<SortSource> fallback_source;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
   bool closed = false;
@@ -458,6 +460,7 @@ struct PartitionedTopNState {
   std::shared_ptr<SortState> fallback_sort;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
   bool closed = false;

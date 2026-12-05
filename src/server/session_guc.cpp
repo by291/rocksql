@@ -692,9 +692,9 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   if (stmt.name == "enable_multi_index_scan") {
     return apply_optimizer_bool_guc(&OptimizerToggles::enable_multi_index_scan);
   }
-  if (stmt.name == "enable_aqe" || stmt.name == "enable_psp_cache") {
-    const bool is_aqe = (stmt.name == "enable_aqe");
-    bool new_val = is_aqe ? reset_gucs_.enable_aqe : reset_gucs_.enable_psp_cache;
+  auto apply_session_bool_guc = [&](bool SessionGucs::* field)
+      -> Result<QueryResult> {
+    bool new_val = reset_gucs_.*field;
     if (!stmt.is_default && !stmt.is_reset) {
       auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
       if (!parsed.ok()) {
@@ -702,21 +702,24 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       }
       new_val = parsed.value();
     }
+
     if (persist_session) {
-      if (is_aqe) {
-        gucs_.session.enable_aqe = new_val;
-      } else {
-        gucs_.session.enable_psp_cache = new_val;
-      }
+      gucs_.session.*field = new_val;
     }
     if (apply_effective) {
-      if (is_aqe) {
-        gucs_.effective.enable_aqe = new_val;
-      } else {
-        gucs_.effective.enable_psp_cache = new_val;
-      }
+      gucs_.effective.*field = new_val;
     }
     return QueryResult{.command_tag = tag};
+  };
+
+  if (stmt.name == "enable_aqe") {
+    return apply_session_bool_guc(&SessionGucs::enable_aqe);
+  }
+  if (stmt.name == "enable_psp_cache") {
+    return apply_session_bool_guc(&SessionGucs::enable_psp_cache);
+  }
+  if (stmt.name == "enable_spill_compression") {
+    return apply_session_bool_guc(&SessionGucs::enable_spill_compression);
   }
 
   auto apply_optimizer_cfg_bool_guc = [&](bool OptimizerConfig::* field)
@@ -915,6 +918,8 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = gucs_.effective.enable_aqe ? "on" : "off";
   } else if (stmt.name == "enable_psp_cache") {
     val = gucs_.effective.enable_psp_cache ? "on" : "off";
+  } else if (stmt.name == "enable_spill_compression") {
+    val = gucs_.effective.enable_spill_compression ? "on" : "off";
   } else if (stmt.name == "enable_extended_stats") {
     val = gucs_.effective.optimizer.enable_extended_stats ? "on" : "off";
   } else if (stmt.name == "enable_exponential_backoff") {

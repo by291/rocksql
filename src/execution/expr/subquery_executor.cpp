@@ -433,6 +433,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       uncorr_ctx.max_parallel_workers = ctx->max_parallel_workers;
       uncorr_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
       uncorr_ctx.enable_aqe = ctx->enable_aqe;
+      uncorr_ctx.enable_spill_compression = ctx->enable_spill_compression;
       uncorr_ctx.min_parallel_rows = ctx->min_parallel_rows;
       uncorr_ctx.enable_hashjoin = ctx->enable_hashjoin;
       uncorr_ctx.enable_seqscan = ctx->enable_seqscan;
@@ -539,6 +540,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   row_ctx.max_parallel_workers = 0;
   row_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
   row_ctx.enable_aqe = ctx->enable_aqe;
+  row_ctx.enable_spill_compression = ctx->enable_spill_compression;
   row_ctx.min_parallel_rows = ctx->min_parallel_rows;
   row_ctx.enable_hashjoin = ctx->enable_hashjoin;
   row_ctx.enable_seqscan = ctx->enable_seqscan;

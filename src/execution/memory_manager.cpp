@@ -172,8 +172,11 @@ void MemoryTracker::Release(uint64_t bytes) noexcept {
   }
 }
 
-void MemoryTracker::RecordSpill(uint64_t bytes, uint32_t runs) noexcept {
+void MemoryTracker::RecordSpill(uint64_t bytes, uint32_t runs,
+                                uint64_t uncompressed_bytes) noexcept {
   spilled_bytes_ += bytes;
+  spilled_uncompressed_bytes_ +=
+      (uncompressed_bytes > 0) ? uncompressed_bytes : bytes;
   spill_count_ += runs;
 }
 

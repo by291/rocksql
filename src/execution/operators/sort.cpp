@@ -118,12 +118,14 @@ SortState::~SortState() noexcept { Cleanup(); }
 
 void SortState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 SequentialSpillFile& SortState::ActiveSpillFile() {
   if (spill_files.empty()) {
-    spill_files.emplace_back(spill_dir, "sort_runs");
+    spill_files.emplace_back(spill_dir, "sort_runs",
+                             SpillCompressionEnabled(exec_ctx));
   }
   return spill_files[0];
 }
@@ -217,6 +219,7 @@ Status SortSink::FlushInMemoryRun() {
 
   SequentialSpillFile& sf = state_->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
+  const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
   rec_buf.reserve(layout.row_width() + 64);
 
@@ -241,6 +244,7 @@ Status SortSink::FlushInMemoryRun() {
   }
 
   const uint64_t end_offset = sf.CurrentWriteOffset();
+  const uint64_t end_uncompressed = sf.TotalUncompressedBytes();
   state_->runs.push_back(SortState::SortRun{
       .file_idx = 0,
       .start_offset = start_offset,
@@ -248,7 +252,8 @@ Status SortSink::FlushInMemoryRun() {
       .row_count = n,
       .run_id = state_->next_run_id++,
   });
-  state_->tracker.RecordSpill(end_offset - start_offset, 1);
+  state_->tracker.RecordSpill(end_offset - start_offset, 1,
+                              end_uncompressed - start_uncompressed);
 
   // Release all in-memory data and heap blocks immediately after flushing.
   state_->in_mem_tuples->Reset();
@@ -270,7 +275,8 @@ Status SortSink::CompactRunsIfNeeded() {
     // `kMaxMergeFanIn` (`32`) into a single fresh replacement file. Once every
     // group finishes and all local readers destruct, swapping `spill_file`
     // immediately closes and unlinks the superseded temp file.
-    SequentialSpillFile replacement(state_->spill_dir, "sort_compact");
+    SequentialSpillFile replacement(state_->spill_dir, "sort_compact",
+                                    SpillCompressionEnabled(exec_ctx_));
     std::vector<SortState::SortRun> next_runs;
     next_runs.reserve((state_->runs.size() + SortState::kMaxMergeFanIn - 1) /
                       SortState::kMaxMergeFanIn);
@@ -306,6 +312,7 @@ Status SortSink::CompactRunsIfNeeded() {
       }
 
       const uint64_t start_offset = replacement.CurrentWriteOffset();
+      const uint64_t start_uncompressed = replacement.TotalUncompressedBytes();
       uint64_t merged_rows = 0;
 
       while (!heap.empty()) {
@@ -347,6 +354,7 @@ Status SortSink::CompactRunsIfNeeded() {
       }
 
       const uint64_t end_offset = replacement.CurrentWriteOffset();
+      const uint64_t end_uncompressed = replacement.TotalUncompressedBytes();
       next_runs.push_back(SortState::SortRun{
           .file_idx = 0,
           .start_offset = start_offset,
@@ -354,7 +362,8 @@ Status SortSink::CompactRunsIfNeeded() {
           .row_count = merged_rows,
           .run_id = next_id++,
       });
-      state_->tracker.RecordSpill(end_offset - start_offset, 1);
+      state_->tracker.RecordSpill(end_offset - start_offset, 1,
+                                  end_uncompressed - start_uncompressed);
     }
 
     // All `group_cursors` have exited scope cleanly; safe to replace & unlink
@@ -597,8 +606,9 @@ Status SortSink::CombineWorkerSinks(
       run.run_id = state_->next_run_id++;
       state_->runs.push_back(run);
     }
-    state_->tracker.RecordSpill(w->state_->tracker.spilled_bytes(),
-                                w->state_->tracker.spill_count());
+    state_->tracker.RecordSpill(
+        w->state_->tracker.spilled_bytes(), w->state_->tracker.spill_count(),
+        w->state_->tracker.spilled_uncompressed_bytes());
     w->state_->runs.clear();
     w->state_->Cleanup();
     return Status::Ok();

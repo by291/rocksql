@@ -87,6 +87,7 @@ struct CteMaterializeState {
   uint64_t total_rows = 0;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
   bool closed = false;
@@ -194,6 +195,7 @@ struct WorkingTableState {
   uint64_t total_rows = 0;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool finalized = false;
 };
@@ -306,6 +308,7 @@ class RecursiveUnionSource final : public PhysicalSource {
   std::string serialize_buf_;
 
   uint64_t reported_spilled_bytes_ = 0;
+  uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   bool closed_ = false;
 };

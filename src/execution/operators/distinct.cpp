@@ -70,7 +70,8 @@ DistinctState::~DistinctState() noexcept { Cleanup(); }
 
 void DistinctState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void DistinctState::Cleanup() noexcept {
@@ -115,7 +116,8 @@ Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
   state_->sink_partitions.reserve(DistinctState::kNumPartitions);
   for (size_t p = 0; p < DistinctState::kNumPartitions; ++p) {
     state_->sink_partitions.emplace_back(
-        state_->spill_dir, fmt::format("distinct_d0_p{}", p));
+        state_->spill_dir, fmt::format("distinct_d0_p{}", p),
+        SpillCompressionEnabled(exec_ctx_));
   }
 
   const RowLayout& layout = state_->layout;
@@ -271,7 +273,8 @@ Status DistinctSink::Finalize() {
       return st;
     }
 
-    state_->tracker.RecordSpill(part.TotalDiskBytes(), 1);
+    state_->tracker.RecordSpill(part.TotalDiskBytes(), 1,
+                                part.TotalUncompressedBytes());
     state_->pending_partitions.push_back(
         DistinctState::PendingPartition{std::move(part), /*depth=*/0});
   }
@@ -603,7 +606,8 @@ Status DistinctSource::LoadNextPartition() {
           for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
             children.emplace_back(
                 state_->spill_dir,
-                fmt::format("distinct_d{}_p{}", part.depth + 1, c));
+                fmt::format("distinct_d{}_p{}", part.depth + 1, c),
+                SpillCompressionEnabled(state_->exec_ctx));
           }
 
           // 1. Spill all already-buffered unique rows from `state_->tuples`.
@@ -677,7 +681,8 @@ Status DistinctSource::LoadNextPartition() {
             if (Status st = child.Flush(); !st.ok()) {
               return st;
             }
-            state_->tracker.RecordSpill(child.TotalDiskBytes(), 1);
+            state_->tracker.RecordSpill(child.TotalDiskBytes(), 1,
+                                        child.TotalUncompressedBytes());
             state_->pending_partitions.push_back(
                 DistinctState::PendingPartition{std::move(child),
                                                 part.depth + 1});

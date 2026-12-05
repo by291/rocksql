@@ -99,7 +99,8 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
 
 PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
-    std::span<const size_t> affected_index_indices)
+    std::span<const size_t> affected_index_indices,
+    bool enable_spill_compression)
     : table_(table),
       txn_(txn),
       modifies_pk_(modifies_pk),
@@ -116,7 +117,8 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
   max_write_bytes_ = cfg.max_write_bytes;
 
   const uint64_t tid = txn_->txn_id();
-  plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid));
+  plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid),
+                         enable_spill_compression);
   vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid));
   target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid));
 }

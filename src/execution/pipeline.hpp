@@ -62,7 +62,8 @@ struct PipelineTelemetryTable {
   void RecordMemoryStats(const PhysicalPlanNode* node,
                          uint64_t peak_memory_bytes,
                          uint64_t spilled_bytes_delta,
-                         uint32_t spill_runs_delta);
+                         uint32_t spill_runs_delta,
+                         uint64_t spilled_uncompressed_bytes_delta = 0);
   void RecordWorkersUsed(const PhysicalPlanNode* node, uint32_t workers);
   void AddRfFilteredRows(const PhysicalPlanNode* node, uint64_t rows);
   void RecordAqeAction(const PhysicalPlanNode* node, uint8_t aqe_flag);

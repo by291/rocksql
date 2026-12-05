@@ -205,7 +205,8 @@ void SetOpState::ResetActiveInMemory() noexcept {
 
 void SetOpState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void SetOpState::Cleanup() noexcept {
@@ -299,10 +300,11 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
     // Spilled right branch: stream rows into `right_partitions[p]` ONLY when
     // `left_partitions[p]` is non-empty (empty left partition never emits).
     if (state_->right_partitions.empty()) {
+      const bool compress = SpillCompressionEnabled(state_->exec_ctx);
       state_->right_partitions.reserve(SetOpState::kNumPartitions);
       for (size_t p = 0; p < SetOpState::kNumPartitions; ++p) {
         state_->right_partitions.emplace_back(
-            state_->spill_dir, fmt::format("setop_r_d0_p{}", p));
+            state_->spill_dir, fmt::format("setop_r_d0_p{}", p), compress);
       }
     }
 
@@ -349,11 +351,12 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
   };
 
   auto trigger_left_spill = [&]() -> Status {
+    const bool compress = SpillCompressionEnabled(state_->exec_ctx);
     state_->left_partitions.clear();
     state_->left_partitions.reserve(SetOpState::kNumPartitions);
     for (size_t p = 0; p < SetOpState::kNumPartitions; ++p) {
       state_->left_partitions.emplace_back(
-          state_->spill_dir, fmt::format("setop_l_d0_p{}", p));
+          state_->spill_dir, fmt::format("setop_l_d0_p{}", p), compress);
     }
     state_->spilled = true;
     return SpillResidentLeftToPartitions(
@@ -458,7 +461,8 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
-        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1);
+        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1,
+                                    part.TotalUncompressedBytes());
       }
     }
     return Status::Ok();
@@ -505,7 +509,8 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
-        state_->tracker.RecordSpill(rf.TotalDiskBytes(), 1);
+        state_->tracker.RecordSpill(rf.TotalDiskBytes(), 1,
+                                    rf.TotalUncompressedBytes());
       } else {
         rf.Reset();
         if (is_intersect) {
@@ -570,6 +575,7 @@ Status SetOpSource::LoadNextPartition() {
     std::vector<SequentialSpillFile> child_right;
 
     auto start_repartition = [&]() -> Status {
+      const bool compress = SpillCompressionEnabled(state_->exec_ctx);
       child_left.clear();
       child_right.clear();
       child_left.reserve(SetOpState::kNumPartitions);
@@ -577,10 +583,10 @@ Status SetOpSource::LoadNextPartition() {
       for (size_t p = 0; p < SetOpState::kNumPartitions; ++p) {
         child_left.emplace_back(
             state_->spill_dir,
-            fmt::format("setop_l_d{}_p{}", part.depth + 1, p));
+            fmt::format("setop_l_d{}_p{}", part.depth + 1, p), compress);
         child_right.emplace_back(
             state_->spill_dir,
-            fmt::format("setop_r_d{}_p{}", part.depth + 1, p));
+            fmt::format("setop_r_d{}_p{}", part.depth + 1, p), compress);
       }
       re_partitioned = true;
       return SpillResidentLeftToPartitions(
@@ -752,13 +758,15 @@ Status SetOpSource::LoadNextPartition() {
         if (Status st = child_left[p].Flush(); !st.ok()) {
           return st;
         }
-        state_->tracker.RecordSpill(child_left[p].TotalDiskBytes(), 1);
+        state_->tracker.RecordSpill(child_left[p].TotalDiskBytes(), 1,
+                                    child_left[p].TotalUncompressedBytes());
 
         if (child_right[p].RecordCount() > 0) {
           if (Status st = child_right[p].Flush(); !st.ok()) {
             return st;
           }
-          state_->tracker.RecordSpill(child_right[p].TotalDiskBytes(), 1);
+          state_->tracker.RecordSpill(child_right[p].TotalDiskBytes(), 1,
+                                      child_right[p].TotalUncompressedBytes());
         } else {
           child_right[p].Reset();
           if (is_intersect) {

@@ -116,8 +116,11 @@ class MemoryTracker {
   // returns them to the parent `MemoryManager`.
   void Release(uint64_t bytes) noexcept;
 
-  // Records a spill event (bytes written to disk and run/partition count).
-  void RecordSpill(uint64_t bytes, uint32_t runs = 1) noexcept;
+  // Records a spill event: actual on-disk bytes written (`bytes`), run/file
+  // count (`runs`), and optional logical pre-compression bytes
+  // (`uncompressed_bytes`; defaults to `bytes` when `0`).
+  void RecordSpill(uint64_t bytes, uint32_t runs = 1,
+                   uint64_t uncompressed_bytes = 0) noexcept;
 
   // Returns `true` iff keeping `additional_bytes` in RAM would exceed either
   // this operator's `work_mem_bytes_` budget or the instance-wide
@@ -128,6 +131,9 @@ class MemoryTracker {
   [[nodiscard]] uint64_t peak_bytes() const noexcept { return peak_bytes_; }
   [[nodiscard]] uint64_t spilled_bytes() const noexcept {
     return spilled_bytes_;
+  }
+  [[nodiscard]] uint64_t spilled_uncompressed_bytes() const noexcept {
+    return spilled_uncompressed_bytes_;
   }
   [[nodiscard]] uint32_t spill_count() const noexcept { return spill_count_; }
   [[nodiscard]] uint64_t work_mem_bytes() const noexcept {
@@ -141,6 +147,7 @@ class MemoryTracker {
   uint64_t used_bytes_ = 0;
   uint64_t peak_bytes_ = 0;
   uint64_t spilled_bytes_ = 0;
+  uint64_t spilled_uncompressed_bytes_ = 0;
   uint32_t spill_count_ = 0;
 };
 

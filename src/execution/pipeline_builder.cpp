@@ -66,6 +66,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     effective->max_parallel_workers = caller_ctx->max_parallel_workers;
     effective->enable_runtime_filter = caller_ctx->enable_runtime_filter;
     effective->enable_aqe = caller_ctx->enable_aqe;
+    effective->enable_spill_compression = caller_ctx->enable_spill_compression;
     effective->min_parallel_rows = caller_ctx->min_parallel_rows;
     effective->enable_hashjoin = caller_ctx->enable_hashjoin;
     effective->enable_seqscan = caller_ctx->enable_seqscan;

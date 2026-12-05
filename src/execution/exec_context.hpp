@@ -180,6 +180,7 @@ struct ExecContext {
   uint32_t max_parallel_workers = 0;
   bool enable_runtime_filter = true;
   bool enable_aqe = true;
+  bool enable_spill_compression = true;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;

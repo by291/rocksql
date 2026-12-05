@@ -154,6 +154,7 @@ class PhysicalStreamAgg final : public PhysicalOperator {
 
   std::vector<std::unique_ptr<StreamAggDistinctTracker>> distinct_trackers_;
   uint64_t reported_spilled_bytes_ = 0;
+  uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   uint64_t group_seq_ = 0;
   bool closed_ = false;

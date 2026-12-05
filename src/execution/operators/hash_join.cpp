@@ -311,7 +311,8 @@ void HashJoinState::ReleaseInMemoryBuild() noexcept {
 
 void HashJoinState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void HashJoinState::Cleanup() noexcept {
@@ -363,7 +364,8 @@ Status HashJoinState::PrepareSpilledPairs() {
     if (Status st = unmatched_probe_file.Flush(); !st.ok()) {
       return st;
     }
-    tracker.RecordSpill(unmatched_probe_file.TotalDiskBytes(), 1);
+    tracker.RecordSpill(unmatched_probe_file.TotalDiskBytes(), 1,
+                        unmatched_probe_file.TotalUncompressedBytes());
   }
 
   for (size_t p = 0; p < probe_partitions.size(); ++p) {
@@ -371,7 +373,8 @@ Status HashJoinState::PrepareSpilledPairs() {
       if (Status st = probe_partitions[p].Flush(); !st.ok()) {
         return st;
       }
-      tracker.RecordSpill(probe_partitions[p].TotalDiskBytes(), 1);
+      tracker.RecordSpill(probe_partitions[p].TotalDiskBytes(), 1,
+                          probe_partitions[p].TotalUncompressedBytes());
     }
   }
 
@@ -1298,13 +1301,16 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               std::vector<SequentialSpillFile> child_probes;
               child_builds.reserve(kNumPartitions);
               child_probes.reserve(kNumPartitions);
+              const bool compress = SpillCompressionEnabled(exec_ctx);
               for (size_t c = 0; c < kNumPartitions; ++c) {
                 child_builds.emplace_back(
                     spill_dir,
-                    fmt::format("hj_b_d{}_p{}", active_pair_depth + 1, c));
+                    fmt::format("hj_b_d{}_p{}", active_pair_depth + 1, c),
+                    compress);
                 child_probes.emplace_back(
                     spill_dir,
-                    fmt::format("hj_p_d{}_p{}", active_pair_depth + 1, c));
+                    fmt::format("hj_p_d{}_p{}", active_pair_depth + 1, c),
+                    compress);
               }
 
               // 1. Re-partition already-loaded build rows.
@@ -1429,14 +1435,16 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                     Cleanup();
                     return st;
                   }
-                  tracker.RecordSpill(child_builds[c].TotalDiskBytes(), 1);
+                  tracker.RecordSpill(child_builds[c].TotalDiskBytes(), 1,
+                                      child_builds[c].TotalUncompressedBytes());
                 }
                 if (has_cp) {
                   if (Status st = child_probes[c].Flush(); !st.ok()) {
                     Cleanup();
                     return st;
                   }
-                  tracker.RecordSpill(child_probes[c].TotalDiskBytes(), 1);
+                  tracker.RecordSpill(child_probes[c].TotalDiskBytes(), 1,
+                                      child_probes[c].TotalUncompressedBytes());
                 }
 
                 pending_pairs.push_back(PendingPair{std::move(child_builds[c]),
@@ -1777,12 +1785,14 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
   state_->build_partitions.clear();
   state_->build_partitions.reserve(HashJoinState::kNumPartitions);
+  const bool compress = SpillCompressionEnabled(exec_ctx_);
   for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
     state_->build_partitions.emplace_back(
-        state_->spill_dir, fmt::format("hj_b_d0_p{}", p));
+        state_->spill_dir, fmt::format("hj_b_d0_p{}", p), compress);
   }
   if (state_->build_outer) {
-    state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null");
+    state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
+                                          compress);
   }
 
   const RowLayout& build_layout = state_->build_layout;
@@ -2092,7 +2102,8 @@ Status HashJoinBuildSink::Finalize() {
           state_->Cleanup();
           return st;
         }
-        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1);
+        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1,
+                                    part.TotalUncompressedBytes());
       }
     }
     if (state_->null_key_build_file.RecordCount() > 0) {
@@ -2100,8 +2111,9 @@ Status HashJoinBuildSink::Finalize() {
         state_->Cleanup();
         return st;
       }
-      state_->tracker.RecordSpill(state_->null_key_build_file.TotalDiskBytes(),
-                                  1);
+      state_->tracker.RecordSpill(
+          state_->null_key_build_file.TotalDiskBytes(), 1,
+          state_->null_key_build_file.TotalUncompressedBytes());
     }
   }
 
@@ -2261,11 +2273,13 @@ Status HashJoinState::CombineBuildStates(
     }
     build_partitions.clear();
     build_partitions.reserve(kNumPartitions);
+    const bool compress = SpillCompressionEnabled(exec_ctx);
     for (size_t p = 0; p < kNumPartitions; ++p) {
-      build_partitions.emplace_back(spill_dir, fmt::format("hj_b_d0_p{}", p));
+      build_partitions.emplace_back(spill_dir, fmt::format("hj_b_d0_p{}", p),
+                                    compress);
     }
     if (build_outer) {
-      null_key_build_file.Configure(spill_dir, "hj_b_null");
+      null_key_build_file.Configure(spill_dir, "hj_b_null", compress);
     }
     if (track_spilled_rf && spilled_rf_states.empty()) {
       spilled_rf_states.reserve(rf_builds.size());
@@ -2632,13 +2646,14 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     const DataChunk& input, DataChunk* output) {
   if (state_->probe_partitions.empty()) {
     state_->probe_partitions.reserve(HashJoinState::kNumPartitions);
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
     for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
       state_->probe_partitions.emplace_back(
-          state_->spill_dir, fmt::format("hj_p_d0_p{}", p));
+          state_->spill_dir, fmt::format("hj_p_d0_p{}", p), compress);
     }
     if (state_->build_outer && state_->probe_outer) {
       state_->unmatched_probe_file.Configure(state_->spill_dir,
-                                             "hj_p_unmatched");
+                                             "hj_p_unmatched", compress);
     }
   }
 

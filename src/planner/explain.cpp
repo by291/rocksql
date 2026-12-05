@@ -1564,10 +1564,18 @@ void AppendPlanLines(
     if (!never_executed &&
         (tel->peak_memory_bytes > 0 || tel->spilled_bytes > 0)) {
       if (tel->spilled_bytes > 0) {
-        fmt::format_to(out, " (memory={} spill={} runs={})",
-                       FormatTelemetryBytes(tel->peak_memory_bytes),
-                       FormatTelemetryBytes(tel->spilled_bytes),
-                       tel->spill_runs);
+        if (tel->spilled_uncompressed_bytes > tel->spilled_bytes) {
+          fmt::format_to(out, " (memory={} spill={} runs={} raw={})",
+                         FormatTelemetryBytes(tel->peak_memory_bytes),
+                         FormatTelemetryBytes(tel->spilled_bytes),
+                         tel->spill_runs,
+                         FormatTelemetryBytes(tel->spilled_uncompressed_bytes));
+        } else {
+          fmt::format_to(out, " (memory={} spill={} runs={})",
+                         FormatTelemetryBytes(tel->peak_memory_bytes),
+                         FormatTelemetryBytes(tel->spilled_bytes),
+                         tel->spill_runs);
+        }
       } else {
         fmt::format_to(out, " (memory={})",
                        FormatTelemetryBytes(tel->peak_memory_bytes));

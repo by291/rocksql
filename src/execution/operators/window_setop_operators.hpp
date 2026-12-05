@@ -100,6 +100,7 @@ struct SetOpState {
 
   uint64_t in_mem_actual_rows = 0;
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;
   bool finalized = false;
@@ -260,6 +261,7 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   std::string spill_serialize_buf_;
 
   uint64_t reported_spilled_bytes_ = 0;
+  uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   bool closed_ = false;
 };

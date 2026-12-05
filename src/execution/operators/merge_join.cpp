@@ -264,7 +264,8 @@ MergeJoinSource::~MergeJoinSource() { Close(); }
 
 void MergeJoinSource::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
-                       &reported_spilled_bytes_, &reported_spill_runs_);
+                       &reported_spilled_bytes_, &reported_spill_runs_,
+                       &reported_spilled_uncompressed_bytes_);
 }
 
 void MergeJoinSource::ClearRightGroup() noexcept {
@@ -357,7 +358,8 @@ Status MergeJoinSource::LoadRightGroup() {
       if (can_spill && tracker_.ShouldSpill(est_bytes)) {
         // Spill all currently buffered rows in this group to
         // `group_spill_file_` and reclaim `TupleDataCollection` memory!
-        group_spill_file_.Configure(spill_dir_, "merge_join_grp");
+        group_spill_file_.Configure(spill_dir_, "merge_join_grp",
+                                    SpillCompressionEnabled(exec_ctx_));
         spill_rec_buf_.reserve(right_layout_.row_width() + 64);
 
         const uint64_t buffered = right_group_tuples_->RowCount();
@@ -403,7 +405,8 @@ Status MergeJoinSource::LoadRightGroup() {
     if (Status st = group_spill_file_.Flush(); !st.ok()) {
       return st;
     }
-    tracker_.RecordSpill(group_spill_file_.CurrentWriteOffset(), 1);
+    tracker_.RecordSpill(group_spill_file_.TotalDiskBytes(), 1,
+                         group_spill_file_.TotalUncompressedBytes());
   }
 
   // Track per-row match flags for `RIGHT` / `FULL` outer emission.

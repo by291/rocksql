@@ -2991,7 +2991,14 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
       gucs_.effective.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{});
+                       : std::string_view{},
+      /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
+      gucs_.effective.optimizer.toggles.enable_runtime_filter,
+      gucs_.effective.enable_aqe,
+      gucs_.effective.optimizer.cost.min_parallel_rows,
+      gucs_.effective.optimizer.toggles.enable_hashjoin,
+      gucs_.effective.optimizer.toggles.enable_seqscan,
+      gucs_.effective.enable_spill_compression);
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 

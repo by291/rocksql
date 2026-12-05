@@ -239,6 +239,7 @@ struct HashJoinState {
   bool spilled_probe_batch_active = false;
 
   uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
   uint32_t reported_spill_runs = 0;
   bool spilled = false;
   bool pairs_prepared = false;
@@ -837,6 +838,7 @@ class MergeJoinSource final : public PhysicalSource {
 
   State state_ = State::INIT;
   uint64_t reported_spilled_bytes_ = 0;
+  uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   bool closed_ = false;
 };

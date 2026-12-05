@@ -152,7 +152,8 @@ PhysicalStreamAgg::~PhysicalStreamAgg() noexcept { Close(); }
 
 void PhysicalStreamAgg::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry_, plan_node_, tracker_,
-                       &reported_spilled_bytes_, &reported_spill_runs_);
+                       &reported_spilled_bytes_, &reported_spill_runs_,
+                       &reported_spilled_uncompressed_bytes_);
 }
 
 void PhysicalStreamAgg::AdjustTrackedAggDynamicBytes(uint64_t before,
@@ -290,12 +291,14 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   // argument set exceeds `work_mem`.
   if (!dt->spilled && !spill_dir_.empty() && dt->keys->RowCount() > 0 &&
       tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
     dt->spill_partitions.clear();
     dt->spill_partitions.reserve(StreamAggDistinctTracker::kNumPartitions);
     for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
           spill_dir_, fmt::format("streamagg_dist_g{}_a{}_d0_p{}", group_seq_,
-                                  agg_idx, p));
+                                  agg_idx, p),
+          compress);
     }
     dt->spilled = true;
   }
@@ -321,12 +324,14 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   // Post-append check for wide variable-length distinct payloads (`TEXT`,
   // `BYTEA`, `JSONB`).
   if (!dt->spilled && !spill_dir_.empty() && tracker_.ShouldSpill()) {
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
     dt->spill_partitions.clear();
     dt->spill_partitions.reserve(StreamAggDistinctTracker::kNumPartitions);
     for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
           spill_dir_, fmt::format("streamagg_dist_g{}_a{}_d0_p{}", group_seq_,
-                                  agg_idx, p));
+                                  agg_idx, p),
+          compress);
     }
     dt->spilled = true;
   }
@@ -362,7 +367,8 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
       if (Status st = part.Flush(); !st.ok()) {
         return st;
       }
-      tracker_.RecordSpill(part.TotalDiskBytes(), 1);
+      tracker_.RecordSpill(part.TotalDiskBytes(), 1,
+                           part.TotalUncompressedBytes());
       worklist.push_back(PendingDistPart{std::move(part), /*depth=*/0});
     }
     dt->spill_partitions.clear();
@@ -434,13 +440,15 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
 
           if (!resplit_active && can_resplit && dt->keys->RowCount() > 0 &&
               tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
+            const bool compress = SpillCompressionEnabled(exec_ctx_);
             child_parts.reserve(StreamAggDistinctTracker::kNumPartitions);
             for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions;
                  ++p) {
               child_parts.emplace_back(
                   spill_dir_,
                   fmt::format("streamagg_dist_g{}_a{}_d{}_p{}", group_seq_, j,
-                              next_depth, p));
+                              next_depth, p),
+                  compress);
             }
             resplit_active = true;
           }
@@ -515,7 +523,8 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
             ResetSpillPartitionFiles(&child_parts);
             return st;
           }
-          tracker_.RecordSpill(cp.TotalDiskBytes(), 1);
+          tracker_.RecordSpill(cp.TotalDiskBytes(), 1,
+                               cp.TotalUncompressedBytes());
           worklist.push_back(PendingDistPart{std::move(cp), next_depth});
         }
       }

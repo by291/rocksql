@@ -2004,7 +2004,8 @@ Result<QueryResult> Session::ExecutePlanInTxn(
       gucs_.effective.enable_aqe,
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan);
+      gucs_.effective.optimizer.toggles.enable_seqscan,
+      gucs_.effective.enable_spill_compression);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,

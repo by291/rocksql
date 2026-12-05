@@ -154,26 +154,35 @@ void TopNState::ReportTelemetry() noexcept {
 
   uint64_t peak = tracker.peak_bytes();
   uint64_t total_spilled = tracker.spilled_bytes();
+  uint64_t total_uncompressed = tracker.spilled_uncompressed_bytes();
   uint32_t total_runs = tracker.spill_count();
 
   if (fallback_sort != nullptr) {
     peak = std::max(peak, fallback_sort->tracker.peak_bytes());
     total_spilled += fallback_sort->tracker.spilled_bytes();
+    total_uncompressed += fallback_sort->tracker.spilled_uncompressed_bytes();
     total_runs += fallback_sort->tracker.spill_count();
   }
 
   const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
                                      ? (total_spilled - reported_spilled_bytes)
                                      : 0;
+  const uint64_t uncompressed_delta =
+      (total_uncompressed >= reported_spilled_uncompressed_bytes)
+          ? (total_uncompressed - reported_spilled_uncompressed_bytes)
+          : 0;
   const uint32_t runs_delta = (total_runs >= reported_spill_runs)
                                   ? (total_runs - reported_spill_runs)
                                   : 0;
 
-  if (peak > 0 || spilled_delta > 0 || runs_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, peak, spilled_delta, runs_delta);
+  if (peak > 0 || spilled_delta > 0 || runs_delta > 0 ||
+      uncompressed_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, peak, spilled_delta, runs_delta,
+                                 uncompressed_delta);
   }
 
   reported_spilled_bytes = total_spilled;
+  reported_spilled_uncompressed_bytes = total_uncompressed;
   reported_spill_runs = total_runs;
 }
 
@@ -271,6 +280,7 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
 
   SequentialSpillFile& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
+  const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
   rec_buf.reserve(src_topn->layout.row_width() + 64);
 
@@ -296,6 +306,7 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
   }
 
   const uint64_t end_offset = sf.CurrentWriteOffset();
+  const uint64_t end_uncompressed = sf.TotalUncompressedBytes();
   dst_sort->runs.push_back(SortState::SortRun{
       .file_idx = 0,
       .start_offset = start_offset,
@@ -303,7 +314,8 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
       .row_count = static_cast<uint64_t>(live_heap.size()),
       .run_id = dst_sort->next_run_id++,
   });
-  dst_sort->tracker.RecordSpill(end_offset - start_offset, 1);
+  dst_sort->tracker.RecordSpill(end_offset - start_offset, 1,
+                                end_uncompressed - start_uncompressed);
   return Status::Ok();
 }
 

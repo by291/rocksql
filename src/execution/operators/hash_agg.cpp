@@ -182,7 +182,8 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
     dt->spill_partitions.reserve(HashAggState::kNumPartitions);
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
-          state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p));
+          state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p),
+          SpillCompressionEnabled(state->exec_ctx));
     }
     dt->spilled = true;
   }
@@ -213,7 +214,8 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
     dt->spill_partitions.reserve(HashAggState::kNumPartitions);
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
-          state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p));
+          state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p),
+          SpillCompressionEnabled(state->exec_ctx));
     }
     dt->spilled = true;
   }
@@ -253,7 +255,8 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       if (Status st = part.Flush(); !st.ok()) {
         return st;
       }
-      state->tracker.RecordSpill(part.TotalDiskBytes(), 1);
+      state->tracker.RecordSpill(part.TotalDiskBytes(), 1,
+                                 part.TotalUncompressedBytes());
       worklist.push_back(HashAggState::PendingPartition{
           std::move(part), SequentialSpillFile{}, /*depth=*/0});
     }
@@ -300,7 +303,8 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
         for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
           child_parts.emplace_back(
               state->spill_dir,
-              fmt::format("hashagg_dist_a{}_d{}_p{}", j, part.depth + 1, p));
+              fmt::format("hashagg_dist_a{}_d{}_p{}", j, part.depth + 1, p),
+              SpillCompressionEnabled(state->exec_ctx));
         }
         part_frozen = true;
       };
@@ -409,7 +413,8 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
           if (Status st = child.Flush(); !st.ok()) {
             return st;
           }
-          state->tracker.RecordSpill(child.TotalDiskBytes(), 1);
+          state->tracker.RecordSpill(child.TotalDiskBytes(), 1,
+                                     child.TotalUncompressedBytes());
           worklist.push_back(HashAggState::PendingPartition{
               std::move(child), SequentialSpillFile{}, part.depth + 1});
         }
@@ -646,9 +651,10 @@ void EnsurePartialAggPartitions(HashAggState* state) {
     return;
   }
   state->partial_agg_partitions.reserve(HashAggState::kNumPartitions);
+  const bool compress = SpillCompressionEnabled(state->exec_ctx);
   for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
     state->partial_agg_partitions.emplace_back(
-        state->spill_dir, fmt::format("hashagg_pagg_d0_p{}", p));
+        state->spill_dir, fmt::format("hashagg_pagg_d0_p{}", p), compress);
   }
 }
 
@@ -656,8 +662,9 @@ void EnsureGlobalPartialAggFile(HashAggState* state) {
   if (!state->partial_agg_partitions.empty()) {
     return;
   }
-  state->partial_agg_partitions.emplace_back(state->spill_dir,
-                                             "hashagg_pagg_global");
+  state->partial_agg_partitions.emplace_back(
+      state->spill_dir, "hashagg_pagg_global",
+      SpillCompressionEnabled(state->exec_ctx));
 }
 
 // Serializes the single ungrouped global group (`src->groups[0]`) into
@@ -702,7 +709,8 @@ Status ReplayUngroupedPartialFile(HashAggState* state,
   if (Status st = file->Flush(); !st.ok()) {
     return st;
   }
-  state->tracker.RecordSpill(file->TotalDiskBytes(), 1);
+  state->tracker.RecordSpill(file->TotalDiskBytes(), 1,
+                             file->TotalUncompressedBytes());
 
   if (state->groups.empty()) {
     state->groups.emplace_back();
@@ -808,9 +816,10 @@ void EnsureSinkPartitions(HashAggState* state) {
     return;
   }
   state->sink_partitions.reserve(HashAggState::kNumPartitions);
+  const bool compress = SpillCompressionEnabled(state->exec_ctx);
   for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
-    state->sink_partitions.emplace_back(state->spill_dir,
-                                        fmt::format("hashagg_d0_p{}", p));
+    state->sink_partitions.emplace_back(
+        state->spill_dir, fmt::format("hashagg_d0_p{}", p), compress);
   }
 }
 
@@ -979,7 +988,8 @@ void HashAggState::DestroyActiveGroups() noexcept {
 
 void HashAggState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
-                       &reported_spill_runs);
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void HashAggState::Cleanup() noexcept {
@@ -1331,9 +1341,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   auto init_sink_partitions = [&]() {
     state_->sink_partitions.clear();
     state_->sink_partitions.reserve(HashAggState::kNumPartitions);
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       state_->sink_partitions.emplace_back(
-          state_->spill_dir, fmt::format("hashagg_d0_p{}", p));
+          state_->spill_dir, fmt::format("hashagg_d0_p{}", p), compress);
     }
     state_->spilled = true;
   };
@@ -1684,7 +1695,8 @@ Status HashAggSink::Finalize() {
             return st;
           }
           state_->tracker.RecordSpill(
-              state_->sink_partitions[p].TotalDiskBytes(), 1);
+              state_->sink_partitions[p].TotalDiskBytes(), 1,
+              state_->sink_partitions[p].TotalUncompressedBytes());
           raw_file = std::move(state_->sink_partitions[p]);
         } else {
           state_->sink_partitions[p].Reset();
@@ -1699,7 +1711,8 @@ Status HashAggSink::Finalize() {
             return st;
           }
           state_->tracker.RecordSpill(
-              state_->partial_agg_partitions[p].TotalDiskBytes(), 1);
+              state_->partial_agg_partitions[p].TotalDiskBytes(), 1,
+              state_->partial_agg_partitions[p].TotalUncompressedBytes());
           partial_file = std::move(state_->partial_agg_partitions[p]);
         } else {
           state_->partial_agg_partitions[p].Reset();
@@ -2108,13 +2121,14 @@ Status HashAggSource::LoadNextPartition() {
       child_partitions.reserve(HashAggState::kNumPartitions);
       child_partial_partitions.clear();
       child_partial_partitions.reserve(HashAggState::kNumPartitions);
+      const bool compress = SpillCompressionEnabled(state_->exec_ctx);
       for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
         child_partitions.emplace_back(
             state_->spill_dir,
-            fmt::format("hashagg_d{}_p{}", part.depth + 1, p));
+            fmt::format("hashagg_d{}_p{}", part.depth + 1, p), compress);
         child_partial_partitions.emplace_back(
             state_->spill_dir,
-            fmt::format("hashagg_pagg_d{}_p{}", part.depth + 1, p));
+            fmt::format("hashagg_pagg_d{}_p{}", part.depth + 1, p), compress);
       }
       part_frozen = true;
     };
@@ -2465,7 +2479,9 @@ Status HashAggSource::LoadNextPartition() {
           if (Status st = child_partitions[c].Flush(); !st.ok()) {
             return st;
           }
-          state_->tracker.RecordSpill(child_partitions[c].TotalDiskBytes(), 1);
+          state_->tracker.RecordSpill(
+              child_partitions[c].TotalDiskBytes(), 1,
+              child_partitions[c].TotalUncompressedBytes());
           raw_child = std::move(child_partitions[c]);
         } else {
           child_partitions[c].Reset();
@@ -2477,7 +2493,8 @@ Status HashAggSource::LoadNextPartition() {
             return st;
           }
           state_->tracker.RecordSpill(
-              child_partial_partitions[c].TotalDiskBytes(), 1);
+              child_partial_partitions[c].TotalDiskBytes(), 1,
+              child_partial_partitions[c].TotalUncompressedBytes());
           partial_child = std::move(child_partial_partitions[c]);
         } else {
           child_partial_partitions[c].Reset();
