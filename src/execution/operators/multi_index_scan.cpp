@@ -534,44 +534,52 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
     }
 
     chunk->Reset();
-    size_t row_count = 0;
+    const size_t batch_len =
+        std::min(kStandardVectorSize, merged_pk_keys_.size() - pk_cursor_);
+    const size_t batch_start = pk_cursor_;
+    pk_cursor_ += batch_len;
+
     const bool zero_col_fast =
         projected_col_indices_.empty() && active_rfs_.empty();
 
-    while (row_count < kStandardVectorSize &&
-           pk_cursor_ < merged_pk_keys_.size()) {
-      const std::string& pk_key = merged_pk_keys_[pk_cursor_++];
-      if (zero_col_fast) {
-        ++row_count;
-        continue;
+    if (!zero_col_fast) {
+      // Fetch all surviving PKs in this batch via ONE sorted `MultiGet` call
+      // (`merged_pk_keys_` is already monotonically sorted ascending).
+      std::vector<std::string_view> pk_views;
+      pk_views.reserve(batch_len);
+      for (size_t i = 0; i < batch_len; ++i) {
+        pk_views.emplace_back(merged_pk_keys_[batch_start + i]);
       }
 
-      auto row_res = txn_->Get(pk_key);
-      if (!row_res.ok()) {
+      auto rows_res = txn_->MultiGet(pk_views);
+      if (!rows_res.ok()) {
         Close();
-        return row_res.status();
+        return rows_res.status();
       }
-      if (!row_res.value().has_value()) {
-        Close();
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalMultiIndexScan: index entry references missing table row");
-      }
+      const auto& rows = rows_res.value();
 
-      if (Status st = DecodeLiveRowToChunk(
-              *row_res.value(), full_schema_types_, projected_col_indices_,
-              chunk, row_count);
-          !st.ok()) {
-        Close();
-        return st;
+      for (size_t i = 0; i < batch_len; ++i) {
+        if (!rows[i].has_value()) {
+          Close();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalMultiIndexScan: index entry references missing table "
+              "row");
+        }
+
+        if (Status st = DecodeLiveRowToChunk(
+                *rows[i], full_schema_types_, projected_col_indices_, chunk, i);
+            !st.ok()) {
+          Close();
+          return st;
+        }
       }
-      ++row_count;
     }
 
-    if (row_count == 0) {
+    if (batch_len == 0) {
       break;
     }
-    chunk->SetCardinality(row_count);
+    chunk->SetCardinality(batch_len);
 
     if (FilterOutputChunkByRuntimeFilters(chunk)) {
       if (pk_cursor_ >= merged_pk_keys_.size()) {

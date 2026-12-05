@@ -18,6 +18,7 @@
 
 #include "execution/operators/join_operators.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,7 @@ void IndexNestedLoopProbeOp::Close() noexcept {
   inner_scan_exhausted_ = false;
   outer_matched_ = false;
   inner_row_cursor_ = 0;
+  bka_outer_to_inner_.clear();
   inner_chunk_.Reset();
 }
 
@@ -319,6 +321,127 @@ Result<OperatorResult> IndexNestedLoopProbeOp::Execute(const DataChunk& input,
     return OperatorResult::NEED_MORE_INPUT;
   }
 
+  // ---------------------------------------------------------------------------
+  // Chunk-Level Batched Key Access (`BKA-INLJ`) Fast Path
+  // ---------------------------------------------------------------------------
+  // When the inner lookup is a single-range full-key unique point lookup (PK
+  // without hidden `_rowid`, or unique secondary index), batch all outer probe
+  // keys in `input` through ONE `PhysicalIndexScan::BatchPointLookup()` call
+  // (deduplicated + sorted MVCC `MultiGet`) and ONE vectorized
+  // `EvaluateInnerFilter()` pass, preserving exact `EXPLAIN ANALYZE` `loops`
+  // and `actual_rows` parity and clean `HAVE_MORE_OUTPUT` re-entry when
+  // `output->capacity() < input.size()`.
+  if (inner_scan_.IsSinglePointLookupSpec() &&
+      input.size() <= inner_chunk_.capacity()) {
+    if (!has_active_input_) {
+      if (Status st = EvaluateChunkRanges(input); !st.ok()) {
+        return st;
+      }
+
+      if (exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          Close();
+          return st;
+        }
+      }
+
+      uint64_t total_hits = 0;
+      Status lookup_st = Status::Ok();
+      if (telemetry_ != nullptr && inner_plan_node_ != nullptr) {
+        telemetry_->IncrementLoops(inner_plan_node_,
+                                   static_cast<uint64_t>(input.size()));
+        const auto t0 = std::chrono::steady_clock::now();
+        lookup_st = inner_scan_.BatchPointLookup(
+            chunk_range_vecs_[0].eq_vecs, input.size(), &inner_chunk_,
+            &bka_outer_to_inner_, &total_hits);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        telemetry_->AddStats(inner_plan_node_, lookup_st.ok() ? total_hits : 0,
+                             ms);
+      } else {
+        lookup_st = inner_scan_.BatchPointLookup(
+            chunk_range_vecs_[0].eq_vecs, input.size(), &inner_chunk_,
+            &bka_outer_to_inner_, &total_hits);
+      }
+
+      if (!lookup_st.ok()) {
+        Close();
+        return lookup_st;
+      }
+
+      if (Status st = EvaluateInnerFilter(); !st.ok()) {
+        Close();
+        return st;
+      }
+
+      has_active_input_ = true;
+      outer_cursor_ = 0;
+    }
+
+    const size_t out_cap = std::min(output->capacity(), kStandardVectorSize);
+    size_t out_count = 0;
+
+    while (outer_cursor_ < input.size() && out_count < out_cap) {
+      const uint32_t ir = bka_outer_to_inner_[outer_cursor_];
+      bool matched = (ir != PhysicalIndexScan::kNoMatch) &&
+                     (ir >= inner_filter_passed_.size() ||
+                      inner_filter_passed_[ir] != 0);
+
+      if (matched && residual_condition_ != nullptr) {
+        auto res_ok = EvaluateJoinResidual(input, outer_cursor_, ir);
+        if (!res_ok.ok()) {
+          Close();
+          return res_ok.status();
+        }
+        matched = res_ok.value();
+      }
+
+      switch (join_type_) {
+        case JoinType::INNER:
+          if (matched) {
+            AppendMatchedRow(input, outer_cursor_, ir, output, out_count++);
+          }
+          break;
+        case JoinType::LEFT:
+          if (matched) {
+            AppendMatchedRow(input, outer_cursor_, ir, output, out_count++);
+          } else {
+            AppendUnmatchedOuterRow(input, outer_cursor_, output, out_count++);
+          }
+          break;
+        case JoinType::SEMI:
+          if (matched) {
+            AppendMatchedRow(input, outer_cursor_, ir, output, out_count++);
+          }
+          break;
+        case JoinType::ANTI:
+          if (!matched) {
+            AppendUnmatchedOuterRow(input, outer_cursor_, output, out_count++);
+          }
+          break;
+        default:
+          Close();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "IndexNestedLoopProbeOp: unsupported join type in BKA path");
+      }
+
+      ++outer_cursor_;
+    }
+
+    output->SetCardinality(out_count);
+    if (outer_cursor_ < input.size()) {
+      return OperatorResult::HAVE_MORE_OUTPUT;
+    }
+
+    has_active_input_ = false;
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // ---------------------------------------------------------------------------
+  // General Per-Outer-Row Probe Path (Range / Non-Unique / Multi-Range INLJ)
+  // ---------------------------------------------------------------------------
   if (!has_active_input_) {
     if (Status st = EvaluateChunkRanges(input); !st.ok()) {
       return st;

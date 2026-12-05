@@ -26,9 +26,16 @@
 
 #include <rocksdb/options.h>
 
+#include "binder/bound_expr.hpp"
+#include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/operators/join_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
+#include "execution/pipeline.hpp"
+#include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -348,6 +355,552 @@ TEST(Phase51bTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
     EXPECT_FALSE(tb_st.ok());
     EXPECT_EQ(tb_st.sql_state(), SqlState::SERIALIZATION_FAILURE);
   }
+}
+
+// =============================================================================
+// Task 2: Batched `PhysicalIndexScan` / `PhysicalMultiIndexScan` & `BKA-INLJ`
+// =============================================================================
+
+namespace {
+
+std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable(uint32_t table_id) {
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = table_id;
+  tbl->schema_name = "public";
+  tbl->table_name = "items";
+  tbl->columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      ColumnDef(1, "code", LogicalType{TypeId::INT4}, /*nullable=*/true),
+      ColumnDef(2, "grp", LogicalType{TypeId::INT4}, /*nullable=*/true),
+      ColumnDef(3, "payload", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+  };
+  tbl->pk_col_indices = {0};
+  tbl->has_hidden_rowid = false;
+
+  IndexCatalogEntry unique_code_idx(
+      /*iid=*/101, table_id, "public", "idx_items_code_uniq",
+      /*unique=*/true, {IndexColumnDef{1, /*is_desc=*/false}});
+  IndexCatalogEntry grp_idx(
+      /*iid=*/102, table_id, "public", "idx_items_grp",
+      /*unique=*/false, {IndexColumnDef{2, /*is_desc=*/false}});
+  tbl->indexes = {unique_code_idx, grp_idx};
+  return tbl;
+}
+
+Status PutIndexedRow(Transaction* txn, const TableCatalogEntry& tbl, int32_t id,
+                     int32_t code, int32_t grp, const std::string& payload,
+                     WriteIntent intent = WriteIntent::INSERT) {
+  const std::vector<Value> pk_vals{Value::MakeInt4(id)};
+  const std::vector<Value> row_vals{Value::MakeInt4(id), Value::MakeInt4(code),
+                                    Value::MakeInt4(grp),
+                                    Value::MakeText(payload)};
+  const std::string pk_key =
+      KeyCodec::EncodeTableLogicalKey(tbl.table_id, pk_vals);
+  const std::string row_val = RowCodec::EncodeLiveRow(1, row_vals);
+  if (Status st = txn->BufferPut(pk_key, row_val, intent); !st.ok()) {
+    return st;
+  }
+
+  // Unique secondary index on `code`.
+  bool has_null = false;
+  const std::vector<Value> code_vals{Value::MakeInt4(code)};
+  const std::vector<bool> asc{false};
+  const std::string code_key = KeyCodec::EncodeUniqueIndexKey(
+      tbl.table_id, tbl.indexes[0].index_id, code_vals, asc, pk_vals,
+      &has_null);
+  const std::string code_val =
+      KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/!has_null, pk_vals);
+  if (Status st = txn->BufferPut(code_key, code_val, intent); !st.ok()) {
+    return st;
+  }
+
+  // Non-unique secondary index on `grp`.
+  const std::vector<Value> grp_vals{Value::MakeInt4(grp)};
+  const std::string grp_key = KeyCodec::EncodeNonUniqueIndexKey(
+      tbl.table_id, tbl.indexes[1].index_id, grp_vals, asc, pk_vals);
+  const std::string grp_val =
+      KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
+  return txn->BufferPut(grp_key, grp_val, intent);
+}
+
+std::vector<std::vector<Value>> DrainSource(PhysicalSource* src) {
+  std::vector<std::vector<Value>> rows;
+  DataChunk chunk;
+  chunk.Initialize(src->OutputTypes(), kStandardVectorSize);
+  while (true) {
+    chunk.Reset();
+    auto res = src->GetData(&chunk);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    if (!res.ok()) {
+      break;
+    }
+    if (res.value() == SourceResult::FINISHED) {
+      break;
+    }
+    for (size_t r = 0; r < chunk.size(); ++r) {
+      std::vector<Value> row;
+      row.reserve(chunk.column_count());
+      for (size_t c = 0; c < chunk.column_count(); ++c) {
+        row.push_back(chunk.data(c).GetValue(r));
+      }
+      rows.push_back(std::move(row));
+    }
+  }
+  src->Close();
+  return rows;
+}
+
+}  // namespace
+
+TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
+  ScopedTestTempDir tmp("batched_index_multi_index");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  auto tbl = MakeIndexedTestTable(/*table_id=*/50);
+
+  // Seed 10 rows: id = 1..10, code = id * 10, grp = id % 3.
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 10; ++id) {
+      ASSERT_TRUE(PutIndexedRow(wtxn.get(), *tbl, id, id * 10, id % 3,
+                                "p_" + std::to_string(id))
+                      .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  // Open a read-write txn with an RYOW update on id=4 so all batched scans
+  // verify RYOW visibility alongside committed SST/memtable state.
+  auto txn = txn_mgr.Begin();
+  ASSERT_TRUE(PutIndexedRow(txn.get(), *tbl, 4, 40, 1, "ryow_4",
+                            WriteIntent::UPDATE_OR_DELETE)
+                  .ok());
+  ASSERT_TRUE(txn->CommitStatement().ok());
+
+  // 1. PK `IN (7, 2, 7, 99, 4)` multi-point lookup in ASC and DESC order.
+  auto make_pk_in_spec = [&](ScanDirection dir) {
+    IndexScanSpec spec;
+    spec.scan_direction = dir;
+    for (int32_t k : {7, 2, 7, 99, 4}) {
+      IndexScanRange r;
+      r.is_point_lookup = true;
+      r.eq_prefix_exprs.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(k)));
+      spec.ranges.push_back(std::move(r));
+    }
+    return spec;
+  };
+
+  {
+    PhysicalIndexScan asc_scan(tbl, make_pk_in_spec(ScanDirection::FORWARD),
+                               {0, 3}, txn.get());
+    auto rows = DrainSource(&asc_scan);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(rows[1][0].GetInt4(), 4);
+    EXPECT_EQ(rows[1][1].GetText(), "ryow_4");
+    EXPECT_EQ(rows[2][0].GetInt4(), 7);
+  }
+
+  {
+    PhysicalIndexScan desc_scan(tbl, make_pk_in_spec(ScanDirection::BACKWARD),
+                                {0, 3}, txn.get());
+    auto rows = DrainSource(&desc_scan);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 7);
+    EXPECT_EQ(rows[1][0].GetInt4(), 4);
+    EXPECT_EQ(rows[1][1].GetText(), "ryow_4");
+    EXPECT_EQ(rows[2][0].GetInt4(), 2);
+  }
+
+  // 2. Non-covering secondary index range scan on `grp = 1` in ASC & DESC order
+  //    (matching ids: 1, 4, 7, 10).
+  auto make_grp_range_spec = [&](ScanDirection dir) {
+    IndexScanSpec spec;
+    spec.index = tbl->indexes[1];
+    spec.is_covering = false;
+    spec.scan_direction = dir;
+    IndexScanRange r;
+    r.is_point_lookup = false;
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+    spec.ranges.push_back(std::move(r));
+    return spec;
+  };
+
+  {
+    PhysicalIndexScan asc_sec(tbl, make_grp_range_spec(ScanDirection::FORWARD),
+                              {0, 3}, txn.get());
+    auto rows = DrainSource(&asc_sec);
+    ASSERT_EQ(rows.size(), 4u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(rows[1][0].GetInt4(), 4);
+    EXPECT_EQ(rows[1][1].GetText(), "ryow_4");
+    EXPECT_EQ(rows[2][0].GetInt4(), 7);
+    EXPECT_EQ(rows[3][0].GetInt4(), 10);
+  }
+
+  {
+    PhysicalIndexScan desc_sec(
+        tbl, make_grp_range_spec(ScanDirection::BACKWARD), {0, 3}, txn.get());
+    auto rows = DrainSource(&desc_sec);
+    ASSERT_EQ(rows.size(), 4u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 10);
+    EXPECT_EQ(rows[1][0].GetInt4(), 7);
+    EXPECT_EQ(rows[2][0].GetInt4(), 4);
+    EXPECT_EQ(rows[2][1].GetText(), "ryow_4");
+    EXPECT_EQ(rows[3][0].GetInt4(), 1);
+  }
+
+  // 3. `PhysicalMultiIndexScan` (`BITMAP_OR` and `BITMAP_AND`) fetching base
+  //    rows in a single `MultiGet` batch in monotonic ascending PK order.
+  {
+    std::vector<IndexScanSpec> branches;
+    branches.push_back(make_grp_range_spec(ScanDirection::FORWARD));
+
+    IndexScanSpec code_branch;
+    code_branch.index = tbl->indexes[0];
+    code_branch.is_covering = false;
+    IndexScanRange r;
+    r.is_point_lookup = true;
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(20)));
+    code_branch.ranges.push_back(std::move(r));
+    branches.push_back(std::move(code_branch));
+
+    PhysicalMultiIndexScan multi_or(tbl, MultiIndexCombineOp::BITMAP_OR,
+                                    std::move(branches), {0, 3}, nullptr,
+                                    txn.get());
+    auto rows = DrainSource(&multi_or);
+    ASSERT_EQ(rows.size(), 5u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(rows[1][0].GetInt4(), 2);
+    EXPECT_EQ(rows[2][0].GetInt4(), 4);
+    EXPECT_EQ(rows[2][1].GetText(), "ryow_4");
+    EXPECT_EQ(rows[3][0].GetInt4(), 7);
+    EXPECT_EQ(rows[4][0].GetInt4(), 10);
+  }
+
+  // 4. Orphan secondary index entry (base table row deleted without removing
+  //    index entry) MUST surface `SqlState::INTERNAL_ERROR` on batched lookup.
+  {
+    const std::string orphan_pk = KeyCodec::EncodeTableLogicalKey(
+        tbl->table_id, std::vector<Value>{Value::MakeInt4(7)});
+    ASSERT_TRUE(txn->BufferDelete(orphan_pk).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    // Non-covering secondary range scan hits missing PK=7.
+    PhysicalIndexScan bad_range(
+        tbl, make_grp_range_spec(ScanDirection::FORWARD), {0, 3}, txn.get());
+    DataChunk chunk;
+    chunk.Initialize(bad_range.OutputTypes(), kStandardVectorSize);
+    auto res = bad_range.GetData(&chunk);
+    EXPECT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    // Non-covering unique secondary point lookup hits missing PK=7.
+    IndexScanSpec bad_uniq_spec;
+    bad_uniq_spec.index = tbl->indexes[0];
+    bad_uniq_spec.is_covering = false;
+    IndexScanRange r;
+    r.is_point_lookup = true;
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(70)));
+    bad_uniq_spec.ranges.push_back(std::move(r));
+    PhysicalIndexScan bad_point(tbl, std::move(bad_uniq_spec), {0, 3},
+                                txn.get());
+    chunk.Reset();
+    auto pt_res = bad_point.GetData(&chunk);
+    EXPECT_FALSE(pt_res.ok());
+    EXPECT_EQ(pt_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  txn_mgr.Abort(txn.get());
+}
+
+TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
+  ScopedTestTempDir tmp("bka_inlj_unit");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  auto tbl = MakeIndexedTestTable(/*table_id=*/51);
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 6; ++id) {
+      ASSERT_TRUE(PutIndexedRow(wtxn.get(), *tbl, id, id * 10, id % 2,
+                                "v_" + std::to_string(id))
+                      .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  auto txn = txn_mgr.Begin();
+
+  // 1. Verify `IsSinglePointLookupSpec()` eligibility guards.
+  {
+    IndexScanSpec pk_pt;
+    IndexScanRange r;
+    r.is_point_lookup = true;
+    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        0u, LogicalType{TypeId::INT4}, "k"));
+    pk_pt.ranges.push_back(std::move(r));
+
+    PhysicalIndexScan eligible_pk(tbl, pk_pt.Clone(), {0, 3}, txn.get());
+    EXPECT_TRUE(eligible_pk.IsSinglePointLookupSpec());
+
+    // Runtime filter probe disables BKA eligibility.
+    std::vector<RuntimeFilterProbeSpec> rf{RuntimeFilterProbeSpec{1, 0, 0}};
+    PhysicalIndexScan rf_scan(tbl, pk_pt.Clone(), {0, 3}, txn.get(), nullptr,
+                              rf);
+    EXPECT_FALSE(rf_scan.IsSinglePointLookupSpec());
+
+    // Non-unique secondary index is NOT eligible for single-point BKA.
+    IndexScanSpec non_uniq = pk_pt.Clone();
+    non_uniq.index = tbl->indexes[1];
+    PhysicalIndexScan non_uniq_scan(tbl, std::move(non_uniq), {0, 3},
+                                    txn.get());
+    EXPECT_FALSE(non_uniq_scan.IsSinglePointLookupSpec());
+
+    // Unique secondary index IS eligible.
+    IndexScanSpec uniq_spec = pk_pt.Clone();
+    uniq_spec.index = tbl->indexes[0];
+    PhysicalIndexScan uniq_scan(tbl, std::move(uniq_spec), {0, 3}, txn.get());
+    EXPECT_TRUE(uniq_scan.IsSinglePointLookupSpec());
+  }
+
+  // 2. Direct `BatchPointLookup()` verification with duplicate keys & NULLs.
+  {
+    IndexScanSpec pk_pt;
+    IndexScanRange r;
+    r.is_point_lookup = true;
+    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        0u, LogicalType{TypeId::INT4}, "k"));
+    pk_pt.ranges.push_back(std::move(r));
+    PhysicalIndexScan pk_scan(tbl, std::move(pk_pt), {0, 3}, txn.get());
+
+    // Outer keys: [2, NULL, 2, 99, 5] -> 3 hits (rows 0, 2, 4), 2 unique rows.
+    Vector key_vec(LogicalType{TypeId::INT4}, 5);
+    key_vec.SetValue(0, Value::MakeInt4(2));
+    key_vec.SetNull(1);
+    key_vec.SetValue(2, Value::MakeInt4(2));
+    key_vec.SetValue(3, Value::MakeInt4(99));
+    key_vec.SetValue(4, Value::MakeInt4(5));
+
+    DataChunk inner_chunk;
+    inner_chunk.Initialize(pk_scan.OutputTypes(), kStandardVectorSize);
+    std::vector<uint32_t> mapping;
+    uint64_t total_hits = 0;
+
+    std::vector<Vector> key_vecs;
+    key_vecs.push_back(std::move(key_vec));
+    ASSERT_TRUE(pk_scan
+                    .BatchPointLookup(key_vecs, 5, &inner_chunk, &mapping,
+                                      &total_hits)
+                    .ok());
+
+    EXPECT_EQ(total_hits, 3u);
+    EXPECT_EQ(inner_chunk.size(), 2u);
+    ASSERT_EQ(mapping.size(), 5u);
+    EXPECT_NE(mapping[0], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[1], PhysicalIndexScan::kNoMatch);
+    EXPECT_EQ(mapping[2], mapping[0]);
+    EXPECT_EQ(mapping[3], PhysicalIndexScan::kNoMatch);
+    EXPECT_NE(mapping[4], PhysicalIndexScan::kNoMatch);
+    EXPECT_NE(mapping[4], mapping[0]);
+  }
+
+  // Build reusable outer chunk: (outer_id INT4, join_key INT4, min_grp INT4)
+  // Rows: (1, 20, 0), (2, NULL, 0), (3, 20, 1), (4, 990, 0), (5, 30, 0),
+  //       (6, 40, 0), (7, 50, 0)
+  // Joining on unique secondary index `code = join_key`:
+  //   code 20 -> id=2 (grp=0), code 30 -> id=3 (grp=1), code 40 -> id=4 (grp=0),
+  //   code 50 -> id=5 (grp=1).
+  const std::vector<LogicalType> outer_types{
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT4},
+  };
+  DataChunk outer_chunk;
+  outer_chunk.Initialize(outer_types, 7);
+  const std::vector<std::tuple<int32_t, std::optional<int32_t>, int32_t>>
+      outer_rows = {
+          {1, 20, 0}, {2, std::nullopt, 0}, {3, 20, 1}, {4, 990, 0},
+          {5, 30, 0}, {6, 40, 0},           {7, 50, 0},
+      };
+  for (size_t i = 0; i < outer_rows.size(); ++i) {
+    outer_chunk.data(0).SetValue(i, Value::MakeInt4(std::get<0>(outer_rows[i])));
+    if (std::get<1>(outer_rows[i]).has_value()) {
+      outer_chunk.data(1).SetValue(
+          i, Value::MakeInt4(*std::get<1>(outer_rows[i])));
+    } else {
+      outer_chunk.data(1).SetNull(i);
+    }
+    outer_chunk.data(2).SetValue(i, Value::MakeInt4(std::get<2>(outer_rows[i])));
+  }
+  outer_chunk.SetCardinality(outer_rows.size());
+
+  auto make_unique_code_spec = [&](bool covering) {
+    IndexScanSpec spec;
+    spec.index = tbl->indexes[0];
+    spec.is_covering = covering;
+    IndexScanRange r;
+    r.is_point_lookup = true;
+    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        1u, LogicalType{TypeId::INT4}, "join_key"));
+    spec.ranges.push_back(std::move(r));
+    return spec;
+  };
+
+  auto run_bka = [&](JoinType jtype, bool outer_first, bool covering,
+                     std::vector<uint32_t> inner_proj,
+                     std::unique_ptr<BoundExpr> inner_filter,
+                     std::unique_ptr<BoundExpr> residual, size_t out_cap,
+                     detail::PipelineTelemetryTable* tel,
+                     const PhysicalPlanNode* inner_node) {
+    std::vector<LogicalType> inner_types;
+    for (uint32_t c : inner_proj) {
+      inner_types.push_back(tbl->columns[c].type);
+    }
+    std::vector<LogicalType> out_types;
+    if (jtype == JoinType::SEMI || jtype == JoinType::ANTI) {
+      out_types = outer_types;
+    } else if (outer_first) {
+      out_types = outer_types;
+      out_types.insert(out_types.end(), inner_types.begin(), inner_types.end());
+    } else {
+      out_types = inner_types;
+      out_types.insert(out_types.end(), outer_types.begin(), outer_types.end());
+    }
+
+    IndexNestedLoopProbeOp op(
+        jtype, outer_first, outer_types, inner_types, out_types, tbl,
+        make_unique_code_spec(covering), std::move(inner_proj),
+        std::move(inner_filter), std::move(residual), txn.get(), nullptr, tel,
+        inner_node);
+
+    std::vector<std::vector<Value>> results;
+    DataChunk out;
+    out.Initialize(out_types, out_cap);
+    int guard = 0;
+    while (true) {
+      EXPECT_LT(++guard, 20);
+      if (guard >= 20) {
+        break;
+      }
+      out.Reset();
+      auto res = op.Execute(outer_chunk, &out);
+      EXPECT_TRUE(res.ok()) << res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        std::vector<Value> row;
+        for (size_t c = 0; c < out.column_count(); ++c) {
+          row.push_back(out.data(c).GetValue(r));
+        }
+        results.push_back(std::move(row));
+      }
+      if (res.value() == OperatorResult::NEED_MORE_INPUT) {
+        break;
+      }
+      EXPECT_EQ(res.value(), OperatorResult::HAVE_MORE_OUTPUT);
+    }
+    op.Close();
+    return results;
+  };
+
+  // 3. INNER join on non-covering unique secondary index with:
+  //    - small output capacity (`3` < `7`) forcing `HAVE_MORE_OUTPUT` re-entry
+  //    - `output_outer_first = false`
+  //    - `inner_residual_filter`: `inner.id <= 4` (drops code=50 -> id=5)
+  //    - `residual_condition`: `outer.min_grp <= inner.grp` (drops outer_id=3
+  //      where min_grp=1 > grp=0, while keeping outer_id=1 where 0 <= 0)
+  //    - Telemetry check: `loops == 7`, `actual_rows == 5` (outer rows 1,3,5,6,7
+  //      all hit the unique index before filters & dedup!).
+  {
+    detail::PipelineTelemetryTable tel;
+    PhysicalIndexScanNode dummy_inner(tbl, make_unique_code_spec(false),
+                                      {0, 2, 3}, {});
+    tel.Register(&dummy_inner);
+
+    // inner_proj = {0 (id), 2 (grp), 3 (payload)} -> inner col 0=id, col 1=grp
+    auto inner_filter = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(4)));
+
+    // combined = outer(0,1,2) || inner(3=id, 4=grp, 5=payload)
+    auto residual = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::INT4}),
+        std::make_unique<BoundColumnRefExpr>(4u, LogicalType{TypeId::INT4}));
+
+    auto rows = run_bka(JoinType::INNER, /*outer_first=*/false,
+                        /*covering=*/false, {0, 2, 3}, std::move(inner_filter),
+                        std::move(residual), /*out_cap=*/2, &tel, &dummy_inner);
+
+    // Expected matches: (outer_id=1, id=2), (outer_id=5, id=3), (outer_id=6, id=4)
+    ASSERT_EQ(rows.size(), 3u);
+    // output_outer_first = false -> [inner.id, inner.grp, inner.payload, outer_id, ...]
+    EXPECT_EQ(rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(rows[0][3].GetInt4(), 1);
+    EXPECT_EQ(rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(rows[1][3].GetInt4(), 5);
+    EXPECT_EQ(rows[2][0].GetInt4(), 4);
+    EXPECT_EQ(rows[2][3].GetInt4(), 6);
+
+    ASSERT_EQ(tel.records.size(), 1u);
+    EXPECT_EQ(tel.records[0].loops, 7u);
+    EXPECT_EQ(tel.records[0].actual_rows, 5u);
+  }
+
+  // 4. LEFT, SEMI, ANTI joins on covering unique secondary index with small cap.
+  {
+    auto left_rows = run_bka(JoinType::LEFT, /*outer_first=*/true,
+                             /*covering=*/true, {0, 1}, nullptr, nullptr,
+                             /*out_cap=*/3, nullptr, nullptr);
+    ASSERT_EQ(left_rows.size(), 7u);
+    EXPECT_EQ(left_rows[0][3].GetInt4(), 2);
+    EXPECT_TRUE(left_rows[1][3].IsNull());  // outer NULL key
+    EXPECT_EQ(left_rows[2][3].GetInt4(), 2);  // duplicate outer key
+    EXPECT_TRUE(left_rows[3][3].IsNull());  // outer miss key 990
+    EXPECT_EQ(left_rows[4][3].GetInt4(), 3);
+    EXPECT_EQ(left_rows[5][3].GetInt4(), 4);
+    EXPECT_EQ(left_rows[6][3].GetInt4(), 5);
+
+    auto semi_rows = run_bka(JoinType::SEMI, /*outer_first=*/true,
+                             /*covering=*/true, {}, nullptr, nullptr,
+                             /*out_cap=*/2, nullptr, nullptr);
+    ASSERT_EQ(semi_rows.size(), 5u);
+    EXPECT_EQ(semi_rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(semi_rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(semi_rows[2][0].GetInt4(), 5);
+    EXPECT_EQ(semi_rows[3][0].GetInt4(), 6);
+    EXPECT_EQ(semi_rows[4][0].GetInt4(), 7);
+
+    auto anti_rows = run_bka(JoinType::ANTI, /*outer_first=*/true,
+                             /*covering=*/true, {}, nullptr, nullptr,
+                             /*out_cap=*/1, nullptr, nullptr);
+    ASSERT_EQ(anti_rows.size(), 2u);
+    EXPECT_EQ(anti_rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(anti_rows[1][0].GetInt4(), 4);
+  }
+
+  // 5. Verify `IncrementLoops(node, delta)` telemetry helper directly.
+  {
+    detail::PipelineTelemetryTable tel;
+    PhysicalIndexScanNode dummy_inner(tbl, make_unique_code_spec(true), {0},
+                                      {});
+    tel.IncrementLoops(&dummy_inner, 11);
+    ASSERT_EQ(tel.records.size(), 1u);
+    EXPECT_EQ(tel.records[0].loops, 11u);
+  }
+
+  txn_mgr.Abort(txn.get());
 }
 
 }  // namespace

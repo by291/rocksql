@@ -55,13 +55,15 @@ size_t PipelineTelemetryTable::Register(const PhysicalPlanNode* node) {
   return RegisterLocked(node);
 }
 
-void PipelineTelemetryTable::IncrementLoops(const PhysicalPlanNode* node) {
-  if (node == nullptr) {
+void PipelineTelemetryTable::IncrementLoops(const PhysicalPlanNode* node,
+                                            uint64_t delta) {
+  if (node == nullptr || delta == 0) {
     return;
   }
+
   std::lock_guard<std::mutex> lk(mu);
   const size_t idx = RegisterLocked(node);
-  ++records[idx].loops;
+  records[idx].loops += delta;
 }
 
 void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t rows,

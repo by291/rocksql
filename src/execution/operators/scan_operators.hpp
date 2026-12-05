@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -252,6 +253,30 @@ class PhysicalIndexScan final : public PhysicalSource {
   // probe cycle (closing any active `TxnIterator` first).
   void ResetForResolvedRanges(std::vector<ResolvedRange> ranges) noexcept;
 
+  // Sentinel row index stored in `out_outer_to_inner_row` by
+  // `BatchPointLookup()` when an outer row has a NULL join key or no matching
+  // live MVCC inner row.
+  static constexpr uint32_t kNoMatch = UINT32_MAX;
+
+  // Returns true iff `spec_` is a single-range full-key point lookup (PK
+  // without hidden `_rowid` or unique secondary index without range bounds)
+  // carrying no Runtime Filter probes (`rf_probes_.empty()`), making it
+  // eligible for chunk-level BKA `Transaction::MultiGet` probing.
+  [[nodiscard]] bool IsSinglePointLookupSpec() const noexcept;
+
+  // Executes a chunk-level BKA batched point lookup for `eq_key_vecs`
+  // (`outer_count` outer rows). Populates:
+  //   - `out_inner_chunk`: deduplicated surviving inner rows (`<= outer_count`)
+  //   - `out_outer_to_inner_row`: size `outer_count` mapping each outer row
+  //     `r` to its matched row index in `out_inner_chunk`, or `kNoMatch`.
+  //   - `out_total_hits`: optional total matched outer-row count (before
+  //     deduplication) for exact `EXPLAIN ANALYZE` `actual_rows` parity.
+  [[nodiscard]] Status BatchPointLookup(
+      std::span<const Vector> eq_key_vecs, size_t outer_count,
+      DataChunk* out_inner_chunk,
+      std::vector<uint32_t>* out_outer_to_inner_row,
+      uint64_t* out_total_hits = nullptr);
+
  private:
   struct CoveringSlot {
     bool from_idx = false;
@@ -300,6 +325,9 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::vector<ScanRange> scan_ranges_;
   size_t range_cursor_ = 0;
   std::unique_ptr<TxnIterator> iter_;
+  // Reusable buffer holding encoded clustered PK keys for batched non-covering
+  // secondary index `Transaction::MultiGet()` fetches.
+  std::vector<std::string> batch_pk_keys_;
   bool initialized_ = false;
   bool covering_slots_valid_ = true;
   size_t max_batch_rows_ = 0;

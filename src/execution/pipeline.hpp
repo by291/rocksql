@@ -68,7 +68,7 @@ struct PipelineTelemetryTable {
   std::unordered_map<const PhysicalPlanNode*, size_t> index_by_node;
 
   size_t Register(const PhysicalPlanNode* node);
-  void IncrementLoops(const PhysicalPlanNode* node);
+  void IncrementLoops(const PhysicalPlanNode* node, uint64_t delta = 1);
   void AddStats(const PhysicalPlanNode* node, uint64_t rows, double elapsed_ms);
   void AddStatsBatch(std::span<const StatDelta> deltas);
   void RecordMemoryStats(const PhysicalPlanNode* node,

@@ -559,6 +559,9 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
   DataChunk inner_chunk_;
   size_t inner_row_cursor_ = 0;
   std::vector<uint8_t> inner_filter_passed_;
+  // Chunk-level BKA mapping from outer row index (`[0 .. input.size())`) to
+  // its deduplicated inner row index in `inner_chunk_` (or `kNoMatch`).
+  std::vector<uint32_t> bka_outer_to_inner_;
   DataChunk residual_cand_chunk_;
 };
 
