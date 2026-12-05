@@ -726,9 +726,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
   }
 
   void Close() noexcept override {
-    range_iter_.reset();
-    raw_batch_.clear();
-    std::vector<std::string>().swap(raw_batch_);
+    ReleaseBuffers();
 
     if (global_ != nullptr && global_->telemetry != nullptr) {
       if (local_rf_filtered_ > 0 && global_->plan_node != nullptr) {
@@ -798,7 +796,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
     while (true) {
       if (global_->exec_ctx != nullptr) {
         if (Status st = global_->exec_ctx->CheckCancelled(); !st.ok()) {
-          Close();
+          ReleaseBuffers();
           return st;
         }
       }
@@ -813,12 +811,12 @@ class SeqScanWorkerSource final : public PhysicalSource {
         raw_batch_.clear();
         if (global_->use_range_morsels) {
           if (Status st = FillRawBatchFromModeA(); !st.ok()) {
-            Close();
+            ReleaseBuffers();
             return st;
           }
         } else {
           if (Status st = FillRawBatchFromModeB(); !st.ok()) {
-            Close();
+            ReleaseBuffers();
             return st;
           }
         }
@@ -838,7 +836,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
         local_filter_ms_ += batch_filter_ms;
 
         if (!keep_res.ok()) {
-          Close();
+          ReleaseBuffers();
           return keep_res.status();
         }
         if (!keep_res.value()) {
@@ -853,14 +851,14 @@ class SeqScanWorkerSource final : public PhysicalSource {
       if (global_->use_range_morsels) {
         auto rows_res = DecodeModeABatchDirect(chunk);
         if (!rows_res.ok()) {
-          Close();
+          ReleaseBuffers();
           return rows_res.status();
         }
         row_count = rows_res.value();
       } else {
         raw_batch_.clear();
         if (Status st = FillRawBatchFromModeB(); !st.ok()) {
-          Close();
+          ReleaseBuffers();
           return st;
         }
         for (size_t i = 0; i < raw_batch_.size(); ++i) {
@@ -868,7 +866,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
                   raw_batch_[i], global_->full_schema_types,
                   global_->projected_col_indices, chunk, i);
               !st.ok()) {
-            Close();
+            ReleaseBuffers();
             return st;
           }
         }
@@ -888,7 +886,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
       local_filter_ms_ += batch_filter_ms;
 
       if (!keep_res.ok()) {
-        Close();
+        ReleaseBuffers();
         return keep_res.status();
       }
       if (!keep_res.value()) {
@@ -899,6 +897,14 @@ class SeqScanWorkerSource final : public PhysicalSource {
   }
 
  private:
+  // Releases worker-local iterator and raw batch buffers on error/cancel
+  // without marking `telemetry_flushed_ = true`, so `WorkerTimingGuard` still
+  // accounts for the final call before `Close()` flushes telemetry once.
+  void ReleaseBuffers() noexcept {
+    range_iter_.reset();
+    raw_batch_.clear();
+    std::vector<std::string>().swap(raw_batch_);
+  }
   [[nodiscard]] Status EnsureModeARangeValid() {
     while (range_iter_ == nullptr || !range_iter_->Valid()) {
       if (range_iter_ != nullptr && !range_iter_->status().ok()) {
