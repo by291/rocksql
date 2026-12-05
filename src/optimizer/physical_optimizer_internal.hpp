@@ -1,0 +1,78 @@
+#pragma once
+
+// =============================================================================
+// optimizer/physical_optimizer_internal.hpp — Internal Physical Lowering API
+// =============================================================================
+//
+// Private to `src/optimizer/physical_optimizer.cpp`,
+// `src/optimizer/physical_join_lowering.cpp`,
+// `src/optimizer/physical_ordered_agg.cpp`, and
+// `src/optimizer/runtime_filter_pushdown.cpp`.
+// =============================================================================
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string_view>
+
+#include "common/status.hpp"
+#include "optimizer/physical_properties.hpp"
+#include "planner/logical_plan.hpp"
+#include "planner/physical_lowering_helpers.hpp"
+#include "planner/physical_plan.hpp"
+
+namespace rocksql::physical_opt_detail {
+
+// Lowered physical subtree paired with its bottom-up `PhysicalProperties`
+// expressed in the corresponding `LogicalPlanNode::bindings` space.
+struct LoweredPlan {
+  std::unique_ptr<PhysicalPlanNode> node;
+  PhysicalProperties props;
+};
+
+// Core recursive logical -> physical lowering helpers (defined in
+// `physical_optimizer.cpp`).
+[[nodiscard]] Result<LoweredPlan> LowerLogicalNode(
+    const LogicalPlanNode& logical, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> LowerSingleChild(
+    const LogicalPlanNode& logical, std::string_view node_label,
+    const OrderSpec& required_order, std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] double ComputeEffectiveOrderedCost(
+    const PhysicalPlanNode& node, bool satisfies_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] bool SubtreeContainsJoin(const LogicalPlanNode* node) noexcept;
+
+[[nodiscard]] size_t CountPhysicalSeqScans(
+    const PhysicalPlanNode* node) noexcept;
+
+// Join algorithm selection (`HashJoin` / `MergeJoin` / `NestedLoopJoin`),
+// defined in `physical_join_lowering.cpp`.
+[[nodiscard]] Result<LoweredPlan> LowerJoinNode(
+    const LogicalJoin& join, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+// Ordered aggregate (`StreamAgg` vs `HashAgg`, `Index-Only MIN/MAX`) and
+// `SortedDistinct` selection, defined in `physical_ordered_agg.cpp`.
+[[nodiscard]] Result<LoweredPlan> OptimizeAggregateNode(
+    const LogicalAggregate& agg, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+[[nodiscard]] Result<LoweredPlan> OptimizeDistinctNode(
+    const LogicalDistinct& dist, const OrderSpec& required_order,
+    std::optional<double> enclosing_limit_rows,
+    const planner_detail::LowerContext& lctx);
+
+// Post-lowering HashJoin -> probe-scan Runtime Bloom/MinMax Filter pushdown,
+// defined in `runtime_filter_pushdown.cpp`.
+void AttachRuntimeFilters(PhysicalPlanNode* root);
+
+}  // namespace rocksql::physical_opt_detail

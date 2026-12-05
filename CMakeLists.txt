@@ -95,6 +95,9 @@ add_library(rocksql_core STATIC
   src/optimizer/psp_dispatcher.cpp
   src/optimizer/physical_properties.cpp
   src/optimizer/physical_optimizer.cpp
+  src/optimizer/physical_join_lowering.cpp
+  src/optimizer/physical_ordered_agg.cpp
+  src/optimizer/runtime_filter_pushdown.cpp
   src/optimizer/join_hypergraph.cpp
   src/optimizer/join_order.cpp
   src/optimizer/param_substitution.cpp
