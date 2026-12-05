@@ -110,6 +110,7 @@ add_library(rocksql_core STATIC
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
+  src/execution/expr/vector_cast.cpp
   src/execution/fk_enforcer.cpp
   src/execution/memory_manager.cpp
   src/execution/parallel_executor.cpp
@@ -261,6 +262,7 @@ if(BUILD_TESTING)
     tests/unit/phase5_1a_exec_hardening_test.cpp
     tests/unit/phase5_1b_storage_exec_test.cpp
     tests/unit/phase5_2a_expr_state_test.cpp
+    tests/unit/phase5_2b_vector_kernels_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

@@ -12,6 +12,7 @@
 // =============================================================================
 
 #include <cassert>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -305,5 +306,90 @@ void CivilFromPgDays(int64_t pg_days, int64_t* year, unsigned* month,
                                                 double divisor);
 
 }  // namespace datetime_utils
+
+// -----------------------------------------------------------------------------
+// Unboxed Scalar Casting, Parsing & Formatting Helpers (`scalar_cast`)
+// -----------------------------------------------------------------------------
+//
+// Single source of truth for PostgreSQL scalar text parsing, wire text
+// formatting, checked floating-point-to-integer rounding, and fixed-point
+// `NUMERIC` rescaling. Shared directly by `Value::CastTo`, `Value::ParseFromText`,
+// `Value::ToPgText`, and the vectorized unboxed cast engine (`vector_cast.cpp`)
+// so scalar and batch execution paths cannot drift on edge cases.
+namespace scalar_cast {
+
+// --- Fixed-Point NUMERIC Rescaling & Conversions -----------------------------
+
+// Rescales an exact fixed-point `Int128` from `src_scale` to `target`
+// (normalizing unparameterized `NUMERIC(0, 0)` to `NUMERIC(18, 6)`), rounding
+// half away from zero when decreasing scale and enforcing `22003` overflow.
+[[nodiscard]] Result<Int128> RescaleNumericRaw(Int128 scaled, uint8_t src_scale,
+                                               LogicalType target);
+
+// Rounds fixed-point `NUMERIC` (half away from zero) into checked `INT4`/`INT8`.
+[[nodiscard]] Result<int32_t> NumericToInt4(Int128 raw, uint8_t scale);
+[[nodiscard]] Result<int64_t> NumericToInt8(Int128 raw, uint8_t scale);
+
+// Converts exact fixed-point `NUMERIC` to IEEE-754 `double` within 0.5 ULP.
+[[nodiscard]] Result<double> NumericToFloat8(Int128 raw, uint8_t scale);
+
+// Checked `FLOAT8` -> `INT4`/`INT8`/`NUMERIC` conversions (enforcing `22003`
+// on `NaN`, `±Inf`, and out-of-range rounded bounds).
+[[nodiscard]] Result<int32_t> Float8ToInt4(double d);
+[[nodiscard]] Result<int64_t> Float8ToInt8(double d);
+[[nodiscard]] Result<Int128> Float8ToNumericRaw(double d, LogicalType target);
+
+// --- Unboxed PostgreSQL Text Parsing -----------------------------------------
+
+[[nodiscard]] Result<bool> ParseBoolRaw(std::string_view text);
+[[nodiscard]] Result<int32_t> ParseInt4Raw(std::string_view text);
+[[nodiscard]] Result<int64_t> ParseInt8Raw(std::string_view text);
+[[nodiscard]] Result<double> ParseFloat8Raw(std::string_view text);
+[[nodiscard]] Result<Int128> ParseNumericRaw(LogicalType target,
+                                             std::string_view text);
+[[nodiscard]] Result<int32_t> ParseDateRaw(std::string_view text);
+[[nodiscard]] Result<int64_t> ParseTimestampRaw(std::string_view text);
+
+// Parses `TIMESTAMPTZ` text using `tz` when no inline offset suffix is present
+// (falling back to `CurrentTimeZone()` when `tz == nullptr`).
+[[nodiscard]] Result<int64_t> ParseTimestampTzRaw(
+    std::string_view text, const TimeZoneSpec* tz = nullptr);
+
+// --- Unboxed PostgreSQL Wire Text Formatting ---------------------------------
+
+// Formats `int32_t` / `int64_t` directly into caller-owned stack storage with
+// zero heap allocation. The returned `std::string_view` aliases `buf`.
+[[nodiscard]] inline std::string_view FormatInt4ToBuf(
+    int32_t v, char (&buf)[16]) noexcept {
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  assert(ec == std::errc{});
+  (void)ec;
+  return std::string_view(buf, static_cast<size_t>(ptr - buf));
+}
+
+[[nodiscard]] inline std::string_view FormatInt8ToBuf(
+    int64_t v, char (&buf)[32]) noexcept {
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  assert(ec == std::errc{});
+  (void)ec;
+  return std::string_view(buf, static_cast<size_t>(ptr - buf));
+}
+
+// Formats `FLOAT8` (`"NaN"`, `"Infinity"`, `"-Infinity"`, or shortest
+// round-trip `std::to_chars`) into `buf` with zero heap allocation.
+[[nodiscard]] std::string_view FormatFloat8ToBuf(double d,
+                                                 char (&buf)[64]) noexcept;
+[[nodiscard]] std::string FormatFloat8Raw(double d);
+
+// Formats fixed-point `NUMERIC` into `buf` with zero heap allocation.
+[[nodiscard]] std::string_view FormatNumericToBuf(Int128 raw, uint8_t scale,
+                                                  char (&buf)[64]) noexcept;
+[[nodiscard]] std::string FormatNumericRaw(Int128 raw, uint8_t scale);
+
+[[nodiscard]] std::string FormatTimestampRaw(int64_t pg_usecs);
+[[nodiscard]] std::string FormatTimestampTzRaw(
+    int64_t utc_pg_usecs, const TimeZoneSpec* tz = nullptr);
+
+}  // namespace scalar_cast
 
 }  // namespace rocksql

@@ -1,0 +1,687 @@
+// =============================================================================
+// execution/expr/vector_cast.cpp — Unboxed Vectorized `CAST` Engine
+// =============================================================================
+//
+// Evaluates `CAST(src AS target)` across `count` rows without per-row `Value`
+// boxing (`std::variant`) for all hot scalar pairs:
+//   - Lossless & checked fixed-width numeric/boolean casts (`INT4`, `INT8`,
+//     `FLOAT8`, `BOOLEAN`) with SIMD-friendly `FLAT && all_valid` loops
+//   - Fixed-point `NUMERIC` conversions (`INT4`/`INT8`/`FLOAT8`/`NUMERIC` <->
+//     `NUMERIC(p, s)`) delegating to single-source-of-truth `scalar_cast::*`
+//   - Temporal casts (`DATE` <-> `TIMESTAMP` <-> `TIMESTAMPTZ`) hoisting
+//     `CurrentTimeZone()` once per batch
+//   - Hot scalar `-> TEXT` formatting directly via stack buffers into
+//     `out->AddString()` and hot `TEXT ->` scalar parsing directly into typed
+//     `out->GetData<OutT>()`
+//   - Cold / composite casts (`ARRAY`, `STRUCT`, `JSONB`, `UUID`, `BYTEA`,
+//     `INTERVAL`, and unsupported cast errors) fall back to `Value::CastTo`
+//
+// Invariants:
+//   - Unparameterized `NUMERIC(0, 0)` is normalized to `NUMERIC(18, 6)` on both
+//     `src_type` and `target`, and `out` is re-initialized with the normalized
+//     `target` whenever `out->type() != target` so `GetValue()`/`SetValue()`
+//     never observe unnormalized `(0, 0)` modifiers.
+//   - NULL rows are skipped strictly BEFORE checked conversions, preserving
+//     PostgreSQL NULL-before-error semantics (`NULL::INT4` never fails).
+// =============================================================================
+
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+
+#include "common/timezone.hpp"
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/expr/expr_internal.hpp"
+#include "execution/validity_mask.hpp"
+
+namespace rocksql::expr_detail {
+namespace {
+
+// Normalizes unparameterized `NUMERIC(0, 0)` to default `NUMERIC(18, 6)`.
+[[nodiscard]] LogicalType NormalizeNumericCastType(LogicalType t) noexcept {
+  if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
+    return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                LogicalType::kDefaultNumericScale);
+  }
+  return t;
+}
+
+// Evaluates an infallible fixed-width cast `SrcT -> DstT` with a tight
+// auto-vectorizable `FLAT && all_valid` fast path and `UnifiedVectorFormat`
+// general path for `DICTIONARY` and nullable batches.
+template <typename SrcT, typename DstT, typename Fn>
+Status EvalInfallibleFixedCast(const Vector& src, size_t count,
+                               const UnifiedVectorFormat& fmt, Vector* out,
+                               Fn&& fn) {
+  out->Reset(count);
+  DstT* __restrict dst = out->GetData<DstT>();
+  const SrcT* __restrict s = fmt.GetData<SrcT>();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = fn(s[i]);
+    }
+    return Status::Ok();
+  }
+
+  if (fmt.all_valid) {
+    const uint32_t* sel = fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = fn(s[sel[i]]);
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* sel = fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t idx = sel[i];
+    if (!fmt.IsValid(idx)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    dst[i] = fn(s[idx]);
+  }
+  return Status::Ok();
+}
+
+// Evaluates a fallible fixed-width cast `SrcT -> Result<DstT>` preserving exact
+// row-order errors and NULL-before-error semantics.
+template <typename SrcT, typename DstT, typename Fn>
+Status EvalFallibleFixedCast(const Vector& src, size_t count,
+                             const UnifiedVectorFormat& fmt, Vector* out,
+                             Fn&& fn) {
+  out->Reset(count);
+  DstT* __restrict dst = out->GetData<DstT>();
+  const SrcT* __restrict s = fmt.GetData<SrcT>();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    for (size_t i = 0; i < count; ++i) {
+      auto res = fn(s[i]);
+      if (!res.ok()) {
+        return res.status();
+      }
+      dst[i] = res.value();
+    }
+    return Status::Ok();
+  }
+
+  if (fmt.all_valid) {
+    const uint32_t* sel = fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      auto res = fn(s[sel[i]]);
+      if (!res.ok()) {
+        return res.status();
+      }
+      dst[i] = res.value();
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* sel = fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t idx = sel[i];
+    if (!fmt.IsValid(idx)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    auto res = fn(s[idx]);
+    if (!res.ok()) {
+      return res.status();
+    }
+    dst[i] = res.value();
+  }
+  return Status::Ok();
+}
+
+// Evaluates `SrcT -> TEXT` directly into `out->GetData<std::string_view>()`
+// using `out->AddString(...)`, completely eliminating per-row `Value` boxing.
+template <typename SrcT, typename FormatFn>
+Status EvalToTextCast(const Vector& src, size_t count,
+                      const UnifiedVectorFormat& fmt, Vector* out,
+                      FormatFn&& format_fn) {
+  out->Reset(count);
+  std::string_view* __restrict dst = out->GetData<std::string_view>();
+  const SrcT* __restrict s = fmt.GetData<SrcT>();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = format_fn(s[i], out);
+    }
+    return Status::Ok();
+  }
+
+  if (fmt.all_valid) {
+    const uint32_t* sel = fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = format_fn(s[sel[i]], out);
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* sel = fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t idx = sel[i];
+    if (!fmt.IsValid(idx)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    dst[i] = format_fn(s[idx], out);
+  }
+  return Status::Ok();
+}
+
+// Evaluates `TEXT -> DstT` directly from `std::string_view` payload into
+// `out->GetData<DstT>()`, bypassing `Value` boxing on every row.
+template <typename DstT, typename ParseFn>
+Status EvalFromTextCast(const Vector& src, size_t count,
+                        const UnifiedVectorFormat& fmt, Vector* out,
+                        ParseFn&& parse_fn) {
+  out->Reset(count);
+  DstT* __restrict dst = out->GetData<DstT>();
+  const std::string_view* __restrict s = fmt.GetData<std::string_view>();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    for (size_t i = 0; i < count; ++i) {
+      auto res = parse_fn(s[i]);
+      if (!res.ok()) {
+        return res.status();
+      }
+      dst[i] = static_cast<DstT>(res.value());
+    }
+    return Status::Ok();
+  }
+
+  if (fmt.all_valid) {
+    const uint32_t* sel = fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      auto res = parse_fn(s[sel[i]]);
+      if (!res.ok()) {
+        return res.status();
+      }
+      dst[i] = static_cast<DstT>(res.value());
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* sel = fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t idx = sel[i];
+    if (!fmt.IsValid(idx)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    auto res = parse_fn(s[idx]);
+    if (!res.ok()) {
+      return res.status();
+    }
+    dst[i] = static_cast<DstT>(res.value());
+  }
+  return Status::Ok();
+}
+
+// Checked `INT8 -> INT4` narrowing with straight-line overflow accumulation on
+// the `FLAT && all_valid` fast path so compilers can auto-vectorize range checks.
+Status EvalInt8ToInt4Cast(const Vector& src, size_t count,
+                          const UnifiedVectorFormat& fmt, Vector* out) {
+  out->Reset(count);
+  int32_t* __restrict dst = out->GetData<int32_t>();
+  const int64_t* __restrict s = fmt.GetData<int64_t>();
+  constexpr int64_t kMinI32 = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    uint8_t overflow = 0;
+    for (size_t i = 0; i < count; ++i) {
+      const int64_t v = s[i];
+      overflow |= static_cast<uint8_t>(v < kMinI32 || v > kMaxI32);
+      dst[i] = static_cast<int32_t>(v);
+    }
+    if (overflow != 0) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "integer out of range");
+    }
+    return Status::Ok();
+  }
+
+  return EvalFallibleFixedCast<int64_t, int32_t>(
+      src, count, fmt, out, [](int64_t v) -> Result<int32_t> {
+        if (v < kMinI32 || v > kMaxI32) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "integer out of range");
+        }
+        return static_cast<int32_t>(v);
+      });
+}
+
+// Fallback row loop delegating cold/composite casts (`ARRAY`, `STRUCT`,
+// `JSONB`, `UUID`, `BYTEA`, `INTERVAL`, unsupported pairs) to `Value::CastTo`.
+Status EvalCastFallbackRowLoop(const Vector& src, LogicalType target,
+                               size_t count, Vector* out) {
+  out->Reset(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (src.IsNull(i)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    auto casted = src.GetValue(i).CastTo(target);
+    if (!casted.ok()) {
+      return casted.status();
+    }
+    out->SetValue(i, casted.value());
+  }
+  return Status::Ok();
+}
+
+}  // namespace
+
+Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
+                          UnifiedVectorFormat* fmt, Vector* out) {
+  if (fmt == nullptr || out == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "EvalCastVectorized requires non-null fmt and out");
+  }
+
+  if (target.id == TypeId::INVALID) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Cannot cast to INVALID type");
+  }
+
+  // Normalize unparameterized `NUMERIC(0, 0)` on both `target` and `src_type`
+  // so `out->type_` ALWAYS carries valid `(18, 6)` modifiers on both `CONSTANT`
+  // and `FLAT`/`DICTIONARY` outputs (preventing `Value::MakeNumeric` and
+  // `Vector::SetValue` scale assertions).
+  target = NormalizeNumericCastType(target);
+  const LogicalType src_type = NormalizeNumericCastType(src.type());
+
+  if (out->type() != target) {
+    *out = Vector(target, count);
+  }
+
+  // Zero-copy identity fast path (only when underlying `src.type()` already
+  // matches `out->type()`, preventing `Reference()` from regressing normalized
+  // `NUMERIC(18, 6)` back to `NUMERIC(0, 0)`).
+  if (src_type == target && src.type() == out->type()) {
+    out->Reference(src);
+    return Status::Ok();
+  }
+
+  if (count == 0) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  // Untyped `SQL_NULL` input: every row is NULL regardless of layout.
+  if (src_type.id == TypeId::SQL_NULL) {
+    out->SetConstant(Value::Null(target));
+    return Status::Ok();
+  }
+
+  // Constant input fast path: compute row 0 once and broadcast.
+  if (src.vector_type() == VectorType::CONSTANT) {
+    if (src.IsNull(0)) {
+      out->SetConstant(Value::Null(target));
+      return Status::Ok();
+    }
+
+    auto casted = src.GetValue(0).CastTo(target);
+    if (!casted.ok()) {
+      return casted.status();
+    }
+    out->SetConstant(casted.value());
+    return Status::Ok();
+  }
+
+  src.ToUnifiedFormat(count, fmt);
+
+  // Casting into untyped `SQL_NULL` succeeds only if every input row is NULL;
+  // any non-NULL row raises `FEATURE_NOT_SUPPORTED` (`Value::CastTo` parity).
+  if (target.id == TypeId::SQL_NULL) {
+    if (fmt->all_valid) {
+      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                           "Cannot cast non-null value to untyped NULL");
+    }
+    for (size_t i = 0; i < count; ++i) {
+      if (fmt->IsValid(fmt->get_index(i))) {
+        return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                             "Cannot cast non-null value to untyped NULL");
+      }
+    }
+    out->SetConstant(Value::Null(target));
+    return Status::Ok();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hot `-> TEXT` Unboxed Formatting (Zero `Value` Boxing)
+  // ---------------------------------------------------------------------------
+  if (target.id == TypeId::TEXT) {
+    switch (src_type.id) {
+      case TypeId::BOOLEAN:
+        return EvalToTextCast<uint8_t>(
+            src, count, *fmt, out, [](uint8_t b, Vector* dst_vec) {
+              return dst_vec->AddString(b != 0 ? "t" : "f");
+            });
+
+      case TypeId::INT4:
+        return EvalToTextCast<int32_t>(
+            src, count, *fmt, out, [](int32_t v, Vector* dst_vec) {
+              char buf[16];
+              return dst_vec->AddString(scalar_cast::FormatInt4ToBuf(v, buf));
+            });
+
+      case TypeId::INT8:
+        return EvalToTextCast<int64_t>(
+            src, count, *fmt, out, [](int64_t v, Vector* dst_vec) {
+              char buf[32];
+              return dst_vec->AddString(scalar_cast::FormatInt8ToBuf(v, buf));
+            });
+
+      case TypeId::FLOAT8:
+        return EvalToTextCast<double>(
+            src, count, *fmt, out, [](double d, Vector* dst_vec) {
+              char buf[64];
+              return dst_vec->AddString(scalar_cast::FormatFloat8ToBuf(d, buf));
+            });
+
+      case TypeId::NUMERIC: {
+        const uint8_t src_scale = src_type.scale;
+        return EvalToTextCast<Int128>(
+            src, count, *fmt, out, [src_scale](Int128 raw, Vector* dst_vec) {
+              char buf[64];
+              return dst_vec->AddString(
+                  scalar_cast::FormatNumericToBuf(raw, src_scale, buf));
+            });
+      }
+
+      case TypeId::DATE:
+        return EvalToTextCast<int32_t>(
+            src, count, *fmt, out, [](int32_t d, Vector* dst_vec) {
+              return dst_vec->AddString(
+                  datetime_utils::FormatIsoDate(static_cast<int64_t>(d)));
+            });
+
+      case TypeId::TIMESTAMP:
+        return EvalToTextCast<int64_t>(
+            src, count, *fmt, out, [](int64_t ts, Vector* dst_vec) {
+              return dst_vec->AddString(scalar_cast::FormatTimestampRaw(ts));
+            });
+
+      case TypeId::TIMESTAMPTZ: {
+        // Hoist thread-local session timezone lookup once per batch.
+        const TimeZoneSpec* tz = CurrentTimeZone();
+        return EvalToTextCast<int64_t>(
+            src, count, *fmt, out, [tz](int64_t ts, Vector* dst_vec) {
+              return dst_vec->AddString(
+                  scalar_cast::FormatTimestampTzRaw(ts, tz));
+            });
+      }
+
+      default:
+        return EvalCastFallbackRowLoop(src, target, count, out);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hot `TEXT ->` Unboxed Parsing (Zero `Value` Boxing)
+  // ---------------------------------------------------------------------------
+  if (src_type.id == TypeId::TEXT) {
+    switch (target.id) {
+      case TypeId::BOOLEAN:
+        return EvalFromTextCast<uint8_t>(
+            src, count, *fmt, out,
+            [](std::string_view sv) { return scalar_cast::ParseBoolRaw(sv); });
+
+      case TypeId::INT4:
+        return EvalFromTextCast<int32_t>(
+            src, count, *fmt, out,
+            [](std::string_view sv) { return scalar_cast::ParseInt4Raw(sv); });
+
+      case TypeId::INT8:
+        return EvalFromTextCast<int64_t>(
+            src, count, *fmt, out,
+            [](std::string_view sv) { return scalar_cast::ParseInt8Raw(sv); });
+
+      case TypeId::FLOAT8:
+        return EvalFromTextCast<double>(src, count, *fmt, out,
+                                        [](std::string_view sv) {
+                                          return scalar_cast::ParseFloat8Raw(
+                                              sv);
+                                        });
+
+      case TypeId::NUMERIC:
+        return EvalFromTextCast<Int128>(
+            src, count, *fmt, out, [target](std::string_view sv) {
+              return scalar_cast::ParseNumericRaw(target, sv);
+            });
+
+      case TypeId::DATE:
+        return EvalFromTextCast<int32_t>(
+            src, count, *fmt, out,
+            [](std::string_view sv) { return scalar_cast::ParseDateRaw(sv); });
+
+      case TypeId::TIMESTAMP:
+        return EvalFromTextCast<int64_t>(
+            src, count, *fmt, out, [](std::string_view sv) {
+              return scalar_cast::ParseTimestampRaw(sv);
+            });
+
+      case TypeId::TIMESTAMPTZ: {
+        // Hoist session timezone lookup once per batch.
+        const TimeZoneSpec* tz = CurrentTimeZone();
+        return EvalFromTextCast<int64_t>(
+            src, count, *fmt, out, [tz](std::string_view sv) {
+              return scalar_cast::ParseTimestampTzRaw(sv, tz);
+            });
+      }
+
+      default:
+        return EvalCastFallbackRowLoop(src, target, count, out);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hot Fixed-Width Scalar, NUMERIC & Temporal Casts
+  // ---------------------------------------------------------------------------
+  switch (src_type.id) {
+    case TypeId::BOOLEAN:
+      if (target.id == TypeId::INT4) {
+        return EvalInfallibleFixedCast<uint8_t, int32_t>(
+            src, count, *fmt, out,
+            [](uint8_t b) noexcept { return b != 0 ? int32_t{1} : int32_t{0}; });
+      }
+      if (target.id == TypeId::INT8) {
+        return EvalInfallibleFixedCast<uint8_t, int64_t>(
+            src, count, *fmt, out,
+            [](uint8_t b) noexcept { return b != 0 ? int64_t{1} : int64_t{0}; });
+      }
+      break;
+
+    case TypeId::INT4:
+      if (target.id == TypeId::INT8) {
+        return EvalInfallibleFixedCast<int32_t, int64_t>(
+            src, count, *fmt, out,
+            [](int32_t v) noexcept { return static_cast<int64_t>(v); });
+      }
+      if (target.id == TypeId::FLOAT8) {
+        return EvalInfallibleFixedCast<int32_t, double>(
+            src, count, *fmt, out,
+            [](int32_t v) noexcept { return static_cast<double>(v); });
+      }
+      if (target.id == TypeId::BOOLEAN) {
+        return EvalInfallibleFixedCast<int32_t, uint8_t>(
+            src, count, *fmt, out,
+            [](int32_t v) noexcept { return static_cast<uint8_t>(v != 0); });
+      }
+      if (target.id == TypeId::NUMERIC) {
+        return EvalFallibleFixedCast<int32_t, Int128>(
+            src, count, *fmt, out, [target](int32_t v) {
+              return scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
+                                                    /*src_scale=*/0, target);
+            });
+      }
+      break;
+
+    case TypeId::INT8:
+      if (target.id == TypeId::INT4) {
+        return EvalInt8ToInt4Cast(src, count, *fmt, out);
+      }
+      if (target.id == TypeId::FLOAT8) {
+        return EvalInfallibleFixedCast<int64_t, double>(
+            src, count, *fmt, out,
+            [](int64_t v) noexcept { return static_cast<double>(v); });
+      }
+      if (target.id == TypeId::BOOLEAN) {
+        return EvalInfallibleFixedCast<int64_t, uint8_t>(
+            src, count, *fmt, out,
+            [](int64_t v) noexcept { return static_cast<uint8_t>(v != 0); });
+      }
+      if (target.id == TypeId::NUMERIC) {
+        return EvalFallibleFixedCast<int64_t, Int128>(
+            src, count, *fmt, out, [target](int64_t v) {
+              return scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
+                                                    /*src_scale=*/0, target);
+            });
+      }
+      break;
+
+    case TypeId::FLOAT8:
+      if (target.id == TypeId::INT4) {
+        return EvalFallibleFixedCast<double, int32_t>(
+            src, count, *fmt, out,
+            [](double d) { return scalar_cast::Float8ToInt4(d); });
+      }
+      if (target.id == TypeId::INT8) {
+        return EvalFallibleFixedCast<double, int64_t>(
+            src, count, *fmt, out,
+            [](double d) { return scalar_cast::Float8ToInt8(d); });
+      }
+      if (target.id == TypeId::NUMERIC) {
+        return EvalFallibleFixedCast<double, Int128>(
+            src, count, *fmt, out, [target](double d) {
+              return scalar_cast::Float8ToNumericRaw(d, target);
+            });
+      }
+      break;
+
+    case TypeId::NUMERIC: {
+      const uint8_t src_scale = src_type.scale;
+      if (target.id == TypeId::NUMERIC) {
+        return EvalFallibleFixedCast<Int128, Int128>(
+            src, count, *fmt, out, [src_scale, target](Int128 raw) {
+              return scalar_cast::RescaleNumericRaw(raw, src_scale, target);
+            });
+      }
+      if (target.id == TypeId::INT4) {
+        return EvalFallibleFixedCast<Int128, int32_t>(
+            src, count, *fmt, out, [src_scale](Int128 raw) {
+              return scalar_cast::NumericToInt4(raw, src_scale);
+            });
+      }
+      if (target.id == TypeId::INT8) {
+        return EvalFallibleFixedCast<Int128, int64_t>(
+            src, count, *fmt, out, [src_scale](Int128 raw) {
+              return scalar_cast::NumericToInt8(raw, src_scale);
+            });
+      }
+      if (target.id == TypeId::FLOAT8) {
+        return EvalFallibleFixedCast<Int128, double>(
+            src, count, *fmt, out, [src_scale](Int128 raw) {
+              return scalar_cast::NumericToFloat8(raw, src_scale);
+            });
+      }
+      break;
+    }
+
+    case TypeId::DATE:
+      if (target.id == TypeId::TIMESTAMP) {
+        return EvalFallibleFixedCast<int32_t, int64_t>(
+            src, count, *fmt, out, [](int32_t d) -> Result<int64_t> {
+              int64_t usecs = 0;
+              if (__builtin_mul_overflow(static_cast<int64_t>(d), kUsecsPerDay,
+                                         &usecs)) {
+                return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                     "timestamp out of range");
+              }
+              return usecs;
+            });
+      }
+      if (target.id == TypeId::TIMESTAMPTZ) {
+        const TimeZoneSpec* tz = CurrentTimeZone();
+        return EvalFallibleFixedCast<int32_t, int64_t>(
+            src, count, *fmt, out, [tz](int32_t d) -> Result<int64_t> {
+              int64_t local_usecs = 0;
+              if (__builtin_mul_overflow(static_cast<int64_t>(d), kUsecsPerDay,
+                                         &local_usecs)) {
+                return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                     "timestamp out of range");
+              }
+              return tz->LocalToUtc(local_usecs);
+            });
+      }
+      break;
+
+    case TypeId::TIMESTAMP:
+      if (target.id == TypeId::DATE) {
+        return EvalFallibleFixedCast<int64_t, int32_t>(
+            src, count, *fmt, out, [](int64_t ts) -> Result<int32_t> {
+              const auto [pg_days, rem_usecs] =
+                  datetime_utils::FloorDivTimestamp(ts);
+              (void)rem_usecs;
+              if (pg_days < std::numeric_limits<int32_t>::min() ||
+                  pg_days > std::numeric_limits<int32_t>::max()) {
+                return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                                     "date out of range");
+              }
+              return static_cast<int32_t>(pg_days);
+            });
+      }
+      if (target.id == TypeId::TIMESTAMPTZ) {
+        const TimeZoneSpec* tz = CurrentTimeZone();
+        return EvalInfallibleFixedCast<int64_t, int64_t>(
+            src, count, *fmt, out,
+            [tz](int64_t ts) noexcept { return tz->LocalToUtc(ts); });
+      }
+      break;
+
+    case TypeId::TIMESTAMPTZ: {
+      const TimeZoneSpec* tz = CurrentTimeZone();
+      if (target.id == TypeId::TIMESTAMP) {
+        return EvalInfallibleFixedCast<int64_t, int64_t>(
+            src, count, *fmt, out, [tz](int64_t utc_ts) noexcept {
+              return tz->UtcToLocal(utc_ts).local_pg_usecs;
+            });
+      }
+      if (target.id == TypeId::DATE) {
+        return EvalFallibleFixedCast<int64_t, int32_t>(
+            src, count, *fmt, out, [tz](int64_t utc_ts) -> Result<int32_t> {
+              const LocalTimeInfo local = tz->UtcToLocal(utc_ts);
+              const auto [pg_days, rem_usecs] =
+                  datetime_utils::FloorDivTimestamp(local.local_pg_usecs);
+              (void)rem_usecs;
+              if (pg_days < std::numeric_limits<int32_t>::min() ||
+                  pg_days > std::numeric_limits<int32_t>::max()) {
+                return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
+                                     "date out of range");
+              }
+              return static_cast<int32_t>(pg_days);
+            });
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  // Cold / composite / unsupported casts delegate to `Value::CastTo` for exact
+  // error SQLSTATEs and nested `ARRAY`/`STRUCT`/`JSONB` conversion rules.
+  return EvalCastFallbackRowLoop(src, target, count, out);
+}
+
+}  // namespace rocksql::expr_detail

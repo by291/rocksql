@@ -238,4 +238,17 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
                                   const ExecContext* ctx,
                                   const Vector* pre_eval_test_vec = nullptr);
 
+// -----------------------------------------------------------------------------
+// Vectorized Unboxed `CAST` Engine (`src/execution/expr/vector_cast.cpp`)
+// -----------------------------------------------------------------------------
+
+// Evaluates `CAST(src AS target)` across `count` rows without per-row `Value`
+// boxing for all hot scalar type pairs (numeric widenings/narrowings, `NUMERIC`
+// rescaling/rounding, timezone-hoisted temporal casts, scalar `-> TEXT`, and
+// `TEXT ->` scalar parsing), normalizing unparameterized `NUMERIC(0, 0)` to
+// `NUMERIC(18, 6)` and delegating cold/composite casts to `Value::CastTo`.
+[[nodiscard]] Status EvalCastVectorized(const Vector& src, LogicalType target,
+                                        size_t count, UnifiedVectorFormat* fmt,
+                                        Vector* out);
+
 }  // namespace rocksql::expr_detail
