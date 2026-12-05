@@ -1484,4 +1484,575 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
   }
 }
 
+// =============================================================================
+// Fused Direct-to-`SelectionVector` Predicate Kernels (Phase 5.2b Task 4)
+// =============================================================================
+
+namespace kernel_detail {
+
+inline void FillAllRows(size_t count, SelectionVector* sel) {
+  sel->resize(count);
+  uint32_t* __restrict dst = sel->indices.data();
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = static_cast<uint32_t>(i);
+  }
+}
+
+// Evaluates a strict comparison predicate `cmp(lhs, rhs)` directly into `sel`,
+// appending logical row indices `i in [0, count)` where both operands are valid
+// and `cmp` returns true (zero intermediate BOOLEAN vector allocation).
+template <typename T, typename CmpFn>
+void SelectCompareLoop(const Vector& left_vec, const Vector& right_vec,
+                       size_t count, const UnifiedVectorFormat& l_fmt,
+                       const UnifiedVectorFormat& r_fmt, SelectionVector* sel,
+                       CmpFn&& cmp) {
+  sel->clear();
+  sel->indices.reserve(count);
+  const T* __restrict l = l_fmt.GetData<T>();
+  const T* __restrict r = r_fmt.GetData<T>();
+
+  if (l_fmt.all_valid && r_fmt.all_valid) {
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(l[i], r[i])) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_flat && r_const) {
+      const T rv = r[0];
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(l[i], rv)) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_const && r_flat) {
+      const T lv = l[0];
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(lv, r[i])) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+
+    const uint32_t* l_sel = l_fmt.sel;
+    const uint32_t* r_sel = r_fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      if (cmp(l[l_sel[i]], r[r_sel[i]])) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return;
+  }
+
+  const uint32_t* l_sel = l_fmt.sel;
+  const uint32_t* r_sel = r_fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = l_sel[i];
+    const uint32_t ri = r_sel[i];
+    if (!l_fmt.IsValid(li) || !r_fmt.IsValid(ri)) {
+      continue;
+    }
+    if (cmp(l[li], r[ri])) {
+      sel->indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+}
+
+template <typename T>
+Status DispatchOrderedSelect(BinaryOp op, const Vector& left_vec,
+                             const Vector& right_vec, size_t count,
+                             const UnifiedVectorFormat& l_fmt,
+                             const UnifiedVectorFormat& r_fmt,
+                             SelectionVector* sel) {
+  switch (op) {
+    case BinaryOp::EQ:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a == b; });
+      return Status::Ok();
+    case BinaryOp::NEQ:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a != b; });
+      return Status::Ok();
+    case BinaryOp::LT:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a < b; });
+      return Status::Ok();
+    case BinaryOp::LTE:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a <= b; });
+      return Status::Ok();
+    case BinaryOp::GT:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a > b; });
+      return Status::Ok();
+    case BinaryOp::GTE:
+      SelectCompareLoop<T>(left_vec, right_vec, count, l_fmt, r_fmt, sel,
+                           [](const T& a, const T& b) noexcept { return a >= b; });
+      return Status::Ok();
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DispatchOrderedSelect: non-comparison op");
+  }
+}
+
+// `FLOAT8` fused selection preserving PostgreSQL total ordering (`-Inf < finite
+// < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`) via an auto-vectorized NaN scan.
+inline Status SelectFloat8Compare(BinaryOp op, const Vector& left_vec,
+                                  const Vector& right_vec, size_t count,
+                                  const UnifiedVectorFormat& l_fmt,
+                                  const UnifiedVectorFormat& r_fmt,
+                                  SelectionVector* sel) {
+  if (l_fmt.all_valid && r_fmt.all_valid) {
+    const double* __restrict l = l_fmt.GetData<double>();
+    const double* __restrict r = r_fmt.GetData<double>();
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    uint8_t has_nan = 0;
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        has_nan |= static_cast<uint8_t>((l[i] != l[i]) | (r[i] != r[i]));
+      }
+    } else if (l_flat && r_const) {
+      has_nan = static_cast<uint8_t>(std::isnan(r[0]));
+      if (has_nan == 0) {
+        for (size_t i = 0; i < count; ++i) {
+          has_nan |= static_cast<uint8_t>(l[i] != l[i]);
+        }
+      }
+    } else if (l_const && r_flat) {
+      has_nan = static_cast<uint8_t>(std::isnan(l[0]));
+      if (has_nan == 0) {
+        for (size_t i = 0; i < count; ++i) {
+          has_nan |= static_cast<uint8_t>(r[i] != r[i]);
+        }
+      }
+    } else {
+      const uint32_t* l_sel = l_fmt.sel;
+      const uint32_t* r_sel = r_fmt.sel;
+      for (size_t i = 0; i < count; ++i) {
+        const double lv = l[l_sel[i]];
+        const double rv = r[r_sel[i]];
+        has_nan |= static_cast<uint8_t>((lv != lv) | (rv != rv));
+      }
+    }
+
+    if (has_nan == 0) {
+      return DispatchOrderedSelect<double>(op, left_vec, right_vec, count,
+                                           l_fmt, r_fmt, sel);
+    }
+  }
+
+  SelectCompareLoop<double>(
+      left_vec, right_vec, count, l_fmt, r_fmt, sel,
+      [op](double a, double b) noexcept { return ApplyFloat8Comparison(op, a, b); });
+  return Status::Ok();
+}
+
+template <typename T, typename EqFn>
+void SelectDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
+                             const Vector& right_vec, size_t count,
+                             const UnifiedVectorFormat& l_fmt,
+                             const UnifiedVectorFormat& r_fmt,
+                             SelectionVector* sel, EqFn&& eq) {
+  sel->clear();
+  sel->indices.reserve(count);
+  const T* __restrict l = l_fmt.GetData<T>();
+  const T* __restrict r = r_fmt.GetData<T>();
+
+  if (l_fmt.all_valid && r_fmt.all_valid) {
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        const bool is_distinct = !eq(l[i], r[i]);
+        if (want_distinct ? is_distinct : !is_distinct) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_flat && r_const) {
+      const T rv = r[0];
+      for (size_t i = 0; i < count; ++i) {
+        const bool is_distinct = !eq(l[i], rv);
+        if (want_distinct ? is_distinct : !is_distinct) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_const && r_flat) {
+      const T lv = l[0];
+      for (size_t i = 0; i < count; ++i) {
+        const bool is_distinct = !eq(lv, r[i]);
+        if (want_distinct ? is_distinct : !is_distinct) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+
+    const uint32_t* l_sel = l_fmt.sel;
+    const uint32_t* r_sel = r_fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      const bool is_distinct = !eq(l[l_sel[i]], r[r_sel[i]]);
+      if (want_distinct ? is_distinct : !is_distinct) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return;
+  }
+
+  const uint32_t* l_sel = l_fmt.sel;
+  const uint32_t* r_sel = r_fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = l_sel[i];
+    const uint32_t ri = r_sel[i];
+    const bool lv = l_fmt.IsValid(li);
+    const bool rv = r_fmt.IsValid(ri);
+    bool match = false;
+    if (!lv && !rv) {
+      match = !want_distinct;
+    } else if (lv != rv) {
+      match = want_distinct;
+    } else {
+      const bool is_distinct = !eq(l[li], r[ri]);
+      match = want_distinct ? is_distinct : !is_distinct;
+    }
+    if (match) {
+      sel->indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+}
+
+}  // namespace kernel_detail
+
+// Returns true if `tid` is supported by the fused comparison / distinct
+// selection kernels (excluding `SQL_NULL`, handled separately).
+[[nodiscard]] constexpr bool IsFusedSelectCoreScalarType(TypeId tid) noexcept {
+  switch (tid) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::BOOLEAN:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::UUID:
+    case TypeId::INTERVAL:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Evaluates a strict scalar comparison directly into `sel`, bypassing boolean
+// `Vector` materialization. Sets `*handled = false` for cold/composite types.
+[[nodiscard]] inline Status TrySelectBinaryVectorized(
+    BinaryOp op, const Vector& left_vec, const Vector& right_vec, size_t count,
+    UnifiedVectorFormat* left_fmt, UnifiedVectorFormat* right_fmt,
+    SelectionVector* sel, bool* handled) {
+  *handled = false;
+  sel->clear();
+
+  if (!IsComparisonOp(op)) {
+    return Status::Ok();
+  }
+
+  // Upfront `TypeId::SQL_NULL` and `CONSTANT`-NULL short-circuit: 0 matches.
+  if (count == 0 || left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    *handled = true;
+    return Status::Ok();
+  }
+
+  const TypeId l_tid = left_vec.type().id;
+  const TypeId r_tid = right_vec.type().id;
+  if (l_tid != r_tid) {
+    return Status::Ok();
+  }
+
+  switch (l_tid) {
+    case TypeId::INT4:
+    case TypeId::DATE:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      return kernel_detail::DispatchOrderedSelect<int32_t>(
+          op, left_vec, right_vec, count, *left_fmt, *right_fmt, sel);
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      return kernel_detail::DispatchOrderedSelect<int64_t>(
+          op, left_vec, right_vec, count, *left_fmt, *right_fmt, sel);
+
+    case TypeId::FLOAT8:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      return kernel_detail::SelectFloat8Compare(
+          op, left_vec, right_vec, count, *left_fmt, *right_fmt, sel);
+
+    case TypeId::NUMERIC:
+      *handled = true;
+      return SelectNumericComparisonBatch(op, left_vec, right_vec, count,
+                                          left_fmt, right_fmt, sel);
+
+    case TypeId::BOOLEAN:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectCompareLoop<uint8_t>(
+          left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [op](uint8_t a, uint8_t b) noexcept {
+            return ApplyComparison(op, a != 0, b != 0);
+          });
+      return Status::Ok();
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      return kernel_detail::DispatchOrderedSelect<std::string_view>(
+          op, left_vec, right_vec, count, *left_fmt, *right_fmt, sel);
+
+    case TypeId::UUID:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectCompareLoop<PgUuid>(
+          left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [op](const PgUuid& a, const PgUuid& b) noexcept {
+            return ApplyComparison(op, ComparePgUuid(a, b), 0);
+          });
+      return Status::Ok();
+
+    case TypeId::INTERVAL:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectCompareLoop<PgInterval>(
+          left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [op](const PgInterval& a, const PgInterval& b) noexcept {
+            return ApplyComparison(op, ComparePgInterval(a, b), 0);
+          });
+      return Status::Ok();
+
+    default:
+      return Status::Ok();
+  }
+}
+
+// Evaluates `IS [NOT] DISTINCT FROM` directly into `sel`, handling `SQL_NULL`
+// operands upfront and enforcing `NUMERIC(p, s)` equality with NULL-before-error.
+[[nodiscard]] inline Status TrySelectDistinctVectorized(
+    bool want_distinct, const Vector& left_vec, const Vector& right_vec,
+    size_t count, UnifiedVectorFormat* left_fmt, UnifiedVectorFormat* right_fmt,
+    SelectionVector* sel, bool* handled) {
+  *handled = false;
+  sel->clear();
+
+  if (count == 0) {
+    *handled = true;
+    return Status::Ok();
+  }
+
+  const TypeId l_tid = left_vec.type().id;
+  const TypeId r_tid = right_vec.type().id;
+
+  // Upfront `TypeId::SQL_NULL` handling before `l_tid != r_tid`.
+  if (l_tid == TypeId::SQL_NULL && r_tid == TypeId::SQL_NULL) {
+    *handled = true;
+    if (!want_distinct) {
+      kernel_detail::FillAllRows(count, sel);
+    }
+    return Status::Ok();
+  }
+
+  if (l_tid == TypeId::SQL_NULL || r_tid == TypeId::SQL_NULL) {
+    *handled = true;
+    const Vector& other = (l_tid == TypeId::SQL_NULL) ? right_vec : left_vec;
+    UnifiedVectorFormat* other_fmt =
+        (l_tid == TypeId::SQL_NULL) ? right_fmt : left_fmt;
+
+    if (other.vector_type() == VectorType::CONSTANT) {
+      const bool other_null = other.IsNull(0);
+      if (other_null ? !want_distinct : want_distinct) {
+        kernel_detail::FillAllRows(count, sel);
+      }
+      return Status::Ok();
+    }
+
+    other.ToUnifiedFormat(count, other_fmt);
+    if (other_fmt->all_valid) {
+      if (want_distinct) {
+        kernel_detail::FillAllRows(count, sel);
+      }
+      return Status::Ok();
+    }
+
+    sel->indices.reserve(count);
+    const uint32_t* o_sel = other_fmt->sel;
+    for (size_t i = 0; i < count; ++i) {
+      const bool other_null = !other_fmt->IsValid(o_sel[i]);
+      if (other_null ? !want_distinct : want_distinct) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return Status::Ok();
+  }
+
+  if (l_tid != r_tid) {
+    return Status::Ok();
+  }
+
+  if (l_tid == TypeId::NUMERIC) {
+    const LogicalType l_norm =
+        kernel_detail::NormalizeNumericTypeLocal(left_vec.type());
+    const LogicalType r_norm =
+        kernel_detail::NormalizeNumericTypeLocal(right_vec.type());
+
+    *handled = true;
+    left_vec.ToUnifiedFormat(count, left_fmt);
+    right_vec.ToUnifiedFormat(count, right_fmt);
+
+    if (l_norm != r_norm) {
+      if (left_fmt->all_valid && right_fmt->all_valid) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+      }
+
+      sel->indices.reserve(count);
+      const uint32_t* l_sel = left_fmt->sel;
+      const uint32_t* r_sel = right_fmt->sel;
+      for (size_t i = 0; i < count; ++i) {
+        const bool lv = left_fmt->IsValid(l_sel[i]);
+        const bool rv = right_fmt->IsValid(r_sel[i]);
+        if (lv && rv) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+        }
+        if ((lv != rv) ? want_distinct : !want_distinct) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return Status::Ok();
+    }
+
+    kernel_detail::SelectDistinctTypedLoop<Int128>(
+        want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+        [](Int128 a, Int128 b) noexcept { return a == b; });
+    return Status::Ok();
+  }
+
+  switch (l_tid) {
+    case TypeId::INT4:
+    case TypeId::DATE:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<int32_t>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](int32_t a, int32_t b) noexcept { return a == b; });
+      return Status::Ok();
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<int64_t>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](int64_t a, int64_t b) noexcept { return a == b; });
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<double>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](double a, double b) noexcept {
+            return CompareFloat8Pg(a, b) == 0;
+          });
+      return Status::Ok();
+
+    case TypeId::BOOLEAN:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<uint8_t>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](uint8_t a, uint8_t b) noexcept { return (a != 0) == (b != 0); });
+      return Status::Ok();
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<std::string_view>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](std::string_view a, std::string_view b) noexcept {
+            return a == b;
+          });
+      return Status::Ok();
+
+    case TypeId::UUID:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<PgUuid>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](const PgUuid& a, const PgUuid& b) noexcept {
+            return ComparePgUuid(a, b) == 0;
+          });
+      return Status::Ok();
+
+    case TypeId::INTERVAL:
+      *handled = true;
+      left_vec.ToUnifiedFormat(count, left_fmt);
+      right_vec.ToUnifiedFormat(count, right_fmt);
+      kernel_detail::SelectDistinctTypedLoop<PgInterval>(
+          want_distinct, left_vec, right_vec, count, *left_fmt, *right_fmt, sel,
+          [](const PgInterval& a, const PgInterval& b) noexcept {
+            return ComparePgInterval(a, b) == 0;
+          });
+      return Status::Ok();
+
+    default:
+      return Status::Ok();
+  }
+}
+
 }  // namespace rocksql::expr_detail

@@ -2346,6 +2346,188 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
                        "ExpressionExecutor: unknown BoundExprKind");
 }
 
+// Fills `sel` with contiguous indices `[0, count)`.
+inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
+  sel->resize(count);
+  uint32_t* __restrict dst = sel->indices.data();
+  for (size_t i = 0; i < count; ++i) {
+    dst[i] = static_cast<uint32_t>(i);
+  }
+}
+
+// Checks BEFORE evaluating children whether a `BoundBinaryExpr` is eligible for
+// fused direct-to-`SelectionVector` evaluation so cold binary predicates
+// (`JSONB @>`, `ARRAY @>`, `STRUCT` cmp, etc.) never evaluate children twice.
+[[nodiscard]] bool CanFuseSelectBinary(const BoundBinaryExpr& bin) noexcept {
+  if (bin.left == nullptr || bin.right == nullptr) {
+    return false;
+  }
+
+  const TypeId l_tid = bin.left->return_type.id;
+  const TypeId r_tid = bin.right->return_type.id;
+
+  if (bin.op == BinaryOp::LIKE || bin.op == BinaryOp::ILIKE ||
+      IsRegexBinaryOp(bin.op)) {
+    return (l_tid == TypeId::TEXT || l_tid == TypeId::SQL_NULL) &&
+           (r_tid == TypeId::TEXT || r_tid == TypeId::SQL_NULL);
+  }
+
+  if (expr_detail::IsComparisonOp(bin.op) ||
+      expr_detail::IsDistinctOp(bin.op)) {
+    const bool l_ok = (l_tid == TypeId::SQL_NULL) ||
+                      expr_detail::IsFusedSelectCoreScalarType(l_tid);
+    const bool r_ok = (r_tid == TypeId::SQL_NULL) ||
+                      expr_detail::IsFusedSelectCoreScalarType(r_tid);
+    return l_ok && r_ok &&
+           (l_tid == r_tid || l_tid == TypeId::SQL_NULL ||
+            r_tid == TypeId::SQL_NULL);
+  }
+
+  return false;
+}
+
+// Evaluates `TEXT LIKE/ILIKE TEXT` directly into `sel`, reusing
+// `ExpressionState`'s 1-slot `CompiledLikePattern` cache.
+Result<size_t> SelectTextLikeBinary(BinaryOp op, const Vector& left_vec,
+                                    const Vector& right_vec, size_t count,
+                                    ExpressionState* state,
+                                    SelectionVector* sel) {
+  sel->clear();
+  if (count == 0 || left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    return size_t{0};
+  }
+
+  const bool icase = (op == BinaryOp::ILIKE);
+  auto ensure_like = [&](std::string_view pat) {
+    if (!state->has_like_cache || state->like_cache_icase != icase ||
+        state->like_cache_pat != pat) {
+      state->compiled_like =
+          text_utils::CompiledLikePattern::Compile(pat, icase);
+      state->like_cache_pat.assign(pat);
+      state->like_cache_icase = icase;
+      state->has_like_cache = true;
+    }
+  };
+
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    ensure_like(right_vec.GetText(0));
+    if (state->compiled_like.Match(left_vec.GetText(0))) {
+      FillAllSelectionRows(count, sel);
+      return count;
+    }
+    return size_t{0};
+  }
+
+  left_vec.ToUnifiedFormat(count, &state->left_fmt);
+  right_vec.ToUnifiedFormat(count, &state->right_fmt);
+  const auto* l_svs = state->left_fmt.GetData<std::string_view>();
+  const auto* r_svs = state->right_fmt.GetData<std::string_view>();
+  const bool rhs_const = (right_vec.vector_type() == VectorType::CONSTANT);
+  bool rhs_ready = false;
+
+  sel->indices.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = state->left_fmt.get_index(i);
+    const uint32_t ri = state->right_fmt.get_index(i);
+    if (!state->left_fmt.IsValid(li) || !state->right_fmt.IsValid(ri)) {
+      continue;
+    }
+
+    if (!rhs_const || !rhs_ready) {
+      ensure_like(r_svs[ri]);
+      rhs_ready = true;
+    }
+    if (state->compiled_like.Match(l_svs[li])) {
+      sel->indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  return sel->size();
+}
+
+// Evaluates `TEXT ~ / !~ / ~* / !~* TEXT` directly into `sel`, reusing
+// `ExpressionState`'s lazy NULL-safe 1-slot `CompiledPosixRegex` (RE2) cache.
+// Invalid patterns return SQLSTATE `2201B` ONLY when a non-NULL pair is
+// evaluated (so `NULL ~ '['` returns 0 rows without error).
+Result<size_t> SelectTextRegexBinary(BinaryOp op, const Vector& left_vec,
+                                     const Vector& right_vec, size_t count,
+                                     ExpressionState* state,
+                                     SelectionVector* sel) {
+  sel->clear();
+  if (count == 0 || left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    return size_t{0};
+  }
+
+  const bool icase =
+      (op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+  const bool negated =
+      (op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+
+  auto ensure_regex = [&](std::string_view pat) -> Status {
+    if (!state->has_regex_cache || state->regex_cache_icase != icase ||
+        state->regex_cache_pat != pat) {
+      auto compiled = text_utils::CompiledPosixRegex::Compile(pat, icase);
+      if (!compiled.ok()) {
+        return compiled.status();
+      }
+      state->compiled_regex = std::move(compiled.value());
+      state->regex_cache_pat.assign(pat);
+      state->regex_cache_icase = icase;
+      state->has_regex_cache = true;
+    }
+    return Status::Ok();
+  };
+
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    if (Status st = ensure_regex(right_vec.GetText(0)); !st.ok()) {
+      return st;
+    }
+    const bool matched = state->compiled_regex.PartialMatch(left_vec.GetText(0));
+    if (negated ? !matched : matched) {
+      FillAllSelectionRows(count, sel);
+      return count;
+    }
+    return size_t{0};
+  }
+
+  left_vec.ToUnifiedFormat(count, &state->left_fmt);
+  right_vec.ToUnifiedFormat(count, &state->right_fmt);
+  const auto* l_svs = state->left_fmt.GetData<std::string_view>();
+  const auto* r_svs = state->right_fmt.GetData<std::string_view>();
+  const bool rhs_const = (right_vec.vector_type() == VectorType::CONSTANT);
+  bool rhs_ready = false;
+
+  sel->indices.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = state->left_fmt.get_index(i);
+    const uint32_t ri = state->right_fmt.get_index(i);
+    if (!state->left_fmt.IsValid(li) || !state->right_fmt.IsValid(ri)) {
+      continue;
+    }
+
+    if (!rhs_const || !rhs_ready) {
+      if (Status st = ensure_regex(r_svs[ri]); !st.ok()) {
+        return st;
+      }
+      rhs_ready = true;
+    }
+    const bool matched = state->compiled_regex.PartialMatch(l_svs[li]);
+    if (negated ? !matched : matched) {
+      sel->indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  return sel->size();
+}
+
 Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
                           const DataChunk& chunk, SelectionVector* sel,
                           const ExecContext* ctx) {
@@ -2367,6 +2549,236 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
     return size_t{0};
   }
 
+  // ---------------------------------------------------------------------------
+  // 1. Fused Conjunctive `AND` Short-Circuit (Zero Intermediate BOOLEAN Vector)
+  // ---------------------------------------------------------------------------
+  // Under SQL 3VL, a top-level conjunction `(p_0 AND p_1 AND ... AND p_{k-1})`
+  // satisfies `WHERE` iff EVERY conjunct evaluates to non-NULL `TRUE`. Both
+  // `FALSE` and `NULL` rows can be dropped immediately after each conjunct,
+  // avoiding wasted evaluation and preserving error short-circuiting such as
+  // `WHERE (c IS NOT NULL AND c <> 0) AND (100 / c > 1)`.
+  if (predicate.kind == BoundExprKind::BOOL) {
+    const auto& bool_expr = static_cast<const BoundBoolExpr&>(predicate);
+    if (bool_expr.op == BoolOp::AND) {
+      if (bool_expr.args.empty()) {
+        FillAllSelectionRows(count, sel);
+        return count;
+      }
+      if (bool_expr.args.size() != state->children.size()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "BoundBoolExpr(AND) state child count mismatch");
+      }
+      if (bool_expr.args[0] == nullptr || state->children[0] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "BoundBoolExpr(AND) missing operand");
+      }
+      if (bool_expr.args.size() == 1) {
+        return SelectNode(*bool_expr.args[0], state->children[0].get(), chunk,
+                          sel, ctx);
+      }
+
+      WorkingChunkClearGuard chunk_guard{state};
+      auto r0 = SelectNode(*bool_expr.args[0], state->children[0].get(), chunk,
+                           sel, ctx);
+      if (!r0.ok() || r0.value() == 0) {
+        return r0;
+      }
+
+      for (size_t arg_idx = 1; arg_idx < bool_expr.args.size(); ++arg_idx) {
+        if (bool_expr.args[arg_idx] == nullptr ||
+            state->children[arg_idx] == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "BoundBoolExpr(AND) missing operand");
+        }
+
+        // All rows survived so far: skip shallow chunk slicing and evaluate
+        // directly against `chunk`.
+        if (sel->size() == count) {
+          auto rk = SelectNode(*bool_expr.args[arg_idx],
+                               state->children[arg_idx].get(), chunk,
+                               &state->match_sel, ctx);
+          if (!rk.ok()) {
+            return rk.status();
+          }
+          sel->indices.swap(state->match_sel.indices);
+          if (sel->empty()) {
+            return size_t{0};
+          }
+          continue;
+        }
+
+        state->working_chunk.Reference(chunk);
+        state->working_chunk.Slice(*sel, sel->size());
+        auto rk = SelectNode(*bool_expr.args[arg_idx],
+                             state->children[arg_idx].get(),
+                             state->working_chunk, &state->match_sel, ctx);
+        // Release shallow slices immediately so upstream buffers are never
+        // pinned across iterations or on error.
+        state->working_chunk.Clear();
+        if (!rk.ok()) {
+          return rk.status();
+        }
+        if (rk.value() == 0) {
+          sel->clear();
+          return size_t{0};
+        }
+
+        // Compose surviving subset indices in-place back to `chunk` coordinates.
+        const size_t m = state->match_sel.size();
+        for (size_t k = 0; k < m; ++k) {
+          sel->indices[k] = sel->indices[state->match_sel.indices[k]];
+        }
+        sel->indices.resize(m);
+      }
+      return sel->size();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Fused `IS [NOT] NULL` (`BoundNullTestExpr`)
+  // ---------------------------------------------------------------------------
+  if (predicate.kind == BoundExprKind::NULL_TEST) {
+    const auto& nt = static_cast<const BoundNullTestExpr&>(predicate);
+    if (nt.arg == nullptr || state->children.empty() ||
+        state->children[0] == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "BoundNullTestExpr missing operand");
+    }
+
+    ChildVecReleaseGuard release_guard{&state->child_vecs};
+    Vector& arg_vec = state->child_vecs[0];
+    Status st = EvaluateNode(*nt.arg, state->children[0].get(), chunk, &arg_vec,
+                             ctx);
+    if (!st.ok()) {
+      return st;
+    }
+
+    const bool want_null = (nt.op == NullTestOp::IS_NULL);
+    if (arg_vec.type().id == TypeId::SQL_NULL) {
+      if (want_null) {
+        FillAllSelectionRows(count, sel);
+        return count;
+      }
+      return size_t{0};
+    }
+
+    if (arg_vec.vector_type() == VectorType::CONSTANT) {
+      const bool is_null = arg_vec.IsNull(0);
+      if (want_null ? is_null : !is_null) {
+        FillAllSelectionRows(count, sel);
+        return count;
+      }
+      return size_t{0};
+    }
+
+    arg_vec.ToUnifiedFormat(count, &state->left_fmt);
+    if (state->left_fmt.all_valid) {
+      if (!want_null) {
+        FillAllSelectionRows(count, sel);
+        return count;
+      }
+      return size_t{0};
+    }
+
+    sel->indices.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const bool is_valid = state->left_fmt.IsValid(state->left_fmt.get_index(i));
+      if (want_null ? !is_valid : is_valid) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return sel->size();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Fused Binary Predicates (Comparisons, `IS [NOT] DISTINCT FROM`,
+  //    `LIKE`/`ILIKE`, and RE2 `REGEX_*`)
+  // ---------------------------------------------------------------------------
+  if (predicate.kind == BoundExprKind::BINARY) {
+    const auto& bin = static_cast<const BoundBinaryExpr&>(predicate);
+    if (CanFuseSelectBinary(bin)) {
+      if (state->children.size() < 2 || state->children[0] == nullptr ||
+          state->children[1] == nullptr) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "BoundBinaryExpr missing operand");
+      }
+
+      ChildVecReleaseGuard release_guard{&state->child_vecs};
+      Vector& left_vec = state->child_vecs[0];
+      Status st = EvaluateNode(*bin.left, state->children[0].get(), chunk,
+                               &left_vec, ctx);
+      if (!st.ok()) {
+        return st;
+      }
+
+      Vector& right_vec = state->child_vecs[1];
+      st = EvaluateNode(*bin.right, state->children[1].get(), chunk, &right_vec,
+                        ctx);
+      if (!st.ok()) {
+        return st;
+      }
+
+      if (bin.op == BinaryOp::LIKE || bin.op == BinaryOp::ILIKE) {
+        return SelectTextLikeBinary(bin.op, left_vec, right_vec, count, state,
+                                    sel);
+      }
+
+      if (IsRegexBinaryOp(bin.op)) {
+        return SelectTextRegexBinary(bin.op, left_vec, right_vec, count, state,
+                                     sel);
+      }
+
+      if (expr_detail::IsDistinctOp(bin.op)) {
+        const bool want_distinct = (bin.op == BinaryOp::IS_DISTINCT_FROM);
+        bool handled = false;
+        st = expr_detail::TrySelectDistinctVectorized(
+            want_distinct, left_vec, right_vec, count, &state->left_fmt,
+            &state->right_fmt, sel, &handled);
+        if (!st.ok()) {
+          return st;
+        }
+        if (handled) {
+          return sel->size();
+        }
+      } else {
+        // Constant+Constant fast path for scalar comparisons.
+        if (left_vec.vector_type() == VectorType::CONSTANT &&
+            right_vec.vector_type() == VectorType::CONSTANT) {
+          if (left_vec.type().id == TypeId::SQL_NULL ||
+              right_vec.type().id == TypeId::SQL_NULL || left_vec.IsNull(0) ||
+              right_vec.IsNull(0)) {
+            return size_t{0};
+          }
+          Vector& tmp = GetConstScratch(state, LogicalType{TypeId::BOOLEAN});
+          st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0);
+          if (!st.ok()) {
+            return st;
+          }
+          if (!tmp.IsNull(0) && tmp.GetBool(0)) {
+            FillAllSelectionRows(count, sel);
+            return count;
+          }
+          return size_t{0};
+        }
+
+        bool handled = false;
+        st = expr_detail::TrySelectBinaryVectorized(
+            bin.op, left_vec, right_vec, count, &state->left_fmt,
+            &state->right_fmt, sel, &handled);
+        if (!st.ok()) {
+          return st;
+        }
+        if (handled) {
+          return sel->size();
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. General Fallback (`OR`, `NOT`, `CASE`, `COALESCE`, `SCALAR_FUNC`,
+  //    `SUBQUERY`, `COLUMN_REF`, `CONSTANT`, `PARAM`, `CAST`, cold `BINARY`)
+  // ---------------------------------------------------------------------------
   if (!state->select_pred_vec.has_value()) {
     state->select_pred_vec.emplace(LogicalType{TypeId::BOOLEAN},
                                    std::max(count, kStandardVectorSize));
@@ -2398,10 +2810,7 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
     if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
       return size_t{0};
     }
-    sel->resize(count);
-    for (size_t i = 0; i < count; ++i) {
-      sel->indices[i] = static_cast<uint32_t>(i);
-    }
+    FillAllSelectionRows(count, sel);
     return count;
   }
 

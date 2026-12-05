@@ -1181,5 +1181,389 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   }
 }
 
+// =============================================================================
+// Task 4: Fused Predicate-to-`SelectionVector` & Conjunctive `AND` Short-Circuit
+// =============================================================================
+
+namespace {
+
+// Asserts that stateful `ExpressionExecutor::Select()` produces identical row
+// indices to materializing `ExpressionExecutor::Evaluate()` AND leaves zero
+// upstream `VectorBuffer` references pinned (`HasSharedBuffer() == false`).
+void ExpectSelectParityAndNoPinning(const BoundExpr& pred,
+                                    const DataChunk& chunk,
+                                    const ExecContext* ctx = nullptr) {
+  ExpressionExecutor sel_exec(pred, ctx);
+  SelectionVector sel;
+  auto sel_res = sel_exec.Select(chunk, &sel);
+  ASSERT_TRUE(sel_res.ok()) << sel_res.status().message();
+  ASSERT_EQ(sel_res.value(), sel.size());
+
+  // Critical Invariant C1: zero upstream buffer pinning after fused Select!
+  for (size_t c = 0; c < chunk.column_count(); ++c) {
+    EXPECT_FALSE(chunk.data(c).HasSharedBuffer())
+        << "Upstream column " << c << " pinned after Select()";
+  }
+
+  // Reference: materialize BOOLEAN via Evaluate() and collect non-NULL TRUEs.
+  ExpressionExecutor eval_exec(pred, ctx);
+  Vector bool_out(LogicalType{TypeId::BOOLEAN}, chunk.size());
+  ASSERT_TRUE(eval_exec.EvaluateExpression(0, chunk, &bool_out).ok());
+
+  std::vector<uint32_t> expected;
+  for (size_t i = 0; i < chunk.size(); ++i) {
+    if (!bool_out.IsNull(i) && bool_out.GetBool(i)) {
+      expected.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  EXPECT_EQ(sel.indices, expected);
+}
+
+}  // namespace
+
+TEST(Phase52bTest,
+     FusedSelectComparisonsNullTestLikeRe2AndShortCircuitNoPinning) {
+  // ---------------------------------------------------------------------------
+  // 1. Direct `TrySelectBinaryVectorized` & `TrySelectDistinctVectorized` smoke
+  // ---------------------------------------------------------------------------
+  {
+    UnifiedVectorFormat l_fmt;
+    UnifiedVectorFormat r_fmt;
+    SelectionVector sel;
+    bool handled = false;
+
+    Vector vl = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(1), Value::MakeInt4(5), Value::Null(TypeId::INT4),
+         Value::MakeInt4(10)});
+    Vector vr(LogicalType{TypeId::INT4}, 4);
+    vr.SetConstant(Value::MakeInt4(5));
+
+    ASSERT_TRUE(expr_detail::TrySelectBinaryVectorized(
+                    BinaryOp::GTE, vl, vr, 4, &l_fmt, &r_fmt, &sel, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{1, 3}));
+
+    ASSERT_TRUE(expr_detail::TrySelectDistinctVectorized(
+                    /*want_distinct=*/true, vl, vr, 4, &l_fmt, &r_fmt, &sel,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0, 2, 3}));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Full parity across all fused scalar comparisons, FLOAT8 NaN/±Inf/-0.0,
+  //    IS [NOT] DISTINCT FROM (with FLAT SQL_NULL), IS [NOT] NULL, LIKE/ILIKE,
+  //    RE2 regex (with NULL ~ '[' safety & dynamic $1 rebinding), and cold
+  //    JSONB @> / OR fallback
+  // ---------------------------------------------------------------------------
+  const double kNan = std::numeric_limits<double>::quiet_NaN();
+  const double kInf = std::numeric_limits<double>::infinity();
+  const LogicalType kNumType = LogicalType::Numeric(10, 2);
+
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::INT4},      // 0: a
+      LogicalType{TypeId::INT4},      // 1: b
+      LogicalType{TypeId::INT4},      // 2: c (has 0 and NULL for div guard)
+      LogicalType{TypeId::FLOAT8},    // 3: f (NaN, -0.0, +Inf, -Inf, NULL)
+      LogicalType{TypeId::TEXT},      // 4: s
+      kNumType,                       // 5: num
+      LogicalType{TypeId::JSONB},     // 6: jb (cold binary predicate fallback)
+      LogicalType{TypeId::DATE},      // 7: d
+      LogicalType{TypeId::TIMESTAMP}, // 8: ts
+      LogicalType{TypeId::UUID},      // 9: u
+      LogicalType{TypeId::INTERVAL},  // 10: iv
+      LogicalType{TypeId::BOOLEAN}    // 11: flag
+  };
+
+  DataChunk chunk;
+  chunk.Initialize(schema, 6);
+  chunk.SetCardinality(6);
+
+  // Row 0: a=10, b=20, c=5,    f=1.0,  s="Alpha_1", num=10.50
+  // Row 1: a=-1, b=20, c=0,    f=-0.0, s="beta_2",  num=20.00
+  // Row 2: a=10, b=50, c=0,    f=kInf, s="ALPHA_3", num=NULL
+  // Row 3: a=10, b=5,  c=NULL, f=kNan, s=NULL,      num=10.50
+  // Row 4: a=5,  b=15, c=25,   f=-kInf,s="gamma",   num=-5.00
+  // Row 5: a=NULL,b=5, c=0,    f=NULL, s="alpha",   num=10.50
+  chunk.data(0).SetInt4(0, 10);
+  chunk.data(0).SetInt4(1, -1);
+  chunk.data(0).SetInt4(2, 10);
+  chunk.data(0).SetInt4(3, 10);
+  chunk.data(0).SetInt4(4, 5);
+  chunk.data(0).SetNull(5);
+
+  chunk.data(1).SetInt4(0, 20);
+  chunk.data(1).SetInt4(1, 20);
+  chunk.data(1).SetInt4(2, 50);
+  chunk.data(1).SetInt4(3, 5);
+  chunk.data(1).SetInt4(4, 15);
+  chunk.data(1).SetInt4(5, 5);
+
+  chunk.data(2).SetInt4(0, 5);
+  chunk.data(2).SetInt4(1, 0);
+  chunk.data(2).SetInt4(2, 0);
+  chunk.data(2).SetNull(3);
+  chunk.data(2).SetInt4(4, 25);
+  chunk.data(2).SetInt4(5, 0);
+
+  chunk.data(3).SetFloat8(0, 1.0);
+  chunk.data(3).SetFloat8(1, -0.0);
+  chunk.data(3).SetFloat8(2, kInf);
+  chunk.data(3).SetFloat8(3, kNan);
+  chunk.data(3).SetFloat8(4, -kInf);
+  chunk.data(3).SetNull(5);
+
+  chunk.data(4).SetText(0, "Alpha_1");
+  chunk.data(4).SetText(1, "beta_2");
+  chunk.data(4).SetText(2, "ALPHA_3");
+  chunk.data(4).SetNull(3);
+  chunk.data(4).SetText(4, "gamma");
+  chunk.data(4).SetText(5, "alpha");
+
+  chunk.data(5).SetNumeric(0, 1050);
+  chunk.data(5).SetNumeric(1, 2000);
+  chunk.data(5).SetNull(2);
+  chunk.data(5).SetNumeric(3, 1050);
+  chunk.data(5).SetNumeric(4, -500);
+  chunk.data(5).SetNumeric(5, 1050);
+
+  for (size_t i = 0; i < 6; ++i) {
+    chunk.data(6).SetJsonb(i, (i % 2 == 0) ? R"({"k":1})" : R"({"k":2})");
+    chunk.data(7).SetDate(i, static_cast<int32_t>(100 + i));
+    chunk.data(8).SetTimestamp(i, static_cast<int64_t>(i) * 1000LL);
+    PgUuid u{};
+    u.bytes[15] = static_cast<uint8_t>(i);
+    chunk.data(9).SetUuid(i, u);
+    chunk.data(10).SetInterval(i, PgInterval{0, static_cast<int32_t>(i), 0});
+    chunk.data(11).SetBool(i, i % 2 == 0);
+  }
+
+  // Comparisons across types & all 6 comparison ops.
+  for (BinaryOp op : {BinaryOp::EQ, BinaryOp::NEQ, BinaryOp::LT, BinaryOp::LTE,
+                      BinaryOp::GT, BinaryOp::GTE}) {
+    auto cmp_i4 = std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "a"),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)));
+    ExpectSelectParityAndNoPinning(*cmp_i4, chunk);
+
+    auto cmp_f8_zero = std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+                                             "f"),
+        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(0.0)));
+    ExpectSelectParityAndNoPinning(*cmp_f8_zero, chunk);
+
+    auto cmp_f8_nan = std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+                                             "f"),
+        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(kNan)));
+    ExpectSelectParityAndNoPinning(*cmp_f8_nan, chunk);
+
+    auto cmp_num = std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(5, kNumType, "num"),
+        std::make_unique<BoundConstantExpr>(Value::MakeNumeric(1050, 10, 2)));
+    ExpectSelectParityAndNoPinning(*cmp_num, chunk);
+  }
+
+  // DATE, TIMESTAMP, UUID, INTERVAL, BOOLEAN, TEXT comparisons.
+  {
+    auto cmp_date = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(7, LogicalType{TypeId::DATE}, "d"),
+        std::make_unique<BoundConstantExpr>(Value::MakeDate(103)));
+    ExpectSelectParityAndNoPinning(*cmp_date, chunk);
+
+    auto cmp_ts = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(8, LogicalType{TypeId::TIMESTAMP},
+                                             "ts"),
+        std::make_unique<BoundConstantExpr>(Value::MakeTimestamp(3000)));
+    ExpectSelectParityAndNoPinning(*cmp_ts, chunk);
+
+    PgUuid u2{};
+    u2.bytes[15] = 2;
+    auto cmp_uuid = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(9, LogicalType{TypeId::UUID}, "u"),
+        std::make_unique<BoundConstantExpr>(Value::MakeUuid(u2)));
+    ExpectSelectParityAndNoPinning(*cmp_uuid, chunk);
+
+    auto cmp_iv = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(10, LogicalType{TypeId::INTERVAL},
+                                             "iv"),
+        std::make_unique<BoundConstantExpr>(
+            Value::MakeInterval(PgInterval{0, 2, 0})));
+    ExpectSelectParityAndNoPinning(*cmp_iv, chunk);
+
+    auto cmp_bool = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(11, LogicalType{TypeId::BOOLEAN},
+                                             "flag"),
+        std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+    ExpectSelectParityAndNoPinning(*cmp_bool, chunk);
+  }
+
+  // IS [NOT] DISTINCT FROM (including FLAT SQL_NULL) & IS [NOT] NULL.
+  {
+    auto dist_sql_null = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::IS_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
+        MakeFlatSqlNullCaseExpr(),
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                             "a"));
+    ExpectSelectParityAndNoPinning(*dist_sql_null, chunk);
+
+    auto not_dist_f8 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::IS_NOT_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+                                             "f"),
+        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(kNan)));
+    ExpectSelectParityAndNoPinning(*not_dist_f8, chunk);
+
+    auto is_null = std::make_unique<BoundNullTestExpr>(
+        NullTestOp::IS_NULL,
+        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                             "c"));
+    ExpectSelectParityAndNoPinning(*is_null, chunk);
+
+    auto is_not_null = std::make_unique<BoundNullTestExpr>(
+        NullTestOp::IS_NOT_NULL,
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                             "b"));
+    ExpectSelectParityAndNoPinning(*is_not_null, chunk);
+  }
+
+  // LIKE / ILIKE and RE2 regex + NULL ~ '[' safety + dynamic $1 rebinding.
+  {
+    auto ilike = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ILIKE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("alpha%")));
+    ExpectSelectParityAndNoPinning(*ilike, chunk);
+
+    auto regex_p = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::REGEX_IMATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::TEXT}));
+
+    ExpressionExecutor re_exec(*regex_p);
+    std::vector<Value> params = {Value::MakeText("^alpha_[0-9]+$")};
+    ExecContext ctx;
+    ctx.params = &params;
+    re_exec.SetContext(&ctx);
+    SelectionVector sel;
+    ASSERT_TRUE(re_exec.Select(chunk, &sel).ok());
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_FALSE(chunk.data(4).HasSharedBuffer());
+
+    // Rebind $1 to a second pattern on the same stateful executor.
+    params[0] = Value::MakeText("^(beta|gamma)");
+    ASSERT_TRUE(re_exec.Select(chunk, &sel).ok());
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{1, 4}));
+    EXPECT_FALSE(chunk.data(4).HasSharedBuffer());
+
+    // NULL ~ '[' MUST return 0 rows (NOT 2201B invalid regex error!).
+    auto null_re_bad = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundConstantExpr>(Value::Null(TypeId::TEXT)),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("[")));
+    ExpectSelectParityAndNoPinning(*null_re_bad, chunk);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Nested recursive conjunctive AND chains with short-circuiting over both
+  //    FALSE and NULL rows + pre-sliced DICTIONARY chunk!
+  //    `(a > 0 AND b < 30) AND (c IS NOT NULL AND 100 / c > 1)`
+  //    Row 1 has a=-1, c=0 -> dropped by `a > 0` before `100 / c`!
+  //    Row 2 has b=50, c=0 -> dropped by `b < 30` before `100 / c`!
+  //    Row 3 has c=NULL    -> dropped by `c IS NOT NULL`!
+  //    Row 5 has a=NULL,c=0-> dropped by `a > 0` (NULL!) before `100 / c`!
+  //    Only Row 0 (100/5=20 > 1) and Row 4 (100/25=4 > 1) survive!
+  // ---------------------------------------------------------------------------
+  {
+    auto a_gt_0 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "a"),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+    auto b_lt_30 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}, "b"),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(30)));
+    auto left_and = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND, std::move(a_gt_0), std::move(b_lt_30));
+
+    auto c_not_null = std::make_unique<BoundNullTestExpr>(
+        NullTestOp::IS_NOT_NULL,
+        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                             "c"));
+    auto div_c = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::DIV, LogicalType{TypeId::INT4},
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
+        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                             "c"));
+    auto div_gt_1 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GT, LogicalType{TypeId::BOOLEAN}, std::move(div_c),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+    auto right_and = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND, std::move(c_not_null), std::move(div_gt_1));
+
+    auto root_and = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND, std::move(left_and), std::move(right_and));
+
+    ExpressionExecutor exec(*root_and);
+    SelectionVector sel;
+    auto res = exec.Select(chunk, &sel);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0, 4}));
+    for (size_t c = 0; c < chunk.column_count(); ++c) {
+      EXPECT_FALSE(chunk.data(c).HasSharedBuffer());
+    }
+
+    // Re-run on a pre-sliced DICTIONARY chunk `{5, 4, 3, 2, 1, 0}` to verify
+    // chained dictionary slicing & recursive selection composition!
+    DataChunk sliced;
+    sliced.Reference(chunk);
+    SelectionVector pre_sel;
+    pre_sel.indices = {5, 4, 3, 2, 1, 0};
+    sliced.Slice(pre_sel, pre_sel.size());
+
+    auto res_sliced = exec.Select(sliced, &sel);
+    ASSERT_TRUE(res_sliced.ok()) << res_sliced.status().message();
+    // Row 1 in sliced -> original 4; Row 5 in sliced -> original 0.
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{1, 5}));
+    sliced.Clear();
+    for (size_t c = 0; c < chunk.column_count(); ++c) {
+      EXPECT_FALSE(chunk.data(c).HasSharedBuffer());
+    }
+
+    // Cold binary fallback (`JSONB @>`) + `OR` fallback.
+    auto jb_contains = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::JSON_CONTAINS, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(6, LogicalType{TypeId::JSONB},
+                                             "jb"),
+        std::make_unique<BoundConstantExpr>(Value::MakeJsonb(R"({"k":1})")));
+    ExpectSelectParityAndNoPinning(*jb_contains, chunk);
+
+    auto or_pred = std::make_unique<BoundBoolExpr>(
+        BoolOp::OR,
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                                 "a"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))),
+        std::make_unique<BoundNullTestExpr>(
+            NullTestOp::IS_NULL,
+            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                                 "a")));
+    ExpectSelectParityAndNoPinning(*or_pred, chunk);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
