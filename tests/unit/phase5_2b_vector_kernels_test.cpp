@@ -1477,56 +1477,51 @@ TEST(Phase52bTest,
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Nested recursive conjunctive AND chains with short-circuiting over both
-  //    FALSE and NULL rows + pre-sliced DICTIONARY chunk!
-  //    `(a > 0 AND b < 30) AND (c IS NOT NULL AND 100 / c > 1)`
-  //    Row 1 has a=-1, c=0 -> dropped by `a > 0` before `100 / c`!
-  //    Row 2 has b=50, c=0 -> dropped by `b < 30` before `100 / c`!
-  //    Row 3 has c=NULL    -> dropped by `c IS NOT NULL`!
-  //    Row 5 has a=NULL,c=0-> dropped by `a > 0` (NULL!) before `100 / c`!
-  //    Only Row 0 (100/5=20 > 1) and Row 4 (100/25=4 > 1) survive!
+  // 3. Nested recursive conjunctive AND chains (both pure error-free fused
+  //    AND chains over pre-sliced DICTIONARY chunks, and strict 3VL error
+  //    short-circuiting where `FALSE` short-circuits `100 / c` while `NULL`
+  //    still evaluates `100 / c` and raises `22012` per PostgreSQL!)
   // ---------------------------------------------------------------------------
   {
-    auto a_gt_0 = std::make_unique<BoundBinaryExpr>(
-        BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "a"),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
-    auto b_lt_30 = std::make_unique<BoundBinaryExpr>(
-        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}, "b"),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(30)));
-    auto left_and = std::make_unique<BoundBoolExpr>(
-        BoolOp::AND, std::move(a_gt_0), std::move(b_lt_30));
+    // 3a. Pure error-free nested AND: `(a > 0 AND b < 30) AND (c IS NOT NULL AND c > 0)`
+    //     Runs 100% fused in `SelectNode` without boolean vector allocation!
+    auto make_pure_nested_and = []() {
+      auto a_gt_0 = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                               "a"),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      auto b_lt_30 = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                               "b"),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(30)));
+      auto left_and = std::make_unique<BoundBoolExpr>(
+          BoolOp::AND, std::move(a_gt_0), std::move(b_lt_30));
 
-    auto c_not_null = std::make_unique<BoundNullTestExpr>(
-        NullTestOp::IS_NOT_NULL,
-        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
-                                             "c"));
-    auto div_c = std::make_unique<BoundBinaryExpr>(
-        BinaryOp::DIV, LogicalType{TypeId::INT4},
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
-        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
-                                             "c"));
-    auto div_gt_1 = std::make_unique<BoundBinaryExpr>(
-        BinaryOp::GT, LogicalType{TypeId::BOOLEAN}, std::move(div_c),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
-    auto right_and = std::make_unique<BoundBoolExpr>(
-        BoolOp::AND, std::move(c_not_null), std::move(div_gt_1));
+      auto c_not_null = std::make_unique<BoundNullTestExpr>(
+          NullTestOp::IS_NOT_NULL,
+          std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                               "c"));
+      auto c_gt_0 = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                               "c"),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      auto right_and = std::make_unique<BoundBoolExpr>(
+          BoolOp::AND, std::move(c_not_null), std::move(c_gt_0));
 
-    auto root_and = std::make_unique<BoundBoolExpr>(
-        BoolOp::AND, std::move(left_and), std::move(right_and));
+      return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(left_and),
+                                             std::move(right_and));
+    };
 
-    ExpressionExecutor exec(*root_and);
-    SelectionVector sel;
-    auto res = exec.Select(chunk, &sel);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0, 4}));
-    for (size_t c = 0; c < chunk.column_count(); ++c) {
-      EXPECT_FALSE(chunk.data(c).HasSharedBuffer());
-    }
+    auto pure_and = make_pure_nested_and();
+    ExpectSelectParityAndNoPinning(*pure_and, chunk);
 
     // Re-run on a pre-sliced DICTIONARY chunk `{5, 4, 3, 2, 1, 0}` to verify
     // chained dictionary slicing & recursive selection composition!
+    ExpressionExecutor exec(*pure_and);
+    SelectionVector sel;
     DataChunk sliced;
     sliced.Reference(chunk);
     SelectionVector pre_sel;
@@ -1538,6 +1533,65 @@ TEST(Phase52bTest,
     // Row 1 in sliced -> original 4; Row 5 in sliced -> original 0.
     EXPECT_EQ(sel.indices, (std::vector<uint32_t>{1, 5}));
     sliced.Clear();
+    for (size_t c = 0; c < chunk.column_count(); ++c) {
+      EXPECT_FALSE(chunk.data(c).HasSharedBuffer());
+    }
+
+    // 3b. Guarded division `((a IS NOT NULL AND a > 0) AND b < 30) AND
+    //     ((c IS NOT NULL AND c <> 0) AND 100 / c > 1)`: every `c = 0` row has
+    //     a `FALSE` guard before `100 / c`, so zero `22012` errors!
+    auto guarded_div = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND,
+        std::make_unique<BoundBoolExpr>(
+            BoolOp::AND,
+            std::make_unique<BoundNullTestExpr>(
+                NullTestOp::IS_NOT_NULL,
+                std::make_unique<BoundColumnRefExpr>(
+                    0, LogicalType{TypeId::INT4}, "a")),
+            std::make_unique<BoundBinaryExpr>(
+                BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+                std::make_unique<BoundColumnRefExpr>(
+                    0, LogicalType{TypeId::INT4}, "a"),
+                std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)))),
+        std::make_unique<BoundBoolExpr>(
+            BoolOp::AND,
+            std::make_unique<BoundBinaryExpr>(
+                BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN},
+                std::make_unique<BoundColumnRefExpr>(
+                    2, LogicalType{TypeId::INT4}, "c"),
+                std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
+            std::make_unique<BoundBinaryExpr>(
+                BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+                std::make_unique<BoundBinaryExpr>(
+                    BinaryOp::DIV, LogicalType{TypeId::INT4},
+                    std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
+                    std::make_unique<BoundColumnRefExpr>(
+                        2, LogicalType{TypeId::INT4}, "c")),
+                std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)))));
+    ExpectSelectParityAndNoPinning(*guarded_div, chunk);
+
+    // 3c. Strict 3VL parity: `(a > 0) AND (100 / c > 1)` on Row 5 (`a = NULL,
+    //     c = 0`) MUST NOT swallow `22012` because `NULL` does not short-circuit
+    //     `AND` in PostgreSQL!
+    auto null_does_not_swallow = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND,
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                                 "a"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundBinaryExpr>(
+                BinaryOp::DIV, LogicalType{TypeId::INT4},
+                std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
+                std::make_unique<BoundColumnRefExpr>(
+                    2, LogicalType{TypeId::INT4}, "c")),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
+    ExpressionExecutor err_exec(*null_does_not_swallow);
+    auto err_res = err_exec.Select(chunk, &sel);
+    ASSERT_FALSE(err_res.ok());
+    EXPECT_EQ(err_res.status().sql_state(), SqlState::DIVISION_BY_ZERO);
     for (size_t c = 0; c < chunk.column_count(); ++c) {
       EXPECT_FALSE(chunk.data(c).HasSharedBuffer());
     }

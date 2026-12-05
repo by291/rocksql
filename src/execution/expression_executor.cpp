@@ -2363,6 +2363,80 @@ inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
   }
 }
 
+// Returns true iff `expr` is strictly guaranteed to never return a runtime
+// error `Status` on valid input rows. Used by fused `SelectNode(AND)` so
+// dropping `NULL` rows early can never swallow a runtime exception in a
+// subsequent conjunct (preserving PostgreSQL 3VL `NULL AND (10 / 0 > 1)` ->
+// `22012` while keeping 100% fused short-circuiting for error-free chains).
+[[nodiscard]] bool ExprCannotFailAtRuntime(const BoundExpr& expr) noexcept {
+  switch (expr.kind) {
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::COLUMN_REF:
+      return true;
+
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
+      return nt.arg != nullptr && ExprCannotFailAtRuntime(*nt.arg);
+    }
+
+    case BoundExprKind::BOOL: {
+      const auto& b = static_cast<const BoundBoolExpr&>(expr);
+      for (const auto& arg : b.args) {
+        if (arg == nullptr || !ExprCannotFailAtRuntime(*arg)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    case BoundExprKind::BINARY: {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
+      if (bin.left == nullptr || bin.right == nullptr ||
+          !ExprCannotFailAtRuntime(*bin.left) ||
+          !ExprCannotFailAtRuntime(*bin.right)) {
+        return false;
+      }
+
+      const LogicalType lt = bin.left->return_type;
+      const LogicalType rt = bin.right->return_type;
+      if (bin.op == BinaryOp::LIKE || bin.op == BinaryOp::ILIKE) {
+        return (lt.id == TypeId::TEXT || lt.id == TypeId::SQL_NULL) &&
+               (rt.id == TypeId::TEXT || rt.id == TypeId::SQL_NULL);
+      }
+
+      if (expr_detail::IsComparisonOp(bin.op) ||
+          expr_detail::IsDistinctOp(bin.op)) {
+        if (lt.id == TypeId::SQL_NULL || rt.id == TypeId::SQL_NULL) {
+          return true;
+        }
+        if (lt.id != rt.id ||
+            !expr_detail::IsFusedSelectCoreScalarType(lt.id)) {
+          return false;
+        }
+        if (lt.id == TypeId::NUMERIC) {
+          auto norm = [](LogicalType t) noexcept {
+            return (t.precision == 0 && t.scale == 0)
+                       ? LogicalType::Numeric(
+                             LogicalType::kDefaultNumericPrecision,
+                             LogicalType::kDefaultNumericScale)
+                       : t;
+          };
+          return norm(lt) == norm(rt);
+        }
+        return true;
+      }
+      return false;
+    }
+
+    default:
+      // Conservative: arithmetic (`DIV`/`MOD`/overflow), `REGEX_*`, `CAST`,
+      // `CASE`, `COALESCE`, `PARAM`, `OUTER_COLUMN_REF`, `SCALAR_FUNC`,
+      // `SUBQUERY`, etc. may raise runtime errors and therefore preserve
+      // strict 3VL `FALSE`-only short-circuiting inside `EvalBool(AND)`.
+      return false;
+  }
+}
+
 // Checks BEFORE evaluating children whether a `BoundBinaryExpr` is eligible for
 // fused direct-to-`SelectionVector` evaluation so cold binary predicates
 // (`JSONB @>`, `ARRAY @>`, `STRUCT` cmp, etc.) never evaluate children twice.
@@ -2561,10 +2635,14 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
   // 1. Fused Conjunctive `AND` Short-Circuit (Zero Intermediate BOOLEAN Vector)
   // ---------------------------------------------------------------------------
   // Under SQL 3VL, a top-level conjunction `(p_0 AND p_1 AND ... AND p_{k-1})`
-  // satisfies `WHERE` iff EVERY conjunct evaluates to non-NULL `TRUE`. Both
-  // `FALSE` and `NULL` rows can be dropped immediately after each conjunct,
-  // avoiding wasted evaluation and preserving error short-circuiting such as
-  // `WHERE (c IS NOT NULL AND c <> 0) AND (100 / c > 1)`.
+  // satisfies `WHERE` iff EVERY conjunct evaluates to non-NULL `TRUE`. When
+  // every trailing conjunct `p_1 .. p_{k-1}` is guaranteed error-free
+  // (`ExprCannotFailAtRuntime`), dropping both `FALSE` and `NULL` rows
+  // immediately after each conjunct is 100% observationally equivalent to full
+  // 3VL while eliminating intermediate `BOOLEAN` vector materialization. When
+  // any trailing conjunct may raise a runtime error (e.g. `10 / v > 1` or
+  // `s ~ pat`), fall through to `EvalBool(AND)` so `FALSE` short-circuits
+  // while `NULL AND (10 / 0 > 1)` still raises `22012` per PostgreSQL 3VL.
   if (predicate.kind == BoundExprKind::BOOL) {
     const auto& bool_expr = static_cast<const BoundBoolExpr&>(predicate);
     if (bool_expr.op == BoolOp::AND) {
@@ -2585,60 +2663,72 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
                           sel, ctx);
       }
 
-      WorkingChunkClearGuard chunk_guard{state};
-      auto r0 = SelectNode(*bool_expr.args[0], state->children[0].get(), chunk,
-                           sel, ctx);
-      if (!r0.ok() || r0.value() == 0) {
-        return r0;
+      bool trailing_error_free = true;
+      for (size_t i = 1; i < bool_expr.args.size(); ++i) {
+        if (bool_expr.args[i] == nullptr ||
+            !ExprCannotFailAtRuntime(*bool_expr.args[i])) {
+          trailing_error_free = false;
+          break;
+        }
       }
 
-      for (size_t arg_idx = 1; arg_idx < bool_expr.args.size(); ++arg_idx) {
-        if (bool_expr.args[arg_idx] == nullptr ||
-            state->children[arg_idx] == nullptr) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "BoundBoolExpr(AND) missing operand");
+      if (trailing_error_free) {
+        WorkingChunkClearGuard chunk_guard{state};
+        auto r0 = SelectNode(*bool_expr.args[0], state->children[0].get(),
+                             chunk, sel, ctx);
+        if (!r0.ok() || r0.value() == 0) {
+          return r0;
         }
 
-        // All rows survived so far: skip shallow chunk slicing and evaluate
-        // directly against `chunk`.
-        if (sel->size() == count) {
+        for (size_t arg_idx = 1; arg_idx < bool_expr.args.size(); ++arg_idx) {
+          if (bool_expr.args[arg_idx] == nullptr ||
+              state->children[arg_idx] == nullptr) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "BoundBoolExpr(AND) missing operand");
+          }
+
+          // All rows survived so far: skip shallow chunk slicing and evaluate
+          // directly against `chunk`.
+          if (sel->size() == count) {
+            auto rk = SelectNode(*bool_expr.args[arg_idx],
+                                 state->children[arg_idx].get(), chunk,
+                                 &state->match_sel, ctx);
+            if (!rk.ok()) {
+              return rk.status();
+            }
+            sel->indices.swap(state->match_sel.indices);
+            if (sel->empty()) {
+              return size_t{0};
+            }
+            continue;
+          }
+
+          state->working_chunk.Reference(chunk);
+          state->working_chunk.Slice(*sel, sel->size());
           auto rk = SelectNode(*bool_expr.args[arg_idx],
-                               state->children[arg_idx].get(), chunk,
-                               &state->match_sel, ctx);
+                               state->children[arg_idx].get(),
+                               state->working_chunk, &state->match_sel, ctx);
+          // Release shallow slices immediately so upstream buffers are never
+          // pinned across iterations or on error.
+          state->working_chunk.Clear();
           if (!rk.ok()) {
             return rk.status();
           }
-          sel->indices.swap(state->match_sel.indices);
-          if (sel->empty()) {
+          if (rk.value() == 0) {
+            sel->clear();
             return size_t{0};
           }
-          continue;
-        }
 
-        state->working_chunk.Reference(chunk);
-        state->working_chunk.Slice(*sel, sel->size());
-        auto rk = SelectNode(*bool_expr.args[arg_idx],
-                             state->children[arg_idx].get(),
-                             state->working_chunk, &state->match_sel, ctx);
-        // Release shallow slices immediately so upstream buffers are never
-        // pinned across iterations or on error.
-        state->working_chunk.Clear();
-        if (!rk.ok()) {
-          return rk.status();
+          // Compose surviving subset indices in-place back to `chunk`
+          // coordinates.
+          const size_t m = state->match_sel.size();
+          for (size_t k = 0; k < m; ++k) {
+            sel->indices[k] = sel->indices[state->match_sel.indices[k]];
+          }
+          sel->indices.resize(m);
         }
-        if (rk.value() == 0) {
-          sel->clear();
-          return size_t{0};
-        }
-
-        // Compose surviving subset indices in-place back to `chunk` coordinates.
-        const size_t m = state->match_sel.size();
-        for (size_t k = 0; k < m; ++k) {
-          sel->indices[k] = sel->indices[state->match_sel.indices[k]];
-        }
-        sel->indices.resize(m);
+        return sel->size();
       }
-      return sel->size();
     }
   }
 
