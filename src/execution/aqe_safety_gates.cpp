@@ -199,6 +199,27 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       break;
     }
 
+    case PhysicalPlanKind::RANGE_JOIN: {
+      const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
+      for (const auto& e : rj.build_equi_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      for (const auto& e : rj.probe_equi_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      if (!PhysicalExprIsPureAndFaultFree(rj.probe_range_key.get()) ||
+          !PhysicalExprIsPureAndFaultFree(rj.build_lo_key.get()) ||
+          !PhysicalExprIsPureAndFaultFree(rj.build_hi_key.get()) ||
+          !PhysicalExprIsPureAndFaultFree(rj.residual_condition.get())) {
+        return false;
+      }
+      break;
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (!PhysicalExprIsPureAndFaultFree(nlj.condition.get()) ||

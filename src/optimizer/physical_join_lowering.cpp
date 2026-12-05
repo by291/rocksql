@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -123,6 +124,296 @@ std::unique_ptr<PhysicalPlanNode> WrapChildWithMergeSort(
       std::make_unique<PhysicalSortNode>(std::move(sort_items), std::move(child));
   AnnotateNodeCost(sort_node.get(), lctx);
   return sort_node;
+}
+
+// Returns true iff `id` is an ordered scalar type supported by
+// `PhysicalRangeJoin`'s sorted / Max-Hi interval index.
+bool IsRangeJoinOrderedType(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::TEXT:
+    case TypeId::UUID:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsInequalityOp(BinaryOp op) noexcept {
+  return op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
+         op == BinaryOp::GTE;
+}
+
+BinaryOp FlipInequalityOp(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::LT:
+      return BinaryOp::GT;
+    case BinaryOp::LTE:
+      return BinaryOp::GTE;
+    case BinaryOp::GT:
+      return BinaryOp::LT;
+    case BinaryOp::GTE:
+      return BinaryOp::LTE;
+    default:
+      return op;
+  }
+}
+
+bool IsLowerBoundOp(BinaryOp op) noexcept {
+  return op == BinaryOp::GTE || op == BinaryOp::GT;
+}
+
+bool IsUpperBoundOp(BinaryOp op) noexcept {
+  return op == BinaryOp::LTE || op == BinaryOp::LT;
+}
+
+// Extracted logical RangeJoin specification prior to physical slot resolution.
+struct ExtractedRangeSpec {
+  RangeJoinMode mode = RangeJoinMode::SINGLE_INEQ;
+  bool build_is_left = false;
+  std::unique_ptr<BoundExpr> probe_range_key;
+  std::unique_ptr<BoundExpr> build_lo_key;
+  std::unique_ptr<BoundExpr> build_hi_key;
+  BinaryOp lo_op = BinaryOp::LT;
+  BinaryOp hi_op = BinaryOp::LTE;
+  std::vector<std::unique_ptr<BoundExpr>> remaining_residual;
+};
+
+// Scans `conjuncts` for an `INTERVAL` (`p >=/> b_lo AND p <=/< b_hi`, priority
+// 1) or `SINGLE_INEQ` (`p <op> b_lo`, priority 2) range predicate between
+// `left_slots` and `right_slots`. For `SEMI`/`ANTI`, logical right is strictly
+// pinned as Build (`build_is_left = false`).
+std::optional<ExtractedRangeSpec> TryExtractRangeJoinSpec(
+    JoinType join_type, const SlotMap& left_slots, const SlotMap& right_slots,
+    const std::vector<const BoundExpr*>& conjuncts, double left_rows,
+    double right_rows) {
+  if (join_type != JoinType::INNER && join_type != JoinType::LEFT &&
+      join_type != JoinType::RIGHT && join_type != JoinType::FULL &&
+      join_type != JoinType::SEMI && join_type != JoinType::ANTI) {
+    return std::nullopt;
+  }
+
+  const bool right_build_pinned =
+      (join_type == JoinType::SEMI || join_type == JoinType::ANTI);
+
+  // Normalized inequality conjunct: `left_expr <op_l_to_r> right_expr`.
+  struct NormIneq {
+    size_t conjunct_idx = 0;
+    const BoundExpr* left_expr = nullptr;
+    const BoundExpr* right_expr = nullptr;
+    BinaryOp op_l_to_r = BinaryOp::LT;
+  };
+
+  std::vector<NormIneq> ineqs;
+  for (size_t i = 0; i < conjuncts.size(); ++i) {
+    const BoundExpr* c = conjuncts[i];
+    if (c == nullptr || c->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (!IsInequalityOp(bin.op) || bin.left == nullptr ||
+        bin.right == nullptr ||
+        bin.left->return_type != bin.right->return_type ||
+        !IsRangeJoinOrderedType(bin.left->return_type.id) ||
+        ExprHasVolatileOrSubquery(bin.left.get()) ||
+        ExprHasVolatileOrSubquery(bin.right.get())) {
+      continue;
+    }
+
+    if (ExprUsesOnlyBindings(bin.left.get(), left_slots) &&
+        ExprUsesOnlyBindings(bin.right.get(), right_slots)) {
+      ineqs.push_back(NormIneq{i, bin.left.get(), bin.right.get(), bin.op});
+    } else if (ExprUsesOnlyBindings(bin.left.get(), right_slots) &&
+               ExprUsesOnlyBindings(bin.right.get(), left_slots)) {
+      ineqs.push_back(NormIneq{i, bin.right.get(), bin.left.get(),
+                               FlipInequalityOp(bin.op)});
+    }
+  }
+
+  if (ineqs.empty()) {
+    return std::nullopt;
+  }
+
+  auto build_residual_except = [&](size_t skip_a, size_t skip_b) {
+    std::vector<std::unique_ptr<BoundExpr>> rem;
+    rem.reserve(conjuncts.size());
+    for (size_t i = 0; i < conjuncts.size(); ++i) {
+      if (i == skip_a || i == skip_b || conjuncts[i] == nullptr) {
+        continue;
+      }
+      rem.push_back(conjuncts[i]->Clone());
+    }
+    return rem;
+  };
+
+  // Priority 1a: INTERVAL with Probe = logical Left, Build = logical Right
+  // (`left_expr >=/> right_lo AND left_expr <=/< right_hi`). Allowed for ALL 6
+  // join types including `SEMI`/`ANTI`.
+  for (size_t i = 0; i < ineqs.size(); ++i) {
+    if (!IsLowerBoundOp(ineqs[i].op_l_to_r)) {
+      continue;
+    }
+    for (size_t j = 0; j < ineqs.size(); ++j) {
+      if (i == j || !IsUpperBoundOp(ineqs[j].op_l_to_r)) {
+        continue;
+      }
+      if (BoundExprEquals(*ineqs[i].left_expr, *ineqs[j].left_expr)) {
+        ExtractedRangeSpec spec;
+        spec.mode = RangeJoinMode::INTERVAL;
+        spec.build_is_left = false;
+        spec.probe_range_key = ineqs[i].left_expr->Clone();
+        spec.build_lo_key = ineqs[i].right_expr->Clone();
+        spec.build_hi_key = ineqs[j].right_expr->Clone();
+        spec.lo_op = ineqs[i].op_l_to_r;
+        spec.hi_op = ineqs[j].op_l_to_r;
+        spec.remaining_residual =
+            build_residual_except(ineqs[i].conjunct_idx, ineqs[j].conjunct_idx);
+        return spec;
+      }
+    }
+  }
+
+  // Priority 1b: INTERVAL with Probe = logical Right, Build = logical Left
+  // (`right_expr >=/> left_lo AND right_expr <=/< left_hi`), when not pinned.
+  if (!right_build_pinned) {
+    for (size_t i = 0; i < ineqs.size(); ++i) {
+      const BinaryOp r_lo_op = FlipInequalityOp(ineqs[i].op_l_to_r);
+      if (!IsLowerBoundOp(r_lo_op)) {
+        continue;
+      }
+      for (size_t j = 0; j < ineqs.size(); ++j) {
+        if (i == j) {
+          continue;
+        }
+        const BinaryOp r_hi_op = FlipInequalityOp(ineqs[j].op_l_to_r);
+        if (!IsUpperBoundOp(r_hi_op)) {
+          continue;
+        }
+        if (BoundExprEquals(*ineqs[i].right_expr, *ineqs[j].right_expr)) {
+          ExtractedRangeSpec spec;
+          spec.mode = RangeJoinMode::INTERVAL;
+          spec.build_is_left = true;
+          spec.probe_range_key = ineqs[i].right_expr->Clone();
+          spec.build_lo_key = ineqs[i].left_expr->Clone();
+          spec.build_hi_key = ineqs[j].left_expr->Clone();
+          spec.lo_op = r_lo_op;
+          spec.hi_op = r_hi_op;
+          spec.remaining_residual = build_residual_except(
+              ineqs[i].conjunct_idx, ineqs[j].conjunct_idx);
+          return spec;
+        }
+      }
+    }
+  }
+
+  // Priority 2: SINGLE_INEQ on the first eligible inequality conjunct, choosing
+  // the smaller estimated side as Build (or logical right for `SEMI`/`ANTI`).
+  const NormIneq& chosen = ineqs.front();
+  const bool build_is_left =
+      right_build_pinned ? false : (left_rows <= right_rows);
+
+  ExtractedRangeSpec spec;
+  spec.mode = RangeJoinMode::SINGLE_INEQ;
+  spec.build_is_left = build_is_left;
+  if (build_is_left) {
+    spec.probe_range_key = chosen.right_expr->Clone();
+    spec.build_lo_key = chosen.left_expr->Clone();
+    spec.lo_op = FlipInequalityOp(chosen.op_l_to_r);
+  } else {
+    spec.probe_range_key = chosen.left_expr->Clone();
+    spec.build_lo_key = chosen.right_expr->Clone();
+    spec.lo_op = chosen.op_l_to_r;
+  }
+  spec.remaining_residual =
+      build_residual_except(chosen.conjunct_idx, std::numeric_limits<size_t>::max());
+  return spec;
+}
+
+// Helper materializing a `PhysicalRangeJoinNode` from an `ExtractedRangeSpec`,
+// optional logical equi keys, and lowered logical left/right children.
+Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
+    const LogicalJoin& join, ExtractedRangeSpec spec,
+    const std::vector<std::unique_ptr<BoundExpr>>& logical_left_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& logical_right_keys,
+    const SlotMap& left_slots, const SlotMap& right_slots,
+    const SlotMap& combined_slots, std::unique_ptr<PhysicalPlanNode> left_phys,
+    std::unique_ptr<PhysicalPlanNode> right_phys, const LowerContext& lctx) {
+  const bool is_right_build_pinned =
+      (join.join_type == JoinType::SEMI || join.join_type == JoinType::ANTI);
+  const bool build_is_left =
+      is_right_build_pinned ? false : spec.build_is_left;
+
+  const SlotMap& build_slots = build_is_left ? left_slots : right_slots;
+  const SlotMap& probe_slots = build_is_left ? right_slots : left_slots;
+
+  std::vector<std::unique_ptr<BoundExpr>> build_equi =
+      CloneExprList(build_is_left ? logical_left_keys : logical_right_keys);
+  std::vector<std::unique_ptr<BoundExpr>> probe_equi =
+      CloneExprList(build_is_left ? logical_right_keys : logical_left_keys);
+  if (Status st = ResolvePhysicalExprList(build_equi, build_slots, lctx);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = ResolvePhysicalExprList(probe_equi, probe_slots, lctx);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st =
+          ResolvePhysicalExpr(spec.probe_range_key.get(), probe_slots, lctx);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st =
+          ResolvePhysicalExpr(spec.build_lo_key.get(), build_slots, lctx);
+      !st.ok()) {
+    return st;
+  }
+  if (spec.build_hi_key != nullptr) {
+    if (Status st =
+            ResolvePhysicalExpr(spec.build_hi_key.get(), build_slots, lctx);
+        !st.ok()) {
+      return st;
+    }
+  }
+  if (Status st = ResolvePhysicalExprList(spec.remaining_residual,
+                                          combined_slots, lctx);
+      !st.ok()) {
+    return st;
+  }
+
+  JoinType phys_jt = join.join_type;
+  bool output_build_first = true;
+  std::unique_ptr<PhysicalPlanNode> build_child;
+  std::unique_ptr<PhysicalPlanNode> probe_child;
+
+  if (build_is_left) {
+    build_child = std::move(left_phys);
+    probe_child = std::move(right_phys);
+    output_build_first = true;
+  } else {
+    build_child = std::move(right_phys);
+    probe_child = std::move(left_phys);
+    phys_jt = is_right_build_pinned ? join.join_type
+                                    : FlipOuterJoinType(join.join_type);
+    output_build_first = false;
+  }
+
+  auto rj_node = std::make_unique<PhysicalRangeJoinNode>(
+      phys_jt, spec.mode, std::move(build_equi), std::move(probe_equi),
+      std::move(spec.probe_range_key), std::move(spec.build_lo_key),
+      std::move(spec.build_hi_key), spec.lo_op, spec.hi_op,
+      CombineAndConjuncts(std::move(spec.remaining_residual)),
+      output_build_first, join.schema, std::move(build_child),
+      std::move(probe_child));
+  AnnotateNodeCost(rj_node.get(), lctx);
+  return rj_node;
 }
 
 }  // namespace
@@ -259,6 +550,63 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   LoweredPlan right_base = std::move(right_base_res).value();
 
   if (logical_left_keys.empty()) {
+    // Pure non-equi joins: attempt to lower into `PhysicalRangeJoinNode`
+    // (`INTERVAL` or `SINGLE_INEQ`) and compete on cost against
+    // `PhysicalNestedLoopJoinNode`.
+    if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
+      std::vector<const BoundExpr*> all_conjuncts;
+      CollectAndConjunctViews(join.condition.get(), &all_conjuncts);
+
+      if (auto range_spec = TryExtractRangeJoinSpec(
+              join.join_type, left_slots, right_slots, all_conjuncts,
+              left_base.node->estimated_rows, right_base.node->estimated_rows);
+          range_spec.has_value()) {
+        // Estimate baseline NLJ cost before transferring child ownership.
+        const CostEstimate l_est{left_base.node->estimated_rows,
+                                 left_base.node->estimated_cost,
+                                 left_base.node->estimated_startup_cost};
+        const CostEstimate r_est{right_base.node->estimated_rows,
+                                 right_base.node->estimated_cost,
+                                 right_base.node->estimated_startup_cost};
+        const LogicalColumnStatMap stat_map = [&]() {
+          LogicalColumnStatMap m = CostModel::ResolveLogicalColumnStatMap(
+              *join.children[0], lctx.opt_ctx);
+          LogicalColumnStatMap rm = CostModel::ResolveLogicalColumnStatMap(
+              *join.children[1], lctx.opt_ctx);
+          for (auto& [k, v] : rm) {
+            m.emplace(k, std::move(v));
+          }
+          return m;
+        }();
+        const CostEstimate nlj_est = CostModel::EstimateLogicalJoinStep(
+            join.join_type, l_est, r_est, join.condition.get(), stat_map,
+            /*is_hash_join=*/false, lctx.opt_ctx.config.cost,
+            SelectivityConfigFrom(lctx.opt_ctx));
+
+        auto rj_res = BuildPhysicalRangeJoinNode(
+            join, std::move(*range_spec), /*logical_left_keys=*/{},
+            /*logical_right_keys=*/{}, left_slots, right_slots, combined_slots,
+            std::move(left_base.node), std::move(right_base.node), lctx);
+        if (!rj_res.ok()) {
+          return rj_res.status();
+        }
+        auto rj_node = std::move(rj_res).value();
+        if (rj_node->estimated_cost <= nlj_est.cost) {
+          return LoweredPlan{std::move(rj_node), PhysicalProperties{}};
+        }
+
+        // RangeJoin lost on cost (e.g., degenerate tiny input): recover
+        // original logical left/right children for NLJ fallback.
+        if (rj_node->output_build_first) {
+          left_base.node = std::move(rj_node->children[0]);
+          right_base.node = std::move(rj_node->children[1]);
+        } else {
+          left_base.node = std::move(rj_node->children[1]);
+          right_base.node = std::move(rj_node->children[0]);
+        }
+      }
+    }
+
     auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
     if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots, lctx);
         !st.ok()) {
@@ -734,28 +1082,169 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         (toggles.enable_nestloop ? 0.0 : cost_params.disable_cost);
   }
 
+  // ---------------------------------------------------------------------------
+  // Candidate 4: Evaluate Equi + Band `PhysicalRangeJoinNode`
+  // ---------------------------------------------------------------------------
+  // Eligible when there is at least one non-null-safe equi-key AND at least one
+  // band/inequality predicate in `logical_residual`. Wins over `HashJoin` when
+  // low-NDV equi buckets force `HashJoin` to evaluate the band residual across
+  // large colliding chains (`O(N * M / ndv)` vs RangeJoin's `O((N+M) log M)`).
+  std::optional<ExtractedRangeSpec> equi_band_spec;
+  double range_eff_cost = std::numeric_limits<double>::infinity();
+  double hash_band_collision_extra = 0.0;
+
+  if (!has_null_safe_key && !logical_residual.empty()) {
+    std::vector<const BoundExpr*> residual_views;
+    residual_views.reserve(logical_residual.size());
+    for (const auto& e : logical_residual) {
+      residual_views.push_back(e.get());
+    }
+
+    equi_band_spec = TryExtractRangeJoinSpec(
+        join.join_type, left_slots, right_slots, residual_views,
+        left_base.node->estimated_rows, right_base.node->estimated_rows);
+
+    if (equi_band_spec.has_value()) {
+      // Estimate equi-only join selectivity so we know the expected build-side
+      // bucket chain length (`build_rows * equi_sel`) scanned by `HashJoin`.
+      std::vector<std::unique_ptr<BoundExpr>> equi_only_conjs;
+      equi_only_conjs.reserve(logical_left_keys.size());
+      for (size_t i = 0; i < logical_left_keys.size(); ++i) {
+        equi_only_conjs.push_back(std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+            logical_left_keys[i]->Clone(), logical_right_keys[i]->Clone()));
+      }
+      auto equi_only_expr = CombineAndConjuncts(std::move(equi_only_conjs));
+      const CostEstimate equi_only_est = CostModel::EstimateLogicalJoinStep(
+          JoinType::INNER, l_base_est, r_base_est, equi_only_expr.get(),
+          combined_stat_map, /*is_hash_join=*/true, cost_params, sel_cfg,
+          &join_ctx);
+      const double denom =
+          std::max(1.0, l_base_est.rows * r_base_est.rows);
+      const double equi_sel = std::clamp(equi_only_est.rows / denom, 0.0, 1.0);
+
+      const double hj_build_rows =
+          hash_build_is_left ? l_base_est.rows : r_base_est.rows;
+      const double hj_probe_rows =
+          hash_build_is_left ? r_base_est.rows : l_base_est.rows;
+      const double avg_bucket_chain = std::max(1.0, hj_build_rows * equi_sel);
+      if (avg_bucket_chain > 4.0) {
+        // Charge HashJoin for per-probe residual band scans across colliding
+        // bucket entries (`O(N * M / ndv)`).
+        hash_band_collision_extra =
+            hj_probe_rows * avg_bucket_chain * cost_params.nlj_pair_cost;
+      }
+
+      // Compute RangeJoin candidate effective cost using identical build/probe
+      // cost formulas as `CostModel::EstimatePhysicalNode(RANGE_JOIN)`.
+      const bool rj_build_left =
+          (join.join_type == JoinType::SEMI ||
+           join.join_type == JoinType::ANTI)
+              ? false
+              : equi_band_spec->build_is_left;
+      const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
+      const CostEstimate& rj_p_est = rj_build_left ? r_base_est : l_base_est;
+      const double rj_b_rows = std::max(0.0, rj_b_est.rows);
+      const double rj_p_rows = std::max(0.0, rj_p_est.rows);
+      const double rj_b_w = rj_build_left ? left_row_width : right_row_width;
+      const double rj_p_w = rj_build_left ? right_row_width : left_row_width;
+      const double log_m = std::log2(std::max(2.0, rj_b_rows));
+      const double log_g = std::log2(std::max(2.0, rj_b_rows * equi_sel));
+      const double overhead =
+          (equi_band_spec->mode == RangeJoinMode::INTERVAL) ? 24.0 : 8.0;
+      const double build_mem = rj_b_rows * (std::max(0.0, rj_b_w) + overhead);
+      const double spill_limit =
+          (lctx.opt_ctx.config.work_mem_bytes > 0)
+              ? std::max(1.0,
+                         static_cast<double>(lctx.opt_ctx.config.work_mem_bytes) *
+                             0.5)
+              : 0.0;
+      const bool rj_spilled = (spill_limit > 0.0 && build_mem > spill_limit);
+      const double num_blocks =
+          rj_spilled
+              ? std::max(2.0, std::ceil(build_mem / (spill_limit * 0.5)))
+              : 1.0;
+
+      const double rj_build_cpu =
+          rj_b_rows *
+          (cost_params.hash_build_row_cost +
+           (log_m +
+            (equi_band_spec->mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
+               cost_params.sort_comparison_cost);
+      const double rj_probe_cpu =
+          rj_p_rows * (cost_params.hash_probe_row_cost +
+                       (log_g * num_blocks) * cost_params.sort_comparison_cost) +
+          hash_est.rows * cost_params.join_output_row_cost;
+      const double rj_spill_io =
+          rj_spilled
+              ? (rj_b_rows * (rj_b_w / 64.0) * 2.0 +
+                 rj_p_rows * (rj_p_w / 64.0) * num_blocks * 0.1) *
+                    cost_params.spill_io_penalty
+              : 0.0;
+      const CostEstimate rj_est{
+          hash_est.rows,
+          rj_b_est.cost + rj_p_est.cost + rj_build_cpu + rj_probe_cpu +
+              rj_spill_io,
+          rj_b_est.cost + rj_build_cpu + rj_p_est.startup_cost};
+      const bool rj_build_outer =
+          (join.join_type == JoinType::FULL) ||
+          (join.join_type == JoinType::LEFT && rj_build_left) ||
+          (join.join_type == JoinType::RIGHT && !rj_build_left);
+      const bool rj_probe_par =
+          !rj_build_outer && !rj_spilled &&
+          (rj_build_left ? right_par_eligible : left_par_eligible);
+      range_eff_cost =
+          effective_join_cost(rj_est, /*satisfies=*/false, rj_probe_par) +
+          base_seqscan_penalty;
+    }
+  }
+
   // Global minimum winner selection across eligible candidates:
-  //   - When `enable_hashjoin == true`: `MergeJoin` wins iff strictly cheaper
-  //     than `HashJoin` (exact baseline tie-break toward `HashJoin`).
+  //   - When `enable_hashjoin == true`: `MergeJoin` or `RangeJoin` wins iff
+  //     strictly cheaper than `HashJoin` (accounting for equi-bucket band
+  //     collision cost when Candidate 4 applies).
   //   - When `enable_hashjoin == false`: pick lowest penalized cost among
-  //     `{MergeJoin, NestedLoopJoin, HashJoin}` with deterministic tie-break
-  //     `MergeJoin < NestedLoopJoin < HashJoin`.
-  enum class JoinWinner { HASH, MERGE, NLJ };
+  //     `{MergeJoin, RangeJoin, NestedLoopJoin, HashJoin}`.
+  enum class JoinWinner { HASH, MERGE, NLJ, RANGE };
   JoinWinner winner = JoinWinner::HASH;
   if (toggles.enable_hashjoin) {
-    if (merge_state.has_value() && merge_state->eff_cost < hash_eff_cost) {
+    double best_eff = hash_eff_cost;
+    if (merge_state.has_value() && merge_state->eff_cost < best_eff) {
+      best_eff = merge_state->eff_cost;
       winner = JoinWinner::MERGE;
     }
+    if (equi_band_spec.has_value() &&
+        range_eff_cost < hash_eff_cost + hash_band_collision_extra &&
+        (!merge_state.has_value() ||
+         range_eff_cost <
+             merge_state->eff_cost + hash_band_collision_extra)) {
+      winner = JoinWinner::RANGE;
+    }
   } else {
-    double best_eff = hash_eff_cost;
+    double best_eff = hash_eff_cost + hash_band_collision_extra;
     if (nlj_eff_cost <= best_eff) {
       best_eff = nlj_eff_cost;
       winner = JoinWinner::NLJ;
+    }
+    if (equi_band_spec.has_value() && range_eff_cost < best_eff) {
+      best_eff = range_eff_cost;
+      winner = JoinWinner::RANGE;
     }
     if (merge_state.has_value() && merge_state->eff_cost <= best_eff) {
       best_eff = merge_state->eff_cost;
       winner = JoinWinner::MERGE;
     }
+  }
+
+  if (winner == JoinWinner::RANGE) {
+    auto rj_res = BuildPhysicalRangeJoinNode(
+        join, std::move(*equi_band_spec), logical_left_keys, logical_right_keys,
+        left_slots, right_slots, combined_slots, std::move(left_base.node),
+        std::move(right_base.node), lctx);
+    if (!rj_res.ok()) {
+      return rj_res.status();
+    }
+    return LoweredPlan{std::move(rj_res).value(), PhysicalProperties{}};
   }
 
   if (winner == JoinWinner::MERGE) {

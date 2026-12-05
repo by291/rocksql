@@ -24,6 +24,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
@@ -1088,6 +1089,285 @@ class MergeJoinSource final : public PhysicalSource {
   uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
   bool closed_ = false;
+};
+
+// =============================================================================
+// PhysicalRangeJoin — Sorted / Max-Hi Segment Tree Range & Band Join
+// =============================================================================
+
+// Shared build-side state for `PhysicalRangeJoin` (`SINGLE_INEQ` and
+// `INTERVAL`, optional equi-partition keys, in-memory sorted index + flat
+// array-backed Max-Hi Segment Tree, out-of-core block-spill fallback, and
+// lock-free atomic `build_matched` flags for parallel in-memory probe).
+//
+// Member declaration invariant: `tracker` is declared FIRST and
+// `build_spill_file` is declared BEFORE any reader so teardown releases all
+// memory back to `MemoryManager` and unlinks `.spill` files deterministically.
+struct RangeJoinState {
+  struct EquiGroup {
+    uint32_t start = 0;
+    uint32_t end = 0;
+  };
+
+  struct BuildBlockDesc {
+    uint64_t start_offset = 0;
+    uint64_t end_offset = 0;
+    uint64_t row_count = 0;
+  };
+
+  explicit RangeJoinState(const ExecContext* ctx = nullptr,
+                          detail::PipelineTelemetryTable* tel = nullptr,
+                          const PhysicalPlanNode* node = nullptr);
+  ~RangeJoinState() noexcept;
+
+  RangeJoinState(const RangeJoinState&) = delete;
+  RangeJoinState& operator=(const RangeJoinState&) = delete;
+
+  // Builds the sorted row-ID index, equi-key group slices, and (for `INTERVAL`
+  // mode) flat array-backed Max-Hi Segment Tree over currently resident
+  // `build_tuples`. Excludes NULL-key rows and statically empty intervals from
+  // the searchable index while retaining them in `build_tuples` for unmatched
+  // `LEFT`/`FULL` build emission.
+  [[nodiscard]] Status BuildIndexForResidentTuples();
+
+  // Releases `sorted_ids`, `equi_groups`, and `seg_max_hi_row` while returning
+  // exact tracked bytes to `tracker`.
+  void ClearIndex() noexcept;
+
+  // Flushes currently resident `build_tuples` into one frame-aligned block in
+  // `build_spill_file`, appends its `BuildBlockDesc`, and resets `build_tuples`.
+  [[nodiscard]] Status FlushResidentBuildBlock();
+
+  // Loads spilled block `block_idx` from `build_spill_file` into `build_tuples`
+  // and constructs its resident sorted index + Max-Hi Segment Tree.
+  [[nodiscard]] Status LoadSpilledBuildBlock(size_t block_idx);
+
+  // Records peak memory and delta spill statistics into `telemetry`.
+  void ReportTelemetry() noexcept;
+
+  // Deterministically releases all resident buffers, tracked index arrays,
+  // matched bitsets, and temporary spill files.
+  void Cleanup() noexcept;
+
+  MemoryTracker tracker;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  std::string spill_dir;
+
+  JoinType join_type = JoinType::INNER;
+  RangeJoinMode mode = RangeJoinMode::SINGLE_INEQ;
+  BinaryOp lo_op = BinaryOp::LT;
+  BinaryOp hi_op = BinaryOp::LTE;
+  bool build_outer = false;
+  bool probe_outer = false;
+  bool output_build_first = true;
+
+  std::vector<LogicalType> equi_types;
+  LogicalType range_type{TypeId::INT4};
+  std::vector<LogicalType> build_types;
+  std::vector<LogicalType> probe_types;
+  std::vector<LogicalType> output_types;
+
+  // Build row layout: `[equi_keys..., build_lo_key, (build_hi_key?), payload...]`.
+  size_t lo_col_idx = 0;
+  size_t hi_col_idx = 0;
+  size_t payload_offset = 0;
+  RowLayout build_row_layout;
+  std::vector<SortOrderSpec> equi_order_specs;
+  std::vector<SortOrderSpec> sort_order_specs;
+  std::unique_ptr<TupleDataCollection> build_tuples;
+
+  // Searchable index over resident `build_tuples` (tracked in `tracker`).
+  std::vector<uint32_t> sorted_ids;
+  std::vector<EquiGroup> equi_groups;
+  std::vector<uint32_t> seg_max_hi_row;
+  uint64_t tracked_index_bytes = 0;
+
+  // In-memory lock-free `build_matched` flags (`build_outer && !spilled`).
+  std::unique_ptr<std::atomic<uint8_t>[]> build_matched;
+  uint64_t build_matched_count = 0;
+  uint64_t tracked_matched_bytes = 0;
+
+  // Out-of-core block-spill state (`spilled == true`).
+  SequentialSpillFile build_spill_file;
+  std::vector<BuildBlockDesc> build_blocks;
+  std::vector<std::vector<uint8_t>> spilled_build_matched;
+  uint64_t tracked_spilled_matched_bytes = 0;
+  std::string spill_rec_buf;
+
+  uint64_t block_budget_bytes = kDefaultWorkMemBytes / 4;
+  uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+
+  bool spilled = false;
+  bool build_finalized = false;
+  bool closed = false;
+};
+
+// Build-side pipeline sink materializing `children[0]` rows into
+// `RangeJoinState`, spilling bounded `<= work_mem / 4` blocks when exceeding
+// budget and constructing the in-memory sorted index + Max-Hi Segment Tree on
+// `Finalize()`.
+class RangeJoinBuildSink final : public PhysicalSink {
+ public:
+  RangeJoinBuildSink(std::shared_ptr<RangeJoinState> state,
+                     std::vector<std::unique_ptr<BoundExpr>> build_equi_keys,
+                     std::unique_ptr<BoundExpr> build_lo_key,
+                     std::unique_ptr<BoundExpr> build_hi_key,
+                     const ExecContext* exec_ctx = nullptr);
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+ private:
+  std::shared_ptr<RangeJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> build_equi_keys_;
+  std::unique_ptr<BoundExpr> build_lo_key_;
+  std::unique_ptr<BoundExpr> build_hi_key_;
+  const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent stateful expression executors declared AFTER owned ASTs so they
+  // destruct strictly before referenced `BoundExpr` nodes.
+  ExpressionExecutor key_exec_;
+  std::vector<Vector> key_vecs_;
+  std::vector<Vector> combined_cols_;
+};
+
+// Streaming range/interval probe operator supporting all 6 join types
+// (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`), native parallel probe
+// when in-memory (`!spilled`), bounded out-of-core block-spill probing when
+// `spilled == true`, and streaming `Drain()` for unmatched `LEFT`/`FULL` build
+// rows.
+class RangeJoinProbeOp final : public PhysicalOperator {
+ public:
+  RangeJoinProbeOp(std::shared_ptr<RangeJoinState> state,
+                   std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys,
+                   std::unique_ptr<BoundExpr> probe_range_key,
+                   std::unique_ptr<BoundExpr> residual_condition,
+                   const ExecContext* exec_ctx = nullptr,
+                   bool owns_shared_cleanup = true);
+  ~RangeJoinProbeOp() noexcept override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return state_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
+                                               DataChunk* output) override;
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
+  void Close() noexcept override;
+
+  // Native parallel probe is enabled strictly when the build side fits in
+  // memory (read-only shared sorted index + lock-free atomic `build_matched`).
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return state_ != nullptr && state_->build_finalized && !state_->spilled;
+  }
+
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const override;
+
+  [[nodiscard]] bool NeedsParallelDrain() const noexcept override {
+    return state_ != nullptr && state_->build_outer;
+  }
+
+ private:
+  // Probes the currently loaded resident index for a single probe row represented
+  // by `(equi_vecs, range_vec)` at `row_idx`, populating `cand_build_rows_`.
+  void CollectCandidateMatchesForVectors(std::span<const Vector> equi_vecs,
+                                         const Vector& range_vec,
+                                         size_t row_idx);
+
+  // Probes the currently loaded resident index for a buffered compact probe row
+  // (`probe_buf_`) at `probe_row_ptr`, populating `cand_build_rows_`.
+  void CollectCandidateMatchesForCompactProbe(const uint8_t* probe_row_ptr);
+
+  // Evaluates `residual_condition_` (if non-null) on a candidate `(probe,
+  // build)` row pair in `[logical_left || logical_right]` column order.
+  [[nodiscard]] Result<bool> EvaluateResidualForVectorProbe(
+      const DataChunk& probe_chunk, size_t probe_row,
+      const uint8_t* build_row_ptr);
+  [[nodiscard]] Result<bool> EvaluateResidualForCompactProbe(
+      const uint8_t* probe_row_ptr, const uint8_t* build_row_ptr);
+
+  // Emits one matched or outer-padded output row into `output` at `out_row`.
+  void EmitMatchedVectorRow(const DataChunk& probe_chunk, size_t probe_row,
+                            const uint8_t* build_row_ptr, DataChunk* output,
+                            size_t out_row) const;
+  void EmitUnmatchedVectorProbeRow(const DataChunk& probe_chunk,
+                                   size_t probe_row, DataChunk* output,
+                                   size_t out_row) const;
+  void EmitMatchedCompactRow(const uint8_t* probe_row_ptr,
+                             const uint8_t* build_row_ptr, DataChunk* output,
+                             size_t out_row) const;
+  void EmitUnmatchedCompactProbeRow(const uint8_t* probe_row_ptr,
+                                    DataChunk* output, size_t out_row) const;
+  void EmitUnmatchedBuildRow(const uint8_t* build_row_ptr, DataChunk* output,
+                             size_t out_row) const;
+
+  // Executes in-memory streaming probe over `input`.
+  [[nodiscard]] Result<OperatorResult> ExecuteInMemory(const DataChunk& input,
+                                                       DataChunk* output);
+
+  // Executes spilled block-probe state machine over buffered `probe_buf_`.
+  [[nodiscard]] Result<OperatorResult> ExecuteSpilledProbeBatch(
+      DataChunk* output);
+  void ReleaseSpilledProbeBuffer() noexcept;
+
+  std::shared_ptr<RangeJoinState> state_;
+  std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys_;
+  std::unique_ptr<BoundExpr> probe_range_key_;
+  std::unique_ptr<BoundExpr> residual_condition_;
+  const ExecContext* exec_ctx_ = nullptr;
+  bool owns_shared_cleanup_ = true;
+
+  // Persistent stateful expression executors declared AFTER owned ASTs.
+  ExpressionExecutor probe_key_exec_;
+  ExpressionExecutor residual_exec_;
+
+  // Reusable per-chunk probe key buffers and residual evaluation scratch.
+  std::vector<Vector> active_key_vecs_;
+  bool active_chunk_ready_ = false;
+  size_t active_probe_row_ = 0;
+  size_t active_cand_idx_ = 0;
+  bool active_probe_matched_ = false;
+  std::vector<uint32_t> cand_build_rows_;
+  std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> seg_stack_;
+
+  DataChunk eval_chunk_;
+  Vector eval_out_;
+  bool eval_chunk_init_ = false;
+
+  // In-memory `LEFT`/`FULL` drain cursor.
+  uint64_t in_mem_drain_cursor_ = 0;
+
+  // Out-of-core spilled probe buffering & multi-block state machine.
+  RowLayout probe_buf_layout_;
+  size_t probe_buf_range_col_ = 0;
+  size_t probe_buf_payload_offset_ = 0;
+  std::unique_ptr<TupleDataCollection> probe_buf_;
+  std::vector<uint8_t> probe_buf_matched_;
+  uint64_t tracked_probe_matched_bytes_ = 0;
+  std::vector<Vector> probe_combined_cols_;
+
+  enum class SpillProbePhase : uint8_t {
+    BUFFERING = 0,
+    PROBING_BLOCKS = 1,
+    EMITTING_UNMATCHED_PROBES = 2,
+  };
+  SpillProbePhase spill_probe_phase_ = SpillProbePhase::BUFFERING;
+  size_t spill_block_idx_ = 0;
+  uint64_t spill_probe_row_ = 0;
+  size_t spill_cand_idx_ = 0;
+  bool spill_block_loaded_ = false;
+
+  // Spilled `LEFT`/`FULL` unmatched build drain cursors.
+  bool spill_drain_flushed_buf_ = false;
+  size_t spill_drain_block_idx_ = 0;
+  uint64_t spill_drain_row_idx_ = 0;
+  bool spill_drain_block_loaded_ = false;
 };
 
 }  // namespace rocksql

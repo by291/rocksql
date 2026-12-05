@@ -307,17 +307,26 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
     EXPECT_EQ(hj->children[1]->kind, PhysicalPlanKind::SEQ_SCAN);
   }
 
-  // 5. Non-equi and pure CROSS joins lower to PhysicalNestedLoopJoinNode.
+  // 5. Pure CROSS and non-range non-equi joins lower to
+  //    PhysicalNestedLoopJoinNode; ordered inequality joins (`<`) lower to
+  //    PhysicalRangeJoinNode (Phase 5.5b).
   {
     auto p_cross = plan_phys("SELECT a.id, b.id FROM a CROSS JOIN b");
     EXPECT_EQ(p_cross->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN);
 
-    auto p_lt = plan_phys("SELECT a.id, b.id FROM a JOIN b ON a.av < b.bv");
-    ASSERT_EQ(p_lt->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN);
+    auto p_neq = plan_phys("SELECT a.id, b.id FROM a JOIN b ON a.av <> b.bv");
+    ASSERT_EQ(p_neq->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN);
     const auto* nlj = static_cast<const PhysicalNestedLoopJoinNode*>(
-        p_lt->children[0].get());
+        p_neq->children[0].get());
     EXPECT_EQ(nlj->join_type, JoinType::INNER);
     EXPECT_NE(nlj->condition, nullptr);
+
+    auto p_lt = plan_phys("SELECT a.id, b.id FROM a JOIN b ON a.av < b.bv");
+    ASSERT_EQ(p_lt->children[0]->kind, PhysicalPlanKind::RANGE_JOIN);
+    const auto* rj = static_cast<const PhysicalRangeJoinNode*>(
+        p_lt->children[0].get());
+    EXPECT_EQ(rj->join_type, JoinType::INNER);
+    EXPECT_EQ(rj->mode, RangeJoinMode::SINGLE_INEQ);
   }
 
   db.reset();

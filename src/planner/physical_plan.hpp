@@ -75,6 +75,7 @@ enum class PhysicalPlanKind {
   PROJECTION,
   HASH_JOIN,
   MERGE_JOIN,
+  RANGE_JOIN,
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
   DEPENDENT_JOIN,
@@ -405,6 +406,70 @@ struct PhysicalMergeJoinNode : PhysicalPlanNode {
         residual_condition(std::move(residual)) {
     children.push_back(std::move(left_child));
     children.push_back(std::move(right_child));
+  }
+};
+
+// Range comparison shape for `PhysicalRangeJoinNode`:
+//   - `SINGLE_INEQ`: `probe_range_key <lo_op> build_lo_key` (`<, <=, >, >=`).
+//   - `INTERVAL`:    `probe_range_key <lo_op> build_lo_key` AND
+//                    `probe_range_key <hi_op> build_hi_key`
+//                    (`lo_op` in `{GTE, GT}`, `hi_op` in `{LTE, LT}`).
+enum class RangeJoinMode : uint8_t {
+  SINGLE_INEQ = 0,
+  INTERVAL = 1,
+};
+
+// Sorted / interval-tree range & band join physical operator:
+//   - `children[0]` is ALWAYS the Build side (materialized, sorted by
+//     `(build_equi_keys..., build_lo_key)`, and augmented with a flat
+//     array-backed Max-Hi Segment Tree in `INTERVAL` mode).
+//   - `children[1]` is ALWAYS the Probe side (streamed against the sorted
+//     index in `O(log M + K)` per row; supports parallel probe when in-memory
+//     and bounded block-spill when exceeding `work_mem`).
+//   - `join_type` follows `(children[0], children[1])` orientation, mirroring
+//     `PhysicalHashJoinNode`: `LEFT` preserves unmatched Build rows via
+//     `Drain()`, `RIGHT` preserves unmatched Probe rows, `FULL` preserves both,
+//     and `SEMI`/`ANTI` ALWAYS pin logical right as Build (`output_build_first
+//     = false`) and emit `children[1]->schema` only.
+//   - `residual_condition` ALWAYS evaluates against logical `left || right`
+//     (`build || probe` when `output_build_first`, else `probe || build`).
+struct PhysicalRangeJoinNode : PhysicalPlanNode {
+  JoinType join_type;
+  RangeJoinMode mode = RangeJoinMode::SINGLE_INEQ;
+  std::vector<std::unique_ptr<BoundExpr>> build_equi_keys;
+  std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys;
+  std::unique_ptr<BoundExpr> probe_range_key;
+  std::unique_ptr<BoundExpr> build_lo_key;
+  std::unique_ptr<BoundExpr> build_hi_key;
+  BinaryOp lo_op = BinaryOp::LT;
+  BinaryOp hi_op = BinaryOp::LTE;
+  std::unique_ptr<BoundExpr> residual_condition;
+  bool output_build_first = true;
+
+  PhysicalRangeJoinNode(JoinType jt, RangeJoinMode m,
+                        std::vector<std::unique_ptr<BoundExpr>> b_equi_keys,
+                        std::vector<std::unique_ptr<BoundExpr>> p_equi_keys,
+                        std::unique_ptr<BoundExpr> p_range_key,
+                        std::unique_ptr<BoundExpr> b_lo_key,
+                        std::unique_ptr<BoundExpr> b_hi_key, BinaryOp l_op,
+                        BinaryOp h_op, std::unique_ptr<BoundExpr> residual,
+                        bool build_first, std::vector<ColumnSchema> out_schema,
+                        std::unique_ptr<PhysicalPlanNode> build_child,
+                        std::unique_ptr<PhysicalPlanNode> probe_child)
+      : PhysicalPlanNode(PhysicalPlanKind::RANGE_JOIN, std::move(out_schema)),
+        join_type(jt),
+        mode(m),
+        build_equi_keys(std::move(b_equi_keys)),
+        probe_equi_keys(std::move(p_equi_keys)),
+        probe_range_key(std::move(p_range_key)),
+        build_lo_key(std::move(b_lo_key)),
+        build_hi_key(std::move(b_hi_key)),
+        lo_op(l_op),
+        hi_op(h_op),
+        residual_condition(std::move(residual)),
+        output_build_first(build_first) {
+    children.push_back(std::move(build_child));
+    children.push_back(std::move(probe_child));
   }
 };
 
@@ -1010,6 +1075,27 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
         visit(mj.right_keys[i].get());
       }
       visit(mj.residual_condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::RANGE_JOIN: {
+      const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
+      const size_t pair_count =
+          std::min(rj.build_equi_keys.size(), rj.probe_equi_keys.size());
+      for (size_t i = 0; i < pair_count; ++i) {
+        visit(rj.build_equi_keys[i].get());
+        visit(rj.probe_equi_keys[i].get());
+      }
+      for (size_t i = pair_count; i < rj.build_equi_keys.size(); ++i) {
+        visit(rj.build_equi_keys[i].get());
+      }
+      for (size_t i = pair_count; i < rj.probe_equi_keys.size(); ++i) {
+        visit(rj.probe_equi_keys[i].get());
+      }
+      visit(rj.probe_range_key.get());
+      visit(rj.build_lo_key.get());
+      visit(rj.build_hi_key.get());
+      visit(rj.residual_condition.get());
       return;
     }
 

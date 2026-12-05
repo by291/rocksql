@@ -943,6 +943,88 @@ std::string FormatNodeLine(
       return fmt::to_string(buf);
     }
 
+    case PhysicalPlanKind::RANGE_JOIN: {
+      const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
+      const std::vector<ColumnSchema>* build_schema =
+          (rj.children.size() > 0 && rj.children[0] != nullptr)
+              ? &rj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* probe_schema =
+          (rj.children.size() > 1 && rj.children[1] != nullptr)
+              ? &rj.children[1]->schema
+              : nullptr;
+
+      auto op_str = [](BinaryOp op) noexcept -> std::string_view {
+        switch (op) {
+          case BinaryOp::LT:
+            return "<";
+          case BinaryOp::LTE:
+            return "<=";
+          case BinaryOp::GT:
+            return ">";
+          case BinaryOp::GTE:
+            return ">=";
+          default:
+            return "?";
+        }
+      };
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "RangeJoin [{}] (", JoinTypeLabel(rj.join_type));
+
+      bool has_field = false;
+      if (!rj.build_equi_keys.empty() && !rj.probe_equi_keys.empty()) {
+        std::vector<std::string> equi_pairs;
+        const size_t n_equi =
+            std::min(rj.build_equi_keys.size(), rj.probe_equi_keys.size());
+        equi_pairs.reserve(n_equi);
+        for (size_t i = 0; i < n_equi; ++i) {
+          equi_pairs.push_back(fmt::format(
+              "{} = {}",
+              FormatBoundExpr(rj.build_equi_keys[i].get(), build_schema, false,
+                              subplan_labels),
+              FormatBoundExpr(rj.probe_equi_keys[i].get(), probe_schema, false,
+                              subplan_labels)));
+        }
+        fmt::format_to(out, "equi=[{}]", fmt::join(equi_pairs, ", "));
+        has_field = true;
+      }
+
+      const std::string probe_str = FormatBoundExpr(
+          rj.probe_range_key.get(), probe_schema, false, subplan_labels);
+      const std::string lo_str = FormatBoundExpr(
+          rj.build_lo_key.get(), build_schema, false, subplan_labels);
+      if (has_field) {
+        fmt::format_to(out, ", ");
+      }
+      if (rj.mode == RangeJoinMode::INTERVAL) {
+        const std::string hi_str = FormatBoundExpr(
+            rj.build_hi_key.get(), build_schema, false, subplan_labels);
+        fmt::format_to(out, "range=({} {} {} AND {} {} {})", probe_str,
+                       op_str(rj.lo_op), lo_str, probe_str, op_str(rj.hi_op),
+                       hi_str);
+      } else {
+        fmt::format_to(out, "range=({} {} {})", probe_str, op_str(rj.lo_op),
+                       lo_str);
+      }
+
+      if (rj.residual_condition != nullptr) {
+        const std::vector<ColumnSchema> cond_schema =
+            rj.output_build_first
+                ? CombineSchemasForExplain(build_schema, probe_schema)
+                : CombineSchemasForExplain(probe_schema, build_schema);
+        fmt::format_to(
+            out, ", cond={}",
+            FormatBoundExpr(rj.residual_condition.get(), &cond_schema, false,
+                            subplan_labels));
+      }
+
+      fmt::format_to(out, ", build_first={})",
+                     rj.output_build_first ? "true" : "false");
+      return fmt::to_string(buf);
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =

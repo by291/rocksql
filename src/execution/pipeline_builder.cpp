@@ -1549,6 +1549,110 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::RANGE_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
+      }
+      const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
+      if (rj.children.size() != 2 || rj.children[0] == nullptr ||
+          rj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalRangeJoinNode expected 2 children");
+      }
+
+      auto state = std::make_shared<RangeJoinState>(exec_ctx, telemetry, &node);
+      state->join_type = rj.join_type;
+      state->mode = rj.mode;
+      state->lo_op = rj.lo_op;
+      state->hi_op = rj.hi_op;
+      state->build_outer =
+          (rj.join_type == JoinType::LEFT || rj.join_type == JoinType::FULL);
+      state->probe_outer =
+          (rj.join_type == JoinType::RIGHT || rj.join_type == JoinType::FULL);
+      state->output_build_first = rj.output_build_first;
+      state->build_types = ExtractSchemaTypes(rj.children[0]->schema);
+      state->probe_types = ExtractSchemaTypes(rj.children[1]->schema);
+      state->output_types = ExtractSchemaTypes(rj.schema);
+      for (const auto& eq_key : rj.build_equi_keys) {
+        state->equi_types.push_back(eq_key ? eq_key->return_type
+                                           : LogicalType{TypeId::INT4});
+      }
+      if (rj.build_lo_key != nullptr) {
+        state->range_type = rj.build_lo_key->return_type;
+      }
+
+      // 1. Build pipeline: materialize `children[0]` (Build) into
+      //    `RangeJoinState` and construct sorted index / Max-Hi Segment Tree
+      //    (or spill bounded blocks when exceeding `work_mem`).
+      size_t b_idx = 0;
+      {
+        std::unique_ptr<PhysicalSource> build_src;
+        const PhysicalPlanNode* build_src_plan = nullptr;
+        std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
+        std::vector<const PhysicalPlanNode*> build_op_plans;
+        std::vector<Pipeline::EmptyBuildGuard> build_guards;
+        std::vector<size_t> build_deps;
+        bool build_serial = false;
+        if (Status st = BuildPipelineChain(
+                *rj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+                &build_src, &build_src_plan, &build_ops, &build_op_plans,
+                nullptr, &build_guards, nullptr, dag, &build_deps,
+                &build_serial);
+            !st.ok()) {
+          return st;
+        }
+
+        auto build_pipe = std::make_unique<Pipeline>(
+            std::move(build_src), std::move(build_ops),
+            std::make_unique<RangeJoinBuildSink>(
+                state, CloneBoundExprs(rj.build_equi_keys),
+                rj.build_lo_key ? rj.build_lo_key->Clone() : nullptr,
+                rj.build_hi_key ? rj.build_hi_key->Clone() : nullptr, exec_ctx),
+            build_src_plan, std::move(build_op_plans), &node, telemetry,
+            exec_ctx);
+        for (auto& g : build_guards) {
+          build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                         g.guarded_op_idx);
+        }
+        b_idx = AppendPipelineStage(
+            pipelines, dag, std::move(build_pipe), std::move(build_deps),
+            build_serial || PlanNodeExprsNeedSerial(&node),
+            /*is_hash_join_build=*/false);
+      }
+
+      // 2. Probe pipeline: stream `children[1]` (Probe) through
+      //    `RangeJoinProbeOp` (running parallel when in-memory, or bounded
+      //    block-spill when spilled) and drain unmatched `LEFT`/`FULL` build
+      //    rows via `RangeJoinProbeOp::Drain()`.
+      if (Status st = BuildPipelineChain(*rj.children[1], txn, allow_m3,
+                                         exec_ctx, telemetry, pipelines,
+                                         out_source, out_source_plan,
+                                         out_operators, out_op_plans, nullptr,
+                                         out_guards, nullptr, dag,
+                                         out_direct_deps,
+                                         out_chain_must_serial);
+          !st.ok()) {
+        return st;
+      }
+
+      AddUniqueDep(out_direct_deps, b_idx);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
+
+      out_operators->push_back(std::make_unique<RangeJoinProbeOp>(
+          std::move(state), CloneBoundExprs(rj.probe_equi_keys),
+          rj.probe_range_key ? rj.probe_range_key->Clone() : nullptr,
+          rj.residual_condition ? rj.residual_condition->Clone() : nullptr,
+          exec_ctx));
+      record_op_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::MERGE_JOIN: {
       if (!allow_m3) {
         return Status::Error(
@@ -2218,6 +2322,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::LOCK_ROWS:
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:
+    case PhysicalPlanKind::RANGE_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {

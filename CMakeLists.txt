@@ -142,6 +142,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/stream_agg.cpp
   src/execution/operators/hash_join.cpp
   src/execution/operators/merge_join.cpp
+  src/execution/operators/range_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
   src/execution/operators/adaptive_join.cpp
@@ -269,6 +270,7 @@ if(BUILD_TESTING)
     tests/unit/phase5_4a_native_parallel_test.cpp
     tests/unit/phase5_4b_test.cpp
     tests/unit/phase5_5a_test.cpp
+    tests/unit/phase5_5b_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp
