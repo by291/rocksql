@@ -29,8 +29,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -144,20 +146,29 @@ class Pipeline {
     exec_ctx_ = exec_ctx;
   }
 
+  // Sentinel `guarded_op_idx` indicating the entire pipeline (e.g. a probe
+  // dependency pipeline) can short-circuit straight to `sink_->Finalize()`.
+  static constexpr size_t kGuardWholePipeline =
+      std::numeric_limits<size_t>::max();
+
   // Stage-boundary AQE-1 guard: when `state` belongs to an `INNER` / `SEMI`
   // `HashJoin` whose build side finalized with 0 valid hash keys, this
-  // pipeline skips scanning/executing its probe prefix and jumps directly to
-  // `sink_->Finalize()` (or `FINISHED` in streaming mode).
+  // pipeline skips scanning `source_` and `operators_[0 .. guarded_op_idx]`
+  // and jumps directly to post-EOF draining starting at `guarded_op_idx + 1`
+  // (or straight to `sink_->Finalize()` / `FINISHED` when no downstream
+  // operators exist).
   struct EmptyBuildGuard {
     std::shared_ptr<HashJoinState> state;
     const PhysicalPlanNode* plan_node = nullptr;
+    size_t guarded_op_idx = kGuardWholePipeline;
   };
 
   void AddEmptyBuildGuard(std::shared_ptr<HashJoinState> state,
-                          const PhysicalPlanNode* plan_node) {
+                          const PhysicalPlanNode* plan_node,
+                          size_t guarded_op_idx = kGuardWholePipeline) {
     if (state != nullptr) {
       empty_build_guards_.push_back(
-          EmptyBuildGuard{std::move(state), plan_node});
+          EmptyBuildGuard{std::move(state), plan_node, guarded_op_idx});
     }
   }
 
@@ -182,7 +193,8 @@ class Pipeline {
                                             std::vector<DataChunk>* op_chunks,
                                             size_t* finished_cutoff);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
-  [[nodiscard]] bool CheckEmptyBuildShortCircuit() noexcept;
+  [[nodiscard]] std::optional<size_t>
+  FindEmptyBuildShortCircuitDrainStart() noexcept;
   [[nodiscard]] Status ExecuteParallel(uint32_t num_workers);
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid

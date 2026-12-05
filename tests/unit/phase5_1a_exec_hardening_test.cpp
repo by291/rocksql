@@ -15,23 +15,35 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "catalog/catalog.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/operators/cte_subquery_operators.hpp"
+#include "execution/operators/join_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
+#include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/runtime_filter.hpp"
+#include "execution/tuple_utils.hpp"
 #include "planner/explain.hpp"
 #include "planner/physical_plan.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -216,6 +228,496 @@ TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
   EXPECT_LT(comp_disk, comp_raw / 2);
   EXPECT_GE(raw_disk, raw_uncomp);
   EXPECT_LT(comp_disk, raw_disk / 2);
+}
+
+// =============================================================================
+// Task 3: Streaming `LEFT`/`FULL` HashJoin (`Drain()`), `EmptyBuildGuard`
+//         Operator Indexing & Parallel Drain
+// =============================================================================
+
+namespace {
+
+using IntPairRow = std::pair<std::optional<int32_t>, std::optional<int32_t>>;
+
+// Deterministic in-memory `(INT4, INT4)` source that records exactly how many
+// rows were pulled by downstream consumers (verifying early `LIMIT` cutoffs and
+// AQE-1 empty-build scan short-circuits).
+class CountingIntPairSource final : public PhysicalSource {
+ public:
+  CountingIntPairSource(std::vector<IntPairRow> rows, size_t* emitted_counter,
+                        size_t batch_size = kStandardVectorSize)
+      : rows_(std::move(rows)),
+        emitted_counter_(emitted_counter),
+        batch_size_(std::min(batch_size, kStandardVectorSize)),
+        output_types_{LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}} {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    chunk->Reset();
+    if (cursor_ >= rows_.size()) {
+      return SourceResult::FINISHED;
+    }
+
+    const size_t n = std::min(batch_size_, rows_.size() - cursor_);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& [c0, c1] = rows_[cursor_ + i];
+      if (c0.has_value()) {
+        chunk->data(0).SetInt4(i, *c0);
+      } else {
+        chunk->data(0).SetNull(i);
+      }
+
+      if (c1.has_value()) {
+        chunk->data(1).SetInt4(i, *c1);
+      } else {
+        chunk->data(1).SetNull(i);
+      }
+    }
+
+    cursor_ += n;
+    if (emitted_counter_ != nullptr) {
+      *emitted_counter_ += n;
+    }
+    chunk->SetCardinality(n);
+    return (cursor_ >= rows_.size()) ? SourceResult::FINISHED
+                                     : SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::vector<IntPairRow> rows_;
+  size_t* emitted_counter_ = nullptr;
+  size_t batch_size_ = kStandardVectorSize;
+  size_t cursor_ = 0;
+  std::vector<LogicalType> output_types_;
+};
+
+// Materializes a `HashJoinState` build table from `(INT4, INT4)` rows joining
+// on column 0.
+std::shared_ptr<HashJoinState> BuildIntPairHashState(
+    JoinType join_type, const std::vector<IntPairRow>& build_rows,
+    const ExecContext* ctx, bool output_build_first = true,
+    size_t probe_col_count = 2,
+    std::vector<RuntimeFilterBuildSpec> rf_builds = {}) {
+  auto state = std::make_shared<HashJoinState>(ctx);
+  state->join_type = join_type;
+  state->build_outer =
+      (join_type == JoinType::LEFT || join_type == JoinType::FULL);
+  state->probe_outer =
+      (join_type == JoinType::RIGHT || join_type == JoinType::FULL);
+  state->output_build_first = output_build_first;
+  state->build_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
+  state->probe_types.assign(probe_col_count, LogicalType{TypeId::INT4});
+  state->output_types.assign(2 + probe_col_count, LogicalType{TypeId::INT4});
+  state->rf_builds = std::move(rf_builds);
+
+  std::vector<std::unique_ptr<BoundExpr>> build_keys;
+  build_keys.push_back(
+      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+
+  auto src = std::make_unique<CountingIntPairSource>(build_rows, nullptr);
+  auto sink =
+      std::make_unique<HashJoinBuildSink>(state, std::move(build_keys), ctx);
+  Pipeline build_pipe(std::move(src), {}, std::move(sink));
+  Status st = build_pipe.Execute();
+  EXPECT_TRUE(st.ok()) << st.message();
+  return state;
+}
+
+std::vector<std::vector<std::optional<int32_t>>> NormalizeIntRows(
+    const std::vector<std::vector<Value>>& rows) {
+  std::vector<std::vector<std::optional<int32_t>>> out;
+  out.reserve(rows.size());
+  for (const auto& row : rows) {
+    std::vector<std::optional<int32_t>> r;
+    r.reserve(row.size());
+    for (const Value& v : row) {
+      if (v.IsNull()) {
+        r.push_back(std::nullopt);
+      } else {
+        r.push_back(v.GetInt4());
+      }
+    }
+    out.push_back(std::move(r));
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+std::vector<std::vector<Value>> PullAllRows(Pipeline* pipe) {
+  std::vector<std::vector<Value>> rows;
+  DataChunk chunk;
+  while (true) {
+    auto res = pipe->PullNextChunk(&chunk);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    if (!res.ok()) {
+      break;
+    }
+    for (size_t r = 0; r < chunk.size(); ++r) {
+      rows.push_back(ExtractChunkRow(chunk, r, {}));
+    }
+    if (res.value() == SourceResult::FINISHED) {
+      break;
+    }
+  }
+  return rows;
+}
+
+}  // namespace
+
+TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
+  MemoryManager mgr(0);
+  ExecContext ctx;
+  ctx.memory_manager = &mgr;
+  ctx.work_mem_bytes = 4ULL * 1024ULL * 1024ULL;
+
+  // 1. `LEFT` and `FULL` with NULL keys, duplicate keys, residual condition
+  //    (`build.val < probe.val`), and `output_build_first = false` across BOTH
+  //    `Pipeline::Execute()` and `Pipeline::PullNextChunk()`.
+  const std::vector<IntPairRow> build_rows{
+      {1, 10}, {1, 50}, {2, 20}, {std::nullopt, 99}};
+  const std::vector<IntPairRow> probe_rows{
+      {1, 30}, {3, 40}, {std::nullopt, 77}};
+
+  auto run_join = [&](JoinType jt, bool build_first, bool with_residual,
+                      bool streaming) {
+    auto state =
+        BuildIntPairHashState(jt, build_rows, &ctx, build_first);
+
+    std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+    probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "pk"));
+
+    std::unique_ptr<BoundExpr> residual;
+    if (with_residual) {
+      // Output layout when `build_first == true`: [bk, bv, pk, pv] -> bv < pv
+      // Output layout when `build_first == false`: [pk, pv, bk, bv] -> bv < pv
+      const size_t bv_col = build_first ? 1 : 3;
+      const size_t pv_col = build_first ? 3 : 1;
+      residual = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(
+              bv_col, LogicalType{TypeId::INT4}, "bv"),
+          std::make_unique<BoundColumnRefExpr>(
+              pv_col, LogicalType{TypeId::INT4}, "pv"));
+    }
+
+    auto src = std::make_unique<CountingIntPairSource>(probe_rows, nullptr);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        state, std::move(probe_keys), std::move(residual), &ctx));
+
+    if (streaming) {
+      Pipeline pipe(std::move(src), std::move(ops), /*sink=*/nullptr);
+      return NormalizeIntRows(PullAllRows(&pipe));
+    }
+
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+    Pipeline pipe(std::move(src), std::move(ops), std::move(sink));
+    Status st = pipe.Execute();
+    EXPECT_TRUE(st.ok()) << st.message();
+    return NormalizeIntRows(sink_ptr->rows());
+  };
+
+  // Expected `LEFT JOIN` with `bv < pv`, `output_build_first = true`:
+  //   (1,10) matches (1,30); (1,50), (2,20), (NULL,99) unmatched -> NULL-padded.
+  const std::vector<std::vector<std::optional<int32_t>>> exp_left_res{
+      {std::nullopt, 99, std::nullopt, std::nullopt},
+      {1, 10, 1, 30},
+      {1, 50, std::nullopt, std::nullopt},
+      {2, 20, std::nullopt, std::nullopt},
+  };
+  EXPECT_EQ(run_join(JoinType::LEFT, true, true, false), exp_left_res);
+  EXPECT_EQ(run_join(JoinType::LEFT, true, true, true), exp_left_res);
+
+  // Expected `FULL JOIN` with `bv < pv`, `output_build_first = false`
+  // ([pk, pv, bk, bv]):
+  //   (1,30) matches (1,10); (3,40) & (NULL,77) probe-unmatched;
+  //   (1,50), (2,20), (NULL,99) build-unmatched.
+  const std::vector<std::vector<std::optional<int32_t>>> exp_full_flipped{
+      {std::nullopt, std::nullopt, std::nullopt, 99},
+      {std::nullopt, std::nullopt, 1, 50},
+      {std::nullopt, std::nullopt, 2, 20},
+      {std::nullopt, 77, std::nullopt, std::nullopt},
+      {1, 30, 1, 10},
+      {3, 40, std::nullopt, std::nullopt},
+  };
+  EXPECT_EQ(run_join(JoinType::FULL, false, true, false), exp_full_flipped);
+  EXPECT_EQ(run_join(JoinType::FULL, false, true, true), exp_full_flipped);
+
+  // 2. Streaming `LEFT JOIN ... LIMIT 5` over 10,000 probe rows: the probe
+  //    source MUST stop after the first matching batch (far fewer than 10,000
+  //    rows pulled) and release all tracked memory on teardown.
+  std::vector<IntPairRow> large_probe;
+  large_probe.reserve(10000);
+  for (int32_t i = 0; i < 10000; ++i) {
+    large_probe.emplace_back(1, i);
+  }
+
+  size_t pulled_rows = 0;
+  {
+    auto state = BuildIntPairHashState(JoinType::LEFT, {{1, 100}, {2, 200}},
+                                       &ctx);
+    std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+    probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "pk"));
+
+    auto src = std::make_unique<CountingIntPairSource>(
+        large_probe, &pulled_rows, /*batch_size=*/64);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        state, std::move(probe_keys), /*residual=*/nullptr, &ctx));
+    ops.push_back(std::make_unique<PhysicalLimit>(
+        /*limit=*/5, /*offset=*/std::nullopt, state->output_types));
+
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+    Pipeline pipe(std::move(src), std::move(ops), std::move(sink));
+    ASSERT_TRUE(pipe.Execute().ok());
+    EXPECT_EQ(sink_ptr->rows().size(), 5u);
+  }
+
+  EXPECT_LE(pulled_rows, 64u);
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+}
+
+TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
+  MemoryManager mgr(0);
+  ExecContext ctx;
+  ctx.memory_manager = &mgr;
+  ctx.enable_aqe = true;
+
+  auto run_guarded = [&](bool streaming) {
+    // Stage 0: INNER join against an EMPTY build table (`empty_state`).
+    auto empty_state =
+        BuildIntPairHashState(JoinType::INNER, /*build_rows=*/{}, &ctx);
+    // Stage 1: LEFT join against a NON-EMPTY build table (`left_state`),
+    // taking the 4-column output of Stage 0 as its probe input.
+    auto left_state = BuildIntPairHashState(
+        JoinType::LEFT, {{10, 100}, {20, 200}}, &ctx,
+        /*output_build_first=*/true, /*probe_col_count=*/4);
+
+    PhysicalValuesNode inner_plan_tag(
+        std::vector<ColumnSchema>{{"k", LogicalType{TypeId::INT4}}},
+        std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+
+    size_t probe_rows_pulled = 0;
+    auto src = std::make_unique<CountingIntPairSource>(
+        std::vector<IntPairRow>{{10, 1}, {20, 2}, {30, 3}}, &probe_rows_pulled);
+
+    std::vector<std::unique_ptr<BoundExpr>> inner_keys;
+    inner_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "pk0"));
+    std::vector<std::unique_ptr<BoundExpr>> left_keys;
+    left_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "pk1"));
+
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        empty_state, std::move(inner_keys), nullptr, &ctx));
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        left_state, std::move(left_keys), nullptr, &ctx));
+
+    detail::PipelineTelemetryTable tel;
+    std::vector<std::vector<Value>> result_rows;
+
+    if (streaming) {
+      Pipeline pipe(std::move(src), std::move(ops), /*sink=*/nullptr,
+                    /*source_plan_node=*/nullptr,
+                    std::vector<const PhysicalPlanNode*>{&inner_plan_tag,
+                                                         nullptr},
+                    /*sink_plan_node=*/nullptr, &tel, &ctx);
+      pipe.AddEmptyBuildGuard(empty_state, &inner_plan_tag,
+                              /*guarded_op_idx=*/0);
+      result_rows = PullAllRows(&pipe);
+    } else {
+      auto sink = std::make_unique<QueryResultSink>();
+      QueryResultSink* sink_ptr = sink.get();
+      Pipeline pipe(std::move(src), std::move(ops), std::move(sink),
+                    /*source_plan_node=*/nullptr,
+                    std::vector<const PhysicalPlanNode*>{&inner_plan_tag,
+                                                         nullptr},
+                    /*sink_plan_node=*/nullptr, &tel, &ctx);
+      pipe.AddEmptyBuildGuard(empty_state, &inner_plan_tag,
+                              /*guarded_op_idx=*/0);
+      Status st = pipe.Execute();
+      EXPECT_TRUE(st.ok()) << st.message();
+      result_rows = sink_ptr->rows();
+    }
+
+    // Upstream probe scan MUST be skipped completely (0 rows read), yet
+    // downstream `LEFT JOIN` MUST still drain both unmatched build rows!
+    EXPECT_EQ(probe_rows_pulled, 0u);
+    const std::vector<std::vector<std::optional<int32_t>>> expected{
+        {10, 100, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+        {20, 200, std::nullopt, std::nullopt, std::nullopt, std::nullopt},
+    };
+    EXPECT_EQ(NormalizeIntRows(result_rows), expected);
+  };
+
+  run_guarded(/*streaming=*/false);
+  run_guarded(/*streaming=*/true);
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+}
+
+TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
+  ScopedTestTempDir tmp("par_left_null_rf");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto sess = db->CreateSession();
+  ASSERT_TRUE(sess->Execute("CREATE TABLE probe_t (k INT, v INT)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO probe_t VALUES (1, 10), (2, 20), (3, 30), "
+                      "(4, 40), (5, 50), (6, 60), (7, 70), (8, 80)")
+                  .ok());
+
+  auto tbl_res = db->catalog()->GetTable("public", "probe_t");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = std::move(tbl_res).value();
+
+  MemoryManager mgr(0);
+  ParallelExecutor par_exec(4);
+
+  ExecContext ctx;
+  ctx.memory_manager = &mgr;
+  ctx.parallel_executor = &par_exec;
+  ctx.max_parallel_workers = 4;
+  ctx.min_parallel_rows = 1;
+  ctx.enable_runtime_filter = true;
+  ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+
+  // Build side has ALL-NULL join keys -> publishes an `AlwaysFalse` Runtime
+  // Filter (filter_id = 1) so `SeqScanGlobalState::short_circuited == true`!
+  RuntimeFilterBuildSpec rf_spec;
+  rf_spec.filter_id = 1;
+  rf_spec.build_key_idx = 0;
+
+  auto hj_state = BuildIntPairHashState(
+      JoinType::LEFT, {{std::nullopt, 101}, {std::nullopt, 202}}, &ctx,
+      /*output_build_first=*/true, /*probe_col_count=*/2, {rf_spec});
+
+  RuntimeFilterProbeSpec probe_rf;
+  probe_rf.filter_id = 1;
+  probe_rf.probe_col_idx = 0;
+
+  auto rtxn = db->txn_manager()->Begin();
+  auto scan = std::make_unique<PhysicalSeqScan>(
+      tbl, std::vector<uint32_t>{0, 1}, rtxn.get(),
+      std::vector<RuntimeFilterProbeSpec>{probe_rf}, &ctx);
+
+  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+  probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+      0, LogicalType{TypeId::INT4}, "pk"));
+
+  std::vector<std::unique_ptr<PhysicalOperator>> ops;
+  ops.push_back(std::make_unique<HashJoinProbeOp>(
+      hj_state, std::move(probe_keys), nullptr, &ctx));
+
+  auto sink = std::make_unique<QueryResultSink>();
+  QueryResultSink* sink_ptr = sink.get();
+  Pipeline pipe(std::move(scan), std::move(ops), std::move(sink), nullptr,
+                {nullptr}, nullptr, nullptr, &ctx);
+  ASSERT_TRUE(pipe.Execute().ok());
+
+  const std::vector<std::vector<std::optional<int32_t>>> expected{
+      {std::nullopt, 101, std::nullopt, std::nullopt},
+      {std::nullopt, 202, std::nullopt, std::nullopt},
+  };
+  EXPECT_EQ(NormalizeIntRows(sink_ptr->rows()), expected);
+  ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+}
+
+TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
+  MemoryManager mgr(0);
+  ParallelExecutor par_exec(4);
+
+  auto run_chained = [&](uint32_t max_workers) {
+    auto cte_reg = std::make_shared<CteExecRegistry>();
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.parallel_executor = &par_exec;
+    ctx.max_parallel_workers = max_workers;
+    ctx.min_parallel_rows = 1;
+    ctx.enable_aqe = false;
+    ctx.cte_registry = cte_reg;
+
+    // Probe source `c`: keys 0, 2, 4, ..., 198 (100 rows, materialized as a
+    // parallelizable CTE so `Pipeline::ExecuteParallel` runs with 4 workers).
+    const std::vector<LogicalType> pair_types{LogicalType{TypeId::INT4},
+                                              LogicalType{TypeId::INT4}};
+    auto cte_state = std::make_shared<CteMaterializeState>(pair_types, &ctx);
+    std::vector<IntPairRow> c_rows;
+    c_rows.reserve(100);
+    for (int32_t i = 0; i < 100; ++i) {
+      c_rows.emplace_back(i * 2, i * 1000);
+    }
+    {
+      auto c_src = std::make_unique<CountingIntPairSource>(c_rows, nullptr);
+      auto c_sink = std::make_unique<CteMaterializeSink>(cte_state, &ctx);
+      Pipeline mat_pipe(std::move(c_src), {}, std::move(c_sink));
+      EXPECT_TRUE(mat_pipe.Execute().ok());
+    }
+    (*cte_reg)[1] = cte_state;
+
+    // Build `b`: keys 0..99 (even keys match `c`, odd keys are unmatched in
+    // `b LEFT c` and will only be emitted during `op[0]::Drain()`!).
+    std::vector<IntPairRow> b_rows;
+    b_rows.reserve(100);
+    for (int32_t i = 0; i < 100; ++i) {
+      b_rows.emplace_back(i, i * 10);
+    }
+    auto b_state = BuildIntPairHashState(JoinType::LEFT, b_rows, &ctx,
+                                         /*output_build_first=*/true,
+                                         /*probe_col_count=*/2);
+
+    // Build `a`: keys 0..119 (even 0..98 match `b` during parallel probe; odd
+    // 1..99 match `b` ONLY when `b`'s coordinator drain pushes into `a`;
+    // 100..119 remain unmatched and emit during `a`'s coordinator drain!).
+    std::vector<IntPairRow> a_rows;
+    a_rows.reserve(120);
+    for (int32_t i = 0; i < 120; ++i) {
+      a_rows.emplace_back(i, i * 100);
+    }
+    auto a_state = BuildIntPairHashState(JoinType::LEFT, a_rows, &ctx,
+                                         /*output_build_first=*/true,
+                                         /*probe_col_count=*/4);
+
+    std::vector<std::unique_ptr<BoundExpr>> b_probe_keys;
+    b_probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "ck"));
+    std::vector<std::unique_ptr<BoundExpr>> a_probe_keys;
+    a_probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        0, LogicalType{TypeId::INT4}, "bk"));
+
+    auto cte_src = std::make_unique<CteScanSource>(1, pair_types, &ctx);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        b_state, std::move(b_probe_keys), nullptr, &ctx));
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        a_state, std::move(a_probe_keys), nullptr, &ctx));
+
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+    Pipeline pipe(std::move(cte_src), std::move(ops), std::move(sink), nullptr,
+                  {nullptr, nullptr}, nullptr, nullptr, &ctx);
+    EXPECT_TRUE(pipe.Execute().ok());
+    return NormalizeIntRows(sink_ptr->rows());
+  };
+
+  const auto seq_rows = run_chained(/*max_workers=*/1);
+  const auto par_rows = run_chained(/*max_workers=*/4);
+  ASSERT_EQ(seq_rows.size(), 120u);
+  EXPECT_EQ(par_rows, seq_rows);
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
 }  // namespace

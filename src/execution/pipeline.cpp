@@ -436,7 +436,7 @@ std::unique_ptr<PhysicalOperator> CloneOperatorForWorker(
     return proj->CloneForWorker();
   }
   if (const auto* probe = dynamic_cast<const HashJoinProbeOp*>(op)) {
-    return probe->CloneForWorker(/*local_build_matched=*/nullptr);
+    return probe->CloneForWorker();
   }
   return nullptr;
 }
@@ -457,9 +457,6 @@ std::unique_ptr<PhysicalSink> CreateWorkerSinkFor(const PhysicalSink* sink) {
   }
   if (const auto* hjb = dynamic_cast<const HashJoinBuildSink*>(sink)) {
     return hjb->CreateWorkerSink();
-  }
-  if (const auto* hjp = dynamic_cast<const HashJoinProbeSink*>(sink)) {
-    return hjp->CreateWorkerSink();
   }
   if (const auto* qrs = dynamic_cast<const QueryResultSink*>(sink)) {
     return qrs->CreateWorkerSink();
@@ -485,9 +482,6 @@ Status CombineWorkerSinksInto(
   }
   if (auto* hjb = dynamic_cast<HashJoinBuildSink*>(sink)) {
     return hjb->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* hjp = dynamic_cast<HashJoinProbeSink*>(sink)) {
-    return hjp->CombineWorkerSinks(worker_sinks);
   }
   if (auto* qrs = dynamic_cast<QueryResultSink*>(sink)) {
     return qrs->CombineWorkerSinks(worker_sinks);
@@ -550,7 +544,7 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
 
   // Strict sink allow-list: `HashAggSink` (without `DISTINCT` aggs),
   // `SortSink`, `TopNSink` (non-zero limit), `DistinctSink`,
-  // `HashJoinBuildSink`, in-memory `HashJoinProbeSink`, or `QueryResultSink`.
+  // `HashJoinBuildSink`, or `QueryResultSink`.
   bool valid_sink = false;
   if (const auto* agg = dynamic_cast<const HashAggSink*>(sink_.get())) {
     valid_sink = !agg->HasDistinctAgg();
@@ -562,9 +556,6 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
     valid_sink = true;
   } else if (dynamic_cast<const HashJoinBuildSink*>(sink_.get()) != nullptr) {
     valid_sink = true;
-  } else if (const auto* hjp =
-                 dynamic_cast<const HashJoinProbeSink*>(sink_.get())) {
-    valid_sink = !hjp->IsSpilled();
   } else if (dynamic_cast<const QueryResultSink*>(sink_.get()) != nullptr) {
     valid_sink = true;
   }
@@ -612,6 +603,179 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
 
   uint32_t effective_workers = num_workers;
 
+  // Detect whether any streaming operator in this parallel stage is an
+  // in-memory `build_outer` (`LEFT`/`FULL`) `HashJoinProbeOp` that requires a
+  // coordinator-side post-EOF `Drain()` pass (both on `short_circuited` fast
+  // path and after parallel worker probe threads join).
+  bool any_needs_drain = false;
+  for (const auto& op : operators_) {
+    if (const auto* probe = dynamic_cast<const HashJoinProbeOp*>(op.get())) {
+      if (probe->NeedsParallelDrain()) {
+        any_needs_drain = true;
+        break;
+      }
+    }
+  }
+
+  // Drains `operators_[0 .. end)` on the coordinator thread, pushing any
+  // emitted unmatched `LEFT`/`FULL` build batches through downstream operators
+  // (`Filter`, `Projection`, chained `HashJoinProbeOp`s) into `target_sink`.
+  auto run_coordinator_drain = [&](PhysicalSink* target_sink) -> Status {
+    std::vector<DataChunk> drain_op_chunks(operators_.size());
+    for (size_t i = 0; i < operators_.size(); ++i) {
+      drain_op_chunks[i].Initialize(operators_[i]->OutputTypes(),
+                                    kStandardVectorSize);
+    }
+
+    auto push_drain = [&](auto&& self, size_t op_idx, const DataChunk& input,
+                          size_t* finished_cutoff) -> Status {
+      if (op_idx == operators_.size()) {
+        if (input.size() == 0) {
+          return Status::Ok();
+        }
+        Result<SinkResult> sink_res = SinkResult::NEED_MORE_INPUT;
+        if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          sink_res = target_sink->Consume(input);
+          const auto t1 = std::chrono::steady_clock::now();
+          telemetry_->AddStats(
+              sink_plan_node_, /*rows=*/0,
+              std::chrono::duration<double, std::milli>(t1 - t0).count());
+        } else {
+          sink_res = target_sink->Consume(input);
+        }
+        if (!sink_res.ok()) {
+          return sink_res.status();
+        }
+        if (sink_res.value() == SinkResult::FINISHED) {
+          *finished_cutoff = std::max(*finished_cutoff, operators_.size() + 1);
+        }
+        return Status::Ok();
+      }
+
+      while (true) {
+        if (exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+
+        for (size_t j = drain_op_chunks.size(); j-- > op_idx;) {
+          drain_op_chunks[j].Reset();
+        }
+
+        DataChunk& out_chunk = drain_op_chunks[op_idx];
+        const PhysicalPlanNode* op_node =
+            (op_idx < op_plan_nodes_.size()) ? op_plan_nodes_[op_idx] : nullptr;
+
+        Result<OperatorResult> op_res = OperatorResult::NEED_MORE_INPUT;
+        if (telemetry_ != nullptr && op_node != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          op_res = operators_[op_idx]->Execute(input, &out_chunk);
+          const auto t1 = std::chrono::steady_clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          const uint64_t rows =
+              op_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
+          telemetry_->AddStats(op_node, rows, ms);
+        } else {
+          op_res = operators_[op_idx]->Execute(input, &out_chunk);
+        }
+
+        if (!op_res.ok()) {
+          return op_res.status();
+        }
+
+        const OperatorResult status_tag = op_res.value();
+        if (status_tag == OperatorResult::FINISHED) {
+          *finished_cutoff = std::max(*finished_cutoff, op_idx + 1);
+        }
+
+        size_t downstream_cutoff = 0;
+        if (out_chunk.size() > 0) {
+          if (Status st =
+                  self(self, op_idx + 1, out_chunk, &downstream_cutoff);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        if (downstream_cutoff > 0) {
+          *finished_cutoff = std::max(*finished_cutoff, downstream_cutoff);
+        }
+
+        if (status_tag != OperatorResult::HAVE_MORE_OUTPUT ||
+            downstream_cutoff > 0) {
+          break;
+        }
+      }
+      return Status::Ok();
+    };
+
+    size_t drain_start_idx = 0;
+    for (size_t op_idx = 0; op_idx < operators_.size(); ++op_idx) {
+      while (true) {
+        if (exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+
+        for (size_t j = drain_op_chunks.size(); j-- > op_idx;) {
+          drain_op_chunks[j].Reset();
+        }
+
+        DataChunk& out_chunk = drain_op_chunks[op_idx];
+        const PhysicalPlanNode* op_node =
+            (op_idx < op_plan_nodes_.size()) ? op_plan_nodes_[op_idx] : nullptr;
+
+        Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+        if (telemetry_ != nullptr && op_node != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          drain_res = operators_[op_idx]->Drain(&out_chunk);
+          const auto t1 = std::chrono::steady_clock::now();
+          const double ms =
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          const uint64_t rows =
+              drain_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
+          telemetry_->AddStats(op_node, rows, ms);
+        } else {
+          drain_res = operators_[op_idx]->Drain(&out_chunk);
+        }
+
+        if (!drain_res.ok()) {
+          return drain_res.status();
+        }
+
+        const OperatorResult status_tag = drain_res.value();
+        size_t downstream_cutoff = 0;
+        if (out_chunk.size() > 0) {
+          if (Status st = push_drain(push_drain, op_idx + 1, out_chunk,
+                                     &downstream_cutoff);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        if (downstream_cutoff > 0) {
+          drain_start_idx = std::max(drain_start_idx, downstream_cutoff);
+          if (drain_start_idx > op_idx) {
+            break;
+          }
+        }
+
+        if (status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+          break;
+        }
+      }
+
+      if (drain_start_idx > op_idx + 1) {
+        op_idx = drain_start_idx - 1;
+      }
+    }
+    return Status::Ok();
+  };
+
   if (seq_scan != nullptr) {
     auto gs_res = seq_scan->CreateGlobalState(num_workers);
     if (!gs_res.ok()) {
@@ -620,16 +784,25 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     seq_global = std::move(gs_res.value());
 
     // Instant Runtime Filter empty/all-NULL short-circuit: skip spawning worker
-    // pipelines and go straight to `Finalize()` so empty-table aggregates
-    // (`COUNT(*) -> 0`) still produce their required default row.
+    // pipelines. When any downstream `LEFT`/`FULL` `HashJoinProbeOp` needs
+    // post-EOF draining (e.g., parallel `LEFT JOIN` whose all-NULL build keys
+    // pushed an `AlwaysFalse` Runtime Filter), drain unmatched build rows on
+    // the coordinator into `sink_` before closing operators and calling
+    // `Finalize()`.
     if (seq_global->short_circuited) {
       seq_global->Close();
+      source_->Close();
+      if (any_needs_drain) {
+        if (Status drain_st = run_coordinator_drain(sink_.get());
+            !drain_st.ok()) {
+          return drain_st;
+        }
+      }
       for (auto& op : operators_) {
         if (op != nullptr) {
           op->Close();
         }
       }
-      source_->Close();
       if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         Status fin_st = sink_->Finalize();
@@ -897,9 +1070,9 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   Status par_st = exec_ctx_->parallel_executor->RunParallel(
       effective_workers, exec_ctx_, worker_fn);
 
-  // Release shared scan iterators/readers and original pipeline operators
-  // (`HashJoinProbeOp` with `owns_shared_cleanup_ == true`) NOW, strictly after
-  // all workers have unwound and BEFORE `CombineWorkerSinks` / `Finalize`.
+  // Release shared scan iterators/readers and worker stages strictly after all
+  // workers have unwound. Keep coordinator `operators_` open until after any
+  // post-parallel `build_outer` `Drain()` pass completes.
   if (seq_global != nullptr) {
     seq_global->Close();
   }
@@ -907,21 +1080,62 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     cte_global->Close();
   }
   worker_stages.clear();
-  for (auto& op : operators_) {
-    if (op != nullptr) {
-      op->Close();
-    }
-  }
   if (source_ != nullptr) {
     source_->Close();
   }
 
+  auto close_coordinator_ops = [&]() noexcept {
+    for (auto& op : operators_) {
+      if (op != nullptr) {
+        op->Close();
+      }
+    }
+  };
+
   if (!par_st.ok()) {
+    close_coordinator_ops();
     // Destroying `worker_sinks` invokes every worker state destructor/Cleanup
     // and unlinks all worker `.spill` files cleanly.
     worker_sinks.clear();
     return par_st;
   }
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      close_coordinator_ops();
+      worker_sinks.clear();
+      return st;
+    }
+  }
+
+  // Coordinator post-parallel `Drain()` pass for in-memory `LEFT`/`FULL`
+  // `HashJoinProbeOp`s: all worker atomic `build_matched` stores are strictly
+  // happens-before this point via `RunParallel()`'s mutex/CV join barrier.
+  // Drained unmatched build rows flow into one fresh worker-local sink that is
+  // merged uniformly alongside all worker sinks by `CombineWorkerSinksInto`.
+  if (any_needs_drain) {
+    std::unique_ptr<PhysicalSink> drain_sink = CreateWorkerSinkFor(sink_.get());
+    if (drain_sink == nullptr) {
+      close_coordinator_ops();
+      worker_sinks.clear();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Pipeline::ExecuteParallel: failed to create coordinator drain sink");
+    }
+
+    if (Status drain_st = run_coordinator_drain(drain_sink.get());
+        !drain_st.ok()) {
+      close_coordinator_ops();
+      worker_sinks.clear();
+      return drain_st;
+    }
+
+    worker_sinks.push_back(std::move(drain_sink));
+  }
+
+  // Release coordinator operators (and their shared `HashJoinState` memory)
+  // eagerly BEFORE `CombineWorkerSinksInto()` / `Finalize()`.
+  close_coordinator_ops();
 
   // Record parallelism telemetry on all participating plan nodes.
   if (telemetry_ != nullptr) {
@@ -981,11 +1195,13 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   return sink_->Finalize();
 }
 
-bool Pipeline::CheckEmptyBuildShortCircuit() noexcept {
+std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept {
   if (empty_build_guards_.empty() ||
       (exec_ctx_ != nullptr && !exec_ctx_->enable_aqe)) {
-    return false;
+    return std::nullopt;
   }
+
+  std::optional<size_t> max_drain_start;
   for (const EmptyBuildGuard& guard : empty_build_guards_) {
     if (guard.state != nullptr && guard.state->build_finalized &&
         !guard.state->spilled &&
@@ -996,10 +1212,16 @@ bool Pipeline::CheckEmptyBuildShortCircuit() noexcept {
             guard.plan_node,
             static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP));
       }
-      return true;
+      const size_t drain_start =
+          (guard.guarded_op_idx == kGuardWholePipeline)
+              ? kGuardWholePipeline
+              : (guard.guarded_op_idx + 1);
+      if (!max_drain_start.has_value() || drain_start > *max_drain_start) {
+        max_drain_start = drain_start;
+      }
     }
   }
-  return false;
+  return max_drain_start;
 }
 
 Status Pipeline::Execute() {
@@ -1041,9 +1263,19 @@ Status Pipeline::Execute() {
   } pipeline_close_guard{source_.get(), &operators_};
 
   // Stage-boundary AQE-1: short-circuit safe probe pipelines whose `INNER` /
-  // `SEMI` build stage finalized with 0 valid hash keys, jumping straight to
-  // `sink_->Finalize()` so ungrouped aggregates (`COUNT(*) -> 0`) still emit.
-  if (CheckEmptyBuildShortCircuit()) {
+  // `SEMI` build stage finalized with 0 valid hash keys.
+  //   - If `*short_circuit_drain >= operators_.size()` (whole dependency
+  //     pipeline, or no operators downstream of the triggered join), jump
+  //     straight to `sink_->Finalize()` so ungrouped aggregates (`COUNT(*)`)
+  //     still emit their default row.
+  //   - If `*short_circuit_drain < operators_.size()` (e.g., a downstream
+  //     `LEFT`/`FULL` `HashJoinProbeOp` sits after the empty `INNER` join),
+  //     close `source_` and the skipped prefix immediately (0 RocksDB seeks)
+  //     and enter the post-EOF drain loop starting at `*short_circuit_drain`!
+  const std::optional<size_t> short_circuit_drain =
+      FindEmptyBuildShortCircuitDrainStart();
+  if (short_circuit_drain.has_value() &&
+      *short_circuit_drain >= operators_.size()) {
     if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
       const auto t0 = std::chrono::steady_clock::now();
       Status fin_st = sink_->Finalize();
@@ -1057,8 +1289,9 @@ Status Pipeline::Execute() {
   }
 
   // Morsel-driven parallel execution fast path when enabled by session GUC and
-  // all stages satisfy the strict allow-list + expression safety checks.
-  if (CanParallelizePipeline()) {
+  // all stages satisfy the strict allow-list + expression safety checks
+  // (bypassed when AQE-1 already skipped the source with 0 rows).
+  if (!short_circuit_drain.has_value() && CanParallelizePipeline()) {
     uint32_t num_workers = std::min<uint32_t>(
         exec_ctx_->max_parallel_workers,
         exec_ctx_->parallel_executor->max_concurrency());
@@ -1113,7 +1346,20 @@ Status Pipeline::Execute() {
 
   size_t drain_start_idx = 0;
 
-  while (true) {
+  if (short_circuit_drain.has_value()) {
+    // Close skipped source and upstream operators `[0 .. *short_circuit_drain)`
+    // immediately so zero source rows are read before draining downstream
+    // `LEFT`/`FULL` joins.
+    for (size_t i = 0; i < *short_circuit_drain; ++i) {
+      if (operators_[i] != nullptr) {
+        operators_[i]->Close();
+      }
+    }
+    source_->Close();
+    drain_start_idx = *short_circuit_drain;
+  }
+
+  while (!short_circuit_drain.has_value()) {
     // Check cooperative cancellation / statement deadline once per source batch
     // before resetting buffers and pulling up to 1024 rows from `source_`.
     if (exec_ctx_ != nullptr) {
@@ -1292,8 +1538,14 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
     }
 
     // Stage-boundary AQE-1 short-circuit for streaming portals (checked once
-    // on first pull so telemetry is never double-recorded).
-    if (CheckEmptyBuildShortCircuit()) {
+    // on first pull so telemetry is never double-recorded). When operators
+    // exist downstream of the triggered `INNER`/`SEMI` join (e.g., a
+    // downstream `LEFT`/`FULL` join), skip the source and jump straight into
+    // streaming drain starting at `*short_circuit_drain`.
+    const std::optional<size_t> short_circuit_drain =
+        FindEmptyBuildShortCircuitDrainStart();
+    if (short_circuit_drain.has_value() &&
+        *short_circuit_drain >= operators_.size()) {
       stream_.initialized = true;
       CloseStream();
       return SourceResult::FINISHED;
@@ -1316,6 +1568,17 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
     stream_.op_has_more.assign(operators_.size(), 0);
     stream_.op_finished.assign(operators_.size(), 0);
     stream_.initialized = true;
+
+    if (short_circuit_drain.has_value()) {
+      for (size_t i = 0; i < *short_circuit_drain; ++i) {
+        if (operators_[i] != nullptr) {
+          operators_[i]->Close();
+        }
+      }
+      source_->Close();
+      stream_.source_exhausted = true;
+      stream_.drain_op_idx = *short_circuit_drain;
+    }
   }
 
   while (true) {

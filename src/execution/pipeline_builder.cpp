@@ -327,7 +327,8 @@ Status BuildPipelineChain(
             std::move(child_src), std::move(c_ops), std::move(sink),
             child_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx);
         for (auto& g : c_guards) {
-          p->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+          p->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                g.guarded_op_idx);
         }
         pipelines->push_back(std::move(p));
         *out_source = std::move(source);
@@ -1016,7 +1017,8 @@ Status BuildPipelineChain(
               left_side.source_plan, std::move(left_side.op_plans), &node,
               telemetry, exec_ctx);
           for (auto& g : left_guards) {
-            build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+            build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                           g.guarded_op_idx);
           }
           pipelines->push_back(std::move(build_pipe));
         }
@@ -1030,50 +1032,33 @@ Status BuildPipelineChain(
             IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
         const size_t probe_dep_start =
             (pipelines != nullptr) ? pipelines->size() : 0;
-        if (!state->build_outer) {
-          if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
-                                             exec_ctx, telemetry, pipelines,
-                                             out_source, out_source_plan,
-                                             out_operators, out_op_plans,
-                                             nullptr, out_guards);
-              !st.ok()) {
-            return st;
-          }
-          if (probe_skip_eligible && pipelines != nullptr) {
-            for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
-              (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
-            }
-          }
-          if (probe_skip_eligible && out_guards != nullptr) {
-            out_guards->push_back(Pipeline::EmptyBuildGuard{state, &node});
-          }
-          out_operators->push_back(std::make_unique<HashJoinProbeOp>(
-              std::move(state), CloneBoundExprs(hj.probe_keys),
-              std::move(residual), exec_ctx));
-          record_op_plan(&node);
-          return Status::Ok();
-        }
-        std::unique_ptr<PhysicalSource> probe_src;
-        const PhysicalPlanNode* probe_src_plan = nullptr;
-        std::vector<std::unique_ptr<PhysicalOperator>> probe_ops;
-        std::vector<const PhysicalPlanNode*> probe_op_plans;
-        std::vector<Pipeline::EmptyBuildGuard> probe_guards;
+
+        // Unified streaming probe lowering for ALL join types (including
+        // `LEFT`/`FULL`, which emit unmatched build rows via
+        // `HashJoinProbeOp::Drain()` without any probe pipeline breaker).
         if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
                                            exec_ctx, telemetry, pipelines,
-                                           &probe_src, &probe_src_plan,
-                                           &probe_ops, &probe_op_plans,
-                                           nullptr, &probe_guards);
+                                           out_source, out_source_plan,
+                                           out_operators, out_op_plans,
+                                           nullptr, out_guards);
             !st.ok()) {
           return st;
         }
-        emit_breaker(
-            std::make_unique<HashJoinProbeSink>(
-                state, CloneBoundExprs(hj.probe_keys), std::move(residual),
-                exec_ctx),
-            std::make_unique<HashJoinUnmatchedSource>(state,
-                                                      state->output_types),
-            std::move(probe_src), probe_src_plan, std::move(probe_ops),
-            std::move(probe_op_plans), std::move(probe_guards));
+
+        if (probe_skip_eligible && pipelines != nullptr) {
+          for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
+            (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
+          }
+        }
+        if (probe_skip_eligible && out_guards != nullptr) {
+          out_guards->push_back(Pipeline::EmptyBuildGuard{
+              state, &node, /*guarded_op_idx=*/out_operators->size()});
+        }
+
+        out_operators->push_back(std::make_unique<HashJoinProbeOp>(
+            std::move(state), CloneBoundExprs(hj.probe_keys),
+            std::move(residual), exec_ctx));
+        record_op_plan(&node);
         return Status::Ok();
       }
 
@@ -1118,7 +1103,8 @@ Status BuildPipelineChain(
             build_src_plan, std::move(build_op_plans), &node, telemetry,
             exec_ctx);
         for (auto& g : build_guards) {
-          build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+          build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                         g.guarded_op_idx);
         }
         pipelines->push_back(std::move(build_pipe));
       }
@@ -1129,66 +1115,42 @@ Status BuildPipelineChain(
       // Stage-boundary AQE-1 eligibility: `INNER` / `SEMI` joins whose entire
       // probe subtree is pure, fault-free, MVCC snapshot-compatible, and
       // non-`SERIALIZABLE` can skip probe dependency pipelines and the probe
-      // pipeline whenever the build hash table finalizes empty.
+      // prefix up to this operator whenever the build hash table finalizes
+      // empty (while still draining any downstream `LEFT`/`FULL` joins).
       const bool probe_skip_eligible =
           (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
           (hj.join_type == JoinType::INNER || hj.join_type == JoinType::SEMI) &&
           IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
 
-      // 2. Lower `children[1]` (Probe):
-      //    - When `!build_outer`, stream probe chunks directly through
-      //      `HashJoinProbeOp` into downstream operators on the same pipeline.
-      //    - When `build_outer`, terminate the probe pipeline in
-      //      `HashJoinProbeSink` and return `HashJoinUnmatchedSource` as the
-      //      downstream pipeline head so matched probe tuples AND unmatched
-      //      build tuples flow uniformly to all parent operators.
+      // 2. Lower `children[1]` (Probe) uniformly for ALL join types: stream
+      //    probe chunks directly through `HashJoinProbeOp` into downstream
+      //    operators on the same pipeline, draining any unmatched `LEFT`/`FULL`
+      //    build rows or spilled Grace-Hash pairs via `HashJoinProbeOp::Drain`.
       const size_t probe_dep_start =
           (pipelines != nullptr) ? pipelines->size() : 0;
-      if (!state->build_outer) {
-        if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
-                                           exec_ctx, telemetry, pipelines,
-                                           out_source, out_source_plan,
-                                           out_operators, out_op_plans,
-                                           nullptr, out_guards);
-            !st.ok()) {
-          return st;
-        }
-        if (probe_skip_eligible && pipelines != nullptr) {
-          for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
-            (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
-          }
-        }
-        if (probe_skip_eligible && out_guards != nullptr) {
-          out_guards->push_back(Pipeline::EmptyBuildGuard{state, &node});
-        }
-        out_operators->push_back(std::make_unique<HashJoinProbeOp>(
-            std::move(state), CloneBoundExprs(hj.probe_keys),
-            std::move(residual), exec_ctx));
-        record_op_plan(&node);
-        return Status::Ok();
-      }
-
-      std::unique_ptr<PhysicalSource> probe_src;
-      const PhysicalPlanNode* probe_src_plan = nullptr;
-      std::vector<std::unique_ptr<PhysicalOperator>> probe_ops;
-      std::vector<const PhysicalPlanNode*> probe_op_plans;
-      std::vector<Pipeline::EmptyBuildGuard> probe_guards;
       if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
-                                         &probe_src, &probe_src_plan,
-                                         &probe_ops, &probe_op_plans,
-                                         nullptr, &probe_guards);
+                                         out_source, out_source_plan,
+                                         out_operators, out_op_plans, nullptr,
+                                         out_guards);
           !st.ok()) {
         return st;
       }
 
-      emit_breaker(
-          std::make_unique<HashJoinProbeSink>(
-              state, CloneBoundExprs(hj.probe_keys), std::move(residual),
-              exec_ctx),
-          std::make_unique<HashJoinUnmatchedSource>(state, state->output_types),
-          std::move(probe_src), probe_src_plan, std::move(probe_ops),
-          std::move(probe_op_plans), std::move(probe_guards));
+      if (probe_skip_eligible && pipelines != nullptr) {
+        for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
+          (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
+        }
+      }
+      if (probe_skip_eligible && out_guards != nullptr) {
+        out_guards->push_back(Pipeline::EmptyBuildGuard{
+            state, &node, /*guarded_op_idx=*/out_operators->size()});
+      }
+
+      out_operators->push_back(std::make_unique<HashJoinProbeOp>(
+          std::move(state), CloneBoundExprs(hj.probe_keys), std::move(residual),
+          exec_ctx));
+      record_op_plan(&node);
       return Status::Ok();
     }
 
@@ -1881,7 +1843,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
         root.source_plan, std::move(root.op_plans), root.sink_plan,
         active_telemetry, effective_ctx.get());
     for (auto& g : root.empty_build_guards) {
-      root_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+      root_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                    g.guarded_op_idx);
     }
     pipelines.push_back(std::move(root_pipe));
   }

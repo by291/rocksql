@@ -6,9 +6,7 @@
 //
 // Declares join physical operators and shared state:
 //   - Hash Join:        `HashJoinProbeLocalState`, `HashJoinState`,
-//                       `HashJoinBuildSink`, `HashJoinProbeOp`,
-//                       `HashJoinProbeLocalSink`, `HashJoinProbeSink`,
-//                       `HashJoinUnmatchedSource`
+//                       `HashJoinBuildSink`, `HashJoinProbeOp`
 //   - Nested-Loop Join: `NestedLoopJoinState`, `NestedLoopBuildSink`,
 //                       `NestedLoopProbeOp`, `NestedLoopProbeSink`,
 //                       `NestedLoopUnmatchedSource`
@@ -16,6 +14,7 @@
 //   - Sort-Merge Join:  `MergeJoinSource`
 // =============================================================================
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -74,8 +73,8 @@ struct HashJoinProbeLocalState {
   }
 };
 
-// Shared compact-row & Grace Hash Join state passed across `HashJoinBuildSink`,
-// `HashJoinProbeOp` / `HashJoinProbeSink`, and `HashJoinUnmatchedSource`.
+// Shared compact-row & Grace Hash Join state passed between
+// `HashJoinBuildSink` and `HashJoinProbeOp`.
 //
 // Member Destruction Order Invariant:
 //   `tracker` is declared FIRST so all collections/HTs/aux vectors release
@@ -115,22 +114,50 @@ struct HashJoinState {
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
 
+  // Allocates a zero-initialized fixed-size atomic match bitmap sized to
+  // `count` build rows once build materialization completes (either in
+  // `HashJoinBuildSink::Finalize()` or per spilled partition in
+  // `NextSpilledOutputChunk`), updating `tracker` via `SyncAuxTrackedBytes()`.
+  void AllocateBuildMatched(size_t count);
+
+  // Marks build row `b_idx` matched using read-before-write relaxed atomics so
+  // concurrent parallel probe workers avoid MESI cache-line ping-pong on hot
+  // build keys. Visibility into coordinator `Drain()` is guaranteed by the
+  // mutex/CV join barrier at the end of `ParallelExecutor::RunParallel()`.
+  void MarkBuildMatched(uint64_t b_idx) const noexcept {
+    if (build_matched == nullptr) {
+      return;
+    }
+    std::atomic<uint8_t>& slot = build_matched[static_cast<size_t>(b_idx)];
+    if (slot.load(std::memory_order_relaxed) == 0) {
+      slot.store(1, std::memory_order_relaxed);
+    }
+  }
+
+  // Returns true iff build row `b_idx` was matched by at least one probe row.
+  [[nodiscard]] bool IsBuildMatched(uint64_t b_idx) const noexcept {
+    return build_matched != nullptr &&
+           build_matched[static_cast<size_t>(b_idx)].load(
+               std::memory_order_relaxed) != 0;
+  }
+
   // Merges parallel worker-local build states into `*this` before `Finalize()`.
   [[nodiscard]] Status CombineBuildStates(
       std::vector<std::shared_ptr<HashJoinState>>* local_states);
 
   // Prepares spilled `(build, probe)` partition pairs for streaming join
-  // draining (idempotent; called by `HashJoinProbeOp::Drain()` or
-  // `HashJoinProbeSink::Finalize()`).
+  // draining (idempotent; called by `HashJoinProbeOp::Drain()`).
   [[nodiscard]] Status PrepareSpilledPairs();
 
   // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
-  // against the currently resident `build_tuples` / `build_ht`.
+  // against the currently resident `build_tuples` / `build_ht`. When
+  // `build_outer && build_matched != nullptr`, matched build rows are marked
+  // lock-free via `MarkBuildMatched()`.
   [[nodiscard]] Result<OperatorResult> ProbeBatch(
       std::span<const Vector> key_vecs,
       std::span<const Vector> probe_payload_vecs, size_t input_count,
-      DataChunk* output, uint64_t hash_seed, HashJoinProbeLocalState* local,
-      std::vector<uint8_t>* build_matched_out = nullptr) const;
+      DataChunk* output, uint64_t hash_seed,
+      HashJoinProbeLocalState* local) const;
 
   [[nodiscard]] Result<OperatorResult> ProbeSemiAntiBatch(
       std::span<const Vector> key_vecs,
@@ -158,8 +185,7 @@ struct HashJoinState {
   void ResetActiveProbeCursor() noexcept { spilled_probe_local.ResetCursor(); }
 
   // Streams the next output batch across spilled Grace Hash Join partition
-  // pairs, unmatched build rows, `null_key_build_file`, and
-  // `unmatched_probe_file`.
+  // pairs, unmatched build rows, and `null_key_build_file`.
   [[nodiscard]] Result<SourceResult> NextSpilledOutputChunk(DataChunk* output);
 
   MemoryTracker tracker;
@@ -198,21 +224,18 @@ struct HashJoinState {
   LinearProbingHashTable build_ht;
   std::vector<KeyBucket> key_buckets;
   std::vector<uint64_t> next_in_chain;
-  std::vector<uint8_t> build_matched;
+  std::unique_ptr<std::atomic<uint8_t>[]> build_matched;
+  size_t build_matched_count = 0;
   uint64_t tracked_aux_bytes = 0;
-
-  std::vector<DataChunk> probe_output_chunks;
 
   // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
   std::vector<SequentialSpillFile> build_partitions;
   std::vector<SequentialSpillFile> probe_partitions;
   SequentialSpillFile null_key_build_file;
-  SequentialSpillFile unmatched_probe_file;
   std::vector<PendingPair> pending_pairs;
 
   enum class SpillPhase : uint8_t {
     UNINITIALIZED = 0,
-    STREAM_UNMATCHED_PROBES,
     LOAD_NEXT_PAIR,
     STREAM_EMPTY_PROBE_BUILD,
     STREAM_EMPTY_BUILD_PROBE,
@@ -232,7 +255,6 @@ struct HashJoinState {
   SequentialSpillFile::Reader active_build_reader;
   SequentialSpillFile::Reader active_probe_reader;
   SequentialSpillFile::Reader null_key_build_reader;
-  SequentialSpillFile::Reader unmatched_probe_reader;
 
   HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
@@ -244,7 +266,6 @@ struct HashJoinState {
   bool spilled = false;
   bool pairs_prepared = false;
   bool build_finalized = false;
-  bool probe_finalized = false;
   bool closed = false;
 };
 
@@ -277,18 +298,18 @@ class HashJoinBuildSink final : public PhysicalSink {
   const ExecContext* exec_ctx_ = nullptr;
 };
 
-// Streaming hash-probe operator supporting `INNER`, `LEFT`, `RIGHT`, `FULL`,
-// `SEMI`, `ANTI`, `MARK`, and `SINGLE` semantics, `output_build_first` column
-// ordering, optional `residual_condition` filtering, unbounded fan-out via
-// `HAVE_MORE_OUTPUT`, and post-EOF Grace Hash Join draining via `Drain()`.
+// Streaming hash-probe operator supporting ALL 8 join types (`INNER`, `LEFT`,
+// `RIGHT`, `FULL`, `SEMI`, `ANTI`, `MARK`, and `SINGLE`), `output_build_first`
+// column ordering, optional `residual_condition` filtering, unbounded fan-out
+// via `HAVE_MORE_OUTPUT`, and post-EOF draining via `Drain()` (both in-memory
+// `LEFT`/`FULL` unmatched build emission and spilled Grace Hash Join pairs).
 class HashJoinProbeOp final : public PhysicalOperator {
  public:
   HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
                   std::vector<std::unique_ptr<BoundExpr>> probe_keys,
                   std::unique_ptr<BoundExpr> residual_condition,
                   const ExecContext* exec_ctx = nullptr,
-                  bool owns_shared_cleanup = true,
-                  std::vector<uint8_t>* local_build_matched = nullptr);
+                  bool owns_shared_cleanup = true);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -300,11 +321,17 @@ class HashJoinProbeOp final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
-  [[nodiscard]] std::unique_ptr<HashJoinProbeOp> CloneForWorker(
-      std::vector<uint8_t>* local_build_matched = nullptr) const;
+  [[nodiscard]] std::unique_ptr<HashJoinProbeOp> CloneForWorker() const;
 
   [[nodiscard]] bool IsSpilled() const noexcept {
     return state_ != nullptr && state_->spilled;
+  }
+
+  // Returns true iff this in-memory `build_outer` (`LEFT`/`FULL`) probe
+  // requires a coordinator-side post-parallel `Drain()` pass after all worker
+  // probe threads join.
+  [[nodiscard]] bool NeedsParallelDrain() const noexcept {
+    return state_ != nullptr && state_->build_outer && !state_->spilled;
   }
 
  private:
@@ -315,74 +342,10 @@ class HashJoinProbeOp final : public PhysicalOperator {
   std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
   const ExecContext* exec_ctx_ = nullptr;
   bool owns_shared_cleanup_ = true;
-  std::vector<uint8_t>* local_build_matched_ = nullptr;
+  bool in_mem_drain_started_ = false;
+  uint64_t in_mem_build_cursor_ = 0;
   HashJoinProbeLocalState probe_local_;
   std::vector<Vector> active_key_vecs_;
-};
-
-// Worker-local probe sink used during parallel in-memory `build_outer == true`
-// (`LEFT`/`FULL`) probe stages.
-class HashJoinProbeLocalSink final : public PhysicalSink {
- public:
-  HashJoinProbeLocalSink(std::shared_ptr<HashJoinState> state,
-                         const HashJoinProbeOp& template_probe_op);
-
-  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
-  [[nodiscard]] Status Finalize() override { return Status::Ok(); }
-
-  std::vector<DataChunk> local_probe_output_chunks;
-  std::vector<uint8_t> local_build_matched;
-
- private:
-  std::shared_ptr<HashJoinState> state_;
-  std::unique_ptr<HashJoinProbeOp> local_probe_op_;
-};
-
-// Probe-side pipeline sink used when `state_->build_outer == true` (`LEFT` or
-// `FULL` in `(Build, Probe)` orientation).
-class HashJoinProbeSink final : public PhysicalSink {
- public:
-  HashJoinProbeSink(std::shared_ptr<HashJoinState> state,
-                    std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-                    std::unique_ptr<BoundExpr> residual_condition,
-                    const ExecContext* exec_ctx = nullptr);
-
-  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
-  [[nodiscard]] Status Finalize() override;
-
-  [[nodiscard]] bool IsSpilled() const noexcept {
-    return state_ != nullptr && state_->spilled;
-  }
-  [[nodiscard]] std::unique_ptr<HashJoinProbeLocalSink> CreateWorkerSink()
-      const;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
-
- private:
-  std::shared_ptr<HashJoinState> state_;
-  HashJoinProbeOp probe_op_;
-  DataChunk unused_spill_out_;
-};
-
-// Downstream source paired with `HashJoinProbeSink` when `build_outer == true`.
-class HashJoinUnmatchedSource final : public PhysicalSource {
- public:
-  HashJoinUnmatchedSource(std::shared_ptr<HashJoinState> state,
-                          std::vector<LogicalType> output_types);
-
-  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
-      const noexcept override {
-    return output_types_;
-  }
-
-  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
-  void Close() noexcept override;
-
- private:
-  std::shared_ptr<HashJoinState> state_;
-  std::vector<LogicalType> output_types_;
-  size_t probe_chunk_cursor_ = 0;
-  uint64_t build_cursor_ = 0;
 };
 
 // Shared right-side compact materialization and match tracking state for
@@ -726,7 +689,6 @@ class AdaptiveHashJoinSource final : public PhysicalSource {
 
   std::shared_ptr<HashJoinState> hj_state_;
   std::unique_ptr<Pipeline> probe_pipeline_;
-  std::unique_ptr<HashJoinUnmatchedSource> unmatched_source_;
 };
 
 // Streaming Sort-Merge Join Source (`MergeJoinSource`).

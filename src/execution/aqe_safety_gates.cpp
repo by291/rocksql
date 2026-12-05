@@ -429,11 +429,12 @@ bool IsParallelSeqScanSubtree(const PhysicalPlanNode& node) noexcept {
         cur = (cur->children.size() >= 2) ? cur->children[1].get() : nullptr;
         break;
       case PhysicalPlanKind::HASH_JOIN: {
-        const auto& child_hj = static_cast<const PhysicalHashJoinNode&>(*cur);
-        const bool child_build_outer =
-            (child_hj.join_type == JoinType::LEFT ||
-             child_hj.join_type == JoinType::FULL);
-        if (child_build_outer || cur->children.size() < 2) {
+        // Streaming `HashJoinProbeOp` handles ALL join types (`INNER`, `LEFT`,
+        // `RIGHT`, `FULL`, `SEMI`, `ANTI`, `MARK`, `SINGLE`) inside parallel
+        // pipelines (with coordinator post-probe `Drain()` for `build_outer`),
+        // so walking down the probe child (`children[1]`) preserves parallelism
+        // uniformly across chained joins of any type.
+        if (cur->children.size() < 2) {
           return false;
         }
         cur = cur->children[1].get();
@@ -454,9 +455,7 @@ bool ShouldPreserveParallelProbe(const PhysicalHashJoinNode& hj,
   if (exec_ctx == nullptr || exec_ctx->max_parallel_workers <= 1) {
     return false;
   }
-  const bool hj_build_outer =
-      (hj.join_type == JoinType::LEFT || hj.join_type == JoinType::FULL);
-  if (hj_build_outer || hj.children.size() < 2 || hj.children[1] == nullptr) {
+  if (hj.children.size() < 2 || hj.children[1] == nullptr) {
     return false;
   }
   return IsParallelSeqScanSubtree(*hj.children[1]) &&

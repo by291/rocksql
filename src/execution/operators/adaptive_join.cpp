@@ -443,10 +443,6 @@ void AdaptiveHashJoinSource::Close() noexcept {
     probe_pipeline_->CloseStream();
     probe_pipeline_.reset();
   }
-  if (unmatched_source_ != nullptr) {
-    unmatched_source_->Close();
-    unmatched_source_.reset();
-  }
   if (hj_state_ != nullptr) {
     hj_state_->Cleanup();
     hj_state_.reset();
@@ -615,7 +611,8 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
       build_side.source_plan, std::move(build_side.op_plans),
       /*sink_plan_node=*/nullptr, telemetry_, exec_ctx_);
   for (auto& g : build_guards) {
-    build_pipe.AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+    build_pipe.AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                  g.guarded_op_idx);
   }
   if (Status st = build_pipe.Execute(); !st.ok()) {
     return st;
@@ -648,39 +645,23 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
       hj_node_->residual_condition ? hj_node_->residual_condition->Clone()
                                    : nullptr;
 
-  // 2. Wire Probe stage:
-  //    Pass `nullptr` for `HashJoinProbeOp` / `HashJoinProbeSink` plan-node tag
-  //    so the outer pipeline's `source_plan_node_ = hj_node_` records exact
-  //    output `actual_rows` & `elapsed_ms` ONCE without double counting!
-  if (!hj_state_->build_outer) {
-    probe_side.ops.push_back(std::make_unique<HashJoinProbeOp>(
-        hj_state_, std::move(probe_keys), std::move(residual), exec_ctx_));
-    probe_side.op_plans.push_back(nullptr);
-    probe_pipeline_ = std::make_unique<Pipeline>(
-        std::move(probe_side.source), std::move(probe_side.ops),
-        /*sink=*/nullptr, probe_side.source_plan,
-        std::move(probe_side.op_plans), /*sink_plan_node=*/nullptr, telemetry_,
-        exec_ctx_);
-    for (auto& g : probe_guards) {
-      probe_pipeline_->AddEmptyBuildGuard(std::move(g.state), g.plan_node);
-    }
-    return Status::Ok();
-  }
+  // 2. Wire unified streaming Probe stage for ALL join types (including `LEFT`
+  //    and `FULL`, which stream unmatched build rows via `HashJoinProbeOp::Drain`).
+  //    Pass `nullptr` for `HashJoinProbeOp`'s plan-node tag so the outer
+  //    pipeline's `source_plan_node_ = hj_node_` records exact output
+  //    `actual_rows` & `elapsed_ms` ONCE without double counting!
+  probe_side.ops.push_back(std::make_unique<HashJoinProbeOp>(
+      hj_state_, std::move(probe_keys), std::move(residual), exec_ctx_));
+  probe_side.op_plans.push_back(nullptr);
 
-  Pipeline probe_pipe(
+  probe_pipeline_ = std::make_unique<Pipeline>(
       std::move(probe_side.source), std::move(probe_side.ops),
-      std::make_unique<HashJoinProbeSink>(hj_state_, std::move(probe_keys),
-                                          std::move(residual), exec_ctx_),
-      probe_side.source_plan, std::move(probe_side.op_plans),
+      /*sink=*/nullptr, probe_side.source_plan, std::move(probe_side.op_plans),
       /*sink_plan_node=*/nullptr, telemetry_, exec_ctx_);
   for (auto& g : probe_guards) {
-    probe_pipe.AddEmptyBuildGuard(std::move(g.state), g.plan_node);
+    probe_pipeline_->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                        g.guarded_op_idx);
   }
-  if (Status st = probe_pipe.Execute(); !st.ok()) {
-    return st;
-  }
-  unmatched_source_ =
-      std::make_unique<HashJoinUnmatchedSource>(hj_state_, output_types_);
   return Status::Ok();
 }
 
@@ -703,15 +684,6 @@ Result<SourceResult> AdaptiveHashJoinSource::GetData(DataChunk* chunk) {
     if (finished_) {
       return SourceResult::FINISHED;
     }
-  }
-
-  if (unmatched_source_ != nullptr) {
-    auto res = unmatched_source_->GetData(chunk);
-    if (!res.ok() || res.value() == SourceResult::FINISHED) {
-      finished_ = true;
-      Close();
-    }
-    return res;
   }
 
   if (probe_pipeline_ != nullptr) {

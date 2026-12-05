@@ -12,25 +12,27 @@
 //        with flat FIFO `KeyBucket{head, tail}` + `next_in_chain` duplicate-key
 //        chaining (zero `std::unordered_map<std::string, std::vector<size_t>>`
 //        or `std::vector<Value>` allocations).
-//      - `!build_outer` (`INNER`/`RIGHT`/`SEMI`/`ANTI`): streams directly
-//        inline through `HashJoinProbeOp::Execute` with zero output buffering.
-//      - `build_outer` (`LEFT`/`FULL`): probes in `HashJoinProbeSink` and
-//        drains matched + unmatched build rows in `HashJoinUnmatchedSource`.
+//      - ALL join types (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`,
+//        `MARK`, `SINGLE`) stream probe matches directly through
+//        `HashJoinProbeOp::Execute` with zero `probe_output_chunks` buffering.
+//      - For `build_outer` (`LEFT`/`FULL`), matched build rows are marked
+//        lock-free in a fixed-size `std::atomic<uint8_t>[]` bitmap allocated
+//        once in `HashJoinBuildSink::Finalize()`, and unmatched build rows are
+//        streamed post-EOF by `HashJoinProbeOp::Drain()`.
 //
 //   2. Spilled Grace Hash Join Path (`work_mem` / `max_query_memory_bytes`):
 //      - `HashJoinBuildSink` transitions to 16 lazy build partitions (plus
 //        `null_key_build_file` when `build_outer`) and frees all build RAM.
 //      - `HashJoinProbeOp::Execute` partitions incoming probe tuples into 16
-//        matching probe partitions (immediately emitting or spilling
-//        guaranteed-unmatched NULL-key / empty-build-partition rows for
-//        `RIGHT` / `FULL` / `ANTI` without redundant I/O).
-//      - `HashJoinProbeOp::Drain()` (for `!build_outer`) and
-//        `HashJoinUnmatchedSource::GetData()` (for `build_outer`) drive the
-//        shared `HashJoinState::NextSpilledOutputChunk()` state machine one
-//        partition pair at a time, with recursive skew splitting (`depth < 4`,
-//        `build_ht.Size() > 1`), O(1)-RAM direct streaming for empty-probe /
-//        empty-build partitions, immediate partition unlinking, and
-//        deterministic `Close()` / destructor cleanup.
+//        matching probe partitions (immediately emitting guaranteed-unmatched
+//        NULL-key / empty-build-partition rows for `RIGHT` / `FULL` / `ANTI` /
+//        `MARK` / `SINGLE` without redundant spill I/O).
+//      - `HashJoinProbeOp::Drain()` drives the shared
+//        `HashJoinState::NextSpilledOutputChunk()` state machine uniformly for
+//        all join types one partition pair at a time, with recursive skew
+//        splitting (`depth < 4`, `build_ht.Size() > 1`), O(1)-RAM direct
+//        streaming for empty-probe / empty-build partitions, immediate
+//        partition unlinking, and deterministic `Close()` / destructor cleanup.
 // =============================================================================
 
 #include "execution/operators/join_operators.hpp"
@@ -283,11 +285,27 @@ void HashJoinState::InitResidualChunk() {
   InitResidualChunkFor(&spilled_probe_local.cand_chunk);
 }
 
+void HashJoinState::AllocateBuildMatched(size_t count) {
+  if (count == 0) {
+    build_matched.reset();
+    build_matched_count = 0;
+    SyncAuxTrackedBytes();
+    return;
+  }
+
+  build_matched = std::make_unique<std::atomic<uint8_t>[]>(count);
+  for (size_t i = 0; i < count; ++i) {
+    build_matched[i].store(0, std::memory_order_relaxed);
+  }
+  build_matched_count = count;
+  SyncAuxTrackedBytes();
+}
+
 void HashJoinState::SyncAuxTrackedBytes() noexcept {
   const uint64_t new_bytes =
       static_cast<uint64_t>(key_buckets.capacity()) * sizeof(KeyBucket) +
       static_cast<uint64_t>(next_in_chain.capacity()) * sizeof(uint64_t) +
-      static_cast<uint64_t>(build_matched.capacity()) * sizeof(uint8_t);
+      static_cast<uint64_t>(build_matched_count) * sizeof(std::atomic<uint8_t>);
 
   if (new_bytes > tracked_aux_bytes) {
     tracker.Reserve(new_bytes - tracked_aux_bytes);
@@ -301,7 +319,8 @@ void HashJoinState::ReleaseInMemoryBuild() noexcept {
   build_ht.Reset();
   std::vector<KeyBucket>().swap(key_buckets);
   std::vector<uint64_t>().swap(next_in_chain);
-  std::vector<uint8_t>().swap(build_matched);
+  build_matched.reset();
+  build_matched_count = 0;
   SyncAuxTrackedBytes();
 
   if (build_tuples != nullptr) {
@@ -321,12 +340,10 @@ void HashJoinState::Cleanup() noexcept {
   active_build_reader = SequentialSpillFile::Reader{};
   active_probe_reader = SequentialSpillFile::Reader{};
   null_key_build_reader = SequentialSpillFile::Reader{};
-  unmatched_probe_reader = SequentialSpillFile::Reader{};
 
   active_build_file.Reset();
   active_probe_file.Reset();
   null_key_build_file.Reset();
-  unmatched_probe_file.Reset();
 
   for (SequentialSpillFile& part : build_partitions) {
     part.Reset();
@@ -346,7 +363,6 @@ void HashJoinState::Cleanup() noexcept {
   spilled_rf_states.clear();
 
   ReleaseInMemoryBuild();
-  probe_output_chunks.clear();
   ResetActiveProbeCursor();
   spilled_probe_batch_active = false;
   spill_phase = SpillPhase::DONE;
@@ -358,14 +374,6 @@ void HashJoinState::Cleanup() noexcept {
 Status HashJoinState::PrepareSpilledPairs() {
   if (pairs_prepared) {
     return Status::Ok();
-  }
-
-  if (unmatched_probe_file.RecordCount() > 0) {
-    if (Status st = unmatched_probe_file.Flush(); !st.ok()) {
-      return st;
-    }
-    tracker.RecordSpill(unmatched_probe_file.TotalDiskBytes(), 1,
-                        unmatched_probe_file.TotalUncompressedBytes());
   }
 
   for (size_t p = 0; p < probe_partitions.size(); ++p) {
@@ -414,15 +422,7 @@ Status HashJoinState::PrepareSpilledPairs() {
   InitResidualChunk();
 
   pairs_prepared = true;
-  if (unmatched_probe_file.RecordCount() > 0) {
-    unmatched_probe_reader = unmatched_probe_file.NewReader();
-    if (!unmatched_probe_reader.status().ok()) {
-      return unmatched_probe_reader.status();
-    }
-    spill_phase = SpillPhase::STREAM_UNMATCHED_PROBES;
-  } else {
-    spill_phase = SpillPhase::LOAD_NEXT_PAIR;
-  }
+  spill_phase = SpillPhase::LOAD_NEXT_PAIR;
 
   ReportTelemetry();
   return Status::Ok();
@@ -932,8 +932,8 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
 Result<OperatorResult> HashJoinState::ProbeBatch(
     std::span<const Vector> key_vecs,
     std::span<const Vector> probe_payload_vecs, size_t input_count,
-    DataChunk* output, uint64_t hash_seed, HashJoinProbeLocalState* local,
-    std::vector<uint8_t>* build_matched_out) const {
+    DataChunk* output, uint64_t hash_seed,
+    HashJoinProbeLocalState* local) const {
   output->Reset();
   if (input_count == 0) {
     local->ResetCursor();
@@ -1042,8 +1042,8 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
       for (size_t i = 0; i < local->cand_build_indices.size(); ++i) {
         const uint64_t b_idx = local->cand_build_indices[i];
         const size_t p_row = local->cand_probe_rows[i];
-        if (build_outer && build_matched_out != nullptr) {
-          (*build_matched_out)[static_cast<size_t>(b_idx)] = 1;
+        if (build_outer) {
+          MarkBuildMatched(b_idx);
         }
         if (build_cols > 0) {
           build_layout.WriteCompactRowToChunkAt(
@@ -1093,8 +1093,8 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
           const uint64_t b_idx = local->cand_build_indices[cand_idx];
           const size_t p_row = local->cand_probe_rows[cand_idx];
           local->probe_matched[p_row] = 1;
-          if (build_outer && build_matched_out != nullptr) {
-            (*build_matched_out)[static_cast<size_t>(b_idx)] = 1;
+          if (build_outer) {
+            MarkBuildMatched(b_idx);
           }
           CopyChunkRowToChunk(local->cand_chunk, cand_idx, output, out_row, 0);
           ++out_row;
@@ -1169,42 +1169,6 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
       case SpillPhase::UNINITIALIZED:
         spill_phase = SpillPhase::LOAD_NEXT_PAIR;
         break;
-
-      case SpillPhase::STREAM_UNMATCHED_PROBES: {
-        // Spilled `FULL JOIN` guaranteed-unmatched probe rows (NULL key or
-        // empty build partition) streamed straight from disk in O(1) RAM.
-        output->Reset();
-        size_t out_row = 0;
-        while (unmatched_probe_reader.Valid() &&
-               out_row < kStandardVectorSize) {
-          if (build_cols > 0) {
-            NullPadChunkCols(output, out_row, build_offset, build_cols);
-          }
-          if (Status st = probe_layout.DeserializeRowToChunkAt(
-                  unmatched_probe_reader.Payload(), k, probe_cols, output,
-                  out_row, probe_offset);
-              !st.ok()) {
-            Cleanup();
-            return st;
-          }
-          ++out_row;
-          unmatched_probe_reader.Next();
-        }
-        if (!unmatched_probe_reader.status().ok()) {
-          Status err = unmatched_probe_reader.status();
-          Cleanup();
-          return err;
-        }
-        if (out_row > 0) {
-          output->SetCardinality(out_row);
-          return SourceResult::HAVE_MORE_OUTPUT;
-        }
-
-        unmatched_probe_reader = SequentialSpillFile::Reader{};
-        unmatched_probe_file.Reset();
-        spill_phase = SpillPhase::LOAD_NEXT_PAIR;
-        break;
-      }
 
       case SpillPhase::LOAD_NEXT_PAIR: {
         active_build_reader = SequentialSpillFile::Reader{};
@@ -1463,9 +1427,6 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             }
             const uint64_t row_id = id_res.value();
             next_in_chain.push_back(kNoNext);
-            if (build_outer) {
-              build_matched.push_back(0);
-            }
 
             const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
             const uint64_t h = build_layout.HashCompactRowRange(
@@ -1489,6 +1450,12 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           active_probe_file.Reset();
           ReportTelemetry();
           break;
+        }
+
+        // Allocate the fixed-size atomic match bitmap once the spilled build
+        // partition fits completely in memory.
+        if (build_outer && build_tuples != nullptr) {
+          AllocateBuildMatched(static_cast<size_t>(build_tuples->RowCount()));
         }
 
         active_probe_reader = active_probe_file.NewReader();
@@ -1656,8 +1623,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
         auto probe_res = ProbeBatch(
             key_span, payload_span, spilled_probe_chunk.size(), output,
-            active_pair_seed, &spilled_probe_local,
-            build_outer ? &build_matched : nullptr);
+            active_pair_seed, &spilled_probe_local);
         if (!probe_res.ok()) {
           Cleanup();
           return probe_res.status();
@@ -1687,7 +1653,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             }
           }
           const uint64_t b_idx = active_unmatched_build_cursor++;
-          if (build_matched[static_cast<size_t>(b_idx)] != 0) {
+          if (IsBuildMatched(b_idx)) {
             continue;
           }
           if (build_cols > 0) {
@@ -1987,7 +1953,6 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
 
       (void)state_->build_tuples->AppendRowFromVectors(combined_cols, r);
       state_->next_in_chain.push_back(HashJoinState::kNoNext);
-      state_->build_matched.push_back(0);
       state_->SyncAuxTrackedBytes();
 
       if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
@@ -2067,9 +2032,6 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     const uint64_t row_id =
         state_->build_tuples->AppendRowFromVectors(combined_cols, r);
     state_->next_in_chain.push_back(HashJoinState::kNoNext);
-    if (state_->build_outer) {
-      state_->build_matched.push_back(0);
-    }
     LinkBuildRowInHt(state_.get(), row_id, h,
                      state_->build_tuples->RowPtr(row_id));
     state_->SyncAuxTrackedBytes();
@@ -2148,6 +2110,15 @@ Status HashJoinBuildSink::Finalize() {
         exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(rf));
       }
     }
+  }
+
+  // Allocate the fixed-size atomic match bitmap ONCE after build
+  // materialization finishes (and strictly before any parallel probe workers
+  // launch) so in-memory `LEFT`/`FULL` probes mark matched rows lock-free.
+  if (!state_->spilled && state_->build_outer &&
+      state_->build_tuples != nullptr) {
+    state_->AllocateBuildMatched(
+        static_cast<size_t>(state_->build_tuples->RowCount()));
   }
 
   state_->ReportTelemetry();
@@ -2566,9 +2537,6 @@ Status HashJoinState::CombineBuildStates(
 
         const uint64_t new_id = build_tuples->AppendCompactRow(src_ptr);
         next_in_chain.push_back(kNoNext);
-        if (build_outer) {
-          build_matched.push_back(0);
-        }
         if (!has_null) {
           const uint8_t* dst_ptr = build_tuples->RowPtr(new_id);
           const uint64_t h = build_layout.HashCompactRowRange(
@@ -2608,12 +2576,11 @@ HashJoinProbeOp::HashJoinProbeOp(
     std::shared_ptr<HashJoinState> state,
     std::vector<std::unique_ptr<BoundExpr>> probe_keys,
     std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx,
-    bool owns_shared_cleanup, std::vector<uint8_t>* local_build_matched)
+    bool owns_shared_cleanup)
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
       exec_ctx_(exec_ctx),
-      owns_shared_cleanup_(owns_shared_cleanup),
-      local_build_matched_(local_build_matched) {
+      owns_shared_cleanup_(owns_shared_cleanup) {
   if (state_ != nullptr) {
     // Only the primary owner initializes shared state fields; parallel worker
     // clones (`!owns_shared_cleanup_`) never mutate `state_`.
@@ -2630,8 +2597,7 @@ HashJoinProbeOp::HashJoinProbeOp(
   }
 }
 
-std::unique_ptr<HashJoinProbeOp> HashJoinProbeOp::CloneForWorker(
-    std::vector<uint8_t>* local_build_matched) const {
+std::unique_ptr<HashJoinProbeOp> HashJoinProbeOp::CloneForWorker() const {
   std::vector<std::unique_ptr<BoundExpr>> cloned_keys;
   cloned_keys.reserve(probe_keys_.size());
   for (const auto& k : probe_keys_) {
@@ -2639,7 +2605,7 @@ std::unique_ptr<HashJoinProbeOp> HashJoinProbeOp::CloneForWorker(
   }
   return std::make_unique<HashJoinProbeOp>(
       state_, std::move(cloned_keys), /*residual_condition=*/nullptr, exec_ctx_,
-      /*owns_shared_cleanup=*/false, local_build_matched);
+      /*owns_shared_cleanup=*/false);
 }
 
 Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
@@ -2650,10 +2616,6 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
       state_->probe_partitions.emplace_back(
           state_->spill_dir, fmt::format("hj_p_d0_p{}", p), compress);
-    }
-    if (state_->build_outer && state_->probe_outer) {
-      state_->unmatched_probe_file.Configure(state_->spill_dir,
-                                             "hj_p_unmatched", compress);
     }
   }
 
@@ -2723,26 +2685,15 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
         }
         ++out_row;
       } else if (state_->probe_outer) {
-        if (state_->build_outer) {
-          // Spilled `FULL JOIN`: spill guaranteed-unmatched probe rows to disk
-          // so `HashJoinProbeSink` never accumulates unbounded chunks in RAM.
-          if (Status st = state_->probe_layout.SerializeVectorTuple(
-                  combined_probe, r, &spill_buf);
-              !st.ok()) {
-            return st;
-          }
-          if (Status st = state_->unmatched_probe_file.AppendRecord(spill_buf);
-              !st.ok()) {
-            return st;
-          }
-        } else {
-          if (build_cols > 0) {
-            NullPadChunkCols(output, out_row, build_offset, build_cols);
-          }
-          CopyVectorSpanRowToChunk(input.columns(), r, output, out_row,
-                                   probe_offset);
-          ++out_row;
+        // Both `RIGHT` and `FULL` joins stream guaranteed-unmatched probe rows
+        // (NULL join key or empty build partition) directly into `output` with
+        // zero redundant spill I/O.
+        if (build_cols > 0) {
+          NullPadChunkCols(output, out_row, build_offset, build_cols);
         }
+        CopyVectorSpanRowToChunk(input.columns(), r, output, out_row,
+                                 probe_offset);
+        ++out_row;
       }
       continue;
     }
@@ -2806,14 +2757,8 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
     }
   }
 
-  std::vector<uint8_t>* matched_bitmap = nullptr;
-  if (state_->build_outer) {
-    matched_bitmap = (local_build_matched_ != nullptr) ? local_build_matched_
-                                                       : &state_->build_matched;
-  }
   return state_->ProbeBatch(active_key_vecs_, input.columns(), input_count,
-                            output, HashSeedForDepth(0), &probe_local_,
-                            matched_bitmap);
+                            output, HashSeedForDepth(0), &probe_local_);
 }
 
 Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
@@ -2823,219 +2768,53 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
   }
 
   output->Reset();
-  if (state_ == nullptr || !state_->spilled || state_->build_outer ||
-      state_->closed) {
+  if (state_ == nullptr || state_->closed) {
     output->SetCardinality(0);
     return OperatorResult::FINISHED;
   }
 
-  auto res = state_->NextSpilledOutputChunk(output);
-  if (!res.ok()) {
-    return res.status();
-  }
-  if (res.value() == SourceResult::FINISHED) {
-    return OperatorResult::FINISHED;
-  }
-  return OperatorResult::HAVE_MORE_OUTPUT;
-}
-
-void HashJoinProbeOp::Close() noexcept {
-  active_key_vecs_.clear();
-  probe_local_.ResetCursor();
-  // Only the primary owning operator (`owns_shared_cleanup_ == true`) releases
-  // shared `HashJoinState` on `!build_outer`; parallel workers keep
-  // `owns_shared_cleanup_ == false` so the first finishing worker never
-  // destroys `build_ht`/`build_tuples` while sibling workers are still probing
-  // cleanup is handled by the coordinator after workers join.
-  if (owns_shared_cleanup_ && state_ != nullptr && !state_->build_outer) {
-    state_->Cleanup();
-  }
-}
-
-// =============================================================================
-// HashJoinProbeLocalSink (Parallel In-Memory `build_outer` Worker Sink)
-// =============================================================================
-
-HashJoinProbeLocalSink::HashJoinProbeLocalSink(
-    std::shared_ptr<HashJoinState> state,
-    const HashJoinProbeOp& template_probe_op)
-    : state_(std::move(state)) {
-  const uint64_t b_rows =
-      (state_ != nullptr && state_->build_tuples != nullptr)
-          ? state_->build_tuples->RowCount()
-          : 0;
-  local_build_matched.assign(static_cast<size_t>(b_rows), 0);
-  local_probe_op_ = template_probe_op.CloneForWorker(&local_build_matched);
-}
-
-Result<SinkResult> HashJoinProbeLocalSink::Consume(const DataChunk& chunk) {
-  if (state_ == nullptr || local_probe_op_ == nullptr) {
+  if (output->column_count() != state_->output_types.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "HashJoinProbeLocalSink::Consume called with null state");
-  }
-  if (Status st = CollectProbeOperatorChunks(
-          local_probe_op_.get(), chunk, state_->output_types,
-          &local_probe_output_chunks);
-      !st.ok()) {
-    return st;
-  }
-  return SinkResult::NEED_MORE_INPUT;
-}
-
-// =============================================================================
-// HashJoinProbeSink
-// =============================================================================
-
-HashJoinProbeSink::HashJoinProbeSink(
-    std::shared_ptr<HashJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx)
-    : state_(state),
-      probe_op_(std::move(state), std::move(probe_keys),
-                std::move(residual_condition), exec_ctx) {}
-
-Result<SinkResult> HashJoinProbeSink::Consume(const DataChunk& chunk) {
-  if (state_ == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "HashJoinProbeSink::Consume called with null state");
+        "HashJoinProbeOp::Drain: output column count mismatch");
   }
 
+  // 1. Spilled Grace-Hash path: drives `NextSpilledOutputChunk()` uniformly
+  //    for ALL join types (including `LEFT` and `FULL` unmatched build rows and
+  //    `null_key_build_file`).
   if (state_->spilled) {
-    // In spilled mode, `probe_op_.Execute` partitions probe rows directly to
-    // disk (and spills guaranteed-unmatched `FULL JOIN` probe rows to
-    // `unmatched_probe_file`) emitting 0 in-memory output chunks. Reuse a
-    // 0-capacity dummy chunk so no 1024-row `VectorBuffer`s are allocated.
-    if (unused_spill_out_.column_count() != state_->output_types.size()) {
-      unused_spill_out_.Initialize(state_->output_types, 0);
-    }
-    auto res = probe_op_.Execute(chunk, &unused_spill_out_);
+    auto res = state_->NextSpilledOutputChunk(output);
     if (!res.ok()) {
-      state_->Cleanup();
       return res.status();
     }
-    return SinkResult::NEED_MORE_INPUT;
-  }
-
-  if (Status st = CollectProbeOperatorChunks(
-          &probe_op_, chunk, state_->output_types, &state_->probe_output_chunks);
-      !st.ok()) {
-    state_->Cleanup();
-    return st;
-  }
-
-  return SinkResult::NEED_MORE_INPUT;
-}
-
-Status HashJoinProbeSink::Finalize() {
-  if (state_ == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "HashJoinProbeSink::Finalize called with null state");
-  }
-
-  if (state_->spilled) {
-    if (Status st = state_->PrepareSpilledPairs(); !st.ok()) {
-      state_->Cleanup();
-      return st;
+    if (res.value() == SourceResult::FINISHED) {
+      return OperatorResult::FINISHED;
     }
-    state_->probe_finalized = true;
-    return Status::Ok();
+    return OperatorResult::HAVE_MORE_OUTPUT;
   }
 
-  // Release hash bucket index memory before the unmatched build scan begins.
-  state_->build_ht.Reset();
-  std::vector<HashJoinState::KeyBucket>().swap(state_->key_buckets);
-  std::vector<uint64_t>().swap(state_->next_in_chain);
-  state_->SyncAuxTrackedBytes();
-  state_->ReportTelemetry();
-  state_->probe_finalized = true;
-  return Status::Ok();
-}
-
-std::unique_ptr<HashJoinProbeLocalSink> HashJoinProbeSink::CreateWorkerSink()
-    const {
-  return std::make_unique<HashJoinProbeLocalSink>(state_, probe_op_);
-}
-
-Status HashJoinProbeSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
-    return Status::Ok();
+  // 2. In-memory `!build_outer` path: nothing left to emit post-EOF.
+  if (!state_->build_outer) {
+    output->SetCardinality(0);
+    return OperatorResult::FINISHED;
   }
 
-  if (state_->exec_ctx != nullptr) {
-    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-      state_->Cleanup();
-      return st;
-    }
+  // 3. In-memory `build_outer` (`LEFT` / `FULL`) path: stream every build row
+  //    not marked matched during probing (including NULL-key build rows),
+  //    padded with NULLs on all probe columns.
+  if (!in_mem_drain_started_) {
+    // Release the hash index immediately before scanning `build_tuples` +
+    // `build_matched`, lowering live query memory during the drain phase.
+    state_->build_ht.Reset();
+    std::vector<HashJoinState::KeyBucket>().swap(state_->key_buckets);
+    std::vector<uint64_t>().swap(state_->next_in_chain);
+    state_->SyncAuxTrackedBytes();
+    state_->ReportTelemetry();
+
+    in_mem_drain_started_ = true;
+    in_mem_build_cursor_ = 0;
   }
 
-  const size_t n_build = state_->build_matched.size();
-  for (auto& s : *worker_sinks) {
-    auto* local = dynamic_cast<HashJoinProbeLocalSink*>(s.get());
-    if (local == nullptr) {
-      continue;
-    }
-    for (DataChunk& chunk : local->local_probe_output_chunks) {
-      state_->probe_output_chunks.push_back(std::move(chunk));
-    }
-    local->local_probe_output_chunks.clear();
-
-    const size_t lim = std::min(n_build, local->local_build_matched.size());
-    for (size_t i = 0; i < lim; ++i) {
-      state_->build_matched[i] |= local->local_build_matched[i];
-    }
-  }
-  return Status::Ok();
-}
-
-// =============================================================================
-// HashJoinUnmatchedSource
-// =============================================================================
-
-HashJoinUnmatchedSource::HashJoinUnmatchedSource(
-    std::shared_ptr<HashJoinState> state, std::vector<LogicalType> output_types)
-    : state_(std::move(state)), output_types_(std::move(output_types)) {}
-
-Result<SourceResult> HashJoinUnmatchedSource::GetData(DataChunk* chunk) {
-  if (chunk == nullptr || state_ == nullptr || !state_->build_finalized ||
-      !state_->probe_finalized) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "HashJoinUnmatchedSource::GetData called with unfinalized state");
-  }
-
-  if (chunk->column_count() != output_types_.size()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "HashJoinUnmatchedSource::GetData: chunk column count mismatch");
-  }
-
-  chunk->Reset();
-  if (state_->closed) {
-    return SourceResult::FINISHED;
-  }
-
-  if (state_->exec_ctx != nullptr) {
-    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-      state_->Cleanup();
-      return st;
-    }
-  }
-
-  if (state_->spilled) {
-    return state_->NextSpilledOutputChunk(chunk);
-  }
-
-  // Phase 1 (in-memory): stream all probe-phase output chunks via zero-copy
-  // vector references, releasing each chunk from `state_` as it drains.
-  if (DrainBufferedDataChunk(&state_->probe_output_chunks, &probe_chunk_cursor_,
-                             chunk)) {
-    return SourceResult::HAVE_MORE_OUTPUT;
-  }
-
-  // Phase 2 (in-memory): emit every build row not matched during probing
-  // (including NULL-key build rows), padded with NULLs on all probe columns.
   const size_t k = state_->key_types.size();
   const size_t build_cols = state_->build_types.size();
   const size_t probe_cols = state_->probe_types.size();
@@ -3045,44 +2824,57 @@ Result<SourceResult> HashJoinUnmatchedSource::GetData(DataChunk* chunk) {
       (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount() : 0;
 
   size_t out_row = 0;
-  while (build_cursor_ < build_count && out_row < kStandardVectorSize) {
-    if ((build_cursor_ % kCancelCheckStride) == 0 &&
-        state_->exec_ctx != nullptr) {
-      if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+  while (in_mem_build_cursor_ < build_count && out_row < kStandardVectorSize) {
+    if ((in_mem_build_cursor_ % kCancelCheckStride) == 0 &&
+        exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
         state_->Cleanup();
         return st;
       }
     }
-    const uint64_t b_idx = build_cursor_++;
-    if (state_->build_matched[static_cast<size_t>(b_idx)] != 0) {
+
+    const uint64_t b_idx = in_mem_build_cursor_++;
+    if (state_->IsBuildMatched(b_idx)) {
       continue;
     }
 
     if (build_cols > 0) {
       state_->build_layout.WriteCompactRowToChunkAt(
-          state_->build_tuples->RowPtr(b_idx), k, build_cols, chunk, out_row,
+          state_->build_tuples->RowPtr(b_idx), k, build_cols, output, out_row,
           build_offset);
     }
     if (probe_cols > 0) {
-      NullPadChunkCols(chunk, out_row, probe_offset, probe_cols);
+      NullPadChunkCols(output, out_row, probe_offset, probe_cols);
     }
     ++out_row;
   }
 
   if (out_row == 0) {
     state_->Cleanup();
-    return SourceResult::FINISHED;
+    output->SetCardinality(0);
+    return OperatorResult::FINISHED;
   }
 
-  chunk->SetCardinality(out_row);
-  if (build_cursor_ >= build_count) {
+  output->SetCardinality(out_row);
+  if (in_mem_build_cursor_ >= build_count) {
+    // All output rows have been materialized by value into `output`, so shared
+    // build buffers can be released eagerly right now.
     state_->Cleanup();
+    return OperatorResult::FINISHED;
   }
-  return SourceResult::HAVE_MORE_OUTPUT;
+  return OperatorResult::HAVE_MORE_OUTPUT;
 }
 
-void HashJoinUnmatchedSource::Close() noexcept {
-  if (state_ != nullptr) {
+void HashJoinProbeOp::Close() noexcept {
+  active_key_vecs_.clear();
+  probe_local_.ResetCursor();
+
+  // Only the primary owning operator (`owns_shared_cleanup_ == true`) releases
+  // shared `HashJoinState`. Parallel worker clones keep
+  // `owns_shared_cleanup_ == false` so finishing workers never destroy
+  // `build_ht`/`build_tuples`/`build_matched` while sibling workers are still
+  // probing or before the coordinator runs post-parallel `Drain()`.
+  if (owns_shared_cleanup_ && state_ != nullptr) {
     state_->Cleanup();
   }
 }
