@@ -374,6 +374,42 @@ void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
   }
 }
 
+// Walks `root` to wire outer-DAG dependencies for every ancestor RF probed
+// inside a lazily-lowered subtree (e.g. `AdaptiveHashJoinSource`'s unprelowered
+// probe side). This guarantees any upstream `HashJoinBuildSink` that pushed a
+// transitive RF into `root` finishes before the adaptive stage executes.
+void CollectSubtreeRfProducerDeps(const PhysicalPlanNode& root,
+                                  const DagBuildContext* dag,
+                                  std::vector<size_t>* out_deps) {
+  if (dag == nullptr || out_deps == nullptr) {
+    return;
+  }
+
+  switch (root.kind) {
+    case PhysicalPlanKind::SEQ_SCAN:
+      AddRfProbeDeps(static_cast<const PhysicalSeqScanNode&>(root).rf_probes,
+                     dag, out_deps);
+      break;
+    case PhysicalPlanKind::INDEX_SCAN:
+      AddRfProbeDeps(static_cast<const PhysicalIndexScanNode&>(root).rf_probes,
+                     dag, out_deps);
+      break;
+    case PhysicalPlanKind::MULTI_INDEX_SCAN:
+      AddRfProbeDeps(
+          static_cast<const PhysicalMultiIndexScanNode&>(root).rf_probes, dag,
+          out_deps);
+      break;
+    default:
+      break;
+  }
+
+  for (const auto& child : root.children) {
+    if (child != nullptr) {
+      CollectSubtreeRfProducerDeps(*child, dag, out_deps);
+    }
+  }
+}
+
 // Returns true iff any expression on `node` contains a nested `SUBQUERY`
 // (`InitPlan`/`SubPlan`) or a `VOLATILE` scalar function, forcing the stage to
 // execute serially (`must_run_serial = true`) in the DAG scheduler.
@@ -1304,7 +1340,8 @@ Status BuildPipelineChain(
            hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
       const bool aqe3_eligible =
           allow_m3 && (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
-          aqe3_join_kind_ok && IsMaterializedBreakerChain(*hj.children[0]) &&
+          aqe3_join_kind_ok &&
+          IsMaterializedBreakerChain(*hj.children[0]) &&
           !SubtreeHasForbiddenAdaptiveChild(*hj.children[1]) &&
           !ShouldPreserveParallelProbe(hj, exec_ctx);
 
@@ -1350,6 +1387,13 @@ Status BuildPipelineChain(
           }
           MergeUniqueDeps(out_direct_deps, left_deps);
           MergeUniqueDeps(out_direct_deps, right_deps);
+          if (!right_side.has_value()) {
+            // Phase 5.5b: `children[1]` will be lowered lazily inside
+            // `AdaptiveHashJoinSource::EnsureInitialized()`. Propagate any
+            // outer-DAG producer stages for ancestor RFs transitively pushed
+            // into `children[1]` so they finalize before this stage starts.
+            CollectSubtreeRfProducerDeps(*hj.children[1], dag, out_direct_deps);
+          }
           // `AdaptiveHashJoinSource` may lazily lower and execute sub-pipelines
           // and publish Runtime Filters inside `Init()`; serialize its stage.
           mark_serial();

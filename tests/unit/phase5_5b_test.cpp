@@ -787,5 +787,154 @@ TEST(Phase55bTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPoint
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
+// -----------------------------------------------------------------------------
+// Task 4: Transitive Runtime Filter Pushdown Across Joins, Aggregates, Windows,
+// Breakers + Automatic SQL Composite RF & AQE-3 DAG Ordering Guard
+// -----------------------------------------------------------------------------
+
+TEST(Phase55bTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
+  TempDbDir dir("rocksql_p55b_transitive_rf");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_dim (k INT PRIMARY KEY, tag INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_a (id INT PRIMARY KEY, k INT, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_b (id INT PRIMARY KEY, k INT, w INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_comp_dim (k1 INT, k2 INT, tag INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE TABLE trf_comp_fact (id INT PRIMARY KEY, k1 INT, k2 INT, v INT)").ok());
+
+  ASSERT_TRUE(sess->Execute("INSERT INTO trf_dim VALUES (5, 1), (10, 1), (15, 1)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO trf_a SELECT g, (g % 200) + 1, g * 2 FROM generate_series(1, 2000) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO trf_b SELECT g, (g % 200) + 1, g * 3 FROM generate_series(1, 1500) AS g")
+          .ok());
+
+  // Composite RF adversarial dataset: `trf_comp_dim` has ONLY `(1, 10)` and
+  // `(2, 20)`, while `trf_comp_fact` has 2000 cross-pair rows `(1, 20)` /
+  // `(2, 10)` plus 2 matching rows! Single-column RFs pass all 2002 rows, while
+  // the composite RF `rf#N(k1, k2)` prunes ALL 2000 cross-pair rows inside SeqScan!
+  ASSERT_TRUE(sess->Execute("INSERT INTO trf_comp_dim VALUES (1, 10, 1), (2, 20, 2)").ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO trf_comp_fact "
+              "SELECT g, CASE WHEN g % 2 = 0 THEN 1 ELSE 2 END, "
+              "          CASE WHEN g % 2 = 0 THEN 20 ELSE 10 END, g "
+              "FROM generate_series(1, 2000) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO trf_comp_fact VALUES (2001, 1, 10, 99), (2002, 2, 20, 88)")
+          .ok());
+
+  ASSERT_TRUE(sess->Execute("ANALYZE trf_dim").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE trf_a").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE trf_b").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE trf_comp_dim").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE trf_comp_fact").ok());
+
+  ASSERT_TRUE(sess->Execute("SET enable_nestloop = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+
+  // 1. Pushdown through `HashAgg` (`GROUP BY k`).
+  {
+    const std::string sql =
+        "SELECT g.k, g.sv FROM "
+        "  (SELECT k, SUM(v) AS sv FROM trf_a GROUP BY k) g "
+        "JOIN trf_dim d ON g.k = d.k ORDER BY g.k";
+    const std::string exp = ExplainText(sess.get(), sql, true);
+    EXPECT_NE(exp.find("HashAgg"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf_filtered="), std::string::npos) << exp;
+
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = off").ok());
+    auto ref = ExecRows(sess.get(), sql);
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = on").ok());
+    auto act = ExecRows(sess.get(), sql);
+    ExpectRowsEqual("trf_hashagg", ref, act);
+    ASSERT_EQ(act.size(), 3u);
+  }
+
+  // 2. Pushdown through `Window` (`PARTITION BY k`).
+  {
+    const std::string sql =
+        "SELECT w.id, w.k, w.rn FROM "
+        "  (SELECT id, k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM trf_a) w "
+        "JOIN trf_dim d ON w.k = d.k "
+        "WHERE w.rn = 1 ORDER BY w.k";
+    const std::string exp = ExplainText(sess.get(), sql, true);
+    EXPECT_NE(exp.find("rf_filtered="), std::string::npos) << exp;
+
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = off").ok());
+    auto ref = ExecRows(sess.get(), sql);
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = on").ok());
+    auto act = ExecRows(sess.get(), sql);
+    ExpectRowsEqual("trf_window", ref, act);
+    ASSERT_EQ(act.size(), 3u);
+  }
+
+  // 3. Downward transitive cross-side pushdown across an INNER join chain
+  //    (`trf_a JOIN trf_b ON a.k = b.k` joined with `trf_dim`): BOTH `trf_a`
+  //    AND `trf_b` receive `trf_dim`'s RF!
+  {
+    const std::string sql =
+        "SELECT COUNT(*) FROM trf_a a "
+        "JOIN trf_b b ON a.k = b.k "
+        "JOIN trf_dim d ON a.k = d.k";
+    const std::string exp = ExplainText(sess.get(), sql, true);
+    const size_t first_rf = exp.find("rf_filtered=");
+    EXPECT_NE(first_rf, std::string::npos) << exp;
+    if (first_rf != std::string::npos) {
+      EXPECT_NE(exp.find("rf_filtered=", first_rf + 1), std::string::npos)
+          << "Expected BOTH trf_a and trf_b to show rf_filtered=:\n"
+          << exp;
+    }
+
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = off").ok());
+    auto ref = ExecRows(sess.get(), sql);
+    ASSERT_TRUE(sess->Execute("SET enable_runtime_filter = on").ok());
+    auto act = ExecRows(sess.get(), sql);
+    ExpectRowsEqual("trf_cross_join", ref, act);
+  }
+
+  // 4. Automatic SQL multi-column composite RF (`rf#N(k1, k2)`): prunes all
+  //    2000 adversarial cross-pair rows inside `SeqScan`!
+  {
+    const std::string sql =
+        "SELECT f.id, d.tag FROM trf_comp_fact f "
+        "JOIN trf_comp_dim d ON f.k1 = d.k1 AND f.k2 = d.k2 "
+        "ORDER BY f.id";
+    const std::string exp = ExplainText(sess.get(), sql, true);
+    EXPECT_NE(exp.find("(k1, k2)"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf_filtered=2000"), std::string::npos) << exp;
+
+    auto rows = ExecRows(sess.get(), sql);
+    ASSERT_EQ(rows.size(), 2u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 2001);
+    EXPECT_EQ(rows[1][0].GetInt4(), 2002);
+  }
+
+  // 5. AQE-3 DAG ordering guard: materialized CTE build side producing a
+  //    transitive RF under `enable_aqe = on` and `DOP = 4`.
+  {
+    ASSERT_TRUE(sess->Execute("SET enable_aqe = on").ok());
+    ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
+    const std::string sql =
+        "WITH d AS MATERIALIZED (SELECT k, tag FROM trf_dim) "
+        "SELECT g.k, g.sv FROM "
+        "  (SELECT k, SUM(v) AS sv FROM trf_a GROUP BY k) g "
+        "JOIN d ON g.k = d.k ORDER BY g.k";
+    const std::string exp = ExplainText(sess.get(), sql, true);
+    EXPECT_NE(exp.find("rf_filtered="), std::string::npos) << exp;
+    auto rows = ExecRows(sess.get(), sql);
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
