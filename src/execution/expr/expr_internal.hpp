@@ -219,6 +219,22 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
                                          Int128 r, bool* out_bool,
                                          Int128* out_num);
 
+// Evaluates a batch of `NUMERIC(p, s)` binary arithmetic or comparison
+// operations across `count` rows, hoisting `NormalizeNumericSpec` and layout
+// dispatch outside the loop while preserving full `(precision, scale)`
+// enforcement and NULL-before-error semantics.
+[[nodiscard]] Status EvalNumericBinaryBatch(
+    BinaryOp op, const Vector& left_vec, const Vector& right_vec, size_t count,
+    UnifiedVectorFormat* left_fmt, UnifiedVectorFormat* right_fmt, Vector* out);
+
+// Evaluates a `NUMERIC(p, s)` comparison predicate directly into `sel`,
+// appending every logical row index `i in [0, count)` where both operands are
+// non-NULL and `lhs <op> rhs` is true.
+[[nodiscard]] Status SelectNumericComparisonBatch(
+    BinaryOp op, const Vector& left_vec, const Vector& right_vec, size_t count,
+    UnifiedVectorFormat* left_fmt, UnifiedVectorFormat* right_fmt,
+    SelectionVector* sel);
+
 // -----------------------------------------------------------------------------
 // Correlated Outer References & Subqueries (`src/execution/expr/subquery_executor.cpp`)
 // -----------------------------------------------------------------------------

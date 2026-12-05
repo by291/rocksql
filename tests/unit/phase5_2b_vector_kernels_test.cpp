@@ -26,6 +26,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/expr/expr_internal.hpp"
+#include "execution/expr/vector_kernels.hpp"
 #include "execution/vector.hpp"
 
 namespace rocksql {
@@ -455,6 +456,518 @@ TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
     ExpectCastError(
         MakeFlatVector(LogicalType{TypeId::INT4}, {Value::MakeInt4(7)}), 1,
         LogicalType{TypeId::SQL_NULL}, SqlState::FEATURE_NOT_SUPPORTED);
+  }
+}
+
+// =============================================================================
+// Task 2: SIMD-Friendly Templated Unary, Binary, Distinct & Batch NUMERIC
+// =============================================================================
+
+TEST(Phase52bTest, TemplatedUnaryBinaryArithmeticOverflowAndNullSafety) {
+  UnifiedVectorFormat l_fmt;
+  UnifiedVectorFormat r_fmt;
+
+  // ---------------------------------------------------------------------------
+  // 1. Unary PLUS (zero-copy) & MINUS across INT4, INT8, FLOAT8, NUMERIC
+  // ---------------------------------------------------------------------------
+  {
+    Vector v_i4 = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(0), Value::MakeInt4(7), Value::MakeInt4(-42),
+         Value::Null(TypeId::INT4)});
+    Vector out(LogicalType{TypeId::INT4}, 4);
+    bool handled = false;
+
+    ASSERT_TRUE(expr_detail::TryEvalUnaryVectorized(
+                    UnaryOp::PLUS, LogicalType{TypeId::INT4}, v_i4, 4, &l_fmt,
+                    &out, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_EQ(out.GetValue(i), v_i4.GetValue(i));
+    }
+
+    ASSERT_TRUE(expr_detail::TryEvalUnaryVectorized(
+                    UnaryOp::MINUS, LogicalType{TypeId::INT4}, v_i4, 4, &l_fmt,
+                    &out, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(0));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(-7));
+    EXPECT_EQ(out.GetValue(2), Value::MakeInt4(42));
+    EXPECT_TRUE(out.GetValue(3).IsNull());
+
+    // INT32_MIN unary negation -> 22003; INT64_MIN unary negation -> 22003.
+    Vector v_min4 = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(std::numeric_limits<int32_t>::min())});
+    Status st4 = expr_detail::TryEvalUnaryVectorized(
+        UnaryOp::MINUS, LogicalType{TypeId::INT4}, v_min4, 1, &l_fmt, &out,
+        &handled);
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(st4.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    Vector v_min8 = MakeFlatVector(
+        LogicalType{TypeId::INT8},
+        {Value::MakeInt8(std::numeric_limits<int64_t>::min())});
+    Vector out8(LogicalType{TypeId::INT8}, 1);
+    Status st8 = expr_detail::TryEvalUnaryVectorized(
+        UnaryOp::MINUS, LogicalType{TypeId::INT8}, v_min8, 1, &l_fmt, &out8,
+        &handled);
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(st8.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // NUMERIC unary MINUS (canonicalizes -0 to 0).
+    const LogicalType num_t = LogicalType::Numeric(10, 2);
+    Vector v_num = MakeFlatVector(
+        num_t, {Value::MakeNumeric(1250, 10, 2), Value::MakeNumeric(0, 10, 2),
+                Value::Null(num_t)});
+    Vector out_num(num_t, 3);
+    ASSERT_TRUE(expr_detail::TryEvalUnaryVectorized(UnaryOp::MINUS, num_t,
+                                                    v_num, 3, &l_fmt, &out_num,
+                                                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_num.GetValue(0), Value::MakeNumeric(-1250, 10, 2));
+    EXPECT_EQ(out_num.GetValue(1), Value::MakeNumeric(0, 10, 2));
+    EXPECT_TRUE(out_num.GetValue(2).IsNull());
+
+    // FLOAT8 unary MINUS.
+    Vector v_f8 = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(3.5), Value::MakeFloat8(-2.25)});
+    Vector out_f8(LogicalType{TypeId::FLOAT8}, 2);
+    ASSERT_TRUE(expr_detail::TryEvalUnaryVectorized(
+                    UnaryOp::MINUS, LogicalType{TypeId::FLOAT8}, v_f8, 2,
+                    &l_fmt, &out_f8, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_f8.GetValue(0), Value::MakeFloat8(-3.5));
+    EXPECT_EQ(out_f8.GetValue(1), Value::MakeFloat8(2.25));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. INT4 & INT8 arithmetic (`FLAT+FLAT`, `FLAT+CONST`, `CONST+FLAT`,
+  //    `DICTIONARY`, nullable) + exact PG overflow & div/mod edge cases
+  // ---------------------------------------------------------------------------
+  {
+    Vector flat_l = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(10), Value::MakeInt4(-20), Value::MakeInt4(35)});
+    Vector flat_r = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(3), Value::MakeInt4(4), Value::MakeInt4(-5)});
+    Vector const_r(LogicalType{TypeId::INT4}, 3);
+    const_r.SetConstant(Value::MakeInt4(5));
+    Vector const_l(LogicalType{TypeId::INT4}, 3);
+    const_l.SetConstant(Value::MakeInt4(100));
+    Vector out(LogicalType{TypeId::INT4}, 3);
+    bool handled = false;
+
+    // FLAT + FLAT ADD
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, flat_l, flat_r, 3, &l_fmt, &r_fmt, &out,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(13));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(-16));
+    EXPECT_EQ(out.GetValue(2), Value::MakeInt4(30));
+
+    // FLAT + CONST MUL & DIV (hoisted constant divisor fast path)
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::MUL, flat_l, const_r, 3, &l_fmt, &r_fmt, &out,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(50));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(-100));
+    EXPECT_EQ(out.GetValue(2), Value::MakeInt4(175));
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::DIV, flat_l, const_r, 3, &l_fmt, &r_fmt, &out,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(2));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(-4));
+    EXPECT_EQ(out.GetValue(2), Value::MakeInt4(7));
+
+    // CONST + FLAT SUB
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::SUB, const_l, flat_r, 3, &l_fmt, &r_fmt, &out,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(97));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(96));
+    EXPECT_EQ(out.GetValue(2), Value::MakeInt4(105));
+
+    // INT32_MIN / -1 -> 22003, INT32_MIN % -1 == 0 (both FLAT and CONST RHS).
+    Vector v_min4 = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(std::numeric_limits<int32_t>::min())});
+    Vector c_neg1(LogicalType{TypeId::INT4}, 1);
+    c_neg1.SetConstant(Value::MakeInt4(-1));
+    Vector out1(LogicalType{TypeId::INT4}, 1);
+
+    Status st_div_min4 = expr_detail::TryEvalBinaryVectorized(
+        BinaryOp::DIV, v_min4, c_neg1, 1, &l_fmt, &r_fmt, &out1, &handled);
+    EXPECT_EQ(st_div_min4.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::MOD, v_min4, c_neg1, 1, &l_fmt, &r_fmt, &out1,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out1.GetValue(0), Value::MakeInt4(0));
+
+    // INT64_MIN / -1 -> 22003, INT64_MIN % -1 == 0.
+    Vector v_min8 = MakeFlatVector(
+        LogicalType{TypeId::INT8},
+        {Value::MakeInt8(std::numeric_limits<int64_t>::min())});
+    Vector c_neg1_8(LogicalType{TypeId::INT8}, 1);
+    c_neg1_8.SetConstant(Value::MakeInt8(-1));
+    Vector out1_8(LogicalType{TypeId::INT8}, 1);
+
+    Status st_div_min8 = expr_detail::TryEvalBinaryVectorized(
+        BinaryOp::DIV, v_min8, c_neg1_8, 1, &l_fmt, &r_fmt, &out1_8, &handled);
+    EXPECT_EQ(st_div_min8.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::MOD, v_min8, c_neg1_8, 1, &l_fmt, &r_fmt, &out1_8,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out1_8.GetValue(0), Value::MakeInt8(0));
+
+    // NULL-before-error: FLAT all-NULL LHS divided by CONSTANT 0 -> all NULL
+    // (MUST NOT trigger 22012!), and INT_MAX + NULL -> NULL (no 22003!).
+    Vector all_null_i4 = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::Null(TypeId::INT4), Value::Null(TypeId::INT4)});
+    Vector c_zero(LogicalType{TypeId::INT4}, 2);
+    c_zero.SetConstant(Value::MakeInt4(0));
+    Vector out2(LogicalType{TypeId::INT4}, 2);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::DIV, all_null_i4, c_zero, 2, &l_fmt, &r_fmt,
+                    &out2, &handled)
+                    .ok());
+    EXPECT_TRUE(out2.GetValue(0).IsNull());
+    EXPECT_TRUE(out2.GetValue(1).IsNull());
+
+    Vector max_and_ok = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(std::numeric_limits<int32_t>::max()),
+         Value::MakeInt4(10)});
+    Vector null_and_ok = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::Null(TypeId::INT4), Value::MakeInt4(5)});
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, max_and_ok, null_and_ok, 2, &l_fmt, &r_fmt,
+                    &out2, &handled)
+                    .ok());
+    EXPECT_TRUE(out2.GetValue(0).IsNull());
+    EXPECT_EQ(out2.GetValue(1), Value::MakeInt4(15));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. FLOAT8 arithmetic: finite overflow 22003, Inf+1==Inf, div-by-0 22012
+  // ---------------------------------------------------------------------------
+  {
+    Vector out(LogicalType{TypeId::FLOAT8}, 2);
+    bool handled = false;
+
+    Vector big = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(1e308), Value::MakeFloat8(1e308)});
+    Status st_ovf = expr_detail::TryEvalBinaryVectorized(
+        BinaryOp::ADD, big, big, 2, &l_fmt, &r_fmt, &out, &handled);
+    EXPECT_EQ(st_ovf.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Inf + 1.0 == Inf, NaN + 1.0 == NaN (NOT 22003!).
+    Vector inf_nan = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(std::numeric_limits<double>::infinity()),
+         Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN())});
+    Vector c_one(LogicalType{TypeId::FLOAT8}, 2);
+    c_one.SetConstant(Value::MakeFloat8(1.0));
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, inf_nan, c_one, 2, &l_fmt, &r_fmt, &out,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(std::isinf(out.GetValue(0).GetFloat8()));
+    EXPECT_TRUE(std::isnan(out.GetValue(1).GetFloat8()));
+
+    // 1.0 / -0.0 and 0.0 / 0.0 -> 22012.
+    Vector num_f = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(1.0), Value::MakeFloat8(0.0)});
+    Vector neg_zero = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(-0.0), Value::MakeFloat8(0.0)});
+    Status st_div0 = expr_detail::TryEvalBinaryVectorized(
+        BinaryOp::DIV, num_f, neg_zero, 2, &l_fmt, &r_fmt, &out, &handled);
+    EXPECT_EQ(st_div0.sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. DATE +/- INT4, DATE - DATE & Batch NUMERIC (incl. mismatched all-NULL)
+  // ---------------------------------------------------------------------------
+  {
+    Vector dates = MakeFlatVector(LogicalType{TypeId::DATE},
+                                  {Value::MakeDate(100), Value::MakeDate(200)});
+    Vector deltas = MakeFlatVector(LogicalType{TypeId::INT4},
+                                   {Value::MakeInt4(10), Value::MakeInt4(-5)});
+    Vector out_d(LogicalType{TypeId::DATE}, 2);
+    Vector out_i(LogicalType{TypeId::INT4}, 2);
+    bool handled = false;
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, dates, deltas, 2, &l_fmt, &r_fmt, &out_d,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_d.GetValue(0), Value::MakeDate(110));
+    EXPECT_EQ(out_d.GetValue(1), Value::MakeDate(195));
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::SUB, dates, deltas, 2, &l_fmt, &r_fmt, &out_d,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_d.GetValue(0), Value::MakeDate(90));
+    EXPECT_EQ(out_d.GetValue(1), Value::MakeDate(205));
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::SUB, dates, dates, 2, &l_fmt, &r_fmt, &out_i,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_i.GetValue(0), Value::MakeInt4(0));
+    EXPECT_EQ(out_i.GetValue(1), Value::MakeInt4(0));
+
+    // Batch NUMERIC arithmetic + mismatched all-NULL safety.
+    const LogicalType n10_2 = LogicalType::Numeric(10, 2);
+    const LogicalType n10_4 = LogicalType::Numeric(10, 4);
+    Vector nl = MakeFlatVector(
+        n10_2, {Value::MakeNumeric(150, 10, 2), Value::MakeNumeric(-250, 10, 2)});
+    Vector nr = MakeFlatVector(
+        n10_2, {Value::MakeNumeric(50, 10, 2), Value::MakeNumeric(100, 10, 2)});
+    Vector out_n(n10_2, 2);
+
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, nl, nr, 2,
+                                                    &l_fmt, &r_fmt, &out_n)
+                    .ok());
+    EXPECT_EQ(out_n.GetValue(0), Value::MakeNumeric(200, 10, 2));
+    EXPECT_EQ(out_n.GetValue(1), Value::MakeNumeric(-150, 10, 2));
+
+    // All-NULL mismatched NUMERIC specs must return NULL (not INTERNAL_ERROR).
+    Vector nl_null = MakeFlatVector(n10_2, {Value::Null(n10_2), Value::Null(n10_2)});
+    Vector nr_mis = MakeFlatVector(n10_4, {Value::MakeNumeric(100, 10, 4),
+                                           Value::Null(n10_4)});
+    ASSERT_TRUE(expr_detail::EvalNumericBinaryBatch(BinaryOp::ADD, nl_null,
+                                                    nr_mis, 2, &l_fmt, &r_fmt,
+                                                    &out_n)
+                    .ok());
+    EXPECT_TRUE(out_n.GetValue(0).IsNull());
+    EXPECT_TRUE(out_n.GetValue(1).IsNull());
+
+    // Non-NULL mismatched NUMERIC specs must return INTERNAL_ERROR.
+    Status st_mis = expr_detail::EvalNumericBinaryBatch(
+        BinaryOp::ADD, nl, nr_mis, 2, &l_fmt, &r_fmt, &out_n);
+    EXPECT_EQ(st_mis.sql_state(), SqlState::INTERNAL_ERROR);
+  }
+}
+
+TEST(Phase52bTest, TemplatedComparisonsFloat8NanDistinctConcatAndOversized) {
+  UnifiedVectorFormat l_fmt;
+  UnifiedVectorFormat r_fmt;
+  bool handled = false;
+
+  // ---------------------------------------------------------------------------
+  // 1. FLOAT8 comparisons: pure IEEE fast path (no NaN) vs tail-NaN & CONST-NaN
+  //    PG ordering (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`)
+  // ---------------------------------------------------------------------------
+  {
+    const double kNan = std::numeric_limits<double>::quiet_NaN();
+    const double kInf = std::numeric_limits<double>::infinity();
+
+    // Pure non-NaN batch (exercises SIMD IEEE path) including -0.0 == +0.0.
+    Vector l_clean = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(-kInf), Value::MakeFloat8(-0.0),
+         Value::MakeFloat8(3.5), Value::MakeFloat8(kInf)});
+    Vector r_clean = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(-kInf), Value::MakeFloat8(0.0),
+         Value::MakeFloat8(2.5), Value::MakeFloat8(kInf)});
+    Vector out_b(LogicalType{TypeId::BOOLEAN}, 4);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::EQ, l_clean, r_clean, 4, &l_fmt, &r_fmt, &out_b,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(true));  // -0.0 == +0.0
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(3), Value::MakeBool(true));
+
+    // Tail NaN batch (triggers NaN scan fallback to PG total ordering).
+    Vector l_nan = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(1.0), Value::MakeFloat8(kInf),
+         Value::MakeFloat8(kNan), Value::MakeFloat8(kNan)});
+    Vector r_nan = MakeFlatVector(
+        LogicalType{TypeId::FLOAT8},
+        {Value::MakeFloat8(2.0), Value::MakeFloat8(kNan),
+         Value::MakeFloat8(kInf), Value::MakeFloat8(kNan)});
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::EQ, l_nan, r_nan, 4, &l_fmt, &r_fmt, &out_b,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(3), Value::MakeBool(true));  // PG: NaN == NaN
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::GT, l_nan, r_nan, 4, &l_fmt, &r_fmt, &out_b,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));  // +Inf < NaN
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(true));   // NaN > +Inf
+    EXPECT_EQ(out_b.GetValue(3), Value::MakeBool(false));
+
+    // CONSTANT NaN RHS vs FLAT LHS.
+    Vector c_nan(LogicalType{TypeId::FLOAT8}, 4);
+    c_nan.SetConstant(Value::MakeFloat8(kNan));
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::EQ, l_nan, c_nan, 4, &l_fmt, &r_fmt, &out_b,
+                    &handled)
+                    .ok());
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(3), Value::MakeBool(true));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. TEXT / BYTEA CONCAT & UUID / INTERVAL comparisons
+  // ---------------------------------------------------------------------------
+  {
+    Vector tl = MakeFlatVector(
+        LogicalType{TypeId::TEXT},
+        {Value::MakeText("rock"), Value::Null(TypeId::TEXT),
+         Value::MakeText("")});
+    Vector tr = MakeFlatVector(
+        LogicalType{TypeId::TEXT},
+        {Value::MakeText("sql"), Value::MakeText("x"), Value::MakeText("v2")});
+    Vector out_t(LogicalType{TypeId::TEXT}, 3);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::CONCAT, tl, tr, 3, &l_fmt, &r_fmt, &out_t,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_t.GetValue(0), Value::MakeText("rocksql"));
+    EXPECT_TRUE(out_t.GetValue(1).IsNull());
+    EXPECT_EQ(out_t.GetValue(2), Value::MakeText("v2"));
+
+    // UUID & INTERVAL comparisons.
+    PgUuid u1{};
+    PgUuid u2{};
+    u1.bytes[15] = 1;
+    u2.bytes[15] = 2;
+    Vector vu1 = MakeFlatVector(LogicalType{TypeId::UUID},
+                                {Value::MakeUuid(u1), Value::MakeUuid(u2)});
+    Vector vu2 = MakeFlatVector(LogicalType{TypeId::UUID},
+                                {Value::MakeUuid(u2), Value::MakeUuid(u2)});
+    Vector out_b(LogicalType{TypeId::BOOLEAN}, 2);
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::LT, vu1, vu2, 2, &l_fmt, &r_fmt, &out_b, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+
+    Vector vi1 = MakeFlatVector(
+        LogicalType{TypeId::INTERVAL},
+        {Value::MakeInterval(PgInterval{0, 1, 0}),
+         Value::MakeInterval(PgInterval{0, 2, 0})});
+    Vector vi2 = MakeFlatVector(
+        LogicalType{TypeId::INTERVAL},
+        {Value::MakeInterval(PgInterval{0, 2, 0}),
+         Value::MakeInterval(PgInterval{0, 1, 0})});
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::LT, vi1, vi2, 2, &l_fmt, &r_fmt, &out_b, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. IS [NOT] DISTINCT FROM (including FLAT SQL_NULL vs typed & SQL_NULL)
+  // ---------------------------------------------------------------------------
+  {
+    Vector sql_null_flat(LogicalType{TypeId::SQL_NULL}, 3);
+    for (size_t i = 0; i < 3; ++i) {
+      sql_null_flat.SetNull(i);
+    }
+    Vector typed = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(1), Value::Null(TypeId::INT4), Value::MakeInt4(2)});
+    Vector out_b(LogicalType{TypeId::BOOLEAN}, 3);
+
+    ASSERT_TRUE(expr_detail::TryEvalDistinctVectorized(
+                    /*want_distinct=*/true, sql_null_flat, typed, 3, &l_fmt,
+                    &r_fmt, &out_b, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(true));
+
+    ASSERT_TRUE(expr_detail::TryEvalDistinctVectorized(
+                    /*want_distinct=*/false, sql_null_flat, sql_null_flat, 3,
+                    &l_fmt, &r_fmt, &out_b, &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    for (size_t i = 0; i < 3; ++i) {
+      EXPECT_EQ(out_b.GetValue(i), Value::MakeBool(true));
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Oversized (1500-row) batch exercising `UnifiedVectorFormat::owned_sel`
+  // ---------------------------------------------------------------------------
+  {
+    constexpr size_t kRows = 1500;
+    std::vector<Value> lv;
+    std::vector<Value> rv;
+    lv.reserve(kRows);
+    rv.reserve(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      lv.push_back(Value::MakeInt8(static_cast<int64_t>(i)));
+      rv.push_back(Value::MakeInt8(static_cast<int64_t>(i * 2)));
+    }
+    Vector vl = MakeFlatVector(LogicalType{TypeId::INT8}, lv);
+    Vector vr = MakeFlatVector(LogicalType{TypeId::INT8}, rv);
+    Vector out_sum(LogicalType{TypeId::INT8}, kRows);
+    Vector out_lt(LogicalType{TypeId::BOOLEAN}, kRows);
+
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, vl, vr, kRows, &l_fmt, &r_fmt, &out_sum,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::LT, vl, vr, kRows, &l_fmt, &r_fmt, &out_lt,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+
+    for (size_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(out_sum.GetValue(i), Value::MakeInt8(static_cast<int64_t>(i * 3)));
+      EXPECT_EQ(out_lt.GetValue(i), Value::MakeBool(i > 0));
+    }
   }
 }
 

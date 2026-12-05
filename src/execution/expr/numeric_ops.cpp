@@ -386,4 +386,439 @@ Status EvalNumericBinaryOp(BinaryOp op, LogicalType lhs_type,
                        "ExpressionExecutor: unexpected BinaryOp on NUMERIC");
 }
 
+namespace {
+
+// Dispatches a single non-NULL `NUMERIC` arithmetic row after types have been
+// normalized and validated once at the batch level.
+inline Status EvalNumericArithRow(BinaryOp op, LogicalType lhs_type,
+                                  LogicalType rhs_type, LogicalType out_type,
+                                  Int128 l, Int128 r, Int128* out_num) {
+  switch (op) {
+    case BinaryOp::ADD:
+    case BinaryOp::SUB:
+      return EvalNumericAddSub(op, lhs_type, rhs_type, out_type, l, r, out_num);
+    case BinaryOp::MUL:
+      return EvalNumericMul(lhs_type, rhs_type, out_type, l, r, out_num);
+    case BinaryOp::DIV:
+      return EvalNumericDiv(lhs_type, rhs_type, out_type, l, r, out_num);
+    case BinaryOp::MOD:
+      return EvalNumericMod(lhs_type, rhs_type, out_type, l, r, out_num);
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ExpressionExecutor: unexpected BinaryOp on NUMERIC");
+  }
+}
+
+// Templated `Int128` comparison loop across `FLAT+FLAT`, `FLAT+CONST`,
+// `CONST+FLAT` (`all_valid`), and general `UnifiedVectorFormat` layouts.
+template <typename CmpFn>
+void EvalNumericCmpLoop(const Vector& left_vec, const Vector& right_vec,
+                        size_t count, const UnifiedVectorFormat& left_fmt,
+                        const UnifiedVectorFormat& right_fmt, Vector* out,
+                        CmpFn&& cmp) {
+  out->Reset(count);
+  uint8_t* __restrict dst = out->GetData<uint8_t>();
+  const Int128* __restrict l = left_fmt.GetData<Int128>();
+  const Int128* __restrict r = right_fmt.GetData<Int128>();
+
+  if (left_fmt.all_valid && right_fmt.all_valid) {
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<uint8_t>(cmp(l[i], r[i]));
+      }
+      return;
+    }
+    if (l_flat && r_const) {
+      const Int128 rv = r[0];
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<uint8_t>(cmp(l[i], rv));
+      }
+      return;
+    }
+    if (l_const && r_flat) {
+      const Int128 lv = l[0];
+      for (size_t i = 0; i < count; ++i) {
+        dst[i] = static_cast<uint8_t>(cmp(lv, r[i]));
+      }
+      return;
+    }
+
+    const uint32_t* l_sel = left_fmt.sel;
+    const uint32_t* r_sel = right_fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      dst[i] = static_cast<uint8_t>(cmp(l[l_sel[i]], r[r_sel[i]]));
+    }
+    return;
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* l_sel = left_fmt.sel;
+  const uint32_t* r_sel = right_fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = l_sel[i];
+    const uint32_t ri = r_sel[i];
+    if (!left_fmt.IsValid(li) || !right_fmt.IsValid(ri)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    dst[i] = static_cast<uint8_t>(cmp(l[li], r[ri]));
+  }
+}
+
+// Templated `Int128` comparison directly into `SelectionVector`.
+template <typename CmpFn>
+void SelectNumericCmpLoop(const Vector& left_vec, const Vector& right_vec,
+                          size_t count, const UnifiedVectorFormat& left_fmt,
+                          const UnifiedVectorFormat& right_fmt,
+                          SelectionVector* sel, CmpFn&& cmp) {
+  sel->clear();
+  sel->indices.reserve(count);
+  const Int128* __restrict l = left_fmt.GetData<Int128>();
+  const Int128* __restrict r = right_fmt.GetData<Int128>();
+
+  if (left_fmt.all_valid && right_fmt.all_valid) {
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(l[i], r[i])) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_flat && r_const) {
+      const Int128 rv = r[0];
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(l[i], rv)) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+    if (l_const && r_flat) {
+      const Int128 lv = l[0];
+      for (size_t i = 0; i < count; ++i) {
+        if (cmp(lv, r[i])) {
+          sel->indices.push_back(static_cast<uint32_t>(i));
+        }
+      }
+      return;
+    }
+
+    const uint32_t* l_sel = left_fmt.sel;
+    const uint32_t* r_sel = right_fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      if (cmp(l[l_sel[i]], r[r_sel[i]])) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
+    }
+    return;
+  }
+
+  const uint32_t* l_sel = left_fmt.sel;
+  const uint32_t* r_sel = right_fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = l_sel[i];
+    const uint32_t ri = r_sel[i];
+    if (!left_fmt.IsValid(li) || !right_fmt.IsValid(ri)) {
+      continue;
+    }
+    if (cmp(l[li], r[ri])) {
+      sel->indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+}
+
+}  // namespace
+
+Status EvalNumericBinaryBatch(BinaryOp op, const Vector& left_vec,
+                              const Vector& right_vec, size_t count,
+                              UnifiedVectorFormat* left_fmt,
+                              UnifiedVectorFormat* right_fmt, Vector* out) {
+  if (left_fmt == nullptr || right_fmt == nullptr || out == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "EvalNumericBinaryBatch requires non-null buffers");
+  }
+
+  if (count == 0) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  // Upfront strict NULL short-circuit (handles `CONSTANT` NULL and `SQL_NULL`).
+  if (left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    SetConstantPreservingType(out, Value::Null());
+    return Status::Ok();
+  }
+
+  const LogicalType lhs_type = NormalizeNumericSpec(left_vec.type());
+  const LogicalType rhs_type = NormalizeNumericSpec(right_vec.type());
+  const LogicalType out_type = NormalizeNumericSpec(out->type());
+
+  left_vec.ToUnifiedFormat(count, left_fmt);
+  right_vec.ToUnifiedFormat(count, right_fmt);
+
+  // ---------------------------------------------------------------------------
+  // 1. NUMERIC Comparisons (`=`, `<>`, `<`, `<=`, `>`, `>=`)
+  // ---------------------------------------------------------------------------
+  if (IsComparisonOp(op)) {
+    if (lhs_type != rhs_type) {
+      // Preserve NULL-before-error: fail upfront on `all_valid`, or on nullable
+      // batches fail ONLY when an actual non-NULL pair `(l_valid && r_valid)`
+      // is encountered.
+      if (left_fmt->all_valid && right_fmt->all_valid) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+      }
+
+      out->Reset(count);
+      ValidityMask& out_val = out->validity();
+      const uint32_t* l_sel = left_fmt->sel;
+      const uint32_t* r_sel = right_fmt->sel;
+      for (size_t i = 0; i < count; ++i) {
+        if (!left_fmt->IsValid(l_sel[i]) || !right_fmt->IsValid(r_sel[i])) {
+          out_val.SetInvalid(i);
+          continue;
+        }
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+      }
+      return Status::Ok();
+    }
+
+    switch (op) {
+      case BinaryOp::EQ:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a == b; });
+        return Status::Ok();
+      case BinaryOp::NEQ:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a != b; });
+        return Status::Ok();
+      case BinaryOp::LT:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a < b; });
+        return Status::Ok();
+      case BinaryOp::LTE:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a <= b; });
+        return Status::Ok();
+      case BinaryOp::GT:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a > b; });
+        return Status::Ok();
+      case BinaryOp::GTE:
+        EvalNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           out, [](Int128 a, Int128 b) noexcept { return a >= b; });
+        return Status::Ok();
+      default:
+        break;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. NUMERIC Arithmetic (`+`, `-`, `*`, `/`, `%`)
+  // ---------------------------------------------------------------------------
+  const bool scale_mismatch_add_sub =
+      (op == BinaryOp::ADD || op == BinaryOp::SUB) &&
+      (lhs_type != rhs_type || lhs_type != out_type);
+  const bool scale_mismatch_mod =
+      (op == BinaryOp::MOD) && (lhs_type != rhs_type || lhs_type != out_type);
+
+  if (scale_mismatch_add_sub || scale_mismatch_mod) {
+    const char* err_msg =
+        scale_mismatch_add_sub
+            ? "ExpressionExecutor: NUMERIC scale mismatch in +/-"
+            : "ExpressionExecutor: NUMERIC scale mismatch in modulo";
+    if (left_fmt->all_valid && right_fmt->all_valid) {
+      return Status::Error(SqlState::INTERNAL_ERROR, err_msg);
+    }
+
+    out->Reset(count);
+    ValidityMask& out_val = out->validity();
+    const uint32_t* l_sel = left_fmt->sel;
+    const uint32_t* r_sel = right_fmt->sel;
+    for (size_t i = 0; i < count; ++i) {
+      if (!left_fmt->IsValid(l_sel[i]) || !right_fmt->IsValid(r_sel[i])) {
+        out_val.SetInvalid(i);
+        continue;
+      }
+      return Status::Error(SqlState::INTERNAL_ERROR, err_msg);
+    }
+    return Status::Ok();
+  }
+
+  out->Reset(count);
+  Int128* __restrict dst = out->GetData<Int128>();
+  const Int128* __restrict l = left_fmt->GetData<Int128>();
+  const Int128* __restrict r = right_fmt->GetData<Int128>();
+
+  if (left_fmt->all_valid && right_fmt->all_valid) {
+    const bool l_flat = (left_vec.vector_type() == VectorType::FLAT);
+    const bool r_flat = (right_vec.vector_type() == VectorType::FLAT);
+    const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
+    const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
+
+    if (l_flat && r_flat) {
+      for (size_t i = 0; i < count; ++i) {
+        Status st = EvalNumericArithRow(op, lhs_type, rhs_type, out_type, l[i],
+                                        r[i], &dst[i]);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+    if (l_flat && r_const) {
+      const Int128 rv = r[0];
+      for (size_t i = 0; i < count; ++i) {
+        Status st = EvalNumericArithRow(op, lhs_type, rhs_type, out_type, l[i],
+                                        rv, &dst[i]);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+    if (l_const && r_flat) {
+      const Int128 lv = l[0];
+      for (size_t i = 0; i < count; ++i) {
+        Status st = EvalNumericArithRow(op, lhs_type, rhs_type, out_type, lv,
+                                        r[i], &dst[i]);
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+
+    const uint32_t* l_sel = left_fmt->sel;
+    const uint32_t* r_sel = right_fmt->sel;
+    for (size_t i = 0; i < count; ++i) {
+      Status st = EvalNumericArithRow(op, lhs_type, rhs_type, out_type,
+                                      l[l_sel[i]], r[r_sel[i]], &dst[i]);
+      if (!st.ok()) {
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* l_sel = left_fmt->sel;
+  const uint32_t* r_sel = right_fmt->sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = l_sel[i];
+    const uint32_t ri = r_sel[i];
+    if (!left_fmt->IsValid(li) || !right_fmt->IsValid(ri)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    Status st = EvalNumericArithRow(op, lhs_type, rhs_type, out_type, l[li],
+                                    r[ri], &dst[i]);
+    if (!st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
+Status SelectNumericComparisonBatch(BinaryOp op, const Vector& left_vec,
+                                    const Vector& right_vec, size_t count,
+                                    UnifiedVectorFormat* left_fmt,
+                                    UnifiedVectorFormat* right_fmt,
+                                    SelectionVector* sel) {
+  if (left_fmt == nullptr || right_fmt == nullptr || sel == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SelectNumericComparisonBatch requires non-null buffers");
+  }
+
+  sel->clear();
+  if (count == 0) {
+    return Status::Ok();
+  }
+
+  if (left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    return Status::Ok();
+  }
+
+  const LogicalType lhs_type = NormalizeNumericSpec(left_vec.type());
+  const LogicalType rhs_type = NormalizeNumericSpec(right_vec.type());
+
+  left_vec.ToUnifiedFormat(count, left_fmt);
+  right_vec.ToUnifiedFormat(count, right_fmt);
+
+  if (lhs_type != rhs_type) {
+    if (left_fmt->all_valid && right_fmt->all_valid) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+    }
+
+    const uint32_t* l_sel = left_fmt->sel;
+    const uint32_t* r_sel = right_fmt->sel;
+    for (size_t i = 0; i < count; ++i) {
+      if (left_fmt->IsValid(l_sel[i]) && right_fmt->IsValid(r_sel[i])) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: NUMERIC scale mismatch in comparison");
+      }
+    }
+    return Status::Ok();
+  }
+
+  switch (op) {
+    case BinaryOp::EQ:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a == b; });
+      return Status::Ok();
+    case BinaryOp::NEQ:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a != b; });
+      return Status::Ok();
+    case BinaryOp::LT:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a < b; });
+      return Status::Ok();
+    case BinaryOp::LTE:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a <= b; });
+      return Status::Ok();
+    case BinaryOp::GT:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a > b; });
+      return Status::Ok();
+    case BinaryOp::GTE:
+      SelectNumericCmpLoop(left_vec, right_vec, count, *left_fmt, *right_fmt,
+                           sel, [](Int128 a, Int128 b) noexcept { return a >= b; });
+      return Status::Ok();
+    default:
+      break;
+  }
+
+  return Status::Error(
+      SqlState::INTERNAL_ERROR,
+      "SelectNumericComparisonBatch: non-comparison BinaryOp on NUMERIC");
+}
+
 }  // namespace rocksql::expr_detail
