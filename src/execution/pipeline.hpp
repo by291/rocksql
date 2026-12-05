@@ -163,6 +163,12 @@ class Pipeline {
     worker_budget_override_ = cap;
   }
 
+  // Returns true iff this pipeline's streaming `PullNextChunk()` cursor is
+  // currently driven by the Yield-on-Full bounded `ParallelGatherState`.
+  [[nodiscard]] bool IsUsingParallelGather() const noexcept {
+    return gather_ != nullptr;
+  }
+
   // Sentinel `guarded_op_idx` indicating the entire pipeline (e.g. a probe
   // dependency pipeline) can short-circuit straight to `sink_->Finalize()`.
   static constexpr size_t kGuardWholePipeline =
@@ -228,6 +234,7 @@ class Pipeline {
                                             size_t* finished_cutoff,
                                             LocalTelemetry* local_tel);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
+  [[nodiscard]] bool CanParallelizeStreamingGather() const noexcept;
   [[nodiscard]] std::optional<size_t>
   FindEmptyBuildShortCircuitDrainStart() noexcept;
   // Attempts parallel execution with up to `num_workers` workers. Returns
@@ -235,6 +242,12 @@ class Pipeline {
   // or `false` when `GlobalSourceState::EffectiveWorkers <= 1` triggered a
   // zero-allocation fallback to the sequential path (Guardrails G1/G2).
   [[nodiscard]] Result<bool> ExecuteParallel(uint32_t num_workers);
+
+  struct ParallelGatherState;
+  [[nodiscard]] Result<bool> TryInitParallelGather();
+  [[nodiscard]] Result<std::optional<SourceResult>> PullNextChunkParallelGather(
+      DataChunk* out_chunk);
+  void CloseParallelGather() noexcept;
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
   // `ExecContext` throughout construction and destruction.
@@ -254,6 +267,7 @@ class Pipeline {
   bool execute_called_ = false;
   uint32_t worker_budget_override_ = 0;
   StreamState stream_;
+  std::unique_ptr<ParallelGatherState> gather_;
 };
 
 // Executes a topologically ordered multi-pipeline DAG for queries and DML.

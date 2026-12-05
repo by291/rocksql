@@ -235,7 +235,12 @@ Pipeline::Pipeline(Pipeline&& other) noexcept
       telemetry_(other.telemetry_),
       empty_build_guards_(std::move(other.empty_build_guards_)),
       execute_called_(other.execute_called_),
+      worker_budget_override_(other.worker_budget_override_),
       stream_(std::move(other.stream_)) {
+  // Never leave in-flight async Gather workers pointing at a moved-from object.
+  if (other.gather_ != nullptr) {
+    other.CloseParallelGather();
+  }
   other.exec_ctx_ = nullptr;
   other.stream_.closed = true;
   other.stream_.finished = true;
@@ -248,6 +253,9 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
   }
 
   CloseStream();
+  if (other.gather_ != nullptr) {
+    other.CloseParallelGather();
+  }
 
   owned_exec_ctx_ = std::move(other.owned_exec_ctx_);
   exec_ctx_ = other.exec_ctx_;
@@ -260,6 +268,7 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
   telemetry_ = other.telemetry_;
   empty_build_guards_ = std::move(other.empty_build_guards_);
   execute_called_ = other.execute_called_;
+  worker_budget_override_ = other.worker_budget_override_;
   stream_ = std::move(other.stream_);
 
   other.exec_ctx_ = nullptr;
@@ -311,6 +320,10 @@ void Pipeline::FlushLocalTelemetry(LocalTelemetry* local) noexcept {
 }
 
 void Pipeline::CloseStream() noexcept {
+  // Always drain and tear down any Yield-on-Full parallel Gather workers first
+  // so no background burst can access `this`, `source_`, or `operators_`.
+  CloseParallelGather();
+
   if (stream_.closed) {
     stream_.finished = true;
     return;
@@ -2068,6 +2081,868 @@ Status Pipeline::Execute() {
   return sink_->Finalize();
 }
 
+// =============================================================================
+// Yield-on-Full Bounded ParallelGatherState (Streaming PullNextChunk)
+// =============================================================================
+
+struct Pipeline::ParallelGatherState {
+  static constexpr size_t kGatherBurstChunks = 2;
+
+  struct WorkerSlot {
+    std::unique_ptr<PhysicalSource> source;
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    DataChunk source_chunk;
+    std::vector<DataChunk> op_chunks;
+    std::vector<uint8_t> op_has_more;
+    std::vector<uint8_t> op_finished;
+    bool source_exhausted = false;
+    size_t local_drain_op_idx = 0;
+
+    // Worker-local telemetry accumulated lock-free and flushed ONCE on close.
+    uint64_t src_rows = 0;
+    double src_ms = 0.0;
+    std::vector<uint64_t> op_rows;
+    std::vector<double> op_ms;
+    bool closed = false;
+
+    // Scheduling flags protected by `ParallelGatherState::mu`.
+    bool in_flight = false;
+    bool paused_for_backpressure = false;
+    bool finished = false;
+  };
+
+  std::shared_ptr<GlobalSourceState> global_state;
+  std::vector<LogicalType> output_types;
+  uint32_t effective_workers = 0;
+  uint64_t fair_key = 0;
+  size_t capacity = 4;
+  size_t high_water = 4;
+  size_t low_water = 2;
+  bool has_coordinator_drain = false;
+  bool workers_telemetry_recorded = false;
+
+  std::vector<WorkerSlot> slots;
+
+  std::mutex mu;
+  std::condition_variable not_empty_cv;
+  std::condition_variable idle_cv;
+  std::deque<DataChunk> ready_queue;
+  std::vector<DataChunk> free_chunks;
+  DataChunk consumer_chunk;
+  bool has_consumer_chunk = false;
+
+  size_t remaining_workers = 0;
+  size_t active_in_flight = 0;
+  std::atomic<bool> cancelled{false};
+  bool has_error = false;
+  Status first_error = Status::Ok();
+
+  static void CloseWorkerSlot(
+      WorkerSlot* slot, detail::PipelineTelemetryTable* telemetry,
+      const PhysicalPlanNode* source_plan_node,
+      const std::vector<const PhysicalPlanNode*>& op_plan_nodes) noexcept {
+    if (slot == nullptr || slot->closed) {
+      return;
+    }
+    slot->closed = true;
+
+    for (auto& op : slot->ops) {
+      if (op != nullptr) {
+        op->Close();
+      }
+    }
+    if (slot->source != nullptr) {
+      slot->source->Close();
+    }
+
+    if (telemetry != nullptr) {
+      std::vector<detail::PipelineTelemetryTable::StatDelta> deltas;
+      deltas.reserve(1 + slot->ops.size());
+      if (source_plan_node != nullptr &&
+          (slot->src_rows > 0 || slot->src_ms > 0.0)) {
+        deltas.push_back({source_plan_node, slot->src_rows, slot->src_ms});
+      }
+      for (size_t j = 0; j < slot->ops.size() && j < op_plan_nodes.size(); ++j) {
+        if (op_plan_nodes[j] != nullptr &&
+            (slot->op_rows[j] > 0 || slot->op_ms[j] > 0.0)) {
+          deltas.push_back({op_plan_nodes[j], slot->op_rows[j], slot->op_ms[j]});
+        }
+      }
+      if (!deltas.empty()) {
+        telemetry->AddStatsBatch(deltas);
+      }
+    }
+
+    slot->source_chunk.Clear();
+    for (DataChunk& c : slot->op_chunks) {
+      c.Clear();
+    }
+    slot->ops.clear();
+    slot->source.reset();
+  }
+
+  // Pulls at most one non-empty transformed output chunk from `slot` (handling
+  // `HAVE_MORE_OUTPUT` fan-out and `NeedsWorkerLocalDrain()` post-EOF draining).
+  // On `HAVE_MORE_OUTPUT`, swaps the produced chunk into `*out_recycled` so the
+  // worker immediately takes back the recycled buffer with zero copy.
+  static Result<SourceResult> PullOneSlotChunk(
+      WorkerSlot* slot, const ExecContext* exec_ctx,
+      detail::PipelineTelemetryTable* telemetry,
+      const PhysicalPlanNode* source_plan_node,
+      const std::vector<const PhysicalPlanNode*>& op_plan_nodes,
+      DataChunk* out_recycled) {
+    while (true) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      // Resume from the deepest operator holding pending `HAVE_MORE_OUTPUT` rows.
+      std::optional<size_t> resume_idx;
+      for (size_t i = slot->ops.size(); i-- > 0;) {
+        if (slot->op_has_more[i] != 0) {
+          resume_idx = i;
+          break;
+        }
+      }
+
+      size_t start_op = 0;
+      if (resume_idx.has_value()) {
+        start_op = *resume_idx;
+      } else {
+        bool any_op_finished = false;
+        for (uint8_t flag : slot->op_finished) {
+          if (flag != 0) {
+            any_op_finished = true;
+            break;
+          }
+        }
+        if (slot->source_exhausted || any_op_finished) {
+          // Advance past operators that do not perform worker-local draining
+          // (coordinator-only `NeedsParallelDrain()` operators like
+          // `HashJoinProbeOp` drain on the coordinator after all workers finish).
+          while (slot->local_drain_op_idx < slot->ops.size() &&
+                 !slot->ops[slot->local_drain_op_idx]->NeedsWorkerLocalDrain()) {
+            ++slot->local_drain_op_idx;
+          }
+          if (slot->local_drain_op_idx >= slot->ops.size()) {
+            return SourceResult::FINISHED;
+          }
+
+          const size_t cur_drain = slot->local_drain_op_idx;
+          for (size_t m = slot->op_chunks.size(); m-- > cur_drain;) {
+            slot->op_chunks[m].Reset();
+          }
+
+          DataChunk& drain_out = slot->op_chunks[cur_drain];
+          const PhysicalPlanNode* op_node =
+              (cur_drain < op_plan_nodes.size()) ? op_plan_nodes[cur_drain]
+                                                 : nullptr;
+
+          Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+          if (telemetry != nullptr && op_node != nullptr) {
+            const auto t0 = std::chrono::steady_clock::now();
+            drain_res = slot->ops[cur_drain]->Drain(&drain_out);
+            const auto t1 = std::chrono::steady_clock::now();
+            slot->op_ms[cur_drain] +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (drain_res.ok()) {
+              slot->op_rows[cur_drain] +=
+                  static_cast<uint64_t>(drain_out.size());
+            }
+          } else {
+            drain_res = slot->ops[cur_drain]->Drain(&drain_out);
+          }
+
+          if (!drain_res.ok()) {
+            return drain_res.status();
+          }
+          if (drain_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+            ++slot->local_drain_op_idx;
+          }
+          if (drain_out.size() == 0) {
+            continue;
+          }
+          if (cur_drain + 1 == slot->ops.size()) {
+            std::swap(*out_recycled, drain_out);
+            return SourceResult::HAVE_MORE_OUTPUT;
+          }
+          start_op = cur_drain + 1;
+        } else {
+          for (size_t i = slot->op_chunks.size(); i-- > 0;) {
+            slot->op_chunks[i].Reset();
+          }
+          slot->source_chunk.Reset();
+
+          Result<SourceResult> src_res = SourceResult::FINISHED;
+          if (telemetry != nullptr && source_plan_node != nullptr) {
+            const auto t0 = std::chrono::steady_clock::now();
+            src_res = slot->source->GetData(&slot->source_chunk);
+            const auto t1 = std::chrono::steady_clock::now();
+            slot->src_ms +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (src_res.ok()) {
+              slot->src_rows +=
+                  static_cast<uint64_t>(slot->source_chunk.size());
+            }
+          } else {
+            src_res = slot->source->GetData(&slot->source_chunk);
+          }
+
+          if (!src_res.ok()) {
+            return src_res.status();
+          }
+          if (src_res.value() == SourceResult::FINISHED) {
+            slot->source_exhausted = true;
+          }
+          if (slot->source_chunk.size() == 0) {
+            continue;
+          }
+          if (slot->ops.empty()) {
+            std::swap(*out_recycled, slot->source_chunk);
+            return SourceResult::HAVE_MORE_OUTPUT;
+          }
+          start_op = 0;
+        }
+      }
+
+      for (size_t j = start_op; j < slot->ops.size(); ++j) {
+        if (exec_ctx != nullptr) {
+          if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+        for (size_t m = slot->op_chunks.size(); m-- > j;) {
+          slot->op_chunks[m].Reset();
+        }
+
+        const DataChunk& input =
+            (j == 0) ? slot->source_chunk : slot->op_chunks[j - 1];
+        DataChunk& stage_out = slot->op_chunks[j];
+        const PhysicalPlanNode* op_node =
+            (j < op_plan_nodes.size()) ? op_plan_nodes[j] : nullptr;
+
+        Result<OperatorResult> op_res = OperatorResult::NEED_MORE_INPUT;
+        if (telemetry != nullptr && op_node != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          op_res = slot->ops[j]->Execute(input, &stage_out);
+          const auto t1 = std::chrono::steady_clock::now();
+          slot->op_ms[j] +=
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          if (op_res.ok()) {
+            slot->op_rows[j] += static_cast<uint64_t>(stage_out.size());
+          }
+        } else {
+          op_res = slot->ops[j]->Execute(input, &stage_out);
+        }
+
+        if (!op_res.ok()) {
+          return op_res.status();
+        }
+
+        const OperatorResult tag = op_res.value();
+        slot->op_has_more[j] =
+            (tag == OperatorResult::HAVE_MORE_OUTPUT) ? 1u : 0u;
+        if (tag == OperatorResult::FINISHED) {
+          slot->op_finished[j] = 1u;
+          for (size_t m = 0; m < j; ++m) {
+            slot->op_has_more[m] = 0u;
+          }
+          slot->local_drain_op_idx =
+              std::max(slot->local_drain_op_idx, j + 1);
+        }
+
+        if (stage_out.size() == 0) {
+          break;
+        }
+
+        if (j + 1 == slot->ops.size()) {
+          std::swap(*out_recycled, stage_out);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+      }
+    }
+  }
+
+  static void RunWorkerBurst(
+      ParallelGatherState* g, size_t wid, bool on_pool_thread,
+      const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+      const PhysicalPlanNode* source_plan_node,
+      const std::vector<const PhysicalPlanNode*>& op_plan_nodes) {
+    auto& slot = g->slots[wid];
+    bool worker_eof = false;
+    size_t produced = 0;
+
+    while (produced < kGatherBurstChunks) {
+      if (g->cancelled.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          std::lock_guard<std::mutex> lk(g->mu);
+          if (!g->has_error) {
+            g->has_error = true;
+            g->first_error = std::move(st);
+            g->cancelled.store(true, std::memory_order_release);
+          }
+          break;
+        }
+      }
+
+      DataChunk recycled;
+      {
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (g->cancelled.load(std::memory_order_acquire)) {
+          break;
+        }
+        if (g->ready_queue.size() >= g->high_water) {
+          break;
+        }
+        if (!g->free_chunks.empty()) {
+          recycled = std::move(g->free_chunks.back());
+          g->free_chunks.pop_back();
+        } else {
+          recycled.Initialize(g->output_types, kStandardVectorSize);
+        }
+      }
+
+      auto res = PullOneSlotChunk(&slot, exec_ctx, telemetry, source_plan_node,
+                                  op_plan_nodes, &recycled);
+      if (!res.ok()) {
+        std::lock_guard<std::mutex> lk(g->mu);
+        recycled.Reset();
+        g->free_chunks.push_back(std::move(recycled));
+        if (!g->has_error) {
+          g->has_error = true;
+          g->first_error = res.status();
+          g->cancelled.store(true, std::memory_order_release);
+        }
+        break;
+      }
+
+      if (res.value() == SourceResult::FINISHED) {
+        std::lock_guard<std::mutex> lk(g->mu);
+        recycled.Reset();
+        g->free_chunks.push_back(std::move(recycled));
+        worker_eof = true;
+        break;
+      }
+
+      bool hit_high_water = false;
+      {
+        std::lock_guard<std::mutex> lk(g->mu);
+        if (g->cancelled.load(std::memory_order_acquire)) {
+          recycled.Reset();
+          g->free_chunks.push_back(std::move(recycled));
+          break;
+        }
+        g->ready_queue.push_back(std::move(recycled));
+        g->not_empty_cv.notify_one();
+        hit_high_water = (g->ready_queue.size() >= g->high_water);
+      }
+      ++produced;
+      if (hit_high_water) {
+        break;
+      }
+    }
+
+    // Decide post-burst transition: finish/close, yield-on-full (ZERO pool
+    // thread blocking!), or re-enqueue onto `ParallelExecutor` for DRR rotation.
+    if (worker_eof || g->cancelled.load(std::memory_order_acquire)) {
+      CloseWorkerSlot(&slot, telemetry, source_plan_node, op_plan_nodes);
+      std::lock_guard<std::mutex> lk(g->mu);
+      if (!slot.finished) {
+        slot.finished = true;
+        --g->remaining_workers;
+      }
+      slot.in_flight = false;
+      slot.paused_for_backpressure = false;
+      --g->active_in_flight;
+      g->not_empty_cv.notify_all();
+      g->idle_cv.notify_all();
+      return;
+    }
+
+    bool re_enqueue = false;
+    {
+      std::lock_guard<std::mutex> lk(g->mu);
+      if (g->cancelled.load(std::memory_order_acquire)) {
+        // Fall through below to close slot cleanly outside `g->mu`.
+      } else if (g->ready_queue.size() >= g->high_water || !on_pool_thread) {
+        // Yield-on-Full: release the pool thread immediately without blocking
+        // on any CV. Consumer resumes us once `ready_queue <= low_water`.
+        slot.paused_for_backpressure = true;
+        slot.in_flight = false;
+        --g->active_in_flight;
+        g->not_empty_cv.notify_all();
+        g->idle_cv.notify_all();
+        return;
+      } else {
+        // Keep `slot.in_flight == true` and `active_in_flight` held across
+        // `SubmitAsync` so `CloseParallelGather` always waits for this burst.
+        re_enqueue = true;
+      }
+    }
+
+    if (!re_enqueue) {
+      CloseWorkerSlot(&slot, telemetry, source_plan_node, op_plan_nodes);
+      std::lock_guard<std::mutex> lk(g->mu);
+      if (!slot.finished) {
+        slot.finished = true;
+        --g->remaining_workers;
+      }
+      slot.in_flight = false;
+      slot.paused_for_backpressure = false;
+      --g->active_in_flight;
+      g->not_empty_cv.notify_all();
+      g->idle_cv.notify_all();
+      return;
+    }
+
+    const bool submitted = exec_ctx->parallel_executor->SubmitAsync(
+        g->fair_key,
+        [g, wid, exec_ctx, telemetry, source_plan_node, &op_plan_nodes]() {
+          RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx, telemetry,
+                         source_plan_node, op_plan_nodes);
+        });
+    if (!submitted) {
+      std::lock_guard<std::mutex> lk(g->mu);
+      slot.paused_for_backpressure = true;
+      slot.in_flight = false;
+      --g->active_in_flight;
+      g->not_empty_cv.notify_all();
+      g->idle_cv.notify_all();
+    }
+  }
+
+  static void DispatchPausedWorkers(
+      ParallelGatherState* g, std::unique_lock<std::mutex>* lk,
+      const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+      const PhysicalPlanNode* source_plan_node,
+      const std::vector<const PhysicalPlanNode*>& op_plan_nodes) {
+    if (g->cancelled.load(std::memory_order_acquire) ||
+        g->ready_queue.size() >= g->high_water) {
+      return;
+    }
+
+    std::vector<size_t> to_launch;
+    to_launch.reserve(g->slots.size());
+    for (size_t wid = 0; wid < g->slots.size(); ++wid) {
+      auto& slot = g->slots[wid];
+      if (!slot.finished && !slot.in_flight && slot.paused_for_backpressure) {
+        slot.in_flight = true;
+        slot.paused_for_backpressure = false;
+        ++g->active_in_flight;
+        to_launch.push_back(wid);
+      }
+    }
+    if (to_launch.empty()) {
+      return;
+    }
+
+    lk->unlock();
+    std::vector<size_t> failed;
+    for (size_t wid : to_launch) {
+      const bool submitted = exec_ctx->parallel_executor->SubmitAsync(
+          g->fair_key,
+          [g, wid, exec_ctx, telemetry, source_plan_node, &op_plan_nodes]() {
+            RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx, telemetry,
+                           source_plan_node, op_plan_nodes);
+          });
+      if (!submitted) {
+        failed.push_back(wid);
+      }
+    }
+    lk->lock();
+
+    if (!failed.empty()) {
+      for (size_t wid : failed) {
+        auto& slot = g->slots[wid];
+        slot.in_flight = false;
+        slot.paused_for_backpressure = true;
+        --g->active_in_flight;
+      }
+      g->not_empty_cv.notify_all();
+      g->idle_cv.notify_all();
+    }
+  }
+};
+
+bool Pipeline::CanParallelizeStreamingGather() const noexcept {
+  if (exec_ctx_ == nullptr || exec_ctx_->parallel_executor == nullptr ||
+      exec_ctx_->max_parallel_workers <= 1) {
+    return false;
+  }
+  if (worker_budget_override_ == 1) {
+    return false;
+  }
+  if (ParallelExecutor::InParallelWorker()) {
+    return false;
+  }
+  if (exec_ctx_->parallel_executor->max_concurrency() <= 1) {
+    return false;
+  }
+  if (source_ == nullptr || !source_->SupportsParallel()) {
+    return false;
+  }
+  // Order-preserving sources (e.g. `SortSource` without unordered work) stay
+  // on sequential O(1) exact-order streaming.
+  if (source_->RequiresParallelOrderPreservation()) {
+    return false;
+  }
+
+  for (size_t op_idx = 0; op_idx < operators_.size(); ++op_idx) {
+    const auto& op = operators_[op_idx];
+    if (op == nullptr || !op->SupportsParallel()) {
+      return false;
+    }
+    const size_t req_part = op->RequiredSourcePartitionKeyCount();
+    if (req_part > 0) {
+      if (op_idx != 0 || !source_->SupportsPartitionAlignedParallel(req_part)) {
+        return false;
+      }
+    }
+  }
+
+  if (PlanNodeHasUnsafeParallelExpr(source_plan_node_) ||
+      PlanNodeHasUnsafeParallelExpr(source_->ParallelPrimaryPlanNode()) ||
+      PlanNodeHasUnsafeParallelExpr(source_->ParallelExtraExprPlanNode())) {
+    return false;
+  }
+  for (const PhysicalPlanNode* op_node : op_plan_nodes_) {
+    if (PlanNodeHasUnsafeParallelExpr(op_node)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+Result<bool> Pipeline::TryInitParallelGather() {
+  if (!CanParallelizeStreamingGather()) {
+    return false;
+  }
+
+  uint32_t effective_cap = exec_ctx_->max_parallel_workers;
+  if (worker_budget_override_ > 0) {
+    effective_cap = std::min(effective_cap, worker_budget_override_);
+  }
+  uint32_t num_workers = std::min<uint32_t>(
+      effective_cap, exec_ctx_->parallel_executor->max_concurrency());
+
+  // Unified Stage-Boundary AQE-4 + G1 materialized-row threshold check.
+  if (exec_ctx_->enable_aqe) {
+    if (auto actual_rows_opt = source_->ActualMaterializedRows();
+        actual_rows_opt.has_value()) {
+      const uint64_t threshold =
+          static_cast<uint64_t>(std::max(1.0, exec_ctx_->min_parallel_rows));
+      if (*actual_rows_opt < threshold) {
+        if (telemetry_ != nullptr) {
+          const PhysicalPlanNode* primary =
+              (source_->ParallelPrimaryPlanNode() != nullptr)
+                  ? source_->ParallelPrimaryPlanNode()
+                  : source_plan_node_;
+          if (primary != nullptr) {
+            telemetry_->RecordAqeAction(
+                primary, static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
+          }
+        }
+        return false;
+      }
+      const uint64_t scaled =
+          std::max<uint64_t>(1, *actual_rows_opt / threshold);
+      if (scaled < static_cast<uint64_t>(num_workers)) {
+        num_workers = static_cast<uint32_t>(scaled);
+      }
+    }
+  }
+  if (num_workers <= 1) {
+    return false;
+  }
+
+  const size_t required_partition_keys =
+      (!operators_.empty() && operators_[0] != nullptr)
+          ? operators_[0]->RequiredSourcePartitionKeyCount()
+          : 0;
+  const ParallelSourceRequest source_req{
+      num_workers, required_partition_keys, /*for_streaming_gather=*/true};
+
+  auto gs_res = source_->CreateGlobalSourceState(source_req);
+  if (!gs_res.ok()) {
+    return gs_res.status();
+  }
+  std::shared_ptr<GlobalSourceState> global_state = std::move(gs_res.value());
+  if (global_state == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Pipeline::TryInitParallelGather: null GlobalSourceState");
+  }
+
+  if (global_state->IsShortCircuited()) {
+    global_state->Close();
+    source_->Close();
+    stream_.source_exhausted = true;
+    stream_.drain_op_idx = 0;
+    return false;
+  }
+
+  const uint32_t effective_workers =
+      std::min(num_workers, global_state->EffectiveWorkers(num_workers));
+  if (effective_workers <= 1) {
+    global_state->Close();
+    return false;
+  }
+
+  auto g = std::make_unique<ParallelGatherState>();
+  g->global_state = std::move(global_state);
+  g->output_types = operators_.empty() ? source_->OutputTypes()
+                                       : operators_.back()->OutputTypes();
+  g->effective_workers = effective_workers;
+  g->fair_key = exec_ctx_->parallel_executor->NextFairKey();
+  g->capacity = std::clamp<size_t>(static_cast<size_t>(effective_workers) * 2u,
+                                   4u, 16u);
+  g->high_water = g->capacity;
+  g->low_water = g->capacity / 2u;
+  g->remaining_workers = effective_workers;
+
+  for (const auto& op : operators_) {
+    if (op != nullptr && op->NeedsParallelDrain()) {
+      g->has_coordinator_drain = true;
+      break;
+    }
+  }
+
+  // Pre-allocate bounded chunk free-list (`capacity + effective_workers + 1`)
+  // so steady-state streaming Gather performs zero per-chunk heap allocations.
+  const size_t pool_chunks = g->capacity + effective_workers + 1u;
+  g->free_chunks.resize(pool_chunks);
+  for (DataChunk& c : g->free_chunks) {
+    c.Initialize(g->output_types, kStandardVectorSize);
+  }
+
+  g->slots.resize(effective_workers);
+  for (uint32_t wid = 0; wid < effective_workers; ++wid) {
+    auto& slot = g->slots[wid];
+    slot.source = source_->CreateWorkerSource(g->global_state, wid);
+    if (slot.source == nullptr) {
+      for (uint32_t prev = 0; prev < wid; ++prev) {
+        ParallelGatherState::CloseWorkerSlot(&g->slots[prev], nullptr, nullptr,
+                                             {});
+      }
+      g->global_state->Close();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Pipeline::TryInitParallelGather: CreateWorkerSource returned null");
+    }
+    slot.source_chunk.Initialize(slot.source->OutputTypes(),
+                                 kStandardVectorSize);
+    slot.ops.reserve(operators_.size());
+    slot.op_chunks.resize(operators_.size());
+    slot.op_has_more.assign(operators_.size(), 0);
+    slot.op_finished.assign(operators_.size(), 0);
+    if (telemetry_ != nullptr) {
+      slot.op_rows.assign(operators_.size(), 0);
+      slot.op_ms.assign(operators_.size(), 0.0);
+    }
+    for (size_t j = 0; j < operators_.size(); ++j) {
+      auto cloned = operators_[j]->CloneForWorker();
+      if (cloned == nullptr) {
+        for (uint32_t prev = 0; prev <= wid; ++prev) {
+          ParallelGatherState::CloseWorkerSlot(&g->slots[prev], nullptr,
+                                               nullptr, {});
+        }
+        g->global_state->Close();
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Pipeline::TryInitParallelGather: CloneForWorker returned null");
+      }
+      slot.op_chunks[j].Initialize(cloned->OutputTypes(), kStandardVectorSize);
+      slot.ops.push_back(std::move(cloned));
+    }
+    slot.paused_for_backpressure = true;
+  }
+
+  gather_ = std::move(g);
+  stream_.initialized = true;
+
+  // Launch the initial bounded bursts across all workers (`<= 2` chunks per
+  // turn, yielding immediately when `ready_queue.size() >= high_water`).
+  std::unique_lock<std::mutex> lk(gather_->mu);
+  ParallelGatherState::DispatchPausedWorkers(gather_.get(), &lk, exec_ctx_,
+                                             telemetry_, source_plan_node_,
+                                             op_plan_nodes_);
+  return true;
+}
+
+void Pipeline::CloseParallelGather() noexcept {
+  if (gather_ == nullptr) {
+    return;
+  }
+
+  ParallelGatherState* g = gather_.get();
+  g->cancelled.store(true, std::memory_order_release);
+
+  {
+    std::unique_lock<std::mutex> lk(g->mu);
+    g->not_empty_cv.notify_all();
+    g->idle_cv.wait(lk, [&]() { return g->active_in_flight == 0; });
+  }
+
+  for (auto& slot : g->slots) {
+    ParallelGatherState::CloseWorkerSlot(&slot, telemetry_, source_plan_node_,
+                                         op_plan_nodes_);
+  }
+
+  if (telemetry_ != nullptr && !g->workers_telemetry_recorded) {
+    g->workers_telemetry_recorded = true;
+    const PhysicalPlanNode* primary =
+        (source_ != nullptr && source_->ParallelPrimaryPlanNode() != nullptr)
+            ? source_->ParallelPrimaryPlanNode()
+            : source_plan_node_;
+    if (primary != nullptr) {
+      telemetry_->RecordWorkersUsed(primary, g->effective_workers);
+    }
+    for (const PhysicalPlanNode* op_node : op_plan_nodes_) {
+      if (op_node != nullptr) {
+        telemetry_->RecordWorkersUsed(op_node, g->effective_workers);
+      }
+    }
+  }
+
+  if (g->global_state != nullptr) {
+    g->global_state->Close();
+  }
+  if (source_ != nullptr) {
+    source_->Close();
+  }
+
+  g->consumer_chunk.Clear();
+  g->ready_queue.clear();
+  g->free_chunks.clear();
+  g->slots.clear();
+  gather_.reset();
+}
+
+Result<std::optional<SourceResult>> Pipeline::PullNextChunkParallelGather(
+    DataChunk* out_chunk) {
+  ParallelGatherState* g = gather_.get();
+
+  // Recycle the previous consumer-owned chunk back to `free_chunks` once the
+  // caller has dropped its `out_chunk` reference (`out_chunk->Clear()` ran at
+  // the top of `PullNextChunk`).
+  if (g->has_consumer_chunk) {
+    g->consumer_chunk.Reset();
+    std::lock_guard<std::mutex> lk(g->mu);
+    g->free_chunks.push_back(std::move(g->consumer_chunk));
+    g->has_consumer_chunk = false;
+  }
+
+  while (true) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        CloseStream();
+        return st;
+      }
+    }
+
+    size_t help_wid = g->slots.size();
+    {
+      std::unique_lock<std::mutex> lk(g->mu);
+
+      if (g->has_error) {
+        Status err = g->first_error;
+        lk.unlock();
+        CloseStream();
+        return err;
+      }
+
+      if (!g->ready_queue.empty()) {
+        g->consumer_chunk = std::move(g->ready_queue.front());
+        g->ready_queue.pop_front();
+        g->has_consumer_chunk = true;
+
+        if (g->ready_queue.size() <= g->low_water &&
+            !g->cancelled.load(std::memory_order_acquire)) {
+          ParallelGatherState::DispatchPausedWorkers(
+              g, &lk, exec_ctx_, telemetry_, source_plan_node_, op_plan_nodes_);
+        }
+        lk.unlock();
+        out_chunk->Reference(g->consumer_chunk);
+        return std::optional<SourceResult>{SourceResult::HAVE_MORE_OUTPUT};
+      }
+
+      if (g->remaining_workers == 0) {
+        const bool need_drain = g->has_coordinator_drain;
+        lk.unlock();
+
+        // Tear down Gather workers and `global_state`, keeping coordinator
+        // `operators_` open if a post-gather `Drain()` pass is required (e.g.,
+        // `LEFT`/`FULL` unmatched build rows or spilled Grace-Hash partitions).
+        CloseParallelGather();
+
+        if (!need_drain) {
+          CloseStream();
+          return std::optional<SourceResult>{SourceResult::FINISHED};
+        }
+
+        // Prepare sequential drain buffers and return `std::nullopt` so
+        // `PullNextChunk()` seamlessly enters its existing coordinator drain
+        // state machine!
+        stream_.op_chunks.resize(operators_.size());
+        for (size_t i = 0; i < operators_.size(); ++i) {
+          stream_.op_chunks[i].Initialize(operators_[i]->OutputTypes(),
+                                          kStandardVectorSize);
+        }
+        stream_.op_has_more.assign(operators_.size(), 0);
+        stream_.op_finished.assign(operators_.size(), 0);
+        if (telemetry_ != nullptr) {
+          stream_.local_tel.op_rows.assign(operators_.size(), 0);
+          stream_.local_tel.op_ms.assign(operators_.size(), 0.0);
+          stream_.local_tel.op_touched.assign(operators_.size(), 0);
+        }
+        stream_.source_exhausted = true;
+        stream_.drain_op_idx = 0;
+        return std::optional<SourceResult>{std::nullopt};
+      }
+
+      // Queue is empty and workers remain: wake any backpressure-paused workers.
+      ParallelGatherState::DispatchPausedWorkers(
+          g, &lk, exec_ctx_, telemetry_, source_plan_node_, op_plan_nodes_);
+
+      if (!g->ready_queue.empty() || g->remaining_workers == 0 || g->has_error) {
+        continue;
+      }
+
+      if (g->active_in_flight == 0) {
+        // Pool is shutting down or refused submission: coordinator executes 1
+        // burst inline to guarantee deadlock-free forward progress.
+        for (size_t wid = 0; wid < g->slots.size(); ++wid) {
+          if (!g->slots[wid].finished && !g->slots[wid].in_flight) {
+            g->slots[wid].in_flight = true;
+            g->slots[wid].paused_for_backpressure = false;
+            ++g->active_in_flight;
+            help_wid = wid;
+            break;
+          }
+        }
+      } else {
+        g->not_empty_cv.wait(lk, [&]() {
+          return !g->ready_queue.empty() || g->remaining_workers == 0 ||
+                 g->has_error || g->active_in_flight == 0 ||
+                 g->cancelled.load(std::memory_order_acquire);
+        });
+        continue;
+      }
+    }
+
+    if (help_wid < g->slots.size()) {
+      ParallelGatherState::RunWorkerBurst(
+          g, help_wid, /*on_pool_thread=*/false, exec_ctx_, telemetry_,
+          source_plan_node_, op_plan_nodes_);
+    }
+  }
+}
+
 Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
   if (out_chunk == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -2111,39 +2986,64 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
       return SourceResult::FINISHED;
     }
 
-    stream_.source_chunk.Initialize(source_->OutputTypes(),
-                                    kStandardVectorSize);
-    stream_.op_chunks.resize(operators_.size());
-    for (size_t i = 0; i < operators_.size(); ++i) {
-      if (operators_[i] == nullptr) {
+    // Attempt Yield-on-Full bounded parallel streaming Gather when eligible
+    // (Guardrails G1/G2 & AQE-4 keep small/ordered/LIMIT stages on the
+    // zero-allocation sequential path).
+    if (!short_circuit_drain.has_value()) {
+      auto gather_init = TryInitParallelGather();
+      if (!gather_init.ok()) {
         CloseStream();
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Pipeline::PullNextChunk encountered null operator");
+        return gather_init.status();
       }
-      stream_.op_chunks[i].Initialize(operators_[i]->OutputTypes(),
+    }
+
+    if (gather_ == nullptr) {
+      stream_.source_chunk.Initialize(source_->OutputTypes(),
                                       kStandardVectorSize);
-    }
-
-    stream_.op_has_more.assign(operators_.size(), 0);
-    stream_.op_finished.assign(operators_.size(), 0);
-    if (telemetry_ != nullptr) {
-      stream_.local_tel.op_rows.assign(operators_.size(), 0);
-      stream_.local_tel.op_ms.assign(operators_.size(), 0.0);
-      stream_.local_tel.op_touched.assign(operators_.size(), 0);
-    }
-    stream_.initialized = true;
-
-    if (short_circuit_drain.has_value()) {
-      for (size_t i = 0; i < *short_circuit_drain; ++i) {
-        if (operators_[i] != nullptr) {
-          operators_[i]->Close();
+      stream_.op_chunks.resize(operators_.size());
+      for (size_t i = 0; i < operators_.size(); ++i) {
+        if (operators_[i] == nullptr) {
+          CloseStream();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Pipeline::PullNextChunk encountered null operator");
         }
+        stream_.op_chunks[i].Initialize(operators_[i]->OutputTypes(),
+                                        kStandardVectorSize);
       }
-      source_->Close();
-      stream_.source_exhausted = true;
-      stream_.drain_op_idx = *short_circuit_drain;
+
+      stream_.op_has_more.assign(operators_.size(), 0);
+      stream_.op_finished.assign(operators_.size(), 0);
+      if (telemetry_ != nullptr) {
+        stream_.local_tel.op_rows.assign(operators_.size(), 0);
+        stream_.local_tel.op_ms.assign(operators_.size(), 0.0);
+        stream_.local_tel.op_touched.assign(operators_.size(), 0);
+      }
+      stream_.initialized = true;
+
+      if (short_circuit_drain.has_value()) {
+        for (size_t i = 0; i < *short_circuit_drain; ++i) {
+          if (operators_[i] != nullptr) {
+            operators_[i]->Close();
+          }
+        }
+        source_->Close();
+        stream_.source_exhausted = true;
+        stream_.drain_op_idx = *short_circuit_drain;
+      }
     }
+  }
+
+  if (gather_ != nullptr) {
+    auto g_res = PullNextChunkParallelGather(out_chunk);
+    if (!g_res.ok()) {
+      return g_res.status();
+    }
+    if (g_res.value().has_value()) {
+      return *g_res.value();
+    }
+    // `std::nullopt` signals clean handoff from parallel Gather to sequential
+    // post-gather coordinator `Drain()` (`stream_.source_exhausted == true`).
   }
 
   while (true) {

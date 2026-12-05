@@ -2073,5 +2073,335 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
   std::filesystem::remove_all(db_dir);
 }
 
+// -----------------------------------------------------------------------------
+// Task 6: Yield-on-Full Bounded ParallelGatherState for PullNextChunk()
+// -----------------------------------------------------------------------------
+
+TEST(Phase54bTest,
+     ParallelGatherYieldOnFullSuspendedPortalsAndPostGatherDrain) {
+  ParallelExecutor pool(/*num_threads=*/2);
+  MemoryManager mgr(128ULL * 1024ULL * 1024ULL);
+
+  // Synthetic parallelizable source emitting `total_rows` int4 rows across
+  // chunks of `kStandardVectorSize`, verifying `req.for_streaming_gather == true`.
+  struct StreamGatherGlobal final : public GlobalSourceState {
+    [[nodiscard]] bool IsShortCircuited() const noexcept override {
+      return total_rows == 0;
+    }
+    [[nodiscard]] uint32_t EffectiveWorkers(
+        uint32_t requested) const noexcept override {
+      return std::min<uint32_t>(requested, 2u);
+    }
+    uint64_t total_rows = 0;
+    bool saw_streaming_flag = false;
+    std::atomic<uint64_t> next_row{0};
+  };
+
+  class StreamGatherWorker final : public PhysicalSource {
+   public:
+    explicit StreamGatherWorker(std::shared_ptr<StreamGatherGlobal> gs)
+        : gs_(std::move(gs)), types_{LogicalType(TypeId::INT4)} {}
+
+    [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+        const noexcept override {
+      return types_;
+    }
+
+    [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+      const uint64_t start = gs_->next_row.fetch_add(
+          kStandardVectorSize, std::memory_order_relaxed);
+      if (start >= gs_->total_rows) {
+        chunk->Reset();
+        return SourceResult::FINISHED;
+      }
+      const uint64_t end =
+          std::min<uint64_t>(start + kStandardVectorSize, gs_->total_rows);
+      const size_t n = static_cast<size_t>(end - start);
+      chunk->Reset();
+      for (size_t i = 0; i < n; ++i) {
+        chunk->data(0).SetValue(i,
+                                Value::MakeInt4(static_cast<int32_t>(start + i)));
+      }
+      chunk->SetCardinality(n);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+   private:
+    std::shared_ptr<StreamGatherGlobal> gs_;
+    std::vector<LogicalType> types_;
+  };
+
+  class StreamGatherSource final : public PhysicalSource {
+   public:
+    StreamGatherSource(uint64_t total_rows, bool report_actual_rows,
+                       std::atomic<uint32_t>* streaming_flag_hits)
+        : total_rows_(total_rows),
+          report_actual_rows_(report_actual_rows),
+          streaming_flag_hits_(streaming_flag_hits),
+          types_{LogicalType(TypeId::INT4)} {}
+
+    [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+        const noexcept override {
+      return types_;
+    }
+
+    [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+      if (pos_ >= total_rows_) {
+        chunk->Reset();
+        return SourceResult::FINISHED;
+      }
+      const uint64_t n =
+          std::min<uint64_t>(kStandardVectorSize, total_rows_ - pos_);
+      chunk->Reset();
+      for (uint64_t i = 0; i < n; ++i) {
+        chunk->data(0).SetValue(
+            static_cast<size_t>(i),
+            Value::MakeInt4(static_cast<int32_t>(pos_ + i)));
+      }
+      pos_ += n;
+      chunk->SetCardinality(static_cast<size_t>(n));
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    [[nodiscard]] bool SupportsParallel() const noexcept override {
+      return true;
+    }
+    [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+        const noexcept override {
+      if (!report_actual_rows_) {
+        return std::nullopt;
+      }
+      return total_rows_;
+    }
+    [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+    CreateGlobalSourceState(const ParallelSourceRequest& req) override {
+      if (req.for_streaming_gather && streaming_flag_hits_ != nullptr) {
+        streaming_flag_hits_->fetch_add(1, std::memory_order_relaxed);
+      }
+      auto gs = std::make_shared<StreamGatherGlobal>();
+      gs->total_rows = total_rows_;
+      gs->saw_streaming_flag = req.for_streaming_gather;
+      return gs;
+    }
+    [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+        std::shared_ptr<GlobalSourceState> gs, uint32_t) const override {
+      return std::make_unique<StreamGatherWorker>(
+          std::static_pointer_cast<StreamGatherGlobal>(std::move(gs)));
+    }
+
+   private:
+    uint64_t total_rows_;
+    bool report_actual_rows_;
+    std::atomic<uint32_t>* streaming_flag_hits_;
+    uint64_t pos_ = 0;
+    std::vector<LogicalType> types_;
+  };
+
+  auto ctx = std::make_shared<ExecContext>();
+  ctx->memory_manager = &mgr;
+  ctx->parallel_executor = &pool;
+  ctx->max_parallel_workers = 4;
+  ctx->enable_aqe = true;
+  ctx->min_parallel_rows = 2000.0;
+
+  // 1. Open 16 concurrently suspended streaming pipelines on a 2-thread pool:
+  //    each pulls 1 chunk and suspends!
+  constexpr size_t kNumPortals = 16;
+  constexpr uint64_t kRowsPerPortal = 20000;
+  std::atomic<uint32_t> streaming_flag_hits{0};
+  std::vector<std::unique_ptr<Pipeline>> portals;
+  std::vector<uint64_t> portal_rows(kNumPortals, 0);
+  std::vector<uint64_t> portal_sum(kNumPortals, 0);
+  portals.reserve(kNumPortals);
+
+  for (size_t i = 0; i < kNumPortals; ++i) {
+    auto p = std::make_unique<Pipeline>(
+        std::make_unique<StreamGatherSource>(kRowsPerPortal, false,
+                                             &streaming_flag_hits),
+        std::vector<std::unique_ptr<PhysicalOperator>>{},
+        std::make_unique<QueryResultSink>());
+    p->SetExecContext(ctx.get());
+
+    DataChunk first;
+    auto res = p->PullNextChunk(&first);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value(), SourceResult::HAVE_MORE_OUTPUT);
+    ASSERT_GT(first.size(), 0u);
+    EXPECT_TRUE(p->IsUsingParallelGather());
+    for (size_t r = 0; r < first.size(); ++r) {
+      portal_sum[i] += static_cast<uint64_t>(first.data(0).GetValue(r).GetInt4());
+    }
+    portal_rows[i] += first.size();
+    portals.push_back(std::move(p));
+  }
+  EXPECT_EQ(streaming_flag_hits.load(), kNumPortals);
+
+  // 2. While ALL 16 portals are simultaneously suspended, run a new parallel
+  //    query on the EXACT SAME 2-thread pool: must finish promptly with ZERO
+  //    deadlock (proving 0 pool threads are parked across the 16 portals!).
+  {
+    std::atomic<uint32_t> work_done{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    Status par_st = pool.RunParallel(
+        2, ctx.get(), [&](uint32_t) -> Status {
+          work_done.fetch_add(1, std::memory_order_relaxed);
+          return Status::Ok();
+        });
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    ASSERT_TRUE(par_st.ok()) << par_st.message();
+    EXPECT_EQ(work_done.load(), 2u);
+    EXPECT_LT(elapsed_ms, 2000);
+  }
+
+  // 3. Close 8 portals early via `CloseStream()`, drain remaining 8 to EOF.
+  for (size_t i = 0; i < 8; ++i) {
+    portals[i]->CloseStream();
+    DataChunk after;
+    auto res = portals[i]->PullNextChunk(&after);
+    ASSERT_TRUE(res.ok());
+    EXPECT_EQ(res.value(), SourceResult::FINISHED);
+  }
+
+  const uint64_t expected_sum = (kRowsPerPortal * (kRowsPerPortal - 1)) / 2;
+  for (size_t i = 8; i < kNumPortals; ++i) {
+    DataChunk chunk;
+    while (true) {
+      auto res = portals[i]->PullNextChunk(&chunk);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      if (res.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        portal_sum[i] +=
+            static_cast<uint64_t>(chunk.data(0).GetValue(r).GetInt4());
+      }
+      portal_rows[i] += chunk.size();
+    }
+    EXPECT_EQ(portal_rows[i], kRowsPerPortal);
+    EXPECT_EQ(portal_sum[i], expected_sum);
+  }
+  portals.clear();
+
+  // 4. G1 small-stage bypass: materialized source with 200 rows < 2000 skips
+  //    `ParallelGatherState` completely.
+  {
+    auto small_p = std::make_unique<Pipeline>(
+        std::make_unique<StreamGatherSource>(200, /*report_actual_rows=*/true,
+                                             nullptr),
+        std::vector<std::unique_ptr<PhysicalOperator>>{},
+        std::make_unique<QueryResultSink>());
+    small_p->SetExecContext(ctx.get());
+    DataChunk c;
+    auto res = small_p->PullNextChunk(&c);
+    ASSERT_TRUE(res.ok());
+    ASSERT_EQ(res.value(), SourceResult::HAVE_MORE_OUTPUT);
+    EXPECT_FALSE(small_p->IsUsingParallelGather());
+    EXPECT_EQ(c.size(), 200u);
+    small_p->CloseStream();
+  }
+
+  // 5. `LEFT` and `FULL` `HashJoin` streaming `PullNextChunk()` transitions
+  //    cleanly from parallel Gather into post-gather unmatched `Drain()` with
+  //    exact row parity against sequential execution.
+  for (JoinType jt : {JoinType::LEFT, JoinType::FULL}) {
+    auto run_join = [&](uint32_t workers, bool* saw_gather)
+        -> std::pair<uint64_t, int64_t> {
+      ExecContext run_ctx = *ctx;
+      run_ctx.max_parallel_workers = workers;
+
+      auto state = std::make_shared<HashJoinState>(&run_ctx);
+      state->join_type = jt;
+      state->build_outer = true;
+      state->probe_outer = (jt == JoinType::FULL);
+      state->output_build_first = true;
+      state->build_types = {LogicalType(TypeId::INT4)};
+      state->probe_types = {LogicalType(TypeId::INT4)};
+      state->output_types = {LogicalType(TypeId::INT4), LogicalType(TypeId::INT4)};
+
+      // Build keys: even integers `0, 2, 4, ..., 11998` (6000 rows).
+      // Probe keys: `0..7999` (8000 rows).
+      //   - Matched pairs: even keys `0..7998` (4000 rows).
+      //   - Unmatched build (drained post-Gather!): even keys `8000..11998` (2000 rows).
+      //   - Unmatched probe (FULL only): odd keys `1..7999` (4000 rows).
+      std::vector<std::unique_ptr<BoundExpr>> bkeys;
+      bkeys.push_back(std::make_unique<BoundColumnRefExpr>(
+          0u, LogicalType(TypeId::INT4), "b"));
+      HashJoinBuildSink bsink(state, std::move(bkeys), &run_ctx);
+      DataChunk bchunk;
+      bchunk.Initialize(state->build_types, kStandardVectorSize);
+      for (int32_t idx = 0; idx < 6000;
+           idx += static_cast<int32_t>(kStandardVectorSize)) {
+        const size_t n = std::min<size_t>(
+            kStandardVectorSize, static_cast<size_t>(6000 - idx));
+        bchunk.Reset();
+        for (size_t i = 0; i < n; ++i) {
+          bchunk.data(0).SetValue(
+              i, Value::MakeInt4((idx + static_cast<int32_t>(i)) * 2));
+        }
+        bchunk.SetCardinality(n);
+        EXPECT_TRUE(bsink.Consume(bchunk).ok());
+      }
+      EXPECT_TRUE(bsink.Finalize().ok());
+
+      std::vector<std::unique_ptr<BoundExpr>> pkeys;
+      pkeys.push_back(std::make_unique<BoundColumnRefExpr>(
+          0u, LogicalType(TypeId::INT4), "p"));
+      std::vector<std::unique_ptr<PhysicalOperator>> ops;
+      ops.push_back(std::make_unique<HashJoinProbeOp>(
+          state, std::move(pkeys), nullptr, &run_ctx));
+
+      Pipeline pipe(
+          std::make_unique<StreamGatherSource>(8000, false, nullptr),
+          std::move(ops), std::make_unique<QueryResultSink>());
+      pipe.SetExecContext(&run_ctx);
+
+      uint64_t rows = 0;
+      int64_t sum = 0;
+      bool used_gather = false;
+      DataChunk chunk;
+      while (true) {
+        auto res = pipe.PullNextChunk(&chunk);
+        EXPECT_TRUE(res.ok()) << res.status().message();
+        if (!res.ok() || res.value() == SourceResult::FINISHED) {
+          break;
+        }
+        if (pipe.IsUsingParallelGather()) {
+          used_gather = true;
+        }
+        for (size_t r = 0; r < chunk.size(); ++r) {
+          const Value vb = chunk.data(0).GetValue(r);
+          const Value vp = chunk.data(1).GetValue(r);
+          if (!vb.IsNull()) {
+            sum += vb.GetInt4();
+          }
+          if (!vp.IsNull()) {
+            sum += vp.GetInt4();
+          }
+        }
+        rows += chunk.size();
+      }
+      if (saw_gather != nullptr) {
+        *saw_gather = used_gather;
+      }
+      state->Cleanup();
+      return {rows, sum};
+    };
+
+    bool seq_gather = false;
+    bool par_gather = false;
+    const auto seq_out = run_join(1u, &seq_gather);
+    const auto par_out = run_join(4u, &par_gather);
+    EXPECT_FALSE(seq_gather);
+    EXPECT_TRUE(par_gather);
+    EXPECT_EQ(par_out, seq_out);
+    EXPECT_EQ(par_out.first, (jt == JoinType::LEFT) ? 6000u : 10000u);
+  }
+
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql
