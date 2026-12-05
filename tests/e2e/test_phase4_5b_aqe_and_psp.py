@@ -120,15 +120,25 @@ def test_phase4_5b_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             cur.execute("SET enable_aqe = on")
             assert aqe2_on == aqe2_off
 
-            # AQE-4: dop-adjusted on small materialized CTE
+            # AQE-4: dop-adjusted on small materialized CTE.
+            # Phase 5.4a parallelizes the upstream `CteMaterializeSink` producer
+            # pipeline (`SeqScan on e2e_stale` -> `CTEAnchor`), so we scope the
+            # sequential (`workers=` absent) and `aqe=[dop-adjusted]` checks to
+            # the 10-row `CTEScan` -> `HashAgg` consumer pipeline.
             cur.execute("SET max_parallel_workers_per_gather = 4")
             aqe4_sql = (
                 "WITH c AS MATERIALIZED (SELECT id, v FROM e2e_stale WHERE id <= 10) "
                 "SELECT SUM(v) FROM c"
             )
             p4 = _explain(cur, aqe4_sql, analyze=True)
-            assert "aqe=[dop-adjusted]" in p4, p4
-            assert "workers=" not in p4, p4
+            consumer_lines = [
+                line for line in p4.splitlines()
+                if "CTEScan" in line or "HashAgg" in line
+            ]
+            assert len(consumer_lines) == 2, p4
+            for line in consumer_lines:
+                assert "aqe=[dop-adjusted]" in line, p4
+                assert "workers=" not in line, p4
 
             cur.execute("RESET enable_runtime_filter")
             cur.execute("RESET enable_mergejoin")
