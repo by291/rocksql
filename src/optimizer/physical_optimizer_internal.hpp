@@ -52,6 +52,12 @@ struct LoweredPlan {
 [[nodiscard]] size_t CountPhysicalSeqScans(
     const PhysicalPlanNode* node) noexcept;
 
+// Retroactively marks leaf `SEQ_SCAN` / `INDEX_SCAN` nodes beneath unary
+// order-preserving streaming chains as `preserve_order = true` when a parent
+// (`StreamAgg`, `SortedDistinct`, `MergeJoin`) adopts a baseline `OrderSpec{}`
+// child for its native order.
+void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
+
 // Join algorithm selection (`HashJoin` / `MergeJoin` / `NestedLoopJoin`),
 // defined in `physical_join_lowering.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerJoinNode(

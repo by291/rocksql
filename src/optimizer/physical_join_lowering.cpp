@@ -771,11 +771,15 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       final_left = WrapChildWithMergeSort(
           std::move(final_left), merge_state->left_keys, aligned_order_specs,
           lctx);
+    } else {
+      MarkSubtreePreserveOrder(final_left.get());
     }
     if (merge_state->r_needs_sort) {
       final_right = WrapChildWithMergeSort(
           std::move(final_right), merge_state->right_keys, aligned_order_specs,
           lctx);
+    } else {
+      MarkSubtreePreserveOrder(final_right.get());
     }
 
     auto mj_node = std::make_unique<PhysicalMergeJoinNode>(

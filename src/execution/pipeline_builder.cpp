@@ -410,7 +410,8 @@ Status BuildPipelineChain(
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
       *out_source = std::make_unique<PhysicalIndexScan>(
           scan.table, scan.spec.Clone(), scan.projected_col_indices, txn,
-          exec_ctx, scan.rf_probes, telemetry, &node, scan.max_batch_rows);
+          exec_ctx, scan.rf_probes, telemetry, &node, scan.max_batch_rows,
+          scan.preserve_order);
       record_source_plan(&node);
       return Status::Ok();
     }

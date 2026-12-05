@@ -179,6 +179,10 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
   // `1` by `Index-Only MIN/MAX` when no residual filter sits above the scan so
   // `PhysicalIndexScan` performs a true single-key seek + at most 1 row read.
   size_t max_batch_rows = 0;
+  // True when a parent operator (`Sort` elision, `StreamAgg`, `SortedDistinct`,
+  // `MergeJoin`, `Window`, or `Index-Only MIN/MAX`) relies on this scan's
+  // native key order, disabling unordered multi-worker parallelization.
+  bool preserve_order = false;
 
   PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                         IndexScanSpec scan_spec,

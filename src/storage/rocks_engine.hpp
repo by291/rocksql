@@ -129,6 +129,16 @@ class RocksEngine {
   [[nodiscard]] std::vector<std::string> CollectTableSplitKeys(
       uint32_t table_id, size_t max_splits) const;
 
+  // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,
+  // deduplicated **interior** MVCC logical keys strictly inside
+  // `(start_key, end_key)` (where empty `end_key` denotes `+infinity`).
+  // Filters strictly inside `(start_key, end_key)` BEFORE downsampling so wide
+  // single-range PK (`[0x01]`) AND secondary index (`[0x02]`) scans receive
+  // exact split points without clipping bias.
+  [[nodiscard]] std::vector<std::string> CollectRangeSplitKeys(
+      std::string_view start_key, std::string_view end_key,
+      size_t max_splits) const;
+
  private:
   RocksEngine(std::string data_dir,
               std::shared_ptr<GcState> gc_state,

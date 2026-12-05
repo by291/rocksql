@@ -683,6 +683,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     auto scan_node = std::make_unique<PhysicalIndexScanNode>(
         table, std::move(phys_spec), final_cols, final_schema,
         /*batch_rows_hint=*/has_residual ? 0u : 1u);
+    scan_node->preserve_order = true;
     AnnotateNodeCost(scan_node.get(), lctx);
     const double scan_est_rows = scan_node->estimated_rows;
 
@@ -1035,6 +1036,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
       return LoweredPlan{std::move(hash_agg), PhysicalProperties{}};
 
     case AggWinner::STREAM_ON_BASELINE: {
+      MarkSubtreePreserveOrder(hash_agg->children[0].get());
       auto sa_node = std::make_unique<PhysicalStreamAggNode>(
           std::move(hash_agg->group_by), std::move(hash_agg->aggregates),
           hash_agg->schema, std::move(hash_agg->children[0]));
@@ -1272,6 +1274,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
       return LoweredPlan{std::move(hash_dist), PhysicalProperties{}};
 
     case DistinctWinner::SORTED_ON_BASELINE: {
+      MarkSubtreePreserveOrder(hash_dist->children[0].get());
       auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
           std::move(hash_dist->children[0]));
       AnnotateNodeCost(sd_node.get(), lctx);

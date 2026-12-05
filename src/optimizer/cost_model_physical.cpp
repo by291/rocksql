@@ -1360,6 +1360,8 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN:
       return !static_cast<const PhysicalSeqScanNode&>(node).preserve_order;
+    case PhysicalPlanKind::INDEX_SCAN:
+      return !static_cast<const PhysicalIndexScanNode&>(node).preserve_order;
     case PhysicalPlanKind::CTE_SCAN:
       return true;
 
@@ -1416,7 +1418,6 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN:
-    case PhysicalPlanKind::INDEX_SCAN:
     case PhysicalPlanKind::MULTI_INDEX_SCAN:
     case PhysicalPlanKind::VALUES:
     case PhysicalPlanKind::TABLE_FUNC:

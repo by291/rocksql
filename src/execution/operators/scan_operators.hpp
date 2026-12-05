@@ -295,7 +295,8 @@ class PhysicalIndexScan final : public PhysicalSource {
                     std::vector<RuntimeFilterProbeSpec> rf_probes = {},
                     detail::PipelineTelemetryTable* telemetry = nullptr,
                     const PhysicalPlanNode* plan_node = nullptr,
-                    size_t max_batch_rows = 0);
+                    size_t max_batch_rows = 0,
+                    bool preserve_order = false);
 
   ~PhysicalIndexScan() override;
 
@@ -306,6 +307,34 @@ class PhysicalIndexScan final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+
+  // Native parallel source contract (Phase 5.4a):
+  //   - Disabled when `preserve_order_` is true (parent depends on index order)
+  //     or `max_batch_rows_ > 0` (`Index-Only MIN/MAX` 1-row seek).
+  //   - Otherwise dispatches lock-free parallel `MultiGet` point slices
+  //     (`>= kMinParallelIndexPointKeys` keys) or disjoint range morsels
+  //     (coalesced multi-range or SST-split wide range via
+  //     `RocksEngine::CollectRangeSplitKeys`), falling back zero-overhead to
+  //     sequential when `EffectiveWorkers <= 1` (Guardrails G1 & G2).
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !preserve_order_ && max_batch_rows_ == 0;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
+
+  struct CoveringSlot {
+    bool from_idx = false;
+    size_t pos = 0;
+  };
+
+  struct ActiveRuntimeFilter {
+    std::shared_ptr<const RuntimeFilterState> state;
+    uint32_t probe_col_idx = 0;
+    uint32_t table_col_idx = 0;
+  };
 
   // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`
   // or passed directly by `IndexNestedLoopProbeOp`.
@@ -370,17 +399,6 @@ class PhysicalIndexScan final : public PhysicalSource {
       uint64_t* out_total_hits = nullptr);
 
  private:
-  struct CoveringSlot {
-    bool from_idx = false;
-    size_t pos = 0;
-  };
-
-  struct ActiveRuntimeFilter {
-    std::shared_ptr<const RuntimeFilterState> state;
-    uint32_t probe_col_idx = 0;
-    uint32_t table_col_idx = 0;
-  };
-
   [[nodiscard]] Status EnsureBoundsEvaluated();
   void ApplyRuntimeFiltersToResolvedRanges();
   [[nodiscard]] bool FilterOutputChunkByRuntimeFilters(DataChunk* chunk);
@@ -423,6 +441,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool initialized_ = false;
   bool covering_slots_valid_ = true;
   size_t max_batch_rows_ = 0;
+  bool preserve_order_ = false;
 };
 
 // Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches

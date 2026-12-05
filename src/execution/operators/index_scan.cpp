@@ -34,6 +34,7 @@
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -179,7 +180,8 @@ PhysicalIndexScan::PhysicalIndexScan(
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node, size_t max_batch_rows)
+    const PhysicalPlanNode* plan_node, size_t max_batch_rows,
+    bool preserve_order)
     : table_(std::move(table)),
       spec_(std::move(spec)),
       projected_col_indices_(std::move(projected_col_indices)),
@@ -188,7 +190,8 @@ PhysicalIndexScan::PhysicalIndexScan(
       rf_probes_(std::move(rf_probes)),
       telemetry_(telemetry),
       plan_node_(plan_node),
-      max_batch_rows_(max_batch_rows) {
+      max_batch_rows_(max_batch_rows),
+      preserve_order_(preserve_order) {
   if (table_ == nullptr) {
     return;
   }
@@ -1466,6 +1469,784 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
 
   chunk->SetCardinality(row_count);
   return SourceResult::HAVE_MORE_OUTPUT;
+}
+
+// =============================================================================
+// Native Parallel PhysicalIndexScan (`IndexScanGlobalState` + Worker)
+// =============================================================================
+
+namespace {
+
+// Shared coordinator-side Runtime Filter resolution & range-tightening helper
+// matching `PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges()` exactly
+// without mutating `PhysicalIndexScan` member state (so `EffectiveWorkers <= 1`
+// falls back cleanly to sequential `GetData()`).
+void ApplyRuntimeFiltersToRangesCopy(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    size_t output_col_count, const ExecContext* exec_ctx,
+    const std::vector<RuntimeFilterProbeSpec>& rf_probes,
+    std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
+    std::vector<PhysicalIndexScan::ActiveRuntimeFilter>* active_rfs) {
+  active_rfs->clear();
+  if (rf_probes.empty() || exec_ctx == nullptr ||
+      !exec_ctx->enable_runtime_filter ||
+      exec_ctx->runtime_filters == nullptr) {
+    return;
+  }
+
+  for (const RuntimeFilterProbeSpec& rspec : rf_probes) {
+    if (rspec.probe_col_idx >= output_col_count) {
+      continue;
+    }
+    auto state = exec_ctx->runtime_filters->Find(rspec.filter_id);
+    if (state == nullptr || !state->published) {
+      continue;
+    }
+    if (state->IsAlwaysFalse()) {
+      resolved_ranges->clear();
+      active_rfs->clear();
+      return;
+    }
+    active_rfs->push_back(PhysicalIndexScan::ActiveRuntimeFilter{
+        std::move(state), rspec.probe_col_idx, rspec.table_col_idx});
+  }
+
+  if (active_rfs->empty() || resolved_ranges->empty()) {
+    return;
+  }
+
+  std::vector<uint32_t> key_cols;
+  if (!spec.index.has_value()) {
+    key_cols = table.pk_col_indices;
+  } else {
+    key_cols.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  }
+
+  std::string jsonb_scratch;
+  std::vector<PhysicalIndexScan::ResolvedRange> surviving;
+  surviving.reserve(resolved_ranges->size());
+
+  for (PhysicalIndexScan::ResolvedRange& rng : *resolved_ranges) {
+    bool pruned = false;
+    for (size_t i = 0; i < rng.eq_prefix.size() && i < key_cols.size(); ++i) {
+      const uint32_t kcol = key_cols[i];
+      for (const auto& rf : *active_rfs) {
+        if (rf.table_col_idx == kcol &&
+            !rf.state->MayContainValue(rng.eq_prefix[i], &jsonb_scratch)) {
+          pruned = true;
+          break;
+        }
+      }
+      if (pruned) {
+        break;
+      }
+    }
+    if (pruned) {
+      continue;
+    }
+
+    if (!rng.is_point_lookup && rng.eq_prefix.size() < key_cols.size()) {
+      const uint32_t rcol = key_cols[rng.eq_prefix.size()];
+      for (const auto& rf : *active_rfs) {
+        if (rf.table_col_idx != rcol || !rf.state->min_max_valid) {
+          continue;
+        }
+        if (!rng.range_low.has_value() ||
+            CompareNonNullPgValues(rf.state->min_val, rng.range_low->value) >
+                0) {
+          rng.range_low = PhysicalIndexScan::ResolvedRangeBound{
+              rf.state->min_val, /*inclusive=*/true};
+        }
+        if (!rng.range_high.has_value() ||
+            CompareNonNullPgValues(rf.state->max_val, rng.range_high->value) <
+                0) {
+          rng.range_high = PhysicalIndexScan::ResolvedRangeBound{
+              rf.state->max_val, /*inclusive=*/true};
+        }
+      }
+
+      if (rng.range_low.has_value() && rng.range_high.has_value()) {
+        const int cmp = CompareNonNullPgValues(rng.range_low->value,
+                                               rng.range_high->value);
+        if (cmp > 0 || (cmp == 0 && (!rng.range_low->inclusive ||
+                                     !rng.range_high->inclusive))) {
+          continue;
+        }
+      }
+    }
+
+    surviving.push_back(std::move(rng));
+  }
+
+  *resolved_ranges = std::move(surviving);
+}
+
+// Shared immutable/morsel-coordinating state for parallel `PhysicalIndexScan`.
+// Supports:
+//   - `POINT_MULTI_GET`: large `IN` / `OR` point lookup lists (`>= 256` keys)
+//     dispatched in lock-free slices to parallel `Transaction::MultiGet` calls
+//     (thread-safe under `SsiManager::OnReadPoint` mutex and read-only
+//     `TxnWriteBuffer::FindCommitted`).
+//   - `RANGE_MORSELS`: coalesced multi-range scans OR wide single-range PK /
+//     secondary-index scans split across SSTs via
+//     `RocksEngine::CollectRangeSplitKeys`, with SSI read ranges registered
+//     ONCE on the coordinator before workers open lock-free `ScanRangeNoSsi`.
+struct IndexScanGlobalState final : public GlobalSourceState {
+  enum class Mode : uint8_t {
+    POINT_MULTI_GET = 0,
+    RANGE_MORSELS = 1,
+  };
+
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return short_circuited;
+  }
+
+  [[nodiscard]] uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept override {
+    return std::min<uint32_t>(requested, effective_workers_cap);
+  }
+
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::optional<IndexCatalogEntry> index;
+  bool is_covering = false;
+  ScanDirection scan_direction = ScanDirection::FORWARD;
+  std::vector<uint32_t> projected_col_indices;
+  std::vector<LogicalType> full_schema_types;
+  std::vector<LogicalType> output_types;
+  std::vector<LogicalType> pk_types;
+  std::vector<LogicalType> idx_types;
+  std::vector<bool> idx_is_desc;
+  std::vector<PhysicalIndexScan::CoveringSlot> covering_slots;
+  const Transaction* txn = nullptr;
+  const ExecContext* exec_ctx = nullptr;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  std::vector<PhysicalIndexScan::ActiveRuntimeFilter> active_rfs;
+
+  Mode mode = Mode::RANGE_MORSELS;
+  bool short_circuited = false;
+  uint32_t effective_workers_cap = 1;
+
+  // Point-lookup parallel slice state.
+  std::vector<std::string> point_keys;
+  size_t point_stride = 256;
+  std::atomic<size_t> next_point_idx{0};
+
+  // Disjoint range-morsel state.
+  std::vector<PhysicalIndexScan::ScanRange> ranges;
+  std::atomic<size_t> next_range_idx{0};
+};
+
+class IndexScanWorkerSource final : public PhysicalSource {
+ public:
+  explicit IndexScanWorkerSource(std::shared_ptr<IndexScanGlobalState> global)
+      : global_(std::move(global)) {}
+
+  ~IndexScanWorkerSource() override { Close(); }
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return global_->output_types;
+  }
+
+  void Close() noexcept override {
+    iter_.reset();
+    batch_pk_keys_.clear();
+    std::vector<std::string>().swap(batch_pk_keys_);
+    if (!rf_tel_flushed_) {
+      rf_tel_flushed_ = true;
+      if (local_rf_filtered_rows_ > 0 && global_ != nullptr &&
+          global_->telemetry != nullptr && global_->plan_node != nullptr) {
+        global_->telemetry->AddRfFilteredRows(global_->plan_node,
+                                              local_rf_filtered_rows_);
+      }
+    }
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (chunk == nullptr || global_ == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "IndexScanWorkerSource::GetData called with null argument");
+    }
+
+    if (global_->mode == IndexScanGlobalState::Mode::POINT_MULTI_GET) {
+      while (true) {
+        chunk->Reset();
+        auto res = GetDataPointSlice(chunk);
+        if (!res.ok() || res.value() == SourceResult::FINISHED) {
+          return res;
+        }
+        if (FilterChunkByRfs(chunk)) {
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+      }
+    }
+
+    while (true) {
+      chunk->Reset();
+      auto res = GetDataRangeMorsel(chunk);
+      if (!res.ok() || res.value() == SourceResult::FINISHED) {
+        return res;
+      }
+      if (FilterChunkByRfs(chunk)) {
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+    }
+  }
+
+ private:
+  [[nodiscard]] bool FilterChunkByRfs(DataChunk* chunk) {
+    if (global_->active_rfs.empty() || chunk->size() == 0) {
+      return chunk->size() > 0;
+    }
+
+    const size_t row_count = chunk->size();
+    SelectionVector sel_a;
+    SelectionVector sel_b;
+    const SelectionVector* cur_sel = nullptr;
+    size_t cur_count = row_count;
+    bool use_b = false;
+
+    for (const auto& rf : global_->active_rfs) {
+      SelectionVector* dst = use_b ? &sel_b : &sel_a;
+      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
+                                        cur_count, dst, &rf_jsonb_scratch_);
+      cur_sel = dst;
+      use_b = !use_b;
+      if (cur_count == 0) {
+        break;
+      }
+    }
+
+    local_rf_filtered_rows_ += static_cast<uint64_t>(row_count - cur_count);
+
+    if (cur_count == 0) {
+      chunk->Reset();
+      return false;
+    }
+    if (cur_count < row_count && cur_sel != nullptr) {
+      chunk->Slice(*cur_sel, cur_count);
+    }
+    return true;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetDataPointSlice(DataChunk* chunk) {
+    size_t row_count = 0;
+
+    while (row_count < kStandardVectorSize) {
+      if (global_->exec_ctx != nullptr) {
+        if (Status st = global_->exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      if (cur_point_pos_ >= cur_point_end_) {
+        const size_t start = global_->next_point_idx.fetch_add(
+            global_->point_stride, std::memory_order_relaxed);
+        if (start >= global_->point_keys.size()) {
+          break;
+        }
+        cur_point_pos_ = start;
+        cur_point_end_ =
+            std::min(start + global_->point_stride, global_->point_keys.size());
+      }
+
+      const size_t slice_len = std::min(kStandardVectorSize - row_count,
+                                        cur_point_end_ - cur_point_pos_);
+      const size_t slice_start = cur_point_pos_;
+      cur_point_pos_ += slice_len;
+
+      std::vector<std::string_view> key_views;
+      key_views.reserve(slice_len);
+      for (size_t i = 0; i < slice_len; ++i) {
+        key_views.emplace_back(global_->point_keys[slice_start + i]);
+      }
+
+      if (!global_->index.has_value()) {
+        auto rows_res = global_->txn->MultiGet(key_views);
+        if (!rows_res.ok()) {
+          return rows_res.status();
+        }
+        const auto& rows = rows_res.value();
+        for (size_t i = 0; i < slice_len; ++i) {
+          if (!rows[i].has_value()) {
+            continue;
+          }
+          if (Status st = DecodeLiveRowToChunk(
+                  *rows[i], global_->full_schema_types,
+                  global_->projected_col_indices, chunk, row_count);
+              !st.ok()) {
+            return st;
+          }
+          ++row_count;
+        }
+        continue;
+      }
+
+      auto idx_res = global_->txn->MultiGet(key_views);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      const auto& idx_entries = idx_res.value();
+
+      if (global_->is_covering) {
+        for (size_t i = 0; i < slice_len; ++i) {
+          if (!idx_entries[i].has_value()) {
+            continue;
+          }
+          if (global_->projected_col_indices.empty()) {
+            ++row_count;
+            continue;
+          }
+
+          auto decoded_idx = KeyCodec::DecodeIndexEntry(
+              key_views[i], *idx_entries[i], /*is_unique=*/true,
+              global_->idx_types, global_->idx_is_desc, global_->pk_types);
+          if (!decoded_idx.ok()) {
+            return decoded_idx.status();
+          }
+
+          const auto& idx_vals = decoded_idx.value().idx_vals;
+          const auto& pk_vals = decoded_idx.value().pk_vals;
+          for (size_t c = 0; c < global_->covering_slots.size(); ++c) {
+            const auto slot = global_->covering_slots[c];
+            const Value& val =
+                slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
+            chunk->data(c).SetValue(row_count, val);
+          }
+          ++row_count;
+        }
+        continue;
+      }
+
+      batch_pk_keys_.clear();
+      batch_pk_keys_.reserve(slice_len);
+      for (size_t i = 0; i < slice_len; ++i) {
+        if (!idx_entries[i].has_value()) {
+          continue;
+        }
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            key_views[i], *idx_entries[i], /*is_unique=*/true,
+            global_->idx_types, global_->idx_is_desc, global_->pk_types);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+        batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
+            global_->table->table_id, decoded_idx.value().pk_vals));
+      }
+
+      if (batch_pk_keys_.empty()) {
+        continue;
+      }
+
+      std::vector<std::string_view> pk_views;
+      pk_views.reserve(batch_pk_keys_.size());
+      for (const std::string& pk : batch_pk_keys_) {
+        pk_views.emplace_back(pk);
+      }
+
+      auto base_res = global_->txn->MultiGet(pk_views);
+      if (!base_res.ok()) {
+        return base_res.status();
+      }
+      const auto& base_rows = base_res.value();
+
+      for (size_t i = 0; i < base_rows.size(); ++i) {
+        if (!base_rows[i].has_value()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalIndexScan: secondary index entry references missing "
+              "table row");
+        }
+        if (Status st = DecodeLiveRowToChunk(
+                *base_rows[i], global_->full_schema_types,
+                global_->projected_col_indices, chunk, row_count);
+            !st.ok()) {
+          return st;
+        }
+        ++row_count;
+      }
+    }
+
+    if (row_count == 0) {
+      return SourceResult::FINISHED;
+    }
+    chunk->SetCardinality(row_count);
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  [[nodiscard]] Status ClaimNextValidRange() {
+    iter_.reset();
+    while (true) {
+      const size_t idx =
+          global_->next_range_idx.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= global_->ranges.size()) {
+        return Status::Ok();
+      }
+
+      const auto& rng = global_->ranges[idx];
+      iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key,
+                                           global_->scan_direction);
+      if (!iter_) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "IndexScanWorkerSource failed to open MVCC range iterator");
+      }
+      if (!iter_->status().ok()) {
+        return iter_->status();
+      }
+      if (iter_->Valid()) {
+        return Status::Ok();
+      }
+      iter_.reset();
+    }
+  }
+
+  [[nodiscard]] Result<SourceResult> GetDataRangeMorsel(DataChunk* chunk) {
+    if (iter_ == nullptr) {
+      if (Status st = ClaimNextValidRange(); !st.ok()) {
+        return st;
+      }
+    }
+    if (iter_ == nullptr || !iter_->Valid()) {
+      return SourceResult::FINISHED;
+    }
+
+    // Non-covering secondary index morsels batch PK fetches per chunk via
+    // thread-safe `Transaction::MultiGet`.
+    if (global_->index.has_value() && !global_->is_covering) {
+      batch_pk_keys_.clear();
+      batch_pk_keys_.reserve(kStandardVectorSize);
+
+      while (batch_pk_keys_.size() < kStandardVectorSize && iter_ != nullptr &&
+             iter_->Valid()) {
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            iter_->LogicalKey(), iter_->Value(), global_->index->is_unique,
+            global_->idx_types, global_->idx_is_desc, global_->pk_types);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+        batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
+            global_->table->table_id, decoded_idx.value().pk_vals));
+
+        iter_->Next();
+        if (!iter_->status().ok()) {
+          return iter_->status();
+        }
+        if (!iter_->Valid()) {
+          if (Status st = ClaimNextValidRange(); !st.ok()) {
+            return st;
+          }
+        }
+      }
+
+      if (batch_pk_keys_.empty()) {
+        return SourceResult::FINISHED;
+      }
+
+      std::vector<std::string_view> pk_views;
+      pk_views.reserve(batch_pk_keys_.size());
+      for (const std::string& pk : batch_pk_keys_) {
+        pk_views.emplace_back(pk);
+      }
+
+      auto base_res = global_->txn->MultiGet(pk_views);
+      if (!base_res.ok()) {
+        return base_res.status();
+      }
+      const auto& base_rows = base_res.value();
+
+      for (size_t r = 0; r < base_rows.size(); ++r) {
+        if (!base_rows[r].has_value()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalIndexScan: secondary index entry references missing "
+              "table row");
+        }
+        if (Status st = DecodeLiveRowToChunk(
+                *base_rows[r], global_->full_schema_types,
+                global_->projected_col_indices, chunk, r);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      chunk->SetCardinality(base_rows.size());
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    // Primary Key and covering secondary index morsels decode directly from
+    // `iter_` with zero base-table lookups.
+    size_t row_count = 0;
+    while (row_count < kStandardVectorSize && iter_ != nullptr &&
+           iter_->Valid()) {
+      if (!global_->index.has_value()) {
+        if (Status st = DecodeLiveRowToChunk(
+                iter_->Value(), global_->full_schema_types,
+                global_->projected_col_indices, chunk, row_count);
+            !st.ok()) {
+          return st;
+        }
+        ++row_count;
+      } else if (global_->projected_col_indices.empty()) {
+        ++row_count;
+      } else {
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            iter_->LogicalKey(), iter_->Value(), global_->index->is_unique,
+            global_->idx_types, global_->idx_is_desc, global_->pk_types);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+        const auto& idx_vals = decoded_idx.value().idx_vals;
+        const auto& pk_vals = decoded_idx.value().pk_vals;
+        for (size_t c = 0; c < global_->covering_slots.size(); ++c) {
+          const auto slot = global_->covering_slots[c];
+          const Value& val =
+              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
+          chunk->data(c).SetValue(row_count, val);
+        }
+        ++row_count;
+      }
+
+      iter_->Next();
+      if (!iter_->status().ok()) {
+        return iter_->status();
+      }
+      if (!iter_->Valid()) {
+        if (Status st = ClaimNextValidRange(); !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    if (row_count == 0) {
+      return SourceResult::FINISHED;
+    }
+    chunk->SetCardinality(row_count);
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  std::shared_ptr<IndexScanGlobalState> global_;
+  std::unique_ptr<TxnIterator> iter_;
+  std::vector<std::string> batch_pk_keys_;
+  size_t cur_point_pos_ = 0;
+  size_t cur_point_end_ = 0;
+  std::string rf_jsonb_scratch_;
+  uint64_t local_rf_filtered_rows_ = 0;
+  bool rf_tel_flushed_ = false;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<GlobalSourceState>>
+PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
+  if (table_ == nullptr || txn_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan::CreateGlobalSourceState called with null table or "
+        "txn");
+  }
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
+  }
+  for (uint32_t col_idx : projected_col_indices_) {
+    if (col_idx >= table_->columns.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalIndexScan: projected column index out of bounds");
+    }
+  }
+  if (spec_.is_covering &&
+      (!spec_.index.has_value() || !covering_slots_valid_)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan: invalid covering index slot mapping");
+  }
+
+  auto global = std::make_shared<IndexScanGlobalState>();
+  global->table = table_;
+  global->index = spec_.index;
+  global->is_covering = spec_.is_covering;
+  global->scan_direction = spec_.scan_direction;
+  global->projected_col_indices = projected_col_indices_;
+  global->full_schema_types = full_schema_types_;
+  global->output_types = output_types_;
+  global->pk_types = pk_types_;
+  global->idx_types = idx_types_;
+  global->idx_is_desc = idx_is_desc_;
+  global->covering_slots = covering_slots_;
+  global->txn = txn_;
+  global->exec_ctx = exec_ctx_;
+  global->telemetry = telemetry_;
+  global->plan_node = plan_node_;
+
+  // Evaluate bounds into a local copy so an `EffectiveWorkers <= 1` fallback
+  // leaves `this` completely untouched for sequential `GetData()`.
+  std::vector<ResolvedRange> resolved;
+  if (Status st = EvaluateSpecRanges(spec_, exec_ctx_, &resolved); !st.ok()) {
+    return st;
+  }
+
+  ApplyRuntimeFiltersToRangesCopy(*table_, spec_, output_types_.size(),
+                                  exec_ctx_, rf_probes_, &resolved,
+                                  &global->active_rfs);
+
+  if (resolved.empty()) {
+    global->short_circuited = true;
+    return global;
+  }
+
+  bool all_points = true;
+  for (const ResolvedRange& rng : resolved) {
+    if (!rng.is_point_lookup) {
+      all_points = false;
+      break;
+    }
+  }
+
+  // Branch A: Point lookups (`WHERE pk IN (...)` / `WHERE u IN (...)`).
+  // Guardrail G1 keeps single-key and small `IN` (< 256 keys) strictly
+  // sequential (`effective_workers_cap = 1`, zero SSI work performed here).
+  if (all_points) {
+    global->point_keys.reserve(resolved.size());
+    for (const ResolvedRange& rng : resolved) {
+      bool has_null = false;
+      for (const Value& eq_val : rng.eq_prefix) {
+        if (eq_val.IsNull()) {
+          has_null = true;
+          break;
+        }
+      }
+      if (has_null) {
+        continue;
+      }
+
+      if (!spec_.index.has_value()) {
+        if (rng.eq_prefix.size() != table_->pk_col_indices.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalIndexScan: PK point lookup arity mismatch");
+        }
+        global->point_keys.push_back(
+            KeyCodec::EncodeTableLogicalKey(table_->table_id, rng.eq_prefix));
+      } else {
+        const IndexCatalogEntry& idx = *spec_.index;
+        if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalIndexScan: secondary point lookup requires full unique "
+              "key");
+        }
+        global->point_keys.push_back(KeyCodec::EncodeIndexSearchPrefix(
+            table_->table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
+            idx_is_desc_));
+      }
+    }
+
+    if (global->point_keys.size() > 1) {
+      std::sort(global->point_keys.begin(), global->point_keys.end());
+      global->point_keys.erase(
+          std::unique(global->point_keys.begin(), global->point_keys.end()),
+          global->point_keys.end());
+    }
+
+    if (global->point_keys.empty()) {
+      global->short_circuited = true;
+      return global;
+    }
+
+    if (global->point_keys.size() < kMinParallelIndexPointKeys) {
+      global->effective_workers_cap = 1;
+      return global;
+    }
+
+    global->mode = IndexScanGlobalState::Mode::POINT_MULTI_GET;
+    const size_t desired_slices =
+        static_cast<size_t>(std::max<uint32_t>(1, req.max_workers)) * 4;
+    global->point_stride = std::clamp<size_t>(
+        (global->point_keys.size() + desired_slices - 1) / desired_slices, 64,
+        kStandardVectorSize);
+    const size_t total_slices =
+        (global->point_keys.size() + global->point_stride - 1) /
+        global->point_stride;
+    global->effective_workers_cap = static_cast<uint32_t>(
+        std::min<size_t>(req.max_workers, std::max<size_t>(2, total_slices)));
+    return global;
+  }
+
+  // Branch B: Range scans — coalesce overlapping ranges, then split wide
+  // ranges across SST interior keys via `RocksEngine::CollectRangeSplitKeys`.
+  std::vector<ScanRange> coalesced;
+  if (Status st =
+          BuildCoalescedScanRanges(*table_, spec_, resolved, &coalesced);
+      !st.ok()) {
+    return st;
+  }
+
+  if (coalesced.empty()) {
+    global->short_circuited = true;
+    return global;
+  }
+
+  const size_t target_morsels =
+      static_cast<size_t>(std::max<uint32_t>(1, req.max_workers)) * 4;
+  if (txn_->engine() != nullptr && req.max_workers > 1 &&
+      coalesced.size() < target_morsels) {
+    const size_t splits_per_range =
+        std::max<size_t>(2, (target_morsels + coalesced.size() - 1) /
+                                coalesced.size());
+    global->ranges.reserve(coalesced.size() * splits_per_range);
+    for (const ScanRange& rng : coalesced) {
+      std::vector<std::string> splits = txn_->engine()->CollectRangeSplitKeys(
+          rng.start_key, rng.end_key, splits_per_range);
+      if (splits.empty()) {
+        global->ranges.push_back(rng);
+      } else {
+        std::string cur_start = rng.start_key;
+        for (std::string& sk : splits) {
+          global->ranges.push_back(ScanRange{std::move(cur_start), sk});
+          cur_start = std::move(sk);
+        }
+        global->ranges.push_back(ScanRange{std::move(cur_start), rng.end_key});
+      }
+    }
+  } else {
+    global->ranges = coalesced;
+  }
+
+  // Guardrail G1: narrow single-SST / single-range scans fall back zero-cost
+  // to sequential BEFORE recording SSI locks or opening iterators.
+  if (global->ranges.size() <= 1) {
+    global->effective_workers_cap = 1;
+    return global;
+  }
+
+  // Register SSI SIRead range ONCE on coordinator for every original coalesced
+  // range so worker threads safely use lock-free `ScanRangeNoSsi()`.
+  for (const ScanRange& rng : coalesced) {
+    if (Status st = txn_->RecordSsiReadRange(rng.start_key, rng.end_key);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  global->mode = IndexScanGlobalState::Mode::RANGE_MORSELS;
+  global->effective_workers_cap = static_cast<uint32_t>(
+      std::min<size_t>(req.max_workers, global->ranges.size()));
+  return global;
+}
+
+std::unique_ptr<PhysicalSource> PhysicalIndexScan::CreateWorkerSource(
+    std::shared_ptr<GlobalSourceState> global_state,
+    uint32_t /*worker_id*/) const {
+  auto typed = std::static_pointer_cast<IndexScanGlobalState>(
+      std::move(global_state));
+  return std::make_unique<IndexScanWorkerSource>(std::move(typed));
 }
 
 }  // namespace rocksql

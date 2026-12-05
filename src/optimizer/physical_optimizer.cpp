@@ -132,7 +132,9 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
                                         enclosing_filter->predicate.get())
             : base_props;
 
-    if (!OrderSatisfies(check_props, required_order)) {
+    if (OrderSatisfies(check_props, required_order)) {
+      scan_node->preserve_order = true;
+    } else {
       const bool is_single_col_unique =
           scan_node->spec.index.has_value() &&
           scan_node->spec.index->is_unique &&
@@ -169,6 +171,7 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
                 : cand_props;
         if (OrderSatisfies(cand_post, required_order)) {
           base_props = std::move(cand_props);
+          scan_node->preserve_order = true;
           matched = true;
           break;
         }
@@ -335,10 +338,11 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
         return st;
       }
 
-      std::unique_ptr<PhysicalPlanNode> cand_node =
-          std::make_unique<PhysicalIndexScanNode>(
-              get.table, std::move(phys_spec), get.projected_col_indices,
-              get.schema);
+      auto cand_scan = std::make_unique<PhysicalIndexScanNode>(
+          get.table, std::move(phys_spec), get.projected_col_indices,
+          get.schema);
+      cand_scan->preserve_order = true;
+      std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
       AnnotateNodeCost(cand_node.get(), lctx);
 
       if (base_cand->residual_predicate != nullptr) {
@@ -425,6 +429,33 @@ size_t CountPhysicalSeqScans(const PhysicalPlanNode* node) noexcept {
     count += CountPhysicalSeqScans(ch.get());
   }
   return count;
+}
+
+void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
+  PhysicalPlanNode* cur = node;
+  while (cur != nullptr) {
+    switch (cur->kind) {
+      case PhysicalPlanKind::SEQ_SCAN:
+        static_cast<PhysicalSeqScanNode*>(cur)->preserve_order = true;
+        return;
+      case PhysicalPlanKind::INDEX_SCAN:
+        static_cast<PhysicalIndexScanNode*>(cur)->preserve_order = true;
+        return;
+      case PhysicalPlanKind::FILTER:
+      case PhysicalPlanKind::PROJECTION:
+      case PhysicalPlanKind::LIMIT:
+      case PhysicalPlanKind::LOCK_ROWS:
+      case PhysicalPlanKind::STREAM_AGG:
+      case PhysicalPlanKind::SORTED_DISTINCT:
+        cur = cur->children.empty() ? nullptr : cur->children[0].get();
+        break;
+      case PhysicalPlanKind::CTE_ANCHOR:
+        cur = (cur->children.size() >= 2) ? cur->children[1].get() : nullptr;
+        break;
+      default:
+        return;
+    }
+  }
 }
 
 

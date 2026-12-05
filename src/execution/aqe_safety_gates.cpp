@@ -412,15 +412,33 @@ bool SubtreeHasForbiddenAdaptiveChild(const PhysicalPlanNode& node) noexcept {
   return false;
 }
 
-// Returns true iff `node`'s streaming head is a parallelizable `SEQ_SCAN` or
-// `CTE_SCAN` (matching `Pipeline::ExecuteParallel` eligibility).
+// Returns true iff `node`'s streaming head is a parallelizable source
+// (`SEQ_SCAN`/`INDEX_SCAN` without `preserve_order`, `CTE_SCAN`, `UNION`,
+// `HASH_AGG`, `DISTINCT`, `SORT`, or partitioned `WINDOW`), matching
+// `Pipeline::ExecuteParallel` eligibility.
 bool IsParallelSeqScanSubtree(const PhysicalPlanNode& node) noexcept {
   const PhysicalPlanNode* cur = &node;
   while (cur != nullptr) {
     switch (cur->kind) {
       case PhysicalPlanKind::SEQ_SCAN:
+        return !static_cast<const PhysicalSeqScanNode*>(cur)->preserve_order;
+      case PhysicalPlanKind::INDEX_SCAN:
+        return !static_cast<const PhysicalIndexScanNode*>(cur)->preserve_order;
       case PhysicalPlanKind::CTE_SCAN:
+      case PhysicalPlanKind::UNION:
+      case PhysicalPlanKind::HASH_AGG:
+      case PhysicalPlanKind::DISTINCT:
+      case PhysicalPlanKind::SORT:
         return true;
+      case PhysicalPlanKind::WINDOW: {
+        const auto& win = static_cast<const PhysicalWindowNode&>(*cur);
+        if (win.partition_by.empty() || win.children.empty() ||
+            win.children[0] == nullptr ||
+            win.children[0]->kind != PhysicalPlanKind::SORT) {
+          return false;
+        }
+        return true;
+      }
       case PhysicalPlanKind::FILTER:
       case PhysicalPlanKind::PROJECTION:
         cur = cur->children.empty() ? nullptr : cur->children[0].get();

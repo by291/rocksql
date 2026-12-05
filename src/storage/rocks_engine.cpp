@@ -378,4 +378,65 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
   return sampled;
 }
 
+std::vector<std::string> RocksEngine::CollectRangeSplitKeys(
+    std::string_view start_key, std::string_view end_key,
+    size_t max_splits) const {
+  if (db_ == nullptr || cf_data_ == nullptr || max_splits <= 1) {
+    return {};
+  }
+  if (!end_key.empty() && start_key >= end_key) {
+    return {};
+  }
+
+  rocksdb::ColumnFamilyMetaData meta;
+  db_->GetColumnFamilyMetaData(cf_data_, &meta);
+
+  // Collect every SST boundary logical key strictly inside `(start_key,
+  // end_key)` BEFORE downsampling so narrow sub-ranges never lose interior
+  // splits to unrelated keyspaces.
+  std::vector<std::string> interior;
+  for (const rocksdb::LevelMetaData& level : meta.levels) {
+    for (const rocksdb::SstFileMetaData& sst : level.files) {
+      auto consider = [&](const std::string& raw_key) {
+        std::string_view lk;
+        uint64_t ts = 0;
+        if (!KeyCodec::DecodeMvccKey(raw_key, &lk, &ts)) {
+          return;
+        }
+        if (lk <= start_key) {
+          return;
+        }
+        if (!end_key.empty() && lk >= end_key) {
+          return;
+        }
+        interior.emplace_back(lk.data(), lk.size());
+      };
+      consider(sst.smallestkey);
+      consider(sst.largestkey);
+    }
+  }
+
+  if (interior.empty()) {
+    return {};
+  }
+
+  std::sort(interior.begin(), interior.end());
+  interior.erase(std::unique(interior.begin(), interior.end()), interior.end());
+
+  const size_t max_keys = max_splits - 1;
+  if (interior.size() <= max_keys) {
+    return interior;
+  }
+
+  // Evenly downsample interior split keys to at most `max_splits - 1`.
+  std::vector<std::string> sampled;
+  sampled.reserve(max_keys);
+  for (size_t i = 0; i < max_keys; ++i) {
+    const size_t idx = ((i + 1) * interior.size()) / (max_keys + 1);
+    sampled.push_back(interior[std::min(idx, interior.size() - 1)]);
+  }
+  sampled.erase(std::unique(sampled.begin(), sampled.end()), sampled.end());
+  return sampled;
+}
+
 }  // namespace rocksql
