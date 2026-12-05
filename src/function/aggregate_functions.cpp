@@ -39,6 +39,7 @@
 #include "binder/binder_internal.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "common/jsonb_utils.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -193,6 +194,48 @@ Status CheckedAddFloat8(double cur, double delta, double* out) {
                          "value out of range: overflow");
   }
   *out = next;
+  return Status::Ok();
+}
+
+// Returns true iff `vec` is unconditionally NULL across all rows (`SQL_NULL`
+// type or broadcast `CONSTANT` NULL), enabling O(1) batch aggregate no-ops.
+[[nodiscard]] inline bool IsAllNullArgVector(const Vector& vec) noexcept {
+  return vec.type().id == TypeId::SQL_NULL ||
+         (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0));
+}
+
+// PG total-order comparison for non-NULL `FLOAT8` values (`-Inf < finite <
+// +Inf < NaN`, `NaN == NaN`, `-0.0 == +0.0`).
+[[nodiscard]] inline int CompareFloat8Pg(double a, double b) noexcept {
+  const bool a_nan = std::isnan(a);
+  const bool b_nan = std::isnan(b);
+  if (a_nan || b_nan) {
+    return (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
+  }
+  return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+// Unsigned byte comparison guarding `min_len > 0` before `std::memcmp` so
+// empty `std::string_view`s with `data() == nullptr` never trigger UB.
+[[nodiscard]] inline int CompareUnsignedBytesSafe(
+    std::string_view a, std::string_view b) noexcept {
+  const size_t min_len = std::min(a.size(), b.size());
+  if (min_len > 0) {
+    const int cmp = std::memcmp(a.data(), b.data(), min_len);
+    if (cmp != 0) {
+      return (cmp < 0) ? -1 : 1;
+    }
+  }
+  return (a.size() < b.size()) ? -1 : ((a.size() > b.size()) ? 1 : 0);
+}
+
+// Checked `int64_t` increment helper for `COUNT` and `AVG` batch counters.
+[[nodiscard]] inline Status CheckedAddCount64(int64_t* dst,
+                                              size_t delta) noexcept {
+  if (delta > static_cast<size_t>(std::numeric_limits<int64_t>::max()) ||
+      __builtin_add_overflow(*dst, static_cast<int64_t>(delta), dst)) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, "bigint out of range");
+  }
   return Status::Ok();
 }
 
@@ -505,6 +548,104 @@ Status DeserializeCountState(const AggregateExecSpec& /*spec*/,
   return Status::Ok();
 }
 
+Status UpdateCountBatch(const AggregateExecSpec& spec,
+                        const std::vector<const Vector*>& arg_vecs,
+                        size_t input_row_count, const uint32_t* row_indices,
+                        size_t count, uint8_t* const* group_states,
+                        uint8_t* single_state, size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+
+  // Helper for `COUNT(*)` and `all_valid` `COUNT(x)` where every selected row
+  // increments its target counter unconditionally.
+  auto count_all_rows = [&]() -> Status {
+    if (group_states == nullptr) {
+      auto* st = reinterpret_cast<CountState*>(single_state + state_offset);
+      return CheckedAddCount64(&st->count, count);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      auto* st = reinterpret_cast<CountState*>(group_states[i] + state_offset);
+      if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+    }
+    return Status::Ok();
+  };
+
+  if (spec.is_star) {
+    return count_all_rows();
+  }
+
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "COUNT aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  if (fmt.all_valid) {
+    return count_all_rows();
+  }
+
+  const uint32_t* sel = fmt.sel;
+  if (group_states == nullptr) {
+    size_t delta = 0;
+    if (row_indices == nullptr) {
+      for (size_t i = 0; i < count; ++i) {
+        if (fmt.IsValid(sel[i])) {
+          ++delta;
+        }
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        if (fmt.IsValid(sel[row_indices[i]])) {
+          ++delta;
+        }
+      }
+    }
+    auto* st = reinterpret_cast<CountState*>(single_state + state_offset);
+    return CheckedAddCount64(&st->count, delta);
+  }
+
+  for (size_t i = 0; i < count; ++i) {
+    const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+    if (!fmt.IsValid(sel[r])) {
+      continue;
+    }
+    auto* st = reinterpret_cast<CountState*>(group_states[i] + state_offset);
+    if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "bigint out of range");
+    }
+  }
+  return Status::Ok();
+}
+
+Status CombineCountBatch(const AggregateExecSpec& /*spec*/,
+                         const uint8_t* const* src_group_states,
+                         uint8_t* const* dst_group_states, size_t count,
+                         size_t state_offset) {
+  for (size_t i = 0; i < count; ++i) {
+    const auto* src =
+        reinterpret_cast<const CountState*>(src_group_states[i] + state_offset);
+    auto* dst =
+        reinterpret_cast<CountState*>(dst_group_states[i] + state_offset);
+    if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "bigint out of range");
+    }
+  }
+  return Status::Ok();
+}
+
 // -----------------------------------------------------------------------------
 // 2. SUM (`INT4`/`INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` -> `NUMERIC`,
 //    `INTERVAL` -> `INTERVAL`)
@@ -747,6 +888,281 @@ Status DeserializeSumState(const AggregateExecSpec& /*spec*/,
   st->has_value = (flags & 1u) != 0;
   st->num_neg = (flags & 2u) != 0;
   return Status::Ok();
+}
+
+Status UpdateSumBatch(const AggregateExecSpec& spec,
+                      const std::vector<const Vector*>& arg_vecs,
+                      size_t input_row_count, const uint32_t* row_indices,
+                      size_t count, uint8_t* const* group_states,
+                      uint8_t* single_state, size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr || spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SUM aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+  const LogicalType arg_type = spec.arg_types[0];
+
+  // Single-target integer helper: initializes register state directly from
+  // `*st` so left-to-right non-associative overflow semantics stay bit-exact
+  // with scalar `UpdateSumState` across chunk boundaries.
+  auto sum_int_kernel = [&]<typename ElemT>() -> Status {
+    const auto* data = fmt.GetData<ElemT>();
+    if (group_states == nullptr) {
+      auto* st = reinterpret_cast<SumState*>(single_state + state_offset);
+      bool has_val = st->has_value;
+      int64_t acc = st->int_sum;
+
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        const int64_t v = static_cast<int64_t>(data[phys]);
+        if (!has_val) {
+          acc = v;
+          has_val = true;
+        } else if (__builtin_add_overflow(acc, v, &acc)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "bigint out of range");
+        }
+      }
+
+      st->has_value = has_val;
+      st->int_sum = acc;
+      return Status::Ok();
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      auto* st = reinterpret_cast<SumState*>(group_states[i] + state_offset);
+      const int64_t v = static_cast<int64_t>(data[phys]);
+      if (!st->has_value) {
+        st->int_sum = v;
+        st->has_value = true;
+      } else if (__builtin_add_overflow(st->int_sum, v, &st->int_sum)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+    }
+    return Status::Ok();
+  };
+
+  switch (arg_type.id) {
+    case TypeId::INT4:
+      return sum_int_kernel.template operator()<int32_t>();
+
+    case TypeId::INT8:
+      return sum_int_kernel.template operator()<int64_t>();
+
+    case TypeId::FLOAT8: {
+      const auto* data = fmt.GetData<double>();
+      if (group_states == nullptr) {
+        auto* st = reinterpret_cast<SumState*>(single_state + state_offset);
+        bool has_val = st->has_value;
+        double acc = st->float_sum;
+
+        for (size_t i = 0; i < count; ++i) {
+          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+          const uint32_t phys = sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            continue;
+          }
+          const double v = data[phys];
+          if (!has_val) {
+            // Assign directly so `-0.0` sign bit is preserved identically to
+            // scalar `UpdateSumState`.
+            acc = v;
+            has_val = true;
+          } else if (Status err = CheckedAddFloat8(acc, v, &acc); !err.ok()) {
+            return err;
+          }
+        }
+
+        st->has_value = has_val;
+        st->float_sum = acc;
+        return Status::Ok();
+      }
+
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<SumState*>(group_states[i] + state_offset);
+        const double v = data[phys];
+        if (!st->has_value) {
+          st->float_sum = v;
+          st->has_value = true;
+        } else if (Status err =
+                       CheckedAddFloat8(st->float_sum, v, &st->float_sum);
+                   !err.ok()) {
+          return err;
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::NUMERIC: {
+      const auto* data = fmt.GetData<Int128>();
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<SumState*>(
+            ((group_states != nullptr) ? group_states[i] : single_state) +
+            state_offset);
+        bool val_neg = false;
+        UInt128 val_mag = 0;
+        SplitSignedNumeric(data[phys], &val_neg, &val_mag);
+        if (Status err = AddNumericToSumState(val_neg, val_mag, st); !err.ok()) {
+          return err;
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::INTERVAL: {
+      const auto* data = fmt.GetData<PgInterval>();
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<SumState*>(
+            ((group_states != nullptr) ? group_states[i] : single_state) +
+            state_offset);
+        if (!st->has_value) {
+          st->iv_sum = data[phys];
+          st->has_value = true;
+        } else {
+          auto added = datetime_utils::AddIntervals(st->iv_sum, data[phys]);
+          if (!added.ok()) {
+            return added.status();
+          }
+          st->iv_sum = added.value();
+        }
+      }
+      return Status::Ok();
+    }
+
+    default:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "SUM unsupported for type " + arg_type.Name());
+  }
+}
+
+Status CombineSumBatch(const AggregateExecSpec& spec,
+                       const uint8_t* const* src_group_states,
+                       uint8_t* const* dst_group_states, size_t count,
+                       size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+
+  switch (spec.return_type.id) {
+    case TypeId::INT8:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const SumState*>(
+            src_group_states[i] + state_offset);
+        if (!src->has_value) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
+        if (!dst->has_value) {
+          *dst = *src;
+        } else if (__builtin_add_overflow(dst->int_sum, src->int_sum,
+                                          &dst->int_sum)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "bigint out of range");
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const SumState*>(
+            src_group_states[i] + state_offset);
+        if (!src->has_value) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
+        if (!dst->has_value) {
+          *dst = *src;
+        } else if (Status err = CheckedAddFloat8(dst->float_sum, src->float_sum,
+                                                 &dst->float_sum);
+                   !err.ok()) {
+          return err;
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::NUMERIC:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const SumState*>(
+            src_group_states[i] + state_offset);
+        if (!src->has_value) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
+        if (!dst->has_value) {
+          *dst = *src;
+        } else if (Status err =
+                       AddNumericToSumState(src->num_neg, src->num_mag, dst);
+                   !err.ok()) {
+          return err;
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::INTERVAL:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const SumState*>(
+            src_group_states[i] + state_offset);
+        if (!src->has_value) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<SumState*>(dst_group_states[i] + state_offset);
+        if (!dst->has_value) {
+          *dst = *src;
+        } else {
+          auto added = datetime_utils::AddIntervals(dst->iv_sum, src->iv_sum);
+          if (!added.ok()) {
+            return added.status();
+          }
+          dst->iv_sum = added.value();
+        }
+      }
+      return Status::Ok();
+
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "SUM::CombineBatch unexpected return type");
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1068,6 +1484,310 @@ Status DeserializeAvgState(const AggregateExecSpec& /*spec*/,
   return Status::Ok();
 }
 
+Status UpdateAvgBatch(const AggregateExecSpec& spec,
+                      const std::vector<const Vector*>& arg_vecs,
+                      size_t input_row_count, const uint32_t* row_indices,
+                      size_t count, uint8_t* const* group_states,
+                      uint8_t* single_state, size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr || spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+  const LogicalType arg_type = spec.arg_types[0];
+
+  auto avg_int_kernel = [&]<typename ElemT>() -> Status {
+    const auto* data = fmt.GetData<ElemT>();
+    if (group_states == nullptr) {
+      // `Int128` addition is associative and cannot overflow for `INT4`/`INT8`
+      // within `int64_t` count limits, so a pure register loop is exact.
+      Int128 local_sum = 0;
+      size_t local_cnt = 0;
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        local_sum += static_cast<Int128>(data[phys]);
+        ++local_cnt;
+      }
+
+      auto* st = reinterpret_cast<AvgState*>(single_state + state_offset);
+      if (Status err = CheckedAddCount64(&st->count, local_cnt); !err.ok()) {
+        return err;
+      }
+      st->int128_sum += local_sum;
+      return Status::Ok();
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      auto* st = reinterpret_cast<AvgState*>(group_states[i] + state_offset);
+      if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             "bigint out of range");
+      }
+      st->int128_sum += static_cast<Int128>(data[phys]);
+    }
+    return Status::Ok();
+  };
+
+  switch (arg_type.id) {
+    case TypeId::INT4:
+      return avg_int_kernel.template operator()<int32_t>();
+
+    case TypeId::INT8:
+      return avg_int_kernel.template operator()<int64_t>();
+
+    case TypeId::FLOAT8: {
+      const auto* data = fmt.GetData<double>();
+      if (group_states == nullptr) {
+        // Initialize directly from `*st` to preserve left-to-right overflow
+        // and `-0.0` semantics identically to scalar `UpdateAvgState`.
+        auto* st = reinterpret_cast<AvgState*>(single_state + state_offset);
+        bool has_val = st->has_value;
+        double acc = st->float_sum;
+        int64_t cnt = st->count;
+
+        for (size_t i = 0; i < count; ++i) {
+          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+          const uint32_t phys = sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            continue;
+          }
+          if (__builtin_add_overflow(cnt, int64_t{1}, &cnt)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          const double v = data[phys];
+          if (!has_val) {
+            acc = v;
+            has_val = true;
+          } else if (Status err = CheckedAddFloat8(acc, v, &acc); !err.ok()) {
+            return err;
+          }
+        }
+
+        st->has_value = has_val;
+        st->float_sum = acc;
+        st->count = cnt;
+        return Status::Ok();
+      }
+
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<AvgState*>(group_states[i] + state_offset);
+        if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "bigint out of range");
+        }
+        const double v = data[phys];
+        if (!st->has_value) {
+          st->float_sum = v;
+          st->has_value = true;
+        } else if (Status err =
+                       CheckedAddFloat8(st->float_sum, v, &st->float_sum);
+                   !err.ok()) {
+          return err;
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::NUMERIC: {
+      const auto* data = fmt.GetData<Int128>();
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<AvgState*>(
+            ((group_states != nullptr) ? group_states[i] : single_state) +
+            state_offset);
+        if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               "bigint out of range");
+        }
+        bool val_neg = false;
+        UInt128 val_mag = 0;
+        SplitSignedNumeric(data[phys], &val_neg, &val_mag);
+        AccumulateSigned256(val_neg, /*val_hi=*/0, val_mag, &st->num_neg,
+                            &st->num_mag_hi, &st->num_mag_lo);
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::INTERVAL: {
+      const auto* data = fmt.GetData<PgInterval>();
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st = reinterpret_cast<AvgState*>(
+            ((group_states != nullptr) ? group_states[i] : single_state) +
+            state_offset);
+        if (st->count == 0) {
+          st->iv_sum = data[phys];
+          st->count = 1;
+        } else {
+          auto added = datetime_utils::AddIntervals(st->iv_sum, data[phys]);
+          if (!added.ok()) {
+            return added.status();
+          }
+          if (__builtin_add_overflow(st->count, int64_t{1}, &st->count)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          st->iv_sum = added.value();
+        }
+      }
+      return Status::Ok();
+    }
+
+    default:
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "AVG unsupported for type " + arg_type.Name());
+  }
+}
+
+Status CombineAvgBatch(const AggregateExecSpec& spec,
+                       const uint8_t* const* src_group_states,
+                       uint8_t* const* dst_group_states, size_t count,
+                       size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (spec.arg_types.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "AVG::CombineBatch missing argument type");
+  }
+
+  switch (spec.arg_types[0].id) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const AvgState*>(
+            src_group_states[i] + state_offset);
+        if (src->count == 0) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<AvgState*>(dst_group_states[i] + state_offset);
+        if (dst->count == 0) {
+          *dst = *src;
+        } else {
+          if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          dst->int128_sum += src->int128_sum;
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::FLOAT8:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const AvgState*>(
+            src_group_states[i] + state_offset);
+        if (src->count == 0) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<AvgState*>(dst_group_states[i] + state_offset);
+        if (dst->count == 0) {
+          *dst = *src;
+        } else {
+          if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          if (Status err = CheckedAddFloat8(dst->float_sum, src->float_sum,
+                                            &dst->float_sum);
+              !err.ok()) {
+            return err;
+          }
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::NUMERIC:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const AvgState*>(
+            src_group_states[i] + state_offset);
+        if (src->count == 0) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<AvgState*>(dst_group_states[i] + state_offset);
+        if (dst->count == 0) {
+          *dst = *src;
+        } else {
+          if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          AccumulateSigned256(src->num_neg, src->num_mag_hi, src->num_mag_lo,
+                              &dst->num_neg, &dst->num_mag_hi,
+                              &dst->num_mag_lo);
+        }
+      }
+      return Status::Ok();
+
+    case TypeId::INTERVAL:
+      for (size_t i = 0; i < count; ++i) {
+        const auto* src = reinterpret_cast<const AvgState*>(
+            src_group_states[i] + state_offset);
+        if (src->count == 0) {
+          continue;
+        }
+        auto* dst =
+            reinterpret_cast<AvgState*>(dst_group_states[i] + state_offset);
+        if (dst->count == 0) {
+          *dst = *src;
+        } else {
+          if (__builtin_add_overflow(dst->count, src->count, &dst->count)) {
+            return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                                 "bigint out of range");
+          }
+          auto added = datetime_utils::AddIntervals(dst->iv_sum, src->iv_sum);
+          if (!added.ok()) {
+            return added.status();
+          }
+          dst->iv_sum = added.value();
+        }
+      }
+      return Status::Ok();
+
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "AVG::CombineBatch unexpected argument type");
+  }
+}
+
 // -----------------------------------------------------------------------------
 // 4. MIN & MAX (All Ordered SQL Scalar Types, Non-Trivial State with Destroy)
 // -----------------------------------------------------------------------------
@@ -1189,6 +1909,281 @@ Status DeserializeMinMaxState(const AggregateExecSpec& spec,
     return val_res.status();
   }
   st->val = std::move(val_res).value();
+  return Status::Ok();
+}
+
+template <bool IsMin>
+Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
+                         const std::vector<const Vector*>& arg_vecs,
+                         size_t input_row_count, const uint32_t* row_indices,
+                         size_t count, uint8_t* const* group_states,
+                         uint8_t* single_state, size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "MIN/MAX aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+
+  auto is_better = [](int cmp) noexcept {
+    return IsMin ? (cmp < 0) : (cmp > 0);
+  };
+
+  // Generic primitive kernel: scans single-target batches purely in registers
+  // (constructing at most ONE `Value` per batch) and avoids constructing
+  // `Value` on non-improving rows in grouped scatter mode.
+  auto minmax_primitive = [&]<typename ElemT, typename CmpFn, typename ExtractFn,
+                              typename MakeValFn>(
+                              CmpFn cmp_fn, ExtractFn extract_fn,
+                              MakeValFn make_val_fn) -> Status {
+    const auto* data = fmt.GetData<ElemT>();
+    if (group_states == nullptr) {
+      bool found = false;
+      ElemT best{};
+
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        const ElemT v = data[phys];
+        if (!found || is_better(cmp_fn(v, best))) {
+          best = v;
+          found = true;
+        }
+      }
+
+      if (found) {
+        auto* st =
+            reinterpret_cast<MinMaxState*>(single_state + state_offset);
+        if (!st->val.has_value() ||
+            is_better(cmp_fn(best, extract_fn(*st->val)))) {
+          st->val = make_val_fn(best);
+        }
+      }
+      return Status::Ok();
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      auto* st =
+          reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
+      const ElemT v = data[phys];
+      if (!st->val.has_value() || is_better(cmp_fn(v, extract_fn(*st->val)))) {
+        st->val = make_val_fn(v);
+      }
+    }
+    return Status::Ok();
+  };
+
+  auto cmp_ordered = [](auto a, auto b) noexcept -> int {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+  };
+
+  switch (vec.type().id) {
+    case TypeId::BOOLEAN:
+      return minmax_primitive.template operator()<uint8_t>(
+          [](uint8_t a, uint8_t b) noexcept {
+            const int ba = (a != 0) ? 1 : 0;
+            const int bb = (b != 0) ? 1 : 0;
+            return ba - bb;
+          },
+          [](const Value& v) {
+            return static_cast<uint8_t>(v.GetBool() ? 1 : 0);
+          },
+          [](uint8_t b) { return Value::MakeBool(b != 0); });
+
+    case TypeId::INT4:
+      return minmax_primitive.template operator()<int32_t>(
+          cmp_ordered, [](const Value& v) { return v.GetInt4(); },
+          [](int32_t x) { return Value::MakeInt4(x); });
+
+    case TypeId::DATE:
+      return minmax_primitive.template operator()<int32_t>(
+          cmp_ordered, [](const Value& v) { return v.GetDate(); },
+          [](int32_t x) { return Value::MakeDate(x); });
+
+    case TypeId::INT8:
+      return minmax_primitive.template operator()<int64_t>(
+          cmp_ordered, [](const Value& v) { return v.GetInt8(); },
+          [](int64_t x) { return Value::MakeInt8(x); });
+
+    case TypeId::TIMESTAMP:
+      return minmax_primitive.template operator()<int64_t>(
+          cmp_ordered, [](const Value& v) { return v.GetTimestamp(); },
+          [](int64_t x) { return Value::MakeTimestamp(x); });
+
+    case TypeId::TIMESTAMPTZ:
+      return minmax_primitive.template operator()<int64_t>(
+          cmp_ordered, [](const Value& v) { return v.GetTimestampTz(); },
+          [](int64_t x) { return Value::MakeTimestampTz(x); });
+
+    case TypeId::FLOAT8:
+      return minmax_primitive.template operator()<double>(
+          CompareFloat8Pg, [](const Value& v) { return v.GetFloat8(); },
+          [](double x) { return Value::MakeFloat8(x); });
+
+    case TypeId::NUMERIC: {
+      if (vec.type().precision > 0) {
+        const uint8_t prec = vec.type().precision;
+        const uint8_t scale = vec.type().scale;
+        return minmax_primitive.template operator()<Int128>(
+            cmp_ordered, [](const Value& v) { return v.GetNumeric(); },
+            [prec, scale](Int128 x) {
+              return Value::MakeNumeric(x, prec, scale);
+            });
+      }
+
+      // Unparameterized `NUMERIC(0, 0)` cannot call `Value::MakeNumeric`
+      // (which asserts `precision >= 1`); materialize winning rows through
+      // `vec.GetValue(r)` so `Value::type()` matches scalar `UpdateMinMaxState`
+      // bit-for-bit without normalizing `(0, 0)` to `(18, 6)`.
+      const auto* data = fmt.GetData<Int128>();
+      if (group_states == nullptr) {
+        bool found = false;
+        Int128 best = 0;
+        size_t best_r = 0;
+
+        for (size_t i = 0; i < count; ++i) {
+          const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+          const uint32_t phys = sel[r];
+          if (!all_valid && !fmt.IsValid(phys)) {
+            continue;
+          }
+          const Int128 v = data[phys];
+          if (!found || is_better(cmp_ordered(v, best))) {
+            best = v;
+            best_r = r;
+            found = true;
+          }
+        }
+
+        if (found) {
+          auto* st =
+              reinterpret_cast<MinMaxState*>(single_state + state_offset);
+          if (!st->val.has_value() ||
+              is_better(cmp_ordered(best, st->val->GetNumeric()))) {
+            st->val = vec.GetValue(best_r);
+          }
+        }
+        return Status::Ok();
+      }
+
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        const uint32_t phys = sel[r];
+        if (!all_valid && !fmt.IsValid(phys)) {
+          continue;
+        }
+        auto* st =
+            reinterpret_cast<MinMaxState*>(group_states[i] + state_offset);
+        const Int128 v = data[phys];
+        if (!st->val.has_value() ||
+            is_better(cmp_ordered(v, st->val->GetNumeric()))) {
+          st->val = vec.GetValue(r);
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::INTERVAL:
+      return minmax_primitive.template operator()<PgInterval>(
+          ComparePgInterval, [](const Value& v) { return v.GetInterval(); },
+          [](const PgInterval& x) { return Value::MakeInterval(x); });
+
+    case TypeId::UUID:
+      return minmax_primitive.template operator()<PgUuid>(
+          ComparePgUuid, [](const Value& v) { return v.GetUuid(); },
+          [](const PgUuid& x) { return Value::MakeUuid(x); });
+
+    case TypeId::TEXT:
+      return minmax_primitive.template operator()<std::string_view>(
+          CompareUnsignedBytesSafe,
+          [](const Value& v) -> std::string_view { return v.GetText(); },
+          [](std::string_view sv) { return Value::MakeText(std::string(sv)); });
+
+    case TypeId::BYTEA:
+      return minmax_primitive.template operator()<std::string_view>(
+          CompareUnsignedBytesSafe,
+          [](const Value& v) -> std::string_view { return v.GetBytea(); },
+          [](std::string_view sv) {
+            return Value::MakeBytea(std::string(sv));
+          });
+
+    case TypeId::JSONB:
+      return minmax_primitive.template operator()<std::string_view>(
+          jsonb::CompareJsonbText,
+          [](const Value& v) -> std::string_view { return v.GetJsonb(); },
+          [](std::string_view sv) {
+            return Value::MakeJsonb(std::string(sv));
+          });
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      // Composite `GetValue` takes the *logical* row index `r` (not `phys`) so
+      // `DICTIONARY` selections apply once.
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+        if (!all_valid && !fmt.IsValid(sel[r])) {
+          continue;
+        }
+        auto* st = reinterpret_cast<MinMaxState*>(
+            ((group_states != nullptr) ? group_states[i] : single_state) +
+            state_offset);
+        Value v = vec.GetValue(r);
+        if (!st->val.has_value() ||
+            is_better(CompareNonNullPgValues(v, *st->val))) {
+          st->val = std::move(v);
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Ok();
+  }
+  return Status::Ok();
+}
+
+template <bool IsMin>
+Status CombineMinMaxBatch(const AggregateExecSpec& /*spec*/,
+                          const uint8_t* const* src_group_states,
+                          uint8_t* const* dst_group_states, size_t count,
+                          size_t state_offset) {
+  for (size_t i = 0; i < count; ++i) {
+    const auto* src = reinterpret_cast<const MinMaxState*>(
+        src_group_states[i] + state_offset);
+    if (!src->val.has_value()) {
+      continue;
+    }
+    auto* dst =
+        reinterpret_cast<MinMaxState*>(dst_group_states[i] + state_offset);
+    if (!dst->val.has_value()) {
+      dst->val = src->val;
+      continue;
+    }
+    const int cmp = CompareNonNullPgValues(*src->val, *dst->val);
+    if ((IsMin && cmp < 0) || (!IsMin && cmp > 0)) {
+      dst->val = src->val;
+    }
+  }
   return Status::Ok();
 }
 
@@ -1472,6 +2467,102 @@ Status DeserializeBoolAggState(const AggregateExecSpec& /*spec*/,
   }
   st->has_value = (flags & 1u) != 0;
   st->acc = (flags & 2u) != 0;
+  return Status::Ok();
+}
+
+template <bool IsAnd>
+Status UpdateBoolAggBatch(const AggregateExecSpec& /*spec*/,
+                          const std::vector<const Vector*>& arg_vecs,
+                          size_t input_row_count, const uint32_t* row_indices,
+                          size_t count, uint8_t* const* group_states,
+                          uint8_t* single_state, size_t state_offset) {
+  if (count == 0) {
+    return Status::Ok();
+  }
+  if (arg_vecs.empty() || arg_vecs[0] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "BOOL_AND/BOOL_OR aggregate missing argument vector");
+  }
+
+  const Vector& vec = *arg_vecs[0];
+  if (IsAllNullArgVector(vec)) {
+    return Status::Ok();
+  }
+
+  UnifiedVectorFormat fmt;
+  vec.ToUnifiedFormat(input_row_count, &fmt);
+  const uint32_t* sel = fmt.sel;
+  const bool all_valid = fmt.all_valid;
+  const auto* data = fmt.GetData<uint8_t>();
+
+  if (group_states == nullptr) {
+    auto* st = reinterpret_cast<BoolAggState*>(single_state + state_offset);
+    // Only short-circuit upfront when the absorbing value (`false` for AND,
+    // `true` for OR) has ALREADY been observed on a valid row!
+    if (st->has_value && st->acc == !IsAnd) {
+      return Status::Ok();
+    }
+
+    bool has_val = st->has_value;
+    bool acc = has_val ? st->acc : IsAnd;
+
+    for (size_t i = 0; i < count; ++i) {
+      const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+      const uint32_t phys = sel[r];
+      if (!all_valid && !fmt.IsValid(phys)) {
+        continue;
+      }
+      const bool v = (data[phys] != 0);
+      has_val = true;
+      if (v == !IsAnd) {
+        acc = !IsAnd;
+        break;
+      }
+    }
+
+    st->has_value = has_val;
+    st->acc = acc;
+    return Status::Ok();
+  }
+
+  for (size_t i = 0; i < count; ++i) {
+    const size_t r = (row_indices != nullptr) ? row_indices[i] : i;
+    const uint32_t phys = sel[r];
+    if (!all_valid && !fmt.IsValid(phys)) {
+      continue;
+    }
+    auto* st =
+        reinterpret_cast<BoolAggState*>(group_states[i] + state_offset);
+    const bool v = (data[phys] != 0);
+    if (!st->has_value) {
+      st->acc = v;
+      st->has_value = true;
+    } else {
+      st->acc = IsAnd ? (st->acc && v) : (st->acc || v);
+    }
+  }
+  return Status::Ok();
+}
+
+template <bool IsAnd>
+Status CombineBoolAggBatch(const AggregateExecSpec& /*spec*/,
+                           const uint8_t* const* src_group_states,
+                           uint8_t* const* dst_group_states, size_t count,
+                           size_t state_offset) {
+  for (size_t i = 0; i < count; ++i) {
+    const auto* src = reinterpret_cast<const BoolAggState*>(
+        src_group_states[i] + state_offset);
+    if (!src->has_value) {
+      continue;
+    }
+    auto* dst =
+        reinterpret_cast<BoolAggState*>(dst_group_states[i] + state_offset);
+    if (!dst->has_value) {
+      *dst = *src;
+    } else {
+      dst->acc = IsAnd ? (dst->acc && src->acc) : (dst->acc || src->acc);
+    }
+  }
   return Status::Ok();
 }
 
@@ -1844,6 +2935,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeCountState,
       .deserialize = &DeserializeCountState,
+      .update_batch = &UpdateCountBatch,
+      .combine_batch = &CombineCountBatch,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1863,6 +2956,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeSumState,
       .deserialize = &DeserializeSumState,
+      .update_batch = &UpdateSumBatch,
+      .combine_batch = &CombineSumBatch,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1882,6 +2977,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeAvgState,
       .deserialize = &DeserializeAvgState,
+      .update_batch = &UpdateAvgBatch,
+      .combine_batch = &CombineAvgBatch,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1901,6 +2998,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = &DestroyMinMaxState,
       .serialize = &SerializeMinMaxState,
       .deserialize = &DeserializeMinMaxState,
+      .update_batch = &UpdateMinMaxBatch</*IsMin=*/true>,
+      .combine_batch = &CombineMinMaxBatch</*IsMin=*/true>,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1920,6 +3019,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = &DestroyMinMaxState,
       .serialize = &SerializeMinMaxState,
       .deserialize = &DeserializeMinMaxState,
+      .update_batch = &UpdateMinMaxBatch</*IsMin=*/false>,
+      .combine_batch = &CombineMinMaxBatch</*IsMin=*/false>,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1959,6 +3060,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeBoolAggState,
       .deserialize = &DeserializeBoolAggState,
+      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/true>,
+      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/true>,
   });
 
   registry.RegisterAggregate(AggregateFunction{
@@ -1978,6 +3081,8 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = nullptr,
       .serialize = &SerializeBoolAggState,
       .deserialize = &DeserializeBoolAggState,
+      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/false>,
+      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/false>,
   });
 
   registry.RegisterAggregate(AggregateFunction{

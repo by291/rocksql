@@ -89,12 +89,40 @@ using AggStateUpdateFn = Status (*)(const AggregateExecSpec& spec,
                                     const std::vector<const Vector*>& arg_vecs,
                                     size_t row_idx, uint8_t* state);
 
+// Vectorized batch counterpart of `AggStateUpdateFn`: updates `count` logical
+// rows into aggregate state slot(s) at byte offset `state_offset`:
+//   - Grouped scatter mode (`group_states != nullptr`): entry `i in [0..count)`
+//     updates `group_states[i] + state_offset`.
+//   - Single-target mode (`group_states == nullptr`, `single_state != nullptr`):
+//     all `count` rows update `single_state + state_offset` (enabling
+//     register-accumulated tight loops in ungrouped `HashAgg` and
+//     `PhysicalStreamAgg` contiguous group runs).
+//
+// `input_row_count` is the logical cardinality of `arg_vecs` so
+// `Vector::ToUnifiedFormat(input_row_count, &fmt)` safely covers any sparse
+// index in `row_indices[0..count)`. When `row_indices == nullptr`, logical row
+// indices are contiguous `[0 .. count)`. When `count == 0`, returns `Ok()`
+// immediately without touching any pointer. May be `nullptr` for scalar
+// fallback.
+using AggStateUpdateBatchFn = Status (*)(
+    const AggregateExecSpec& spec, const std::vector<const Vector*>& arg_vecs,
+    size_t input_row_count, const uint32_t* row_indices, size_t count,
+    uint8_t* const* group_states, uint8_t* single_state, size_t state_offset);
+
 // Merges a partial source aggregate state `src_state` into `dst_state`
 // (supporting future parallel / partitioned aggregation and verified by unit
 // tests for every built-in aggregate).
 using AggStateCombineFn = Status (*)(const AggregateExecSpec& spec,
                                      const uint8_t* src_state,
                                      uint8_t* dst_state);
+
+// Vectorized batch counterpart of `AggStateCombineFn`: merges `count` partial
+// aggregate states from `src_group_states[i] + state_offset` into
+// `dst_group_states[i] + state_offset`. When `count == 0`, returns `Ok()`
+// immediately. May be `nullptr` for scalar fallback.
+using AggStateCombineBatchFn = Status (*)(
+    const AggregateExecSpec& spec, const uint8_t* const* src_group_states,
+    uint8_t* const* dst_group_states, size_t count, size_t state_offset);
 
 // Extracts the final SQL `Value` from `state` without mutating it (empty-group
 // state yields `0` for `COUNT` and `Value::Null(spec.return_type)` for all
@@ -172,6 +200,12 @@ struct AggregateFunction {
   // Optional dynamic heap-byte estimator for `MemoryTracker` accounting and
   // hot-group partial spill flushing in `HashAgg`.
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
+
+  // Optional vectorized batch update & combine callbacks (Phase 5.3b). When
+  // `nullptr`, `HashAgg` and `PhysicalStreamAgg` automatically fall back to
+  // per-row `update` / `combine`.
+  AggStateUpdateBatchFn update_batch = nullptr;
+  AggStateCombineBatchFn combine_batch = nullptr;
 };
 
 }  // namespace rocksql
