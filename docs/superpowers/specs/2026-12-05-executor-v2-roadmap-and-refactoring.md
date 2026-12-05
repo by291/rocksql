@@ -25,9 +25,9 @@ The core execution data structures (`DataChunk`, `RowLayout`, `TupleDataCollecti
 ## 2. Master Capability Checklist
 
 ### 1. Memory Safety, Spill Efficiency & Storage-Execution Synergy
-- [ ] Streaming in-memory `LEFT`/`FULL` `HashJoin` via `HashJoinProbeOp` + `Drain()` (eliminating unbounded `probe_output_chunks` OOM hazard and extra breaker stage)
-- [ ] Transparent 64 KiB block-level LZ4 compression in `SequentialSpillFile` (with GUC toggle & compression ratio telemetry)
-- [ ] Lock-free stage-local telemetry accumulators on sequential `Pipeline` path (eliminating per-batch `PipelineTelemetryTable::mu` contention)
+- [x] Streaming in-memory `LEFT`/`FULL` `HashJoin` via `HashJoinProbeOp` + `Drain()` (eliminating unbounded `probe_output_chunks` OOM hazard and extra breaker stage)
+- [x] Transparent 64 KiB block-level LZ4 compression in `SequentialSpillFile` (with GUC toggle & compression ratio telemetry)
+- [x] Lock-free stage-local telemetry accumulators on sequential `Pipeline` path (eliminating per-batch `PipelineTelemetryTable::mu` contention)
 - [ ] MVCC/RYOW/SSI-safe `Transaction::MultiGet` backed by RocksDB batched `MultiGet`
 - [ ] Batched `MultiGet` table lookup in `PhysicalIndexScan` (PK `IN (...)` point lists & non-covering secondary index range scans)
 - [ ] Chunk-level Batched Key Access (`BKA`) in `IndexNestedLoopProbeOp` (batching outer keys across a chunk before probing RocksDB)
@@ -150,7 +150,7 @@ flowchart TD
 
 | Phase | Milestone | Bottleneck | Status | Spec / Plan | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **5.1a** | Streaming `LEFT`/`FULL` HashJoin (`Drain()`), Spill LZ4 Compression & Lock-Free Telemetry | E5-a | `[ ]` Pending | — | Eliminates `probe_output_chunks` OOM blind spot, adds LZ4 spill framing & lock-free local telemetry |
+| **5.1a** | Streaming `LEFT`/`FULL` HashJoin (`Drain()`), Spill LZ4 Compression & Lock-Free Telemetry | E5-a | `[x]` Done | [Spec](2026-12-05-p5-1a-streaming-outer-hj-spill-lz4-telemetry-design.md) / [Plan](../plans/2026-12-05-p5-1a-streaming-outer-hj-spill-lz4-telemetry.md) | Eliminated `probe_output_chunks` OOM blind spot via unified `HashJoinProbeOp::Drain()` + atomic `build_matched`, added 64 KiB framed LZ4 spill compression + `enable_spill_compression` GUC + `raw=` telemetry, and lock-free `AddStatsBatch` local telemetry |
 | **5.1b** | MVCC `MultiGet`, Batched Index Lookup (`BKA-INLJ`) & Scan Late Materialization | E4 | `[ ]` Pending | — | RocksDB batched `MultiGet`, two-stage scan decoding & PK-prefix RF range tightening |
 | **5.2a** | `UnifiedVectorFormat`, Stateful `ExpressionExecutor`/`ExpressionState` & Pattern Caching | E1-a | `[ ]` Pending | — | Zero steady-state per-chunk expression allocations + layout unpack hoisting |
 | **5.2b** | SIMD-Friendly Templated Vector Kernels, Vectorized `CAST` & Fused `Select` | E1-b | `[ ]` Pending | — | Auto-vectorizable tight loops, unboxed casts & fused comparison-to-selection |
