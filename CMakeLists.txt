@@ -87,7 +87,9 @@ add_library(rocksql_core STATIC
   src/optimizer/column_pruning.cpp
   src/optimizer/cost_model.cpp
   src/optimizer/logical_properties.cpp
-  src/optimizer/selectivity_estimator.cpp
+  src/optimizer/selectivity_scalar.cpp
+  src/optimizer/selectivity_extended.cpp
+  src/optimizer/selectivity_join_index.cpp
   src/optimizer/psp_dispatcher.cpp
   src/optimizer/physical_properties.cpp
   src/optimizer/physical_optimizer.cpp
