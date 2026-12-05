@@ -200,7 +200,40 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override;
 
+  // Spill-page & memory observability accessors used by tests and diagnostics.
+  [[nodiscard]] size_t last_spilled_page_count() const noexcept {
+    return last_spilled_page_count_;
+  }
+  [[nodiscard]] uint32_t last_spilled_max_page_rows() const noexcept {
+    return last_spilled_max_page_rows_;
+  }
+  [[nodiscard]] uint64_t peak_memory_bytes() const noexcept {
+    return tracker_.peak_bytes();
+  }
+
  private:
+  // Frame-aligned spilled page descriptor recording the partition row range,
+  // `SequentialSpillFile` byte offsets for O(1) `NewRangeReader()`, peer-group
+  // boundaries, and single-column non-NULL `RANGE` fence metadata.
+  struct WindowPageMeta {
+    uint64_t start_row = 0;      // inclusive global partition row index
+    uint32_t row_count = 0;      // rows in this page (`1 .. 1024`)
+    uint64_t start_offset = 0;   // frame-aligned start offset in spill file
+    uint64_t end_offset = 0;     // frame-aligned end offset in spill file
+    uint64_t first_peer_group = 0;
+    uint64_t last_peer_group = 0;
+
+    // Non-NULL row span & boundary values for single-column `RANGE` binary
+    // search (valid iff `non_null_end > non_null_begin`).
+    uint64_t non_null_begin = 0;
+    uint64_t non_null_end = 0;
+    Value first_non_null_range_val;
+    Value last_non_null_range_val;
+  };
+
+  class WindowPageCache;
+  class PinnedPageGuard;
+
   struct StreamingAggSlot {
     AggregateExecSpec spec;
     std::vector<uint8_t> buf;
@@ -219,6 +252,7 @@ class PhysicalWindowOperator final : public PhysicalOperator {
     void Destroy() noexcept;
   };
 
+  [[nodiscard]] Status FlushActiveSpillPage();
   [[nodiscard]] Status SpillActivePartition();
   [[nodiscard]] Status PreparePartitionForEmit();
   [[nodiscard]] Status EvaluateInMemoryPartition();
@@ -269,9 +303,20 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   bool active_spilled_ = false;
   uint64_t active_row_count_ = 0;
   uint64_t spill_seq_ = 0;
+  std::string spill_prefix_;
   RowLayout::RowBuffer active_part_key_;
   std::unique_ptr<TupleDataCollection> active_tuples_;
   SequentialSpillFile active_spill_file_;
+
+  // Active spilled partition page-cutting state (`min = 1` row, bounded by
+  // BOTH `active_max_page_rows_` and `active_target_page_bytes_`).
+  uint64_t active_target_page_bytes_ = 0;
+  uint32_t active_max_page_rows_ = static_cast<uint32_t>(kStandardVectorSize);
+  uint64_t active_page_start_row_ = 0;
+  uint32_t active_page_rows_ = 0;
+  uint64_t active_page_bytes_ = 0;
+  uint64_t active_page_start_offset_ = 0;
+  std::vector<WindowPageMeta> active_pages_;
 
   bool emitting_partition_ = false;
   bool emit_is_spilled_stream_ = false;
@@ -280,9 +325,15 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   std::unique_ptr<TupleDataCollection> emit_tuples_;
   std::unique_ptr<TupleDataCollection> emit_win_tuples_;
 
-  // `emit_spill_file_` declared BEFORE `emit_spill_reader_`.
+  // `emit_spill_file_` declared STRICTLY BEFORE `emit_spill_reader_` and
+  // `paged_cache_` so readers and cached pages release tracked bytes and stop
+  // referencing `emit_spill_file_` before the file unlinks.
   SequentialSpillFile emit_spill_file_;
   std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+  std::vector<WindowPageMeta> emit_pages_;
+  std::unique_ptr<WindowPageCache> paged_cache_;
+  size_t last_spilled_page_count_ = 0;
+  uint32_t last_spilled_max_page_rows_ = 0;
   std::vector<Value> stream_whole_part_values_;
   std::vector<StreamingAggSlot> stream_running_aggs_;
   std::vector<Value> stream_first_values_;

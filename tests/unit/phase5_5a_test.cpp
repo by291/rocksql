@@ -12,6 +12,8 @@
 //   - Task 3: Zero-copy chunk-backed `QueryResult`, PG Wire encoding parity,
 //             and memory-tracked suspended materialized `Portal`s with EOF
 //             cleanup.
+//   - Task 4: `MinMaxState::dynamic_bytes`, byte-and-row-bounded Window paged
+//             spill slicing (`min = 1` row), and LRU `WindowPageCache`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -27,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -34,7 +37,9 @@
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/window_setop_operators.hpp"
 #include "execution/tuple_utils.hpp"
+#include "function/function_registry.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/pg_wire.hpp"
@@ -644,6 +649,173 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
     ASSERT_TRUE(sess->ClosePortal("p1").ok());
     ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
     EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Task 4: MinMaxState::dynamic_bytes & Byte-Bounded Window Paged Spill Slicing
+// -----------------------------------------------------------------------------
+
+TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
+  // 1. Verify `MIN` / `MAX` aggregate functions expose `.dynamic_bytes`,
+  //    reporting >= 10 KiB for a 10 KiB TEXT payload and 0 for fixed-width INT4.
+  for (const char* name : {"min", "max"}) {
+    const AggregateFunction* fn =
+        FunctionRegistry::Instance().LookupAggregate(name);
+    ASSERT_NE(fn, nullptr);
+    ASSERT_NE(fn->dynamic_bytes, nullptr) << "missing dynamic_bytes on " << name;
+
+    // Wide TEXT value -> dynamic_bytes reflects heap string size.
+    {
+      AggregateExecSpec spec;
+      spec.func = fn;
+      spec.arg_types = {LogicalType{TypeId::TEXT}};
+      spec.return_type = LogicalType{TypeId::TEXT};
+
+      alignas(16) std::vector<uint8_t> state(fn->state_size, 0);
+      fn->init(spec, state.data());
+
+      Vector txt_vec(LogicalType{TypeId::TEXT}, 1);
+      const std::string wide_str(10240, 'm');
+      txt_vec.SetText(0, wide_str);
+      std::vector<const Vector*> arg_vecs = {&txt_vec};
+
+      ASSERT_TRUE(fn->update(spec, arg_vecs, 0, state.data()).ok());
+      EXPECT_GE(fn->dynamic_bytes(spec, state.data()), 10240u);
+
+      if (fn->destroy != nullptr) {
+        fn->destroy(spec, state.data());
+      }
+    }
+
+    // Fixed-width INT4 -> dynamic_bytes == 0.
+    {
+      AggregateExecSpec spec;
+      spec.func = fn;
+      spec.arg_types = {LogicalType{TypeId::INT4}};
+      spec.return_type = LogicalType{TypeId::INT4};
+
+      alignas(16) std::vector<uint8_t> state(fn->state_size, 0);
+      fn->init(spec, state.data());
+
+      Vector int_vec(LogicalType{TypeId::INT4}, 1);
+      int_vec.SetInt4(0, 42);
+      std::vector<const Vector*> arg_vecs = {&int_vec};
+
+      ASSERT_TRUE(fn->update(spec, arg_vecs, 0, state.data()).ok());
+      EXPECT_EQ(fn->dynamic_bytes(spec, state.data()), 0u);
+
+      if (fn->destroy != nullptr) {
+        fn->destroy(spec, state.data());
+      }
+    }
+  }
+
+  // 2. Verify `PhysicalWindowOperator` spilling a partition with wide 16 KiB
+  //    TEXT rows under `work_mem = 64 KiB` cuts byte-bounded pages (`min = 1`
+  //    row, NO 64-row minimum blowup!), emits exact rows, leaves 0 `.spill`
+  //    files, and returns `MemoryManager::CurrentBytes() == 0`.
+  {
+    const auto unique_tag =
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path spill_dir =
+        std::filesystem::temp_directory_path() /
+        ("rocksql_p55a_win_slice_" + unique_tag);
+    std::filesystem::create_directories(spill_dir);
+
+    struct DirCleanup {
+      std::filesystem::path p;
+      ~DirCleanup() {
+        std::error_code ec;
+        std::filesystem::remove_all(p, ec);
+      }
+    } cleanup{spill_dir};
+
+    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
+    ctx.spill_dir = spill_dir.string();
+
+    const std::vector<LogicalType> child_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+    };
+    const std::vector<LogicalType> out_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+        LogicalType{TypeId::INT8},
+    };
+
+    // Single ROW_NUMBER() OVER (ORDER BY id) window over 30 wide 16 KiB rows
+    // (~480 KiB total > 64 KiB work_mem -> guaranteed spill with 1-row pages!).
+    std::vector<BoundOrderByItem> order_by;
+    order_by.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(
+            0u, LogicalType{TypeId::INT4}, "id"),
+        /*is_desc=*/false, /*nulls_first=*/false});
+
+    auto win_expr = std::make_unique<BoundWindowExpr>(
+        WindowFuncKind::ROW_NUMBER, nullptr, LogicalType{TypeId::INT8},
+        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/false, nullptr,
+        std::vector<std::unique_ptr<BoundExpr>>{},
+        std::vector<BoundOrderByItem>{}, BoundWindowFrame{});
+
+    std::vector<std::unique_ptr<BoundWindowExpr>> wins;
+    wins.push_back(std::move(win_expr));
+
+    PhysicalWindowOperator op(
+        /*partition_by=*/{}, std::move(order_by), std::move(wins), child_types,
+        out_types, &ctx);
+
+    const std::string wide_payload(16384, 'W');
+    DataChunk in;
+    in.Initialize(child_types, 30);
+    for (size_t i = 0; i < 30; ++i) {
+      in.data(0).SetInt4(i, static_cast<int32_t>(i + 1));
+      in.data(1).SetText(i, wide_payload);
+    }
+    in.SetCardinality(30);
+
+    DataChunk out;
+    out.Initialize(out_types, kStandardVectorSize);
+
+    auto exec_res = op.Execute(in, &out);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+    EXPECT_EQ(exec_res.value(), OperatorResult::NEED_MORE_INPUT);
+
+    size_t total_out_rows = 0;
+    for (;;) {
+      auto drain_res = op.Drain(&out);
+      ASSERT_TRUE(drain_res.ok()) << drain_res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        EXPECT_EQ(out.data(0).GetInt4(r),
+                  static_cast<int32_t>(total_out_rows + 1));
+        EXPECT_EQ(out.data(2).GetInt8(r),
+                  static_cast<int64_t>(total_out_rows + 1));
+        ++total_out_rows;
+      }
+      if (drain_res.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+    EXPECT_EQ(total_out_rows, 30u);
+
+    // Each 16 KiB row exceeds `target_page_bytes (8 KiB)`, so byte-bounded
+    // slicing MUST produce 30 single-row pages (max_page_rows == 1, NOT 64!).
+    EXPECT_EQ(op.last_spilled_page_count(), 30u);
+    EXPECT_EQ(op.last_spilled_max_page_rows(), 1u);
+
+    op.Close();
+    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+
+    // Zero orphaned `.spill` files in `spill_dir`.
+    size_t leftover_files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+      (void)entry;
+      ++leftover_files;
+    }
+    EXPECT_EQ(leftover_files, 0u);
   }
 }
 

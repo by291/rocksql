@@ -58,6 +58,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +73,7 @@
 #include "common/value.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
 
 namespace rocksql {
@@ -79,6 +81,12 @@ namespace {
 
 constexpr size_t kCancelCheckStride = 1024;
 constexpr int64_t kUsecsPerDay = 86400LL * 1'000'000LL;
+constexpr uint64_t kMinWindowPageTargetBytes = 8ULL * 1024ULL;
+
+// Process-wide monotonic worker sequence counter so parallel workers created
+// via `PhysicalWindowOperator::CloneForWorker()` never collide on spill
+// filenames inside a shared `spill_dir_`.
+std::atomic<uint64_t> g_window_operator_seq{0};
 
 // Helper extracting the `LogicalType` list from a vector of `BoundExpr`s.
 std::vector<LogicalType> ExtractExprTypes(
@@ -1700,6 +1708,244 @@ void PhysicalWindowOperator::StreamingAggSlot::Destroy() noexcept {
 }
 
 // =============================================================================
+// PhysicalWindowOperator::WindowPageCache & PinnedPageGuard
+// =============================================================================
+//
+// Single-representation (`DataChunk` only — zero dual `TupleDataCollection`)
+// bounded LRU cache over frame-aligned pages inside `emit_spill_file_`.
+//
+// Invariants:
+//   - Every resident page's memory (`EstimateChunkMemoryBytes(chunk)`) is
+//     reserved in `tracker_` on load and released immediately on eviction or
+//     `Clear()` / destruction.
+//   - Callers MUST pin pages strictly through `PinnedPageGuard` and NEVER hold
+//     more than 2 pages pinned simultaneously (output page + boundary/frame
+//     page), guaranteeing forward progress even under tight `work_mem`.
+// =============================================================================
+
+struct CachedWindowPage {
+  uint32_t page_idx = 0;
+  uint64_t start_row = 0;
+  uint32_t row_count = 0;
+  uint64_t lru_tick = 0;
+  uint32_t pin_count = 0;
+  uint64_t tracked_bytes = 0;
+  DataChunk chunk;
+};
+
+class PhysicalWindowOperator::PinnedPageGuard {
+ public:
+  PinnedPageGuard() = default;
+  PinnedPageGuard(WindowPageCache* cache, CachedWindowPage* page) noexcept
+      : cache_(cache), page_(page) {}
+
+  ~PinnedPageGuard() noexcept { Reset(); }
+
+  PinnedPageGuard(const PinnedPageGuard&) = delete;
+  PinnedPageGuard& operator=(const PinnedPageGuard&) = delete;
+
+  PinnedPageGuard(PinnedPageGuard&& other) noexcept
+      : cache_(other.cache_), page_(other.page_) {
+    other.cache_ = nullptr;
+    other.page_ = nullptr;
+  }
+
+  PinnedPageGuard& operator=(PinnedPageGuard&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      cache_ = other.cache_;
+      page_ = other.page_;
+      other.cache_ = nullptr;
+      other.page_ = nullptr;
+    }
+    return *this;
+  }
+
+  void Reset() noexcept;
+
+  [[nodiscard]] CachedWindowPage* get() const noexcept { return page_; }
+  [[nodiscard]] CachedWindowPage* operator->() const noexcept { return page_; }
+  [[nodiscard]] explicit operator bool() const noexcept {
+    return page_ != nullptr;
+  }
+
+ private:
+  WindowPageCache* cache_ = nullptr;
+  CachedWindowPage* page_ = nullptr;
+};
+
+class PhysicalWindowOperator::WindowPageCache {
+ public:
+  WindowPageCache(SequentialSpillFile* spill_file,
+                  const std::vector<WindowPageMeta>* pages,
+                  const RowLayout* child_layout,
+                  const std::vector<LogicalType>* child_types,
+                  MemoryTracker* tracker, uint64_t budget_bytes) noexcept
+      : spill_file_(spill_file),
+        pages_(pages),
+        child_layout_(child_layout),
+        child_types_(child_types),
+        tracker_(tracker),
+        budget_bytes_(budget_bytes) {}
+
+  ~WindowPageCache() noexcept { Clear(); }
+
+  WindowPageCache(const WindowPageCache&) = delete;
+  WindowPageCache& operator=(const WindowPageCache&) = delete;
+
+  // Pins page `page_idx`, loading its frame-aligned byte range via
+  // `SequentialSpillFile::NewRangeReader` on cache miss and evicting unpinned
+  // LRU entries to stay within `budget_bytes_`.
+  [[nodiscard]] Result<PinnedPageGuard> PinPage(uint32_t page_idx) {
+    if (pages_ == nullptr || page_idx >= pages_->size() ||
+        spill_file_ == nullptr || child_layout_ == nullptr ||
+        child_types_ == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "WindowPageCache::PinPage: invalid page index");
+    }
+
+    // Fast path: cache hit.
+    if (auto it = cache_.find(page_idx); it != cache_.end()) {
+      CachedWindowPage& entry = *it->second;
+      ++entry.pin_count;
+      entry.lru_tick = ++lru_clock_;
+      return PinnedPageGuard(this, &entry);
+    }
+
+    const WindowPageMeta& meta = (*pages_)[page_idx];
+
+    // Pre-evict unpinned LRU pages before allocating the incoming chunk so
+    // transient memory never spikes unnecessarily.
+    const uint64_t approx_incoming =
+        (meta.end_offset > meta.start_offset)
+            ? (meta.end_offset - meta.start_offset)
+            : 0;
+    EvictToFit(approx_incoming);
+
+    auto entry = std::make_unique<CachedWindowPage>();
+    entry->page_idx = page_idx;
+    entry->start_row = meta.start_row;
+    entry->row_count = meta.row_count;
+    entry->chunk.Initialize(*child_types_, meta.row_count);
+
+    SequentialSpillFile::Reader reader =
+        spill_file_->NewRangeReader(meta.start_offset, meta.end_offset);
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+
+    const size_t col_count = child_layout_->column_count();
+    uint32_t loaded = 0;
+    while (reader.Valid() && loaded < meta.row_count) {
+      if (Status st = child_layout_->DeserializeRowToChunk(
+              reader.Payload(), 0, col_count, &entry->chunk, loaded);
+          !st.ok()) {
+        return st;
+      }
+      ++loaded;
+      reader.Next();
+    }
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+    if (loaded != meta.row_count) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "WindowPageCache::PinPage: page {} row count mismatch ({} vs {})",
+          page_idx, loaded, meta.row_count);
+    }
+
+    entry->chunk.SetCardinality(loaded);
+    entry->tracked_bytes = EstimateChunkMemoryBytes(entry->chunk);
+    entry->pin_count = 1;
+    entry->lru_tick = ++lru_clock_;
+
+    if (tracker_ != nullptr && entry->tracked_bytes > 0) {
+      tracker_->Reserve(entry->tracked_bytes);
+    }
+    cached_bytes_ += entry->tracked_bytes;
+
+    CachedWindowPage* raw_ptr = entry.get();
+    cache_.emplace(page_idx, std::move(entry));
+
+    // Post-load eviction trims any remaining unpinned pages if actual decoded
+    // bytes exceeded the compressed disk size estimate.
+    EvictToFit(/*incoming_bytes=*/0);
+    return PinnedPageGuard(this, raw_ptr);
+  }
+
+  void Unpin(CachedWindowPage* page) noexcept {
+    if (page == nullptr) {
+      return;
+    }
+    assert(page->pin_count > 0);
+    --page->pin_count;
+    if (cached_bytes_ > budget_bytes_) {
+      EvictToFit(/*incoming_bytes=*/0);
+    }
+  }
+
+  void Clear() noexcept {
+    if (tracker_ != nullptr && cached_bytes_ > 0) {
+      tracker_->Release(cached_bytes_);
+    }
+    cached_bytes_ = 0;
+    cache_.clear();
+  }
+
+  [[nodiscard]] uint64_t cached_bytes() const noexcept { return cached_bytes_; }
+  [[nodiscard]] size_t resident_page_count() const noexcept {
+    return cache_.size();
+  }
+
+ private:
+  void EvictToFit(uint64_t incoming_bytes) noexcept {
+    while (!cache_.empty() &&
+           cached_bytes_ + incoming_bytes > budget_bytes_) {
+      auto victim = cache_.end();
+      uint64_t oldest_tick = std::numeric_limits<uint64_t>::max();
+      for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+        if (it->second->pin_count == 0 && it->second->lru_tick < oldest_tick) {
+          oldest_tick = it->second->lru_tick;
+          victim = it;
+        }
+      }
+
+      // All resident pages are currently pinned (at most 2 pinned guards):
+      // stop evicting safely to guarantee forward progress.
+      if (victim == cache_.end()) {
+        break;
+      }
+
+      const uint64_t freed = victim->second->tracked_bytes;
+      if (tracker_ != nullptr && freed > 0) {
+        tracker_->Release(freed);
+      }
+      cached_bytes_ = (cached_bytes_ >= freed) ? (cached_bytes_ - freed) : 0;
+      cache_.erase(victim);
+    }
+  }
+
+  SequentialSpillFile* spill_file_ = nullptr;
+  const std::vector<WindowPageMeta>* pages_ = nullptr;
+  const RowLayout* child_layout_ = nullptr;
+  const std::vector<LogicalType>* child_types_ = nullptr;
+  MemoryTracker* tracker_ = nullptr;
+  uint64_t budget_bytes_ = 0;
+  uint64_t cached_bytes_ = 0;
+  uint64_t lru_clock_ = 0;
+  std::unordered_map<uint32_t, std::unique_ptr<CachedWindowPage>> cache_;
+};
+
+void PhysicalWindowOperator::PinnedPageGuard::Reset() noexcept {
+  if (cache_ != nullptr && page_ != nullptr) {
+    cache_->Unpin(page_);
+  }
+  cache_ = nullptr;
+  page_ = nullptr;
+}
+
+// =============================================================================
 // PhysicalWindowOperator
 // =============================================================================
 
@@ -1729,6 +1975,9 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       part_layout_(ExtractExprTypes(partition_by_)),
       order_layout_(ExtractOrderTypes(order_by_)),
       win_layout_(win_types_),
+      spill_prefix_(fmt::format(
+          "window_w{}",
+          g_window_operator_seq.fetch_add(1, std::memory_order_relaxed) + 1)),
       active_tuples_(
           std::make_unique<TupleDataCollection>(child_layout_, &tracker_)) {
   part_vecs_.reserve(partition_by_.size());
@@ -1790,7 +2039,14 @@ void PhysicalWindowOperator::ReportTelemetry() noexcept {
 }
 
 void PhysicalWindowOperator::ResetEmitState() noexcept {
-  // Always destroy reader strictly BEFORE unlinking `emit_spill_file_`.
+  // Always destroy cached pages and readers strictly BEFORE unlinking
+  // `emit_spill_file_` so tracked bytes release cleanly and no reader holds a
+  // stale fd.
+  if (paged_cache_ != nullptr) {
+    paged_cache_->Clear();
+    paged_cache_.reset();
+  }
+  emit_pages_.clear();
   emit_spill_reader_.reset();
   emit_spill_file_.Reset();
 
@@ -1828,6 +2084,11 @@ void PhysicalWindowOperator::Close() noexcept {
 
   ResetEmitState();
   active_spill_file_.Reset();
+  active_pages_.clear();
+  active_page_start_row_ = 0;
+  active_page_rows_ = 0;
+  active_page_bytes_ = 0;
+  active_page_start_offset_ = 0;
   if (active_tuples_ != nullptr) {
     active_tuples_->Reset();
     active_tuples_.reset();
@@ -1841,15 +2102,59 @@ void PhysicalWindowOperator::Close() noexcept {
   ReportTelemetry();
 }
 
+Status PhysicalWindowOperator::FlushActiveSpillPage() {
+  if (active_page_rows_ == 0) {
+    return Status::Ok();
+  }
+
+  // Flush the active `SequentialSpillFile` buffer so this page ends on an
+  // exact frame boundary readable independently via `NewRangeReader()`.
+  if (Status st = active_spill_file_.Flush(); !st.ok()) {
+    return st;
+  }
+
+  const uint64_t end_offset = active_spill_file_.CurrentWriteOffset();
+  WindowPageMeta meta;
+  meta.start_row = active_page_start_row_;
+  meta.row_count = active_page_rows_;
+  meta.start_offset = active_page_start_offset_;
+  meta.end_offset = end_offset;
+  active_pages_.push_back(std::move(meta));
+
+  active_page_start_row_ += active_page_rows_;
+  active_page_rows_ = 0;
+  active_page_bytes_ = 0;
+  active_page_start_offset_ = end_offset;
+  return Status::Ok();
+}
+
 Status PhysicalWindowOperator::SpillActivePartition() {
   if (active_spilled_) {
     return Status::Ok();
   }
 
+  // Derive byte-and-row page limits from the current cooperative effective
+  // `work_mem` budget (minimum 1 row per page, NO 64-row minimum floor so wide
+  // rows never blow past `target_page_bytes`).
+  const uint64_t eff_wm = (tracker_.EffectiveWorkMemBytes() > 0)
+                              ? tracker_.EffectiveWorkMemBytes()
+                              : MemoryManager::kMinArbitratedWorkMemBytes;
+  active_target_page_bytes_ =
+      std::max<uint64_t>(kMinWindowPageTargetBytes, eff_wm / 8u);
+  active_max_page_rows_ = static_cast<uint32_t>(kStandardVectorSize);
+  active_page_start_row_ = 0;
+  active_page_rows_ = 0;
+  active_page_bytes_ = 0;
+  active_page_start_offset_ = 0;
+  active_pages_.clear();
+
   active_spill_file_ = SequentialSpillFile(
-      spill_dir_, fmt::format("window_p{}", ++spill_seq_),
+      spill_dir_, fmt::format("{}_p{}", spill_prefix_, ++spill_seq_),
       SpillCompressionEnabled(exec_ctx_));
 
+  // Slice ALL accumulated resident rows into byte-and-row-bounded pages so
+  // Page 0 never exceeds `active_target_page_bytes_` even if `active_tuples_`
+  // grew large before `ShouldSpill()` fired.
   const uint64_t resident =
       (active_tuples_ != nullptr) ? active_tuples_->RowCount() : 0;
   for (uint64_t r = 0; r < resident; ++r) {
@@ -1866,6 +2171,15 @@ Status PhysicalWindowOperator::SpillActivePartition() {
     if (Status st = active_spill_file_.AppendRecord(spill_serialize_buf_);
         !st.ok()) {
       return st;
+    }
+
+    ++active_page_rows_;
+    active_page_bytes_ += static_cast<uint64_t>(spill_serialize_buf_.size());
+    if (active_page_rows_ >= active_max_page_rows_ ||
+        active_page_bytes_ >= active_target_page_bytes_) {
+      if (Status st = FlushActiveSpillPage(); !st.ok()) {
+        return st;
+      }
     }
   }
 
@@ -2322,16 +2636,36 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
     return EvaluateInMemoryPartition();
   }
 
-  // Finalize and record disk spill telemetry for the oversized partition.
-  if (Status st = active_spill_file_.Flush(); !st.ok()) {
+  // Flush any trailing partial spill page and record disk spill telemetry.
+  if (Status st = FlushActiveSpillPage(); !st.ok()) {
     active_spill_file_.Reset();
+    active_pages_.clear();
     return st;
   }
+  if (Status st = active_spill_file_.Flush(); !st.ok()) {
+    active_spill_file_.Reset();
+    active_pages_.clear();
+    return st;
+  }
+
+  last_spilled_page_count_ = active_pages_.size();
+  last_spilled_max_page_rows_ = 0;
+  for (const WindowPageMeta& pm : active_pages_) {
+    last_spilled_max_page_rows_ =
+        std::max(last_spilled_max_page_rows_, pm.row_count);
+  }
+
   tracker_.RecordSpill(active_spill_file_.TotalDiskBytes(), 1,
                        active_spill_file_.TotalUncompressedBytes());
   ReportTelemetry();
 
   emit_spill_file_ = std::move(active_spill_file_);
+  emit_pages_ = std::move(active_pages_);
+  active_pages_.clear();
+  active_page_start_row_ = 0;
+  active_page_rows_ = 0;
+  active_page_bytes_ = 0;
+  active_page_start_offset_ = 0;
   emit_total_rows_ = total;
 
   // Prefer 2-pass $O(1)$-RAM disk streaming whenever all windows in this group
@@ -2790,6 +3124,15 @@ Result<OperatorResult> PhysicalWindowOperator::Execute(const DataChunk& input,
         return st;
       }
       ++active_row_count_;
+      ++active_page_rows_;
+      active_page_bytes_ += static_cast<uint64_t>(spill_serialize_buf_.size());
+      if (active_page_rows_ >= active_max_page_rows_ ||
+          active_page_bytes_ >= active_target_page_bytes_) {
+        if (Status st = FlushActiveSpillPage(); !st.ok()) {
+          Close();
+          return st;
+        }
+      }
     }
   }
 

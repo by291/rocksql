@@ -1794,9 +1794,24 @@ Status CombineAvgBatch(const AggregateExecSpec& spec,
 // 4. MIN & MAX (All Ordered SQL Scalar Types, Non-Trivial State with Destroy)
 // -----------------------------------------------------------------------------
 
+// Forward declaration (defined in §7 below) used by `DynamicBytesMinMaxState`
+// so variable-length `TEXT`/`BYTEA`/`JSONB`/`ARRAY`/`STRUCT` values report
+// accurate heap bytes for `HashAgg` and out-of-core `Window` segment-tree
+// budgets.
+uint64_t EstimateValueHeapBytes(const Value& val) noexcept;
+
 struct MinMaxState {
   std::optional<Value> val;
 };
+
+uint64_t DynamicBytesMinMaxState(const AggregateExecSpec& /*spec*/,
+                                 const uint8_t* state) noexcept {
+  const auto* st = reinterpret_cast<const MinMaxState*>(state);
+  if (!st->val.has_value()) {
+    return 0;
+  }
+  return EstimateValueHeapBytes(*st->val);
+}
 
 Result<std::unique_ptr<BoundExpr>> BindMinMaxAgg(
     const AggregateFunction& self, const ast::FuncCallExpr& fc,
@@ -2960,6 +2975,7 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = &DestroyMinMaxState,
       .serialize = &SerializeMinMaxState,
       .deserialize = &DeserializeMinMaxState,
+      .dynamic_bytes = &DynamicBytesMinMaxState,
       .update_batch = &UpdateMinMaxBatch</*IsMin=*/true>,
       .combine_batch = &CombineMinMaxBatch</*IsMin=*/true>,
   });
@@ -2981,6 +2997,7 @@ void RegisterAggregateFunctions(FunctionRegistry& registry) {
       .destroy = &DestroyMinMaxState,
       .serialize = &SerializeMinMaxState,
       .deserialize = &DeserializeMinMaxState,
+      .dynamic_bytes = &DynamicBytesMinMaxState,
       .update_batch = &UpdateMinMaxBatch</*IsMin=*/false>,
       .combine_batch = &CombineMinMaxBatch</*IsMin=*/false>,
   });
