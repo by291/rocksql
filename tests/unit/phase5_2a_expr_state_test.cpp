@@ -24,10 +24,14 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/text_utils.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/vector.hpp"
 
 namespace rocksql {
@@ -368,6 +372,234 @@ TEST(Phase52aTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
             std::chrono::steady_clock::now() - t0)
             .count();
     EXPECT_LT(elapsed_ms, 50);
+  }
+}
+
+// =============================================================================
+// Task 3: Stateful `ExpressionExecutor` & `ExpressionState` Tree
+// =============================================================================
+
+TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPinning) {
+  // Input schema: (id INT4, flag BOOLEAN, name TEXT)
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::TEXT},
+  };
+
+  auto make_chunk = [&](const std::vector<std::tuple<std::optional<int32_t>,
+                                                     std::optional<bool>,
+                                                     std::optional<std::string>>>&
+                            rows) {
+    DataChunk chunk;
+    chunk.Initialize(schema, kStandardVectorSize);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (std::get<0>(rows[i]).has_value()) {
+        chunk.data(0).SetInt4(i, *std::get<0>(rows[i]));
+      } else {
+        chunk.data(0).SetNull(i);
+      }
+      if (std::get<1>(rows[i]).has_value()) {
+        chunk.data(1).SetBool(i, *std::get<1>(rows[i]));
+      } else {
+        chunk.data(1).SetNull(i);
+      }
+      if (std::get<2>(rows[i]).has_value()) {
+        chunk.data(2).SetText(i, *std::get<2>(rows[i]));
+      } else {
+        chunk.data(2).SetNull(i);
+      }
+    }
+    chunk.SetCardinality(rows.size());
+    return chunk;
+  };
+
+  // 1. Multi-chunk reuse across `BOOL` short-circuit (`id != 0 AND 100 / id > 5`),
+  //    `CASE` short-circuit (`CASE WHEN id = 0 THEN -1 ELSE 100 / id END`),
+  //    `COALESCE`, `CAST`, and `Select()`, verifying ZERO upstream buffer
+  //    pinning (`HasSharedBuffer() == false`) after every call!
+  {
+    // `id != 0 AND (100 / id) > 5`
+    std::vector<std::unique_ptr<BoundExpr>> and_args;
+    and_args.push_back(std::make_unique<BoundBinaryExpr>(
+        BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+    and_args.push_back(std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::DIV, LogicalType{TypeId::INT4},
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
+            std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4})),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))));
+    BoundBoolExpr and_pred(BoolOp::AND, std::move(and_args));
+
+    // `CASE WHEN id = 0 THEN -1 ELSE 100 / id END`
+    std::vector<BoundCaseWhen> whens;
+    whens.push_back(BoundCaseWhen{
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(-1)),
+    });
+    auto else_expr = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::DIV, LogicalType{TypeId::INT4},
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    BoundCaseExpr case_expr(LogicalType{TypeId::INT4}, std::move(whens),
+                            std::move(else_expr));
+
+    // Direct `COLUMN_REF` boolean predicate `WHERE flag` (tests `select_pred_vec`
+    // `ReleaseSharedRef()`).
+    BoundColumnRefExpr flag_ref(1u, LogicalType{TypeId::BOOLEAN});
+
+    ExpressionExecutor sel_exec(and_pred);
+    ExpressionExecutor case_exec(case_expr);
+    ExpressionExecutor flag_exec(flag_ref);
+
+    SelectionVector sel;
+    Vector case_out(LogicalType{TypeId::INT4}, kStandardVectorSize);
+
+    for (int iter = 0; iter < 3; ++iter) {
+      DataChunk chunk = make_chunk({
+          {0, true, "zero"},
+          {10, false, "ten"},
+          {std::nullopt, true, "null_id"},
+          {50, std::nullopt, "fifty"},
+      });
+
+      auto matched = sel_exec.Select(chunk, &sel);
+      ASSERT_TRUE(matched.ok()) << matched.status().message();
+      ASSERT_EQ(matched.value(), 1u);
+      EXPECT_EQ(sel.indices[0], 1u);  // id=10 -> 100/10=10 > 5; id=0 safe!
+      EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+      EXPECT_FALSE(chunk.data(1).HasSharedBuffer());
+      EXPECT_FALSE(chunk.data(2).HasSharedBuffer());
+
+      ASSERT_TRUE(case_exec.EvaluateExpression(chunk, &case_out).ok());
+      EXPECT_EQ(case_out.GetInt4(0), -1);
+      EXPECT_EQ(case_out.GetInt4(1), 10);
+      EXPECT_TRUE(case_out.IsNull(2));
+      EXPECT_EQ(case_out.GetInt4(3), 2);
+      EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+
+      auto flag_matched = flag_exec.Select(chunk, &sel);
+      ASSERT_TRUE(flag_matched.ok()) << flag_matched.status().message();
+      ASSERT_EQ(flag_matched.value(), 2u);
+      EXPECT_FALSE(chunk.data(1).HasSharedBuffer());
+    }
+  }
+
+  // 2. Pattern caching across constant & dynamic `$1` patterns + NULL-safe
+  //    lazy regex compilation (`NULL ~ '[bad'` -> NULL without error, followed
+  //    by non-NULL row -> `2201B`, followed by valid `$1` -> works cleanly!).
+  {
+    BoundBinaryExpr rx_param_expr(
+        BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::TEXT}),
+        std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::TEXT}));
+
+    BoundBinaryExpr like_param_expr(
+        BinaryOp::ILIKE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::TEXT}),
+        std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::TEXT}));
+
+    ExpressionExecutor rx_exec(rx_param_expr);
+    ExpressionExecutor like_exec(like_param_expr);
+
+    // 2a. All-NULL subject chunk with invalid `$1 = '['` MUST NOT error!
+    {
+      std::vector<Value> params{Value::MakeText("[")};
+      ExecContext ctx;
+      ctx.params = &params;
+      rx_exec.SetContext(&ctx);
+
+      DataChunk all_null = make_chunk({
+          {1, true, std::nullopt},
+          {2, false, std::nullopt},
+      });
+      Vector out(LogicalType{TypeId::BOOLEAN}, 4);
+      ASSERT_TRUE(rx_exec.EvaluateExpression(all_null, &out).ok());
+      EXPECT_TRUE(out.IsNull(0));
+      EXPECT_TRUE(out.IsNull(1));
+
+      // Non-NULL subject with invalid `$1 = '['` MUST return `2201B` without
+      // poisoning the executor cache.
+      DataChunk live = make_chunk({{1, true, "alpha"}});
+      Status err = rx_exec.EvaluateExpression(live, &out);
+      EXPECT_FALSE(err.ok());
+      EXPECT_EQ(err.sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+    }
+
+    // 2b. Rebind `$1` from `^alpha` to `beta$` on the SAME `ExpressionExecutor`
+    //     and verify cache updates seamlessly across executions!
+    {
+      DataChunk chunk = make_chunk({
+          {1, true, "alpha_one"},
+          {2, true, "two_beta"},
+          {3, true, std::nullopt},
+      });
+      Vector out(LogicalType{TypeId::BOOLEAN}, 4);
+
+      std::vector<Value> p1{Value::MakeText("^alpha")};
+      ExecContext ctx1;
+      ctx1.params = &p1;
+      rx_exec.SetContext(&ctx1);
+      ASSERT_TRUE(rx_exec.EvaluateExpression(chunk, &out).ok());
+      EXPECT_TRUE(out.GetBool(0));
+      EXPECT_FALSE(out.GetBool(1));
+      EXPECT_TRUE(out.IsNull(2));
+
+      std::vector<Value> p2{Value::MakeText("beta$")};
+      ExecContext ctx2;
+      ctx2.params = &p2;
+      rx_exec.SetContext(&ctx2);
+      ASSERT_TRUE(rx_exec.EvaluateExpression(chunk, &out).ok());
+      EXPECT_FALSE(out.GetBool(0));
+      EXPECT_TRUE(out.GetBool(1));
+      EXPECT_TRUE(out.IsNull(2));
+
+      // Same dynamic `$1` cache check for `ILIKE`.
+      std::vector<Value> lp1{Value::MakeText("%ALPHA%")};
+      ctx1.params = &lp1;
+      like_exec.SetContext(&ctx1);
+      ASSERT_TRUE(like_exec.EvaluateExpression(chunk, &out).ok());
+      EXPECT_TRUE(out.GetBool(0));
+      EXPECT_FALSE(out.GetBool(1));
+      EXPECT_TRUE(out.IsNull(2));
+
+      std::vector<Value> lp2{Value::MakeText("%BETA")};
+      ctx2.params = &lp2;
+      like_exec.SetContext(&ctx2);
+      ASSERT_TRUE(like_exec.EvaluateExpression(chunk, &out).ok());
+      EXPECT_FALSE(out.GetBool(0));
+      EXPECT_TRUE(out.GetBool(1));
+      EXPECT_TRUE(out.IsNull(2));
+    }
+  }
+
+  // 3. Precondition checks (`Select` requires 1 expr, `EvaluateExpression`
+  //    bounds-checks `expr_idx`, null child in `BoundExpr` returns error).
+  {
+    ExpressionExecutor empty_exec;
+    DataChunk chunk = make_chunk({{1, true, "a"}});
+    SelectionVector sel;
+    auto sel_res = empty_exec.Select(chunk, &sel);
+    EXPECT_FALSE(sel_res.ok());
+    EXPECT_EQ(sel_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    Vector out(LogicalType{TypeId::INT4}, 4);
+    Status oob = empty_exec.EvaluateExpression(0, chunk, &out);
+    EXPECT_FALSE(oob.ok());
+    EXPECT_EQ(oob.sql_state(), SqlState::INTERNAL_ERROR);
+
+    BoundUnaryExpr broken_unary(UnaryOp::MINUS, LogicalType{TypeId::INT4},
+                                nullptr);
+    ExpressionExecutor broken_exec(broken_unary);
+    Status bad_st = broken_exec.EvaluateExpression(chunk, &out);
+    EXPECT_FALSE(bad_st.ok());
+    EXPECT_EQ(bad_st.sql_state(), SqlState::INTERNAL_ERROR);
   }
 }
 

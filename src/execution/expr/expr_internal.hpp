@@ -231,8 +231,11 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 
 // Evaluates `EXISTS`, `IN_SUBQUERY`, `SCALAR`, and `ARRAY` subqueries using
 // statement-cached compiled plans and uncorrelated result caching when safe.
+// When `pre_eval_test_vec` is non-null, reuses the caller's stateful evaluation
+// of `sub.test_expr` instead of allocating and evaluating a transient `Vector`.
 [[nodiscard]] Status EvalSubquery(const BoundSubqueryExpr& sub,
                                   const DataChunk& chunk, Vector* out,
-                                  const ExecContext* ctx);
+                                  const ExecContext* ctx,
+                                  const Vector* pre_eval_test_vec = nullptr);
 
 }  // namespace rocksql::expr_detail

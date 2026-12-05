@@ -20,6 +20,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -1161,7 +1163,219 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
 }
 
 // -----------------------------------------------------------------------------
-// Per-Node Core Expression Evaluators
+// Persistent Per-Node Expression State (`ExpressionState`)
+// -----------------------------------------------------------------------------
+
+}  // namespace
+
+// Mutable per-worker evaluation state mirroring one `BoundExpr` node.
+// Pre-allocates reusable intermediate `Vector`s, control-flow `SelectionVector`
+// and `DataChunk` scratch, `UnifiedVectorFormat` unpack slots, and lazy 1-slot
+// `CompiledLikePattern` / Google `RE2` (`CompiledPosixRegex`) pattern caches.
+struct ExpressionState {
+  const BoundExpr* expr = nullptr;
+  std::vector<std::unique_ptr<ExpressionState>> children;
+  std::vector<Vector> child_vecs;
+  std::optional<Vector> const_scratch;
+
+  // Reusable layout-unification views (`<= 1024` rows allocate zero memory).
+  UnifiedVectorFormat left_fmt;
+  UnifiedVectorFormat right_fmt;
+
+  // Reusable control-flow scratch for `BOOL`, `CASE`, and `COALESCE`.
+  // Always cleared via RAII `DataChunk::Clear()` before returning so shallow
+  // column references never pin upstream `VectorBuffer`s across chunks.
+  SelectionVector active_sel;
+  SelectionVector match_sel;
+  std::vector<uint32_t> next_active;
+  std::vector<uint32_t> matched_orig;
+  DataChunk working_chunk;
+  DataChunk match_chunk;
+
+  // Reusable boolean predicate buffer owned by root states for `Select()`.
+  std::optional<Vector> select_pred_vec;
+
+  // Lazy NULL-safe 1-slot pattern caches for `LIKE`/`ILIKE` and POSIX regex.
+  bool has_like_cache = false;
+  bool like_cache_icase = false;
+  std::string like_cache_pat;
+  text_utils::CompiledLikePattern compiled_like;
+
+  bool has_regex_cache = false;
+  bool regex_cache_icase = false;
+  std::string regex_cache_pat;
+  text_utils::CompiledPosixRegex compiled_regex;
+};
+
+namespace {
+
+// Leaf expression kinds only write via `Vector::Reference()` or `SetConstant()`
+// and therefore need zero initial flat backing capacity on their `child_vecs`.
+[[nodiscard]] bool IsZeroAllocLeafExpr(const BoundExpr& expr) noexcept {
+  switch (expr.kind) {
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
+    case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] bool IsRegexBinaryOp(BinaryOp op) noexcept {
+  return op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
+         op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH;
+}
+
+// Builds an `ExpressionState` tree mirroring `expr` defensively (tolerating
+// malformed null child pointers so runtime evaluation reports `INTERNAL_ERROR`
+// cleanly without crashing in `AddExpression()`).
+std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
+  auto state = std::make_unique<ExpressionState>();
+  state->expr = &expr;
+
+  auto add_child = [&](const BoundExpr* child) {
+    if (child == nullptr) {
+      state->children.push_back(nullptr);
+      state->child_vecs.emplace_back(LogicalType{TypeId::INVALID}, 0);
+      return;
+    }
+    state->children.push_back(InitExpressionState(*child));
+    const size_t init_cap =
+        IsZeroAllocLeafExpr(*child) ? 0u : kStandardVectorSize;
+    state->child_vecs.emplace_back(child->return_type, init_cap);
+  };
+
+  switch (expr.kind) {
+    case BoundExprKind::UNARY: {
+      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
+      add_child(u.arg.get());
+      break;
+    }
+    case BoundExprKind::BINARY: {
+      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
+      add_child(b.left.get());
+      add_child(b.right.get());
+      break;
+    }
+    case BoundExprKind::BOOL: {
+      const auto& bl = static_cast<const BoundBoolExpr&>(expr);
+      state->children.reserve(bl.args.size());
+      state->child_vecs.reserve(bl.args.size());
+      for (const auto& arg : bl.args) {
+        add_child(arg.get());
+      }
+      break;
+    }
+    case BoundExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
+      add_child(nt.arg.get());
+      break;
+    }
+    case BoundExprKind::CAST: {
+      const auto& c = static_cast<const BoundCastExpr&>(expr);
+      add_child(c.arg.get());
+      break;
+    }
+    case BoundExprKind::CASE: {
+      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
+      const size_t n = cs.whens.size() * 2 + (cs.else_expr ? 1u : 0u);
+      state->children.reserve(n);
+      state->child_vecs.reserve(n);
+      for (const BoundCaseWhen& w : cs.whens) {
+        add_child(w.cond.get());
+        add_child(w.result.get());
+      }
+      if (cs.else_expr != nullptr) {
+        add_child(cs.else_expr.get());
+      }
+      break;
+    }
+    case BoundExprKind::COALESCE: {
+      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
+      state->children.reserve(co.args.size());
+      state->child_vecs.reserve(co.args.size());
+      for (const auto& arg : co.args) {
+        add_child(arg.get());
+      }
+      break;
+    }
+    case BoundExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
+      state->children.reserve(sf.args.size());
+      state->child_vecs.reserve(sf.args.size());
+      for (const auto& arg : sf.args) {
+        add_child(arg.get());
+      }
+      break;
+    }
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+      if (sub.test_expr != nullptr) {
+        add_child(sub.test_expr.get());
+      }
+      break;
+    }
+    case BoundExprKind::CONSTANT:
+    case BoundExprKind::PARAM:
+    case BoundExprKind::COLUMN_REF:
+    case BoundExprKind::OUTER_COLUMN_REF:
+    case BoundExprKind::AGGREGATE:
+    case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::WINDOW:
+      break;
+  }
+
+  return state;
+}
+
+// Ensures `state->const_scratch` is ready as a 1-row flat buffer of `type`.
+Vector& GetConstScratch(ExpressionState* state, LogicalType type) {
+  if (!state->const_scratch.has_value() ||
+      state->const_scratch->type() != type) {
+    state->const_scratch.emplace(type, 1);
+  } else {
+    state->const_scratch->Reset(1);
+  }
+  return *state->const_scratch;
+}
+
+// RAII guard releasing ONLY externally shared `VectorBuffer` references from
+// `state->child_vecs` on exit so `COLUMN_REF` / identity `CAST` children never
+// pin upstream `DataChunk` buffers across batches, while privately owned
+// computed buffers stay resident for zero-allocation reuse.
+struct ChildVecReleaseGuard {
+  std::vector<Vector>* vecs = nullptr;
+  ~ChildVecReleaseGuard() noexcept {
+    if (vecs == nullptr) {
+      return;
+    }
+    for (Vector& v : *vecs) {
+      v.ReleaseSharedRef();
+    }
+  }
+};
+
+// RAII guard clearing `working_chunk` and `match_chunk` on every return path
+// (including errors) so shallow column slices never pin upstream chunk buffers.
+struct WorkingChunkClearGuard {
+  ExpressionState* state = nullptr;
+  ~WorkingChunkClearGuard() noexcept {
+    if (state != nullptr) {
+      state->working_chunk.Clear();
+      state->match_chunk.Clear();
+    }
+  }
+};
+
+// Forward declaration for recursive stateful node dispatch.
+Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
+                    const DataChunk& chunk, Vector* out,
+                    const ExecContext* ctx);
+
+// -----------------------------------------------------------------------------
+// Per-Node Core Expression Evaluators (Stateful)
 // -----------------------------------------------------------------------------
 
 Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
@@ -1208,9 +1422,10 @@ Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
   return Status::Ok();
 }
 
-Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
-                 Vector* out, const ExecContext* ctx) {
-  if (unary.arg == nullptr) {
+Status EvalUnary(const BoundUnaryExpr& unary, ExpressionState* state,
+                 const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+  if (unary.arg == nullptr || state->children.empty() ||
+      state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundUnaryExpr missing operand");
   }
@@ -1221,14 +1436,16 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  Vector arg_vec(unary.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*unary.arg, chunk, &arg_vec, ctx);
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  Vector& arg_vec = state->child_vecs[0];
+  Status st = EvaluateNode(*unary.arg, state->children[0].get(), chunk,
+                           &arg_vec, ctx);
   if (!st.ok()) {
     return st;
   }
 
   if (arg_vec.vector_type() == VectorType::CONSTANT) {
-    Vector tmp(out->type(), 1);
+    Vector& tmp = GetConstScratch(state, out->type());
     st = EvalUnaryRow(unary.op, unary.return_type, arg_vec, 0, &tmp, 0);
     if (!st.ok()) {
       return st;
@@ -1247,9 +1464,148 @@ Status EvalUnary(const BoundUnaryExpr& unary, const DataChunk& chunk,
   return Status::Ok();
 }
 
-Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
-                  Vector* out, const ExecContext* ctx) {
-  if (bin.left == nullptr || bin.right == nullptr) {
+// Evaluates `LIKE` / `ILIKE` using `UnifiedVectorFormat` and `ExpressionState`'s
+// 1-slot `CompiledLikePattern` cache (lazily compiled on the first non-NULL
+// pair, zero recompilation for constant or repeated `$1` patterns).
+Status EvalTextLikeBinary(BinaryOp op, const Vector& left_vec,
+                          const Vector& right_vec, size_t count,
+                          ExpressionState* state, Vector* out) {
+  const bool icase = (op == BinaryOp::ILIKE);
+
+  auto ensure_like = [&](std::string_view pat) {
+    if (!state->has_like_cache || state->like_cache_icase != icase ||
+        state->like_cache_pat != pat) {
+      state->compiled_like = text_utils::CompiledLikePattern::Compile(pat, icase);
+      state->like_cache_pat.assign(pat.data(), pat.size());
+      state->like_cache_icase = icase;
+      state->has_like_cache = true;
+    }
+  };
+
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    if (left_vec.IsNull(0) || right_vec.IsNull(0)) {
+      out->SetConstant(Value::Null(TypeId::BOOLEAN));
+      return Status::Ok();
+    }
+    ensure_like(right_vec.GetText(0));
+    out->SetConstant(
+        Value::MakeBool(state->compiled_like.Match(left_vec.GetText(0))));
+    return Status::Ok();
+  }
+
+  if (right_vec.vector_type() == VectorType::CONSTANT && right_vec.IsNull(0)) {
+    out->SetConstant(Value::Null(TypeId::BOOLEAN));
+    return Status::Ok();
+  }
+
+  left_vec.ToUnifiedFormat(count, &state->left_fmt);
+  right_vec.ToUnifiedFormat(count, &state->right_fmt);
+  const auto* l_svs = state->left_fmt.GetData<std::string_view>();
+  const auto* r_svs = state->right_fmt.GetData<std::string_view>();
+
+  out->Reset(count);
+  const bool rhs_const = (right_vec.vector_type() == VectorType::CONSTANT);
+  bool rhs_ready = false;
+
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = state->left_fmt.get_index(i);
+    const uint32_t ri = state->right_fmt.get_index(i);
+    if (!state->left_fmt.IsValid(li) || !state->right_fmt.IsValid(ri)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    if (!rhs_const || !rhs_ready) {
+      ensure_like(r_svs[ri]);
+      rhs_ready = true;
+    }
+    out->SetBool(i, state->compiled_like.Match(l_svs[li]));
+  }
+  return Status::Ok();
+}
+
+// Evaluates `~`, `!~`, `~*`, `!~*` using `UnifiedVectorFormat` and
+// `ExpressionState`'s lazy NULL-safe 1-slot `CompiledPosixRegex` (RE2) cache.
+// Invalid patterns return SQLSTATE `2201B` ONLY when a non-NULL pair is
+// evaluated, and never poison the cache.
+Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
+                           const Vector& right_vec, size_t count,
+                           ExpressionState* state, Vector* out) {
+  const bool icase =
+      (op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+  const bool negated =
+      (op == BinaryOp::REGEX_NOT_MATCH || op == BinaryOp::REGEX_NOT_IMATCH);
+
+  auto ensure_regex = [&](std::string_view pat) -> Status {
+    if (!state->has_regex_cache || state->regex_cache_icase != icase ||
+        state->regex_cache_pat != pat) {
+      auto compiled = text_utils::CompiledPosixRegex::Compile(pat, icase);
+      if (!compiled.ok()) {
+        return compiled.status();
+      }
+      state->compiled_regex = std::move(compiled.value());
+      state->regex_cache_pat.assign(pat.data(), pat.size());
+      state->regex_cache_icase = icase;
+      state->has_regex_cache = true;
+    }
+    return Status::Ok();
+  };
+
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    if (left_vec.IsNull(0) || right_vec.IsNull(0)) {
+      out->SetConstant(Value::Null(TypeId::BOOLEAN));
+      return Status::Ok();
+    }
+    if (Status st = ensure_regex(right_vec.GetText(0)); !st.ok()) {
+      return st;
+    }
+    const bool matched = state->compiled_regex.PartialMatch(left_vec.GetText(0));
+    out->SetConstant(Value::MakeBool(negated ? !matched : matched));
+    return Status::Ok();
+  }
+
+  if (right_vec.vector_type() == VectorType::CONSTANT && right_vec.IsNull(0)) {
+    out->SetConstant(Value::Null(TypeId::BOOLEAN));
+    return Status::Ok();
+  }
+
+  left_vec.ToUnifiedFormat(count, &state->left_fmt);
+  right_vec.ToUnifiedFormat(count, &state->right_fmt);
+  const auto* l_svs = state->left_fmt.GetData<std::string_view>();
+  const auto* r_svs = state->right_fmt.GetData<std::string_view>();
+
+  out->Reset(count);
+  const bool rhs_const = (right_vec.vector_type() == VectorType::CONSTANT);
+  bool rhs_ready = false;
+
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t li = state->left_fmt.get_index(i);
+    const uint32_t ri = state->right_fmt.get_index(i);
+    if (!state->left_fmt.IsValid(li) || !state->right_fmt.IsValid(ri)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    if (!rhs_const || !rhs_ready) {
+      if (Status st = ensure_regex(r_svs[ri]); !st.ok()) {
+        return st;
+      }
+      rhs_ready = true;
+    }
+
+    const bool matched = state->compiled_regex.PartialMatch(l_svs[li]);
+    out->SetBool(i, negated ? !matched : matched);
+  }
+  return Status::Ok();
+}
+
+Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
+                  const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+  if (bin.left == nullptr || bin.right == nullptr ||
+      state->children.size() < 2 || state->children[0] == nullptr ||
+      state->children[1] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundBinaryExpr missing operand");
   }
@@ -1260,16 +1616,31 @@ Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  Vector left_vec(bin.left->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*bin.left, chunk, &left_vec, ctx);
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  Vector& left_vec = state->child_vecs[0];
+  Status st = EvaluateNode(*bin.left, state->children[0].get(), chunk,
+                           &left_vec, ctx);
   if (!st.ok()) {
     return st;
   }
 
-  Vector right_vec(bin.right->return_type, count);
-  st = ExpressionExecutor::Evaluate(*bin.right, chunk, &right_vec, ctx);
+  Vector& right_vec = state->child_vecs[1];
+  st = EvaluateNode(*bin.right, state->children[1].get(), chunk, &right_vec,
+                    ctx);
   if (!st.ok()) {
     return st;
+  }
+
+  // Dedicated cached fast paths for `TEXT` `LIKE`/`ILIKE` and POSIX regex ops.
+  if (left_vec.type().id == TypeId::TEXT &&
+      right_vec.type().id == TypeId::TEXT) {
+    if (bin.op == BinaryOp::LIKE || bin.op == BinaryOp::ILIKE) {
+      return EvalTextLikeBinary(bin.op, left_vec, right_vec, count, state, out);
+    }
+    if (IsRegexBinaryOp(bin.op)) {
+      return EvalTextRegexBinary(bin.op, left_vec, right_vec, count, state,
+                                 out);
+    }
   }
 
   // Constant fast-path: compute row 0 once and emit a `CONSTANT` vector.
@@ -1291,7 +1662,7 @@ Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
       return Status::Ok();
     }
 
-    Vector tmp(out->type(), 1);
+    Vector& tmp = GetConstScratch(state, out->type());
     st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0);
     if (!st.ok()) {
       return st;
@@ -1331,23 +1702,26 @@ Status EvalBinary(const BoundBinaryExpr& bin, const DataChunk& chunk,
   return Status::Ok();
 }
 
-Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
-                Vector* out, const ExecContext* ctx) {
+Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
+                const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
     return Status::Ok();
   }
 
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+
   if (bool_expr.op == BoolOp::NOT) {
-    if (bool_expr.args.size() != 1 || bool_expr.args[0] == nullptr) {
+    if (bool_expr.args.size() != 1 || bool_expr.args[0] == nullptr ||
+        state->children.empty() || state->children[0] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundBoolExpr(NOT) expects exactly 1 operand");
     }
 
-    Vector arg_vec(bool_expr.args[0]->return_type, count);
-    Status st =
-        ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk, &arg_vec, ctx);
+    Vector& arg_vec = state->child_vecs[0];
+    Status st = EvaluateNode(*bool_expr.args[0], state->children[0].get(),
+                             chunk, &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -1361,37 +1735,46 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
       return Status::Ok();
     }
 
+    arg_vec.ToUnifiedFormat(count, &state->left_fmt);
+    const uint8_t* flags = state->left_fmt.GetData<uint8_t>();
+
     out->Reset(count);
-    for (size_t i = 0; i < count; ++i) {
-      if (arg_vec.IsNull(i)) {
-        out->SetNull(i);
-      } else {
-        out->SetBool(i, !arg_vec.GetBool(i));
+    uint8_t* out_data = out->GetData<uint8_t>();
+    if (state->left_fmt.all_valid) {
+      for (size_t i = 0; i < count; ++i) {
+        out_data[i] = (flags[state->left_fmt.get_index(i)] == 0) ? 1u : 0u;
+      }
+    } else {
+      for (size_t i = 0; i < count; ++i) {
+        const uint32_t idx = state->left_fmt.get_index(i);
+        if (!state->left_fmt.IsValid(idx)) {
+          out->SetNull(i);
+        } else {
+          out_data[i] = (flags[idx] == 0) ? 1u : 0u;
+        }
       }
     }
     return Status::Ok();
   }
 
   // N-ary `AND` and `OR` using SQL three-valued logic with lazy active-row
-  // slicing (`DICTIONARY` wrap on a shallow `DataChunk` copy):
-  //   - For `AND`: `FALSE` finalizes a row immediately (`FALSE AND NULL = FALSE`
-  //     and short-circuits later operands like `1 / 0`); `TRUE` and `NULL`
-  //     remain active because a subsequent `FALSE` flips `NULL` to `FALSE`.
-  //   - For `OR`: `TRUE` finalizes a row immediately (`TRUE OR NULL = TRUE`);
-  //     `FALSE` and `NULL` remain active because a subsequent `TRUE` flips
-  //     `NULL` to `TRUE`.
+  // slicing (`DICTIONARY` wrap on a shallow `DataChunk` copy).
   const bool is_and = (bool_expr.op == BoolOp::AND);
   if (bool_expr.args.empty()) {
     out->SetConstant(Value::MakeBool(is_and));
     return Status::Ok();
   }
   if (bool_expr.args.size() == 1) {
-    if (bool_expr.args[0] == nullptr) {
+    if (bool_expr.args[0] == nullptr || state->children.empty() ||
+        state->children[0] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundBoolExpr missing operand");
     }
-    return ExpressionExecutor::Evaluate(*bool_expr.args[0], chunk, out, ctx);
+    return EvaluateNode(*bool_expr.args[0], state->children[0].get(), chunk,
+                        out, ctx);
   }
+
+  WorkingChunkClearGuard chunk_guard{state};
 
   out->Reset(count);
   uint8_t* out_data = out->GetData<uint8_t>();
@@ -1400,65 +1783,62 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
     out_data[i] = identity_val;
   }
 
-  SelectionVector active_sel;
-  std::vector<uint32_t> next_active;
-  next_active.reserve(count);
+  state->active_sel.clear();
+  state->next_active.clear();
+  state->next_active.reserve(count);
 
-  DataChunk working_chunk;
   const DataChunk* cur_chunk = &chunk;
   bool using_selection = false;
 
   for (size_t arg_idx = 0; arg_idx < bool_expr.args.size(); ++arg_idx) {
     const auto& arg_ptr = bool_expr.args[arg_idx];
-    if (arg_ptr == nullptr) {
+    if (arg_ptr == nullptr || arg_idx >= state->children.size() ||
+        state->children[arg_idx] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundBoolExpr missing operand");
     }
 
     const size_t cur_count = cur_chunk->size();
-    Vector arg_vec(arg_ptr->return_type, cur_count);
-    Status st =
-        ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec, ctx);
+    Vector& arg_vec = state->child_vecs[arg_idx];
+    Status st = EvaluateNode(*arg_ptr, state->children[arg_idx].get(),
+                             *cur_chunk, &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
 
-    next_active.clear();
-    for (size_t j = 0; j < cur_count; ++j) {
-      const uint32_t orig_i =
-          using_selection ? active_sel.get_index(j) : static_cast<uint32_t>(j);
+    arg_vec.ToUnifiedFormat(cur_count, &state->left_fmt);
+    const uint8_t* flags = state->left_fmt.GetData<uint8_t>();
 
-      if (arg_vec.IsNull(j)) {
-        // Definitive absorbing values were already retired on prior iterations,
-        // so `out[orig_i]` is currently either `identity_val` or `NULL`; in
-        // both cases combining with `NULL` yields `NULL`.
+    state->next_active.clear();
+    for (size_t j = 0; j < cur_count; ++j) {
+      const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
+                                              : static_cast<uint32_t>(j);
+      const uint32_t phys_j = state->left_fmt.get_index(j);
+
+      if (!state->left_fmt.IsValid(phys_j)) {
         out->SetNull(orig_i);
-        next_active.push_back(orig_i);
+        state->next_active.push_back(orig_i);
         continue;
       }
 
-      const bool val = arg_vec.GetBool(j);
+      const bool val = (flags[phys_j] != 0);
       if ((is_and && !val) || (!is_and && val)) {
-        // Absorbing value (`FALSE` for `AND`, `TRUE` for `OR`): finalize row
-        // and retire it from `next_active` so subsequent args skip it.
         out->SetBool(orig_i, val);
       } else {
-        // Identity value (`TRUE` for `AND`, `FALSE` for `OR`): preserve
-        // existing `out[orig_i]` (`identity_val` or `NULL`) and keep active.
-        next_active.push_back(orig_i);
+        state->next_active.push_back(orig_i);
       }
     }
 
-    if (next_active.empty()) {
+    if (state->next_active.empty()) {
       break;
     }
 
     if (arg_idx + 1 < bool_expr.args.size() &&
-        next_active.size() < cur_count) {
-      active_sel.indices.swap(next_active);
-      working_chunk = chunk;
-      working_chunk.Slice(active_sel, active_sel.size());
-      cur_chunk = &working_chunk;
+        state->next_active.size() < cur_count) {
+      state->active_sel.indices.swap(state->next_active);
+      state->working_chunk = chunk;
+      state->working_chunk.Slice(state->active_sel, state->active_sel.size());
+      cur_chunk = &state->working_chunk;
       using_selection = true;
     }
   }
@@ -1466,9 +1846,11 @@ Status EvalBool(const BoundBoolExpr& bool_expr, const DataChunk& chunk,
   return Status::Ok();
 }
 
-Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
-                    Vector* out, const ExecContext* ctx) {
-  if (nt.arg == nullptr) {
+Status EvalNullTest(const BoundNullTestExpr& nt, ExpressionState* state,
+                    const DataChunk& chunk, Vector* out,
+                    const ExecContext* ctx) {
+  if (nt.arg == nullptr || state->children.empty() ||
+      state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundNullTestExpr missing operand");
   }
@@ -1479,8 +1861,10 @@ Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  Vector arg_vec(nt.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*nt.arg, chunk, &arg_vec, ctx);
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  Vector& arg_vec = state->child_vecs[0];
+  Status st = EvaluateNode(*nt.arg, state->children[0].get(), chunk, &arg_vec,
+                           ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1493,23 +1877,25 @@ Status EvalNullTest(const BoundNullTestExpr& nt, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  // Fast-path when `arg_vec` is typed and its ValidityMask guarantees no NULLs.
-  if (arg_vec.type().id != TypeId::SQL_NULL && arg_vec.validity().AllValid()) {
+  arg_vec.ToUnifiedFormat(count, &state->left_fmt);
+  if (state->left_fmt.all_valid) {
     out->SetConstant(Value::MakeBool(!want_null));
     return Status::Ok();
   }
 
   out->Reset(count);
+  uint8_t* out_data = out->GetData<uint8_t>();
   for (size_t i = 0; i < count; ++i) {
-    const bool is_null = arg_vec.IsNull(i);
-    out->SetBool(i, want_null ? is_null : !is_null);
+    const bool is_null = !state->left_fmt.IsValid(state->left_fmt.get_index(i));
+    out_data[i] = (want_null ? is_null : !is_null) ? 1u : 0u;
   }
   return Status::Ok();
 }
 
-Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk, Vector* out,
-                const ExecContext* ctx) {
-  if (cast.arg == nullptr) {
+Status EvalCast(const BoundCastExpr& cast, ExpressionState* state,
+                const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
+  if (cast.arg == nullptr || state->children.empty() ||
+      state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "BoundCastExpr missing operand");
   }
@@ -1520,8 +1906,10 @@ Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk, Vector* out,
     return Status::Ok();
   }
 
-  Vector arg_vec(cast.arg->return_type, count);
-  Status st = ExpressionExecutor::Evaluate(*cast.arg, chunk, &arg_vec, ctx);
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  Vector& arg_vec = state->child_vecs[0];
+  Status st = EvaluateNode(*cast.arg, state->children[0].get(), chunk, &arg_vec,
+                           ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1557,64 +1945,67 @@ Status EvalCast(const BoundCastExpr& cast, const DataChunk& chunk, Vector* out,
 }
 
 // Evaluates `CASE WHEN c_0 THEN r_0 ... [ELSE e] END` with strict per-row
-// short-circuiting via `SelectionVector` + `DataChunk::Slice`:
-//   - Each `WHEN` condition runs ONLY on still-undecided rows.
-//   - Each `THEN` expression runs ONLY on rows where its `WHEN` evaluated to
-//     non-NULL `TRUE` (so untaken branches like `CASE WHEN x = 0 THEN 0 ELSE
-//     10 / x END` never trigger `22012` on rows where `x = 0`).
-//   - `ELSE` runs ONLY on rows left undecided after all `WHEN`s (defaulting to
-//     `NULL` when `else_expr == nullptr`).
-Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out,
-                const ExecContext* ctx) {
+// short-circuiting via reusable `SelectionVector` + `DataChunk::Slice`.
+Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
+                const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
     return Status::Ok();
   }
 
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  WorkingChunkClearGuard chunk_guard{state};
+
   out->Reset(count);
 
-  SelectionVector remaining_sel;
-  std::vector<uint32_t> next_remaining;
-  std::vector<uint32_t> matched_orig;
-  next_remaining.reserve(count);
-  matched_orig.reserve(count);
+  state->active_sel.clear();
+  state->next_active.clear();
+  state->matched_orig.clear();
+  state->next_active.reserve(count);
+  state->matched_orig.reserve(count);
 
-  DataChunk working_chunk;
   const DataChunk* cur_chunk = &chunk;
   bool using_selection = false;
   bool all_decided = false;
 
-  for (const BoundCaseWhen& w : cs.whens) {
-    if (w.cond == nullptr || w.result == nullptr) {
+  for (size_t wi = 0; wi < cs.whens.size(); ++wi) {
+    const BoundCaseWhen& w = cs.whens[wi];
+    const size_t cond_slot = wi * 2;
+    const size_t res_slot = wi * 2 + 1;
+    if (w.cond == nullptr || w.result == nullptr ||
+        res_slot >= state->children.size() ||
+        state->children[cond_slot] == nullptr ||
+        state->children[res_slot] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundCaseExpr missing condition or result");
     }
 
     const size_t cur_count = cur_chunk->size();
-    Vector cond_vec(w.cond->return_type, cur_count);
-    Status st =
-        ExpressionExecutor::Evaluate(*w.cond, *cur_chunk, &cond_vec, ctx);
+    Vector& cond_vec = state->child_vecs[cond_slot];
+    Status st = EvaluateNode(*w.cond, state->children[cond_slot].get(),
+                             *cur_chunk, &cond_vec, ctx);
     if (!st.ok()) {
       return st;
     }
 
-    matched_orig.clear();
-    next_remaining.clear();
+    state->matched_orig.clear();
+    state->next_active.clear();
     for (size_t j = 0; j < cur_count; ++j) {
-      const uint32_t orig_i = using_selection ? remaining_sel.get_index(j)
+      const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
                                               : static_cast<uint32_t>(j);
       if (!cond_vec.IsNull(j) && cond_vec.GetBool(j)) {
-        matched_orig.push_back(orig_i);
+        state->matched_orig.push_back(orig_i);
       } else {
-        next_remaining.push_back(orig_i);
+        state->next_active.push_back(orig_i);
       }
     }
 
-    if (!matched_orig.empty()) {
-      if (matched_orig.size() == count) {
-        Vector res_vec(cs.return_type, count);
-        st = ExpressionExecutor::Evaluate(*w.result, chunk, &res_vec, ctx);
+    if (!state->matched_orig.empty()) {
+      Vector& res_vec = state->child_vecs[res_slot];
+      if (state->matched_orig.size() == count) {
+        st = EvaluateNode(*w.result, state->children[res_slot].get(), chunk,
+                          &res_vec, ctx);
         if (!st.ok()) {
           return st;
         }
@@ -1622,33 +2013,32 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out,
           CopyVectorElement(res_vec, k, out, k);
         }
       } else {
-        SelectionVector match_sel;
-        match_sel.indices = matched_orig;
-        DataChunk match_chunk = chunk;
-        match_chunk.Slice(match_sel, match_sel.size());
+        state->match_sel.indices = state->matched_orig;
+        state->match_chunk = chunk;
+        state->match_chunk.Slice(state->match_sel, state->match_sel.size());
 
-        Vector res_vec(cs.return_type, match_sel.size());
-        st =
-            ExpressionExecutor::Evaluate(*w.result, match_chunk, &res_vec, ctx);
+        st = EvaluateNode(*w.result, state->children[res_slot].get(),
+                          state->match_chunk, &res_vec, ctx);
         if (!st.ok()) {
           return st;
         }
-        for (size_t k = 0; k < matched_orig.size(); ++k) {
-          CopyVectorElement(res_vec, k, out, matched_orig[k]);
+        for (size_t k = 0; k < state->matched_orig.size(); ++k) {
+          CopyVectorElement(res_vec, k, out, state->matched_orig[k]);
         }
+        state->match_chunk.Clear();
       }
     }
 
-    if (next_remaining.empty()) {
+    if (state->next_active.empty()) {
       all_decided = true;
       break;
     }
 
-    if (next_remaining.size() < cur_count) {
-      remaining_sel.indices.swap(next_remaining);
-      working_chunk = chunk;
-      working_chunk.Slice(remaining_sel, remaining_sel.size());
-      cur_chunk = &working_chunk;
+    if (state->next_active.size() < cur_count) {
+      state->active_sel.indices.swap(state->next_active);
+      state->working_chunk = chunk;
+      state->working_chunk.Slice(state->active_sel, state->active_sel.size());
+      cur_chunk = &state->working_chunk;
       using_selection = true;
     }
   }
@@ -1660,22 +2050,29 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out,
   const size_t rem_count = cur_chunk->size();
   if (cs.else_expr == nullptr) {
     for (size_t j = 0; j < rem_count; ++j) {
-      const uint32_t orig_i = using_selection ? remaining_sel.get_index(j)
+      const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
                                               : static_cast<uint32_t>(j);
       out->SetNull(orig_i);
     }
     return Status::Ok();
   }
 
-  Vector else_vec(cs.return_type, rem_count);
-  Status st =
-      ExpressionExecutor::Evaluate(*cs.else_expr, *cur_chunk, &else_vec, ctx);
+  const size_t else_slot = cs.whens.size() * 2;
+  if (else_slot >= state->children.size() ||
+      state->children[else_slot] == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "BoundCaseExpr missing else state");
+  }
+
+  Vector& else_vec = state->child_vecs[else_slot];
+  Status st = EvaluateNode(*cs.else_expr, state->children[else_slot].get(),
+                           *cur_chunk, &else_vec, ctx);
   if (!st.ok()) {
     return st;
   }
 
   for (size_t j = 0; j < rem_count; ++j) {
-    const uint32_t orig_i = using_selection ? remaining_sel.get_index(j)
+    const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
                                             : static_cast<uint32_t>(j);
     CopyVectorElement(else_vec, j, out, orig_i);
   }
@@ -1684,81 +2081,79 @@ Status EvalCase(const BoundCaseExpr& cs, const DataChunk& chunk, Vector* out,
 
 // Evaluates `COALESCE(arg0, arg1, ...)` with per-row short-circuiting so
 // remaining arguments are never evaluated on rows that already yielded non-NULL.
-Status EvalCoalesce(const BoundCoalesceExpr& co, const DataChunk& chunk,
-                    Vector* out, const ExecContext* ctx) {
+Status EvalCoalesce(const BoundCoalesceExpr& co, ExpressionState* state,
+                    const DataChunk& chunk, Vector* out,
+                    const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
     out->Reset(0);
     return Status::Ok();
   }
 
+  ChildVecReleaseGuard release_guard{&state->child_vecs};
+  WorkingChunkClearGuard chunk_guard{state};
+
   out->Reset(count);
 
-  SelectionVector remaining_sel;
-  std::vector<uint32_t> next_remaining;
-  next_remaining.reserve(count);
+  state->active_sel.clear();
+  state->next_active.clear();
+  state->next_active.reserve(count);
 
-  DataChunk working_chunk;
   const DataChunk* cur_chunk = &chunk;
   bool using_selection = false;
 
   for (size_t arg_idx = 0; arg_idx < co.args.size(); ++arg_idx) {
     const auto& arg_ptr = co.args[arg_idx];
-    if (arg_ptr == nullptr) {
+    if (arg_ptr == nullptr || arg_idx >= state->children.size() ||
+        state->children[arg_idx] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "BoundCoalesceExpr missing argument");
     }
 
     const size_t cur_count = cur_chunk->size();
-    Vector arg_vec(co.return_type, cur_count);
-    Status st =
-        ExpressionExecutor::Evaluate(*arg_ptr, *cur_chunk, &arg_vec, ctx);
+    Vector& arg_vec = state->child_vecs[arg_idx];
+    Status st = EvaluateNode(*arg_ptr, state->children[arg_idx].get(),
+                             *cur_chunk, &arg_vec, ctx);
     if (!st.ok()) {
       return st;
     }
 
-    next_remaining.clear();
+    state->next_active.clear();
     for (size_t j = 0; j < cur_count; ++j) {
-      const uint32_t orig_i = using_selection ? remaining_sel.get_index(j)
+      const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
                                               : static_cast<uint32_t>(j);
       if (arg_vec.IsNull(j)) {
-        next_remaining.push_back(orig_i);
+        state->next_active.push_back(orig_i);
       } else {
         CopyVectorElement(arg_vec, j, out, orig_i);
       }
     }
 
-    if (next_remaining.empty()) {
+    if (state->next_active.empty()) {
       break;
     }
 
-    if (arg_idx + 1 < co.args.size() && next_remaining.size() < cur_count) {
-      remaining_sel.indices.swap(next_remaining);
-      working_chunk = chunk;
-      working_chunk.Slice(remaining_sel, remaining_sel.size());
-      cur_chunk = &working_chunk;
+    if (arg_idx + 1 < co.args.size() && state->next_active.size() < cur_count) {
+      state->active_sel.indices.swap(state->next_active);
+      state->working_chunk = chunk;
+      state->working_chunk.Slice(state->active_sel, state->active_sel.size());
+      cur_chunk = &state->working_chunk;
       using_selection = true;
     }
   }
 
-  for (uint32_t orig_i : next_remaining) {
+  for (uint32_t orig_i : state->next_active) {
     out->SetNull(orig_i);
   }
   return Status::Ok();
 }
 
-}  // namespace
-
-// -----------------------------------------------------------------------------
-// Public ExpressionExecutor Entry Points
-// -----------------------------------------------------------------------------
-
-Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
-                                    const DataChunk& chunk, Vector* out,
-                                    const ExecContext* ctx) {
-  if (out == nullptr) {
+Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
+                    const DataChunk& chunk, Vector* out,
+                    const ExecContext* ctx) {
+  if (out == nullptr || state == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ExpressionExecutor::Evaluate: out vector is null");
+                         "ExpressionExecutor::Evaluate: null out or state");
   }
 
   if (expr.return_type.id != TypeId::SQL_NULL &&
@@ -1814,38 +2209,39 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
           static_cast<const BoundOuterColRefExpr&>(expr), chunk, out, ctx);
 
     case BoundExprKind::UNARY:
-      return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), chunk, out,
-                       ctx);
+      return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), state, chunk,
+                       out, ctx);
 
     case BoundExprKind::BINARY:
-      return EvalBinary(static_cast<const BoundBinaryExpr&>(expr), chunk, out,
-                        ctx);
+      return EvalBinary(static_cast<const BoundBinaryExpr&>(expr), state, chunk,
+                        out, ctx);
 
     case BoundExprKind::BOOL:
-      return EvalBool(static_cast<const BoundBoolExpr&>(expr), chunk, out,
-                      ctx);
+      return EvalBool(static_cast<const BoundBoolExpr&>(expr), state, chunk,
+                      out, ctx);
 
     case BoundExprKind::NULL_TEST:
-      return EvalNullTest(static_cast<const BoundNullTestExpr&>(expr), chunk,
-                          out, ctx);
+      return EvalNullTest(static_cast<const BoundNullTestExpr&>(expr), state,
+                          chunk, out, ctx);
 
     case BoundExprKind::CAST:
-      return EvalCast(static_cast<const BoundCastExpr&>(expr), chunk, out,
-                      ctx);
+      return EvalCast(static_cast<const BoundCastExpr&>(expr), state, chunk,
+                      out, ctx);
 
     case BoundExprKind::CASE:
-      return EvalCase(static_cast<const BoundCaseExpr&>(expr), chunk, out,
-                      ctx);
+      return EvalCase(static_cast<const BoundCaseExpr&>(expr), state, chunk,
+                      out, ctx);
 
     case BoundExprKind::COALESCE:
-      return EvalCoalesce(static_cast<const BoundCoalesceExpr&>(expr), chunk,
-                          out, ctx);
+      return EvalCoalesce(static_cast<const BoundCoalesceExpr&>(expr), state,
+                          chunk, out, ctx);
 
     case BoundExprKind::SCALAR_FUNC: {
       const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
       if (sf.func == nullptr || sf.func->eval == nullptr) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "BoundScalarFuncExpr missing ScalarFunction descriptor");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "BoundScalarFuncExpr missing ScalarFunction descriptor");
       }
       if (sf.args.size() < sf.func->min_args ||
           sf.args.size() > sf.func->max_args) {
@@ -1859,32 +2255,31 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
         return Status::Ok();
       }
 
-      std::vector<Vector> arg_vecs;
-      arg_vecs.reserve(sf.args.size());
+      ChildVecReleaseGuard release_guard{&state->child_vecs};
       bool all_const = true;
-      for (const auto& arg_expr : sf.args) {
-        if (arg_expr == nullptr) {
+      for (size_t i = 0; i < sf.args.size(); ++i) {
+        const auto& arg_expr = sf.args[i];
+        if (arg_expr == nullptr || i >= state->children.size() ||
+            state->children[i] == nullptr) {
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "BoundScalarFuncExpr encountered null argument");
         }
-        arg_vecs.emplace_back(arg_expr->return_type, count);
-        Status st =
-            ExpressionExecutor::Evaluate(*arg_expr, chunk, &arg_vecs.back(), ctx);
+        Status st = EvaluateNode(*arg_expr, state->children[i].get(), chunk,
+                                 &state->child_vecs[i], ctx);
         if (!st.ok()) {
           return st;
         }
-        all_const &= (arg_vecs.back().vector_type() == VectorType::CONSTANT);
+        all_const &=
+            (state->child_vecs[i].vector_type() == VectorType::CONSTANT);
       }
 
-      // Never allow `VOLATILE` scalar functions (e.g. `nextval`, `setval`,
-      // `pg_sleep`) to collapse a multi-row chunk into a single
-      // `VectorType::CONSTANT` result even when every argument is a constant
-      // literal: each input row must invoke the function independently.
+      // Never allow `VOLATILE` scalar functions (`nextval`, `random`, etc.) to
+      // collapse a multi-row chunk into a single `CONSTANT` result.
       if (sf.func->volatility == FunctionVolatility::VOLATILE) {
         all_const = false;
       }
 
-      return sf.func->eval(sf, arg_vecs, all_const, count, out, ctx);
+      return sf.func->eval(sf, state->child_vecs, all_const, count, out, ctx);
     }
 
     case BoundExprKind::AGGREGATE:
@@ -1895,22 +2290,36 @@ Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
           "feature not supported: aggregate/GROUPING/window expression "
           "evaluation requires dedicated operator");
 
-    case BoundExprKind::SUBQUERY:
-      return expr_detail::EvalSubquery(
-          static_cast<const BoundSubqueryExpr&>(expr), chunk, out, ctx);
+    case BoundExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+      const bool needs_test = (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
+                               sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
+                               sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
+      if (needs_test && chunk.size() > 0 && sub.test_expr != nullptr &&
+          !state->children.empty() && state->children[0] != nullptr) {
+        ChildVecReleaseGuard release_guard{&state->child_vecs};
+        Vector& test_vec = state->child_vecs[0];
+        Status st = EvaluateNode(*sub.test_expr, state->children[0].get(),
+                                 chunk, &test_vec, ctx);
+        if (!st.ok()) {
+          return st;
+        }
+        return expr_detail::EvalSubquery(sub, chunk, out, ctx, &test_vec);
+      }
+      return expr_detail::EvalSubquery(sub, chunk, out, ctx);
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
                        "ExpressionExecutor: unknown BoundExprKind");
 }
 
-Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
-                                          const DataChunk& chunk,
-                                          SelectionVector* sel,
-                                          const ExecContext* ctx) {
-  if (sel == nullptr) {
+Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
+                          const DataChunk& chunk, SelectionVector* sel,
+                          const ExecContext* ctx) {
+  if (sel == nullptr || state == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ExpressionExecutor::Select: sel is null");
+                         "ExpressionExecutor::Select: null sel or state");
   }
 
   if (predicate.return_type.id != TypeId::BOOLEAN &&
@@ -1926,8 +2335,25 @@ Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
     return size_t{0};
   }
 
-  Vector pred_vec(LogicalType{TypeId::BOOLEAN}, count);
-  Status st = Evaluate(predicate, chunk, &pred_vec, ctx);
+  if (!state->select_pred_vec.has_value()) {
+    state->select_pred_vec.emplace(LogicalType{TypeId::BOOLEAN},
+                                   std::max(count, kStandardVectorSize));
+  }
+
+  // Always release any shared reference held by `select_pred_vec` (e.g. direct
+  // `WHERE flag` `COLUMN_REF` or identity `CAST`) so upstream chunks are never
+  // pinned across batches.
+  struct PredReleaseGuard {
+    Vector* v = nullptr;
+    ~PredReleaseGuard() noexcept {
+      if (v != nullptr) {
+        v->ReleaseSharedRef();
+      }
+    }
+  } pred_guard{&*state->select_pred_vec};
+
+  Vector& pred_vec = *state->select_pred_vec;
+  Status st = EvaluateNode(predicate, state, chunk, &pred_vec, ctx);
   if (!st.ok()) {
     return st;
   }
@@ -1947,24 +2373,127 @@ Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
     return count;
   }
 
+  pred_vec.ToUnifiedFormat(count, &state->left_fmt);
+  const uint8_t* flags = state->left_fmt.GetData<uint8_t>();
   sel->reserve(count);
-  if (pred_vec.vector_type() == VectorType::FLAT &&
-      pred_vec.validity().AllValid()) {
-    const uint8_t* flags = pred_vec.GetData<uint8_t>();
+
+  if (state->left_fmt.all_valid) {
     for (size_t i = 0; i < count; ++i) {
-      if (flags[i] != 0) {
+      if (flags[state->left_fmt.get_index(i)] != 0) {
         sel->indices.push_back(static_cast<uint32_t>(i));
       }
     }
-    return sel->size();
-  }
-
-  for (size_t i = 0; i < count; ++i) {
-    if (!pred_vec.IsNull(i) && pred_vec.GetBool(i)) {
-      sel->indices.push_back(static_cast<uint32_t>(i));
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t idx = state->left_fmt.get_index(i);
+      if (state->left_fmt.IsValid(idx) && flags[idx] != 0) {
+        sel->indices.push_back(static_cast<uint32_t>(i));
+      }
     }
   }
   return sel->size();
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Public ExpressionExecutor Lifecycle & Entry Points
+// -----------------------------------------------------------------------------
+
+ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {}
+
+ExpressionExecutor::ExpressionExecutor(const BoundExpr& expr,
+                                       const ExecContext* ctx)
+    : ctx_(ctx) {
+  AddExpression(expr);
+}
+
+ExpressionExecutor::~ExpressionExecutor() = default;
+ExpressionExecutor::ExpressionExecutor(ExpressionExecutor&&) noexcept = default;
+ExpressionExecutor& ExpressionExecutor::operator=(
+    ExpressionExecutor&&) noexcept = default;
+
+void ExpressionExecutor::AddExpression(const BoundExpr& expr) {
+  expressions_.push_back(&expr);
+  states_.push_back(InitExpressionState(expr));
+}
+
+void ExpressionExecutor::ClearExpressions() noexcept {
+  expressions_.clear();
+  states_.clear();
+}
+
+Status ExpressionExecutor::Evaluate(const DataChunk& chunk, DataChunk* result) {
+  if (result == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ExpressionExecutor::Evaluate: result chunk is null");
+  }
+  if (result->column_count() != expressions_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor::Evaluate: result column count mismatch");
+  }
+
+  result->Reset();
+  const size_t row_count = chunk.size();
+  if (row_count == 0) {
+    result->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  for (size_t i = 0; i < expressions_.size(); ++i) {
+    if (Status st = EvaluateExpression(i, chunk, &result->data(i)); !st.ok()) {
+      return st;
+    }
+  }
+
+  result->SetCardinality(row_count);
+  return Status::Ok();
+}
+
+Status ExpressionExecutor::EvaluateExpression(size_t expr_idx,
+                                              const DataChunk& chunk,
+                                              Vector* out) {
+  if (expr_idx >= expressions_.size() || expressions_[expr_idx] == nullptr ||
+      states_[expr_idx] == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor::EvaluateExpression: expression index out of "
+        "bounds");
+  }
+  return EvaluateNode(*expressions_[expr_idx], states_[expr_idx].get(), chunk,
+                      out, ctx_);
+}
+
+Status ExpressionExecutor::EvaluateExpression(const DataChunk& chunk,
+                                              Vector* out) {
+  return EvaluateExpression(0, chunk, out);
+}
+
+Result<size_t> ExpressionExecutor::Select(const DataChunk& chunk,
+                                          SelectionVector* sel) {
+  if (expressions_.size() != 1 || expressions_[0] == nullptr ||
+      states_[0] == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExpressionExecutor::Select requires exactly one registered predicate");
+  }
+  return SelectNode(*expressions_[0], states_[0].get(), chunk, sel, ctx_);
+}
+
+Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
+                                    const DataChunk& chunk, Vector* out,
+                                    const ExecContext* ctx) {
+  ExpressionExecutor exec(expr, ctx);
+  return exec.EvaluateExpression(0, chunk, out);
+}
+
+Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
+                                          const DataChunk& chunk,
+                                          SelectionVector* sel,
+                                          const ExecContext* ctx) {
+  ExpressionExecutor exec(predicate, ctx);
+  return exec.Select(chunk, sel);
 }
 
 }  // namespace rocksql

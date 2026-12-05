@@ -349,7 +349,8 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
 }
 
 Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
-                    Vector* out, const ExecContext* ctx) {
+                    Vector* out, const ExecContext* ctx,
+                    const Vector* pre_eval_test_vec) {
   // Always enforce the precompiled-plan invariant up front, even on an empty
   // `DataChunk`, so an unlowered `BoundSubqueryExpr` never slips silently past.
   if (sub.compiled_plan == nullptr) {
@@ -372,24 +373,25 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   }
   const PhysicalPlanNode& sub_plan = *sub.compiled_plan;
 
-  Vector test_vec(
-      sub.test_expr ? sub.test_expr->return_type : LogicalType{TypeId::BOOLEAN},
-      count);
+  std::optional<Vector> owned_test_vec;
+  const Vector* test_vec_ptr = pre_eval_test_vec;
   const bool needs_test_expr =
       (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
        sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
        sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
-  if (needs_test_expr) {
+  if (needs_test_expr && test_vec_ptr == nullptr) {
     if (sub.test_expr == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "BoundSubqueryExpr(quantified) missing test_expr");
     }
-    if (Status st =
-            ExpressionExecutor::Evaluate(*sub.test_expr, chunk, &test_vec, ctx);
+    owned_test_vec.emplace(sub.test_expr->return_type, count);
+    if (Status st = ExpressionExecutor::Evaluate(*sub.test_expr, chunk,
+                                                 &*owned_test_vec, ctx);
         !st.ok()) {
       return st;
     }
+    test_vec_ptr = &*owned_test_vec;
   }
 
   // Fast path: globally uncorrelated subqueries execute at most once per
@@ -482,15 +484,15 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     std::string scratch_key;
     auto write_row = [&](size_t test_row, Vector* dst, size_t dst_row) {
       if (sub.sub_kind == SubqueryKind::IN_SUBQUERY) {
-        WriteInResultAtRow(*rhs, test_vec, test_row, dst, dst_row,
+        WriteInResultAtRow(*rhs, *test_vec_ptr, test_row, dst, dst_row,
                            &scratch_key);
       } else {
-        WriteQuantifiedResultAtRow(sub.sub_kind, sub.compare_op, *rhs, test_vec,
-                                   test_row, dst, dst_row);
+        WriteQuantifiedResultAtRow(sub.sub_kind, sub.compare_op, *rhs,
+                                   *test_vec_ptr, test_row, dst, dst_row);
       }
     };
 
-    if (test_vec.vector_type() == VectorType::CONSTANT) {
+    if (test_vec_ptr->vector_type() == VectorType::CONSTANT) {
       Vector tmp(LogicalType{TypeId::BOOLEAN}, 1);
       write_row(0, &tmp, 0);
       out->SetConstant(tmp.GetValue(0));
@@ -580,12 +582,12 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
         out->SetValue(r, row_res.scalar_value);
         break;
       case SubqueryKind::IN_SUBQUERY:
-        WriteInResultAtRow(row_res, test_vec, r, out, r, &scratch_key);
+        WriteInResultAtRow(row_res, *test_vec_ptr, r, out, r, &scratch_key);
         break;
       case SubqueryKind::ANY_SUBQUERY:
       case SubqueryKind::ALL_SUBQUERY:
         WriteQuantifiedResultAtRow(sub.sub_kind, sub.compare_op, row_res,
-                                   test_vec, r, out, r);
+                                   *test_vec_ptr, r, out, r);
         break;
     }
   }
