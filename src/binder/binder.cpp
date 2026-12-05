@@ -682,7 +682,7 @@ Result<std::unique_ptr<BoundStatement>> BindExplain(
   }
 
   return std::make_unique<BoundExplain>(std::move(inner_res.value()),
-                                        stmt.analyze);
+                                        stmt.analyze, stmt.buffers);
 }
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(

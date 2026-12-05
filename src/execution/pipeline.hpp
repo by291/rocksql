@@ -79,6 +79,11 @@ struct PipelineTelemetryTable {
   void RecordWorkersUsed(const PhysicalPlanNode* node, uint32_t workers);
   void AddRfFilteredRows(const PhysicalPlanNode* node, uint64_t rows);
   void RecordAqeAction(const PhysicalPlanNode* node, uint8_t aqe_flag);
+  void AddProfileStats(const PhysicalPlanNode* node, double io_wait_ms,
+                       double lock_wait_ms, uint64_t multiget_calls,
+                       uint64_t multiget_keys, uint64_t block_cache_hits,
+                       uint64_t block_cache_misses,
+                       uint64_t storage_bytes_read);
 
  private:
   size_t RegisterLocked(const PhysicalPlanNode* node);

@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "common/config.hpp"
@@ -934,6 +935,182 @@ TEST(Phase55bTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql
     EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
     EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
   }
+}
+
+// ============================================================================
+// Task 5: Fine-Grained EXPLAIN (ANALYZE, BUFFERS) Execution Profiling
+// ============================================================================
+
+TEST(Phase55bTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
+  TempDbDir dir("rocksql_p55b_explain_buffers");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res.value());
+  auto sess = std::make_unique<Session>(db.get());
+
+  // 1. Parser validation: `BUFFERS` without `ANALYZE` must fail, and duplicate
+  //    `BUFFERS` options must fail cleanly.
+  {
+    auto bad_res = sess->Execute("EXPLAIN (BUFFERS) SELECT 1");
+    EXPECT_FALSE(bad_res.ok());
+
+    auto dup_res = sess->Execute("EXPLAIN (ANALYZE, BUFFERS, BUFFERS) SELECT 1");
+    EXPECT_FALSE(dup_res.ok());
+
+    auto false_res = sess->Execute("EXPLAIN (BUFFERS false) SELECT 1");
+    EXPECT_TRUE(false_res.ok()) << false_res.status().message();
+  }
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE prof_t ("
+                    "id INT PRIMARY KEY, k INT, payload TEXT)")
+          .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_prof_k ON prof_t (k)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE prof_probe (pid INT PRIMARY KEY, k INT)")
+          .ok());
+
+  {
+    std::string ins = "INSERT INTO prof_t VALUES ";
+    for (int i = 1; i <= 2000; ++i) {
+      if (i > 1) {
+        ins += ", ";
+      }
+      ins += "(" + std::to_string(i) + ", " + std::to_string(i % 200) +
+             ", 'payload_compressible_block_aaaaaaaaaaaa_" +
+             std::to_string(i % 10) + "')";
+    }
+    ASSERT_TRUE(sess->Execute(ins).ok());
+  }
+  {
+    std::string ins = "INSERT INTO prof_probe VALUES ";
+    for (int i = 1; i <= 10; ++i) {
+      if (i > 1) {
+        ins += ", ";
+      }
+      ins += "(" + std::to_string(i) + ", " + std::to_string(i * 10) + ")";
+    }
+    ASSERT_TRUE(sess->Execute(ins).ok());
+  }
+  ASSERT_TRUE(sess->Execute("ANALYZE prof_t").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE prof_probe").ok());
+
+  // Helper to execute `EXPLAIN (ANALYZE, BUFFERS) <sql>` and join plan lines.
+  auto explain_buffers = [&](const std::string& sql) -> std::string {
+    return ExplainText(sess.get(), sql, /*analyze=*/true, /*buffers=*/true);
+  };
+
+  // 2. SeqScan + early LIMIT 5: `ScopedRocksPerfGuard` must flush storage
+  //    counters on early `Close()` as well as normal EOF, emitting `(cpu=...`
+  //    and `(storage: cache_hit=... cache_miss=... read=...)`.
+  {
+    const std::string exp_full =
+        explain_buffers("SELECT COUNT(*) FROM prof_t WHERE k < 50");
+    EXPECT_NE(exp_full.find("(cpu="), std::string::npos) << exp_full;
+    EXPECT_NE(exp_full.find("io="), std::string::npos) << exp_full;
+    EXPECT_NE(exp_full.find("lock="), std::string::npos) << exp_full;
+    EXPECT_NE(exp_full.find("(storage: cache_hit="), std::string::npos)
+        << exp_full;
+    EXPECT_NE(exp_full.find("cache_miss="), std::string::npos) << exp_full;
+    EXPECT_NE(exp_full.find("read="), std::string::npos) << exp_full;
+
+    const std::string exp_lim =
+        explain_buffers("SELECT id, payload FROM prof_t LIMIT 5");
+    EXPECT_NE(exp_lim.find("(cpu="), std::string::npos) << exp_lim;
+    EXPECT_NE(exp_lim.find("(storage: cache_hit="), std::string::npos)
+        << exp_lim;
+    // Early LIMIT still reads at least one KV row before Close() flushes stats.
+    EXPECT_EQ(exp_lim.find("read=0B"), std::string::npos) << exp_lim;
+  }
+
+  // 3. Point-lookup IndexScan (`IN (...)`) & IndexNestedLoopJoin BKA: must
+  //    report `multiget=X/Y` telemetry!
+  {
+    const std::string exp_idx = explain_buffers(
+        "SELECT id, payload FROM prof_t WHERE id IN (1, 10, 20, 50, 100)");
+    EXPECT_NE(exp_idx.find("IndexScan"), std::string::npos) << exp_idx;
+    EXPECT_NE(exp_idx.find("multiget="), std::string::npos) << exp_idx;
+
+    ASSERT_TRUE(sess->Execute("SET enable_hashjoin = off").ok());
+    ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+    const std::string exp_inlj = explain_buffers(
+        "SELECT p.pid, t.payload FROM prof_probe p JOIN prof_t t "
+        "ON p.k = t.id ORDER BY p.pid");
+    EXPECT_NE(exp_inlj.find("IndexNestedLoopJoin"), std::string::npos)
+        << exp_inlj;
+    EXPECT_NE(exp_inlj.find("multiget="), std::string::npos) << exp_inlj;
+    ASSERT_TRUE(sess->Execute("RESET enable_hashjoin").ok());
+    ASSERT_TRUE(sess->Execute("RESET enable_mergejoin").ok());
+  }
+
+  // 4. Spill compression ratio: `EXPLAIN ANALYZE` on a spilled sort with
+  //    compressible payloads must preserve `raw=` AND append ` (ratio=X.Xx)`.
+  {
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+    ASSERT_TRUE(sess->Execute("SET enable_spill_compression = on").ok());
+    const std::string exp_spill = ExplainText(
+        sess.get(), "SELECT id, payload FROM prof_t ORDER BY payload DESC, id",
+        /*analyze=*/true);
+    EXPECT_NE(exp_spill.find("spill="), std::string::npos) << exp_spill;
+    EXPECT_NE(exp_spill.find("raw="), std::string::npos) << exp_spill;
+    EXPECT_NE(exp_spill.find(" (ratio="), std::string::npos) << exp_spill;
+    ASSERT_TRUE(sess->Execute("RESET work_mem").ok());
+  }
+
+  // 5. Row-lock wait profiling on `PhysicalLockRows` (`SELECT ... FOR UPDATE`):
+  //    session A holds a row lock for ~30ms while session B runs
+  //    `EXPLAIN (ANALYZE, BUFFERS) SELECT ... FOR UPDATE`.
+  {
+    auto sess_holder = std::make_unique<Session>(db.get());
+    auto sess_waiter = std::make_unique<Session>(db.get());
+    ASSERT_TRUE(sess_holder->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        sess_holder->Execute("SELECT id FROM prof_t WHERE id = 1 FOR UPDATE")
+            .ok());
+
+    std::string waiter_plan;
+    Status waiter_st = Status::Ok();
+    std::thread waiter_thr([&]() {
+      auto res = sess_waiter->Execute(
+          "EXPLAIN (ANALYZE, BUFFERS) "
+          "SELECT id FROM prof_t WHERE id = 1 FOR UPDATE");
+      if (!res.ok()) {
+        waiter_st = res.status();
+        return;
+      }
+      if (!res.value().empty()) {
+        for (const auto& r : res.value().back().rows) {
+          if (!r.empty() && !r[0].IsNull()) {
+            waiter_plan += r[0].GetText();
+            waiter_plan += '\n';
+          }
+        }
+      }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ASSERT_TRUE(sess_holder->Execute("COMMIT").ok());
+    waiter_thr.join();
+
+    ASSERT_TRUE(waiter_st.ok()) << waiter_st.message();
+    EXPECT_NE(waiter_plan.find("LockRows"), std::string::npos) << waiter_plan;
+    EXPECT_NE(waiter_plan.find("lock="), std::string::npos) << waiter_plan;
+    // Waiter slept ~30ms waiting on holder's row lock, so `lock=0.00ms` must
+    // not appear on the LockRows line.
+    const size_t lr_pos = waiter_plan.find("LockRows");
+    ASSERT_NE(lr_pos, std::string::npos);
+    const size_t lr_end = waiter_plan.find('\n', lr_pos);
+    const std::string lr_line = waiter_plan.substr(
+        lr_pos, lr_end == std::string::npos ? std::string::npos
+                                            : lr_end - lr_pos);
+    EXPECT_EQ(lr_line.find("lock=0.00ms"), std::string::npos) << lr_line;
+  }
+
+  // 6. Clean memory accounting after all profiling runs.
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
 }
 
 }  // namespace

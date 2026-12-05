@@ -865,16 +865,18 @@ struct BoundDelete : BoundStatement {
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}
 };
 
-// Bound `EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`.
+// Bound `EXPLAIN [(ANALYZE, BUFFERS)] <SELECT | INSERT | UPDATE | DELETE>`.
 struct BoundExplain : BoundStatement {
   std::unique_ptr<BoundStatement> inner;
   bool analyze = false;
+  bool buffers = false;
 
   explicit BoundExplain(std::unique_ptr<BoundStatement> inner_stmt,
-                        bool analyze_flag = false)
+                        bool analyze_flag = false, bool buffers_flag = false)
       : BoundStatement(BoundStmtKind::EXPLAIN),
         inner(std::move(inner_stmt)),
-        analyze(analyze_flag) {}
+        analyze(analyze_flag),
+        buffers(buffers_flag) {}
 };
 
 // Bound `VACUUM`.

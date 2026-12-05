@@ -1498,14 +1498,17 @@ Result<bool> ParseDefElemBoolean(const PgQuery__DefElem& de) {
                        "option requires a Boolean value");
 }
 
-// Parses `ExplainStmt` (`EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`).
-// Allows only the `"analyze"` option (with optional Boolean argument) and
-// rejects all other options (`VERBOSE`, `FORMAT`, `BUFFERS`, etc.) and any
-// non-DML/non-query inner statement with `0A000`.
+// Parses `ExplainStmt` (`EXPLAIN [(ANALYZE, BUFFERS)] <SELECT | INSERT |
+// UPDATE | DELETE>`). Allows `"analyze"` and `"buffers"` boolean options,
+// rejects duplicate options with `42601`, rejects `BUFFERS` without `ANALYZE`
+// with `0A000`, and rejects all other options (`VERBOSE`, `FORMAT`, etc.) or
+// non-DML/non-query inner statements with `0A000`.
 Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
     const PgQuery__ExplainStmt& stmt) {
   bool analyze = false;
   bool saw_analyze = false;
+  bool buffers = false;
+  bool saw_buffers = false;
 
   for (const PgQuery__Node* opt_node : PbNodes(stmt.options, stmt.n_options)) {
     if (opt_node == nullptr ||
@@ -1515,8 +1518,9 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
     }
     const PgQuery__DefElem& de = *opt_node->def_elem;
     const std::string_view defname = PbStr(de.defname);
+    const std::string lower = ToLowerAscii(defname);
 
-    if (ToLowerAscii(defname) == "analyze") {
+    if (lower == "analyze") {
       if (saw_analyze) {
         return Status::Error(SqlState::SYNTAX_ERROR,
                              "conflicting or redundant options");
@@ -1525,9 +1529,23 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
       if (!flag.ok()) return flag.status();
       analyze = flag.value();
       saw_analyze = true;
+    } else if (lower == "buffers") {
+      if (saw_buffers) {
+        return Status::Error(SqlState::SYNTAX_ERROR,
+                             "conflicting or redundant options");
+      }
+      auto flag = ParseDefElemBoolean(de);
+      if (!flag.ok()) return flag.status();
+      buffers = flag.value();
+      saw_buffers = true;
     } else {
       return Unsupported(fmt::format("EXPLAIN option '{}'", defname));
     }
+  }
+
+  if (buffers && !analyze) {
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "EXPLAIN option BUFFERS requires ANALYZE");
   }
 
   if (stmt.query == nullptr) {
@@ -1546,6 +1564,7 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
 
   auto out = std::make_unique<ast::ExplainStmt>();
   out->analyze = analyze;
+  out->buffers = buffers;
   out->inner = std::move(inner.value());
   return out;
 }

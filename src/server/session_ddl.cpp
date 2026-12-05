@@ -1788,7 +1788,8 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   const std::string plan_text = Planner::FormatExplain(
-      physical_plan, &exec_res.value()->telemetry(), elapsed_ms);
+      physical_plan, &exec_res.value()->telemetry(), elapsed_ms,
+      explain.buffers);
   return FormatExplainQueryResult(plan_text);
 }
 

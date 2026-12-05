@@ -1364,9 +1364,10 @@ struct DeleteStmt : Statement {
   DeleteStmt() noexcept : Statement(StmtKind::DELETE) {}
 };
 
-// `EXPLAIN [ANALYZE] <SELECT | INSERT | UPDATE | DELETE>`.
+// `EXPLAIN [ANALYZE] [(ANALYZE, BUFFERS)] <SELECT | INSERT | UPDATE | DELETE>`.
 struct ExplainStmt : Statement {
   bool analyze = false;
+  bool buffers = false;
   std::unique_ptr<Statement> inner;
 
   ExplainStmt() noexcept : Statement(StmtKind::EXPLAIN) {}

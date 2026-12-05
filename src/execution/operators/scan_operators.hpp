@@ -35,6 +35,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/perf_profiler.hpp"
 #include "execution/range_split_utils.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
@@ -178,6 +179,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   double local_scan_ms_ = 0.0;
   uint64_t local_filter_rows_ = 0;
   double local_filter_ms_ = 0.0;
+  RocksPerfAccum perf_accum_;
   bool telemetry_flushed_ = false;
 
   // Initialized lazily on the first `GetData()` call so constructor remains
@@ -457,6 +459,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool covering_slots_valid_ = true;
   size_t max_batch_rows_ = 0;
   bool preserve_order_ = false;
+  RocksPerfAccum perf_accum_;
 };
 
 // Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
@@ -542,6 +545,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   DataChunk fallback_scratch_;
   bool fallback_scratch_init_ = false;
   bool telemetry_reported_ = false;
+  RocksPerfAccum perf_accum_;
 };
 
 // Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row
@@ -654,7 +658,9 @@ class PhysicalLockRows final : public PhysicalOperator {
                    bool single_row_streaming,
                    std::vector<LogicalType> output_types,
                    Transaction* txn,
-                   const ExecContext* exec_ctx = nullptr);
+                   const ExecContext* exec_ctx = nullptr,
+                   detail::PipelineTelemetryTable* telemetry = nullptr,
+                   const PhysicalPlanNode* plan_node = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -675,6 +681,8 @@ class PhysicalLockRows final : public PhysicalOperator {
   std::vector<uint32_t> epq_all_col_indices_;
   Transaction* txn_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
+  detail::PipelineTelemetryTable* telemetry_ = nullptr;
+  const PhysicalPlanNode* plan_node_ = nullptr;
   size_t input_cursor_ = 0;
 };
 

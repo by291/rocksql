@@ -138,6 +138,15 @@ void PhysicalMultiIndexScan::Close() noexcept {
   fallback_iter_.reset();
   ReleasePkMemory();
   ReportTelemetry();
+
+  if (telemetry_ != nullptr && plan_node_ != nullptr && perf_accum_.HasAny()) {
+    telemetry_->AddProfileStats(
+        plan_node_, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
+        perf_accum_.multiget_calls, perf_accum_.multiget_keys,
+        perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
+        perf_accum_.storage_bytes_read);
+    perf_accum_.Reset();
+  }
 }
 
 Status PhysicalMultiIndexScan::EnterSeqScanFallback() {
@@ -542,6 +551,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
 
   chunk->Reset();
 
+  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+
   if (!initialized_) {
     if (Status st = InitializeAndCollectPks(); !st.ok()) {
       Close();
@@ -579,6 +590,9 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         pk_views.emplace_back(merged_pk_keys_[batch_start + i]);
       }
 
+      if (telemetry_ != nullptr) {
+        perf_accum_.RecordMultiGet(pk_views.size());
+      }
       auto rows_res = txn_->MultiGet(pk_views);
       if (!rows_res.ok()) {
         Close();

@@ -145,6 +145,30 @@ void PipelineTelemetryTable::RecordAqeAction(const PhysicalPlanNode* node,
   records[idx].aqe_flags |= aqe_flag;
 }
 
+void PipelineTelemetryTable::AddProfileStats(
+    const PhysicalPlanNode* node, double io_wait_ms, double lock_wait_ms,
+    uint64_t multiget_calls, uint64_t multiget_keys, uint64_t block_cache_hits,
+    uint64_t block_cache_misses, uint64_t storage_bytes_read) {
+  if (node == nullptr) {
+    return;
+  }
+  if (io_wait_ms <= 0.0 && lock_wait_ms <= 0.0 && multiget_calls == 0 &&
+      multiget_keys == 0 && block_cache_hits == 0 && block_cache_misses == 0 &&
+      storage_bytes_read == 0) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].io_wait_ms += io_wait_ms;
+  records[idx].lock_wait_ms += lock_wait_ms;
+  records[idx].multiget_calls += multiget_calls;
+  records[idx].multiget_keys += multiget_keys;
+  records[idx].block_cache_hits += block_cache_hits;
+  records[idx].block_cache_misses += block_cache_misses;
+  records[idx].storage_bytes_read += storage_bytes_read;
+}
+
 }  // namespace detail
 
 // =============================================================================

@@ -55,6 +55,15 @@ struct OperatorTelemetry {
   uint32_t workers_used = 0;
   uint64_t rf_filtered_rows = 0;
   uint8_t aqe_flags = 0;
+
+  // Phase 5.5b fine-grained execution profiling (`EXPLAIN (ANALYZE, BUFFERS)`).
+  double io_wait_ms = 0.0;            // RocksDB block read I/O wall time (ms)
+  double lock_wait_ms = 0.0;          // Row-lock acquisition wait time (ms)
+  uint64_t multiget_calls = 0;        // Transaction::MultiGet batch calls
+  uint64_t multiget_keys = 0;         // Total keys fetched via MultiGet
+  uint64_t block_cache_hits = 0;      // RocksDB PerfContext block_cache_hit_count
+  uint64_t block_cache_misses = 0;    // RocksDB PerfContext block_read_count
+  uint64_t storage_bytes_read = 0;    // Logical KV bytes (get + multiget + iter)
 };
 
 // Discriminator for physical plan nodes.

@@ -5,6 +5,7 @@
 #include "execution/operators/scan_operators.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,6 +17,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -238,7 +240,8 @@ PhysicalLockRows::PhysicalLockRows(
     std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
     std::unique_ptr<BoundExpr> epq_filter_predicate, bool single_row_streaming,
     std::vector<LogicalType> output_types, Transaction* txn,
-    const ExecContext* exec_ctx)
+    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
+    const PhysicalPlanNode* plan_node)
     : targets_(std::move(targets)),
       single_base_table_epq_(single_base_table_epq),
       epq_base_col_map_(std::move(epq_base_col_map)),
@@ -246,7 +249,9 @@ PhysicalLockRows::PhysicalLockRows(
       single_row_streaming_(single_row_streaming),
       output_types_(std::move(output_types)),
       txn_(txn),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      telemetry_(telemetry),
+      plan_node_(plan_node) {
   if (single_base_table_epq_ && !targets_.empty() &&
       targets_[0].table != nullptr) {
     detail::BuildFullTableSchemaTypes(*targets_[0].table,
@@ -294,6 +299,24 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
 
+  const bool record_lock_wait =
+      (telemetry_ != nullptr && plan_node_ != nullptr);
+  double call_lock_wait_ms = 0.0;
+  struct LockWaitFlushGuard {
+    detail::PipelineTelemetryTable* telemetry = nullptr;
+    const PhysicalPlanNode* plan_node = nullptr;
+    double* lock_wait_ms = nullptr;
+
+    ~LockWaitFlushGuard() noexcept {
+      if (telemetry != nullptr && plan_node != nullptr &&
+          lock_wait_ms != nullptr && *lock_wait_ms > 0.0) {
+        telemetry->AddProfileStats(plan_node, /*io_wait_ms=*/0.0, *lock_wait_ms,
+                                   0, 0, 0, 0, 0);
+      }
+    }
+  } lock_wait_guard{record_lock_wait ? telemetry_ : nullptr, plan_node_,
+                    &call_lock_wait_ms};
+
   std::vector<Value> pk_vals;
   size_t out_row = 0;
 
@@ -336,9 +359,18 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       const std::string logical_key =
           KeyCodec::EncodeTableLogicalKey(target.table->table_id, pk_vals);
 
+      const auto lock_t0 = record_lock_wait
+                               ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
       auto lock_res = txn_->AcquireRowLock(
           logical_key, target.table->table_id, target.mode, target.wait_policy,
           activity, lock_timeout_ms);
+      if (record_lock_wait) {
+        call_lock_wait_ms +=
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - lock_t0)
+                .count();
+      }
       if (!lock_res.ok()) {
         return lock_res.status();
       }

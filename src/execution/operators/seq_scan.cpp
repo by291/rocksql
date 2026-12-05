@@ -490,6 +490,15 @@ void PhysicalSeqScan::Close() noexcept {
   raw_batch_.clear();
   std::vector<std::string>().swap(raw_batch_);
   FlushFusedTelemetry();
+
+  if (telemetry_ != nullptr && plan_node_ != nullptr && perf_accum_.HasAny()) {
+    telemetry_->AddProfileStats(
+        plan_node_, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
+        perf_accum_.multiget_calls, perf_accum_.multiget_keys,
+        perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
+        perf_accum_.storage_bytes_read);
+    perf_accum_.Reset();
+  }
 }
 
 void PhysicalSeqScan::ResolveRuntimeFilters() {
@@ -578,6 +587,7 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       }
     }
   } timing_guard{self_time, call_t0, &call_filter_ms, &local_scan_ms_};
+  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
 
   if (!initialized_) {
     ResolveRuntimeFilters();
@@ -769,6 +779,15 @@ class SeqScanWorkerSource final : public PhysicalSource {
         local_rf_filtered_ = 0;
       }
 
+      if (global_->plan_node != nullptr && perf_accum_.HasAny()) {
+        global_->telemetry->AddProfileStats(
+            global_->plan_node, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
+            perf_accum_.multiget_calls, perf_accum_.multiget_keys,
+            perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
+            perf_accum_.storage_bytes_read);
+        perf_accum_.Reset();
+      }
+
       // When a pure `PhysicalFilter` is fused into this parallel scan, flush
       // worker-local disjoint scan vs filter telemetry once on close.
       if (!telemetry_flushed_ && global_->pushed_filter != nullptr) {
@@ -826,6 +845,8 @@ class SeqScanWorkerSource final : public PhysicalSource {
         }
       }
     } timing_guard{self_time, call_t0, &call_filter_ms, &local_scan_ms_};
+    ScopedRocksPerfGuard perf_guard(global_->telemetry != nullptr,
+                                    &perf_accum_);
 
     while (true) {
       if (global_->exec_ctx != nullptr) {
@@ -1090,6 +1111,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
   uint64_t local_filter_rows_ = 0;
   double local_filter_ms_ = 0.0;
   bool telemetry_flushed_ = false;
+  RocksPerfAccum perf_accum_;
 };
 
 }  // namespace

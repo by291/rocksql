@@ -1652,8 +1652,8 @@ std::string FormatTelemetryBytes(uint64_t bytes) {
 
 void AppendPlanLines(
     const PhysicalPlanNode& node, size_t depth, bool is_subplan,
-    const std::vector<OperatorTelemetry>* actual_stats, size_t* next_subplan_id,
-    fmt::memory_buffer* buf,
+    const std::vector<OperatorTelemetry>* actual_stats, bool show_buffers,
+    size_t* next_subplan_id, fmt::memory_buffer* buf,
     const std::vector<ColumnSchema>* override_input_schema = nullptr) {
   // Collect all visible precompiled expression subqueries attached to `node`
   // (excluding hidden EPQ shadow predicates so `EXPLAIN UPDATE/DELETE/FOR
@@ -1711,11 +1711,17 @@ void AppendPlanLines(
         (tel->peak_memory_bytes > 0 || tel->spilled_bytes > 0)) {
       if (tel->spilled_bytes > 0) {
         if (tel->spilled_uncompressed_bytes > tel->spilled_bytes) {
-          fmt::format_to(out, " (memory={} spill={} runs={} raw={})",
+          const double ratio =
+              static_cast<double>(tel->spilled_uncompressed_bytes) /
+              static_cast<double>(tel->spilled_bytes);
+          // Preserve exact `(memory=... spill=... runs=... raw=...)` token for
+          // backward compatibility and emit ` (ratio=X.Xx)` immediately after.
+          fmt::format_to(out, " (memory={} spill={} runs={} raw={}) (ratio={:.2f}x)",
                          FormatTelemetryBytes(tel->peak_memory_bytes),
                          FormatTelemetryBytes(tel->spilled_bytes),
                          tel->spill_runs,
-                         FormatTelemetryBytes(tel->spilled_uncompressed_bytes));
+                         FormatTelemetryBytes(tel->spilled_uncompressed_bytes),
+                         ratio);
         } else {
           fmt::format_to(out, " (memory={} spill={} runs={})",
                          FormatTelemetryBytes(tel->peak_memory_bytes),
@@ -1758,6 +1764,40 @@ void AppendPlanLines(
         fmt::format_to(out, " (aqe=[{}])", fmt::join(actions, ", "));
       }
     }
+
+    // Phase 5.5b fine-grained execution profiling annotations appended strictly
+    // after `(aqe=[...])` for executed operators so all existing EXPLAIN
+    // ANALYZE substring assertions remain intact.
+    if (!never_executed) {
+      if (show_buffers || tel->io_wait_ms > 0.0 || tel->lock_wait_ms > 0.0) {
+        const double cpu_ms =
+            std::max(0.0, tel->elapsed_ms - tel->io_wait_ms - tel->lock_wait_ms);
+        fmt::format_to(out, " (cpu={:.2f}ms io={:.2f}ms lock={:.2f}ms)", cpu_ms,
+                       tel->io_wait_ms, tel->lock_wait_ms);
+      }
+
+      const bool is_storage_op =
+          (node.kind == PhysicalPlanKind::SEQ_SCAN ||
+           node.kind == PhysicalPlanKind::INDEX_SCAN ||
+           node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN);
+      const bool has_storage_stats =
+          (tel->multiget_calls > 0 || tel->block_cache_hits > 0 ||
+           tel->block_cache_misses > 0 || tel->storage_bytes_read > 0);
+      if ((show_buffers && is_storage_op) || has_storage_stats) {
+        if (tel->multiget_calls > 0) {
+          fmt::format_to(out,
+                         " (storage: cache_hit={} cache_miss={} read={} "
+                         "multiget={}/{})",
+                         tel->block_cache_hits, tel->block_cache_misses,
+                         FormatTelemetryBytes(tel->storage_bytes_read),
+                         tel->multiget_calls, tel->multiget_keys);
+        } else {
+          fmt::format_to(out, " (storage: cache_hit={} cache_miss={} read={})",
+                         tel->block_cache_hits, tel->block_cache_misses,
+                         FormatTelemetryBytes(tel->storage_bytes_read));
+        }
+      }
+    }
   }
 
   // Emit each attached `InitPlan N` / `SubPlan N` tree directly beneath its
@@ -1765,7 +1805,7 @@ void AppendPlanLines(
   for (const auto& [label, sub_root] : attached_plans) {
     fmt::format_to(out, "\n{}{}", std::string((depth + 1) * 2, ' '), label);
     AppendPlanLines(*sub_root, depth + 2, /*is_subplan=*/true, actual_stats,
-                    next_subplan_id, buf);
+                    show_buffers, next_subplan_id, buf);
   }
 
   for (size_t ci = 0; ci < node.children.size(); ++ci) {
@@ -1792,7 +1832,8 @@ void AppendPlanLines(
 
     AppendPlanLines(*child, depth + 1,
                     is_subplan || is_inlj_inner || is_rec_term || is_dep_inner,
-                    actual_stats, next_subplan_id, buf, child_override_schema);
+                    actual_stats, show_buffers, next_subplan_id, buf,
+                    child_override_schema);
   }
 }
 
@@ -1801,11 +1842,11 @@ void AppendPlanLines(
 std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
     const std::vector<OperatorTelemetry>* actual_stats,
-    double total_elapsed_ms) {
+    double total_elapsed_ms, bool show_buffers) {
   fmt::memory_buffer buf;
   size_t next_subplan_id = 1;
   AppendPlanLines(plan, /*depth=*/0, /*is_subplan=*/false, actual_stats,
-                  &next_subplan_id, &buf);
+                  show_buffers, &next_subplan_id, &buf);
 
   if (actual_stats != nullptr && total_elapsed_ms >= 0.0) {
     fmt::format_to(std::back_inserter(buf), "\nExecution Time: {:.2f} ms",
@@ -1818,8 +1859,8 @@ std::string FormatExplainTree(
 std::string Planner::FormatExplain(
     const PhysicalPlanNode& plan,
     const std::vector<OperatorTelemetry>* actual_stats,
-    double total_elapsed_ms) {
-  return FormatExplainTree(plan, actual_stats, total_elapsed_ms);
+    double total_elapsed_ms, bool show_buffers) {
+  return FormatExplainTree(plan, actual_stats, total_elapsed_ms, show_buffers);
 }
 
 }  // namespace rocksql

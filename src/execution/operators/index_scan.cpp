@@ -262,12 +262,21 @@ PhysicalIndexScan::PhysicalIndexScan(
   }
 }
 
-PhysicalIndexScan::~PhysicalIndexScan() = default;
+PhysicalIndexScan::~PhysicalIndexScan() { Close(); }
 
 void PhysicalIndexScan::Close() noexcept {
   iter_.reset();
   batch_pk_keys_.clear();
   std::vector<std::string>().swap(batch_pk_keys_);
+
+  if (telemetry_ != nullptr && plan_node_ != nullptr && perf_accum_.HasAny()) {
+    telemetry_->AddProfileStats(
+        plan_node_, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
+        perf_accum_.multiget_calls, perf_accum_.multiget_keys,
+        perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
+        perf_accum_.storage_bytes_read);
+    perf_accum_.Reset();
+  }
 }
 
 bool PhysicalIndexScan::IsSinglePointLookupSpec() const noexcept {
@@ -414,6 +423,8 @@ Status PhysicalIndexScan::BatchPointLookup(
     return Status::Ok();
   }
 
+  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+
   // 3. Issue a single sorted/deduplicated `Transaction::MultiGet` batch for all
   //    distinct probe keys (preserving SSI SIRead locks and RYOW visibility).
   std::vector<std::string_view> unique_views;
@@ -422,6 +433,9 @@ Status PhysicalIndexScan::BatchPointLookup(
     unique_views.emplace_back(k);
   }
 
+  if (telemetry_ != nullptr) {
+    perf_accum_.RecordMultiGet(unique_views.size());
+  }
   auto lookup_res = txn_->MultiGet(unique_views);
   if (!lookup_res.ok()) {
     return lookup_res.status();
@@ -505,6 +519,9 @@ Status PhysicalIndexScan::BatchPointLookup(
         pk_views.emplace_back(pk);
       }
 
+      if (telemetry_ != nullptr) {
+        perf_accum_.RecordMultiGet(pk_views.size());
+      }
       auto base_res = txn_->MultiGet(pk_views);
       if (!base_res.ok()) {
         return base_res.status();
@@ -988,6 +1005,7 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   }
 
   chunk->Reset();
+  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
 
   if (Status st = EnsureBoundsEvaluated(); !st.ok()) {
     return st;
@@ -1112,6 +1130,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 
     // Primary Key point lookups: single batched `MultiGet` directly on `cf_data`.
     if (!spec_.index.has_value()) {
+      if (telemetry_ != nullptr) {
+        perf_accum_.RecordMultiGet(key_views.size());
+      }
       auto rows_res = txn_->MultiGet(key_views);
       if (!rows_res.ok()) {
         return rows_res.status();
@@ -1134,6 +1155,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     }
 
     // Unique secondary index point lookups under `[0x02][tid][iid][0x01]`.
+    if (telemetry_ != nullptr) {
+      perf_accum_.RecordMultiGet(key_views.size());
+    }
     auto idx_res = txn_->MultiGet(key_views);
     if (!idx_res.ok()) {
       return idx_res.status();
@@ -1203,6 +1227,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       pk_views.emplace_back(pk);
     }
 
+    if (telemetry_ != nullptr) {
+      perf_accum_.RecordMultiGet(pk_views.size());
+    }
     auto base_res = txn_->MultiGet(pk_views);
     if (!base_res.ok()) {
       return base_res.status();
@@ -1521,6 +1548,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       pk_views.emplace_back(pk);
     }
 
+    if (telemetry_ != nullptr) {
+      perf_accum_.RecordMultiGet(pk_views.size());
+    }
     auto base_res = txn_->MultiGet(pk_views);
     if (!base_res.ok()) {
       return base_res.status();
@@ -1713,6 +1743,16 @@ class IndexScanWorkerSource final : public PhysicalSource {
                                               local_rf_filtered_rows_);
       }
     }
+
+    if (global_ != nullptr && global_->telemetry != nullptr &&
+        global_->plan_node != nullptr && perf_accum_.HasAny()) {
+      global_->telemetry->AddProfileStats(
+          global_->plan_node, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
+          perf_accum_.multiget_calls, perf_accum_.multiget_keys,
+          perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
+          perf_accum_.storage_bytes_read);
+      perf_accum_.Reset();
+    }
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
@@ -1721,6 +1761,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
           SqlState::INTERNAL_ERROR,
           "IndexScanWorkerSource::GetData called with null argument");
     }
+
+    ScopedRocksPerfGuard perf_guard(global_->telemetry != nullptr,
+                                    &perf_accum_);
 
     if (global_->mode == IndexScanGlobalState::Mode::POINT_MULTI_GET) {
       while (true) {
@@ -1822,6 +1865,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
       }
 
       if (!global_->index.has_value()) {
+        if (global_->telemetry != nullptr) {
+          perf_accum_.RecordMultiGet(key_views.size());
+        }
         auto rows_res = global_->txn->MultiGet(key_views);
         if (!rows_res.ok()) {
           return rows_res.status();
@@ -1842,6 +1888,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
         continue;
       }
 
+      if (global_->telemetry != nullptr) {
+        perf_accum_.RecordMultiGet(key_views.size());
+      }
       auto idx_res = global_->txn->MultiGet(key_views);
       if (!idx_res.ok()) {
         return idx_res.status();
@@ -1904,6 +1953,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
         pk_views.emplace_back(pk);
       }
 
+      if (global_->telemetry != nullptr) {
+        perf_accum_.RecordMultiGet(pk_views.size());
+      }
       auto base_res = global_->txn->MultiGet(pk_views);
       if (!base_res.ok()) {
         return base_res.status();
@@ -2037,6 +2089,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
         pk_views.emplace_back(pk);
       }
 
+      if (global_->telemetry != nullptr) {
+        perf_accum_.RecordMultiGet(pk_views.size());
+      }
       auto base_res = global_->txn->MultiGet(pk_views);
       if (!base_res.ok()) {
         return base_res.status();
@@ -2131,6 +2186,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
   std::string rf_jsonb_scratch_;
   uint64_t local_rf_filtered_rows_ = 0;
   bool rf_tel_flushed_ = false;
+  RocksPerfAccum perf_accum_;
 };
 
 }  // namespace

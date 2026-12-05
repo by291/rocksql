@@ -26,6 +26,6 @@ namespace rocksql {
 [[nodiscard]] std::string FormatExplainTree(
     const PhysicalPlanNode& plan,
     const std::vector<OperatorTelemetry>* actual_stats = nullptr,
-    double total_elapsed_ms = -1.0);
+    double total_elapsed_ms = -1.0, bool show_buffers = false);
 
 }  // namespace rocksql

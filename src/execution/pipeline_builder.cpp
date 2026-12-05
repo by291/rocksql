@@ -2113,8 +2113,8 @@ Status BuildPipelineChain(
       out_operators->push_back(std::make_unique<PhysicalLockRows>(
           lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
           lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
-          lr.single_row_streaming, ExtractSchemaTypes(lr.schema), txn,
-          exec_ctx));
+          lr.single_row_streaming, ExtractSchemaTypes(lr.schema), txn, exec_ctx,
+          telemetry, &node));
       record_op_plan(&node);
       return Status::Ok();
     }
