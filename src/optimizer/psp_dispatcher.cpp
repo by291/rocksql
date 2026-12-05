@@ -16,30 +16,14 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer_internal.hpp"
 
 namespace rocksql {
 
 namespace {
 
-const ColumnStats* FindColumnStats(const TableStats& ts,
-                                   uint32_t col_id) noexcept {
-  for (const ColumnStats& cs : ts.column_stats) {
-    if (cs.col_id == col_id) {
-      return &cs;
-    }
-  }
-  return nullptr;
-}
-
-const BoundColumnRefExpr* UnwrapCastColumnRef(const BoundExpr* expr) noexcept {
-  while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
-    expr = static_cast<const BoundCastExpr*>(expr)->arg.get();
-  }
-  if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
-    return static_cast<const BoundColumnRefExpr*>(expr);
-  }
-  return nullptr;
-}
+using optimizer_detail::FindColumnStats;
+using optimizer_detail::FlipComparisonOp;
 
 const BoundParamExpr* UnwrapCastParamExpr(const BoundExpr* expr) noexcept {
   while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
@@ -49,21 +33,6 @@ const BoundParamExpr* UnwrapCastParamExpr(const BoundExpr* expr) noexcept {
     return static_cast<const BoundParamExpr*>(expr);
   }
   return nullptr;
-}
-
-BinaryOp FlipCmpOp(BinaryOp op) noexcept {
-  switch (op) {
-    case BinaryOp::LT:
-      return BinaryOp::GT;
-    case BinaryOp::LTE:
-      return BinaryOp::GTE;
-    case BinaryOp::GT:
-      return BinaryOp::LT;
-    case BinaryOp::GTE:
-      return BinaryOp::LTE;
-    default:
-      return op;
-  }
 }
 
 bool IsSupportedPspOp(BinaryOp op) noexcept {
@@ -241,7 +210,7 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
     } else if ((param_expr = UnwrapCastParamExpr(bin.left.get())) != nullptr &&
                (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
       col_side = bin.right.get();
-      norm_op = FlipCmpOp(bin.op);
+      norm_op = FlipComparisonOp(bin.op);
       cmp_type = bin.left->return_type;
     } else {
       continue;

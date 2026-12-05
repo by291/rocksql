@@ -723,64 +723,57 @@ bool IsDeterministicUniqueSort(const LogicalSort& sort,
                                           /*require_strict=*/true);
 }
 
-bool CanSafelyInlineProducer(const LogicalPlanNode* node,
+bool CanSafelyInlineProducer(const LogicalPlanNode* root,
                              bool allow_nondeterministic_limit,
                              LogicalPropertyDeriver* deriver) noexcept {
-  if (node == nullptr) {
+  if (root == nullptr) {
     return false;
   }
-  switch (node->kind) {
-    case LogicalPlanKind::LOCK_ROWS:
-    case LogicalPlanKind::RECURSIVE_UNION:
-    case LogicalPlanKind::WORK_TABLE_SCAN:
-    case LogicalPlanKind::DEPENDENT_JOIN:
-    case LogicalPlanKind::INSERT:
-    case LogicalPlanKind::UPDATE:
-    case LogicalPlanKind::DELETE:
-      return false;
-    case LogicalPlanKind::LIMIT:
-      if (!allow_nondeterministic_limit) {
-        // Multi-ref inlining of `LIMIT`/`OFFSET` without a provably strict
-        // unique `ORDER BY` lets distinct consumer sites inherit different
-        // physical orders/access paths and return inconsistent rows.
-        if (node->children.empty() || node->children[0] == nullptr ||
-            node->children[0]->kind != LogicalPlanKind::SORT ||
-            !IsDeterministicUniqueSort(
-                static_cast<const LogicalSort&>(*node->children[0]), deriver)) {
-          return false;
+  return !AnyLogicalPlanNode(*root, [&](const LogicalPlanNode& node) {
+    switch (node.kind) {
+      case LogicalPlanKind::LOCK_ROWS:
+      case LogicalPlanKind::RECURSIVE_UNION:
+      case LogicalPlanKind::WORK_TABLE_SCAN:
+      case LogicalPlanKind::DEPENDENT_JOIN:
+      case LogicalPlanKind::INSERT:
+      case LogicalPlanKind::UPDATE:
+      case LogicalPlanKind::DELETE:
+        return true;
+      case LogicalPlanKind::LIMIT:
+        if (!allow_nondeterministic_limit) {
+          // Multi-ref inlining of `LIMIT`/`OFFSET` without a provably strict
+          // unique `ORDER BY` lets distinct consumer sites inherit different
+          // physical orders/access paths and return inconsistent rows.
+          if (node.children.empty() || node.children[0] == nullptr ||
+              node.children[0]->kind != LogicalPlanKind::SORT ||
+              !IsDeterministicUniqueSort(
+                  static_cast<const LogicalSort&>(*node.children[0]),
+                  deriver)) {
+            return true;
+          }
         }
+        break;
+      default:
+        break;
+    }
+
+    bool unsafe = false;
+    ForEachLogicalNodeExpr(node, [&](const BoundExpr& expr) {
+      if (unsafe) {
+        return;
       }
-      break;
-    default:
-      break;
-  }
-
-  bool safe = true;
-  ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
-    if (!safe) {
-      return;
-    }
-    if (optimizer_detail::ExprHasVolatileOrSubquery(&expr)) {
-      safe = false;
-      return;
-    }
-    if (AnyBoundExpr(expr, [](const BoundExpr& n) {
-          return n.kind == BoundExprKind::OUTER_COLUMN_REF;
-        })) {
-      safe = false;
-    }
+      if (optimizer_detail::ExprHasVolatileOrSubquery(&expr)) {
+        unsafe = true;
+        return;
+      }
+      if (AnyBoundExpr(expr, [](const BoundExpr& n) {
+            return n.kind == BoundExprKind::OUTER_COLUMN_REF;
+          })) {
+        unsafe = true;
+      }
+    });
+    return unsafe;
   });
-  if (!safe) {
-    return false;
-  }
-
-  for (const auto& ch : node->children) {
-    if (!CanSafelyInlineProducer(ch.get(), allow_nondeterministic_limit,
-                                 deriver)) {
-      return false;
-    }
-  }
-  return true;
 }
 
 struct ConsumerCteScanInfo {
@@ -788,40 +781,38 @@ struct ConsumerCteScanInfo {
   bool referenced_in_subquery = false;
 };
 
-void InspectConsumerCteRefs(const LogicalPlanNode* node, uint64_t target_cte_id,
+void InspectConsumerCteRefs(const LogicalPlanNode* root, uint64_t target_cte_id,
                             bool inside_subquery, ConsumerCteScanInfo* out) {
-  if (node == nullptr) {
+  if (root == nullptr) {
     return;
   }
-  if (node->kind == LogicalPlanKind::CTE_SCAN) {
-    const auto& cs = static_cast<const LogicalCteScan&>(*node);
-    if (cs.cte_id == target_cte_id) {
-      if (inside_subquery) {
-        out->referenced_in_subquery = true;
-      } else {
-        ++out->direct_refs;
-      }
-    }
-  }
-
-  ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
-    VisitBoundExpr(expr, [&](const BoundExpr& n) {
-      if (n.kind == BoundExprKind::SUBQUERY) {
-        const auto& sq = static_cast<const BoundSubqueryExpr&>(n);
-        if (sq.subquery != nullptr) {
-          // Conservative: any un-decorrelated subquery in the consumer blocks
-          // inlining of outer CTEs referenced inside it (its BoundSelect may
-          // contain a BoundCteScan for `target_cte_id`).
+  VisitLogicalPlan(*root, [&](const LogicalPlanNode& node) {
+    if (node.kind == LogicalPlanKind::CTE_SCAN) {
+      const auto& cs = static_cast<const LogicalCteScan&>(node);
+      if (cs.cte_id == target_cte_id) {
+        if (inside_subquery) {
           out->referenced_in_subquery = true;
+        } else {
+          ++out->direct_refs;
         }
       }
-      return true;
+    }
+
+    ForEachLogicalNodeExpr(node, [&](const BoundExpr& expr) {
+      VisitBoundExpr(expr, [&](const BoundExpr& n) {
+        if (n.kind == BoundExprKind::SUBQUERY) {
+          const auto& sq = static_cast<const BoundSubqueryExpr&>(n);
+          if (sq.subquery != nullptr) {
+            // Conservative: any un-decorrelated subquery in the consumer blocks
+            // inlining of outer CTEs referenced inside it (its BoundSelect may
+            // contain a BoundCteScan for `target_cte_id`).
+            out->referenced_in_subquery = true;
+          }
+        }
+        return true;
+      });
     });
   });
-
-  for (const auto& ch : node->children) {
-    InspectConsumerCteRefs(ch.get(), target_cte_id, inside_subquery, out);
-  }
 }
 
 // Replaces every `LogicalCteScan(target_cte_id)` in `consumer` in-place (on an

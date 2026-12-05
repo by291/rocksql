@@ -43,16 +43,6 @@ constexpr double kAqeInljCostSavingsRatio = 0.80;
 constexpr uint64_t kAqeSwapMinRows = 256;
 constexpr double kAqeSwapRatio = 4.0;
 
-std::vector<LogicalType> ExtractSchemaTypes(
-    const std::vector<ColumnSchema>& schema) {
-  std::vector<LogicalType> types;
-  types.reserve(schema.size());
-  for (const ColumnSchema& col : schema) {
-    types.push_back(col.type);
-  }
-  return types;
-}
-
 std::vector<std::unique_ptr<BoundExpr>> CloneExprVec(
     const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
   std::vector<std::unique_ptr<BoundExpr>> out;

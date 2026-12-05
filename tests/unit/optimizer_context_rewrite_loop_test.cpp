@@ -608,4 +608,52 @@ TEST(ReviewFindingsRegressionSuite,
   }
 }
 
+TEST(OptimizerContextRewriteLoopTest, LogicalPlanVisitorAndSharedHelpers) {
+  std::vector<ColumnSchema> schema{
+      ColumnSchema{"a", LogicalType{TypeId::INT4}},
+      ColumnSchema{"b", LogicalType{TypeId::TEXT}},
+  };
+  const auto types = ExtractSchemaTypes(schema);
+  ASSERT_EQ(types.size(), 2u);
+  EXPECT_EQ(types[0].id, TypeId::INT4);
+  EXPECT_EQ(types[1].id, TypeId::TEXT);
+
+  auto vals = std::make_unique<LogicalValues>(
+      schema, std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+  auto filt = std::make_unique<LogicalFilter>(
+      std::make_unique<BoundConstantExpr>(Value::MakeBool(true)),
+      std::move(vals));
+  auto lim = std::make_unique<LogicalLimit>(
+      std::make_unique<BoundConstantExpr>(Value::MakeInt8(5)), nullptr,
+      std::move(filt));
+
+  std::vector<LogicalPlanKind> preorder;
+  VisitLogicalPlan(*lim, [&](const LogicalPlanNode& n) {
+    preorder.push_back(n.kind);
+  });
+  ASSERT_EQ(preorder.size(), 3u);
+  EXPECT_EQ(preorder[0], LogicalPlanKind::LIMIT);
+  EXPECT_EQ(preorder[1], LogicalPlanKind::FILTER);
+  EXPECT_EQ(preorder[2], LogicalPlanKind::VALUES);
+
+  EXPECT_TRUE(AnyLogicalPlanNode(*lim, [](const LogicalPlanNode& n) {
+    return n.kind == LogicalPlanKind::VALUES;
+  }));
+  EXPECT_FALSE(AnyLogicalPlanNode(*lim, [](const LogicalPlanNode& n) {
+    return n.kind == LogicalPlanKind::JOIN;
+  }));
+
+  std::vector<LogicalPlanKind> postorder;
+  auto transformed = TransformLogicalPlanBottomUp(
+      std::move(lim), [&](std::unique_ptr<LogicalPlanNode> n) {
+        postorder.push_back(n->kind);
+        return n;
+      });
+  ASSERT_NE(transformed, nullptr);
+  ASSERT_EQ(postorder.size(), 3u);
+  EXPECT_EQ(postorder[0], LogicalPlanKind::VALUES);
+  EXPECT_EQ(postorder[1], LogicalPlanKind::FILTER);
+  EXPECT_EQ(postorder[2], LogicalPlanKind::LIMIT);
+}
+
 }  // namespace

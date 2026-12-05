@@ -2676,16 +2676,6 @@ const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
   return nullptr;
 }
 
-const ColumnStats* FindColumnStats(const TableStats& tbl_stats,
-                                   uint32_t col_id) noexcept {
-  for (const ColumnStats& cs : tbl_stats.column_stats) {
-    if (cs.col_id == col_id) {
-      return &cs;
-    }
-  }
-  return nullptr;
-}
-
 double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
                                        const ColumnStatSource* r_src,
                                        double l_rows, double r_rows) {

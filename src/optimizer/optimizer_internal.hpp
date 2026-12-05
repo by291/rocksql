@@ -30,6 +30,48 @@
 namespace rocksql::optimizer_detail {
 
 // -----------------------------------------------------------------------------
+// Shared Predicate, Comparison & Catalog Statistics Helpers
+// -----------------------------------------------------------------------------
+
+// Reverses a directional binary comparison when swapping operands (`a < b` ->
+// `b > a`). Symmetric operators (`EQ`, `NEQ`, `IS_DISTINCT_FROM`, etc.) return
+// unchanged.
+[[nodiscard]] inline BinaryOp FlipComparisonOp(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::LT:
+      return BinaryOp::GT;
+    case BinaryOp::LTE:
+      return BinaryOp::GTE;
+    case BinaryOp::GT:
+      return BinaryOp::LT;
+    case BinaryOp::GTE:
+      return BinaryOp::LTE;
+    default:
+      return op;
+  }
+}
+
+// Looks up `ColumnStats` for `col_id` inside `tbl_stats` (returns `nullptr` if
+// stats have not been collected for that column).
+[[nodiscard]] inline const ColumnStats* FindColumnStats(
+    const TableStats& tbl_stats, uint32_t col_id) noexcept {
+  for (const ColumnStats& cs : tbl_stats.column_stats) {
+    if (cs.col_id == col_id) {
+      return &cs;
+    }
+  }
+  return nullptr;
+}
+
+// Returns true iff `table_col_idx` refers to a keyless table's synthetic hidden
+// `_rowid` trailing column.
+[[nodiscard]] inline bool IsHiddenRowIdColumn(
+    const TableCatalogEntry& table, uint32_t table_col_idx) noexcept {
+  return table.has_hidden_rowid && !table.columns.empty() &&
+         table_col_idx + 1 == table.columns.size();
+}
+
+// -----------------------------------------------------------------------------
 // Expression Safety & Substitution Helpers
 // -----------------------------------------------------------------------------
 

@@ -21,15 +21,13 @@
 #include "catalog/catalog.hpp"
 #include "function/table_function.hpp"
 #include "optimizer/cost_model.hpp"
+#include "optimizer/optimizer_internal.hpp"
 #include "parser/ast.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql::optimizer_detail {
 
 using SelectivityConfig = rocksql::SelectivityConfig;
-
-[[nodiscard]] const ColumnStats* FindColumnStats(const TableStats& tbl_stats,
-                                                 uint32_t col_id) noexcept;
 
 [[nodiscard]] double EstimateSelectivityPhysical(
     const BoundExpr* predicate,

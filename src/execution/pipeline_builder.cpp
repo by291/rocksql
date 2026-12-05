@@ -147,16 +147,6 @@ Result<std::optional<int64_t>> EvaluateLimitOrOffsetExpr(
   return std::optional<int64_t>{count};
 }
 
-std::vector<LogicalType> ExtractSchemaTypes(
-    std::span<const ColumnSchema> schema) {
-  std::vector<LogicalType> types;
-  types.reserve(schema.size());
-  for (const ColumnSchema& col : schema) {
-    types.push_back(col.type);
-  }
-  return types;
-}
-
 std::vector<std::unique_ptr<BoundExpr>> CloneBoundExprs(
     const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
   std::vector<std::unique_ptr<BoundExpr>> cloned;
