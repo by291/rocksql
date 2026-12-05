@@ -332,6 +332,44 @@ TEST(Phase52aTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
     ASSERT_TRUE(rx_opt.ok());
     EXPECT_FALSE(rx_opt.value().ExtractSubstring("b").has_value());
 
+    // Empty-subject matches (including default-constructed `std::string_view{}`
+    // with `data() == nullptr`) MUST return empty `""` (not `std::nullopt`),
+    // while non-participating capturing groups on `""` MUST still return
+    // `std::nullopt`.
+    auto rx_empty_pat = text_utils::CompiledPosixRegex::Compile("", false);
+    ASSERT_TRUE(rx_empty_pat.ok());
+    auto sub_empty_1 = rx_empty_pat.value().ExtractSubstring("");
+    ASSERT_TRUE(sub_empty_1.has_value());
+    EXPECT_EQ(*sub_empty_1, "");
+    auto sub_empty_nullsv =
+        rx_empty_pat.value().ExtractSubstring(std::string_view{});
+    ASSERT_TRUE(sub_empty_nullsv.has_value());
+    EXPECT_EQ(*sub_empty_nullsv, "");
+
+    auto rx_star = text_utils::CompiledPosixRegex::Compile("a*", false);
+    ASSERT_TRUE(rx_star.ok());
+    auto sub_star = rx_star.value().ExtractSubstring("");
+    ASSERT_TRUE(sub_star.has_value());
+    EXPECT_EQ(*sub_star, "");
+
+    auto rx_anchors = text_utils::CompiledPosixRegex::Compile("^$", false);
+    ASSERT_TRUE(rx_anchors.ok());
+    auto sub_anchors = rx_anchors.value().ExtractSubstring("");
+    ASSERT_TRUE(sub_anchors.has_value());
+    EXPECT_EQ(*sub_anchors, "");
+
+    auto rx_cap_star = text_utils::CompiledPosixRegex::Compile("(a*)", false);
+    ASSERT_TRUE(rx_cap_star.ok());
+    auto sub_cap_star = rx_cap_star.value().ExtractSubstring("");
+    ASSERT_TRUE(sub_cap_star.has_value());
+    EXPECT_EQ(*sub_cap_star, "");
+
+    auto rx_unmatched_on_empty =
+        text_utils::CompiledPosixRegex::Compile("(a)|", false);
+    ASSERT_TRUE(rx_unmatched_on_empty.ok());
+    EXPECT_FALSE(rx_unmatched_on_empty.value().ExtractSubstring("").has_value());
+    EXPECT_EQ(rx_empty_pat.value().Replace(std::string_view{}, "X", true), "X");
+
     // Valid empty match returns empty `string_view` (NOT `std::nullopt`).
     auto rx_empty = text_utils::CompiledPosixRegex::Compile("b*", false);
     ASSERT_TRUE(rx_empty.ok());

@@ -522,7 +522,18 @@ std::optional<std::string_view> CompiledPosixRegex::ExtractSubstring(
     return std::nullopt;
   }
 
-  const absl::string_view sv = ToAbseilSv(text);
+  // Anchor empty `text` on a static non-null byte pointer before calling
+  // `RE2::Match`: per `re2/re2.h`, passing `absl::string_view(nullptr, 0)`
+  // makes RE2 set `submatch[i].data() = nullptr` even for valid zero-length
+  // matches on `""`, making them indistinguishable from unmatched capturing
+  // groups. With a non-null zero-length slice, matched empty substrings yield
+  // `selected.data() == &kEmptyTextAnchor` (returning `""`), whereas
+  // non-participating capturing groups still yield `selected.data() == nullptr`
+  // (returning `std::nullopt` / SQL NULL).
+  static constexpr char kEmptyTextAnchor = '\0';
+  const absl::string_view sv =
+      text.empty() ? absl::string_view(&kEmptyTextAnchor, 0)
+                   : absl::string_view(text.data(), text.size());
   const bool has_group = (impl_->re.NumberOfCapturingGroups() >= 1);
   absl::string_view groups[2];
 
@@ -539,14 +550,15 @@ std::optional<std::string_view> CompiledPosixRegex::ExtractSubstring(
   if (selected.data() == nullptr) {
     return std::nullopt;
   }
-  return std::string_view(selected.data(), selected.size());
+  return selected.empty() ? std::string_view("", 0)
+                          : std::string_view(selected.data(), selected.size());
 }
 
 std::string CompiledPosixRegex::Replace(std::string_view text,
                                         std::string_view pg_replacement,
                                         bool global) const {
   if (!impl_) {
-    return std::string(text.data(), text.size());
+    return std::string(text);
   }
 
   // Translate PostgreSQL replacement escapes into RE2 rewrite tokens once:
@@ -584,7 +596,7 @@ std::string CompiledPosixRegex::Replace(std::string_view text,
     }
   }
 
-  std::string out(text.data(), text.size());
+  std::string out(text);
   const absl::string_view rew_sv = ToAbseilSv(rewrite);
   if (global) {
     re2::RE2::GlobalReplace(&out, impl_->re, rew_sv);

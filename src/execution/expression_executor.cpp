@@ -1476,7 +1476,7 @@ Status EvalTextLikeBinary(BinaryOp op, const Vector& left_vec,
     if (!state->has_like_cache || state->like_cache_icase != icase ||
         state->like_cache_pat != pat) {
       state->compiled_like = text_utils::CompiledLikePattern::Compile(pat, icase);
-      state->like_cache_pat.assign(pat.data(), pat.size());
+      state->like_cache_pat.assign(pat);
       state->like_cache_icase = icase;
       state->has_like_cache = true;
     }
@@ -1545,7 +1545,7 @@ Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
         return compiled.status();
       }
       state->compiled_regex = std::move(compiled.value());
-      state->regex_cache_pat.assign(pat.data(), pat.size());
+      state->regex_cache_pat.assign(pat);
       state->regex_cache_icase = icase;
       state->has_regex_cache = true;
     }
