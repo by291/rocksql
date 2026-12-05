@@ -4983,7 +4983,7 @@ Result<OperatorResult> PhysicalWindowOperator::Execute(const DataChunk& input,
     if (!active_spilled_) {
       (void)active_tuples_->AppendRow(input, r);
       ++active_row_count_;
-      if (tracker_.ShouldSpill()) {
+      if (!spill_dir_.empty() && tracker_.ShouldSpill()) {
         if (Status st = SpillActivePartition(); !st.ok()) {
           Close();
           return st;

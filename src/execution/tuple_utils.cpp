@@ -693,13 +693,16 @@ namespace {
 
     case TypeId::STRUCT:
       if (cap > 0) {
-        const size_t child_rows =
-            (vec.vector_type() == VectorType::CONSTANT)
-                ? ((active_rows > 0 && !vec.IsNull(0)) ? 1u : 0u)
-                : active_rows;
         const size_t field_count = vec.StructChildren().size();
         for (size_t f = 0; f < field_count; ++f) {
-          bytes += EstimateVectorMemoryBytes(vec.StructChild(f), child_rows);
+          const Vector& child = vec.StructChild(f);
+          const size_t child_rows =
+              (vec.vector_type() == VectorType::CONSTANT)
+                  ? ((active_rows > 0 && !vec.IsNull(0)) ? 1u : 0u)
+                  : ((vec.vector_type() == VectorType::DICTIONARY)
+                         ? child.capacity()
+                         : active_rows);
+          bytes += EstimateVectorMemoryBytes(child, child_rows);
         }
       }
       break;
