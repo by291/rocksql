@@ -17,11 +17,15 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "common/status.hpp"
+#include "common/text_utils.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/vector.hpp"
@@ -196,6 +200,174 @@ TEST(Phase52aTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
     alias.Reset(4);
     alias.SetInt4(0, 77);
     EXPECT_EQ(alias.GetInt4(0), 77);
+  }
+}
+
+// =============================================================================
+// Task 2: `CompiledLikePattern` & Google `RE2`-Backed `CompiledPosixRegex`
+// =============================================================================
+
+TEST(Phase52aTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull) {
+  using Kind = text_utils::CompiledLikePattern::Kind;
+
+  // Verify classification of all 6 dispatch kinds.
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%", false).kind(),
+            Kind::MATCH_ALL);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%%%", true).kind(),
+            Kind::MATCH_ALL);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("", false).kind(),
+            Kind::EXACT);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("hello", false).kind(),
+            Kind::EXACT);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("abc\\", false).kind(),
+            Kind::EXACT);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("foo%%", false).kind(),
+            Kind::PREFIX);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%bar", true).kind(),
+            Kind::SUFFIX);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%\\", false).kind(),
+            Kind::SUFFIX);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%mid%", false).kind(),
+            Kind::SUBSTRING);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("%%Mid%%", true).kind(),
+            Kind::SUBSTRING);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("a%b", false).kind(),
+            Kind::GENERAL);
+  EXPECT_EQ(text_utils::CompiledLikePattern::Compile("a_b", false).kind(),
+            Kind::GENERAL);
+  // Malformed / backslash-split UTF-8 MUST fall back to `GENERAL` so parity
+  // with `MatchLike` is 100% preserved!
+  EXPECT_EQ(
+      text_utils::CompiledLikePattern::Compile("\xC3\\\xA9%", false).kind(),
+      Kind::GENERAL);
+
+  // Exhaustive parity gauntlet against `text_utils::MatchLike` including
+  // escapes, trailing `\`, UTF-8 multi-byte code points, malformed UTF-8, and
+  // embedded `\0` bytes.
+  const std::vector<std::string> patterns = {
+      "",         "%",        "%%%",        "hello",     "Hello",
+      "hello%",   "%world",   "%lo wo%",    "a_c",       "a\\%b",
+      "a\\_b",    "a\\\\b",   "abc\\",      "%\\",       "\\%",
+      "caf\xC3\xA9%",         "%\xC3\xA9",  "%\xC3\xA9%","\xC3\\\xA9%",
+      "a%b%c",    "%a_b%",    std::string("a\0b%", 4),   std::string("%\0z", 3),
+  };
+
+  const std::vector<std::string> texts = {
+      "",         "hello",    "HELLO",      "hello world", "HELLO WORLD",
+      "world",    "abc",      "a%b",        "a_b",       "a\\b",
+      "abc\\",    "\\",       "%",          "caf\xC3\xA9!",
+      "CAF\xC3\xA9!",         "caf\xC3\xA9", "a\xC3\xA9" "c",
+      "aXXbYYc",  std::string("a\0b123", 6), std::string("xx\0z", 4),
+  };
+
+  for (bool icase : {false, true}) {
+    for (const std::string& pat : patterns) {
+      const auto compiled =
+          text_utils::CompiledLikePattern::Compile(pat, icase);
+      for (const std::string& txt : texts) {
+        EXPECT_EQ(compiled.Match(txt), text_utils::MatchLike(txt, pat, icase))
+            << "mismatch icase=" << icase << " pat_len=" << pat.size()
+            << " txt_len=" << txt.size();
+      }
+    }
+  }
+}
+
+TEST(Phase52aTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
+  // 1. Single-line anchors (`^`/`$`), dot matching `\n`, and case folding.
+  {
+    auto rx_anchor = text_utils::CompiledPosixRegex::Compile("^b", false);
+    ASSERT_TRUE(rx_anchor.ok()) << rx_anchor.status().message();
+    EXPECT_FALSE(rx_anchor.value().PartialMatch("a\nb"));
+    EXPECT_TRUE(rx_anchor.value().PartialMatch("b\na"));
+
+    auto rx_dot = text_utils::CompiledPosixRegex::Compile("a.b", false);
+    ASSERT_TRUE(rx_dot.ok()) << rx_dot.status().message();
+    EXPECT_TRUE(rx_dot.value().PartialMatch("a\nb"));
+
+    auto rx_icase = text_utils::CompiledPosixRegex::Compile("^alpha$", true);
+    ASSERT_TRUE(rx_icase.ok()) << rx_icase.status().message();
+    EXPECT_TRUE(rx_icase.value().PartialMatch("ALPHA"));
+    EXPECT_FALSE(rx_icase.value().PartialMatch("alpha\nbeta"));
+  }
+
+  // 2. Invalid regex returns SQLSTATE `2201B` (`INVALID_REGULAR_EXPRESSION`).
+  {
+    auto bad1 = text_utils::CompiledPosixRegex::Compile("[", false);
+    EXPECT_FALSE(bad1.ok());
+    EXPECT_EQ(bad1.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+
+    auto bad2 = text_utils::CompiledPosixRegex::Compile("(unclosed", true);
+    EXPECT_FALSE(bad2.ok());
+    EXPECT_EQ(bad2.status().sql_state(), SqlState::INVALID_REGULAR_EXPRESSION);
+  }
+
+  // 3. `ExtractSubstring`: POSIX leftmost-longest, capturing group 1 vs whole
+  //    match, unmatched optional group -> nullopt, empty match -> `""`.
+  {
+    auto rx_longest = text_utils::CompiledPosixRegex::Compile("a|ab", false);
+    ASSERT_TRUE(rx_longest.ok());
+    auto sub = rx_longest.value().ExtractSubstring("ab");
+    ASSERT_TRUE(sub.has_value());
+    EXPECT_EQ(*sub, "ab");
+
+    auto rx_grp =
+        text_utils::CompiledPosixRegex::Compile("foo([0-9]+)bar", false);
+    ASSERT_TRUE(rx_grp.ok());
+    auto sub_g = rx_grp.value().ExtractSubstring("xxfoo123barzz");
+    ASSERT_TRUE(sub_g.has_value());
+    EXPECT_EQ(*sub_g, "123");
+
+    // Unmatched optional capturing group returns `std::nullopt` (SQL NULL).
+    auto rx_opt = text_utils::CompiledPosixRegex::Compile("(a)|b", false);
+    ASSERT_TRUE(rx_opt.ok());
+    EXPECT_FALSE(rx_opt.value().ExtractSubstring("b").has_value());
+
+    // Valid empty match returns empty `string_view` (NOT `std::nullopt`).
+    auto rx_empty = text_utils::CompiledPosixRegex::Compile("b*", false);
+    ASSERT_TRUE(rx_empty.ok());
+    auto sub_empty = rx_empty.value().ExtractSubstring("abc");
+    ASSERT_TRUE(sub_empty.has_value());
+    EXPECT_EQ(*sub_empty, "");
+  }
+
+  // 4. `Replace`: single & global, `\&`, `\1..\9`, `\0` -> `'0'`, out-of-range
+  //    `\5` -> `""`, `\\`, and trailing lone `\`.
+  {
+    auto rx_num = text_utils::CompiledPosixRegex::Compile("([0-9]+)", false);
+    ASSERT_TRUE(rx_num.ok());
+    EXPECT_EQ(rx_num.value().Replace("foo12bar34", "[\\1]", /*global=*/true),
+              "foo[12]bar[34]");
+    EXPECT_EQ(rx_num.value().Replace("foo12bar34", "[\\1]", /*global=*/false),
+              "foo[12]bar34");
+    EXPECT_EQ(rx_num.value().Replace("a12b", "<\\&:\\0:\\5:\\\\>", true),
+              "a<12:0::\\>b");
+    EXPECT_EQ(rx_num.value().Replace("a12b", "X\\", false), "aX\\b");
+  }
+
+  // 5. Embedded `\0` byte safety.
+  {
+    const std::string pat("a\0b", 3);
+    const std::string subj("xxa\0byy", 7);
+    auto rx_nul = text_utils::CompiledPosixRegex::Compile(pat, false);
+    ASSERT_TRUE(rx_nul.ok()) << rx_nul.status().message();
+    EXPECT_TRUE(rx_nul.value().PartialMatch(subj));
+    EXPECT_FALSE(rx_nul.value().PartialMatch("xxa"));
+  }
+
+  // 6. Linear-time ReDoS safety: `(a+)+b` against 100 `'a'`s finishes in
+  //    microseconds (would hang for centuries under backtracking `std::regex`).
+  {
+    auto rx_redos = text_utils::CompiledPosixRegex::Compile("(a+)+b", false);
+    ASSERT_TRUE(rx_redos.ok()) << rx_redos.status().message();
+    const std::string evil(100, 'a');
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(rx_redos.value().PartialMatch(evil));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 50);
   }
 }
 

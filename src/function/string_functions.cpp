@@ -29,7 +29,6 @@
 #include <limits>
 #include <memory>
 #include <random>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -385,33 +384,24 @@ Status EvalSubstrRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   // 2-arg POSIX regex overload: `substring(text, pattern)`.
+  // Handled at batch level by `EvalSubstringVec` (which caches `CONSTANT`
+  // `CompiledPosixRegex` lazily on the first all-non-NULL row), with this
+  // per-row fallback retained for safety.
   if constexpr (IsSubstringSql) {
     if (arg_vecs.size() == 2 && arg_vecs[1].type().id == TypeId::TEXT) {
-      const std::string text(arg_vecs[0].GetText(in_idx));
-      const std::string pattern(arg_vecs[1].GetText(in_idx));
-      try {
-        const std::regex re(pattern, std::regex::extended);
-        std::smatch m;
-        if (!std::regex_search(text, m, re)) {
-          dst->SetNull(out_idx);
-          return Status::Ok();
-        }
-        // Per PostgreSQL: if the pattern contains capturing parentheses, return
-        // the first capturing group; otherwise return the whole match.
-        if (m.size() > 1) {
-          if (!m[1].matched) {
-            dst->SetNull(out_idx);
-          } else {
-            dst->SetText(out_idx, m[1].str());
-          }
-        } else {
-          dst->SetText(out_idx, m[0].str());
-        }
-        return Status::Ok();
-      } catch (const std::regex_error& err) {
-        return Status::Errorf(SqlState::INVALID_REGULAR_EXPRESSION,
-                              "invalid regular expression: {}", err.what());
+      auto compiled = text_utils::CompiledPosixRegex::Compile(
+          arg_vecs[1].GetText(in_idx), /*case_insensitive=*/false);
+      if (!compiled.ok()) {
+        return compiled.status();
       }
+      auto extracted =
+          compiled.value().ExtractSubstring(arg_vecs[0].GetText(in_idx));
+      if (!extracted.has_value()) {
+        dst->SetNull(out_idx);
+      } else {
+        dst->SetText(out_idx, *extracted);
+      }
+      return Status::Ok();
     }
   }
 
@@ -1076,55 +1066,89 @@ Result<std::unique_ptr<BoundExpr>> BindRegexpReplace(
   return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
 }
 
-// Translates PostgreSQL replacement escape sequences (`\1`..`\9`, `\&`, `\\`)
-// into ECMAScript/C++ `std::regex_replace` format tokens (`$1`..`$9`, `$&`),
-// escaping literal `$` as `$$`.
-std::string TranslatePgRegexReplacement(std::string_view repl) {
-  std::string out;
-  out.reserve(repl.size() + 4);
-  for (size_t i = 0; i < repl.size(); ++i) {
-    if (repl[i] == '$') {
-      out.append("$$");
-    } else if (repl[i] == '\\' && i + 1 < repl.size()) {
-      const char next = repl[i + 1];
-      if (next >= '1' && next <= '9') {
-        out.push_back('$');
-        out.push_back(next);
-        ++i;
-      } else if (next == '&') {
-        out.append("$&");
-        ++i;
-      } else if (next == '\\') {
-        out.push_back('\\');
-        ++i;
-      } else {
-        out.push_back(next);
-        ++i;
-      }
-    } else {
-      out.push_back(repl[i]);
-    }
+// Batch evaluator for `substring(...)` that compiles `CONSTANT` regex patterns
+// lazily once on the first all-non-NULL row (preserving NULL-before-compile PG
+// semantics and `all_const -> SetConstant()` folding) while delegating
+// positional overloads to `RunScalarRowLoop<&EvalSubstrRow<true>>`.
+Status EvalSubstringVec(const BoundScalarFuncExpr& sf,
+                        const std::vector<Vector>& arg_vecs, bool all_const,
+                        size_t count, Vector* out, const ExecContext* ctx) {
+  if (!(arg_vecs.size() == 2 && arg_vecs[1].type().id == TypeId::TEXT)) {
+    return RunScalarRowLoop<&EvalSubstrRow<true>>(sf, arg_vecs, all_const,
+                                                  count, out, ctx);
   }
-  return out;
-}
 
-Status EvalRegexpReplaceRow(const BoundScalarFuncExpr& /*sf*/,
-                            const std::vector<Vector>& arg_vecs, size_t in_idx,
-                            Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
-  for (const Vector& v : arg_vecs) {
-    if (v.IsNull(in_idx)) {
-      dst->SetNull(out_idx);
+  if (count == 0) {
+    out->Reset(0);
+    return Status::Ok();
+  }
+
+  if (all_const) {
+    if (arg_vecs[0].IsNull(0) || arg_vecs[1].IsNull(0)) {
+      out->SetConstant(Value::Null(out->type()));
       return Status::Ok();
     }
+    auto compiled = text_utils::CompiledPosixRegex::Compile(
+        arg_vecs[1].GetText(0), /*case_insensitive=*/false);
+    if (!compiled.ok()) {
+      return compiled.status();
+    }
+    auto extracted = compiled.value().ExtractSubstring(arg_vecs[0].GetText(0));
+    if (!extracted.has_value()) {
+      out->SetConstant(Value::Null(out->type()));
+    } else {
+      out->SetConstant(Value::MakeText(std::string(*extracted)));
+    }
+    return Status::Ok();
   }
 
-  const std::string src(arg_vecs[0].GetText(in_idx));
-  const std::string pat(arg_vecs[1].GetText(in_idx));
-  const std::string repl = TranslatePgRegexReplacement(arg_vecs[2].GetText(in_idx));
-  const std::string_view flags =
-      (arg_vecs.size() >= 4) ? arg_vecs[3].GetText(in_idx) : "";
+  out->Reset(count);
+  const bool pat_const = (arg_vecs[1].vector_type() == VectorType::CONSTANT);
+  text_utils::CompiledPosixRegex cached_re;
 
+  for (size_t i = 0; i < count; ++i) {
+    if (arg_vecs[0].IsNull(i) || arg_vecs[1].IsNull(i)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    if (pat_const) {
+      if (!cached_re.valid()) {
+        auto compiled = text_utils::CompiledPosixRegex::Compile(
+            arg_vecs[1].GetText(0), /*case_insensitive=*/false);
+        if (!compiled.ok()) {
+          return compiled.status();
+        }
+        cached_re = std::move(compiled.value());
+      }
+      auto extracted = cached_re.ExtractSubstring(arg_vecs[0].GetText(i));
+      if (!extracted.has_value()) {
+        out->SetNull(i);
+      } else {
+        out->SetText(i, *extracted);
+      }
+    } else {
+      auto compiled = text_utils::CompiledPosixRegex::Compile(
+          arg_vecs[1].GetText(i), /*case_insensitive=*/false);
+      if (!compiled.ok()) {
+        return compiled.status();
+      }
+      auto extracted =
+          compiled.value().ExtractSubstring(arg_vecs[0].GetText(i));
+      if (!extracted.has_value()) {
+        out->SetNull(i);
+      } else {
+        out->SetText(i, *extracted);
+      }
+    }
+  }
+  return Status::Ok();
+}
+
+// Parses PostgreSQL `regexp_replace` option flags (`'g'`, `'i'`, `'c'` with
+// last-wins semantics for `'i'`/`'c'`). Invalid flags return SQLSTATE `22023`.
+Status ParseRegexpReplaceFlags(std::string_view flags, bool* out_global,
+                               bool* out_icase) {
   bool global = false;
   bool icase = false;
   for (char f : flags) {
@@ -1139,22 +1163,107 @@ Status EvalRegexpReplaceRow(const BoundScalarFuncExpr& /*sf*/,
                             "invalid regular expression option: \"{}\"", f);
     }
   }
+  *out_global = global;
+  *out_icase = icase;
+  return Status::Ok();
+}
 
-  try {
-    auto syntax = std::regex::extended;
-    if (icase) {
-      syntax |= std::regex::icase;
-    }
-    const std::regex re(pat, syntax);
-    const auto match_flags =
-        global ? std::regex_constants::match_default
-               : std::regex_constants::format_first_only;
-    dst->SetText(out_idx, std::regex_replace(src, re, repl, match_flags));
+// Batch evaluator for `regexp_replace(src, pat, repl [, flags])` backed by
+// Google `RE2`, compiling `CONSTANT` `(pat, flags)` lazily on the first
+// all-non-NULL row so NULL rows never trigger premature `2201B` / `22023`.
+Status EvalRegexpReplaceVec(const BoundScalarFuncExpr& /*sf*/,
+                            const std::vector<Vector>& arg_vecs, bool all_const,
+                            size_t count, Vector* out,
+                            const ExecContext* /*ctx*/) {
+  if (count == 0) {
+    out->Reset(0);
     return Status::Ok();
-  } catch (const std::regex_error& err) {
-    return Status::Errorf(SqlState::INVALID_REGULAR_EXPRESSION,
-                          "invalid regular expression: {}", err.what());
   }
+
+  auto row_has_null = [&](size_t idx) noexcept -> bool {
+    for (const Vector& v : arg_vecs) {
+      if (v.IsNull(idx)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (all_const) {
+    if (row_has_null(0)) {
+      out->SetConstant(Value::Null(out->type()));
+      return Status::Ok();
+    }
+    bool global = false;
+    bool icase = false;
+    const std::string_view flags =
+        (arg_vecs.size() >= 4) ? arg_vecs[3].GetText(0) : std::string_view{};
+    if (Status st = ParseRegexpReplaceFlags(flags, &global, &icase); !st.ok()) {
+      return st;
+    }
+    auto compiled =
+        text_utils::CompiledPosixRegex::Compile(arg_vecs[1].GetText(0), icase);
+    if (!compiled.ok()) {
+      return compiled.status();
+    }
+    out->SetConstant(Value::MakeText(compiled.value().Replace(
+        arg_vecs[0].GetText(0), arg_vecs[2].GetText(0), global)));
+    return Status::Ok();
+  }
+
+  out->Reset(count);
+  const bool pat_and_flags_const =
+      (arg_vecs[1].vector_type() == VectorType::CONSTANT) &&
+      (arg_vecs.size() < 4 ||
+       arg_vecs[3].vector_type() == VectorType::CONSTANT);
+
+  bool cached_global = false;
+  text_utils::CompiledPosixRegex cached_re;
+
+  for (size_t i = 0; i < count; ++i) {
+    if (row_has_null(i)) {
+      out->SetNull(i);
+      continue;
+    }
+
+    if (pat_and_flags_const) {
+      if (!cached_re.valid()) {
+        bool icase = false;
+        const std::string_view flags =
+            (arg_vecs.size() >= 4) ? arg_vecs[3].GetText(0)
+                                   : std::string_view{};
+        if (Status st = ParseRegexpReplaceFlags(flags, &cached_global, &icase);
+            !st.ok()) {
+          return st;
+        }
+        auto compiled = text_utils::CompiledPosixRegex::Compile(
+            arg_vecs[1].GetText(0), icase);
+        if (!compiled.ok()) {
+          return compiled.status();
+        }
+        cached_re = std::move(compiled.value());
+      }
+      out->SetText(i, cached_re.Replace(arg_vecs[0].GetText(i),
+                                        arg_vecs[2].GetText(i), cached_global));
+    } else {
+      bool global = false;
+      bool icase = false;
+      const std::string_view flags =
+          (arg_vecs.size() >= 4) ? arg_vecs[3].GetText(i) : std::string_view{};
+      if (Status st = ParseRegexpReplaceFlags(flags, &global, &icase);
+          !st.ok()) {
+        return st;
+      }
+      auto compiled = text_utils::CompiledPosixRegex::Compile(
+          arg_vecs[1].GetText(i), icase);
+      if (!compiled.ok()) {
+        return compiled.status();
+      }
+      out->SetText(i, compiled.value().Replace(arg_vecs[0].GetText(i),
+                                               arg_vecs[2].GetText(i), global));
+    }
+  }
+  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -1730,7 +1839,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .max_args = 3,
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindSubstrFunc<true>,
-      .eval = &RunScalarRowLoop<&EvalSubstrRow<true>>,
+      .eval = &EvalSubstringVec,
       .is_strict = true,
   });
 
@@ -1908,7 +2017,7 @@ void RegisterStringFunctions(FunctionRegistry& registry) {
       .max_args = 4,
       .volatility = FunctionVolatility::IMMUTABLE,
       .bind = &BindRegexpReplace,
-      .eval = &RunScalarRowLoop<&EvalRegexpReplaceRow>,
+      .eval = &EvalRegexpReplaceVec,
   });
 
   registry.RegisterScalar(ScalarFunction{

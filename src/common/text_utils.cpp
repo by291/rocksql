@@ -9,12 +9,16 @@
 #include "common/text_utils.hpp"
 
 #include <cstddef>
+#include <cstring>
+#include <memory>
 #include <optional>
-#include <regex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include <absl/strings/string_view.h>
+#include <re2/re2.h>
 
 namespace rocksql::text_utils {
 namespace {
@@ -276,23 +280,328 @@ LikePrefixAnalysis AnalyzeLikePrefix(std::string_view pattern) {
   return out;
 }
 
-Status EvalPosixRegex(std::string_view text, std::string_view pattern_sv,
-                      bool case_insensitive, bool negated, bool* out_matched) {
-  bool matched = false;
+// -----------------------------------------------------------------------------
+// Compiled `LIKE` / `ILIKE` Pattern Matcher
+// -----------------------------------------------------------------------------
 
-  try {
-    std::regex::flag_type flags = std::regex::extended | std::regex::nosubs;
-    if (case_insensitive) {
-      flags |= std::regex::icase;
+namespace {
+
+// Length-aware byte equality comparing raw `text` against pre-lowercased
+// `lower_lit` (ASCII-only folding matching `CharsEqualLike`).
+[[nodiscard]] bool BytesEqualAsciiIcase(std::string_view text,
+                                        std::string_view lower_lit) noexcept {
+  if (text.size() != lower_lit.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (ToLowerAscii(text[i]) != lower_lit[i]) {
+      return false;
     }
-    std::regex pattern(pattern_sv.begin(), pattern_sv.end(), flags);
-    matched = std::regex_search(text.begin(), text.end(), pattern);
-  } catch (const std::regex_error& err) {
-    return Status::Error(
-        SqlState::INVALID_REGULAR_EXPRESSION,
-        std::string("invalid regular expression: ") + err.what());
+  }
+  return true;
+}
+
+[[nodiscard]] bool SubstringAsciiIcase(std::string_view text,
+                                       std::string_view lower_lit) noexcept {
+  if (lower_lit.empty()) {
+    return true;
+  }
+  if (text.size() < lower_lit.size()) {
+    return false;
+  }
+  const size_t limit = text.size() - lower_lit.size();
+  const char first = lower_lit[0];
+  for (size_t i = 0; i <= limit; ++i) {
+    if (ToLowerAscii(text[i]) != first) {
+      continue;
+    }
+    bool match = true;
+    for (size_t j = 1; j < lower_lit.size(); ++j) {
+      if (ToLowerAscii(text[i + j]) != lower_lit[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] absl::string_view ToAbseilSv(std::string_view sv) noexcept {
+  return sv.empty() ? absl::string_view{}
+                    : absl::string_view(sv.data(), sv.size());
+}
+
+}  // namespace
+
+CompiledLikePattern CompiledLikePattern::Compile(std::string_view pattern,
+                                                 bool case_insensitive) {
+  CompiledLikePattern out;
+  out.case_insensitive_ = case_insensitive;
+
+  bool leading_pct = false;
+  bool trailing_pct = false;
+  bool saw_literal = false;
+  bool fallback_general = false;
+
+  std::string lit;
+  lit.reserve(pattern.size());
+
+  // Scan raw `pattern` token-by-token BEFORE unescaping so backslash-split or
+  // malformed UTF-8 sequences (e.g. `"\xC3\\\xA9%"`) fall back safely to
+  // `GENERAL` (`MatchLike`), matching `AnalyzeLikePrefix` soundness rules.
+  size_t pi = 0;
+  while (pi < pattern.size()) {
+    if (pattern[pi] == '%') {
+      while (pi < pattern.size() && pattern[pi] == '%') {
+        ++pi;
+      }
+      if (!saw_literal) {
+        leading_pct = true;
+      } else {
+        trailing_pct = true;
+      }
+      continue;
+    }
+
+    if (pattern[pi] == '_') {
+      fallback_general = true;
+      break;
+    }
+
+    // A literal appearing after trailing `%` means a multi-segment pattern
+    // (`a%b` or `%a%b%`), which requires the general two-pointer matcher.
+    if (trailing_pct) {
+      fallback_general = true;
+      break;
+    }
+
+    const bool escaped = (pattern[pi] == '\\' && pi + 1 < pattern.size());
+    const size_t lit_pi = escaped ? (pi + 1) : pi;
+    const size_t plen = Utf8CharLen(pattern, lit_pi);
+
+    // Reject malformed/truncated multi-byte UTF-8 lead/continuation bytes so
+    // byte-aligned fast paths never disagree with `MatchLike`'s code-point
+    // boundary checks.
+    if ((static_cast<unsigned char>(pattern[lit_pi]) & 0x80u) != 0 &&
+        plen == 1) {
+      fallback_general = true;
+      break;
+    }
+
+    if (case_insensitive && plen == 1) {
+      lit.push_back(ToLowerAscii(pattern[lit_pi]));
+    } else {
+      lit.append(pattern.data() + lit_pi, plen);
+    }
+
+    saw_literal = true;
+    pi = lit_pi + plen;
   }
 
+  if (fallback_general) {
+    out.kind_ = Kind::GENERAL;
+    out.raw_pattern_.assign(pattern.data(), pattern.size());
+    return out;
+  }
+
+  if (!saw_literal) {
+    out.kind_ = leading_pct ? Kind::MATCH_ALL : Kind::EXACT;
+    return out;
+  }
+
+  out.literal_ = std::move(lit);
+  if (leading_pct && trailing_pct) {
+    out.kind_ = Kind::SUBSTRING;
+  } else if (leading_pct) {
+    out.kind_ = Kind::SUFFIX;
+  } else if (trailing_pct) {
+    out.kind_ = Kind::PREFIX;
+  } else {
+    out.kind_ = Kind::EXACT;
+  }
+  return out;
+}
+
+bool CompiledLikePattern::Match(std::string_view text) const noexcept {
+  switch (kind_) {
+    case Kind::MATCH_ALL:
+      return true;
+
+    case Kind::EXACT:
+      if (!case_insensitive_) {
+        return text == literal_;
+      }
+      return BytesEqualAsciiIcase(text, literal_);
+
+    case Kind::PREFIX:
+      if (text.size() < literal_.size()) {
+        return false;
+      }
+      if (!case_insensitive_) {
+        return text.substr(0, literal_.size()) == literal_;
+      }
+      return BytesEqualAsciiIcase(text.substr(0, literal_.size()), literal_);
+
+    case Kind::SUFFIX:
+      if (text.size() < literal_.size()) {
+        return false;
+      }
+      if (!case_insensitive_) {
+        return text.substr(text.size() - literal_.size()) == literal_;
+      }
+      return BytesEqualAsciiIcase(text.substr(text.size() - literal_.size()),
+                                  literal_);
+
+    case Kind::SUBSTRING:
+      if (!case_insensitive_) {
+        return text.find(literal_) != std::string_view::npos;
+      }
+      return SubstringAsciiIcase(text, literal_);
+
+    case Kind::GENERAL:
+      return MatchLike(text, raw_pattern_, case_insensitive_);
+  }
+
+  return false;
+}
+
+// -----------------------------------------------------------------------------
+// Google `RE2`-Backed POSIX ERE Regular Expressions (`CompiledPosixRegex`)
+// -----------------------------------------------------------------------------
+
+struct CompiledPosixRegex::Impl {
+  re2::RE2 re;
+
+  Impl(absl::string_view pattern, const re2::RE2::Options& opts)
+      : re(pattern, opts) {}
+};
+
+CompiledPosixRegex::CompiledPosixRegex() = default;
+CompiledPosixRegex::~CompiledPosixRegex() = default;
+CompiledPosixRegex::CompiledPosixRegex(CompiledPosixRegex&&) noexcept = default;
+CompiledPosixRegex& CompiledPosixRegex::operator=(
+    CompiledPosixRegex&&) noexcept = default;
+
+Result<CompiledPosixRegex> CompiledPosixRegex::Compile(
+    std::string_view pattern, bool case_insensitive) {
+  re2::RE2::Options opts;
+  opts.set_posix_syntax(true);
+  opts.set_longest_match(true);
+  opts.set_one_line(true);
+  opts.set_dot_nl(true);
+  opts.set_case_sensitive(!case_insensitive);
+  opts.set_log_errors(false);
+
+  auto impl = std::make_unique<Impl>(ToAbseilSv(pattern), opts);
+  if (!impl->re.ok()) {
+    return Status::Error(
+        SqlState::INVALID_REGULAR_EXPRESSION,
+        "invalid regular expression: " + impl->re.error());
+  }
+
+  CompiledPosixRegex out;
+  out.impl_ = std::move(impl);
+  return out;
+}
+
+bool CompiledPosixRegex::PartialMatch(std::string_view text) const noexcept {
+  if (!impl_) {
+    return false;
+  }
+
+  const absl::string_view sv = ToAbseilSv(text);
+  return impl_->re.Match(sv, 0, sv.size(), re2::RE2::UNANCHORED, nullptr, 0);
+}
+
+std::optional<std::string_view> CompiledPosixRegex::ExtractSubstring(
+    std::string_view text) const {
+  if (!impl_) {
+    return std::nullopt;
+  }
+
+  const absl::string_view sv = ToAbseilSv(text);
+  const bool has_group = (impl_->re.NumberOfCapturingGroups() >= 1);
+  absl::string_view groups[2];
+
+  if (!impl_->re.Match(sv, 0, sv.size(), re2::RE2::UNANCHORED, groups,
+                       has_group ? 2 : 1)) {
+    return std::nullopt;
+  }
+
+  // Per PostgreSQL: if the pattern contains capturing parentheses, return the
+  // first capturing group (or SQL NULL if group 1 did not participate in the
+  // match); otherwise return the whole match. Valid zero-length matches return
+  // an empty `string_view` (NOT `std::nullopt`).
+  const absl::string_view& selected = has_group ? groups[1] : groups[0];
+  if (selected.data() == nullptr) {
+    return std::nullopt;
+  }
+  return std::string_view(selected.data(), selected.size());
+}
+
+std::string CompiledPosixRegex::Replace(std::string_view text,
+                                        std::string_view pg_replacement,
+                                        bool global) const {
+  if (!impl_) {
+    return std::string(text.data(), text.size());
+  }
+
+  // Translate PostgreSQL replacement escapes into RE2 rewrite tokens once:
+  //   - `\&`        -> `\0` (whole match)
+  //   - `\1`..`\9`  -> `\k` if `k <= NumberOfCapturingGroups()`, else `""`
+  //   - `\\`        -> `\\` (literal backslash)
+  //   - `\0`, `\x`  -> literal `x` (NOT RE2 `\0`!)
+  //   - trailing `\` -> `\\` (RE2 requires escaped literal backslash)
+  const int num_groups = impl_->re.NumberOfCapturingGroups();
+  std::string rewrite;
+  rewrite.reserve(pg_replacement.size() + 4);
+
+  for (size_t i = 0; i < pg_replacement.size(); ++i) {
+    if (pg_replacement[i] == '\\') {
+      if (i + 1 < pg_replacement.size()) {
+        const char next = pg_replacement[++i];
+        if (next == '&') {
+          rewrite.append("\\0");
+        } else if (next >= '1' && next <= '9') {
+          const int grp = next - '0';
+          if (grp <= num_groups) {
+            rewrite.push_back('\\');
+            rewrite.push_back(next);
+          }
+        } else if (next == '\\') {
+          rewrite.append("\\\\");
+        } else {
+          rewrite.push_back(next);
+        }
+      } else {
+        rewrite.append("\\\\");
+      }
+    } else {
+      rewrite.push_back(pg_replacement[i]);
+    }
+  }
+
+  std::string out(text.data(), text.size());
+  const absl::string_view rew_sv = ToAbseilSv(rewrite);
+  if (global) {
+    re2::RE2::GlobalReplace(&out, impl_->re, rew_sv);
+  } else {
+    re2::RE2::Replace(&out, impl_->re, rew_sv);
+  }
+  return out;
+}
+
+Status EvalPosixRegex(std::string_view text, std::string_view pattern_sv,
+                      bool case_insensitive, bool negated, bool* out_matched) {
+  auto compiled = CompiledPosixRegex::Compile(pattern_sv, case_insensitive);
+  if (!compiled.ok()) {
+    return compiled.status();
+  }
+
+  const bool matched = compiled.value().PartialMatch(text);
   *out_matched = negated ? !matched : matched;
   return Status::Ok();
 }

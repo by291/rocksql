@@ -9,6 +9,7 @@ include(CTest)
 
 find_package(RocksDB CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
+find_package(re2 CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
@@ -180,6 +181,7 @@ target_link_libraries(rocksql_core
     fmt::fmt
   PRIVATE
     lz4::lz4
+    re2::re2
     CLI11::CLI11
     asio::asio
 )

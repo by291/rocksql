@@ -11,6 +11,8 @@
 // =============================================================================
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -79,9 +81,87 @@ struct LikePrefixAnalysis {
 // pattern using the exact `\` escape semantics of `MatchLike`.
 [[nodiscard]] LikePrefixAnalysis AnalyzeLikePrefix(std::string_view pattern);
 
+// Precompiled SQL `LIKE` / `ILIKE` matcher dispatching common constant or
+// repeated patterns onto O(|text|) zero-allocation byte/substring fast paths
+// while falling back to `MatchLike` on general multi-segment, `_`-wildcard, or
+// malformed UTF-8 patterns (100% bit-for-bit parity with `MatchLike`).
+class CompiledLikePattern {
+ public:
+  enum class Kind : uint8_t {
+    MATCH_ALL,  // 1+ unescaped `%` only (e.g. `%`, `%%`)
+    EXACT,      // valid UTF-8 literal only, no unescaped `%` or `_`
+    PREFIX,     // valid UTF-8 literal + 1+ trailing unescaped `%`
+    SUFFIX,     // 1+ leading unescaped `%` + valid UTF-8 literal
+    SUBSTRING,  // 1+ leading `%` + valid UTF-8 literal + 1+ trailing `%`
+    GENERAL,    // arbitrary `%`, `_`, multi-segment, or malformed UTF-8
+  };
+
+  CompiledLikePattern() = default;
+
+  [[nodiscard]] static CompiledLikePattern Compile(std::string_view pattern,
+                                                   bool case_insensitive);
+
+  [[nodiscard]] Kind kind() const noexcept { return kind_; }
+  [[nodiscard]] bool Match(std::string_view text) const noexcept;
+
+ private:
+  Kind kind_ = Kind::GENERAL;
+  bool case_insensitive_ = false;
+  std::string literal_;
+  std::string raw_pattern_;
+};
+
+// Precompiled PostgreSQL-compatible POSIX ERE regular expression backed by
+// Google `RE2` (linear-time O(n) DFA matching, zero ReDoS / stack-overflow
+// hazard, zero-copy `string_view` matching). Encapsulated via pimpl so public
+// headers do not pull in RE2/Abseil headers.
+class CompiledPosixRegex {
+ public:
+  CompiledPosixRegex();
+  ~CompiledPosixRegex();
+  CompiledPosixRegex(CompiledPosixRegex&&) noexcept;
+  CompiledPosixRegex& operator=(CompiledPosixRegex&&) noexcept;
+  CompiledPosixRegex(const CompiledPosixRegex&) = delete;
+  CompiledPosixRegex& operator=(const CompiledPosixRegex&) = delete;
+
+  // Compiles `pattern` with PostgreSQL POSIX ERE options (`posix_syntax=true`,
+  // `longest_match=true`, `one_line=true`, `dot_nl=true`,
+  // `case_sensitive=!case_insensitive`, `log_errors=false`).
+  // Invalid patterns map cleanly to `SqlState::INVALID_REGULAR_EXPRESSION`
+  // (`2201B`).
+  [[nodiscard]] static Result<CompiledPosixRegex> Compile(
+      std::string_view pattern, bool case_insensitive);
+
+  // Unanchored partial match (`~`, `!~`, `~*`, `!~*`), zero-copy.
+  [[nodiscard]] bool PartialMatch(std::string_view text) const noexcept;
+
+  // PostgreSQL `substring(text FROM pattern)`:
+  //   - Returns `std::nullopt` if unmatched or if capturing group 1 did not
+  //     participate in the match.
+  //   - Returns capturing group 1 when capturing parentheses exist, else group
+  //     0 (whole match). Valid zero-length matches return empty `string_view`
+  //     (NOT `std::nullopt`).
+  [[nodiscard]] std::optional<std::string_view> ExtractSubstring(
+      std::string_view text) const;
+
+  // PostgreSQL `regexp_replace(text, pattern, pg_replacement, global)`:
+  // translates PG replacement escapes (`\&` -> `\0`, `\1`..`\9`, `\\`, `\0` ->
+  // `'0'`, out-of-range `\k` -> `""`, trailing `\` -> `\\`) and applies single
+  // or global replacement via RE2.
+  [[nodiscard]] std::string Replace(std::string_view text,
+                                    std::string_view pg_replacement,
+                                    bool global) const;
+
+  [[nodiscard]] bool valid() const noexcept { return impl_ != nullptr; }
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Evaluates PostgreSQL POSIX ERE text regular expression matching (`~`, `!~`,
-// `~*`, `!~*`). Invalid regex patterns (`std::regex_error`) are caught and
-// mapped cleanly to `SqlState::INVALID_REGULAR_EXPRESSION` (`2201B`).
+// `~*`, `!~*`) via `CompiledPosixRegex` (Google `RE2`). Invalid regex patterns
+// are mapped cleanly to `SqlState::INVALID_REGULAR_EXPRESSION` (`2201B`).
 [[nodiscard]] Status EvalPosixRegex(std::string_view text,
                                     std::string_view pattern,
                                     bool case_insensitive, bool negated,

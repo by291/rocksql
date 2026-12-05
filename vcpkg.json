@@ -5,6 +5,7 @@
   "dependencies": [
     "rocksdb",
     "lz4",
+    "re2",
     "libpg-query",
     "nlohmann-json",
     "spdlog",
