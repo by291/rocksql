@@ -1370,4 +1370,87 @@ class RangeJoinProbeOp final : public PhysicalOperator {
   bool spill_drain_block_loaded_ = false;
 };
 
+// =============================================================================
+// PhysicalAsOfJoin — Streaming O(1)-RAM Two-Pointer As-Of Join Source
+// =============================================================================
+
+// Streaming two-pointer As-Of join physical source supporting `INNER` and
+// `LEFT` joins lowered from canonical PostgreSQL `LATERAL ... LIMIT 1` queries.
+// Holds at most ONE compact `best_right_buf_` row in RAM (`O(1)` operator
+// memory; external spill safety is delegated to upstream `PhysicalSortNode`s).
+class PhysicalAsOfJoinSource final : public PhysicalSource {
+ public:
+  PhysicalAsOfJoinSource(
+      JoinType join_type, BinaryOp asof_op,
+      std::unique_ptr<Pipeline> left_pipe, std::unique_ptr<Pipeline> right_pipe,
+      std::vector<std::unique_ptr<BoundExpr>> left_equi_keys,
+      std::vector<std::unique_ptr<BoundExpr>> right_equi_keys,
+      std::unique_ptr<BoundExpr> left_asof_key,
+      std::unique_ptr<BoundExpr> right_asof_key,
+      std::vector<LogicalType> left_types, std::vector<LogicalType> right_types,
+      std::vector<LogicalType> output_types,
+      const ExecContext* exec_ctx = nullptr);
+  ~PhysicalAsOfJoinSource() noexcept override;
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return output_types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
+
+ private:
+  struct StreamCursor {
+    Pipeline* pipe = nullptr;
+    std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    // Declared AFTER `key_exprs` so `key_exec` destructs strictly before ASTs.
+    ExpressionExecutor key_exec;
+    DataChunk data_chunk;
+    std::vector<Vector> key_vecs;
+    size_t row_idx = 0;
+    bool valid = false;
+    bool eof = false;
+
+    void InitExecutor(const ExecContext* exec_ctx);
+    void ReleaseKeyRefs() noexcept;
+    [[nodiscard]] Status Advance(const ExecContext* exec_ctx);
+    [[nodiscard]] bool CurrentKeyHasNull() const noexcept;
+  };
+
+  [[nodiscard]] Status AdvanceRightSkipNulls();
+  [[nodiscard]] int CompareCursorEquiKeys() const;
+  [[nodiscard]] bool RightSatisfiesAsOf() const;
+  void CaptureBestRightRow();
+  void WriteLeftCells(DataChunk* out, size_t out_row) const;
+  void WriteNullRange(DataChunk* out, size_t start_col, size_t col_count,
+                      size_t out_row) const;
+
+  const ExecContext* exec_ctx_ = nullptr;
+  JoinType join_type_ = JoinType::LEFT;
+  BinaryOp asof_op_ = BinaryOp::LTE;
+
+  std::vector<LogicalType> left_types_;
+  std::vector<LogicalType> right_types_;
+  std::vector<LogicalType> output_types_;
+  std::vector<SortOrderSpec> equi_order_specs_;
+
+  // Single-row compact buffer layout: `[equi_keys..., asof_key, right_payload...]`.
+  size_t n_equi_ = 0;
+  size_t best_asof_col_ = 0;
+  size_t best_payload_offset_ = 0;
+  RowLayout best_layout_;
+  RowLayout::RowBuffer best_row_buf_;
+  std::vector<Vector> best_pack_vecs_;
+  bool has_best_ = false;
+
+  std::unique_ptr<Pipeline> left_pipe_;
+  std::unique_ptr<Pipeline> right_pipe_;
+  StreamCursor left_cursor_;
+  StreamCursor right_cursor_;
+
+  bool initialized_ = false;
+  bool closed_ = false;
+};
+
 }  // namespace rocksql

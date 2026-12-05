@@ -143,6 +143,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/hash_join.cpp
   src/execution/operators/merge_join.cpp
   src/execution/operators/range_join.cpp
+  src/execution/operators/asof_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
   src/execution/operators/adaptive_join.cpp

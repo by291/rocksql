@@ -341,5 +341,248 @@ TEST(Phase55bTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
   EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
 }
 
+// -----------------------------------------------------------------------------
+// Task 2: PhysicalAsOfJoin — Standard PG LATERAL ... LIMIT 1, All 4 Ops,
+// Tie-Breakers, NaN Total Order, Sort Elimination & Spill Parity
+// -----------------------------------------------------------------------------
+
+TEST(Phase55bTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
+  TempDbDir dir("rocksql_p55b_asof_join");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE asof_trades ("
+                      "  tid INT PRIMARY KEY, "
+                      "  sym INT, "
+                      "  ts INT, "
+                      "  fts DOUBLE PRECISION, "
+                      "  pad TEXT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE asof_quotes ("
+                      "  qid INT PRIMARY KEY, "
+                      "  sym INT, "
+                      "  ts INT, "
+                      "  fts DOUBLE PRECISION, "
+                      "  price INT, "
+                      "  status INT, "
+                      "  pad TEXT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE asof_pk_left ("
+                      "  ts INT PRIMARY KEY, "
+                      "  v INT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE asof_pk_right ("
+                      "  ts INT PRIMARY KEY, "
+                      "  p INT)")
+                  .ok());
+
+  // Seed trades & quotes with duplicate `ts` timestamps (testing tie-breaker
+  // winner semantics), NULLs, FLOAT8 NaN, and wide pads for 64KB external sort
+  // spill parity.
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO asof_trades "
+              "SELECT g, "
+              "  CASE WHEN g % 29 = 0 THEN NULL ELSE (g % 5) + 1 END, "
+              "  CASE WHEN g % 23 = 0 THEN NULL ELSE (g * 7) % 120 END, "
+              "  CASE "
+              "    WHEN g % 23 = 0 THEN NULL "
+              "    WHEN g % 31 = 0 THEN 'NaN'::DOUBLE PRECISION "
+              "    ELSE ((g * 7) % 120)::DOUBLE PRECISION "
+              "  END, "
+              "  repeat('T', 500) || g::TEXT "
+              "FROM generate_series(1, 200) AS g")
+          .ok());
+
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO asof_quotes "
+              "SELECT g, "
+              "  CASE WHEN g % 27 = 0 THEN NULL ELSE (g % 5) + 1 END, "
+              "  CASE WHEN g % 25 = 0 THEN NULL ELSE ((g * 5) % 120) / 2 * 2 END, "
+              "  CASE "
+              "    WHEN g % 25 = 0 THEN NULL "
+              "    WHEN g % 37 = 0 THEN 'NaN'::DOUBLE PRECISION "
+              "    ELSE (((g * 5) % 120) / 2 * 2)::DOUBLE PRECISION "
+              "  END, "
+              "  (g * 13) % 1000, "
+              "  g % 3, "
+              "  repeat('Q', 500) || g::TEXT "
+              "FROM generate_series(1, 240) AS g")
+          .ok());
+
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO asof_pk_left SELECT g * 3, g FROM generate_series(1, 40) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO asof_pk_right SELECT g * 2, g * 10 FROM generate_series(1, 60) AS g")
+          .ok());
+
+  // Helper verifying `AsOfJoin` is selected in `EXPLAIN` and matches a
+  // scalar-subquery / non-AsOf reference row-for-row across both `64MB` and
+  // `64KB` (external sort spill!).
+  auto check_asof = [&](std::string_view label, std::string_view sql,
+                        std::string_view ref_sql) {
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
+    const std::string plan = ExplainText(sess.get(), sql);
+    EXPECT_NE(plan.find("AsOfJoin"), std::string::npos)
+        << label << " expected AsOfJoin in EXPLAIN:\n"
+        << plan;
+
+    const std::string ref_plan = ExplainText(sess.get(), ref_sql);
+    EXPECT_EQ(ref_plan.find("AsOfJoin"), std::string::npos)
+        << label << " reference must not use AsOfJoin:\n"
+        << ref_plan;
+
+    auto expected = ExecRows(sess.get(), ref_sql);
+    auto actual_mem = ExecRows(sess.get(), sql);
+    ExpectRowsEqual(std::string(label) + "_inmem", expected, actual_mem);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+    auto actual_spill = ExecRows(sess.get(), sql);
+    ExpectRowsEqual(std::string(label) + "_spilled", expected, actual_spill);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  };
+
+  // 1. LEFT JOIN LATERAL with `<=`, equi key `sym`, pure RHS filter `status > 0`,
+  //    StripProjection (SELECT omits `ts`), and secondary tie-breaker `qid DESC`.
+  check_asof(
+      "asof_lte_left_equi_tiebreaker",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 "
+      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts <= t.ts AND q.status > 0 AND (q.qid > -1 OR t.tid > -1) "
+      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid");
+
+  // 2. INNER JOIN LATERAL with strict `<`, equi key `sym`, tie-breaker `qid ASC`.
+  check_asof(
+      "asof_lt_inner_equi",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE t.sym = q.sym AND t.ts > q.ts "
+      "  ORDER BY q.ts DESC, q.qid ASC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE t.sym = q.sym AND t.ts > q.ts AND (q.qid > -1 OR t.tid > -1) "
+      "  ORDER BY q.ts DESC, q.qid ASC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid");
+
+  // 3. LEFT JOIN LATERAL with `>=` (succeeding / forward As-Of, DESC merge!).
+  check_asof(
+      "asof_gte_left_equi",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts >= t.ts "
+      "  ORDER BY q.ts ASC, q.qid ASC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts >= t.ts AND (q.qid > -1 OR t.tid > -1) "
+      "  ORDER BY q.ts ASC, q.qid ASC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid");
+
+  // 4. INNER JOIN LATERAL with strict `>` and zero equi keys + FLOAT8 NaN parity.
+  check_asof(
+      "asof_gt_inner_no_equi_nan",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.fts > t.fts "
+      "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid",
+      "SELECT t.tid, q.qid, q.price FROM asof_trades t "
+      "JOIN LATERAL ("
+      "  SELECT q.qid, q.price FROM asof_quotes q "
+      "  WHERE q.fts > t.fts AND (q.qid > -1 OR t.tid > -1) "
+      "  ORDER BY q.fts ASC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid");
+
+  // 5. Sort Elimination on pre-ordered PRIMARY KEY scans (both `<=` forward PK
+  //    scan and `>=` backward PK scan must eliminate explicit `Sort`!).
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
+  const std::string pk_lte_sql =
+      "SELECT l.ts, r.p FROM asof_pk_left l "
+      "LEFT JOIN LATERAL ("
+      "  SELECT r.p FROM asof_pk_right r "
+      "  WHERE r.ts <= l.ts ORDER BY r.ts DESC LIMIT 1"
+      ") r ON true";
+  const std::string pk_lte_plan = ExplainText(sess.get(), pk_lte_sql);
+  EXPECT_NE(pk_lte_plan.find("AsOfJoin"), std::string::npos) << pk_lte_plan;
+  EXPECT_EQ(pk_lte_plan.find("Sort ("), std::string::npos)
+      << "PK-ordered AsOfJoin (<=) should eliminate Sort:\n"
+      << pk_lte_plan;
+
+  const std::string pk_gte_sql =
+      "SELECT l.ts, r.p FROM asof_pk_left l "
+      "LEFT JOIN LATERAL ("
+      "  SELECT r.p FROM asof_pk_right r "
+      "  WHERE r.ts >= l.ts ORDER BY r.ts ASC LIMIT 1"
+      ") r ON true";
+  const std::string pk_gte_plan = ExplainText(sess.get(), pk_gte_sql);
+  EXPECT_NE(pk_gte_plan.find("AsOfJoin"), std::string::npos) << pk_gte_plan;
+  EXPECT_EQ(pk_gte_plan.find("Sort ("), std::string::npos)
+      << "PK-ordered AsOfJoin (>=) should eliminate Sort via backward scan:\n"
+      << pk_gte_plan;
+
+  // 6. Wide-payload 64KB external sort spill verification.
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+  const std::string asof_spill_sql =
+      "SELECT t.tid, q.qid, length(t.pad), length(q.pad) FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.pad FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts <= t.ts "
+      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid";
+  const std::string asof_spill_ref =
+      "SELECT t.tid, q.qid, length(t.pad), length(q.pad) FROM asof_trades t "
+      "LEFT JOIN LATERAL ("
+      "  SELECT q.qid, q.pad FROM asof_quotes q "
+      "  WHERE q.sym = t.sym AND q.ts <= t.ts AND (q.qid > -1 OR t.tid > -1) "
+      "  ORDER BY q.ts DESC, q.qid DESC LIMIT 1"
+      ") q ON true "
+      "ORDER BY t.tid";
+  const std::string asof_spill_explain =
+      ExplainText(sess.get(), asof_spill_sql, true);
+  EXPECT_NE(asof_spill_explain.find("AsOfJoin"), std::string::npos)
+      << asof_spill_explain;
+  EXPECT_NE(asof_spill_explain.find("spill="), std::string::npos)
+      << asof_spill_explain;
+  ExpectRowsEqual("asof_wide_spill", ExecRows(sess.get(), asof_spill_ref),
+                  ExecRows(sess.get(), asof_spill_sql));
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

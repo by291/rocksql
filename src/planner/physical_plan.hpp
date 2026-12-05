@@ -76,6 +76,7 @@ enum class PhysicalPlanKind {
   HASH_JOIN,
   MERGE_JOIN,
   RANGE_JOIN,
+  ASOF_JOIN,
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
   DEPENDENT_JOIN,
@@ -470,6 +471,51 @@ struct PhysicalRangeJoinNode : PhysicalPlanNode {
         output_build_first(build_first) {
     children.push_back(std::move(build_child));
     children.push_back(std::move(probe_child));
+  }
+};
+
+// Streaming two-pointer As-Of join physical source (`children[0]` = left,
+// `children[1]` = right) lowered automatically from canonical PostgreSQL
+// `INNER` / `LEFT JOIN LATERAL (... WHERE [equi] AND r.ts <=|<|>=|> l.ts
+// ORDER BY r.ts DESC|ASC [, tie_breakers...] LIMIT 1) ON true` patterns.
+//
+// Preconditions guaranteed by `PhysicalOptimizer`:
+//   - Let `preceding = (asof_op == BinaryOp::LTE || asof_op == BinaryOp::LT)`.
+//   - `children[0]` delivers rows ordered by:
+//       `(left_equi_keys ASC NULLS LAST,
+//         left_asof_key (preceding ? ASC NULLS LAST : DESC NULLS FIRST))`.
+//   - `children[1]` delivers rows ordered by:
+//       `(right_equi_keys ASC NULLS LAST,
+//         right_asof_key (preceding ? ASC NULLS LAST : DESC NULLS FIRST),
+//         original secondary tie-breakers...)`.
+//   - Output schema is `children[0]->schema || children[1]->schema` (optionally
+//     followed by a thin `PhysicalProjectionNode` if the `LATERAL` RHS
+//     projected a subset or derived expressions).
+struct PhysicalAsOfJoinNode : PhysicalPlanNode {
+  JoinType join_type = JoinType::LEFT;
+  BinaryOp asof_op = BinaryOp::LTE;
+  std::vector<std::unique_ptr<BoundExpr>> left_equi_keys;
+  std::vector<std::unique_ptr<BoundExpr>> right_equi_keys;
+  std::unique_ptr<BoundExpr> left_asof_key;
+  std::unique_ptr<BoundExpr> right_asof_key;
+
+  PhysicalAsOfJoinNode(JoinType jt, BinaryOp op,
+                       std::vector<std::unique_ptr<BoundExpr>> l_equi,
+                       std::vector<std::unique_ptr<BoundExpr>> r_equi,
+                       std::unique_ptr<BoundExpr> l_asof,
+                       std::unique_ptr<BoundExpr> r_asof,
+                       std::vector<ColumnSchema> out_schema,
+                       std::unique_ptr<PhysicalPlanNode> left_child,
+                       std::unique_ptr<PhysicalPlanNode> right_child)
+      : PhysicalPlanNode(PhysicalPlanKind::ASOF_JOIN, std::move(out_schema)),
+        join_type(jt),
+        asof_op(op),
+        left_equi_keys(std::move(l_equi)),
+        right_equi_keys(std::move(r_equi)),
+        left_asof_key(std::move(l_asof)),
+        right_asof_key(std::move(r_asof)) {
+    children.push_back(std::move(left_child));
+    children.push_back(std::move(right_child));
   }
 };
 
@@ -1096,6 +1142,25 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       visit(rj.build_lo_key.get());
       visit(rj.build_hi_key.get());
       visit(rj.residual_condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::ASOF_JOIN: {
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      const size_t pair_count =
+          std::min(aj.left_equi_keys.size(), aj.right_equi_keys.size());
+      for (size_t i = 0; i < pair_count; ++i) {
+        visit(aj.left_equi_keys[i].get());
+        visit(aj.right_equi_keys[i].get());
+      }
+      for (size_t i = pair_count; i < aj.left_equi_keys.size(); ++i) {
+        visit(aj.left_equi_keys[i].get());
+      }
+      for (size_t i = pair_count; i < aj.right_equi_keys.size(); ++i) {
+        visit(aj.right_equi_keys[i].get());
+      }
+      visit(aj.left_asof_key.get());
+      visit(aj.right_asof_key.get());
       return;
     }
 

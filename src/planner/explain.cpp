@@ -1025,6 +1025,62 @@ std::string FormatNodeLine(
       return fmt::to_string(buf);
     }
 
+    case PhysicalPlanKind::ASOF_JOIN: {
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      const std::vector<ColumnSchema>* left_schema =
+          (aj.children.size() > 0 && aj.children[0] != nullptr)
+              ? &aj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* right_schema =
+          (aj.children.size() > 1 && aj.children[1] != nullptr)
+              ? &aj.children[1]->schema
+              : nullptr;
+
+      auto op_str = [](BinaryOp op) noexcept -> std::string_view {
+        switch (op) {
+          case BinaryOp::LT:
+            return "<";
+          case BinaryOp::LTE:
+            return "<=";
+          case BinaryOp::GT:
+            return ">";
+          case BinaryOp::GTE:
+            return ">=";
+          default:
+            return "?";
+        }
+      };
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "AsOfJoin [{}] (", JoinTypeLabel(aj.join_type));
+
+      if (!aj.left_equi_keys.empty() && !aj.right_equi_keys.empty()) {
+        std::vector<std::string> equi_pairs;
+        const size_t n_equi =
+            std::min(aj.left_equi_keys.size(), aj.right_equi_keys.size());
+        equi_pairs.reserve(n_equi);
+        for (size_t i = 0; i < n_equi; ++i) {
+          equi_pairs.push_back(fmt::format(
+              "{} = {}",
+              FormatBoundExpr(aj.left_equi_keys[i].get(), left_schema, false,
+                              subplan_labels),
+              FormatBoundExpr(aj.right_equi_keys[i].get(), right_schema, false,
+                              subplan_labels)));
+        }
+        fmt::format_to(out, "equi=[{}], ", fmt::join(equi_pairs, ", "));
+      }
+
+      fmt::format_to(
+          out, "asof=({} {} {}))",
+          FormatBoundExpr(aj.right_asof_key.get(), right_schema, false,
+                          subplan_labels),
+          op_str(aj.asof_op),
+          FormatBoundExpr(aj.left_asof_key.get(), left_schema, false,
+                          subplan_labels));
+      return fmt::to_string(buf);
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =

@@ -442,6 +442,23 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       return out;
     }
 
+    case PhysicalPlanKind::ASOF_JOIN: {
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      if (aj.children.size() < 2 || aj.children[0] == nullptr ||
+          aj.children[1] == nullptr) {
+        return std::vector<ColumnStatSource>(aj.schema.size());
+      }
+      auto l_srcs = ResolvePhysicalColumnSourcesImpl(*aj.children[0], catalog,
+                                                     cte_stats, next_scan_id);
+      auto r_srcs = ResolvePhysicalColumnSourcesImpl(*aj.children[1], catalog,
+                                                     cte_stats, next_scan_id);
+      if (aj.join_type == JoinType::LEFT) {
+        ClearPinnedConstantsPhysical(&r_srcs);
+      }
+      l_srcs.insert(l_srcs.end(), r_srcs.begin(), r_srcs.end());
+      return l_srcs;
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() < 2 || nlj.children[0] == nullptr ||
@@ -1204,6 +1221,27 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       return CostEstimate{out_rows, total_cost, startup_cost};
     }
 
+    case PhysicalPlanKind::ASOF_JOIN: {
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      if (aj.children.size() < 2 || aj.children[0] == nullptr ||
+          aj.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate l_est{aj.children[0]->estimated_rows,
+                               aj.children[0]->estimated_cost,
+                               aj.children[0]->estimated_startup_cost};
+      const CostEstimate r_est{aj.children[1]->estimated_rows,
+                               aj.children[1]->estimated_cost,
+                               aj.children[1]->estimated_startup_cost};
+      // Each left row emits at most 1 output row (`LEFT` emits exactly `l_rows`,
+      // `INNER` emits at most `l_rows` when `r_rows > 0`).
+      const double out_rows =
+          (aj.join_type == JoinType::LEFT)
+              ? std::max(0.0, l_est.rows)
+              : ((r_est.rows > 0.0) ? std::max(0.0, l_est.rows) : 0.0);
+      return EstimateMergeJoinCost(l_est, r_est, out_rows, params);
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() < 2 || nlj.children[0] == nullptr ||
@@ -1657,6 +1695,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::MERGE_JOIN:
+    case PhysicalPlanKind::ASOF_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:

@@ -1674,6 +1674,15 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
     return fast_out;
   }
 
+  // Case 1.5 (Phase 5.5b): Canonical PostgreSQL As-Of `LATERAL ... LIMIT 1`.
+  // Keep `LogicalDependentJoin` intact (avoiding quadratic Neumann-Kemper
+  // domain cross-product materialization) so `PredicatePushdown`,
+  // `ColumnPruning`, and `PhysicalOptimizer::TryLowerAsOfJoin` lower it into
+  // streaming O(1)-RAM `PhysicalAsOfJoinNode`.
+  if (optimizer_detail::ExtractAsOfLateralPattern(*dj).has_value()) {
+    return dj;
+  }
+
   // Case 2: General Neumann-Kemper Domain Unnesting (`D = DISTINCT(corr)`).
   if (!CanPushDependentJoin(dj->children[1].get(), /*widened_ctes=*/{})) {
     // Keep as `LogicalDependentJoin` -> lowers to `PhysicalDependentJoinNode`.
@@ -2585,5 +2594,400 @@ std::unique_ptr<LogicalPlanNode> Optimizer::DecorrelateSubqueries(
   plan = PushLocalFiltersIntoDependentJoinLeft(std::move(plan));
   return DecorrelateBottomUp(std::move(plan));
 }
+
+namespace optimizer_detail {
+namespace {
+
+bool IsAsOfOrderedType(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::TEXT:
+    case TypeId::UUID:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsAsOfInequalityOp(BinaryOp op) noexcept {
+  return op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
+         op == BinaryOp::GTE;
+}
+
+BinaryOp FlipAsOfOp(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::LT:
+      return BinaryOp::GT;
+    case BinaryOp::LTE:
+      return BinaryOp::GTE;
+    case BinaryOp::GT:
+      return BinaryOp::LT;
+    case BinaryOp::GTE:
+      return BinaryOp::LTE;
+    default:
+      return op;
+  }
+}
+
+bool IsConstTrueExpr(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return true;
+  }
+  if (expr->kind != BoundExprKind::CONSTANT) {
+    return false;
+  }
+  const auto& lit = static_cast<const BoundConstantExpr&>(*expr);
+  return !lit.value.IsNull() && lit.value.Type().id == TypeId::BOOLEAN &&
+         lit.value.GetBool();
+}
+
+bool IsConstOneIntExpr(const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
+    return false;
+  }
+  const auto& lit = static_cast<const BoundConstantExpr&>(*expr);
+  if (lit.value.IsNull()) {
+    return false;
+  }
+  if (lit.value.Type().id == TypeId::INT4) {
+    return lit.value.GetInt4() == 1;
+  }
+  if (lit.value.Type().id == TypeId::INT8) {
+    return lit.value.GetInt8() == 1;
+  }
+  return false;
+}
+
+// Clones `expr` while substituting any `BoundColumnRefExpr` present in `subst`.
+std::unique_ptr<BoundExpr> SubstituteProjectionBindings(
+    const BoundExpr* expr,
+    const std::unordered_map<ColumnBinding, const BoundExpr*>& subst) {
+  if (expr == nullptr) {
+    return nullptr;
+  }
+  auto cloned = expr->Clone();
+  if (subst.empty()) {
+    return cloned;
+  }
+  TransformBoundExpr(cloned, [&](std::unique_ptr<BoundExpr>& slot) {
+    if (slot != nullptr && slot->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*slot);
+      if (const auto it = subst.find(ref.binding);
+          it != subst.end() && it->second != nullptr) {
+        slot = it->second->Clone();
+        return VisitControl::SKIP_CHILDREN;
+      }
+    }
+    return VisitControl::CONTINUE;
+  });
+  return cloned;
+}
+
+bool ExprContainsInnerColumnRef(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  bool found = false;
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) -> VisitControl {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      found = true;
+      return VisitControl::STOP;
+    }
+    return VisitControl::CONTINUE;
+  });
+  return found;
+}
+
+}  // namespace
+
+std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
+    const LogicalDependentJoin& dj) {
+  if (dj.join_type != JoinType::INNER && dj.join_type != JoinType::LEFT) {
+    return std::nullopt;
+  }
+  if (dj.children.size() < 2 || dj.children[0] == nullptr ||
+      dj.children[1] == nullptr) {
+    return std::nullopt;
+  }
+  if (!IsConstTrueExpr(dj.condition.get())) {
+    return std::nullopt;
+  }
+
+  // Build map of outer (left) column bindings for depth-1 rewriting.
+  OuterBindingMap left_outer_map;
+  left_outer_map.reserve(dj.children[0]->bindings.size());
+  for (size_t i = 0; i < dj.children[0]->bindings.size(); ++i) {
+    const ColumnBinding& b = dj.children[0]->bindings[i];
+    const ColumnSchema& cs = dj.children[0]->schema[i];
+    left_outer_map.emplace(b, ColumnRefTemplate{b, cs.type, cs.name});
+  }
+
+  // 1. Unwrap `LogicalSubquery* -> LogicalLimit(1, offset == null)`.
+  const LogicalPlanNode* cur = dj.children[1].get();
+  while (cur != nullptr && cur->kind == LogicalPlanKind::SUBQUERY) {
+    if (cur->children.empty() || cur->children[0] == nullptr) {
+      return std::nullopt;
+    }
+    cur = cur->children[0].get();
+  }
+
+  if (cur == nullptr || cur->kind != LogicalPlanKind::LIMIT) {
+    return std::nullopt;
+  }
+  const auto& lim = static_cast<const LogicalLimit&>(*cur);
+  if (!IsConstOneIntExpr(lim.limit.get()) || lim.offset != nullptr ||
+      lim.children.empty() || lim.children[0] == nullptr) {
+    return std::nullopt;
+  }
+  cur = lim.children[0].get();
+
+  // 2. Optional `StripProjection` emitted by `BuildSelectPlan` between
+  //    `LogicalLimit` and `LogicalSort` when `ORDER BY` references extra cols.
+  const LogicalProjection* strip_proj = nullptr;
+  if (cur->kind == LogicalPlanKind::PROJECTION) {
+    strip_proj = static_cast<const LogicalProjection*>(cur);
+    if (strip_proj->children.empty() || strip_proj->children[0] == nullptr) {
+      return std::nullopt;
+    }
+    for (const auto& e : strip_proj->expressions) {
+      if (e == nullptr || ExprHasOuterRefAtMinDepth(e.get(), 1) ||
+          ExprHasVolatileOrSubquery(e.get())) {
+        return std::nullopt;
+      }
+    }
+    cur = strip_proj->children[0].get();
+  }
+
+  // 3. Require `LogicalSort` with non-empty `order_by` free of outer/volatile
+  //    or subquery expressions.
+  if (cur == nullptr || cur->kind != LogicalPlanKind::SORT) {
+    return std::nullopt;
+  }
+  const auto& sort_node = static_cast<const LogicalSort&>(*cur);
+  if (sort_node.order_by.empty() || sort_node.children.empty() ||
+      sort_node.children[0] == nullptr) {
+    return std::nullopt;
+  }
+  for (const BoundOrderByItem& ob : sort_node.order_by) {
+    if (ob.expr == nullptr || ExprHasOuterRefAtMinDepth(ob.expr.get(), 1) ||
+        ExprHasVolatileOrSubquery(ob.expr.get())) {
+      return std::nullopt;
+    }
+  }
+  cur = sort_node.children[0].get();
+
+  // 4. Optional `InnerProjection` immediately below `LogicalSort`.
+  const LogicalProjection* inner_proj = nullptr;
+  std::unordered_map<ColumnBinding, const BoundExpr*> inner_subst;
+  if (cur->kind == LogicalPlanKind::PROJECTION) {
+    inner_proj = static_cast<const LogicalProjection*>(cur);
+    if (inner_proj->children.empty() || inner_proj->children[0] == nullptr) {
+      return std::nullopt;
+    }
+    for (size_t i = 0; i < inner_proj->expressions.size(); ++i) {
+      const BoundExpr* e = inner_proj->expressions[i].get();
+      if (e == nullptr || ExprHasOuterRefAtMinDepth(e, 1) ||
+          ExprHasVolatileOrSubquery(e)) {
+        return std::nullopt;
+      }
+      if (i < inner_proj->bindings.size()) {
+        inner_subst.emplace(inner_proj->bindings[i], e);
+      }
+    }
+    cur = inner_proj->children[0].get();
+  }
+
+  // 5. Unwrap one or more stacked `LogicalFilter`s immediately below
+  //    `Sort` / `InnerProjection` and collect all AND conjuncts.
+  std::vector<const BoundExpr*> filter_conjuncts;
+  while (cur != nullptr && cur->kind == LogicalPlanKind::FILTER) {
+    const auto& flt = static_cast<const LogicalFilter&>(*cur);
+    if (flt.children.empty() || flt.children[0] == nullptr) {
+      return std::nullopt;
+    }
+    if (flt.predicate != nullptr) {
+      CollectAndConjunctViews(flt.predicate.get(), &filter_conjuncts);
+    }
+    cur = flt.children[0].get();
+  }
+
+  if (cur == nullptr || filter_conjuncts.empty()) {
+    return std::nullopt;
+  }
+
+  // Base RHS below the filters must have zero depth-1 outer references.
+  const LogicalPlanNode* base_rhs = cur;
+  if (PlanHasOuterRefAtDepth(base_rhs, 1)) {
+    return std::nullopt;
+  }
+
+  std::unordered_set<ColumnBinding> base_rhs_bindings(
+      base_rhs->bindings.begin(), base_rhs->bindings.end());
+
+  auto expr_uses_only_base_rhs = [&](const BoundExpr* expr) -> bool {
+    if (expr == nullptr || ExprHasOuterRefAtMinDepth(expr, 1)) {
+      return false;
+    }
+    std::unordered_set<ColumnBinding> refs;
+    CollectReferencedBindings(expr, &refs);
+    for (const ColumnBinding& b : refs) {
+      if (!base_rhs_bindings.contains(b)) {
+        return false;
+      }
+    }
+    return !refs.empty();
+  };
+
+  auto expr_is_pure_depth1_outer = [&](const BoundExpr* expr) -> bool {
+    if (expr == nullptr || !ExprHasOuterRefAtDepth(expr, 1) ||
+        ExprHasOuterRefAtMinDepth(expr, 2) ||
+        ExprContainsInnerColumnRef(expr)) {
+      return false;
+    }
+    bool all_in_left = true;
+    VisitOuterRefsInExpr(
+        expr, 0, [&](const BoundOuterColRefExpr& oref, uint32_t rel_depth) {
+          if (rel_depth != 1 || !left_outer_map.contains(oref.binding)) {
+            all_in_left = false;
+          }
+        });
+    return all_in_left;
+  };
+
+  // 6. Partition filter conjuncts into equi keys, exactly 1 As-Of inequality,
+  //    and pure RHS-only filters.
+  AsOfLateralPattern pat;
+  pat.join_type = dj.join_type;
+  pat.base_rhs = base_rhs;
+
+  bool found_asof = false;
+  for (const BoundExpr* c : filter_conjuncts) {
+    if (c == nullptr) {
+      continue;
+    }
+    if (!ExprHasOuterRefAtDepth(c, 1)) {
+      if (ExprHasOuterRefAtMinDepth(c, 2)) {
+        return std::nullopt;
+      }
+      pat.pure_rhs_filters.push_back(c->Clone());
+      continue;
+    }
+
+    if (ExprHasVolatileOrSubquery(c) || c->kind != BoundExprKind::BINARY) {
+      return std::nullopt;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (bin.left == nullptr || bin.right == nullptr ||
+        bin.left->return_type != bin.right->return_type) {
+      return std::nullopt;
+    }
+
+    const BoundExpr* rhs_side = nullptr;
+    const BoundExpr* outer_side = nullptr;
+    BinaryOp norm_op = bin.op;
+
+    if (expr_uses_only_base_rhs(bin.left.get()) &&
+        expr_is_pure_depth1_outer(bin.right.get())) {
+      rhs_side = bin.left.get();
+      outer_side = bin.right.get();
+      norm_op = bin.op;
+    } else if (expr_is_pure_depth1_outer(bin.left.get()) &&
+               expr_uses_only_base_rhs(bin.right.get())) {
+      rhs_side = bin.right.get();
+      outer_side = bin.left.get();
+      norm_op = (bin.op == BinaryOp::EQ) ? BinaryOp::EQ : FlipAsOfOp(bin.op);
+    } else {
+      return std::nullopt;
+    }
+
+    auto rewritten_outer = outer_side->Clone();
+    RewriteOuterRefsInExpr(rewritten_outer, left_outer_map,
+                           /*decrement_deeper=*/false);
+
+    if (norm_op == BinaryOp::EQ) {
+      pat.left_equi_keys.push_back(std::move(rewritten_outer));
+      pat.right_equi_keys.push_back(rhs_side->Clone());
+    } else if (IsAsOfInequalityOp(norm_op) &&
+               IsAsOfOrderedType(rhs_side->return_type.id)) {
+      if (found_asof) {
+        return std::nullopt;
+      }
+      found_asof = true;
+      pat.asof_op = norm_op;
+      pat.left_asof_key = std::move(rewritten_outer);
+      pat.right_asof_key = rhs_side->Clone();
+    } else {
+      return std::nullopt;
+    }
+  }
+
+  if (!found_asof) {
+    return std::nullopt;
+  }
+
+  // 7. Resolve `LogicalSort::order_by` backward through `InnerProjection` and
+  //    verify strict monotonicity between `asof_op` and `order_by[0]`:
+  //      - `r.ts <= l.ts` or `r.ts < l.ts` (`preceding`)  => `ORDER BY r.ts DESC`
+  //      - `r.ts >= l.ts` or `r.ts > l.ts` (`!preceding`) => `ORDER BY r.ts ASC`
+  std::unique_ptr<BoundExpr> primary_sort_expr =
+      SubstituteProjectionBindings(sort_node.order_by[0].expr.get(), inner_subst);
+  if (primary_sort_expr == nullptr ||
+      !BoundExprEquals(*primary_sort_expr, *pat.right_asof_key)) {
+    return std::nullopt;
+  }
+
+  const bool preceding =
+      (pat.asof_op == BinaryOp::LTE || pat.asof_op == BinaryOp::LT);
+  if (preceding && !sort_node.order_by[0].is_desc) {
+    return std::nullopt;
+  }
+  if (!preceding && sort_node.order_by[0].is_desc) {
+    return std::nullopt;
+  }
+
+  for (size_t i = 1; i < sort_node.order_by.size(); ++i) {
+    auto tie_expr = SubstituteProjectionBindings(
+        sort_node.order_by[i].expr.get(), inner_subst);
+    if (tie_expr == nullptr || ExprHasOuterRefAtMinDepth(tie_expr.get(), 1) ||
+        ExprHasVolatileOrSubquery(tie_expr.get())) {
+      return std::nullopt;
+    }
+    pat.right_tie_breakers.push_back(BoundOrderByItem{
+        std::move(tie_expr), sort_node.order_by[i].is_desc,
+        sort_node.order_by[i].nulls_first});
+  }
+
+  // 8. Reconstruct final projected RHS output expressions over `base_rhs`.
+  if (strip_proj != nullptr) {
+    pat.needs_projection = true;
+    pat.final_rhs_exprs.reserve(strip_proj->expressions.size());
+    for (const auto& e : strip_proj->expressions) {
+      auto resolved = SubstituteProjectionBindings(e.get(), inner_subst);
+      if (resolved == nullptr) {
+        return std::nullopt;
+      }
+      pat.final_rhs_exprs.push_back(std::move(resolved));
+    }
+  } else if (inner_proj != nullptr) {
+    pat.needs_projection = true;
+    pat.final_rhs_exprs.reserve(inner_proj->expressions.size());
+    for (const auto& e : inner_proj->expressions) {
+      pat.final_rhs_exprs.push_back(e->Clone());
+    }
+  } else {
+    pat.needs_projection = false;
+  }
+
+  return pat;
+}
+
+}  // namespace optimizer_detail
 
 }  // namespace rocksql

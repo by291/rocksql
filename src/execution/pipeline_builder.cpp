@@ -1653,6 +1653,90 @@ Status BuildPipelineChain(
       return Status::Ok();
     }
 
+    case PhysicalPlanKind::ASOF_JOIN: {
+      if (!allow_m3) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "feature not supported: multi-pipeline physical operator requires "
+            "PipelineBuilder::BuildExecutor");
+      }
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      if (aj.children.size() != 2 || aj.children[0] == nullptr ||
+          aj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalAsOfJoinNode expected 2 children");
+      }
+
+      std::unique_ptr<PhysicalSource> left_src;
+      const PhysicalPlanNode* left_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
+      std::vector<const PhysicalPlanNode*> left_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> left_guards;
+      std::vector<size_t> left_deps;
+      bool left_serial = false;
+      if (Status st = BuildPipelineChain(*aj.children[0], txn, allow_m3,
+                                         exec_ctx, telemetry, pipelines,
+                                         &left_src, &left_src_plan, &left_ops,
+                                         &left_op_plans, nullptr, &left_guards,
+                                         nullptr, dag, &left_deps,
+                                         &left_serial);
+          !st.ok()) {
+        return st;
+      }
+
+      std::unique_ptr<PhysicalSource> right_src;
+      const PhysicalPlanNode* right_src_plan = nullptr;
+      std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
+      std::vector<const PhysicalPlanNode*> right_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> right_guards;
+      std::vector<size_t> right_deps;
+      bool right_serial = false;
+      if (Status st = BuildPipelineChain(
+              *aj.children[1], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              &right_src, &right_src_plan, &right_ops, &right_op_plans, nullptr,
+              &right_guards, nullptr, dag, &right_deps, &right_serial);
+          !st.ok()) {
+        return st;
+      }
+
+      MergeUniqueDeps(out_direct_deps, left_deps);
+      MergeUniqueDeps(out_direct_deps, right_deps);
+      if (left_serial || right_serial || PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
+
+      auto left_pipe = std::make_unique<Pipeline>(
+          std::move(left_src), std::move(left_ops), /*sink=*/nullptr,
+          left_src_plan, std::move(left_op_plans), /*sink_plan_node=*/nullptr,
+          telemetry, exec_ctx);
+      for (auto& g : left_guards) {
+        left_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                      g.guarded_op_idx);
+      }
+
+      auto right_pipe = std::make_unique<Pipeline>(
+          std::move(right_src), std::move(right_ops), /*sink=*/nullptr,
+          right_src_plan, std::move(right_op_plans), /*sink_plan_node=*/nullptr,
+          telemetry, exec_ctx);
+      for (auto& g : right_guards) {
+        right_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                       g.guarded_op_idx);
+      }
+
+      *out_source = std::make_unique<PhysicalAsOfJoinSource>(
+          aj.join_type, aj.asof_op, std::move(left_pipe), std::move(right_pipe),
+          CloneBoundExprs(aj.left_equi_keys),
+          CloneBoundExprs(aj.right_equi_keys),
+          aj.left_asof_key ? aj.left_asof_key->Clone() : nullptr,
+          aj.right_asof_key ? aj.right_asof_key->Clone() : nullptr,
+          ExtractSchemaTypes(aj.children[0]->schema),
+          ExtractSchemaTypes(aj.children[1]->schema),
+          ExtractSchemaTypes(aj.schema), exec_ctx);
+      record_source_plan(&node);
+      return Status::Ok();
+    }
+
     case PhysicalPlanKind::MERGE_JOIN: {
       if (!allow_m3) {
         return Status::Error(
@@ -2323,6 +2407,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::RANGE_JOIN:
+    case PhysicalPlanKind::ASOF_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {

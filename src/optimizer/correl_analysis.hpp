@@ -119,6 +119,35 @@ void RewriteOuterRefsInExpr(std::unique_ptr<BoundExpr>& expr,
                             const OuterBindingMap& corr_map,
                             bool decrement_deeper = true);
 
+// Canonical PostgreSQL As-Of `LATERAL ... LIMIT 1` pattern extracted from a
+// `LogicalDependentJoin` (`INNER` or `LEFT` with `condition == nullptr` or
+// constant `true`). Shared between `subquery_decorrelate.cpp` (which keeps the
+// `LogicalDependentJoin` intact instead of running quadratic Neumann-Kemper
+// domain unnesting) and `physical_optimizer.cpp` (which lowers it into
+// streaming `PhysicalAsOfJoinNode`).
+struct AsOfLateralPattern {
+  JoinType join_type = JoinType::LEFT;
+  BinaryOp asof_op = BinaryOp::LTE;  // Always `right_asof_key <op> left_asof_key`
+  std::vector<std::unique_ptr<BoundExpr>> left_equi_keys;   // Rewritten to left bindings
+  std::vector<std::unique_ptr<BoundExpr>> right_equi_keys;  // Over `base_rhs` bindings
+  std::unique_ptr<BoundExpr> left_asof_key;                 // Rewritten to left bindings
+  std::unique_ptr<BoundExpr> right_asof_key;                // Over `base_rhs` bindings
+  std::vector<BoundOrderByItem> right_tie_breakers;         // Secondary ORDER BY items over `base_rhs`
+  std::vector<std::unique_ptr<BoundExpr>> pure_rhs_filters; // Uncorrelated RHS filter conjuncts
+  const LogicalPlanNode* base_rhs = nullptr;                // Uncorrelated RHS plan below filters
+  bool needs_projection = false;
+  std::vector<std::unique_ptr<BoundExpr>> final_rhs_exprs;  // Output RHS exprs over `base_rhs`
+};
+
+// Recognizes canonical PostgreSQL As-Of `LATERAL ... LIMIT 1` joins:
+//   `LogicalSubquery* -> LogicalLimit(1, offset==null) ->
+//    [optional StripProjection] -> LogicalSort(r_asof DESC|ASC, ties...) ->
+//    [optional InnerProjection] -> LogicalFilter*(equi & asof & rhs_only) ->
+//    <uncorrelated base_rhs>`
+// Returns `std::nullopt` if `dj` does not match all safety & monotonicity rules.
+[[nodiscard]] std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
+    const LogicalDependentJoin& dj);
+
 void DecrementOuterDepthsInPlan(LogicalPlanNode* node, uint32_t min_depth);
 
 void RewriteLocalColumnRefs(

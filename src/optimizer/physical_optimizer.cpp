@@ -27,6 +27,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/correl_analysis.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
@@ -854,6 +855,273 @@ Result<LoweredPlan> LowerLogicalNode(
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "LowerLogicalNode: LogicalDependentJoin requires 2 children");
+      }
+
+      // Phase 5.5b: Lower canonical PostgreSQL `LATERAL ... LIMIT 1` As-Of
+      // joins directly into streaming `PhysicalAsOfJoinNode` with automatic
+      // sort elimination on pre-ordered scans (zero custom SQL syntax).
+      if (auto asof_pat = optimizer_detail::ExtractAsOfLateralPattern(dj);
+          asof_pat.has_value()) {
+        auto& pat = *asof_pat;
+        const bool preceding =
+            (pat.asof_op == BinaryOp::LTE || pat.asof_op == BinaryOp::LT);
+        // Match RocksDB index ordering (`ASC NULLS LAST` for forward scan,
+        // `DESC NULLS FIRST` for backward scan) so nullable `asof_key`
+        // columns eliminate `PhysicalSortNode` cleanly.
+        const bool asof_is_desc = !preceding;
+        const bool asof_nulls_first = !preceding;
+
+        auto as_direct_col = [](const BoundExpr* e) noexcept
+            -> const BoundColumnRefExpr* {
+          if (e == nullptr) {
+            return nullptr;
+          }
+          if (e->kind == BoundExprKind::COLUMN_REF) {
+            const auto* ref = static_cast<const BoundColumnRefExpr*>(e);
+            return ref->binding.IsValid() ? ref : nullptr;
+          }
+          if (e->kind == BoundExprKind::CAST) {
+            const auto& cast = static_cast<const BoundCastExpr&>(*e);
+            if (cast.return_type.id == TypeId::INT8 && cast.arg != nullptr &&
+                cast.arg->return_type.id == TypeId::INT4 &&
+                cast.arg->kind == BoundExprKind::COLUMN_REF) {
+              const auto* ref =
+                  static_cast<const BoundColumnRefExpr*>(cast.arg.get());
+              return ref->binding.IsValid() ? ref : nullptr;
+            }
+          }
+          return nullptr;
+        };
+
+        // Construct required `OrderSpec`s for left & right children so
+        // pre-ordered PK / secondary index scans eliminate explicit `Sort`.
+        OrderSpec left_req;
+        bool left_all_direct = true;
+        for (const auto& k : pat.left_equi_keys) {
+          if (const auto* ref = as_direct_col(k.get())) {
+            left_req.keys.push_back(OrderKey{ref->binding, false, false});
+          } else {
+            left_all_direct = false;
+          }
+        }
+        if (const auto* ref = as_direct_col(pat.left_asof_key.get())) {
+          left_req.keys.push_back(
+              OrderKey{ref->binding, asof_is_desc, asof_nulls_first});
+        } else {
+          left_all_direct = false;
+        }
+        if (!left_all_direct) {
+          left_req.keys.clear();
+        }
+
+        OrderSpec right_req;
+        bool right_all_direct = true;
+        for (const auto& k : pat.right_equi_keys) {
+          if (const auto* ref = as_direct_col(k.get())) {
+            right_req.keys.push_back(OrderKey{ref->binding, false, false});
+          } else {
+            right_all_direct = false;
+          }
+        }
+        if (const auto* ref = as_direct_col(pat.right_asof_key.get())) {
+          right_req.keys.push_back(
+              OrderKey{ref->binding, asof_is_desc, asof_nulls_first});
+        } else {
+          right_all_direct = false;
+        }
+        for (const BoundOrderByItem& tb : pat.right_tie_breakers) {
+          if (const auto* ref = as_direct_col(tb.expr.get())) {
+            right_req.keys.push_back(
+                OrderKey{ref->binding, tb.is_desc, tb.nulls_first});
+          } else {
+            right_all_direct = false;
+          }
+        }
+        if (!right_all_direct) {
+          right_req.keys.clear();
+        }
+
+        auto left_res = LowerLogicalNode(*dj.children[0], left_req,
+                                         std::nullopt, lctx);
+        if (!left_res.ok()) {
+          return left_res.status();
+        }
+        auto right_res = LowerLogicalNode(*pat.base_rhs, right_req,
+                                          std::nullopt, lctx);
+        if (!right_res.ok()) {
+          return right_res.status();
+        }
+
+        auto left_slots_res =
+            BuildSlotMap(dj.children[0]->bindings, "AsOfJoin.left");
+        if (!left_slots_res.ok()) {
+          return left_slots_res.status();
+        }
+        auto right_slots_res =
+            BuildSlotMap(pat.base_rhs->bindings, "AsOfJoin.right");
+        if (!right_slots_res.ok()) {
+          return right_slots_res.status();
+        }
+        const SlotMap& left_slots = left_slots_res.value();
+        const SlotMap& right_slots = right_slots_res.value();
+
+        // Resolve As-Of key expressions and optional pure RHS filter.
+        if (Status st = ResolvePhysicalExprList(pat.left_equi_keys, left_slots,
+                                                lctx);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = ResolvePhysicalExprList(pat.right_equi_keys,
+                                                right_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = ResolvePhysicalExpr(pat.left_asof_key.get(), left_slots,
+                                            lctx);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = ResolvePhysicalExpr(pat.right_asof_key.get(),
+                                            right_slots, lctx);
+            !st.ok()) {
+          return st;
+        }
+        for (BoundOrderByItem& tb : pat.right_tie_breakers) {
+          if (Status st =
+                  ResolvePhysicalExpr(tb.expr.get(), right_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        LoweredPlan left_low = std::move(left_res).value();
+        LoweredPlan right_low = std::move(right_res).value();
+
+        // Retain any pure uncorrelated RHS filter conjuncts below the RHS sort
+        // (filter preserves scan ordering cleanly).
+        if (!pat.pure_rhs_filters.empty()) {
+          if (Status st = ResolvePhysicalExprList(pat.pure_rhs_filters,
+                                                  right_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+          auto rhs_pred = CombineAndConjuncts(std::move(pat.pure_rhs_filters));
+          auto r_schema = right_low.node->schema;
+          auto flt_node = std::make_unique<PhysicalFilterNode>(
+              std::move(rhs_pred), std::move(r_schema),
+              std::move(right_low.node));
+          AnnotateNodeCost(flt_node.get(), lctx);
+          right_low.node = std::move(flt_node);
+        }
+
+        // Wrap `PhysicalSortNode` strictly when `PhysicalProperties` does not
+        // already satisfy the required stream order.
+        const bool l_needs_sort =
+            !left_all_direct || !OrderSatisfies(left_low.props, left_req);
+        if (l_needs_sort) {
+          std::vector<BoundOrderByItem> l_items;
+          l_items.reserve(pat.left_equi_keys.size() + 1u);
+          for (const auto& k : pat.left_equi_keys) {
+            l_items.push_back(BoundOrderByItem{k->Clone(), false, false});
+          }
+          l_items.push_back(BoundOrderByItem{
+              pat.left_asof_key->Clone(), asof_is_desc, asof_nulls_first});
+          auto l_sort = std::make_unique<PhysicalSortNode>(
+              std::move(l_items), std::move(left_low.node));
+          AnnotateNodeCost(l_sort.get(), lctx);
+          left_low.node = std::move(l_sort);
+          left_low.props.order = left_req;
+        } else {
+          MarkSubtreePreserveOrder(left_low.node.get());
+        }
+
+        const bool r_needs_sort =
+            !right_all_direct || !OrderSatisfies(right_low.props, right_req);
+        if (r_needs_sort) {
+          std::vector<BoundOrderByItem> r_items;
+          r_items.reserve(pat.right_equi_keys.size() + 1u +
+                          pat.right_tie_breakers.size());
+          for (const auto& k : pat.right_equi_keys) {
+            r_items.push_back(BoundOrderByItem{k->Clone(), false, false});
+          }
+          r_items.push_back(BoundOrderByItem{
+              pat.right_asof_key->Clone(), asof_is_desc, asof_nulls_first});
+          for (const BoundOrderByItem& tb : pat.right_tie_breakers) {
+            r_items.push_back(BoundOrderByItem{
+                tb.expr ? tb.expr->Clone() : nullptr, tb.is_desc,
+                tb.nulls_first});
+          }
+          auto r_sort = std::make_unique<PhysicalSortNode>(
+              std::move(r_items), std::move(right_low.node));
+          AnnotateNodeCost(r_sort.get(), lctx);
+          right_low.node = std::move(r_sort);
+        } else {
+          MarkSubtreePreserveOrder(right_low.node.get());
+        }
+
+        const size_t left_col_count = left_low.node->schema.size();
+        std::vector<ColumnSchema> asof_schema;
+        asof_schema.reserve(left_col_count + right_low.node->schema.size());
+        asof_schema.insert(asof_schema.end(), left_low.node->schema.begin(),
+                           left_low.node->schema.end());
+        asof_schema.insert(asof_schema.end(), right_low.node->schema.begin(),
+                           right_low.node->schema.end());
+
+        auto asof_node = std::make_unique<PhysicalAsOfJoinNode>(
+            pat.join_type, pat.asof_op, std::move(pat.left_equi_keys),
+            std::move(pat.right_equi_keys), std::move(pat.left_asof_key),
+            std::move(pat.right_asof_key), std::move(asof_schema),
+            std::move(left_low.node), std::move(right_low.node));
+        AnnotateNodeCost(asof_node.get(), lctx);
+
+        // Preserve left-side output ordering (As-Of emits rows in exact left
+        // cursor order).
+        PhysicalProperties out_props;
+        out_props.order = left_low.props.order;
+        out_props.constant_bindings = left_low.props.constant_bindings;
+        out_props.non_null_bindings = left_low.props.non_null_bindings;
+
+        if (!pat.needs_projection) {
+          for (size_t i = 0;
+               i < asof_node->schema.size() && i < dj.schema.size(); ++i) {
+            asof_node->schema[i].name = dj.schema[i].name;
+          }
+          return LoweredPlan{std::move(asof_node), std::move(out_props)};
+        }
+
+        // Wrap a thin post-join `PhysicalProjectionNode` (`[left || final RHS]`)
+        // so output columns match `dj.schema` verbatim even when `LATERAL`
+        // omitted `ORDER BY` columns or projected derived expressions.
+        std::vector<ColumnBinding> asof_bindings = dj.children[0]->bindings;
+        asof_bindings.insert(asof_bindings.end(),
+                             pat.base_rhs->bindings.begin(),
+                             pat.base_rhs->bindings.end());
+        auto asof_slots_res = BuildSlotMap(asof_bindings, "AsOfJoin.combined");
+        if (!asof_slots_res.ok()) {
+          return asof_slots_res.status();
+        }
+        const SlotMap& asof_slots = asof_slots_res.value();
+
+        std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+        proj_exprs.reserve(left_col_count + pat.final_rhs_exprs.size());
+        for (size_t i = 0; i < left_col_count; ++i) {
+          proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+              static_cast<uint32_t>(i), asof_node->schema[i].type,
+              asof_node->schema[i].name));
+        }
+        if (Status st = ResolvePhysicalExprList(pat.final_rhs_exprs, asof_slots,
+                                                lctx);
+            !st.ok()) {
+          return st;
+        }
+        for (auto& e : pat.final_rhs_exprs) {
+          proj_exprs.push_back(std::move(e));
+        }
+
+        auto proj_node = std::make_unique<PhysicalProjectionNode>(
+            std::move(proj_exprs), dj.schema, std::move(asof_node));
+        AnnotateNodeCost(proj_node.get(), lctx);
+        return LoweredPlan{std::move(proj_node), std::move(out_props)};
       }
 
       auto left_res =

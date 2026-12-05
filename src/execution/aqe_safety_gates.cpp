@@ -220,6 +220,25 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       break;
     }
 
+    case PhysicalPlanKind::ASOF_JOIN: {
+      const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
+      for (const auto& e : aj.left_equi_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      for (const auto& e : aj.right_equi_keys) {
+        if (!PhysicalExprIsPureAndFaultFree(e.get())) {
+          return false;
+        }
+      }
+      if (!PhysicalExprIsPureAndFaultFree(aj.left_asof_key.get()) ||
+          !PhysicalExprIsPureAndFaultFree(aj.right_asof_key.get())) {
+        return false;
+      }
+      break;
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (!PhysicalExprIsPureAndFaultFree(nlj.condition.get()) ||

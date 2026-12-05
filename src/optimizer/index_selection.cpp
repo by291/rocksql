@@ -41,6 +41,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/correl_analysis.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
@@ -1891,6 +1892,29 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
               ? nullptr
               : &left_needed,
           preserve_all_columns, ctx);
+
+      // Phase 5.5b: Preserve canonical PostgreSQL As-Of `LATERAL ... LIMIT 1`
+      // structure (`Limit(1) -> [StripProj] -> Sort -> [InnerProj] -> Filter`)
+      // intact so `PhysicalOptimizer::TryLowerAsOfJoin` lowers it into a
+      // streaming `PhysicalAsOfJoinNode` (with order-aware scan & sort
+      // elimination), while still running index selection on the uncorrelated
+      // `base_rhs` subtree underneath the As-Of filter(s).
+      if (auto asof_pat = optimizer_detail::ExtractAsOfLateralPattern(dj);
+          asof_pat.has_value() && asof_pat->base_rhs != nullptr) {
+        LogicalPlanNode* parent = dj.children[1].get();
+        while (parent != nullptr && !parent->children.empty() &&
+               parent->children[0].get() != asof_pat->base_rhs) {
+          parent = parent->children[0].get();
+        }
+        if (parent != nullptr && !parent->children.empty() &&
+            parent->children[0].get() == asof_pat->base_rhs) {
+          parent->children[0] = SelectIndexesInSubtree(
+              std::move(parent->children[0]), nullptr, /*preserve_all=*/true,
+              ctx);
+        }
+        return node;
+      }
+
       dj.children[1] = SelectIndexesInSubtree(
           std::move(dj.children[1]), &right_needed, false, ctx);
       return node;
