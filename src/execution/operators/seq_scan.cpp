@@ -1245,9 +1245,22 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
         static_cast<size_t>(eff_workers) * 4);
   } else {
     // Mode B: MemTable / single-SST value-only batched morsels over the
-    // narrowed range `[narrowed_start, narrowed_end)`.
+    // narrowed range `[narrowed_start, narrowed_end)`. Wrap `ScanRangeNoSsi`
+    // in `ScopedRocksPerfGuard` so RocksDB initializes `DBIter` with perf
+    // tracking enabled AND accounts for coordinator `Seek()` I/O bytes.
     global->use_range_morsels = false;
-    global->shared_iter = txn_->ScanRangeNoSsi(narrowed_start, narrowed_end);
+    RocksPerfAccum init_perf;
+    {
+      ScopedRocksPerfGuard init_guard(telemetry_ != nullptr, &init_perf);
+      global->shared_iter = txn_->ScanRangeNoSsi(narrowed_start, narrowed_end);
+    }
+    if (telemetry_ != nullptr && plan_node_ != nullptr && init_perf.HasAny()) {
+      telemetry_->AddProfileStats(
+          plan_node_, init_perf.io_wait_ms, /*lock_wait_ms=*/0.0,
+          init_perf.multiget_calls, init_perf.multiget_keys,
+          init_perf.block_cache_hits, init_perf.block_cache_misses,
+          init_perf.storage_bytes_read);
+    }
     if (!global->shared_iter) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
