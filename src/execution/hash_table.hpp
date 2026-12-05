@@ -43,6 +43,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -108,6 +109,14 @@ class SwissGroupPortable {
   explicit SwissGroupPortable(const uint8_t* ctrl) noexcept {
     std::memcpy(&lo_, ctrl, sizeof(uint64_t));
     std::memcpy(&hi_, ctrl + 8, sizeof(uint64_t));
+
+    // Normalize lane byte order to little-endian so `ctrl[0]` always resides in
+    // bits `[0..7]` of `lo_` and `std::countr_zero(lo_) >> 3` returns exact
+    // ascending lane indices on both little-endian and big-endian targets.
+    if constexpr (std::endian::native == std::endian::big) {
+      lo_ = ByteSwap64(lo_);
+      hi_ = ByteSwap64(hi_);
+    }
   }
 
   [[nodiscard]] BitMask MatchSalt(uint8_t salt) const noexcept {
@@ -121,6 +130,17 @@ class SwissGroupPortable {
   }
 
  private:
+  [[nodiscard]] static constexpr uint64_t ByteSwap64(uint64_t x) noexcept {
+    return ((x & 0x00000000000000FFULL) << 56) |
+           ((x & 0x000000000000FF00ULL) << 40) |
+           ((x & 0x0000000000FF0000ULL) << 24) |
+           ((x & 0x00000000FF000000ULL) << 8) |
+           ((x & 0x000000FF00000000ULL) >> 8) |
+           ((x & 0x0000FF0000000000ULL) >> 24) |
+           ((x & 0x00FF000000000000ULL) >> 40) |
+           ((x & 0xFF00000000000000ULL) >> 56);
+  }
+
   // Borrow-free per-byte zero detector: sets bit 7 (`0x80`) of byte `i` iff
   // byte `i` of `x` is strictly `0x00`. Unlike `((x - 0x01...) & ~x & 0x80...)`,
   // there is zero inter-byte borrow, so adjacent `(b, b ^ 1)` salts (e.g.
@@ -515,7 +535,7 @@ class BasicLinearProbingHashTable {
         SetSalt(salts_, capacity_, insert_idx, target_salt);
         slots_[insert_idx] = Slot{hash, payload};
         ++size_;
-        return {&slots_[insert_idx].payload};
+        return &slots_[insert_idx].payload;
       }
 
       jump += kGroupWidth;
@@ -530,8 +550,11 @@ class BasicLinearProbingHashTable {
       return;
     }
 
+    // Overflow-safe `expected_entries > floor(target_cap * 0.7)` capacity loop.
     size_t target_cap = kInitialCapacity;
-    while (expected_entries * 10 > target_cap * 7) {
+    while (target_cap <= (std::numeric_limits<size_t>::max() >> 1) &&
+           expected_entries >
+               (target_cap / 10) * 7 + ((target_cap % 10) * 7) / 10) {
       target_cap *= 2;
     }
 

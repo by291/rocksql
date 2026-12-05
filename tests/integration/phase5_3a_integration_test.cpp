@@ -183,8 +183,36 @@ TEST(Phase53aIntegrationTest,
   ExecOk(sess, "ANALYZE fact_p");
   ExecOk(sess, "ANALYZE dim_uniq");
 
-  // Disable merge/nested-loop preference where appropriate by exercising hash
-  // join directly on multi-column keys + residual filter + wide probe columns.
+  // Confirm the physical optimizer chooses `Hash Join` on our composite-key
+  // and `IS NOT DISTINCT FROM` queries (not NestedLoop / MergeJoin fallback).
+  {
+    auto exp = ExecQuery(
+        sess,
+        "EXPLAIN SELECT COUNT(*) FROM fact_p p "
+        "INNER JOIN dim_b b "
+        "  ON p.k_int = b.k_int AND p.k_txt = b.k_txt "
+        " AND p.k_num = b.k_num AND p.k_flt = b.k_flt");
+    std::string plan_text;
+    for (const auto& row : exp.rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        plan_text += row[0].ToPgText() + "\n";
+      }
+    }
+    EXPECT_NE(plan_text.find("HashJoin"), std::string::npos) << plan_text;
+
+    auto exp_ns = ExecQuery(
+        sess,
+        "EXPLAIN SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
+        "  ON p.k_int IS NOT DISTINCT FROM b.k_int");
+    std::string ns_plan;
+    for (const auto& row : exp_ns.rows) {
+      if (!row.empty() && !row[0].IsNull()) {
+        ns_plan += row[0].ToPgText() + "\n";
+      }
+    }
+    EXPECT_NE(ns_plan.find("HashJoin"), std::string::npos) << ns_plan;
+  }
+
   // 1. INNER + composite keys (INT4, TEXT, NUMERIC, FLOAT8 NaN/-0.0) +
   //    residual filter + downstream Projection/Sort/HashAgg over wide columns.
   {

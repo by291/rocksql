@@ -149,7 +149,11 @@ TEST(Phase53aTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
       return x ^ (x >> 31);
     };
 
-    // First insert 40 keys clustered near the wrap boundary `idx in [52..63]`.
+    // First insert 40 keys clustered near the wrap boundary `idx in [52..63]`
+    // (staying at `cap == 64`, load 40/64 <= 0.70) and verify wrap-around
+    // lookup BEFORE any rehash occurs.
+    EXPECT_EQ(ht_native.NextGrowthBytes(),
+              (64U + 16U) + 64U * sizeof(uint64_t) * 2U);
     for (uint64_t i = 0; i < 40; ++i) {
       const uint64_t h = ((i << 57) | (52ULL + (i % 12ULL)));
       const uint64_t payload = 1'000'000ULL + i;
@@ -162,10 +166,45 @@ TEST(Phase53aTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
       ASSERT_EQ(*pn, payload);
       ASSERT_EQ(*ps, payload);
     }
+    EXPECT_EQ(ht_native.Capacity(), 64U);
+    EXPECT_EQ(ht_swar.Capacity(), 64U);
+    // At 40/64 entries, next insert (41/64 <= 0.70) does NOT grow the table.
+    EXPECT_EQ(ht_native.NextGrowthBytes(), 0U);
 
-    // Grow across multiple rehashes up to 50,000 keys.
+    // Probe all 40 wrap-around keys at `cap == 64` (exercising tail-mirror
+    // loads across `[52..63]` + `[64..79]`) plus an absent wrap-around key.
+    for (uint64_t i = 0; i < 40; ++i) {
+      const uint64_t h = ((i << 57) | (52ULL + (i % 12ULL)));
+      const uint64_t payload = 1'000'000ULL + i;
+      uint64_t cn = 0;
+      uint64_t cs = 0;
+      EXPECT_EQ(ht_native.FindSingleHashCandidate(h, &cn),
+                HashLookupHint::SINGLE_CANDIDATE);
+      EXPECT_EQ(ht_swar.FindSingleHashCandidate(h, &cs),
+                HashLookupHint::SINGLE_CANDIDATE);
+      EXPECT_EQ(cn, payload);
+      EXPECT_EQ(cs, payload);
+    }
+    {
+      const uint64_t absent_wrap_h = ((63ULL << 57) | 60ULL);
+      uint64_t dummy_cand = 0;
+      EXPECT_EQ(ht_native.FindSingleHashCandidate(absent_wrap_h, &dummy_cand),
+                HashLookupHint::MISS);
+      EXPECT_EQ(ht_swar.FindSingleHashCandidate(absent_wrap_h, &dummy_cand),
+                HashLookupHint::MISS);
+    }
+
+    // Grow across multiple rehashes up to 50,000 keys (verifying exact
+    // `NextGrowthBytes()` right at the 44/64 -> 128 rehash boundary).
     constexpr uint64_t kKeys = 50'000;
     for (uint64_t k = 0; k < kKeys; ++k) {
+      if (ht_native.Size() == 44U && ht_native.Capacity() == 64U) {
+        // `NextGrowthBytes()` reports the full transient allocation required
+        // for the new `cap=128` table while the old `cap=64` table is still
+        // resident during `Rehash()`.
+        const uint64_t cap128 = (128U + 16U) + 128U * sizeof(uint64_t) * 2U;
+        EXPECT_EQ(ht_native.NextGrowthBytes(), cap128);
+      }
       const uint64_t h = mix(k);
       auto [pn, ins_n] = ht_native.Emplace(h, k, [&](uint64_t p) { return p == k; });
       auto [ps, ins_s] = ht_swar.Emplace(h, k, [&](uint64_t p) { return p == k; });
@@ -202,6 +241,41 @@ TEST(Phase53aTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
       ASSERT_NE(fs, nullptr);
       EXPECT_EQ(*fn, k);
       EXPECT_EQ(*fs, k);
+
+      // Absent key check (`k + 100'000` was never inserted).
+      const uint64_t miss_h = mix(k + 100'000ULL);
+      EXPECT_EQ(ht_native.FindSingleHashCandidate(miss_h, &cand_n),
+                HashLookupHint::MISS);
+      EXPECT_EQ(ht_swar.FindSingleHashCandidate(miss_h, &cand_s),
+                HashLookupHint::MISS);
+      EXPECT_EQ(ht_native.Find(miss_h, [&](uint64_t) { return true; }),
+                nullptr);
+      EXPECT_EQ(ht_swar.Find(miss_h, [&](uint64_t) { return true; }), nullptr);
+    }
+
+    // Verify move construction, move assignment, and `SetTracker()` exact
+    // `MemoryTracker` byte accounting.
+    {
+      BasicLinearProbingHashTable<SwissGroupNative> moved_ctor(
+          std::move(ht_native));
+      EXPECT_EQ(moved_ctor.Size(), kKeys + 40);
+      EXPECT_EQ(moved_ctor.MemoryBytes(), tracker_native.used_bytes());
+
+      MemoryTracker tracker_moved(&mgr, 64ULL * 1024ULL * 1024ULL);
+      BasicLinearProbingHashTable<SwissGroupNative> moved_assign(
+          &tracker_moved);
+      moved_assign = std::move(moved_ctor);
+      EXPECT_EQ(moved_assign.Size(), kKeys + 40);
+      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_native.used_bytes());
+
+      moved_assign.SetTracker(&tracker_moved);
+      EXPECT_EQ(tracker_native.used_bytes(), 0U);
+      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_moved.used_bytes());
+
+      ht_native = std::move(moved_assign);
+      ht_native.SetTracker(&tracker_native);
+      EXPECT_EQ(tracker_moved.used_bytes(), 0U);
+      EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.used_bytes());
     }
 
     // Verify `Reserve()` and `Reset()` exact `MemoryTracker` zero release.
@@ -1114,6 +1188,68 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
              probe, probe.types(), nullptr, nullptr, &rows, &err_st);
     EXPECT_FALSE(err_st.ok());
     EXPECT_EQ(err_st.sql_state(), SqlState::CARDINALITY_VIOLATION);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. `DICTIONARY`-sliced probe chunk + `NUMERIC` scale coercion safety in
+  //    `ProjectProbeColumns` & `ProjectProbeColumnsIdentity` (I1 hardening)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> btypes = {LogicalType{TypeId::INT4}};
+    DataChunk build;
+    build.Initialize(btypes, 2);
+    build.data(0).SetInt4(0, 10);
+    build.data(0).SetInt4(1, 20);
+    build.SetCardinality(2);
+
+    // Source probe chunk has `NUMERIC(10, 2)` (`12.34`), while declared output
+    // probe schema expects `NUMERIC(18, 4)` (`12.3400`).
+    const std::vector<LogicalType> src_ptypes = {LogicalType{TypeId::INT4},
+                                                 LogicalType::Numeric(10, 2)};
+    const std::vector<LogicalType> dst_ptypes = {LogicalType{TypeId::INT4},
+                                                 LogicalType::Numeric(18, 4)};
+    DataChunk base_probe;
+    base_probe.Initialize(src_ptypes, 4);
+    base_probe.data(0).SetInt4(0, 99);
+    base_probe.data(1).SetNumeric(0, 111);   // 1.11
+    base_probe.data(0).SetInt4(1, 10);
+    base_probe.data(1).SetNumeric(1, 1234);  // 12.34
+    base_probe.data(0).SetInt4(2, 20);
+    base_probe.data(1).SetNull(2);
+    base_probe.data(0).SetInt4(3, 30);
+    base_probe.data(1).SetNumeric(3, 5678);  // 56.78
+    base_probe.SetCardinality(4);
+
+    // Slice to rows `[1, 2]` (`DICTIONARY` layout) and release `base_probe` so
+    // `sliced_probe` is the sole buffer owner for strict zero-pinning checks.
+    DataChunk sliced_probe;
+    sliced_probe.Reference(base_probe);
+    SelectionVector slice_sel;
+    slice_sel.indices = {1, 2};
+    sliced_probe.Slice(slice_sel, 2);
+    base_probe.Clear();
+
+    // Check `INNER` (`ProjectProbeColumns`) rescaling `12.34` -> `12.3400`
+    // (mantissa `123400`, NOT raw `1234`)!
+    std::vector<std::vector<Value>> rows;
+    run_join(JoinType::INNER, false, false, true, false, false, {}, build,
+             sliced_probe, dst_ptypes, nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][1].GetInt4(), 10);
+    EXPECT_EQ(rows[0][2].Type().scale, 4);
+    EXPECT_EQ(rows[0][2].GetNumeric(), static_cast<Int128>(123400));
+    EXPECT_EQ(rows[1][1].GetInt4(), 20);
+    EXPECT_TRUE(rows[1][2].IsNull());
+
+    // Check `MARK` (`ProjectProbeColumnsIdentity`) rescaling on the same
+    // `DICTIONARY`-sliced probe chunk.
+    run_join(JoinType::MARK, false, false, false, /*mark_uncorr=*/true, false,
+             {}, build, sliced_probe, dst_ptypes, nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][1].GetNumeric(), static_cast<Int128>(123400));
+    EXPECT_EQ(rows[0][2], Value::MakeBool(true));
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_EQ(rows[1][2], Value::MakeBool(true));
   }
 }
 

@@ -1092,8 +1092,7 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
     // Fast path for unconditionally NULL columns (`SQL_NULL` type or broadcast
     // `CONSTANT` NULL): skip `ToUnifiedFormat` and mix the exact column null
     // tag across all rows in a tight auto-vectorizable loop.
-    if (tid == TypeId::SQL_NULL || tid == TypeId::INVALID ||
-        vec.type().id == TypeId::SQL_NULL ||
+    if (tid == TypeId::SQL_NULL || vec.type().id == TypeId::SQL_NULL ||
         (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0))) {
       const uint64_t null_tag =
           kNullMixTag ^ (static_cast<uint64_t>(col) * kHashInitConstant);
