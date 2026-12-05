@@ -2188,8 +2188,16 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
                          "ExpressionExecutor::Evaluate: null out or state");
   }
 
+  auto normalize_num = [](LogicalType t) noexcept -> LogicalType {
+    if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
+      return LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
+                                  LogicalType::kDefaultNumericScale);
+    }
+    return t;
+  };
+
   if (expr.return_type.id != TypeId::SQL_NULL &&
-      out->type() != expr.return_type) {
+      normalize_num(out->type()) != normalize_num(expr.return_type)) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor::Evaluate: output vector type mismatch");

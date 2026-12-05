@@ -9,6 +9,9 @@
 //   - `expression_executor.cpp`      (core `Evaluate` / `Select` dispatch,
 //                                     unary/binary/bool/null/cast/CASE/COALESCE
 //                                     and `ScalarFunction` dispatch)
+//   - `expr/vector_kernels.hpp`      (SIMD-friendly templated unary/binary/
+//                                     distinct & fused selection kernels)
+//   - `expr/vector_cast.cpp`         (unboxed vectorized `CAST` engine)
 //   - `expr/numeric_ops.cpp`         (128-bit/256-bit fixed-point `NUMERIC` ops)
 //   - `expr/subquery_executor.cpp`   (`BoundOuterColRefExpr` and
 //                                     `BoundSubqueryExpr` execution/caching)

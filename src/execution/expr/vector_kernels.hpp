@@ -170,7 +170,6 @@ Status EvalCheckedIntDivMod(const Vector& left_vec, const Vector& right_vec,
   const IntT* __restrict l = l_fmt.GetData<IntT>();
   const IntT* __restrict r = r_fmt.GetData<IntT>();
   constexpr IntT kMin = std::numeric_limits<IntT>::min();
-  constexpr const char* kRangeMsg = IntRangeErrorMessage<IntT>();
 
   const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
 
@@ -207,7 +206,8 @@ Status EvalCheckedIntDivMod(const Vector& left_vec, const Vector& right_vec,
           }
         }
         if (overflow != 0) {
-          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, kRangeMsg);
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               IntRangeErrorMessage<IntT>());
         }
       } else {
         // Mathematical identity: `x % -1 == 0` for all signed integers,
@@ -253,7 +253,8 @@ Status EvalCheckedIntDivMod(const Vector& left_vec, const Vector& right_vec,
       }
       if (lv == kMin && rv == -1) {
         if constexpr (IsDiv) {
-          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, kRangeMsg);
+          return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                               IntRangeErrorMessage<IntT>());
         } else {
           dst[i] = IntT{0};
           continue;
@@ -287,7 +288,8 @@ Status EvalCheckedIntDivMod(const Vector& left_vec, const Vector& right_vec,
     }
     if (lv == kMin && rv == -1) {
       if constexpr (IsDiv) {
-        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, kRangeMsg);
+        return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                             IntRangeErrorMessage<IntT>());
       } else {
         dst[i] = IntT{0};
         continue;
@@ -798,17 +800,17 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
     UnifiedVectorFormat* fmt, Vector* out, bool* handled) {
   *handled = false;
 
+  if (count == 0) {
+    out->Reset(0);
+    *handled = true;
+    return Status::Ok();
+  }
+
   // Upfront `TypeId::SQL_NULL` and `CONSTANT`-NULL gate (strictly BEFORE
   // touching `out->GetData<T>()` or `arg_vec` payload pointers).
   if (arg_vec.type().id == TypeId::SQL_NULL ||
       (arg_vec.vector_type() == VectorType::CONSTANT && arg_vec.IsNull(0))) {
     SetConstantPreservingType(out, Value::Null());
-    *handled = true;
-    return Status::Ok();
-  }
-
-  if (count == 0) {
-    out->Reset(0);
     *handled = true;
     return Status::Ok();
   }
@@ -829,6 +831,12 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       *handled = true;
       return Status::Ok();
     }
+    return Status::Ok();
+  }
+
+  // Unary `-`: require exact `arg_vec.type() == out->type()` before touching
+  // typed payload buffers so malformed synthetic expressions fall back cleanly.
+  if (arg_vec.type() != out->type()) {
     return Status::Ok();
   }
 
@@ -986,6 +994,12 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
     bool* handled) {
   *handled = false;
 
+  if (count == 0) {
+    out->Reset(0);
+    *handled = true;
+    return Status::Ok();
+  }
+
   // Upfront `TypeId::SQL_NULL` and `CONSTANT`-NULL gate (strictly BEFORE
   // touching `out->GetData<T>()` or operand payload pointers).
   if (left_vec.type().id == TypeId::SQL_NULL ||
@@ -994,12 +1008,6 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
       (right_vec.vector_type() == VectorType::CONSTANT &&
        right_vec.IsNull(0))) {
     SetConstantPreservingType(out, Value::Null());
-    *handled = true;
-    return Status::Ok();
-  }
-
-  if (count == 0) {
-    out->Reset(0);
     *handled = true;
     return Status::Ok();
   }
@@ -1678,6 +1686,13 @@ void SelectDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
     const bool l_const = (left_vec.vector_type() == VectorType::CONSTANT);
     const bool r_const = (right_vec.vector_type() == VectorType::CONSTANT);
 
+    if (l_const && r_const) {
+      const bool is_distinct = !eq(l[0], r[0]);
+      if (want_distinct ? is_distinct : !is_distinct) {
+        FillAllRows(count, sel);
+      }
+      return;
+    }
     if (l_flat && r_flat) {
       for (size_t i = 0; i < count; ++i) {
         const bool is_distinct = !eq(l[i], r[i]);
@@ -1931,6 +1946,28 @@ void SelectDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
 
   if (l_tid != r_tid) {
     return Status::Ok();
+  }
+
+  // O(1) fast path for `CONSTANT + CONSTANT` distinct comparisons (after
+  // verifying `NUMERIC` normalized modifiers match when both sides are valid).
+  if (left_vec.vector_type() == VectorType::CONSTANT &&
+      right_vec.vector_type() == VectorType::CONSTANT) {
+    const bool lv = !left_vec.IsNull(0);
+    const bool rv = !right_vec.IsNull(0);
+    if (!lv && !rv) {
+      *handled = true;
+      if (!want_distinct) {
+        kernel_detail::FillAllRows(count, sel);
+      }
+      return Status::Ok();
+    }
+    if (lv != rv) {
+      *handled = true;
+      if (want_distinct) {
+        kernel_detail::FillAllRows(count, sel);
+      }
+      return Status::Ok();
+    }
   }
 
   if (l_tid == TypeId::NUMERIC) {

@@ -1565,5 +1565,273 @@ TEST(Phase52bTest,
   }
 }
 
+// =============================================================================
+// Hardening Pass Tests (Review Findings: Overflow, NULL-Before-Compile,
+// Hoisted NUMERIC Scale-Up, Multi-Chunk `NUMERIC(0, 0)` & `AND` Edge Cases)
+// =============================================================================
+
+TEST(Phase52bTest,
+     HardeningEdgeCasesOverflowNullBeforeCompileAndNumericSpecs) {
+  UnifiedVectorFormat l_fmt;
+  UnifiedVectorFormat r_fmt;
+  bool handled = false;
+
+  // ---------------------------------------------------------------------------
+  // 1. Checked INT4/INT8 `ADD`/`SUB`/`MUL` overflow across `FLAT+FLAT`,
+  //    `FLAT+CONST`, `CONST+FLAT`, `DIV` by `CONSTANT 0` on valid & mixed NULL,
+  //    `FLOAT8` finite-to-Inf `DIV`, and `INT4 + DATE` / `DATE +/- INT4` bounds
+  // ---------------------------------------------------------------------------
+  {
+    const int32_t kMax4 = std::numeric_limits<int32_t>::max();
+    const int32_t kMin4 = std::numeric_limits<int32_t>::min();
+    Vector out4(LogicalType{TypeId::INT4}, 3);
+
+    // FLAT+FLAT ADD overflow (tail row triggers uint8_t bit accumulation).
+    Vector l_add = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(1), Value::MakeInt4(2), Value::MakeInt4(kMax4)});
+    Vector r_add = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(1), Value::MakeInt4(2), Value::MakeInt4(1)});
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::ADD, l_add, r_add, 3, &l_fmt, &r_fmt, &out4,
+                  &handled)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+    EXPECT_TRUE(handled);
+
+    // FLAT+CONST SUB overflow & CONST+FLAT MUL overflow.
+    Vector c_one(LogicalType{TypeId::INT4}, 3);
+    c_one.SetConstant(Value::MakeInt4(1));
+    Vector l_sub = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::MakeInt4(0), Value::MakeInt4(kMin4), Value::MakeInt4(5)});
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::SUB, l_sub, c_one, 3, &l_fmt, &r_fmt, &out4,
+                  &handled)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    Vector c_two(LogicalType{TypeId::INT4}, 3);
+    c_two.SetConstant(Value::MakeInt4(2));
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::MUL, c_two, l_add, 3, &l_fmt, &r_fmt, &out4,
+                  &handled)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // CONSTANT 0 RHS DIV on all-valid FLAT -> 22012; on [NULL, 10] -> 22012.
+    Vector c_zero(LogicalType{TypeId::INT4}, 2);
+    c_zero.SetConstant(Value::MakeInt4(0));
+    Vector out2(LogicalType{TypeId::INT4}, 2);
+
+    Vector valid_i4 = MakeFlatVector(
+        LogicalType{TypeId::INT4}, {Value::MakeInt4(10), Value::MakeInt4(20)});
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::DIV, valid_i4, c_zero, 2, &l_fmt, &r_fmt, &out2,
+                  &handled)
+                  .sql_state(),
+              SqlState::DIVISION_BY_ZERO);
+
+    Vector mixed_i4 = MakeFlatVector(
+        LogicalType{TypeId::INT4},
+        {Value::Null(TypeId::INT4), Value::MakeInt4(10)});
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::DIV, mixed_i4, c_zero, 2, &l_fmt, &r_fmt, &out2,
+                  &handled)
+                  .sql_state(),
+              SqlState::DIVISION_BY_ZERO);
+
+    // FLOAT8 finite-to-Inf DIV (`1e308 / 1e-10` -> 22003).
+    Vector f_big = MakeFlatVector(LogicalType{TypeId::FLOAT8},
+                                  {Value::MakeFloat8(1e308)});
+    Vector f_tiny(LogicalType{TypeId::FLOAT8}, 1);
+    f_tiny.SetConstant(Value::MakeFloat8(1e-10));
+    Vector out_f1(LogicalType{TypeId::FLOAT8}, 1);
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::DIV, f_big, f_tiny, 1, &l_fmt, &r_fmt, &out_f1,
+                  &handled)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // Commutative `INT4 + DATE` & `DATE + INT4` overflow (`22003`).
+    Vector d_vec = MakeFlatVector(
+        LogicalType{TypeId::DATE},
+        {Value::MakeDate(100), Value::MakeDate(kMax4)});
+    Vector i_vec = MakeFlatVector(
+        LogicalType{TypeId::INT4}, {Value::MakeInt4(5), Value::MakeInt4(0)});
+    Vector out_d2(LogicalType{TypeId::DATE}, 2);
+    ASSERT_TRUE(expr_detail::TryEvalBinaryVectorized(
+                    BinaryOp::ADD, i_vec, d_vec, 2, &l_fmt, &r_fmt, &out_d2,
+                    &handled)
+                    .ok());
+    EXPECT_TRUE(handled);
+    EXPECT_EQ(out_d2.GetValue(0), Value::MakeDate(105));
+    EXPECT_EQ(out_d2.GetValue(1), Value::MakeDate(kMax4));
+
+    Vector i_ovf = MakeFlatVector(
+        LogicalType{TypeId::INT4}, {Value::MakeInt4(1), Value::MakeInt4(1)});
+    EXPECT_EQ(expr_detail::TryEvalBinaryVectorized(
+                  BinaryOp::ADD, d_vec, i_ovf, 2, &l_fmt, &r_fmt, &out_d2,
+                  &handled)
+                  .sql_state(),
+              SqlState::NUMERIC_OUT_OF_RANGE);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Per-row NULL-before-compile in `SelectTextRegexBinary`
+  //    (`FLAT [NULL, NULL] ~ CONSTANT '['` -> 0 rows, NOT `2201B`!)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> schema = {LogicalType{TypeId::TEXT},
+                                             LogicalType{TypeId::INT4}};
+    DataChunk chunk;
+    chunk.Initialize(schema, 2);
+    chunk.SetCardinality(2);
+    chunk.data(0).SetNull(0);
+    chunk.data(0).SetNull(1);
+    chunk.data(1).SetInt4(0, 10);
+    chunk.data(1).SetInt4(1, 20);
+
+    auto flat_null_rx = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("[")));
+    ExpectSelectParityAndNoPinning(*flat_null_rx, chunk);
+
+    // `SelectNode` `AND` when conjunct 0 passes ALL rows (`TRUE AND c1 > 15`)
+    // and when conjunct 1 drops to 0 rows (`c1 > 0 AND c1 > 100`).
+    auto all_true_and = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND,
+        std::make_unique<BoundConstantExpr>(Value::MakeBool(true)),
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                                 "c1"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(15))));
+    ExpectSelectParityAndNoPinning(*all_true_and, chunk);
+
+    auto late_zero_and = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND,
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                                 "c1"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                                 "c1"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(100))));
+    ExpectSelectParityAndNoPinning(*late_zero_and, chunk);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Same-scale different-precision `NUMERIC` mismatches (`NUMERIC(10, 2)`
+  //    vs `NUMERIC(12, 2)`) across `SelectNumericComparisonBatch`,
+  //    `TryEvalDistinctVectorized`, and `TrySelectDistinctVectorized`
+  // ---------------------------------------------------------------------------
+  {
+    const LogicalType n10_2 = LogicalType::Numeric(10, 2);
+    const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+    SelectionVector sel;
+    Vector out_b(LogicalType{TypeId::BOOLEAN}, 2);
+
+    Vector l_null = MakeFlatVector(n10_2, {Value::Null(n10_2), Value::Null(n10_2)});
+    Vector r_val = MakeFlatVector(
+        n12_2, {Value::MakeNumeric(100, 12, 2), Value::Null(n12_2)});
+
+    // All-NULL left -> 0 selected rows & no INTERNAL_ERROR.
+    ASSERT_TRUE(expr_detail::SelectNumericComparisonBatch(
+                    BinaryOp::EQ, l_null, r_val, 2, &l_fmt, &r_fmt, &sel)
+                    .ok());
+    EXPECT_TRUE(sel.empty());
+
+    // Distinct with (NULL, non-NULL) and (NULL, NULL) resolves cleanly.
+    ASSERT_TRUE(expr_detail::TryEvalDistinctVectorized(
+                    /*want_distinct=*/true, l_null, r_val, 2, &l_fmt, &r_fmt,
+                    &out_b, &handled)
+                    .ok());
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(false));
+
+    ASSERT_TRUE(expr_detail::TrySelectDistinctVectorized(
+                    /*want_distinct=*/true, l_null, r_val, 2, &l_fmt, &r_fmt,
+                    &sel, &handled)
+                    .ok());
+    EXPECT_EQ(sel.indices, (std::vector<uint32_t>{0}));
+
+    // Non-NULL mismatched pair -> INTERNAL_ERROR on all three entry points.
+    Vector l_val = MakeFlatVector(
+        n10_2, {Value::MakeNumeric(100, 10, 2), Value::Null(n10_2)});
+    EXPECT_EQ(expr_detail::SelectNumericComparisonBatch(
+                  BinaryOp::EQ, l_val, r_val, 2, &l_fmt, &r_fmt, &sel)
+                  .sql_state(),
+              SqlState::INTERNAL_ERROR);
+    EXPECT_EQ(expr_detail::TryEvalDistinctVectorized(
+                  /*want_distinct=*/true, l_val, r_val, 2, &l_fmt, &r_fmt,
+                  &out_b, &handled)
+                  .sql_state(),
+              SqlState::INTERNAL_ERROR);
+    EXPECT_EQ(expr_detail::TrySelectDistinctVectorized(
+                  /*want_distinct=*/true, l_val, r_val, 2, &l_fmt, &r_fmt, &sel,
+                  &handled)
+                  .sql_state(),
+              SqlState::INTERNAL_ERROR);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Cast hardening: multi-chunk `BoundCastExpr` with `NUMERIC(0, 0)`,
+  //    `NUMERIC(0, 0)` FLAT source, `DATE -> TIMESTAMP` overflow,
+  //    `NUMERIC -> INT4/INT8` overflow, and `[NULL, "bad"]::INT4`
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> schema = {LogicalType{TypeId::INT4}};
+    DataChunk chunk;
+    chunk.Initialize(schema, 2);
+    chunk.SetCardinality(2);
+    chunk.data(0).SetInt4(0, 12);
+    chunk.data(0).SetInt4(1, -34);
+
+    // Synthetic `BoundCastExpr` with unparameterized `NUMERIC(0, 0)` reused
+    // across multiple chunks MUST NOT fail on chunk 2 after normalizing `out`.
+    auto cast_unparam = std::make_unique<BoundCastExpr>(
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c"),
+        LogicalType{TypeId::NUMERIC});
+    ExpressionExecutor exec(*cast_unparam);
+    Vector out_n(LogicalType{TypeId::NUMERIC}, 2);
+    for (int iter = 0; iter < 3; ++iter) {
+      ASSERT_TRUE(exec.EvaluateExpression(0, chunk, &out_n).ok());
+      EXPECT_EQ(out_n.type(), LogicalType::Numeric(18, 6));
+      EXPECT_EQ(out_n.GetValue(0), Value::MakeNumeric(12'000'000, 18, 6));
+      EXPECT_EQ(out_n.GetValue(1), Value::MakeNumeric(-34'000'000, 18, 6));
+    }
+
+    // Hoisted `INT4 -> NUMERIC` overflow (`10000` into `NUMERIC(4, 0)`).
+    ExpectCastError(
+        MakeFlatVector(LogicalType{TypeId::INT4}, {Value::MakeInt4(10000)}), 1,
+        LogicalType::Numeric(4, 0), SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // `DATE -> TIMESTAMP` overflow (`INT32_MAX` days * 86.4B usecs).
+    ExpectCastError(
+        MakeFlatVector(LogicalType{TypeId::DATE},
+                       {Value::MakeDate(std::numeric_limits<int32_t>::max())}),
+        1, LogicalType{TypeId::TIMESTAMP}, SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // `NUMERIC -> INT4` overflow (`3000000000.00` into `INT4`).
+    const LogicalType n12_2 = LogicalType::Numeric(12, 2);
+    ExpectCastError(
+        MakeFlatVector(n12_2,
+                       {Value::MakeNumeric(Int128{300'000'000'000LL}, 12, 2)}),
+        1, LogicalType{TypeId::INT4}, SqlState::NUMERIC_OUT_OF_RANGE);
+
+    // `[NULL, "bad"]::INT4` skips row 0 NULL and fails row 1 with `22P02`.
+    ExpectCastError(
+        MakeFlatVector(LogicalType{TypeId::TEXT},
+                       {Value::Null(TypeId::TEXT), Value::MakeText("bad")}),
+        2, LogicalType{TypeId::INT4}, SqlState::INVALID_TEXT_REPRESENTATION);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

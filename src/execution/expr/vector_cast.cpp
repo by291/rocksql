@@ -25,6 +25,7 @@
 //     PostgreSQL NULL-before-error semantics (`NULL::INT4` never fails).
 // =============================================================================
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -39,6 +40,18 @@
 namespace rocksql::expr_detail {
 namespace {
 
+constexpr std::array<UInt128, 39> BuildCastPow10Table() noexcept {
+  std::array<UInt128, 39> table{};
+  table[0] = UInt128{1};
+  for (size_t i = 1; i < table.size(); ++i) {
+    table[i] = table[i - 1] * UInt128{10};
+  }
+  return table;
+}
+
+inline constexpr std::array<UInt128, 39> kCastPow10 = BuildCastPow10Table();
+inline constexpr UInt128 kCastMaxUInt128 = ~UInt128{0};
+
 // Normalizes unparameterized `NUMERIC(0, 0)` to default `NUMERIC(18, 6)`.
 [[nodiscard]] LogicalType NormalizeNumericCastType(LogicalType t) noexcept {
   if (t.id == TypeId::NUMERIC && t.precision == 0 && t.scale == 0) {
@@ -46,6 +59,87 @@ namespace {
                                 LogicalType::kDefaultNumericScale);
   }
   return t;
+}
+
+// Hoisted fast path for widening/exact `INT4`/`INT8`/`NUMERIC -> NUMERIC`
+// conversions when `target.scale >= src_scale`: validates `target` modifiers
+// and precomputes `factor = 10^(target.scale - src_scale)`, `limit = 10^p`,
+// and `max_before_mul = UINT128_MAX / factor` ONCE per batch instead of
+// calling out-of-line `scalar_cast::RescaleNumericRaw` on every row.
+template <typename SrcT>
+Status EvalNumericScaleUpCast(const Vector& src, uint8_t src_scale,
+                              LogicalType target, size_t count,
+                              const UnifiedVectorFormat& fmt, Vector* out) {
+  if (!LogicalType::IsValidNumericSpec(target.precision, target.scale)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "invalid NUMERIC precision/scale specification");
+  }
+
+  const uint8_t diff = static_cast<uint8_t>(target.scale - src_scale);
+  const UInt128 factor = kCastPow10[diff];
+  const UInt128 max_before_mul = kCastMaxUInt128 / factor;
+  const UInt128 limit = kCastPow10[target.precision];
+
+  auto convert_one = [&](SrcT raw, Int128* dst_val) noexcept -> bool {
+    const Int128 v = static_cast<Int128>(raw);
+    const bool neg = (v < 0);
+    UInt128 mag = neg ? (UInt128{0} - static_cast<UInt128>(v))
+                      : static_cast<UInt128>(v);
+    if (mag > max_before_mul) {
+      return false;
+    }
+    mag *= factor;
+    if (mag >= limit) {
+      return false;
+    }
+    *dst_val = (neg && mag != 0) ? -static_cast<Int128>(mag)
+                                 : static_cast<Int128>(mag);
+    return true;
+  };
+
+  out->Reset(count);
+  Int128* __restrict dst = out->GetData<Int128>();
+  const SrcT* __restrict s = fmt.GetData<SrcT>();
+
+  if (src.vector_type() == VectorType::FLAT && fmt.all_valid) {
+    uint8_t overflow = 0;
+    for (size_t i = 0; i < count; ++i) {
+      overflow |= static_cast<uint8_t>(!convert_one(s[i], &dst[i]));
+    }
+    if (overflow != 0) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "numeric field overflow");
+    }
+    return Status::Ok();
+  }
+
+  if (fmt.all_valid) {
+    uint8_t overflow = 0;
+    const uint32_t* sel = fmt.sel;
+    for (size_t i = 0; i < count; ++i) {
+      overflow |= static_cast<uint8_t>(!convert_one(s[sel[i]], &dst[i]));
+    }
+    if (overflow != 0) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "numeric field overflow");
+    }
+    return Status::Ok();
+  }
+
+  ValidityMask& out_val = out->validity();
+  const uint32_t* sel = fmt.sel;
+  for (size_t i = 0; i < count; ++i) {
+    const uint32_t idx = sel[i];
+    if (!fmt.IsValid(idx)) {
+      out_val.SetInvalid(i);
+      continue;
+    }
+    if (!convert_one(s[idx], &dst[i])) {
+      return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                           "numeric field overflow");
+    }
+  }
+  return Status::Ok();
 }
 
 // Evaluates an infallible fixed-width cast `SrcT -> DstT` with a tight
@@ -519,11 +613,8 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
             [](int32_t v) noexcept { return static_cast<uint8_t>(v != 0); });
       }
       if (target.id == TypeId::NUMERIC) {
-        return EvalFallibleFixedCast<int32_t, Int128>(
-            src, count, *fmt, out, [target](int32_t v) {
-              return scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
-                                                    /*src_scale=*/0, target);
-            });
+        return EvalNumericScaleUpCast<int32_t>(src, /*src_scale=*/0, target,
+                                               count, *fmt, out);
       }
       break;
 
@@ -542,11 +633,8 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
             [](int64_t v) noexcept { return static_cast<uint8_t>(v != 0); });
       }
       if (target.id == TypeId::NUMERIC) {
-        return EvalFallibleFixedCast<int64_t, Int128>(
-            src, count, *fmt, out, [target](int64_t v) {
-              return scalar_cast::RescaleNumericRaw(static_cast<Int128>(v),
-                                                    /*src_scale=*/0, target);
-            });
+        return EvalNumericScaleUpCast<int64_t>(src, /*src_scale=*/0, target,
+                                               count, *fmt, out);
       }
       break;
 
@@ -572,6 +660,10 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
     case TypeId::NUMERIC: {
       const uint8_t src_scale = src_type.scale;
       if (target.id == TypeId::NUMERIC) {
+        if (target.scale >= src_scale) {
+          return EvalNumericScaleUpCast<Int128>(src, src_scale, target, count,
+                                                *fmt, out);
+        }
         return EvalFallibleFixedCast<Int128, Int128>(
             src, count, *fmt, out, [src_scale, target](Int128 raw) {
               return scalar_cast::RescaleNumericRaw(raw, src_scale, target);
