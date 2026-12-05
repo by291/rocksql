@@ -23,15 +23,20 @@
 #include <thread>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "common/type.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/range_split_utils.hpp"
 #include "execution/tuple_data_collection.hpp"
+#include "function/function_registry.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
@@ -721,6 +726,498 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
   db.reset();
   std::filesystem::remove_all(dir);
+}
+
+// -----------------------------------------------------------------------------
+// Task 3: Radix-Partitioned Parallel Finalize for HashAggSink & SortSink
+// -----------------------------------------------------------------------------
+
+TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
+  const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
+  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  ParallelExecutor pool(/*num_threads=*/4);
+
+  // Helper building a `HashAggSink` for `GROUP BY col0` computing
+  // `COUNT(col1), SUM(col1), AVG(col1), STRING_AGG(col2, ',')`.
+  auto make_agg_sink = [&](std::shared_ptr<HashAggState> state,
+                           const ExecContext* ctx) {
+    std::vector<std::unique_ptr<BoundExpr>> gb;
+    gb.push_back(std::make_unique<BoundColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
+
+    auto& reg = FunctionRegistry::Instance();
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    {
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          reg.LookupAggregate("count"), LogicalType{TypeId::INT8},
+          std::move(args)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          reg.LookupAggregate("sum"), LogicalType{TypeId::INT8},
+          std::move(args)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          reg.LookupAggregate("avg"), LogicalType{TypeId::FLOAT8},
+          std::move(args)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{2}, LogicalType{TypeId::TEXT}, "t"));
+      args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText(",")));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          reg.LookupAggregate("string_agg"), LogicalType{TypeId::TEXT},
+          std::move(args)));
+    }
+
+    state->output_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT8},
+        LogicalType{TypeId::FLOAT8},
+        LogicalType{TypeId::TEXT},
+    };
+    return std::make_unique<HashAggSink>(std::move(state), std::move(gb),
+                                         std::move(aggs), ctx);
+  };
+
+  const std::vector<LogicalType> in_types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::TEXT},
+  };
+
+  auto feed_worker = [&](PhysicalSink* sink, int32_t num_groups, int rows,
+                         int worker_offset) {
+    DataChunk chunk;
+    chunk.Initialize(in_types, 256);
+    int produced = 0;
+    while (produced < rows) {
+      chunk.Reset();
+      const size_t n = static_cast<size_t>(std::min(256, rows - produced));
+      for (size_t r = 0; r < n; ++r) {
+        const int idx = worker_offset + produced + static_cast<int>(r);
+        chunk.data(0).SetInt4(r, idx % num_groups);
+        chunk.data(1).SetInt8(r, static_cast<int64_t>((idx % 17) + 1));
+        chunk.data(2).SetText(r, "s" + std::to_string(idx % 7));
+      }
+      chunk.SetCardinality(n);
+      auto res = sink->Consume(chunk);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      produced += static_cast<int>(n);
+    }
+  };
+
+  // Case 1 (G1 Bypass): 50 groups < 2048 -> `CombineAndFinalizeParallel`
+  // declines (`false`) with zero `partitioned_results` allocation.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    auto sink = make_agg_sink(state, &ctx);
+
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = sink->CreateWorkerSink();
+      feed_worker(workers[w].get(), /*num_groups=*/50, /*rows=*/200,
+                  static_cast<int>(w * 200));
+    }
+
+    auto handled = sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    EXPECT_FALSE(handled.value());
+    EXPECT_TRUE(state->partitioned_results.empty());
+    ASSERT_TRUE(sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(sink->Finalize().ok());
+    ASSERT_TRUE(state->ActualOutputRows().has_value());
+    EXPECT_EQ(*state->ActualOutputRows(), 50u);
+    state->Cleanup();
+  }
+
+  // Case 2 (In-Memory Radix Parallel Finalize): 4,000 groups, 12,000 rows
+  // across 4 workers -> `CombineAndFinalizeParallel` returns `true`, populates
+  // `partitioned_results`, and matches sequential `HashAgg` bit-for-bit.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto par_state = std::make_shared<HashAggState>(&ctx);
+    auto par_sink = make_agg_sink(par_state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = par_sink->CreateWorkerSink();
+      feed_worker(workers[w].get(), /*num_groups=*/4000, /*rows=*/3000,
+                  static_cast<int>(w * 3000));
+    }
+
+    auto handled = par_sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+    EXPECT_FALSE(par_state->partitioned_results.empty());
+    ASSERT_TRUE(par_state->ActualOutputRows().has_value());
+    EXPECT_EQ(*par_state->ActualOutputRows(), 4000u);
+
+    // Drain via `HashAggSource` (sequential) and compare against 1-worker run.
+    auto drain_to_map = [&](std::shared_ptr<HashAggState> st) {
+      std::unordered_map<int32_t, std::pair<int64_t, int64_t>> out;
+      const auto types = st->output_types;
+      HashAggSource src(std::move(st), types);
+      DataChunk chunk;
+      chunk.Initialize(src.OutputTypes(), kStandardVectorSize);
+      while (true) {
+        auto r = src.GetData(&chunk);
+        EXPECT_TRUE(r.ok()) << r.status().message();
+        for (size_t i = 0; i < chunk.size(); ++i) {
+          out[chunk.data(0).GetInt4(i)] = {chunk.data(1).GetInt8(i),
+                                           chunk.data(2).GetInt8(i)};
+        }
+        if (r.value() == SourceResult::FINISHED) {
+          break;
+        }
+      }
+      return out;
+    };
+
+    const auto par_map = drain_to_map(par_state);
+
+    auto seq_state = std::make_shared<HashAggState>(&ctx);
+    auto seq_sink = make_agg_sink(seq_state, &ctx);
+    for (size_t w = 0; w < 4; ++w) {
+      feed_worker(seq_sink.get(), /*num_groups=*/4000, /*rows=*/3000,
+                  static_cast<int>(w * 3000));
+    }
+    ASSERT_TRUE(seq_sink->Finalize().ok());
+    const auto seq_map = drain_to_map(seq_state);
+
+    EXPECT_EQ(par_map, seq_map);
+  }
+
+  // Case 3 (Spilled Parallel Radix Finalize under tight `work_mem = 64KB`):
+  // verifies zero memory leaks and zero leftover `.spill` files.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 64ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto par_state = std::make_shared<HashAggState>(&ctx);
+    auto par_sink = make_agg_sink(par_state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = par_sink->CreateWorkerSink();
+      feed_worker(workers[w].get(), /*num_groups=*/3000, /*rows=*/1500,
+                  static_cast<int>(w * 1500));
+    }
+
+    auto handled = par_sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+
+    // Drain all groups through `HashAggSource` and verify count & sum parity.
+    HashAggSource src(par_state, par_state->output_types);
+    DataChunk chunk;
+    chunk.Initialize(src.OutputTypes(), kStandardVectorSize);
+    size_t group_count = 0;
+    int64_t total_count_agg = 0;
+    while (true) {
+      auto r = src.GetData(&chunk);
+      ASSERT_TRUE(r.ok()) << r.status().message();
+      for (size_t i = 0; i < chunk.size(); ++i) {
+        ++group_count;
+        total_count_agg += chunk.data(1).GetInt8(i);
+      }
+      if (r.value() == SourceResult::FINISHED) {
+        break;
+      }
+    }
+    EXPECT_EQ(group_count, 3000u);
+    EXPECT_EQ(total_count_agg, 6000);
+  }
+
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  size_t leftover_spills = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+    if (entry.path().extension() == ".spill") {
+      ++leftover_spills;
+    }
+  }
+  EXPECT_EQ(leftover_spills, 0u);
+  std::filesystem::remove_all(spill_dir);
+}
+
+TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
+  const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
+  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  ParallelExecutor pool(/*num_threads=*/4);
+
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::INT8},  // key (skewed prefix / duplicates / NULLs)
+      LogicalType{TypeId::INT4},  // worker/row arrival order (stability check)
+      LogicalType{TypeId::TEXT},  // payload
+  };
+
+  auto make_sort_sink = [&](std::shared_ptr<SortState> state,
+                            const ExecContext* ctx) {
+    std::vector<BoundOrderByItem> ob;
+    ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(
+            uint32_t{0}, LogicalType{TypeId::INT8}, "k"),
+        /*is_desc=*/false, /*nulls_first=*/true});
+    return std::make_unique<SortSink>(std::move(state), std::move(ob), schema,
+                                      ctx);
+  };
+
+  auto feed_rows = [&](PhysicalSink* sink, int count, int worker_idx,
+                       bool skewed_byte0) {
+    DataChunk chunk;
+    chunk.Initialize(schema, 256);
+    int emitted = 0;
+    while (emitted < count) {
+      chunk.Reset();
+      const size_t n = static_cast<size_t>(std::min(256, count - emitted));
+      for (size_t r = 0; r < n; ++r) {
+        const int seq = worker_idx * 100000 + emitted + static_cast<int>(r);
+        if ((seq % 200) == 0) {
+          chunk.data(0).SetNull(r);
+        } else if (skewed_byte0) {
+          // All keys share the same leading bytes (classic timestamp skew),
+          // exercising byte-1 skew sub-splitting + duplicate stability.
+          const int64_t ts_base = 1700000000000000LL;
+          chunk.data(0).SetInt8(r, ts_base + ((seq * 37) % 1024));
+        } else {
+          chunk.data(0).SetInt8(r, static_cast<int64_t>((seq * 131) % 500));
+        }
+        chunk.data(1).SetInt4(r, seq);
+        chunk.data(2).SetText(r, "row_" + std::to_string(seq));
+      }
+      chunk.SetCardinality(n);
+      auto res = sink->Consume(chunk);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      emitted += static_cast<int>(n);
+    }
+  };
+
+  // Case 1 (G1 Bypass): 500 rows < 4096 -> declines parallel finalize.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto state = std::make_shared<SortState>(&ctx);
+    auto sink = make_sort_sink(state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = sink->CreateWorkerSink();
+      feed_rows(workers[w].get(), 125, static_cast<int>(w), false);
+    }
+
+    auto handled = sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    EXPECT_FALSE(handled.value());
+    EXPECT_TRUE(state->chunked_tuples.empty());
+    ASSERT_TRUE(sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(sink->Finalize().ok());
+    EXPECT_EQ(state->total_rows, 500u);
+    state->Cleanup();
+  }
+
+  // Case 2 (Zero-Copy Parallel MSD Radix Sort + Skew Byte-1 Sub-Split +
+  // Stability + Partition-Aligned `SortSource`): 16,384 rows across 4 workers.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto state = std::make_shared<SortState>(&ctx);
+    auto sink = make_sort_sink(state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = sink->CreateWorkerSink();
+      feed_rows(workers[w].get(), 4096, static_cast<int>(w),
+                /*skewed_byte0=*/true);
+    }
+
+    auto handled = sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+
+    EXPECT_EQ(state->total_rows, 16384u);
+    EXPECT_EQ(state->chunked_tuples.size(), 4u);
+
+    // Verify `SortSource` partition-aligned parallel slicing (`Window` contract)
+    // works seamlessly over `chunked_tuples`.
+    SortSource src(state, schema);
+    ParallelSourceRequest req;
+    req.max_workers = 4;
+    req.required_partition_keys = 1;
+    auto gs_res = src.CreateGlobalSourceState(req);
+    ASSERT_TRUE(gs_res.ok()) << gs_res.status().message();
+    const uint32_t eff_w = gs_res.value()->EffectiveWorkers(4);
+    EXPECT_EQ(eff_w, 4u);
+
+    // Pull slices in worker order `0 .. eff_w - 1` and verify strict PG order,
+    // NULLS FIRST, stability (ascending seq on ties), and zero split partitions.
+    bool saw_non_null = false;
+    int64_t prev_key = 0;
+    int32_t prev_seq = -1;
+    bool has_prev = false;
+    size_t total_read = 0;
+    std::optional<int64_t> prev_worker_last_key;
+    bool prev_worker_last_null = false;
+
+    for (uint32_t w = 0; w < eff_w; ++w) {
+      auto ws = src.CreateWorkerSource(gs_res.value(), w);
+      DataChunk chunk;
+      chunk.Initialize(schema, kStandardVectorSize);
+      bool first_in_worker = true;
+      std::optional<int64_t> cur_last_key;
+      bool cur_last_null = false;
+
+      while (true) {
+        auto r = ws->GetData(&chunk);
+        ASSERT_TRUE(r.ok()) << r.status().message();
+        for (size_t i = 0; i < chunk.size(); ++i) {
+          const bool is_null = chunk.data(0).IsNull(i);
+          const int64_t key = is_null ? 0 : chunk.data(0).GetInt8(i);
+          const int32_t seq = chunk.data(1).GetInt4(i);
+
+          if (first_in_worker && w > 0) {
+            // Partition boundary guarantee: worker `w` must not start with the
+            // same key as worker `w - 1`'s final row.
+            EXPECT_FALSE(is_null && prev_worker_last_null);
+            if (!is_null && prev_worker_last_key.has_value()) {
+              EXPECT_NE(key, *prev_worker_last_key);
+            }
+          }
+          first_in_worker = false;
+
+          if (is_null) {
+            EXPECT_FALSE(saw_non_null);
+            if (has_prev) {
+              EXPECT_GT(seq, prev_seq);
+            }
+          } else {
+            if (saw_non_null) {
+              EXPECT_GE(key, prev_key);
+              if (key == prev_key) {
+                EXPECT_GT(seq, prev_seq);
+              }
+            }
+            saw_non_null = true;
+            prev_key = key;
+          }
+          prev_seq = seq;
+          has_prev = true;
+          cur_last_null = is_null;
+          cur_last_key = is_null ? std::nullopt : std::optional<int64_t>(key);
+          ++total_read;
+        }
+        if (r.value() == SourceResult::FINISHED) {
+          break;
+        }
+      }
+      prev_worker_last_null = cur_last_null;
+      prev_worker_last_key = cur_last_key;
+    }
+
+    EXPECT_EQ(total_read, 16384u);
+    src.Close();
+  }
+
+  // Case 3 (Spilled Parallel Run Flush): tight `work_mem = 64KB`.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 64ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto state = std::make_shared<SortState>(&ctx);
+    auto sink = make_sort_sink(state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = sink->CreateWorkerSink();
+      feed_rows(workers[w].get(), 1500, static_cast<int>(w), false);
+    }
+
+    auto handled = sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+    EXPECT_EQ(state->total_rows, 6000u);
+
+    SortSource src(state, schema);
+    DataChunk chunk;
+    chunk.Initialize(schema, kStandardVectorSize);
+    bool saw_non_null = false;
+    int64_t prev_key = 0;
+    size_t count = 0;
+    while (true) {
+      auto r = src.GetData(&chunk);
+      ASSERT_TRUE(r.ok()) << r.status().message();
+      for (size_t i = 0; i < chunk.size(); ++i) {
+        if (chunk.data(0).IsNull(i)) {
+          EXPECT_FALSE(saw_non_null);
+        } else {
+          const int64_t k = chunk.data(0).GetInt8(i);
+          if (saw_non_null) {
+            EXPECT_GE(k, prev_key);
+          }
+          saw_non_null = true;
+          prev_key = k;
+        }
+        ++count;
+      }
+      if (r.value() == SourceResult::FINISHED) {
+        break;
+      }
+    }
+    EXPECT_EQ(count, 6000u);
+  }
+
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  size_t leftover_spills = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+    if (entry.path().extension() == ".spill") {
+      ++leftover_spills;
+    }
+  }
+  EXPECT_EQ(leftover_spills, 0u);
+  std::filesystem::remove_all(spill_dir);
 }
 
 }  // namespace

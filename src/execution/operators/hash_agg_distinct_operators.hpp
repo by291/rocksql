@@ -361,8 +361,14 @@ struct HashAggState {
         !pending_partitions.empty()) {
       return std::nullopt;
     }
-    return (active_results != nullptr) ? active_results->RowCount()
-                                       : uint64_t{0};
+    uint64_t total =
+        (active_results != nullptr) ? active_results->RowCount() : uint64_t{0};
+    for (const auto& part : partitioned_results) {
+      if (part != nullptr) {
+        total += part->RowCount();
+      }
+    }
+    return total;
   }
 
   RowLayout group_layout;
@@ -379,6 +385,10 @@ struct HashAggState {
   uint64_t tracked_agg_dynamic_bytes = 0;
 
   std::unique_ptr<TupleDataCollection> active_results;
+  // Populated by Radix-partitioned parallel `HashAggSink::CombineAndFinalizeParallel`
+  // (Phase 5.4b): holds zero-copy finalized per-partition result collections
+  // bound directly to `tracker` without single-threaded global re-hashing.
+  std::vector<std::unique_ptr<TupleDataCollection>> partitioned_results;
   std::vector<SequentialSpillFile> sink_partitions;
   std::vector<SequentialSpillFile> partial_agg_partitions;
   std::vector<PendingPartition> pending_partitions;
@@ -414,6 +424,9 @@ class HashAggSink final : public PhysicalSink {
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
       std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+      uint32_t effective_workers) override;
 
  private:
   std::shared_ptr<HashAggState> state_;
@@ -497,6 +510,7 @@ class HashAggSource final : public PhysicalSource {
 
   std::shared_ptr<HashAggState> state_;
   std::vector<LogicalType> output_types_;
+  size_t part_result_idx_ = 0;
   uint64_t cursor_ = 0;
 };
 

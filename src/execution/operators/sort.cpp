@@ -29,6 +29,8 @@
 #include "execution/spill_partition_set.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -40,6 +42,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 
 namespace rocksql {
@@ -134,10 +137,13 @@ struct TrackerBytesGuard {
 
 // Recursively sorts `entries[begin .. end)` stably using 8-bit MSD radix passes
 // over normalized prefix bytes `[byte_idx .. active_bytes)` (max recursion
-// depth <= 16).
+// depth <= 16). Parameterized by `RowPtrFn` so both single-collection
+// `in_mem_tuples` and zero-copy multi-worker `chunked_tuples` share the exact
+// same radix sort kernel.
+template <typename RowPtrFn>
 void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
                   size_t end, size_t byte_idx, size_t active_bytes,
-                  bool prefix_exact, const TupleDataCollection& tuples,
+                  bool prefix_exact, const RowPtrFn& row_ptr_fn,
                   const RowLayout& layout,
                   std::span<const SortOrderSpec> specs) {
   if (end - begin <= 1) {
@@ -168,7 +174,8 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
   if (byte_idx == active_bytes) {
     if (prefix_exact) {
       // Stable MSD scatter preserves the initial strictly ascending `row_id`
-      // order (`0 .. n - 1`), so equal exact keys are already in final order!
+      // order (`0 .. n - 1` or packed `(chunk_idx << 48) | local_id`), so equal
+      // exact keys are already in final order!
       return;
     }
 
@@ -177,15 +184,15 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
     // stability with zero extra work for non-colliding buckets.
     std::stable_sort(entries + begin, entries + end,
                      [&](const SortKeyEntry& a, const SortKeyEntry& b) {
-                       return layout.CompareRows(tuples.RowPtr(a.row_id),
-                                                 tuples.RowPtr(b.row_id),
+                       return layout.CompareRows(row_ptr_fn(a.row_id),
+                                                 row_ptr_fn(b.row_id),
                                                  specs) < 0;
                      });
     return;
   }
 
   // Small-bucket cutoff (`<= 32` entries): stable insertion sort comparing the
-  // remaining normalized prefix bytes first, only touching `RowPtr` when
+  // remaining normalized prefix bytes first, only touching `row_ptr_fn` when
   // `!prefix_exact` and normalized prefixes tie.
   const size_t len = end - begin;
   if (len <= kRadixSmallBucketCutoff) {
@@ -200,9 +207,8 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
       if (prefix_exact) {
         return a.row_id < b.row_id;
       }
-      const int rcmp =
-          layout.CompareRows(tuples.RowPtr(a.row_id), tuples.RowPtr(b.row_id),
-                             specs);
+      const int rcmp = layout.CompareRows(row_ptr_fn(a.row_id),
+                                          row_ptr_fn(b.row_id), specs);
       if (rcmp != 0) {
         return rcmp < 0;
       }
@@ -246,7 +252,7 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
     const size_t cnt = counts[b];
     if (cnt > 1) {
       MsdRadixSort(entries, scratch, cur, cur + cnt, byte_idx + 1, active_bytes,
-                   prefix_exact, tuples, layout, specs);
+                   prefix_exact, row_ptr_fn, layout, specs);
     }
     cur += cnt;
   }
@@ -296,8 +302,11 @@ void SortTupleIdsRadix(const TupleDataCollection& tuples,
     entries[i].row_id = static_cast<uint64_t>(i);
   }
 
+  auto row_ptr_fn = [&](uint64_t rid) noexcept -> const uint8_t* {
+    return tuples.RowPtr(rid);
+  };
   MsdRadixSort(entries.data(), scratch.data(), /*begin=*/0, /*end=*/n,
-               /*byte_idx=*/0, plan.active_bytes, plan.prefix_exact, tuples,
+               /*byte_idx=*/0, plan.active_bytes, plan.prefix_exact, row_ptr_fn,
                layout, specs);
 
   for (size_t i = 0; i < n; ++i) {
@@ -337,6 +346,40 @@ SequentialSpillFile& SortState::ActiveSpillFile() {
   return spill_files[0];
 }
 
+void SortState::GatherPermToChunk(std::span<const uint64_t> perm_slice,
+                                  DataChunk* out) const {
+  if (chunked_tuples.empty()) {
+    in_mem_tuples->GatherToChunk(perm_slice, num_keys, num_payload, out);
+    return;
+  }
+
+  out->Reset();
+  const size_t n = perm_slice.size();
+  if (n == 0) {
+    out->SetCardinality(0);
+    return;
+  }
+
+  const uint8_t* stack_ptrs[kStandardVectorSize];
+  std::vector<const uint8_t*> heap_ptrs;
+  const uint8_t** ptrs = nullptr;
+  if (n <= kStandardVectorSize) {
+    ptrs = stack_ptrs;
+  } else {
+    heap_ptrs.resize(n);
+    ptrs = heap_ptrs.data();
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    ptrs[i] = RowPtrAt(perm_slice[i]);
+  }
+
+  TupleDataCollection::GatherColumnsFromRowPtrs(
+      layout, std::span<const uint8_t* const>(ptrs, n), num_keys, num_payload,
+      out, /*dst_row_offset=*/0, /*dst_col_offset=*/0);
+  out->SetCardinality(n);
+}
+
 void SortState::Cleanup() noexcept {
   // Always destroy merge cursors holding raw fd references strictly BEFORE
   // closing and unlinking `spill_files`.
@@ -352,6 +395,12 @@ void SortState::Cleanup() noexcept {
   if (in_mem_tuples != nullptr) {
     in_mem_tuples->Reset();
   }
+  for (auto& chunk : chunked_tuples) {
+    if (chunk != nullptr) {
+      chunk->Reset();
+    }
+  }
+  chunked_tuples.clear();
 
   ReportTelemetry();
   closed = true;
@@ -912,6 +961,440 @@ Status SortSink::CombineWorkerSinks(
   return Status::Ok();
 }
 
+Result<bool> SortSink::CombineAndFinalizeParallel(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+    uint32_t effective_workers) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SortSink::CombineAndFinalizeParallel called with null state");
+  }
+  if (state_->finalized) {
+    return true;
+  }
+  if (worker_sinks == nullptr || worker_sinks->empty()) {
+    return false;
+  }
+
+  // Guardrails G1/G2: bypass parallel radix finalize on sequential stages,
+  // nested pool calls, empty ORDER BY, or small row counts.
+  constexpr uint64_t kMinParallelFinalizeRows = 4096;
+  if (effective_workers <= 1 || exec_ctx_ == nullptr ||
+      exec_ctx_->parallel_executor == nullptr ||
+      ParallelExecutor::InParallelWorker() || state_->order_specs.empty()) {
+    return false;
+  }
+
+  std::vector<SortSink*> workers;
+  workers.reserve(worker_sinks->size());
+  bool any_spilled = !state_->runs.empty();
+  uint64_t total_rows =
+      (state_->in_mem_tuples != nullptr) ? state_->in_mem_tuples->RowCount()
+                                         : 0;
+  uint64_t combined_resident_bytes =
+      (state_->in_mem_tuples != nullptr)
+          ? state_->in_mem_tuples->ResidentBytes()
+          : 0;
+
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<SortSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+    if (!w->state_->runs.empty()) {
+      any_spilled = true;
+    }
+    if (w->state_->in_mem_tuples != nullptr) {
+      total_rows += w->state_->in_mem_tuples->RowCount();
+      combined_resident_bytes += w->state_->in_mem_tuples->ResidentBytes();
+    }
+    workers.push_back(w);
+  }
+
+  if (workers.empty()) {
+    return false;
+  }
+
+  if (!any_spilled && total_rows < kMinParallelFinalizeRows) {
+    return false;
+  }
+
+  auto cleanup_all = [&]() noexcept {
+    for (SortSink* w : workers) {
+      if (w != nullptr && w->state_ != nullptr) {
+        w->state_->Cleanup();
+      }
+    }
+    state_->Cleanup();
+  };
+
+  if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+    cleanup_all();
+    return st;
+  }
+
+  for (SortSink* w : workers) {
+    if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+        w->state_->tracker.peak_bytes() > 0) {
+      state_->telemetry->RecordMemoryStats(
+          state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
+    }
+  }
+
+  const RowLayout& layout = state_->layout;
+  const std::span<const SortOrderSpec> specs(state_->order_specs);
+  const SortPrefixPlan plan = layout.BuildSortPrefixPlan(specs);
+  const uint32_t pool_workers = std::min<uint32_t>(
+      effective_workers, exec_ctx_->parallel_executor->max_concurrency());
+
+  // Determine whether the combined in-memory sort + radix working set exceeds
+  // `work_mem` (when `spill_dir` is available).
+  const uint64_t radix_overhead =
+      total_rows * (2ULL * sizeof(SortKeyEntry) + sizeof(uint64_t));
+  const uint64_t wm = state_->tracker.work_mem_bytes();
+  const bool must_spill =
+      any_spilled ||
+      (!state_->spill_dir.empty() && wm > 0 &&
+       (combined_resident_bytes + radix_overhead > wm));
+
+  // ---------------------------------------------------------------------------
+  // Path A: Spilled Parallel Run Flush & Finalize
+  // ---------------------------------------------------------------------------
+  if (must_spill) {
+    std::vector<SortSink*> flush_targets;
+    flush_targets.reserve(workers.size() + 1);
+    if (state_->in_mem_tuples != nullptr &&
+        state_->in_mem_tuples->RowCount() > 0) {
+      flush_targets.push_back(this);
+    }
+    for (SortSink* w : workers) {
+      if (w->state_->in_mem_tuples != nullptr &&
+          w->state_->in_mem_tuples->RowCount() > 0) {
+        flush_targets.push_back(w);
+      }
+    }
+
+    if (!flush_targets.empty()) {
+      const uint32_t flush_w = static_cast<uint32_t>(
+          std::min<size_t>(pool_workers, flush_targets.size()));
+      std::atomic<size_t> next_target{0};
+
+      Status flush_st = exec_ctx_->parallel_executor->RunParallel(
+          flush_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+            while (true) {
+              const size_t idx =
+                  next_target.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= flush_targets.size()) {
+                break;
+              }
+              if (Status st = flush_targets[idx]->FlushInMemoryRun();
+                  !st.ok()) {
+                return st;
+              }
+            }
+            return Status::Ok();
+          });
+
+      if (!flush_st.ok()) {
+        cleanup_all();
+        return flush_st;
+      }
+    }
+
+    // Absorb already-flushed worker spill files & `SortRun` metadata in O(W).
+    for (SortSink* w : workers) {
+      if (!w->state_->runs.empty()) {
+        const size_t file_offset = state_->spill_files.size();
+        for (SequentialSpillFile& sf : w->state_->spill_files) {
+          state_->spill_files.push_back(std::move(sf));
+        }
+        w->state_->spill_files.clear();
+
+        for (SortState::SortRun& run : w->state_->runs) {
+          run.file_idx += file_offset;
+          run.run_id = state_->next_run_id++;
+          state_->runs.push_back(run);
+        }
+        state_->tracker.RecordSpill(
+            w->state_->tracker.spilled_bytes(),
+            w->state_->tracker.spill_count(),
+            w->state_->tracker.spilled_uncompressed_bytes());
+        w->state_->runs.clear();
+      }
+      w->state_->Cleanup();
+    }
+
+    if (Status fin_st = Finalize(); !fin_st.ok()) {
+      state_->Cleanup();
+      return fin_st;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Path B: Zero-Copy In-Memory Parallel MSD Radix Sort
+  // ---------------------------------------------------------------------------
+  if (plan.active_bytes == 0) {
+    // `ORDER BY NULL` or unsupported 0-byte prefix plan: fall back cleanly.
+    return false;
+  }
+
+  // Transfer ownership of non-empty worker `TupleDataCollection`s directly into
+  // `state_->chunked_tuples` via `RebindTracker` (zero row-by-row copy!).
+  state_->chunked_tuples.clear();
+  state_->chunked_tuples.reserve(workers.size() + 1);
+  if (state_->in_mem_tuples != nullptr &&
+      state_->in_mem_tuples->RowCount() > 0) {
+    state_->chunked_tuples.push_back(std::move(state_->in_mem_tuples));
+  }
+  for (SortSink* w : workers) {
+    if (w->state_->in_mem_tuples != nullptr &&
+        w->state_->in_mem_tuples->RowCount() > 0) {
+      w->state_->in_mem_tuples->RebindTracker(&state_->tracker);
+      state_->chunked_tuples.push_back(std::move(w->state_->in_mem_tuples));
+    }
+    w->state_->Cleanup();
+  }
+
+  const size_t num_chunks = state_->chunked_tuples.size();
+  if (num_chunks == 0 || total_rows == 0) {
+    state_->total_rows = 0;
+    state_->ReportTelemetry();
+    state_->finalized = true;
+    return true;
+  }
+
+  // Phase 1: Parallel prefix encoding & per-chunk 256-bin byte-0 histograms.
+  const uint64_t encode_bytes =
+      static_cast<uint64_t>(total_rows) * sizeof(SortKeyEntry);
+  TrackerBytesGuard encode_guard(&state_->tracker, encode_bytes);
+
+  std::vector<std::vector<SortKeyEntry>> temp_entries(num_chunks);
+  std::vector<std::array<size_t, 256>> hist(num_chunks);
+  for (auto& h : hist) {
+    h.fill(0);
+  }
+
+  const uint32_t enc_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, num_chunks));
+  std::atomic<size_t> next_enc{0};
+
+  Status enc_st = exec_ctx_->parallel_executor->RunParallel(
+      enc_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        while (true) {
+          const size_t c = next_enc.fetch_add(1, std::memory_order_relaxed);
+          if (c >= num_chunks) {
+            break;
+          }
+          const TupleDataCollection& coll = *state_->chunked_tuples[c];
+          const size_t n = static_cast<size_t>(coll.RowCount());
+          auto& out_vec = temp_entries[c];
+          out_vec.resize(n);
+          auto& local_hist = hist[c];
+
+          for (size_t r = 0; r < n; ++r) {
+            if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
+            layout.EncodeSortPrefix16(coll.RowPtr(static_cast<uint64_t>(r)),
+                                      specs, plan, out_vec[r].prefix);
+            out_vec[r].row_id =
+                SortState::PackChunkRowId(c, static_cast<uint64_t>(r));
+            ++local_hist[out_vec[r].prefix[0]];
+          }
+        }
+        return Status::Ok();
+      });
+
+  if (!enc_st.ok()) {
+    state_->Cleanup();
+    return enc_st;
+  }
+
+  // Phase 2: Global prefix sums & lock-free parallel 256-bucket scatter
+  // preserving deterministic chunk-arrival stability (`chunk 0 .. M-1`).
+  std::array<size_t, 256> bucket_start{};
+  std::array<size_t, 256> bucket_count{};
+  std::vector<std::array<size_t, 256>> write_pos(num_chunks);
+
+  size_t running = 0;
+  for (size_t b = 0; b < 256; ++b) {
+    bucket_start[b] = running;
+    size_t b_sum = 0;
+    for (size_t c = 0; c < num_chunks; ++c) {
+      write_pos[c][b] = running + b_sum;
+      b_sum += hist[c][b];
+    }
+    bucket_count[b] = b_sum;
+    running += b_sum;
+  }
+
+  TrackerBytesGuard entries_guard(&state_->tracker, encode_bytes);
+  std::vector<SortKeyEntry> entries(static_cast<size_t>(total_rows));
+
+  std::atomic<size_t> next_scat{0};
+  Status scat_st = exec_ctx_->parallel_executor->RunParallel(
+      enc_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        while (true) {
+          const size_t c = next_scat.fetch_add(1, std::memory_order_relaxed);
+          if (c >= num_chunks) {
+            break;
+          }
+          const auto& src_vec = temp_entries[c];
+          auto& pos = write_pos[c];
+          for (const SortKeyEntry& e : src_vec) {
+            entries[pos[e.prefix[0]]++] = e;
+          }
+        }
+        return Status::Ok();
+      });
+
+  // Free `temp_entries` immediately after scatter before sorting buckets.
+  temp_entries.clear();
+  temp_entries.shrink_to_fit();
+
+  if (!scat_st.ok()) {
+    state_->Cleanup();
+    return scat_st;
+  }
+
+  // Phase 3: Build LPT-ordered sort worklist (with single-pass byte-1 skew
+  // sub-splitting when one leading byte holds > 50% of >= 16,384 rows).
+  struct SortTask {
+    size_t begin = 0;
+    size_t end = 0;
+    size_t byte_idx = 1;
+  };
+
+  std::vector<SortTask> tasks;
+  tasks.reserve(256);
+  std::vector<SortKeyEntry> skew_scratch;
+
+  for (size_t b = 0; b < 256; ++b) {
+    const size_t cnt = bucket_count[b];
+    if (cnt == 0) {
+      continue;
+    }
+    const size_t beg = bucket_start[b];
+    const size_t end = beg + cnt;
+
+    if (total_rows >= 16384 && cnt > total_rows / 2 && plan.active_bytes >= 2) {
+      // Skew sub-bucket split on byte 1 (or first non-constant byte >= 1) so
+      // shared-prefix keys (e.g. timestamps) still parallelize across workers.
+      size_t split_byte = 1;
+      while (split_byte < plan.active_bytes) {
+        const uint8_t first = entries[beg].prefix[split_byte];
+        bool all_same = true;
+        for (size_t i = beg + 1; i < end; ++i) {
+          if (entries[i].prefix[split_byte] != first) {
+            all_same = false;
+            break;
+          }
+        }
+        if (!all_same) {
+          break;
+        }
+        ++split_byte;
+      }
+
+      if (split_byte < plan.active_bytes) {
+        size_t sub_counts[256] = {};
+        for (size_t i = beg; i < end; ++i) {
+          ++sub_counts[entries[i].prefix[split_byte]];
+        }
+        size_t sub_offsets[256];
+        size_t sub_sum = 0;
+        for (size_t sb = 0; sb < 256; ++sb) {
+          sub_offsets[sb] = sub_sum;
+          sub_sum += sub_counts[sb];
+        }
+        skew_scratch.resize(cnt);
+        for (size_t i = beg; i < end; ++i) {
+          skew_scratch[sub_offsets[entries[i].prefix[split_byte]]++] =
+              entries[i];
+        }
+        std::memcpy(entries.data() + beg, skew_scratch.data(),
+                    cnt * sizeof(SortKeyEntry));
+        skew_scratch.clear();
+        skew_scratch.shrink_to_fit();
+
+        size_t cur = beg;
+        for (size_t sb = 0; sb < 256; ++sb) {
+          const size_t sc = sub_counts[sb];
+          if (sc > 0) {
+            tasks.push_back(SortTask{cur, cur + sc, split_byte + 1});
+            cur += sc;
+          }
+        }
+        continue;
+      }
+    }
+
+    tasks.push_back(SortTask{beg, end, /*byte_idx=*/1});
+  }
+
+  // LPT scheduling: sort largest buckets first to prevent tail stragglers.
+  std::sort(tasks.begin(), tasks.end(),
+            [](const SortTask& a, const SortTask& b) {
+              return (a.end - a.begin) > (b.end - b.begin);
+            });
+
+  state_->sorted_perm.resize(static_cast<size_t>(total_rows));
+
+  auto row_ptr_fn = [&](uint64_t packed_id) noexcept -> const uint8_t* {
+    return state_->RowPtrAt(packed_id);
+  };
+
+  const uint32_t sort_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, tasks.size()));
+  std::atomic<size_t> next_task{0};
+
+  Status sort_st = exec_ctx_->parallel_executor->RunParallel(
+      sort_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        std::vector<SortKeyEntry> local_scratch;
+
+        while (true) {
+          const size_t tidx = next_task.fetch_add(1, std::memory_order_relaxed);
+          if (tidx >= tasks.size()) {
+            break;
+          }
+          if (exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          const SortTask& t = tasks[tidx];
+          const size_t len = t.end - t.begin;
+          if (len > 1) {
+            if (local_scratch.size() < len) {
+              local_scratch.resize(len);
+            }
+            MsdRadixSort(entries.data(), local_scratch.data(), t.begin, t.end,
+                         t.byte_idx, plan.active_bytes, plan.prefix_exact,
+                         row_ptr_fn, layout, specs);
+          }
+
+          for (size_t i = t.begin; i < t.end; ++i) {
+            state_->sorted_perm[i] = entries[i].row_id;
+          }
+        }
+        return Status::Ok();
+      });
+
+  if (!sort_st.ok()) {
+    state_->Cleanup();
+    return sort_st;
+  }
+
+  state_->total_rows = total_rows;
+  state_->ReportTelemetry();
+  state_->finalized = true;
+  return true;
+}
+
 // =============================================================================
 // SortSource
 // =============================================================================
@@ -956,8 +1439,7 @@ Result<SourceResult> SortSource::GetData(DataChunk* chunk) {
     const std::span<const uint64_t> slice(state_->sorted_perm.data() + cursor_,
                                           batch);
 
-    state_->in_mem_tuples->GatherToChunk(slice, state_->num_keys,
-                                         state_->num_payload, chunk);
+    state_->GatherPermToChunk(slice, chunk);
     cursor_ += batch;
 
     if (cursor_ >= state_->sorted_perm.size()) {
@@ -1085,8 +1567,7 @@ class SortWorkerSource final : public PhysicalSource {
     const size_t batch = std::min<size_t>(end_ - cursor_, kStandardVectorSize);
     const std::span<const uint64_t> slice(
         global_->state->sorted_perm.data() + cursor_, batch);
-    global_->state->in_mem_tuples->GatherToChunk(
-        slice, global_->state->num_keys, global_->state->num_payload, chunk);
+    global_->state->GatherPermToChunk(slice, chunk);
     cursor_ += batch;
     return SourceResult::HAVE_MORE_OUTPUT;
   }
@@ -1141,11 +1622,10 @@ Result<std::shared_ptr<GlobalSourceState>> SortSource::CreateGlobalSourceState(
   const RowLayout& layout = state_->layout;
   const size_t k = req.required_partition_keys;
   const auto& perm = state_->sorted_perm;
-  const TupleDataCollection& tuples = *state_->in_mem_tuples;
 
   auto same_partition = [&](size_t idx_a, size_t idx_b) -> bool {
-    return layout.EqualCompactRowRanges(tuples.RowPtr(perm[idx_a]),
-                                        tuples.RowPtr(perm[idx_b]), 0, k);
+    return layout.EqualCompactRowRanges(state_->RowPtrAt(perm[idx_a]),
+                                        state_->RowPtrAt(perm[idx_b]), 0, k);
   };
 
   size_t cur = 0;

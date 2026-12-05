@@ -50,6 +50,30 @@ struct PipelineTelemetryTable;
 //   `SequentialSpillFile::Reader`s before closing and unlinking `spill_files`.
 struct SortState {
   static constexpr size_t kMaxMergeFanIn = 32;
+  static constexpr uint32_t kChunkIdShift = 48;
+  static constexpr uint64_t kChunkRowMask =
+      (uint64_t{1} << kChunkIdShift) - 1;
+
+  [[nodiscard]] static constexpr uint64_t PackChunkRowId(
+      size_t chunk_idx, uint64_t local_row_id) noexcept {
+    return (static_cast<uint64_t>(chunk_idx) << kChunkIdShift) |
+           (local_row_id & kChunkRowMask);
+  }
+
+  // O(1) compact row lookup supporting both single-collection `in_mem_tuples`
+  // and zero-copy multi-worker `chunked_tuples` (Phase 5.4b).
+  [[nodiscard]] const uint8_t* RowPtrAt(uint64_t packed_id) const noexcept {
+    if (!chunked_tuples.empty()) {
+      const size_t cidx = static_cast<size_t>(packed_id >> kChunkIdShift);
+      const uint64_t lid = packed_id & kChunkRowMask;
+      return chunked_tuples[cidx]->RowPtr(lid);
+    }
+    return in_mem_tuples->RowPtr(packed_id);
+  }
+
+  // Gathers a sorted permutation slice of payload columns directly into `out`.
+  void GatherPermToChunk(std::span<const uint64_t> perm_slice,
+                         DataChunk* out) const;
 
   struct SortRun {
     size_t file_idx = 0;
@@ -102,6 +126,10 @@ struct SortState {
   size_t num_payload = 0;
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
+  // Populated by zero-copy parallel `SortSink::CombineAndFinalizeParallel`
+  // (Phase 5.4b) so worker `TupleDataCollection`s transfer ownership without
+  // row-by-row copying; `sorted_perm` entries pack `(chunk_idx << 48) | row`.
+  std::vector<std::unique_ptr<TupleDataCollection>> chunked_tuples;
   std::vector<uint64_t> sorted_perm;
 
   // Declared STRICTLY BEFORE `merge_cursors` so all open readers destruct
@@ -140,6 +168,9 @@ class SortSink final : public PhysicalSink {
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
       std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+      uint32_t effective_workers) override;
   [[nodiscard]] const std::shared_ptr<SortState>& state() const noexcept {
     return state_;
   }
