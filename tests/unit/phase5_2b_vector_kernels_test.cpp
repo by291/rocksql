@@ -20,13 +20,16 @@
 #include <string>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/vector.hpp"
 
 namespace rocksql {
@@ -967,6 +970,213 @@ TEST(Phase52bTest, TemplatedComparisonsFloat8NanDistinctConcatAndOversized) {
     for (size_t i = 0; i < kRows; ++i) {
       EXPECT_EQ(out_sum.GetValue(i), Value::MakeInt8(static_cast<int64_t>(i * 3)));
       EXPECT_EQ(out_lt.GetValue(i), Value::MakeBool(i > 0));
+    }
+  }
+}
+
+// =============================================================================
+// Task 3: Wired `ExpressionExecutor` (`EvalUnary`, `EvalBinary`, `EvalCast`)
+// =============================================================================
+
+namespace {
+
+// Builds a `CASE WHEN col0 > 0 THEN NULL ELSE NULL END` expression producing a
+// non-`CONSTANT` `FLAT` vector of `TypeId::SQL_NULL` (`std::monostate` payload).
+std::unique_ptr<BoundExpr> MakeFlatSqlNullCaseExpr() {
+  auto cond = std::make_unique<BoundBinaryExpr>(
+      BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c0"),
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+
+  std::vector<BoundCaseWhen> whens;
+  whens.push_back(BoundCaseWhen{
+      std::move(cond),
+      std::make_unique<BoundConstantExpr>(Value::Null(TypeId::SQL_NULL))});
+
+  return std::make_unique<BoundCaseExpr>(
+      LogicalType{TypeId::SQL_NULL}, std::move(whens),
+      std::make_unique<BoundConstantExpr>(Value::Null(TypeId::SQL_NULL)));
+}
+
+}  // namespace
+
+TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
+  const std::vector<LogicalType> schema = {LogicalType{TypeId::INT4},
+                                           LogicalType{TypeId::TEXT},
+                                           LogicalType{TypeId::JSONB}};
+  DataChunk chunk;
+  chunk.Initialize(schema, 4);
+  chunk.SetCardinality(4);
+
+  chunk.data(0).SetInt4(0, 10);
+  chunk.data(0).SetInt4(1, -5);
+  chunk.data(0).SetNull(2);
+  chunk.data(0).SetInt4(3, 20);
+
+  chunk.data(1).SetText(0, "100");
+  chunk.data(1).SetText(1, "-50");
+  chunk.data(1).SetNull(2);
+  chunk.data(1).SetText(3, "25");
+
+  chunk.data(2).SetJsonb(0, R"({"a":1})");
+  chunk.data(2).SetJsonb(1, R"({"a":2})");
+  chunk.data(2).SetNull(2);
+  chunk.data(2).SetJsonb(3, R"({"a":3})");
+
+  // ---------------------------------------------------------------------------
+  // 1. Non-`CONSTANT` `FLAT` `TypeId::SQL_NULL` feeding Unary, Binary,
+  //    IS DISTINCT FROM, and CAST (Builder Check Resolution #1)
+  // ---------------------------------------------------------------------------
+  {
+    // `- (CASE WHEN c0 > 0 THEN NULL ELSE NULL END)`
+    auto neg_null = std::make_unique<BoundUnaryExpr>(
+        UnaryOp::MINUS, LogicalType{TypeId::SQL_NULL},
+        MakeFlatSqlNullCaseExpr());
+
+    ExpressionExecutor exec;
+    exec.AddExpression(*neg_null);
+    Vector out(LogicalType{TypeId::SQL_NULL}, 4);
+    ASSERT_TRUE(exec.EvaluateExpression(0, chunk, &out).ok());
+    EXPECT_EQ(out.type().id, TypeId::SQL_NULL);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_TRUE(out.IsNull(i));
+    }
+    EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+
+    // `c0 + (FLAT SQL_NULL)`
+    auto add_null = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ADD, LogicalType{TypeId::INT4},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                             "c0"),
+        MakeFlatSqlNullCaseExpr());
+
+    ExpressionExecutor exec_add;
+    exec_add.AddExpression(*add_null);
+    Vector out_i4(LogicalType{TypeId::INT4}, 4);
+    ASSERT_TRUE(exec_add.EvaluateExpression(0, chunk, &out_i4).ok());
+    EXPECT_EQ(out_i4.type().id, TypeId::INT4);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_TRUE(out_i4.IsNull(i));
+    }
+    EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+
+    // `(FLAT SQL_NULL) IS DISTINCT FROM c0`
+    auto dist_null = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::IS_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
+        MakeFlatSqlNullCaseExpr(),
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                             "c0"));
+
+    ExpressionExecutor exec_dist;
+    exec_dist.AddExpression(*dist_null);
+    Vector out_b(LogicalType{TypeId::BOOLEAN}, 4);
+    ASSERT_TRUE(exec_dist.EvaluateExpression(0, chunk, &out_b).ok());
+    EXPECT_EQ(out_b.GetValue(0), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(1), Value::MakeBool(true));
+    EXPECT_EQ(out_b.GetValue(2), Value::MakeBool(false));
+    EXPECT_EQ(out_b.GetValue(3), Value::MakeBool(true));
+    EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+
+    // `(FLAT SQL_NULL)::INT4`
+    auto cast_null = std::make_unique<BoundCastExpr>(
+        MakeFlatSqlNullCaseExpr(), LogicalType{TypeId::INT4});
+
+    ExpressionExecutor exec_cast;
+    exec_cast.AddExpression(*cast_null);
+    ASSERT_TRUE(exec_cast.EvaluateExpression(0, chunk, &out_i4).ok());
+    EXPECT_EQ(out_i4.type().id, TypeId::INT4);
+    for (size_t i = 0; i < 4; ++i) {
+      EXPECT_TRUE(out_i4.IsNull(i));
+    }
+    EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. UnaryOp::PLUS zero-copy non-pinning & invalid TEXT error
+  // ---------------------------------------------------------------------------
+  {
+    // `(+c0) + 1`: intermediate `+c0` uses zero-copy `Reference` into parent's
+    // `child_vecs[0]`, which MUST be released before returning!
+    auto plus_c0 = std::make_unique<BoundUnaryExpr>(
+        UnaryOp::PLUS, LogicalType{TypeId::INT4},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                             "c0"));
+
+    auto plus_and_one = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ADD, LogicalType{TypeId::INT4}, std::move(plus_c0),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+
+    ExpressionExecutor exec;
+    exec.AddExpression(*plus_and_one);
+    Vector out(LogicalType{TypeId::INT4}, 4);
+    ASSERT_TRUE(exec.EvaluateExpression(0, chunk, &out).ok());
+    EXPECT_EQ(out.GetValue(0), Value::MakeInt4(11));
+    EXPECT_EQ(out.GetValue(1), Value::MakeInt4(-4));
+    EXPECT_TRUE(out.GetValue(2).IsNull());
+    EXPECT_EQ(out.GetValue(3), Value::MakeInt4(21));
+    EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+
+    // Invalid unary `+TEXT` must still return `UNDEFINED_FUNCTION`.
+    auto plus_text = std::make_unique<BoundUnaryExpr>(
+        UnaryOp::PLUS, LogicalType{TypeId::TEXT},
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+                                             "c1"));
+
+    ExpressionExecutor exec_bad;
+    exec_bad.AddExpression(*plus_text);
+    Vector out_t(LogicalType{TypeId::TEXT}, 4);
+    Status st_bad = exec_bad.EvaluateExpression(0, chunk, &out_t);
+    EXPECT_EQ(st_bad.sql_state(), SqlState::UNDEFINED_FUNCTION);
+    EXPECT_FALSE(chunk.data(1).HasSharedBuffer());
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Multi-chunk reuse across CAST + BINARY + cold JSONB fallback with zero
+  //    upstream buffer pinning (`HasSharedBuffer() == false`)
+  // ---------------------------------------------------------------------------
+  {
+    // `(c1::INT4) + c0`
+    auto cast_c1 = std::make_unique<BoundCastExpr>(
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+                                             "c1"),
+        LogicalType{TypeId::INT4});
+
+    auto sum_expr = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ADD, LogicalType{TypeId::INT4}, std::move(cast_c1),
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                             "c0"));
+
+    // Cold JSONB fallback: `c2 -> 'a'`
+    auto json_expr = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::JSON_GET, LogicalType{TypeId::JSONB},
+        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::JSONB},
+                                             "c2"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("a")));
+
+    ExpressionExecutor exec;
+    exec.AddExpression(*sum_expr);
+    exec.AddExpression(*json_expr);
+
+    Vector out_sum(LogicalType{TypeId::INT4}, 4);
+    Vector out_json(LogicalType{TypeId::JSONB}, 4);
+
+    for (int iter = 0; iter < 3; ++iter) {
+      ASSERT_TRUE(exec.EvaluateExpression(0, chunk, &out_sum).ok());
+      ASSERT_TRUE(exec.EvaluateExpression(1, chunk, &out_json).ok());
+
+      EXPECT_EQ(out_sum.GetValue(0), Value::MakeInt4(110));
+      EXPECT_EQ(out_sum.GetValue(1), Value::MakeInt4(-55));
+      EXPECT_TRUE(out_sum.GetValue(2).IsNull());
+      EXPECT_EQ(out_sum.GetValue(3), Value::MakeInt4(45));
+
+      EXPECT_EQ(out_json.GetValue(0), Value::MakeJsonb("1"));
+      EXPECT_EQ(out_json.GetValue(1), Value::MakeJsonb("2"));
+      EXPECT_TRUE(out_json.GetValue(2).IsNull());
+      EXPECT_EQ(out_json.GetValue(3), Value::MakeJsonb("3"));
+
+      EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
+      EXPECT_FALSE(chunk.data(1).HasSharedBuffer());
+      EXPECT_FALSE(chunk.data(2).HasSharedBuffer());
     }
   }
 }

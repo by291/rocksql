@@ -31,6 +31,7 @@
 #include "common/jsonb_utils.hpp"
 #include "common/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
+#include "execution/expr/vector_kernels.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -1444,6 +1445,14 @@ Status EvalUnary(const BoundUnaryExpr& unary, ExpressionState* state,
     return st;
   }
 
+  // Upfront `TypeId::SQL_NULL` and `CONSTANT`-NULL gate (strictly before any
+  // typed payload access or `out->Reset(count)`).
+  if (arg_vec.type().id == TypeId::SQL_NULL ||
+      (arg_vec.vector_type() == VectorType::CONSTANT && arg_vec.IsNull(0))) {
+    expr_detail::SetConstantPreservingType(out, Value::Null());
+    return Status::Ok();
+  }
+
   if (arg_vec.vector_type() == VectorType::CONSTANT) {
     Vector& tmp = GetConstScratch(state, out->type());
     st = EvalUnaryRow(unary.op, unary.return_type, arg_vec, 0, &tmp, 0);
@@ -1454,6 +1463,17 @@ Status EvalUnary(const BoundUnaryExpr& unary, ExpressionState* state,
     return Status::Ok();
   }
 
+  // Hoisted vectorized kernels (`UnaryOp::PLUS` zero-copy and `INT4`/`INT8`/
+  // `FLOAT8`/`NUMERIC` checked `UnaryOp::MINUS`).
+  bool handled = false;
+  st = expr_detail::TryEvalUnaryVectorized(unary.op, unary.return_type, arg_vec,
+                                           count, &state->left_fmt, out,
+                                           &handled);
+  if (handled) {
+    return st;
+  }
+
+  // Cold fallback (`INTERVAL` negation and unsupported-type errors).
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
     st = EvalUnaryRow(unary.op, unary.return_type, arg_vec, i, out, i);
@@ -1658,7 +1678,7 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
     }
 
     if (left_vec.IsNull(0) || right_vec.IsNull(0)) {
-      out->SetConstant(Value::Null(out->type()));
+      expr_detail::SetConstantPreservingType(out, Value::Null());
       return Status::Ok();
     }
 
@@ -1671,9 +1691,19 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
     return Status::Ok();
   }
 
-  out->Reset(count);
+  // `IS [NOT] DISTINCT FROM`: hoisted vectorized kernel (handling `SQL_NULL`
+  // operands upfront before any type checks) with fallback for composite/JSONB.
   if (expr_detail::IsDistinctOp(bin.op)) {
     const bool want_distinct = (bin.op == BinaryOp::IS_DISTINCT_FROM);
+    bool handled = false;
+    st = expr_detail::TryEvalDistinctVectorized(
+        want_distinct, left_vec, right_vec, count, &state->left_fmt,
+        &state->right_fmt, out, &handled);
+    if (handled) {
+      return st;
+    }
+
+    out->Reset(count);
     for (size_t i = 0; i < count; ++i) {
       bool distinct_res = false;
       st = EvalDistinctRow(want_distinct, left_vec, right_vec, i,
@@ -1686,6 +1716,32 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
     return Status::Ok();
   }
 
+  // Upfront `TypeId::SQL_NULL` and `CONSTANT`-NULL gate for strict binary ops
+  // (executed strictly before `out->Reset(count)` or typed buffer access).
+  if (left_vec.type().id == TypeId::SQL_NULL ||
+      right_vec.type().id == TypeId::SQL_NULL ||
+      (left_vec.vector_type() == VectorType::CONSTANT && left_vec.IsNull(0)) ||
+      (right_vec.vector_type() == VectorType::CONSTANT &&
+       right_vec.IsNull(0))) {
+    expr_detail::SetConstantPreservingType(out, Value::Null());
+    return Status::Ok();
+  }
+
+  // Hoisted SIMD-friendly scalar arithmetic, comparison, `CONCAT`, and batch
+  // `NUMERIC` kernels.
+  {
+    bool handled = false;
+    st = expr_detail::TryEvalBinaryVectorized(
+        bin.op, left_vec, right_vec, count, &state->left_fmt,
+        &state->right_fmt, out, &handled);
+    if (handled) {
+      return st;
+    }
+  }
+
+  // Cold fallback (`JSONB`, `ARRAY`, `STRUCT`, `TIMESTAMP - TIMESTAMP`,
+  // `INTERVAL` arithmetic, and unsupported-operator error parity).
+  out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
     // Check NULL propagation before arithmetic so e.g. `1 / NULL -> NULL`
     // never triggers division by zero.
@@ -1914,34 +1970,10 @@ Status EvalCast(const BoundCastExpr& cast, ExpressionState* state,
     return st;
   }
 
-  if (arg_vec.type() == cast.return_type) {
-    out->Reference(arg_vec);
-    return Status::Ok();
-  }
-
-  if (arg_vec.vector_type() == VectorType::CONSTANT) {
-    auto res = arg_vec.GetValue(0).CastTo(cast.return_type);
-    if (!res.ok()) {
-      return res.status();
-    }
-    out->SetConstant(res.value());
-    return Status::Ok();
-  }
-
-  out->Reset(count);
-  for (size_t i = 0; i < count; ++i) {
-    if (arg_vec.IsNull(i)) {
-      out->SetNull(i);
-      continue;
-    }
-
-    auto res = arg_vec.GetValue(i).CastTo(cast.return_type);
-    if (!res.ok()) {
-      return res.status();
-    }
-    out->SetValue(i, res.value());
-  }
-  return Status::Ok();
+  // Delegate to the unboxed vectorized CAST engine (with `NUMERIC(0, 0)`
+  // normalization, timezone hoisting, and `Value::CastTo` cold fallback).
+  return expr_detail::EvalCastVectorized(arg_vec, cast.return_type, count,
+                                         &state->left_fmt, out);
 }
 
 // Evaluates `CASE WHEN c_0 THEN r_0 ... [ELSE e] END` with strict per-row
