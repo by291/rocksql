@@ -149,4 +149,20 @@ struct ProjectedColumnTarget {
 [[nodiscard]] bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks,
                                           size_t* cursor, DataChunk* dst);
 
+// Computes a deterministic owned-memory byte estimate for `chunk` across all
+// columns: fixed slot buffers, validity masks, variable-length `TEXT`/`BYTEA`/
+// `JSONB` string payload bytes, and recursive `ARRAY`/`STRUCT` child vectors.
+// Used for exact `MemoryTracker` accounting on `QueryResultSink`, materialized
+// `Portal`s, and `WindowPageCache`.
+[[nodiscard]] uint64_t EstimateChunkMemoryBytes(
+    const DataChunk& chunk) noexcept;
+
+// Appends `count` rows `[start_row, start_row + count)` from `src` (handling
+// `FLAT`, `CONSTANT`, and `DICTIONARY` layouts cleanly via `CopySlotFrom`)
+// into `dst` starting at `dst->size()`, advancing `dst->SetCardinality(...)`.
+// Guarantees `dst` owns 100% unshared `VectorBuffer`s with zero upstream
+// buffer pinning.
+void AppendChunkRows(DataChunk* dst, const DataChunk& src, size_t start_row,
+                     size_t count);
+
 }  // namespace rocksql

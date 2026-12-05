@@ -2229,7 +2229,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           !st.ok()) {
         return st;
       }
-      auto s = std::make_unique<QueryResultSink>();
+      auto s = std::make_unique<QueryResultSink>(exec_ctx);
       out->result_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = nullptr;

@@ -607,4 +607,153 @@ bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks, size_t* cursor,
   return true;
 }
 
+namespace {
+
+// Recursively estimates owned backing bytes for a single columnar `Vector`
+// across `active_rows` logical rows (accounting for fixed slot storage,
+// validity bitset words, active variable-length string bytes, and nested
+// `ARRAY`/`STRUCT` children).
+[[nodiscard]] uint64_t EstimateVectorMemoryBytes(
+    const Vector& vec, size_t active_rows) noexcept {
+  const size_t cap = vec.capacity();
+  if (cap == 0 && active_rows == 0) {
+    return 0;
+  }
+
+  // Validity bitset storage (`ValidityMask` stores 1 bit per slot in uint64_t).
+  uint64_t bytes =
+      static_cast<uint64_t>((cap + 63u) / 64u) * sizeof(uint64_t);
+
+  switch (vec.type().id) {
+    case TypeId::BOOLEAN:
+      bytes += static_cast<uint64_t>(cap) * sizeof(uint8_t);
+      break;
+
+    case TypeId::INT4:
+    case TypeId::DATE:
+      bytes += static_cast<uint64_t>(cap) * sizeof(int32_t);
+      break;
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      bytes += static_cast<uint64_t>(cap) * sizeof(int64_t);
+      break;
+
+    case TypeId::FLOAT8:
+      bytes += static_cast<uint64_t>(cap) * sizeof(double);
+      break;
+
+    case TypeId::NUMERIC:
+      bytes += static_cast<uint64_t>(cap) * sizeof(Int128);
+      break;
+
+    case TypeId::INTERVAL:
+      bytes += static_cast<uint64_t>(cap) * sizeof(PgInterval);
+      break;
+
+    case TypeId::UUID:
+      bytes += static_cast<uint64_t>(cap) * sizeof(PgUuid);
+      break;
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB: {
+      bytes += static_cast<uint64_t>(cap) * sizeof(std::string_view);
+
+      // Sum variable-length string arena payloads across valid rows. For a
+      // broadcast `CONSTANT` vector, count physical slot 0 only once so we do
+      // not over-report repeated references by `active_rows`x.
+      const size_t scan_rows =
+          (vec.vector_type() == VectorType::CONSTANT)
+              ? ((active_rows > 0) ? 1u : 0u)
+              : active_rows;
+      for (size_t r = 0; r < scan_rows; ++r) {
+        if (vec.IsNull(r)) {
+          continue;
+        }
+        if (vec.type().id == TypeId::TEXT) {
+          bytes += static_cast<uint64_t>(vec.GetText(r).size());
+        } else if (vec.type().id == TypeId::BYTEA) {
+          bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        }
+      }
+      break;
+    }
+
+    case TypeId::ARRAY:
+      bytes += static_cast<uint64_t>(cap) * sizeof(ListEntry);
+      if (cap > 0) {
+        bytes +=
+            EstimateVectorMemoryBytes(vec.ListChild(), vec.ListChildSize());
+      }
+      break;
+
+    case TypeId::STRUCT:
+      if (cap > 0) {
+        const size_t child_rows =
+            (vec.vector_type() == VectorType::CONSTANT)
+                ? ((active_rows > 0 && !vec.IsNull(0)) ? 1u : 0u)
+                : active_rows;
+        const size_t field_count = vec.StructChildren().size();
+        for (size_t f = 0; f < field_count; ++f) {
+          bytes += EstimateVectorMemoryBytes(vec.StructChild(f), child_rows);
+        }
+      }
+      break;
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      break;
+  }
+
+  return bytes;
+}
+
+}  // namespace
+
+uint64_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
+  if (chunk.column_count() == 0 && chunk.size() == 0 && chunk.capacity() == 0) {
+    return 0;
+  }
+
+  uint64_t total = static_cast<uint64_t>(sizeof(DataChunk));
+  const size_t col_count = chunk.column_count();
+  const size_t active_rows = chunk.size();
+  for (size_t c = 0; c < col_count; ++c) {
+    total += EstimateVectorMemoryBytes(chunk.data(c), active_rows);
+  }
+  return total;
+}
+
+void AppendChunkRows(DataChunk* dst, const DataChunk& src, size_t start_row,
+                     size_t count) {
+  assert(dst != nullptr);
+  assert(dst->column_count() == src.column_count());
+  assert(start_row + count <= src.size());
+  assert(dst->size() + count <= dst->capacity());
+
+  if (count == 0) {
+    return;
+  }
+
+  const size_t dst_start = dst->size();
+  const size_t col_count = src.column_count();
+
+  // Copy column-by-column so each vector's flat buffer stays hot in L1 cache
+  // and `CopySlotFrom` deep-copies varlen/composite payloads into `dst`'s
+  // privately owned `VectorBuffer`s without `Value` boxing.
+  for (size_t c = 0; c < col_count; ++c) {
+    Vector& dst_col = dst->data(c);
+    const Vector& src_col = src.data(c);
+    for (size_t i = 0; i < count; ++i) {
+      dst_col.CopySlotFrom(dst_start + i, src_col, start_row + i);
+    }
+  }
+
+  dst->SetCardinality(dst_start + count);
+}
+
 }  // namespace rocksql

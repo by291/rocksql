@@ -151,19 +151,114 @@ void PipelineTelemetryTable::RecordAqeAction(const PhysicalPlanNode* node,
 // QueryResultSink
 // =============================================================================
 
+QueryResultSink::QueryResultSink(const ExecContext* exec_ctx)
+    : exec_ctx_(exec_ctx),
+      tracker_(exec_ctx != nullptr ? exec_ctx->memory_manager : nullptr,
+               /*work_mem_bytes=*/0) {}
+
 Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   const size_t row_count = chunk.size();
-  rows_.reserve(rows_.size() + row_count);
-  for (size_t r = 0; r < row_count; ++r) {
-    rows_.push_back(ExtractChunkRow(chunk, r, {}));
+  if (row_count == 0) {
+    return SinkResult::NEED_MORE_INPUT;
   }
+
+  InvalidateCachedRows();
+
+  if (chunks_.empty() && column_types_.empty()) {
+    column_types_ = chunk.types();
+  }
+
+  // Coalesce into `chunks_.back()` whenever the incoming batch fits cleanly in
+  // its remaining capacity, updating `tracker_` by the exact signed byte delta.
+  if (!chunks_.empty() &&
+      chunks_.back().size() + row_count <= chunks_.back().capacity()) {
+    AppendChunkRows(&chunks_.back(), chunk, /*start_row=*/0, row_count);
+
+    const uint64_t new_bytes = EstimateChunkMemoryBytes(chunks_.back());
+    if (new_bytes >= last_chunk_tracked_bytes_) {
+      tracker_.Reserve(new_bytes - last_chunk_tracked_bytes_);
+    } else {
+      tracker_.Release(last_chunk_tracked_bytes_ - new_bytes);
+    }
+    last_chunk_tracked_bytes_ = new_bytes;
+    total_rows_ += row_count;
+    return SinkResult::NEED_MORE_INPUT;
+  }
+
+  // OLTP point-query fast sizing (Guardrail G1): keep the very first small
+  // batch tight (`cap == row_count` when `< 256` rows) so 1-row `SELECT`
+  // queries never pre-allocate a 1024-slot columnar chunk, while scaling to
+  // full `kStandardVectorSize` (`1024`) once a second chunk arrives or the
+  // batch is already substantial (`>= 256` rows).
+  const size_t new_cap =
+      (chunks_.empty() && row_count < 256u)
+          ? row_count
+          : std::max<size_t>(kStandardVectorSize, row_count);
+
+  DataChunk owned;
+  owned.Initialize(column_types_, new_cap);
+  AppendChunkRows(&owned, chunk, /*start_row=*/0, row_count);
+
+  const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
+  tracker_.Reserve(chunk_bytes);
+  last_chunk_tracked_bytes_ = chunk_bytes;
+
+  chunks_.push_back(std::move(owned));
+  total_rows_ += row_count;
   return SinkResult::NEED_MORE_INPUT;
 }
 
 Status QueryResultSink::Finalize() { return Status::Ok(); }
 
+std::vector<DataChunk> QueryResultSink::TakeChunks() noexcept {
+  tracker_.Release(tracker_.used_bytes());
+  total_rows_ = 0;
+  last_chunk_tracked_bytes_ = 0;
+  InvalidateCachedRows();
+
+  std::vector<DataChunk> out = std::move(chunks_);
+  chunks_.clear();
+  return out;
+}
+
+std::vector<std::vector<Value>> QueryResultSink::TakeRows() {
+  std::vector<std::vector<Value>> out;
+  out.reserve(static_cast<size_t>(total_rows_));
+
+  for (const DataChunk& chunk : chunks_) {
+    const size_t n = chunk.size();
+    for (size_t r = 0; r < n; ++r) {
+      out.push_back(ExtractChunkRow(chunk, r, column_types_));
+    }
+  }
+
+  tracker_.Release(tracker_.used_bytes());
+  chunks_.clear();
+  total_rows_ = 0;
+  last_chunk_tracked_bytes_ = 0;
+  InvalidateCachedRows();
+  return out;
+}
+
+const std::vector<std::vector<Value>>& QueryResultSink::rows() const {
+  if (!cached_rows_built_) {
+    cached_rows_.clear();
+    cached_rows_.reserve(static_cast<size_t>(total_rows_));
+
+    for (const DataChunk& chunk : chunks_) {
+      const size_t n = chunk.size();
+      for (size_t r = 0; r < n; ++r) {
+        cached_rows_.push_back(ExtractChunkRow(chunk, r, column_types_));
+      }
+    }
+    cached_rows_built_ = true;
+  }
+
+  return cached_rows_;
+}
+
 std::unique_ptr<PhysicalSink> QueryResultSink::CreateWorkerSink() const {
-  return std::make_unique<QueryResultSink>();
+  return std::make_unique<QueryResultSink>(exec_ctx_);
 }
 
 Status QueryResultSink::CombineWorkerSinks(
@@ -172,26 +267,50 @@ Status QueryResultSink::CombineWorkerSinks(
     return Status::Ok();
   }
 
+  InvalidateCachedRows();
+
   // Every worker sink passed here was allocated by `CreateWorkerSink()` on
   // this same `QueryResultSink`, so `static_cast` is exact without RTTI.
-  size_t total_extra = 0;
+  size_t extra_chunks = 0;
   for (const auto& s : *worker_sinks) {
     if (s != nullptr) {
-      total_extra += static_cast<const QueryResultSink*>(s.get())->rows_.size();
+      extra_chunks += static_cast<const QueryResultSink*>(s.get())->chunks_.size();
     }
   }
+  chunks_.reserve(chunks_.size() + extra_chunks);
 
-  rows_.reserve(rows_.size() + total_extra);
   for (auto& s : *worker_sinks) {
     if (s == nullptr) {
       continue;
     }
-    auto* q = static_cast<QueryResultSink*>(s.get());
-    for (auto& row : q->rows_) {
-      rows_.push_back(std::move(row));
+
+    auto* worker = static_cast<QueryResultSink*>(s.get());
+    const uint64_t worker_bytes = worker->tracker_.used_bytes();
+
+    if (column_types_.empty() && !worker->column_types_.empty()) {
+      column_types_ = worker->column_types_;
     }
-    q->rows_.clear();
+
+    if (!worker->chunks_.empty()) {
+      for (DataChunk& c : worker->chunks_) {
+        chunks_.push_back(std::move(c));
+      }
+      total_rows_ += worker->total_rows_;
+      last_chunk_tracked_bytes_ = worker->last_chunk_tracked_bytes_;
+    }
+
+    // Transfer tracked bytes directly without inflating `PeakBytes()` or
+    // double-counting against `MemoryManager::MaxQueryMemoryBytes()`.
+    if (worker_bytes > 0) {
+      worker->tracker_.TransferBytesTo(&tracker_, worker_bytes);
+    }
+
+    worker->chunks_.clear();
+    worker->total_rows_ = 0;
+    worker->last_chunk_tracked_bytes_ = 0;
+    worker->InvalidateCachedRows();
   }
+
   return Status::Ok();
 }
 
@@ -3664,6 +3783,20 @@ void PipelineExecutor::CloseStream() noexcept {
   }
 }
 
+std::vector<DataChunk> PipelineExecutor::TakeResultChunks() {
+  if (result_sink_ == nullptr) {
+    return {};
+  }
+  return result_sink_->TakeChunks();
+}
+
+uint64_t PipelineExecutor::result_row_count() const noexcept {
+  if (result_sink_ == nullptr) {
+    return 0;
+  }
+  return result_sink_->total_rows();
+}
+
 std::vector<std::vector<Value>> PipelineExecutor::TakeResultRows() {
   if (result_sink_ == nullptr) {
     return {};
@@ -3671,8 +3804,7 @@ std::vector<std::vector<Value>> PipelineExecutor::TakeResultRows() {
   return result_sink_->TakeRows();
 }
 
-const std::vector<std::vector<Value>>& PipelineExecutor::result_rows()
-    const noexcept {
+const std::vector<std::vector<Value>>& PipelineExecutor::result_rows() const {
   static const std::vector<std::vector<Value>> kEmptyRows;
   if (result_sink_ == nullptr) {
     return kEmptyRows;

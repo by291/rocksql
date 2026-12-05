@@ -37,10 +37,12 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/memory_manager.hpp"
 #include "execution/validity_mask.hpp"
 
 namespace rocksql {
 
+struct ExecContext;
 struct PhysicalPlanNode;
 
 // Minimum point-lookup key count before parallelizing multi-key `IN (...)`
@@ -342,30 +344,65 @@ class PhysicalSink {
   }
 };
 
-// Materializing sink that collects result rows from a `SELECT` pipeline as
-// row-major `std::vector<std::vector<Value>>` tuples for `QueryResult`.
+// Materializing sink that collects result batches from a `SELECT` or
+// `DML ... RETURNING` pipeline as owned, coalesced, memory-tracked `DataChunk`s.
+//
+// Zero-copy PG Wire callers consume `TakeChunks()` directly with zero `Value`
+// boxing, while legacy embedded C++ callers continue using `TakeRows()` and
+// `rows()` seamlessly (materializing `std::vector<std::vector<Value>>` on
+// demand). Execution-scoped RAM is accounted in `tracker_` as non-spillable
+// bytes and released immediately upon `TakeChunks()` / `TakeRows()` / teardown.
 class QueryResultSink final : public PhysicalSink {
  public:
+  explicit QueryResultSink(const ExecContext* exec_ctx = nullptr);
+
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] std::vector<std::vector<Value>> TakeRows() noexcept {
-    return std::move(rows_);
-  }
+  // Total accumulated logical row count across all coalesced chunks.
+  [[nodiscard]] uint64_t total_rows() const noexcept { return total_rows_; }
 
-  [[nodiscard]] const std::vector<std::vector<Value>>& rows() const noexcept {
-    return rows_;
-  }
+  // Moves accumulated owned `DataChunk`s out in O(1), immediately releasing
+  // the execution-scoped `MemoryTracker` reservation and clearing any lazy row
+  // cache.
+  [[nodiscard]] std::vector<DataChunk> TakeChunks() noexcept;
 
-  // Parallel worker support: spawns an independent worker-local row sink and
-  // appends worker buffers in deterministic `worker_id` order.
+  // Materializes all buffered rows as `std::vector<std::vector<Value>>`,
+  // clearing `chunks_` and releasing `tracker_` immediately.
+  [[nodiscard]] std::vector<std::vector<Value>> TakeRows();
+
+  // Lazily materializes and returns a const view of buffered rows (preserving
+  // `PipelineExecutor::result_rows()` compatibility). Cache is automatically
+  // invalidated on `Consume()`, `CombineWorkerSinks()`, and `TakeChunks()`.
+  [[nodiscard]] const std::vector<std::vector<Value>>& rows() const;
+
+  // Parallel worker support: spawns an independent worker-local chunk sink
+  // sharing `exec_ctx_` and merges worker chunks in deterministic `worker_id`
+  // order via zero-spike `MemoryTracker::TransferBytesTo()`.
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
       std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
-  std::vector<std::vector<Value>> rows_;
+  void InvalidateCachedRows() const noexcept {
+    cached_rows_.clear();
+    cached_rows_built_ = false;
+  }
+
+  const ExecContext* exec_ctx_ = nullptr;
+  MemoryTracker tracker_;
+  std::vector<DataChunk> chunks_;
+  std::vector<LogicalType> column_types_;
+  uint64_t total_rows_ = 0;
+
+  // Exact tracked byte count of `chunks_.back()` so in-place coalescing applies
+  // exact signed `Reserve`/`Release` deltas with zero cumulative drift.
+  uint64_t last_chunk_tracked_bytes_ = 0;
+
+  // Lazily materialized row view for legacy `rows()` callers.
+  mutable std::vector<std::vector<Value>> cached_rows_;
+  mutable bool cached_rows_built_ = false;
 };
 
 }  // namespace rocksql

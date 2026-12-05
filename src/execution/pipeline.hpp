@@ -347,12 +347,20 @@ class PipelineExecutor {
   // Idempotently closes the root pipeline's streaming operators and source.
   void CloseStream() noexcept;
 
+  // Moves accumulated owned `DataChunk`s out of the root `QueryResultSink` in
+  // O(1) without `Value` boxing (releasing its execution-scoped tracker).
+  [[nodiscard]] std::vector<DataChunk> TakeResultChunks();
+
+  // Returns total accumulated result row count in the root `QueryResultSink`
+  // (0 for DML plans without `RETURNING` or after `TakeResultChunks()` /
+  // `TakeResultRows()`).
+  [[nodiscard]] uint64_t result_row_count() const noexcept;
+
   // Moves accumulated result rows out of the root `QueryResultSink`.
   [[nodiscard]] std::vector<std::vector<Value>> TakeResultRows();
 
   // Non-mutating view of result rows (empty for DML statements).
-  [[nodiscard]] const std::vector<std::vector<Value>>& result_rows()
-      const noexcept;
+  [[nodiscard]] const std::vector<std::vector<Value>>& result_rows() const;
 
   // Returns rows inserted/updated/deleted for DML plans, or 0 for SELECT.
   [[nodiscard]] uint64_t rows_affected() const noexcept;

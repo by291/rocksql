@@ -6,6 +6,9 @@
 //   - Task 1: Wait-free cooperative `MemoryManager` dynamic arbitration
 //             (`EffectiveWorkMemBytes`, non-zero floor guard, split spillable /
 //             non-spillable counters, `MemoryTracker::TransferBytesTo`).
+//   - Task 2: Chunk memory estimation (`EstimateChunkMemoryBytes`), owned
+//             coalescing (`AppendChunkRows`), memory-tracked chunk-backed
+//             `QueryResultSink`, and zero-spike `CombineWorkerSinks`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -13,10 +16,17 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "common/type.hpp"
+#include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/operator_base.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {
@@ -210,6 +220,208 @@ TEST(Phase55aTest, MemoryManagerCooperativeArbitrationFloorTransferAndStress) {
     EXPECT_EQ(mgr.SpillableBytes(), 0u);
     EXPECT_EQ(mgr.NonSpillableBytes(), 0u);
     EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Task 2: Chunk Memory Estimation, Coalescing, QueryResultSink & Zero-Spike
+//         CombineWorkerSinks
+// -----------------------------------------------------------------------------
+
+TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombine) {
+  const LogicalType kArrText = LogicalType::Array(LogicalType{TypeId::TEXT});
+  const LogicalType kStructType = LogicalType::Struct({
+      StructField{"a", LogicalType{TypeId::INT4}},
+      StructField{"b", LogicalType{TypeId::TEXT}},
+  });
+  const std::vector<LogicalType> kSchema = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+      LogicalType::Numeric(10, 2),
+      LogicalType{TypeId::TIMESTAMPTZ},
+      kArrText,
+      kStructType,
+  };
+
+  auto make_batch = [&](int32_t start_id, size_t count) {
+    DataChunk chunk;
+    chunk.Initialize(kSchema, count);
+    for (size_t i = 0; i < count; ++i) {
+      const int32_t id = start_id + static_cast<int32_t>(i);
+      chunk.data(0).SetInt4(i, id);
+
+      if (id % 5 == 0) {
+        chunk.data(1).SetNull(i);
+        chunk.data(2).SetNull(i);
+        chunk.data(3).SetNull(i);
+        chunk.data(4).SetNull(i);
+        chunk.data(5).SetNull(i);
+      } else {
+        chunk.data(1).SetText(i, "payload_" + std::to_string(id) + "_" +
+                                     std::string(64, 'x'));
+        chunk.data(2).SetNumeric(i, static_cast<Int128>(id) * 100 + 25);
+        chunk.data(3).SetTimestampTz(i, 1700000000000000LL + id * 1000LL);
+        chunk.data(4).SetArray(
+            i, {Value::MakeText("e0_" + std::to_string(id)),
+                Value::Null(TypeId::TEXT), Value::MakeText("e2")});
+        chunk.data(5).SetStruct(
+            i, {Value::MakeInt4(id * 2),
+                Value::MakeText("sf_" + std::to_string(id))});
+      }
+    }
+    chunk.SetCardinality(count);
+    return chunk;
+  };
+
+  // 1. 1-row OLTP point query: compact first chunk (does NOT pre-allocate 1024
+  //    slots), exact `EstimateChunkMemoryBytes` accounting, and lazy `rows()`
+  //    invalidation on subsequent `Consume()` / `TakeChunks()`.
+  {
+    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+
+    QueryResultSink sink(&ctx);
+    DataChunk single = make_batch(1, 1);
+    ASSERT_TRUE(sink.Consume(single).ok());
+
+    EXPECT_EQ(sink.total_rows(), 1u);
+    EXPECT_GT(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.NonSpillableBytes(), mgr.CurrentBytes());
+
+    // Materialize lazy `rows()` cache, then verify `Consume()` invalidates it.
+    ASSERT_EQ(sink.rows().size(), 1u);
+    EXPECT_EQ(sink.rows()[0][0].GetInt4(), 1);
+
+    // Feed 50 small batches (10 rows each = 500 more rows): chunk 0 stayed
+    // tight (cap == 1), chunk 1 allocates `kStandardVectorSize (1024)` and
+    // coalesces all 50 batches into ONE chunk!
+    for (int b = 0; b < 50; ++b) {
+      DataChunk batch = make_batch(2 + b * 10, 10);
+      ASSERT_TRUE(sink.Consume(batch).ok());
+    }
+    EXPECT_EQ(sink.total_rows(), 501u);
+
+    // Lazy `rows()` must reflect the newly consumed rows cleanly.
+    ASSERT_EQ(sink.rows().size(), 501u);
+    EXPECT_EQ(sink.rows()[500][0].GetInt4(), 501);
+
+    // `CurrentBytes()` must match exact sum of `EstimateChunkMemoryBytes` across
+    // all resident chunks, then drop immediately to 0 upon `TakeChunks()`.
+    const uint64_t bytes_before_take = mgr.CurrentBytes();
+    std::vector<DataChunk> taken = sink.TakeChunks();
+    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(sink.total_rows(), 0u);
+    EXPECT_TRUE(sink.rows().empty());
+
+    ASSERT_EQ(taken.size(), 2u);
+    EXPECT_EQ(taken[0].capacity(), 1u);
+    EXPECT_EQ(taken[0].size(), 1u);
+    EXPECT_EQ(taken[1].capacity(), kStandardVectorSize);
+    EXPECT_EQ(taken[1].size(), 500u);
+
+    uint64_t expected_bytes = 0;
+    for (const DataChunk& c : taken) {
+      expected_bytes += EstimateChunkMemoryBytes(c);
+    }
+    EXPECT_EQ(bytes_before_take, expected_bytes);
+
+    // Verify full data fidelity across all 501 rows & 6 types (including NULLs).
+    int32_t expected_id = 1;
+    for (const DataChunk& c : taken) {
+      for (size_t r = 0; r < c.size(); ++r) {
+        EXPECT_EQ(c.data(0).GetInt4(r), expected_id);
+        if (expected_id % 5 == 0) {
+          EXPECT_TRUE(c.data(1).IsNull(r));
+          EXPECT_TRUE(c.data(4).IsNull(r));
+          EXPECT_TRUE(c.data(5).IsNull(r));
+        } else {
+          EXPECT_EQ(c.data(1).GetText(r),
+                    "payload_" + std::to_string(expected_id) + "_" +
+                        std::string(64, 'x'));
+          EXPECT_EQ(c.data(2).GetNumeric(r),
+                    static_cast<Int128>(expected_id) * 100 + 25);
+          EXPECT_EQ(c.data(3).GetTimestampTz(r),
+                    1700000000000000LL + expected_id * 1000LL);
+          const Value arr_v = c.data(4).GetValue(r);
+          ASSERT_EQ(arr_v.GetArray().size(), 3u);
+          EXPECT_EQ(arr_v.GetArray()[0].GetText(),
+                    "e0_" + std::to_string(expected_id));
+          EXPECT_TRUE(arr_v.GetArray()[1].IsNull());
+          const Value struct_v = c.data(5).GetValue(r);
+          ASSERT_EQ(struct_v.GetStruct().size(), 2u);
+          EXPECT_EQ(struct_v.GetStruct()[0].GetInt4(), expected_id * 2);
+        }
+        ++expected_id;
+      }
+    }
+    EXPECT_EQ(expected_id, 502);
+  }
+
+  // 2. Zero-column chunks (e.g. pruned `SELECT 1` / `COUNT(*)` style batches).
+  {
+    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+
+    QueryResultSink sink(&ctx);
+    DataChunk empty_cols;
+    empty_cols.Initialize({}, 16);
+    empty_cols.SetCardinality(16);
+
+    ASSERT_TRUE(sink.Consume(empty_cols).ok());
+    ASSERT_TRUE(sink.Consume(empty_cols).ok());
+    EXPECT_EQ(sink.total_rows(), 32u);
+    EXPECT_GT(mgr.CurrentBytes(), 0u);
+
+    auto rows = sink.TakeRows();
+    EXPECT_EQ(rows.size(), 32u);
+    EXPECT_TRUE(rows[0].empty());
+    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  }
+
+  // 3. Parallel `CreateWorkerSink()` + `CombineWorkerSinks()` across 4 workers:
+  //    deterministic `worker_id` ordering AND ZERO `PeakBytes()` doubling!
+  {
+    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+
+    QueryResultSink coord_sink(&ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> worker_sinks;
+    worker_sinks.reserve(4);
+    for (int w = 0; w < 4; ++w) {
+      worker_sinks.push_back(coord_sink.CreateWorkerSink());
+    }
+
+    // Worker 1 is intentionally empty; workers 0, 2, 3 produce distinct ranges.
+    ASSERT_TRUE(worker_sinks[0]->Consume(make_batch(100, 300)).ok());
+    ASSERT_TRUE(worker_sinks[2]->Consume(make_batch(2000, 400)).ok());
+    ASSERT_TRUE(worker_sinks[3]->Consume(make_batch(3000, 500)).ok());
+
+    const uint64_t bytes_before_combine = mgr.CurrentBytes();
+    const uint64_t peak_before_combine = mgr.PeakBytes();
+    ASSERT_GT(bytes_before_combine, 0u);
+    ASSERT_EQ(peak_before_combine, bytes_before_combine);
+
+    ASSERT_TRUE(coord_sink.CombineWorkerSinks(&worker_sinks).ok());
+    ASSERT_TRUE(coord_sink.Finalize().ok());
+
+    // Zero-spike transfer: `PeakBytes()` and `CurrentBytes()` MUST NOT double!
+    EXPECT_EQ(mgr.CurrentBytes(), bytes_before_combine);
+    EXPECT_EQ(mgr.PeakBytes(), peak_before_combine);
+    EXPECT_EQ(coord_sink.total_rows(), 1200u);
+
+    // Deterministic `worker_id` ordering (`0 -> 2 -> 3`).
+    std::vector<DataChunk> combined = coord_sink.TakeChunks();
+    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    ASSERT_EQ(combined.size(), 3u);
+    EXPECT_EQ(combined[0].size(), 300u);
+    EXPECT_EQ(combined[0].data(0).GetInt4(0), 100);
+    EXPECT_EQ(combined[1].size(), 400u);
+    EXPECT_EQ(combined[1].data(0).GetInt4(0), 2000);
+    EXPECT_EQ(combined[2].size(), 500u);
+    EXPECT_EQ(combined[2].data(0).GetInt4(0), 3000);
   }
 }
 
