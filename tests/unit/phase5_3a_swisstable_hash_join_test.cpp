@@ -15,19 +15,24 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "execution/tuple_data_collection.hpp"
 
 namespace rocksql {
@@ -656,6 +661,459 @@ TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
         }
       }
     }
+  }
+}
+
+// =============================================================================
+// Task 3: Vectorized `HashJoin` Probe, Two-Stage Prefetch, Zero-Copy Projection
+//         & Zero-Pinning Invariants (All 8 Join Types)
+// =============================================================================
+
+TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
+  auto make_col = [](uint32_t idx, LogicalType t) -> std::unique_ptr<BoundExpr> {
+    return std::make_unique<BoundColumnRefExpr>(idx, t);
+  };
+
+  // Helper to run an in-memory `HashJoinBuildSink` + `HashJoinProbeOp` and
+  // verify both zero `MemoryManager` leaks and zero upstream `input` pinning
+  // after `output.Reset()`.
+  auto run_join = [&](JoinType jtype, bool build_outer, bool probe_outer,
+                      bool output_build_first, bool mark_uncorr,
+                      bool mark_null_aware, std::vector<bool> null_safe_keys,
+                      const DataChunk& build_chunk,
+                      const DataChunk& probe_chunk,
+                      std::vector<LogicalType> probe_schema,
+                      std::unique_ptr<BoundExpr> residual,
+                      std::unique_ptr<BoundExpr> mark_test,
+                      std::vector<std::vector<Value>>* out_rows,
+                      Status* out_status = nullptr) {
+    MemoryManager mgr(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = jtype;
+    state->build_outer = build_outer;
+    state->probe_outer = probe_outer;
+    state->output_build_first = output_build_first;
+    state->null_safe_keys = std::move(null_safe_keys);
+    state->mark_uncorrelated_equi = mark_uncorr;
+    state->mark_null_aware = mark_null_aware;
+    state->mark_test_expr = std::move(mark_test);
+    state->build_types = build_chunk.types();
+    state->probe_types = std::move(probe_schema);
+
+    if (jtype == JoinType::SEMI || jtype == JoinType::ANTI) {
+      state->output_types = state->probe_types;
+    } else if (jtype == JoinType::MARK) {
+      state->output_types = state->probe_types;
+      state->output_types.push_back(LogicalType{TypeId::BOOLEAN});
+    } else if (jtype == JoinType::SINGLE) {
+      state->output_types = state->probe_types;
+      state->output_types.insert(state->output_types.end(),
+                                 state->build_types.begin(),
+                                 state->build_types.end());
+    } else if (output_build_first) {
+      state->output_types = state->build_types;
+      state->output_types.insert(state->output_types.end(),
+                                 state->probe_types.begin(),
+                                 state->probe_types.end());
+    } else {
+      state->output_types = state->probe_types;
+      state->output_types.insert(state->output_types.end(),
+                                 state->build_types.begin(),
+                                 state->build_types.end());
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> bkeys;
+    bkeys.push_back(make_col(0, state->build_types[0]));
+    HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
+    if (build_chunk.size() > 0) {
+      auto cres = sink.Consume(build_chunk);
+      ASSERT_TRUE(cres.ok()) << cres.status().message();
+    }
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    std::vector<std::unique_ptr<BoundExpr>> pkeys;
+    pkeys.push_back(make_col(0, state->probe_types[0]));
+    HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
+                             &ctx);
+
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    out_rows->clear();
+
+    auto collect = [&]() {
+      for (size_t r = 0; r < out.size(); ++r) {
+        std::vector<Value> row;
+        row.reserve(out.column_count());
+        for (size_t c = 0; c < out.column_count(); ++c) {
+          row.push_back(out.data(c).GetValue(r));
+        }
+        out_rows->push_back(std::move(row));
+      }
+    };
+
+    // Execute probe (handling multi-round `HAVE_MORE_OUTPUT` fan-out).
+    while (true) {
+      auto pres = probe_op.Execute(probe_chunk, &out);
+      if (!pres.ok()) {
+        if (out_status != nullptr) {
+          *out_status = pres.status();
+        } else {
+          FAIL() << "Unexpected probe error: " << pres.status().message();
+        }
+        out.Reset();
+        probe_op.Close();
+        // Verify zero upstream buffer pinning even on error exit (C1).
+        for (size_t c = 0; c < probe_chunk.column_count(); ++c) {
+          EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
+              << "Upstream probe column " << c << " pinned after error";
+        }
+        EXPECT_EQ(mgr.CurrentBytes(), 0U);
+        return;
+      }
+
+      collect();
+      const OperatorResult op_res = pres.value();
+      out.Reset();
+
+      if (op_res != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+
+    // Strict zero-pinning invariant (C1): once `Execute` finishes an input
+    // chunk and downstream resets `out`, NO persistent probe operator state
+    // (`active_key_vecs_`, `cand_chunk`, `mark_test_vec`) may retain a shared
+    // reference to `probe_chunk`'s buffers.
+    for (size_t c = 0; c < probe_chunk.column_count(); ++c) {
+      EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
+          << "Upstream probe column " << c << " still pinned after Execute";
+    }
+
+    // Drain unmatched build rows (for LEFT/FULL joins).
+    while (true) {
+      auto dres = probe_op.Drain(&out);
+      ASSERT_TRUE(dres.ok()) << dres.status().message();
+      collect();
+      out.Reset();
+      if (dres.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+
+    probe_op.Close();
+    if (out_status != nullptr) {
+      *out_status = Status::Ok();
+    }
+    EXPECT_EQ(mgr.CurrentBytes(), 0U);
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. `INNER` / `LEFT` / `RIGHT` / `FULL` across both `output_build_first`
+  //    orientations, residual filter (`b_val < p_val`), `SQL_NULL` probe column
+  //    preservation, and `HAVE_MORE_OUTPUT` multi-round fan-out (> 1024 rows)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> btypes = {LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4}};
+    const std::vector<LogicalType> ptypes = {LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}};
+    // Build: key=1 (val=10, val=50), key=2 (val=20), key=NULL (val=99)
+    DataChunk build;
+    build.Initialize(btypes, 4);
+    build.data(0).SetInt4(0, 1);
+    build.data(1).SetInt4(0, 10);
+    build.data(0).SetInt4(1, 1);
+    build.data(1).SetInt4(1, 50);
+    build.data(0).SetInt4(2, 2);
+    build.data(1).SetInt4(2, 20);
+    build.data(0).SetNull(3);
+    build.data(1).SetInt4(3, 99);
+    build.SetCardinality(4);
+
+    // Probe: key=1 (val=30), key=3 (val=40), key=NULL (val=60)
+    // Make col 2 a `SQL_NULL` vector while declared schema is `TEXT` to verify
+    // `ProjectProbeColumns` never mutates `output->data(c).type()` to SQL_NULL.
+    const std::vector<LogicalType> probe_sql_null_types = {
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+        LogicalType{TypeId::SQL_NULL}};
+    DataChunk probe;
+    probe.Initialize(probe_sql_null_types, 3);
+    probe.data(0).SetInt4(0, 1);
+    probe.data(1).SetInt4(0, 30);
+    probe.data(2).SetNull(0);
+    probe.data(0).SetInt4(1, 3);
+    probe.data(1).SetInt4(1, 40);
+    probe.data(2).SetNull(1);
+    probe.data(0).SetNull(2);
+    probe.data(1).SetInt4(2, 60);
+    probe.data(2).SetNull(2);
+    probe.SetCardinality(3);
+
+    // FULL outer with `output_build_first = true` and residual `b_val < p_val`
+    // (col 1 < col 3 in `[b_key, b_val, p_key, p_val, p_txt]`).
+    auto res_expr = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        make_col(1, LogicalType{TypeId::INT4}),
+        make_col(3, LogicalType{TypeId::INT4}));
+
+    std::vector<std::vector<Value>> rows;
+    run_join(JoinType::FULL, /*build_outer=*/true, /*probe_outer=*/true,
+             /*output_build_first=*/true, /*mark_uncorr=*/false,
+             /*mark_null_aware=*/false, /*null_safe_keys=*/{}, build, probe,
+             ptypes, std::move(res_expr), nullptr, &rows);
+
+    // Expect:
+    //  - Matched: (1, 10, 1, 30, NULL::TEXT)
+    //  - Unmatched probe: (NULL, NULL, 3, 40, NULL::TEXT),
+    //                     (NULL, NULL, NULL, 60, NULL::TEXT)
+    //  - Unmatched build (drained): (1, 50, NULL, NULL, NULL::TEXT),
+    //                               (2, 20, NULL, NULL, NULL::TEXT),
+    //                               (NULL, 99, NULL, NULL, NULL::TEXT)
+    ASSERT_EQ(rows.size(), 6U);
+    for (const auto& r : rows) {
+      ASSERT_EQ(r.size(), 5U);
+      EXPECT_TRUE(r[4].IsNull());
+      EXPECT_EQ(r[4].Type().id, TypeId::TEXT);
+    }
+
+    // Also test `output_build_first = false` with `LEFT` (`probe_outer=true`,
+    // `build_outer=false`) + `null_safe_keys = {true}` so NULL == NULL matches!
+    DataChunk probe_typed;
+    probe_typed.Initialize(ptypes, 3);
+    probe_typed.data(0).SetInt4(0, 1);
+    probe_typed.data(1).SetInt4(0, 30);
+    probe_typed.data(2).SetText(0, "p0_wide_zero_copy_payload_string");
+    probe_typed.data(0).SetInt4(1, 3);
+    probe_typed.data(1).SetInt4(1, 40);
+    probe_typed.data(2).SetText(1, "p1_wide_zero_copy_payload_string");
+    probe_typed.data(0).SetNull(2);
+    probe_typed.data(1).SetInt4(2, 60);
+    probe_typed.data(2).SetText(2, "p2_null_safe_match");
+    probe_typed.SetCardinality(3);
+
+    run_join(JoinType::LEFT, /*build_outer=*/false, /*probe_outer=*/true,
+             /*output_build_first=*/false, /*mark_uncorr=*/false,
+             /*mark_null_aware=*/false, /*null_safe_keys=*/{true}, build,
+             probe_typed, ptypes, nullptr, nullptr, &rows);
+    // p0 matches 2 build rows (1,10) & (1,50); p1 unmatched (1 row);
+    // p2 (NULL) matches build row (NULL, 99) via null_safe_keys! Total = 4.
+    ASSERT_EQ(rows.size(), 4U);
+
+    // High duplicate fan-out (`HAVE_MORE_OUTPUT`): 300 build rows x 5 probe
+    // rows all with key=7 -> 1500 output rows spanning 2 rounds.
+    const std::vector<LogicalType> fan_btypes = {LogicalType{TypeId::INT4}};
+    DataChunk fan_build;
+    fan_build.Initialize(fan_btypes, 300);
+    for (size_t i = 0; i < 300; ++i) {
+      fan_build.data(0).SetInt4(i, 7);
+    }
+    fan_build.SetCardinality(300);
+
+    const std::vector<LogicalType> fan_ptypes = {LogicalType{TypeId::INT4},
+                                                 LogicalType{TypeId::TEXT}};
+    DataChunk fan_probe;
+    fan_probe.Initialize(fan_ptypes, 5);
+    for (size_t i = 0; i < 5; ++i) {
+      fan_probe.data(0).SetInt4(i, 7);
+      fan_probe.data(1).SetText(i, "fanout_probe_" + std::to_string(i));
+    }
+    fan_probe.SetCardinality(5);
+
+    run_join(JoinType::INNER, false, false, true, false, false, {}, fan_build,
+             fan_probe, fan_probe.types(), nullptr, nullptr, &rows);
+    EXPECT_EQ(rows.size(), 1500U);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. `SEMI` & `ANTI` (fast path + residual filter)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> btypes = {LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4}};
+    const std::vector<LogicalType> ptypes = {LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4}};
+    DataChunk build;
+    build.Initialize(btypes, 2);
+    build.data(0).SetInt4(0, 1);
+    build.data(1).SetInt4(0, 100);
+    build.data(0).SetInt4(1, 2);
+    build.data(1).SetInt4(1, 5);
+    build.SetCardinality(2);
+
+    DataChunk probe;
+    probe.Initialize(ptypes, 3);
+    probe.data(0).SetInt4(0, 1);
+    probe.data(1).SetInt4(0, 50);
+    probe.data(0).SetInt4(1, 2);
+    probe.data(1).SetInt4(1, 50);
+    probe.data(0).SetInt4(2, 3);
+    probe.data(1).SetInt4(2, 50);
+    probe.SetCardinality(3);
+
+    // Residual on `probe || build`: `p_val < b_val` (col 1 < col 3).
+    // Only key=1 (50 < 100) satisfies; key=2 (50 < 5) fails; key=3 misses.
+    std::vector<std::vector<Value>> rows;
+    auto semi_res = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        make_col(1, LogicalType{TypeId::INT4}),
+        make_col(3, LogicalType{TypeId::INT4}));
+    run_join(JoinType::SEMI, false, false, false, false, false, {}, build,
+             probe, ptypes, std::move(semi_res), nullptr, &rows);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0].GetInt4(), 1);
+
+    auto anti_res = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        make_col(1, LogicalType{TypeId::INT4}),
+        make_col(3, LogicalType{TypeId::INT4}));
+    run_join(JoinType::ANTI, false, false, false, false, false, {}, build,
+             probe, ptypes, std::move(anti_res), nullptr, &rows);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(rows[1][0].GetInt4(), 3);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. `MARK` 3VL (`mark_uncorrelated_equi` across non-NULL build, all-NULL
+  //    build, empty build, NULL probe keys + correlated `MARK`)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> types = {LogicalType{TypeId::INT4}};
+    DataChunk probe;
+    probe.Initialize(types, 3);
+    probe.data(0).SetInt4(0, 1);
+    probe.data(0).SetInt4(1, 2);
+    probe.data(0).SetNull(2);
+    probe.SetCardinality(3);
+
+    // Case A: Non-empty build `{1}` (NO NULLs in build):
+    //   probe 1 -> TRUE, probe 2 -> FALSE, probe NULL -> NULL!
+    DataChunk build_no_null;
+    build_no_null.Initialize(types, 1);
+    build_no_null.data(0).SetInt4(0, 1);
+    build_no_null.SetCardinality(1);
+
+    std::vector<std::vector<Value>> rows;
+    run_join(JoinType::MARK, false, false, false, /*mark_uncorr=*/true, false,
+             {}, build_no_null, probe, types, nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][1], Value::MakeBool(true));
+    EXPECT_EQ(rows[1][1], Value::MakeBool(false));
+    EXPECT_TRUE(rows[2][1].IsNull());
+
+    // Case B: Non-empty build `{NULL}` (all build rows NULL -> build_ht empty):
+    //   probe 1 -> NULL, probe 2 -> NULL, probe NULL -> NULL!
+    DataChunk build_only_null;
+    build_only_null.Initialize(types, 1);
+    build_only_null.data(0).SetNull(0);
+    build_only_null.SetCardinality(1);
+
+    run_join(JoinType::MARK, false, false, false, /*mark_uncorr=*/true, false,
+             {}, build_only_null, probe, types, nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_TRUE(rows[0][1].IsNull());
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[2][1].IsNull());
+
+    // Case C: Empty build `{}`:
+    //   probe 1 -> FALSE, probe 2 -> FALSE, probe NULL -> FALSE!
+    DataChunk build_empty;
+    build_empty.Initialize(types, 0);
+    build_empty.SetCardinality(0);
+
+    run_join(JoinType::MARK, false, false, false, /*mark_uncorr=*/true, false,
+             {}, build_empty, probe, types, nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][1], Value::MakeBool(false));
+    EXPECT_EQ(rows[1][1], Value::MakeBool(false));
+    EXPECT_EQ(rows[2][1], Value::MakeBool(false));
+
+    // Case D: Correlated `MARK` with `mark_null_aware = true` (`p.val = b.val`)
+    const std::vector<LogicalType> corr_types = {LogicalType{TypeId::INT4},
+                                                 LogicalType{TypeId::INT4}};
+    DataChunk corr_build;
+    corr_build.Initialize(corr_types, 3);
+    corr_build.data(0).SetInt4(0, 1);
+    corr_build.data(1).SetInt4(0, 10);
+    corr_build.data(0).SetInt4(1, 2);
+    corr_build.data(1).SetNull(1);
+    corr_build.data(0).SetInt4(2, 3);
+    corr_build.data(1).SetInt4(2, 99);
+    corr_build.SetCardinality(3);
+
+    DataChunk corr_probe;
+    corr_probe.Initialize(corr_types, 3);
+    corr_probe.data(0).SetInt4(0, 1);
+    corr_probe.data(1).SetInt4(0, 10);
+    corr_probe.data(0).SetInt4(1, 2);
+    corr_probe.data(1).SetInt4(1, 20);
+    corr_probe.data(0).SetInt4(2, 3);
+    corr_probe.data(1).SetInt4(2, 30);
+    corr_probe.SetCardinality(3);
+
+    auto mark_test = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        make_col(1, LogicalType{TypeId::INT4}),
+        make_col(3, LogicalType{TypeId::INT4}));
+    run_join(JoinType::MARK, false, false, false, /*mark_uncorr=*/false,
+             /*mark_null_aware=*/true, {}, corr_build, corr_probe,
+             corr_probe.types(), nullptr, std::move(mark_test), &rows);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][2], Value::MakeBool(true));
+    EXPECT_TRUE(rows[1][2].IsNull());
+    EXPECT_EQ(rows[2][2], Value::MakeBool(false));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. `SINGLE` (match + NULL-padded miss + `21000` cardinality violation)
+  // ---------------------------------------------------------------------------
+  {
+    const std::vector<LogicalType> types = {LogicalType{TypeId::INT4},
+                                            LogicalType{TypeId::TEXT}};
+    DataChunk build;
+    build.Initialize(types, 2);
+    build.data(0).SetInt4(0, 1);
+    build.data(1).SetText(0, "single_val");
+    build.data(0).SetInt4(1, 2);
+    build.data(1).SetText(1, "other");
+    build.SetCardinality(2);
+
+    const std::vector<LogicalType> single_ptypes = {LogicalType{TypeId::INT4}};
+    DataChunk probe;
+    probe.Initialize(single_ptypes, 2);
+    probe.data(0).SetInt4(0, 1);
+    probe.data(0).SetInt4(1, 99);
+    probe.SetCardinality(2);
+
+    std::vector<std::vector<Value>> rows;
+    run_join(JoinType::SINGLE, false, false, false, false, false, {}, build,
+             probe, probe.types(), nullptr, nullptr, &rows);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(rows[0][2].GetText(), "single_val");
+    EXPECT_EQ(rows[1][0].GetInt4(), 99);
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_TRUE(rows[1][2].IsNull());
+
+    // Duplicate build key -> `21000` cardinality violation.
+    DataChunk dup_build;
+    dup_build.Initialize(types, 2);
+    dup_build.data(0).SetInt4(0, 1);
+    dup_build.data(1).SetText(0, "a");
+    dup_build.data(0).SetInt4(1, 1);
+    dup_build.data(1).SetText(1, "b");
+    dup_build.SetCardinality(2);
+
+    Status err_st;
+    run_join(JoinType::SINGLE, false, false, false, false, false, {}, dup_build,
+             probe, probe.types(), nullptr, nullptr, &rows, &err_st);
+    EXPECT_FALSE(err_st.ok());
+    EXPECT_EQ(err_st.sql_state(), SqlState::CARDINALITY_VIOLATION);
   }
 }
 

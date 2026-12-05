@@ -74,12 +74,29 @@ struct HashJoinProbeLocalState {
   SelectionVector residual_sel;
   Vector mark_test_vec{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
 
+  // Phase 5.3a reusable vectorized probe, two-stage prefetch, and column-major
+  // gather scratch buffers (worker-local; zero shared mutation across parallel
+  // probe threads and zero per-chunk heap allocations after warmup).
+  std::vector<uint64_t> probe_hashes;
+  std::vector<uint8_t> probe_has_null_key;
+  std::vector<uint32_t> valid_probe_rows;
+  std::vector<uint32_t> stage1_probe_rows;
+  std::vector<uint64_t> stage1_head_ids;
+  std::vector<uint64_t> build_gather_ids;
+  std::vector<const uint8_t*> gather_row_ptrs;
+  SelectionVector probe_out_sel;
+  UnifiedVectorFormat key_fmt;
+  std::string jsonb_scratch;
+  std::vector<uint8_t> semi_mark_state;
+  std::vector<uint64_t> single_matched_build;
+
   void ResetCursor() noexcept {
     has_active_probe_input = false;
     probe_cursor = 0;
     chain_cursor = kNoNext;
     probe_heads.clear();
     probe_matched.clear();
+    probe_has_null_key.clear();
   }
 };
 
@@ -95,6 +112,9 @@ struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
   static constexpr uint32_t kMaxPartitionDepth = 4;
   static constexpr uint64_t kNoNext = UINT64_MAX;
+  static_assert(kNoNext == TupleDataCollection::kNullRowId,
+                "HashJoinState::kNoNext must equal TupleDataCollection::kNullRowId "
+                "so unmatched build sentinel vectors pass directly to GatherColumns");
 
   // Flat FIFO bucket list head/tail indices inside `build_tuples`.
   struct KeyBucket {
@@ -158,6 +178,14 @@ struct HashJoinState {
   // Prepares spilled `(build, probe)` partition pairs for streaming join
   // draining (idempotent; called by `HashJoinProbeOp::Drain()`).
   [[nodiscard]] Status PrepareSpilledPairs();
+
+  // Shared two-stage prefetching batch probe populating `local->probe_heads`
+  // (`head_id` or `kNoNext`) and `local->probe_has_null_key` (`0`/`1`) across
+  // rows `[0 .. input_count)` via `HashVectorTupleBatch`, SwissTable
+  // `PrefetchGroup` + `FindSingleHashCandidate`, and build-row prefetching.
+  void ProbeKeysBatch(std::span<const Vector> key_vecs, size_t input_count,
+                      uint64_t hash_seed,
+                      HashJoinProbeLocalState* local) const;
 
   // Shared vectorized probe core operating over `(key_vecs, probe_payload_vecs)`
   // against the currently resident `build_tuples` / `build_ht`. When
@@ -314,6 +342,13 @@ class HashJoinBuildSink final : public PhysicalSink {
   ExpressionExecutor build_key_exec_;
   std::vector<Vector> key_vecs_;
   std::vector<Vector> combined_cols_;
+
+  // Reusable batch-hashing and spill scratch buffers avoiding per-chunk heap
+  // allocations during `Consume()`.
+  std::vector<uint64_t> build_hashes_;
+  UnifiedVectorFormat build_key_fmt_;
+  std::string build_jsonb_scratch_;
+  std::string build_spill_buf_;
 };
 
 // Streaming hash-probe operator supporting ALL 8 join types (`INNER`, `LEFT`,
