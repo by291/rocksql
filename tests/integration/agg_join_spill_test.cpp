@@ -465,11 +465,19 @@ TEST_F(AggJoinSpillTest,
       "ORDER BY l.id ASC NULLS LAST, r.id ASC NULLS LAST");
   EXPECT_EQ(nlj_full.rows.size(), 35U);
 
+  // Phase 5.5b: ordered inequality `l.v < r.v` lowers to `RangeJoin`, while
+  // non-ordered `l.v <> r.v` continues to exercise compact `NestedLoopJoin`.
   const std::string nlj_plan = ExecExplainText(
       sess.get(),
-      "SELECT l.id, r.id FROM nlj_l l LEFT JOIN nlj_r r ON l.v < r.v");
+      "SELECT l.id, r.id FROM nlj_l l LEFT JOIN nlj_r r ON l.v <> r.v");
   EXPECT_NE(nlj_plan.find("NestedLoopJoin"), std::string::npos) << nlj_plan;
   EXPECT_NE(nlj_plan.find("memory="), std::string::npos) << nlj_plan;
+
+  const std::string rj_plan = ExecExplainText(
+      sess.get(),
+      "SELECT l.id, r.id FROM nlj_l l LEFT JOIN nlj_r r ON l.v < r.v");
+  EXPECT_NE(rj_plan.find("RangeJoin"), std::string::npos) << rj_plan;
+  EXPECT_NE(rj_plan.find("memory="), std::string::npos) << rj_plan;
   EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
 
   // Heavy build table forcing recursive `depth >= 1` Grace-Hash split + global

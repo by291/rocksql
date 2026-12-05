@@ -1008,6 +1008,7 @@ void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
     }
 
     // At least one side already overflowed exact mode.
+    const bool self_was_overflowed = exact_overflowed;
     std::vector<Value> saved_self = exact_values;
     exact_overflowed = true;
     ClearBitsetStorage();
@@ -1019,21 +1020,29 @@ void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
                    &tracker,
                    other.bloom.num_blocks() * sizeof(BlockedBloomFilter::Block));
         bloom.MergeFrom(other.bloom);
-      } else if (!saved_self.empty() && other.bloom.enabled()) {
+      } else if (!self_was_overflowed && !saved_self.empty() &&
+                 other.bloom.enabled()) {
         synthesize_single_bloom_from_exact(other.bloom.num_blocks(), saved_self,
                                            {});
         bloom.MergeFrom(other.bloom);
-      } else if (!saved_self.empty() && !other.exact_values.empty()) {
+      } else if (!self_was_overflowed && !saved_self.empty() &&
+                 !other.exact_overflowed && !other.exact_values.empty()) {
         synthesize_single_bloom_from_exact(0, saved_self, other.exact_values);
       }
     } else if (other.bloom.enabled()) {
       bloom.MergeFrom(other.bloom);
-    } else if (!other.exact_values.empty()) {
+    } else if (!other.exact_overflowed && !other.exact_values.empty()) {
       for (const Value& v : other.exact_values) {
         bloom.InsertHash(HashSingleValueCanonical(single_key_layout, key_type,
                                                   v, &jsonb_scratch));
       }
       bloom.CheckSaturation();
+    } else {
+      // `other` carries keys absent from both `other.bloom` and
+      // `other.exact_values` (e.g. Bloom disabled under global memory cap or
+      // saturation). Disable `bloom` so `other`'s keys are never falsely
+      // rejected; Min/Max bounds remain exact.
+      bloom.Reset();
     }
     return;
   }
@@ -1072,6 +1081,7 @@ void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
     return;
   }
 
+  const bool self_was_overflowed = exact_overflowed;
   std::vector<uint64_t> saved_hashes = exact_composite_hashes;
   exact_overflowed = true;
   ClearExactStorage();
@@ -1081,21 +1091,30 @@ void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
                  &tracker,
                  other.bloom.num_blocks() * sizeof(BlockedBloomFilter::Block));
       bloom.MergeFrom(other.bloom);
-    } else if (!saved_hashes.empty() && other.bloom.enabled()) {
+    } else if (!self_was_overflowed && !saved_hashes.empty() &&
+               other.bloom.enabled()) {
       synthesize_composite_bloom_from_exact(other.bloom.num_blocks(),
                                             saved_hashes, {});
       bloom.MergeFrom(other.bloom);
-    } else if (!saved_hashes.empty() && !other.exact_composite_hashes.empty()) {
+    } else if (!self_was_overflowed && !saved_hashes.empty() &&
+               !other.exact_overflowed &&
+               !other.exact_composite_hashes.empty()) {
       synthesize_composite_bloom_from_exact(0, saved_hashes,
                                             other.exact_composite_hashes);
     }
   } else if (other.bloom.enabled()) {
     bloom.MergeFrom(other.bloom);
-  } else if (!other.exact_composite_hashes.empty()) {
+  } else if (!other.exact_overflowed &&
+             !other.exact_composite_hashes.empty()) {
     for (uint64_t h : other.exact_composite_hashes) {
       bloom.InsertHash(h);
     }
     bloom.CheckSaturation();
+  } else {
+    // `other` carries composite keys absent from both `other.bloom` and
+    // `other.exact_composite_hashes`; disable `bloom` to prevent false
+    // negatives.
+    bloom.Reset();
   }
 }
 
