@@ -20,16 +20,23 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #include <string>
 #include <vector>
 
+#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/stream_agg_distinct_operators.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/function_registry.hpp"
@@ -550,6 +557,498 @@ TEST(Phase53bTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
     ASSERT_TRUE(fin_neg0.ok());
     ExpectValuesEqual(fin_neg0.value(), Value::MakeFloat8(-0.0),
                       /*check_float_sign=*/true);
+  }
+}
+
+TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
+  // 1. `AggStateArena` progressive block sizing (4 -> 8 -> 16 -> 32 -> 64 KiB
+  //    cap), >64 KiB oversized slot, mixed alignment, zero-slot safety, pointer
+  //    stability, and exact `MemoryTracker` zero-leak accounting.
+  {
+    MemoryManager mm(0);
+    MemoryTracker tracker(&mm, 1024 * 1024);
+    AggStateArena arena(&tracker);
+
+    EXPECT_EQ(arena.BlockCount(), 0u);
+    EXPECT_EQ(arena.ResidentBytes(), 0u);
+    EXPECT_EQ(arena.NextBlockGrowthBytes(/*slot_bytes=*/0, /*slot_align=*/16),
+              0u);
+
+    // Block 1: 4 KiB
+    EXPECT_EQ(arena.NextBlockGrowthBytes(64, 16),
+              AggStateArena::kInitialBlockBytes);
+    uint8_t* p0 = arena.Allocate(64, 16);
+    ASSERT_NE(p0, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(p0) % 16, 0u);
+    std::memset(p0, 0x5A, 64);
+    EXPECT_EQ(arena.BlockCount(), 1u);
+    EXPECT_EQ(arena.ResidentBytes(), 4096u);
+    EXPECT_EQ(mm.CurrentBytes(), 4096u);
+
+    // Fits inside Block 1 -> NextBlockGrowthBytes == 0.
+    EXPECT_EQ(arena.NextBlockGrowthBytes(64, 16), 0u);
+
+    // Higher alignment (64B > 16B) forces a fresh strictly 64B-aligned block
+    // (Block 2: 8 KiB) rather than under-aligning inside Block 1.
+    EXPECT_EQ(arena.NextBlockGrowthBytes(64, 64), 8192u);
+    uint8_t* p_align64 = arena.Allocate(64, 64);
+    ASSERT_NE(p_align64, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(p_align64) % 64, 0u);
+    EXPECT_EQ(arena.BlockCount(), 2u);
+    EXPECT_EQ(arena.ResidentBytes(), 4096u + 8192u);
+
+    // Lower alignment (32B <= 64B) fits inside the same 64B-aligned Block 2.
+    EXPECT_EQ(arena.NextBlockGrowthBytes(32, 32), 0u);
+    uint8_t* p_align32 = arena.Allocate(32, 32);
+    ASSERT_NE(p_align32, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(p_align32) % 32, 0u);
+    EXPECT_EQ(arena.BlockCount(), 2u);
+
+    // Exhaust Block 2 -> Block 3 (16 KiB) -> Block 4 (32 KiB) -> Block 5 (64
+    // KiB) -> Block 6 (capped at 64 KiB).
+    while (arena.BlockCount() < 3) {
+      ASSERT_NE(arena.Allocate(1024, 16), nullptr);
+    }
+    EXPECT_EQ(arena.ResidentBytes(), 4096u + 8192u + 16384u);
+
+    while (arena.BlockCount() < 4) {
+      ASSERT_NE(arena.Allocate(2048, 16), nullptr);
+    }
+    EXPECT_EQ(arena.ResidentBytes(), 4096u + 8192u + 16384u + 32768u);
+
+    while (arena.BlockCount() < 5) {
+      ASSERT_NE(arena.Allocate(4096, 16), nullptr);
+    }
+    const uint64_t after_block5 = 4096u + 8192u + 16384u + 32768u + 65536u;
+    EXPECT_EQ(arena.ResidentBytes(), after_block5);
+
+    while (arena.BlockCount() < 6) {
+      ASSERT_NE(arena.Allocate(8192, 16), nullptr);
+    }
+    EXPECT_EQ(arena.ResidentBytes(), after_block5 + 65536u);
+
+    // Oversized slot (> 64 KiB) allocates exact aligned size.
+    constexpr size_t kOversized = 100 * 1024;
+    EXPECT_EQ(arena.NextBlockGrowthBytes(kOversized, 64), kOversized);
+    uint8_t* p_big = arena.Allocate(kOversized, 64);
+    ASSERT_NE(p_big, nullptr);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(p_big) % 64, 0u);
+    EXPECT_EQ(arena.ResidentBytes(), after_block5 + 65536u + kOversized);
+
+    // Pointer stability: original `p0` contents untouched across 7 blocks.
+    for (size_t i = 0; i < 64; ++i) {
+      EXPECT_EQ(p0[i], 0x5A);
+    }
+
+    arena.Reset();
+    EXPECT_EQ(arena.BlockCount(), 0u);
+    EXPECT_EQ(arena.ResidentBytes(), 0u);
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+
+  const auto& reg = FunctionRegistry::Instance();
+  const AggregateFunction* count_fn = reg.LookupAggregate("count");
+  const AggregateFunction* sum_fn = reg.LookupAggregate("sum");
+  const AggregateFunction* avg_fn = reg.LookupAggregate("avg");
+  const AggregateFunction* min_fn = reg.LookupAggregate("min");
+  const AggregateFunction* max_fn = reg.LookupAggregate("max");
+  const AggregateFunction* bool_and_fn = reg.LookupAggregate("bool_and");
+  const AggregateFunction* bool_or_fn = reg.LookupAggregate("bool_or");
+  const AggregateFunction* str_agg_fn = reg.LookupAggregate("string_agg");
+  ASSERT_NE(count_fn, nullptr);
+  ASSERT_NE(sum_fn, nullptr);
+  ASSERT_NE(avg_fn, nullptr);
+  ASSERT_NE(min_fn, nullptr);
+  ASSERT_NE(max_fn, nullptr);
+  ASSERT_NE(bool_and_fn, nullptr);
+  ASSERT_NE(bool_or_fn, nullptr);
+  ASSERT_NE(str_agg_fn, nullptr);
+
+  const std::filesystem::path spill_root =
+      std::filesystem::temp_directory_path() / "rocksql_phase5_3b_task2_test";
+  std::error_code ec;
+  std::filesystem::remove_all(spill_root, ec);
+  std::filesystem::create_directories(spill_root, ec);
+  struct SpillDirGuard {
+    std::filesystem::path dir;
+    ~SpillDirGuard() noexcept {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(dir, rm_ec);
+    }
+  } spill_guard{spill_root};
+
+  // Helper: create a `DataChunk` with `(INT4 k, INT8 v, BOOLEAN flt, TEXT s)`.
+  const std::vector<LogicalType> kInputTypes = {
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+      LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::TEXT}};
+  auto make_input_chunk = [&](size_t start_row, size_t n, int32_t key_mod) {
+    DataChunk chunk;
+    chunk.Initialize(kInputTypes, n);
+    for (size_t i = 0; i < n; ++i) {
+      const size_t idx = start_row + i;
+      if (idx % 23 == 0) {
+        chunk.data(0).SetNull(i);
+      } else {
+        chunk.data(0).SetInt4(i, static_cast<int32_t>(idx % key_mod));
+      }
+      if (idx % 11 == 0) {
+        chunk.data(1).SetNull(i);
+      } else {
+        chunk.data(1).SetInt8(i, static_cast<int64_t>((idx % 97) - 40));
+      }
+      if (idx % 17 == 0) {
+        chunk.data(2).SetNull(i);
+      } else {
+        chunk.data(2).SetBool(i, (idx % 3) != 0);
+      }
+      chunk.data(3).SetText(i, "p_" + std::to_string(idx % 19));
+    }
+    chunk.SetCardinality(n);
+    return chunk;
+  };
+
+  // 2. Direct `HashAggSink` ungrouped global + zero-pinning check.
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+    ctx.work_mem_bytes = 256 * 1024;
+    ctx.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    state->output_types = {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
+                           LogicalType{TypeId::INT8}};
+
+    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    aggs.push_back(std::make_unique<BoundAggExpr>(
+        count_fn, LogicalType{TypeId::INT8},
+        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/true));
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          sum_fn, LogicalType{TypeId::INT8}, std::move(a)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
+      auto flt =
+          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN});
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          sum_fn, LogicalType{TypeId::INT8}, std::move(a), false, false,
+          std::move(flt)));
+    }
+
+    HashAggSink sink(state, std::move(gb), std::move(aggs), &ctx);
+    int64_t exp_cnt = 0;
+    int64_t exp_sum = 0;
+    int64_t exp_fsum = 0;
+
+    for (size_t b = 0; b < 3; ++b) {
+      DataChunk in = make_input_chunk(b * 1024, 1024, 17);
+      for (size_t r = 0; r < in.size(); ++r) {
+        ++exp_cnt;
+        if (!in.data(1).IsNull(r)) {
+          const int64_t v = in.data(1).GetInt8(r);
+          exp_sum += v;
+          if (!in.data(2).IsNull(r) && in.data(2).GetBool(r)) {
+            exp_fsum += v;
+          }
+        }
+      }
+      auto st = sink.Consume(in);
+      ASSERT_TRUE(st.ok()) << st.status().message();
+      for (size_t c = 0; c < in.column_count(); ++c) {
+        EXPECT_FALSE(in.data(c).HasSharedBuffer())
+            << "Ungrouped HashAggSink pinned upstream column " << c;
+      }
+    }
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    HashAggSource src(state, state->output_types);
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    auto sr = src.GetData(&out);
+    ASSERT_TRUE(sr.ok()) << sr.status().message();
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.data(0).GetInt8(0), exp_cnt);
+    EXPECT_EQ(out.data(1).GetInt8(0), exp_sum);
+    EXPECT_EQ(out.data(2).GetInt8(0), exp_fsum);
+    src.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+
+  // 3. Direct `HashAggSink` 0-aggregate `GROUP BY` under tight `work_mem`
+  //    (verifying `NextBlockGrowthBytes(0, ...)` and resident row tracking when
+  //    `state_buf == nullptr`).
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+    ctx.work_mem_bytes = 8 * 1024;  // Tight enough to force Partition-Freeze.
+    ctx.spill_dir = spill_root.string();
+
+    auto state = std::make_shared<HashAggState>(&ctx);
+    state->output_types = {LogicalType{TypeId::INT4}};
+
+    std::vector<std::unique_ptr<BoundExpr>> gb;
+    gb.push_back(
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+
+    HashAggSink sink(state, std::move(gb), std::move(aggs), &ctx);
+    std::vector<int32_t> expected_keys;
+    for (int32_t k = 0; k < 600; ++k) {
+      expected_keys.push_back(k);
+    }
+
+    DataChunk in;
+    const std::vector<LogicalType> kInt4Only = {LogicalType{TypeId::INT4}};
+    in.Initialize(kInt4Only, 1200);
+    for (size_t r = 0; r < 1200; ++r) {
+      in.data(0).SetInt4(r, static_cast<int32_t>(r % 600));
+    }
+    in.SetCardinality(1200);
+    ASSERT_TRUE(sink.Consume(in).ok());
+    EXPECT_FALSE(in.data(0).HasSharedBuffer());
+    ASSERT_TRUE(sink.Finalize().ok());
+
+    HashAggSource src(state, state->output_types);
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    std::vector<int32_t> got_keys;
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        got_keys.push_back(out.data(0).GetInt4(r));
+      }
+    }
+    std::sort(got_keys.begin(), got_keys.end());
+    EXPECT_EQ(got_keys, expected_keys);
+    src.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+
+  // 4. Parallel `HashAggSink::CombineWorkerSinks` Case 2b with mixed `SUM`
+  //    (`combine_batch != nullptr && dynamic_bytes == nullptr`) and
+  //    `STRING_AGG` (`dynamic_bytes != nullptr`) under tight `work_mem` so
+  //    Case 2b triggers mid-combine partial-agg spill and reconciles cleanly!
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+    ctx.work_mem_bytes = 24 * 1024;
+    ctx.spill_dir = spill_root.string();
+
+    auto global_state = std::make_shared<HashAggState>(&ctx);
+    global_state->output_types = {LogicalType{TypeId::INT4},
+                                  LogicalType{TypeId::INT8},
+                                  LogicalType{TypeId::TEXT}};
+
+    std::vector<std::unique_ptr<BoundExpr>> gb;
+    gb.push_back(
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          sum_fn, LogicalType{TypeId::INT8}, std::move(a)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(3u, LogicalType{TypeId::TEXT}));
+      a.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeText(",")));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          str_agg_fn, LogicalType{TypeId::TEXT}, std::move(a)));
+    }
+
+    HashAggSink global_sink(global_state, std::move(gb), std::move(aggs), &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers;
+    constexpr size_t kWorkers = 4;
+    std::map<int32_t, std::pair<int64_t, size_t>> expected;
+
+    for (size_t w = 0; w < kWorkers; ++w) {
+      auto ws = global_sink.CreateWorkerSink();
+      // Each worker gets 250 groups (small enough to stay in-RAM per worker,
+      // large enough across 4 workers with `STRING_AGG` payloads to spill
+      // during `CombineWorkerSinks` Case 2b!).
+      DataChunk chunk;
+      chunk.Initialize(kInputTypes, 300);
+      for (size_t r = 0; r < 300; ++r) {
+        const int32_t k = static_cast<int32_t>(w * 150 + (r % 200));
+        const int64_t v = static_cast<int64_t>(w * 10 + r);
+        const std::string s = "payload_" + std::to_string(w) + "_" +
+                              std::to_string(r) + std::string(40, 'x');
+        chunk.data(0).SetInt4(r, k);
+        chunk.data(1).SetInt8(r, v);
+        chunk.data(2).SetBool(r, true);
+        chunk.data(3).SetText(r, s);
+        expected[k].first += v;
+        expected[k].second += 1;
+      }
+      chunk.SetCardinality(300);
+      ASSERT_TRUE(ws->Consume(chunk).ok());
+      workers.push_back(std::move(ws));
+    }
+
+    ASSERT_TRUE(global_sink.CombineWorkerSinks(&workers).ok());
+    ASSERT_TRUE(global_sink.Finalize().ok());
+
+    HashAggSource src(global_state, global_state->output_types);
+    DataChunk out;
+    out.Initialize(global_state->output_types, kStandardVectorSize);
+    std::map<int32_t, std::pair<int64_t, size_t>> actual;
+    while (true) {
+      auto sr = src.GetData(&out);
+      ASSERT_TRUE(sr.ok()) << sr.status().message();
+      if (sr.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < out.size(); ++r) {
+        const int32_t k = out.data(0).GetInt4(r);
+        const int64_t sum_v = out.data(1).GetInt8(r);
+        const std::string_view str_v = out.data(2).GetText(r);
+        const size_t parts =
+            1 + static_cast<size_t>(std::count(str_v.begin(), str_v.end(), ','));
+        actual[k] = {sum_v, parts};
+      }
+    }
+    EXPECT_EQ(actual, expected);
+    src.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
+  }
+
+  // 5. Direct `PhysicalStreamAgg` contiguous run-batching + `FILTER` +
+  //    `DISTINCT` + zero-pinning + `MemoryManager::CurrentBytes() == 0`.
+  {
+    MemoryManager mm(0);
+    ExecContext ctx;
+    ctx.memory_manager = &mm;
+    ctx.work_mem_bytes = 256 * 1024;
+    ctx.spill_dir = spill_root.string();
+
+    std::vector<LogicalType> out_types = {
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::FLOAT8},
+        LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
+        LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::BOOLEAN},
+        LogicalType{TypeId::INT8}};
+
+    std::vector<std::unique_ptr<BoundExpr>> gb;
+    gb.push_back(
+        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+
+    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    aggs.push_back(std::make_unique<BoundAggExpr>(
+        count_fn, LogicalType{TypeId::INT8},
+        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/true));
+    auto make_col1_agg = [](const AggregateFunction* fn, LogicalType ret,
+                            bool dist = false, bool with_flt = false) {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
+      std::unique_ptr<BoundExpr> flt;
+      if (with_flt) {
+        flt = std::make_unique<BoundColumnRefExpr>(
+            2u, LogicalType{TypeId::BOOLEAN});
+      }
+      return std::make_unique<BoundAggExpr>(fn, ret, std::move(a), false, dist,
+                                            std::move(flt));
+    };
+    aggs.push_back(make_col1_agg(sum_fn, LogicalType{TypeId::INT8}, false,
+                                 /*with_flt=*/true));
+    aggs.push_back(make_col1_agg(avg_fn, LogicalType{TypeId::FLOAT8}));
+    aggs.push_back(make_col1_agg(min_fn, LogicalType{TypeId::INT8}));
+    aggs.push_back(make_col1_agg(max_fn, LogicalType{TypeId::INT8}));
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN}));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          bool_and_fn, LogicalType{TypeId::BOOLEAN}, std::move(a)));
+    }
+    {
+      std::vector<std::unique_ptr<BoundExpr>> a;
+      a.push_back(
+          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN}));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          bool_or_fn, LogicalType{TypeId::BOOLEAN}, std::move(a)));
+    }
+    aggs.push_back(make_col1_agg(count_fn, LogicalType{TypeId::INT8},
+                                 /*dist=*/true));
+
+    PhysicalStreamAgg stream_agg(std::move(gb), std::move(aggs), out_types,
+                                 &ctx);
+
+    // Feed sorted runs across two chunks:
+    //   key=0 (700 rows), key=1 (1 row), key=2 (500 rows), key=NULL (300 rows).
+    std::vector<std::optional<int32_t>> keys;
+    keys.insert(keys.end(), 700, 0);
+    keys.insert(keys.end(), 1, 1);
+    keys.insert(keys.end(), 500, 2);
+    keys.insert(keys.end(), 300, std::nullopt);
+
+    DataChunk out;
+    out.Initialize(out_types, kStandardVectorSize);
+    size_t emitted_groups = 0;
+
+    auto feed_range = [&](size_t start, size_t len) {
+      DataChunk in;
+      const std::vector<LogicalType> kStreamInTypes = {
+          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
+          LogicalType{TypeId::BOOLEAN}};
+      in.Initialize(kStreamInTypes, len);
+      for (size_t i = 0; i < len; ++i) {
+        const size_t idx = start + i;
+        if (keys[idx].has_value()) {
+          in.data(0).SetInt4(i, *keys[idx]);
+        } else {
+          in.data(0).SetNull(i);
+        }
+        in.data(1).SetInt8(i, static_cast<int64_t>(idx % 13));
+        in.data(2).SetBool(i, (idx % 2) == 0);
+      }
+      in.SetCardinality(len);
+      auto res = stream_agg.Execute(in, &out);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      for (size_t c = 0; c < in.column_count(); ++c) {
+        EXPECT_FALSE(in.data(c).HasSharedBuffer())
+            << "PhysicalStreamAgg pinned upstream column " << c;
+      }
+      emitted_groups += out.size();
+    };
+
+    feed_range(0, 900);
+    feed_range(900, 601);
+
+    auto dr = stream_agg.Drain(&out);
+    ASSERT_TRUE(dr.ok()) << dr.status().message();
+    EXPECT_EQ(dr.value(), OperatorResult::FINISHED);
+    emitted_groups += out.size();
+    EXPECT_EQ(emitted_groups, 4u);
+    // Last emitted group in Drain() is the NULL group (300 rows, values 0..12).
+    ASSERT_EQ(out.size(), 1u);
+    EXPECT_TRUE(out.data(0).IsNull(0));
+    EXPECT_EQ(out.data(1).GetInt8(0), 300);
+    EXPECT_EQ(out.data(4).GetInt8(0), 0);
+    EXPECT_EQ(out.data(5).GetInt8(0), 12);
+    EXPECT_EQ(out.data(6).GetBool(0), false);
+    EXPECT_EQ(out.data(7).GetBool(0), true);
+    EXPECT_EQ(out.data(8).GetInt8(0), 13);
+
+    stream_agg.Close();
+    EXPECT_EQ(mm.CurrentBytes(), 0u);
   }
 }
 

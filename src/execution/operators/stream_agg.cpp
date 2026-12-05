@@ -774,17 +774,24 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   std::string jsonb_scratch;
   std::string spill_buf;
   size_t out_rows = 0;
+  size_t next_cancel_check = kCancelCheckStride;
 
-  for (size_t r = 0; r < row_count; ++r) {
-    if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+  // Contiguous run-batching loop: detect maximal runs `[run_start, run_end)`
+  // sharing `active_key_buf_` and feed each run directly into single-target
+  // `AggregateFunction::update_batch` (falling back to scalar `update` for
+  // `DISTINCT` or aggregates without `update_batch`).
+  size_t run_start = 0;
+  while (run_start < row_count) {
+    if (run_start >= next_cancel_check && exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
         return st;
       }
+      next_cancel_check = run_start + kCancelCheckStride;
     }
 
     if (!has_active_group_) {
       if (num_gb > 0) {
-        group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, r,
+        group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, run_start,
                                                   &active_key_buf_);
       }
       if (Status st = InitActiveGroupState(); !st.ok()) {
@@ -794,7 +801,7 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       ++group_seq_;
     } else if (num_gb > 0 &&
                !group_key_layout_.EqualCompactRowRangeToVectors(
-                   active_key_buf_.Data(), 0, gb_vecs_, r)) {
+                   active_key_buf_.Data(), 0, gb_vecs_, run_start)) {
       // Group boundary detected: finalize & emit the completed active group,
       // reset the single reusable state buffer, and open the new group.
       if (Status st = FinalizeAndEmitActiveGroup(output, out_rows); !st.ok()) {
@@ -803,24 +810,77 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       ++out_rows;
 
       DestroyActiveGroupState();
-      group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, r, &active_key_buf_);
+      group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, run_start,
+                                                &active_key_buf_);
       if (Status st = InitActiveGroupState(); !st.ok()) {
         return st;
       }
       ++group_seq_;
     }
 
+    size_t run_end = row_count;
+    if (num_gb > 0) {
+      run_end = run_start + 1;
+      while (run_end < row_count &&
+             group_key_layout_.EqualCompactRowRangeToVectors(
+                 active_key_buf_.Data(), 0, gb_vecs_, run_end)) {
+        ++run_end;
+      }
+    }
+
     for (size_t j = 0; j < num_aggs; ++j) {
+      const AggregateExecSpec& spec = agg_specs_[j];
       const Vector* filter_ptr = agg_slots_[j].filter_vec.has_value()
                                      ? &(*agg_slots_[j].filter_vec)
                                      : nullptr;
-      if (Status st = UpdateActiveGroupAggregate(
-              j, agg_slots_[j].arg_vecs, agg_arg_ptrs[j], filter_ptr, r,
-              &jsonb_scratch, &spill_buf);
-          !st.ok()) {
-        return st;
+
+      if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+        uint8_t* slot =
+            (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
+        const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                                    ? spec.func->dynamic_bytes(spec, slot)
+                                    : 0;
+        Status st = Status::Ok();
+        if (filter_ptr == nullptr && run_start == 0 && run_end == row_count) {
+          st = spec.func->update_batch(spec, agg_arg_ptrs[j], row_count,
+                                       /*row_indices=*/nullptr, row_count,
+                                       /*group_states=*/nullptr, state_buf_,
+                                       spec.state_offset);
+        } else {
+          run_row_indices_.clear();
+          run_row_indices_.reserve(run_end - run_start);
+          for (size_t r = run_start; r < run_end; ++r) {
+            if (RowPassesAggFilter(filter_ptr, r)) {
+              run_row_indices_.push_back(static_cast<uint32_t>(r));
+            }
+          }
+          if (!run_row_indices_.empty()) {
+            st = spec.func->update_batch(
+                spec, agg_arg_ptrs[j], row_count, run_row_indices_.data(),
+                run_row_indices_.size(), /*group_states=*/nullptr, state_buf_,
+                spec.state_offset);
+          }
+        }
+        if (spec.func->dynamic_bytes != nullptr) {
+          const uint64_t after = spec.func->dynamic_bytes(spec, slot);
+          AdjustTrackedAggDynamicBytes(before, after);
+        }
+        if (!st.ok()) {
+          return st;
+        }
+      } else {
+        for (size_t r = run_start; r < run_end; ++r) {
+          if (Status st = UpdateActiveGroupAggregate(
+                  j, agg_slots_[j].arg_vecs, agg_arg_ptrs[j], filter_ptr, r,
+                  &jsonb_scratch, &spill_buf);
+              !st.ok()) {
+            return st;
+          }
+        }
       }
     }
+
+    run_start = run_end;
   }
 
   output->SetCardinality(out_rows);

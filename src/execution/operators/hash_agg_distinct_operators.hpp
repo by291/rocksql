@@ -140,13 +140,79 @@ class DistinctSource final : public PhysicalSource {
   uint64_t cursor_ = 0;
 };
 
-// Per-group over-aligned aggregate state buffer slot (`state_buf +
+// Pointer-stable, strictly over-aligned bump-allocator for packed per-group
+// aggregate state buffers in `HashAggState`, replacing per-group
+// `::operator new` / `::operator delete` calls.
+//
+// Block Sizing:
+//   Starts at `kInitialBlockBytes` (4 KiB) and doubles per block up to
+//   `kMaxBlockBytes` (64 KiB) — or `AlignUp(slot_bytes, block_align)` when a
+//   single group exceeds `kMaxBlockBytes` — so low-cardinality queries and
+//   tight `work_mem = 64KB` spill tests never waste 64 KiB on group 1 while
+//   high-cardinality aggregations pack thousands of groups into contiguous
+//   64 KiB blocks with zero heap fragmentation.
+//
+// Alignment & Lifetime Invariants:
+//   - Every allocated block uses `block_align = max(slot_align, max_align_t)`.
+//   - If a subsequent `Allocate()` requests a strictly larger `block_align`
+//     than the current tail block, a fresh block with the higher alignment is
+//     allocated so returned pointers always satisfy `slot_align`.
+//   - Pointers returned by `Allocate()` never relocate until `Reset()`.
+//   - Caller MUST invoke every non-trivial aggregate `destroy` hook strictly
+//     BEFORE calling `Reset()`.
+class AggStateArena {
+ public:
+  static constexpr size_t kInitialBlockBytes = 4 * 1024;
+  static constexpr size_t kMaxBlockBytes = 64 * 1024;
+
+  explicit AggStateArena(MemoryTracker* tracker = nullptr) noexcept;
+  ~AggStateArena() noexcept;
+
+  AggStateArena(const AggStateArena&) = delete;
+  AggStateArena& operator=(const AggStateArena&) = delete;
+
+  // Allocates a strictly `slot_align`-aligned slot of `slot_bytes` bytes
+  // (returns `nullptr` when `slot_bytes == 0`; precondition when
+  // `slot_bytes > 0`: `slot_align` is a non-zero power of two).
+  [[nodiscard]] uint8_t* Allocate(size_t slot_bytes, size_t slot_align);
+
+  // Returns the exact number of bytes the next `Allocate(slot_bytes,
+  // slot_align)` call would reserve from `MemoryTracker` (`0` when
+  // `slot_bytes == 0` or when the active tail block already has sufficient
+  // aligned capacity).
+  [[nodiscard]] uint64_t NextBlockGrowthBytes(size_t slot_bytes,
+                                              size_t slot_align) const noexcept;
+
+  // Frees all arena blocks and releases exact `tracked_bytes_` from `tracker_`.
+  void Reset() noexcept;
+
+  [[nodiscard]] uint64_t ResidentBytes() const noexcept {
+    return tracked_bytes_;
+  }
+  [[nodiscard]] size_t BlockCount() const noexcept { return blocks_.size(); }
+
+ private:
+  struct Block {
+    uint8_t* data = nullptr;
+    size_t capacity = 0;
+    size_t used = 0;
+    size_t align = alignof(std::max_align_t);
+  };
+
+  [[nodiscard]] size_t ComputeNextBlockSize(size_t slot_bytes,
+                                            size_t block_align) const noexcept;
+
+  MemoryTracker* tracker_ = nullptr;
+  std::vector<Block> blocks_;
+  uint64_t tracked_bytes_ = 0;
+};
+
+// Per-group pointer into `HashAggState::state_arena` (`state_buf +
 // agg_specs[j].state_offset`). Group key values live compactly inside
 // `HashAggState::group_keys` (`TupleDataCollection`), eliminating per-group
-// `std::vector<Value>` allocations.
+// `std::vector<Value>` and per-group heap allocations.
 struct HashAggGroupState {
   uint8_t* state_buf = nullptr;
-  size_t state_align = alignof(std::max_align_t);
   size_t initialized_count = 0;
 
   HashAggGroupState() = default;
@@ -155,7 +221,6 @@ struct HashAggGroupState {
 
   HashAggGroupState(HashAggGroupState&& other) noexcept
       : state_buf(other.state_buf),
-        state_align(other.state_align),
         initialized_count(other.initialized_count) {
     other.state_buf = nullptr;
     other.initialized_count = 0;
@@ -163,17 +228,18 @@ struct HashAggGroupState {
 
   // Move assignment is deliberately deleted: overwriting an already-populated
   // `state_buf` without access to `HashAggState::agg_specs` would skip
-  // non-trivial aggregate `destroy` hooks and leak the over-aligned buffer.
+  // non-trivial aggregate `destroy` hooks.
   HashAggGroupState& operator=(HashAggGroupState&&) = delete;
 };
+static_assert(sizeof(HashAggGroupState) == 16);
 
 // Shared compact-row & Partition-Freeze spilled aggregation state passed from
 // `HashAggSink` (child pipeline) to `HashAggSource` (parent pipeline).
 //
 // Member Destruction Order Invariant:
-//   `tracker` is declared FIRST so `group_keys`, `group_ht`, `active_results`,
-//   and `DestroyActiveGroups()` release all tracked bytes before `tracker`
-//   destructs.
+//   `tracker` is declared FIRST so `state_arena`, `group_keys`, `group_ht`,
+//   `active_results`, and `DestroyActiveGroups()` release all tracked bytes
+//   strictly before `tracker` destructs.
 struct HashAggState {
   static constexpr size_t kNumPartitions = 16;
   static constexpr uint32_t kMaxPartitionDepth = 4;
@@ -286,9 +352,9 @@ struct HashAggState {
 
   std::unique_ptr<TupleDataCollection> group_keys;
   LinearProbingHashTable group_ht;
+  AggStateArena state_arena;
   std::vector<HashAggGroupState> groups;
   std::vector<std::unique_ptr<DistinctAggTracker>> distinct_trackers;
-  uint64_t tracked_group_state_bytes = 0;
   uint64_t tracked_group_vec_bytes = 0;
   uint64_t tracked_agg_dynamic_bytes = 0;
 
@@ -353,6 +419,21 @@ class HashAggSink final : public PhysicalSink {
   std::vector<Vector> gb_vecs_;
   std::vector<AggExprSlots> agg_slots_;
   SelectionVector filter_sel_;
+
+  // Reusable batch scratch buffers (zero heap allocation after warmup; never
+  // retain shared upstream `VectorBuffer` references across `Consume()` calls).
+  std::vector<uint64_t> batch_hashes_;
+  std::vector<uint32_t> batch_active_rows_;
+  std::vector<size_t> batch_group_ids_;
+  std::vector<uint8_t*> batch_active_states_;
+  std::vector<uint32_t> batch_filtered_rows_;
+  std::vector<uint8_t*> batch_filtered_states_;
+  UnifiedVectorFormat key_fmt_;
+  std::string jsonb_scratch_;
+  std::string spill_buf_;
+  std::string key_buf_;
+  std::string agg_buf_;
+  std::string rec_buf_;
 };
 
 // Streaming source emitting finalized `[group_by..., aggregates...]` tuples from

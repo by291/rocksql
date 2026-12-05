@@ -63,23 +63,32 @@ constexpr size_t AlignUp(size_t offset, size_t align) noexcept {
   return SpillPartitionOfHash(hash, HashAggState::kNumPartitions);
 }
 
-// Allocates a group's over-aligned aggregate state buffer, placement-
-// initializes every aggregate slot via `spec.func->init`, and accounts for
-// exact allocated bytes inside `state->tracker`.
+// Returns true iff any registered aggregate reports variable-sized dynamic heap
+// bytes (e.g. `STRING_AGG`, `ARRAY_AGG`), requiring per-row hot-group spill
+// checks rather than chunk-deferred column-major `update_batch`.
+[[nodiscard]] bool HasDynamicBytesAgg(
+    const std::vector<AggregateExecSpec>& specs) noexcept {
+  for (const AggregateExecSpec& spec : specs) {
+    if (spec.func != nullptr && spec.func->dynamic_bytes != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Allocates a group's over-aligned aggregate state slot from
+// `state->state_arena` and placement-initializes every aggregate slot via
+// `spec.func->init`.
 Status InitGroupAggBuffer(HashAggState* state, HashAggGroupState* group) {
   group->state_buf = nullptr;
-  group->state_align = state->group_state_align;
   group->initialized_count = 0;
 
   if (state->agg_specs.empty() || state->group_state_bytes == 0) {
     return Status::Ok();
   }
 
-  group->state_buf = static_cast<uint8_t*>(::operator new(
-      state->group_state_bytes, std::align_val_t{state->group_state_align}));
-  state->tracked_group_state_bytes +=
-      static_cast<uint64_t>(state->group_state_bytes);
-  state->tracker.Reserve(static_cast<uint64_t>(state->group_state_bytes));
+  group->state_buf = state->state_arena.Allocate(state->group_state_bytes,
+                                                 state->group_state_align);
 
   for (size_t j = 0; j < state->agg_specs.size(); ++j) {
     const AggregateExecSpec& spec = state->agg_specs[j];
@@ -901,6 +910,101 @@ Status SpillResidentGroupsToPartialPartitions(HashAggState* src,
 }  // namespace
 
 // =============================================================================
+// AggStateArena
+// =============================================================================
+
+AggStateArena::AggStateArena(MemoryTracker* tracker) noexcept
+    : tracker_(tracker) {}
+
+AggStateArena::~AggStateArena() noexcept { Reset(); }
+
+size_t AggStateArena::ComputeNextBlockSize(size_t slot_bytes,
+                                           size_t block_align) const noexcept {
+  size_t base = kInitialBlockBytes;
+  if (!blocks_.empty()) {
+    const size_t prev_cap = blocks_.back().capacity;
+    base = (prev_cap >= kMaxBlockBytes)
+               ? kMaxBlockBytes
+               : std::min<size_t>(prev_cap * 2, kMaxBlockBytes);
+  }
+  const size_t min_needed = AlignUp(slot_bytes, block_align);
+  return std::max<size_t>(base, min_needed);
+}
+
+uint64_t AggStateArena::NextBlockGrowthBytes(size_t slot_bytes,
+                                             size_t slot_align) const noexcept {
+  // Zero-aggregate `GROUP BY` queries never allocate aggregate state slots and
+  // must report 0 growth bytes so tight `work_mem` queries never freeze early.
+  if (slot_bytes == 0) {
+    return 0;
+  }
+
+  const size_t safe_align =
+      (slot_align == 0) ? alignof(std::max_align_t) : slot_align;
+  const size_t block_align = std::max(safe_align, alignof(std::max_align_t));
+
+  if (!blocks_.empty()) {
+    const Block& tail = blocks_.back();
+    const size_t aligned_used = AlignUp(tail.used, safe_align);
+    if (tail.align >= block_align && aligned_used <= tail.capacity &&
+        slot_bytes <= tail.capacity - aligned_used) {
+      return 0;
+    }
+  }
+
+  return static_cast<uint64_t>(ComputeNextBlockSize(slot_bytes, block_align));
+}
+
+uint8_t* AggStateArena::Allocate(size_t slot_bytes, size_t slot_align) {
+  if (slot_bytes == 0) {
+    return nullptr;
+  }
+
+  const size_t safe_align =
+      (slot_align == 0) ? alignof(std::max_align_t) : slot_align;
+  const size_t block_align = std::max(safe_align, alignof(std::max_align_t));
+
+  if (!blocks_.empty()) {
+    Block& tail = blocks_.back();
+    const size_t aligned_used = AlignUp(tail.used, safe_align);
+    if (tail.align >= block_align && aligned_used <= tail.capacity &&
+        slot_bytes <= tail.capacity - aligned_used) {
+      uint8_t* ptr = tail.data + aligned_used;
+      tail.used = aligned_used + slot_bytes;
+      return ptr;
+    }
+  }
+
+  const size_t cap = ComputeNextBlockSize(slot_bytes, block_align);
+  auto* mem =
+      static_cast<uint8_t*>(::operator new(cap, std::align_val_t{block_align}));
+  blocks_.push_back(Block{mem, cap, slot_bytes, block_align});
+
+  const uint64_t cap_u64 = static_cast<uint64_t>(cap);
+  tracked_bytes_ += cap_u64;
+  if (tracker_ != nullptr) {
+    tracker_->Reserve(cap_u64);
+  }
+  return mem;
+}
+
+void AggStateArena::Reset() noexcept {
+  for (Block& b : blocks_) {
+    if (b.data != nullptr) {
+      ::operator delete(b.data, std::align_val_t{b.align});
+    }
+  }
+  blocks_.clear();
+
+  if (tracked_bytes_ > 0) {
+    if (tracker_ != nullptr) {
+      tracker_->Release(tracked_bytes_);
+    }
+    tracked_bytes_ = 0;
+  }
+}
+
+// =============================================================================
 // HashAggState
 // =============================================================================
 
@@ -913,7 +1017,8 @@ HashAggState::HashAggState(const ExecContext* ctx,
       plan_node(node),
       exec_ctx(ctx),
       spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
-      group_ht(&tracker) {}
+      group_ht(&tracker),
+      state_arena(&tracker) {}
 
 HashAggState::~HashAggState() noexcept { Cleanup(); }
 
@@ -943,6 +1048,9 @@ void HashAggState::AdjustTrackedAggDynamicBytes(uint64_t before,
 }
 
 void HashAggState::DestroyActiveGroups() noexcept {
+  // Destroy every initialized aggregate state strictly BEFORE resetting
+  // `state_arena` so non-trivial destructors (`std::string`, `std::vector`,
+  // `std::optional<Value>`) run while arena memory is still valid.
   for (HashAggGroupState& grp : groups) {
     if (grp.state_buf == nullptr) {
       continue;
@@ -956,10 +1064,11 @@ void HashAggState::DestroyActiveGroups() noexcept {
       }
     }
 
-    ::operator delete(grp.state_buf, std::align_val_t{grp.state_align});
     grp.state_buf = nullptr;
     grp.initialized_count = 0;
   }
+
+  state_arena.Reset();
 
   std::vector<HashAggGroupState>{}.swap(groups);
   SyncGroupVecTrackedBytes();
@@ -967,11 +1076,6 @@ void HashAggState::DestroyActiveGroups() noexcept {
   if (tracked_agg_dynamic_bytes > 0) {
     tracker.Release(tracked_agg_dynamic_bytes);
     tracked_agg_dynamic_bytes = 0;
-  }
-
-  if (tracked_group_state_bytes > 0) {
-    tracker.Release(tracked_group_state_bytes);
-    tracked_group_state_bytes = 0;
   }
 
   group_ht.Reset();
@@ -1415,12 +1519,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     state_->spilled = true;
   };
 
-  std::string jsonb_scratch;
-  std::string spill_buf;
-  std::string key_buf;
-  std::string agg_buf;
-  std::string rec_buf;
   const bool has_distinct_agg = HasDistinctAgg();
+  const bool has_dynamic_agg = HasDynamicBytesAgg(state_->agg_specs);
 
   // 3. Ungrouped global aggregate fast path (`GROUP BY` absent and no explicit
   //    grouping sets): single group; any `agg(DISTINCT ...)` spills
@@ -1438,11 +1538,61 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     }
 
+    if (!has_distinct_agg && !has_dynamic_agg) {
+      uint8_t* single_state = state_->groups[0].state_buf;
+      for (size_t j = 0; j < agg_count; ++j) {
+        const AggregateExecSpec& spec = state_->agg_specs[j];
+        if (spec.func->update_batch != nullptr) {
+          if (agg_filter_ptrs[j] == nullptr) {
+            if (Status st = spec.func->update_batch(
+                    spec, agg_arg_ptrs[j], row_count, /*row_indices=*/nullptr,
+                    row_count, /*group_states=*/nullptr, single_state,
+                    spec.state_offset);
+                !st.ok()) {
+              state_->Cleanup();
+              return st;
+            }
+          } else {
+            batch_filtered_rows_.clear();
+            batch_filtered_rows_.reserve(row_count);
+            for (size_t r = 0; r < row_count; ++r) {
+              if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
+                batch_filtered_rows_.push_back(static_cast<uint32_t>(r));
+              }
+            }
+            if (!batch_filtered_rows_.empty()) {
+              if (Status st = spec.func->update_batch(
+                      spec, agg_arg_ptrs[j], row_count,
+                      batch_filtered_rows_.data(), batch_filtered_rows_.size(),
+                      /*group_states=*/nullptr, single_state,
+                      spec.state_offset);
+                  !st.ok()) {
+                state_->Cleanup();
+                return st;
+              }
+            }
+          }
+        } else {
+          for (size_t r = 0; r < row_count; ++r) {
+            if (Status st = UpdateGroupAggregate(
+                    state_.get(), j, 0, agg_arg_ptrs[j], agg_filter_ptrs[j],
+                    &agg_slots_[j].distinct_vecs, r, &jsonb_scratch_,
+                    &spill_buf_);
+                !st.ok()) {
+              state_->Cleanup();
+              return st;
+            }
+          }
+        }
+      }
+      return SinkResult::NEED_MORE_INPUT;
+    }
+
     for (size_t r = 0; r < row_count; ++r) {
       for (size_t j = 0; j < agg_count; ++j) {
         if (Status st = UpdateGroupAggregate(
                 state_.get(), j, 0, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch, &spill_buf);
+                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch_, &spill_buf_);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -1453,7 +1603,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           state_->tracked_agg_dynamic_bytes > 0 &&
           state_->tracker.ShouldSpill()) {
         if (Status st = SpillUngroupedGlobalToPartial(
-                state_.get(), state_.get(), &agg_buf, &rec_buf);
+                state_.get(), state_.get(), &agg_buf_, &rec_buf_);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -1475,10 +1625,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   }
 
   // 4. Grouped aggregation using compact `TupleDataCollection` +
-  //    `LinearProbingHashTable` with Partition-Freeze spilling.
-  //    Shared lambda processes one `(key_vecs)` view across all rows of `chunk`
-  //    so standard `GROUP BY` runs once and `GROUPING SETS / ROLLUP / CUBE`
-  //    loops over `set_id = 0..K-1` reusing the already-evaluated vectors.
+  //    `LinearProbingHashTable` + `AggStateArena` with Partition-Freeze
+  //    spilling. Shared lambda processes one `(key_vecs)` view across all rows
+  //    of `chunk` so standard `GROUP BY` runs once and `GROUPING SETS / ROLLUP
+  //    / CUBE` loops over `set_id = 0..K-1` reusing already-evaluated vectors.
   const RowLayout& group_layout = state_->group_layout;
   const uint64_t seed0 = HashSeedForDepth(0);
 
@@ -1504,9 +1654,138 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       }
     };
 
+    // Stage 1: Vectorized column-major batch hashing for the entire chunk.
+    batch_hashes_.resize(row_count);
+    group_layout.HashVectorTupleBatch(key_vecs, row_count, seed0,
+                                      batch_hashes_.data(), &jsonb_scratch_,
+                                      &key_fmt_);
+
+    constexpr size_t kPrefetchDist = 16;
+
+    // Stage 2 (Dynamic-bytes aggregates path): retain per-row hot-group
+    // partial flush guards because `DestroyActiveGroups()` can reclaim RAM
+    // mid-chunk while still benefitting from batch hashing, prefetching, and
+    // arena state slots.
+    if (has_dynamic_agg) {
+      for (size_t r = 0; r < row_count; ++r) {
+        if (r + kPrefetchDist < row_count) {
+          state_->group_ht.PrefetchGroup(batch_hashes_[r + kPrefetchDist]);
+        }
+        const uint64_t h = batch_hashes_[r];
+
+        const uint64_t* found =
+            state_->group_ht.Find(h, [&](uint64_t existing_gid) {
+              return group_layout.EqualCompactRowRangeToVectors(
+                  state_->group_keys->RowPtr(existing_gid), 0, key_vecs, r);
+            });
+
+        size_t group_idx = 0;
+        if (found != nullptr) {
+          group_idx = static_cast<size_t>(*found);
+        } else {
+          const uint64_t group_vec_growth =
+              (state_->groups.size() == state_->groups.capacity())
+                  ? std::max<uint64_t>(state_->groups.capacity(), 1) *
+                        sizeof(HashAggGroupState)
+                  : 0;
+          const uint64_t arena_growth = state_->state_arena.NextBlockGrowthBytes(
+              state_->group_state_bytes, state_->group_state_align);
+          const bool raw_frozen =
+              state_->spilled && !state_->sink_partitions.empty();
+          if (!raw_frozen && !state_->spill_dir.empty() &&
+              state_->group_keys->RowCount() > 0 &&
+              state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
+                                          arena_growth + group_vec_growth)) {
+            init_sink_partitions();
+          }
+
+          if (state_->spilled && !state_->sink_partitions.empty()) {
+            ensure_local_spill();
+            if (Status st = state_->spill_layout.SerializeVectorTuple(
+                    local_spill_cols, r, &spill_buf_);
+                !st.ok()) {
+              return st;
+            }
+            const size_t part_idx = PartitionOfHash(h);
+            if (Status st =
+                    state_->sink_partitions[part_idx].AppendRecord(spill_buf_);
+                !st.ok()) {
+              return st;
+            }
+            continue;
+          }
+
+          const uint64_t new_gid =
+              state_->group_keys->AppendRowFromVectors(key_vecs, r);
+          group_idx = static_cast<size_t>(new_gid);
+          state_->groups.emplace_back();
+          state_->SyncGroupVecTrackedBytes();
+          if (Status init_st =
+                  InitGroupAggBuffer(state_.get(), &state_->groups[group_idx]);
+              !init_st.ok()) {
+            return init_st;
+          }
+          (void)state_->group_ht.InsertUnique(h, new_gid);
+
+          if (!state_->spill_dir.empty() && state_->sink_partitions.empty() &&
+              state_->tracker.ShouldSpill()) {
+            init_sink_partitions();
+          }
+        }
+
+        for (size_t j = 0; j < agg_count; ++j) {
+          if (Status st = UpdateGroupAggregate(
+                  state_.get(), j, group_idx, agg_arg_ptrs[j],
+                  agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs, r,
+                  &jsonb_scratch_, &spill_buf_);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        // Hot-group dynamic-accumulator spill guard: when unbounded
+        // accumulators (`array_agg`, `string_agg`) exceed `work_mem`, flush
+        // resident groups into `partial_agg_partitions` and reclaim RAM.
+        if (!has_distinct_agg && !state_->spill_dir.empty() &&
+            state_->tracked_agg_dynamic_bytes > 0 &&
+            state_->group_keys->RowCount() > 0 &&
+            state_->tracker.ShouldSpill()) {
+          if (Status st = SpillResidentGroupsToPartialPartitions(
+                  state_.get(), state_.get(), &jsonb_scratch_, &key_buf_,
+                  &agg_buf_, &rec_buf_);
+              !st.ok()) {
+            return st;
+          }
+          state_->DestroyActiveGroups();
+          state_->spilled = true;
+          state_->resident_flushed_to_partial = true;
+        } else if (state_->sink_partitions.empty() &&
+                   !state_->spill_dir.empty() &&
+                   state_->group_keys->RowCount() > 0 &&
+                   state_->tracker.ShouldSpill()) {
+          init_sink_partitions();
+        }
+      }
+      return Status::Ok();
+    }
+
+    // Stage 2 (Standard analytical batch path): resolve / allocate every
+    // resident group with software prefetching and collect ONLY resident rows
+    // into `(batch_active_rows_, batch_group_ids_, batch_active_states_)`.
+    // Spilled rows skip insertion cleanly without relying on `state_buf ==
+    // nullptr` as a sentinel (so 0-aggregate `GROUP BY` works seamlessly).
+    batch_active_rows_.clear();
+    batch_group_ids_.clear();
+    batch_active_states_.clear();
+    batch_active_rows_.reserve(row_count);
+    batch_group_ids_.reserve(row_count);
+    batch_active_states_.reserve(row_count);
+
     for (size_t r = 0; r < row_count; ++r) {
-      const uint64_t h =
-          group_layout.HashVectorTuple(key_vecs, r, seed0, &jsonb_scratch);
+      if (r + kPrefetchDist < row_count) {
+        state_->group_ht.PrefetchGroup(batch_hashes_[r + kPrefetchDist]);
+      }
+      const uint64_t h = batch_hashes_[r];
 
       const uint64_t* found =
           state_->group_ht.Find(h, [&](uint64_t existing_gid) {
@@ -1523,26 +1802,27 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
                 ? std::max<uint64_t>(state_->groups.capacity(), 1) *
                       sizeof(HashAggGroupState)
                 : 0;
+        const uint64_t arena_growth = state_->state_arena.NextBlockGrowthBytes(
+            state_->group_state_bytes, state_->group_state_align);
         const bool raw_frozen =
             state_->spilled && !state_->sink_partitions.empty();
         if (!raw_frozen && !state_->spill_dir.empty() &&
             state_->group_keys->RowCount() > 0 &&
             state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
-                                        state_->group_state_bytes +
-                                        group_vec_growth)) {
+                                        arena_growth + group_vec_growth)) {
           init_sink_partitions();
         }
 
         if (state_->spilled && !state_->sink_partitions.empty()) {
           ensure_local_spill();
           if (Status st = state_->spill_layout.SerializeVectorTuple(
-                  local_spill_cols, r, &spill_buf);
+                  local_spill_cols, r, &spill_buf_);
               !st.ok()) {
             return st;
           }
           const size_t part_idx = PartitionOfHash(h);
           if (Status st =
-                  state_->sink_partitions[part_idx].AppendRecord(spill_buf);
+                  state_->sink_partitions[part_idx].AppendRecord(spill_buf_);
               !st.ok()) {
             return st;
           }
@@ -1567,36 +1847,71 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         }
       }
 
-      for (size_t j = 0; j < agg_count; ++j) {
-        if (Status st = UpdateGroupAggregate(
-                state_.get(), j, group_idx, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch, &spill_buf);
-            !st.ok()) {
-          return st;
-        }
-      }
+      batch_active_rows_.push_back(static_cast<uint32_t>(r));
+      batch_group_ids_.push_back(group_idx);
+      batch_active_states_.push_back(state_->groups[group_idx].state_buf);
+    }
 
-      // Hot-group dynamic-accumulator spill guard: when
-      // unbounded accumulators (`array_agg`, `string_agg`) exceed `work_mem`,
-      // flush resident groups into `partial_agg_partitions` and reclaim RAM.
-      if (!has_distinct_agg && !state_->spill_dir.empty() &&
-          state_->tracked_agg_dynamic_bytes > 0 &&
-          state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
-        if (Status st = SpillResidentGroupsToPartialPartitions(
-                state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
-                &rec_buf);
-            !st.ok()) {
-          return st;
+    // Stage 3: Column-major batch aggregate updates across all resident rows.
+    const size_t active_count = batch_active_rows_.size();
+    if (active_count == 0) {
+      return Status::Ok();
+    }
+
+    for (size_t j = 0; j < agg_count; ++j) {
+      const AggregateExecSpec& spec = state_->agg_specs[j];
+      if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+        if (agg_filter_ptrs[j] == nullptr) {
+          if (Status st = spec.func->update_batch(
+                  spec, agg_arg_ptrs[j], row_count, batch_active_rows_.data(),
+                  active_count, batch_active_states_.data(),
+                  /*single_state=*/nullptr, spec.state_offset);
+              !st.ok()) {
+            return st;
+          }
+        } else {
+          batch_filtered_rows_.clear();
+          batch_filtered_states_.clear();
+          batch_filtered_rows_.reserve(active_count);
+          batch_filtered_states_.reserve(active_count);
+          for (size_t idx = 0; idx < active_count; ++idx) {
+            const uint32_t r = batch_active_rows_[idx];
+            if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
+              batch_filtered_rows_.push_back(r);
+              batch_filtered_states_.push_back(batch_active_states_[idx]);
+            }
+          }
+          if (!batch_filtered_rows_.empty()) {
+            if (Status st = spec.func->update_batch(
+                    spec, agg_arg_ptrs[j], row_count,
+                    batch_filtered_rows_.data(), batch_filtered_rows_.size(),
+                    batch_filtered_states_.data(), /*single_state=*/nullptr,
+                    spec.state_offset);
+                !st.ok()) {
+              return st;
+            }
+          }
         }
-        state_->DestroyActiveGroups();
-        state_->spilled = true;
-        state_->resident_flushed_to_partial = true;
-      } else if (state_->sink_partitions.empty() && !state_->spill_dir.empty() &&
-                 state_->group_keys->RowCount() > 0 &&
-                 state_->tracker.ShouldSpill()) {
-        init_sink_partitions();
+      } else {
+        for (size_t idx = 0; idx < active_count; ++idx) {
+          if (Status st = UpdateGroupAggregate(
+                  state_.get(), j, batch_group_ids_[idx], agg_arg_ptrs[j],
+                  agg_filter_ptrs[j], &agg_slots_[j].distinct_vecs,
+                  batch_active_rows_[idx], &jsonb_scratch_, &spill_buf_);
+              !st.ok()) {
+            return st;
+          }
+        }
       }
     }
+
+    // Re-check Partition-Freeze after Stage 3 in case `agg(DISTINCT ...)`
+    // trackers grew RAM past `work_mem` during this chunk.
+    if (state_->sink_partitions.empty() && !state_->spill_dir.empty() &&
+        state_->group_keys->RowCount() > 0 && state_->tracker.ShouldSpill()) {
+      init_sink_partitions();
+    }
+
     return Status::Ok();
   };
 
@@ -2022,8 +2337,69 @@ Status HashAggSink::CombineWorkerSinks(
   // `state_->group_ht` in RAM. If `work_mem` is exceeded mid-combine, freeze
   // `state_->group_ht` in place: matching keys still merge into resident groups
   // while unseen keys stream to `state_->partial_agg_partitions[0..15]`.
+  //
+  // Mixed `dynamic_bytes` Spill Visibility Invariant:
+  //   Aggregates with `combine_batch == nullptr || dynamic_bytes != nullptr`
+  //   merge immediately inside the `gid` loop (before post-insert
+  //   `ShouldSpill()`) so variable-sized heap growth (`STRING_AGG`,
+  //   `ARRAY_AGG`) is visible to the spill guard immediately. Fixed-size
+  //   aggregates with `combine_batch != nullptr && dynamic_bytes == nullptr`
+  //   accumulate pointer-stable `(src_state_buf, dst_state_buf)` pairs and run
+  //   column-major via `combine_batch` right after the `gid` loop — strictly
+  //   BEFORE `local->Cleanup()` frees `local->state_arena`.
+  bool has_batch_combine = false;
+  bool has_immediate_combine = false;
+  for (const AggregateExecSpec& spec : state_->agg_specs) {
+    if (spec.func != nullptr && spec.func->combine_batch != nullptr &&
+        spec.func->dynamic_bytes == nullptr) {
+      has_batch_combine = true;
+    } else {
+      has_immediate_combine = true;
+    }
+  }
+
+  auto merge_immediate_aggs = [&](const HashAggGroupState& src,
+                                  HashAggGroupState* dst) -> Status {
+    for (size_t j = 0; j < state_->agg_specs.size(); ++j) {
+      const AggregateExecSpec& spec = state_->agg_specs[j];
+      if (spec.func != nullptr && spec.func->combine_batch != nullptr &&
+          spec.func->dynamic_bytes == nullptr) {
+        continue;
+      }
+      if (spec.func == nullptr || spec.func->combine == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "HashAgg: aggregate function missing combine callback");
+      }
+      uint8_t* dst_slot = dst->state_buf + spec.state_offset;
+      const uint64_t before = (spec.func->dynamic_bytes != nullptr)
+                                  ? spec.func->dynamic_bytes(spec, dst_slot)
+                                  : 0;
+      Status st =
+          spec.func->combine(spec, src.state_buf + spec.state_offset, dst_slot);
+      if (spec.func->dynamic_bytes != nullptr) {
+        const uint64_t after = spec.func->dynamic_bytes(spec, dst_slot);
+        state_->AdjustTrackedAggDynamicBytes(before, after);
+      }
+      if (!st.ok()) {
+        return st;
+      }
+    }
+    return Status::Ok();
+  };
+
+  std::vector<const uint8_t*> batch_src_states;
+  std::vector<uint8_t*> batch_dst_states;
+
   const uint64_t seed0 = HashSeedForDepth(0);
   for (HashAggState* local : locals) {
+    batch_src_states.clear();
+    batch_dst_states.clear();
+    if (has_batch_combine) {
+      batch_src_states.reserve(local->groups.size());
+      batch_dst_states.reserve(local->groups.size());
+    }
+
     for (size_t gid = 0; gid < local->groups.size(); ++gid) {
       if ((gid % kCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
         if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
@@ -2045,13 +2421,19 @@ Status HashAggSink::CombineWorkerSinks(
           });
 
       if (found != nullptr) {
-        if (Status st = MergeGroupStates(
-                state_.get(), state_->agg_specs, local->groups[gid],
-                &state_->groups[static_cast<size_t>(*found)]);
-            !st.ok()) {
-          local->Cleanup();
-          state_->Cleanup();
-          return st;
+        const size_t dst_idx = static_cast<size_t>(*found);
+        if (has_immediate_combine) {
+          if (Status st = merge_immediate_aggs(local->groups[gid],
+                                               &state_->groups[dst_idx]);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        if (has_batch_combine) {
+          batch_src_states.push_back(local->groups[gid].state_buf);
+          batch_dst_states.push_back(state_->groups[dst_idx].state_buf);
         }
         continue;
       }
@@ -2061,11 +2443,12 @@ Status HashAggSink::CombineWorkerSinks(
               ? std::max<uint64_t>(state_->groups.capacity(), 1) *
                     sizeof(HashAggGroupState)
               : 0;
+      const uint64_t arena_growth = state_->state_arena.NextBlockGrowthBytes(
+          state_->group_state_bytes, state_->group_state_align);
       if (!state_->spilled && !state_->spill_dir.empty() &&
           state_->group_keys->RowCount() > 0 &&
           state_->tracker.ShouldSpill(state_->group_ht.NextGrowthBytes() +
-                                      state_->group_state_bytes +
-                                      group_vec_growth)) {
+                                      arena_growth + group_vec_growth)) {
         EnsurePartialAggPartitions(state_.get());
         state_->spilled = true;
       }
@@ -2100,13 +2483,18 @@ Status HashAggSink::CombineWorkerSinks(
         state_->Cleanup();
         return st;
       }
-      if (Status st = MergeGroupStates(state_.get(), state_->agg_specs,
-                                       local->groups[gid],
-                                       &state_->groups[dst_idx]);
-          !st.ok()) {
-        local->Cleanup();
-        state_->Cleanup();
-        return st;
+      if (has_immediate_combine) {
+        if (Status st = merge_immediate_aggs(local->groups[gid],
+                                             &state_->groups[dst_idx]);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+      }
+      if (has_batch_combine) {
+        batch_src_states.push_back(local->groups[gid].state_buf);
+        batch_dst_states.push_back(state_->groups[dst_idx].state_buf);
       }
       (void)state_->group_ht.InsertUnique(h, new_gid);
 
@@ -2115,6 +2503,25 @@ Status HashAggSink::CombineWorkerSinks(
         state_->spilled = true;
       }
     }
+
+    if (has_batch_combine && !batch_src_states.empty()) {
+      for (size_t j = 0; j < state_->agg_specs.size(); ++j) {
+        const AggregateExecSpec& spec = state_->agg_specs[j];
+        if (spec.func == nullptr || spec.func->combine_batch == nullptr ||
+            spec.func->dynamic_bytes != nullptr) {
+          continue;
+        }
+        if (Status st = spec.func->combine_batch(
+                spec, batch_src_states.data(), batch_dst_states.data(),
+                batch_src_states.size(), spec.state_offset);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+      }
+    }
+
     local->Cleanup();
   }
 
@@ -2268,11 +2675,14 @@ Status HashAggSource::LoadNextPartition() {
                     ? std::max<uint64_t>(state_->groups.capacity(), 1) *
                           sizeof(HashAggGroupState)
                     : 0;
+            const uint64_t arena_growth =
+                state_->state_arena.NextBlockGrowthBytes(
+                    state_->group_state_bytes, state_->group_state_align);
             if (!part_frozen && state_->group_keys->RowCount() > 0 &&
                 part.depth < HashAggState::kMaxPartitionDepth &&
                 state_->tracker.ShouldSpill(
-                    state_->group_ht.NextGrowthBytes() +
-                    state_->group_state_bytes + group_vec_growth)) {
+                    state_->group_ht.NextGrowthBytes() + arena_growth +
+                    group_vec_growth)) {
               freeze_partition();
             }
 
@@ -2386,7 +2796,15 @@ Status HashAggSource::LoadNextPartition() {
         return reader.status();
       }
 
+      const bool has_dynamic_agg = HasDynamicBytesAgg(state_->agg_specs);
       std::string spill_buf;
+      std::vector<uint64_t> batch_hashes;
+      std::vector<uint32_t> batch_active_rows;
+      std::vector<size_t> batch_group_ids;
+      std::vector<uint8_t*> batch_active_states;
+      std::vector<uint32_t> batch_filtered_rows;
+      std::vector<uint8_t*> batch_filtered_states;
+      UnifiedVectorFormat key_fmt;
       size_t records_seen = 0;
 
       while (reader.Valid()) {
@@ -2404,7 +2822,8 @@ Status HashAggSource::LoadNextPartition() {
         }
 
         // Decode up to `kStandardVectorSize` spilled records into `batch` so
-        // `AggregateFunction::update` runs over standard `FLAT` `Vector`s.
+        // `AggregateFunction::update_batch` / `update` runs over `FLAT`
+        // `Vector`s.
         batch.Reset();
         size_t batch_rows = 0;
 
@@ -2442,10 +2861,110 @@ Status HashAggSource::LoadNextPartition() {
         }
 
         const std::span<const Vector> gb_span = batch.columns().subspan(0, g);
+        batch_hashes.resize(batch_rows);
+        group_layout.HashVectorTupleBatch(gb_span, batch_rows, seed,
+                                          batch_hashes.data(), &jsonb_scratch,
+                                          &key_fmt);
+
+        constexpr size_t kPrefetchDist = 16;
+
+        if (has_dynamic_agg) {
+          for (size_t r = 0; r < batch_rows; ++r) {
+            if (r + kPrefetchDist < batch_rows) {
+              state_->group_ht.PrefetchGroup(batch_hashes[r + kPrefetchDist]);
+            }
+            const uint64_t h = batch_hashes[r];
+
+            const uint64_t* found =
+                state_->group_ht.Find(h, [&](uint64_t existing_gid) {
+                  return group_layout.EqualCompactRowRangeToVectors(
+                      state_->group_keys->RowPtr(existing_gid), 0, gb_span, r);
+                });
+
+            size_t group_idx = 0;
+            if (found != nullptr) {
+              group_idx = static_cast<size_t>(*found);
+            } else {
+              const uint64_t group_vec_growth =
+                  (state_->groups.size() == state_->groups.capacity())
+                      ? std::max<uint64_t>(state_->groups.capacity(), 1) *
+                            sizeof(HashAggGroupState)
+                      : 0;
+              const uint64_t arena_growth =
+                  state_->state_arena.NextBlockGrowthBytes(
+                      state_->group_state_bytes, state_->group_state_align);
+              if (!part_frozen && state_->group_keys->RowCount() > 0 &&
+                  part.depth < HashAggState::kMaxPartitionDepth &&
+                  state_->tracker.ShouldSpill(
+                      state_->group_ht.NextGrowthBytes() + arena_growth +
+                      group_vec_growth)) {
+                freeze_partition();
+              }
+
+              if (part_frozen) {
+                if (Status st = spill_layout.SerializeVectorTuple(
+                        batch.columns(), r, &spill_buf);
+                    !st.ok()) {
+                  return st;
+                }
+                const size_t c_idx = PartitionOfHash(h);
+                if (Status st = child_partitions[c_idx].AppendRecord(spill_buf);
+                    !st.ok()) {
+                  return st;
+                }
+                continue;
+              }
+
+              const uint64_t new_gid =
+                  state_->group_keys->AppendRowFromVectors(gb_span, r);
+              group_idx = static_cast<size_t>(new_gid);
+              state_->groups.emplace_back();
+              state_->SyncGroupVecTrackedBytes();
+              if (Status init_st = InitGroupAggBuffer(
+                      state_.get(), &state_->groups[group_idx]);
+                  !init_st.ok()) {
+                return init_st;
+              }
+              (void)state_->group_ht.InsertUnique(h, new_gid);
+
+              if (!part_frozen && state_->group_keys->RowCount() > 0 &&
+                  part.depth < HashAggState::kMaxPartitionDepth &&
+                  state_->tracker.ShouldSpill()) {
+                freeze_partition();
+              }
+            }
+
+            for (size_t j = 0; j < agg_count; ++j) {
+              if (Status st = UpdateGroupAggregate(
+                      state_.get(), j, group_idx, agg_arg_ptrs[j],
+                      agg_filter_ptrs[j], &agg_distinct_vecs[j], r,
+                      &jsonb_scratch, &spill_buf);
+                  !st.ok()) {
+                return st;
+              }
+            }
+
+            if (!part_frozen && state_->group_keys->RowCount() > 0 &&
+                part.depth < HashAggState::kMaxPartitionDepth &&
+                state_->tracker.ShouldSpill()) {
+              freeze_partition();
+            }
+          }
+          continue;
+        }
+
+        batch_active_rows.clear();
+        batch_group_ids.clear();
+        batch_active_states.clear();
+        batch_active_rows.reserve(batch_rows);
+        batch_group_ids.reserve(batch_rows);
+        batch_active_states.reserve(batch_rows);
 
         for (size_t r = 0; r < batch_rows; ++r) {
-          const uint64_t h =
-              group_layout.HashVectorTuple(gb_span, r, seed, &jsonb_scratch);
+          if (r + kPrefetchDist < batch_rows) {
+            state_->group_ht.PrefetchGroup(batch_hashes[r + kPrefetchDist]);
+          }
+          const uint64_t h = batch_hashes[r];
 
           const uint64_t* found =
               state_->group_ht.Find(h, [&](uint64_t existing_gid) {
@@ -2467,11 +2986,14 @@ Status HashAggSource::LoadNextPartition() {
                     ? std::max<uint64_t>(state_->groups.capacity(), 1) *
                           sizeof(HashAggGroupState)
                     : 0;
+            const uint64_t arena_growth =
+                state_->state_arena.NextBlockGrowthBytes(
+                    state_->group_state_bytes, state_->group_state_align);
             if (!part_frozen && state_->group_keys->RowCount() > 0 &&
                 part.depth < HashAggState::kMaxPartitionDepth &&
                 state_->tracker.ShouldSpill(
-                    state_->group_ht.NextGrowthBytes() +
-                    state_->group_state_bytes + group_vec_growth)) {
+                    state_->group_ht.NextGrowthBytes() + arena_growth +
+                    group_vec_growth)) {
               freeze_partition();
             }
 
@@ -2510,13 +3032,59 @@ Status HashAggSource::LoadNextPartition() {
             }
           }
 
+          batch_active_rows.push_back(static_cast<uint32_t>(r));
+          batch_group_ids.push_back(group_idx);
+          batch_active_states.push_back(state_->groups[group_idx].state_buf);
+        }
+
+        const size_t active_count = batch_active_rows.size();
+        if (active_count > 0) {
           for (size_t j = 0; j < agg_count; ++j) {
-            if (Status st = UpdateGroupAggregate(
-                    state_.get(), j, group_idx, agg_arg_ptrs[j],
-                    agg_filter_ptrs[j], &agg_distinct_vecs[j], r,
-                    &jsonb_scratch, &spill_buf);
-                !st.ok()) {
-              return st;
+            const AggregateExecSpec& spec = state_->agg_specs[j];
+            if (!spec.is_distinct && spec.func->update_batch != nullptr) {
+              if (agg_filter_ptrs[j] == nullptr) {
+                if (Status st = spec.func->update_batch(
+                        spec, agg_arg_ptrs[j], batch_rows,
+                        batch_active_rows.data(), active_count,
+                        batch_active_states.data(), /*single_state=*/nullptr,
+                        spec.state_offset);
+                    !st.ok()) {
+                  return st;
+                }
+              } else {
+                batch_filtered_rows.clear();
+                batch_filtered_states.clear();
+                batch_filtered_rows.reserve(active_count);
+                batch_filtered_states.reserve(active_count);
+                for (size_t idx = 0; idx < active_count; ++idx) {
+                  const uint32_t r = batch_active_rows[idx];
+                  if (RowPassesAggFilter(agg_filter_ptrs[j], r)) {
+                    batch_filtered_rows.push_back(r);
+                    batch_filtered_states.push_back(batch_active_states[idx]);
+                  }
+                }
+                if (!batch_filtered_rows.empty()) {
+                  if (Status st = spec.func->update_batch(
+                          spec, agg_arg_ptrs[j], batch_rows,
+                          batch_filtered_rows.data(),
+                          batch_filtered_rows.size(),
+                          batch_filtered_states.data(),
+                          /*single_state=*/nullptr, spec.state_offset);
+                      !st.ok()) {
+                    return st;
+                  }
+                }
+              }
+            } else {
+              for (size_t idx = 0; idx < active_count; ++idx) {
+                if (Status st = UpdateGroupAggregate(
+                        state_.get(), j, batch_group_ids[idx], agg_arg_ptrs[j],
+                        agg_filter_ptrs[j], &agg_distinct_vecs[j],
+                        batch_active_rows[idx], &jsonb_scratch, &spill_buf);
+                    !st.ok()) {
+                  return st;
+                }
+              }
             }
           }
 

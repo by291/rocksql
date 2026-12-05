@@ -158,6 +158,7 @@ class PhysicalStreamAgg final : public PhysicalOperator {
   std::vector<Vector> gb_vecs_;
   std::vector<AggExprSlots> agg_slots_;
   SelectionVector filter_sel_;
+  std::vector<uint32_t> run_row_indices_;
 
   RowLayout group_key_layout_;
   RowLayout::RowBuffer active_key_buf_;
