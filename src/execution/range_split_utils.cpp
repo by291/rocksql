@@ -266,7 +266,9 @@ void DynamicRangeQueue::MaybeSplitActive(uint32_t worker_id,
 
   if (slot.splits_done.load(std::memory_order_relaxed) >=
       kMaxDynamicSplitsPerWorker) {
-    if (slot.steal_requested.exchange(false, std::memory_order_acq_rel)) {
+    if (slot.steal_requested.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lk(mu_);
+      slot.steal_requested.store(false, std::memory_order_release);
       cv_.notify_all();
     }
     return;
@@ -288,6 +290,7 @@ void DynamicRangeQueue::MaybeSplitActive(uint32_t worker_id,
     slot.splits_done.store(kMaxDynamicSplitsPerWorker,
                            std::memory_order_relaxed);
     if (steal_req) {
+      std::lock_guard<std::mutex> lk(mu_);
       slot.steal_requested.store(false, std::memory_order_release);
       cv_.notify_all();
     }
@@ -305,14 +308,14 @@ void DynamicRangeQueue::MaybeSplitActive(uint32_t worker_id,
       pending_.push_back(KeyRange{std::move(*mid), std::move(old_end)});
       pending_count_.store(pending_.size(), std::memory_order_release);
     }
+    slot.splits_done.fetch_add(1, std::memory_order_relaxed);
+    slot.steal_requested.store(false, std::memory_order_release);
+    cv_.notify_all();
   }
-
-  slot.splits_done.fetch_add(1, std::memory_order_relaxed);
-  slot.steal_requested.store(false, std::memory_order_release);
-  cv_.notify_one();
 }
 
 void DynamicRangeQueue::MarkWorkerInactive(uint32_t worker_id) noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
   if (worker_id < slot_count_) {
     slots_[worker_id].active.store(false, std::memory_order_release);
     slots_[worker_id].steal_requested.store(false, std::memory_order_release);

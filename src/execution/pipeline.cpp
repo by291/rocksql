@@ -223,7 +223,19 @@ Pipeline::Pipeline(std::unique_ptr<PhysicalSource> source,
       sink_plan_node_(sink_plan_node),
       telemetry_(telemetry) {}
 
+Pipeline&& Pipeline::PrepareForMove(Pipeline&& other) noexcept {
+  // Drain any in-flight Yield-on-Full Gather workers strictly BEFORE member
+  // initializers move `source_`, `operators_`, or `op_plan_nodes_`.
+  if (other.gather_ != nullptr) {
+    other.CloseParallelGather();
+  }
+  return std::move(other);
+}
+
 Pipeline::Pipeline(Pipeline&& other) noexcept
+    : Pipeline(PrepareForMove(std::move(other)), MovePreparedTag{}) {}
+
+Pipeline::Pipeline(Pipeline&& other, MovePreparedTag) noexcept
     : owned_exec_ctx_(std::move(other.owned_exec_ctx_)),
       exec_ctx_(other.exec_ctx_),
       source_(std::move(other.source_)),
@@ -237,10 +249,6 @@ Pipeline::Pipeline(Pipeline&& other) noexcept
       execute_called_(other.execute_called_),
       worker_budget_override_(other.worker_budget_override_),
       stream_(std::move(other.stream_)) {
-  // Never leave in-flight async Gather workers pointing at a moved-from object.
-  if (other.gather_ != nullptr) {
-    other.CloseParallelGather();
-  }
   other.exec_ctx_ = nullptr;
   other.stream_.closed = true;
   other.stream_.finished = true;
@@ -2429,6 +2437,28 @@ struct Pipeline::ParallelGatherState {
         break;
       }
 
+      // Detach any column sharing a `VectorBuffer` with worker scratch chunks
+      // (e.g. `PhysicalFilter` `DICTIONARY` slices or pass-through
+      // `PhysicalProjection` refs) BEFORE crossing the queue boundary so worker
+      // and consumer threads never race on `std::shared_ptr::use_count()`.
+      if (!slot.ops.empty()) {
+        const size_t nrows = recycled.size();
+        for (size_t c = 0; c < recycled.column_count(); ++c) {
+          Vector& col = recycled.data(c);
+          if (col.HasSharedBuffer()) {
+            if (col.vector_type() != VectorType::FLAT) {
+              col.Flatten(nrows);
+            } else {
+              Vector detached(col.type(), std::max<size_t>(nrows, 1));
+              for (size_t r = 0; r < nrows; ++r) {
+                detached.CopySlotFrom(r, col, r);
+              }
+              col = std::move(detached);
+            }
+          }
+        }
+      }
+
       bool hit_high_water = false;
       {
         std::lock_guard<std::mutex> lk(g->mu);
@@ -2801,6 +2831,10 @@ void Pipeline::CloseParallelGather() noexcept {
             : source_plan_node_;
     if (primary != nullptr) {
       telemetry_->RecordWorkersUsed(primary, g->effective_workers);
+    }
+    if (source_ != nullptr && source_->ParallelExtraExprPlanNode() != nullptr) {
+      telemetry_->RecordWorkersUsed(source_->ParallelExtraExprPlanNode(),
+                                    g->effective_workers);
     }
     for (const PhysicalPlanNode* op_node : op_plan_nodes_) {
       if (op_node != nullptr) {

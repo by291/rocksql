@@ -2287,10 +2287,13 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     }
   }
 
-  const uint32_t eff_workers = static_cast<uint32_t>(
-      std::min<size_t>(req.max_workers, initial_ranges.size()));
+  // Size `DynamicRangeQueue` slots for the full `req.max_workers` budget BEFORE
+  // `OverPartitionInitial()` expands `PendingSize()` so every spawned worker
+  // (`0 .. effective_workers_cap - 1`) has a valid `ActiveSlot` for proactive
+  // splitting and peer work-stealing.
+  const uint32_t max_slot_workers = std::max<uint32_t>(1u, req.max_workers);
   global->mode = IndexScanGlobalState::Mode::RANGE_MORSELS;
-  global->range_queue.Init(std::move(initial_ranges), eff_workers,
+  global->range_queue.Init(std::move(initial_ranges), max_slot_workers,
                            /*allow_wait=*/!req.for_streaming_gather, exec_ctx_);
   if (sst_splits_found && global->scan_direction == ScanDirection::FORWARD) {
     global->range_queue.OverPartitionInitial(target_morsels);

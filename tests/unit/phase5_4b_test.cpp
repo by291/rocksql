@@ -2403,5 +2403,66 @@ TEST(Phase54bTest,
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
+TEST(Phase54bTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
+  const std::filesystem::path db_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_p54b_aqe3_reg_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::remove_all(db_dir);
+
+  DbConfig cfg;
+  cfg.data_dir = db_dir.string();
+  cfg.max_parallel_workers_per_gather = 4;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+
+  Session sess(db.get());
+  auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
+    auto res = sess.Execute(sql);
+    EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
+    if (!res.ok() || res.value().empty()) {
+      return {};
+    }
+    return res.value()[0].rows;
+  };
+
+  run_sql("CREATE TABLE big_src (id INT PRIMARY KEY, v INT NOT NULL)");
+  run_sql("CREATE TABLE small_probe (id INT PRIMARY KEY, v INT NOT NULL)");
+  run_sql("INSERT INTO big_src SELECT g, g * 2 FROM generate_series(1, 5000) AS g");
+  run_sql("INSERT INTO small_probe SELECT g, g * 3 FROM generate_series(1, 2000) AS g");
+  run_sql("ANALYZE big_src; ANALYZE small_probe;");
+
+  // Materialized CTE (`5000` rows >= 4096 Radix HashJoin threshold) joined
+  // `INNER` with `small_probe` (`2000` rows < `min_parallel_rows = 4096`)
+  // triggers `AdaptiveHashJoinSource` (`aqe3_eligible == true`, `!do_swap`)
+  // whose parallel build populates `in_mem_partitions` while leaving legacy
+  // `build_ht` empty. Must NOT falsely trigger `empty-build-skip`!
+  run_sql("SET enable_aqe = on");
+  run_sql("SET enable_mergejoin = off");
+  run_sql("SET enable_nestloop = off");
+
+  const std::string sql =
+      "WITH m AS MATERIALIZED (SELECT id, v FROM big_src) "
+      "SELECT COUNT(*), SUM(m.v + p.v) "
+      "FROM m INNER JOIN small_probe p ON m.id = p.id";
+
+  run_sql("SET max_parallel_workers_per_gather = 1");
+  auto r1 = run_sql(sql);
+  ASSERT_EQ(r1.size(), 1u);
+  EXPECT_EQ(r1[0][0].GetInt8(), 2000);
+
+  run_sql("SET max_parallel_workers_per_gather = 4");
+  auto r4 = run_sql(sql);
+  ASSERT_EQ(r4.size(), 1u);
+  EXPECT_EQ(r4[0][0].GetInt8(), 2000);
+  EXPECT_EQ(r4, r1);
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  db.reset();
+  std::filesystem::remove_all(db_dir);
+}
+
 }  // namespace
 }  // namespace rocksql

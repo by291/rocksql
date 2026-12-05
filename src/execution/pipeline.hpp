@@ -244,6 +244,9 @@ class Pipeline {
   [[nodiscard]] Result<bool> ExecuteParallel(uint32_t num_workers);
 
   struct ParallelGatherState;
+  struct MovePreparedTag {};
+  Pipeline(Pipeline&& other, MovePreparedTag) noexcept;
+  [[nodiscard]] static Pipeline&& PrepareForMove(Pipeline&& other) noexcept;
   [[nodiscard]] Result<bool> TryInitParallelGather();
   [[nodiscard]] Result<std::optional<SourceResult>> PullNextChunkParallelGather(
       DataChunk* out_chunk);

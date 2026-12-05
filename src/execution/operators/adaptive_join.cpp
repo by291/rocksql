@@ -619,12 +619,15 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
   }
 
   // Empty-build short-circuit after build finalization (I4): catches builds
-  // whose rows were all NULL on non-null-safe join keys (`build_ht.Empty()`)
-  // before lowering or executing unmaterialized probe dependency pipelines.
+  // whose rows were all NULL on non-null-safe join keys (checking both legacy
+  // `build_ht` and Phase 5.4b 16-partition `in_mem_partitions` via
+  // `HasAnyInMemoryBuildKeys()`) before lowering or executing unmaterialized
+  // probe dependency pipelines.
   if (!do_swap && (exec_ctx_ == nullptr || exec_ctx_->enable_aqe) &&
       empty_build_skip_safe_ && hj_state_->build_finalized &&
       !hj_state_->spilled &&
-      (hj_state_->total_build_rows == 0 || hj_state_->build_ht.Empty())) {
+      (hj_state_->total_build_rows == 0 ||
+       !hj_state_->HasAnyInMemoryBuildKeys())) {
     if (telemetry_ != nullptr) {
       telemetry_->RecordAqeAction(
           hj_node_, static_cast<uint8_t>(AqeActionFlags::EMPTY_BUILD_SKIP));
