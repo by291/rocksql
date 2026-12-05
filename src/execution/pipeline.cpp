@@ -75,6 +75,22 @@ void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node, uint64_t row
   records[idx].elapsed_ms += elapsed_ms;
 }
 
+void PipelineTelemetryTable::AddStatsBatch(std::span<const StatDelta> deltas) {
+  if (deltas.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  for (const StatDelta& d : deltas) {
+    if (d.node == nullptr) {
+      continue;
+    }
+    const size_t idx = RegisterLocked(d.node);
+    records[idx].actual_rows += d.rows;
+    records[idx].elapsed_ms += d.elapsed_ms;
+  }
+}
+
 void PipelineTelemetryTable::RecordMemoryStats(
     const PhysicalPlanNode* node, uint64_t peak_memory_bytes,
     uint64_t spilled_bytes_delta, uint32_t spill_runs_delta,
@@ -212,6 +228,7 @@ Pipeline::Pipeline(Pipeline&& other) noexcept
   other.exec_ctx_ = nullptr;
   other.stream_.closed = true;
   other.stream_.finished = true;
+  other.stream_.local_tel.flushed = true;
 }
 
 Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
@@ -237,16 +254,60 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
   other.exec_ctx_ = nullptr;
   other.stream_.closed = true;
   other.stream_.finished = true;
+  other.stream_.local_tel.flushed = true;
   return *this;
 }
 
 Pipeline::~Pipeline() noexcept { CloseStream(); }
+
+void Pipeline::FlushLocalTelemetry(LocalTelemetry* local) noexcept {
+  if (local == nullptr || local->flushed) {
+    return;
+  }
+  local->flushed = true;
+
+  if (telemetry_ == nullptr) {
+    return;
+  }
+
+  std::vector<detail::PipelineTelemetryTable::StatDelta> deltas;
+  deltas.reserve(2 + local->op_rows.size());
+
+  if (source_plan_node_ != nullptr &&
+      (local->src_touched || local->src_rows > 0 || local->src_ms > 0.0)) {
+    deltas.push_back({source_plan_node_, local->src_rows, local->src_ms});
+  }
+
+  for (size_t i = 0; i < local->op_rows.size(); ++i) {
+    const PhysicalPlanNode* op_node =
+        (i < op_plan_nodes_.size()) ? op_plan_nodes_[i] : nullptr;
+    const bool touched =
+        (i < local->op_touched.size() && local->op_touched[i] != 0);
+    if (op_node != nullptr &&
+        (touched || local->op_rows[i] > 0 || local->op_ms[i] > 0.0)) {
+      deltas.push_back({op_node, local->op_rows[i], local->op_ms[i]});
+    }
+  }
+
+  if (sink_plan_node_ != nullptr &&
+      (local->sink_touched || local->sink_ms > 0.0)) {
+    deltas.push_back({sink_plan_node_, /*rows=*/0, local->sink_ms});
+  }
+
+  if (!deltas.empty()) {
+    telemetry_->AddStatsBatch(deltas);
+  }
+}
 
 void Pipeline::CloseStream() noexcept {
   if (stream_.closed) {
     stream_.finished = true;
     return;
   }
+
+  // Commit any accumulated lock-free streaming telemetry ONCE before closing
+  // operators/source and clearing stage buffers.
+  FlushLocalTelemetry(&stream_.local_tel);
 
   // Close streaming operators before the source so operators holding inner probe
   // iterators (such as `IndexNestedLoopProbeOp`) release them deterministically
@@ -275,22 +336,24 @@ void Pipeline::CloseStream() noexcept {
 
 Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
                                       std::vector<DataChunk>* op_chunks,
-                                      size_t* finished_cutoff) {
+                                      size_t* finished_cutoff,
+                                      LocalTelemetry* local_tel) {
   if (op_idx == operators_.size()) {
     if (input.size() == 0) {
       return Status::Ok();
     }
 
     Result<SinkResult> sink_res = SinkResult::NEED_MORE_INPUT;
-    if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
+    if (local_tel != nullptr && telemetry_ != nullptr &&
+        sink_plan_node_ != nullptr) {
       const auto t0 = std::chrono::steady_clock::now();
       sink_res = sink_->Consume(input);
       const auto t1 = std::chrono::steady_clock::now();
-      const double ms =
-          std::chrono::duration<double, std::milli>(t1 - t0).count();
       // Breaker sinks record `actual_rows` when their downstream Source emits;
       // DML sinks record `rows_affected()` upon completion in PipelineExecutor.
-      telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+      local_tel->sink_ms +=
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      local_tel->sink_touched = true;
     } else {
       sink_res = sink_->Consume(input);
     }
@@ -330,15 +393,16 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
         (op_idx < op_plan_nodes_.size()) ? op_plan_nodes_[op_idx] : nullptr;
 
     Result<OperatorResult> op_res = OperatorResult::NEED_MORE_INPUT;
-    if (telemetry_ != nullptr && op_node != nullptr) {
+    if (local_tel != nullptr && telemetry_ != nullptr && op_node != nullptr) {
       const auto t0 = std::chrono::steady_clock::now();
       op_res = operators_[op_idx]->Execute(input, &out_chunk);
       const auto t1 = std::chrono::steady_clock::now();
-      const double ms =
+      local_tel->op_ms[op_idx] +=
           std::chrono::duration<double, std::milli>(t1 - t0).count();
-      const uint64_t rows =
-          op_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
-      telemetry_->AddStats(op_node, rows, ms);
+      if (op_res.ok()) {
+        local_tel->op_rows[op_idx] += static_cast<uint64_t>(out_chunk.size());
+      }
+      local_tel->op_touched[op_idx] = 1u;
     } else {
       op_res = operators_[op_idx]->Execute(input, &out_chunk);
     }
@@ -366,7 +430,7 @@ Status Pipeline::PushThroughOperators(size_t op_idx, const DataChunk& input,
     // for empty chunks.
     if (out_chunk.size() > 0) {
       if (Status st = PushThroughOperators(op_idx + 1, out_chunk, op_chunks,
-                                           &downstream_cutoff);
+                                           &downstream_cutoff, local_tel);
           !st.ok()) {
         return st;
       }
@@ -619,8 +683,21 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
 
   // Drains `operators_[0 .. end)` on the coordinator thread, pushing any
   // emitted unmatched `LEFT`/`FULL` build batches through downstream operators
-  // (`Filter`, `Projection`, chained `HashJoinProbeOp`s) into `target_sink`.
+  // (`Filter`, `Projection`, chained `HashJoinProbeOp`s) into `target_sink`,
+  // accumulating telemetry lock-free and flushing once on exit.
   auto run_coordinator_drain = [&](PhysicalSink* target_sink) -> Status {
+    LocalTelemetry drain_tel;
+    if (telemetry_ != nullptr) {
+      drain_tel.op_rows.assign(operators_.size(), 0);
+      drain_tel.op_ms.assign(operators_.size(), 0.0);
+      drain_tel.op_touched.assign(operators_.size(), 0);
+    }
+    struct DrainTelGuard {
+      Pipeline* pipe;
+      LocalTelemetry* tel;
+      ~DrainTelGuard() noexcept { pipe->FlushLocalTelemetry(tel); }
+    } drain_tel_guard{this, &drain_tel};
+
     std::vector<DataChunk> drain_op_chunks(operators_.size());
     for (size_t i = 0; i < operators_.size(); ++i) {
       drain_op_chunks[i].Initialize(operators_[i]->OutputTypes(),
@@ -638,9 +715,9 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
           const auto t0 = std::chrono::steady_clock::now();
           sink_res = target_sink->Consume(input);
           const auto t1 = std::chrono::steady_clock::now();
-          telemetry_->AddStats(
-              sink_plan_node_, /*rows=*/0,
-              std::chrono::duration<double, std::milli>(t1 - t0).count());
+          drain_tel.sink_ms +=
+              std::chrono::duration<double, std::milli>(t1 - t0).count();
+          drain_tel.sink_touched = true;
         } else {
           sink_res = target_sink->Consume(input);
         }
@@ -673,11 +750,13 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
           const auto t0 = std::chrono::steady_clock::now();
           op_res = operators_[op_idx]->Execute(input, &out_chunk);
           const auto t1 = std::chrono::steady_clock::now();
-          const double ms =
+          drain_tel.op_ms[op_idx] +=
               std::chrono::duration<double, std::milli>(t1 - t0).count();
-          const uint64_t rows =
-              op_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
-          telemetry_->AddStats(op_node, rows, ms);
+          if (op_res.ok()) {
+            drain_tel.op_rows[op_idx] +=
+                static_cast<uint64_t>(out_chunk.size());
+          }
+          drain_tel.op_touched[op_idx] = 1u;
         } else {
           op_res = operators_[op_idx]->Execute(input, &out_chunk);
         }
@@ -734,11 +813,13 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
           const auto t0 = std::chrono::steady_clock::now();
           drain_res = operators_[op_idx]->Drain(&out_chunk);
           const auto t1 = std::chrono::steady_clock::now();
-          const double ms =
+          drain_tel.op_ms[op_idx] +=
               std::chrono::duration<double, std::milli>(t1 - t0).count();
-          const uint64_t rows =
-              drain_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
-          telemetry_->AddStats(op_node, rows, ms);
+          if (drain_res.ok()) {
+            drain_tel.op_rows[op_idx] +=
+                static_cast<uint64_t>(out_chunk.size());
+          }
+          drain_tel.op_touched[op_idx] = 1u;
         } else {
           drain_res = operators_[op_idx]->Drain(&out_chunk);
         }
@@ -904,18 +985,23 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
           stg->source->Close();
         }
         if (record_tel && tel != nullptr) {
+          std::vector<detail::PipelineTelemetryTable::StatDelta> deltas;
+          deltas.reserve(2 + op_rows->size());
           if (src_node != nullptr && (*src_rows > 0 || *src_ms > 0.0)) {
-            tel->AddStats(src_node, *src_rows, *src_ms);
+            deltas.push_back({src_node, *src_rows, *src_ms});
           }
           for (size_t i = 0; i < op_rows->size(); ++i) {
             const PhysicalPlanNode* on =
                 (i < op_nodes->size()) ? (*op_nodes)[i] : nullptr;
             if (on != nullptr && ((*op_rows)[i] > 0 || (*op_ms)[i] > 0.0)) {
-              tel->AddStats(on, (*op_rows)[i], (*op_ms)[i]);
+              deltas.push_back({on, (*op_rows)[i], (*op_ms)[i]});
             }
           }
           if (sink_node != nullptr && *sink_ms > 0.0) {
-            tel->AddStats(sink_node, /*rows=*/0, *sink_ms);
+            deltas.push_back({sink_node, /*rows=*/0, *sink_ms});
+          }
+          if (!deltas.empty()) {
+            tel->AddStatsBatch(deltas);
           }
         }
       }
@@ -1262,6 +1348,21 @@ Status Pipeline::Execute() {
     }
   } pipeline_close_guard{source_.get(), &operators_};
 
+  // Lock-free stage-local telemetry accumulator flushed ONCE via RAII on
+  // scope exit (covering normal finish, short-circuit, early `LIMIT`,
+  // cancellation, and runtime error without per-chunk mutex contention).
+  LocalTelemetry local_tel;
+  if (telemetry_ != nullptr) {
+    local_tel.op_rows.assign(operators_.size(), 0);
+    local_tel.op_ms.assign(operators_.size(), 0.0);
+    local_tel.op_touched.assign(operators_.size(), 0);
+  }
+  struct LocalTelemetryFlushGuard {
+    Pipeline* pipe;
+    LocalTelemetry* tel;
+    ~LocalTelemetryFlushGuard() noexcept { pipe->FlushLocalTelemetry(tel); }
+  } local_tel_guard{this, &local_tel};
+
   // Stage-boundary AQE-1: short-circuit safe probe pipelines whose `INNER` /
   // `SEMI` build stage finalized with 0 valid hash keys.
   //   - If `*short_circuit_drain >= operators_.size()` (whole dependency
@@ -1280,9 +1381,9 @@ Status Pipeline::Execute() {
       const auto t0 = std::chrono::steady_clock::now();
       Status fin_st = sink_->Finalize();
       const auto t1 = std::chrono::steady_clock::now();
-      const double ms =
+      local_tel.sink_ms +=
           std::chrono::duration<double, std::milli>(t1 - t0).count();
-      telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+      local_tel.sink_touched = true;
       return fin_st;
     }
     return sink_->Finalize();
@@ -1380,11 +1481,12 @@ Status Pipeline::Execute() {
       const auto t0 = std::chrono::steady_clock::now();
       src_res = source_->GetData(&source_chunk);
       const auto t1 = std::chrono::steady_clock::now();
-      const double ms =
+      local_tel.src_ms +=
           std::chrono::duration<double, std::milli>(t1 - t0).count();
-      const uint64_t rows =
-          src_res.ok() ? static_cast<uint64_t>(source_chunk.size()) : 0;
-      telemetry_->AddStats(source_plan_node_, rows, ms);
+      if (src_res.ok()) {
+        local_tel.src_rows += static_cast<uint64_t>(source_chunk.size());
+      }
+      local_tel.src_touched = true;
     } else {
       src_res = source_->GetData(&source_chunk);
     }
@@ -1403,7 +1505,7 @@ Status Pipeline::Execute() {
 
     size_t finished_cutoff = 0;
     if (Status st = PushThroughOperators(/*op_idx=*/0, source_chunk, &op_chunks,
-                                         &finished_cutoff);
+                                         &finished_cutoff, &local_tel);
         !st.ok()) {
       return st;
     }
@@ -1447,11 +1549,12 @@ Status Pipeline::Execute() {
         const auto t0 = std::chrono::steady_clock::now();
         drain_res = operators_[op_idx]->Drain(&out_chunk);
         const auto t1 = std::chrono::steady_clock::now();
-        const double ms =
+        local_tel.op_ms[op_idx] +=
             std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const uint64_t rows =
-            drain_res.ok() ? static_cast<uint64_t>(out_chunk.size()) : 0;
-        telemetry_->AddStats(op_node, rows, ms);
+        if (drain_res.ok()) {
+          local_tel.op_rows[op_idx] += static_cast<uint64_t>(out_chunk.size());
+        }
+        local_tel.op_touched[op_idx] = 1u;
       } else {
         drain_res = operators_[op_idx]->Drain(&out_chunk);
       }
@@ -1464,7 +1567,7 @@ Status Pipeline::Execute() {
       size_t downstream_cutoff = 0;
       if (out_chunk.size() > 0) {
         if (Status st = PushThroughOperators(op_idx + 1, out_chunk, &op_chunks,
-                                             &downstream_cutoff);
+                                             &downstream_cutoff, &local_tel);
             !st.ok()) {
           return st;
         }
@@ -1499,9 +1602,9 @@ Status Pipeline::Execute() {
     const auto t0 = std::chrono::steady_clock::now();
     Status fin_st = sink_->Finalize();
     const auto t1 = std::chrono::steady_clock::now();
-    const double ms =
+    local_tel.sink_ms +=
         std::chrono::duration<double, std::milli>(t1 - t0).count();
-    telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+    local_tel.sink_touched = true;
     return fin_st;
   }
 
@@ -1567,6 +1670,11 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
 
     stream_.op_has_more.assign(operators_.size(), 0);
     stream_.op_finished.assign(operators_.size(), 0);
+    if (telemetry_ != nullptr) {
+      stream_.local_tel.op_rows.assign(operators_.size(), 0);
+      stream_.local_tel.op_ms.assign(operators_.size(), 0.0);
+      stream_.local_tel.op_touched.assign(operators_.size(), 0);
+    }
     stream_.initialized = true;
 
     if (short_circuit_drain.has_value()) {
@@ -1634,11 +1742,13 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
           const auto t0 = std::chrono::steady_clock::now();
           drain_res = operators_[cur_drain]->Drain(&drain_out);
           const auto t1 = std::chrono::steady_clock::now();
-          const double ms =
+          stream_.local_tel.op_ms[cur_drain] +=
               std::chrono::duration<double, std::milli>(t1 - t0).count();
-          const uint64_t rows =
-              drain_res.ok() ? static_cast<uint64_t>(drain_out.size()) : 0;
-          telemetry_->AddStats(op_node, rows, ms);
+          if (drain_res.ok()) {
+            stream_.local_tel.op_rows[cur_drain] +=
+                static_cast<uint64_t>(drain_out.size());
+          }
+          stream_.local_tel.op_touched[cur_drain] = 1u;
         } else {
           drain_res = operators_[cur_drain]->Drain(&drain_out);
         }
@@ -1677,12 +1787,13 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
           const auto t0 = std::chrono::steady_clock::now();
           src_res = source_->GetData(&stream_.source_chunk);
           const auto t1 = std::chrono::steady_clock::now();
-          const double ms =
+          stream_.local_tel.src_ms +=
               std::chrono::duration<double, std::milli>(t1 - t0).count();
-          const uint64_t rows =
-              src_res.ok() ? static_cast<uint64_t>(stream_.source_chunk.size())
-                           : 0;
-          telemetry_->AddStats(source_plan_node_, rows, ms);
+          if (src_res.ok()) {
+            stream_.local_tel.src_rows +=
+                static_cast<uint64_t>(stream_.source_chunk.size());
+          }
+          stream_.local_tel.src_touched = true;
         } else {
           src_res = source_->GetData(&stream_.source_chunk);
         }
@@ -1735,11 +1846,13 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
         const auto t0 = std::chrono::steady_clock::now();
         op_res = operators_[j]->Execute(input, &stage_out);
         const auto t1 = std::chrono::steady_clock::now();
-        const double ms =
+        stream_.local_tel.op_ms[j] +=
             std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const uint64_t rows =
-            op_res.ok() ? static_cast<uint64_t>(stage_out.size()) : 0;
-        telemetry_->AddStats(op_node, rows, ms);
+        if (op_res.ok()) {
+          stream_.local_tel.op_rows[j] +=
+              static_cast<uint64_t>(stage_out.size());
+        }
+        stream_.local_tel.op_touched[j] = 1u;
       } else {
         op_res = operators_[j]->Execute(input, &stage_out);
       }

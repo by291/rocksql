@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +55,14 @@ namespace detail {
 // Preserves deterministic insertion order in `records` so `EXPLAIN ANALYZE`
 // receives stable per-node entries even when zero rows flow through a stage.
 struct PipelineTelemetryTable {
+  // Single per-node row/timing increment committed in bulk by
+  // `AddStatsBatch()` under one mutex acquisition.
+  struct StatDelta {
+    const PhysicalPlanNode* node = nullptr;
+    uint64_t rows = 0;
+    double elapsed_ms = 0.0;
+  };
+
   mutable std::mutex mu;
   std::vector<OperatorTelemetry> records;
   std::unordered_map<const PhysicalPlanNode*, size_t> index_by_node;
@@ -61,6 +70,7 @@ struct PipelineTelemetryTable {
   size_t Register(const PhysicalPlanNode* node);
   void IncrementLoops(const PhysicalPlanNode* node);
   void AddStats(const PhysicalPlanNode* node, uint64_t rows, double elapsed_ms);
+  void AddStatsBatch(std::span<const StatDelta> deltas);
   void RecordMemoryStats(const PhysicalPlanNode* node,
                          uint64_t peak_memory_bytes,
                          uint64_t spilled_bytes_delta,
@@ -173,6 +183,21 @@ class Pipeline {
   }
 
  private:
+  // Lock-free stage-local telemetry accumulator populated across all batches
+  // of a sequential `Execute()`, streaming `PullNextChunk()`, or parallel
+  // coordinator drain pass and flushed ONCE via `FlushLocalTelemetry()`.
+  struct LocalTelemetry {
+    uint64_t src_rows = 0;
+    double src_ms = 0.0;
+    bool src_touched = false;
+    std::vector<uint64_t> op_rows;
+    std::vector<double> op_ms;
+    std::vector<uint8_t> op_touched;
+    double sink_ms = 0.0;
+    bool sink_touched = false;
+    bool flushed = false;
+  };
+
   // Persistent per-stage cursor state enabling `PullNextChunk()` to pause and
   // resume cleanly across arbitrary chains of `Filter`, `Projection`, `Limit`,
   // and `HAVE_MORE_OUTPUT` fan-out operators (`HashJoinProbe`, `INLJ`).
@@ -186,12 +211,15 @@ class Pipeline {
     std::vector<DataChunk> op_chunks;
     std::vector<uint8_t> op_has_more;
     std::vector<uint8_t> op_finished;
+    LocalTelemetry local_tel;
   };
 
+  void FlushLocalTelemetry(LocalTelemetry* local) noexcept;
   [[nodiscard]] Status PushThroughOperators(size_t op_idx,
                                             const DataChunk& input,
                                             std::vector<DataChunk>* op_chunks,
-                                            size_t* finished_cutoff);
+                                            size_t* finished_cutoff,
+                                            LocalTelemetry* local_tel);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
   [[nodiscard]] std::optional<size_t>
   FindEmptyBuildShortCircuitDrainStart() noexcept;

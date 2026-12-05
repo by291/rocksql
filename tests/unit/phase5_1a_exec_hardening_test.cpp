@@ -720,5 +720,146 @@ TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
+// =============================================================================
+// Task 4: Lock-Free Stage-Local Telemetry Accumulators (`AddStatsBatch`)
+// =============================================================================
+
+TEST(Phase51aTest, AddStatsBatchAccumulatesUnderSingleLock) {
+  const std::vector<ColumnSchema> schema{{"x", LogicalType{TypeId::INT4}}};
+  PhysicalValuesNode node_a(schema, {});
+  PhysicalValuesNode node_b(schema, {});
+
+  detail::PipelineTelemetryTable table;
+  const std::vector<detail::PipelineTelemetryTable::StatDelta> batch{
+      {&node_a, 100, 1.25},
+      {nullptr, 999, 50.0},
+      {&node_b, 42, 0.50},
+      {&node_a, 50, 0.75},
+  };
+  table.AddStatsBatch(batch);
+
+  ASSERT_EQ(table.records.size(), 2u);
+  EXPECT_EQ(table.records[0].plan_node, &node_a);
+  EXPECT_EQ(table.records[0].actual_rows, 150u);
+  EXPECT_DOUBLE_EQ(table.records[0].elapsed_ms, 2.0);
+  EXPECT_EQ(table.records[1].plan_node, &node_b);
+  EXPECT_EQ(table.records[1].actual_rows, 42u);
+  EXPECT_DOUBLE_EQ(table.records[1].elapsed_ms, 0.5);
+}
+
+TEST(Phase51aTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
+  const std::vector<ColumnSchema> schema{
+      {"k", LogicalType{TypeId::INT4}},
+      {"v", LogicalType{TypeId::INT4}},
+  };
+  PhysicalValuesNode src_node(schema, {});
+  PhysicalValuesNode filter_node(schema, {});
+  PhysicalValuesNode proj_node(schema, {});
+  PhysicalValuesNode sink_node(schema, {});
+
+  // Build 250 rows across 5 chunks of 50 rows (`k = 0..249`), filtering `k >= 100`
+  // -> 150 passing rows.
+  std::vector<IntPairRow> input_rows;
+  input_rows.reserve(250);
+  for (int32_t i = 0; i < 250; ++i) {
+    input_rows.emplace_back(i, i * 2);
+  }
+
+  auto make_filter = []() {
+    auto pred = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)));
+    return std::make_unique<PhysicalFilter>(
+        std::move(pred),
+        std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                 LogicalType{TypeId::INT4}});
+  };
+
+  auto make_proj = []() {
+    std::vector<std::unique_ptr<BoundExpr>> exprs;
+    exprs.push_back(
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+    exprs.push_back(
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}, "v"));
+    return std::make_unique<PhysicalProjection>(
+        std::move(exprs),
+        std::vector<LogicalType>{LogicalType{TypeId::INT4},
+                                 LogicalType{TypeId::INT4}});
+  };
+
+  // 1. Sequential `Pipeline::Execute()` flushes exact source/filter/projection
+  //    row counts and non-negative elapsed timings once on scope exit.
+  {
+    detail::PipelineTelemetryTable tel;
+    auto src = std::make_unique<CountingIntPairSource>(input_rows, nullptr, 50);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(make_filter());
+    ops.push_back(make_proj());
+    auto sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* sink_ptr = sink.get();
+
+    Pipeline pipe(std::move(src), std::move(ops), std::move(sink), &src_node,
+                  {&filter_node, &proj_node}, &sink_node, &tel);
+    ASSERT_TRUE(pipe.Execute().ok());
+    EXPECT_EQ(sink_ptr->rows().size(), 150u);
+
+    auto find_rows = [&](const PhysicalPlanNode* n) -> uint64_t {
+      auto it = tel.index_by_node.find(n);
+      EXPECT_NE(it, tel.index_by_node.end());
+      return (it != tel.index_by_node.end())
+                 ? tel.records[it->second].actual_rows
+                 : 0u;
+    };
+    EXPECT_EQ(find_rows(&src_node), 250u);
+    EXPECT_EQ(find_rows(&filter_node), 150u);
+    EXPECT_EQ(find_rows(&proj_node), 150u);
+    EXPECT_NE(tel.index_by_node.find(&sink_node), tel.index_by_node.end());
+  }
+
+  // 2. Streaming `Pipeline::PullNextChunk()` with mid-stream `CloseStream()`,
+  //    explicit double `CloseStream()`, and `~Pipeline()` flushes partial
+  //    scanned rows EXACTLY ONCE (never lost, never double-counted).
+  {
+    detail::PipelineTelemetryTable tel;
+    {
+      auto src =
+          std::make_unique<CountingIntPairSource>(input_rows, nullptr, 50);
+      std::vector<std::unique_ptr<PhysicalOperator>> ops;
+      ops.push_back(make_filter());
+      ops.push_back(make_proj());
+
+      Pipeline pipe(std::move(src), std::move(ops), /*sink=*/nullptr, &src_node,
+                    {&filter_node, &proj_node}, /*sink_plan_node=*/nullptr,
+                    &tel);
+
+      // Chunks 0 (`0..49`) and 1 (`50..99`) are filtered empty; chunk 2
+      // (`100..149`) produces the first non-empty output batch of 50 rows!
+      DataChunk out;
+      auto res = pipe.PullNextChunk(&out);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      EXPECT_EQ(res.value(), SourceResult::HAVE_MORE_OUTPUT);
+      EXPECT_EQ(out.size(), 50u);
+
+      // Close early mid-stream and invoke `CloseStream()` a second time before
+      // `~Pipeline()` destroys the pipeline.
+      pipe.CloseStream();
+      pipe.CloseStream();
+    }
+
+    auto find_rows = [&](const PhysicalPlanNode* n) -> uint64_t {
+      auto it = tel.index_by_node.find(n);
+      EXPECT_NE(it, tel.index_by_node.end());
+      return (it != tel.index_by_node.end())
+                 ? tel.records[it->second].actual_rows
+                 : 0u;
+    };
+    // Exactly 3 source batches (150 rows) were pulled; 50 passed filter & proj.
+    EXPECT_EQ(find_rows(&src_node), 150u);
+    EXPECT_EQ(find_rows(&filter_node), 50u);
+    EXPECT_EQ(find_rows(&proj_node), 50u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
