@@ -2,9 +2,10 @@
 // execution/operators/hash_join.cpp — Compact & Grace-Hash Spillable Hash Join
 // =============================================================================
 //
-// Implements `PhysicalHashJoin` across all 6 join types (`INNER`, `LEFT`,
-// `RIGHT`, `FULL`, `SEMI`, `ANTI`), both `output_build_first` orientations,
-// and optional `residual_condition` predicates over shared `HashJoinState`:
+// Implements `PhysicalHashJoin` across all 8 join types (`INNER`, `LEFT`,
+// `RIGHT`, `FULL`, `SEMI`, `ANTI`, `MARK`, `SINGLE`), both
+// `output_build_first` orientations, and optional `residual_condition`
+// predicates over shared `HashJoinState`:
 //
 //   1. In-Memory Fast Path:
 //      - `HashJoinBuildSink` stores `[build_keys..., build_cols...]` in a

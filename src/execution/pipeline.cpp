@@ -876,6 +876,11 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
       if (any_needs_drain) {
         if (Status drain_st = run_coordinator_drain(sink_.get());
             !drain_st.ok()) {
+          for (auto& op : operators_) {
+            if (op != nullptr) {
+              op->Close();
+            }
+          }
           return drain_st;
         }
       }

@@ -1427,24 +1427,31 @@ Status SequentialSpillFile::WriteFramedBlock(const uint8_t* raw_data,
   // Attempt LZ4 block compression with destination capacity capped at
   // `raw_len - 1`: if the block is incompressible, LZ4 aborts early and we
   // emit an exact raw frame with zero space bloat beyond the 9B frame header.
+  // Keep `compress_scratch_` bounded to `<= kIoBufferBytes` by using a
+  // stack-scoped buffer for oversized frames (`raw_len > kIoBufferBytes`).
   uint8_t flags = kFrameFlagRaw;
   const uint8_t* payload_ptr = raw_data;
   size_t stored_len = raw_len;
+  std::vector<uint8_t> oversized_comp_buf;
 
   if (enable_compression_ && raw_len > 1 &&
       raw_len <= static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) {
     const size_t max_useful_comp = raw_len - 1;
-    if (compress_scratch_.size() < max_useful_comp) {
+    std::vector<uint8_t>* comp_buf = &compress_scratch_;
+    if (raw_len > kIoBufferBytes) {
+      oversized_comp_buf.resize(max_useful_comp);
+      comp_buf = &oversized_comp_buf;
+    } else if (compress_scratch_.size() < max_useful_comp) {
       compress_scratch_.resize(max_useful_comp);
     }
 
     const int comp_bytes = LZ4_compress_default(
         reinterpret_cast<const char*>(raw_data),
-        reinterpret_cast<char*>(compress_scratch_.data()),
-        static_cast<int>(raw_len), static_cast<int>(max_useful_comp));
+        reinterpret_cast<char*>(comp_buf->data()), static_cast<int>(raw_len),
+        static_cast<int>(max_useful_comp));
     if (comp_bytes > 0 && static_cast<size_t>(comp_bytes) < raw_len) {
       flags = kFrameFlagLz4;
-      payload_ptr = compress_scratch_.data();
+      payload_ptr = comp_buf->data();
       stored_len = static_cast<size_t>(comp_bytes);
     }
   }
