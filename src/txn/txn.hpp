@@ -32,8 +32,10 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "common/status.hpp"
 #include "txn/commit_watermark_tracker.hpp"
@@ -229,6 +231,16 @@ class Transaction {
   // version) are suppressed and return `std::nullopt`.
   [[nodiscard]] Result<std::optional<std::string>> Get(
       std::string_view logical_key) const;
+
+  // Batched point-read of `logical_keys` from `(RocksDB @ read_ts_) MERGE
+  // write_buffer_`. Returns a vector aligned 1-to-1 with `logical_keys`
+  // (`out[i]` is `std::nullopt` when `logical_keys[i]` is absent or shadowed
+  // by a tombstone). Preserves identical MVCC, RYOW, and `SERIALIZABLE` SSI
+  // semantics to calling `Get(logical_keys[i])` for every key, while
+  // amortizing RocksDB iterator allocation, exploiting sorted SST block
+  // locality, and probing `cf_data`'s MVCC Prefix Bloom Filter.
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGet(
+      std::span<const std::string_view> logical_keys) const;
 
   // Opens a two-way merge iterator over `(RocksDB @ read_ts_) MERGE
   // write_buffer_` for all logical keys in the half-open range

@@ -10,12 +10,46 @@
 #include <utility>
 #include <vector>
 
+#include <rocksdb/filter_policy.h>
 #include <rocksdb/metadata.h>
+#include <rocksdb/slice_transform.h>
+#include <rocksdb/table.h>
 
 #include "storage/key_codec.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
+namespace {
+
+// Extracts the logical key prefix (`key[0 .. size - 8)`) from every MVCC
+// physical key `[logical_key][~commit_ts BE]` stored in `cf_data`.
+//
+// Enables RocksDB SST Prefix Bloom Filters to skip non-matching SSTs in O(1)
+// during MVCC point lookups (`NewPointDataIterator`) while leaving full-range
+// and backward scans (`NewDataIterator` with `total_order_seek = true`) and
+// pre-existing filterless legacy SSTs 100% compatible.
+class MvccLogicalKeyPrefixTransform final : public rocksdb::SliceTransform {
+ public:
+  const char* Name() const override { return "rocksql.MvccLogicalKeyPrefix.v1"; }
+
+  bool InDomain(const rocksdb::Slice& src) const override {
+    // Require strictly `> 8` bytes so the stripped logical key is non-empty.
+    return src.size() > KeyCodec::kMvccTimestampBytes;
+  }
+
+  rocksdb::Slice Transform(const rocksdb::Slice& src) const override {
+    return rocksdb::Slice(src.data(),
+                          src.size() - KeyCodec::kMvccTimestampBytes);
+  }
+
+  bool SameResultWhenAppended(const rocksdb::Slice& /*prefix*/) const override {
+    // Appending bytes shifts the `size - 8` split boundary, so prefix
+    // extraction is NOT invariant under arbitrary key extensions.
+    return false;
+  }
+};
+
+}  // namespace
 
 RocksEngine::RocksEngine(std::string data_dir,
                          std::shared_ptr<GcState> gc_state,
@@ -81,12 +115,24 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   db_options.max_subcompactions = 1;
 
   // Only `cf_data` carries MVCC-encoded keys (`[logical_key][~commit_ts BE]`)
-  // and receives `MvccCompactionFilterFactory`. Keep `default` and `cf_meta`
-  // unfiltered so non-MVCC metadata keys are never inspected by MVCC GC.
+  // and receives both `MvccCompactionFilterFactory` and the logical-key Prefix
+  // Bloom Filter (`whole_key_filtering = false`, since MVCC point lookups seek
+  // `(logical_key || ~read_ts)` rather than exact `commit_ts` bytes). Keep
+  // `default` and `cf_meta` unfiltered so non-MVCC metadata keys are never
+  // inspected by MVCC GC or prefix extraction.
   const rocksdb::ColumnFamilyOptions cf_default_options;
   rocksdb::ColumnFamilyOptions cf_data_options;
   cf_data_options.compaction_filter_factory =
       CreateMvccCompactionFilterFactory(gc_state);
+  cf_data_options.prefix_extractor =
+      std::make_shared<MvccLogicalKeyPrefixTransform>();
+
+  rocksdb::BlockBasedTableOptions cf_data_table_opts;
+  cf_data_table_opts.filter_policy.reset(
+      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
+  cf_data_table_opts.whole_key_filtering = false;
+  cf_data_options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(cf_data_table_opts));
 
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
       {rocksdb::kDefaultColumnFamilyName, cf_default_options},
@@ -238,7 +284,28 @@ Status RocksEngine::WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal) {
 
 std::unique_ptr<rocksdb::Iterator> RocksEngine::NewDataIterator(
     const rocksdb::ReadOptions& opts) const {
-  return std::unique_ptr<rocksdb::Iterator>(db_->NewIterator(opts, cf_data_));
+  // Always enforce total-order iteration so range scans, backward `SeekToLast`
+  // scans, catalog overlays, and commit-time conflict scans never get clipped
+  // by `cf_data`'s `MvccLogicalKeyPrefixTransform`.
+  rocksdb::ReadOptions effective_opts = opts;
+  effective_opts.total_order_seek = true;
+  effective_opts.prefix_same_as_start = false;
+  return std::unique_ptr<rocksdb::Iterator>(
+      db_->NewIterator(effective_opts, cf_data_));
+}
+
+std::unique_ptr<rocksdb::Iterator> RocksEngine::NewPointDataIterator(
+    const rocksdb::ReadOptions& opts) const {
+  // Engage `cf_data`'s MVCC logical-key Prefix Bloom Filter (`total_order_seek
+  // = false`, `prefix_same_as_start = true`). Clear `iterate_upper_bound` so
+  // RocksDB never observes a cross-prefix upper bound (which is UB when
+  // `total_order_seek = false` and `auto_prefix_mode = false`).
+  rocksdb::ReadOptions effective_opts = opts;
+  effective_opts.total_order_seek = false;
+  effective_opts.prefix_same_as_start = true;
+  effective_opts.iterate_upper_bound = nullptr;
+  return std::unique_ptr<rocksdb::Iterator>(
+      db_->NewIterator(effective_opts, cf_data_));
 }
 
 std::vector<std::string> RocksEngine::CollectTableSplitKeys(

@@ -106,8 +106,19 @@ class RocksEngine {
   // enabled and configurable fsync durability (`sync_wal`).
   [[nodiscard]] Status WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal);
 
-  // Creates a RocksDB iterator over `cf_data` using the caller's ReadOptions.
+  // Creates a full-order RocksDB iterator over `cf_data` using the caller's
+  // ReadOptions (`total_order_seek = true` and `prefix_same_as_start = false`
+  // are enforced unconditionally so range and backward scans traverse cleanly
+  // across distinct MVCC logical keys even with `cf_data`'s prefix extractor).
   [[nodiscard]] std::unique_ptr<rocksdb::Iterator> NewDataIterator(
+      const rocksdb::ReadOptions& opts = {}) const;
+
+  // Creates a prefix-Bloom-accelerated MVCC point-lookup iterator over
+  // `cf_data` (`total_order_seek = false`, `prefix_same_as_start = true`,
+  // `iterate_upper_bound = nullptr`). Callers MUST seek only full MVCC keys
+  // (`EncodeMvccKey(logical_key, ts)` with `size > kMvccTimestampBytes`) and
+  // validate `decoded_lk == logical_key`.
+  [[nodiscard]] std::unique_ptr<rocksdb::Iterator> NewPointDataIterator(
       const rocksdb::ReadOptions& opts = {}) const;
 
   // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,

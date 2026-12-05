@@ -252,6 +252,10 @@ class KeyCodec {
   // consists solely of 0xFF bytes (indicating no finite upper bound).
   [[nodiscard]] static std::string PrefixUpperBound(std::string_view prefix);
 
+  // Byte width of the bitwise-inverted 64-bit big-endian `~commit_ts` MVCC
+  // suffix appended to every `cf_data` physical key.
+  static constexpr size_t kMvccTimestampBytes = 8;
+
   // Appends the bitwise-inverted 64-bit big-endian `commit_ts` suffix so newer
   // MVCC versions sort lexicographically before older versions.
   [[nodiscard]] static std::string EncodeMvccKey(std::string_view logical_key,
