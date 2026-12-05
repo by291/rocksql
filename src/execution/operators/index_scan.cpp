@@ -1005,8 +1005,10 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   }
 
   chunk->Reset();
-  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
 
+  // Evaluate bound expressions (which may execute nested scalar `InitPlan`
+  // subqueries) strictly BEFORE opening `ScopedRocksPerfGuard` so inner
+  // subquery RocksDB stats are never double-counted into this `IndexScan`.
   if (Status st = EnsureBoundsEvaluated(); !st.ok()) {
     return st;
   }
@@ -1014,6 +1016,8 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   if (resolved_ranges_.empty()) {
     return SourceResult::FINISHED;
   }
+
+  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
 
   if (AllResolvedPointLookups()) {
     while (true) {

@@ -158,7 +158,10 @@ Status PhysicalMultiIndexScan::EnterSeqScanFallback() {
   }
   const std::string start_key = KeyCodec::EncodeTablePrefix(table_->table_id);
   const std::string end_key = KeyCodec::PrefixUpperBound(start_key);
-  fallback_iter_ = txn_->ScanRange(start_key, end_key, ScanDirection::FORWARD);
+  {
+    ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+    fallback_iter_ = txn_->ScanRange(start_key, end_key, ScanDirection::FORWARD);
+  }
   if (!fallback_iter_) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -255,88 +258,94 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
 
   size_t total_scanned = 0;
 
-  for (size_t b = 0; b < branches_.size(); ++b) {
-    const IndexScanSpec& spec = branches_[b];
-    const auto& scan_ranges = all_branch_ranges[b];
+  // Scope `ScopedRocksPerfGuard` strictly AFTER `EvaluateSpecRanges` above so
+  // nested scalar `InitPlan` subqueries inside branch bounds are never
+  // double-counted into this `MultiIndexScan`.
+  {
+    ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+    for (size_t b = 0; b < branches_.size(); ++b) {
+      const IndexScanSpec& spec = branches_[b];
+      const auto& scan_ranges = all_branch_ranges[b];
 
-    std::vector<LogicalType> idx_types;
-    std::vector<bool> idx_is_desc;
-    if (spec.index.has_value()) {
-      idx_types.reserve(spec.index->key_columns.size());
-      idx_is_desc.reserve(spec.index->key_columns.size());
-      for (const IndexColumnDef& kc : spec.index->key_columns) {
-        idx_types.push_back(table_->columns[kc.col_idx].type);
-        idx_is_desc.push_back(kc.is_desc);
-      }
-    }
-
-    for (const PhysicalIndexScan::ScanRange& rng : scan_ranges) {
-      auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
-                                  ScanDirection::FORWARD);
-      if (!iter) {
-        release_temp();
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalMultiIndexScan failed to open MVCC branch iterator");
-      }
-      if (!iter->status().ok()) {
-        Status err = iter->status();
-        release_temp();
-        return err;
+      std::vector<LogicalType> idx_types;
+      std::vector<bool> idx_is_desc;
+      if (spec.index.has_value()) {
+        idx_types.reserve(spec.index->key_columns.size());
+        idx_is_desc.reserve(spec.index->key_columns.size());
+        for (const IndexColumnDef& kc : spec.index->key_columns) {
+          idx_types.push_back(table_->columns[kc.col_idx].type);
+          idx_is_desc.push_back(kc.is_desc);
+        }
       }
 
-      while (iter->Valid()) {
-        if ((total_scanned++ % kCancelCheckStride) == 0 &&
-            exec_ctx_ != nullptr) {
-          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-            release_temp();
-            return st;
-          }
+      for (const PhysicalIndexScan::ScanRange& rng : scan_ranges) {
+        auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
+                                    ScanDirection::FORWARD);
+        if (!iter) {
+          release_temp();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalMultiIndexScan failed to open MVCC branch iterator");
         }
-
-        std::string pk_key;
-        if (!spec.index.has_value()) {
-          pk_key = std::string(iter->LogicalKey());
-        } else {
-          auto decoded = KeyCodec::DecodeIndexEntry(
-              iter->LogicalKey(), iter->Value(), spec.index->is_unique,
-              idx_types, idx_is_desc, pk_types_);
-          if (!decoded.ok()) {
-            Status err = decoded.status();
-            release_temp();
-            return err;
-          }
-          pk_key = KeyCodec::EncodeTableLogicalKey(table_->table_id,
-                                                   decoded.value().pk_vals);
-        }
-
-        const uint64_t need_bytes = PkKeyTrackedBytes(pk_key);
-        if (!tracker_.TryReserve(need_bytes)) {
-          if (can_fallback) {
-            release_temp();
-            return EnterSeqScanFallback();
-          }
-          tracker_.Reserve(need_bytes);
-        }
-        temp_tracked_bytes += need_bytes;
-        branch_pks[b].push_back(std::move(pk_key));
-
-        iter->Next();
         if (!iter->status().ok()) {
           Status err = iter->status();
           release_temp();
           return err;
         }
-      }
-    }
 
-    // For `BITMAP_AND`, if this branch yielded 0 PKs (its `ScanRange` already
-    // recorded any required SSI SIRead lock!), short-circuit to 0 rows now.
-    if (combine_op_ == MultiIndexCombineOp::BITMAP_AND &&
-        branch_pks[b].empty()) {
-      release_temp();
-      initialized_ = true;
-      return Status::Ok();
+        while (iter->Valid()) {
+          if ((total_scanned++ % kCancelCheckStride) == 0 &&
+              exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              release_temp();
+              return st;
+            }
+          }
+
+          std::string pk_key;
+          if (!spec.index.has_value()) {
+            pk_key = std::string(iter->LogicalKey());
+          } else {
+            auto decoded = KeyCodec::DecodeIndexEntry(
+                iter->LogicalKey(), iter->Value(), spec.index->is_unique,
+                idx_types, idx_is_desc, pk_types_);
+            if (!decoded.ok()) {
+              Status err = decoded.status();
+              release_temp();
+              return err;
+            }
+            pk_key = KeyCodec::EncodeTableLogicalKey(table_->table_id,
+                                                     decoded.value().pk_vals);
+          }
+
+          const uint64_t need_bytes = PkKeyTrackedBytes(pk_key);
+          if (!tracker_.TryReserve(need_bytes)) {
+            if (can_fallback) {
+              release_temp();
+              return EnterSeqScanFallback();
+            }
+            tracker_.Reserve(need_bytes);
+          }
+          temp_tracked_bytes += need_bytes;
+          branch_pks[b].push_back(std::move(pk_key));
+
+          iter->Next();
+          if (!iter->status().ok()) {
+            Status err = iter->status();
+            release_temp();
+            return err;
+          }
+        }
+      }
+
+      // For `BITMAP_AND`, if this branch yielded 0 PKs (its `ScanRange` already
+      // recorded any required SSI SIRead lock!), short-circuit to 0 rows now.
+      if (combine_op_ == MultiIndexCombineOp::BITMAP_AND &&
+          branch_pks[b].empty()) {
+        release_temp();
+        initialized_ = true;
+        return Status::Ok();
+      }
     }
   }
 
@@ -461,21 +470,28 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
 
     fallback_scratch_.Reset();
     size_t raw_rows = 0;
-    while (raw_rows < kStandardVectorSize && fallback_iter_->Valid()) {
-      if (Status st = DecodeLiveRowToChunk(
-              fallback_iter_->Value(), full_schema_types_, full_col_indices_,
-              &fallback_scratch_, raw_rows);
-          !st.ok()) {
-        Close();
-        return st;
+    Status iter_err = Status::Ok();
+    {
+      ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+      while (raw_rows < kStandardVectorSize && fallback_iter_->Valid()) {
+        if (Status st = DecodeLiveRowToChunk(
+                fallback_iter_->Value(), full_schema_types_, full_col_indices_,
+                &fallback_scratch_, raw_rows);
+            !st.ok()) {
+          iter_err = std::move(st);
+          break;
+        }
+        ++raw_rows;
+        fallback_iter_->Next();
+        if (!fallback_iter_->status().ok()) {
+          iter_err = fallback_iter_->status();
+          break;
+        }
       }
-      ++raw_rows;
-      fallback_iter_->Next();
-      if (!fallback_iter_->status().ok()) {
-        Status err = fallback_iter_->status();
-        Close();
-        return err;
-      }
+    }
+    if (!iter_err.ok()) {
+      Close();
+      return iter_err;
     }
 
     if (raw_rows == 0) {
@@ -551,8 +567,6 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
 
   chunk->Reset();
 
-  ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
-
   if (!initialized_) {
     if (Status st = InitializeAndCollectPks(); !st.ok()) {
       Close();
@@ -590,10 +604,15 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         pk_views.emplace_back(merged_pk_keys_[batch_start + i]);
       }
 
-      if (telemetry_ != nullptr) {
-        perf_accum_.RecordMultiGet(pk_views.size());
+      Result<std::vector<std::optional<std::string>>> rows_res =
+          Status::Ok();
+      {
+        ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+        if (telemetry_ != nullptr) {
+          perf_accum_.RecordMultiGet(pk_views.size());
+        }
+        rows_res = txn_->MultiGet(pk_views);
       }
-      auto rows_res = txn_->MultiGet(pk_views);
       if (!rows_res.ok()) {
         Close();
         return rows_res.status();

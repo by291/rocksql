@@ -295,7 +295,7 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
 
   std::unique_ptr<PhysicalSource> build_src = std::make_unique<PhysicalSeqScan>(
       inner_table_, inner_scan_cols, txn_, std::vector<RuntimeFilterProbeSpec>{},
-      active_build_ctx, nullptr, nullptr);
+      active_build_ctx, telemetry_, inlj_plan_node_);
   std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
   std::vector<const PhysicalPlanNode*> build_op_plans;
   if (inner_residual_filter_ != nullptr) {

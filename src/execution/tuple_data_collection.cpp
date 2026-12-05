@@ -566,6 +566,85 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
   return is_desc ? -cmp : cmp;
 }
 
+int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
+                                   const uint8_t* lhs, size_t lhs_col,
+                                   const uint8_t* rhs, size_t rhs_col) const {
+  switch (types_[lhs_col].id) {
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 0;
+
+    case TypeId::BOOLEAN: {
+      const bool a = GetBool(lhs, lhs_col);
+      const bool b = rhs_layout.GetBool(rhs, rhs_col);
+      return (a < b) ? -1 : ((a > b) ? 1 : 0);
+    }
+
+    case TypeId::INT4:
+    case TypeId::DATE: {
+      const int32_t a = GetInt4(lhs, lhs_col);
+      const int32_t b = rhs_layout.GetInt4(rhs, rhs_col);
+      return (a < b) ? -1 : ((a > b) ? 1 : 0);
+    }
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ: {
+      const int64_t a = GetInt8(lhs, lhs_col);
+      const int64_t b = rhs_layout.GetInt8(rhs, rhs_col);
+      return (a < b) ? -1 : ((a > b) ? 1 : 0);
+    }
+
+    case TypeId::NUMERIC: {
+      const Int128 a = GetNumeric(lhs, lhs_col);
+      const Int128 b = rhs_layout.GetNumeric(rhs, rhs_col);
+      return (a < b) ? -1 : ((a > b) ? 1 : 0);
+    }
+
+    case TypeId::FLOAT8: {
+      const double a = GetFloat8(lhs, lhs_col);
+      const double b = rhs_layout.GetFloat8(rhs, rhs_col);
+      const bool a_nan = std::isnan(a);
+      const bool b_nan = std::isnan(b);
+      if (a_nan || b_nan) {
+        return (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
+      }
+      return (a < b) ? -1 : ((a > b) ? 1 : 0);
+    }
+
+    case TypeId::INTERVAL:
+      return ComparePgInterval(GetInterval(lhs, lhs_col),
+                               rhs_layout.GetInterval(rhs, rhs_col));
+
+    case TypeId::UUID:
+      return ComparePgUuid(GetUuid(lhs, lhs_col),
+                           rhs_layout.GetUuid(rhs, rhs_col));
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+      return CompareUnsignedBytes(GetStringView(lhs, lhs_col),
+                                  rhs_layout.GetStringView(rhs, rhs_col));
+
+    case TypeId::JSONB:
+      return jsonb::CompareJsonbText(GetStringView(lhs, lhs_col),
+                                     rhs_layout.GetStringView(rhs, rhs_col));
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      const std::string_view lhs_sv = GetStringView(lhs, lhs_col);
+      const std::string_view rhs_sv = rhs_layout.GetStringView(rhs, rhs_col);
+      if (lhs_sv == rhs_sv) {
+        return 0;
+      }
+      const Value a = DecodeCompactComposite(types_[lhs_col], lhs_sv);
+      const Value b =
+          DecodeCompactComposite(rhs_layout.types_[rhs_col], rhs_sv);
+      return CompareNonNullPgValues(a, b);
+    }
+  }
+  return 0;
+}
+
 int RowLayout::CompareRows(const uint8_t* lhs, const uint8_t* rhs,
                            std::span<const SortOrderSpec> order_specs) const {
   for (size_t c = 0; c < order_specs.size(); ++c) {

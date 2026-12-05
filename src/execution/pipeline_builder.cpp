@@ -374,13 +374,14 @@ void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
   }
 }
 
-// Walks `root` to wire outer-DAG dependencies for every ancestor RF probed
-// inside a lazily-lowered subtree (e.g. `AdaptiveHashJoinSource`'s unprelowered
-// probe side). This guarantees any upstream `HashJoinBuildSink` that pushed a
-// transitive RF into `root` finishes before the adaptive stage executes.
-void CollectSubtreeRfProducerDeps(const PhysicalPlanNode& root,
-                                  const DagBuildContext* dag,
-                                  std::vector<size_t>* out_deps) {
+// Walks `root` to wire outer-DAG dependencies for every ancestor RF probed and
+// every materialized `CTE_SCAN` read inside a lazily-lowered subtree (e.g.
+// `AdaptiveHashJoinSource`'s unprelowered probe side). This guarantees any
+// upstream `HashJoinBuildSink` or `CteMaterializeSink` completes strictly
+// before the adaptive stage executes.
+void CollectSubtreeLazyDeps(const PhysicalPlanNode& root,
+                            const DagBuildContext* dag,
+                            std::vector<size_t>* out_deps) {
   if (dag == nullptr || out_deps == nullptr) {
     return;
   }
@@ -399,13 +400,21 @@ void CollectSubtreeRfProducerDeps(const PhysicalPlanNode& root,
           static_cast<const PhysicalMultiIndexScanNode&>(root).rf_probes, dag,
           out_deps);
       break;
+    case PhysicalPlanKind::CTE_SCAN: {
+      const auto& cs = static_cast<const PhysicalCteScanNode&>(root);
+      auto it = dag->cte_producer_stage.find(cs.cte_id);
+      if (it != dag->cte_producer_stage.end()) {
+        AddUniqueDep(out_deps, it->second);
+      }
+      break;
+    }
     default:
       break;
   }
 
   for (const auto& child : root.children) {
     if (child != nullptr) {
-      CollectSubtreeRfProducerDeps(*child, dag, out_deps);
+      CollectSubtreeLazyDeps(*child, dag, out_deps);
     }
   }
 }
@@ -1390,9 +1399,10 @@ Status BuildPipelineChain(
           if (!right_side.has_value()) {
             // Phase 5.5b: `children[1]` will be lowered lazily inside
             // `AdaptiveHashJoinSource::EnsureInitialized()`. Propagate any
-            // outer-DAG producer stages for ancestor RFs transitively pushed
-            // into `children[1]` so they finalize before this stage starts.
-            CollectSubtreeRfProducerDeps(*hj.children[1], dag, out_direct_deps);
+            // outer-DAG producer stages for ancestor RFs and materialized CTEs
+            // referenced inside `children[1]` so they finalize strictly before
+            // this adaptive stage starts.
+            CollectSubtreeLazyDeps(*hj.children[1], dag, out_direct_deps);
           }
           // `AdaptiveHashJoinSource` may lazily lower and execute sub-pipelines
           // and publish Runtime Filters inside `Init()`; serialize its stage.

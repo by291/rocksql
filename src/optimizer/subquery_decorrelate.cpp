@@ -2822,9 +2822,11 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
     return std::nullopt;
   }
 
-  // Base RHS below the filters must have zero depth-1 outer references.
+  // Base RHS below the filters must have zero outer references at any depth
+  // (`>= 1`), because `TryLowerAsOfJoin` lowers `base_rhs` directly without
+  // pushing a `DelimJoin` frame onto `outer_slot_stack`.
   const LogicalPlanNode* base_rhs = cur;
-  if (PlanHasOuterRefAtDepth(base_rhs, 1)) {
+  if (PlanHasOuterRefAtMinDepth(base_rhs, 1)) {
     return std::nullopt;
   }
 
@@ -2873,7 +2875,36 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
       continue;
     }
     if (!ExprHasOuterRefAtDepth(c, 1)) {
-      if (ExprHasOuterRefAtMinDepth(c, 2)) {
+      // Pure RHS filters are hoisted below `Sort`/`PhysicalAsOfJoin` and
+      // evaluated eagerly even when the left input is empty or fails join
+      // predicates; reject volatile, subquery, or potentially faulting
+      // expressions (matching `PhysicalExprIsPureAndFaultFree`).
+      const bool may_fault_or_impure = AnyBoundExpr(*c, [](const BoundExpr& n) {
+        if (n.kind == BoundExprKind::SUBQUERY ||
+            n.kind == BoundExprKind::CAST ||
+            n.kind == BoundExprKind::SCALAR_FUNC) {
+          return true;
+        }
+        if (n.kind == BoundExprKind::UNARY) {
+          return static_cast<const BoundUnaryExpr&>(n).op == UnaryOp::MINUS;
+        }
+        if (n.kind == BoundExprKind::BINARY) {
+          const BinaryOp op = static_cast<const BoundBinaryExpr&>(n).op;
+          return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+                 op == BinaryOp::MUL || op == BinaryOp::DIV ||
+                 op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+                 op == BinaryOp::REGEX_NOT_MATCH ||
+                 op == BinaryOp::REGEX_IMATCH ||
+                 op == BinaryOp::REGEX_NOT_IMATCH ||
+                 op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+                 op == BinaryOp::JSON_EXISTS_ANY ||
+                 op == BinaryOp::JSON_EXISTS_ALL ||
+                 op == BinaryOp::JSON_DELETE_PATH;
+        }
+        return false;
+      });
+      if (ExprHasOuterRefAtMinDepth(c, 2) || ExprHasVolatileOrSubquery(c) ||
+          may_fault_or_impure) {
         return std::nullopt;
       }
       pat.pure_rhs_filters.push_back(c->Clone());
@@ -2965,6 +2996,13 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
   }
 
   // 8. Reconstruct final projected RHS output expressions over `base_rhs`.
+  //    For `LEFT JOIN LATERAL`, any post-join `PhysicalProjectionNode` runs
+  //    AFTER `PhysicalAsOfJoin` NULL-pads unmatched RHS slots; therefore every
+  //    projected RHS expression MUST be a pure `BoundColumnRefExpr` (strictly
+  //    null-preserving and fault-free on NULL). Non-column expressions such as
+  //    constants (`1 AS v`), `COALESCE(q.px, -1)`, `q.px IS NULL`, or
+  //    `10 / COALESCE(q.x, 0)` decline `PhysicalAsOfJoin` and fall back to
+  //    standard decorrelation / `DependentJoin` for exact PG semantics.
   if (strip_proj != nullptr) {
     pat.needs_projection = true;
     pat.final_rhs_exprs.reserve(strip_proj->expressions.size());
@@ -2973,12 +3011,20 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
       if (resolved == nullptr) {
         return std::nullopt;
       }
+      if (pat.join_type == JoinType::LEFT &&
+          resolved->kind != BoundExprKind::COLUMN_REF) {
+        return std::nullopt;
+      }
       pat.final_rhs_exprs.push_back(std::move(resolved));
     }
   } else if (inner_proj != nullptr) {
     pat.needs_projection = true;
     pat.final_rhs_exprs.reserve(inner_proj->expressions.size());
     for (const auto& e : inner_proj->expressions) {
+      if (pat.join_type == JoinType::LEFT &&
+          (e == nullptr || e->kind != BoundExprKind::COLUMN_REF)) {
+        return std::nullopt;
+      }
       pat.final_rhs_exprs.push_back(e->Clone());
     }
   } else {

@@ -1113,5 +1113,215 @@ TEST(Phase55bTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
   EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
 }
 
+// ============================================================================
+// Whole-Branch Code Review Regressions (Critical #1/#2, Important #1/#2/#3)
+// ============================================================================
+
+TEST(Phase55bTest, WholeBranchReviewFindingsRegressions) {
+  TempDbDir dir("rocksql_p55b_review_regressions");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res.value());
+  auto sess = std::make_unique<Session>(db.get());
+
+  // 1. Critical #1: Spilled Equi+Band `PhysicalRangeJoin` with BOOLEAN, JSONB,
+  //    and ARRAY equi-join keys must match in-memory results identically.
+  {
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE rj_types_a ("
+                      "id INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
+                      "arr INT[], ts INT, pad TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE rj_types_b ("
+                      "wid INT PRIMARY KEY, flag BOOLEAN, jb JSONB, "
+                      "arr INT[], lo INT, hi INT, pad TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute(
+                "INSERT INTO rj_types_a "
+                "SELECT g, (g % 2 = 0), "
+                "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
+                "       ARRAY[g % 3, (g % 3) + 1], "
+                "       (g * 5) % 200, repeat('A', 220) || g::TEXT "
+                "FROM generate_series(1, 260) AS g")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute(
+                "INSERT INTO rj_types_b "
+                "SELECT g, (g % 2 = 0), "
+                "       ('{\"k\":' || (g % 3)::TEXT || '}')::JSONB, "
+                "       ARRAY[g % 3, (g % 3) + 1], "
+                "       (g * 3) % 180, ((g * 3) % 180) + 12, "
+                "       repeat('B', 220) || g::TEXT "
+                "FROM generate_series(1, 220) AS g")
+            .ok());
+    ASSERT_TRUE(sess->Execute("ANALYZE rj_types_a").ok());
+    ASSERT_TRUE(sess->Execute("ANALYZE rj_types_b").ok());
+
+    const std::vector<std::string> queries = {
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "FROM rj_types_a a JOIN rj_types_b b "
+        "  ON a.flag = b.flag AND a.ts BETWEEN b.lo AND b.hi",
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "FROM rj_types_a a JOIN rj_types_b b "
+        "  ON a.jb = b.jb AND a.ts BETWEEN b.lo AND b.hi",
+        "SELECT COUNT(*), COALESCE(SUM(a.id + b.wid), 0) "
+        "FROM rj_types_a a JOIN rj_types_b b "
+        "  ON a.arr = b.arr AND a.ts BETWEEN b.lo AND b.hi",
+    };
+
+    for (const std::string& q : queries) {
+      ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
+      const auto ref = ExecRows(sess.get(), q);
+
+      ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+      const std::string plan = ExplainText(sess.get(), q, /*analyze=*/true);
+      EXPECT_NE(plan.find("RangeJoin"), std::string::npos) << plan;
+      EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
+      const auto spilled = ExecRows(sess.get(), q);
+      ExpectRowsEqual(q, ref, spilled);
+    }
+    ASSERT_TRUE(sess->Execute("RESET work_mem").ok());
+  }
+
+  // 2. Critical #2: `LEFT JOIN LATERAL` with non-null-preserving RHS
+  //    projections (`1 AS c`, `COALESCE(q.px, -1)`, `q.px IS NULL`, and
+  //    `10 / COALESCE(q.px, 0)`) must emit NULLs (and never fault) on
+  //    unmatched left rows.
+  {
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE asof_c2_l (id INT PRIMARY KEY, k INT, ts INT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE asof_c2_r (id INT PRIMARY KEY, k INT, ts INT, px INT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO asof_c2_l VALUES (1, 1, 10), (2, 1, 50), (3, 99, 100)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO asof_c2_r VALUES (1, 1, 20, 5)").ok());
+
+    const auto rows = ExecRows(
+        sess.get(),
+        "SELECT l.id, r.c, r.p, r.isn, r.div_val "
+        "FROM asof_c2_l l LEFT JOIN LATERAL ("
+        "  SELECT 1 AS c, COALESCE(q.px, -1) AS p, (q.px IS NULL) AS isn, "
+        "         (10 / COALESCE(q.px, 0)) AS div_val "
+        "  FROM asof_c2_r q "
+        "  WHERE q.k = l.k AND q.ts <= l.ts "
+        "  ORDER BY q.ts DESC LIMIT 1"
+        ") r ON true ORDER BY l.id");
+    ASSERT_EQ(rows.size(), 3u);
+    // Row 1 (ts=10 < 20): unmatched -> ALL 4 RHS columns must be NULL.
+    EXPECT_TRUE(rows[0][1].IsNull());
+    EXPECT_TRUE(rows[0][2].IsNull());
+    EXPECT_TRUE(rows[0][3].IsNull());
+    EXPECT_TRUE(rows[0][4].IsNull());
+    // Row 2 (ts=50 >= 20): matched px=5 -> (1, 5, false, 2).
+    EXPECT_EQ(rows[1][1].GetInt4(), 1);
+    EXPECT_EQ(rows[1][2].GetInt4(), 5);
+    EXPECT_EQ(rows[1][3].GetBool(), false);
+    EXPECT_EQ(rows[1][4].GetInt4(), 2);
+    // Row 3 (k=99): unmatched -> ALL 4 RHS columns must be NULL.
+    EXPECT_TRUE(rows[2][1].IsNull());
+    EXPECT_TRUE(rows[2][2].IsNull());
+    EXPECT_TRUE(rows[2][3].IsNull());
+    EXPECT_TRUE(rows[2][4].IsNull());
+  }
+
+  // 3. Important #1: Empty left input must NOT evaluate RHS filters (e.g.
+  //    `1 / 0 = 1`), and nested depth-2 correlated outer refs inside `base_rhs`
+  //    must resolve cleanly without crashing or mis-indexing `outer_slot_stack`.
+  {
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE asof_i1_empty (k INT, ts INT)").ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE asof_i1_outer (g INT PRIMARY KEY, min_px INT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO asof_i1_outer VALUES (1, 4), (2, 10)").ok());
+
+    // 3a. Empty left with division-by-zero pure RHS filter.
+    const auto empty_rows = ExecRows(
+        sess.get(),
+        "SELECT l.k, r.px FROM asof_i1_empty l LEFT JOIN LATERAL ("
+        "  SELECT q.px FROM asof_c2_r q "
+        "  WHERE q.k = l.k AND q.ts <= l.ts AND (1 / 0 = 1) "
+        "  ORDER BY q.ts DESC LIMIT 1"
+        ") r ON true");
+    EXPECT_TRUE(empty_rows.empty());
+
+    // 3b. Depth-2 correlated reference (`o.min_px`) inside `base_rhs` of an
+    //     As-Of `LATERAL` subquery.
+    const auto nested_rows = ExecRows(
+        sess.get(),
+        "SELECT o.g, ("
+        "  SELECT COUNT(*) FROM asof_c2_l l JOIN LATERAL ("
+        "    SELECT q.px FROM asof_c2_r q "
+        "    WHERE q.k = l.k AND q.ts <= l.ts AND q.px >= o.min_px "
+        "    ORDER BY q.ts DESC LIMIT 1"
+        "  ) r ON true"
+        ") AS cnt FROM asof_i1_outer o ORDER BY o.g");
+    ASSERT_EQ(nested_rows.size(), 2u);
+    EXPECT_EQ(nested_rows[0][1].GetInt8(), 1);
+    EXPECT_EQ(nested_rows[1][1].GetInt8(), 0);
+  }
+
+  // 4. Important #2: AQE-3 materialized-build `HashJoin` with a lazily-lowered
+  //    probe subtree reading a `CTE_SCAN` under `enable_aqe = on` and `DOP = 4`.
+  {
+    ASSERT_TRUE(sess->Execute("SET enable_aqe = on").ok());
+    ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
+    const auto cte_rows = ExecRows(
+        sess.get(),
+        "WITH c1 AS MATERIALIZED (SELECT id, k FROM asof_c2_l), "
+        "     c2 AS MATERIALIZED (SELECT id, k, px FROM asof_c2_r) "
+        "SELECT c1.id, c2.px FROM c1 JOIN c2 ON c1.k = c2.k ORDER BY c1.id");
+    ASSERT_EQ(cte_rows.size(), 2u);
+    EXPECT_EQ(cte_rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(cte_rows[1][0].GetInt4(), 2);
+  }
+
+  // 5. Important #3: `PhysicalIndexScan` with a scalar `InitPlan` bound must
+  //    NOT double-count the `InitPlan` table scan's RocksDB `storage_bytes_read`
+  //    into the outer `IndexScan` line.
+  {
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE prof_big (id INT PRIMARY KEY, body TEXT)")
+            .ok());
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO prof_big "
+                      "SELECT g, repeat('X', 300) || g::TEXT "
+                      "FROM generate_series(1, 1000) AS g")
+            .ok());
+    ASSERT_TRUE(sess->Execute("ANALYZE prof_big").ok());
+
+    const std::string exp = ExplainText(
+        sess.get(),
+        "SELECT id FROM prof_big WHERE id = (SELECT MAX(id) FROM prof_big)",
+        /*analyze=*/true, /*buffers=*/true);
+    // Find the outer `IndexScan on prof_big` line (first occurrence before
+    // `InitPlan`). Its `read=` must be tiny (< 10kB), whereas the InitPlan
+    // full-table scan reads > 300kB.
+    const size_t idx_pos = exp.find("IndexScan on prof_big");
+    ASSERT_NE(idx_pos, std::string::npos) << exp;
+    const size_t idx_end = exp.find('\n', idx_pos);
+    const std::string idx_line = exp.substr(
+        idx_pos, idx_end == std::string::npos ? std::string::npos
+                                              : idx_end - idx_pos);
+    EXPECT_NE(idx_line.find("(storage:"), std::string::npos) << idx_line;
+    EXPECT_EQ(idx_line.find("kB"), std::string::npos)
+        << "Outer point IndexScan should not include InitPlan scan KB: "
+        << idx_line << "\nFull plan:\n"
+        << exp;
+  }
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

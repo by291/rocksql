@@ -57,101 +57,13 @@ namespace {
 
 constexpr size_t kCancelCheckStride = 1024;
 
-// PostgreSQL total-order comparison for two non-NULL IEEE-754 doubles
-// (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`), matching
-// `CompareNonNullPgValues` and `RowLayout::CompareColumn` verbatim.
-inline int ComparePgFloat8(double a, double b) noexcept {
-  const bool a_nan = std::isnan(a);
-  const bool b_nan = std::isnan(b);
-  if (a_nan || b_nan) {
-    if (a_nan && b_nan) {
-      return 0;
-    }
-    return a_nan ? 1 : -1;
-  }
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
-  return 0;
-}
-
-// Compares two non-NULL compact cells of identical ordered `LogicalType` stored
-// at `(layout_a, row_a, col_a)` and `(layout_b, row_b, col_b)` under exact
-// PostgreSQL total ordering with zero `Value` boxing on hot fixed/varlen types.
+// Compares two non-NULL compact cells of identical `LogicalType` stored at
+// `(layout_a, row_a, col_a)` and `(layout_b, row_b, col_b)` under exact
+// PostgreSQL total ordering across all scalar, JSONB, ARRAY, and STRUCT types.
 int CompareNonNullCompactCells(const RowLayout& layout_a, const uint8_t* row_a,
                                size_t col_a, const RowLayout& layout_b,
-                               const uint8_t* row_b, size_t col_b) noexcept {
-  const TypeId id = layout_a.types()[col_a].id;
-  switch (id) {
-    case TypeId::INT4: {
-      const int32_t a = layout_a.GetInt4(row_a, col_a);
-      const int32_t b = layout_b.GetInt4(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::INT8: {
-      const int64_t a = layout_a.GetInt8(row_a, col_a);
-      const int64_t b = layout_b.GetInt8(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::FLOAT8:
-      return ComparePgFloat8(layout_a.GetFloat8(row_a, col_a),
-                             layout_b.GetFloat8(row_b, col_b));
-
-    case TypeId::NUMERIC: {
-      const Int128 a = layout_a.GetNumeric(row_a, col_a);
-      const Int128 b = layout_b.GetNumeric(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::DATE: {
-      const int32_t a = layout_a.GetDate(row_a, col_a);
-      const int32_t b = layout_b.GetDate(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::TIMESTAMP: {
-      const int64_t a = layout_a.GetTimestamp(row_a, col_a);
-      const int64_t b = layout_b.GetTimestamp(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::TIMESTAMPTZ: {
-      const int64_t a = layout_a.GetTimestampTz(row_a, col_a);
-      const int64_t b = layout_b.GetTimestampTz(row_b, col_b);
-      return (a < b) ? -1 : ((a > b) ? 1 : 0);
-    }
-
-    case TypeId::INTERVAL:
-      return ComparePgInterval(layout_a.GetInterval(row_a, col_a),
-                               layout_b.GetInterval(row_b, col_b));
-
-    case TypeId::UUID: {
-      const PgUuid a = layout_a.GetUuid(row_a, col_a);
-      const PgUuid b = layout_b.GetUuid(row_b, col_b);
-      const int c = std::memcmp(a.bytes.data(), b.bytes.data(), a.bytes.size());
-      return (c < 0) ? -1 : ((c > 0) ? 1 : 0);
-    }
-
-    case TypeId::TEXT:
-    case TypeId::BYTEA: {
-      const std::string_view a = layout_a.GetStringView(row_a, col_a);
-      const std::string_view b = layout_b.GetStringView(row_b, col_b);
-      const size_t min_len = std::min(a.size(), b.size());
-      const int c = (min_len > 0) ? std::memcmp(a.data(), b.data(), min_len) : 0;
-      if (c != 0) {
-        return (c < 0) ? -1 : 1;
-      }
-      return (a.size() < b.size()) ? -1 : ((a.size() > b.size()) ? 1 : 0);
-    }
-
-    default:
-      return 0;
-  }
+                               const uint8_t* row_b, size_t col_b) {
+  return layout_a.CompareNonNullCells(layout_b, row_a, col_a, row_b, col_b);
 }
 
 // Writes `col_count` NULL cells into `dst` columns `[dst_col_offset .. +count)`

@@ -206,8 +206,9 @@ Wire `PhysicalPlanKind::RANGE_JOIN` (and `ASOF_JOIN`) across ALL exhaustive phys
     - Enforce existing strict C6 nullability & `MARK`/`SINGLE`/`FULL` safety guards (`MergeJoin` uses `[left || right]` schema without `output_build_first`).
     - **Downward-Only Transitive Cross-Side Propagation**: When tracing `col_idx` into a child `INNER` `HashJoin`/`MergeJoin`, OR tracing from Probe into Build on a child `SEMI` join, if `col_idx` matches one side of a non-null-safe equi-join key `(k_L = k_R)` (pure `BoundColumnRefExpr`s of identical type), propagate downward into **BOTH** sides (`k_L` and `k_R`), strictly respecting C6 (NEVER push into `ANTI` build, `LEFT` probe, `FULL`, `MARK`, or `SINGLE`). Strictly downward traversal guarantees termination with zero cycles!
 - **Composite RF Grouping**: After tracing all non-null-safe equi keys of a `HashJoin`, group targets by `PhysicalPlanNode* scan_node`; whenever `>= 2` distinct keys trace to the same `scan_node`, emit one composite `RuntimeFilterBuildSpec` + `RuntimeFilterProbeSpec` (alongside single-column filters for individual index-bound tightening).
-- **AQE-3 DAG Ordering Guard (`src/execution/pipeline_builder.cpp:1305`)**:
-  - Add `&& hj.rf_builds.empty()` to `aqe3_eligible` so every RF-producing `HashJoin` unconditionally runs via eager `HashJoinBuildSink`, populating `dag->rf_producer_stage[rf.filter_id] = b_idx` strictly BEFORE lowering `hj.children[1]`, guaranteeing `AddRfProbeDeps` wires every producer-before-consumer DAG edge cleanly!
+- **AQE-3 DAG Ordering Guard (`src/execution/pipeline_builder.cpp`)**:
+  - Keep `&& hj.rf_builds.empty()` on the pre-lowered `right_side` branch so an RF-producing `AdaptiveHashJoinSource` never pre-lowers `hj.children[1]` into the outer DAG (preserving AQE-3 build/probe swap eligibility while executing `hj.children[1]` lazily inside `EnsureInitialized()` strictly AFTER `build_pipe` publishes `hj.rf_builds`, or suppressing `rf_builds` on `do_swap`).
+  - Whenever `!right_side.has_value()`, call `CollectSubtreeLazyDeps(*hj.children[1], dag, out_direct_deps)` to wire outer-DAG dependencies for every ancestor `rf_producer_stage` and materialized `cte_producer_stage` referenced inside the lazily-lowered probe subtree.
 
 ---
 

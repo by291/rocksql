@@ -358,6 +358,17 @@ Result<SourceResult> PhysicalAsOfJoinSource::GetData(DataChunk* chunk) {
       Close();
       return st;
     }
+
+    // PostgreSQL `LATERAL` semantics: when the left side produces 0 rows,
+    // never pull or evaluate the right subtree (avoiding spurious RHS filter
+    // faults such as `1 / 0 = 1` on empty outer inputs).
+    if (!left_cursor_.valid) {
+      chunk->Reset();
+      chunk->SetCardinality(0);
+      Close();
+      return SourceResult::FINISHED;
+    }
+
     if (Status st = AdvanceRightSkipNulls(); !st.ok()) {
       Close();
       return st;

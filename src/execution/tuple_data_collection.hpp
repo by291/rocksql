@@ -189,6 +189,14 @@ class RowLayout {
                                   size_t col, bool is_desc,
                                   bool nulls_first) const;
 
+  // Compares two non-NULL compact cells of identical `LogicalType` stored in
+  // potentially distinct `RowLayout`s (`this` vs `rhs_layout`) under exact
+  // PostgreSQL total order across all scalar, JSONB, ARRAY, and STRUCT types.
+  [[nodiscard]] int CompareNonNullCells(const RowLayout& rhs_layout,
+                                        const uint8_t* lhs, size_t lhs_col,
+                                        const uint8_t* rhs,
+                                        size_t rhs_col) const;
+
   // Compares leading columns `[0 .. order_specs.size())` of `lhs` and `rhs`.
   [[nodiscard]] int CompareRows(
       const uint8_t* lhs, const uint8_t* rhs,

@@ -110,6 +110,9 @@ void VisitOuterRefsInExpr(const BoundExpr* expr, uint32_t depth_offset,
 [[nodiscard]] bool PlanHasOuterRefAtDepth(const LogicalPlanNode* node,
                                           uint32_t target_depth);
 
+[[nodiscard]] bool PlanHasOuterRefAtMinDepth(const LogicalPlanNode* node,
+                                             uint32_t min_depth);
+
 void RewriteOuterRefsInExprImpl(std::unique_ptr<BoundExpr>& expr,
                                 uint32_t target_depth,
                                 const OuterBindingMap* corr_map,

@@ -156,6 +156,34 @@ bool PlanHasOuterRefAtDepth(const LogicalPlanNode* node,
   return false;
 }
 
+bool PlanHasOuterRefAtMinDepth(const LogicalPlanNode* node,
+                               uint32_t min_depth) {
+  if (node == nullptr) {
+    return false;
+  }
+
+  bool found = false;
+  ForEachLogicalNodeExpr(*node, [&](const BoundExpr& expr) {
+    if (!found && ExprHasOuterRefAtMinDepth(&expr, min_depth)) {
+      found = true;
+    }
+  });
+  if (found) {
+    return true;
+  }
+
+  for (size_t ci = 0; ci < node->children.size(); ++ci) {
+    const uint32_t child_min =
+        (node->kind == LogicalPlanKind::DEPENDENT_JOIN && ci == 1)
+            ? (min_depth + 1)
+            : min_depth;
+    if (PlanHasOuterRefAtMinDepth(node->children[ci].get(), child_min)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void RewriteOuterRefsInExprImpl(std::unique_ptr<BoundExpr>& expr,
                                 uint32_t target_depth,
                                 const OuterBindingMap* corr_map,
