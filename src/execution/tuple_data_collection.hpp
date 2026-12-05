@@ -411,6 +411,20 @@ class TupleDataCollection {
                      size_t dst_col_offset,
                      std::vector<const uint8_t*>* ptr_scratch = nullptr) const;
 
+  // Column-major vectorized gather directly from pre-resolved compact row
+  // pointers (`nullptr` entries emit SQL NULLs across every gathered column).
+  // Reused by `GatherColumns`, multi-collection `SortSource` (`chunked_tuples`),
+  // and 16-partition `HashJoinState` (`in_mem_partitions`).
+  static void GatherColumnsFromRowPtrs(
+      const RowLayout& layout, std::span<const uint8_t* const> row_ptrs,
+      size_t src_col_offset, size_t col_count, DataChunk* dst,
+      size_t dst_row_offset, size_t dst_col_offset);
+
+  // Transfers accounting for currently resident bytes from the previous
+  // `MemoryTracker*` to `new_tracker` without copying or reallocating blocks
+  // (enabling zero-copy ownership handoff across worker/partition collections).
+  void RebindTracker(MemoryTracker* new_tracker) noexcept;
+
   // Releases all data/heap blocks and returns exact tracked bytes to `tracker_`.
   void Reset() noexcept;
 

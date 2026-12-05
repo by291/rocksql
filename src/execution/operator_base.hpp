@@ -58,6 +58,11 @@ struct ParallelSourceRequest {
   // contiguous leading key boundaries (e.g. `PhysicalWindowOperator` with
   // `partition_by.size() == required_partition_keys`).
   size_t required_partition_keys = 0;
+
+  // True when invoked by `Pipeline::PullNextChunk()`'s Yield-on-Full
+  // `ParallelGatherState`. Instructs dynamic range queues to disable blocking
+  // `cv.wait` stealing so suspended streaming portals hold 0 pool threads.
+  bool for_streaming_gather = false;
 };
 
 // Shared read-mostly / morsel-coordinating state created once on the
@@ -318,6 +323,22 @@ class PhysicalSink {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalSink::CombineWorkerSinks called on non-parallel sink");
+  }
+
+  // Optional parallel combine + finalize contract (Phase 5.4b).
+  // Invoked by `Pipeline::ExecuteParallel()` after all parallel worker stages
+  // (and any post-parallel drains) complete:
+  //   - Returning `true` signals that this sink completed BOTH combining
+  //     `worker_sinks` AND `Finalize()` internally (e.g. multi-threaded
+  //     Radix-partitioned finalize); caller skips `CombineWorkerSinks()` and
+  //     `Finalize()`.
+  //   - Returning `false` (default) falls back cleanly to standard
+  //     `CombineWorkerSinks()` followed by `Finalize()` (used by non-radix
+  //     sinks and Guardrail G1/G2 small-cardinality bypasses).
+  [[nodiscard]] virtual Result<bool> CombineAndFinalizeParallel(
+      std::vector<std::unique_ptr<PhysicalSink>>* /*worker_sinks*/,
+      uint32_t /*effective_workers*/) {
+    return false;
   }
 };
 

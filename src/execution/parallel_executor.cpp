@@ -152,6 +152,102 @@ bool ParallelExecutor::InParallelWorker() noexcept {
   return g_in_parallel_worker;
 }
 
+uint64_t ParallelExecutor::NextFairKey() noexcept {
+  return next_fair_key_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ParallelExecutor::EnqueueLocked(uint64_t fair_key,
+                                     std::function<void()> task) {
+  for (FairSlot& slot : active_slots_) {
+    if (slot.fair_key == fair_key) {
+      slot.tasks.push_back(std::move(task));
+      ++queued_task_count_;
+      return;
+    }
+  }
+
+  FairSlot slot;
+  slot.fair_key = fair_key;
+  slot.tasks.push_back(std::move(task));
+  active_slots_.push_back(std::move(slot));
+  ++queued_task_count_;
+}
+
+bool ParallelExecutor::PopNextFairTaskLocked(std::function<void()>* out_task) {
+  if (queued_task_count_ == 0 || active_slots_.empty()) {
+    return false;
+  }
+
+  if (rr_cursor_ >= active_slots_.size()) {
+    rr_cursor_ = 0;
+  }
+
+  // Round-robin across active `FairSlot`s, popping exactly one task per visit
+  // so concurrently submitted queries interleave fairly without FIFO head-of-
+  // line starvation.
+  const size_t n = active_slots_.size();
+  for (size_t probe = 0; probe < n; ++probe) {
+    const size_t idx = (rr_cursor_ + probe) % active_slots_.size();
+    FairSlot& slot = active_slots_[idx];
+    if (slot.tasks.empty()) {
+      continue;
+    }
+
+    *out_task = std::move(slot.tasks.front());
+    slot.tasks.pop_front();
+    --queued_task_count_;
+
+    if (slot.tasks.empty()) {
+      active_slots_.erase(active_slots_.begin() +
+                          static_cast<std::ptrdiff_t>(idx));
+      if (!active_slots_.empty()) {
+        rr_cursor_ = idx % active_slots_.size();
+      } else {
+        rr_cursor_ = 0;
+      }
+    } else {
+      rr_cursor_ = (idx + 1) % active_slots_.size();
+    }
+    return true;
+  }
+
+  return false;
+}
+
+bool ParallelExecutor::SubmitAsync(uint64_t fair_key,
+                                   std::function<void()> task) {
+  if (!task) {
+    return false;
+  }
+
+  // Capture coordinator thread-local context at submission time so helper
+  // threads observe identical timezone, transaction catalog view, and
+  // `search_path` settings.
+  const TimeZoneSpec* tz = CurrentTimeZone();
+  const uint64_t cat_txn_id = ScopedCatalogTxnView::CurrentTxnId();
+  std::vector<std::string> search_path = ScopedSearchPath::Current();
+
+  auto wrapped = [fn = std::move(task), tz, cat_txn_id,
+                  sp = std::move(search_path)]() mutable {
+    ScopedParallelWorkerGuard guard;
+    ScopedTimeZone tz_guard(tz);
+    ScopedCatalogTxnView cat_guard(cat_txn_id);
+    ScopedSearchPath sp_guard(sp);
+    fn();
+  };
+
+  {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    if (stopping_ || stopped_) {
+      return false;
+    }
+    EnqueueLocked(fair_key, std::move(wrapped));
+  }
+
+  queue_cv_.notify_one();
+  return true;
+}
+
 Status ParallelExecutor::RunParallel(
     uint32_t requested_workers, const ExecContext* exec_ctx,
     const std::function<Status(uint32_t worker_id)>& worker_fn) {
@@ -174,12 +270,14 @@ Status ParallelExecutor::RunParallel(
   const uint32_t helper_count = requested_workers - 1;
   group->remaining_tasks = helper_count;
 
+  const uint64_t fair_key = NextFairKey();
+
   bool enqueued = false;
   {
     std::lock_guard<std::mutex> lk(queue_mu_);
     if (!stopping_ && !stopped_) {
       for (uint32_t i = 0; i < helper_count; ++i) {
-        queue_.emplace_back([group]() {
+        EnqueueLocked(fair_key, [group]() {
           ScopedParallelWorkerGuard guard;
           ScopedTimeZone tz_guard(group->timezone);
           ScopedCatalogTxnView cat_guard(group->catalog_txn_id);
@@ -251,13 +349,12 @@ void ParallelExecutor::WorkerLoop() {
     std::function<void()> task;
     {
       std::unique_lock<std::mutex> lk(queue_mu_);
-      queue_cv_.wait(lk, [&]() { return stopping_ || !queue_.empty(); });
-      if (queue_.empty()) {
-        // `stopping_ == true` and queue is fully drained.
+      queue_cv_.wait(lk,
+                     [&]() { return stopping_ || queued_task_count_ > 0; });
+      if (!PopNextFairTaskLocked(&task)) {
+        // `stopping_ == true` and all active fair slots are fully drained.
         return;
       }
-      task = std::move(queue_.front());
-      queue_.pop_front();
     }
 
     if (task) {

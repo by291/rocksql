@@ -23,6 +23,7 @@
 //      `RunParallel()` returns.
 // =============================================================================
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -68,6 +69,25 @@ class ParallelExecutor {
   // `ParallelExecutor::RunParallel` scope.
   [[nodiscard]] static bool InParallelWorker() noexcept;
 
+  // Allocates a unique non-zero fair-scheduling key identifying a query stage,
+  // DAG execution, or streaming Gather group so background pool threads
+  // interleave tasks across concurrent queries in round-robin order instead of
+  // FIFO head-of-line blocking.
+  [[nodiscard]] uint64_t NextFairKey() noexcept;
+
+  // Enqueues a single non-blocking task under `fair_key` onto the DRR
+  // fair-share scheduler ring, capturing the caller's `TimeZoneSpec*`,
+  // `ScopedCatalogTxnView` txn ID, and `search_path` for propagation onto the
+  // executing worker thread.
+  //
+  // Deadlock-Freedom Contract:
+  //   The task executes inside `ScopedParallelWorkerGuard`
+  //   (`InParallelWorker() == true`) and MUST NOT block waiting on another
+  //   `ParallelExecutor` task. Returns `false` if the pool is stopping/stopped
+  //   so callers can fall back to inline execution deterministically.
+  [[nodiscard]] bool SubmitAsync(uint64_t fair_key,
+                                 std::function<void()> task);
+
   // Executes `worker_fn(worker_id)` across `requested_workers` logical workers
   // (`worker_id` in `[0, requested_workers)`), blocking until EVERY dispatched
   // helper thread has exited `worker_fn`.
@@ -84,13 +104,25 @@ class ParallelExecutor {
       const std::function<Status(uint32_t worker_id)>& worker_fn);
 
  private:
+  // Per-query FIFO task bucket participating in the pool's round-robin fair
+  // scheduling ring (`active_slots_`).
+  struct FairSlot {
+    uint64_t fair_key = 0;
+    std::deque<std::function<void()>> tasks;
+  };
+
+  void EnqueueLocked(uint64_t fair_key, std::function<void()> task);
+  [[nodiscard]] bool PopNextFairTaskLocked(std::function<void()>* out_task);
   void WorkerLoop();
 
   uint32_t num_threads_ = 0;
+  std::atomic<uint64_t> next_fair_key_{1};
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;
-  std::deque<std::function<void()>> queue_;
+  std::vector<FairSlot> active_slots_;
+  size_t rr_cursor_ = 0;
+  size_t queued_task_count_ = 0;
   bool stopping_ = false;
   bool stopped_ = false;
 

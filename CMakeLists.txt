@@ -266,6 +266,7 @@ if(BUILD_TESTING)
     tests/unit/phase5_3a_swisstable_hash_join_test.cpp
     tests/unit/phase5_3b_agg_radix_sort_test.cpp
     tests/unit/phase5_4a_native_parallel_test.cpp
+    tests/unit/phase5_4b_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

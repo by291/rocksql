@@ -2676,17 +2676,37 @@ void TupleDataCollection::GatherColumns(
     ptrs[i] = (rid == kNullRowId) ? nullptr : RowPtr(rid);
   }
 
-  // Phase 2: Column-major materialization into `FLAT` destination vectors.
-  // Hoisting column metadata (`null_byte`, `null_mask`, `byte_off`, `TypeId`)
-  // outside the row loop turns per-cell dispatch into sequential typed writes.
+  GatherColumnsFromRowPtrs(layout_, std::span<const uint8_t* const>(ptrs, n),
+                           src_col_offset, col_count, dst, dst_row_offset,
+                           dst_col_offset);
+}
+
+void TupleDataCollection::GatherColumnsFromRowPtrs(
+    const RowLayout& layout, std::span<const uint8_t* const> row_ptrs,
+    size_t src_col_offset, size_t col_count, DataChunk* dst,
+    size_t dst_row_offset, size_t dst_col_offset) {
+  assert(dst != nullptr);
+  assert(src_col_offset + col_count <= layout.column_count());
+  assert(dst_col_offset + col_count <= dst->column_count());
+
+  const size_t n = row_ptrs.size();
+  if (n == 0 || col_count == 0) {
+    return;
+  }
+
+  const uint8_t* const* ptrs = row_ptrs.data();
+
+  // Column-major materialization into `FLAT` destination vectors. Hoisting
+  // column metadata (`null_byte`, `null_mask`, `byte_off`, `TypeId`) outside
+  // the row loop turns per-cell dispatch into sequential typed writes.
   for (size_t k = 0; k < col_count; ++k) {
     const size_t src_col = src_col_offset + k;
     const size_t dst_col = dst_col_offset + k;
     Vector& dst_vec = dst->data(dst_col);
 
     assert(dst_vec.vector_type() == VectorType::FLAT &&
-           "TupleDataCollection::GatherColumns requires FLAT destination "
-           "vectors");
+           "TupleDataCollection::GatherColumnsFromRowPtrs requires FLAT "
+           "destination vectors");
 
     // Grow destination storage strictly BEFORE extracting raw `GetData<T>()`
     // or `validity()` pointers so reallocation can never invalidate them.
@@ -2694,8 +2714,8 @@ void TupleDataCollection::GatherColumns(
 
     const size_t null_byte = src_col >> 3;
     const uint8_t null_mask = static_cast<uint8_t>(1U << (src_col & 7U));
-    const size_t byte_off = layout_.column_offset(src_col);
-    const TypeId tid = layout_.types()[src_col].id;
+    const size_t byte_off = layout.column_offset(src_col);
+    const TypeId tid = layout.types()[src_col].id;
 
     // Typed fixed-width gather helper. `GetData<T>()` detaches shared buffers
     // first so `dst_data` and `dst_val` are guaranteed to alias the same
@@ -2791,13 +2811,32 @@ void TupleDataCollection::GatherColumns(
             dst_vec.SetNull(dst_row_offset + i);
             continue;
           }
-          WriteCompactCellToVector(layout_, row, src_col, &dst_vec,
+          WriteCompactCellToVector(layout, row, src_col, &dst_vec,
                                    dst_row_offset + i);
         }
         break;
       }
     }
   }
+}
+
+void TupleDataCollection::RebindTracker(MemoryTracker* new_tracker) noexcept {
+  if (tracker_ == new_tracker) {
+    return;
+  }
+
+  if (tracked_bytes_ > 0) {
+    // Reserve on `new_tracker` before releasing from `tracker_` so a shared
+    // parent `MemoryManager` never transiently under-counts live RAM.
+    if (new_tracker != nullptr) {
+      new_tracker->Reserve(tracked_bytes_);
+    }
+    if (tracker_ != nullptr) {
+      tracker_->Release(tracked_bytes_);
+    }
+  }
+
+  tracker_ = new_tracker;
 }
 
 void TupleDataCollection::Reset() noexcept {

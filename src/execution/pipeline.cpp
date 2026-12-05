@@ -1638,10 +1638,32 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
     }
   }
 
-  // Step 7: Merge all worker-local sinks into the global coordinator sink,
-  // release worker memory eagerly, then finalize the global sink once.
+  // Step 7: Attempt multi-threaded parallel combine + finalize via the native
+  // `CombineAndFinalizeParallel` contract first (Phase 5.4b). Sinks that
+  // decline (returning `false` for Guardrail G1/G2 small stages or non-radix
+  // sinks) fall straight through to standard `CombineWorkerSinks()` +
+  // `Finalize()`.
   if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
+    auto par_fin =
+        sink_->CombineAndFinalizeParallel(&worker_sinks, max_workers_used);
+    if (!par_fin.ok()) {
+      worker_sinks.clear();
+      const auto t1 = std::chrono::steady_clock::now();
+      telemetry_->AddStats(
+          sink_plan_node_, /*rows=*/0,
+          std::chrono::duration<double, std::milli>(t1 - t0).count());
+      return par_fin.status();
+    }
+    if (par_fin.value()) {
+      worker_sinks.clear();
+      const auto t1 = std::chrono::steady_clock::now();
+      telemetry_->AddStats(
+          sink_plan_node_, /*rows=*/0,
+          std::chrono::duration<double, std::milli>(t1 - t0).count());
+      return true;
+    }
+
     Status comb_st = sink_->CombineWorkerSinks(&worker_sinks);
     worker_sinks.clear();
     if (!comb_st.ok()) {
@@ -1665,6 +1687,19 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
       return fin_st;
     }
     return true;
+  }
+
+  {
+    auto par_fin =
+        sink_->CombineAndFinalizeParallel(&worker_sinks, max_workers_used);
+    if (!par_fin.ok()) {
+      worker_sinks.clear();
+      return par_fin.status();
+    }
+    if (par_fin.value()) {
+      worker_sinks.clear();
+      return true;
+    }
   }
 
   if (Status comb_st = sink_->CombineWorkerSinks(&worker_sinks);
