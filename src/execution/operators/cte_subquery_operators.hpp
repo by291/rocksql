@@ -29,6 +29,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
@@ -351,6 +352,13 @@ class DependentJoinOp final : public PhysicalOperator {
   Catalog* catalog_ = nullptr;
   bool collect_telemetry_ = false;
   const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent stateful executors declared AFTER `condition_` and
+  // `mark_test_expr_` so their state trees destruct before the ASTs.
+  ExpressionExecutor cond_exec_;
+  ExpressionExecutor mark_exec_;
+  SelectionVector cond_sel_;
+  Vector mark_vec_{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
 
   bool has_active_input_ = false;
   size_t left_cursor_ = 0;

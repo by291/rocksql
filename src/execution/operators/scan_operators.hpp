@@ -32,6 +32,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/runtime_filter.hpp"
@@ -127,7 +128,11 @@ class PhysicalSeqScan final : public PhysicalSource {
   // this scan for two-stage late materialization. When non-null, `Pipeline`
   // receives `source_plan_node = nullptr` and this scan flushes disjoint
   // `scan_ms` vs `filter_eval_ms` stats via `AddStatsBatch()` in `Close()`.
+  // `filter_exec_` MUST be declared after `pushed_filter_` so its state tree
+  // destructs before the referenced `BoundExpr` AST.
   std::unique_ptr<BoundExpr> pushed_filter_;
+  ExpressionExecutor filter_exec_;
+  SelectionVector filter_sel_;
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
 
@@ -438,6 +443,11 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   std::vector<IndexScanSpec> branches_;
   std::vector<uint32_t> projected_col_indices_;
   std::unique_ptr<BoundExpr> fallback_predicate_;
+  // Persistent stateful executor and selection vector for `fallback_predicate_`
+  // used when `work_mem` forces streaming SeqScan fallback (declared AFTER
+  // `fallback_predicate_` so its state tree destructs first).
+  ExpressionExecutor fallback_exec_;
+  SelectionVector fallback_sel_;
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> full_col_indices_;
   std::vector<LogicalType> output_types_;
@@ -510,6 +520,12 @@ class PhysicalFilter final : public PhysicalOperator {
   std::unique_ptr<BoundExpr> predicate_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent worker-local stateful executor and selection vector reused
+  // across chunks (declared AFTER `predicate_` so its state tree destructs
+  // before `predicate_`). `CloneForWorker()` creates an independent instance.
+  ExpressionExecutor expr_exec_;
+  SelectionVector sel_;
 };
 
 // Vectorized expression projection evaluating each output `BoundExpr` over the
@@ -542,6 +558,10 @@ class PhysicalProjection final : public PhysicalOperator {
   std::vector<std::unique_ptr<BoundExpr>> expressions_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent worker-local stateful executor holding one `ExpressionState`
+  // tree per output expression (declared AFTER `expressions_`).
+  ExpressionExecutor expr_exec_;
 };
 
 // Stateful streaming row-locking operator (`SELECT ... FOR UPDATE / FOR SHARE`)

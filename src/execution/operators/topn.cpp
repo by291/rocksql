@@ -212,7 +212,20 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
     : state_(std::move(state)),
       order_by_(std::move(order_by)),
       schema_types_(std::move(schema_types)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      key_exec_(exec_ctx) {
+  key_vecs_.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    if (ob.expr == nullptr) {
+      key_exec_valid_ = false;
+      key_exec_.ClearExpressions();
+      key_vecs_.clear();
+      break;
+    }
+    key_exec_.AddExpression(*ob.expr);
+    key_vecs_.emplace_back(ob.expr->return_type, kStandardVectorSize);
+  }
+
   if (state_ == nullptr) {
     return;
   }
@@ -321,6 +334,13 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
 
 Result<SinkResult> TopNSink::TransitionToSpillFallback(const DataChunk& chunk,
                                                        size_t trigger_row) {
+  // Drop all shallow shared references held by `TopNSink` into `chunk` BEFORE
+  // handing off to `fallback_sink_` so upstream buffers are never pinned.
+  combined_cols_.clear();
+  for (Vector& kv : key_vecs_) {
+    kv.ReleaseSharedRef();
+  }
+
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
   //    (zero resident memory allocated yet).
   state_->fallback_sort = std::make_shared<SortState>(
@@ -394,29 +414,42 @@ Result<SinkResult> TopNSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  // Evaluate all `ORDER BY` key expressions once across the incoming batch.
-  std::vector<Vector> combined_cols;
-  combined_cols.reserve(order_by_.size() + col_count);
-  for (const BoundOrderByItem& ob : order_by_) {
-    if (ob.expr == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "TopNSink::Consume encountered null order_by expr");
+  // RAII guard ensures reusable `key_vecs_` and `combined_cols_` release any
+  // shallow shared references into `chunk` on every exit path.
+  struct TopNKeyRefGuard {
+    std::vector<Vector>* keys;
+    std::vector<Vector>* combined;
+    ~TopNKeyRefGuard() noexcept {
+      combined->clear();
+      for (Vector& kv : *keys) {
+        kv.ReleaseSharedRef();
+      }
     }
-    combined_cols.emplace_back(ob.expr->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(
-            *ob.expr, chunk, &combined_cols.back(), exec_ctx_);
+  } ref_guard{&key_vecs_, &combined_cols_};
+
+  // Evaluate all `ORDER BY` key expressions once across the incoming batch.
+  if (!key_exec_valid_ || key_exec_.expression_count() != order_by_.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "TopNSink::Consume encountered null order_by expr");
+  }
+
+  combined_cols_.clear();
+  combined_cols_.reserve(order_by_.size() + col_count);
+  for (size_t i = 0; i < order_by_.size(); ++i) {
+    if (Status st = key_exec_.EvaluateExpression(i, chunk, &key_vecs_[i]);
         !st.ok()) {
       return st;
     }
+    combined_cols_.push_back(key_vecs_[i]);
   }
 
   // Append zero-copy shared payload `Vector` handles right behind keys.
   for (size_t c = 0; c < col_count; ++c) {
-    combined_cols.push_back(chunk.data(c));
+    combined_cols_.push_back(chunk.data(c));
   }
 
-  const std::span<const Vector> all_vecs(combined_cols);
-  const std::span<const Vector> key_vecs(combined_cols.data(),
+  const std::span<const Vector> all_vecs(combined_cols_);
+  const std::span<const Vector> key_vecs(combined_cols_.data(),
                                          state_->num_keys);
   const std::span<const SortOrderSpec> specs(state_->order_specs);
   const TopNMaxHeapLess heap_comp{&state_->layout, specs, &state_->slots};

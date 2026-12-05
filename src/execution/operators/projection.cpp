@@ -17,7 +17,24 @@ PhysicalProjection::PhysicalProjection(
     const ExecContext* exec_ctx)
     : expressions_(std::move(expressions)),
       output_types_(std::move(output_types)),
-      exec_ctx_(exec_ctx) {}
+      exec_ctx_(exec_ctx),
+      expr_exec_(exec_ctx) {
+  // Register every non-null projection expression once so `ExpressionState`
+  // trees and compiled LIKE/RE2 caches persist across chunks. If any slot is
+  // null, `Execute()` surfaces an explicit `INTERNAL_ERROR`.
+  bool all_non_null = true;
+  for (const auto& expr : expressions_) {
+    if (expr == nullptr) {
+      all_non_null = false;
+      break;
+    }
+  }
+  if (all_non_null) {
+    for (const auto& expr : expressions_) {
+      expr_exec_.AddExpression(*expr);
+    }
+  }
+}
 
 Result<OperatorResult> PhysicalProjection::Execute(const DataChunk& input,
                                                  DataChunk* output) {
@@ -41,20 +58,16 @@ Result<OperatorResult> PhysicalProjection::Execute(const DataChunk& input,
     return OperatorResult::NEED_MORE_INPUT;
   }
 
-  for (size_t c = 0; c < expressions_.size(); ++c) {
-    if (expressions_[c] == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalProjection::Execute encountered null expression");
-    }
-    if (Status st = ExpressionExecutor::Evaluate(*expressions_[c], input,
-                                                 &output->data(c), exec_ctx_);
-        !st.ok()) {
-      return st;
-    }
+  if (expr_exec_.expression_count() != expressions_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalProjection::Execute encountered null expression");
   }
 
-  output->SetCardinality(row_count);
+  if (Status st = expr_exec_.Evaluate(input, output); !st.ok()) {
+    return st;
+  }
+
   return OperatorResult::NEED_MORE_INPUT;
 }
 

@@ -173,7 +173,16 @@ NestedLoopProbeOp::NestedLoopProbeOp(
       condition_(std::move(condition)),
       mark_test_expr_(std::move(mark_test_expr)),
       mark_null_aware_(mark_null_aware),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      cond_exec_(exec_ctx),
+      mark_exec_(exec_ctx) {
+  if (condition_ != nullptr) {
+    cond_exec_.AddExpression(*condition_);
+  }
+  if (mark_test_expr_ != nullptr) {
+    mark_exec_.AddExpression(*mark_test_expr_);
+  }
+
   if (state_ != nullptr &&
       (condition_ != nullptr || mark_test_expr_ != nullptr)) {
     if (state_->join_type == JoinType::SEMI ||
@@ -301,9 +310,7 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
     }
     cand_chunk_.SetCardinality(cand_count);
 
-    SelectionVector sel;
-    auto sel_res =
-        ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+    auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
     if (!sel_res.ok()) {
       ResetInputCursor();
       return sel_res.status();
@@ -311,7 +318,7 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSemiAnti(
 
     const size_t matched_count = sel_res.value();
     for (size_t i = 0; i < matched_count; ++i) {
-      matched[cand_left_rows_[sel.indices[i]]] = 1;
+      matched[cand_left_rows_[cond_sel_.indices[i]]] = 1;
     }
   }
 
@@ -414,20 +421,19 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteMark(const DataChunk& input,
     }
     cand_chunk_.SetCardinality(cand_count);
 
-    SelectionVector sel;
     size_t surviving = cand_count;
     if (condition_ != nullptr) {
-      auto sel_res =
-          ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+      auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
       if (!sel_res.ok()) {
         ResetInputCursor();
         return sel_res.status();
       }
       surviving = sel_res.value();
     } else {
-      sel.reserve(cand_count);
+      cond_sel_.indices.clear();
+      cond_sel_.reserve(cand_count);
       for (size_t i = 0; i < cand_count; ++i) {
-        sel.indices.push_back(static_cast<uint32_t>(i));
+        cond_sel_.indices.push_back(static_cast<uint32_t>(i));
       }
     }
 
@@ -437,31 +443,35 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteMark(const DataChunk& input,
 
     if (!mark_null_aware_ || mark_test_expr_ == nullptr) {
       for (size_t i = 0; i < surviving; ++i) {
-        mark_state[cand_left_rows_[sel.indices[i]]] = 2;
+        mark_state[cand_left_rows_[cond_sel_.indices[i]]] = 2;
       }
     } else {
       DataChunk test_chunk;
       test_chunk.Reference(cand_chunk_);
       if (surviving < cand_count) {
-        test_chunk.Slice(sel, surviving);
+        test_chunk.Slice(cond_sel_, surviving);
       }
-      Vector test_vec(LogicalType{TypeId::BOOLEAN}, surviving);
-      if (Status st = ExpressionExecutor::Evaluate(*mark_test_expr_, test_chunk,
-                                                   &test_vec, exec_ctx_);
+
+      if (Status st = mark_exec_.EvaluateExpression(0, test_chunk, &mark_vec_);
           !st.ok()) {
+        mark_vec_.ReleaseSharedRef();
         ResetInputCursor();
         return st;
       }
+
       for (size_t i = 0; i < surviving; ++i) {
-        const size_t l_row = cand_left_rows_[sel.indices[i]];
-        if (test_vec.type().id == TypeId::SQL_NULL || test_vec.IsNull(i)) {
+        const size_t l_row = cand_left_rows_[cond_sel_.indices[i]];
+        if (mark_vec_.type().id == TypeId::SQL_NULL || mark_vec_.IsNull(i)) {
           if (mark_state[l_row] == 0) {
             mark_state[l_row] = 1;
           }
-        } else if (test_vec.GetBool(i)) {
+        } else if (mark_vec_.GetBool(i)) {
           mark_state[l_row] = 2;
         }
       }
+      // Drop any shallow COLUMN_REF / CAST buffer alias before the next
+      // candidate batch resets `cand_chunk_`.
+      mark_vec_.ReleaseSharedRef();
     }
   }
 
@@ -572,9 +582,7 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSingle(const DataChunk& input,
     }
     cand_chunk_.SetCardinality(cand_count);
 
-    SelectionVector sel;
-    auto sel_res =
-        ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+    auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
     if (!sel_res.ok()) {
       ResetInputCursor();
       return sel_res.status();
@@ -582,7 +590,7 @@ Result<OperatorResult> NestedLoopProbeOp::ExecuteSingle(const DataChunk& input,
 
     const size_t surviving = sel_res.value();
     for (size_t i = 0; i < surviving; ++i) {
-      const size_t cand_idx = sel.indices[i];
+      const size_t cand_idx = cond_sel_.indices[i];
       const size_t l_row = cand_left_rows_[cand_idx];
       if (++match_count[l_row] > 1) {
         ResetInputCursor();
@@ -750,9 +758,7 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
       }
       cand_chunk_.SetCardinality(cand_count);
 
-      SelectionVector sel;
-      auto sel_res = ExpressionExecutor::Select(*condition_, cand_chunk_, &sel,
-                                                exec_ctx_);
+      auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
       if (!sel_res.ok()) {
         ResetInputCursor();
         return sel_res.status();
@@ -760,7 +766,7 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
       const size_t matched_count = sel_res.value();
       for (size_t i = 0; i < matched_count; ++i) {
-        const uint32_t cand_idx = sel.indices[i];
+        const uint32_t cand_idx = cond_sel_.indices[i];
         const size_t l_row = cand_left_rows_[cand_idx];
         const uint64_t r_idx = cand_right_indices_[cand_idx];
         left_matched_[l_row] = 1;

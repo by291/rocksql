@@ -25,6 +25,7 @@
 #include "common/type.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
@@ -149,6 +150,13 @@ class SortSink final : public PhysicalSink {
   std::vector<BoundOrderByItem> order_by_;
   std::vector<LogicalType> schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent worker-local stateful key executor and reusable key/combined
+  // vectors (declared AFTER `order_by_` so `key_exec_` destructs first).
+  ExpressionExecutor key_exec_;
+  bool key_exec_valid_ = true;
+  std::vector<Vector> key_vecs_;
+  std::vector<Vector> combined_cols_;
 };
 
 // Streaming source emitting sorted tuples from `SortState` (either gathered
@@ -327,6 +335,13 @@ class TopNSink final : public PhysicalSink {
   std::vector<LogicalType> schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
   std::unique_ptr<SortSink> fallback_sink_;
+
+  // Persistent worker-local stateful key executor and reusable key/combined
+  // vectors (declared AFTER `order_by_` so `key_exec_` destructs first).
+  ExpressionExecutor key_exec_;
+  bool key_exec_valid_ = true;
+  std::vector<Vector> key_vecs_;
+  std::vector<Vector> combined_cols_;
 };
 
 // Streaming TopN source emitting `[offset .. offset + limit)` rows either from
@@ -494,6 +509,16 @@ class PartitionedTopNSink final : public PhysicalSink {
   const ExecContext* exec_ctx_ = nullptr;
   std::unique_ptr<SortSink> fallback_sink_;
   std::string jsonb_hash_scratch_;
+
+  // Persistent stateful executors and reusable key/combined vectors (declared
+  // AFTER `partition_by_` and `order_by_` so state trees destruct first).
+  ExpressionExecutor part_exec_;
+  bool part_exec_valid_ = true;
+  ExpressionExecutor order_exec_;
+  bool order_exec_valid_ = true;
+  std::vector<Vector> part_vecs_;
+  std::vector<Vector> order_vecs_;
+  std::vector<Vector> all_vecs_;
 };
 
 // Streaming source emitting `[child_payload..., rank_col]` rows from either

@@ -161,7 +161,20 @@ SortSink::SortSink(std::shared_ptr<SortState> state,
     : state_(std::move(state)),
       order_by_(std::move(order_by)),
       schema_types_(std::move(schema_types)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      key_exec_(exec_ctx) {
+  key_vecs_.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    if (ob.expr == nullptr) {
+      key_exec_valid_ = false;
+      key_exec_.ClearExpressions();
+      key_vecs_.clear();
+      break;
+    }
+    key_exec_.AddExpression(*ob.expr);
+    key_vecs_.emplace_back(ob.expr->return_type, kStandardVectorSize);
+  }
+
   if (state_ == nullptr) {
     return;
   }
@@ -403,31 +416,45 @@ Result<SinkResult> SortSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  // Evaluate every `ORDER BY` key expression across the incoming batch once.
-  std::vector<Vector> combined_cols;
-  combined_cols.reserve(order_by_.size() + col_count);
-  for (const BoundOrderByItem& ob : order_by_) {
-    if (ob.expr == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "SortSink::Consume encountered null order_by expr");
+  // RAII guard ensures reusable `key_vecs_` and `combined_cols_` release any
+  // shallow shared references into `chunk` on every exit path so upstream
+  // `source_chunk.Reset()` reuses its buffers without CoW detachment.
+  struct SortKeyRefGuard {
+    std::vector<Vector>* keys;
+    std::vector<Vector>* combined;
+    ~SortKeyRefGuard() noexcept {
+      combined->clear();
+      for (Vector& kv : *keys) {
+        kv.ReleaseSharedRef();
+      }
     }
-    combined_cols.emplace_back(ob.expr->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(
-            *ob.expr, chunk, &combined_cols.back(), exec_ctx_);
+  } ref_guard{&key_vecs_, &combined_cols_};
+
+  // Evaluate every `ORDER BY` key expression across the incoming batch once.
+  if (!key_exec_valid_ || key_exec_.expression_count() != order_by_.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "SortSink::Consume encountered null order_by expr");
+  }
+
+  combined_cols_.clear();
+  combined_cols_.reserve(order_by_.size() + col_count);
+  for (size_t i = 0; i < order_by_.size(); ++i) {
+    if (Status st = key_exec_.EvaluateExpression(i, chunk, &key_vecs_[i]);
         !st.ok()) {
       return st;
     }
+    combined_cols_.push_back(key_vecs_[i]);
   }
 
   // Append zero-copy shared `Vector` handles for payload columns behind keys.
   for (size_t c = 0; c < col_count; ++c) {
-    combined_cols.push_back(chunk.data(c));
+    combined_cols_.push_back(chunk.data(c));
   }
 
   // Check `ShouldSpill()` per row so wide-row chunks spill promptly without
   // buffering an entire 1024-row batch above `work_mem`.
   for (size_t r = 0; r < row_count; ++r) {
-    (void)state_->in_mem_tuples->AppendRowFromVectors(combined_cols, r);
+    (void)state_->in_mem_tuples->AppendRowFromVectors(combined_cols_, r);
 
     if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill() &&
         state_->in_mem_tuples->RowCount() > 0) {

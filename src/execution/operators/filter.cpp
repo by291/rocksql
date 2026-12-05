@@ -16,7 +16,12 @@ PhysicalFilter::PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
                                const ExecContext* exec_ctx)
     : predicate_(std::move(predicate)),
       output_types_(std::move(output_types)),
-      exec_ctx_(exec_ctx) {}
+      exec_ctx_(exec_ctx),
+      expr_exec_(exec_ctx) {
+  if (predicate_ != nullptr) {
+    expr_exec_.AddExpression(*predicate_);
+  }
+}
 
 Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
                                              DataChunk* output) {
@@ -40,11 +45,11 @@ Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
     return OperatorResult::NEED_MORE_INPUT;
   }
 
-  // Evaluate SQL three-valued boolean predicate: only rows evaluating strictly
-  // to non-NULL `true` enter `sel`; `false` and `NULL` are excluded.
-  SelectionVector sel;
-  auto matched_res =
-      ExpressionExecutor::Select(*predicate_, input, &sel, exec_ctx_);
+  // Evaluate SQL three-valued boolean predicate using the persistent stateful
+  // executor so intermediate buffers and compiled LIKE/RE2 patterns persist
+  // across chunks: only rows evaluating strictly to non-NULL `true` enter
+  // `sel_`; `false` and `NULL` are excluded.
+  auto matched_res = expr_exec_.Select(input, &sel_);
   if (!matched_res.ok()) {
     return matched_res.status();
   }
@@ -67,7 +72,7 @@ Result<OperatorResult> PhysicalFilter::Execute(const DataChunk& input,
     }
   } else {
     for (size_t c = 0; c < input.column_count(); ++c) {
-      output->data(c).ReferenceAndSlice(input.data(c), sel, matched);
+      output->data(c).ReferenceAndSlice(input.data(c), sel_, matched);
     }
   }
 

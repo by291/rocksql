@@ -26,6 +26,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
@@ -222,6 +223,24 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   std::vector<LogicalType> child_types_;
   std::vector<LogicalType> output_types_;
   std::vector<LogicalType> win_types_;
+
+  // Persistent stateful executors and reusable output vectors declared AFTER
+  // `partition_by_`, `order_by_`, and `windows_` so state trees destruct
+  // strictly before the referenced `BoundExpr` ASTs.
+  struct WinExprSlots {
+    ExpressionExecutor arg_exec;
+    ExpressionExecutor filter_exec;
+    std::vector<Vector> arg_vecs;
+    std::optional<Vector> filter_vec;
+  };
+
+  ExpressionExecutor part_exec_;
+  bool part_exec_valid_ = true;
+  std::vector<Vector> part_vecs_;
+  ExpressionExecutor order_exec_;
+  bool order_exec_valid_ = true;
+  std::vector<Vector> order_vecs_;
+  std::vector<WinExprSlots> win_slots_;
 
   RowLayout child_layout_;
   RowLayout part_layout_;

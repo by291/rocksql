@@ -69,26 +69,72 @@ constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
   return SpillPartitionOfHash(hash, HashJoinState::kNumPartitions);
 }
 
-Status EvaluateKeyExpressions(
-    const std::vector<std::unique_ptr<BoundExpr>>& keys, const DataChunk& chunk,
-    std::vector<Vector>* out_vecs, const ExecContext* ctx) {
+// Registers every non-null key expression into `exec` and pre-allocates
+// reusable output `Vector` slots in `out_vecs`. If any key is null, leaves
+// `exec` incomplete so `EvaluateKeyExpressions` returns `INTERNAL_ERROR`.
+void InitKeyExecutorAndBuffers(
+    const std::vector<std::unique_ptr<BoundExpr>>& keys,
+    ExpressionExecutor* exec, std::vector<Vector>* out_vecs) {
   out_vecs->clear();
   out_vecs->reserve(keys.size());
-  const size_t row_count = chunk.size();
 
-  for (const auto& key_expr : keys) {
-    if (key_expr == nullptr) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "HashJoin encountered null join key expression");
+  bool all_non_null = true;
+  for (const auto& ke : keys) {
+    if (ke == nullptr) {
+      all_non_null = false;
+      break;
     }
-    out_vecs->emplace_back(key_expr->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*key_expr, chunk,
-                                                 &out_vecs->back(), ctx);
+  }
+  if (!all_non_null) {
+    return;
+  }
+
+  for (const auto& ke : keys) {
+    exec->AddExpression(*ke);
+    out_vecs->emplace_back(ke->return_type, kStandardVectorSize);
+  }
+}
+
+Status EvaluateKeyExpressions(
+    const std::vector<std::unique_ptr<BoundExpr>>& keys,
+    ExpressionExecutor* exec, const DataChunk& chunk,
+    std::vector<Vector>* out_vecs) {
+  if (exec->expression_count() != keys.size()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "HashJoin encountered null join key expression");
+  }
+
+  if (out_vecs->size() != keys.size()) {
+    out_vecs->clear();
+    out_vecs->reserve(keys.size());
+    for (const auto& ke : keys) {
+      out_vecs->emplace_back(ke->return_type, kStandardVectorSize);
+    }
+  }
+
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (Status st = exec->EvaluateExpression(i, chunk, &(*out_vecs)[i]);
         !st.ok()) {
+      for (size_t j = 0; j <= i; ++j) {
+        (*out_vecs)[j].ReleaseSharedRef();
+      }
       return st;
     }
   }
   return Status::Ok();
+}
+
+// Lazily initializes worker-local `residual_exec` / `mark_test_exec` on first
+// use and syncs `ExecContext` (handling both `spilled_probe_local`, where
+// `residual_condition`/`mark_test_expr` are populated after `HashJoinState`
+// construction, and `AdaptiveInljProbeOp`, where `exec_ctx` is set post-build).
+void EnsureLocalResidualExecutor(const BoundExpr& expr,
+                                 const ExecContext* ctx,
+                                 ExpressionExecutor* exec) {
+  exec->SetContext(ctx);
+  if (exec->expression_count() == 0) {
+    exec->AddExpression(expr);
+  }
 }
 
 // Returns true iff any key column `i` is NULL and NOT null-safe (`=`),
@@ -553,9 +599,10 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
     }
     local->cand_chunk.SetCardinality(cand_count);
 
-    SelectionVector sel;
-    auto sel_res = ExpressionExecutor::Select(
-        *residual_condition, local->cand_chunk, &sel, exec_ctx);
+    EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                &local->residual_exec);
+    auto sel_res =
+        local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
     if (!sel_res.ok()) {
       local->ResetCursor();
       return sel_res.status();
@@ -563,7 +610,7 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
 
     const size_t matched_count = sel_res.value();
     for (size_t i = 0; i < matched_count; ++i) {
-      matched[local->cand_probe_rows[sel.indices[i]]] = 1;
+      matched[local->cand_probe_rows[local->residual_sel.indices[i]]] = 1;
     }
   }
 
@@ -722,20 +769,22 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
     }
     local->cand_chunk.SetCardinality(cand_count);
 
-    SelectionVector sel;
     size_t surviving_count = cand_count;
     if (residual_condition != nullptr) {
-      auto sel_res = ExpressionExecutor::Select(
-          *residual_condition, local->cand_chunk, &sel, exec_ctx);
+      EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                  &local->residual_exec);
+      auto sel_res =
+          local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
       if (!sel_res.ok()) {
         local->ResetCursor();
         return sel_res.status();
       }
       surviving_count = sel_res.value();
     } else {
-      sel.reserve(cand_count);
+      local->residual_sel.indices.clear();
+      local->residual_sel.reserve(cand_count);
       for (size_t i = 0; i < cand_count; ++i) {
-        sel.indices.push_back(static_cast<uint32_t>(i));
+        local->residual_sel.indices.push_back(static_cast<uint32_t>(i));
       }
     }
 
@@ -745,31 +794,40 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
 
     if (!mark_null_aware || mark_test_expr == nullptr) {
       for (size_t i = 0; i < surviving_count; ++i) {
-        mark_state[local->cand_probe_rows[sel.indices[i]]] = 2;
+        mark_state[local->cand_probe_rows[local->residual_sel.indices[i]]] = 2;
       }
     } else {
       DataChunk test_chunk;
       test_chunk.Reference(local->cand_chunk);
       if (surviving_count < cand_count) {
-        test_chunk.Slice(sel, surviving_count);
+        test_chunk.Slice(local->residual_sel, surviving_count);
       }
-      Vector test_vec(LogicalType{TypeId::BOOLEAN}, surviving_count);
-      if (Status st = ExpressionExecutor::Evaluate(*mark_test_expr, test_chunk,
-                                                   &test_vec, exec_ctx);
+
+      EnsureLocalResidualExecutor(*mark_test_expr, exec_ctx,
+                                  &local->mark_test_exec);
+      if (Status st = local->mark_test_exec.EvaluateExpression(
+              0, test_chunk, &local->mark_test_vec);
           !st.ok()) {
+        local->mark_test_vec.ReleaseSharedRef();
         local->ResetCursor();
         return st;
       }
+
       for (size_t i = 0; i < surviving_count; ++i) {
-        const size_t p_row = local->cand_probe_rows[sel.indices[i]];
-        if (test_vec.type().id == TypeId::SQL_NULL || test_vec.IsNull(i)) {
+        const size_t p_row =
+            local->cand_probe_rows[local->residual_sel.indices[i]];
+        if (local->mark_test_vec.type().id == TypeId::SQL_NULL ||
+            local->mark_test_vec.IsNull(i)) {
           if (mark_state[p_row] == 0) {
             mark_state[p_row] = 1;
           }
-        } else if (test_vec.GetBool(i)) {
+        } else if (local->mark_test_vec.GetBool(i)) {
           mark_state[p_row] = 2;
         }
       }
+      // Drop any shallow COLUMN_REF / CAST buffer alias before the next
+      // candidate batch resets `local->cand_chunk`.
+      local->mark_test_vec.ReleaseSharedRef();
     }
   }
 
@@ -890,16 +948,17 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
       }
       local->cand_chunk.SetCardinality(cand_count);
 
-      SelectionVector sel;
-      auto sel_res = ExpressionExecutor::Select(
-          *residual_condition, local->cand_chunk, &sel, exec_ctx);
+      EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                  &local->residual_exec);
+      auto sel_res =
+          local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
       if (!sel_res.ok()) {
         local->ResetCursor();
         return sel_res.status();
       }
       const size_t surviving = sel_res.value();
       for (size_t i = 0; i < surviving; ++i) {
-        const size_t cand_idx = sel.indices[i];
+        const size_t cand_idx = local->residual_sel.indices[i];
         const size_t p_row = local->cand_probe_rows[cand_idx];
         if (++match_count[p_row] > 1) {
           local->ResetCursor();
@@ -1080,9 +1139,10 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
         }
         local->cand_chunk.SetCardinality(cand_count);
 
-        SelectionVector sel;
-        auto sel_res = ExpressionExecutor::Select(
-            *residual_condition, local->cand_chunk, &sel, exec_ctx);
+        EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                    &local->residual_exec);
+        auto sel_res = local->residual_exec.Select(local->cand_chunk,
+                                                   &local->residual_sel);
         if (!sel_res.ok()) {
           local->ResetCursor();
           return sel_res.status();
@@ -1090,7 +1150,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
 
         const size_t matched_count = sel_res.value();
         for (size_t i = 0; i < matched_count; ++i) {
-          const uint32_t cand_idx = sel.indices[i];
+          const uint32_t cand_idx = local->residual_sel.indices[i];
           const uint64_t b_idx = local->cand_build_indices[cand_idx];
           const size_t p_row = local->cand_probe_rows[cand_idx];
           local->probe_matched[p_row] = 1;
@@ -1730,7 +1790,10 @@ HashJoinBuildSink::HashJoinBuildSink(
     const ExecContext* exec_ctx)
     : state_(std::move(state)),
       build_keys_(std::move(build_keys)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      build_key_exec_(exec_ctx) {
+  InitKeyExecutorAndBuffers(build_keys_, &build_key_exec_, &key_vecs_);
+
   if (state_ == nullptr) {
     return;
   }
@@ -1904,22 +1967,35 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  std::vector<Vector> key_vecs;
-  if (Status st =
-          EvaluateKeyExpressions(build_keys_, chunk, &key_vecs, exec_ctx_);
+  // RAII guard ensures reusable `key_vecs_` and `combined_cols_` release any
+  // shallow shared references into the upstream `chunk` on every exit path so
+  // `source_chunk.Reset()` reuses its buffers in-place without CoW detachment.
+  struct BuildKeyRefGuard {
+    std::vector<Vector>* keys;
+    std::vector<Vector>* combined;
+    ~BuildKeyRefGuard() noexcept {
+      combined->clear();
+      for (Vector& kv : *keys) {
+        kv.ReleaseSharedRef();
+      }
+    }
+  } ref_guard{&key_vecs_, &combined_cols_};
+
+  if (Status st = EvaluateKeyExpressions(build_keys_, &build_key_exec_, chunk,
+                                         &key_vecs_);
       !st.ok()) {
     state_->Cleanup();
     return st;
   }
 
-  // Assemble zero-copy `[key_vecs..., build_cols...]` span once per chunk.
-  std::vector<Vector> combined_cols;
-  combined_cols.reserve(key_vecs.size() + chunk.column_count());
-  for (const Vector& kv : key_vecs) {
-    combined_cols.push_back(kv);
+  // Assemble zero-copy `[key_vecs..., build_cols...]` view once per chunk.
+  combined_cols_.clear();
+  combined_cols_.reserve(key_vecs_.size() + chunk.column_count());
+  for (const Vector& kv : key_vecs_) {
+    combined_cols_.push_back(kv);
   }
   for (size_t c = 0; c < chunk.column_count(); ++c) {
-    combined_cols.push_back(chunk.data(c));
+    combined_cols_.push_back(chunk.data(c));
   }
 
   const uint64_t seed0 = HashSeedForDepth(0);
@@ -1929,7 +2005,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
   for (size_t r = 0; r < row_count; ++r) {
     ++state_->total_build_rows;
     const bool has_null =
-        RowHasDisqualifiedNullKey(key_vecs, r, state_->null_safe_keys);
+        RowHasDisqualifiedNullKey(key_vecs_, r, state_->null_safe_keys);
 
     if (has_null) {
       state_->build_has_null_key = true;
@@ -1939,7 +2015,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
 
       if (state_->spilled) {
         if (Status st = state_->build_layout.SerializeVectorTuple(
-                combined_cols, r, &spill_buf);
+                combined_cols_, r, &spill_buf);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -1952,7 +2028,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         continue;
       }
 
-      (void)state_->build_tuples->AppendRowFromVectors(combined_cols, r);
+      (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
       state_->next_in_chain.push_back(HashJoinState::kNoNext);
       state_->SyncAuxTrackedBytes();
 
@@ -1967,7 +2043,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     }
 
     const uint64_t h =
-        state_->key_layout.HashVectorTuple(key_vecs, r, seed0, &jsonb_scratch);
+        state_->key_layout.HashVectorTuple(key_vecs_, r, seed0, &jsonb_scratch);
 
     auto feed_spilled_rfs = [&](size_t row) {
       if (state_->spilled_rf_states.empty()) {
@@ -1975,7 +2051,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
       }
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
         const size_t kcol = state_->rf_builds[idx].build_key_idx;
-        const Vector& kv = key_vecs[kcol];
+        const Vector& kv = key_vecs_[kcol];
         if (kv.type().id != TypeId::SQL_NULL && !kv.IsNull(row)) {
           const std::span<const Vector> sp(&kv, 1);
           const uint64_t kh =
@@ -1990,7 +2066,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     if (state_->spilled) {
       feed_spilled_rfs(r);
       if (Status st = state_->build_layout.SerializeVectorTuple(
-              combined_cols, r, &spill_buf);
+              combined_cols_, r, &spill_buf);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -2015,7 +2091,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
       }
       feed_spilled_rfs(r);
       if (Status st = state_->build_layout.SerializeVectorTuple(
-              combined_cols, r, &spill_buf);
+              combined_cols_, r, &spill_buf);
           !st.ok()) {
         state_->Cleanup();
         return st;
@@ -2031,7 +2107,7 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
     }
 
     const uint64_t row_id =
-        state_->build_tuples->AppendRowFromVectors(combined_cols, r);
+        state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
     state_->next_in_chain.push_back(HashJoinState::kNoNext);
     LinkBuildRowInHt(state_.get(), row_id, h,
                      state_->build_tuples->RowPtr(row_id));
@@ -2581,7 +2657,10 @@ HashJoinProbeOp::HashJoinProbeOp(
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
       exec_ctx_(exec_ctx),
-      owns_shared_cleanup_(owns_shared_cleanup) {
+      owns_shared_cleanup_(owns_shared_cleanup),
+      probe_key_exec_(exec_ctx) {
+  InitKeyExecutorAndBuffers(probe_keys_, &probe_key_exec_, &active_key_vecs_);
+
   if (state_ != nullptr) {
     // Only the primary owner initializes shared state fields; parallel worker
     // clones (`!owns_shared_cleanup_`) never mutate `state_`.
@@ -2620,20 +2699,33 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     }
   }
 
-  std::vector<Vector> key_vecs;
-  if (Status st =
-          EvaluateKeyExpressions(probe_keys_, input, &key_vecs, exec_ctx_);
+  // RAII guard ensures reusable `active_key_vecs_` and `combined_probe_`
+  // release any shallow shared references into `input` before returning so
+  // upstream `source_chunk.Reset()` reuses its buffers in-place.
+  struct ProbeKeyRefGuard {
+    std::vector<Vector>* keys;
+    std::vector<Vector>* combined;
+    ~ProbeKeyRefGuard() noexcept {
+      combined->clear();
+      for (Vector& kv : *keys) {
+        kv.ReleaseSharedRef();
+      }
+    }
+  } ref_guard{&active_key_vecs_, &combined_probe_};
+
+  if (Status st = EvaluateKeyExpressions(probe_keys_, &probe_key_exec_, input,
+                                         &active_key_vecs_);
       !st.ok()) {
     return st;
   }
 
-  std::vector<Vector> combined_probe;
-  combined_probe.reserve(key_vecs.size() + input.column_count());
-  for (const Vector& kv : key_vecs) {
-    combined_probe.push_back(kv);
+  combined_probe_.clear();
+  combined_probe_.reserve(active_key_vecs_.size() + input.column_count());
+  for (const Vector& kv : active_key_vecs_) {
+    combined_probe_.push_back(kv);
   }
   for (size_t c = 0; c < input.column_count(); ++c) {
-    combined_probe.push_back(input.data(c));
+    combined_probe_.push_back(input.data(c));
   }
 
   const size_t build_cols = state_->build_types.size();
@@ -2649,13 +2741,13 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
 
   for (size_t r = 0; r < input_count; ++r) {
     const bool has_null =
-        RowHasDisqualifiedNullKey(key_vecs, r, state_->null_safe_keys);
+        RowHasDisqualifiedNullKey(active_key_vecs_, r, state_->null_safe_keys);
     size_t part_idx = 0;
     bool build_empty = has_null || (state_->total_build_rows == 0);
 
     if (!build_empty) {
-      const uint64_t h = state_->key_layout.HashVectorTuple(key_vecs, r, seed0,
-                                                            &jsonb_scratch);
+      const uint64_t h = state_->key_layout.HashVectorTuple(
+          active_key_vecs_, r, seed0, &jsonb_scratch);
       part_idx = PartitionOfHash(h);
       build_empty = (state_->build_partitions[part_idx].RecordCount() == 0);
     }
@@ -2699,8 +2791,8 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
       continue;
     }
 
-    if (Status st = state_->probe_layout.SerializeVectorTuple(combined_probe, r,
-                                                              &spill_buf);
+    if (Status st = state_->probe_layout.SerializeVectorTuple(
+            combined_probe_, r, &spill_buf);
         !st.ok()) {
       return st;
     }
@@ -2751,15 +2843,25 @@ Result<OperatorResult> HashJoinProbeOp::Execute(const DataChunk& input,
   // In-memory fast path: evaluate probe keys once per incoming batch (reused
   // across `HAVE_MORE_OUTPUT` fan-out calls on the same input chunk).
   if (!probe_local_.has_active_probe_input) {
-    if (Status st = EvaluateKeyExpressions(probe_keys_, input,
-                                           &active_key_vecs_, exec_ctx_);
+    if (Status st = EvaluateKeyExpressions(probe_keys_, &probe_key_exec_, input,
+                                           &active_key_vecs_);
         !st.ok()) {
       return st;
     }
   }
 
-  return state_->ProbeBatch(active_key_vecs_, input.columns(), input_count,
-                            output, HashSeedForDepth(0), &probe_local_);
+  auto res = state_->ProbeBatch(active_key_vecs_, input.columns(), input_count,
+                                output, HashSeedForDepth(0), &probe_local_);
+
+  // As soon as this input chunk completes (or errors), release any shallow
+  // shared references held by `active_key_vecs_` into `input` so upstream
+  // `source_chunk.Reset()` reuses its buffers without CoW reallocation.
+  if (!res.ok() || res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+    for (Vector& kv : active_key_vecs_) {
+      kv.ReleaseSharedRef();
+    }
+  }
+  return res;
 }
 
 Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {

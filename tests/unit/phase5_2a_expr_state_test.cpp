@@ -17,17 +17,22 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_stmt.hpp"
 #include "common/status.hpp"
 #include "common/text_utils.hpp"
 #include "common/type.hpp"
+#include "execution/operators/scan_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
@@ -600,6 +605,183 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
     Status bad_st = broken_exec.EvaluateExpression(chunk, &out);
     EXPECT_FALSE(bad_st.ok());
     EXPECT_EQ(bad_st.sql_state(), SqlState::INTERNAL_ERROR);
+  }
+}
+
+TEST(Phase52aTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) {
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+
+  // Build a combined `LIKE` + `RE2` predicate:
+  //   `(c1 LIKE 'user_%') AND (c1 ~* '^[a-z]+_[0-9]+$')`
+  auto make_pred = [&]() -> std::unique_ptr<BoundExpr> {
+    auto p1 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LIKE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("user_%")));
+    auto p2 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::REGEX_IMATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundConstantExpr>(
+            Value::MakeText("^[a-z]+_[0-9]+$")));
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::move(p1));
+    args.push_back(std::move(p2));
+    return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(args));
+  };
+
+  auto make_proj_exprs = [&]() -> std::vector<std::unique_ptr<BoundExpr>> {
+    std::vector<std::unique_ptr<BoundExpr>> exprs;
+    exprs.push_back(
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+    exprs.push_back(std::make_unique<BoundBinaryExpr>(
+        BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<BoundConstantExpr>(Value::MakeText("_[02468]$"))));
+    return exprs;
+  };
+
+  const std::vector<LogicalType> proj_types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::BOOLEAN},
+  };
+
+  PhysicalFilter master_filter(make_pred(), schema, nullptr);
+  PhysicalProjection master_proj(make_proj_exprs(), proj_types, nullptr);
+
+  auto make_input_chunk = [&](int batch_id) -> DataChunk {
+    DataChunk chunk;
+    chunk.Initialize(schema, 64);
+    for (int i = 0; i < 64; ++i) {
+      const int id = batch_id * 64 + i;
+      chunk.data(0).SetInt4(static_cast<size_t>(i), id);
+      if (i % 7 == 0) {
+        chunk.data(1).SetNull(static_cast<size_t>(i));
+      } else if (i % 3 == 0) {
+        chunk.data(1).SetText(static_cast<size_t>(i),
+                              "user_" + std::to_string(id));
+      } else if (i % 3 == 1) {
+        chunk.data(1).SetText(static_cast<size_t>(i),
+                              "user_bad_" + std::to_string(id));
+      } else {
+        chunk.data(1).SetText(static_cast<size_t>(i),
+                              "other_" + std::to_string(id));
+      }
+    }
+    chunk.SetCardinality(64);
+    return chunk;
+  };
+
+  // Compute sequential golden counts across 12 batches.
+  size_t expected_filtered_rows = 0;
+  size_t expected_even_regex_rows = 0;
+  {
+    DataChunk filt_out;
+    filt_out.Initialize(schema, 64);
+    DataChunk proj_out;
+    proj_out.Initialize(proj_types, 64);
+
+    for (int b = 0; b < 12; ++b) {
+      DataChunk in = make_input_chunk(b);
+      auto fres = master_filter.Execute(in, &filt_out);
+      ASSERT_TRUE(fres.ok());
+      expected_filtered_rows += filt_out.size();
+      if (filt_out.size() > 0) {
+        auto pres = master_proj.Execute(filt_out, &proj_out);
+        ASSERT_TRUE(pres.ok());
+        for (size_t r = 0; r < proj_out.size(); ++r) {
+          if (!proj_out.data(1).IsNull(r) && proj_out.data(1).GetBool(r)) {
+            ++expected_even_regex_rows;
+          }
+        }
+      }
+    }
+  }
+  ASSERT_GT(expected_filtered_rows, 0u);
+  ASSERT_GT(expected_even_regex_rows, 0u);
+
+  // 1. Run 4 worker clones concurrently; each worker owns independent
+  //    `ExpressionExecutor` + `ExpressionState` pattern caches and processes
+  //    all 12 chunks with zero shared mutable state.
+  constexpr int kNumWorkers = 4;
+  std::vector<std::thread> threads;
+  std::vector<size_t> worker_filtered(kNumWorkers, 0);
+  std::vector<size_t> worker_even(kNumWorkers, 0);
+  std::atomic<bool> any_error{false};
+
+  for (int w = 0; w < kNumWorkers; ++w) {
+    threads.emplace_back([&, w]() {
+      auto wf = master_filter.CloneForWorker();
+      auto wp = master_proj.CloneForWorker();
+      DataChunk filt_out;
+      filt_out.Initialize(schema, 64);
+      DataChunk proj_out;
+      proj_out.Initialize(proj_types, 64);
+
+      for (int b = 0; b < 12; ++b) {
+        DataChunk in = make_input_chunk(b);
+        auto fres = wf->Execute(in, &filt_out);
+        if (!fres.ok()) {
+          any_error.store(true);
+          return;
+        }
+        worker_filtered[w] += filt_out.size();
+        if (filt_out.size() > 0) {
+          auto pres = wp->Execute(filt_out, &proj_out);
+          if (!pres.ok()) {
+            any_error.store(true);
+            return;
+          }
+          for (size_t r = 0; r < proj_out.size(); ++r) {
+            if (!proj_out.data(1).IsNull(r) && proj_out.data(1).GetBool(r)) {
+              ++worker_even[w];
+            }
+          }
+        }
+      }
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+
+  ASSERT_FALSE(any_error.load());
+  for (int w = 0; w < kNumWorkers; ++w) {
+    EXPECT_EQ(worker_filtered[w], expected_filtered_rows);
+    EXPECT_EQ(worker_even[w], expected_even_regex_rows);
+  }
+
+  // 2. Verify zero cross-chunk upstream buffer pinning on blocking sinks
+  //    (`SortSink` and `TopNSink`) whose `ORDER BY` keys are `COLUMN_REF`s.
+  {
+    DataChunk src = make_input_chunk(0);
+    ASSERT_FALSE(src.data(0).HasSharedBuffer());
+    ASSERT_FALSE(src.data(1).HasSharedBuffer());
+
+    auto sort_state = std::make_shared<SortState>(nullptr, nullptr, nullptr);
+    std::vector<BoundOrderByItem> sort_ob;
+    sort_ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}, "s"),
+        /*is_desc=*/false, /*nulls_first=*/false});
+    SortSink sort_sink(sort_state, std::move(sort_ob), schema, nullptr);
+
+    ASSERT_TRUE(sort_sink.Consume(src).ok());
+    EXPECT_FALSE(src.data(0).HasSharedBuffer());
+    EXPECT_FALSE(src.data(1).HasSharedBuffer());
+
+    auto topn_state =
+        std::make_shared<TopNState>(10, 0, nullptr, nullptr, nullptr);
+    std::vector<BoundOrderByItem> topn_ob;
+    topn_ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"),
+        /*is_desc=*/true, /*nulls_first=*/false});
+    TopNSink topn_sink(topn_state, std::move(topn_ob), schema, nullptr);
+
+    ASSERT_TRUE(topn_sink.Consume(src).ok());
+    EXPECT_FALSE(src.data(0).HasSharedBuffer());
+    EXPECT_FALSE(src.data(1).HasSharedBuffer());
   }
 }
 

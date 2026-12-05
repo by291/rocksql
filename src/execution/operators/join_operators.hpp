@@ -30,6 +30,7 @@
 #include "common/type.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
@@ -63,6 +64,15 @@ struct HashJoinProbeLocalState {
   std::vector<size_t> cand_probe_rows;
   std::vector<size_t> direct_unmatched_probes;
   std::vector<size_t> finished_cand_probes;
+
+  // Worker-local stateful executors initialized lazily on first use from
+  // `HashJoinState::residual_condition` / `mark_test_expr` (safe across both
+  // `HashJoinState::spilled_probe_local`, where those `BoundExpr`s are assigned
+  // post-ctor, and `AdaptiveInljProbeOp`, where `exec_ctx` is set post-build).
+  ExpressionExecutor residual_exec;
+  ExpressionExecutor mark_test_exec;
+  SelectionVector residual_sel;
+  Vector mark_test_vec{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
 
   void ResetCursor() noexcept {
     has_active_probe_input = false;
@@ -296,6 +306,14 @@ class HashJoinBuildSink final : public PhysicalSink {
   std::shared_ptr<HashJoinState> state_;
   std::vector<std::unique_ptr<BoundExpr>> build_keys_;
   const ExecContext* exec_ctx_ = nullptr;
+
+  // Persistent worker-local stateful key executor and reusable key/combined
+  // vectors (declared AFTER `build_keys_` so `build_key_exec_` destructs
+  // before the referenced `BoundExpr` ASTs). Shared upstream references are
+  // cleared via `ReleaseSharedRef()` on every `Consume()` exit.
+  ExpressionExecutor build_key_exec_;
+  std::vector<Vector> key_vecs_;
+  std::vector<Vector> combined_cols_;
 };
 
 // Streaming hash-probe operator supporting ALL 8 join types (`INNER`, `LEFT`,
@@ -344,8 +362,14 @@ class HashJoinProbeOp final : public PhysicalOperator {
   bool owns_shared_cleanup_ = true;
   bool in_mem_drain_started_ = false;
   uint64_t in_mem_build_cursor_ = 0;
+
+  // Persistent worker-local stateful probe-key executor and probe cursor state
+  // (declared AFTER `state_` and `probe_keys_` so state trees destruct before
+  // any referenced `BoundExpr` ASTs).
+  ExpressionExecutor probe_key_exec_;
   HashJoinProbeLocalState probe_local_;
   std::vector<Vector> active_key_vecs_;
+  std::vector<Vector> combined_probe_;
 };
 
 // Shared right-side compact materialization and match tracking state for
@@ -434,6 +458,13 @@ class NestedLoopProbeOp final : public PhysicalOperator {
   bool mark_null_aware_ = false;
   const ExecContext* exec_ctx_ = nullptr;
 
+  // Persistent stateful executors and scratch outputs declared AFTER
+  // `condition_` and `mark_test_expr_`.
+  ExpressionExecutor cond_exec_;
+  ExpressionExecutor mark_exec_;
+  SelectionVector cond_sel_;
+  Vector mark_vec_{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
+
   bool has_active_input_ = false;
   size_t left_cursor_ = 0;
   uint64_t right_cursor_ = 0;
@@ -515,13 +546,17 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
  private:
   struct EvaluatedRangeVectors {
     std::vector<Vector> eq_vecs;
+    std::vector<size_t> eq_expr_indices;
     std::optional<Vector> low_vec;
+    std::optional<size_t> low_expr_idx;
     bool low_inclusive = true;
     std::optional<Vector> high_vec;
+    std::optional<size_t> high_expr_idx;
     bool high_inclusive = true;
     bool is_point_lookup = false;
   };
 
+  void ReleaseChunkRangeRefs() noexcept;
   [[nodiscard]] Status EvaluateChunkRanges(const DataChunk& input);
   [[nodiscard]] std::vector<PhysicalIndexScan::ResolvedRange>
   SliceRowRanges(size_t outer_row) const;
@@ -548,6 +583,16 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
   const ExecContext* exec_ctx_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* inner_plan_node_ = nullptr;
+
+  // Persistent stateful executors declared AFTER `lookup_spec_`,
+  // `inner_residual_filter_`, and `residual_condition_` so their state trees
+  // destruct strictly before the referenced `BoundExpr` ASTs.
+  ExpressionExecutor range_exec_;
+  ExpressionExecutor inner_filter_exec_;
+  ExpressionExecutor residual_exec_;
+  bool range_exec_valid_ = true;
+  Vector inner_filter_vec_{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
+  Vector residual_out_{LogicalType{TypeId::BOOLEAN}, 1};
 
   bool has_active_input_ = false;
   size_t outer_cursor_ = 0;
@@ -740,12 +785,18 @@ class MergeJoinSource final : public PhysicalSource {
   struct StreamCursor {
     Pipeline* pipe = nullptr;
     std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    // Declared AFTER `key_exprs` and initialized post-move in `MergeJoinSource`
+    // constructor so `key_exec` destructs strictly before `key_exprs`.
+    ExpressionExecutor key_exec;
+    bool key_exec_valid = true;
     DataChunk data_chunk;
     std::vector<Vector> key_vecs;
     size_t row_idx = 0;
     bool valid = false;
     bool eof = false;
 
+    void InitExecutor(const ExecContext* exec_ctx);
+    void ReleaseKeyRefs() noexcept;
     [[nodiscard]] Status Advance(const ExecContext* exec_ctx);
     [[nodiscard]] bool CurrentKeyHasNull() const noexcept;
   };
@@ -773,6 +824,8 @@ class MergeJoinSource final : public PhysicalSource {
   std::vector<LogicalType> output_types_;
   std::vector<SortOrderSpec> key_order_specs_;
   std::unique_ptr<BoundExpr> residual_condition_;
+  // Persistent stateful executor declared AFTER `residual_condition_`.
+  ExpressionExecutor residual_exec_;
 
   RowLayout key_layout_;
   RowLayout right_layout_;

@@ -238,7 +238,7 @@ size_t RunRuntimeFilterCascade(
     std::span<const ProjectedColumnTarget> early_targets,
     std::span<const ProjectedColumnTarget> late_targets,
     std::span<const PhysicalSeqScan::ActiveRuntimeFilter> active_rfs,
-    const BoundExpr* pushed_filter, const ExecContext* exec_ctx,
+    ExpressionExecutor* filter_exec, SelectionVector* filter_sel,
     DataChunk* chunk, std::string* rf_jsonb_scratch, uint64_t* rf_filtered_out,
     uint64_t* scan_rows_out, uint64_t* filter_rows_out, double* filter_ms_out,
     bool time_filter) {
@@ -297,19 +297,17 @@ size_t RunRuntimeFilterCascade(
   const uint32_t* final_raw_idx = raw_idx_a.data();
   size_t final_count = cur_count;
 
-  if (pushed_filter != nullptr) {
-    SelectionVector filter_sel;
+  if (filter_exec != nullptr && filter_exec->expression_count() == 1 &&
+      filter_sel != nullptr) {
     Result<size_t> sel_res = 0u;
     if (time_filter) {
       const auto t0 = std::chrono::steady_clock::now();
-      sel_res = ExpressionExecutor::Select(*pushed_filter, *chunk, &filter_sel,
-                                           exec_ctx);
+      sel_res = filter_exec->Select(*chunk, filter_sel);
       const auto t1 = std::chrono::steady_clock::now();
       *filter_ms_out +=
           std::chrono::duration<double, std::milli>(t1 - t0).count();
     } else {
-      sel_res = ExpressionExecutor::Select(*pushed_filter, *chunk, &filter_sel,
-                                           exec_ctx);
+      sel_res = filter_exec->Select(*chunk, filter_sel);
     }
 
     if (!sel_res.ok()) {
@@ -324,11 +322,11 @@ size_t RunRuntimeFilterCascade(
 
     if (final_count < cur_count) {
       for (const ProjectedColumnTarget& t : early_targets) {
-        chunk->data(t.out_col_idx).Slice(filter_sel, final_count);
+        chunk->data(t.out_col_idx).Slice(*filter_sel, final_count);
       }
       chunk->SetCardinality(final_count);
       for (size_t i = 0; i < final_count; ++i) {
-        raw_idx_b[i] = raw_idx_a[filter_sel.indices[i]];
+        raw_idx_b[i] = raw_idx_a[filter_sel->indices[i]];
       }
       final_raw_idx = raw_idx_b.data();
     }
@@ -354,7 +352,7 @@ size_t RunRuntimeFilterCascade(
 [[nodiscard]] Result<bool> FinishSingleStageChunk(
     size_t row_count,
     std::span<const PhysicalSeqScan::ActiveRuntimeFilter> active_rfs,
-    const BoundExpr* pushed_filter, const ExecContext* exec_ctx,
+    ExpressionExecutor* filter_exec, SelectionVector* filter_sel,
     DataChunk* chunk, std::string* rf_jsonb_scratch, uint64_t* rf_filtered_out,
     uint64_t* scan_rows_out, uint64_t* filter_rows_out, double* filter_ms_out,
     bool time_filter) {
@@ -380,19 +378,17 @@ size_t RunRuntimeFilterCascade(
     *scan_rows_out += static_cast<uint64_t>(row_count);
   }
 
-  if (pushed_filter != nullptr) {
-    SelectionVector filter_sel;
+  if (filter_exec != nullptr && filter_exec->expression_count() == 1 &&
+      filter_sel != nullptr) {
     Result<size_t> sel_res = 0u;
     if (time_filter) {
       const auto t0 = std::chrono::steady_clock::now();
-      sel_res = ExpressionExecutor::Select(*pushed_filter, *chunk, &filter_sel,
-                                           exec_ctx);
+      sel_res = filter_exec->Select(*chunk, filter_sel);
       const auto t1 = std::chrono::steady_clock::now();
       *filter_ms_out +=
           std::chrono::duration<double, std::milli>(t1 - t0).count();
     } else {
-      sel_res = ExpressionExecutor::Select(*pushed_filter, *chunk, &filter_sel,
-                                           exec_ctx);
+      sel_res = filter_exec->Select(*chunk, filter_sel);
     }
 
     if (!sel_res.ok()) {
@@ -405,7 +401,7 @@ size_t RunRuntimeFilterCascade(
       return false;
     }
     if (final_count < cur_count) {
-      chunk->Slice(filter_sel, final_count);
+      chunk->Slice(*filter_sel, final_count);
     }
   }
 
@@ -429,8 +425,13 @@ PhysicalSeqScan::PhysicalSeqScan(
       telemetry_(telemetry),
       plan_node_(plan_node),
       pushed_filter_(std::move(pushed_filter)),
+      filter_exec_(exec_ctx),
       filter_plan_node_(filter_plan_node),
       preserve_order_(preserve_order) {
+  if (pushed_filter_ != nullptr) {
+    filter_exec_.AddExpression(*pushed_filter_);
+  }
+
   if (table_ != nullptr) {
     full_schema_types_.reserve(table_->columns.size());
     for (const ColumnDef& col : table_->columns) {
@@ -632,9 +633,9 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       double batch_filter_ms = 0.0;
       auto keep_res = ExecuteTwoStageBatch(
           raw_batch_, full_schema_types_, early_targets_, late_targets_,
-          active_rfs_, pushed_filter_.get(), exec_ctx_, chunk,
-          &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
-          &local_filter_rows_, &batch_filter_ms, self_time);
+          active_rfs_, pushed_filter_ != nullptr ? &filter_exec_ : nullptr,
+          &filter_sel_, chunk, &rf_jsonb_scratch_, &batch_rf_filtered,
+          &local_scan_rows_, &local_filter_rows_, &batch_filter_ms, self_time);
       call_filter_ms += batch_filter_ms;
       local_filter_ms_ += batch_filter_ms;
 
@@ -678,8 +679,9 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     uint64_t batch_rf_filtered = 0;
     double batch_filter_ms = 0.0;
     auto keep_res = FinishSingleStageChunk(
-        row_count, active_rfs_, pushed_filter_.get(), exec_ctx_, chunk,
-        &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
+        row_count, active_rfs_,
+        pushed_filter_ != nullptr ? &filter_exec_ : nullptr, &filter_sel_,
+        chunk, &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
         &local_filter_rows_, &batch_filter_ms, self_time);
     call_filter_ms += batch_filter_ms;
     local_filter_ms_ += batch_filter_ms;
@@ -716,7 +718,12 @@ namespace {
 class SeqScanWorkerSource final : public PhysicalSource {
  public:
   explicit SeqScanWorkerSource(std::shared_ptr<SeqScanGlobalState> global)
-      : global_(std::move(global)) {}
+      : global_(std::move(global)),
+        filter_exec_(global_ != nullptr ? global_->exec_ctx : nullptr) {
+    if (global_ != nullptr && global_->pushed_filter != nullptr) {
+      filter_exec_.AddExpression(*global_->pushed_filter);
+    }
+  }
 
   ~SeqScanWorkerSource() override { Close(); }
 
@@ -829,9 +836,10 @@ class SeqScanWorkerSource final : public PhysicalSource {
         auto keep_res = ExecuteTwoStageBatch(
             raw_batch_, global_->full_schema_types, global_->early_targets,
             global_->late_targets, global_->active_rfs,
-            global_->pushed_filter.get(), global_->exec_ctx, chunk,
-            &rf_jsonb_scratch_, &local_rf_filtered_, &local_scan_rows_,
-            &local_filter_rows_, &batch_filter_ms, self_time);
+            global_->pushed_filter != nullptr ? &filter_exec_ : nullptr,
+            &filter_sel_, chunk, &rf_jsonb_scratch_, &local_rf_filtered_,
+            &local_scan_rows_, &local_filter_rows_, &batch_filter_ms,
+            self_time);
         call_filter_ms += batch_filter_ms;
         local_filter_ms_ += batch_filter_ms;
 
@@ -879,8 +887,9 @@ class SeqScanWorkerSource final : public PhysicalSource {
 
       double batch_filter_ms = 0.0;
       auto keep_res = FinishSingleStageChunk(
-          row_count, global_->active_rfs, global_->pushed_filter.get(),
-          global_->exec_ctx, chunk, &rf_jsonb_scratch_, &local_rf_filtered_,
+          row_count, global_->active_rfs,
+          global_->pushed_filter != nullptr ? &filter_exec_ : nullptr,
+          &filter_sel_, chunk, &rf_jsonb_scratch_, &local_rf_filtered_,
           &local_scan_rows_, &local_filter_rows_, &batch_filter_ms, self_time);
       call_filter_ms += batch_filter_ms;
       local_filter_ms_ += batch_filter_ms;
@@ -1006,7 +1015,11 @@ class SeqScanWorkerSource final : public PhysicalSource {
     return Status::Ok();
   }
 
+  // Declared FIRST so `global_->pushed_filter` outlives worker-local
+  // `filter_exec_` during destruction.
   std::shared_ptr<SeqScanGlobalState> global_;
+  ExpressionExecutor filter_exec_;
+  SelectionVector filter_sel_;
   std::unique_ptr<TxnIterator> range_iter_;
   std::vector<std::string> raw_batch_;
   std::string rf_jsonb_scratch_;

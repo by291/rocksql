@@ -298,6 +298,16 @@ Status EvalExprsOverCollection(
   DataChunk batch;
   batch.Initialize(child_layout.types(), kStandardVectorSize);
 
+  ExpressionExecutor exec(exec_ctx);
+  for (const BoundExpr* e : exprs) {
+    if (e == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "EvalExprsOverCollection encountered null expression");
+    }
+    exec.AddExpression(*e);
+  }
+
   std::vector<Vector> eval_vecs;
   eval_vecs.reserve(exprs.size());
   for (const LogicalType& t : col_types) {
@@ -319,9 +329,7 @@ Status EvalExprsOverCollection(
                               &batch);
 
     for (size_t c = 0; c < exprs.size(); ++c) {
-      eval_vecs[c].Reset();
-      if (Status st = ExpressionExecutor::Evaluate(*exprs[c], batch,
-                                                   &eval_vecs[c], exec_ctx);
+      if (Status st = exec.EvaluateExpression(c, batch, &eval_vecs[c]);
           !st.ok()) {
         return st;
       }
@@ -329,6 +337,12 @@ Status EvalExprsOverCollection(
 
     for (size_t r = 0; r < take; ++r) {
       (void)coll->AppendRowFromVectors(eval_vecs, r);
+    }
+
+    // Drop any shallow shared references into `batch` before the next
+    // iteration calls `batch.Reset()`.
+    for (Vector& v : eval_vecs) {
+      v.ReleaseSharedRef();
     }
 
     cursor += take;
@@ -1709,12 +1723,63 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       child_types_(std::move(child_types)),
       output_types_(std::move(output_types)),
       win_types_(ExtractWindowTypes(windows_)),
+      part_exec_(exec_ctx),
+      order_exec_(exec_ctx),
       child_layout_(child_types_),
       part_layout_(ExtractExprTypes(partition_by_)),
       order_layout_(ExtractOrderTypes(order_by_)),
       win_layout_(win_types_),
       active_tuples_(
-          std::make_unique<TupleDataCollection>(child_layout_, &tracker_)) {}
+          std::make_unique<TupleDataCollection>(child_layout_, &tracker_)) {
+  part_vecs_.reserve(partition_by_.size());
+  for (const auto& p : partition_by_) {
+    if (p == nullptr) {
+      part_exec_valid_ = false;
+      part_exec_.ClearExpressions();
+      part_vecs_.clear();
+      break;
+    }
+    part_exec_.AddExpression(*p);
+    part_vecs_.emplace_back(p->return_type, kStandardVectorSize);
+  }
+
+  order_vecs_.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    if (ob.expr == nullptr) {
+      order_exec_valid_ = false;
+      order_exec_.ClearExpressions();
+      order_vecs_.clear();
+      break;
+    }
+    order_exec_.AddExpression(*ob.expr);
+    order_vecs_.emplace_back(ob.expr->return_type, kStandardVectorSize);
+  }
+
+  win_slots_.resize(windows_.size());
+  for (size_t wi = 0; wi < windows_.size(); ++wi) {
+    WinExprSlots& slot = win_slots_[wi];
+    slot.arg_exec.SetContext(exec_ctx);
+    slot.filter_exec.SetContext(exec_ctx);
+    const auto& w = windows_[wi];
+    if (w == nullptr) {
+      continue;
+    }
+
+    slot.arg_vecs.reserve(w->args.size());
+    for (const auto& a : w->args) {
+      if (a != nullptr) {
+        slot.arg_exec.AddExpression(*a);
+        slot.arg_vecs.emplace_back(a->return_type, kStandardVectorSize);
+      }
+    }
+
+    if (w->filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*w->filter_expr);
+      slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
+                              kStandardVectorSize);
+    }
+  }
+}
 
 PhysicalWindowOperator::~PhysicalWindowOperator() noexcept { Close(); }
 
@@ -1922,11 +1987,26 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
   DataChunk batch;
   batch.Initialize(child_types_, kStandardVectorSize);
 
-  std::vector<Vector> order_vecs;
-  order_vecs.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
-    order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
-  }
+  // RAII guard ensures reusable `order_vecs_` and `win_slots_` drop any shallow
+  // shared references into `batch` on every exit path.
+  struct SpilledPass1RefGuard {
+    std::vector<Vector>* order_vecs;
+    std::vector<WinExprSlots>* slots;
+    void Release() noexcept {
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (WinExprSlots& slot : *slots) {
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+      }
+    }
+    ~SpilledPass1RefGuard() noexcept { Release(); }
+  } ref_guard{&order_vecs_, &win_slots_};
 
   RowLayout::RowBuffer prev_ord_key;
   bool has_prev_ord = false;
@@ -1947,6 +2027,7 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
         }
       }
 
+      ref_guard.Release();
       batch.Reset();
       size_t count = 0;
       while (count < kStandardVectorSize && reader.Valid()) {
@@ -1973,14 +2054,18 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
       std::vector<uint64_t> closed_group_id;
       std::vector<uint64_t> closed_group_size;
       if ((need_peer_ends || any_peer_prefix_agg) && !order_by_.empty()) {
+        if (!order_exec_valid_ ||
+            order_exec_.expression_count() != order_by_.size()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalWindowOperator encountered null order_by expr");
+        }
         starts_new_group.assign(count, false);
         closed_group_id.assign(count, 0);
         closed_group_size.assign(count, 0);
         for (size_t oi = 0; oi < order_by_.size(); ++oi) {
-          order_vecs[oi].Reset();
-          if (Status st = ExpressionExecutor::Evaluate(*order_by_[oi].expr,
-                                                       batch, &order_vecs[oi],
-                                                       exec_ctx_);
+          if (Status st =
+                  order_exec_.EvaluateExpression(oi, batch, &order_vecs_[oi]);
               !st.ok()) {
             return st;
           }
@@ -1988,7 +2073,7 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
         for (size_t r = 0; r < count; ++r) {
           if (has_prev_ord &&
               !order_layout_.EqualCompactRowRangeToVectors(
-                  prev_ord_key.Data(), 0, order_vecs, r)) {
+                  prev_ord_key.Data(), 0, order_vecs_, r)) {
             if (need_peer_ends) {
               stream_peer_ends_.push_back(row_idx + r);
             }
@@ -1997,9 +2082,11 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
             closed_group_size[r] = cur_peer_group_size;
             ++cur_peer_group_id;
             cur_peer_group_size = 1;
-            order_layout_.PackVectorTupleToBuffer(order_vecs, r, &prev_ord_key);
+            order_layout_.PackVectorTupleToBuffer(order_vecs_, r,
+                                                  &prev_ord_key);
           } else if (!has_prev_ord) {
-            order_layout_.PackVectorTupleToBuffer(order_vecs, r, &prev_ord_key);
+            order_layout_.PackVectorTupleToBuffer(order_vecs_, r,
+                                                  &prev_ord_key);
             has_prev_ord = true;
             cur_peer_group_id = 0;
             cur_peer_group_size = 1;
@@ -2011,47 +2098,42 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
 
       for (size_t wi = 0; wi < nwin; ++wi) {
         const BoundWindowExpr& w = *windows_[wi];
+        WinExprSlots& win_slot = win_slots_[wi];
         if (w.win_kind == WindowFuncKind::FIRST_VALUE && !has_first[wi]) {
-          Vector v(w.args[0]->return_type, kStandardVectorSize);
-          if (Status st =
-                  ExpressionExecutor::Evaluate(*w.args[0], batch, &v, exec_ctx_);
+          if (Status st = win_slot.arg_exec.EvaluateExpression(
+                  0, batch, &win_slot.arg_vecs[0]);
               !st.ok()) {
             return st;
           }
-          stream_first_values_[wi] = v.GetValue(0);
+          stream_first_values_[wi] = win_slot.arg_vecs[0].GetValue(0);
           has_first[wi] = true;
         } else if (w.win_kind == WindowFuncKind::LAST_VALUE &&
                    row_idx + count == emit_total_rows_) {
-          Vector v(w.args[0]->return_type, kStandardVectorSize);
-          if (Status st =
-                  ExpressionExecutor::Evaluate(*w.args[0], batch, &v, exec_ctx_);
+          if (Status st = win_slot.arg_exec.EvaluateExpression(
+                  0, batch, &win_slot.arg_vecs[0]);
               !st.ok()) {
             return st;
           }
-          stream_last_values_[wi] = v.GetValue(count - 1);
+          stream_last_values_[wi] = win_slot.arg_vecs[0].GetValue(count - 1);
         } else if (w.win_kind == WindowFuncKind::AGGREGATE &&
                    (whole_aggs[wi].initialized ||
                     peer_pass1_aggs[wi].initialized)) {
-          std::vector<Vector> arg_vecs;
-          arg_vecs.reserve(w.args.size());
           std::vector<const Vector*> arg_ptrs;
           arg_ptrs.reserve(w.args.size());
-          for (const auto& a : w.args) {
-            arg_vecs.emplace_back(a->return_type, kStandardVectorSize);
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *a, batch, &arg_vecs.back(), exec_ctx_);
+          for (size_t ai = 0; ai < w.args.size(); ++ai) {
+            if (Status st = win_slot.arg_exec.EvaluateExpression(
+                    ai, batch, &win_slot.arg_vecs[ai]);
                 !st.ok()) {
               return st;
             }
           }
-          for (const Vector& av : arg_vecs) {
+          for (const Vector& av : win_slot.arg_vecs) {
             arg_ptrs.push_back(&av);
           }
 
-          Vector filter_vec(LogicalType{TypeId::BOOLEAN}, kStandardVectorSize);
           if (w.filter_expr != nullptr) {
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *w.filter_expr, batch, &filter_vec, exec_ctx_);
+            if (Status st = win_slot.filter_exec.EvaluateExpression(
+                    0, batch, &(*win_slot.filter_vec));
                 !st.ok()) {
               return st;
             }
@@ -2074,7 +2156,8 @@ Status PhysicalWindowOperator::PrepareSpilledStreamingPartition() {
                                                   std::move(fin_res.value()));
             }
             if (w.filter_expr != nullptr &&
-                (filter_vec.IsNull(r) || !filter_vec.GetBool(r))) {
+                (win_slot.filter_vec->IsNull(r) ||
+                 !win_slot.filter_vec->GetBool(r))) {
               continue;
             }
             if (Status st = slot.spec.func->update(slot.spec, arg_ptrs, r,
@@ -2336,15 +2419,37 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
   }
   child_batch.SetCardinality(count);
 
+  // RAII guard ensures reusable `order_vecs_` and `win_slots_` drop any shallow
+  // shared references into `child_batch` before returning.
+  struct SpilledPass2RefGuard {
+    std::vector<Vector>* order_vecs;
+    std::vector<WinExprSlots>* slots;
+    ~SpilledPass2RefGuard() noexcept {
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (WinExprSlots& slot : *slots) {
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+      }
+    }
+  } ref_guard{&order_vecs_, &win_slots_};
+
   // Track peer-group transitions across this batch if `order_by_` is non-empty.
-  std::vector<Vector> order_vecs;
   if (!order_by_.empty()) {
-    order_vecs.reserve(order_by_.size());
-    for (const BoundOrderByItem& ob : order_by_) {
-      order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
-      if (Status st = ExpressionExecutor::Evaluate(*ob.expr, child_batch,
-                                                   &order_vecs.back(),
-                                                   exec_ctx_);
+    if (!order_exec_valid_ ||
+        order_exec_.expression_count() != order_by_.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalWindowOperator encountered null order_by expr");
+    }
+    for (size_t oi = 0; oi < order_by_.size(); ++oi) {
+      if (Status st =
+              order_exec_.EvaluateExpression(oi, child_batch, &order_vecs_[oi]);
           !st.ok()) {
         return st;
       }
@@ -2360,14 +2465,14 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
       row_peer_groups[r] = 0;
     } else {
       if (!stream_has_prev_order_key_) {
-        order_layout_.PackVectorTupleToBuffer(order_vecs, r,
+        order_layout_.PackVectorTupleToBuffer(order_vecs_, r,
                                               &stream_prev_order_key_);
         stream_has_prev_order_key_ = true;
         stream_peer_start_ = g_row;
         stream_peer_group_idx_ = 0;
       } else if (!order_layout_.EqualCompactRowRangeToVectors(
-                     stream_prev_order_key_.Data(), 0, order_vecs, r)) {
-        order_layout_.PackVectorTupleToBuffer(order_vecs, r,
+                     stream_prev_order_key_.Data(), 0, order_vecs_, r)) {
+        order_layout_.PackVectorTupleToBuffer(order_vecs_, r,
                                               &stream_prev_order_key_);
         stream_peer_start_ = g_row;
         ++stream_peer_group_idx_;
@@ -2380,6 +2485,7 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
   // Evaluate each window column for this batch.
   for (size_t wi = 0; wi < nwin; ++wi) {
     const BoundWindowExpr& w = *windows_[wi];
+    WinExprSlots& win_slot = win_slots_[wi];
     Vector& dst_vec = output->data(child_cols + wi);
 
     switch (w.win_kind) {
@@ -2427,9 +2533,9 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
         break;
 
       case WindowFuncKind::NTILE: {
-        Vector k_vec(LogicalType{TypeId::INT4}, kStandardVectorSize);
-        if (Status st = ExpressionExecutor::Evaluate(*w.args[0], child_batch,
-                                                     &k_vec, exec_ctx_);
+        Vector& k_vec = win_slot.arg_vecs[0];
+        if (Status st =
+                win_slot.arg_exec.EvaluateExpression(0, child_batch, &k_vec);
             !st.ok()) {
           return st;
         }
@@ -2471,26 +2577,22 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
           }
         } else {
           // Running `ROWS` prefix aggregate updated row-by-row.
-          std::vector<Vector> arg_vecs;
-          arg_vecs.reserve(w.args.size());
           std::vector<const Vector*> arg_ptrs;
           arg_ptrs.reserve(w.args.size());
-          for (const auto& a : w.args) {
-            arg_vecs.emplace_back(a->return_type, kStandardVectorSize);
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *a, child_batch, &arg_vecs.back(), exec_ctx_);
+          for (size_t ai = 0; ai < w.args.size(); ++ai) {
+            if (Status st = win_slot.arg_exec.EvaluateExpression(
+                    ai, child_batch, &win_slot.arg_vecs[ai]);
                 !st.ok()) {
               return st;
             }
           }
-          for (const Vector& av : arg_vecs) {
+          for (const Vector& av : win_slot.arg_vecs) {
             arg_ptrs.push_back(&av);
           }
 
-          Vector filter_vec(LogicalType{TypeId::BOOLEAN}, kStandardVectorSize);
           if (w.filter_expr != nullptr) {
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *w.filter_expr, child_batch, &filter_vec, exec_ctx_);
+            if (Status st = win_slot.filter_exec.EvaluateExpression(
+                    0, child_batch, &(*win_slot.filter_vec));
                 !st.ok()) {
               return st;
             }
@@ -2502,7 +2604,8 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
           const auto& peer_finals = stream_multi_peer_aggs_[wi];
           for (size_t r = 0; r < count; ++r) {
             if (w.filter_expr == nullptr ||
-                (!filter_vec.IsNull(r) && filter_vec.GetBool(r))) {
+                (!win_slot.filter_vec->IsNull(r) &&
+                 win_slot.filter_vec->GetBool(r))) {
               if (Status st = slot.spec.func->update(slot.spec, arg_ptrs, r,
                                                      slot.StatePtr());
                   !st.ok()) {
@@ -2610,14 +2713,28 @@ Result<OperatorResult> PhysicalWindowOperator::Execute(const DataChunk& input,
     return OperatorResult::NEED_MORE_INPUT;
   }
 
-  // 2. Evaluate `partition_by` keys on `input` (when partitioned).
-  std::vector<Vector> part_vecs;
+  // 2. Evaluate `partition_by` keys on `input` (when partitioned), using an
+  //    RAII guard so reusable `part_vecs_` always release shallow shared
+  //    references into `input` before `Execute()` returns.
+  struct PartKeyRefGuard {
+    std::vector<Vector>* vecs;
+    ~PartKeyRefGuard() noexcept {
+      for (Vector& v : *vecs) {
+        v.ReleaseSharedRef();
+      }
+    }
+  } part_ref_guard{&part_vecs_};
+
   if (!partition_by_.empty()) {
-    part_vecs.reserve(partition_by_.size());
-    for (const auto& p : partition_by_) {
-      part_vecs.emplace_back(p->return_type, kStandardVectorSize);
-      if (Status st = ExpressionExecutor::Evaluate(
-              *p, input, &part_vecs.back(), exec_ctx_);
+    if (!part_exec_valid_ ||
+        part_exec_.expression_count() != partition_by_.size()) {
+      Close();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalWindowOperator encountered null partition_by expr");
+    }
+    for (size_t pi = 0; pi < partition_by_.size(); ++pi) {
+      if (Status st = part_exec_.EvaluateExpression(pi, input, &part_vecs_[pi]);
           !st.ok()) {
         Close();
         return st;
@@ -2630,7 +2747,7 @@ Result<OperatorResult> PhysicalWindowOperator::Execute(const DataChunk& input,
   for (size_t r = input_resume_row_; r < input.size(); ++r) {
     if (has_active_partition_ && !partition_by_.empty() &&
         !part_layout_.EqualCompactRowRangeToVectors(active_part_key_.Data(), 0,
-                                                    part_vecs, r)) {
+                                                    part_vecs_, r)) {
       input_resume_row_ = r;
       if (Status st = PreparePartitionForEmit(); !st.ok()) {
         Close();
@@ -2647,7 +2764,7 @@ Result<OperatorResult> PhysicalWindowOperator::Execute(const DataChunk& input,
     if (!has_active_partition_) {
       has_active_partition_ = true;
       if (!partition_by_.empty()) {
-        part_layout_.PackVectorTupleToBuffer(part_vecs, r, &active_part_key_);
+        part_layout_.PackVectorTupleToBuffer(part_vecs_, r, &active_part_key_);
       }
     }
 

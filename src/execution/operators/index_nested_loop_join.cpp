@@ -53,10 +53,66 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
                   std::move(inner_projected_cols), txn, exec_ctx),
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
-      inner_plan_node_(inner_plan_node) {
+      inner_plan_node_(inner_plan_node),
+      range_exec_(exec_ctx),
+      inner_filter_exec_(exec_ctx),
+      residual_exec_(exec_ctx) {
   inner_chunk_.Initialize(inner_scan_.OutputTypes(), kStandardVectorSize);
 
+  // Pre-size `chunk_range_vecs_` and register all range-bound expressions into
+  // `range_exec_` ONCE (after `lookup_spec_` is initialized) so expression
+  // states and output `Vector` buffers persist across all outer chunks.
+  chunk_range_vecs_.reserve(lookup_spec_.ranges.size());
+  for (const IndexScanRange& rng : lookup_spec_.ranges) {
+    EvaluatedRangeVectors ev;
+    ev.is_point_lookup = rng.is_point_lookup;
+    ev.eq_vecs.reserve(rng.eq_prefix_exprs.size());
+    ev.eq_expr_indices.reserve(rng.eq_prefix_exprs.size());
+
+    for (const auto& eq_expr : rng.eq_prefix_exprs) {
+      if (eq_expr == nullptr) {
+        range_exec_valid_ = false;
+        break;
+      }
+      ev.eq_expr_indices.push_back(range_exec_.expression_count());
+      range_exec_.AddExpression(*eq_expr);
+      ev.eq_vecs.emplace_back(eq_expr->return_type, kStandardVectorSize);
+    }
+
+    if (range_exec_valid_ && rng.range_low.has_value()) {
+      if (rng.range_low->expr == nullptr) {
+        range_exec_valid_ = false;
+      } else {
+        ev.low_expr_idx = range_exec_.expression_count();
+        range_exec_.AddExpression(*rng.range_low->expr);
+        ev.low_vec.emplace(rng.range_low->expr->return_type,
+                           kStandardVectorSize);
+        ev.low_inclusive = rng.range_low->inclusive;
+      }
+    }
+
+    if (range_exec_valid_ && rng.range_high.has_value()) {
+      if (rng.range_high->expr == nullptr) {
+        range_exec_valid_ = false;
+      } else {
+        ev.high_expr_idx = range_exec_.expression_count();
+        range_exec_.AddExpression(*rng.range_high->expr);
+        ev.high_vec.emplace(rng.range_high->expr->return_type,
+                            kStandardVectorSize);
+        ev.high_inclusive = rng.range_high->inclusive;
+      }
+    }
+
+    chunk_range_vecs_.push_back(std::move(ev));
+  }
+
+  if (inner_residual_filter_ != nullptr) {
+    inner_filter_exec_.AddExpression(*inner_residual_filter_);
+  }
+
   if (residual_condition_ != nullptr) {
+    residual_exec_.AddExpression(*residual_condition_);
+
     // `residual_condition_` always evaluates against `outer || inner`
     // uniformly across `INNER`, `LEFT`, `SEMI`, `ANTI` regardless of
     // `output_outer_first_`.
@@ -72,7 +128,24 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
 
 IndexNestedLoopProbeOp::~IndexNestedLoopProbeOp() { Close(); }
 
+void IndexNestedLoopProbeOp::ReleaseChunkRangeRefs() noexcept {
+  for (EvaluatedRangeVectors& ev : chunk_range_vecs_) {
+    for (Vector& v : ev.eq_vecs) {
+      v.ReleaseSharedRef();
+    }
+    if (ev.low_vec.has_value()) {
+      ev.low_vec->ReleaseSharedRef();
+    }
+    if (ev.high_vec.has_value()) {
+      ev.high_vec->ReleaseSharedRef();
+    }
+  }
+}
+
 void IndexNestedLoopProbeOp::Close() noexcept {
+  ReleaseChunkRangeRefs();
+  inner_filter_vec_.ReleaseSharedRef();
+  residual_out_.ReleaseSharedRef();
   inner_scan_.Close();
   has_active_input_ = false;
   probe_active_ = false;
@@ -84,63 +157,39 @@ void IndexNestedLoopProbeOp::Close() noexcept {
 }
 
 Status IndexNestedLoopProbeOp::EvaluateChunkRanges(const DataChunk& input) {
-  const size_t n = input.size();
-  chunk_range_vecs_.clear();
-  chunk_range_vecs_.reserve(lookup_spec_.ranges.size());
+  if (!range_exec_valid_) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "IndexNestedLoopProbeOp: null range expression in lookup_spec");
+  }
 
-  for (const IndexScanRange& rng : lookup_spec_.ranges) {
-    EvaluatedRangeVectors ev;
-    ev.is_point_lookup = rng.is_point_lookup;
-    ev.eq_vecs.reserve(rng.eq_prefix_exprs.size());
-
-    for (const auto& eq_expr : rng.eq_prefix_exprs) {
-      if (eq_expr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "IndexNestedLoopProbeOp: null eq_prefix expression");
-      }
-      Vector out(eq_expr->return_type, n);
-      if (Status st =
-              ExpressionExecutor::Evaluate(*eq_expr, input, &out, exec_ctx_);
+  for (EvaluatedRangeVectors& ev : chunk_range_vecs_) {
+    for (size_t i = 0; i < ev.eq_vecs.size(); ++i) {
+      if (Status st = range_exec_.EvaluateExpression(ev.eq_expr_indices[i],
+                                                     input, &ev.eq_vecs[i]);
           !st.ok()) {
+        ReleaseChunkRangeRefs();
         return st;
       }
-      ev.eq_vecs.push_back(std::move(out));
     }
 
-    if (rng.range_low.has_value()) {
-      if (rng.range_low->expr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "IndexNestedLoopProbeOp: null range_low expression");
-      }
-      Vector out(rng.range_low->expr->return_type, n);
-      if (Status st = ExpressionExecutor::Evaluate(*rng.range_low->expr, input,
-                                                   &out, exec_ctx_);
+    if (ev.low_expr_idx.has_value() && ev.low_vec.has_value()) {
+      if (Status st = range_exec_.EvaluateExpression(*ev.low_expr_idx, input,
+                                                     &*ev.low_vec);
           !st.ok()) {
+        ReleaseChunkRangeRefs();
         return st;
       }
-      ev.low_vec = std::move(out);
-      ev.low_inclusive = rng.range_low->inclusive;
     }
 
-    if (rng.range_high.has_value()) {
-      if (rng.range_high->expr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "IndexNestedLoopProbeOp: null range_high expression");
-      }
-      Vector out(rng.range_high->expr->return_type, n);
-      if (Status st = ExpressionExecutor::Evaluate(*rng.range_high->expr, input,
-                                                   &out, exec_ctx_);
+    if (ev.high_expr_idx.has_value() && ev.high_vec.has_value()) {
+      if (Status st = range_exec_.EvaluateExpression(*ev.high_expr_idx, input,
+                                                     &*ev.high_vec);
           !st.ok()) {
+        ReleaseChunkRangeRefs();
         return st;
       }
-      ev.high_vec = std::move(out);
-      ev.high_inclusive = rng.range_high->inclusive;
     }
-
-    chunk_range_vecs_.push_back(std::move(ev));
   }
 
   return Status::Ok();
@@ -200,19 +249,20 @@ Status IndexNestedLoopProbeOp::EvaluateInnerFilter() {
     return Status::Ok();
   }
 
-  Vector mask(LogicalType{TypeId::BOOLEAN}, n);
-  if (Status st = ExpressionExecutor::Evaluate(*inner_residual_filter_,
-                                               inner_chunk_, &mask, exec_ctx_);
+  if (Status st = inner_filter_exec_.EvaluateExpression(0, inner_chunk_,
+                                                        &inner_filter_vec_);
       !st.ok()) {
+    inner_filter_vec_.ReleaseSharedRef();
     return st;
   }
 
   for (size_t i = 0; i < n; ++i) {
-    const Value v = mask.GetValue(i);
+    const Value v = inner_filter_vec_.GetValue(i);
     inner_filter_passed_[i] =
         (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) ? 1u
                                                                        : 0u;
   }
+  inner_filter_vec_.ReleaseSharedRef();
   return Status::Ok();
 }
 
@@ -234,14 +284,15 @@ Result<bool> IndexNestedLoopProbeOp::EvaluateJoinResidual(
   }
   residual_cand_chunk_.SetCardinality(1);
 
-  Vector out(LogicalType{TypeId::BOOLEAN}, 1);
-  if (Status st = ExpressionExecutor::Evaluate(
-          *residual_condition_, residual_cand_chunk_, &out, exec_ctx_);
+  if (Status st = residual_exec_.EvaluateExpression(0, residual_cand_chunk_,
+                                                    &residual_out_);
       !st.ok()) {
+    residual_out_.ReleaseSharedRef();
     return st;
   }
 
-  const Value v = out.GetValue(0);
+  const Value v = residual_out_.GetValue(0);
+  residual_out_.ReleaseSharedRef();
   return !v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool();
 }
 
@@ -435,6 +486,9 @@ Result<OperatorResult> IndexNestedLoopProbeOp::Execute(const DataChunk& input,
       return OperatorResult::HAVE_MORE_OUTPUT;
     }
 
+    // Outer chunk completed: drop any shallow shared references into `input`
+    // so upstream `source_chunk.Reset()` reuses its buffers without CoW copy.
+    ReleaseChunkRangeRefs();
     has_active_input_ = false;
     return OperatorResult::NEED_MORE_INPUT;
   }
@@ -588,6 +642,9 @@ Result<OperatorResult> IndexNestedLoopProbeOp::Execute(const DataChunk& input,
     return OperatorResult::HAVE_MORE_OUTPUT;
   }
 
+  // Outer chunk completed: drop any shallow shared references into `input`
+  // before returning `NEED_MORE_INPUT`.
+  ReleaseChunkRangeRefs();
   has_active_input_ = false;
   inner_scan_.Close();
   return OperatorResult::NEED_MORE_INPUT;

@@ -51,7 +51,16 @@ DependentJoinOp::DependentJoinOp(
       txn_(txn),
       catalog_(catalog),
       collect_telemetry_(collect_telemetry),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      cond_exec_(exec_ctx),
+      mark_exec_(exec_ctx) {
+  if (condition_ != nullptr) {
+    cond_exec_.AddExpression(*condition_);
+  }
+  if (mark_test_expr_ != nullptr) {
+    mark_exec_.AddExpression(*mark_test_expr_);
+  }
+
   if (condition_ != nullptr || mark_test_expr_ != nullptr) {
     std::vector<LogicalType> cand_types;
     cand_types.reserve(left_types_.size() + right_types_.size());
@@ -179,16 +188,14 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
       }
       cand_chunk_.SetCardinality(batch_n);
 
-      SelectionVector sel;
-      auto sel_res =
-          ExpressionExecutor::Select(*condition_, cand_chunk_, &sel, exec_ctx_);
+      auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
       if (!sel_res.ok()) {
         return sel_res.status();
       }
       const size_t pass_n = sel_res.value();
       for (size_t i = 0; i < pass_n; ++i) {
         active_right_rows_.push_back(
-            std::move(raw_rows[offset + sel.indices[i]]));
+            std::move(raw_rows[offset + cond_sel_.indices[i]]));
       }
       offset += batch_n;
     }
@@ -244,23 +251,25 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
           }
           cand_chunk_.SetCardinality(batch_n);
 
-          Vector test_vec(LogicalType{TypeId::BOOLEAN}, batch_n);
-          if (Status st = ExpressionExecutor::Evaluate(
-                  *mark_test_expr_, cand_chunk_, &test_vec, exec_ctx_);
+          if (Status st =
+                  mark_exec_.EvaluateExpression(0, cand_chunk_, &mark_vec_);
               !st.ok()) {
+            mark_vec_.ReleaseSharedRef();
             ResetInputCursor();
             return st;
           }
           for (size_t i = 0; i < batch_n; ++i) {
-            if (test_vec.type().id == TypeId::SQL_NULL || test_vec.IsNull(i)) {
+            if (mark_vec_.type().id == TypeId::SQL_NULL ||
+                mark_vec_.IsNull(i)) {
               if (mark_state == 0) {
                 mark_state = 1;
               }
-            } else if (test_vec.GetBool(i)) {
+            } else if (mark_vec_.GetBool(i)) {
               mark_state = 2;
               break;
             }
           }
+          mark_vec_.ReleaseSharedRef();
           offset += batch_n;
         }
         if (mark_state == 2) {

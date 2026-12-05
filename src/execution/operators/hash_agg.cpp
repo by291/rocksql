@@ -1035,7 +1035,55 @@ HashAggSink::HashAggSink(
       aggregates_(std::move(aggregates)),
       grouping_sets_orig_(grouping_sets),
       grouping_func_args_orig_(grouping_func_args),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      gb_exec_(exec_ctx) {
+  // Initialize persistent stateful executors for `group_by_` and every
+  // aggregate's optional `FILTER` and argument expressions.
+  gb_vecs_.reserve(group_by_.size());
+  for (const auto& gb : group_by_) {
+    if (gb == nullptr) {
+      gb_exec_valid_ = false;
+      gb_exec_.ClearExpressions();
+      gb_vecs_.clear();
+      break;
+    }
+    gb_exec_.AddExpression(*gb);
+    gb_vecs_.emplace_back(gb->return_type, kStandardVectorSize);
+  }
+
+  agg_slots_.resize(aggregates_.size());
+  for (size_t j = 0; j < aggregates_.size(); ++j) {
+    AggExprSlots& slot = agg_slots_[j];
+    slot.filter_exec.SetContext(exec_ctx);
+    slot.arg_exec.SetContext(exec_ctx);
+    const auto& agg = aggregates_[j];
+    if (agg == nullptr) {
+      slot.arg_exec_valid = false;
+      continue;
+    }
+
+    if (agg->filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*agg->filter_expr);
+      slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
+                              kStandardVectorSize);
+    }
+
+    slot.arg_vecs.reserve(agg->args.size());
+    slot.eval_vecs.reserve(agg->args.size());
+    for (const auto& arg : agg->args) {
+      if (arg == nullptr) {
+        slot.arg_exec_valid = false;
+        slot.arg_exec.ClearExpressions();
+        slot.arg_vecs.clear();
+        slot.eval_vecs.clear();
+        break;
+      }
+      slot.arg_exec.AddExpression(*arg);
+      slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+      slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+    }
+  }
+
   if (state_ == nullptr) {
     return;
   }
@@ -1208,18 +1256,39 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  // 1. Evaluate all GROUP BY key expressions over the incoming batch.
-  std::vector<Vector> gb_vecs;
-  gb_vecs.reserve(group_by_.size());
-  for (const auto& gb : group_by_) {
-    if (gb == nullptr) {
-      state_->Cleanup();
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "HashAggSink encountered null group_by expression");
+  // RAII guard ensures every reusable `Vector` (including shallow copies inside
+  // `distinct_vecs`) releases upstream `chunk` buffer references before
+  // `Consume()` returns so `source_chunk.Reset()` reuses its buffers in-place.
+  struct ConsumeRefGuard {
+    std::vector<Vector>* gb_vecs;
+    std::vector<AggExprSlots>* slots;
+    ~ConsumeRefGuard() noexcept {
+      for (AggExprSlots& slot : *slots) {
+        slot.distinct_vecs.clear();
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        for (Vector& v : slot.eval_vecs) {
+          v.ReleaseSharedRef();
+        }
+      }
+      for (Vector& v : *gb_vecs) {
+        v.ReleaseSharedRef();
+      }
     }
-    gb_vecs.emplace_back(gb->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*gb, chunk, &gb_vecs.back(),
-                                                 exec_ctx_);
+  } ref_guard{&gb_vecs_, &agg_slots_};
+
+  // 1. Evaluate all GROUP BY key expressions over the incoming batch.
+  if (!gb_exec_valid_ || gb_exec_.expression_count() != group_by_.size()) {
+    state_->Cleanup();
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "HashAggSink encountered null group_by expression");
+  }
+  for (size_t i = 0; i < group_by_.size(); ++i) {
+    if (Status st = gb_exec_.EvaluateExpression(i, chunk, &gb_vecs_[i]);
         !st.ok()) {
       state_->Cleanup();
       return st;
@@ -1229,14 +1298,12 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   // 2. Evaluate every argument expression and optional `FILTER (WHERE ...)`
   //    predicate of every registered aggregate once for the batch.
   const size_t agg_count = aggregates_.size();
-  std::vector<std::vector<Vector>> agg_arg_vecs(agg_count);
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(agg_count);
-  std::vector<std::optional<Vector>> agg_filter_vecs(agg_count);
   std::vector<const Vector*> agg_filter_ptrs(agg_count, nullptr);
-  std::vector<std::vector<Vector>> agg_distinct_vecs(agg_count);
 
   for (size_t j = 0; j < agg_count; ++j) {
     const auto& agg = aggregates_[j];
+    AggExprSlots& slot = agg_slots_[j];
     if (agg == nullptr || agg->func == nullptr || agg->func->update == nullptr) {
       state_->Cleanup();
       return Status::Error(
@@ -1248,50 +1315,48 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     // (which may divide by zero, cast invalid text, or invoke volatile
     // functions like `nextval`) are NEVER evaluated on rows excluded by the
     // filter (essential for Count-Bug-free `D LEFT JOIN` NULL-padded rows!).
-    SelectionVector filter_sel;
+    filter_sel_.indices.clear();
     size_t pass_count = row_count;
     bool has_selective_filter = false;
 
     if (agg->filter_expr != nullptr) {
-      agg_filter_vecs[j].emplace(LogicalType{TypeId::BOOLEAN}, row_count);
-      if (Status st = ExpressionExecutor::Evaluate(
-              *agg->filter_expr, chunk, &(*agg_filter_vecs[j]), exec_ctx_);
+      if (Status st =
+              slot.filter_exec.EvaluateExpression(0, chunk, &(*slot.filter_vec));
           !st.ok()) {
         state_->Cleanup();
         return st;
       }
-      agg_filter_ptrs[j] = &(*agg_filter_vecs[j]);
+      agg_filter_ptrs[j] = &(*slot.filter_vec);
 
-      const Vector& fvec = *agg_filter_vecs[j];
-      filter_sel.reserve(row_count);
+      const Vector& fvec = *slot.filter_vec;
+      filter_sel_.reserve(row_count);
       for (size_t r = 0; r < row_count; ++r) {
         if (!fvec.IsNull(r) && fvec.GetBool(r)) {
-          filter_sel.indices.push_back(static_cast<uint32_t>(r));
+          filter_sel_.indices.push_back(static_cast<uint32_t>(r));
         }
       }
-      pass_count = filter_sel.size();
+      pass_count = filter_sel_.size();
       has_selective_filter = (pass_count < row_count);
     }
 
     DataChunk filtered_chunk;
     if (has_selective_filter && pass_count > 0) {
       filtered_chunk.Reference(chunk);
-      filtered_chunk.Slice(filter_sel, pass_count);
+      filtered_chunk.Slice(filter_sel_, pass_count);
     }
 
-    agg_arg_vecs[j].reserve(agg->args.size());
-    agg_arg_ptrs[j].reserve(agg->args.size());
-    for (const auto& arg : agg->args) {
-      if (arg == nullptr) {
-        state_->Cleanup();
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "HashAggSink: aggregate missing argument expr");
-      }
+    if (!slot.arg_exec_valid ||
+        slot.arg_exec.expression_count() != agg->args.size()) {
+      state_->Cleanup();
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "HashAggSink: aggregate missing argument expr");
+    }
 
+    agg_arg_ptrs[j].reserve(agg->args.size());
+    for (size_t a = 0; a < agg->args.size(); ++a) {
+      Vector& dst_vec = slot.arg_vecs[a];
       if (!has_selective_filter) {
-        agg_arg_vecs[j].emplace_back(arg->return_type, row_count);
-        if (Status st = ExpressionExecutor::Evaluate(
-                *arg, chunk, &agg_arg_vecs[j].back(), exec_ctx_);
+        if (Status st = slot.arg_exec.EvaluateExpression(a, chunk, &dst_vec);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -1300,40 +1365,41 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         // Pre-fill excluded slots with typed NULLs so spill serialization of
         // excluded rows never touches uninitialized slots, and evaluate `arg`
         // strictly on the `pass_count` passing rows.
-        agg_arg_vecs[j].emplace_back(arg->return_type, row_count);
-        Vector& dst_vec = agg_arg_vecs[j].back();
+        dst_vec.Reset(row_count);
         for (size_t r = 0; r < row_count; ++r) {
           dst_vec.SetNull(r);
         }
 
         if (pass_count > 0) {
-          Vector eval_vec(arg->return_type, pass_count);
-          if (Status st = ExpressionExecutor::Evaluate(
-                  *arg, filtered_chunk, &eval_vec, exec_ctx_);
+          Vector& eval_vec = slot.eval_vecs[a];
+          if (Status st = slot.arg_exec.EvaluateExpression(a, filtered_chunk,
+                                                           &eval_vec);
               !st.ok()) {
             state_->Cleanup();
             return st;
           }
           for (size_t idx = 0; idx < pass_count; ++idx) {
-            const size_t dst_row = filter_sel.indices[idx];
+            const size_t dst_row = filter_sel_.indices[idx];
             if (eval_vec.type().id == TypeId::SQL_NULL || eval_vec.IsNull(idx)) {
               dst_vec.SetNull(dst_row);
             } else {
               dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
             }
           }
+          eval_vec.ReleaseSharedRef();
         }
       }
     }
-    for (const Vector& v : agg_arg_vecs[j]) {
+    for (const Vector& v : slot.arg_vecs) {
       agg_arg_ptrs[j].push_back(&v);
     }
 
+    slot.distinct_vecs.clear();
     if (agg->is_distinct) {
-      agg_distinct_vecs[j].reserve(1 + agg_arg_vecs[j].size());
-      agg_distinct_vecs[j].emplace_back(Value::MakeInt8(0));
-      for (const Vector& v : agg_arg_vecs[j]) {
-        agg_distinct_vecs[j].push_back(v);
+      slot.distinct_vecs.reserve(1 + slot.arg_vecs.size());
+      slot.distinct_vecs.emplace_back(Value::MakeInt8(0));
+      for (const Vector& v : slot.arg_vecs) {
+        slot.distinct_vecs.push_back(v);
       }
     }
   }
@@ -1376,7 +1442,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       for (size_t j = 0; j < agg_count; ++j) {
         if (Status st = UpdateGroupAggregate(
                 state_.get(), j, 0, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                &agg_distinct_vecs[j], r, &jsonb_scratch, &spill_buf);
+                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch, &spill_buf);
             !st.ok()) {
           state_->Cleanup();
           return st;
@@ -1427,13 +1493,13 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
         local_spill_cols.push_back(v);
       }
       for (size_t j = 0; j < agg_count; ++j) {
-        for (const Vector& v : agg_arg_vecs[j]) {
+        for (const Vector& v : agg_slots_[j].arg_vecs) {
           local_spill_cols.push_back(v);
         }
       }
       for (size_t j = 0; j < agg_count; ++j) {
-        if (agg_filter_vecs[j].has_value()) {
-          local_spill_cols.push_back(*agg_filter_vecs[j]);
+        if (agg_slots_[j].filter_vec.has_value()) {
+          local_spill_cols.push_back(*agg_slots_[j].filter_vec);
         }
       }
     };
@@ -1504,7 +1570,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
       for (size_t j = 0; j < agg_count; ++j) {
         if (Status st = UpdateGroupAggregate(
                 state_.get(), j, group_idx, agg_arg_ptrs[j], agg_filter_ptrs[j],
-                &agg_distinct_vecs[j], r, &jsonb_scratch, &spill_buf);
+                &agg_slots_[j].distinct_vecs, r, &jsonb_scratch, &spill_buf);
             !st.ok()) {
           return st;
         }
@@ -1535,7 +1601,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   };
 
   if (!state_->has_set_id_col) {
-    if (Status st = consume_key_view(gb_vecs); !st.ok()) {
+    if (Status st = consume_key_view(gb_vecs_); !st.ok()) {
       state_->Cleanup();
       return st;
     }
@@ -1545,8 +1611,8 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   // Multi-set / explicit grouping-set single-pass loop: prepend `CONSTANT
   // INT4(set_id)` and mask inactive columns to `CONSTANT NULL` per set.
   std::vector<Vector> null_gb_vecs;
-  null_gb_vecs.reserve(gb_vecs.size());
-  for (size_t i = 0; i < gb_vecs.size(); ++i) {
+  null_gb_vecs.reserve(gb_vecs_.size());
+  for (size_t i = 0; i < gb_vecs_.size(); ++i) {
     null_gb_vecs.emplace_back(Value::Null(group_layout.types()[1 + i]));
   }
 
@@ -1556,10 +1622,10 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     const auto& active = state_->grouping_sets[set_id];
     set_key_vecs.clear();
     set_key_vecs.emplace_back(Value::MakeInt4(static_cast<int32_t>(set_id)));
-    for (size_t i = 0; i < gb_vecs.size(); ++i) {
+    for (size_t i = 0; i < gb_vecs_.size(); ++i) {
       const bool is_active =
           std::binary_search(active.begin(), active.end(), i);
-      set_key_vecs.push_back(is_active ? gb_vecs[i] : null_gb_vecs[i]);
+      set_key_vecs.push_back(is_active ? gb_vecs_[i] : null_gb_vecs[i]);
     }
     if (Status st = consume_key_view(set_key_vecs); !st.ok()) {
       state_->Cleanup();

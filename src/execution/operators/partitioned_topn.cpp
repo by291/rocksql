@@ -274,7 +274,33 @@ PartitionedTopNSink::PartitionedTopNSink(
       partition_by_(std::move(partition_by)),
       order_by_(std::move(order_by)),
       child_types_(std::move(child_types)),
-      exec_ctx_(exec_ctx) {
+      exec_ctx_(exec_ctx),
+      part_exec_(exec_ctx),
+      order_exec_(exec_ctx) {
+  part_vecs_.reserve(partition_by_.size());
+  for (const auto& p : partition_by_) {
+    if (p == nullptr) {
+      part_exec_valid_ = false;
+      part_exec_.ClearExpressions();
+      part_vecs_.clear();
+      break;
+    }
+    part_exec_.AddExpression(*p);
+    part_vecs_.emplace_back(p->return_type, kStandardVectorSize);
+  }
+
+  order_vecs_.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    if (ob.expr == nullptr) {
+      order_exec_valid_ = false;
+      order_exec_.ClearExpressions();
+      order_vecs_.clear();
+      break;
+    }
+    order_exec_.AddExpression(*ob.expr);
+    order_vecs_.emplace_back(ob.expr->return_type, kStandardVectorSize);
+  }
+
   state_->num_part_keys = partition_by_.size();
   state_->num_order_keys = order_by_.size();
   state_->num_payload = child_types_.size();
@@ -400,6 +426,16 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
 
 Result<SinkResult> PartitionedTopNSink::TransitionToSpillFallback(
     const DataChunk& chunk, size_t trigger_row) {
+  // Drop all shallow shared references into `chunk` BEFORE handing off to
+  // `fallback_sink_` so upstream buffers are never pinned.
+  all_vecs_.clear();
+  for (Vector& v : part_vecs_) {
+    v.ReleaseSharedRef();
+  }
+  for (Vector& v : order_vecs_) {
+    v.ReleaseSharedRef();
+  }
+
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
   //    ordered by `(part_keys ASC NULLS FIRST, order_keys...)`.
   state_->fallback_sort = std::make_shared<SortState>(
@@ -505,38 +541,61 @@ Result<SinkResult> PartitionedTopNSink::Consume(const DataChunk& chunk) {
   const size_t C = state_->num_payload;
   const uint64_t K = static_cast<uint64_t>(state_->limit_k);
 
+  // RAII guard ensures reusable `part_vecs_`, `order_vecs_`, and `all_vecs_`
+  // release any shallow shared references into `chunk` on every exit path.
+  struct PartTopNRefGuard {
+    std::vector<Vector>* part_vecs;
+    std::vector<Vector>* order_vecs;
+    std::vector<Vector>* all_vecs;
+    ~PartTopNRefGuard() noexcept {
+      all_vecs->clear();
+      for (Vector& v : *part_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+    }
+  } ref_guard{&part_vecs_, &order_vecs_, &all_vecs_};
+
+  if (P > 0 && (!part_exec_valid_ || part_exec_.expression_count() != P)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedTopNSink::Consume encountered null partition_by expr");
+  }
+  if (O > 0 && (!order_exec_valid_ || order_exec_.expression_count() != O)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PartitionedTopNSink::Consume encountered null order_by expr");
+  }
+
   // Evaluate all partition_by and order_by key expressions once per chunk.
-  std::vector<Vector> all_vecs;
-  all_vecs.reserve(P + O + C);
+  all_vecs_.clear();
+  all_vecs_.reserve(P + O + C);
 
   for (size_t i = 0; i < P; ++i) {
-    Vector key_vec(partition_by_[i]->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*partition_by_[i], chunk,
-                                                 &key_vec, exec_ctx_);
+    if (Status st = part_exec_.EvaluateExpression(i, chunk, &part_vecs_[i]);
         !st.ok()) {
       return st;
     }
-    all_vecs.push_back(std::move(key_vec));
+    all_vecs_.push_back(part_vecs_[i]);
   }
 
   for (size_t i = 0; i < O; ++i) {
-    Vector key_vec(order_by_[i].expr->return_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*order_by_[i].expr, chunk,
-                                                 &key_vec, exec_ctx_);
+    if (Status st = order_exec_.EvaluateExpression(i, chunk, &order_vecs_[i]);
         !st.ok()) {
       return st;
     }
-    all_vecs.push_back(std::move(key_vec));
+    all_vecs_.push_back(order_vecs_[i]);
   }
 
   for (size_t i = 0; i < C; ++i) {
-    Vector ref(child_types_[i], 0);
-    ref.Reference(chunk.data(i));
-    all_vecs.push_back(std::move(ref));
+    all_vecs_.push_back(chunk.data(i));
   }
 
-  const std::span<const Vector> part_vecs(all_vecs.data(), P);
-  const std::span<const Vector> order_vecs(all_vecs.data() + P, O);
+  const std::span<const Vector> all_vecs(all_vecs_);
+  const std::span<const Vector> part_vecs(all_vecs_.data(), P);
+  const std::span<const Vector> order_vecs(all_vecs_.data() + P, O);
   const bool can_spill =
       (exec_ctx_ != nullptr && !exec_ctx_->spill_dir.empty());
 

@@ -21,6 +21,7 @@
 #include "common/type.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
@@ -333,6 +334,25 @@ class HashAggSink final : public PhysicalSink {
   std::vector<std::vector<size_t>> grouping_func_args_orig_;
   const ExecContext* exec_ctx_ = nullptr;
   Status layout_status_ = Status::Ok();
+
+  // Persistent worker-local stateful executors and reusable output vectors
+  // declared AFTER `group_by_` and `aggregates_` so their state trees destruct
+  // strictly before the referenced `BoundExpr` ASTs.
+  struct AggExprSlots {
+    ExpressionExecutor filter_exec;
+    ExpressionExecutor arg_exec;
+    bool arg_exec_valid = true;
+    std::optional<Vector> filter_vec;
+    std::vector<Vector> arg_vecs;
+    std::vector<Vector> eval_vecs;
+    std::vector<Vector> distinct_vecs;
+  };
+
+  ExpressionExecutor gb_exec_;
+  bool gb_exec_valid_ = true;
+  std::vector<Vector> gb_vecs_;
+  std::vector<AggExprSlots> agg_slots_;
+  SelectionVector filter_sel_;
 };
 
 // Streaming source emitting finalized `[group_by..., aggregates...]` tuples from

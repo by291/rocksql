@@ -72,11 +72,16 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
       branches_(std::move(branches)),
       projected_col_indices_(std::move(projected_col_indices)),
       fallback_predicate_(std::move(fallback_predicate)),
+      fallback_exec_(exec_ctx),
       txn_(txn),
       exec_ctx_(exec_ctx),
       rf_probes_(std::move(rf_probes)),
       telemetry_(telemetry),
       plan_node_(plan_node) {
+  if (fallback_predicate_ != nullptr) {
+    fallback_exec_.AddExpression(*fallback_predicate_);
+  }
+
   if (table_ == nullptr) {
     return;
   }
@@ -452,9 +457,15 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
     }
     fallback_scratch_.SetCardinality(raw_rows);
 
-    SelectionVector sel;
-    auto sel_res = ExpressionExecutor::Select(
-        *fallback_predicate_, fallback_scratch_, &sel, exec_ctx_);
+    if (fallback_predicate_ == nullptr ||
+        fallback_exec_.expression_count() != 1) {
+      Close();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalMultiIndexScan fallback missing predicate");
+    }
+
+    auto sel_res = fallback_exec_.Select(fallback_scratch_, &fallback_sel_);
     if (!sel_res.ok()) {
       Close();
       return sel_res.status();
@@ -471,7 +482,7 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
         const Vector& src_vec = fallback_scratch_.data(src_c);
         Vector& dst_vec = chunk->data(out_c);
         for (size_t i = 0; i < matched; ++i) {
-          dst_vec.SetValue(i, src_vec.GetValue(sel.indices[i]));
+          dst_vec.SetValue(i, src_vec.GetValue(fallback_sel_.indices[i]));
         }
       }
     }

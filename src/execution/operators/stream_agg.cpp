@@ -78,7 +78,8 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
-      output_types_(std::move(output_types)) {
+      output_types_(std::move(output_types)),
+      gb_exec_(exec_ctx) {
   std::vector<LogicalType> group_types;
   group_types.reserve(group_by_.size());
   for (size_t i = 0; i < group_by_.size(); ++i) {
@@ -91,6 +92,54 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     }
   }
   group_key_layout_ = RowLayout(std::move(group_types));
+
+  // Pre-allocate `gb_vecs_` typed from `group_by_[i]->return_type` (falling
+  // back to `SQL_NULL`) so `ExpressionExecutor` always matches the exact
+  // expression return type even when `output_types_` carries a coerced width.
+  gb_vecs_.reserve(group_by_.size());
+  for (const auto& gb : group_by_) {
+    if (gb == nullptr) {
+      gb_exec_valid_ = false;
+      gb_exec_.ClearExpressions();
+      gb_vecs_.clear();
+      break;
+    }
+    gb_exec_.AddExpression(*gb);
+    gb_vecs_.emplace_back(gb->return_type, kStandardVectorSize);
+  }
+
+  agg_slots_.resize(aggregates_.size());
+  for (size_t j = 0; j < aggregates_.size(); ++j) {
+    AggExprSlots& slot = agg_slots_[j];
+    slot.filter_exec.SetContext(exec_ctx);
+    slot.arg_exec.SetContext(exec_ctx);
+    const auto& agg = aggregates_[j];
+    if (agg == nullptr) {
+      slot.arg_exec_valid = false;
+      continue;
+    }
+
+    if (agg->filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*agg->filter_expr);
+      slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
+                              kStandardVectorSize);
+    }
+
+    slot.arg_vecs.reserve(agg->args.size());
+    slot.eval_vecs.reserve(agg->args.size());
+    for (const auto& arg : agg->args) {
+      if (arg == nullptr) {
+        slot.arg_exec_valid = false;
+        slot.arg_exec.ClearExpressions();
+        slot.arg_vecs.clear();
+        slot.eval_vecs.clear();
+        break;
+      }
+      slot.arg_exec.AddExpression(*arg);
+      slot.arg_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+      slot.eval_vecs.emplace_back(arg->return_type, kStandardVectorSize);
+    }
+  }
 
   agg_specs_.reserve(aggregates_.size());
   distinct_trackers_.reserve(aggregates_.size());
@@ -601,19 +650,39 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
     }
   }
 
+  // RAII guard releases shallow shared buffer references held by reusable
+  // `gb_vecs_` and `agg_slots_` on every exit path so upstream `input` is
+  // never pinned across chunks.
+  struct ExecuteRefGuard {
+    std::vector<Vector>* gb_vecs;
+    std::vector<AggExprSlots>* slots;
+    ~ExecuteRefGuard() noexcept {
+      for (AggExprSlots& slot : *slots) {
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        for (Vector& v : slot.eval_vecs) {
+          v.ReleaseSharedRef();
+        }
+      }
+      for (Vector& v : *gb_vecs) {
+        v.ReleaseSharedRef();
+      }
+    }
+  } ref_guard{&gb_vecs_, &agg_slots_};
+
   // Evaluate all `group_by` expressions once for the entire batch.
   const size_t num_gb = group_by_.size();
-  std::vector<Vector> gb_vecs;
-  gb_vecs.reserve(num_gb);
+  if (!gb_exec_valid_ || gb_exec_.expression_count() != num_gb) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalStreamAgg encountered null group_by expression");
+  }
   for (size_t i = 0; i < num_gb; ++i) {
-    const LogicalType& t =
-        (i < group_key_layout_.column_count())
-            ? group_key_layout_.types()[i]
-            : (group_by_[i] ? group_by_[i]->return_type
-                            : LogicalType{TypeId::SQL_NULL});
-    gb_vecs.emplace_back(t, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*group_by_[i], input,
-                                                 &gb_vecs.back(), exec_ctx_);
+    if (Status st = gb_exec_.EvaluateExpression(i, input, &gb_vecs_[i]);
         !st.ok()) {
       return st;
     }
@@ -624,79 +693,80 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   // `HashAggSink::Consume` so throwing or side-effecting expressions like
   // `1 / v` or `nextval(...)` are NEVER evaluated on filtered-out rows).
   const size_t num_aggs = aggregates_.size();
-  std::vector<std::vector<Vector>> agg_arg_vecs(num_aggs);
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(num_aggs);
-  std::vector<std::unique_ptr<Vector>> agg_filter_vecs(num_aggs);
 
   for (size_t j = 0; j < num_aggs; ++j) {
     const BoundAggExpr& agg = *aggregates_[j];
+    AggExprSlots& slot = agg_slots_[j];
 
-    SelectionVector filter_sel;
+    filter_sel_.indices.clear();
     size_t pass_count = row_count;
     bool has_selective_filter = false;
 
     if (agg.filter_expr != nullptr) {
-      agg_filter_vecs[j] =
-          std::make_unique<Vector>(LogicalType{TypeId::BOOLEAN}, row_count);
-      if (Status st = ExpressionExecutor::Evaluate(
-              *agg.filter_expr, input, agg_filter_vecs[j].get(), exec_ctx_);
+      if (Status st =
+              slot.filter_exec.EvaluateExpression(0, input, &(*slot.filter_vec));
           !st.ok()) {
         return st;
       }
 
-      const Vector& fvec = *agg_filter_vecs[j];
-      filter_sel.reserve(row_count);
+      const Vector& fvec = *slot.filter_vec;
+      filter_sel_.reserve(row_count);
       for (size_t r = 0; r < row_count; ++r) {
         if (!fvec.IsNull(r) && fvec.GetBool(r)) {
-          filter_sel.indices.push_back(static_cast<uint32_t>(r));
+          filter_sel_.indices.push_back(static_cast<uint32_t>(r));
         }
       }
-      pass_count = filter_sel.size();
+      pass_count = filter_sel_.size();
       has_selective_filter = (pass_count < row_count);
     }
 
     DataChunk filtered_input;
     if (has_selective_filter && pass_count > 0) {
       filtered_input.Reference(input);
-      filtered_input.Slice(filter_sel, pass_count);
+      filtered_input.Slice(filter_sel_, pass_count);
     }
 
-    agg_arg_vecs[j].reserve(agg.args.size());
+    if (!slot.arg_exec_valid ||
+        slot.arg_exec.expression_count() != agg.args.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalStreamAgg: aggregate missing argument expression");
+    }
+
     agg_arg_ptrs[j].reserve(agg.args.size());
     for (size_t a = 0; a < agg.args.size(); ++a) {
-      const BoundExpr& arg_expr = *agg.args[a];
-      agg_arg_vecs[j].emplace_back(arg_expr.return_type, row_count);
-      Vector& dst_vec = agg_arg_vecs[j].back();
-
+      Vector& dst_vec = slot.arg_vecs[a];
       if (!has_selective_filter) {
-        if (Status st = ExpressionExecutor::Evaluate(arg_expr, input, &dst_vec,
-                                                     exec_ctx_);
+        if (Status st = slot.arg_exec.EvaluateExpression(a, input, &dst_vec);
             !st.ok()) {
           return st;
         }
       } else {
+        dst_vec.Reset(row_count);
         for (size_t r = 0; r < row_count; ++r) {
           dst_vec.SetNull(r);
         }
         if (pass_count > 0) {
-          Vector eval_vec(arg_expr.return_type, pass_count);
-          if (Status st = ExpressionExecutor::Evaluate(
-                  arg_expr, filtered_input, &eval_vec, exec_ctx_);
+          Vector& eval_vec = slot.eval_vecs[a];
+          if (Status st = slot.arg_exec.EvaluateExpression(a, filtered_input,
+                                                           &eval_vec);
               !st.ok()) {
             return st;
           }
           for (size_t idx = 0; idx < pass_count; ++idx) {
-            const size_t dst_row = filter_sel.indices[idx];
+            const size_t dst_row = filter_sel_.indices[idx];
             if (eval_vec.type().id == TypeId::SQL_NULL || eval_vec.IsNull(idx)) {
               dst_vec.SetNull(dst_row);
             } else {
               dst_vec.SetValue(dst_row, eval_vec.GetValue(idx));
             }
           }
+          eval_vec.ReleaseSharedRef();
         }
       }
     }
-    for (const Vector& v : agg_arg_vecs[j]) {
+    for (const Vector& v : slot.arg_vecs) {
       agg_arg_ptrs[j].push_back(&v);
     }
   }
@@ -714,7 +784,8 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
 
     if (!has_active_group_) {
       if (num_gb > 0) {
-        group_key_layout_.PackVectorTupleToBuffer(gb_vecs, r, &active_key_buf_);
+        group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, r,
+                                                  &active_key_buf_);
       }
       if (Status st = InitActiveGroupState(); !st.ok()) {
         return st;
@@ -723,7 +794,7 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       ++group_seq_;
     } else if (num_gb > 0 &&
                !group_key_layout_.EqualCompactRowRangeToVectors(
-                   active_key_buf_.Data(), 0, gb_vecs, r)) {
+                   active_key_buf_.Data(), 0, gb_vecs_, r)) {
       // Group boundary detected: finalize & emit the completed active group,
       // reset the single reusable state buffer, and open the new group.
       if (Status st = FinalizeAndEmitActiveGroup(output, out_rows); !st.ok()) {
@@ -732,7 +803,7 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
       ++out_rows;
 
       DestroyActiveGroupState();
-      group_key_layout_.PackVectorTupleToBuffer(gb_vecs, r, &active_key_buf_);
+      group_key_layout_.PackVectorTupleToBuffer(gb_vecs_, r, &active_key_buf_);
       if (Status st = InitActiveGroupState(); !st.ok()) {
         return st;
       }
@@ -740,8 +811,11 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
     }
 
     for (size_t j = 0; j < num_aggs; ++j) {
+      const Vector* filter_ptr = agg_slots_[j].filter_vec.has_value()
+                                     ? &(*agg_slots_[j].filter_vec)
+                                     : nullptr;
       if (Status st = UpdateActiveGroupAggregate(
-              j, agg_arg_vecs[j], agg_arg_ptrs[j], agg_filter_vecs[j].get(), r,
+              j, agg_slots_[j].arg_vecs, agg_arg_ptrs[j], filter_ptr, r,
               &jsonb_scratch, &spill_buf);
           !st.ok()) {
         return st;

@@ -144,6 +144,31 @@ uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
 // MergeJoinSource::StreamCursor
 // =============================================================================
 
+void MergeJoinSource::StreamCursor::InitExecutor(const ExecContext* exec_ctx) {
+  key_exec.ClearExpressions();
+  key_exec.SetContext(exec_ctx);
+  key_exec_valid = true;
+  key_vecs.clear();
+  key_vecs.reserve(key_exprs.size());
+
+  for (const auto& kexpr : key_exprs) {
+    if (kexpr == nullptr) {
+      key_exec_valid = false;
+      key_exec.ClearExpressions();
+      key_vecs.clear();
+      return;
+    }
+    key_exec.AddExpression(*kexpr);
+    key_vecs.emplace_back(kexpr->return_type, kStandardVectorSize);
+  }
+}
+
+void MergeJoinSource::StreamCursor::ReleaseKeyRefs() noexcept {
+  for (Vector& kv : key_vecs) {
+    kv.ReleaseSharedRef();
+  }
+}
+
 Status MergeJoinSource::StreamCursor::Advance(const ExecContext* exec_ctx) {
   if (eof) {
     valid = false;
@@ -155,14 +180,18 @@ Status MergeJoinSource::StreamCursor::Advance(const ExecContext* exec_ctx) {
     return Status::Ok();
   }
 
-  // Current chunk exhausted (or initial pull): pull next non-empty chunk from
-  // the owned child `Pipeline`.
+  // Current chunk exhausted (or initial pull): release any shallow shared
+  // references held by `key_vecs` into `data_chunk` BEFORE pulling the next
+  // batch so `data_chunk.Reset()` reuses its buffers in-place without CoW.
   while (true) {
     if (exec_ctx != nullptr) {
       if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        ReleaseKeyRefs();
         return st;
       }
     }
+
+    ReleaseKeyRefs();
 
     auto res = pipe->PullNextChunk(&data_chunk);
     if (!res.ok()) {
@@ -171,27 +200,24 @@ Status MergeJoinSource::StreamCursor::Advance(const ExecContext* exec_ctx) {
     if (res.value() == SourceResult::FINISHED) {
       eof = true;
       valid = false;
-      key_vecs.clear();
       return Status::Ok();
     }
     if (data_chunk.size() == 0) {
       continue;
     }
 
-    // Evaluate all join key expressions once across the entire pulled chunk.
-    const size_t n = data_chunk.size();
-    key_vecs.clear();
-    key_vecs.reserve(key_exprs.size());
-    for (const auto& kexpr : key_exprs) {
-      if (kexpr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "MergeJoinSource: encountered null join key expression");
-      }
-      key_vecs.emplace_back(kexpr->return_type, n);
-      if (Status st = ExpressionExecutor::Evaluate(*kexpr, data_chunk,
-                                                   &key_vecs.back(), exec_ctx);
+    // Evaluate all join key expressions once across the entire pulled chunk
+    // using the cursor's persistent stateful `ExpressionExecutor`.
+    if (!key_exec_valid || key_exec.expression_count() != key_exprs.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "MergeJoinSource: encountered null join key expression");
+    }
+
+    for (size_t i = 0; i < key_exprs.size(); ++i) {
+      if (Status st = key_exec.EvaluateExpression(i, data_chunk, &key_vecs[i]);
           !st.ok()) {
+        ReleaseKeyRefs();
         return st;
       }
     }
@@ -239,9 +265,14 @@ MergeJoinSource::MergeJoinSource(
       output_types_(std::move(output_types)),
       key_order_specs_(std::move(key_order_specs)),
       residual_condition_(std::move(residual_condition)),
+      residual_exec_(exec_ctx),
       left_pipe_(std::move(left_pipe)),
       right_pipe_(std::move(right_pipe)),
       eval_out_(LogicalType{TypeId::BOOLEAN}, 1) {
+  if (residual_condition_ != nullptr) {
+    residual_exec_.AddExpression(*residual_condition_);
+  }
+
   std::vector<LogicalType> key_types;
   key_types.reserve(left_keys.size());
   for (const auto& k : left_keys) {
@@ -254,10 +285,15 @@ MergeJoinSource::MergeJoinSource(
   right_group_tuples_ =
       std::make_unique<TupleDataCollection>(right_layout_, &tracker_);
 
+  // Initialize cursor key executors strictly AFTER moving `left_keys` and
+  // `right_keys` into `StreamCursor::key_exprs` so `ExpressionState` pointers
+  // reference the stable heap `BoundExpr` nodes owned by each cursor.
   left_cursor_.pipe = left_pipe_.get();
   left_cursor_.key_exprs = std::move(left_keys);
+  left_cursor_.InitExecutor(exec_ctx_);
   right_cursor_.pipe = right_pipe_.get();
   right_cursor_.key_exprs = std::move(right_keys);
+  right_cursor_.InitExecutor(exec_ctx_);
 }
 
 MergeJoinSource::~MergeJoinSource() { Close(); }
@@ -444,15 +480,16 @@ Result<bool> MergeJoinSource::EvaluateResidual(const uint8_t* right_row_ptr) {
                                          &eval_chunk_, 0, left_types_.size());
   eval_chunk_.SetCardinality(1);
 
-  eval_out_.Reset(1);
-  if (Status st = ExpressionExecutor::Evaluate(*residual_condition_,
-                                               eval_chunk_, &eval_out_,
-                                               exec_ctx_);
+  if (Status st =
+          residual_exec_.EvaluateExpression(0, eval_chunk_, &eval_out_);
       !st.ok()) {
+    eval_out_.ReleaseSharedRef();
     return st;
   }
 
-  return !eval_out_.IsNull(0) && eval_out_.GetBool(0);
+  const bool passed = !eval_out_.IsNull(0) && eval_out_.GetBool(0);
+  eval_out_.ReleaseSharedRef();
+  return passed;
 }
 
 void MergeJoinSource::WriteLeftCells(DataChunk* out, size_t out_row) const {
@@ -483,6 +520,9 @@ void MergeJoinSource::Close() noexcept {
     return;
   }
 
+  left_cursor_.ReleaseKeyRefs();
+  right_cursor_.ReleaseKeyRefs();
+  eval_out_.ReleaseSharedRef();
   ClearRightGroup();
   if (left_pipe_ != nullptr) {
     left_pipe_->CloseStream();
