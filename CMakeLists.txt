@@ -112,6 +112,7 @@ add_library(rocksql_core STATIC
   src/execution/memory_manager.cpp
   src/execution/parallel_executor.cpp
   src/execution/pipeline.cpp
+  src/execution/aqe_safety_gates.cpp
   src/execution/pipeline_builder.cpp
   src/execution/runtime_filter.cpp
   src/execution/tuple_data_collection.cpp
@@ -149,6 +150,7 @@ add_library(rocksql_core STATIC
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/session.cpp
+  src/server/session_plan_cache.cpp
   src/server/session_streaming.cpp
   src/server/session_alter_table.cpp
   src/server/session_ddl.cpp
