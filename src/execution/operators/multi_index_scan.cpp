@@ -174,7 +174,18 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
       exec_ctx_->enable_runtime_filter &&
       exec_ctx_->runtime_filters != nullptr) {
     for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
-      if (spec.probe_col_idx >= output_types_.size()) {
+      if (spec.IsComposite()) {
+        bool valid = true;
+        for (uint32_t pcol : spec.probe_col_indices) {
+          if (pcol >= output_types_.size()) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) {
+          continue;
+        }
+      } else if (spec.probe_col_idx >= output_types_.size()) {
         continue;
       }
       auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
@@ -185,9 +196,9 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
         initialized_ = true;
         return Status::Ok();
       }
-      active_rfs_.push_back(ActiveRuntimeFilter{std::move(state),
-                                                spec.probe_col_idx,
-                                                spec.table_col_idx});
+      active_rfs_.push_back(ActiveRuntimeFilter{
+          std::move(state), spec.probe_col_idx, spec.table_col_idx,
+          spec.probe_col_indices, spec.table_col_indices});
     }
   }
 
@@ -394,8 +405,14 @@ bool PhysicalMultiIndexScan::FilterOutputChunkByRuntimeFilters(
 
   for (const ActiveRuntimeFilter& rf : active_rfs_) {
     SelectionVector* dst = use_b ? &sel_b : &sel_a;
-    cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                      cur_count, dst, &rf_jsonb_scratch_);
+    if (rf.IsComposite()) {
+      cur_count = rf.state->FilterChunkComposite(
+          *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
+          &rf_jsonb_scratch_);
+    } else {
+      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
+                                        cur_count, dst, &rf_jsonb_scratch_);
+    }
     cur_sel = dst;
     use_b = !use_b;
     if (cur_count == 0) {

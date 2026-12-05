@@ -678,61 +678,92 @@ Status PhysicalIndexScan::EnsureBoundsEvaluated() {
   return Status::Ok();
 }
 
-void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
-  active_rfs_.clear();
-  if (rf_probes_.empty() || exec_ctx_ == nullptr ||
-      !exec_ctx_->enable_runtime_filter ||
-      exec_ctx_->runtime_filters == nullptr || table_ == nullptr) {
+namespace {
+
+// Shared Runtime Filter resolution, exact IN-list point-lookup tightening
+// (strictly on full PK or full UNIQUE indexes with `spec.ranges.size() == 1`
+// and `eq_prefix.size() + 1 == key_cols.size()`), and Min/Max range tightening
+// invoked identically by sequential `ApplyRuntimeFiltersToResolvedRanges()`
+// and parallel `ApplyRuntimeFiltersToRangesCopy()`.
+void ApplyRuntimeFiltersToRangesShared(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    size_t output_col_count, const ExecContext* exec_ctx,
+    const std::vector<RuntimeFilterProbeSpec>& rf_probes,
+    std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
+    std::vector<PhysicalIndexScan::ActiveRuntimeFilter>* active_rfs,
+    std::string* jsonb_scratch) {
+  active_rfs->clear();
+  if (rf_probes.empty() || exec_ctx == nullptr ||
+      !exec_ctx->enable_runtime_filter ||
+      exec_ctx->runtime_filters == nullptr) {
     return;
   }
 
-  for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
-    if (spec.probe_col_idx >= output_types_.size()) {
+  for (const RuntimeFilterProbeSpec& rspec : rf_probes) {
+    if (rspec.IsComposite()) {
+      bool valid = true;
+      for (uint32_t pcol : rspec.probe_col_indices) {
+        if (pcol >= output_col_count) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) {
+        continue;
+      }
+    } else if (rspec.probe_col_idx >= output_col_count) {
       continue;
     }
-    auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
+
+    auto state = exec_ctx->runtime_filters->Find(rspec.filter_id);
     if (state == nullptr || !state->published) {
       continue;
     }
     if (state->IsAlwaysFalse()) {
       // Empty or all-NULL build side: short-circuit with 0 RocksDB seeks!
-      resolved_ranges_.clear();
-      active_rfs_.clear();
+      resolved_ranges->clear();
+      active_rfs->clear();
       return;
     }
-    active_rfs_.push_back(ActiveRuntimeFilter{std::move(state),
-                                              spec.probe_col_idx,
-                                              spec.table_col_idx});
+    active_rfs->push_back(PhysicalIndexScan::ActiveRuntimeFilter{
+        std::move(state), rspec.probe_col_idx, rspec.table_col_idx,
+        rspec.probe_col_indices, rspec.table_col_indices});
   }
 
-  if (active_rfs_.empty() || resolved_ranges_.empty()) {
+  if (active_rfs->empty() || resolved_ranges->empty()) {
     return;
   }
 
   // Extract ordered index key column table indices (PK or secondary index).
   std::vector<uint32_t> key_cols;
-  if (!spec_.index.has_value()) {
-    key_cols = table_->pk_col_indices;
+  if (!spec.index.has_value()) {
+    key_cols = table.pk_col_indices;
   } else {
-    key_cols.reserve(spec_.index->key_columns.size());
-    for (const IndexColumnDef& kc : spec_.index->key_columns) {
+    key_cols.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
       key_cols.push_back(kc.col_idx);
     }
   }
 
-  std::vector<ResolvedRange> surviving;
-  surviving.reserve(resolved_ranges_.size());
+  const bool is_full_unique_index =
+      (!spec.index.has_value() && !table.has_hidden_rowid) ||
+      (spec.index.has_value() && spec.index->is_unique);
+  const bool single_input_range =
+      (spec.ranges.size() == 1 && resolved_ranges->size() == 1);
 
-  for (ResolvedRange& rng : resolved_ranges_) {
+  std::vector<PhysicalIndexScan::ResolvedRange> surviving;
+  surviving.reserve(resolved_ranges->size());
+
+  for (PhysicalIndexScan::ResolvedRange& rng : *resolved_ranges) {
     bool pruned = false;
 
-    // 1. Prune every equality-prefix column against matching Runtime Filters
-    //    (Min/Max + Blocked Bloom).
+    // 1. Prune every equality-prefix column against matching single-column RFs
+    //    (dense bitset / exact IN-list / Min-Max / Blocked Bloom).
     for (size_t i = 0; i < rng.eq_prefix.size() && i < key_cols.size(); ++i) {
       const uint32_t kcol = key_cols[i];
-      for (const ActiveRuntimeFilter& rf : active_rfs_) {
-        if (rf.table_col_idx == kcol &&
-            !rf.state->MayContainValue(rng.eq_prefix[i], &rf_jsonb_scratch_)) {
+      for (const auto& rf : *active_rfs) {
+        if (!rf.IsComposite() && rf.table_col_idx == kcol &&
+            !rf.state->MayContainValue(rng.eq_prefix[i], jsonb_scratch)) {
           pruned = true;
           break;
         }
@@ -745,25 +776,109 @@ void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
       continue;
     }
 
-    // 2. Tighten the leading range column's `[range_low, range_high]` bounds
+    // 2. Exact IN-list point-lookup tightening (Phase 5.5b):
+    //    Convert a single non-point range into sorted `is_point_lookup = true`
+    //    lookups (executed via ONE batched `Transaction::MultiGet`) STRICTLY
+    //    when:
+    //      - `spec.ranges.size() == 1 && resolved_ranges->size() == 1`
+    //      - `!rng.is_point_lookup`
+    //      - full PK (no hidden `_rowid`) or full `UNIQUE` index
+    //      - exact RF targets the final key column (`eq_prefix.size() + 1 ==
+    //        key_cols.size()`), so `InitPointLookups()`'s full-unique-key
+    //        invariant holds unconditionally!
+    if (single_input_range && !rng.is_point_lookup && is_full_unique_index &&
+        rng.eq_prefix.size() + 1u == key_cols.size()) {
+      const uint32_t rcol = key_cols[rng.eq_prefix.size()];
+      const PhysicalIndexScan::ActiveRuntimeFilter* exact_rf = nullptr;
+      for (const auto& rf : *active_rfs) {
+        if (!rf.IsComposite() && rf.table_col_idx == rcol &&
+            rf.state->exact_in_list_enabled &&
+            !rf.state->exact_values.empty()) {
+          if (exact_rf == nullptr ||
+              rf.state->exact_values.size() <
+                  exact_rf->state->exact_values.size()) {
+            exact_rf = &rf;
+          }
+        }
+      }
+
+      if (exact_rf != nullptr) {
+        std::vector<Value> matched_vals;
+        matched_vals.reserve(exact_rf->state->exact_values.size());
+        for (const Value& v : exact_rf->state->exact_values) {
+          if (v.IsNull()) {
+            continue;
+          }
+          if (rng.range_low.has_value()) {
+            const int cmp = CompareNonNullPgValues(v, rng.range_low->value);
+            if (cmp < 0 || (cmp == 0 && !rng.range_low->inclusive)) {
+              continue;
+            }
+          }
+          if (rng.range_high.has_value()) {
+            const int cmp = CompareNonNullPgValues(v, rng.range_high->value);
+            if (cmp > 0 || (cmp == 0 && !rng.range_high->inclusive)) {
+              continue;
+            }
+          }
+          bool passes_all = true;
+          for (const auto& other_rf : *active_rfs) {
+            if (!other_rf.IsComposite() && other_rf.table_col_idx == rcol &&
+                !other_rf.state->MayContainValue(v, jsonb_scratch)) {
+              passes_all = false;
+              break;
+            }
+          }
+          if (passes_all) {
+            matched_vals.push_back(v);
+          }
+        }
+
+        // Order point lookups to match `spec.scan_direction` (and secondary
+        // key column direction when present) for order-preserving scans.
+        const bool col_desc =
+            (spec.index.has_value() &&
+             rng.eq_prefix.size() < spec.index->key_columns.size() &&
+             spec.index->key_columns[rng.eq_prefix.size()].is_desc);
+        const bool effective_desc =
+            (spec.scan_direction == ScanDirection::BACKWARD) ? !col_desc
+                                                             : col_desc;
+        if (effective_desc) {
+          std::reverse(matched_vals.begin(), matched_vals.end());
+        }
+
+        surviving.reserve(matched_vals.size());
+        for (Value& v : matched_vals) {
+          PhysicalIndexScan::ResolvedRange pt;
+          pt.eq_prefix = rng.eq_prefix;
+          pt.eq_prefix.push_back(std::move(v));
+          pt.is_point_lookup = true;
+          surviving.push_back(std::move(pt));
+        }
+        continue;
+      }
+    }
+
+    // 3. Tighten the leading range column's `[range_low, range_high]` bounds
     //    using exact Min/Max (strictly preserving `inclusive = false` on ties).
     if (!rng.is_point_lookup && rng.eq_prefix.size() < key_cols.size()) {
       const uint32_t rcol = key_cols[rng.eq_prefix.size()];
-      for (const ActiveRuntimeFilter& rf : active_rfs_) {
-        if (rf.table_col_idx != rcol || !rf.state->min_max_valid) {
+      for (const auto& rf : *active_rfs) {
+        if (rf.IsComposite() || rf.table_col_idx != rcol ||
+            !rf.state->min_max_valid) {
           continue;
         }
         if (!rng.range_low.has_value() ||
             CompareNonNullPgValues(rf.state->min_val, rng.range_low->value) >
                 0) {
-          rng.range_low =
-              ResolvedRangeBound{rf.state->min_val, /*inclusive=*/true};
+          rng.range_low = PhysicalIndexScan::ResolvedRangeBound{
+              rf.state->min_val, /*inclusive=*/true};
         }
         if (!rng.range_high.has_value() ||
             CompareNonNullPgValues(rf.state->max_val, rng.range_high->value) <
                 0) {
-          rng.range_high =
-              ResolvedRangeBound{rf.state->max_val, /*inclusive=*/true};
+          rng.range_high = PhysicalIndexScan::ResolvedRangeBound{
+              rf.state->max_val, /*inclusive=*/true};
         }
       }
 
@@ -780,7 +895,19 @@ void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
     surviving.push_back(std::move(rng));
   }
 
-  resolved_ranges_ = std::move(surviving);
+  *resolved_ranges = std::move(surviving);
+}
+
+}  // namespace
+
+void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
+  if (table_ == nullptr) {
+    active_rfs_.clear();
+    return;
+  }
+  ApplyRuntimeFiltersToRangesShared(*table_, spec_, output_types_.size(),
+                                    exec_ctx_, rf_probes_, &resolved_ranges_,
+                                    &active_rfs_, &rf_jsonb_scratch_);
 }
 
 bool PhysicalIndexScan::FilterOutputChunkByRuntimeFilters(DataChunk* chunk) {
@@ -797,8 +924,14 @@ bool PhysicalIndexScan::FilterOutputChunkByRuntimeFilters(DataChunk* chunk) {
 
   for (const ActiveRuntimeFilter& rf : active_rfs_) {
     SelectionVector* dst = use_b ? &sel_b : &sel_a;
-    cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                      cur_count, dst, &rf_jsonb_scratch_);
+    if (rf.IsComposite()) {
+      cur_count = rf.state->FilterChunkComposite(
+          *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
+          &rf_jsonb_scratch_);
+    } else {
+      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
+                                        cur_count, dst, &rf_jsonb_scratch_);
+    }
     cur_sel = dst;
     use_b = !use_b;
     if (cur_count == 0) {
@@ -1487,101 +1620,10 @@ void ApplyRuntimeFiltersToRangesCopy(
     const std::vector<RuntimeFilterProbeSpec>& rf_probes,
     std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
     std::vector<PhysicalIndexScan::ActiveRuntimeFilter>* active_rfs) {
-  active_rfs->clear();
-  if (rf_probes.empty() || exec_ctx == nullptr ||
-      !exec_ctx->enable_runtime_filter ||
-      exec_ctx->runtime_filters == nullptr) {
-    return;
-  }
-
-  for (const RuntimeFilterProbeSpec& rspec : rf_probes) {
-    if (rspec.probe_col_idx >= output_col_count) {
-      continue;
-    }
-    auto state = exec_ctx->runtime_filters->Find(rspec.filter_id);
-    if (state == nullptr || !state->published) {
-      continue;
-    }
-    if (state->IsAlwaysFalse()) {
-      resolved_ranges->clear();
-      active_rfs->clear();
-      return;
-    }
-    active_rfs->push_back(PhysicalIndexScan::ActiveRuntimeFilter{
-        std::move(state), rspec.probe_col_idx, rspec.table_col_idx});
-  }
-
-  if (active_rfs->empty() || resolved_ranges->empty()) {
-    return;
-  }
-
-  std::vector<uint32_t> key_cols;
-  if (!spec.index.has_value()) {
-    key_cols = table.pk_col_indices;
-  } else {
-    key_cols.reserve(spec.index->key_columns.size());
-    for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
-    }
-  }
-
   std::string jsonb_scratch;
-  std::vector<PhysicalIndexScan::ResolvedRange> surviving;
-  surviving.reserve(resolved_ranges->size());
-
-  for (PhysicalIndexScan::ResolvedRange& rng : *resolved_ranges) {
-    bool pruned = false;
-    for (size_t i = 0; i < rng.eq_prefix.size() && i < key_cols.size(); ++i) {
-      const uint32_t kcol = key_cols[i];
-      for (const auto& rf : *active_rfs) {
-        if (rf.table_col_idx == kcol &&
-            !rf.state->MayContainValue(rng.eq_prefix[i], &jsonb_scratch)) {
-          pruned = true;
-          break;
-        }
-      }
-      if (pruned) {
-        break;
-      }
-    }
-    if (pruned) {
-      continue;
-    }
-
-    if (!rng.is_point_lookup && rng.eq_prefix.size() < key_cols.size()) {
-      const uint32_t rcol = key_cols[rng.eq_prefix.size()];
-      for (const auto& rf : *active_rfs) {
-        if (rf.table_col_idx != rcol || !rf.state->min_max_valid) {
-          continue;
-        }
-        if (!rng.range_low.has_value() ||
-            CompareNonNullPgValues(rf.state->min_val, rng.range_low->value) >
-                0) {
-          rng.range_low = PhysicalIndexScan::ResolvedRangeBound{
-              rf.state->min_val, /*inclusive=*/true};
-        }
-        if (!rng.range_high.has_value() ||
-            CompareNonNullPgValues(rf.state->max_val, rng.range_high->value) <
-                0) {
-          rng.range_high = PhysicalIndexScan::ResolvedRangeBound{
-              rf.state->max_val, /*inclusive=*/true};
-        }
-      }
-
-      if (rng.range_low.has_value() && rng.range_high.has_value()) {
-        const int cmp = CompareNonNullPgValues(rng.range_low->value,
-                                               rng.range_high->value);
-        if (cmp > 0 || (cmp == 0 && (!rng.range_low->inclusive ||
-                                     !rng.range_high->inclusive))) {
-          continue;
-        }
-      }
-    }
-
-    surviving.push_back(std::move(rng));
-  }
-
-  *resolved_ranges = std::move(surviving);
+  ApplyRuntimeFiltersToRangesShared(table, spec, output_col_count, exec_ctx,
+                                    rf_probes, resolved_ranges, active_rfs,
+                                    &jsonb_scratch);
 }
 
 // Shared immutable/morsel-coordinating state for parallel `PhysicalIndexScan`.
@@ -1720,8 +1762,14 @@ class IndexScanWorkerSource final : public PhysicalSource {
 
     for (const auto& rf : global_->active_rfs) {
       SelectionVector* dst = use_b ? &sel_b : &sel_a;
-      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                        cur_count, dst, &rf_jsonb_scratch_);
+      if (rf.IsComposite()) {
+        cur_count = rf.state->FilterChunkComposite(
+            *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
+            &rf_jsonb_scratch_);
+      } else {
+        cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
+                                          cur_count, dst, &rf_jsonb_scratch_);
+      }
       cur_sel = dst;
       use_b = !use_b;
       if (cur_count == 0) {

@@ -650,6 +650,35 @@ std::vector<ColumnSchema> CombineSchemasForExplain(
   return combined;
 }
 
+// Formats a single or multi-column composite `RuntimeFilterProbeSpec` label
+// (e.g., `rf#0(k)` or `rf#1(k1, k2)`).
+std::string FormatRfProbeLabel(const RuntimeFilterProbeSpec& rf,
+                               const std::vector<ColumnSchema>& scan_schema,
+                               const TableCatalogEntry* table) {
+  auto col_name_for = [&](uint32_t pcol, uint32_t tcol) -> std::string_view {
+    if (pcol < scan_schema.size() && !scan_schema[pcol].name.empty()) {
+      return scan_schema[pcol].name;
+    }
+    if (table != nullptr && tcol < table->columns.size()) {
+      return table->columns[tcol].name;
+    }
+    return "?";
+  };
+
+  if (rf.IsComposite()) {
+    std::vector<std::string_view> names;
+    names.reserve(rf.probe_col_indices.size());
+    for (size_t i = 0; i < rf.probe_col_indices.size(); ++i) {
+      const uint32_t tcol =
+          (i < rf.table_col_indices.size()) ? rf.table_col_indices[i] : 0u;
+      names.push_back(col_name_for(rf.probe_col_indices[i], tcol));
+    }
+    return fmt::format("rf#{}({})", rf.filter_id, fmt::join(names, ", "));
+  }
+  return fmt::format("rf#{}({})", rf.filter_id,
+                     col_name_for(rf.probe_col_idx, rf.table_col_idx));
+}
+
 std::string FormatNodeLine(
     const PhysicalPlanNode& node, const SubplanLabelMap* subplan_labels,
     const std::vector<ColumnSchema>* override_input_schema = nullptr) {
@@ -673,15 +702,8 @@ std::string FormatNodeLine(
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
       for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
-        std::string_view col_name = "?";
-        if (rf.probe_col_idx < scan.schema.size() &&
-            !scan.schema[rf.probe_col_idx].name.empty()) {
-          col_name = scan.schema[rf.probe_col_idx].name;
-        } else if (scan.table != nullptr &&
-                   rf.table_col_idx < scan.table->columns.size()) {
-          col_name = scan.table->columns[rf.table_col_idx].name;
-        }
-        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+        rf_items.push_back(
+            FormatRfProbeLabel(rf, scan.schema, scan.table.get()));
       }
       return fmt::format(
           "SeqScan on {} (cols={}, rf=[{}])", tbl,
@@ -743,15 +765,8 @@ std::string FormatNodeLine(
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
       for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
-        std::string_view col_name = "?";
-        if (rf.probe_col_idx < scan.schema.size() &&
-            !scan.schema[rf.probe_col_idx].name.empty()) {
-          col_name = scan.schema[rf.probe_col_idx].name;
-        } else if (scan.table != nullptr &&
-                   rf.table_col_idx < scan.table->columns.size()) {
-          col_name = scan.table->columns[rf.table_col_idx].name;
-        }
-        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+        rf_items.push_back(
+            FormatRfProbeLabel(rf, scan.schema, scan.table.get()));
       }
       return fmt::format(
           "IndexScan on {} using {} ({}, covering={}{}, cond={}, cols={}, "
@@ -789,15 +804,8 @@ std::string FormatNodeLine(
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
       for (const RuntimeFilterProbeSpec& rf : scan.rf_probes) {
-        std::string_view col_name = "?";
-        if (rf.probe_col_idx < scan.schema.size() &&
-            !scan.schema[rf.probe_col_idx].name.empty()) {
-          col_name = scan.schema[rf.probe_col_idx].name;
-        } else if (scan.table != nullptr &&
-                   rf.table_col_idx < scan.table->columns.size()) {
-          col_name = scan.table->columns[rf.table_col_idx].name;
-        }
-        rf_items.push_back(fmt::format("rf#{}({})", rf.filter_id, col_name));
+        rf_items.push_back(
+            FormatRfProbeLabel(rf, scan.schema, scan.table.get()));
       }
       return fmt::format(
           "MultiIndexScan [{}] on {} using [{}] (cols={}, rf=[{}])", op_name,

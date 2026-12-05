@@ -120,20 +120,53 @@ struct PhysicalPlanNode {
 };
 
 // Static immutable descriptor attached to a `PhysicalHashJoinNode` instructing
-// `HashJoinBuildSink` to populate a Runtime Filter (Blocked Bloom + Min/Max)
-// for `build_keys[build_key_idx]` under `filter_id`.
+// `HashJoinBuildSink` to populate a Runtime Filter (Exact IN-list / Dense
+// Bitset / Blocked Bloom + Min/Max, or multi-column Composite Exact/Bloom)
+// under `filter_id`.
 struct RuntimeFilterBuildSpec {
   uint32_t filter_id = 0;
   size_t build_key_idx = 0;
+  // Non-empty iff this is a multi-column composite RF (`>= 2` build key
+  // indices, which may be non-contiguous in `PhysicalHashJoinNode::build_keys`).
+  std::vector<size_t> build_key_indices;
+
+  RuntimeFilterBuildSpec() = default;
+  RuntimeFilterBuildSpec(uint32_t fid, size_t b_idx,
+                         std::vector<size_t> b_indices = {})
+      : filter_id(fid),
+        build_key_idx(b_idx),
+        build_key_indices(std::move(b_indices)) {}
+
+  [[nodiscard]] bool IsComposite() const noexcept {
+    return build_key_indices.size() >= 2;
+  }
 };
 
-// Static immutable descriptor attached to a Probe-side `PhysicalSeqScanNode` or
-// `PhysicalIndexScanNode` instructing it to prune rows/ranges using `filter_id`
-// on output column `probe_col_idx` (base table column `table_col_idx`).
+// Static immutable descriptor attached to a Probe-side `PhysicalSeqScanNode`,
+// `PhysicalIndexScanNode`, or `PhysicalMultiIndexScanNode` instructing it to
+// prune rows/ranges using `filter_id`.
 struct RuntimeFilterProbeSpec {
   uint32_t filter_id = 0;
   uint32_t probe_col_idx = 0;
   uint32_t table_col_idx = 0;
+  // Non-empty iff this is a multi-column composite RF (`>= 2` output/table
+  // column indices aligned 1:1 with `RuntimeFilterBuildSpec::build_key_indices`).
+  std::vector<uint32_t> probe_col_indices;
+  std::vector<uint32_t> table_col_indices;
+
+  RuntimeFilterProbeSpec() = default;
+  RuntimeFilterProbeSpec(uint32_t fid, uint32_t p_col, uint32_t t_col,
+                         std::vector<uint32_t> p_cols = {},
+                         std::vector<uint32_t> t_cols = {})
+      : filter_id(fid),
+        probe_col_idx(p_col),
+        table_col_idx(t_col),
+        probe_col_indices(std::move(p_cols)),
+        table_col_indices(std::move(t_cols)) {}
+
+  [[nodiscard]] bool IsComposite() const noexcept {
+    return probe_col_indices.size() >= 2;
+  }
 };
 
 // Sequential table scan decoding only `projected_col_indices` from `RowCodec`.

@@ -96,14 +96,33 @@ class BlockedBloomFilter {
   bool enabled_ = false;
 };
 
-// Runtime state for a single HashJoin build key pushed down to one or more
-// Probe-side scan nodes. Immutable and lock-free to read once `published == true`.
+// Runtime state for a single or multi-column composite HashJoin build key
+// pushed down to one or more Probe-side scan nodes. Immutable and lock-free to
+// read once `published == true`.
 //
-// Member Destruction Order: `tracker` MUST be declared FIRST before `bloom`.
+// Member Destruction Order: `tracker` MUST be declared FIRST before `bloom`
+// and tracked exact/bitset vectors, and `~RuntimeFilterState()` releases
+// tracked exact/bitset bytes before `tracker` destructs.
 struct RuntimeFilterState {
+  // Maximum distinct build keys eligible for zero-false-positive exact `IN`-list
+  // representation before falling back to `BlockedBloomFilter`.
+  static constexpr size_t kMaxExactRfKeys = 128;
+
+  // Maximum integer value span (`max - min`) eligible for a branchless O(1)
+  // dense `uint64_t` bitset (`<= 520` bytes per filter).
+  static constexpr int64_t kMaxDenseBitsetSpan = 4096;
+
+  // Single-column Runtime Filter constructor.
   explicit RuntimeFilterState(uint32_t id, LogicalType type,
                               MemoryManager* mem_mgr = nullptr,
                               uint64_t work_mem_bytes = kDefaultWorkMemBytes);
+
+  // Multi-column composite Runtime Filter constructor (`key_types.size() >= 2`).
+  explicit RuntimeFilterState(uint32_t id, std::vector<LogicalType> key_types,
+                              MemoryManager* mem_mgr = nullptr,
+                              uint64_t work_mem_bytes = kDefaultWorkMemBytes);
+
+  ~RuntimeFilterState() noexcept;
 
   RuntimeFilterState(const RuntimeFilterState&) = delete;
   RuntimeFilterState& operator=(const RuntimeFilterState&) = delete;
@@ -112,12 +131,18 @@ struct RuntimeFilterState {
   // `CompareNonNullPgValues`.
   [[nodiscard]] static bool SupportsMinMax(LogicalType type) noexcept;
 
-  // Updates Min/Max bounds for a non-NULL build key value (disables Min/Max on
+  // Returns true iff `type` supports exact `IN`-list deduplication via
+  // `CompareNonNullPgValues`.
+  [[nodiscard]] static bool SupportsExactInList(LogicalType type) noexcept;
+
+  // Updates Min/Max bounds and exact `IN`-list (when `<= kMaxExactRfKeys`) for
+  // a non-NULL single-column build key value (disables Min/Max & exact on
   // `FLOAT8 NaN`).
   void RecordNonNullValue(const Value& val);
 
-  // Two-pass optimal build from an in-memory `HashJoinState::build_tuples`
-  // collection, skipping any build row that has a disqualified NULL join key.
+  // Two-pass optimal single-column build from an in-memory
+  // `HashJoinState::build_tuples` collection, skipping any build row with a
+  // disqualified NULL join key.
   void BuildFromInMemoryBuild(const RowLayout& build_layout,
                               const TupleDataCollection& build_tuples,
                               size_t key_col_idx, uint64_t total_rows,
@@ -125,15 +150,35 @@ struct RuntimeFilterState {
                               const std::vector<bool>& null_safe_keys,
                               size_t num_join_keys, uint64_t work_mem_bytes);
 
-  // Initializes incremental Min/Max + saturation-guarded Bloom tracking for
-  // spilled Grace Hash Join builds.
+  // Two-pass optimal multi-column composite build over potentially
+  // non-contiguous `key_col_indices` in `build_tuples`.
+  void BuildCompositeFromInMemoryBuild(
+      const RowLayout& build_layout, const TupleDataCollection& build_tuples,
+      std::span<const size_t> key_col_indices, uint64_t total_rows,
+      size_t distinct_key_estimate, const std::vector<bool>& null_safe_keys,
+      size_t num_join_keys, uint64_t work_mem_bytes);
+
+  // Initializes incremental Min/Max + exact + saturation-guarded Bloom tracking
+  // for spilled Grace Hash Join or parallel Radix builds.
   void BeginIncrementalSpilled(uint64_t work_mem_bytes);
 
-  // Feeds one non-NULL build key value + precomputed canonical hash into an
-  // incremental spilled runtime filter.
+  // Feeds one non-NULL single-column build key + precomputed canonical hash
+  // into an incremental runtime filter.
   void AddIncrementalKey(const Value& val, uint64_t canonical_hash);
 
+  // Feeds one non-NULL composite build tuple (canonical encoded key +
+  // canonical `RowLayout::HashVectorTuple`/`HashCompactRowCols` hash).
+  void AddIncrementalCompositeKey(std::string_view encoded_key,
+                                  uint64_t canonical_hash);
+
+  // Finalizes exact `IN`-list / dense integer bitset mode (and releases
+  // redundant Bloom when exact mode covers 100% of build keys with 0% FP).
+  void FinalizeExactOrBitset();
+
   // Merges a parallel worker-local runtime filter state into `*this`.
+  // When merging two exact-mode states overflows `kMaxExactRfKeys` and `bloom`
+  // was not yet initialized, synthesizes `BlockedBloomFilter` directly from the
+  // union of both sides' exact keys (preventing any Bloom hole!).
   void MergeFrom(const RuntimeFilterState& other);
 
   // Returns true iff this filter proves zero probe rows can possibly match
@@ -142,25 +187,38 @@ struct RuntimeFilterState {
     return published && (total_build_rows == 0 || !has_non_null_key);
   }
 
-  // Scalar membership test for `PhysicalIndexScan::EnsureBoundsEvaluated()`
-  // equality prefix pruning.
+  // Scalar membership test for single-column equality prefix pruning
+  // (dense bitset -> exact IN-list -> Min/Max -> Blocked Bloom).
   [[nodiscard]] bool MayContainValue(
       const Value& val, std::string* jsonb_scratch = nullptr) const;
 
-  // Vectorized chunk filter over column `col_idx`, writing surviving row
-  // indices into `out_sel` and returning surviving count.
+  // Vectorized single-column chunk filter over `col_idx`, writing surviving
+  // row indices into `out_sel` and returning surviving count.
   [[nodiscard]] size_t FilterChunk(const DataChunk& chunk, uint32_t col_idx,
                                    const SelectionVector* in_sel,
                                    size_t in_count, SelectionVector* out_sel,
                                    std::string* jsonb_scratch) const;
 
-  // `tracker` MUST be declared FIRST so `bloom` releases tracked bytes before
-  // `tracker` destructs.
+  // Vectorized multi-column composite chunk filter over `probe_col_indices`
+  // (aligned 1:1 with `composite_key_types`).
+  [[nodiscard]] size_t FilterChunkComposite(
+      const DataChunk& chunk, std::span<const uint32_t> probe_col_indices,
+      const SelectionVector* in_sel, size_t in_count, SelectionVector* out_sel,
+      std::string* scratch) const;
+
+  void ClearExactStorage() noexcept;
+  void ClearBitsetStorage() noexcept;
+
+  // `tracker` MUST be declared FIRST so `bloom` and exact/bitset storage
+  // release tracked bytes strictly before `tracker` destructs.
   MemoryTracker tracker;
 
   uint32_t filter_id = 0;
+  bool is_composite = false;
   LogicalType key_type;
   RowLayout single_key_layout;
+  std::vector<LogicalType> composite_key_types;
+  RowLayout composite_layout;
 
   uint64_t total_build_rows = 0;
   bool has_non_null_key = false;
@@ -168,6 +226,19 @@ struct RuntimeFilterState {
   bool min_max_disabled = false;
   Value min_val;
   Value max_val;
+
+  // Small-cardinality exact `IN`-list & dense integer bitset state.
+  bool exact_in_list_enabled = false;
+  bool exact_overflowed = false;
+  std::vector<Value> exact_values;
+  std::vector<int64_t> exact_int64_values;
+  std::vector<std::string> exact_composite_keys;
+  std::vector<uint64_t> exact_composite_hashes;
+  bool dense_bitset_enabled = false;
+  int64_t bitset_min_val = 0;
+  std::vector<uint64_t> bitset_words;
+  uint64_t tracked_exact_bytes = 0;
+  uint64_t tracked_bitset_bytes = 0;
 
   BlockedBloomFilter bloom;
   bool published = false;

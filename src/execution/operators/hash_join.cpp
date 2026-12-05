@@ -70,6 +70,103 @@ constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
   return SpillPartitionOfHash(hash, HashJoinState::kNumPartitions);
 }
 
+// Constructs a single-column or multi-column composite `RuntimeFilterState`
+// matching `spec` against `key_types`.
+std::shared_ptr<RuntimeFilterState> MakeRuntimeFilterState(
+    const RuntimeFilterBuildSpec& spec,
+    const std::vector<LogicalType>& key_types, MemoryManager* mem_mgr,
+    uint64_t work_mem_bytes) {
+  if (spec.IsComposite()) {
+    std::vector<LogicalType> c_types;
+    c_types.reserve(spec.build_key_indices.size());
+    for (size_t kcol : spec.build_key_indices) {
+      c_types.push_back(key_types[kcol]);
+    }
+    return std::make_shared<RuntimeFilterState>(
+        spec.filter_id, std::move(c_types), mem_mgr, work_mem_bytes);
+  }
+  return std::make_shared<RuntimeFilterState>(
+      spec.filter_id, key_types[spec.build_key_idx], mem_mgr, work_mem_bytes);
+}
+
+// Feeds one compact build row into an incremental single-column or composite
+// `RuntimeFilterState` (gathering potentially non-contiguous `build_key_indices`).
+template <typename ReadCompactFn>
+void FeedCompactRowToIncrementalRf(
+    RuntimeFilterState* rf, const RuntimeFilterBuildSpec& spec,
+    const RowLayout& build_layout, const uint8_t* ptr,
+    ReadCompactFn&& read_compact_key, std::string* jsonb_scratch,
+    std::string* composite_key_scratch) {
+  if (spec.IsComposite()) {
+    for (size_t kcol : spec.build_key_indices) {
+      if (RowLayout::IsNull(ptr, kcol)) {
+        return;
+      }
+    }
+    const uint64_t kh = build_layout.HashCompactRowCols(
+        ptr, spec.build_key_indices, /*seed=*/0, jsonb_scratch);
+    composite_key_scratch->clear();
+    if (!rf->exact_overflowed) {
+      for (size_t kcol : spec.build_key_indices) {
+        AppendCanonicalKey(read_compact_key(ptr, kcol), composite_key_scratch);
+      }
+    }
+    rf->AddIncrementalCompositeKey(*composite_key_scratch, kh);
+    return;
+  }
+
+  const size_t kcol = spec.build_key_idx;
+  if (!RowLayout::IsNull(ptr, kcol)) {
+    const uint64_t kh = build_layout.HashCompactRowRange(
+        ptr, kcol, 1, /*seed=*/0, jsonb_scratch);
+    rf->AddIncrementalKey(read_compact_key(ptr, kcol), kh);
+  }
+}
+
+// Feeds one vector-batch build row into an incremental single-column or
+// composite `RuntimeFilterState`.
+void FeedVectorRowToIncrementalRf(
+    RuntimeFilterState* rf, const RuntimeFilterBuildSpec& spec,
+    const std::vector<Vector>& key_vecs, size_t row, std::string* jsonb_scratch,
+    std::string* composite_key_scratch) {
+  if (spec.IsComposite()) {
+    const size_t n = spec.build_key_indices.size();
+    std::vector<Vector> gathered;
+    gathered.reserve(n);
+    for (size_t kcol : spec.build_key_indices) {
+      const Vector& kv = key_vecs[kcol];
+      if (kv.type().id == TypeId::SQL_NULL || kv.IsNull(row)) {
+        for (Vector& v : gathered) {
+          v.ReleaseSharedRef();
+        }
+        return;
+      }
+      gathered.emplace_back(kv.type());
+      gathered.back().Reference(kv);
+    }
+    const uint64_t kh = rf->composite_layout.HashVectorTuple(
+        gathered, row, /*seed=*/0, jsonb_scratch);
+    composite_key_scratch->clear();
+    if (!rf->exact_overflowed) {
+      EncodeVectorTupleKey(gathered, row, composite_key_scratch);
+    }
+    rf->AddIncrementalCompositeKey(*composite_key_scratch, kh);
+    for (Vector& v : gathered) {
+      v.ReleaseSharedRef();
+    }
+    return;
+  }
+
+  const size_t kcol = spec.build_key_idx;
+  const Vector& kv = key_vecs[kcol];
+  if (kv.type().id != TypeId::SQL_NULL && !kv.IsNull(row)) {
+    const std::span<const Vector> sp(&kv, 1);
+    const uint64_t kh = rf->single_key_layout.HashVectorTuple(
+        sp, row, /*seed=*/0, jsonb_scratch);
+    rf->AddIncrementalKey(kv.GetValue(row), kh);
+  }
+}
+
 // Registers every non-null key expression into `exec` and pre-allocates
 // reusable output `Vector` slots in `out_vecs`. If any key is null, leaves
 // `exec` incomplete so `EvaluateKeyExpressions` returns `INTERNAL_ERROR`.
@@ -2253,9 +2350,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
     state_->spilled_rf_states.reserve(state_->rf_builds.size());
     for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
-      auto rf = std::make_shared<RuntimeFilterState>(
-          spec.filter_id, state_->key_types[spec.build_key_idx],
-          exec_ctx_->memory_manager, rf_wm);
+      auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                       exec_ctx_->memory_manager, rf_wm);
       rf->BeginIncrementalSpilled(rf_wm);
       state_->spilled_rf_states.push_back(std::move(rf));
     }
@@ -2330,14 +2426,12 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
     }
 
     if (!state_->spilled_rf_states.empty()) {
+      std::string comp_key_scratch;
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
-        const size_t kcol = state_->rf_builds[idx].build_key_idx;
-        if (!RowLayout::IsNull(ptr, kcol)) {
-          const uint64_t kh = build_layout.HashCompactRowRange(
-              ptr, kcol, 1, /*seed=*/0, jsonb_scratch);
-          state_->spilled_rf_states[idx]->AddIncrementalKey(
-              read_compact_key(ptr, kcol), kh);
-        }
+        FeedCompactRowToIncrementalRf(
+            state_->spilled_rf_states[idx].get(), state_->rf_builds[idx],
+            build_layout, ptr, read_compact_key, jsonb_scratch,
+            &comp_key_scratch);
       }
     }
 
@@ -2468,17 +2562,11 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
       if (state_->spilled_rf_states.empty()) {
         return;
       }
+      std::string comp_key_scratch;
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
-        const size_t kcol = state_->rf_builds[idx].build_key_idx;
-        const Vector& kv = key_vecs_[kcol];
-        if (kv.type().id != TypeId::SQL_NULL && !kv.IsNull(row)) {
-          const std::span<const Vector> sp(&kv, 1);
-          const uint64_t kh =
-              state_->spilled_rf_states[idx]->single_key_layout.HashVectorTuple(
-                  sp, row, /*seed=*/0, &build_jsonb_scratch_);
-          state_->spilled_rf_states[idx]->AddIncrementalKey(kv.GetValue(row),
-                                                            kh);
-        }
+        FeedVectorRowToIncrementalRf(
+            state_->spilled_rf_states[idx].get(), state_->rf_builds[idx],
+            key_vecs_, row, &build_jsonb_scratch_, &comp_key_scratch);
       }
     };
 
@@ -2586,26 +2674,33 @@ Status HashJoinBuildSink::Finalize() {
             state_->spilled_rf_states[idx] != nullptr) {
           rf = state_->spilled_rf_states[idx];
         } else {
-          rf = std::make_shared<RuntimeFilterState>(
-              state_->rf_builds[idx].filter_id,
-              state_->key_types[state_->rf_builds[idx].build_key_idx],
+          rf = MakeRuntimeFilterState(
+              state_->rf_builds[idx], state_->key_types,
               exec_ctx_->memory_manager,
               state_->tracker.EffectiveWorkMemBytes());
         }
         rf->total_build_rows = state_->total_build_rows;
+        rf->FinalizeExactOrBitset();
         rf->published = true;
         exec_ctx_->runtime_filters->Publish(rf->filter_id, std::move(rf));
       }
     } else if (state_->build_tuples != nullptr) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-        auto rf = std::make_shared<RuntimeFilterState>(
-            spec.filter_id, state_->key_types[spec.build_key_idx],
-            exec_ctx_->memory_manager, rf_wm);
-        rf->BuildFromInMemoryBuild(
-            state_->build_layout, *state_->build_tuples, spec.build_key_idx,
-            state_->total_build_rows, state_->key_buckets.size(),
-            state_->null_safe_keys, state_->key_types.size(), rf_wm);
+        auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                         exec_ctx_->memory_manager, rf_wm);
+        if (spec.IsComposite()) {
+          rf->BuildCompositeFromInMemoryBuild(
+              state_->build_layout, *state_->build_tuples,
+              spec.build_key_indices, state_->total_build_rows,
+              state_->key_buckets.size(), state_->null_safe_keys,
+              state_->key_types.size(), rf_wm);
+        } else {
+          rf->BuildFromInMemoryBuild(
+              state_->build_layout, *state_->build_tuples, spec.build_key_idx,
+              state_->total_build_rows, state_->key_buckets.size(),
+              state_->null_safe_keys, state_->key_types.size(), rf_wm);
+        }
         exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(rf));
       }
     }
@@ -2755,9 +2850,8 @@ Status HashJoinState::CombineBuildStates(
       spilled_rf_states.reserve(rf_builds.size());
       const uint64_t rf_wm = tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : rf_builds) {
-        auto rf = std::make_shared<RuntimeFilterState>(
-            spec.filter_id, key_types[spec.build_key_idx],
-            exec_ctx->memory_manager, rf_wm);
+        auto rf = MakeRuntimeFilterState(spec, key_types,
+                                         exec_ctx->memory_manager, rf_wm);
         rf->BeginIncrementalSpilled(rf_wm);
         spilled_rf_states.push_back(std::move(rf));
       }
@@ -2782,14 +2876,11 @@ Status HashJoinState::CombineBuildStates(
           continue;
         }
         if (!spilled_rf_states.empty()) {
+          std::string comp_key_scratch;
           for (size_t idx = 0; idx < rf_builds.size(); ++idx) {
-            const size_t kcol = rf_builds[idx].build_key_idx;
-            if (!RowLayout::IsNull(ptr, kcol)) {
-              const uint64_t kh = build_layout.HashCompactRowRange(
-                  ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
-              spilled_rf_states[idx]->AddIncrementalKey(
-                  read_compact_key(ptr, kcol), kh);
-            }
+            FeedCompactRowToIncrementalRf(
+                spilled_rf_states[idx].get(), rf_builds[idx], build_layout, ptr,
+                read_compact_key, &jsonb_scratch, &comp_key_scratch);
           }
         }
         const uint64_t h = build_layout.HashCompactRowRange(
@@ -2898,14 +2989,11 @@ Status HashJoinState::CombineBuildStates(
           continue;
         }
         if (!spilled_rf_states.empty()) {
+          std::string comp_key_scratch;
           for (size_t idx = 0; idx < rf_builds.size(); ++idx) {
-            const size_t kcol = rf_builds[idx].build_key_idx;
-            if (!RowLayout::IsNull(ptr, kcol)) {
-              const uint64_t kh = build_layout.HashCompactRowRange(
-                  ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
-              spilled_rf_states[idx]->AddIncrementalKey(
-                  read_compact_key(ptr, kcol), kh);
-            }
+            FeedCompactRowToIncrementalRf(
+                spilled_rf_states[idx].get(), rf_builds[idx], build_layout, ptr,
+                read_compact_key, &jsonb_scratch, &comp_key_scratch);
           }
         }
         const uint64_t h = build_layout.HashCompactRowRange(
@@ -2997,14 +3085,12 @@ Status HashJoinState::CombineBuildStates(
             }
           } else {
             if (!spilled_rf_states.empty()) {
+              std::string comp_key_scratch;
               for (size_t idx = 0; idx < rf_builds.size(); ++idx) {
-                const size_t kcol = rf_builds[idx].build_key_idx;
-                if (!RowLayout::IsNull(src_ptr, kcol)) {
-                  const uint64_t kh = build_layout.HashCompactRowRange(
-                      src_ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
-                  spilled_rf_states[idx]->AddIncrementalKey(
-                      read_compact_key(src_ptr, kcol), kh);
-                }
+                FeedCompactRowToIncrementalRf(
+                    spilled_rf_states[idx].get(), rf_builds[idx], build_layout,
+                    src_ptr, read_compact_key, &jsonb_scratch,
+                    &comp_key_scratch);
               }
             }
             const uint64_t h = build_layout.HashCompactRowRange(
@@ -3303,9 +3389,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
             if (want_rf && src->spilled_rf_states.empty()) {
               src->spilled_rf_states.reserve(state_->rf_builds.size());
               for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-                auto rf = std::make_shared<RuntimeFilterState>(
-                    spec.filter_id, state_->key_types[spec.build_key_idx],
-                    exec_ctx_->memory_manager, wm);
+                auto rf = MakeRuntimeFilterState(
+                    spec, state_->key_types, exec_ctx_->memory_manager, wm);
                 rf->BeginIncrementalSpilled(wm);
                 src->spilled_rf_states.push_back(std::move(rf));
               }
@@ -3336,15 +3421,13 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
                   continue;
                 }
                 if (!src->spilled_rf_states.empty()) {
+                  std::string comp_key_scratch;
                   for (size_t rf_i = 0; rf_i < state_->rf_builds.size();
                        ++rf_i) {
-                    const size_t kcol = state_->rf_builds[rf_i].build_key_idx;
-                    if (!RowLayout::IsNull(ptr, kcol)) {
-                      const uint64_t kh = build_layout.HashCompactRowRange(
-                          ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
-                      src->spilled_rf_states[rf_i]->AddIncrementalKey(
-                          read_compact_key(ptr, kcol), kh);
-                    }
+                    FeedCompactRowToIncrementalRf(
+                        src->spilled_rf_states[rf_i].get(),
+                        state_->rf_builds[rf_i], build_layout, ptr,
+                        read_compact_key, &jsonb_scratch, &comp_key_scratch);
                   }
                 }
                 const uint64_t h = build_layout.HashCompactRowRange(
@@ -3418,9 +3501,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
     if (want_rf && state_->spilled_rf_states.empty()) {
       state_->spilled_rf_states.reserve(state_->rf_builds.size());
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-        auto rf = std::make_shared<RuntimeFilterState>(
-            spec.filter_id, state_->key_types[spec.build_key_idx],
-            exec_ctx_->memory_manager, wm);
+        auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                         exec_ctx_->memory_manager, wm);
         rf->BeginIncrementalSpilled(wm);
         state_->spilled_rf_states.push_back(std::move(rf));
       }
@@ -3567,9 +3649,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
           if (want_rf) {
             local_rfs.reserve(state_->rf_builds.size());
             for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-              auto rf = std::make_shared<RuntimeFilterState>(
-                  spec.filter_id, state_->key_types[spec.build_key_idx],
-                  exec_ctx_->memory_manager, wm);
+              auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                               exec_ctx_->memory_manager, wm);
               rf->BeginIncrementalSpilled(wm);
               local_rfs.push_back(std::move(rf));
             }
@@ -3613,14 +3694,12 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
               }
 
               if (!local_rfs.empty()) {
+                std::string comp_key_scratch;
                 for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
-                  const size_t kcol = state_->rf_builds[rf_i].build_key_idx;
-                  if (!RowLayout::IsNull(dst_ptr, kcol)) {
-                    const uint64_t kh = build_layout.HashCompactRowRange(
-                        dst_ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
-                    local_rfs[rf_i]->AddIncrementalKey(
-                        read_compact_key(dst_ptr, kcol), kh);
-                  }
+                  FeedCompactRowToIncrementalRf(
+                      local_rfs[rf_i].get(), state_->rf_builds[rf_i],
+                      build_layout, dst_ptr, read_compact_key, &jsonb_scratch,
+                      &comp_key_scratch);
                 }
               }
             }
@@ -3690,9 +3769,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   if (want_rf) {
     for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
       const RuntimeFilterBuildSpec& spec = state_->rf_builds[rf_i];
-      auto merged_rf = std::make_shared<RuntimeFilterState>(
-          spec.filter_id, state_->key_types[spec.build_key_idx],
-          exec_ctx_->memory_manager, wm);
+      auto merged_rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                              exec_ctx_->memory_manager, wm);
       merged_rf->BeginIncrementalSpilled(wm);
       for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
         if (rf_i < part_rfs[p].size() && part_rfs[p][rf_i] != nullptr) {
@@ -3700,6 +3778,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
         }
       }
       merged_rf->total_build_rows = state_->total_build_rows;
+      merged_rf->FinalizeExactOrBitset();
       merged_rf->published = true;
       exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(merged_rf));
     }

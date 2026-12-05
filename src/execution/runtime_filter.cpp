@@ -340,15 +340,148 @@ void BlockedBloomFilter::MergeFrom(const BlockedBloomFilter& other) noexcept {
 // RuntimeFilterState
 // =============================================================================
 
+namespace {
+
+// Extracts an unboxed 64-bit integer representation for fast exact binary
+// search and dense bitset membership on integer/temporal scalar types.
+bool TryExtractInt64Value(const Value& val, int64_t* out) noexcept {
+  switch (val.Type().id) {
+    case TypeId::INT4:
+      *out = static_cast<int64_t>(val.GetInt4());
+      return true;
+    case TypeId::INT8:
+      *out = val.GetInt8();
+      return true;
+    case TypeId::DATE:
+      *out = static_cast<int64_t>(val.GetDate());
+      return true;
+    case TypeId::TIMESTAMP:
+      *out = val.GetTimestamp();
+      return true;
+    case TypeId::TIMESTAMPTZ:
+      *out = val.GetTimestampTz();
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool TryExtractInt64FromVector(const Vector& vec, size_t row,
+                               int64_t* out) noexcept {
+  switch (vec.type().id) {
+    case TypeId::INT4:
+      *out = static_cast<int64_t>(vec.GetInt4(row));
+      return true;
+    case TypeId::INT8:
+      *out = vec.GetInt8(row);
+      return true;
+    case TypeId::DATE:
+      *out = static_cast<int64_t>(vec.GetDate(row));
+      return true;
+    case TypeId::TIMESTAMP:
+      *out = vec.GetTimestamp(row);
+      return true;
+    case TypeId::TIMESTAMPTZ:
+      *out = vec.GetTimestampTz(row);
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool TypeSupportsDenseBitset(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::DATE;
+}
+
+uint64_t EstimateExactValueBytes(const Value& val) noexcept {
+  uint64_t bytes = sizeof(Value) + sizeof(int64_t);
+  if (val.Type().id == TypeId::TEXT) {
+    bytes += val.GetText().size();
+  } else if (val.Type().id == TypeId::BYTEA) {
+    bytes += val.GetBytea().size();
+  }
+  return bytes;
+}
+
+uint64_t HashSingleValueCanonical(const RowLayout& single_layout,
+                                  const LogicalType& type, const Value& val,
+                                  std::string* jsonb_scratch) {
+  Vector v(type, 1);
+  v.SetValue(0, val);
+  const std::span<const Vector> sp(&v, 1u);
+  return single_layout.HashVectorTuple(sp, 0, /*seed=*/0, jsonb_scratch);
+}
+
+bool BitsetContains(int64_t v, int64_t min_val,
+                    const std::vector<uint64_t>& words) noexcept {
+  if (v < min_val) {
+    return false;
+  }
+  const Int128 diff = static_cast<Int128>(v) - static_cast<Int128>(min_val);
+  const Int128 max_bits = static_cast<Int128>(words.size()) * 64;
+  if (diff < 0 || diff >= max_bits) {
+    return false;
+  }
+  const uint64_t bit = static_cast<uint64_t>(diff);
+  return ((words[static_cast<size_t>(bit >> 6)] >> (bit & 63u)) & 1ULL) != 0;
+}
+
+}  // namespace
+
 RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
                                        MemoryManager* mem_mgr,
                                        uint64_t work_mem_bytes)
     : tracker(mem_mgr, work_mem_bytes),
       filter_id(id),
+      is_composite(false),
       key_type(type),
       single_key_layout(std::vector<LogicalType>{type}) {
   if (!SupportsMinMax(type)) {
     min_max_disabled = true;
+  }
+  if (!SupportsExactInList(type)) {
+    exact_overflowed = true;
+  }
+}
+
+RuntimeFilterState::RuntimeFilterState(uint32_t id,
+                                       std::vector<LogicalType> key_types,
+                                       MemoryManager* mem_mgr,
+                                       uint64_t work_mem_bytes)
+    : tracker(mem_mgr, work_mem_bytes),
+      filter_id(id),
+      is_composite(true),
+      key_type(key_types.empty() ? LogicalType{TypeId::INVALID} : key_types[0]),
+      single_key_layout(std::vector<LogicalType>{key_type}),
+      composite_key_types(std::move(key_types)),
+      composite_layout(composite_key_types),
+      min_max_disabled(true) {}
+
+RuntimeFilterState::~RuntimeFilterState() noexcept {
+  ClearBitsetStorage();
+  ClearExactStorage();
+  bloom.Reset();
+}
+
+void RuntimeFilterState::ClearExactStorage() noexcept {
+  exact_in_list_enabled = false;
+  std::vector<Value>().swap(exact_values);
+  std::vector<int64_t>().swap(exact_int64_values);
+  std::vector<std::string>().swap(exact_composite_keys);
+  std::vector<uint64_t>().swap(exact_composite_hashes);
+  if (tracked_exact_bytes > 0) {
+    tracker.Release(tracked_exact_bytes);
+    tracked_exact_bytes = 0;
+  }
+}
+
+void RuntimeFilterState::ClearBitsetStorage() noexcept {
+  dense_bitset_enabled = false;
+  bitset_min_val = 0;
+  std::vector<uint64_t>().swap(bitset_words);
+  if (tracked_bitset_bytes > 0) {
+    tracker.Release(tracked_bitset_bytes);
+    tracked_bitset_bytes = 0;
   }
 }
 
@@ -377,35 +510,125 @@ bool RuntimeFilterState::SupportsMinMax(LogicalType type) noexcept {
   return false;
 }
 
+bool RuntimeFilterState::SupportsExactInList(LogicalType type) noexcept {
+  return SupportsMinMax(type);
+}
+
 void RuntimeFilterState::RecordNonNullValue(const Value& val) {
   if (val.IsNull()) {
     return;
   }
   has_non_null_key = true;
 
-  if (min_max_disabled) {
-    return;
-  }
-
-  // Disable Min/Max on `FLOAT8 NaN` while keeping canonical Bloom active.
+  // Disable Min/Max and exact IN-list on `FLOAT8 NaN` while keeping canonical
+  // Bloom active.
   if (key_type.id == TypeId::FLOAT8 && std::isnan(val.GetFloat8())) {
     min_max_disabled = true;
     min_max_valid = false;
+    exact_overflowed = true;
+    ClearBitsetStorage();
+    ClearExactStorage();
     return;
   }
 
-  if (!min_max_valid) {
-    min_val = val;
-    max_val = val;
-    min_max_valid = true;
+  if (!min_max_disabled) {
+    if (!min_max_valid) {
+      min_val = val;
+      max_val = val;
+      min_max_valid = true;
+    } else {
+      if (CompareNonNullPgValues(val, min_val) < 0) {
+        min_val = val;
+      }
+      if (CompareNonNullPgValues(val, max_val) > 0) {
+        max_val = val;
+      }
+    }
+  }
+
+  if (!is_composite && !exact_overflowed) {
+    auto it = std::lower_bound(
+        exact_values.begin(), exact_values.end(), val,
+        [](const Value& a, const Value& b) {
+          return CompareNonNullPgValues(a, b) < 0;
+        });
+    if (it != exact_values.end() && CompareNonNullPgValues(*it, val) == 0) {
+      return;
+    }
+    if (exact_values.size() >= kMaxExactRfKeys) {
+      exact_overflowed = true;
+      ClearBitsetStorage();
+      ClearExactStorage();
+      return;
+    }
+    const uint64_t add_bytes = EstimateExactValueBytes(val);
+    if (!tracker.TryReserve(add_bytes)) {
+      exact_overflowed = true;
+      ClearBitsetStorage();
+      ClearExactStorage();
+      return;
+    }
+    tracked_exact_bytes += add_bytes;
+    exact_values.insert(it, val);
+  }
+}
+
+void RuntimeFilterState::FinalizeExactOrBitset() {
+  ClearBitsetStorage();
+  exact_in_list_enabled = false;
+  exact_int64_values.clear();
+
+  if (exact_overflowed || !has_non_null_key) {
     return;
   }
 
-  if (CompareNonNullPgValues(val, min_val) < 0) {
-    min_val = val;
+  if (is_composite) {
+    if (!exact_composite_keys.empty() &&
+        exact_composite_keys.size() <= kMaxExactRfKeys) {
+      exact_in_list_enabled = true;
+      bloom.Reset();
+    }
+    return;
   }
-  if (CompareNonNullPgValues(val, max_val) > 0) {
-    max_val = val;
+
+  if (exact_values.empty() || exact_values.size() > kMaxExactRfKeys) {
+    return;
+  }
+
+  exact_in_list_enabled = true;
+  // Release redundant Bloom memory since exact IN-list / bitset provides 0% FP.
+  bloom.Reset();
+
+  int64_t probe_i64 = 0;
+  if (TryExtractInt64Value(exact_values.front(), &probe_i64)) {
+    exact_int64_values.reserve(exact_values.size());
+    for (const Value& v : exact_values) {
+      int64_t iv = 0;
+      (void)TryExtractInt64Value(v, &iv);
+      exact_int64_values.push_back(iv);
+    }
+
+    if (TypeSupportsDenseBitset(key_type.id)) {
+      const int64_t lo = exact_int64_values.front();
+      const int64_t hi = exact_int64_values.back();
+      const Int128 span = static_cast<Int128>(hi) - static_cast<Int128>(lo);
+      if (span >= 0 && span <= static_cast<Int128>(kMaxDenseBitsetSpan)) {
+        const size_t n_words = static_cast<size_t>((span / 64) + 1);
+        const uint64_t bit_bytes = n_words * sizeof(uint64_t);
+        if (tracker.TryReserve(bit_bytes)) {
+          tracked_bitset_bytes = bit_bytes;
+          bitset_words.assign(n_words, 0ULL);
+          bitset_min_val = lo;
+          for (int64_t iv : exact_int64_values) {
+            const uint64_t bit = static_cast<uint64_t>(
+                static_cast<Int128>(iv) - static_cast<Int128>(lo));
+            bitset_words[static_cast<size_t>(bit >> 6)] |=
+                (uint64_t{1} << (bit & 63u));
+          }
+          dense_bitset_enabled = true;
+        }
+      }
+    }
   }
 }
 
@@ -417,6 +640,9 @@ void RuntimeFilterState::BuildFromInMemoryBuild(
   total_build_rows = total_rows;
   has_non_null_key = false;
   min_max_valid = false;
+  exact_overflowed = !SupportsExactInList(key_type);
+  ClearBitsetStorage();
+  ClearExactStorage();
   bloom.Reset();
 
   const uint64_t row_count = build_tuples.RowCount();
@@ -425,15 +651,21 @@ void RuntimeFilterState::BuildFromInMemoryBuild(
     return;
   }
 
-  // Cap in-memory Bloom size at `min(2 MiB, max(64 KiB, work_mem / 4))`.
+  // Defer Bloom allocation until exact IN-list overflows `kMaxExactRfKeys` (so
+  // small builds allocate zero Bloom cache lines; if exact overflows mid-scan,
+  // re-scan or initialize lazily on overflow).
   const size_t max_bloom_bytes = std::min<size_t>(
       2ULL * 1024ULL * 1024ULL,
       std::max<size_t>(64ULL * 1024ULL,
                        static_cast<size_t>(work_mem_bytes / 4ULL)));
   const size_t est =
-      std::max<size_t>(1, distinct_key_estimate > 0 ? distinct_key_estimate
-                                                    : static_cast<size_t>(row_count));
-  bloom.Init(est, &tracker, max_bloom_bytes);
+      std::max<size_t>(1, distinct_key_estimate > 0
+                              ? distinct_key_estimate
+                              : static_cast<size_t>(row_count));
+
+  if (exact_overflowed || est > kMaxExactRfKeys) {
+    bloom.Init(est, &tracker, max_bloom_bytes);
+  }
 
   std::string jsonb_scratch;
   for (uint64_t row_id = 0; row_id < row_count; ++row_id) {
@@ -447,9 +679,31 @@ void RuntimeFilterState::BuildFromInMemoryBuild(
     }
 
     has_non_null_key = true;
-    if (!min_max_disabled) {
+    const bool was_exact_active = !exact_overflowed;
+    if (!min_max_disabled || was_exact_active) {
       RecordNonNullValue(ReadCompactValue(build_layout, ptr, key_col_idx));
     }
+
+    // If exact mode just overflowed mid-build while Bloom was deferred,
+    // initialize Bloom now and backfill rows [0 .. row_id] cleanly.
+    if (was_exact_active && exact_overflowed && !bloom.enabled()) {
+      bloom.Init(est, &tracker, max_bloom_bytes);
+      if (bloom.enabled()) {
+        for (uint64_t prev = 0; prev <= row_id; ++prev) {
+          const uint8_t* pptr = build_tuples.RowPtr(prev);
+          if (CompactRowHasDisqualifiedNullKey(build_layout, pptr,
+                                               num_join_keys, null_safe_keys) ||
+              RowLayout::IsNull(pptr, key_col_idx)) {
+            continue;
+          }
+          const uint64_t ph = build_layout.HashCompactRowRange(
+              pptr, key_col_idx, 1, /*seed=*/0, &jsonb_scratch);
+          bloom.InsertHash(ph);
+        }
+      }
+      continue;
+    }
+
     if (bloom.enabled()) {
       const uint64_t h = build_layout.HashCompactRowRange(
           ptr, key_col_idx, 1, /*seed=*/0, &jsonb_scratch);
@@ -459,6 +713,117 @@ void RuntimeFilterState::BuildFromInMemoryBuild(
 
   if (!has_non_null_key) {
     bloom.Reset();
+    ClearBitsetStorage();
+    ClearExactStorage();
+  } else if (!exact_overflowed) {
+    FinalizeExactOrBitset();
+  } else {
+    bloom.CheckSaturation();
+  }
+
+  published = true;
+}
+
+void RuntimeFilterState::BuildCompositeFromInMemoryBuild(
+    const RowLayout& build_layout, const TupleDataCollection& build_tuples,
+    std::span<const size_t> key_col_indices, uint64_t total_rows,
+    size_t distinct_key_estimate, const std::vector<bool>& null_safe_keys,
+    size_t num_join_keys, uint64_t work_mem_bytes) {
+  total_build_rows = total_rows;
+  has_non_null_key = false;
+  exact_overflowed = false;
+  ClearBitsetStorage();
+  ClearExactStorage();
+  bloom.Reset();
+
+  const uint64_t row_count = build_tuples.RowCount();
+  if (total_build_rows == 0 || row_count == 0 || key_col_indices.size() < 2) {
+    published = true;
+    return;
+  }
+
+  const size_t max_bloom_bytes = std::min<size_t>(
+      2ULL * 1024ULL * 1024ULL,
+      std::max<size_t>(64ULL * 1024ULL,
+                       static_cast<size_t>(work_mem_bytes / 4ULL)));
+  const size_t est =
+      std::max<size_t>(1, distinct_key_estimate > 0
+                              ? distinct_key_estimate
+                              : static_cast<size_t>(row_count));
+
+  if (est > kMaxExactRfKeys) {
+    bloom.Init(est, &tracker, max_bloom_bytes);
+  }
+
+  std::string jsonb_scratch;
+  std::string enc_key;
+  for (uint64_t row_id = 0; row_id < row_count; ++row_id) {
+    const uint8_t* ptr = build_tuples.RowPtr(row_id);
+    if (CompactRowHasDisqualifiedNullKey(build_layout, ptr, num_join_keys,
+                                         null_safe_keys)) {
+      continue;
+    }
+
+    bool any_null = false;
+    for (size_t kcol : key_col_indices) {
+      if (RowLayout::IsNull(ptr, kcol)) {
+        any_null = true;
+        break;
+      }
+    }
+    if (any_null) {
+      continue;
+    }
+
+    has_non_null_key = true;
+    const uint64_t h = build_layout.HashCompactRowCols(
+        ptr, key_col_indices, /*seed=*/0, &jsonb_scratch);
+
+    if (!exact_overflowed) {
+      enc_key.clear();
+      for (size_t kcol : key_col_indices) {
+        AppendCanonicalKey(ReadCompactValue(build_layout, ptr, kcol), &enc_key);
+      }
+
+      const bool was_bloom_off = !bloom.enabled();
+      AddIncrementalCompositeKey(enc_key, h);
+
+      if (exact_overflowed && was_bloom_off && !bloom.enabled()) {
+        bloom.Init(est, &tracker, max_bloom_bytes);
+        if (bloom.enabled()) {
+          for (uint64_t prev = 0; prev <= row_id; ++prev) {
+            const uint8_t* pptr = build_tuples.RowPtr(prev);
+            if (CompactRowHasDisqualifiedNullKey(
+                    build_layout, pptr, num_join_keys, null_safe_keys)) {
+              continue;
+            }
+            bool pnull = false;
+            for (size_t kcol : key_col_indices) {
+              if (RowLayout::IsNull(pptr, kcol)) {
+                pnull = true;
+                break;
+              }
+            }
+            if (pnull) {
+              continue;
+            }
+            const uint64_t ph = build_layout.HashCompactRowCols(
+                pptr, key_col_indices, /*seed=*/0, &jsonb_scratch);
+            bloom.InsertHash(ph);
+          }
+        }
+        continue;
+      }
+    } else if (bloom.enabled()) {
+      bloom.InsertHash(h);
+    }
+  }
+
+  if (!has_non_null_key) {
+    bloom.Reset();
+    ClearExactStorage();
+  } else if (!exact_overflowed) {
+    FinalizeExactOrBitset();
   } else {
     bloom.CheckSaturation();
   }
@@ -485,6 +850,42 @@ void RuntimeFilterState::AddIncrementalKey(const Value& val,
   }
 }
 
+void RuntimeFilterState::AddIncrementalCompositeKey(
+    std::string_view encoded_key, uint64_t canonical_hash) {
+  has_non_null_key = true;
+
+  if (!exact_overflowed) {
+    auto it = std::lower_bound(exact_composite_keys.begin(),
+                               exact_composite_keys.end(), encoded_key);
+    if (it == exact_composite_keys.end() || *it != encoded_key) {
+      if (exact_composite_keys.size() >= kMaxExactRfKeys) {
+        exact_overflowed = true;
+        ClearExactStorage();
+      } else {
+        const uint64_t add_bytes =
+            sizeof(std::string) + encoded_key.size() + sizeof(uint64_t);
+        if (!tracker.TryReserve(add_bytes)) {
+          exact_overflowed = true;
+          ClearExactStorage();
+        } else {
+          tracked_exact_bytes += add_bytes;
+          const auto pos =
+              static_cast<size_t>(it - exact_composite_keys.begin());
+          exact_composite_keys.insert(it, std::string(encoded_key));
+          exact_composite_hashes.insert(
+              exact_composite_hashes.begin() + static_cast<ptrdiff_t>(pos),
+              canonical_hash);
+        }
+      }
+    }
+  }
+
+  if (bloom.enabled()) {
+    bloom.InsertHash(canonical_hash);
+    bloom.CheckSaturation();
+  }
+}
+
 void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
   total_build_rows += other.total_build_rows;
   if (!other.has_non_null_key) {
@@ -494,31 +895,207 @@ void RuntimeFilterState::MergeFrom(const RuntimeFilterState& other) {
   const bool self_had_keys = has_non_null_key;
   has_non_null_key = true;
 
-  if (other.min_max_disabled) {
-    min_max_disabled = true;
-    min_max_valid = false;
-  } else if (!min_max_disabled && other.min_max_valid) {
-    if (!min_max_valid) {
-      min_val = other.min_val;
-      max_val = other.max_val;
-      min_max_valid = true;
-    } else {
-      if (CompareNonNullPgValues(other.min_val, min_val) < 0) {
+  // 1. Merge Min/Max bounds (single-column only).
+  if (!is_composite) {
+    if (other.min_max_disabled) {
+      min_max_disabled = true;
+      min_max_valid = false;
+    } else if (!min_max_disabled && other.min_max_valid) {
+      if (!min_max_valid) {
         min_val = other.min_val;
-      }
-      if (CompareNonNullPgValues(other.max_val, max_val) > 0) {
         max_val = other.max_val;
+        min_max_valid = true;
+      } else {
+        if (CompareNonNullPgValues(other.min_val, min_val) < 0) {
+          min_val = other.min_val;
+        }
+        if (CompareNonNullPgValues(other.max_val, max_val) > 0) {
+          max_val = other.max_val;
+        }
       }
     }
   }
 
-  if (!self_had_keys && !bloom.enabled() && other.bloom.enabled()) {
-    // Self had no keys yet (empty worker): adopt `other`'s Bloom shape and OR.
-    bloom.Init(other.bloom.num_blocks() * kBitsPerBlock / kBitsPerKey, &tracker,
-               other.bloom.num_blocks() * sizeof(BlockedBloomFilter::Block));
+  // 2. Merge exact IN-list / composite exact sets. Whenever exact mode
+  //    overflows `kMaxExactRfKeys` (or one side already overflowed) while
+  //    `bloom` was not initialized yet, synthesize `BlockedBloomFilter`
+  //    directly from the union of both sides' exact keys so Bloom filtering is
+  //    NEVER lost on parallel merge overflow!
+  std::string jsonb_scratch;
+  auto synthesize_single_bloom_from_exact = [&](size_t target_blocks,
+                                                const std::vector<Value>& a_vals,
+                                                const std::vector<Value>& b_vals) {
+    const size_t max_bytes =
+        target_blocks > 0
+            ? target_blocks * sizeof(BlockedBloomFilter::Block)
+            : 64ULL * 1024ULL;
+    const size_t expected =
+        target_blocks > 0
+            ? target_blocks * kBitsPerBlock / kBitsPerKey
+            : std::max<size_t>(kMaxExactRfKeys * 2,
+                               a_vals.size() + b_vals.size());
+    bloom.Init(expected, &tracker, max_bytes);
+    if (bloom.enabled()) {
+      for (const Value& v : a_vals) {
+        bloom.InsertHash(
+            HashSingleValueCanonical(single_key_layout, key_type, v,
+                                     &jsonb_scratch));
+      }
+      for (const Value& v : b_vals) {
+        bloom.InsertHash(
+            HashSingleValueCanonical(single_key_layout, key_type, v,
+                                     &jsonb_scratch));
+      }
+    }
+  };
+
+  auto synthesize_composite_bloom_from_exact =
+      [&](size_t target_blocks, const std::vector<uint64_t>& a_hashes,
+          const std::vector<uint64_t>& b_hashes) {
+        const size_t max_bytes =
+            target_blocks > 0
+                ? target_blocks * sizeof(BlockedBloomFilter::Block)
+                : 64ULL * 1024ULL;
+        const size_t expected =
+            target_blocks > 0
+                ? target_blocks * kBitsPerBlock / kBitsPerKey
+                : std::max<size_t>(kMaxExactRfKeys * 2,
+                                   a_hashes.size() + b_hashes.size());
+        bloom.Init(expected, &tracker, max_bytes);
+        if (bloom.enabled()) {
+          for (uint64_t h : a_hashes) {
+            bloom.InsertHash(h);
+          }
+          for (uint64_t h : b_hashes) {
+            bloom.InsertHash(h);
+          }
+        }
+      };
+
+  if (!is_composite) {
+    if (!exact_overflowed && !other.exact_overflowed) {
+      // Save existing exact keys in case union overflows `kMaxExactRfKeys`.
+      std::vector<Value> saved_self = exact_values;
+      for (const Value& v : other.exact_values) {
+        RecordNonNullValue(v);
+        if (exact_overflowed) {
+          break;
+        }
+      }
+      if (!exact_overflowed) {
+        FinalizeExactOrBitset();
+        return;
+      }
+      // Exact union overflowed! Synthesize or merge Bloom cleanly.
+      if (!bloom.enabled()) {
+        if (other.bloom.enabled()) {
+          synthesize_single_bloom_from_exact(other.bloom.num_blocks(),
+                                             saved_self, {});
+          bloom.MergeFrom(other.bloom);
+        } else {
+          synthesize_single_bloom_from_exact(0, saved_self, other.exact_values);
+        }
+      } else if (other.bloom.enabled()) {
+        bloom.MergeFrom(other.bloom);
+      } else {
+        for (const Value& v : other.exact_values) {
+          bloom.InsertHash(HashSingleValueCanonical(
+              single_key_layout, key_type, v, &jsonb_scratch));
+        }
+        bloom.CheckSaturation();
+      }
+      return;
+    }
+
+    // At least one side already overflowed exact mode.
+    std::vector<Value> saved_self = exact_values;
+    exact_overflowed = true;
+    ClearBitsetStorage();
+    ClearExactStorage();
+
+    if (!bloom.enabled()) {
+      if (!self_had_keys && other.bloom.enabled()) {
+        bloom.Init(other.bloom.num_blocks() * kBitsPerBlock / kBitsPerKey,
+                   &tracker,
+                   other.bloom.num_blocks() * sizeof(BlockedBloomFilter::Block));
+        bloom.MergeFrom(other.bloom);
+      } else if (!saved_self.empty() && other.bloom.enabled()) {
+        synthesize_single_bloom_from_exact(other.bloom.num_blocks(), saved_self,
+                                           {});
+        bloom.MergeFrom(other.bloom);
+      } else if (!saved_self.empty() && !other.exact_values.empty()) {
+        synthesize_single_bloom_from_exact(0, saved_self, other.exact_values);
+      }
+    } else if (other.bloom.enabled()) {
+      bloom.MergeFrom(other.bloom);
+    } else if (!other.exact_values.empty()) {
+      for (const Value& v : other.exact_values) {
+        bloom.InsertHash(HashSingleValueCanonical(single_key_layout, key_type,
+                                                  v, &jsonb_scratch));
+      }
+      bloom.CheckSaturation();
+    }
+    return;
+  }
+
+  // Composite RF merge path.
+  if (!exact_overflowed && !other.exact_overflowed) {
+    std::vector<uint64_t> saved_hashes = exact_composite_hashes;
+    for (size_t i = 0; i < other.exact_composite_keys.size(); ++i) {
+      AddIncrementalCompositeKey(other.exact_composite_keys[i],
+                                 other.exact_composite_hashes[i]);
+      if (exact_overflowed) {
+        break;
+      }
+    }
+    if (!exact_overflowed) {
+      FinalizeExactOrBitset();
+      return;
+    }
+    if (!bloom.enabled()) {
+      if (other.bloom.enabled()) {
+        synthesize_composite_bloom_from_exact(other.bloom.num_blocks(),
+                                              saved_hashes, {});
+        bloom.MergeFrom(other.bloom);
+      } else {
+        synthesize_composite_bloom_from_exact(0, saved_hashes,
+                                              other.exact_composite_hashes);
+      }
+    } else if (other.bloom.enabled()) {
+      bloom.MergeFrom(other.bloom);
+    } else {
+      for (uint64_t h : other.exact_composite_hashes) {
+        bloom.InsertHash(h);
+      }
+      bloom.CheckSaturation();
+    }
+    return;
+  }
+
+  std::vector<uint64_t> saved_hashes = exact_composite_hashes;
+  exact_overflowed = true;
+  ClearExactStorage();
+  if (!bloom.enabled()) {
+    if (!self_had_keys && other.bloom.enabled()) {
+      bloom.Init(other.bloom.num_blocks() * kBitsPerBlock / kBitsPerKey,
+                 &tracker,
+                 other.bloom.num_blocks() * sizeof(BlockedBloomFilter::Block));
+      bloom.MergeFrom(other.bloom);
+    } else if (!saved_hashes.empty() && other.bloom.enabled()) {
+      synthesize_composite_bloom_from_exact(other.bloom.num_blocks(),
+                                            saved_hashes, {});
+      bloom.MergeFrom(other.bloom);
+    } else if (!saved_hashes.empty() && !other.exact_composite_hashes.empty()) {
+      synthesize_composite_bloom_from_exact(0, saved_hashes,
+                                            other.exact_composite_hashes);
+    }
+  } else if (other.bloom.enabled()) {
     bloom.MergeFrom(other.bloom);
-  } else {
-    bloom.MergeFrom(other.bloom);
+  } else if (!other.exact_composite_hashes.empty()) {
+    for (uint64_t h : other.exact_composite_hashes) {
+      bloom.InsertHash(h);
+    }
+    bloom.CheckSaturation();
   }
 }
 
@@ -530,6 +1107,32 @@ bool RuntimeFilterState::MayContainValue(const Value& val,
   if (IsAlwaysFalse() || val.IsNull()) {
     return false;
   }
+
+  // Fast path 1: O(1) branchless dense integer bitset (0% false positives).
+  if (dense_bitset_enabled) {
+    int64_t iv = 0;
+    if (TryExtractInt64Value(val, &iv)) {
+      return BitsetContains(iv, bitset_min_val, bitset_words);
+    }
+  }
+
+  // Fast path 2: exact sorted `IN`-list binary search (0% false positives).
+  if (exact_in_list_enabled) {
+    if (!exact_int64_values.empty()) {
+      int64_t iv = 0;
+      if (TryExtractInt64Value(val, &iv)) {
+        return std::binary_search(exact_int64_values.begin(),
+                                  exact_int64_values.end(), iv);
+      }
+    }
+    auto it = std::lower_bound(
+        exact_values.begin(), exact_values.end(), val,
+        [](const Value& a, const Value& b) {
+          return CompareNonNullPgValues(a, b) < 0;
+        });
+    return it != exact_values.end() && CompareNonNullPgValues(*it, val) == 0;
+  }
+
   if (min_max_valid) {
     if (CompareNonNullPgValues(val, min_val) < 0 ||
         CompareNonNullPgValues(val, max_val) > 0) {
@@ -537,11 +1140,8 @@ bool RuntimeFilterState::MayContainValue(const Value& val,
     }
   }
   if (bloom.enabled()) {
-    Vector single_vec(key_type, 1);
-    single_vec.SetValue(0, val);
-    const std::span<const Vector> span_vec(&single_vec, 1);
-    const uint64_t h = single_key_layout.HashVectorTuple(
-        span_vec, 0, /*seed=*/0, jsonb_scratch);
+    const uint64_t h = HashSingleValueCanonical(single_key_layout, key_type,
+                                                val, jsonb_scratch);
     return bloom.MayContainHash(h);
   }
   return true;
@@ -575,11 +1175,67 @@ size_t RuntimeFilterState::FilterChunk(const DataChunk& chunk, uint32_t col_idx,
     return 0;
   }
 
+  out_sel->reserve(in_count);
+
+  // Fast path 1: O(1) dense integer bitset (zero hashing, 0% FP).
+  if (dense_bitset_enabled) {
+    for (size_t i = 0; i < in_count; ++i) {
+      const uint32_t row =
+          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+      if (vec.IsNull(row)) {
+        continue;
+      }
+      int64_t iv = 0;
+      if (TryExtractInt64FromVector(vec, row, &iv) &&
+          BitsetContains(iv, bitset_min_val, bitset_words)) {
+        out_sel->indices.push_back(row);
+      }
+    }
+    return out_sel->size();
+  }
+
+  // Fast path 2: exact sorted `IN`-list binary search (0% FP).
+  if (exact_in_list_enabled) {
+    if (!exact_int64_values.empty()) {
+      for (size_t i = 0; i < in_count; ++i) {
+        const uint32_t row =
+            (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+        if (vec.IsNull(row)) {
+          continue;
+        }
+        int64_t iv = 0;
+        if (TryExtractInt64FromVector(vec, row, &iv) &&
+            std::binary_search(exact_int64_values.begin(),
+                               exact_int64_values.end(), iv)) {
+          out_sel->indices.push_back(row);
+        }
+      }
+      return out_sel->size();
+    }
+
+    for (size_t i = 0; i < in_count; ++i) {
+      const uint32_t row =
+          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+      if (vec.IsNull(row)) {
+        continue;
+      }
+      const Value val = vec.GetValue(row);
+      auto it = std::lower_bound(
+          exact_values.begin(), exact_values.end(), val,
+          [](const Value& a, const Value& b) {
+            return CompareNonNullPgValues(a, b) < 0;
+          });
+      if (it != exact_values.end() && CompareNonNullPgValues(*it, val) == 0) {
+        out_sel->indices.push_back(row);
+      }
+    }
+    return out_sel->size();
+  }
+
   const bool check_minmax = min_max_valid;
   const bool check_bloom = bloom.enabled();
   const std::span<const Vector> span_vec(&vec, 1);
 
-  out_sel->reserve(in_count);
   for (size_t i = 0; i < in_count; ++i) {
     const uint32_t row =
         (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
@@ -598,6 +1254,101 @@ size_t RuntimeFilterState::FilterChunk(const DataChunk& chunk, uint32_t col_idx,
     }
     out_sel->indices.push_back(row);
   }
+  return out_sel->size();
+}
+
+size_t RuntimeFilterState::FilterChunkComposite(
+    const DataChunk& chunk, std::span<const uint32_t> probe_col_indices,
+    const SelectionVector* in_sel, size_t in_count, SelectionVector* out_sel,
+    std::string* scratch) const {
+  out_sel->clear();
+  if (in_count == 0) {
+    return 0;
+  }
+
+  if (!published || probe_col_indices.size() != composite_key_types.size()) {
+    out_sel->reserve(in_count);
+    for (size_t i = 0; i < in_count; ++i) {
+      out_sel->indices.push_back(
+          in_sel != nullptr ? in_sel->indices[i] : static_cast<uint32_t>(i));
+    }
+    return in_count;
+  }
+
+  if (IsAlwaysFalse()) {
+    return 0;
+  }
+
+  const size_t k = probe_col_indices.size();
+  std::vector<Vector> probe_vecs;
+  probe_vecs.reserve(k);
+  for (size_t c = 0; c < k; ++c) {
+    const Vector& src = chunk.data(probe_col_indices[c]);
+    if (src.type().id == TypeId::SQL_NULL) {
+      return 0;
+    }
+    probe_vecs.emplace_back(src.type());
+    probe_vecs.back().Reference(src);
+  }
+
+  auto release_refs = [&]() noexcept {
+    for (Vector& v : probe_vecs) {
+      v.ReleaseSharedRef();
+    }
+  };
+
+  out_sel->reserve(in_count);
+
+  if (exact_in_list_enabled) {
+    std::string enc_key;
+    for (size_t i = 0; i < in_count; ++i) {
+      const uint32_t row =
+          (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+      bool any_null = false;
+      for (size_t c = 0; c < k; ++c) {
+        if (probe_vecs[c].IsNull(row)) {
+          any_null = true;
+          break;
+        }
+      }
+      if (any_null) {
+        continue;
+      }
+      EncodeVectorTupleKey(probe_vecs, row, &enc_key);
+      if (std::binary_search(exact_composite_keys.begin(),
+                             exact_composite_keys.end(), enc_key)) {
+        out_sel->indices.push_back(row);
+      }
+    }
+    release_refs();
+    return out_sel->size();
+  }
+
+  const bool check_bloom = bloom.enabled();
+  for (size_t i = 0; i < in_count; ++i) {
+    const uint32_t row =
+        (in_sel != nullptr) ? in_sel->indices[i] : static_cast<uint32_t>(i);
+    bool any_null = false;
+    for (size_t c = 0; c < k; ++c) {
+      if (probe_vecs[c].IsNull(row)) {
+        any_null = true;
+        break;
+      }
+    }
+    if (any_null) {
+      continue;
+    }
+    if (check_bloom) {
+      const uint64_t h =
+          composite_layout.HashVectorTuple(probe_vecs, row, /*seed=*/0, scratch);
+      if (!bloom.MayContainHash(h)) {
+        continue;
+      }
+    }
+    out_sel->indices.push_back(row);
+  }
+
+  release_refs();
   return out_sel->size();
 }
 

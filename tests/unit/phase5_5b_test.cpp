@@ -22,6 +22,8 @@
 
 #include "common/config.hpp"
 #include "common/value.hpp"
+#include "execution/data_chunk.hpp"
+#include "execution/runtime_filter.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -582,6 +584,207 @@ TEST(Phase55bTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
                   ExecRows(sess.get(), asof_spill_sql));
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
   EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+}
+
+// -----------------------------------------------------------------------------
+// Task 3: Enhanced Runtime Filters — Exact IN-List, Dense Bitset, Parallel
+// Overflow Bloom Synthesis, Multi-Column Composite RF & IndexScan Point Push
+// -----------------------------------------------------------------------------
+
+TEST(Phase55bTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
+  MemoryManager mem_mgr;
+
+  // 1. Dense integer bitset (`distinct <= 128`, `span <= 4096`): 0% FP!
+  {
+    RuntimeFilterState rf(0, LogicalType{TypeId::INT4}, &mem_mgr);
+    rf.BeginIncrementalSpilled(kDefaultWorkMemBytes);
+    RowLayout single_lay({LogicalType{TypeId::INT4}});
+    Vector kv(LogicalType{TypeId::INT4}, 1);
+    for (int32_t k : {10, 20, 30, 100, 200, 4000}) {
+      kv.SetInt4(0, k);
+      const uint64_t h = single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
+      rf.AddIncrementalKey(Value::MakeInt4(k), h);
+      ++rf.total_build_rows;
+    }
+    rf.FinalizeExactOrBitset();
+    rf.published = true;
+
+    EXPECT_TRUE(rf.exact_in_list_enabled);
+    EXPECT_TRUE(rf.dense_bitset_enabled);
+    EXPECT_EQ(rf.exact_values.size(), 6u);
+    for (int32_t v = 0; v <= 4010; ++v) {
+      const bool expected =
+          (v == 10 || v == 20 || v == 30 || v == 100 || v == 200 || v == 4000);
+      EXPECT_EQ(rf.MayContainValue(Value::MakeInt4(v)), expected) << "v=" << v;
+    }
+  }
+  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+
+  // 2. Sparse exact IN-list (`span > 4096`, `distinct <= 128`): binary search
+  //    exact mode with 0% FP and `dense_bitset_enabled == false`.
+  {
+    RuntimeFilterState rf(1, LogicalType{TypeId::INT4}, &mem_mgr);
+    rf.BeginIncrementalSpilled(kDefaultWorkMemBytes);
+    RowLayout single_lay({LogicalType{TypeId::INT4}});
+    Vector kv(LogicalType{TypeId::INT4}, 1);
+    for (int32_t k : {5, 100000, 500000}) {
+      kv.SetInt4(0, k);
+      const uint64_t h = single_lay.HashVectorTuple(std::span<const Vector>(&kv, 1), 0);
+      rf.AddIncrementalKey(Value::MakeInt4(k), h);
+      ++rf.total_build_rows;
+    }
+    rf.FinalizeExactOrBitset();
+    rf.published = true;
+
+    EXPECT_TRUE(rf.exact_in_list_enabled);
+    EXPECT_FALSE(rf.dense_bitset_enabled);
+    EXPECT_TRUE(rf.MayContainValue(Value::MakeInt4(5)));
+    EXPECT_TRUE(rf.MayContainValue(Value::MakeInt4(100000)));
+    EXPECT_FALSE(rf.MayContainValue(Value::MakeInt4(50000)));
+    EXPECT_FALSE(rf.MayContainValue(Value::MakeInt4(99999)));
+  }
+  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+
+  // 3. Parallel `MergeFrom()` overflow past `128` keys when neither worker
+  //    initialized Bloom yet: MUST synthesize `BlockedBloomFilter` from union!
+  {
+    RuntimeFilterState a(2, LogicalType{TypeId::INT4}, &mem_mgr);
+    RuntimeFilterState b(2, LogicalType{TypeId::INT4}, &mem_mgr);
+    std::vector<LogicalType> single_t{LogicalType{TypeId::INT4}};
+    RowLayout lay(single_t);
+    TupleDataCollection ta(lay), tb(lay);
+    DataChunk ca, cb;
+    ca.Initialize(single_t, 80);
+    cb.Initialize(single_t, 80);
+    for (int32_t i = 0; i < 80; ++i) {
+      ca.data(0).SetInt4(i, i * 10);
+      cb.data(0).SetInt4(i, 10000 + i * 10);
+    }
+    ca.SetCardinality(80);
+    cb.SetCardinality(80);
+    ta.AppendChunk(ca);
+    tb.AppendChunk(cb);
+
+    a.BuildFromInMemoryBuild(lay, ta, 0, 80, 80, {false}, 1, kDefaultWorkMemBytes);
+    b.BuildFromInMemoryBuild(lay, tb, 0, 80, 80, {false}, 1, kDefaultWorkMemBytes);
+    EXPECT_TRUE(a.exact_in_list_enabled);
+    EXPECT_TRUE(b.exact_in_list_enabled);
+
+    a.MergeFrom(b);
+    a.published = true;
+    EXPECT_FALSE(a.exact_in_list_enabled);
+    EXPECT_TRUE(a.bloom.enabled());
+    for (int32_t i = 0; i < 80; ++i) {
+      EXPECT_TRUE(a.MayContainValue(Value::MakeInt4(i * 10)));
+      EXPECT_TRUE(a.MayContainValue(Value::MakeInt4(10000 + i * 10)));
+    }
+  }
+  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+
+  // 4. Multi-column composite RuntimeFilterState (exact mode <= 128 pairs):
+  //    `(1, 10)` and `(2, 20)` present => `(1, 20)` MUST be rejected (0% FP)!
+  {
+    std::vector<LogicalType> c_types{LogicalType{TypeId::INT4},
+                                     LogicalType{TypeId::INT4}};
+    RuntimeFilterState crf(3, c_types, &mem_mgr);
+    RowLayout lay(c_types);
+    TupleDataCollection tc(lay);
+    DataChunk build_chunk;
+    build_chunk.Initialize(c_types, 2);
+    build_chunk.data(0).SetInt4(0, 1);
+    build_chunk.data(1).SetInt4(0, 10);
+    build_chunk.data(0).SetInt4(1, 2);
+    build_chunk.data(1).SetInt4(1, 20);
+    build_chunk.SetCardinality(2);
+    tc.AppendChunk(build_chunk);
+
+    const std::vector<size_t> comp_bcols{0u, 1u};
+    crf.BuildCompositeFromInMemoryBuild(lay, tc, comp_bcols, 2, 2,
+                                        {false, false}, 2,
+                                        kDefaultWorkMemBytes);
+    EXPECT_TRUE(crf.is_composite);
+    EXPECT_TRUE(crf.exact_in_list_enabled);
+
+    DataChunk probe_chunk;
+    probe_chunk.Initialize(c_types, 4);
+    probe_chunk.data(0).SetInt4(0, 1);
+    probe_chunk.data(1).SetInt4(0, 10);  // hit
+    probe_chunk.data(0).SetInt4(1, 1);
+    probe_chunk.data(1).SetInt4(1, 20);  // cross-pair miss!
+    probe_chunk.data(0).SetInt4(2, 2);
+    probe_chunk.data(1).SetInt4(2, 10);  // cross-pair miss!
+    probe_chunk.data(0).SetInt4(3, 2);
+    probe_chunk.data(1).SetInt4(3, 20);  // hit
+    probe_chunk.SetCardinality(4);
+
+    SelectionVector out_sel;
+    std::string scratch;
+    const std::vector<uint32_t> comp_pcols{0u, 1u};
+    const size_t n = crf.FilterChunkComposite(probe_chunk, comp_pcols, nullptr,
+                                              4, &out_sel, &scratch);
+    ASSERT_EQ(n, 2u);
+    EXPECT_EQ(out_sel.indices[0], 0u);
+    EXPECT_EQ(out_sel.indices[1], 3u);
+  }
+  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+
+  // 5. SQL `PhysicalIndexScan` exact IN-list point-lookup tightening on PK /
+  //    UNIQUE index vs safe range-only tightening on non-unique secondary index.
+  TempDbDir dir("rocksql_p55b_rf_idx");
+  DbConfig cfg;
+  cfg.data_dir = dir.path().string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute("CREATE TABLE rf_dim (k INT PRIMARY KEY, tag INT)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE rf_fact_pk (k INT PRIMARY KEY, v INT, nu INT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_rf_nu ON rf_fact_pk (nu)").ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO rf_dim VALUES (10,1),(100,1),(500,1),(1500,1),(3500,1)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO rf_fact_pk "
+              "SELECT g, g * 2, g % 500 FROM generate_series(1, 4000) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_dim").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_fact_pk").ok());
+
+  ASSERT_TRUE(sess->Execute("SET enable_seqscan = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_nestloop = off").ok());
+  ASSERT_TRUE(sess->Execute("SET enable_mergejoin = off").ok());
+
+  // 5a. PK IndexScan range tightened into exact IN-list point lookups!
+  const std::string pk_sql =
+      "SELECT f.k, f.v FROM rf_fact_pk f JOIN rf_dim d ON f.k = d.k "
+      "WHERE f.k >= 0 ORDER BY f.k";
+  const std::string pk_explain = ExplainText(sess.get(), pk_sql, true);
+  EXPECT_NE(pk_explain.find("HashJoin"), std::string::npos) << pk_explain;
+  EXPECT_NE(pk_explain.find("IndexScan"), std::string::npos) << pk_explain;
+  EXPECT_NE(pk_explain.find("rf#"), std::string::npos) << pk_explain;
+  // Exact IN-list point-lookup tightening reads ONLY the 5 matching PK rows
+  // (actual rows=5, zero false positives / zero range scan over 3995 misses!).
+  EXPECT_NE(pk_explain.find("actual rows=5"), std::string::npos) << pk_explain;
+  auto pk_rows = ExecRows(sess.get(), pk_sql);
+  ASSERT_EQ(pk_rows.size(), 5u);
+  EXPECT_EQ(pk_rows[0][0].GetInt4(), 10);
+  EXPECT_EQ(pk_rows[4][0].GetInt4(), 3500);
+
+  // 5b. Non-unique secondary index (`idx_rf_nu`): MUST NOT throw INTERNAL_ERROR
+  //     (stays range-tightened + exact FilterChunk, never `is_point_lookup=true`!).
+  const std::string nu_sql =
+      "SELECT COUNT(*) FROM rf_fact_pk f JOIN rf_dim d ON f.nu = d.k "
+      "WHERE f.nu >= 0";
+  auto nu_rows = ExecRows(sess.get(), nu_sql);
+  ASSERT_EQ(nu_rows.size(), 1u);
+  // `rf_dim` has `k in {10, 100}` inside `[0, 499]`, each appearing 8 times in `g % 500` -> 16 rows.
+  EXPECT_EQ(nu_rows[0][0].GetInt8(), 16);
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
 }  // namespace

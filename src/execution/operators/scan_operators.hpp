@@ -128,6 +128,12 @@ class PhysicalSeqScan final : public PhysicalSource {
     std::shared_ptr<const RuntimeFilterState> state;
     uint32_t probe_col_idx = 0;
     uint32_t table_col_idx = 0;
+    std::vector<uint32_t> probe_col_indices;
+    std::vector<uint32_t> table_col_indices;
+
+    [[nodiscard]] bool IsComposite() const noexcept {
+      return probe_col_indices.size() >= 2;
+    }
   };
 
  private:
@@ -337,6 +343,12 @@ class PhysicalIndexScan final : public PhysicalSource {
     std::shared_ptr<const RuntimeFilterState> state;
     uint32_t probe_col_idx = 0;
     uint32_t table_col_idx = 0;
+    std::vector<uint32_t> probe_col_indices;
+    std::vector<uint32_t> table_col_indices;
+
+    [[nodiscard]] bool IsComposite() const noexcept {
+      return probe_col_indices.size() >= 2;
+    }
   };
 
   // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`
@@ -479,6 +491,12 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
     std::shared_ptr<const RuntimeFilterState> state;
     uint32_t probe_col_idx = 0;
     uint32_t table_col_idx = 0;
+    std::vector<uint32_t> probe_col_indices;
+    std::vector<uint32_t> table_col_indices;
+
+    [[nodiscard]] bool IsComposite() const noexcept {
+      return probe_col_indices.size() >= 2;
+    }
   };
 
   [[nodiscard]] Status InitializeAndCollectPks();

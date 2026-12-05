@@ -1594,6 +1594,70 @@ uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
   return SplitMix64(h ^ seed);
 }
 
+uint64_t RowLayout::HashCompactRowCols(const uint8_t* row,
+                                       std::span<const size_t> col_indices,
+                                       uint64_t seed,
+                                       std::string* jsonb_scratch) const {
+  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+
+  for (size_t i = 0; i < col_indices.size(); ++i) {
+    const size_t col = col_indices[i];
+
+    if (types_[col].id == TypeId::SQL_NULL || IsNull(row, col)) {
+      MixNull(&h, i);
+      continue;
+    }
+
+    MixU64(&h, kNonNullMixTag);
+    switch (types_[col].id) {
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        break;
+      case TypeId::BOOLEAN:
+        MixU64(&h, GetBool(row, col) ? 1ULL : 0ULL);
+        break;
+      case TypeId::INT4:
+      case TypeId::DATE:
+        MixU64(&h, static_cast<uint64_t>(
+                       static_cast<uint32_t>(GetInt4(row, col))));
+        break;
+      case TypeId::INT8:
+      case TypeId::TIMESTAMP:
+      case TypeId::TIMESTAMPTZ:
+        MixU64(&h, static_cast<uint64_t>(GetInt8(row, col)));
+        break;
+      case TypeId::FLOAT8:
+        MixFloat8(&h, GetFloat8(row, col));
+        break;
+      case TypeId::NUMERIC:
+        MixInt128(&h, GetNumeric(row, col));
+        break;
+      case TypeId::INTERVAL:
+        MixInterval(&h, GetInterval(row, col));
+        break;
+      case TypeId::UUID:
+        MixUuid(&h, GetUuid(row, col));
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+        MixBytes(&h, GetStringView(row, col));
+        break;
+      case TypeId::JSONB:
+        MixJsonb(&h, GetStringView(row, col), jsonb_scratch);
+        break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        const Value decoded =
+            DecodeCompactComposite(types_[col], GetStringView(row, col));
+        MixCompositeValue(&h, decoded, jsonb_scratch);
+        break;
+      }
+    }
+  }
+
+  return SplitMix64(h ^ seed);
+}
+
 bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,
                                        const DataChunk& chunk,
                                        size_t chunk_row) const {

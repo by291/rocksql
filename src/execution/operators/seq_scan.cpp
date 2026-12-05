@@ -80,7 +80,13 @@ void ComputeLateMatPlan(
 
   std::vector<uint8_t> is_early(n_proj, 0u);
   for (const auto& rf : active_rfs) {
-    if (rf.probe_col_idx < n_proj) {
+    if (rf.IsComposite()) {
+      for (uint32_t pcol : rf.probe_col_indices) {
+        if (pcol < n_proj) {
+          is_early[pcol] = 1u;
+        }
+      }
+    } else if (rf.probe_col_idx < n_proj) {
       is_early[rf.probe_col_idx] = 1u;
     }
   }
@@ -152,8 +158,9 @@ void ComputeNarrowedTableRange(
   std::optional<Value> tight_max;
 
   for (const auto& rf : active_rfs) {
-    if (rf.table_col_idx != leading_pk_col || rf.state == nullptr ||
-        !rf.state->min_max_valid || rf.state->key_type != leading_pk_type) {
+    if (rf.IsComposite() || rf.table_col_idx != leading_pk_col ||
+        rf.state == nullptr || !rf.state->min_max_valid ||
+        rf.state->key_type != leading_pk_type) {
       continue;
     }
 
@@ -208,8 +215,13 @@ size_t RunRuntimeFilterCascade(
 
   for (const auto& rf : active_rfs) {
     SelectionVector* dst = use_b ? sel_b : sel_a;
-    cur_count = rf.state->FilterChunk(chunk, rf.probe_col_idx, cur_sel,
-                                      cur_count, dst, jsonb_scratch);
+    if (rf.IsComposite()) {
+      cur_count = rf.state->FilterChunkComposite(
+          chunk, rf.probe_col_indices, cur_sel, cur_count, dst, jsonb_scratch);
+    } else {
+      cur_count = rf.state->FilterChunk(chunk, rf.probe_col_idx, cur_sel,
+                                        cur_count, dst, jsonb_scratch);
+    }
     cur_sel = dst;
     use_b = !use_b;
     if (cur_count == 0) {
@@ -490,7 +502,18 @@ void PhysicalSeqScan::ResolveRuntimeFilters() {
   }
 
   for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
-    if (spec.probe_col_idx >= output_types_.size()) {
+    if (spec.IsComposite()) {
+      bool valid = true;
+      for (uint32_t pcol : spec.probe_col_indices) {
+        if (pcol >= output_types_.size()) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) {
+        continue;
+      }
+    } else if (spec.probe_col_idx >= output_types_.size()) {
       continue;
     }
     auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
@@ -503,7 +526,8 @@ void PhysicalSeqScan::ResolveRuntimeFilters() {
       return;
     }
     active_rfs_.push_back(ActiveRuntimeFilter{
-        std::move(state), spec.probe_col_idx, spec.table_col_idx});
+        std::move(state), spec.probe_col_idx, spec.table_col_idx,
+        spec.probe_col_indices, spec.table_col_indices});
   }
 }
 
@@ -1107,7 +1131,18 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
       exec_ctx_->enable_runtime_filter &&
       exec_ctx_->runtime_filters != nullptr) {
     for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
-      if (spec.probe_col_idx >= output_types_.size()) {
+      if (spec.IsComposite()) {
+        bool valid = true;
+        for (uint32_t pcol : spec.probe_col_indices) {
+          if (pcol >= output_types_.size()) {
+            valid = false;
+            break;
+          }
+        }
+        if (!valid) {
+          continue;
+        }
+      } else if (spec.probe_col_idx >= output_types_.size()) {
         continue;
       }
       auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
@@ -1120,7 +1155,8 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
         return global;
       }
       global->active_rfs.push_back(ActiveRuntimeFilter{
-          std::move(state), spec.probe_col_idx, spec.table_col_idx});
+          std::move(state), spec.probe_col_idx, spec.table_col_idx,
+          spec.probe_col_indices, spec.table_col_indices});
     }
   }
 

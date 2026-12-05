@@ -271,6 +271,9 @@ class RowLayout {
   [[nodiscard]] uint64_t HashCompactRowRange(
       const uint8_t* row, size_t start_col, size_t col_count,
       uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
+  [[nodiscard]] uint64_t HashCompactRowCols(
+      const uint8_t* row, std::span<const size_t> col_indices,
+      uint64_t seed = 0, std::string* jsonb_scratch = nullptr) const;
 
   // PostgreSQL `IS NOT DISTINCT FROM` equality across all columns (or a
   // leading/sub-range of columns) honoring NULL == NULL, `-0.0 == +0.0`,
