@@ -28,11 +28,11 @@ The core execution data structures (`DataChunk`, `RowLayout`, `TupleDataCollecti
 - [x] Streaming in-memory `LEFT`/`FULL` `HashJoin` via `HashJoinProbeOp` + `Drain()` (eliminating unbounded `probe_output_chunks` OOM hazard and extra breaker stage)
 - [x] Transparent 64 KiB block-level LZ4 compression in `SequentialSpillFile` (with GUC toggle & compression ratio telemetry)
 - [x] Lock-free stage-local telemetry accumulators on sequential `Pipeline` path (eliminating per-batch `PipelineTelemetryTable::mu` contention)
-- [ ] MVCC/RYOW/SSI-safe `Transaction::MultiGet` backed by RocksDB batched `MultiGet`
-- [ ] Batched `MultiGet` table lookup in `PhysicalIndexScan` (PK `IN (...)` point lists & non-covering secondary index range scans)
-- [ ] Chunk-level Batched Key Access (`BKA`) in `IndexNestedLoopProbeOp` (batching outer keys across a chunk before probing RocksDB)
-- [ ] Two-stage late materialization in `PhysicalSeqScan` (decode RF/pushed-filter columns first -> compute `SelectionVector` -> decode surviving wide payload columns)
-- [ ] PK-prefix Min/Max Runtime Filter range narrowing on `PhysicalSeqScan` RocksDB `[start_key, end_key)` bounds
+- [x] MVCC/RYOW/SSI-safe `Transaction::MultiGet` backed by `cf_data` MVCC prefix Bloom filter + sorted single-iterator seeks
+- [x] Batched `MultiGet` table lookup in `PhysicalIndexScan` & `PhysicalMultiIndexScan` (PK `IN (...)` point lists & non-covering secondary index range scans)
+- [x] Chunk-level Batched Key Access (`BKA`) in `IndexNestedLoopProbeOp` (batching outer keys across a chunk before probing RocksDB)
+- [x] Two-stage late materialization in `PhysicalSeqScan` (decode RF/fused pure-filter columns first -> compute `SelectionVector` -> decode surviving wide payload columns)
+- [x] PK-prefix Min/Max Runtime Filter range narrowing on `PhysicalSeqScan` RocksDB `[start_key, end_key)` bounds (sequential + parallel Mode A/B)
 
 ### 2. Stateful Vectorized Expression Engine
 - [ ] `UnifiedVectorFormat` abstraction (`data`, `validity`, `sel`, `size`) hoisting `VectorType`/`std::variant` dispatch out of tight loops
@@ -151,7 +151,7 @@ flowchart TD
 | Phase | Milestone | Bottleneck | Status | Spec / Plan | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | **5.1a** | Streaming `LEFT`/`FULL` HashJoin (`Drain()`), Spill LZ4 Compression & Lock-Free Telemetry | E5-a | `[x]` Done | [Spec](2026-12-05-p5-1a-streaming-outer-hj-spill-lz4-telemetry-design.md) / [Plan](../plans/2026-12-05-p5-1a-streaming-outer-hj-spill-lz4-telemetry.md) | Eliminated `probe_output_chunks` OOM blind spot via unified `HashJoinProbeOp::Drain()` + atomic `build_matched`, added 64 KiB framed LZ4 spill compression + `enable_spill_compression` GUC + `raw=` telemetry, and lock-free `AddStatsBatch` local telemetry |
-| **5.1b** | MVCC `MultiGet`, Batched Index Lookup (`BKA-INLJ`) & Scan Late Materialization | E4 | `[ ]` Pending | — | RocksDB batched `MultiGet`, two-stage scan decoding & PK-prefix RF range tightening |
+| **5.1b** | MVCC `MultiGet`, Batched Index Lookup (`BKA-INLJ`) & Scan Late Materialization | E4 | `[x]` Done | [Spec](2026-12-05-p5-1b-mvcc-multiget-bka-late-mat-design.md) / [Plan](../plans/2026-12-05-p5-1b-mvcc-multiget-bka-late-mat.md) | Added `cf_data` MVCC logical-key prefix Bloom (`NewPointDataIterator` vs `total_order_seek` `NewDataIterator`), sorted/deduped `Transaction::MultiGet`, batched `PhysicalIndexScan`/`PhysicalMultiIndexScan` & chunk-level `BKA-INLJ`, `PhysicalSeqScan` two-stage late materialization (RF + EXPLAIN-preserving fused pure `PhysicalFilter`), and PK-prefix Min/Max RF range narrowing |
 | **5.2a** | `UnifiedVectorFormat`, Stateful `ExpressionExecutor`/`ExpressionState` & Pattern Caching | E1-a | `[ ]` Pending | — | Zero steady-state per-chunk expression allocations + layout unpack hoisting |
 | **5.2b** | SIMD-Friendly Templated Vector Kernels, Vectorized `CAST` & Fused `Select` | E1-b | `[ ]` Pending | — | Auto-vectorizable tight loops, unboxed casts & fused comparison-to-selection |
 | **5.3a** | SwissTable SIMD Hash Table & Vectorized `HashJoin` Probe / Prefetching | E2-a | `[ ]` Pending | — | 16B SIMD salt group probe, batch hashing, prefetching & zero-copy probe output slicing |
