@@ -37,10 +37,15 @@
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/operators/cte_subquery_operators.hpp"
+#include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
+#include "execution/operators/window_setop_operators.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/runtime_filter.hpp"
+#include "function/function_registry.hpp"
 #include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -863,6 +868,431 @@ TEST(Phase54aTest,
   EXPECT_FALSE(default_node.preserve_order);
 
   ASSERT_TRUE(txn_mgr.Commit(read_txn.get()).ok());
+}
+
+// =============================================================================
+// Task 3: Parallel `HashAggSource`, `DistinctSource`, `Union`, `CteMaterialize`,
+//         `SortSource`, and Partition-Sharded `PhysicalWindowOperator`
+// =============================================================================
+
+namespace {
+
+// Simple parallel-capable source emitting `(k, v)` INT4 pairs for Task 3 tests.
+struct PairGlobalState final : public GlobalSourceState {
+  std::vector<std::pair<int32_t, int32_t>> rows;
+  std::atomic<size_t> cursor{0};
+};
+
+class PairWorkerSource final : public PhysicalSource {
+ public:
+  explicit PairWorkerSource(std::shared_ptr<PairGlobalState> gs)
+      : gs_(std::move(gs)),
+        types_{LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}} {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    const size_t start = gs_->cursor.fetch_add(256, std::memory_order_relaxed);
+    if (start >= gs_->rows.size()) {
+      return SourceResult::FINISHED;
+    }
+    const size_t end = std::min(start + 256, gs_->rows.size());
+    chunk->Reset();
+    for (size_t i = start; i < end; ++i) {
+      chunk->data(0).SetValue(i - start, Value::MakeInt4(gs_->rows[i].first));
+      chunk->data(1).SetValue(i - start, Value::MakeInt4(gs_->rows[i].second));
+    }
+    chunk->SetCardinality(end - start);
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<PairGlobalState> gs_;
+  std::vector<LogicalType> types_;
+};
+
+class PairSource final : public PhysicalSource {
+ public:
+  explicit PairSource(std::vector<std::pair<int32_t, int32_t>> rows)
+      : rows_(std::move(rows)),
+        types_{LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}} {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (pos_ >= rows_.size()) {
+      return SourceResult::FINISHED;
+    }
+    const size_t end = std::min(pos_ + 256, rows_.size());
+    chunk->Reset();
+    for (size_t i = pos_; i < end; ++i) {
+      chunk->data(0).SetValue(i - pos_, Value::MakeInt4(rows_[i].first));
+      chunk->data(1).SetValue(i - pos_, Value::MakeInt4(rows_[i].second));
+    }
+    chunk->SetCardinality(end - pos_);
+    pos_ = end;
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest&) override {
+    auto gs = std::make_shared<PairGlobalState>();
+    gs->rows = rows_;
+    return gs;
+  }
+
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> gs, uint32_t) const override {
+    return std::make_unique<PairWorkerSource>(
+        std::static_pointer_cast<PairGlobalState>(std::move(gs)));
+  }
+
+ private:
+  std::vector<std::pair<int32_t, int32_t>> rows_;
+  std::vector<LogicalType> types_;
+  size_t pos_ = 0;
+};
+
+}  // namespace
+
+TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
+  ScopedTestTempDir spill_tmp("task3_spills");
+  ParallelExecutor par_exec(/*num_threads=*/4);
+  MemoryManager mem_mgr;
+
+  ExecContext ctx;
+  ctx.parallel_executor = &par_exec;
+  ctx.max_parallel_workers = 4;
+  ctx.enable_aqe = false;  // exercise parallel paths directly at unit scale
+  ctx.memory_manager = &mem_mgr;
+  ctx.work_mem_bytes = 4 * 1024 * 1024;
+  ctx.spill_dir = spill_tmp.path();
+
+  const std::vector<LogicalType> two_int4{LogicalType{TypeId::INT4},
+                                          LogicalType{TypeId::INT4}};
+
+  // Build 4096 rows across 256 distinct keys (16 rows per key).
+  std::vector<std::pair<int32_t, int32_t>> input_pairs;
+  input_pairs.reserve(4096);
+  for (int32_t i = 0; i < 4096; ++i) {
+    input_pairs.emplace_back(i % 256, (i / 256) + 1);
+  }
+
+  // 1. Parallel `HashAggSource` (in-memory AND spilled under tight work_mem).
+  {
+    const auto* sum_fn = FunctionRegistry::Instance().LookupAggregate("sum");
+    ASSERT_NE(sum_fn, nullptr);
+    const LogicalType sum_ret_type{TypeId::INT8};
+
+    for (bool force_spill : {false, true}) {
+      ExecContext run_ctx = ctx;
+      if (force_spill) {
+        run_ctx.work_mem_bytes = 32 * 1024;  // force 16-way partition spill
+      }
+
+      std::vector<std::pair<int32_t, int32_t>> agg_input;
+      agg_input.reserve(6000);
+      for (int32_t i = 0; i < 6000; ++i) {
+        agg_input.emplace_back(i % 1500, 1);
+      }
+
+      auto agg_state =
+          std::make_shared<HashAggState>(&run_ctx, nullptr, nullptr);
+      agg_state->output_types = {LogicalType{TypeId::INT4}, sum_ret_type};
+
+      std::vector<std::unique_ptr<BoundExpr>> gb;
+      gb.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
+      std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+      std::vector<std::unique_ptr<BoundExpr>> sum_args;
+      sum_args.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT4}, "v"));
+      aggs.push_back(std::make_unique<BoundAggExpr>(
+          sum_fn, sum_ret_type, std::move(sum_args), /*is_distinct=*/false,
+          /*is_star=*/false, nullptr));
+
+      Pipeline build_pipe(std::make_unique<PairSource>(agg_input), {},
+                          std::make_unique<HashAggSink>(
+                              agg_state, std::move(gb), std::move(aggs),
+                              &run_ctx));
+      build_pipe.SetExecContext(&run_ctx);
+      ASSERT_TRUE(build_pipe.Execute().ok());
+      if (force_spill) {
+        EXPECT_TRUE(agg_state->spilled);
+      }
+
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+
+      Pipeline read_pipe(
+          std::make_unique<HashAggSource>(agg_state, agg_state->output_types),
+          {}, std::move(qrs), &dummy_node, {}, nullptr, &tel, &run_ctx);
+      ASSERT_TRUE(read_pipe.Execute().ok());
+
+      auto rows = qrs_ptr->TakeRows();
+      EXPECT_EQ(rows.size(), 1500u);
+      int64_t total_sum = 0;
+      for (const auto& r : rows) {
+        EXPECT_EQ(r[1].GetInt8(), 4);
+        total_sum += r[1].GetInt8();
+      }
+      EXPECT_EQ(total_sum, 6000);
+      EXPECT_GT(tel.records[0].workers_used, 1u);
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+  }
+
+  // 2. Parallel `DistinctSource` (in-memory AND spilled).
+  {
+    for (bool force_spill : {false, true}) {
+      ExecContext run_ctx = ctx;
+      if (force_spill) {
+        run_ctx.work_mem_bytes = 32 * 1024;
+      }
+
+      std::vector<std::pair<int32_t, int32_t>> dist_input;
+      dist_input.reserve(6000);
+      for (int32_t i = 0; i < 6000; ++i) {
+        dist_input.emplace_back(i % 2000, i % 2000);
+      }
+
+      auto dist_state =
+          std::make_shared<DistinctState>(&run_ctx, nullptr, nullptr);
+      Pipeline build_pipe(
+          std::make_unique<PairSource>(dist_input), {},
+          std::make_unique<DistinctSink>(dist_state, two_int4, &run_ctx));
+      build_pipe.SetExecContext(&run_ctx);
+      ASSERT_TRUE(build_pipe.Execute().ok());
+
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+
+      Pipeline read_pipe(std::make_unique<DistinctSource>(dist_state, two_int4),
+                         {}, std::move(qrs), &dummy_node, {}, nullptr, &tel,
+                         &run_ctx);
+      ASSERT_TRUE(read_pipe.Execute().ok());
+
+      auto rows = qrs_ptr->TakeRows();
+      EXPECT_EQ(rows.size(), 2000u);
+      EXPECT_GT(tel.records[0].workers_used, 1u);
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+  }
+
+  // 3. Parallel `UnionSink` + `UnionSource`.
+  {
+    auto ustate = std::make_shared<UnionState>();
+    ustate->output_types = two_int4;
+
+    Pipeline u1(std::make_unique<PairSource>(input_pairs), {},
+                std::make_unique<UnionSink>(ustate, /*mark_finalized=*/false));
+    u1.SetExecContext(&ctx);
+    ASSERT_TRUE(u1.Execute().ok());
+
+    Pipeline u2(std::make_unique<PairSource>(input_pairs), {},
+                std::make_unique<UnionSink>(ustate, /*mark_finalized=*/true));
+    u2.SetExecContext(&ctx);
+    ASSERT_TRUE(u2.Execute().ok());
+    EXPECT_EQ(ustate->rows.size(), 8192u);
+
+    detail::PipelineTelemetryTable tel;
+    PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+    auto qrs = std::make_unique<QueryResultSink>();
+    QueryResultSink* qrs_ptr = qrs.get();
+    Pipeline uread(std::make_unique<UnionSource>(ustate, two_int4), {},
+                   std::move(qrs), &dummy_node, {}, nullptr, &tel, &ctx);
+    ASSERT_TRUE(uread.Execute().ok());
+    EXPECT_EQ(qrs_ptr->TakeRows().size(), 8192u);
+    EXPECT_GT(tel.records[0].workers_used, 1u);
+  }
+
+  // 4. Parallel `CteMaterializeSink` (both in-memory and spilled).
+  {
+    for (bool force_spill : {false, true}) {
+      ExecContext run_ctx = ctx;
+      if (force_spill) {
+        run_ctx.work_mem_bytes = 16 * 1024;
+      }
+      auto reg = std::make_shared<CteExecRegistry>();
+      run_ctx.cte_registry = reg;
+
+      auto cstate = std::make_shared<CteMaterializeState>(two_int4, &run_ctx);
+      (*reg)[1] = cstate;
+
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      Pipeline cbuild(std::make_unique<PairSource>(input_pairs), {},
+                      std::make_unique<CteMaterializeSink>(cstate, &run_ctx),
+                      &dummy_node, {}, &dummy_node, &tel, &run_ctx);
+      ASSERT_TRUE(cbuild.Execute().ok());
+      EXPECT_EQ(cstate->total_rows, 4096u);
+      EXPECT_GT(tel.records[0].workers_used, 1u);
+
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+      Pipeline cread(std::make_unique<CteScanSource>(1, two_int4, &run_ctx), {},
+                     std::move(qrs));
+      cread.SetExecContext(&run_ctx);
+      ASSERT_TRUE(cread.Execute().ok());
+      EXPECT_EQ(qrs_ptr->TakeRows().size(), 4096u);
+
+      cstate->Cleanup();
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+  }
+
+  // 5. Parallel `SortSource` preserving exact `ORDER BY` + Partition-aligned
+  //    `SortSource` -> `PhysicalWindowOperator` (multi-partition parallel vs
+  //    1-giant-partition sequential collapse).
+  {
+    auto build_sort_state = [&](const std::vector<std::pair<int32_t, int32_t>>&
+                                    rows) {
+      auto sstate = std::make_shared<SortState>(&ctx, nullptr, nullptr);
+      std::vector<BoundOrderByItem> ob;
+      ob.push_back(BoundOrderByItem{
+          std::make_unique<BoundColumnRefExpr>(
+              uint32_t{0}, LogicalType{TypeId::INT4}, "k"),
+          /*is_desc=*/false, /*nulls_first=*/false});
+      ob.push_back(BoundOrderByItem{
+          std::make_unique<BoundColumnRefExpr>(
+              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
+          /*is_desc=*/false, /*nulls_first=*/false});
+      Pipeline sp(std::make_unique<PairSource>(rows), {},
+                  std::make_unique<SortSink>(sstate, std::move(ob), two_int4,
+                                             &ctx));
+      sp.SetExecContext(&ctx);
+      EXPECT_TRUE(sp.Execute().ok());
+      return sstate;
+    };
+
+    // 5a. Ordered parallel `SortSource` -> `QueryResultSink` preserves exact order.
+    {
+      auto sstate = build_sort_state(input_pairs);
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+      Pipeline sp_read(std::make_unique<SortSource>(sstate, two_int4), {},
+                       std::move(qrs), &dummy_node, {}, nullptr, &tel, &ctx);
+      ASSERT_TRUE(sp_read.Execute().ok());
+
+      auto out = qrs_ptr->TakeRows();
+      ASSERT_EQ(out.size(), 4096u);
+      EXPECT_GT(tel.records[0].workers_used, 1u);
+      for (size_t i = 1; i < out.size(); ++i) {
+        const auto prev = std::make_pair(out[i - 1][0].GetInt4(),
+                                         out[i - 1][1].GetInt4());
+        const auto cur =
+            std::make_pair(out[i][0].GetInt4(), out[i][1].GetInt4());
+        EXPECT_LE(prev, cur);
+      }
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+
+    // 5b. Partition-aligned `SortSource` -> `PhysicalWindowOperator` (`ROW_NUMBER`).
+    auto make_window_op = [&]() {
+      std::vector<std::unique_ptr<BoundExpr>> pby;
+      pby.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
+      std::vector<BoundOrderByItem> wob;
+      wob.push_back(BoundOrderByItem{
+          std::make_unique<BoundColumnRefExpr>(
+              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
+          false, false});
+
+      std::vector<std::unique_ptr<BoundExpr>> w_pby;
+      w_pby.push_back(std::make_unique<BoundColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
+      std::vector<BoundOrderByItem> w_ob;
+      w_ob.push_back(BoundOrderByItem{
+          std::make_unique<BoundColumnRefExpr>(
+              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
+          false, false});
+      auto wexpr = std::make_unique<BoundWindowExpr>(
+          WindowFuncKind::ROW_NUMBER, /*agg_func=*/nullptr,
+          LogicalType{TypeId::INT8},
+          std::vector<std::unique_ptr<BoundExpr>>{}, /*is_star=*/false,
+          /*filter_expr=*/nullptr, std::move(w_pby), std::move(w_ob),
+          BoundWindowFrame{});
+      std::vector<std::unique_ptr<BoundWindowExpr>> wins;
+      wins.push_back(std::move(wexpr));
+
+      std::vector<LogicalType> out_types = two_int4;
+      out_types.push_back(LogicalType{TypeId::INT8});
+      return std::make_unique<PhysicalWindowOperator>(
+          std::move(pby), std::move(wob), std::move(wins), two_int4, out_types,
+          &ctx);
+    };
+
+    {
+      auto sstate = build_sort_state(input_pairs);
+      auto sort_src = std::make_unique<SortSource>(sstate, two_int4);
+      sort_src->SetWindowPartitionKeyCount(1);
+
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      std::vector<std::unique_ptr<PhysicalOperator>> ops;
+      ops.push_back(make_window_op());
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+
+      Pipeline wp(std::move(sort_src), std::move(ops), std::move(qrs),
+                  &dummy_node, {&dummy_node}, nullptr, &tel, &ctx);
+      ASSERT_TRUE(wp.Execute().ok());
+
+      auto out = qrs_ptr->TakeRows();
+      ASSERT_EQ(out.size(), 4096u);
+      EXPECT_GT(tel.records[0].workers_used, 1u);
+      for (const auto& r : out) {
+        // v is 1..16 per partition, so ROW_NUMBER() == v!
+        EXPECT_EQ(r[2].GetInt8(), static_cast<int64_t>(r[1].GetInt4()));
+      }
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+
+    // 5c. 1 giant partition collapses to `EffectiveWorkers == 1` sequential.
+    {
+      std::vector<std::pair<int32_t, int32_t>> single_part;
+      single_part.reserve(1024);
+      for (int32_t i = 0; i < 1024; ++i) {
+        single_part.emplace_back(7, i + 1);
+      }
+      auto sstate = build_sort_state(single_part);
+      auto sort_src = std::make_unique<SortSource>(sstate, two_int4);
+      sort_src->SetWindowPartitionKeyCount(1);
+
+      detail::PipelineTelemetryTable tel;
+      PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+      std::vector<std::unique_ptr<PhysicalOperator>> ops;
+      ops.push_back(make_window_op());
+      auto qrs = std::make_unique<QueryResultSink>();
+      QueryResultSink* qrs_ptr = qrs.get();
+
+      Pipeline wp(std::move(sort_src), std::move(ops), std::move(qrs),
+                  &dummy_node, {&dummy_node}, nullptr, &tel, &ctx);
+      ASSERT_TRUE(wp.Execute().ok());
+
+      auto out = qrs_ptr->TakeRows();
+      ASSERT_EQ(out.size(), 1024u);
+      EXPECT_EQ(tel.records[0].workers_used, 0u);
+      for (const auto& r : out) {
+        EXPECT_EQ(r[2].GetInt8(), static_cast<int64_t>(r[1].GetInt4()));
+      }
+      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    }
+  }
 }
 
 }  // namespace

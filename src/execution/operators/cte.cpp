@@ -199,6 +199,187 @@ Status CteMaterializeSink::Finalize() {
   return Status::Ok();
 }
 
+std::unique_ptr<PhysicalSink> CteMaterializeSink::CreateWorkerSink() const {
+  // Worker-local `CteMaterializeState` shares `exec_ctx_->memory_manager`
+  // without registering in `cte_registry` or touching coordinator telemetry.
+  auto local = std::make_shared<CteMaterializeState>(
+      state_->layout.types(), exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  return std::make_unique<CteMaterializeSink>(std::move(local), exec_ctx_);
+}
+
+Status CteMaterializeSink::CombineWorkerSinks(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+  if (state_ == nullptr || worker_sinks == nullptr) {
+    return Status::Ok();
+  }
+
+  auto cleanup_all = [&]() noexcept {
+    for (auto& s : *worker_sinks) {
+      if (auto* w = dynamic_cast<CteMaterializeSink*>(s.get())) {
+        if (w->state_ != nullptr) {
+          w->state_->Cleanup();
+        }
+      }
+    }
+    state_->Cleanup();
+  };
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      cleanup_all();
+      return st;
+    }
+  }
+
+  bool any_spilled = state_->spilled;
+  for (const auto& s : *worker_sinks) {
+    if (const auto* w = dynamic_cast<const CteMaterializeSink*>(s.get())) {
+      if (w->state_ != nullptr && w->state_->spilled) {
+        any_spilled = true;
+      }
+    }
+  }
+
+  // Helper streaming one worker's rows (in-memory or spilled) directly into
+  // `state_->spill_file` and releasing the worker immediately after.
+  std::string ser_buf;
+  auto absorb_into_spill = [&](CteMaterializeSink* w) -> Status {
+    if (w == nullptr || w->state_ == nullptr) {
+      return Status::Ok();
+    }
+    if (!state_->spilled) {
+      if (Status st = state_->SpillResidentToDisk(); !st.ok()) {
+        return st;
+      }
+    }
+
+    if (w->state_->spilled) {
+      if (w->state_->spill_file.RecordCount() > 0) {
+        if (Status st = w->state_->spill_file.Flush(); !st.ok()) {
+          return st;
+        }
+        SequentialSpillFile::Reader reader = w->state_->spill_file.NewReader();
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+        size_t seen = 0;
+        while (reader.Valid()) {
+          if ((seen % 1024) == 0 && exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+          if (Status st = state_->spill_file.AppendRecord(reader.Payload());
+              !st.ok()) {
+            return st;
+          }
+          ++state_->total_rows;
+          ++seen;
+          reader.Next();
+        }
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+      }
+    } else if (w->state_->in_mem_tuples != nullptr) {
+      const uint64_t lcount = w->state_->in_mem_tuples->RowCount();
+      for (uint64_t r = 0; r < lcount; ++r) {
+        if ((r % 1024) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+        if (Status st = state_->layout.SerializeRow(
+                w->state_->in_mem_tuples->RowPtr(r), &ser_buf);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = state_->spill_file.AppendRecord(ser_buf); !st.ok()) {
+          return st;
+        }
+        ++state_->total_rows;
+      }
+    }
+
+    w->state_->Cleanup();
+    return Status::Ok();
+  };
+
+  if (any_spilled) {
+    if (!state_->spilled) {
+      if (Status st = state_->SpillResidentToDisk(); !st.ok()) {
+        cleanup_all();
+        return st;
+      }
+    }
+    for (auto& s : *worker_sinks) {
+      auto* w = dynamic_cast<CteMaterializeSink*>(s.get());
+      if (Status st = absorb_into_spill(w); !st.ok()) {
+        cleanup_all();
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  // All workers stayed in-memory: copy compact rows in deterministic
+  // `worker_id` order, transitioning cleanly to spill if `work_mem` is hit.
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<CteMaterializeSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+
+    if (state_->spilled) {
+      if (Status st = absorb_into_spill(w); !st.ok()) {
+        cleanup_all();
+        return st;
+      }
+      continue;
+    }
+
+    if (w->state_->in_mem_tuples != nullptr) {
+      const uint64_t lcount = w->state_->in_mem_tuples->RowCount();
+      for (uint64_t r = 0; r < lcount; ++r) {
+        if ((r % 1024) == 0 && exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            cleanup_all();
+            return st;
+          }
+        }
+        if (state_->spilled) {
+          if (Status st = state_->layout.SerializeRow(
+                  w->state_->in_mem_tuples->RowPtr(r), &ser_buf);
+              !st.ok()) {
+            cleanup_all();
+            return st;
+          }
+          if (Status st = state_->spill_file.AppendRecord(ser_buf); !st.ok()) {
+            cleanup_all();
+            return st;
+          }
+          ++state_->total_rows;
+          continue;
+        }
+
+        (void)state_->in_mem_tuples->AppendCompactRow(
+            w->state_->in_mem_tuples->RowPtr(r));
+        ++state_->total_rows;
+
+        if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+          if (Status st = state_->SpillResidentToDisk(); !st.ok()) {
+            cleanup_all();
+            return st;
+          }
+        }
+      }
+    }
+    w->state_->Cleanup();
+  }
+
+  return Status::Ok();
+}
+
 // =============================================================================
 // CteScanSource
 // =============================================================================

@@ -27,9 +27,11 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,9 +59,13 @@ constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 
 DistinctState::DistinctState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
-                             const PhysicalPlanNode* node)
+                             const PhysicalPlanNode* node,
+                             uint64_t work_mem_override)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (work_mem_override > 0)
+                  ? work_mem_override
+                  : ((ctx != nullptr) ? ctx->work_mem_bytes
+                                      : kDefaultWorkMemBytes)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -527,15 +533,190 @@ Status DistinctSink::CombineWorkerSinks(
 // DistinctSource
 // =============================================================================
 
+namespace {
+
+// Processes one spilled `PendingPartition` into `state->tuples` (unlinking the
+// consumed parent file immediately). If skew exceeds `state->tracker`'s
+// `work_mem`, recursively splits into `kNumPartitions` deeper child partitions
+// appended to `*out_children` and leaves `state->tuples` empty.
+Status LoadSingleDistinctPartition(
+    DistinctState* state, DistinctState::PendingPartition&& part,
+    std::vector<DistinctState::PendingPartition>* out_children) {
+  const RowLayout& layout = state->layout;
+  std::string jsonb_scratch;
+  std::string spill_buf;
+
+  state->ht.Reset();
+  state->tuples->Reset();
+
+  const uint64_t seed = HashSeedForDepth(part.depth + 1);
+  bool split_triggered = false;
+
+  {
+    SequentialSpillFile::Reader reader = part.file.NewReader();
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+
+    RowLayout::RowBuffer probe_buf;
+    size_t records_read = 0;
+
+    while (reader.Valid()) {
+      if ((records_read % kCancelCheckStride) == 0 &&
+          state->exec_ctx != nullptr) {
+        if (Status st = state->exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+      ++records_read;
+
+      const std::string_view raw_rec = reader.Payload();
+      if (Status st = layout.DeserializeRowToBuffer(raw_rec, &probe_buf);
+          !st.ok()) {
+        return st;
+      }
+
+      const uint64_t h =
+          layout.HashCompactRow(probe_buf.Data(), seed, &jsonb_scratch);
+      const uint64_t* found = state->ht.Find(h, [&](uint64_t existing_id) {
+        return layout.EqualCompactRows(state->tuples->RowPtr(existing_id),
+                                       probe_buf.Data());
+      });
+
+      if (found != nullptr) {
+        reader.Next();
+        continue;
+      }
+
+      // Recursive skew guard: if this partition still exceeds `work_mem`
+      // (and holds > 1 unique row so a single oversized row does not cascade
+      // needlessly through all depths), split buffered unique rows plus the
+      // remaining unread stream into 16 deeper child partitions.
+      const uint64_t growth_bytes = state->ht.NextGrowthBytes();
+      if (state->tuples->RowCount() > 1 &&
+          part.depth < DistinctState::kMaxPartitionDepth &&
+          state->tracker.ShouldSpill(growth_bytes)) {
+        std::vector<SequentialSpillFile> children;
+        children.reserve(DistinctState::kNumPartitions);
+        for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
+          children.emplace_back(
+              state->spill_dir,
+              fmt::format("distinct_d{}_p{}", part.depth + 1, c),
+              SpillCompressionEnabled(state->exec_ctx));
+        }
+
+        // 1. Spill all already-buffered unique rows from `state->tuples`.
+        for (uint64_t row_id = 0; row_id < state->tuples->RowCount();
+             ++row_id) {
+          if ((row_id % kCancelCheckStride) == 0 &&
+              state->exec_ctx != nullptr) {
+            if (Status st = state->exec_ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+          const uint8_t* row_ptr = state->tuples->RowPtr(row_id);
+          const uint64_t rh =
+              layout.HashCompactRow(row_ptr, seed, &jsonb_scratch);
+          if (Status st = layout.SerializeRow(row_ptr, &spill_buf); !st.ok()) {
+            return st;
+          }
+          if (Status st =
+                  children[PartitionOfHash(rh)].AppendRecord(spill_buf);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        // 2. Spill the current triggering record (`raw_rec`, hash `h`).
+        if (Status st = children[PartitionOfHash(h)].AppendRecord(raw_rec);
+            !st.ok()) {
+          return st;
+        }
+        reader.Next();
+
+        // 3. Stream all remaining unread records from `reader` straight into
+        // child partitions without re-serializing.
+        size_t stream_count = 0;
+        while (reader.Valid()) {
+          if ((stream_count % kCancelCheckStride) == 0 &&
+              state->exec_ctx != nullptr) {
+            if (Status st = state->exec_ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+          ++stream_count;
+
+          const std::string_view next_rec = reader.Payload();
+          if (Status st = layout.DeserializeRowToBuffer(next_rec, &probe_buf);
+              !st.ok()) {
+            return st;
+          }
+          const uint64_t nh =
+              layout.HashCompactRow(probe_buf.Data(), seed, &jsonb_scratch);
+          if (Status st =
+                  children[PartitionOfHash(nh)].AppendRecord(next_rec);
+              !st.ok()) {
+            return st;
+          }
+          reader.Next();
+        }
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+
+        state->ht.Reset();
+        state->tuples->Reset();
+
+        for (SequentialSpillFile& child : children) {
+          if (child.RecordCount() == 0) {
+            child.Reset();
+            continue;
+          }
+          if (Status st = child.Flush(); !st.ok()) {
+            return st;
+          }
+          state->tracker.RecordSpill(child.TotalDiskBytes(), 1,
+                                     child.TotalUncompressedBytes());
+          out_children->push_back(DistinctState::PendingPartition{
+              std::move(child), part.depth + 1});
+        }
+
+        split_triggered = true;
+        break;
+      }
+
+      auto id_res = state->tuples->AppendSerializedRow(raw_rec);
+      if (!id_res.ok()) {
+        return id_res.status();
+      }
+      (void)state->ht.InsertUnique(h, id_res.value());
+
+      reader.Next();
+    }
+
+    if (!split_triggered && !reader.status().ok()) {
+      return reader.status();
+    }
+  }
+
+  // Reader is closed; unlink the consumed parent partition immediately.
+  part.file.Reset();
+
+  if (!split_triggered) {
+    // Partition fit in memory; release its hash table before streaming rows.
+    state->ht.Reset();
+  }
+  state->ReportTelemetry();
+  return Status::Ok();
+}
+
+}  // namespace
+
 DistinctSource::DistinctSource(std::shared_ptr<DistinctState> state,
                                std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
 
 Status DistinctSource::LoadNextPartition() {
-  const RowLayout& layout = state_->layout;
-  std::string jsonb_scratch;
-  std::string spill_buf;
-
   while (!state_->pending_partitions.empty()) {
     if (state_->exec_ctx != nullptr) {
       if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
@@ -546,181 +727,18 @@ Status DistinctSource::LoadNextPartition() {
     DistinctState::PendingPartition part =
         std::move(state_->pending_partitions.back());
     state_->pending_partitions.pop_back();
-
-    state_->ht.Reset();
-    state_->tuples->Reset();
     cursor_ = 0;
 
-    // Hash every record inside this partition with an independent per-depth
-    // seed (`depth + 1`) so hash collisions at the outer level spread evenly
-    // across buckets and across child partitions if recursive splitting fires.
-    const uint64_t seed = HashSeedForDepth(part.depth + 1);
-    bool split_triggered = false;
-
-    {
-      SequentialSpillFile::Reader reader = part.file.NewReader();
-      if (!reader.status().ok()) {
-        return reader.status();
-      }
-
-      RowLayout::RowBuffer probe_buf;
-      size_t records_read = 0;
-
-      while (reader.Valid()) {
-        if ((records_read % kCancelCheckStride) == 0 &&
-            state_->exec_ctx != nullptr) {
-          if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-            return st;
-          }
-        }
-        ++records_read;
-
-        const std::string_view raw_rec = reader.Payload();
-        if (Status st = layout.DeserializeRowToBuffer(raw_rec, &probe_buf);
-            !st.ok()) {
-          return st;
-        }
-
-        const uint64_t h =
-            layout.HashCompactRow(probe_buf.Data(), seed, &jsonb_scratch);
-        const uint64_t* found = state_->ht.Find(h, [&](uint64_t existing_id) {
-          return layout.EqualCompactRows(state_->tuples->RowPtr(existing_id),
-                                         probe_buf.Data());
-        });
-
-        if (found != nullptr) {
-          reader.Next();
-          continue;
-        }
-
-        // Recursive skew guard: if this partition still exceeds `work_mem`
-        // (and holds > 1 unique row so a single oversized row does not cascade
-        // needlessly through all depths), split buffered unique rows plus the
-        // remaining unread stream into 16 deeper child partitions.
-        const uint64_t growth_bytes = state_->ht.NextGrowthBytes();
-        if (state_->tuples->RowCount() > 1 &&
-            part.depth < DistinctState::kMaxPartitionDepth &&
-            state_->tracker.ShouldSpill(growth_bytes)) {
-          std::vector<SequentialSpillFile> children;
-          children.reserve(DistinctState::kNumPartitions);
-          for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
-            children.emplace_back(
-                state_->spill_dir,
-                fmt::format("distinct_d{}_p{}", part.depth + 1, c),
-                SpillCompressionEnabled(state_->exec_ctx));
-          }
-
-          // 1. Spill all already-buffered unique rows from `state_->tuples`.
-          for (uint64_t row_id = 0; row_id < state_->tuples->RowCount();
-               ++row_id) {
-            if ((row_id % kCancelCheckStride) == 0 &&
-                state_->exec_ctx != nullptr) {
-              if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-                return st;
-              }
-            }
-            const uint8_t* row_ptr = state_->tuples->RowPtr(row_id);
-            const uint64_t rh =
-                layout.HashCompactRow(row_ptr, seed, &jsonb_scratch);
-            if (Status st = layout.SerializeRow(row_ptr, &spill_buf);
-                !st.ok()) {
-              return st;
-            }
-            if (Status st =
-                    children[PartitionOfHash(rh)].AppendRecord(spill_buf);
-                !st.ok()) {
-              return st;
-            }
-          }
-
-          // 2. Spill the current triggering record (`raw_rec`, hash `h`).
-          if (Status st = children[PartitionOfHash(h)].AppendRecord(raw_rec);
-              !st.ok()) {
-            return st;
-          }
-          reader.Next();
-
-          // 3. Stream all remaining unread records from `reader` straight into
-          // child partitions without re-serializing.
-          size_t stream_count = 0;
-          while (reader.Valid()) {
-            if ((stream_count % kCancelCheckStride) == 0 &&
-                state_->exec_ctx != nullptr) {
-              if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-                return st;
-              }
-            }
-            ++stream_count;
-
-            const std::string_view next_rec = reader.Payload();
-            if (Status st = layout.DeserializeRowToBuffer(next_rec, &probe_buf);
-                !st.ok()) {
-              return st;
-            }
-            const uint64_t nh =
-                layout.HashCompactRow(probe_buf.Data(), seed, &jsonb_scratch);
-            if (Status st =
-                    children[PartitionOfHash(nh)].AppendRecord(next_rec);
-                !st.ok()) {
-              return st;
-            }
-            reader.Next();
-          }
-          if (!reader.status().ok()) {
-            return reader.status();
-          }
-
-          state_->ht.Reset();
-          state_->tuples->Reset();
-
-          for (SequentialSpillFile& child : children) {
-            if (child.RecordCount() == 0) {
-              child.Reset();
-              continue;
-            }
-            if (Status st = child.Flush(); !st.ok()) {
-              return st;
-            }
-            state_->tracker.RecordSpill(child.TotalDiskBytes(), 1,
-                                        child.TotalUncompressedBytes());
-            state_->pending_partitions.push_back(
-                DistinctState::PendingPartition{std::move(child),
-                                                part.depth + 1});
-          }
-
-          split_triggered = true;
-          break;
-        }
-
-        auto id_res = state_->tuples->AppendSerializedRow(raw_rec);
-        if (!id_res.ok()) {
-          return id_res.status();
-        }
-        (void)state_->ht.InsertUnique(h, id_res.value());
-
-        reader.Next();
-      }
-
-      if (!split_triggered && !reader.status().ok()) {
-        return reader.status();
-      }
+    if (Status st = LoadSingleDistinctPartition(
+            state_.get(), std::move(part), &state_->pending_partitions);
+        !st.ok()) {
+      return st;
     }
 
-    // Reader is closed; unlink the consumed parent partition immediately.
-    part.file.Reset();
-
-    if (split_triggered) {
-      continue;
-    }
-
-    // Partition fit in memory; release its hash table before streaming rows.
-    state_->ht.Reset();
-    state_->ReportTelemetry();
     if (state_->tuples->RowCount() > 0) {
       return Status::Ok();
     }
   }
-
   return Status::Ok();
 }
 
@@ -807,6 +825,219 @@ void DistinctSource::Close() noexcept {
   if (state_ != nullptr) {
     state_->Cleanup();
   }
+}
+
+namespace {
+
+struct DistinctGlobalState final : public GlobalSourceState {
+  ~DistinctGlobalState() noexcept override { Close(); }
+
+  void Close() noexcept override {
+    std::lock_guard<std::mutex> lk(part_mu);
+    for (auto& part : pending_partitions) {
+      part.file.Reset();
+    }
+    pending_partitions.clear();
+  }
+
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return short_circuited;
+  }
+
+  [[nodiscard]] uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept override {
+    return std::min<uint32_t>(requested, effective_workers_cap);
+  }
+
+  std::shared_ptr<DistinctState> state;
+  std::vector<LogicalType> output_types;
+  bool spilled = false;
+  bool short_circuited = false;
+  uint32_t effective_workers_cap = 1;
+  uint64_t worker_work_mem_bytes = kDefaultWorkMemBytes;
+
+  std::atomic<uint64_t> next_row{0};
+  std::mutex part_mu;
+  std::vector<DistinctState::PendingPartition> pending_partitions;
+};
+
+class DistinctWorkerSource final : public PhysicalSource {
+ public:
+  explicit DistinctWorkerSource(std::shared_ptr<DistinctGlobalState> global)
+      : global_(std::move(global)) {
+    if (global_ != nullptr && global_->spilled && global_->state != nullptr) {
+      worker_state_ = std::make_shared<DistinctState>(
+          global_->state->exec_ctx, global_->state->telemetry,
+          global_->state->plan_node, global_->worker_work_mem_bytes);
+      worker_state_->layout = global_->state->layout;
+      worker_state_->tuples = std::make_unique<TupleDataCollection>(
+          worker_state_->layout, &worker_state_->tracker);
+      worker_state_->spilled = true;
+      worker_state_->finalized = true;
+    }
+  }
+
+  ~DistinctWorkerSource() override { Close(); }
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return global_->output_types;
+  }
+
+  void Close() noexcept override {
+    if (worker_state_ != nullptr) {
+      worker_state_->Cleanup();
+    }
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (chunk == nullptr || global_ == nullptr || global_->state == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DistinctWorkerSource::GetData null argument");
+    }
+
+    chunk->Reset();
+    if (global_->state->exec_ctx != nullptr) {
+      if (Status st = global_->state->exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    // In-memory lock-free gather path.
+    if (!global_->spilled) {
+      const uint64_t total = (global_->state->tuples != nullptr)
+                                 ? global_->state->tuples->RowCount()
+                                 : 0;
+      const uint64_t start = global_->next_row.fetch_add(
+          kStandardVectorSize, std::memory_order_relaxed);
+      if (start >= total) {
+        return SourceResult::FINISHED;
+      }
+      const size_t batch = static_cast<size_t>(
+          std::min<uint64_t>(total - start, kStandardVectorSize));
+      global_->state->tuples->GatherRangeToChunk(
+          start, batch, 0, global_->output_types.size(), chunk);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    // Spilled concurrent `PendingPartition` drain path.
+    while (worker_cursor_ >= worker_state_->tuples->RowCount()) {
+      worker_state_->tuples->Reset();
+      worker_cursor_ = 0;
+
+      DistinctState::PendingPartition part;
+      {
+        std::lock_guard<std::mutex> lk(global_->part_mu);
+        if (global_->pending_partitions.empty()) {
+          return SourceResult::FINISHED;
+        }
+        part = std::move(global_->pending_partitions.back());
+        global_->pending_partitions.pop_back();
+      }
+
+      std::vector<DistinctState::PendingPartition> local_children;
+      if (Status st = LoadSingleDistinctPartition(
+              worker_state_.get(), std::move(part), &local_children);
+          !st.ok()) {
+        for (auto& c : local_children) {
+          c.file.Reset();
+        }
+        return st;
+      }
+
+      if (!local_children.empty()) {
+        std::lock_guard<std::mutex> lk(global_->part_mu);
+        for (auto& c : local_children) {
+          global_->pending_partitions.push_back(std::move(c));
+        }
+      }
+    }
+
+    const uint64_t remaining =
+        worker_state_->tuples->RowCount() - worker_cursor_;
+    const size_t batch =
+        static_cast<size_t>(std::min<uint64_t>(remaining, kStandardVectorSize));
+    worker_state_->tuples->GatherRangeToChunk(
+        worker_cursor_, batch, 0, global_->output_types.size(), chunk);
+    worker_cursor_ += batch;
+
+    if (worker_cursor_ >= worker_state_->tuples->RowCount()) {
+      worker_state_->tuples->Reset();
+      worker_cursor_ = 0;
+    }
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<DistinctGlobalState> global_;
+  std::shared_ptr<DistinctState> worker_state_;
+  uint64_t worker_cursor_ = 0;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<GlobalSourceState>>
+DistinctSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
+  if (state_ == nullptr || !state_->finalized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DistinctSource::CreateGlobalSourceState called with unfinalized "
+        "state");
+  }
+
+  auto gs = std::make_shared<DistinctGlobalState>();
+  gs->state = state_;
+  gs->output_types = output_types_;
+  gs->spilled = state_->spilled;
+
+  if (!state_->spilled) {
+    const uint64_t total =
+        (state_->tuples != nullptr) ? state_->tuples->RowCount() : 0;
+    if (total == 0) {
+      gs->short_circuited = true;
+      return gs;
+    }
+    gs->effective_workers_cap =
+        (total <= 1)
+            ? 1u
+            : static_cast<uint32_t>(std::min<uint64_t>(req.max_workers, total));
+    return gs;
+  }
+
+  // Spilled path: keep `state_->pending_partitions` untouched if <= 1 partition
+  // so `EffectiveWorkers <= 1` falls back zero-cost to sequential `GetData()`.
+  const size_t part_count = state_->pending_partitions.size();
+  if (part_count == 0) {
+    gs->short_circuited = true;
+    return gs;
+  }
+  if (part_count == 1) {
+    gs->effective_workers_cap = 1;
+    return gs;
+  }
+
+  const uint32_t eff_w = static_cast<uint32_t>(
+      std::min<size_t>(req.max_workers, part_count));
+  gs->effective_workers_cap = eff_w;
+
+  const uint64_t parent_wm = (state_->exec_ctx != nullptr)
+                                 ? state_->exec_ctx->work_mem_bytes
+                                 : kDefaultWorkMemBytes;
+  gs->worker_work_mem_bytes =
+      (parent_wm > 0)
+          ? std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w)
+          : 0;
+  gs->pending_partitions = std::move(state_->pending_partitions);
+  state_->pending_partitions.clear();
+  return gs;
+}
+
+std::unique_ptr<PhysicalSource> DistinctSource::CreateWorkerSource(
+    std::shared_ptr<GlobalSourceState> global_state,
+    uint32_t /*worker_id*/) const {
+  auto typed = std::static_pointer_cast<DistinctGlobalState>(
+      std::move(global_state));
+  return std::make_unique<DistinctWorkerSource>(std::move(typed));
 }
 
 }  // namespace rocksql

@@ -182,6 +182,24 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
+  // Native parallel operator contract (Phase 5.4a):
+  //   - Eligible ONLY when `partition_by_` is non-empty AND upstream `SortSource`
+  //     aligns worker slices to complete `partition_by_` boundaries.
+  //   - Each worker runs an independent cloned `PhysicalWindowOperator` and
+  //     flushes its own final open partition via `NeedsWorkerLocalDrain()`.
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !partition_by_.empty();
+  }
+  [[nodiscard]] size_t RequiredSourcePartitionKeyCount()
+      const noexcept override {
+    return partition_by_.size();
+  }
+  [[nodiscard]] bool NeedsWorkerLocalDrain() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const override;
+
  private:
   struct StreamingAggSlot {
     AggregateExecSpec spec;

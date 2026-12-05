@@ -55,7 +55,8 @@ struct DistinctState {
 
   explicit DistinctState(const ExecContext* ctx = nullptr,
                          detail::PipelineTelemetryTable* tel = nullptr,
-                         const PhysicalPlanNode* node = nullptr);
+                         const PhysicalPlanNode* node = nullptr,
+                         uint64_t work_mem_override = 0);
   ~DistinctState() noexcept;
 
   DistinctState(const DistinctState&) = delete;
@@ -132,6 +133,23 @@ class DistinctSource final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+
+  // Native parallel source contract (Phase 5.4a):
+  //   - In-memory: lock-free concurrent `GatherRangeToChunk` across workers.
+  //   - Spilled: concurrent `PendingPartition` draining with worker-scaled
+  //     `work_mem_bytes = max(kMinWorkMemBytes, parent / effective_workers)`.
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return state_ != nullptr && state_->finalized && !state_->closed;
+  }
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept override {
+    return (state_ != nullptr) ? state_->ActualOutputRows() : std::nullopt;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
 
  private:
   [[nodiscard]] Status LoadNextPartition();
@@ -289,7 +307,8 @@ struct HashAggState {
 
   explicit HashAggState(const ExecContext* ctx = nullptr,
                         detail::PipelineTelemetryTable* tel = nullptr,
-                        const PhysicalPlanNode* node = nullptr);
+                        const PhysicalPlanNode* node = nullptr,
+                        uint64_t work_mem_override = 0);
   ~HashAggState() noexcept;
 
   HashAggState(const HashAggState&) = delete;
@@ -455,6 +474,23 @@ class HashAggSource final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+
+  // Native parallel source contract (Phase 5.4a):
+  //   - In-memory: lock-free concurrent `GatherRangeToChunk` across workers.
+  //   - Spilled: concurrent `PendingPartition` draining with worker-scaled
+  //     `work_mem_bytes = max(kMinWorkMemBytes, parent / effective_workers)`.
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return state_ != nullptr && state_->finalized && !state_->closed;
+  }
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept override {
+    return (state_ != nullptr) ? state_->ActualOutputRows() : std::nullopt;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
 
  private:
   [[nodiscard]] Status LoadNextPartition();

@@ -4,8 +4,11 @@
 
 #include "execution/operators/scan_operators.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -146,6 +149,46 @@ Status UnionSink::Finalize() {
   return Status::Ok();
 }
 
+std::unique_ptr<PhysicalSink> UnionSink::CreateWorkerSink() const {
+  auto local = std::make_shared<UnionState>();
+  if (state_ != nullptr) {
+    local->output_types = state_->output_types;
+  }
+  return std::make_unique<UnionSink>(std::move(local),
+                                     /*mark_finalized=*/false);
+}
+
+Status UnionSink::CombineWorkerSinks(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+  if (state_ == nullptr || worker_sinks == nullptr) {
+    return Status::Ok();
+  }
+
+  // Append worker buffers in deterministic `worker_id` order (`0 .. W-1`),
+  // preserving `SupportsOrderedParallelCombine() == true`.
+  size_t total_extra = 0;
+  for (const auto& s : *worker_sinks) {
+    if (const auto* w = dynamic_cast<const UnionSink*>(s.get())) {
+      if (w->state_ != nullptr) {
+        total_extra += w->state_->rows.size();
+      }
+    }
+  }
+
+  state_->rows.reserve(state_->rows.size() + total_extra);
+  for (auto& s : *worker_sinks) {
+    auto* w = dynamic_cast<UnionSink*>(s.get());
+    if (w == nullptr || w->state_ == nullptr) {
+      continue;
+    }
+    for (auto& row : w->state_->rows) {
+      state_->rows.push_back(std::move(row));
+    }
+    w->state_->rows.clear();
+  }
+  return Status::Ok();
+}
+
 UnionSource::UnionSource(std::shared_ptr<UnionState> state,
                          std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
@@ -157,6 +200,94 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
   }
   return EmitMaterializedRows(state_->rows, output_types_.size(), &cursor_,
                               chunk);
+}
+
+namespace {
+
+struct UnionGlobalState final : public GlobalSourceState {
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return state == nullptr || state->rows.empty();
+  }
+
+  [[nodiscard]] uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept override {
+    if (state == nullptr || state->rows.size() <= 1) {
+      return 1;
+    }
+    return static_cast<uint32_t>(
+        std::min<uint64_t>(requested, state->rows.size()));
+  }
+
+  std::shared_ptr<UnionState> state;
+  std::vector<LogicalType> output_types;
+  std::atomic<size_t> next_row{0};
+};
+
+class UnionWorkerSource final : public PhysicalSource {
+ public:
+  explicit UnionWorkerSource(std::shared_ptr<UnionGlobalState> global)
+      : global_(std::move(global)) {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return global_->output_types;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (chunk == nullptr || global_ == nullptr || global_->state == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "UnionWorkerSource::GetData null argument");
+    }
+
+    const size_t total = global_->state->rows.size();
+    const size_t start =
+        global_->next_row.fetch_add(kStandardVectorSize,
+                                    std::memory_order_relaxed);
+    if (start >= total) {
+      chunk->Reset();
+      return SourceResult::FINISHED;
+    }
+
+    const size_t end = std::min(start + kStandardVectorSize, total);
+    const size_t count = end - start;
+    const size_t ncols = global_->output_types.size();
+
+    chunk->Reset();
+    for (size_t i = 0; i < count; ++i) {
+      const auto& row = global_->state->rows[start + i];
+      for (size_t c = 0; c < ncols; ++c) {
+        chunk->data(c).SetValue(i, row[c]);
+      }
+    }
+    chunk->SetCardinality(count);
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<UnionGlobalState> global_;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
+    const ParallelSourceRequest& /*req*/) {
+  if (state_ == nullptr || !state_->finalized) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "UnionSource::CreateGlobalSourceState called with unfinalized state");
+  }
+  auto gs = std::make_shared<UnionGlobalState>();
+  gs->state = state_;
+  gs->output_types = output_types_;
+  return gs;
+}
+
+std::unique_ptr<PhysicalSource> UnionSource::CreateWorkerSource(
+    std::shared_ptr<GlobalSourceState> global_state,
+    uint32_t /*worker_id*/) const {
+  auto typed = std::static_pointer_cast<UnionGlobalState>(
+      std::move(global_state));
+  return std::make_unique<UnionWorkerSource>(std::move(typed));
 }
 
 }  // namespace rocksql

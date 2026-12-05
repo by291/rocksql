@@ -736,6 +736,13 @@ class UnionSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
+  // Native parallel sink contract (Phase 5.4a): appends worker buffers in
+  // deterministic `worker_id` order (`SupportsOrderedParallelCombine == true`).
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
  private:
   std::shared_ptr<UnionState> state_;
   bool mark_finalized_ = false;
@@ -753,6 +760,20 @@ class UnionSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+
+  // Native parallel source contract (Phase 5.4a).
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return state_ != nullptr && state_->finalized;
+  }
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept override {
+    return (state_ != nullptr) ? state_->ActualOutputRows() : std::nullopt;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
 
  private:
   std::shared_ptr<UnionState> state_;

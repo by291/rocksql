@@ -2838,4 +2838,32 @@ Result<OperatorResult> PhysicalWindowOperator::Drain(DataChunk* output) {
   return OperatorResult::FINISHED;
 }
 
+std::unique_ptr<PhysicalOperator> PhysicalWindowOperator::CloneForWorker()
+    const {
+  std::vector<std::unique_ptr<BoundExpr>> cloned_pby;
+  cloned_pby.reserve(partition_by_.size());
+  for (const auto& e : partition_by_) {
+    cloned_pby.push_back(e ? e->Clone() : nullptr);
+  }
+
+  std::vector<BoundOrderByItem> cloned_ob;
+  cloned_ob.reserve(order_by_.size());
+  for (const BoundOrderByItem& ob : order_by_) {
+    cloned_ob.push_back(BoundOrderByItem{
+        ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
+  }
+
+  std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
+  cloned_wins.reserve(windows_.size());
+  for (const auto& w : windows_) {
+    cloned_wins.push_back(w ? w->CloneWindow() : nullptr);
+  }
+
+  // Retains `exec_ctx_` (sharing `MemoryManager` across worker trackers) and
+  // thread-safe `telemetry_` / `plan_node_` for spill/peak memory accounting.
+  return std::make_unique<PhysicalWindowOperator>(
+      std::move(cloned_pby), std::move(cloned_ob), std::move(cloned_wins),
+      child_types_, output_types_, exec_ctx_, telemetry_, plan_node_);
+}
+
 }  // namespace rocksql

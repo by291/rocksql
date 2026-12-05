@@ -730,6 +730,43 @@ Status BuildPipelineChain(
         return st;
       }
 
+      // Enable partition-boundary-aligned parallel `SortSource -> Window` ONLY
+      // when `win` sits directly over `PhysicalSortNode` (`out_operators` is
+      // empty) AND the leading `k = win.partition_by.size()` sort keys are a
+      // structural permutation of `win.partition_by` (`BoundExprEquals`).
+      if (!win.partition_by.empty() && out_operators->empty() &&
+          win.children[0]->kind == PhysicalPlanKind::SORT) {
+        const auto& sort_node =
+            static_cast<const PhysicalSortNode&>(*win.children[0]);
+        const size_t k = win.partition_by.size();
+        if (sort_node.order_by.size() >= k) {
+          std::vector<bool> matched_pby(k, false);
+          bool is_perm = true;
+          for (size_t i = 0; i < k; ++i) {
+            const BoundExpr* sort_expr = sort_node.order_by[i].expr.get();
+            bool found = false;
+            for (size_t j = 0; j < k; ++j) {
+              if (!matched_pby[j] && sort_expr != nullptr &&
+                  win.partition_by[j] != nullptr &&
+                  BoundExprEquals(*sort_expr, *win.partition_by[j])) {
+                matched_pby[j] = true;
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              is_perm = false;
+              break;
+            }
+          }
+          if (is_perm) {
+            if (auto* sort_src = dynamic_cast<SortSource*>(out_source->get())) {
+              sort_src->SetWindowPartitionKeyCount(k);
+            }
+          }
+        }
+      }
+
       std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
       cloned_wins.reserve(win.windows.size());
       for (const auto& w : win.windows) {

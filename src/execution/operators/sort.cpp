@@ -1019,4 +1019,160 @@ void SortSource::Close() noexcept {
   }
 }
 
+namespace {
+
+// Shared immutable range-slice descriptor for parallel in-memory `SortSource`.
+// Every worker receives an exact half-open slice `[begin, end)` inside
+// `state->sorted_perm`, either:
+//   - Evenly partitioned (`required_partition_keys == 0`) so deterministic
+//     worker-ID sink combine preserves exact `ORDER BY` order; OR
+//   - Snapped strictly on boundaries of leading `required_partition_keys`
+//     columns (`RowLayout::EqualCompactRowRanges`, PG `IS NOT DISTINCT FROM`)
+//     so downstream `PhysicalWindowOperator` clones never split a partition.
+struct SortGlobalState final : public GlobalSourceState {
+  struct Slice {
+    size_t begin = 0;
+    size_t end = 0;
+  };
+
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return state == nullptr || state->sorted_perm.empty();
+  }
+
+  [[nodiscard]] uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept override {
+    return std::min<uint32_t>(requested,
+                              static_cast<uint32_t>(slices.size()));
+  }
+
+  std::shared_ptr<SortState> state;
+  std::vector<LogicalType> output_types;
+  std::vector<Slice> slices;
+};
+
+class SortWorkerSource final : public PhysicalSource {
+ public:
+  SortWorkerSource(std::shared_ptr<SortGlobalState> global, uint32_t worker_id)
+      : global_(std::move(global)) {
+    if (global_ != nullptr && worker_id < global_->slices.size()) {
+      cursor_ = global_->slices[worker_id].begin;
+      end_ = global_->slices[worker_id].end;
+    }
+  }
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return global_->output_types;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (chunk == nullptr || global_ == nullptr || global_->state == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "SortWorkerSource::GetData null argument");
+    }
+
+    chunk->Reset();
+    if (cursor_ >= end_) {
+      return SourceResult::FINISHED;
+    }
+
+    if (global_->state->exec_ctx != nullptr) {
+      if (Status st = global_->state->exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const size_t batch = std::min<size_t>(end_ - cursor_, kStandardVectorSize);
+    const std::span<const uint64_t> slice(
+        global_->state->sorted_perm.data() + cursor_, batch);
+    global_->state->in_mem_tuples->GatherToChunk(
+        slice, global_->state->num_keys, global_->state->num_payload, chunk);
+    cursor_ += batch;
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<SortGlobalState> global_;
+  size_t cursor_ = 0;
+  size_t end_ = 0;
+};
+
+}  // namespace
+
+Result<std::shared_ptr<GlobalSourceState>> SortSource::CreateGlobalSourceState(
+    const ParallelSourceRequest& req) {
+  if (state_ == nullptr || !state_->finalized || !state_->runs.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SortSource::CreateGlobalSourceState requires finalized in-memory "
+        "SortState");
+  }
+
+  auto gs = std::make_shared<SortGlobalState>();
+  gs->state = state_;
+  gs->output_types = output_types_;
+
+  const size_t total = state_->sorted_perm.size();
+  if (total == 0) {
+    return gs;
+  }
+
+  const size_t target_w = std::max<size_t>(
+      1, std::min<size_t>(req.max_workers, total));
+
+  if (req.required_partition_keys == 0) {
+    gs->slices.reserve(target_w);
+    for (size_t w = 0; w < target_w; ++w) {
+      const size_t lo = (w * total) / target_w;
+      const size_t hi = ((w + 1) * total) / target_w;
+      if (lo < hi) {
+        gs->slices.push_back(SortGlobalState::Slice{lo, hi});
+      }
+    }
+    return gs;
+  }
+
+  // Partition-boundary-aligned slicing for downstream `PhysicalWindowOperator`.
+  // Snap every interior split point forward until the leading
+  // `req.required_partition_keys` key columns differ under PG
+  // `IS NOT DISTINCT FROM`. If all rows belong to 1 giant partition, all
+  // interior boundaries snap to `total` and `slices.size() == 1` collapses
+  // cleanly to the zero-allocation sequential fallback.
+  const RowLayout& layout = state_->layout;
+  const size_t k = req.required_partition_keys;
+  const auto& perm = state_->sorted_perm;
+  const TupleDataCollection& tuples = *state_->in_mem_tuples;
+
+  auto same_partition = [&](size_t idx_a, size_t idx_b) -> bool {
+    return layout.EqualCompactRowRanges(tuples.RowPtr(perm[idx_a]),
+                                        tuples.RowPtr(perm[idx_b]), 0, k);
+  };
+
+  size_t cur = 0;
+  gs->slices.reserve(target_w);
+  for (size_t w = 1; w < target_w && cur < total; ++w) {
+    size_t bound = std::max(cur + 1, (w * total) / target_w);
+    while (bound < total && same_partition(bound - 1, bound)) {
+      ++bound;
+    }
+    if (bound > cur) {
+      gs->slices.push_back(SortGlobalState::Slice{cur, bound});
+      cur = bound;
+    }
+  }
+  if (cur < total) {
+    gs->slices.push_back(SortGlobalState::Slice{cur, total});
+  }
+
+  return gs;
+}
+
+std::unique_ptr<PhysicalSource> SortSource::CreateWorkerSource(
+    std::shared_ptr<GlobalSourceState> global_state,
+    uint32_t worker_id) const {
+  auto typed = std::static_pointer_cast<SortGlobalState>(
+      std::move(global_state));
+  return std::make_unique<SortWorkerSource>(std::move(typed), worker_id);
+}
+
 }  // namespace rocksql

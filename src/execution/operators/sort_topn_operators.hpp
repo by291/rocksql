@@ -176,10 +176,49 @@ class SortSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
+  // Called by `PipelineBuilder` ONLY when a `PhysicalWindowNode` sits directly
+  // over this `PhysicalSortNode` AND the first `k` items of `sort.order_by`
+  // are a verified permutation of `win.partition_by`.
+  void SetWindowPartitionKeyCount(size_t k) noexcept {
+    window_partition_key_count_ = k;
+  }
+
+  // Native parallel source contract (Phase 5.4a):
+  //   - In-memory sorted output ONLY (`state_->runs.empty()`); spilled external
+  //     K-way merge stays cleanly sequential.
+  //   - Preserves exact global `ORDER BY` via contiguous worker-ID slicing
+  //     (`RequiresParallelOrderPreservation() == true`).
+  //   - Supports partition-boundary-aligned slicing for `PhysicalWindowOperator`
+  //     when `window_partition_key_count_ == partition_key_count`.
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return state_ != nullptr && state_->finalized && !state_->closed &&
+           state_->runs.empty();
+  }
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept override {
+    return (state_ != nullptr) ? state_->ActualOutputRows() : std::nullopt;
+  }
+  [[nodiscard]] bool RequiresParallelOrderPreservation()
+      const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool SupportsPartitionAlignedParallel(
+      size_t partition_key_count) const noexcept override {
+    return SupportsParallel() && partition_key_count > 0 &&
+           window_partition_key_count_ == partition_key_count &&
+           state_->num_keys >= partition_key_count;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
+
  private:
   std::shared_ptr<SortState> state_;
   std::vector<LogicalType> output_types_;
   size_t cursor_ = 0;
+  size_t window_partition_key_count_ = 0;
 };
 
 // Shared bounded max-heap & spill-fallback state owned jointly by `TopNSink`
