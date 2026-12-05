@@ -1732,7 +1732,7 @@ std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept 
     if (guard.state != nullptr && guard.state->build_finalized &&
         !guard.state->spilled &&
         (guard.state->total_build_rows == 0 ||
-         guard.state->build_ht.Empty())) {
+         !guard.state->HasAnyInMemoryBuildKeys())) {
       if (telemetry_ != nullptr && guard.plan_node != nullptr) {
         telemetry_->RecordAqeAction(
             guard.plan_node,

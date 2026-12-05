@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
@@ -523,6 +524,45 @@ void HashJoinState::SyncAuxTrackedBytes() noexcept {
   tracked_aux_bytes = new_bytes;
 }
 
+void HashJoinState::GatherBuildColumns(
+    std::span<const uint64_t> row_ids, size_t src_col_offset, size_t col_count,
+    DataChunk* dst, size_t dst_row_offset, size_t dst_col_offset,
+    std::vector<const uint8_t*>* ptr_scratch) const {
+  if (!use_partitioned_build) {
+    build_tuples->GatherColumns(row_ids, src_col_offset, col_count, dst,
+                                dst_row_offset, dst_col_offset, ptr_scratch);
+    return;
+  }
+
+  const size_t n = row_ids.size();
+  if (n == 0 || col_count == 0) {
+    return;
+  }
+
+  const uint8_t* stack_ptrs[kStandardVectorSize];
+  std::vector<const uint8_t*> heap_ptrs;
+  const uint8_t** ptrs = nullptr;
+  if (ptr_scratch != nullptr) {
+    ptr_scratch->resize(n);
+    ptrs = ptr_scratch->data();
+  } else if (n <= kStandardVectorSize) {
+    ptrs = stack_ptrs;
+  } else {
+    heap_ptrs.resize(n);
+    ptrs = heap_ptrs.data();
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t rid = row_ids[i];
+    ptrs[i] =
+        (rid == TupleDataCollection::kNullRowId) ? nullptr : BuildRowPtr(rid);
+  }
+
+  TupleDataCollection::GatherColumnsFromRowPtrs(
+      build_layout, std::span<const uint8_t* const>(ptrs, n), src_col_offset,
+      col_count, dst, dst_row_offset, dst_col_offset);
+}
+
 void HashJoinState::ReleaseInMemoryBuild() noexcept {
   build_ht.Reset();
   std::vector<KeyBucket>().swap(key_buckets);
@@ -534,6 +574,14 @@ void HashJoinState::ReleaseInMemoryBuild() noexcept {
   if (build_tuples != nullptr) {
     build_tuples->Reset();
   }
+
+  for (auto& part : in_mem_partitions) {
+    if (part != nullptr) {
+      part->Reset();
+    }
+  }
+  in_mem_partitions.clear();
+  use_partitioned_build = false;
 }
 
 void HashJoinState::ReportTelemetry() noexcept {
@@ -689,7 +737,7 @@ void HashJoinState::ProbeKeysBatch(std::span<const Vector> key_vecs,
     }
   }
 
-  if (build_ht.Empty()) {
+  if (!HasAnyInMemoryBuildKeys()) {
     return;
   }
 
@@ -729,32 +777,76 @@ void HashJoinState::ProbeKeysBatch(std::span<const Vector> key_vecs,
   const uint64_t* hashes = local->probe_hashes.data();
   const uint32_t* valid_rows = local->valid_probe_rows.data();
 
-  for (size_t i = 0; i < valid_count; ++i) {
-    if (i + kHtPrefetchDist < valid_count) {
-      build_ht.PrefetchGroup(hashes[valid_rows[i + kHtPrefetchDist]]);
+  if (!use_partitioned_build) {
+    for (size_t i = 0; i < valid_count; ++i) {
+      if (i + kHtPrefetchDist < valid_count) {
+        build_ht.PrefetchGroup(hashes[valid_rows[i + kHtPrefetchDist]]);
+      }
+
+      const uint32_t p_row = valid_rows[i];
+      const uint64_t h = hashes[p_row];
+      uint64_t bucket_idx = 0;
+      const HashLookupHint hint =
+          build_ht.FindSingleHashCandidate(h, &bucket_idx);
+
+      if (hint == HashLookupHint::SINGLE_CANDIDATE) {
+        local->stage1_probe_rows.push_back(p_row);
+        local->stage1_head_ids.push_back(
+            key_buckets[static_cast<size_t>(bucket_idx)].head);
+      } else if (hint == HashLookupHint::MULTI_CANDIDATE) {
+        // Rare 64-bit hash collision across distinct keys: fall back directly
+        // to full key-equality resolution across every colliding slot.
+        const uint64_t* matched_bucket = build_ht.Find(h, [&](uint64_t b_idx) {
+          const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
+          return build_layout.EqualCompactRowRangeToVectors(
+              build_tuples->RowPtr(head_id), 0, key_vecs, p_row);
+        });
+        if (matched_bucket != nullptr) {
+          local->probe_heads[p_row] =
+              key_buckets[static_cast<size_t>(*matched_bucket)].head;
+        }
+      }
     }
+  } else {
+    // 16-partition Radix build path: route each valid probe hash directly to
+    // `in_mem_partitions[PartitionOfHash(h)]` and pack `(p << 56) | head_id`.
+    for (size_t i = 0; i < valid_count; ++i) {
+      if (i + kHtPrefetchDist < valid_count) {
+        const uint64_t pf_h = hashes[valid_rows[i + kHtPrefetchDist]];
+        const auto& pf_part = in_mem_partitions[PartitionOfHash(pf_h)];
+        if (pf_part != nullptr && !pf_part->build_ht.Empty()) {
+          pf_part->build_ht.PrefetchGroup(pf_h);
+        }
+      }
 
-    const uint32_t p_row = valid_rows[i];
-    const uint64_t h = hashes[p_row];
-    uint64_t bucket_idx = 0;
-    const HashLookupHint hint =
-        build_ht.FindSingleHashCandidate(h, &bucket_idx);
+      const uint32_t p_row = valid_rows[i];
+      const uint64_t h = hashes[p_row];
+      const size_t p = PartitionOfHash(h);
+      const BuildPartition* part = in_mem_partitions[p].get();
+      if (part == nullptr || part->build_ht.Empty()) {
+        continue;
+      }
 
-    if (hint == HashLookupHint::SINGLE_CANDIDATE) {
-      local->stage1_probe_rows.push_back(p_row);
-      local->stage1_head_ids.push_back(
-          key_buckets[static_cast<size_t>(bucket_idx)].head);
-    } else if (hint == HashLookupHint::MULTI_CANDIDATE) {
-      // Rare 64-bit hash collision across distinct keys: fall back directly to
-      // full key-equality resolution across every colliding slot in the chain.
-      const uint64_t* matched_bucket = build_ht.Find(h, [&](uint64_t b_idx) {
-        const uint64_t head_id = key_buckets[static_cast<size_t>(b_idx)].head;
-        return build_layout.EqualCompactRowRangeToVectors(
-            build_tuples->RowPtr(head_id), 0, key_vecs, p_row);
-      });
-      if (matched_bucket != nullptr) {
-        local->probe_heads[p_row] =
-            key_buckets[static_cast<size_t>(*matched_bucket)].head;
+      uint64_t bucket_idx = 0;
+      const HashLookupHint hint =
+          part->build_ht.FindSingleHashCandidate(h, &bucket_idx);
+
+      if (hint == HashLookupHint::SINGLE_CANDIDATE) {
+        local->stage1_probe_rows.push_back(p_row);
+        local->stage1_head_ids.push_back(PackPartRowId(
+            p, part->key_buckets[static_cast<size_t>(bucket_idx)].head));
+      } else if (hint == HashLookupHint::MULTI_CANDIDATE) {
+        const uint64_t* matched_bucket =
+            part->build_ht.Find(h, [&](uint64_t b_idx) {
+              const uint64_t head_id =
+                  part->key_buckets[static_cast<size_t>(b_idx)].head;
+              return build_layout.EqualCompactRowRangeToVectors(
+                  part->build_tuples->RowPtr(head_id), 0, key_vecs, p_row);
+            });
+        if (matched_bucket != nullptr) {
+          local->probe_heads[p_row] = PackPartRowId(
+              p, part->key_buckets[static_cast<size_t>(*matched_bucket)].head);
+        }
       }
     }
   }
@@ -769,14 +861,14 @@ void HashJoinState::ProbeKeysBatch(std::span<const Vector> key_vecs,
 
   for (size_t j = 0; j < stage1_count; ++j) {
     if (j + kRowPrefetchDist < stage1_count) {
-      __builtin_prefetch(build_tuples->RowPtr(s1_heads[j + kRowPrefetchDist]),
+      __builtin_prefetch(BuildRowPtr(s1_heads[j + kRowPrefetchDist]),
                          /*rw=*/0, /*locality=*/1);
     }
 
     const uint32_t p_row = s1_rows[j];
     const uint64_t head_id = s1_heads[j];
     if (build_layout.EqualCompactRowRangeToVectors(
-            build_tuples->RowPtr(head_id), 0, key_vecs, p_row)) {
+            BuildRowPtr(head_id), 0, key_vecs, p_row)) {
       local->probe_heads[p_row] = head_id;
     }
   }
@@ -864,7 +956,7 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
         local->cand_build_indices.push_back(cur_node);
         local->cand_probe_rows.push_back(p_cursor);
         local->probe_out_sel.indices.push_back(static_cast<uint32_t>(p_cursor));
-        cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+        cur_node = NextInChain(cur_node);
       }
 
       if (cur_node == kNoNext) {
@@ -887,9 +979,9 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
       return st;
     }
     if (build_cols > 0) {
-      build_tuples->GatherColumns(local->cand_build_indices, k, build_cols,
-                                  &local->cand_chunk, 0, probe_cols,
-                                  &local->gather_row_ptrs);
+      GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                         &local->cand_chunk, 0, probe_cols,
+                         &local->gather_row_ptrs);
     }
     local->cand_chunk.SetCardinality(cand_count);
 
@@ -960,7 +1052,7 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
       return OperatorResult::NEED_MORE_INPUT;
     }
 
-    if (build_ht.Empty() && build_has_null_key) {
+    if (!HasAnyInMemoryBuildKeys() && build_has_null_key) {
       // Every build row carried a disqualified NULL key, so every probe row
       // (NULL or non-NULL) evaluates `x IN (NULL, ...)` to SQL `NULL`.
       mark_out.SetConstant(Value::Null(LogicalType{TypeId::BOOLEAN}));
@@ -1047,7 +1139,7 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
         local->cand_build_indices.push_back(cur_node);
         local->cand_probe_rows.push_back(p_cursor);
         local->probe_out_sel.indices.push_back(static_cast<uint32_t>(p_cursor));
-        cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+        cur_node = NextInChain(cur_node);
       }
       if (cur_node == kNoNext) {
         ++p_cursor;
@@ -1069,9 +1161,9 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
       return st;
     }
     if (build_cols > 0) {
-      build_tuples->GatherColumns(local->cand_build_indices, k, build_cols,
-                                  &local->cand_chunk, 0, probe_cols,
-                                  &local->gather_row_ptrs);
+      GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                         &local->cand_chunk, 0, probe_cols,
+                         &local->gather_row_ptrs);
     }
     local->cand_chunk.SetCardinality(cand_count);
 
@@ -1181,7 +1273,7 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
       if (head == kNoNext) {
         continue;
       }
-      if (next_in_chain[static_cast<size_t>(head)] != kNoNext) {
+      if (NextInChain(head) != kNoNext) {
         local->ResetCursor();
         return Status::Error(
             SqlState::CARDINALITY_VIOLATION,
@@ -1225,7 +1317,7 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
           local->cand_probe_rows.push_back(p_cursor);
           local->probe_out_sel.indices.push_back(
               static_cast<uint32_t>(p_cursor));
-          cur_node = next_in_chain[static_cast<size_t>(cur_node)];
+          cur_node = NextInChain(cur_node);
         }
         if (cur_node == kNoNext) {
           ++p_cursor;
@@ -1247,9 +1339,9 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
         return st;
       }
       if (build_cols > 0) {
-        build_tuples->GatherColumns(local->cand_build_indices, k, build_cols,
-                                    &local->cand_chunk, 0, probe_cols,
-                                    &local->gather_row_ptrs);
+        GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                           &local->cand_chunk, 0, probe_cols,
+                           &local->gather_row_ptrs);
       }
       local->cand_chunk.SetCardinality(cand_count);
 
@@ -1287,8 +1379,8 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
     return st;
   }
   if (build_cols > 0) {
-    build_tuples->GatherColumns(local->single_matched_build, k, build_cols,
-                                output, 0, probe_cols, &local->gather_row_ptrs);
+    GatherBuildColumns(local->single_matched_build, k, build_cols, output, 0,
+                       probe_cols, &local->gather_row_ptrs);
   }
 
   output->SetCardinality(input_count);
@@ -1371,8 +1463,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
              budget_used < kStandardVectorSize) {
         local->cand_build_indices.push_back(local->chain_cursor);
         local->cand_probe_rows.push_back(local->probe_cursor);
-        local->chain_cursor =
-            next_in_chain[static_cast<size_t>(local->chain_cursor)];
+        local->chain_cursor = NextInChain(local->chain_cursor);
         ++budget_used;
       }
 
@@ -1416,9 +1507,9 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
         // Populate `cand_chunk` via column-major build gather + zero-copy probe
         // slice (`CandChunkRefGuard` drops shared probe refs on return).
         if (build_cols > 0) {
-          build_tuples->GatherColumns(local->cand_build_indices, k, build_cols,
-                                      &local->cand_chunk, 0, build_offset,
-                                      &local->gather_row_ptrs);
+          GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                             &local->cand_chunk, 0, build_offset,
+                             &local->gather_row_ptrs);
         }
         local->probe_out_sel.indices.resize(cand_count);
         for (size_t i = 0; i < cand_count; ++i) {
@@ -1484,9 +1575,8 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
     out_row = local->build_gather_ids.size();
     if (out_row > 0) {
       if (build_cols > 0) {
-        build_tuples->GatherColumns(local->build_gather_ids, k, build_cols,
-                                    output, 0, build_offset,
-                                    &local->gather_row_ptrs);
+        GatherBuildColumns(local->build_gather_ids, k, build_cols, output, 0,
+                           build_offset, &local->gather_row_ptrs);
       }
       if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                           local->probe_out_sel, out_row, output,
@@ -2975,6 +3065,662 @@ Status HashJoinBuildSink::CombineWorkerSinks(
   return state_->CombineBuildStates(&locals);
 }
 
+namespace {
+
+// Copies every binary record from `src` into `dst` (flushing `src` first if
+// needed and respecting cooperative cancellation).
+Status CopyJoinSpillFileRecords(SequentialSpillFile* src,
+                                SequentialSpillFile* dst,
+                                const ExecContext* exec_ctx) {
+  if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
+    return Status::Ok();
+  }
+  if (Status st = src->Flush(); !st.ok()) {
+    return st;
+  }
+  SequentialSpillFile::Reader reader = src->NewReader();
+  if (!reader.status().ok()) {
+    return reader.status();
+  }
+  size_t seen = 0;
+  while (reader.Valid()) {
+    if ((seen % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    if (Status st = dst->AppendRecord(reader.Payload()); !st.ok()) {
+      return st;
+    }
+    ++seen;
+    reader.Next();
+  }
+  return reader.status();
+}
+
+}  // namespace
+
+Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
+    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+    uint32_t effective_workers) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "HashJoinBuildSink::CombineAndFinalizeParallel called with null state");
+  }
+  if (state_->build_finalized) {
+    return true;
+  }
+  if (worker_sinks == nullptr || worker_sinks->empty()) {
+    return false;
+  }
+
+  // Guardrails G1/G2: bypass 16-partition radix build on sequential stages,
+  // nested pool workers, or small build sides (`< 4096` rows).
+  constexpr uint64_t kMinParallelFinalizeRows = 4096;
+  if (effective_workers <= 1 || exec_ctx_ == nullptr ||
+      exec_ctx_->parallel_executor == nullptr ||
+      ParallelExecutor::InParallelWorker() || !state_->layouts_initialized) {
+    return false;
+  }
+
+  std::vector<std::shared_ptr<HashJoinState>> locals;
+  locals.reserve(worker_sinks->size());
+  bool any_spilled = state_->spilled;
+  uint64_t combined_rows = state_->total_build_rows;
+  uint64_t combined_resident_bytes =
+      (state_->build_tuples != nullptr) ? state_->build_tuples->ResidentBytes()
+                                        : 0;
+
+  for (auto& s : *worker_sinks) {
+    auto* b = dynamic_cast<HashJoinBuildSink*>(s.get());
+    if (b == nullptr || b->state_ == nullptr) {
+      continue;
+    }
+    if (b->state_->spilled) {
+      any_spilled = true;
+    }
+    combined_rows += b->state_->total_build_rows;
+    if (b->state_->build_tuples != nullptr) {
+      combined_resident_bytes += b->state_->build_tuples->ResidentBytes();
+    }
+    locals.push_back(b->state_);
+  }
+
+  if (locals.empty()) {
+    return false;
+  }
+
+  if (!any_spilled && combined_rows < kMinParallelFinalizeRows) {
+    return false;
+  }
+
+  auto cleanup_all = [&]() noexcept {
+    for (auto& local : locals) {
+      if (local != nullptr) {
+        local->Cleanup();
+      }
+    }
+    state_->Cleanup();
+  };
+
+  if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+    cleanup_all();
+    return st;
+  }
+
+  // Fold worker counts, NULL-key flag, and peak memory stats into coordinator.
+  for (const auto& local : locals) {
+    state_->total_build_rows += local->total_build_rows;
+    if (local->build_has_null_key) {
+      state_->build_has_null_key = true;
+    }
+    if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+        local->tracker.peak_bytes() > 0) {
+      state_->telemetry->RecordMemoryStats(state_->plan_node,
+                                           local->tracker.peak_bytes(), 0, 0);
+    }
+  }
+
+  // Build unified input list (`state_` if non-empty + all `locals`).
+  std::vector<HashJoinState*> inputs;
+  inputs.reserve(locals.size() + 1);
+  if ((state_->build_tuples != nullptr && state_->build_tuples->RowCount() > 0) ||
+      state_->spilled) {
+    inputs.push_back(state_.get());
+  }
+  for (auto& local : locals) {
+    inputs.push_back(local.get());
+  }
+
+  const size_t k = state_->key_types.size();
+  const RowLayout& build_layout = state_->build_layout;
+  const uint64_t seed0 = HashSeedForDepth(0);
+  const bool want_rf = exec_ctx_->enable_runtime_filter &&
+                       exec_ctx_->runtime_filters != nullptr &&
+                       !state_->rf_builds.empty();
+  const uint32_t pool_workers = std::min<uint32_t>(
+      effective_workers, exec_ctx_->parallel_executor->max_concurrency());
+
+  auto read_compact_key = [&](const uint8_t* ptr, size_t col) -> Value {
+    if (RowLayout::IsNull(ptr, col)) {
+      return Value::Null(state_->key_types[col]);
+    }
+    const LogicalType& t = state_->key_types[col];
+    switch (t.id) {
+      case TypeId::BOOLEAN:
+        return Value::MakeBool(build_layout.GetBool(ptr, col));
+      case TypeId::INT4:
+        return Value::MakeInt4(build_layout.GetInt4(ptr, col));
+      case TypeId::INT8:
+        return Value::MakeInt8(build_layout.GetInt8(ptr, col));
+      case TypeId::FLOAT8:
+        return Value::MakeFloat8(build_layout.GetFloat8(ptr, col));
+      case TypeId::NUMERIC:
+        return Value::MakeNumeric(build_layout.GetNumeric(ptr, col), t.precision,
+                                  t.scale);
+      case TypeId::DATE:
+        return Value::MakeDate(build_layout.GetDate(ptr, col));
+      case TypeId::TIMESTAMP:
+        return Value::MakeTimestamp(build_layout.GetTimestamp(ptr, col));
+      case TypeId::TIMESTAMPTZ:
+        return Value::MakeTimestampTz(build_layout.GetTimestampTz(ptr, col));
+      case TypeId::INTERVAL:
+        return Value::MakeInterval(build_layout.GetInterval(ptr, col));
+      case TypeId::UUID:
+        return Value::MakeUuid(build_layout.GetUuid(ptr, col));
+      case TypeId::TEXT:
+        return Value::MakeText(
+            std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::BYTEA:
+        return Value::MakeBytea(
+            std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::JSONB:
+        return Value::MakeJsonb(
+            std::string(build_layout.GetStringView(ptr, col)));
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        auto res = RowCodec::DecodeCompositeCell(
+            t, build_layout.GetStringView(ptr, col));
+        return res.ok() ? std::move(res).value() : Value::Null(t);
+      }
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        return Value::Null();
+    }
+    return Value::Null();
+  };
+
+  // Estimate combined in-memory hash + tuple working set against `work_mem`.
+  const uint64_t est_ht_bytes = combined_rows * 40ULL;
+  const uint64_t wm = state_->tracker.work_mem_bytes();
+  const bool must_spill =
+      any_spilled ||
+      (!state_->spill_dir.empty() && wm > 0 &&
+       (combined_resident_bytes + est_ht_bytes > wm));
+
+  // ---------------------------------------------------------------------------
+  // Path A: Spilled Parallel Radix Build & Partition Merge
+  // ---------------------------------------------------------------------------
+  if (must_spill) {
+    const bool compress = SpillCompressionEnabled(exec_ctx_);
+
+    // Phase 1: Every non-spilled input state serializes and partitions its own
+    // resident `build_tuples` into local `build_partitions[0..15]`,
+    // `null_key_build_file`, and `spilled_rf_states` concurrently across workers.
+    const uint32_t spill_w = static_cast<uint32_t>(
+        std::min<size_t>(pool_workers, inputs.size()));
+    std::atomic<size_t> next_in{0};
+
+    Status p1_st = exec_ctx_->parallel_executor->RunParallel(
+        spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+          std::string jsonb_scratch;
+          std::string spill_buf;
+
+          while (true) {
+            const size_t idx = next_in.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= inputs.size()) {
+              break;
+            }
+            HashJoinState* src = inputs[idx];
+            if (src->spilled) {
+              continue;
+            }
+
+            src->build_partitions.clear();
+            src->build_partitions.reserve(HashJoinState::kNumPartitions);
+            for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+              src->build_partitions.emplace_back(
+                  state_->spill_dir, fmt::format("hj_b_d0_p{}", p), compress);
+            }
+            if (state_->build_outer) {
+              src->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
+                                                 compress);
+            }
+            if (want_rf && src->spilled_rf_states.empty()) {
+              src->spilled_rf_states.reserve(state_->rf_builds.size());
+              for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+                auto rf = std::make_shared<RuntimeFilterState>(
+                    spec.filter_id, state_->key_types[spec.build_key_idx],
+                    exec_ctx_->memory_manager, wm);
+                rf->BeginIncrementalSpilled(wm);
+                src->spilled_rf_states.push_back(std::move(rf));
+              }
+            }
+
+            if (src->build_tuples != nullptr) {
+              const uint64_t cnt = src->build_tuples->RowCount();
+              for (uint64_t r = 0; r < cnt; ++r) {
+                if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+                  if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                    return st;
+                  }
+                }
+                const uint8_t* ptr = src->build_tuples->RowPtr(r);
+                if (Status st = build_layout.SerializeRow(ptr, &spill_buf);
+                    !st.ok()) {
+                  return st;
+                }
+                if (CompactBuildRowHasDisqualifiedNullKey(
+                        build_layout, ptr, k, state_->null_safe_keys)) {
+                  if (state_->build_outer) {
+                    if (Status st =
+                            src->null_key_build_file.AppendRecord(spill_buf);
+                        !st.ok()) {
+                      return st;
+                    }
+                  }
+                  continue;
+                }
+                if (!src->spilled_rf_states.empty()) {
+                  for (size_t rf_i = 0; rf_i < state_->rf_builds.size();
+                       ++rf_i) {
+                    const size_t kcol = state_->rf_builds[rf_i].build_key_idx;
+                    if (!RowLayout::IsNull(ptr, kcol)) {
+                      const uint64_t kh = build_layout.HashCompactRowRange(
+                          ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
+                      src->spilled_rf_states[rf_i]->AddIncrementalKey(
+                          read_compact_key(ptr, kcol), kh);
+                    }
+                  }
+                }
+                const uint64_t h = build_layout.HashCompactRowRange(
+                    ptr, 0, k, seed0, &jsonb_scratch);
+                if (Status st = src->build_partitions[PartitionOfHash(h)]
+                                    .AppendRecord(spill_buf);
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            }
+            src->ReleaseInMemoryBuild();
+            src->spilled = true;
+          }
+          return Status::Ok();
+        });
+
+    if (!p1_st.ok()) {
+      cleanup_all();
+      return p1_st;
+    }
+
+    // Ensure coordinator destination partition files exist before parallel merge.
+    if (state_->build_partitions.empty()) {
+      state_->build_partitions.reserve(HashJoinState::kNumPartitions);
+      for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+        state_->build_partitions.emplace_back(
+            state_->spill_dir, fmt::format("hj_b_d0_p{}", p), compress);
+      }
+    }
+    if (state_->build_outer && state_->null_key_build_file.RecordCount() == 0) {
+      state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
+                                            compress);
+    }
+
+    // Phase 2: Concurrently concatenate worker partition files `p in [0..15]`
+    // into `state_->build_partitions[p]`.
+    const uint32_t merge_w = static_cast<uint32_t>(
+        std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
+    std::atomic<size_t> next_part{0};
+
+    Status p2_st = exec_ctx_->parallel_executor->RunParallel(
+        merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+          while (true) {
+            const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
+            if (p >= HashJoinState::kNumPartitions) {
+              break;
+            }
+            for (const auto& local : locals) {
+              if (p < local->build_partitions.size() &&
+                  local->build_partitions[p].RecordCount() > 0) {
+                if (Status st = CopyJoinSpillFileRecords(
+                        &local->build_partitions[p],
+                        &state_->build_partitions[p], state_->exec_ctx);
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            }
+          }
+          return Status::Ok();
+        });
+
+    if (!p2_st.ok()) {
+      cleanup_all();
+      return p2_st;
+    }
+
+    // Merge `null_key_build_file` and worker Runtime Filter summaries on
+    // coordinator.
+    if (want_rf && state_->spilled_rf_states.empty()) {
+      state_->spilled_rf_states.reserve(state_->rf_builds.size());
+      for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+        auto rf = std::make_shared<RuntimeFilterState>(
+            spec.filter_id, state_->key_types[spec.build_key_idx],
+            exec_ctx_->memory_manager, wm);
+        rf->BeginIncrementalSpilled(wm);
+        state_->spilled_rf_states.push_back(std::move(rf));
+      }
+    }
+
+    for (auto& local : locals) {
+      if (state_->build_outer && local->null_key_build_file.RecordCount() > 0) {
+        if (Status st = CopyJoinSpillFileRecords(&local->null_key_build_file,
+                                                 &state_->null_key_build_file,
+                                                 state_->exec_ctx);
+            !st.ok()) {
+          cleanup_all();
+          return st;
+        }
+      }
+      if (want_rf && !local->spilled_rf_states.empty()) {
+        for (size_t idx = 0; idx < state_->spilled_rf_states.size() &&
+                             idx < local->spilled_rf_states.size();
+             ++idx) {
+          if (local->spilled_rf_states[idx] != nullptr) {
+            state_->spilled_rf_states[idx]->MergeFrom(
+                *local->spilled_rf_states[idx]);
+          }
+        }
+      }
+      local->Cleanup();
+    }
+
+    state_->ReleaseInMemoryBuild();
+    state_->spilled = true;
+    if (Status fin_st = Finalize(); !fin_st.ok()) {
+      state_->Cleanup();
+      return fin_st;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Path B: In-Memory 16-Partition Radix Parallel SwissTable Build
+  // ---------------------------------------------------------------------------
+  struct BuildRowRef {
+    uint64_t row_id = 0;
+    uint64_t hash = 0;
+  };
+
+  // Phase 1: Parallel per-input hashing and 16-way row-index classification.
+  const size_t num_inputs = inputs.size();
+  std::vector<std::array<std::vector<BuildRowRef>,
+                         HashJoinState::kNumPartitions>>
+      part_refs(num_inputs);
+  std::vector<std::vector<uint64_t>> null_key_refs(num_inputs);
+
+  const uint32_t hash_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, num_inputs));
+  std::atomic<size_t> next_hash_in{0};
+
+  Status hash_st = exec_ctx_->parallel_executor->RunParallel(
+      hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        std::string jsonb_scratch;
+        while (true) {
+          const size_t idx =
+              next_hash_in.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= num_inputs) {
+            break;
+          }
+          const HashJoinState* src = inputs[idx];
+          if (src->build_tuples == nullptr) {
+            continue;
+          }
+          const uint64_t cnt = src->build_tuples->RowCount();
+          auto& buckets = part_refs[idx];
+          auto& nulls = null_key_refs[idx];
+
+          for (uint64_t r = 0; r < cnt; ++r) {
+            if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
+            const uint8_t* ptr = src->build_tuples->RowPtr(r);
+            if (CompactBuildRowHasDisqualifiedNullKey(
+                    build_layout, ptr, k, state_->null_safe_keys)) {
+              if (state_->build_outer) {
+                nulls.push_back(r);
+              }
+              continue;
+            }
+            const uint64_t h = build_layout.HashCompactRowRange(
+                ptr, 0, k, seed0, &jsonb_scratch);
+            buckets[PartitionOfHash(h)].push_back(BuildRowRef{r, h});
+          }
+        }
+        return Status::Ok();
+      });
+
+  if (!hash_st.ok()) {
+    cleanup_all();
+    return hash_st;
+  }
+
+  // Phase 2: Pre-allocate 16 independent `BuildPartition` slots, then claim
+  // `p in [0..15]` concurrently across workers to populate each partition's
+  // `TupleDataCollection`, SwissTable `LinearProbingHashTable`, FIFO duplicate
+  // chains, atomic `build_matched` bitmap, and partition-local Runtime Filters.
+  state_->in_mem_partitions.clear();
+  state_->in_mem_partitions.reserve(HashJoinState::kNumPartitions);
+  for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+    auto part =
+        std::make_unique<HashJoinState::BuildPartition>(state_->tracker.manager());
+    part->build_tuples = std::make_unique<TupleDataCollection>(
+        build_layout, &part->part_tracker);
+    state_->in_mem_partitions.push_back(std::move(part));
+  }
+
+  std::array<std::vector<std::shared_ptr<RuntimeFilterState>>,
+             HashJoinState::kNumPartitions>
+      part_rfs;
+
+  const uint32_t build_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
+  std::atomic<size_t> next_part{0};
+
+  Status build_st = exec_ctx_->parallel_executor->RunParallel(
+      build_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        std::string jsonb_scratch;
+        while (true) {
+          const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
+          if (p >= HashJoinState::kNumPartitions) {
+            break;
+          }
+
+          size_t part_row_total = 0;
+          for (size_t i = 0; i < num_inputs; ++i) {
+            part_row_total += part_refs[i][p].size();
+          }
+          if (part_row_total == 0) {
+            continue;
+          }
+
+          HashJoinState::BuildPartition& part = *state_->in_mem_partitions[p];
+          part.next_in_chain.reserve(part_row_total);
+
+          auto& local_rfs = part_rfs[p];
+          if (want_rf) {
+            local_rfs.reserve(state_->rf_builds.size());
+            for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
+              auto rf = std::make_shared<RuntimeFilterState>(
+                  spec.filter_id, state_->key_types[spec.build_key_idx],
+                  exec_ctx_->memory_manager, wm);
+              rf->BeginIncrementalSpilled(wm);
+              local_rfs.push_back(std::move(rf));
+            }
+          }
+
+          for (size_t i = 0; i < num_inputs; ++i) {
+            const HashJoinState* src = inputs[i];
+            const auto& refs = part_refs[i][p];
+            for (size_t ri = 0; ri < refs.size(); ++ri) {
+              if ((ri % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+                if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                  return st;
+                }
+              }
+              const BuildRowRef& ref = refs[ri];
+              const uint8_t* src_ptr = src->build_tuples->RowPtr(ref.row_id);
+              const uint64_t new_id =
+                  part.build_tuples->AppendCompactRow(src_ptr);
+              part.next_in_chain.push_back(HashJoinState::kNoNext);
+
+              const uint8_t* dst_ptr = part.build_tuples->RowPtr(new_id);
+              uint64_t* bucket_idx_ptr =
+                  part.build_ht.Find(ref.hash, [&](uint64_t b_idx) {
+                    const uint64_t head_id =
+                        part.key_buckets[static_cast<size_t>(b_idx)].head;
+                    return build_layout.EqualCompactRowRanges(
+                        part.build_tuples->RowPtr(head_id), dst_ptr, 0, k);
+                  });
+
+              if (bucket_idx_ptr != nullptr) {
+                HashJoinState::KeyBucket& bucket =
+                    part.key_buckets[static_cast<size_t>(*bucket_idx_ptr)];
+                part.next_in_chain[static_cast<size_t>(bucket.tail)] = new_id;
+                bucket.tail = new_id;
+              } else {
+                const uint64_t new_bucket_idx =
+                    static_cast<uint64_t>(part.key_buckets.size());
+                part.key_buckets.push_back(
+                    HashJoinState::KeyBucket{new_id, new_id});
+                (void)part.build_ht.InsertUnique(ref.hash, new_bucket_idx);
+              }
+
+              if (!local_rfs.empty()) {
+                for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
+                  const size_t kcol = state_->rf_builds[rf_i].build_key_idx;
+                  if (!RowLayout::IsNull(dst_ptr, kcol)) {
+                    const uint64_t kh = build_layout.HashCompactRowRange(
+                        dst_ptr, kcol, 1, /*seed=*/0, &jsonb_scratch);
+                    local_rfs[rf_i]->AddIncrementalKey(
+                        read_compact_key(dst_ptr, kcol), kh);
+                  }
+                }
+              }
+            }
+          }
+
+          if (state_->build_outer && part.build_tuples->RowCount() > 0) {
+            const size_t cnt = static_cast<size_t>(part.build_tuples->RowCount());
+            part.build_matched = std::make_unique<std::atomic<uint8_t>[]>(cnt);
+            for (size_t i = 0; i < cnt; ++i) {
+              part.build_matched[i].store(0, std::memory_order_relaxed);
+            }
+            part.build_matched_count = cnt;
+          }
+          part.SyncAuxTrackedBytes();
+        }
+        return Status::Ok();
+      });
+
+  if (!build_st.ok()) {
+    cleanup_all();
+    return build_st;
+  }
+
+  // Phase 3: Retain any `build_outer` NULL-key build rows inside a fresh
+  // `state_->build_tuples` (addressed via `kNullKeyPartIdx` during `Drain()`),
+  // release all worker states, merge the <= 16 partition RFs in O(P), and
+  // publish.
+  std::unique_ptr<TupleDataCollection> null_key_tuples;
+  if (state_->build_outer) {
+    size_t total_null_rows = 0;
+    for (const auto& nr : null_key_refs) {
+      total_null_rows += nr.size();
+    }
+    if (total_null_rows > 0) {
+      null_key_tuples =
+          std::make_unique<TupleDataCollection>(build_layout, &state_->tracker);
+      for (size_t i = 0; i < num_inputs; ++i) {
+        const HashJoinState* src = inputs[i];
+        for (uint64_t rid : null_key_refs[i]) {
+          (void)null_key_tuples->AppendCompactRow(
+              src->build_tuples->RowPtr(rid));
+        }
+      }
+    }
+  }
+
+  // Release worker states & coordinator's old single-HT buffers cleanly.
+  for (auto& local : locals) {
+    local->Cleanup();
+  }
+  state_->build_ht.Reset();
+  std::vector<HashJoinState::KeyBucket>().swap(state_->key_buckets);
+  std::vector<uint64_t>().swap(state_->next_in_chain);
+  state_->build_matched.reset();
+  state_->build_matched_count = 0;
+  if (state_->build_tuples != nullptr) {
+    state_->build_tuples->Reset();
+  }
+  if (null_key_tuples != nullptr) {
+    state_->build_tuples = std::move(null_key_tuples);
+    state_->AllocateBuildMatched(
+        static_cast<size_t>(state_->build_tuples->RowCount()));
+  } else {
+    state_->SyncAuxTrackedBytes();
+  }
+
+  if (want_rf) {
+    for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
+      const RuntimeFilterBuildSpec& spec = state_->rf_builds[rf_i];
+      auto merged_rf = std::make_shared<RuntimeFilterState>(
+          spec.filter_id, state_->key_types[spec.build_key_idx],
+          exec_ctx_->memory_manager, wm);
+      merged_rf->BeginIncrementalSpilled(wm);
+      for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+        if (rf_i < part_rfs[p].size() && part_rfs[p][rf_i] != nullptr) {
+          merged_rf->MergeFrom(*part_rfs[p][rf_i]);
+        }
+      }
+      merged_rf->total_build_rows = state_->total_build_rows;
+      merged_rf->published = true;
+      exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(merged_rf));
+    }
+  }
+
+  // Fold aggregate partition peak memory into telemetry once.
+  uint64_t total_part_peak = 0;
+  for (const auto& part : state_->in_mem_partitions) {
+    if (part != nullptr) {
+      total_part_peak += part->part_tracker.peak_bytes();
+    }
+  }
+  if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+      total_part_peak > 0) {
+    state_->telemetry->RecordMemoryStats(state_->plan_node, total_part_peak, 0,
+                                         0);
+  }
+
+  state_->use_partitioned_build = true;
+  state_->ReportTelemetry();
+  state_->build_finalized = true;
+  return true;
+}
+
 // =============================================================================
 // HashJoinProbeOp
 // =============================================================================
@@ -3281,9 +4027,17 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
     std::vector<HashJoinState::KeyBucket>().swap(state_->key_buckets);
     std::vector<uint64_t>().swap(state_->next_in_chain);
     state_->SyncAuxTrackedBytes();
+    if (state_->use_partitioned_build) {
+      for (auto& part : state_->in_mem_partitions) {
+        if (part != nullptr) {
+          part->ReleaseHashIndex();
+        }
+      }
+    }
     state_->ReportTelemetry();
 
     in_mem_drain_started_ = true;
+    in_mem_drain_part_idx_ = 0;
     in_mem_build_cursor_ = 0;
   }
 
@@ -3292,25 +4046,70 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
   const size_t probe_cols = state_->probe_types.size();
   const size_t build_offset = state_->output_build_first ? 0 : probe_cols;
   const size_t probe_offset = state_->output_build_first ? build_cols : 0;
-  const uint64_t build_count =
-      (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount() : 0;
 
   probe_local_.build_gather_ids.clear();
-  while (in_mem_build_cursor_ < build_count &&
-         probe_local_.build_gather_ids.size() < kStandardVectorSize) {
-    if ((in_mem_build_cursor_ % kCancelCheckStride) == 0 &&
-        exec_ctx_ != nullptr) {
-      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-        state_->Cleanup();
-        return st;
+
+  bool all_exhausted = false;
+  if (!state_->use_partitioned_build) {
+    const uint64_t build_count =
+        (state_->build_tuples != nullptr) ? state_->build_tuples->RowCount()
+                                          : 0;
+    while (in_mem_build_cursor_ < build_count &&
+           probe_local_.build_gather_ids.size() < kStandardVectorSize) {
+      if ((in_mem_build_cursor_ % kCancelCheckStride) == 0 &&
+          exec_ctx_ != nullptr) {
+        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+      }
+
+      const uint64_t b_idx = in_mem_build_cursor_++;
+      if (state_->IsBuildMatched(b_idx)) {
+        continue;
+      }
+      probe_local_.build_gather_ids.push_back(b_idx);
+    }
+    all_exhausted = (in_mem_build_cursor_ >= build_count);
+  } else {
+    // Scan partitions `0 .. kNumPartitions - 1` followed by `kNullKeyPartIdx`
+    // (unmatched NULL-key build rows retained in `state_->build_tuples`).
+    while (in_mem_drain_part_idx_ <= HashJoinState::kNullKeyPartIdx &&
+           probe_local_.build_gather_ids.size() < kStandardVectorSize) {
+      const TupleDataCollection* cur_coll = nullptr;
+      if (in_mem_drain_part_idx_ < state_->in_mem_partitions.size() &&
+          state_->in_mem_partitions[in_mem_drain_part_idx_] != nullptr) {
+        cur_coll =
+            state_->in_mem_partitions[in_mem_drain_part_idx_]->build_tuples.get();
+      } else if (in_mem_drain_part_idx_ == HashJoinState::kNullKeyPartIdx) {
+        cur_coll = state_->build_tuples.get();
+      }
+
+      const uint64_t part_rows =
+          (cur_coll != nullptr) ? cur_coll->RowCount() : 0;
+      while (in_mem_build_cursor_ < part_rows &&
+             probe_local_.build_gather_ids.size() < kStandardVectorSize) {
+        if ((in_mem_build_cursor_ % kCancelCheckStride) == 0 &&
+            exec_ctx_ != nullptr) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            state_->Cleanup();
+            return st;
+          }
+        }
+        const uint64_t packed = HashJoinState::PackPartRowId(
+            in_mem_drain_part_idx_, in_mem_build_cursor_++);
+        if (state_->IsBuildMatched(packed)) {
+          continue;
+        }
+        probe_local_.build_gather_ids.push_back(packed);
+      }
+
+      if (in_mem_build_cursor_ >= part_rows) {
+        ++in_mem_drain_part_idx_;
+        in_mem_build_cursor_ = 0;
       }
     }
-
-    const uint64_t b_idx = in_mem_build_cursor_++;
-    if (state_->IsBuildMatched(b_idx)) {
-      continue;
-    }
-    probe_local_.build_gather_ids.push_back(b_idx);
+    all_exhausted = (in_mem_drain_part_idx_ > HashJoinState::kNullKeyPartIdx);
   }
 
   const size_t out_row = probe_local_.build_gather_ids.size();
@@ -3321,9 +4120,9 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
   }
 
   if (build_cols > 0) {
-    state_->build_tuples->GatherColumns(probe_local_.build_gather_ids, k,
-                                        build_cols, output, 0, build_offset,
-                                        &probe_local_.gather_row_ptrs);
+    state_->GatherBuildColumns(probe_local_.build_gather_ids, k, build_cols,
+                               output, 0, build_offset,
+                               &probe_local_.gather_row_ptrs);
   }
   if (probe_cols > 0) {
     for (size_t c = 0; c < probe_cols; ++c) {
@@ -3333,7 +4132,7 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
   }
 
   output->SetCardinality(out_row);
-  if (in_mem_build_cursor_ >= build_count) {
+  if (all_exhausted) {
     // All output rows have been materialized by value into `output`, so shared
     // build buffers can be released eagerly right now.
     state_->Cleanup();

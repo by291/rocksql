@@ -31,6 +31,7 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
@@ -1207,6 +1208,336 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
       }
     }
     EXPECT_EQ(count, 6000u);
+  }
+
+  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  size_t leftover_spills = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+    if (entry.path().extension() == ".spill") {
+      ++leftover_spills;
+    }
+  }
+  EXPECT_EQ(leftover_spills, 0u);
+  std::filesystem::remove_all(spill_dir);
+}
+
+// -----------------------------------------------------------------------------
+// Task 4: Radix-Partitioned Parallel Finalize for HashJoinBuildSink
+// -----------------------------------------------------------------------------
+
+TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
+  const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
+  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  ParallelExecutor pool(/*num_threads=*/4);
+
+  const std::vector<LogicalType> build_types = {
+      LogicalType{TypeId::INT4},  // bk
+      LogicalType{TypeId::INT8},  // bv
+  };
+  const std::vector<LogicalType> probe_types = {
+      LogicalType{TypeId::INT4},  // pk
+      LogicalType{TypeId::INT8},  // pv
+  };
+
+  auto make_join_state = [&](JoinType jt, const ExecContext* ctx,
+                             bool with_rf) {
+    auto state = std::make_shared<HashJoinState>(ctx);
+    state->join_type = jt;
+    state->build_outer = (jt == JoinType::LEFT || jt == JoinType::FULL);
+    state->probe_outer = (jt == JoinType::RIGHT || jt == JoinType::FULL);
+    state->output_build_first =
+        (jt == JoinType::INNER || jt == JoinType::LEFT ||
+         jt == JoinType::RIGHT || jt == JoinType::FULL);
+    state->build_types = build_types;
+    state->probe_types = probe_types;
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      state->output_types = probe_types;
+    } else if (jt == JoinType::MARK) {
+      state->output_types = {LogicalType{TypeId::INT4},
+                             LogicalType{TypeId::INT8},
+                             LogicalType{TypeId::BOOLEAN}};
+      state->mark_uncorrelated_equi = true;
+    } else if (jt == JoinType::SINGLE) {
+      state->output_types = {LogicalType{TypeId::INT4},
+                             LogicalType{TypeId::INT8},
+                             LogicalType{TypeId::INT4},
+                             LogicalType{TypeId::INT8}};
+    } else {
+      state->output_types = {LogicalType{TypeId::INT4},
+                             LogicalType{TypeId::INT8},
+                             LogicalType{TypeId::INT4},
+                             LogicalType{TypeId::INT8}};
+    }
+    state->null_safe_keys = {false};
+    state->InitLayouts({LogicalType{TypeId::INT4}});
+    if (with_rf && ctx->runtime_filters != nullptr) {
+      state->rf_builds.push_back(RuntimeFilterBuildSpec{/*filter_id=*/0,
+                                                        /*build_key_idx=*/0});
+    }
+    return state;
+  };
+
+  auto make_build_sink = [&](std::shared_ptr<HashJoinState> state,
+                             const ExecContext* ctx) {
+    std::vector<std::unique_ptr<BoundExpr>> keys;
+    keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}, "bk"));
+    return std::make_unique<HashJoinBuildSink>(std::move(state),
+                                               std::move(keys), ctx);
+  };
+
+  auto make_probe_op = [&](std::shared_ptr<HashJoinState> state,
+                           const ExecContext* ctx) {
+    std::vector<std::unique_ptr<BoundExpr>> keys;
+    keys.push_back(std::make_unique<BoundColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}, "pk"));
+    return std::make_unique<HashJoinProbeOp>(std::move(state), std::move(keys),
+                                             /*residual_condition=*/nullptr,
+                                             ctx);
+  };
+
+  auto feed_build = [&](PhysicalSink* sink, int count, int worker_idx,
+                        bool unique_keys) {
+    DataChunk chunk;
+    chunk.Initialize(build_types, 256);
+    int emitted = 0;
+    while (emitted < count) {
+      chunk.Reset();
+      const size_t n = static_cast<size_t>(std::min(256, count - emitted));
+      for (size_t r = 0; r < n; ++r) {
+        const int idx = worker_idx * count + emitted + static_cast<int>(r);
+        if (!unique_keys && (idx % 250) == 0) {
+          chunk.data(0).SetNull(r);
+        } else {
+          // For `SINGLE` join, keep keys strictly unique; otherwise include
+          // duplicate keys (`idx % (count * 2)`).
+          const int32_t key =
+              unique_keys ? (idx + 1) : ((idx % 3000) + 1);
+          chunk.data(0).SetInt4(r, key);
+        }
+        chunk.data(1).SetInt8(r, static_cast<int64_t>(idx));
+      }
+      chunk.SetCardinality(n);
+      auto res = sink->Consume(chunk);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      emitted += static_cast<int>(n);
+    }
+  };
+
+  auto run_probe_checksum = [&](HashJoinProbeOp* probe, int probe_rows) {
+    DataChunk in;
+    in.Initialize(probe_types, 256);
+    DataChunk out;
+    out.Initialize(probe->OutputTypes(), kStandardVectorSize);
+
+    uint64_t out_rows = 0;
+    int64_t checksum = 0;
+
+    auto absorb = [&](const DataChunk& ch) {
+      for (size_t r = 0; r < ch.size(); ++r) {
+        ++out_rows;
+        for (size_t c = 0; c < ch.column_count(); ++c) {
+          if (ch.data(c).IsNull(r)) {
+            checksum += static_cast<int64_t>(c + 1) * 13;
+          } else if (ch.data(c).type().id == TypeId::INT4) {
+            checksum += ch.data(c).GetInt4(r);
+          } else if (ch.data(c).type().id == TypeId::INT8) {
+            checksum += ch.data(c).GetInt8(r);
+          } else if (ch.data(c).type().id == TypeId::BOOLEAN) {
+            checksum += ch.data(c).GetBool(r) ? 7 : 3;
+          }
+        }
+      }
+    };
+
+    int emitted = 0;
+    while (emitted < probe_rows) {
+      in.Reset();
+      const size_t n =
+          static_cast<size_t>(std::min(256, probe_rows - emitted));
+      for (size_t r = 0; r < n; ++r) {
+        const int idx = emitted + static_cast<int>(r);
+        if ((idx % 199) == 0) {
+          in.data(0).SetNull(r);
+        } else {
+          // Half matching keys `[1..3000]`, half unmatched `[3001..5000]`.
+          in.data(0).SetInt4(r, (idx % 4000) + 1);
+        }
+        in.data(1).SetInt8(r, static_cast<int64_t>(idx * 3));
+      }
+      in.SetCardinality(n);
+
+      while (true) {
+        out.Reset();
+        auto r = probe->Execute(in, &out);
+        EXPECT_TRUE(r.ok()) << r.status().message();
+        if (out.size() > 0) {
+          absorb(out);
+        }
+        if (!r.ok() || r.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+          break;
+        }
+      }
+      emitted += static_cast<int>(n);
+    }
+
+    while (true) {
+      out.Reset();
+      auto r = probe->Drain(&out);
+      EXPECT_TRUE(r.ok()) << r.status().message();
+      if (out.size() > 0) {
+        absorb(out);
+      }
+      if (!r.ok() || r.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+        break;
+      }
+    }
+
+    return std::pair<uint64_t, int64_t>{out_rows, checksum};
+  };
+
+  // Case 1 (G1 Bypass): 200 build rows < 4096 -> `use_partitioned_build == false`.
+  {
+    ExecContext ctx;
+    ctx.memory_manager = &mgr;
+    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.spill_dir = spill_dir.string();
+    ctx.parallel_executor = &pool;
+    ctx.max_parallel_workers = 4;
+
+    auto state = make_join_state(JoinType::INNER, &ctx, /*with_rf=*/false);
+    auto sink = make_build_sink(state, &ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = sink->CreateWorkerSink();
+      feed_build(workers[w].get(), 50, static_cast<int>(w), false);
+    }
+
+    auto handled = sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    EXPECT_FALSE(handled.value());
+    EXPECT_FALSE(state->use_partitioned_build);
+    EXPECT_TRUE(state->in_mem_partitions.empty());
+    ASSERT_TRUE(sink->CombineWorkerSinks(&workers).ok());
+    workers.clear();
+    ASSERT_TRUE(sink->Finalize().ok());
+    EXPECT_TRUE(state->HasAnyInMemoryBuildKeys());
+    state->Cleanup();
+  }
+
+  // Case 2 (In-Memory 16-Partition Radix Build + RF + All 8 Join Types):
+  // 8,192 build rows across 4 workers -> exact parity with sequential build.
+  const std::vector<JoinType> all_types = {
+      JoinType::INNER, JoinType::LEFT, JoinType::RIGHT, JoinType::FULL,
+      JoinType::SEMI,  JoinType::ANTI, JoinType::MARK,  JoinType::SINGLE,
+  };
+
+  for (JoinType jt : all_types) {
+    const bool unique_keys = (jt == JoinType::SINGLE);
+
+    ExecContext par_ctx;
+    par_ctx.memory_manager = &mgr;
+    par_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    par_ctx.spill_dir = spill_dir.string();
+    par_ctx.parallel_executor = &pool;
+    par_ctx.max_parallel_workers = 4;
+    par_ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+
+    auto par_state =
+        make_join_state(jt, &par_ctx, /*with_rf=*/(jt == JoinType::INNER));
+    auto par_sink = make_build_sink(par_state, &par_ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = par_sink->CreateWorkerSink();
+      feed_build(workers[w].get(), 2048, static_cast<int>(w), unique_keys);
+    }
+
+    auto handled = par_sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+    EXPECT_TRUE(par_state->use_partitioned_build);
+    EXPECT_EQ(par_state->in_mem_partitions.size(),
+              HashJoinState::kNumPartitions);
+    EXPECT_TRUE(par_state->HasAnyInMemoryBuildKeys());
+
+    if (jt == JoinType::INNER) {
+      auto rf = par_ctx.runtime_filters->Find(0);
+      ASSERT_NE(rf, nullptr);
+      EXPECT_TRUE(rf->published);
+      EXPECT_FALSE(rf->MayContainValue(Value::MakeInt4(1)));  // idx%3000==0 => NULL
+      EXPECT_TRUE(rf->MayContainValue(Value::MakeInt4(2)));
+      EXPECT_TRUE(rf->MayContainValue(Value::MakeInt4(3000)));
+      EXPECT_FALSE(rf->MayContainValue(Value::MakeInt4(999999)));
+    }
+
+    auto par_probe = make_probe_op(par_state, &par_ctx);
+    const auto par_res = run_probe_checksum(par_probe.get(), /*probe_rows=*/2000);
+    par_state->Cleanup();
+
+    // Compare against 1-worker sequential build.
+    ExecContext seq_ctx;
+    seq_ctx.memory_manager = &mgr;
+    seq_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    seq_ctx.spill_dir = spill_dir.string();
+    auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
+    auto seq_sink = make_build_sink(seq_state, &seq_ctx);
+    for (size_t w = 0; w < 4; ++w) {
+      feed_build(seq_sink.get(), 2048, static_cast<int>(w), unique_keys);
+    }
+    ASSERT_TRUE(seq_sink->Finalize().ok());
+    auto seq_probe = make_probe_op(seq_state, &seq_ctx);
+    const auto seq_res = run_probe_checksum(seq_probe.get(), /*probe_rows=*/2000);
+    seq_state->Cleanup();
+
+    EXPECT_EQ(par_res, seq_res) << "JoinType=" << static_cast<int>(jt);
+  }
+
+  // Case 3 (Spilled Parallel Radix Build under tight `work_mem = 64KB`):
+  for (JoinType jt :
+       {JoinType::INNER, JoinType::LEFT, JoinType::FULL, JoinType::ANTI}) {
+    ExecContext par_ctx;
+    par_ctx.memory_manager = &mgr;
+    par_ctx.work_mem_bytes = 64ULL * 1024ULL;
+    par_ctx.spill_dir = spill_dir.string();
+    par_ctx.parallel_executor = &pool;
+    par_ctx.max_parallel_workers = 4;
+    par_ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+
+    auto par_state =
+        make_join_state(jt, &par_ctx, /*with_rf=*/(jt == JoinType::INNER));
+    auto par_sink = make_build_sink(par_state, &par_ctx);
+    std::vector<std::unique_ptr<PhysicalSink>> workers(4);
+    for (size_t w = 0; w < 4; ++w) {
+      workers[w] = par_sink->CreateWorkerSink();
+      feed_build(workers[w].get(), 1500, static_cast<int>(w), false);
+    }
+
+    auto handled = par_sink->CombineAndFinalizeParallel(&workers, 4);
+    ASSERT_TRUE(handled.ok()) << handled.status().message();
+    ASSERT_TRUE(handled.value());
+    workers.clear();
+    EXPECT_TRUE(par_state->spilled);
+
+    auto par_probe = make_probe_op(par_state, &par_ctx);
+    const auto par_res = run_probe_checksum(par_probe.get(), /*probe_rows=*/1200);
+    par_state->Cleanup();
+
+    ExecContext seq_ctx;
+    seq_ctx.memory_manager = &mgr;
+    seq_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    seq_ctx.spill_dir = spill_dir.string();
+    auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
+    auto seq_sink = make_build_sink(seq_state, &seq_ctx);
+    for (size_t w = 0; w < 4; ++w) {
+      feed_build(seq_sink.get(), 1500, static_cast<int>(w), false);
+    }
+    ASSERT_TRUE(seq_sink->Finalize().ok());
+    auto seq_probe = make_probe_op(seq_state, &seq_ctx);
+    const auto seq_res = run_probe_checksum(seq_probe.get(), /*probe_rows=*/1200);
+    seq_state->Cleanup();
+
+    EXPECT_EQ(par_res, seq_res) << "Spilled JoinType=" << static_cast<int>(jt);
   }
 
   EXPECT_EQ(mgr.CurrentBytes(), 0u);

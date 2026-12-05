@@ -114,14 +114,78 @@ struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
   static constexpr uint32_t kMaxPartitionDepth = 4;
   static constexpr uint64_t kNoNext = UINT64_MAX;
+  static constexpr uint32_t kPartShift = 56;
+  static constexpr uint64_t kPartRowMask = (uint64_t{1} << kPartShift) - 1;
+  static constexpr size_t kNullKeyPartIdx = kNumPartitions;
   static_assert(kNoNext == TupleDataCollection::kNullRowId,
                 "HashJoinState::kNoNext must equal TupleDataCollection::kNullRowId "
                 "so unmatched build sentinel vectors pass directly to GatherColumns");
+
+  [[nodiscard]] static constexpr uint64_t PackPartRowId(
+      size_t part_idx, uint64_t local_row_id) noexcept {
+    return (static_cast<uint64_t>(part_idx) << kPartShift) |
+           (local_row_id & kPartRowMask);
+  }
 
   // Flat FIFO bucket list head/tail indices inside `build_tuples`.
   struct KeyBucket {
     uint64_t head = kNoNext;
     uint64_t tail = kNoNext;
+  };
+
+  // Independent Radix-partitioned in-memory build sub-table populated in
+  // parallel by `HashJoinBuildSink::CombineAndFinalizeParallel` (Phase 5.4b).
+  // `part_tracker` is declared FIRST so `build_tuples` and `build_ht` release
+  // tracked bytes strictly before `part_tracker` destructs.
+  struct BuildPartition {
+    explicit BuildPartition(MemoryManager* mgr = nullptr)
+        : part_tracker(mgr, /*work_mem_bytes=*/0), build_ht(&part_tracker) {}
+    ~BuildPartition() noexcept { Reset(); }
+
+    BuildPartition(const BuildPartition&) = delete;
+    BuildPartition& operator=(const BuildPartition&) = delete;
+
+    void SyncAuxTrackedBytes() noexcept {
+      const uint64_t want =
+          static_cast<uint64_t>(key_buckets.capacity()) * sizeof(KeyBucket) +
+          static_cast<uint64_t>(next_in_chain.capacity()) * sizeof(uint64_t) +
+          static_cast<uint64_t>(build_matched_count) *
+              sizeof(std::atomic<uint8_t>);
+      if (want > tracked_aux_bytes) {
+        part_tracker.Reserve(want - tracked_aux_bytes);
+      } else if (tracked_aux_bytes > want) {
+        part_tracker.Release(tracked_aux_bytes - want);
+      }
+      tracked_aux_bytes = want;
+    }
+
+    void ReleaseHashIndex() noexcept {
+      build_ht.Reset();
+      std::vector<KeyBucket>().swap(key_buckets);
+      std::vector<uint64_t>().swap(next_in_chain);
+      SyncAuxTrackedBytes();
+    }
+
+    void Reset() noexcept {
+      build_ht.Reset();
+      std::vector<KeyBucket>().swap(key_buckets);
+      std::vector<uint64_t>().swap(next_in_chain);
+      build_matched.reset();
+      build_matched_count = 0;
+      SyncAuxTrackedBytes();
+      if (build_tuples != nullptr) {
+        build_tuples->Reset();
+      }
+    }
+
+    MemoryTracker part_tracker;
+    std::unique_ptr<TupleDataCollection> build_tuples;
+    LinearProbingHashTable build_ht;
+    std::vector<KeyBucket> key_buckets;
+    std::vector<uint64_t> next_in_chain;
+    std::unique_ptr<std::atomic<uint8_t>[]> build_matched;
+    size_t build_matched_count = 0;
+    uint64_t tracked_aux_bytes = 0;
   };
 
   struct PendingPair {
@@ -153,11 +217,73 @@ struct HashJoinState {
   // `NextSpilledOutputChunk`), updating `tracker` via `SyncAuxTrackedBytes()`.
   void AllocateBuildMatched(size_t count);
 
+  // Returns true iff at least one non-disqualified build key exists in memory
+  // across either the single `build_ht` or `in_mem_partitions[0..15]`.
+  [[nodiscard]] bool HasAnyInMemoryBuildKeys() const noexcept {
+    if (!use_partitioned_build) {
+      return !build_ht.Empty();
+    }
+    for (const auto& part : in_mem_partitions) {
+      if (part != nullptr && !part->build_ht.Empty()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // O(1) compact build-row lookup supporting both single-HT `build_tuples` and
+  // 16-partition packed row IDs (`kNullKeyPartIdx` maps to NULL-key build rows
+  // in `build_tuples`).
+  [[nodiscard]] const uint8_t* BuildRowPtr(uint64_t row_id) const noexcept {
+    if (!use_partitioned_build) {
+      return build_tuples->RowPtr(row_id);
+    }
+    const size_t p = static_cast<size_t>(row_id >> kPartShift);
+    const uint64_t lid = row_id & kPartRowMask;
+    if (p == kNullKeyPartIdx) {
+      return build_tuples->RowPtr(lid);
+    }
+    return in_mem_partitions[p]->build_tuples->RowPtr(lid);
+  }
+
+  // Advances along a duplicate-key FIFO chain, returning `kNoNext` at tail.
+  [[nodiscard]] uint64_t NextInChain(uint64_t row_id) const noexcept {
+    if (!use_partitioned_build) {
+      return next_in_chain[static_cast<size_t>(row_id)];
+    }
+    const size_t p = static_cast<size_t>(row_id >> kPartShift);
+    const uint64_t lid = row_id & kPartRowMask;
+    const uint64_t nxt =
+        in_mem_partitions[p]->next_in_chain[static_cast<size_t>(lid)];
+    return (nxt == kNoNext) ? kNoNext : PackPartRowId(p, nxt);
+  }
+
+  // Column-major vectorized build gather supporting both single `build_tuples`
+  // and 16-partition packed build row IDs (`kNullRowId` emits SQL NULLs).
+  void GatherBuildColumns(std::span<const uint64_t> row_ids,
+                          size_t src_col_offset, size_t col_count,
+                          DataChunk* dst, size_t dst_row_offset,
+                          size_t dst_col_offset,
+                          std::vector<const uint8_t*>* ptr_scratch) const;
+
   // Marks build row `b_idx` matched using read-before-write relaxed atomics so
   // concurrent parallel probe workers avoid MESI cache-line ping-pong on hot
   // build keys. Visibility into coordinator `Drain()` is guaranteed by the
   // mutex/CV join barrier at the end of `ParallelExecutor::RunParallel()`.
   void MarkBuildMatched(uint64_t b_idx) const noexcept {
+    if (use_partitioned_build) {
+      const size_t p = static_cast<size_t>(b_idx >> kPartShift);
+      const uint64_t lid = b_idx & kPartRowMask;
+      if (p < in_mem_partitions.size() && in_mem_partitions[p] != nullptr &&
+          in_mem_partitions[p]->build_matched != nullptr) {
+        std::atomic<uint8_t>& slot =
+            in_mem_partitions[p]->build_matched[static_cast<size_t>(lid)];
+        if (slot.load(std::memory_order_relaxed) == 0) {
+          slot.store(1, std::memory_order_relaxed);
+        }
+      }
+      return;
+    }
     if (build_matched == nullptr) {
       return;
     }
@@ -169,6 +295,19 @@ struct HashJoinState {
 
   // Returns true iff build row `b_idx` was matched by at least one probe row.
   [[nodiscard]] bool IsBuildMatched(uint64_t b_idx) const noexcept {
+    if (use_partitioned_build) {
+      const size_t p = static_cast<size_t>(b_idx >> kPartShift);
+      const uint64_t lid = b_idx & kPartRowMask;
+      if (p == kNullKeyPartIdx) {
+        return build_matched != nullptr &&
+               build_matched[static_cast<size_t>(lid)].load(
+                   std::memory_order_relaxed) != 0;
+      }
+      return p < in_mem_partitions.size() && in_mem_partitions[p] != nullptr &&
+             in_mem_partitions[p]->build_matched != nullptr &&
+             in_mem_partitions[p]->build_matched[static_cast<size_t>(lid)].load(
+                 std::memory_order_relaxed) != 0;
+    }
     return build_matched != nullptr &&
            build_matched[static_cast<size_t>(b_idx)].load(
                std::memory_order_relaxed) != 0;
@@ -274,6 +413,11 @@ struct HashJoinState {
   size_t build_matched_count = 0;
   uint64_t tracked_aux_bytes = 0;
 
+  // Radix-partitioned in-memory build tables (empty on sequential / small-build
+  // stages to uphold Guardrail G1 zero overhead).
+  std::vector<std::unique_ptr<BuildPartition>> in_mem_partitions;
+  bool use_partitioned_build = false;
+
   // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
   std::vector<SequentialSpillFile> build_partitions;
   std::vector<SequentialSpillFile> probe_partitions;
@@ -346,6 +490,9 @@ class HashJoinBuildSink final : public PhysicalSink {
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
       std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+      uint32_t effective_workers) override;
 
   [[nodiscard]] const std::shared_ptr<HashJoinState>& state() const noexcept {
     return state_;
@@ -437,6 +584,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
   const ExecContext* exec_ctx_ = nullptr;
   bool owns_shared_cleanup_ = true;
   bool in_mem_drain_started_ = false;
+  size_t in_mem_drain_part_idx_ = 0;
   uint64_t in_mem_build_cursor_ = 0;
 
   // Persistent worker-local stateful probe-key executor and probe cursor state
