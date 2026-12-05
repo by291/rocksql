@@ -14,6 +14,9 @@
 //             cleanup.
 //   - Task 4: `MinMaxState::dynamic_bytes`, byte-and-row-bounded Window paged
 //             spill slicing (`min = 1` row), and LRU `WindowPageCache`.
+//   - Task 5: Full out-of-core block-paged sliding window evaluator parity
+//             (`ROWS`/`GROUPS`/`RANGE`/`EXCLUDE`, navigation, `NaN`/mixed-NULL,
+//             error SQLSTATEs, early `LIMIT`) and strict bounded-RAM proof.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -22,8 +25,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -817,6 +822,371 @@ TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
     }
     EXPECT_EQ(leftover_files, 0u);
   }
+}
+
+// -----------------------------------------------------------------------------
+// Task 5: Out-of-Core Block-Paged Sliding Window Parity & Bounded-RAM Proof
+// -----------------------------------------------------------------------------
+
+TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
+  const auto unique_tag =
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path db_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_p55a_disk_window_" + unique_tag);
+  std::filesystem::remove_all(db_dir);
+
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{db_dir};
+
+  DbConfig cfg;
+  cfg.data_dir = db_dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+
+  auto sess = db->CreateSession();
+
+  auto exec_rows = [&](std::string_view sql) -> std::vector<std::vector<Value>> {
+    auto r = sess->Execute(sql);
+    EXPECT_TRUE(r.ok()) << "SQL failed: " << sql << " -> "
+                        << r.status().message();
+    if (!r.ok() || r.value().empty()) {
+      return {};
+    }
+    return std::move(r.value().back().rows);
+  };
+
+  auto check_parity = [&](std::string_view label, std::string_view sql) {
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    auto expected = exec_rows(sql);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+
+    ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+    auto actual = exec_rows(sql);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+
+    ASSERT_EQ(actual.size(), expected.size()) << label;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_EQ(actual[i].size(), expected[i].size()) << label << " row=" << i;
+      for (size_t c = 0; c < expected[i].size(); ++c) {
+        if (expected[i][c].IsNull()) {
+          EXPECT_TRUE(actual[i][c].IsNull())
+              << label << " row=" << i << " col=" << c;
+        } else if (expected[i][c].Type().id == TypeId::FLOAT8 &&
+                   std::isnan(expected[i][c].GetFloat8())) {
+          EXPECT_FALSE(actual[i][c].IsNull()) << label << " row=" << i;
+          EXPECT_TRUE(std::isnan(actual[i][c].GetFloat8()))
+              << label << " row=" << i << " col=" << c;
+        } else if (expected[i][c].Type().id == TypeId::FLOAT8) {
+          EXPECT_DOUBLE_EQ(actual[i][c].GetFloat8(), expected[i][c].GetFloat8())
+              << label << " row=" << i << " col=" << c;
+        } else {
+          EXPECT_EQ(actual[i][c], expected[i][c])
+              << label << " row=" << i << " col=" << c;
+        }
+      }
+    }
+  };
+
+  // 1. Wide 4,000-row spilled partition (~1.2 MiB): sliding ROWS + GROUPS +
+  //    EXCLUDE + LAG/LEAD + FIRST/LAST/NTH_VALUE + RANK/NTILE + MAX(wide_txt)
+  //    + STRING_AGG + FILTER + strict bounded-RAM proof!
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE w_main ("
+              "  id INT PRIMARY KEY, "
+              "  grp INT, "
+              "  val INT, "
+              "  tag TEXT, "
+              "  pad TEXT)")
+          .ok());
+  {
+    auto ins = sess->Execute(
+        "INSERT INTO w_main "
+        "SELECT g, (g - 1) / 4, (g % 37) - 10, "
+        "       't' || (g % 19)::TEXT, "
+        "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 256) || g::TEXT "
+        "FROM generate_series(1, 4000) AS g");
+    ASSERT_TRUE(ins.ok()) << ins.status().message();
+  }
+
+  // 1a. Strict Bounded-RAM Proof directly on `PhysicalWindowOperator` (isolating
+  //     the window operator's own `tracker_.peak_bytes()` from upstream Sort
+  //     and downstream `QueryResultSink`!):
+  //     4,000 rows x ~280B = ~1.2 MiB full partition in RAM; out-of-core paged
+  //     sliding window under `work_mem = 64 KiB` MUST peak strictly < 50% of
+  //     in-memory `peak_memory_bytes()`!
+  {
+    const std::filesystem::path win_spill_dir = db_dir / "direct_win_spill";
+    std::filesystem::create_directories(win_spill_dir);
+
+    const std::vector<LogicalType> c_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+    };
+    const std::vector<LogicalType> o_types = {
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::INT4},
+        LogicalType{TypeId::TEXT},
+        LogicalType{TypeId::INT8},
+        LogicalType{TypeId::INT4},
+    };
+
+    auto run_direct_sliding = [&](uint64_t work_mem, uint64_t* out_peak) {
+      MemoryManager mgr(/*max_query_memory_bytes=*/0);
+      ExecContext ctx;
+      ctx.memory_manager = &mgr;
+      ctx.work_mem_bytes = work_mem;
+      ctx.spill_dir = win_spill_dir.string();
+
+      std::vector<BoundOrderByItem> ob;
+      ob.push_back(BoundOrderByItem{
+          std::make_unique<BoundColumnRefExpr>(
+              0u, LogicalType{TypeId::INT4}, "id"),
+          /*is_desc=*/false, /*nulls_first=*/false});
+
+      // Window 0: SUM(val) OVER (ORDER BY id ROWS BETWEEN 250 PRECEDING AND
+      //           250 FOLLOWING)
+      const AggregateFunction* sum_fn =
+          FunctionRegistry::Instance().LookupAggregate("sum");
+      EXPECT_NE(sum_fn, nullptr);
+      BoundWindowFrame f0;
+      f0.mode = WindowFrameMode::ROWS;
+      f0.start.kind = WindowFrameBoundKind::OFFSET_PRECEDING;
+      f0.start.offset =
+          std::make_unique<BoundConstantExpr>(Value::MakeInt8(250));
+      f0.end.kind = WindowFrameBoundKind::OFFSET_FOLLOWING;
+      f0.end.offset =
+          std::make_unique<BoundConstantExpr>(Value::MakeInt8(250));
+      f0.exclude = WindowFrameExclude::NO_OTHERS;
+
+      std::vector<std::unique_ptr<BoundExpr>> args0;
+      args0.push_back(std::make_unique<BoundColumnRefExpr>(
+          1u, LogicalType{TypeId::INT4}, "val"));
+      auto w0 = std::make_unique<BoundWindowExpr>(
+          WindowFuncKind::AGGREGATE, sum_fn, LogicalType{TypeId::INT8},
+          std::move(args0), false, nullptr,
+          std::vector<std::unique_ptr<BoundExpr>>{},
+          std::vector<BoundOrderByItem>{}, std::move(f0));
+
+      // Window 1: LAG(val, 200, -999) OVER (ORDER BY id)
+      std::vector<std::unique_ptr<BoundExpr>> args1;
+      args1.push_back(std::make_unique<BoundColumnRefExpr>(
+          1u, LogicalType{TypeId::INT4}, "val"));
+      args1.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(200)));
+      args1.push_back(
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(-999)));
+      auto w1 = std::make_unique<BoundWindowExpr>(
+          WindowFuncKind::LAG, nullptr, LogicalType{TypeId::INT4},
+          std::move(args1), false, nullptr,
+          std::vector<std::unique_ptr<BoundExpr>>{},
+          std::vector<BoundOrderByItem>{}, BoundWindowFrame{});
+
+      std::vector<std::unique_ptr<BoundWindowExpr>> wins;
+      wins.push_back(std::move(w0));
+      wins.push_back(std::move(w1));
+
+      PhysicalWindowOperator op({}, std::move(ob), std::move(wins), c_types,
+                                o_types, &ctx);
+
+      const std::string pad(256, 'P');
+      DataChunk in;
+      in.Initialize(c_types, 1000);
+      DataChunk out;
+      out.Initialize(o_types, kStandardVectorSize);
+
+      for (int b = 0; b < 4; ++b) {
+        in.Reset();
+        for (size_t i = 0; i < 1000; ++i) {
+          const int32_t id = b * 1000 + static_cast<int32_t>(i) + 1;
+          in.data(0).SetInt4(i, id);
+          in.data(1).SetInt4(i, (id % 37) - 10);
+          in.data(2).SetText(i, pad);
+        }
+        in.SetCardinality(1000);
+        auto res = op.Execute(in, &out);
+        EXPECT_TRUE(res.ok()) << res.status().message();
+      }
+
+      std::vector<std::pair<int64_t, int32_t>> results;
+      results.reserve(4000);
+      for (;;) {
+        auto res = op.Drain(&out);
+        EXPECT_TRUE(res.ok()) << res.status().message();
+        for (size_t r = 0; r < out.size(); ++r) {
+          results.emplace_back(out.data(3).GetInt8(r), out.data(4).GetInt4(r));
+        }
+        if (res.value() == OperatorResult::FINISHED) {
+          break;
+        }
+      }
+
+      *out_peak = mgr.PeakBytes();
+      op.Close();
+      EXPECT_EQ(mgr.CurrentBytes(), 0u);
+      return results;
+    };
+
+    uint64_t inmem_peak = 0;
+    uint64_t spill_peak = 0;
+    auto expected = run_direct_sliding(64ULL * 1024ULL * 1024ULL, &inmem_peak);
+    auto actual = run_direct_sliding(64ULL * 1024ULL, &spill_peak);
+
+    ASSERT_EQ(actual, expected);
+    ASSERT_GT(inmem_peak, 512ULL * 1024ULL);
+    // CRITICAL BOUNDED-RAM PROOF: spilled sliding window MUST NOT reload the
+    // full partition into RAM (`spill_peak < 50%` of `inmem_peak`)!
+    EXPECT_LT(spill_peak, inmem_peak / 2)
+        << "inmem_peak=" << inmem_peak << " spill_peak=" << spill_peak;
+
+    size_t leftover = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(win_spill_dir)) {
+      (void)entry;
+      ++leftover;
+    }
+    EXPECT_EQ(leftover, 0u);
+  }
+
+  // 1b. Full SQL parity: multi-page ROWS, EXCLUDE TIES / CURRENT ROW / GROUP,
+  //     GROUPS cross-page, LAG/LEAD, FIRST/LAST/NTH_VALUE, STRING_AGG,
+  //     MAX(wide_text), FILTER, ranking functions.
+  check_parity(
+      "sliding_rows_exclude_nav_agg",
+      "SELECT id, "
+      "  SUM(val) FILTER (WHERE val > 0) OVER ("
+      "    ORDER BY grp ROWS BETWEEN 150 PRECEDING AND 150 FOLLOWING EXCLUDE TIES), "
+      "  MAX(pad) OVER ("
+      "    ORDER BY grp ROWS BETWEEN 80 PRECEDING AND 80 FOLLOWING), "
+      "  STRING_AGG(tag, ',') OVER ("
+      "    ORDER BY grp ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW), "
+      "  LAG(val, 180, -77) OVER (ORDER BY grp), "
+      "  LEAD(val, 180, -88) OVER (ORDER BY grp), "
+      "  FIRST_VALUE(id) OVER ("
+      "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW), "
+      "  LAST_VALUE(id) OVER ("
+      "    ORDER BY grp GROUPS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP), "
+      "  NTH_VALUE(id, 3) OVER ("
+      "    ORDER BY grp GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS), "
+      "  RANK() OVER (ORDER BY grp), "
+      "  DENSE_RANK() OVER (ORDER BY grp), "
+      "  CUME_DIST() OVER (ORDER BY grp), "
+      "  PERCENT_RANK() OVER (ORDER BY grp), "
+      "  NTILE(7) OVER (ORDER BY grp) "
+      "FROM w_main ORDER BY id");
+
+  // 2. Constant multi-page peer group (`ORDER BY const`): verifies O(1)
+  //    `crossing_peer_bounds_` without forward lookahead page thrashing.
+  check_parity(
+      "constant_multipage_peer_group",
+      "SELECT id, "
+      "  COUNT(*) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE GROUP), "
+      "  SUM(val) OVER (ORDER BY (id * 0) GROUPS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES), "
+      "  CUME_DIST() OVER (ORDER BY (id * 0)), "
+      "  DENSE_RANK() OVER (ORDER BY (id * 0)) "
+      "FROM w_main WHERE id <= 2500 ORDER BY id");
+
+  // 3. RANGE frames: FLOAT8 with NaN, +Inf, -Inf, NULL (mixed-NULL boundary
+  //    pages, ASC/DESC, NULLS FIRST/LAST) + temporal DATE +/- INT4!
+  ASSERT_TRUE(
+      sess->Execute(
+              "CREATE TABLE w_range ("
+              "  id INT PRIMARY KEY, "
+              "  f DOUBLE PRECISION, "
+              "  d DATE, "
+              "  val INT, "
+              "  pad TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO w_range "
+              "SELECT g, "
+              "  CASE "
+              "    WHEN g % 17 = 0 THEN NULL "
+              "    WHEN g % 29 = 0 THEN 'NaN'::DOUBLE PRECISION "
+              "    WHEN g % 31 = 0 THEN 'Infinity'::DOUBLE PRECISION "
+              "    WHEN g % 37 = 0 THEN '-Infinity'::DOUBLE PRECISION "
+              "    ELSE (g::DOUBLE PRECISION) * 0.5 "
+              "  END, "
+              "  CASE WHEN g % 19 = 0 THEN NULL ELSE DATE '2024-01-01' + (g % 90) END, "
+              "  g % 13, "
+              "  repeat('R', 200) "
+              "FROM generate_series(1, 1500) AS g")
+          .ok());
+
+  check_parity(
+      "range_float8_nan_inf_nulls_first_asc",
+      "SELECT id, "
+      "  SUM(val) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING), "
+      "  COUNT(*) OVER (ORDER BY f ASC NULLS FIRST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING EXCLUDE CURRENT ROW) "
+      "FROM w_range ORDER BY id");
+
+  check_parity(
+      "range_float8_nan_inf_nulls_last_desc",
+      "SELECT id, "
+      "  SUM(val) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING), "
+      "  COUNT(*) OVER (ORDER BY f DESC NULLS LAST RANGE BETWEEN 5.0 PRECEDING AND 5.0 FOLLOWING EXCLUDE TIES) "
+      "FROM w_range ORDER BY id");
+
+  check_parity(
+      "range_date_temporal_nulls_first",
+      "SELECT id, "
+      "  SUM(val) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 3 PRECEDING AND 3 FOLLOWING), "
+      "  FIRST_VALUE(val) OVER (ORDER BY d ASC NULLS FIRST RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) "
+      "FROM w_range ORDER BY id");
+
+  // 4. Error SQLSTATEs (`22013`, `2201G`, `22014`) & early `LIMIT` cleanup
+  //    under spilled paged mode (`work_mem = '64KB'`).
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
+
+  {
+    auto r_22013 = sess->Execute(
+        "SELECT SUM(val) OVER (ORDER BY id ROWS BETWEEN (id - 500) PRECEDING AND CURRENT ROW) "
+        "FROM w_main");
+    ASSERT_FALSE(r_22013.ok());
+    EXPECT_EQ(r_22013.status().sql_state(),
+              SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  }
+
+  {
+    auto r_2201g = sess->Execute(
+        "SELECT NTILE(CASE WHEN id = 1000 THEN 0 ELSE 4 END) OVER (ORDER BY id), "
+        "       LAG(val, 5) OVER (ORDER BY id) "
+        "FROM w_main");
+    ASSERT_FALSE(r_2201g.ok());
+    EXPECT_EQ(r_2201g.status().sql_state(),
+              SqlState::INVALID_ARGUMENT_FOR_NTILE);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  }
+
+  {
+    auto r_22014 = sess->Execute(
+        "SELECT NTH_VALUE(val, CASE WHEN id = 1200 THEN 0 ELSE 1 END) "
+        "       OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) "
+        "FROM w_main");
+    ASSERT_FALSE(r_22014.ok());
+    EXPECT_EQ(r_22014.status().sql_state(),
+              SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  }
+
+  // Early `LIMIT 10` over a spilled sliding window must return exact rows and
+  // clean up all tracked RAM & spill files immediately.
+  check_parity(
+      "early_limit_spilled_sliding",
+      "SELECT id, "
+      "  SUM(val) OVER (ORDER BY id ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING), "
+      "  LAG(val, 50, -1) OVER (ORDER BY id) "
+      "FROM w_main ORDER BY id LIMIT 10");
 }
 
 }  // namespace

@@ -231,8 +231,16 @@ class PhysicalWindowOperator final : public PhysicalOperator {
     Value last_non_null_range_val;
   };
 
+  // Global half-open row span `[lo, hi)` for a peer group that crosses at
+  // least one spilled page boundary (`O(P)` entries max).
+  struct CrossingPeerSpan {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+  };
+
   class WindowPageCache;
   class PinnedPageGuard;
+  class PageSegmentTree;
 
   struct StreamingAggSlot {
     AggregateExecSpec spec;
@@ -258,8 +266,11 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   [[nodiscard]] Status EvaluateInMemoryPartition();
   [[nodiscard]] bool AllWindowsSpillStreamEligible() const noexcept;
   [[nodiscard]] Status PrepareSpilledStreamingPartition();
+  [[nodiscard]] Status PreparePagedSpilledPartition();
   [[nodiscard]] Status EmitNextOutputBatch(DataChunk* output);
   [[nodiscard]] Status EmitNextSpilledStreamBatch(DataChunk* output);
+  [[nodiscard]] Status EmitNextPagedSpilledBatch(DataChunk* output);
+  [[nodiscard]] uint32_t PageIndexForRow(uint64_t g_row) const noexcept;
   void ResetEmitState() noexcept;
   void ReportTelemetry() noexcept;
 
@@ -320,17 +331,25 @@ class PhysicalWindowOperator final : public PhysicalOperator {
 
   bool emitting_partition_ = false;
   bool emit_is_spilled_stream_ = false;
+  bool emit_is_spilled_paged_ = false;
   uint64_t emit_total_rows_ = 0;
   uint64_t emit_cursor_ = 0;
+  size_t emit_paged_page_idx_ = 0;
+  uint64_t emit_total_peer_groups_ = 0;
+  uint64_t global_non_null_begin_ = 0;
+  uint64_t global_non_null_end_ = 0;
   std::unique_ptr<TupleDataCollection> emit_tuples_;
   std::unique_ptr<TupleDataCollection> emit_win_tuples_;
 
-  // `emit_spill_file_` declared STRICTLY BEFORE `emit_spill_reader_` and
-  // `paged_cache_` so readers and cached pages release tracked bytes and stop
-  // referencing `emit_spill_file_` before the file unlinks.
+  // `emit_spill_file_` declared STRICTLY BEFORE `emit_spill_reader_`,
+  // `page_seg_trees_`, and `paged_cache_` so readers, segment trees, and
+  // cached pages release tracked bytes and stop referencing `emit_spill_file_`
+  // before the file unlinks.
   SequentialSpillFile emit_spill_file_;
   std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
   std::vector<WindowPageMeta> emit_pages_;
+  std::unordered_map<uint64_t, CrossingPeerSpan> crossing_peer_bounds_;
+  std::vector<std::unique_ptr<PageSegmentTree>> page_seg_trees_;
   std::unique_ptr<WindowPageCache> paged_cache_;
   size_t last_spilled_page_count_ = 0;
   uint32_t last_spilled_max_page_rows_ = 0;

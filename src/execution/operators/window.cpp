@@ -1946,6 +1946,241 @@ void PhysicalWindowOperator::PinnedPageGuard::Reset() noexcept {
 }
 
 // =============================================================================
+// PhysicalWindowOperator::PageSegmentTree
+// =============================================================================
+//
+// Power-of-2 iterative bottom-up **strict left-to-right** Segment Tree over
+// `P` spilled page summary states (`leaf[p]` = aggregate over all passing rows
+// of page `p`).
+//
+// Unified Memory Budget Invariant:
+//   Tracks BOTH fixed node storage bytes AND per-node `dynamic_bytes()` (e.g.
+//   `MIN`/`MAX(wide_text)`, `STRING_AGG`, `ARRAY_AGG`) in `tracker_` and in a
+//   caller-owned `shared_summary_used` counter shared across ALL `K` aggregate
+//   windows combined. If building any leaf or internal node exceeds the shared
+//   `total_summary_budget = eff_wm / 4`, the caller destroys this tree
+//   immediately (releasing 100% of its tracked bytes) and falls back cleanly
+//   to direct LRU page scanning for that window.
+// =============================================================================
+
+class PhysicalWindowOperator::PageSegmentTree {
+ public:
+  [[nodiscard]] static uint64_t EstimateFixedBytes(
+      const AggregateExecSpec& spec, size_t page_count) noexcept {
+    size_t leaf_base = 1;
+    while (leaf_base < page_count) {
+      leaf_base <<= 1;
+    }
+    const size_t align =
+        std::max<size_t>(spec.func->state_align, alignof(std::max_align_t));
+    const size_t stride = AlignUp(spec.func->state_size, align);
+    const size_t total_nodes = 2 * leaf_base;
+    return static_cast<uint64_t>(total_nodes * stride + align + total_nodes +
+                                 total_nodes * sizeof(uint64_t));
+  }
+
+  PageSegmentTree(const AggregateExecSpec& spec, size_t page_count,
+                  MemoryTracker* tracker)
+      : spec_(spec), tracker_(tracker) {
+    leaf_base_ = 1;
+    while (leaf_base_ < page_count) {
+      leaf_base_ <<= 1;
+    }
+
+    const size_t align =
+        std::max<size_t>(spec_.func->state_align, alignof(std::max_align_t));
+    stride_ = AlignUp(spec_.func->state_size, align);
+    const size_t total_nodes = 2 * leaf_base_;
+    const size_t total_bytes = total_nodes * stride_ + align;
+
+    storage_.resize(total_bytes);
+    populated_.assign(total_nodes, 0);
+    node_dyn_bytes_.assign(total_nodes, 0);
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(storage_.data());
+    const uintptr_t aligned = (addr + align - 1) & ~(align - 1);
+    base_offset_ = static_cast<size_t>(aligned - addr);
+
+    tracked_bytes_ = static_cast<uint64_t>(
+        total_bytes + total_nodes + total_nodes * sizeof(uint64_t));
+    if (tracker_ != nullptr) {
+      tracker_->Reserve(tracked_bytes_);
+    }
+  }
+
+  ~PageSegmentTree() noexcept {
+    if (spec_.func != nullptr && spec_.func->destroy != nullptr) {
+      for (size_t idx = 0; idx < populated_.size(); ++idx) {
+        if (populated_[idx] != 0) {
+          spec_.func->destroy(spec_, NodePtr(idx));
+        }
+      }
+    }
+    if (tracker_ != nullptr && tracked_bytes_ > 0) {
+      tracker_->Release(tracked_bytes_);
+    }
+    tracked_bytes_ = 0;
+  }
+
+  PageSegmentTree(const PageSegmentTree&) = delete;
+  PageSegmentTree& operator=(const PageSegmentTree&) = delete;
+
+  [[nodiscard]] uint64_t tracked_bytes() const noexcept {
+    return tracked_bytes_;
+  }
+
+  // Folds one row (`vec_row`) into page leaf `page_idx`.
+  [[nodiscard]] Status UpdateLeaf(size_t page_idx,
+                                  const std::vector<const Vector*>& arg_vecs,
+                                  size_t vec_row) {
+    const size_t idx = leaf_base_ + page_idx;
+    uint8_t* ptr = NodePtr(idx);
+    if (populated_[idx] == 0) {
+      spec_.func->init(spec_, ptr);
+      populated_[idx] = 1;
+    }
+    return spec_.func->update(spec_, arg_vecs, vec_row, ptr);
+  }
+
+  // Synchronizes `dynamic_bytes()` for page leaf `page_idx` into `tracker_`
+  // and `*shared_used`, returning `false` if `*shared_used > budget`.
+  [[nodiscard]] bool SyncLeafDynamicBytes(size_t page_idx,
+                                          uint64_t* shared_used,
+                                          uint64_t budget) noexcept {
+    return SyncNodeDynamicBytes(leaf_base_ + page_idx, shared_used, budget);
+  }
+
+  // Builds bottom-up internal nodes strictly left-then-right (`2*p` then
+  // `2*p + 1`). Returns `false` if dynamic bytes breach `budget`.
+  [[nodiscard]] Result<bool> Build(uint64_t* shared_used, uint64_t budget) {
+    for (size_t p = leaf_base_ - 1; p >= 1; --p) {
+      const size_t lc = 2 * p;
+      const size_t rc = 2 * p + 1;
+      if (populated_[lc] == 0 && populated_[rc] == 0) {
+        continue;
+      }
+
+      uint8_t* dst = NodePtr(p);
+      spec_.func->init(spec_, dst);
+      populated_[p] = 1;
+
+      if (populated_[lc] != 0) {
+        if (Status st = spec_.func->combine(spec_, NodePtr(lc), dst);
+            !st.ok()) {
+          return st;
+        }
+      }
+      if (populated_[rc] != 0) {
+        if (Status st = spec_.func->combine(spec_, NodePtr(rc), dst);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      if (!SyncNodeDynamicBytes(p, shared_used, budget)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Combines all populated page leaves in half-open page range `[l, r)` into
+  // `dst` strictly left-to-right (`left_nodes` ascending, `right_nodes`
+  // descending) so non-commutative aggregates (`STRING_AGG`, `ARRAY_AGG`)
+  // preserve exact row order.
+  [[nodiscard]] Status CombineInterval(size_t l, size_t r, uint8_t* dst,
+                                       std::vector<size_t>* left_nodes,
+                                       std::vector<size_t>* right_nodes) const {
+    if (l >= r) {
+      return Status::Ok();
+    }
+
+    left_nodes->clear();
+    right_nodes->clear();
+
+    size_t L = leaf_base_ + l;
+    size_t R = leaf_base_ + r;
+    while (L < R) {
+      if (L & 1U) {
+        left_nodes->push_back(L++);
+      }
+      if (R & 1U) {
+        right_nodes->push_back(--R);
+      }
+      L >>= 1;
+      R >>= 1;
+    }
+
+    for (size_t idx : *left_nodes) {
+      if (populated_[idx] != 0) {
+        if (Status st = spec_.func->combine(spec_, NodePtr(idx), dst);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    for (size_t k = right_nodes->size(); k-- > 0;) {
+      const size_t idx = (*right_nodes)[k];
+      if (populated_[idx] != 0) {
+        if (Status st = spec_.func->combine(spec_, NodePtr(idx), dst);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    return Status::Ok();
+  }
+
+ private:
+  [[nodiscard]] bool SyncNodeDynamicBytes(size_t idx, uint64_t* shared_used,
+                                          uint64_t budget) noexcept {
+    if (populated_[idx] == 0 || spec_.func == nullptr ||
+        spec_.func->dynamic_bytes == nullptr) {
+      return (*shared_used <= budget);
+    }
+
+    const uint64_t old_dyn = node_dyn_bytes_[idx];
+    const uint64_t new_dyn = spec_.func->dynamic_bytes(spec_, NodePtr(idx));
+    if (new_dyn >= old_dyn) {
+      const uint64_t delta = new_dyn - old_dyn;
+      if (tracker_ != nullptr && delta > 0) {
+        tracker_->Reserve(delta);
+      }
+      tracked_bytes_ += delta;
+      *shared_used += delta;
+    } else {
+      const uint64_t delta = old_dyn - new_dyn;
+      if (tracker_ != nullptr && delta > 0) {
+        tracker_->Release(delta);
+      }
+      tracked_bytes_ = (tracked_bytes_ >= delta) ? (tracked_bytes_ - delta) : 0;
+      *shared_used = (*shared_used >= delta) ? (*shared_used - delta) : 0;
+    }
+    node_dyn_bytes_[idx] = new_dyn;
+    return (*shared_used <= budget);
+  }
+
+  [[nodiscard]] uint8_t* NodePtr(size_t idx) noexcept {
+    return storage_.data() + base_offset_ + idx * stride_;
+  }
+  [[nodiscard]] const uint8_t* NodePtr(size_t idx) const noexcept {
+    return storage_.data() + base_offset_ + idx * stride_;
+  }
+
+  AggregateExecSpec spec_;
+  MemoryTracker* tracker_ = nullptr;
+  size_t leaf_base_ = 1;
+  size_t stride_ = 0;
+  size_t base_offset_ = 0;
+  uint64_t tracked_bytes_ = 0;
+  std::vector<uint8_t> storage_;
+  std::vector<uint8_t> populated_;
+  std::vector<uint64_t> node_dyn_bytes_;
+};
+
+// =============================================================================
 // PhysicalWindowOperator
 // =============================================================================
 
@@ -2039,13 +2274,15 @@ void PhysicalWindowOperator::ReportTelemetry() noexcept {
 }
 
 void PhysicalWindowOperator::ResetEmitState() noexcept {
-  // Always destroy cached pages and readers strictly BEFORE unlinking
-  // `emit_spill_file_` so tracked bytes release cleanly and no reader holds a
-  // stale fd.
+  // Always destroy cached pages, page segment trees, and readers strictly
+  // BEFORE unlinking `emit_spill_file_` so tracked bytes release cleanly and
+  // no reader holds a stale fd.
   if (paged_cache_ != nullptr) {
     paged_cache_->Clear();
     paged_cache_.reset();
   }
+  page_seg_trees_.clear();
+  crossing_peer_bounds_.clear();
   emit_pages_.clear();
   emit_spill_reader_.reset();
   emit_spill_file_.Reset();
@@ -2072,8 +2309,13 @@ void PhysicalWindowOperator::ResetEmitState() noexcept {
 
   emitting_partition_ = false;
   emit_is_spilled_stream_ = false;
+  emit_is_spilled_paged_ = false;
   emit_total_rows_ = 0;
   emit_cursor_ = 0;
+  emit_paged_page_idx_ = 0;
+  emit_total_peer_groups_ = 0;
+  global_non_null_begin_ = 0;
+  global_non_null_end_ = 0;
 }
 
 void PhysicalWindowOperator::Close() noexcept {
@@ -2674,40 +2916,1673 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
     return PrepareSpilledStreamingPartition();
   }
 
-  // General fallback for complex sliding frames / `EXCLUDE` / `LAG`/`LEAD` on
-  // a spilled partition: reload from `emit_spill_file_`, unlink eagerly, and
-  // evaluate via the full in-memory engine (including Segment Tree).
-  emit_tuples_ =
-      std::make_unique<TupleDataCollection>(child_layout_, &tracker_);
-  {
-    SequentialSpillFile::Reader reader = emit_spill_file_.NewReader();
+  // General out-of-core block-paged sliding window engine (zero full-partition
+  // reload!): runs Pass 1 over `emit_pages_` to build `O(P)` peer/RANGE fence
+  // metadata + shared-budget `PageSegmentTree`s, then emits page-by-page using
+  // the bounded LRU `WindowPageCache` (max 2 simultaneously pinned pages).
+  return PreparePagedSpilledPartition();
+}
+
+uint32_t PhysicalWindowOperator::PageIndexForRow(uint64_t g_row) const noexcept {
+  assert(!emit_pages_.empty());
+  size_t lo = 0;
+  size_t hi = emit_pages_.size();
+  while (lo + 1 < hi) {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (emit_pages_[mid].start_row <= g_row) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return static_cast<uint32_t>(lo);
+}
+
+Status PhysicalWindowOperator::PreparePagedSpilledPartition() {
+  const size_t num_pages = emit_pages_.size();
+  const size_t nwin = windows_.size();
+  if (num_pages == 0 || emit_total_rows_ == 0) {
+    ResetEmitState();
+    return Status::Ok();
+  }
+
+  // Unified memory budget strictly <= `eff_wm`:
+  //   - `total_summary_budget` (25% of `eff_wm`): shared across ALL `K`
+  //     aggregate `PageSegmentTree`s combined (including `dynamic_bytes()`).
+  //   - `page_cache_budget` (75% of `eff_wm`): bounded LRU `WindowPageCache`.
+  const uint64_t eff_wm = (tracker_.EffectiveWorkMemBytes() > 0)
+                              ? tracker_.EffectiveWorkMemBytes()
+                              : MemoryManager::kMinArbitratedWorkMemBytes;
+  const uint64_t total_summary_budget = eff_wm / 4u;
+  const uint64_t page_cache_budget = eff_wm - total_summary_budget;
+
+  page_seg_trees_.clear();
+  page_seg_trees_.resize(nwin);
+  crossing_peer_bounds_.clear();
+
+  uint64_t shared_summary_used = 0;
+  for (size_t wi = 0; wi < nwin; ++wi) {
+    const BoundWindowExpr& w = *windows_[wi];
+    if (w.win_kind != WindowFuncKind::AGGREGATE || w.agg_func == nullptr ||
+        w.agg_func->combine == nullptr) {
+      continue;
+    }
+
+    AggregateExecSpec spec;
+    spec.func = w.agg_func;
+    spec.is_star = w.is_star;
+    spec.arg_types = ExtractExprTypes(w.args);
+    spec.return_type = w.return_type;
+    spec.state_offset = 0;
+    spec.is_distinct = false;
+    spec.has_filter = (w.filter_expr != nullptr);
+
+    const uint64_t fixed_bytes =
+        PageSegmentTree::EstimateFixedBytes(spec, num_pages);
+    if (shared_summary_used + fixed_bytes <= total_summary_budget) {
+      page_seg_trees_[wi] =
+          std::make_unique<PageSegmentTree>(spec, num_pages, &tracker_);
+      shared_summary_used += page_seg_trees_[wi]->tracked_bytes();
+    }
+  }
+
+  // Pass 1: one sequential scan over `emit_pages_[0 .. P-1]` holding only ONE
+  // transient `DataChunk` in RAM at a time. Builds:
+  //   1. Per-page `[first_peer_group, last_peer_group]` and `O(P)`
+  //      `crossing_peer_bounds_` for peer groups spanning page boundaries.
+  //   2. Global `[global_non_null_begin_, global_non_null_end_)` and per-page
+  //      non-NULL `RANGE` fence values (`first_non_null_range_val` /
+  //      `last_non_null_range_val`).
+  //   3. Leaf states for every budget-admitted `PageSegmentTree`.
+  DataChunk page_chunk;
+  page_chunk.Initialize(child_types_, kStandardVectorSize);
+
+  struct Pass1RefGuard {
+    std::vector<Vector>* order_vecs;
+    std::vector<WinExprSlots>* slots;
+    void Release() noexcept {
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (WinExprSlots& slot : *slots) {
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+      }
+    }
+    ~Pass1RefGuard() noexcept { Release(); }
+  } ref_guard{&order_vecs_, &win_slots_};
+
+  const size_t child_cols = child_layout_.column_count();
+  const bool has_order = !order_by_.empty();
+  const bool single_order = (order_by_.size() == 1);
+
+  RowLayout::RowBuffer prev_ord_key;
+  bool has_prev_ord = false;
+  uint64_t cur_group_id = 0;
+  uint64_t cur_group_start_row = 0;
+  uint32_t cur_group_start_page = 0;
+  bool saw_any_non_null = false;
+  global_non_null_begin_ = emit_total_rows_;
+  global_non_null_end_ = 0;
+
+  for (size_t p = 0; p < num_pages; ++p) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    WindowPageMeta& meta = emit_pages_[p];
+    ref_guard.Release();
+    page_chunk.Reset();
+
+    SequentialSpillFile::Reader reader =
+        emit_spill_file_.NewRangeReader(meta.start_offset, meta.end_offset);
     if (!reader.status().ok()) {
-      emit_spill_file_.Reset();
       return reader.status();
     }
-    size_t seen = 0;
-    while (reader.Valid()) {
-      if ((seen % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
-        if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-          emit_spill_file_.Reset();
+
+    uint32_t loaded = 0;
+    while (reader.Valid() && loaded < meta.row_count) {
+      if (Status st = child_layout_.DeserializeRowToChunk(
+              reader.Payload(), 0, child_cols, &page_chunk, loaded);
+          !st.ok()) {
+        return st;
+      }
+      ++loaded;
+      reader.Next();
+    }
+    if (!reader.status().ok()) {
+      return reader.status();
+    }
+    if (loaded != meta.row_count) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PreparePagedSpilledPartition: page {} row count mismatch ({} vs {})",
+          p, loaded, meta.row_count);
+    }
+    page_chunk.SetCardinality(loaded);
+
+    // 1. Order keys, peer-group boundaries & single-column RANGE fences.
+    if (has_order) {
+      if (!order_exec_valid_ ||
+          order_exec_.expression_count() != order_by_.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalWindowOperator encountered null order_by expr");
+      }
+      for (size_t oi = 0; oi < order_by_.size(); ++oi) {
+        if (Status st =
+                order_exec_.EvaluateExpression(oi, page_chunk, &order_vecs_[oi]);
+            !st.ok()) {
           return st;
         }
       }
-      auto app_res = emit_tuples_->AppendSerializedRow(reader.Payload());
-      if (!app_res.ok()) {
-        emit_spill_file_.Reset();
-        return app_res.status();
-      }
-      reader.Next();
-      ++seen;
     }
-    if (!reader.status().ok()) {
-      emit_spill_file_.Reset();
-      return reader.status();
+
+    meta.non_null_begin = 0;
+    meta.non_null_end = 0;
+    for (uint32_t r = 0; r < loaded; ++r) {
+      const uint64_t g_row = meta.start_row + r;
+      if (!has_order) {
+        meta.first_peer_group = 0;
+        meta.last_peer_group = 0;
+      } else {
+        if (!has_prev_ord) {
+          order_layout_.PackVectorTupleToBuffer(order_vecs_, r, &prev_ord_key);
+          has_prev_ord = true;
+          cur_group_id = 0;
+          cur_group_start_row = g_row;
+          cur_group_start_page = static_cast<uint32_t>(p);
+        } else if (!order_layout_.EqualCompactRowRangeToVectors(
+                       prev_ord_key.Data(), 0, order_vecs_, r)) {
+          const uint32_t prev_end_page =
+              (r == 0) ? static_cast<uint32_t>(p - 1)
+                       : static_cast<uint32_t>(p);
+          if (cur_group_start_page != prev_end_page) {
+            crossing_peer_bounds_.emplace(
+                cur_group_id, CrossingPeerSpan{cur_group_start_row, g_row});
+          }
+          order_layout_.PackVectorTupleToBuffer(order_vecs_, r, &prev_ord_key);
+          ++cur_group_id;
+          cur_group_start_row = g_row;
+          cur_group_start_page = static_cast<uint32_t>(p);
+        }
+
+        if (r == 0) {
+          meta.first_peer_group = cur_group_id;
+        }
+        meta.last_peer_group = cur_group_id;
+      }
+
+      if (single_order && !order_vecs_[0].IsNull(r)) {
+        if (!saw_any_non_null) {
+          global_non_null_begin_ = g_row;
+          saw_any_non_null = true;
+        }
+        global_non_null_end_ = g_row + 1;
+
+        if (meta.non_null_end == meta.non_null_begin) {
+          meta.non_null_begin = g_row;
+          meta.first_non_null_range_val = order_vecs_[0].GetValue(r);
+        }
+        meta.non_null_end = g_row + 1;
+        meta.last_non_null_range_val = order_vecs_[0].GetValue(r);
+      }
+    }
+
+    // 2. Fold page `p` into each active `PageSegmentTree` leaf, enforcing the
+    //    shared `total_summary_budget` across ALL aggregate windows combined.
+    for (size_t wi = 0; wi < nwin; ++wi) {
+      if (page_seg_trees_[wi] == nullptr) {
+        continue;
+      }
+
+      const BoundWindowExpr& w = *windows_[wi];
+      WinExprSlots& slot = win_slots_[wi];
+      std::vector<const Vector*> arg_ptrs;
+      arg_ptrs.reserve(w.args.size());
+      for (size_t ai = 0; ai < w.args.size(); ++ai) {
+        if (Status st =
+                slot.arg_exec.EvaluateExpression(ai, page_chunk, &slot.arg_vecs[ai]);
+            !st.ok()) {
+          return st;
+        }
+        arg_ptrs.push_back(&slot.arg_vecs[ai]);
+      }
+
+      const Vector* filter_ptr = nullptr;
+      if (w.filter_expr != nullptr && slot.filter_vec.has_value()) {
+        if (Status st = slot.filter_exec.EvaluateExpression(
+                0, page_chunk, &(*slot.filter_vec));
+            !st.ok()) {
+          return st;
+        }
+        filter_ptr = &(*slot.filter_vec);
+      }
+
+      for (uint32_t r = 0; r < loaded; ++r) {
+        if (filter_ptr != nullptr &&
+            (filter_ptr->IsNull(r) || !filter_ptr->GetBool(r))) {
+          continue;
+        }
+        if (Status st = page_seg_trees_[wi]->UpdateLeaf(p, arg_ptrs, r);
+            !st.ok()) {
+          return st;
+        }
+      }
+
+      if (!page_seg_trees_[wi]->SyncLeafDynamicBytes(p, &shared_summary_used,
+                                                     total_summary_budget)) {
+        const uint64_t freed = page_seg_trees_[wi]->tracked_bytes();
+        shared_summary_used = (shared_summary_used >= freed)
+                                  ? (shared_summary_used - freed)
+                                  : 0;
+        page_seg_trees_[wi].reset();
+      }
     }
   }
-  emit_spill_file_.Reset();
-  return EvaluateInMemoryPartition();
+
+  ref_guard.Release();
+
+  // Finalize the trailing peer group span and total peer-group count.
+  if (!has_order) {
+    emit_total_peer_groups_ = 1;
+    if (num_pages > 1) {
+      crossing_peer_bounds_.emplace(0u, CrossingPeerSpan{0, emit_total_rows_});
+    }
+  } else {
+    emit_total_peer_groups_ = cur_group_id + 1;
+    if (cur_group_start_page != static_cast<uint32_t>(num_pages - 1)) {
+      crossing_peer_bounds_.emplace(
+          cur_group_id, CrossingPeerSpan{cur_group_start_row, emit_total_rows_});
+    }
+  }
+
+  if (!saw_any_non_null) {
+    global_non_null_begin_ = 0;
+    global_non_null_end_ = 0;
+  }
+
+  // Build bottom-up internal nodes on all remaining budget-admitted trees.
+  for (size_t wi = 0; wi < nwin; ++wi) {
+    if (page_seg_trees_[wi] == nullptr) {
+      continue;
+    }
+    auto build_res =
+        page_seg_trees_[wi]->Build(&shared_summary_used, total_summary_budget);
+    if (!build_res.ok()) {
+      return build_res.status();
+    }
+    if (!build_res.value()) {
+      const uint64_t freed = page_seg_trees_[wi]->tracked_bytes();
+      shared_summary_used = (shared_summary_used >= freed)
+                                ? (shared_summary_used - freed)
+                                : 0;
+      page_seg_trees_[wi].reset();
+    }
+  }
+
+  paged_cache_ = std::make_unique<WindowPageCache>(
+      &emit_spill_file_, &emit_pages_, &child_layout_, &child_types_, &tracker_,
+      page_cache_budget);
+
+  emit_is_spilled_paged_ = true;
+  emit_is_spilled_stream_ = false;
+  emit_paged_page_idx_ = 0;
+  emit_cursor_ = 0;
+  emitting_partition_ = true;
+  return Status::Ok();
+}
+
+Status PhysicalWindowOperator::EmitNextPagedSpilledBatch(DataChunk* output) {
+  output->Reset();
+  if (paged_cache_ == nullptr || emit_paged_page_idx_ >= emit_pages_.size()) {
+    output->SetCardinality(0);
+    ResetEmitState();
+    return Status::Ok();
+  }
+
+  const uint32_t cur_page_idx = static_cast<uint32_t>(emit_paged_page_idx_);
+  const WindowPageMeta& cur_meta = emit_pages_[cur_page_idx];
+  const uint32_t page_rows = cur_meta.row_count;
+  const size_t child_cols = child_layout_.column_count();
+  const size_t nwin = windows_.size();
+
+  // Pin #1: current output page (stays pinned for the duration of this batch).
+  auto cur_pin_res = paged_cache_->PinPage(cur_page_idx);
+  if (!cur_pin_res.ok()) {
+    return cur_pin_res.status();
+  }
+  PinnedPageGuard cur_guard = std::move(cur_pin_res).value();
+  const CachedWindowPage* cur_page = cur_guard.get();
+
+  // Pin #2: single reusable auxiliary page guard so AT MOST 2 pages are EVER
+  // pinned simultaneously across `GROUPS` / `RANGE` / navigation / aggregate
+  // edge scans.
+  PinnedPageGuard aux_guard;
+
+  // Auxiliary single-page `order_by` expression cache (avoids re-evaluating
+  // `order_by` expressions when consecutive rows hit the same boundary page).
+  ExpressionExecutor aux_order_exec(exec_ctx_);
+  std::vector<Vector> aux_order_vecs;
+  bool aux_order_exec_init = false;
+  uint32_t aux_order_cached_page = std::numeric_limits<uint32_t>::max();
+  std::unordered_map<uint64_t, CrossingPeerSpan> aux_peer_cached_groups;
+  uint32_t aux_peer_cached_page = std::numeric_limits<uint32_t>::max();
+
+  // Release any shallow shared refs held by auxiliary vectors BEFORE unpinning
+  // or switching `aux_guard` so evicted `CachedWindowPage` chunks are never
+  // pinned externally.
+  auto release_aux_order_refs = [&]() noexcept {
+    for (Vector& v : aux_order_vecs) {
+      v.ReleaseSharedRef();
+    }
+    aux_order_cached_page = std::numeric_limits<uint32_t>::max();
+  };
+
+  struct PagedEmitRefGuard {
+    std::vector<Vector>* order_vecs;
+    std::vector<Vector>* aux_order_vecs;
+    std::vector<WinExprSlots>* slots;
+    ~PagedEmitRefGuard() noexcept {
+      for (Vector& v : *order_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (Vector& v : *aux_order_vecs) {
+        v.ReleaseSharedRef();
+      }
+      for (WinExprSlots& slot : *slots) {
+        for (Vector& v : slot.arg_vecs) {
+          v.ReleaseSharedRef();
+        }
+        if (slot.filter_vec.has_value()) {
+          slot.filter_vec->ReleaseSharedRef();
+        }
+      }
+    }
+  } ref_guard{&order_vecs_, &aux_order_vecs, &win_slots_};
+
+  auto pin_page_or_reuse =
+      [&](uint32_t target_page,
+          auto&& on_aux_switch) -> Result<const CachedWindowPage*> {
+    if (target_page == cur_page_idx) {
+      return cur_page;
+    }
+    if (aux_guard && aux_guard->page_idx == target_page) {
+      return aux_guard.get();
+    }
+    on_aux_switch();
+    release_aux_order_refs();
+    aux_guard.Reset();
+    auto p_res = paged_cache_->PinPage(target_page);
+    if (!p_res.ok()) {
+      return p_res.status();
+    }
+    aux_guard = std::move(p_res).value();
+    return aux_guard.get();
+  };
+
+  // Copy base child columns `[0 .. child_cols)` directly from `cur_page->chunk`
+  // without `Value` boxing.
+  for (size_t c = 0; c < child_cols; ++c) {
+    Vector& dst_col = output->data(c);
+    const Vector& src_col = cur_page->chunk.data(c);
+    for (uint32_t r = 0; r < page_rows; ++r) {
+      dst_col.CopySlotFrom(r, src_col, r);
+    }
+  }
+
+  // Compute current-page peer-group IDs and exact global `[p_lo, p_hi)` bounds
+  // in ONE linear pass over `cur_page->chunk` (consulting `crossing_peer_bounds_`
+  // in O(1) whenever a group spans page boundaries).
+  const bool has_order = !order_by_.empty();
+  if (has_order) {
+    if (!order_exec_valid_ ||
+        order_exec_.expression_count() != order_by_.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalWindowOperator encountered null order_by expr");
+    }
+    for (size_t oi = 0; oi < order_by_.size(); ++oi) {
+      if (Status st = order_exec_.EvaluateExpression(oi, cur_page->chunk,
+                                                     &order_vecs_[oi]);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  std::vector<uint64_t> cur_peer_group(page_rows, 0);
+  std::vector<uint64_t> cur_peer_lo(page_rows, 0);
+  std::vector<uint64_t> cur_peer_hi(page_rows, emit_total_rows_);
+  std::unordered_map<uint64_t, CrossingPeerSpan> cur_page_local_groups;
+
+  if (has_order) {
+    RowLayout::RowBuffer key_buf;
+    uint64_t g = cur_meta.first_peer_group;
+    uint32_t run_start = 0;
+    order_layout_.PackVectorTupleToBuffer(order_vecs_, 0, &key_buf);
+
+    auto finish_run = [&](uint32_t run_lo, uint32_t run_hi, uint64_t gid) {
+      CrossingPeerSpan span{cur_meta.start_row + run_lo,
+                            cur_meta.start_row + run_hi};
+      if (auto it = crossing_peer_bounds_.find(gid);
+          it != crossing_peer_bounds_.end()) {
+        span = it->second;
+      }
+      cur_page_local_groups.emplace(gid, span);
+      for (uint32_t i = run_lo; i < run_hi; ++i) {
+        cur_peer_group[i] = gid;
+        cur_peer_lo[i] = span.lo;
+        cur_peer_hi[i] = span.hi;
+      }
+    };
+
+    for (uint32_t r = 1; r < page_rows; ++r) {
+      if (!order_layout_.EqualCompactRowRangeToVectors(key_buf.Data(), 0,
+                                                       order_vecs_, r)) {
+        finish_run(run_start, r, g);
+        order_layout_.PackVectorTupleToBuffer(order_vecs_, r, &key_buf);
+        ++g;
+        run_start = r;
+      }
+    }
+    finish_run(run_start, page_rows, g);
+  } else {
+    cur_page_local_groups.emplace(0u, CrossingPeerSpan{0, emit_total_rows_});
+  }
+
+  auto ensure_aux_order_evaluated =
+      [&](const CachedWindowPage* page) -> Status {
+    if (aux_order_cached_page == page->page_idx) {
+      return Status::Ok();
+    }
+    if (!aux_order_exec_init) {
+      for (const BoundOrderByItem& ob : order_by_) {
+        aux_order_exec.AddExpression(*ob.expr);
+        aux_order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
+      }
+      aux_order_exec_init = true;
+    }
+    release_aux_order_refs();
+    for (size_t oi = 0; oi < order_by_.size(); ++oi) {
+      if (Status st = aux_order_exec.EvaluateExpression(oi, page->chunk,
+                                                        &aux_order_vecs[oi]);
+          !st.ok()) {
+        return st;
+      }
+    }
+    aux_order_cached_page = page->page_idx;
+    return Status::Ok();
+  };
+
+  // Resolves exact `[lo, hi)` for peer group `target_group` in O(1) when
+  // crossing or on `cur_page`, or O(log P) + 1 page pin otherwise.
+  auto find_peer_group_bounds =
+      [&](uint64_t target_group,
+          auto&& on_aux_switch) -> Result<CrossingPeerSpan> {
+    if (auto it = crossing_peer_bounds_.find(target_group);
+        it != crossing_peer_bounds_.end()) {
+      return it->second;
+    }
+    if (auto it = cur_page_local_groups.find(target_group);
+        it != cur_page_local_groups.end()) {
+      return it->second;
+    }
+    if (aux_peer_cached_page != std::numeric_limits<uint32_t>::max()) {
+      if (auto it = aux_peer_cached_groups.find(target_group);
+          it != aux_peer_cached_groups.end()) {
+        return it->second;
+      }
+    }
+
+    // Binary search `emit_pages_` by `[first_peer_group, last_peer_group]`.
+    size_t lo = 0;
+    size_t hi = emit_pages_.size();
+    while (lo + 1 < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      if (emit_pages_[mid].first_peer_group <= target_group) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    const uint32_t target_page = static_cast<uint32_t>(lo);
+    auto p_res = pin_page_or_reuse(target_page, on_aux_switch);
+    if (!p_res.ok()) {
+      return p_res.status();
+    }
+    const CachedWindowPage* page = p_res.value();
+    if (Status st = ensure_aux_order_evaluated(page); !st.ok()) {
+      return st;
+    }
+
+    // Populate `aux_peer_cached_groups` once for `target_page`.
+    aux_peer_cached_groups.clear();
+    aux_peer_cached_page = target_page;
+    const WindowPageMeta& pm = emit_pages_[target_page];
+
+    RowLayout::RowBuffer key_buf;
+    uint64_t g = pm.first_peer_group;
+    uint32_t run_start = 0;
+    order_layout_.PackVectorTupleToBuffer(aux_order_vecs, 0, &key_buf);
+    for (uint32_t i = 1; i < page->row_count; ++i) {
+      if (!order_layout_.EqualCompactRowRangeToVectors(key_buf.Data(), 0,
+                                                       aux_order_vecs, i)) {
+        CrossingPeerSpan sp{pm.start_row + run_start, pm.start_row + i};
+        if (auto cit = crossing_peer_bounds_.find(g);
+            cit != crossing_peer_bounds_.end()) {
+          sp = cit->second;
+        }
+        aux_peer_cached_groups.emplace(g, sp);
+        order_layout_.PackVectorTupleToBuffer(aux_order_vecs, i, &key_buf);
+        ++g;
+        run_start = i;
+      }
+    }
+    {
+      CrossingPeerSpan sp{pm.start_row + run_start,
+                          pm.start_row + page->row_count};
+      if (auto cit = crossing_peer_bounds_.find(g);
+          cit != crossing_peer_bounds_.end()) {
+        sp = cit->second;
+      }
+      aux_peer_cached_groups.emplace(g, sp);
+    }
+
+    if (auto it = aux_peer_cached_groups.find(target_group);
+        it != aux_peer_cached_groups.end()) {
+      return it->second;
+    }
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalWindowOperator: peer group not found in target spill page");
+  };
+
+  // Two-level O(log P) paged binary search for single-column `RANGE` bounds,
+  // preserving exact PostgreSQL NULL isolation, FLOAT8 NaN > +Inf total order,
+  // mixed-NULL boundary pages, and numeric/temporal overflow clamping.
+  auto find_range_offset_bound =
+      [&](uint32_t local_r, bool is_start, bool is_following,
+          const Value& off_val, auto&& on_aux_switch) -> Result<uint64_t> {
+    if (Status st = ValidateRangeOffsetValue(off_val); !st.ok()) {
+      return st;
+    }
+
+    if (order_vecs_[0].IsNull(local_r)) {
+      return is_start ? cur_peer_lo[local_r] : cur_peer_hi[local_r];
+    }
+
+    const BoundOrderByItem& ob = order_by_[0];
+    const bool is_desc = ob.is_desc;
+    const bool add_offset = (is_desc != is_following);
+    const LogicalType ord_type = order_layout_.types()[0];
+    const LogicalType off_type = off_val.Type();
+    const Value cur_v = order_vecs_[0].GetValue(local_r);
+
+    const uint64_t nn_lo = global_non_null_begin_;
+    const uint64_t nn_hi = global_non_null_end_;
+    if (nn_lo >= nn_hi) {
+      return nn_lo;
+    }
+
+    auto clamp_inf = [&](bool plus_inf) -> uint64_t {
+      if (!is_desc) {
+        return plus_inf ? nn_hi : nn_lo;
+      }
+      return plus_inf ? nn_lo : nn_hi;
+    };
+
+    auto search_pages_with =
+        [&](auto&& cmp_val_to_target) -> Result<uint64_t> {
+      auto should_advance = [&](int c) noexcept -> bool {
+        return is_desc ? (is_start ? (c > 0) : (c >= 0))
+                       : (is_start ? (c < 0) : (c <= 0));
+      };
+
+      const size_t p_nn_lo = PageIndexForRow(nn_lo);
+      const size_t p_nn_hi = static_cast<size_t>(PageIndexForRow(nn_hi - 1)) + 1;
+
+      size_t lo_p = p_nn_lo;
+      size_t hi_p = p_nn_hi;
+      while (lo_p < hi_p) {
+        const size_t mid_p = lo_p + (hi_p - lo_p) / 2;
+        const int c =
+            cmp_val_to_target(emit_pages_[mid_p].last_non_null_range_val);
+        if (should_advance(c)) {
+          lo_p = mid_p + 1;
+        } else {
+          hi_p = mid_p;
+        }
+      }
+
+      if (lo_p >= p_nn_hi) {
+        return nn_hi;
+      }
+
+      const WindowPageMeta& pm = emit_pages_[lo_p];
+      if (!should_advance(cmp_val_to_target(pm.first_non_null_range_val))) {
+        return pm.non_null_begin;
+      }
+
+      // Boundary lies strictly inside `pm`'s non-NULL slice `[non_null_begin,
+      // non_null_end)`: pin `lo_p` (reusing `cur_page` if `lo_p == cur_page_idx`)
+      // and binary-search within that single page.
+      const Vector* ord_vec_ptr = nullptr;
+      if (lo_p == cur_page_idx) {
+        ord_vec_ptr = &order_vecs_[0];
+      } else {
+        auto p_res =
+            pin_page_or_reuse(static_cast<uint32_t>(lo_p), on_aux_switch);
+        if (!p_res.ok()) {
+          return p_res.status();
+        }
+        if (Status st = ensure_aux_order_evaluated(p_res.value()); !st.ok()) {
+          return st;
+        }
+        ord_vec_ptr = &aux_order_vecs[0];
+      }
+
+      uint32_t local_lo = static_cast<uint32_t>(pm.non_null_begin - pm.start_row);
+      uint32_t local_hi = static_cast<uint32_t>(pm.non_null_end - pm.start_row);
+      while (local_lo < local_hi) {
+        const uint32_t mid = local_lo + (local_hi - local_lo) / 2;
+        const int c = cmp_val_to_target(ord_vec_ptr->GetValue(mid));
+        if (should_advance(c)) {
+          local_lo = mid + 1;
+        } else {
+          local_hi = mid;
+        }
+      }
+      return pm.start_row + local_lo;
+    };
+
+    // 1. FLOAT8 (either order key or offset is FLOAT8).
+    if (ord_type.id == TypeId::FLOAT8 || off_type.id == TypeId::FLOAT8) {
+      const double cur_d = NumericToDouble(cur_v);
+      const double off_d = NumericToDouble(off_val);
+
+      if (std::isnan(cur_d)) {
+        return is_start ? cur_peer_lo[local_r] : cur_peer_hi[local_r];
+      }
+
+      double target = 0.0;
+      if (std::isinf(cur_d) && std::isinf(off_d)) {
+        if ((cur_d > 0.0 && !add_offset) || (cur_d < 0.0 && add_offset)) {
+          return clamp_inf(add_offset);
+        }
+        target = cur_d;
+      } else {
+        target = add_offset ? (cur_d + off_d) : (cur_d - off_d);
+      }
+
+      return search_pages_with([&](const Value& jv) -> int {
+        const double v = NumericToDouble(jv);
+        // PG total order places NaN strictly greater than +Infinity.
+        if (std::isnan(v)) {
+          return 1;
+        }
+        if (v < target) return -1;
+        if (v > target) return 1;
+        return 0;
+      });
+    }
+
+    // 2. Integer / NUMERIC (`INT4`, `INT8`, `NUMERIC`).
+    if (ord_type.id == TypeId::INT4 || ord_type.id == TypeId::INT8 ||
+        ord_type.id == TypeId::NUMERIC) {
+      const uint8_t target_scale = std::max<uint8_t>(
+          ord_type.id == TypeId::NUMERIC ? ord_type.scale : 0,
+          off_type.id == TypeId::NUMERIC ? off_type.scale : 0);
+
+      Int128 cur_s = 0;
+      Int128 off_s = 0;
+      Int128 target_s = 0;
+      const bool exact_ok =
+          NumericToScaledInt128(cur_v, target_scale, &cur_s) &&
+          NumericToScaledInt128(off_val, target_scale, &off_s) &&
+          (add_offset ? !__builtin_add_overflow(cur_s, off_s, &target_s)
+                      : !__builtin_sub_overflow(cur_s, off_s, &target_s));
+
+      if (exact_ok) {
+        return search_pages_with([&](const Value& jv) -> int {
+          Int128 js = 0;
+          if (!NumericToScaledInt128(jv, target_scale, &js)) {
+            const long double jd = static_cast<long double>(NumericToDouble(jv));
+            const long double td = static_cast<long double>(target_s) /
+                                   Pow10LongDouble(target_scale);
+            return (jd < td) ? -1 : ((jd > td) ? 1 : 0);
+          }
+          if (js < target_s) return -1;
+          if (js > target_s) return 1;
+          return 0;
+        });
+      }
+
+      const long double cur_ld =
+          static_cast<long double>(NumericToDouble(cur_v));
+      const long double off_ld =
+          static_cast<long double>(NumericToDouble(off_val));
+      const long double target_ld =
+          add_offset ? (cur_ld + off_ld) : (cur_ld - off_ld);
+      if (std::isinf(target_ld)) {
+        return clamp_inf(target_ld > 0.0L);
+      }
+      return search_pages_with([&](const Value& jv) -> int {
+        const long double jd = static_cast<long double>(NumericToDouble(jv));
+        if (jd < target_ld) return -1;
+        if (jd > target_ld) return 1;
+        return 0;
+      });
+    }
+
+    // 3. DATE +/- INT4/INT8 (days) or DATE +/- INTERVAL (TIMESTAMP promotion).
+    if (ord_type.id == TypeId::DATE) {
+      const int64_t cur_days = static_cast<int64_t>(cur_v.GetDate());
+      if (off_type.id == TypeId::INT4 || off_type.id == TypeId::INT8) {
+        const int64_t off_days =
+            (off_type.id == TypeId::INT4)
+                ? static_cast<int64_t>(off_val.GetInt4())
+                : off_val.GetInt8();
+        const Int128 target_days =
+            add_offset ? (static_cast<Int128>(cur_days) + off_days)
+                       : (static_cast<Int128>(cur_days) - off_days);
+        return search_pages_with([&](const Value& jv) -> int {
+          const Int128 jd = static_cast<Int128>(jv.GetDate());
+          if (jd < target_days) return -1;
+          if (jd > target_days) return 1;
+          return 0;
+        });
+      }
+
+      PgInterval iv = off_val.GetInterval();
+      if (!add_offset) {
+        auto neg = datetime_utils::NegateInterval(iv);
+        if (!neg.ok()) {
+          return clamp_inf(false);
+        }
+        iv = neg.value();
+      }
+      const int64_t cur_ts = cur_days * kUsecsPerDay;
+      auto shifted = datetime_utils::AddIntervalToTimestamp(cur_ts, iv);
+      if (!shifted.ok()) {
+        return clamp_inf(add_offset);
+      }
+      const int64_t target_ts = shifted.value();
+      return search_pages_with([&](const Value& jv) -> int {
+        const int64_t j_ts = static_cast<int64_t>(jv.GetDate()) * kUsecsPerDay;
+        if (j_ts < target_ts) return -1;
+        if (j_ts > target_ts) return 1;
+        return 0;
+      });
+    }
+
+    // 4. TIMESTAMP / TIMESTAMPTZ +/- INTERVAL.
+    if (ord_type.id == TypeId::TIMESTAMP || ord_type.id == TypeId::TIMESTAMPTZ) {
+      PgInterval iv = off_val.GetInterval();
+      if (!add_offset) {
+        auto neg = datetime_utils::NegateInterval(iv);
+        if (!neg.ok()) {
+          return clamp_inf(false);
+        }
+        iv = neg.value();
+      }
+
+      const int64_t cur_us = (ord_type.id == TypeId::TIMESTAMP)
+                                 ? cur_v.GetTimestamp()
+                                 : cur_v.GetTimestampTz();
+      auto shifted = (ord_type.id == TypeId::TIMESTAMP)
+                         ? datetime_utils::AddIntervalToTimestamp(cur_us, iv)
+                         : datetime_utils::AddIntervalToTimestampTz(cur_us, iv);
+      if (!shifted.ok()) {
+        return clamp_inf(add_offset);
+      }
+      const int64_t target_us = shifted.value();
+      return search_pages_with([&](const Value& jv) -> int {
+        const int64_t j_us = (ord_type.id == TypeId::TIMESTAMP)
+                                 ? jv.GetTimestamp()
+                                 : jv.GetTimestampTz();
+        if (j_us < target_us) return -1;
+        if (j_us > target_us) return 1;
+        return 0;
+      });
+    }
+
+    // 5. INTERVAL +/- INTERVAL.
+    if (ord_type.id == TypeId::INTERVAL) {
+      const PgInterval cur_iv = cur_v.GetInterval();
+      const PgInterval off_iv = off_val.GetInterval();
+      auto shifted = add_offset ? datetime_utils::AddIntervals(cur_iv, off_iv)
+                                : datetime_utils::SubIntervals(cur_iv, off_iv);
+      if (!shifted.ok()) {
+        return clamp_inf(add_offset);
+      }
+      const PgInterval target_iv = shifted.value();
+      return search_pages_with([&](const Value& jv) -> int {
+        return ComparePgInterval(jv.GetInterval(), target_iv);
+      });
+    }
+
+    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                         "unsupported RANGE frame order type");
+  };
+
+  // Computes base half-open frame `[lo, hi)` (before `EXCLUDE`) for row
+  // `local_r` on `cur_page`.
+  auto compute_frame_bounds =
+      [&](uint32_t local_r, const BoundWindowFrame& frame,
+          const Vector* start_off_vec, const Vector* end_off_vec,
+          auto&& on_aux_switch) -> Result<std::pair<uint64_t, uint64_t>> {
+    const uint64_t n = emit_total_rows_;
+    const uint64_t g_row = cur_meta.start_row + local_r;
+    uint64_t lo = 0;
+    uint64_t hi = n;
+
+    auto read_int8_offset = [&](const Vector* vec) -> Result<uint64_t> {
+      if (vec == nullptr || vec->IsNull(local_r)) {
+        return Status::Error(SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+                             "frame offset must not be null");
+      }
+      const int64_t v = (vec->type().id == TypeId::INT4)
+                            ? static_cast<int64_t>(vec->GetInt4(local_r))
+                            : vec->GetInt8(local_r);
+      if (v < 0) {
+        return Status::Error(SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE,
+                             "frame offset must not be negative");
+      }
+      return static_cast<uint64_t>(v);
+    };
+
+    if (frame.mode == WindowFrameMode::ROWS) {
+      switch (frame.start.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          lo = 0;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          lo = g_row;
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING: {
+          auto off_res = read_int8_offset(start_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          lo = (off_res.value() > g_row) ? 0 : (g_row - off_res.value());
+          break;
+        }
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          auto off_res = read_int8_offset(start_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          lo = (off_res.value() >= n - g_row) ? n : (g_row + off_res.value());
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          lo = n;
+          break;
+      }
+
+      switch (frame.end.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          hi = n;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          hi = g_row + 1;
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING: {
+          auto off_res = read_int8_offset(end_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          hi = (off_res.value() > g_row) ? 0 : (g_row - off_res.value() + 1);
+          break;
+        }
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          auto off_res = read_int8_offset(end_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          hi = (off_res.value() >= n - 1 - g_row) ? n
+                                                  : (g_row + off_res.value() + 1);
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          hi = 0;
+          break;
+      }
+    } else if (frame.mode == WindowFrameMode::GROUPS) {
+      const uint64_t g = cur_peer_group[local_r];
+      const uint64_t num_groups = emit_total_peer_groups_;
+
+      switch (frame.start.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          lo = 0;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          lo = cur_peer_lo[local_r];
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING: {
+          auto off_res = read_int8_offset(start_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          const uint64_t tg = (off_res.value() > g) ? 0 : (g - off_res.value());
+          auto sp_res = find_peer_group_bounds(tg, on_aux_switch);
+          if (!sp_res.ok()) return sp_res.status();
+          lo = sp_res.value().lo;
+          break;
+        }
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          auto off_res = read_int8_offset(start_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          if (off_res.value() >= num_groups - g) {
+            lo = n;
+          } else {
+            auto sp_res =
+                find_peer_group_bounds(g + off_res.value(), on_aux_switch);
+            if (!sp_res.ok()) return sp_res.status();
+            lo = sp_res.value().lo;
+          }
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          lo = n;
+          break;
+      }
+
+      switch (frame.end.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          hi = n;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          hi = cur_peer_hi[local_r];
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING: {
+          auto off_res = read_int8_offset(end_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          if (off_res.value() > g) {
+            hi = 0;
+          } else {
+            auto sp_res =
+                find_peer_group_bounds(g - off_res.value(), on_aux_switch);
+            if (!sp_res.ok()) return sp_res.status();
+            hi = sp_res.value().hi;
+          }
+          break;
+        }
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          auto off_res = read_int8_offset(end_off_vec);
+          if (!off_res.ok()) return off_res.status();
+          if (off_res.value() >= num_groups - 1 - g) {
+            hi = n;
+          } else {
+            auto sp_res =
+                find_peer_group_bounds(g + off_res.value(), on_aux_switch);
+            if (!sp_res.ok()) return sp_res.status();
+            hi = sp_res.value().hi;
+          }
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          hi = 0;
+          break;
+      }
+    } else {
+      // `RANGE` mode.
+      switch (frame.start.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          lo = 0;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          lo = cur_peer_lo[local_r];
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING:
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          const Value off_v =
+              (start_off_vec != nullptr)
+                  ? start_off_vec->GetValue(local_r)
+                  : Value::Null(TypeId::SQL_NULL);
+          auto b_res = find_range_offset_bound(
+              local_r, /*is_start=*/true,
+              frame.start.kind == WindowFrameBoundKind::OFFSET_FOLLOWING, off_v,
+              on_aux_switch);
+          if (!b_res.ok()) return b_res.status();
+          lo = b_res.value();
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          lo = n;
+          break;
+      }
+
+      switch (frame.end.kind) {
+        case WindowFrameBoundKind::UNBOUNDED_FOLLOWING:
+          hi = n;
+          break;
+        case WindowFrameBoundKind::CURRENT_ROW:
+          hi = cur_peer_hi[local_r];
+          break;
+        case WindowFrameBoundKind::OFFSET_PRECEDING:
+        case WindowFrameBoundKind::OFFSET_FOLLOWING: {
+          const Value off_v =
+              (end_off_vec != nullptr)
+                  ? end_off_vec->GetValue(local_r)
+                  : Value::Null(TypeId::SQL_NULL);
+          auto b_res = find_range_offset_bound(
+              local_r, /*is_start=*/false,
+              frame.end.kind == WindowFrameBoundKind::OFFSET_FOLLOWING, off_v,
+              on_aux_switch);
+          if (!b_res.ok()) return b_res.status();
+          hi = b_res.value();
+          break;
+        }
+        case WindowFrameBoundKind::UNBOUNDED_PRECEDING:
+          hi = 0;
+          break;
+      }
+    }
+
+    if (lo > hi) {
+      hi = lo;
+    }
+    return std::pair<uint64_t, uint64_t>{lo, hi};
+  };
+
+  // Evaluate each window column `wi` over `cur_page`'s `page_rows` rows.
+  std::vector<size_t> seg_left_nodes;
+  std::vector<size_t> seg_right_nodes;
+  for (size_t wi = 0; wi < nwin; ++wi) {
+    const BoundWindowExpr& w = *windows_[wi];
+    WinExprSlots& slot = win_slots_[wi];
+    Vector& dst_vec = output->data(child_cols + wi);
+
+    switch (w.win_kind) {
+      case WindowFuncKind::ROW_NUMBER:
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          dst_vec.SetInt8(r, static_cast<int64_t>(cur_meta.start_row + r + 1));
+        }
+        break;
+
+      case WindowFuncKind::RANK:
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          dst_vec.SetInt8(r, static_cast<int64_t>(cur_peer_lo[r] + 1));
+        }
+        break;
+
+      case WindowFuncKind::DENSE_RANK:
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          dst_vec.SetInt8(r, static_cast<int64_t>(cur_peer_group[r] + 1));
+        }
+        break;
+
+      case WindowFuncKind::PERCENT_RANK:
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          const double v =
+              (emit_total_rows_ <= 1)
+                  ? 0.0
+                  : static_cast<double>(cur_peer_lo[r]) /
+                        static_cast<double>(emit_total_rows_ - 1);
+          dst_vec.SetFloat8(r, v);
+        }
+        break;
+
+      case WindowFuncKind::CUME_DIST:
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          dst_vec.SetFloat8(r, static_cast<double>(cur_peer_hi[r]) /
+                                   static_cast<double>(emit_total_rows_));
+        }
+        break;
+
+      case WindowFuncKind::NTILE: {
+        Vector& k_vec = slot.arg_vecs[0];
+        if (Status st =
+                slot.arg_exec.EvaluateExpression(0, cur_page->chunk, &k_vec);
+            !st.ok()) {
+          return st;
+        }
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          if (k_vec.IsNull(r)) {
+            dst_vec.SetNull(r);
+            continue;
+          }
+          const int32_t k = k_vec.GetInt4(r);
+          if (k <= 0) {
+            return Status::Error(
+                SqlState::INVALID_ARGUMENT_FOR_NTILE,
+                "argument of ntile must be greater than zero");
+          }
+          dst_vec.SetInt4(
+              r, ComputeNtileBucket(cur_meta.start_row + r, emit_total_rows_, k));
+        }
+        break;
+      }
+
+      case WindowFuncKind::LAG:
+      case WindowFuncKind::LEAD: {
+        const bool is_lead = (w.win_kind == WindowFuncKind::LEAD);
+        for (size_t ai = 0; ai < w.args.size(); ++ai) {
+          if (Status st = slot.arg_exec.EvaluateExpression(
+                  ai, cur_page->chunk, &slot.arg_vecs[ai]);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        ExpressionExecutor aux_arg0_exec(exec_ctx_);
+        aux_arg0_exec.AddExpression(*w.args[0]);
+        Vector aux_arg0_vec(w.args[0]->return_type, kStandardVectorSize);
+        uint32_t aux_arg0_page = std::numeric_limits<uint32_t>::max();
+        auto clear_aux_arg0 = [&]() noexcept {
+          aux_arg0_vec.ReleaseSharedRef();
+          aux_arg0_page = std::numeric_limits<uint32_t>::max();
+        };
+        struct AuxArg0Guard {
+          Vector* vec;
+          ~AuxArg0Guard() noexcept { vec->ReleaseSharedRef(); }
+        } aux_arg0_guard{&aux_arg0_vec};
+
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          if (w.args.size() >= 2 && slot.arg_vecs[1].IsNull(r)) {
+            dst_vec.SetNull(r);
+            continue;
+          }
+
+          const int64_t off =
+              (w.args.size() >= 2)
+                  ? static_cast<int64_t>(slot.arg_vecs[1].GetInt4(r))
+                  : 1;
+          const int64_t g_row = static_cast<int64_t>(cur_meta.start_row + r);
+          const int64_t target = is_lead ? (g_row + off) : (g_row - off);
+          if (target < 0 || target >= static_cast<int64_t>(emit_total_rows_)) {
+            if (w.args.size() >= 3) {
+              dst_vec.CopySlotFrom(r, slot.arg_vecs[2], r);
+            } else {
+              dst_vec.SetNull(r);
+            }
+            continue;
+          }
+
+          const uint64_t u_target = static_cast<uint64_t>(target);
+          if (u_target >= cur_meta.start_row &&
+              u_target < cur_meta.start_row + page_rows) {
+            dst_vec.CopySlotFrom(
+                r, slot.arg_vecs[0],
+                static_cast<size_t>(u_target - cur_meta.start_row));
+          } else {
+            const uint32_t tp = PageIndexForRow(u_target);
+            auto p_res = pin_page_or_reuse(tp, clear_aux_arg0);
+            if (!p_res.ok()) {
+              return p_res.status();
+            }
+            const CachedWindowPage* t_page = p_res.value();
+            if (aux_arg0_page != tp) {
+              aux_arg0_vec.ReleaseSharedRef();
+              if (Status st = aux_arg0_exec.EvaluateExpression(
+                      0, t_page->chunk, &aux_arg0_vec);
+                  !st.ok()) {
+                return st;
+              }
+              aux_arg0_page = tp;
+            }
+            dst_vec.CopySlotFrom(
+                r, aux_arg0_vec,
+                static_cast<size_t>(u_target - t_page->start_row));
+          }
+        }
+        break;
+      }
+
+      case WindowFuncKind::FIRST_VALUE:
+      case WindowFuncKind::LAST_VALUE:
+      case WindowFuncKind::NTH_VALUE: {
+        // Pre-evaluate arguments and optional frame offsets on `cur_page`.
+        for (size_t ai = 0; ai < w.args.size(); ++ai) {
+          if (Status st = slot.arg_exec.EvaluateExpression(
+                  ai, cur_page->chunk, &slot.arg_vecs[ai]);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        std::optional<Vector> start_off_vec;
+        std::optional<Vector> end_off_vec;
+        ExpressionExecutor off_exec(exec_ctx_);
+        size_t start_off_idx = 0;
+        size_t end_off_idx = 0;
+        if (w.frame.start.offset != nullptr) {
+          start_off_idx = off_exec.expression_count();
+          off_exec.AddExpression(*w.frame.start.offset);
+          start_off_vec.emplace(w.frame.start.offset->return_type,
+                                kStandardVectorSize);
+        }
+        if (w.frame.end.offset != nullptr) {
+          end_off_idx = off_exec.expression_count();
+          off_exec.AddExpression(*w.frame.end.offset);
+          end_off_vec.emplace(w.frame.end.offset->return_type,
+                              kStandardVectorSize);
+        }
+        struct OffVecGuard {
+          std::optional<Vector>* s;
+          std::optional<Vector>* e;
+          ~OffVecGuard() noexcept {
+            if (s->has_value()) (*s)->ReleaseSharedRef();
+            if (e->has_value()) (*e)->ReleaseSharedRef();
+          }
+        } off_guard{&start_off_vec, &end_off_vec};
+
+        if (start_off_vec.has_value()) {
+          if (Status st = off_exec.EvaluateExpression(
+                  start_off_idx, cur_page->chunk, &(*start_off_vec));
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (end_off_vec.has_value()) {
+          if (Status st = off_exec.EvaluateExpression(
+                  end_off_idx, cur_page->chunk, &(*end_off_vec));
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        ExpressionExecutor aux_arg0_exec(exec_ctx_);
+        aux_arg0_exec.AddExpression(*w.args[0]);
+        Vector aux_arg0_vec(w.args[0]->return_type, kStandardVectorSize);
+        uint32_t aux_arg0_page = std::numeric_limits<uint32_t>::max();
+        auto clear_aux_arg0 = [&]() noexcept {
+          aux_arg0_vec.ReleaseSharedRef();
+          aux_arg0_page = std::numeric_limits<uint32_t>::max();
+        };
+        struct AuxArg0Guard {
+          Vector* vec;
+          ~AuxArg0Guard() noexcept { vec->ReleaseSharedRef(); }
+        } aux_arg0_guard{&aux_arg0_vec};
+
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          if ((r % 256u) == 0 && exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          auto b_res = compute_frame_bounds(
+              r, w.frame,
+              start_off_vec.has_value() ? &(*start_off_vec) : nullptr,
+              end_off_vec.has_value() ? &(*end_off_vec) : nullptr,
+              clear_aux_arg0);
+          if (!b_res.ok()) {
+            return b_res.status();
+          }
+          const auto [lo, hi] = b_res.value();
+          const FrameIntervals ivs = ApplyFrameExclude(
+              lo, hi, cur_meta.start_row + r, cur_peer_lo[r], cur_peer_hi[r],
+              w.frame.exclude);
+
+          std::optional<uint64_t> target_row;
+          if (w.win_kind == WindowFuncKind::NTH_VALUE) {
+            if (slot.arg_vecs[1].IsNull(r)) {
+              dst_vec.SetNull(r);
+              continue;
+            }
+            const int32_t nth = slot.arg_vecs[1].GetInt4(r);
+            if (nth <= 0) {
+              return Status::Error(
+                  SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE,
+                  "argument of nth_value must be greater than zero");
+            }
+            uint64_t rem = static_cast<uint64_t>(nth - 1);
+            for (size_t k = 0; k < ivs.count; ++k) {
+              const uint64_t seg_len = ivs.items[k].hi - ivs.items[k].lo;
+              if (rem < seg_len) {
+                target_row = ivs.items[k].lo + rem;
+                break;
+              }
+              rem -= seg_len;
+            }
+          } else if (ivs.count > 0) {
+            target_row = (w.win_kind == WindowFuncKind::FIRST_VALUE)
+                             ? ivs.items[0].lo
+                             : (ivs.items[ivs.count - 1].hi - 1);
+          }
+
+          if (!target_row.has_value()) {
+            dst_vec.SetNull(r);
+            continue;
+          }
+
+          const uint64_t u_target = *target_row;
+          if (u_target >= cur_meta.start_row &&
+              u_target < cur_meta.start_row + page_rows) {
+            dst_vec.CopySlotFrom(
+                r, slot.arg_vecs[0],
+                static_cast<size_t>(u_target - cur_meta.start_row));
+          } else {
+            const uint32_t tp = PageIndexForRow(u_target);
+            auto p_res = pin_page_or_reuse(tp, clear_aux_arg0);
+            if (!p_res.ok()) {
+              return p_res.status();
+            }
+            const CachedWindowPage* t_page = p_res.value();
+            if (aux_arg0_page != tp) {
+              aux_arg0_vec.ReleaseSharedRef();
+              if (Status st = aux_arg0_exec.EvaluateExpression(
+                      0, t_page->chunk, &aux_arg0_vec);
+                  !st.ok()) {
+                return st;
+              }
+              aux_arg0_page = tp;
+            }
+            dst_vec.CopySlotFrom(
+                r, aux_arg0_vec,
+                static_cast<size_t>(u_target - t_page->start_row));
+          }
+        }
+        break;
+      }
+
+      case WindowFuncKind::AGGREGATE: {
+        if (w.agg_func == nullptr) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "WindowOperator: missing AggregateFunction");
+        }
+
+        AggregateExecSpec spec;
+        spec.func = w.agg_func;
+        spec.is_star = w.is_star;
+        spec.arg_types = ExtractExprTypes(w.args);
+        spec.return_type = w.return_type;
+        spec.state_offset = 0;
+        spec.is_distinct = false;
+        spec.has_filter = (w.filter_expr != nullptr);
+
+        // Pre-evaluate current page's aggregate args, filter, and frame offsets.
+        std::vector<const Vector*> cur_arg_ptrs;
+        cur_arg_ptrs.reserve(w.args.size());
+        for (size_t ai = 0; ai < w.args.size(); ++ai) {
+          if (Status st = slot.arg_exec.EvaluateExpression(
+                  ai, cur_page->chunk, &slot.arg_vecs[ai]);
+              !st.ok()) {
+            return st;
+          }
+          cur_arg_ptrs.push_back(&slot.arg_vecs[ai]);
+        }
+
+        const Vector* cur_filter_ptr = nullptr;
+        if (spec.has_filter && slot.filter_vec.has_value()) {
+          if (Status st = slot.filter_exec.EvaluateExpression(
+                  0, cur_page->chunk, &(*slot.filter_vec));
+              !st.ok()) {
+            return st;
+          }
+          cur_filter_ptr = &(*slot.filter_vec);
+        }
+
+        std::optional<Vector> start_off_vec;
+        std::optional<Vector> end_off_vec;
+        ExpressionExecutor off_exec(exec_ctx_);
+        size_t start_off_idx = 0;
+        size_t end_off_idx = 0;
+        if (w.frame.start.offset != nullptr) {
+          start_off_idx = off_exec.expression_count();
+          off_exec.AddExpression(*w.frame.start.offset);
+          start_off_vec.emplace(w.frame.start.offset->return_type,
+                                kStandardVectorSize);
+        }
+        if (w.frame.end.offset != nullptr) {
+          end_off_idx = off_exec.expression_count();
+          off_exec.AddExpression(*w.frame.end.offset);
+          end_off_vec.emplace(w.frame.end.offset->return_type,
+                              kStandardVectorSize);
+        }
+        struct OffVecGuard {
+          std::optional<Vector>* s;
+          std::optional<Vector>* e;
+          ~OffVecGuard() noexcept {
+            if (s->has_value()) (*s)->ReleaseSharedRef();
+            if (e->has_value()) (*e)->ReleaseSharedRef();
+          }
+        } off_guard{&start_off_vec, &end_off_vec};
+
+        if (start_off_vec.has_value()) {
+          if (Status st = off_exec.EvaluateExpression(
+                  start_off_idx, cur_page->chunk, &(*start_off_vec));
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (end_off_vec.has_value()) {
+          if (Status st = off_exec.EvaluateExpression(
+                  end_off_idx, cur_page->chunk, &(*end_off_vec));
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        // Auxiliary single-page cache for scanning boundary/uncovered pages.
+        ExpressionExecutor aux_arg_exec(exec_ctx_);
+        ExpressionExecutor aux_filter_exec(exec_ctx_);
+        std::vector<Vector> aux_arg_vecs;
+        std::vector<const Vector*> aux_arg_ptrs;
+        std::optional<Vector> aux_filter_vec;
+        aux_arg_vecs.reserve(w.args.size());
+        aux_arg_ptrs.reserve(w.args.size());
+        for (const auto& a : w.args) {
+          aux_arg_exec.AddExpression(*a);
+          aux_arg_vecs.emplace_back(a->return_type, kStandardVectorSize);
+        }
+        for (const Vector& v : aux_arg_vecs) {
+          aux_arg_ptrs.push_back(&v);
+        }
+        if (spec.has_filter) {
+          aux_filter_exec.AddExpression(*w.filter_expr);
+          aux_filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
+                                 kStandardVectorSize);
+        }
+
+        uint32_t aux_agg_cached_page = std::numeric_limits<uint32_t>::max();
+        auto clear_aux_agg = [&]() noexcept {
+          for (Vector& v : aux_arg_vecs) {
+            v.ReleaseSharedRef();
+          }
+          if (aux_filter_vec.has_value()) {
+            aux_filter_vec->ReleaseSharedRef();
+          }
+          aux_agg_cached_page = std::numeric_limits<uint32_t>::max();
+        };
+        struct AuxAggGuard {
+          std::vector<Vector>* av;
+          std::optional<Vector>* fv;
+          ~AuxAggGuard() noexcept {
+            for (Vector& v : *av) {
+              v.ReleaseSharedRef();
+            }
+            if (fv->has_value()) {
+              (*fv)->ReleaseSharedRef();
+            }
+          }
+        } aux_agg_guard{&aux_arg_vecs, &aux_filter_vec};
+
+        auto fold_page_slice = [&](uint32_t p_idx, uint64_t g_lo, uint64_t g_hi,
+                                   uint8_t* acc_ptr) -> Status {
+          if (g_lo >= g_hi) {
+            return Status::Ok();
+          }
+
+          if (p_idx == cur_page_idx) {
+            const uint32_t l_lo =
+                static_cast<uint32_t>(g_lo - cur_meta.start_row);
+            const uint32_t l_hi =
+                static_cast<uint32_t>(g_hi - cur_meta.start_row);
+            for (uint32_t k = l_lo; k < l_hi; ++k) {
+              if (cur_filter_ptr != nullptr &&
+                  (cur_filter_ptr->IsNull(k) || !cur_filter_ptr->GetBool(k))) {
+                continue;
+              }
+              if (Status st =
+                      spec.func->update(spec, cur_arg_ptrs, k, acc_ptr);
+                  !st.ok()) {
+                return st;
+              }
+            }
+            return Status::Ok();
+          }
+
+          auto p_res = pin_page_or_reuse(p_idx, clear_aux_agg);
+          if (!p_res.ok()) {
+            return p_res.status();
+          }
+          const CachedWindowPage* page = p_res.value();
+
+          if (aux_agg_cached_page != p_idx) {
+            clear_aux_agg();
+            for (size_t ai = 0; ai < w.args.size(); ++ai) {
+              if (Status st = aux_arg_exec.EvaluateExpression(
+                      ai, page->chunk, &aux_arg_vecs[ai]);
+                  !st.ok()) {
+                return st;
+              }
+            }
+            if (spec.has_filter && aux_filter_vec.has_value()) {
+              if (Status st = aux_filter_exec.EvaluateExpression(
+                      0, page->chunk, &(*aux_filter_vec));
+                  !st.ok()) {
+                return st;
+              }
+            }
+            aux_agg_cached_page = p_idx;
+          }
+
+          const Vector* filt =
+              aux_filter_vec.has_value() ? &(*aux_filter_vec) : nullptr;
+          const uint32_t l_lo = static_cast<uint32_t>(g_lo - page->start_row);
+          const uint32_t l_hi = static_cast<uint32_t>(g_hi - page->start_row);
+          for (uint32_t k = l_lo; k < l_hi; ++k) {
+            if (filt != nullptr && (filt->IsNull(k) || !filt->GetBool(k))) {
+              continue;
+            }
+            if (Status st = spec.func->update(spec, aux_arg_ptrs, k, acc_ptr);
+                !st.ok()) {
+              return st;
+            }
+          }
+          return Status::Ok();
+        };
+
+        const PageSegmentTree* seg_tree = page_seg_trees_[wi].get();
+
+        for (uint32_t r = 0; r < page_rows; ++r) {
+          if ((r % 256u) == 0 && exec_ctx_ != nullptr) {
+            if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          auto b_res = compute_frame_bounds(
+              r, w.frame,
+              start_off_vec.has_value() ? &(*start_off_vec) : nullptr,
+              end_off_vec.has_value() ? &(*end_off_vec) : nullptr,
+              clear_aux_agg);
+          if (!b_res.ok()) {
+            return b_res.status();
+          }
+          const auto [lo, hi] = b_res.value();
+          const FrameIntervals ivs = ApplyFrameExclude(
+              lo, hi, cur_meta.start_row + r, cur_peer_lo[r], cur_peer_hi[r],
+              w.frame.exclude);
+
+          ScopedAggState acc(spec);
+          for (size_t k = 0; k < ivs.count; ++k) {
+            const uint64_t a = ivs.items[k].lo;
+            const uint64_t b = ivs.items[k].hi;
+            if (a >= b) {
+              continue;
+            }
+
+            const uint32_t p_a = PageIndexForRow(a);
+            const uint32_t p_b = PageIndexForRow(b - 1);
+            const WindowPageMeta& ma = emit_pages_[p_a];
+            const WindowPageMeta& mb = emit_pages_[p_b];
+
+            const size_t full_lo =
+                (a == ma.start_row) ? static_cast<size_t>(p_a)
+                                    : static_cast<size_t>(p_a) + 1;
+            const size_t full_hi =
+                (b == mb.start_row + mb.row_count)
+                    ? static_cast<size_t>(p_b) + 1
+                    : static_cast<size_t>(p_b);
+
+            if (seg_tree != nullptr && full_lo < full_hi) {
+              // 1. Left partial boundary page (if any).
+              if (static_cast<size_t>(p_a) < full_lo) {
+                if (Status st = fold_page_slice(
+                        p_a, a, ma.start_row + ma.row_count, acc.Ptr());
+                    !st.ok()) {
+                  return st;
+                }
+              }
+
+              // 2. Interior full pages combined strictly left-to-right in
+              //    O(log P) with ZERO disk reads!
+              if (Status st = seg_tree->CombineInterval(
+                      full_lo, full_hi, acc.Ptr(), &seg_left_nodes,
+                      &seg_right_nodes);
+                  !st.ok()) {
+                return st;
+              }
+
+              // 3. Right partial boundary page (if any).
+              if (full_hi <= static_cast<size_t>(p_b)) {
+                if (Status st =
+                        fold_page_slice(p_b, mb.start_row, b, acc.Ptr());
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            } else {
+              // Direct LRU page scan across touched pages `[p_a .. p_b]`.
+              for (uint32_t p = p_a; p <= p_b; ++p) {
+                const WindowPageMeta& mp = emit_pages_[p];
+                const uint64_t seg_a = std::max(a, mp.start_row);
+                const uint64_t seg_b = std::min(b, mp.start_row + mp.row_count);
+                if (Status st = fold_page_slice(p, seg_a, seg_b, acc.Ptr());
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            }
+          }
+
+          auto fin_res = spec.func->finalize(spec, acc.Ptr());
+          if (!fin_res.ok()) {
+            return fin_res.status();
+          }
+          dst_vec.SetValue(r, fin_res.value());
+        }
+        break;
+      }
+    }
+  }
+
+  output->SetCardinality(page_rows);
+  emit_cursor_ += page_rows;
+  ++emit_paged_page_idx_;
+
+  // Drop vector references before releasing pinned page guards or resetting
+  // emit state at partition EOF.
+  release_aux_order_refs();
+  for (Vector& v : order_vecs_) {
+    v.ReleaseSharedRef();
+  }
+  for (WinExprSlots& slot : win_slots_) {
+    for (Vector& v : slot.arg_vecs) {
+      v.ReleaseSharedRef();
+    }
+    if (slot.filter_vec.has_value()) {
+      slot.filter_vec->ReleaseSharedRef();
+    }
+  }
+  aux_guard.Reset();
+  cur_guard.Reset();
+
+  if (emit_paged_page_idx_ >= emit_pages_.size()) {
+    ResetEmitState();
+  }
+  return Status::Ok();
 }
 
 Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
@@ -2983,6 +4858,9 @@ Status PhysicalWindowOperator::EmitNextSpilledStreamBatch(DataChunk* output) {
 }
 
 Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
+  if (emit_is_spilled_paged_) {
+    return EmitNextPagedSpilledBatch(output);
+  }
   if (emit_is_spilled_stream_) {
     return EmitNextSpilledStreamBatch(output);
   }
