@@ -117,6 +117,7 @@ add_library(rocksql_core STATIC
   src/execution/pipeline.cpp
   src/execution/aqe_safety_gates.cpp
   src/execution/pipeline_builder.cpp
+  src/execution/range_split_utils.cpp
   src/execution/runtime_filter.cpp
   src/execution/tuple_data_collection.cpp
   src/execution/tuple_utils.cpp

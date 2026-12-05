@@ -708,6 +708,7 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
 SeqScanGlobalState::~SeqScanGlobalState() noexcept { Close(); }
 
 void SeqScanGlobalState::Close() noexcept {
+  range_queue.Close();
   std::lock_guard<std::mutex> lk(iter_mu);
   shared_iter.reset();
   iter_exhausted = true;
@@ -717,8 +718,10 @@ namespace {
 
 class SeqScanWorkerSource final : public PhysicalSource {
  public:
-  explicit SeqScanWorkerSource(std::shared_ptr<SeqScanGlobalState> global)
+  explicit SeqScanWorkerSource(std::shared_ptr<SeqScanGlobalState> global,
+                               uint32_t worker_id = 0)
       : global_(std::move(global)),
+        worker_id_(worker_id),
         filter_exec_(global_ != nullptr ? global_->exec_ctx : nullptr) {
     if (global_ != nullptr && global_->pushed_filter != nullptr) {
       filter_exec_.AddExpression(*global_->pushed_filter);
@@ -911,21 +914,35 @@ class SeqScanWorkerSource final : public PhysicalSource {
   // accounts for the final call before `Close()` flushes telemetry once.
   void ReleaseBuffers() noexcept {
     range_iter_.reset();
+    if (range_active_ && global_ != nullptr && global_->use_range_morsels) {
+      range_active_ = false;
+      global_->range_queue.MarkWorkerInactive(worker_id_);
+    }
     raw_batch_.clear();
     std::vector<std::string>().swap(raw_batch_);
   }
+
   [[nodiscard]] Status EnsureModeARangeValid() {
-    while (range_iter_ == nullptr || !range_iter_->Valid()) {
+    while (range_iter_ == nullptr || !range_iter_->Valid() ||
+           range_iter_->LogicalKey() >= local_end_) {
       if (range_iter_ != nullptr && !range_iter_->status().ok()) {
         return range_iter_->status();
       }
       range_iter_.reset();
-      const size_t idx =
-          global_->next_range_idx.fetch_add(1, std::memory_order_acq_rel);
-      if (idx >= global_->key_ranges.size()) {
+      if (range_active_) {
+        range_active_ = false;
+        global_->range_queue.MarkWorkerInactive(worker_id_);
+      }
+
+      KeyRange rng;
+      if (!global_->range_queue.ClaimRange(worker_id_, &rng)) {
         return Status::Ok();
       }
-      const auto& rng = global_->key_ranges[idx];
+
+      range_active_ = true;
+      local_end_ = rng.end_key;
+      rows_in_range_ = 0;
+
       range_iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key);
       if (!range_iter_) {
         return Status::Error(
@@ -950,10 +967,19 @@ class SeqScanWorkerSource final : public PhysicalSource {
       }
       const std::string_view val = range_iter_->Value();
       raw_batch_.emplace_back(val.data(), val.size());
+      ++rows_in_range_;
       range_iter_->Next();
       if (!range_iter_->status().ok()) {
         return range_iter_->status();
       }
+    }
+
+    // Chunk-boundary dynamic split check (victim owns `local_end_` exclusively
+    // and splits strictly after the unconsumed `LogicalKey()`).
+    if (range_active_ && range_iter_ != nullptr && range_iter_->Valid() &&
+        range_iter_->LogicalKey() < local_end_) {
+      global_->range_queue.MaybeSplitActive(
+          worker_id_, range_iter_->LogicalKey(), &local_end_, rows_in_range_);
     }
     return Status::Ok();
   }
@@ -974,10 +1000,17 @@ class SeqScanWorkerSource final : public PhysicalSource {
         return st;
       }
       ++row_count;
+      ++rows_in_range_;
       range_iter_->Next();
       if (!range_iter_->status().ok()) {
         return range_iter_->status();
       }
+    }
+
+    if (range_active_ && range_iter_ != nullptr && range_iter_->Valid() &&
+        range_iter_->LogicalKey() < local_end_) {
+      global_->range_queue.MaybeSplitActive(
+          worker_id_, range_iter_->LogicalKey(), &local_end_, rows_in_range_);
     }
     return row_count;
   }
@@ -1018,9 +1051,13 @@ class SeqScanWorkerSource final : public PhysicalSource {
   // Declared FIRST so `global_->pushed_filter` outlives worker-local
   // `filter_exec_` during destruction.
   std::shared_ptr<SeqScanGlobalState> global_;
+  uint32_t worker_id_ = 0;
   ExpressionExecutor filter_exec_;
   SelectionVector filter_sel_;
   std::unique_ptr<TxnIterator> range_iter_;
+  std::string local_end_;
+  uint64_t rows_in_range_ = 0;
+  bool range_active_ = false;
   std::vector<std::string> raw_batch_;
   std::string rf_jsonb_scratch_;
   uint64_t local_rf_filtered_ = 0;
@@ -1034,7 +1071,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
 }  // namespace
 
 Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
-    uint32_t num_workers) const {
+    uint32_t num_workers, bool allow_dynamic_wait) const {
   if (table_ == nullptr || txn_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1130,17 +1167,24 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   }
 
   if (!split_keys.empty() && split_keys.size() + 1 >= num_workers) {
-    // Mode A: narrowed multi-SST disjoint half-open key-range morsels.
+    // Mode A: narrowed multi-SST disjoint half-open key-range morsels with
+    // prefix-free 4x initial over-partitioning and skew-resilient work stealing.
     global->use_range_morsels = true;
-    global->key_ranges.reserve(split_keys.size() + 1);
+    std::vector<KeyRange> initial_ranges;
+    initial_ranges.reserve(split_keys.size() + 1);
     std::string cur_start = narrowed_start;
     for (std::string& sk : split_keys) {
-      global->key_ranges.push_back(
-          SeqScanGlobalState::KeyRange{std::move(cur_start), sk});
+      initial_ranges.push_back(KeyRange{std::move(cur_start), sk});
       cur_start = std::move(sk);
     }
-    global->key_ranges.push_back(
-        SeqScanGlobalState::KeyRange{std::move(cur_start), narrowed_end});
+    initial_ranges.push_back(
+        KeyRange{std::move(cur_start), narrowed_end});
+
+    const uint32_t eff_workers = std::max<uint32_t>(1, num_workers);
+    global->range_queue.Init(std::move(initial_ranges), eff_workers,
+                             allow_dynamic_wait, exec_ctx_);
+    global->range_queue.OverPartitionInitial(
+        static_cast<size_t>(eff_workers) * 4);
   } else {
     // Mode B: MemTable / single-SST value-only batched morsels over the
     // narrowed range `[narrowed_start, narrowed_end)`.
@@ -1161,7 +1205,8 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
 
 Result<std::shared_ptr<GlobalSourceState>>
 PhysicalSeqScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
-  auto gs_res = CreateGlobalState(req.max_workers);
+  auto gs_res =
+      CreateGlobalState(req.max_workers, !req.for_streaming_gather);
   if (!gs_res.ok()) {
     return gs_res.status();
   }
@@ -1170,15 +1215,17 @@ PhysicalSeqScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 
 std::unique_ptr<PhysicalSource> PhysicalSeqScan::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
-    uint32_t /*worker_id*/) const {
+    uint32_t worker_id) const {
   auto typed = std::static_pointer_cast<SeqScanGlobalState>(
       std::move(global_state));
-  return CreateWorkerSource(std::move(typed));
+  return CreateWorkerSource(std::move(typed), worker_id);
 }
 
 std::unique_ptr<PhysicalSource> PhysicalSeqScan::CreateWorkerSource(
-    std::shared_ptr<SeqScanGlobalState> global_state) const {
-  return std::make_unique<SeqScanWorkerSource>(std::move(global_state));
+    std::shared_ptr<SeqScanGlobalState> global_state,
+    uint32_t worker_id) const {
+  return std::make_unique<SeqScanWorkerSource>(std::move(global_state),
+                                               worker_id);
 }
 
 }  // namespace rocksql

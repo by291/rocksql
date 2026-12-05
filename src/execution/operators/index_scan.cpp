@@ -1600,6 +1600,8 @@ struct IndexScanGlobalState final : public GlobalSourceState {
     RANGE_MORSELS = 1,
   };
 
+  void Close() noexcept override { range_queue.Close(); }
+
   [[nodiscard]] bool IsShortCircuited() const noexcept override {
     return short_circuited;
   }
@@ -1635,15 +1637,15 @@ struct IndexScanGlobalState final : public GlobalSourceState {
   size_t point_stride = 256;
   std::atomic<size_t> next_point_idx{0};
 
-  // Disjoint range-morsel state.
-  std::vector<PhysicalIndexScan::ScanRange> ranges;
-  std::atomic<size_t> next_range_idx{0};
+  // Skew-resilient dynamic work-stealing range-morsel queue.
+  DynamicRangeQueue range_queue;
 };
 
 class IndexScanWorkerSource final : public PhysicalSource {
  public:
-  explicit IndexScanWorkerSource(std::shared_ptr<IndexScanGlobalState> global)
-      : global_(std::move(global)) {}
+  explicit IndexScanWorkerSource(std::shared_ptr<IndexScanGlobalState> global,
+                                 uint32_t worker_id = 0)
+      : global_(std::move(global)), worker_id_(worker_id) {}
 
   ~IndexScanWorkerSource() override { Close(); }
 
@@ -1654,6 +1656,11 @@ class IndexScanWorkerSource final : public PhysicalSource {
 
   void Close() noexcept override {
     iter_.reset();
+    if (range_active_ && global_ != nullptr &&
+        global_->mode == IndexScanGlobalState::Mode::RANGE_MORSELS) {
+      range_active_ = false;
+      global_->range_queue.MarkWorkerInactive(worker_id_);
+    }
     batch_pk_keys_.clear();
     std::vector<std::string>().swap(batch_pk_keys_);
     if (!rf_tel_flushed_) {
@@ -1879,16 +1886,34 @@ class IndexScanWorkerSource final : public PhysicalSource {
     return SourceResult::HAVE_MORE_OUTPUT;
   }
 
+  [[nodiscard]] bool ActiveIterInBounds() const noexcept {
+    if (iter_ == nullptr || !iter_->Valid()) {
+      return false;
+    }
+    if (global_->scan_direction == ScanDirection::FORWARD &&
+        !local_end_.empty() && iter_->LogicalKey() >= local_end_) {
+      return false;
+    }
+    return true;
+  }
+
   [[nodiscard]] Status ClaimNextValidRange() {
     iter_.reset();
+    if (range_active_) {
+      range_active_ = false;
+      global_->range_queue.MarkWorkerInactive(worker_id_);
+    }
+
     while (true) {
-      const size_t idx =
-          global_->next_range_idx.fetch_add(1, std::memory_order_relaxed);
-      if (idx >= global_->ranges.size()) {
+      KeyRange rng;
+      if (!global_->range_queue.ClaimRange(worker_id_, &rng)) {
         return Status::Ok();
       }
 
-      const auto& rng = global_->ranges[idx];
+      range_active_ = true;
+      local_end_ = rng.end_key;
+      rows_in_range_ = 0;
+
       iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key,
                                            global_->scan_direction);
       if (!iter_) {
@@ -1899,20 +1924,22 @@ class IndexScanWorkerSource final : public PhysicalSource {
       if (!iter_->status().ok()) {
         return iter_->status();
       }
-      if (iter_->Valid()) {
+      if (ActiveIterInBounds()) {
         return Status::Ok();
       }
       iter_.reset();
+      range_active_ = false;
+      global_->range_queue.MarkWorkerInactive(worker_id_);
     }
   }
 
   [[nodiscard]] Result<SourceResult> GetDataRangeMorsel(DataChunk* chunk) {
-    if (iter_ == nullptr) {
+    if (!ActiveIterInBounds()) {
       if (Status st = ClaimNextValidRange(); !st.ok()) {
         return st;
       }
     }
-    if (iter_ == nullptr || !iter_->Valid()) {
+    if (!ActiveIterInBounds()) {
       return SourceResult::FINISHED;
     }
 
@@ -1922,8 +1949,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
       batch_pk_keys_.clear();
       batch_pk_keys_.reserve(kStandardVectorSize);
 
-      while (batch_pk_keys_.size() < kStandardVectorSize && iter_ != nullptr &&
-             iter_->Valid()) {
+      while (batch_pk_keys_.size() < kStandardVectorSize &&
+             ActiveIterInBounds()) {
         auto decoded_idx = KeyCodec::DecodeIndexEntry(
             iter_->LogicalKey(), iter_->Value(), global_->index->is_unique,
             global_->idx_types, global_->idx_is_desc, global_->pk_types);
@@ -1932,16 +1959,24 @@ class IndexScanWorkerSource final : public PhysicalSource {
         }
         batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
             global_->table->table_id, decoded_idx.value().pk_vals));
+        ++rows_in_range_;
 
         iter_->Next();
         if (!iter_->status().ok()) {
           return iter_->status();
         }
-        if (!iter_->Valid()) {
+        if (!ActiveIterInBounds()) {
           if (Status st = ClaimNextValidRange(); !st.ok()) {
             return st;
           }
         }
+      }
+
+      if (range_active_ &&
+          global_->scan_direction == ScanDirection::FORWARD &&
+          ActiveIterInBounds()) {
+        global_->range_queue.MaybeSplitActive(
+            worker_id_, iter_->LogicalKey(), &local_end_, rows_in_range_);
       }
 
       if (batch_pk_keys_.empty()) {
@@ -1982,8 +2017,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
     // Primary Key and covering secondary index morsels decode directly from
     // `iter_` with zero base-table lookups.
     size_t row_count = 0;
-    while (row_count < kStandardVectorSize && iter_ != nullptr &&
-           iter_->Valid()) {
+    while (row_count < kStandardVectorSize && ActiveIterInBounds()) {
       if (!global_->index.has_value()) {
         if (Status st = DecodeLiveRowToChunk(
                 iter_->Value(), global_->full_schema_types,
@@ -2011,16 +2045,23 @@ class IndexScanWorkerSource final : public PhysicalSource {
         }
         ++row_count;
       }
+      ++rows_in_range_;
 
       iter_->Next();
       if (!iter_->status().ok()) {
         return iter_->status();
       }
-      if (!iter_->Valid()) {
+      if (!ActiveIterInBounds()) {
         if (Status st = ClaimNextValidRange(); !st.ok()) {
           return st;
         }
       }
+    }
+
+    if (range_active_ && global_->scan_direction == ScanDirection::FORWARD &&
+        ActiveIterInBounds()) {
+      global_->range_queue.MaybeSplitActive(
+          worker_id_, iter_->LogicalKey(), &local_end_, rows_in_range_);
     }
 
     if (row_count == 0) {
@@ -2031,7 +2072,11 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
+  uint32_t worker_id_ = 0;
   std::unique_ptr<TxnIterator> iter_;
+  std::string local_end_;
+  uint64_t rows_in_range_ = 0;
+  bool range_active_ = false;
   std::vector<std::string> batch_pk_keys_;
   size_t cur_point_pos_ = 0;
   size_t cur_point_end_ = 0;
@@ -2195,33 +2240,40 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
 
   const size_t target_morsels =
       static_cast<size_t>(std::max<uint32_t>(1, req.max_workers)) * 4;
+  std::vector<KeyRange> initial_ranges;
+  bool sst_splits_found = false;
+
   if (txn_->engine() != nullptr && req.max_workers > 1 &&
       coalesced.size() < target_morsels) {
     const size_t splits_per_range =
         std::max<size_t>(2, (target_morsels + coalesced.size() - 1) /
                                 coalesced.size());
-    global->ranges.reserve(coalesced.size() * splits_per_range);
+    initial_ranges.reserve(coalesced.size() * splits_per_range);
     for (const ScanRange& rng : coalesced) {
       std::vector<std::string> splits = txn_->engine()->CollectRangeSplitKeys(
           rng.start_key, rng.end_key, splits_per_range);
       if (splits.empty()) {
-        global->ranges.push_back(rng);
+        initial_ranges.push_back(KeyRange{rng.start_key, rng.end_key});
       } else {
+        sst_splits_found = true;
         std::string cur_start = rng.start_key;
         for (std::string& sk : splits) {
-          global->ranges.push_back(ScanRange{std::move(cur_start), sk});
+          initial_ranges.push_back(KeyRange{std::move(cur_start), sk});
           cur_start = std::move(sk);
         }
-        global->ranges.push_back(ScanRange{std::move(cur_start), rng.end_key});
+        initial_ranges.push_back(KeyRange{std::move(cur_start), rng.end_key});
       }
     }
   } else {
-    global->ranges = coalesced;
+    initial_ranges.reserve(coalesced.size());
+    for (const ScanRange& rng : coalesced) {
+      initial_ranges.push_back(KeyRange{rng.start_key, rng.end_key});
+    }
   }
 
   // Guardrail G1: narrow single-SST / single-range scans fall back zero-cost
   // to sequential BEFORE recording SSI locks or opening iterators.
-  if (global->ranges.size() <= 1) {
+  if (initial_ranges.size() <= 1) {
     global->effective_workers_cap = 1;
     return global;
   }
@@ -2235,18 +2287,25 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     }
   }
 
+  const uint32_t eff_workers = static_cast<uint32_t>(
+      std::min<size_t>(req.max_workers, initial_ranges.size()));
   global->mode = IndexScanGlobalState::Mode::RANGE_MORSELS;
+  global->range_queue.Init(std::move(initial_ranges), eff_workers,
+                           /*allow_wait=*/!req.for_streaming_gather, exec_ctx_);
+  if (sst_splits_found && global->scan_direction == ScanDirection::FORWARD) {
+    global->range_queue.OverPartitionInitial(target_morsels);
+  }
   global->effective_workers_cap = static_cast<uint32_t>(
-      std::min<size_t>(req.max_workers, global->ranges.size()));
+      std::min<size_t>(req.max_workers, global->range_queue.PendingSize()));
   return global;
 }
 
 std::unique_ptr<PhysicalSource> PhysicalIndexScan::CreateWorkerSource(
     std::shared_ptr<GlobalSourceState> global_state,
-    uint32_t /*worker_id*/) const {
+    uint32_t worker_id) const {
   auto typed = std::static_pointer_cast<IndexScanGlobalState>(
       std::move(global_state));
-  return std::make_unique<IndexScanWorkerSource>(std::move(typed));
+  return std::make_unique<IndexScanWorkerSource>(std::move(typed), worker_id);
 }
 
 }  // namespace rocksql

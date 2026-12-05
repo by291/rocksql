@@ -35,6 +35,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/range_split_utils.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/table_function.hpp"
@@ -116,11 +117,12 @@ class PhysicalSeqScan final : public PhysicalSource {
   // narrowed multi-SST interior splits vs Mode B value-only batched morsels,
   // and building the two-stage late-materialization plan).
   [[nodiscard]] Result<std::shared_ptr<SeqScanGlobalState>> CreateGlobalState(
-      uint32_t num_workers) const;
+      uint32_t num_workers, bool allow_dynamic_wait = true) const;
 
   // Spawns a worker-local source drawing morsels from `global_state`.
   [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
-      std::shared_ptr<SeqScanGlobalState> global_state) const;
+      std::shared_ptr<SeqScanGlobalState> global_state,
+      uint32_t worker_id = 0) const;
 
   struct ActiveRuntimeFilter {
     std::shared_ptr<const RuntimeFilterState> state;
@@ -186,10 +188,7 @@ class PhysicalSeqScan final : public PhysicalSource {
 //     where one `TxnIterator` under `iter_mu` hands out value-only raw batches
 //     (`<= 1024` rows) decoded and Runtime-Filtered in parallel across workers.
 struct SeqScanGlobalState final : public GlobalSourceState {
-  struct KeyRange {
-    std::string start_key;
-    std::string end_key;
-  };
+  using KeyRange = rocksql::KeyRange;
 
   ~SeqScanGlobalState() noexcept override;
   void Close() noexcept override;
@@ -200,10 +199,13 @@ struct SeqScanGlobalState final : public GlobalSourceState {
 
   [[nodiscard]] uint32_t EffectiveWorkers(
       uint32_t requested) const noexcept override {
-    if (use_range_morsels && !key_ranges.empty()) {
-      const uint32_t capped = std::min<uint32_t>(
-          requested, static_cast<uint32_t>(key_ranges.size()));
-      return std::max<uint32_t>(1, capped);
+    if (use_range_morsels) {
+      const size_t pending = range_queue.PendingSize();
+      if (pending > 0) {
+        const uint32_t capped =
+            std::min<uint32_t>(requested, static_cast<uint32_t>(pending));
+        return std::max<uint32_t>(1, capped);
+      }
     }
     return std::max<uint32_t>(1, requested);
   }
@@ -228,10 +230,10 @@ struct SeqScanGlobalState final : public GlobalSourceState {
   std::vector<PhysicalSeqScan::ActiveRuntimeFilter> active_rfs;
   bool short_circuited = false;
 
-  // Mode A: disjoint `[start_key, end_key)` morsels from SST interior splits.
+  // Mode A: skew-resilient work-stealing `[start_key, end_key)` morsels built
+  // from SST interior splits + prefix-free midpoint bisection.
   bool use_range_morsels = false;
-  std::vector<KeyRange> key_ranges;
-  std::atomic<size_t> next_range_idx{0};
+  DynamicRangeQueue range_queue;
 
   // Mode B: shared iterator handing out raw value-only batches under `iter_mu`.
   std::mutex iter_mu;

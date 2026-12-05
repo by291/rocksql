@@ -10,12 +10,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,7 +30,11 @@
 #include "execution/operator_base.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/range_split_utils.hpp"
 #include "execution/tuple_data_collection.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+#include "storage/rocks_engine.hpp"
 
 namespace rocksql {
 namespace {
@@ -400,6 +407,320 @@ TEST(Phase54bTest, PipelineCallsCombineAndFinalizeParallelHook) {
     EXPECT_EQ(c.finalize_calls, 1);
     EXPECT_EQ(c.sum, 1 + 2 + 3 + 4);
   }
+}
+
+// -----------------------------------------------------------------------------
+// Task 2: Prefix-Free ComputeMidpointKey & DynamicRangeQueue Work-Stealing
+// -----------------------------------------------------------------------------
+
+namespace {
+
+// Verifies the `TxnIterator` prefix-free safety invariant: every proper prefix
+// `mid[0 .. len)` (`len < mid.size()`) must be a proper prefix of `lo` or `hi`.
+bool IsPrefixFreeRelativeToBounds(std::string_view lo, std::string_view hi,
+                                  std::string_view mid) {
+  for (size_t len = 1; len < mid.size(); ++len) {
+    const std::string_view p = mid.substr(0, len);
+    const bool pref_lo = (len < lo.size() && lo.substr(0, len) == p);
+    const bool pref_hi = (len < hi.size() && hi.substr(0, len) == p);
+    if (!pref_lo && !pref_hi) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::filesystem::path MakeTempTestDir(const std::string& tag) {
+  static std::atomic<uint64_t> seq{0};
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("rocksql_p54b_" + tag + "_" +
+                    std::to_string(seq.fetch_add(1)));
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+}  // namespace
+
+TEST(Phase54bTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
+  // Reversed / equal / empty-hi bounds must return nullopt.
+  EXPECT_FALSE(ComputeMidpointKey("abc", "abc").has_value());
+  EXPECT_FALSE(ComputeMidpointKey("abd", "abc").has_value());
+  EXPECT_FALSE(ComputeMidpointKey("a", "").has_value());
+
+  // Case A (b - a >= 2): interior single-byte midpoint.
+  {
+    const std::string lo("\x00\x00\x00\x01\x10", 5);
+    const std::string hi("\x00\x00\x00\x01\x30", 5);
+    auto mid = ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_EQ(*mid, std::string("\x00\x00\x00\x01\x20", 5));
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(IsPrefixFreeRelativeToBounds(lo, hi, *mid));
+  }
+
+  // Case A1 (b - a == 1, lo has trailing byte < 0xFF).
+  {
+    const std::string lo("\x01\x10\x40", 3);
+    const std::string hi("\x01\x11\x00", 3);
+    auto mid = ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(IsPrefixFreeRelativeToBounds(lo, hi, *mid));
+  }
+
+  // Case A2 (b - a == 1, lo tail is all 0xFF, hi has trailing byte > 0x00).
+  {
+    const std::string lo("\x01\x10\xFF\xFF", 4);
+    const std::string hi("\x01\x11\x00\x80", 4);
+    auto mid = ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(IsPrefixFreeRelativeToBounds(lo, hi, *mid));
+  }
+
+  // Case A3 (adjacent fixed-width keys Key(id=1) vs Key(id=2)): MUST return
+  // nullopt instead of appending `\x80` (which would violate `TxnIterator`'s
+  // prefix-free `iterate_upper_bound` invariant and silently drop `Key(1)`).
+  {
+    const std::string lo("\x00\x00\x00\x01\x80\x00\x00\x01", 8);
+    const std::string hi("\x00\x00\x00\x01\x80\x00\x00\x02", 8);
+    EXPECT_FALSE(ComputeMidpointKey(lo, hi).has_value());
+  }
+
+  // Case B (strict prefix `lo` vs longer `hi`, e.g. table prefix vs key).
+  {
+    const std::string lo("\x00\x00\x00\x01", 4);
+    const std::string hi("\x00\x00\x00\x01\x80\x00\x01\x00", 8);
+    auto mid = ComputeMidpointKey(lo, hi);
+    ASSERT_TRUE(mid.has_value());
+    EXPECT_LT(lo, *mid);
+    EXPECT_LT(*mid, hi);
+    EXPECT_TRUE(IsPrefixFreeRelativeToBounds(lo, hi, *mid));
+  }
+  {
+    // Strict prefix with all-zero tail in `hi`: no safe interior split.
+    const std::string lo("\x00\x01", 2);
+    const std::string hi("\x00\x01\x00\x00", 4);
+    EXPECT_FALSE(ComputeMidpointKey(lo, hi).has_value());
+  }
+
+  // Randomized fuzz across 1,000 byte-string pairs.
+  std::mt19937 rng(0x54B02026u);
+  std::uniform_int_distribution<int> len_dist(1, 16);
+  std::uniform_int_distribution<int> byte_dist(0, 255);
+
+  for (int iter = 0; iter < 1000; ++iter) {
+    auto gen = [&]() {
+      std::string s(static_cast<size_t>(len_dist(rng)), '\0');
+      for (char& ch : s) {
+        ch = static_cast<char>(byte_dist(rng));
+      }
+      return s;
+    };
+    std::string a = gen();
+    std::string b = gen();
+    if (a > b) {
+      std::swap(a, b);
+    }
+    auto mid = ComputeMidpointKey(a, b);
+    if (mid.has_value()) {
+      ASSERT_LT(a, *mid);
+      ASSERT_LT(*mid, b);
+      ASSERT_TRUE(IsPrefixFreeRelativeToBounds(a, b, *mid));
+    }
+  }
+}
+
+TEST(Phase54bTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
+  // Part A: `allow_wait = true` — 1 hot range `[0, 10000)` + 3 empty ranges;
+  // idle workers must trigger dynamic splits and steal disjoint sub-ranges.
+  {
+    auto encode_key = [](uint32_t v) -> std::string {
+      std::string k(4, '\0');
+      k[0] = static_cast<char>((v >> 24) & 0xFF);
+      k[1] = static_cast<char>((v >> 16) & 0xFF);
+      k[2] = static_cast<char>((v >> 8) & 0xFF);
+      k[3] = static_cast<char>(v & 0xFF);
+      return k;
+    };
+
+    DynamicRangeQueue queue;
+    std::vector<KeyRange> initial = {
+        KeyRange{encode_key(0), encode_key(10000)},
+        KeyRange{encode_key(10000), encode_key(10001)},
+        KeyRange{encode_key(10001), encode_key(10002)},
+        KeyRange{encode_key(10002), encode_key(10003)},
+    };
+    queue.Init(std::move(initial), /*effective_workers=*/4,
+               /*allow_wait=*/true, /*exec_ctx=*/nullptr);
+
+    // Track exact coverage of every integer key in `[0, 10000)`.
+    std::vector<std::atomic<uint32_t>> seen(10000);
+    for (auto& a : seen) {
+      a.store(0, std::memory_order_relaxed);
+    }
+    std::atomic<uint32_t> workers_with_work{0};
+
+    ParallelExecutor pool(/*num_threads=*/4);
+    Status st = pool.RunParallel(4, nullptr, [&](uint32_t wid) -> Status {
+      uint64_t local_processed = 0;
+      KeyRange rng;
+      while (queue.ClaimRange(wid, &rng)) {
+        std::string local_end = rng.end_key;
+        auto decode_be = [](const std::string& s) -> uint32_t {
+          uint32_t v = 0;
+          for (size_t i = 0; i < 4; ++i) {
+            v = (v << 8) |
+                (i < s.size() ? static_cast<uint8_t>(s[i]) : 0u);
+          }
+          return v;
+        };
+
+        uint32_t cur = decode_be(rng.start_key);
+        uint64_t rows_in_range = 0;
+
+        while (cur < 10000) {
+          const std::string cur_key = encode_key(cur);
+          if (cur_key >= local_end) {
+            break;
+          }
+          seen[cur].fetch_add(1, std::memory_order_relaxed);
+          ++cur;
+          ++rows_in_range;
+          ++local_processed;
+
+          if ((rows_in_range % 1024) == 0 && cur < 10000) {
+            const std::string next_key = encode_key(cur);
+            if (next_key < local_end) {
+              queue.MaybeSplitActive(wid, next_key, &local_end, rows_in_range);
+            }
+          }
+        }
+        queue.MarkWorkerInactive(wid);
+      }
+
+      if (local_processed > 0) {
+        workers_with_work.fetch_add(1, std::memory_order_relaxed);
+      }
+      return Status::Ok();
+    });
+    ASSERT_TRUE(st.ok()) << st.message();
+
+    // Every key `[0, 10000)` processed strictly once; multiple workers helped.
+    for (uint32_t i = 0; i < 10000; ++i) {
+      ASSERT_EQ(seen[i].load(std::memory_order_relaxed), 1u) << "key=" << i;
+    }
+    EXPECT_GE(workers_with_work.load(), 2u);
+  }
+
+  // Part B: `allow_wait = false` (streaming Gather mode) — idle thief MUST NOT
+  // block even while worker 0 stays active on a range.
+  {
+    DynamicRangeQueue queue;
+    queue.Init({KeyRange{"a000", "z999"}}, /*effective_workers=*/2,
+               /*allow_wait=*/false, /*exec_ctx=*/nullptr);
+
+    KeyRange w0_rng;
+    ASSERT_TRUE(queue.ClaimRange(/*worker_id=*/0, &w0_rng));
+
+    KeyRange w1_rng;
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(queue.ClaimRange(/*worker_id=*/1, &w1_rng));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(elapsed_ms, 50);
+
+    queue.MarkWorkerInactive(0);
+    queue.Close();
+  }
+}
+
+TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
+  const auto dir = MakeTempTestDir("scan_split_parity");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  ASSERT_TRUE(
+      db->engine()
+          ->db()
+          ->SetOptions(db->engine()->cf_data(),
+                       {{"disable_auto_compactions", "true"}})
+          .ok());
+  Session sess(db.get());
+
+  ASSERT_TRUE(
+      sess.Execute("CREATE TABLE t_int (id INT PRIMARY KEY, grp INT, payload TEXT)")
+          .ok());
+  ASSERT_TRUE(sess.Execute("CREATE INDEX idx_t_int_grp ON t_int (grp)").ok());
+  ASSERT_TRUE(
+      sess.Execute("CREATE TABLE t_txt (k TEXT PRIMARY KEY, v INT)").ok());
+
+  rocksdb::FlushOptions flush_opts;
+  for (int b = 0; b < 4; ++b) {
+    const int lo = b * 1500 + 1;
+    const int hi = (b + 1) * 1500;
+    ASSERT_TRUE(
+        sess.Execute("INSERT INTO t_int SELECT g, g % 100, 'p_' || g::TEXT "
+                     "FROM generate_series(" +
+                     std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
+            .ok());
+    ASSERT_TRUE(
+        db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+    ASSERT_TRUE(
+        sess.Execute("INSERT INTO t_txt SELECT 'key_' || lpad(g::TEXT, 6, '0'), g "
+                     "FROM generate_series(" +
+                     std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
+            .ok());
+    ASSERT_TRUE(
+        db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+  }
+
+  ASSERT_TRUE(sess.Execute("ANALYZE t_int").ok());
+  ASSERT_TRUE(sess.Execute("ANALYZE t_txt").ok());
+
+  auto query_one = [&](const std::string& sql, int workers) -> std::vector<Value> {
+    EXPECT_TRUE(
+        sess.Execute("SET max_parallel_workers_per_gather = " +
+                     std::to_string(workers))
+            .ok());
+    auto res = sess.Execute(sql);
+    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
+    if (!res.ok() || res.value().empty() || res.value()[0].rows.empty()) {
+      return {};
+    }
+    return res.value()[0].rows[0];
+  };
+
+  // 1. Mode A SeqScan over adjacent INT4 PKs (6,000 rows).
+  const std::string q_int_seq = "SELECT COUNT(*), SUM(id) FROM t_int";
+  EXPECT_EQ(query_one(q_int_seq, 4), query_one(q_int_seq, 1));
+  EXPECT_EQ(query_one(q_int_seq, 4)[0].GetInt8(), 6000);
+
+  // 2. Mode A SeqScan over variable-length TEXT PKs (6,000 rows).
+  const std::string q_txt_seq = "SELECT COUNT(*), SUM(v) FROM t_txt";
+  EXPECT_EQ(query_one(q_txt_seq, 4), query_one(q_txt_seq, 1));
+  EXPECT_EQ(query_one(q_txt_seq, 4)[0].GetInt8(), 6000);
+
+  // 3. Wide-range IndexScan over secondary index (`grp >= 10 AND grp <= 89`).
+  ASSERT_TRUE(sess.Execute("SET enable_seqscan = off").ok());
+  const std::string q_idx =
+      "SELECT COUNT(*), SUM(id) FROM t_int WHERE grp >= 10 AND grp <= 89";
+  EXPECT_EQ(query_one(q_idx, 4), query_one(q_idx, 1));
+  EXPECT_EQ(query_one(q_idx, 4)[0].GetInt8(), 4800);
+  ASSERT_TRUE(sess.Execute("RESET enable_seqscan").ok());
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  db.reset();
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace
