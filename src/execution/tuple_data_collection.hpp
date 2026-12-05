@@ -40,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -216,6 +217,20 @@ class RowLayout {
   [[nodiscard]] uint64_t HashVectorTuple(
       std::span<const Vector> vecs, size_t row_idx, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
+
+  // Column-major vectorized counterpart of `HashVectorTuple`: computes
+  // bit-for-bit identical 64-bit SplitMix64-avalanched canonical PG hashes for
+  // rows `[0 .. count)` into `out_hashes[0 .. count)`.
+  //
+  // Hoists `Vector::ToUnifiedFormat` and `TypeId` dispatch outside the row loop
+  // so multi-column join keys avoid per-row variant/type switches. Callers can
+  // pass reusable `jsonb_scratch` and `fmt_scratch` buffers to eliminate all
+  // per-batch heap allocations on hot build/probe paths.
+  void HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
+                            uint64_t seed, uint64_t* out_hashes,
+                            std::string* jsonb_scratch = nullptr,
+                            UnifiedVectorFormat* fmt_scratch = nullptr) const;
+
   [[nodiscard]] uint64_t HashCompactRow(
       const uint8_t* row, uint64_t seed = 0,
       std::string* jsonb_scratch = nullptr) const;
@@ -296,6 +311,10 @@ class TupleDataCollection {
   static constexpr size_t kDataBlockBytes = 64 * 1024;
   static constexpr size_t kHeapBlockBytes = 64 * 1024;
 
+  // Sentinel row ID accepted by `GatherColumns` to emit NULL cells across all
+  // gathered columns (e.g., unmatched LEFT/FULL/SINGLE outer join rows).
+  static constexpr uint64_t kNullRowId = std::numeric_limits<uint64_t>::max();
+
   explicit TupleDataCollection(std::vector<LogicalType> types,
                                MemoryTracker* tracker = nullptr);
   explicit TupleDataCollection(RowLayout layout,
@@ -341,6 +360,22 @@ class TupleDataCollection {
   void GatherRangeToChunk(uint64_t start_row_id, size_t count,
                           size_t col_offset, size_t col_count,
                           DataChunk* out) const;
+
+  // Column-major vectorized gather of columns
+  // `[src_col_offset .. src_col_offset + col_count)` for each `row_id` in
+  // `row_ids` into `FLAT` destination columns
+  // `dst->data(dst_col_offset .. dst_col_offset + col_count)` starting at
+  // logical row `dst_row_offset`.
+  //
+  // Any entry equal to `kNullRowId` writes NULL into every gathered column at
+  // that output row. Does NOT reset `dst` or modify `dst->size()`, allowing
+  // callers to compose build/probe columns or append partial ranges safely.
+  // Passing a reusable `ptr_scratch` avoids allocating the resolved row-pointer
+  // table for oversized batches (`row_ids.size() > kStandardVectorSize`).
+  void GatherColumns(std::span<const uint64_t> row_ids, size_t src_col_offset,
+                     size_t col_count, DataChunk* dst, size_t dst_row_offset,
+                     size_t dst_col_offset,
+                     std::vector<const uint8_t*>* ptr_scratch = nullptr) const;
 
   // Releases all data/heap blocks and returns exact tracked bytes to `tracker_`.
   void Reset() noexcept;
