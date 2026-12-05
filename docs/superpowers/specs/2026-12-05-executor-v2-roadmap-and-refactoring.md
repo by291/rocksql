@@ -8,6 +8,16 @@
 
 ---
 
+## 0. Architectural Positioning & OLTP Protection Guardrails (Hard Constraints)
+
+- **System Positioning**: RockSQL is a **row-store OLTP database core** (RocksDB LSM row storage, MVCC, RC/RR/SSI isolation, row locks + deadlock detection, Group Commit WAL, transactional DDL/MDL) paired with a **CockroachDB / DuckDB-grade vectorized & parallel analytical execution engine** — designed to be a complete, textbook-grade modern single-node relational engine that excels at both transactional workloads and complex analytical queries (joins, aggregations, sorting, windowing, recursive CTEs) without introducing a separate column-store engine.
+- **Mandatory TP-Protection Guardrails (Binding for Phases 5.4a, 5.4b, 5.5a, 5.5b)**:
+  1. **G1 — Zero Parallel Allocation Overhead on Short / Sequential Queries**: Single-threaded queries (`max_parallel_workers_per_gather <= 1`, point lookups, or small-table / low-row-count stages below the parallel admission threshold) MUST stay on the zero-overhead sequential fast path — never allocating multi-worker `GlobalState`/`LocalState` tables, radix partition arrays, bounded Gather queues, or thread-pool synchronization objects.
+  2. **G2 — No Blind Core Contention Under High OLTP Concurrency**: Intra-query parallelism MUST be gated by explicit row/cost admission thresholds (never parallelizing tiny scans/sorts/aggregations), respect `max_parallel_workers_per_gather`, and degrade gracefully under pool contention (caller-participates / fair queueing) so concurrent OLTP connections never suffer thread thrashing or P99 tail-latency regressions.
+  3. **G3 — Zero Per-Row Overhead on Short OLTP Queries**: Added observability/profiling (`5.5b`), dynamic memory arbitration (`5.5a`), and specialized operators MUST NOT introduce per-row mutex locks, per-row `steady_clock::now()` syscalls, or per-chunk heap allocations on short queries.
+
+---
+
 ## 1. Five Structural Bottlenecks & Targeted Refactoring Points (E1–E5)
 
 The core execution data structures (`DataChunk`, `RowLayout`, `TupleDataCollection`, `MemoryManager`) do not need replacement, but five structural bottlenecks must be resolved incrementally:
@@ -98,10 +108,10 @@ Each sub-phase is a self-contained engineering milestone with its own English sp
 ### Phase 5.4: Native Morsel-Driven Parallel Architecture & DAG Scheduler (Resolves E3)
 - **5.4a Native `GlobalState`/`LocalState` Pipeline Interfaces & Full-Operator Parallelism** (depends on 5.1a, 5.2a)
   - **Modules**: `src/execution/operator_base.hpp`, `src/execution/pipeline.{hpp,cpp}`, `src/execution/pipeline_builder.cpp`, `src/execution/operators/*`
-  - **Deliverables**: Native `GlobalState`/`LocalState` + `Sink`/`Combine`/`Finalize` and parallel `Source` virtual contracts on base operator classes, removing all `dynamic_cast` parallel allow-lists from `pipeline.cpp`; enable parallel execution on `PhysicalIndexScan`, `HashAggSource`, `SortSource`, `Union`, partition-sharded `Window`, and spilled `HashJoin` partitions.
+  - **Deliverables**: Native `GlobalState`/`LocalState` + `Sink`/`Combine`/`Finalize` and parallel `Source` virtual contracts on base operator classes, removing all `dynamic_cast` parallel allow-lists from `pipeline.cpp`; enable parallel execution on `PhysicalIndexScan`, `HashAggSource`, `SortSource`, `Union`, partition-sharded `Window`, and spilled `HashJoin` partitions. **Must enforce Guardrails G1 & G2**: sequential / small-row stages incur zero parallel state allocation, and every newly parallelized source/stage enforces an explicit minimum row/range admission threshold before spawning workers.
 - **5.4b Radix-Partitioned Parallel Finalize, DAG Pipeline Scheduler & Fair Multi-Query Pool** (depends on 5.3a, 5.3b, 5.4a)
   - **Modules**: `src/execution/pipeline.{hpp,cpp}`, `src/execution/parallel_executor.{hpp,cpp}`, `src/execution/operators/{hash_agg,hash_join,sort}.cpp`
-  - **Deliverables**: Radix-partitioned worker sinks with multi-threaded parallel Finalize for `HashAgg`, `HashJoinBuildSink`, and `SortSink`; dependency-driven `PipelineExecutor` DAG Event Scheduler running independent branches concurrently; bounded parallel Gather queue for `PullNextChunk()` streaming portals; skew-resilient work stealing and cross-query fairness in `ParallelExecutor`.
+  - **Deliverables**: Radix-partitioned worker sinks with multi-threaded parallel Finalize for `HashAgg`, `HashJoinBuildSink`, and `SortSink`; dependency-driven `PipelineExecutor` DAG Event Scheduler running independent branches concurrently; bounded parallel Gather queue for `PullNextChunk()` streaming portals; skew-resilient work stealing and cross-query fairness in `ParallelExecutor`. **Must enforce Guardrails G1 & G2**: sequential and small-row stages bypass radix partitioning / Gather queues completely, and pool fairness prevents analytical workers from starving concurrent OLTP sessions.
 
 ### Phase 5.5: Zero-Copy Output, Dynamic Memory Arbitration & Specialized Operators (Resolves E5-b)
 - **5.5a Chunk-Backed Zero-Copy `QueryResultSink`, Dynamic Memory Arbitration & Disk-Backed Window** (depends on 5.1a, 5.4a)
