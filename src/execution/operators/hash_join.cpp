@@ -428,9 +428,13 @@ bool CompactBuildRowHasDisqualifiedNullKey(
 
 HashJoinState::HashJoinState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
-                             const PhysicalPlanNode* node)
+                             const PhysicalPlanNode* node,
+                             uint64_t work_mem_override)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (work_mem_override > 0)
+                  ? work_mem_override
+                  : ((ctx != nullptr) ? ctx->work_mem_bytes
+                                      : kDefaultWorkMemBytes)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -573,6 +577,18 @@ void HashJoinState::Cleanup() noexcept {
 
   ReportTelemetry();
   closed = true;
+}
+
+void HashJoinState::EnsureProbePartitionsInitialized() {
+  if (!probe_partitions.empty()) {
+    return;
+  }
+  probe_partitions.reserve(kNumPartitions);
+  const bool compress = SpillCompressionEnabled(exec_ctx);
+  for (size_t p = 0; p < kNumPartitions; ++p) {
+    probe_partitions.emplace_back(
+        spill_dir, fmt::format("hj_p_d0_p{}", p), compress);
+  }
 }
 
 Status HashJoinState::PrepareSpilledPairs() {
@@ -1538,6 +1554,9 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         spilled_probe_batch_active = false;
 
         if (pending_pairs.empty()) {
+          if (keep_open_on_empty_pairs) {
+            return SourceResult::FINISHED;
+          }
           if (build_outer && null_key_build_file.RecordCount() > 0) {
             null_key_build_reader = null_key_build_file.NewReader();
             if (!null_key_build_reader.status().ok()) {
@@ -2989,6 +3008,13 @@ HashJoinProbeOp::HashJoinProbeOp(
 }
 
 std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CloneForWorker() const {
+  // Pre-allocate all 16 depth-0 probe partition files on the coordinator
+  // thread strictly before parallel probe workers spawn, eliminating any race
+  // on `state_->probe_partitions.empty()`.
+  if (state_ != nullptr && state_->spilled) {
+    state_->EnsureProbePartitionsInitialized();
+  }
+
   std::vector<std::unique_ptr<BoundExpr>> cloned_keys;
   cloned_keys.reserve(probe_keys_.size());
   for (const auto& k : probe_keys_) {
@@ -3001,13 +3027,8 @@ std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CloneForWorker() const {
 
 Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
     const DataChunk& input, DataChunk* output) {
-  if (state_->probe_partitions.empty()) {
-    state_->probe_partitions.reserve(HashJoinState::kNumPartitions);
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
-    for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
-      state_->probe_partitions.emplace_back(
-          state_->spill_dir, fmt::format("hj_p_d0_p{}", p), compress);
-    }
+  if (owns_shared_cleanup_) {
+    state_->EnsureProbePartitionsInitialized();
   }
 
   // RAII guard ensures reusable `active_key_vecs_` and `combined_probe_`
@@ -3114,9 +3135,36 @@ Result<OperatorResult> HashJoinProbeOp::PartitionSpilledProbeBatch(
         !st.ok()) {
       return st;
     }
-    if (Status st = state_->probe_partitions[part_idx].AppendRecord(spill_buf);
-        !st.ok()) {
-      return st;
+
+    if (owns_shared_cleanup_) {
+      // Sequential fast path: zero mutexes, direct partition append.
+      if (Status st =
+              state_->probe_partitions[part_idx].AppendRecord(spill_buf);
+          !st.ok()) {
+        return st;
+      }
+    } else {
+      // Parallel worker path: stage into worker-local per-partition bucket and
+      // flush once per chunk under 16-way striped `probe_part_mu[p]`.
+      worker_part_batches_[part_idx].push_back(spill_buf);
+    }
+  }
+
+  if (!owns_shared_cleanup_) {
+    for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
+      auto& batch_recs = worker_part_batches_[p];
+      if (batch_recs.empty()) {
+        continue;
+      }
+      std::lock_guard<std::mutex> lk(state_->probe_part_mu[p]);
+      for (const std::string& rec : batch_recs) {
+        if (Status st = state_->probe_partitions[p].AppendRecord(rec);
+            !st.ok()) {
+          batch_recs.clear();
+          return st;
+        }
+      }
+      batch_recs.clear();
     }
   }
 
@@ -3297,6 +3345,9 @@ Result<OperatorResult> HashJoinProbeOp::Drain(DataChunk* output) {
 void HashJoinProbeOp::Close() noexcept {
   active_key_vecs_.clear();
   probe_local_.ResetCursor();
+  for (auto& b : worker_part_batches_) {
+    b.clear();
+  }
 
   // Only the primary owning operator (`owns_shared_cleanup_ == true`) releases
   // shared `HashJoinState`. Parallel worker clones keep
@@ -3306,6 +3357,259 @@ void HashJoinProbeOp::Close() noexcept {
   if (owns_shared_cleanup_ && state_ != nullptr) {
     state_->Cleanup();
   }
+}
+
+namespace {
+
+// Concurrent Grace-Hash partition-pair drain worker spawned by
+// `HashJoinProbeOp::CreateParallelDrainWorker(drain_workers)`.
+//
+// Each worker owns an isolated `HashJoinState` (`local_state_`) whose
+// `work_mem` budget is scaled to
+// `max(kMinWorkMemBytes, parent_work_mem / drain_workers)` (sharing
+// `MemoryManager` and thread-safe telemetry). Workers claim `PendingPair`s
+// from `parent_->pending_pairs` under `parent_->parallel_drain_mu`, push any
+// recursive skew child pairs beyond the first back onto the shared queue so
+// idle siblings can help drain them, and race atomically via
+// `parent_->parallel_null_key_claimed` to stream `null_key_build_file` at most
+// once.
+class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
+ public:
+  SpilledHashJoinDrainWorkerOp(std::shared_ptr<HashJoinState> parent,
+                               uint32_t drain_workers)
+      : parent_(std::move(parent)) {
+    if (parent_ == nullptr) {
+      return;
+    }
+
+    const uint32_t eff_w = std::max<uint32_t>(1, drain_workers);
+    const uint64_t parent_wm = (parent_->exec_ctx != nullptr)
+                                   ? parent_->exec_ctx->work_mem_bytes
+                                   : kDefaultWorkMemBytes;
+    const uint64_t worker_wm =
+        (parent_wm > 0)
+            ? std::max<uint64_t>(kMinWorkMemBytes, parent_wm / eff_w)
+            : 0;
+
+    local_state_ = std::make_shared<HashJoinState>(
+        parent_->exec_ctx, parent_->telemetry, parent_->plan_node, worker_wm);
+    local_state_->join_type = parent_->join_type;
+    local_state_->build_outer = parent_->build_outer;
+    local_state_->probe_outer = parent_->probe_outer;
+    local_state_->output_build_first = parent_->output_build_first;
+    local_state_->key_types = parent_->key_types;
+    local_state_->build_types = parent_->build_types;
+    local_state_->probe_types = parent_->probe_types;
+    local_state_->output_types = parent_->output_types;
+    local_state_->key_layout = parent_->key_layout;
+    local_state_->build_layout = parent_->build_layout;
+    local_state_->probe_layout = parent_->probe_layout;
+    local_state_->layouts_initialized = parent_->layouts_initialized;
+    local_state_->null_safe_keys = parent_->null_safe_keys;
+    local_state_->mark_null_aware = parent_->mark_null_aware;
+    local_state_->mark_uncorrelated_equi = parent_->mark_uncorrelated_equi;
+    local_state_->total_build_rows = parent_->total_build_rows;
+    local_state_->build_has_null_key = parent_->build_has_null_key;
+    if (parent_->residual_condition != nullptr) {
+      local_state_->residual_condition = parent_->residual_condition->Clone();
+    }
+    if (parent_->mark_test_expr != nullptr) {
+      local_state_->mark_test_expr = parent_->mark_test_expr->Clone();
+    }
+
+    if (local_state_->layouts_initialized) {
+      local_state_->build_tuples = std::make_unique<TupleDataCollection>(
+          local_state_->build_layout, &local_state_->tracker);
+      local_state_->spilled_probe_chunk.Initialize(
+          local_state_->probe_layout.types(), kStandardVectorSize);
+    }
+    local_state_->InitResidualChunk();
+
+    local_state_->spilled = true;
+    local_state_->pairs_prepared = true;
+    local_state_->build_finalized = true;
+    local_state_->keep_open_on_empty_pairs = true;
+    local_state_->spill_phase = HashJoinState::SpillPhase::LOAD_NEXT_PAIR;
+  }
+
+  ~SpilledHashJoinDrainWorkerOp() override { Close(); }
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return parent_->output_types;
+  }
+
+  [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& /*input*/,
+                                               DataChunk* /*output*/) override {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SpilledHashJoinDrainWorkerOp::Execute should never be called");
+  }
+
+  [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override {
+    if (output == nullptr || parent_ == nullptr || local_state_ == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "SpilledHashJoinDrainWorkerOp::Drain called with null argument");
+    }
+
+    output->Reset();
+    const size_t k = parent_->key_types.size();
+    const size_t build_cols = parent_->build_types.size();
+    const size_t probe_cols = parent_->probe_types.size();
+    const size_t build_offset = parent_->output_build_first ? 0 : probe_cols;
+    const size_t probe_offset = parent_->output_build_first ? build_cols : 0;
+
+    while (true) {
+      if (parent_->exec_ctx != nullptr) {
+        if (Status st = parent_->exec_ctx->CheckCancelled(); !st.ok()) {
+          Close();
+          return st;
+        }
+      }
+
+      // If this worker won the atomic claim on `parent_->null_key_build_file`,
+      // stream NULL-padded unmatched build rows straight out of it.
+      if (streaming_null_keys_) {
+        size_t out_row = 0;
+        while (null_key_reader_.Valid() && out_row < kStandardVectorSize) {
+          if (build_cols > 0) {
+            if (Status st = parent_->build_layout.DeserializeRowToChunkAt(
+                    null_key_reader_.Payload(), k, build_cols, output, out_row,
+                    build_offset);
+                !st.ok()) {
+              Close();
+              return st;
+            }
+          }
+          if (probe_cols > 0) {
+            NullPadChunkCols(output, out_row, probe_offset, probe_cols);
+          }
+          ++out_row;
+          null_key_reader_.Next();
+        }
+        if (!null_key_reader_.status().ok()) {
+          Status err = null_key_reader_.status();
+          Close();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return OperatorResult::HAVE_MORE_OUTPUT;
+        }
+
+        null_key_reader_ = SequentialSpillFile::Reader{};
+        streaming_null_keys_ = false;
+        Close();
+        return OperatorResult::FINISHED;
+      }
+
+      // Whenever `local_state_` is ready for a new partition pair, claim one
+      // from `parent_->pending_pairs` under `parallel_drain_mu`.
+      if (local_state_->spill_phase ==
+              HashJoinState::SpillPhase::LOAD_NEXT_PAIR &&
+          local_state_->pending_pairs.empty()) {
+        bool claimed_pair = false;
+        {
+          std::lock_guard<std::mutex> lk(parent_->parallel_drain_mu);
+          if (!parent_->pending_pairs.empty()) {
+            local_state_->pending_pairs.push_back(
+                std::move(parent_->pending_pairs.back()));
+            parent_->pending_pairs.pop_back();
+            claimed_pair = true;
+          }
+        }
+
+        if (!claimed_pair) {
+          if (parent_->build_outer &&
+              parent_->null_key_build_file.RecordCount() > 0 &&
+              !parent_->parallel_null_key_claimed.exchange(
+                  true, std::memory_order_acq_rel)) {
+            null_key_reader_ = parent_->null_key_build_file.NewReader();
+            if (!null_key_reader_.status().ok()) {
+              Status err = null_key_reader_.status();
+              Close();
+              return err;
+            }
+            streaming_null_keys_ = true;
+            continue;
+          }
+
+          Close();
+          return OperatorResult::FINISHED;
+        }
+      }
+
+      auto res = local_state_->NextSpilledOutputChunk(output);
+      if (!res.ok()) {
+        Close();
+        return res.status();
+      }
+
+      // If recursive skew splitting produced multiple child pairs inside
+      // `local_state_->pending_pairs`, publish the surplus back onto
+      // `parent_->pending_pairs` so idle drain workers can share the load.
+      if (local_state_->pending_pairs.size() > 1) {
+        std::lock_guard<std::mutex> lk(parent_->parallel_drain_mu);
+        while (local_state_->pending_pairs.size() > 1) {
+          parent_->pending_pairs.push_back(
+              std::move(local_state_->pending_pairs.back()));
+          local_state_->pending_pairs.pop_back();
+        }
+      }
+
+      if (res.value() == SourceResult::HAVE_MORE_OUTPUT) {
+        return OperatorResult::HAVE_MORE_OUTPUT;
+      }
+      // `SourceResult::FINISHED` with `keep_open_on_empty_pairs == true` means
+      // the claimed partition pair finished (possibly with 0 matching rows);
+      // loop immediately to claim the next pair from `parent_->pending_pairs`.
+    }
+  }
+
+  void Close() noexcept override {
+    // Always destroy `null_key_reader_` strictly before parent `Cleanup()`
+    // unlinks `parent_->null_key_build_file`.
+    null_key_reader_ = SequentialSpillFile::Reader{};
+    streaming_null_keys_ = false;
+    if (local_state_ != nullptr) {
+      local_state_->Cleanup();
+    }
+  }
+
+ private:
+  std::shared_ptr<HashJoinState> parent_;
+  std::shared_ptr<HashJoinState> local_state_;
+  SequentialSpillFile::Reader null_key_reader_;
+  bool streaming_null_keys_ = false;
+};
+
+}  // namespace
+
+Result<uint32_t> HashJoinProbeOp::PrepareParallelDrain(uint32_t max_workers) {
+  if (state_ == nullptr || !state_->spilled) {
+    return uint32_t{0};
+  }
+
+  if (Status st = state_->PrepareSpilledPairs(); !st.ok()) {
+    return st;
+  }
+
+  state_->parallel_null_key_claimed.store(false, std::memory_order_relaxed);
+  const size_t work_units =
+      state_->pending_pairs.size() +
+      ((state_->build_outer && state_->null_key_build_file.RecordCount() > 0)
+           ? 1u
+           : 0u);
+  if (work_units == 0) {
+    return uint32_t{0};
+  }
+  return static_cast<uint32_t>(std::min<size_t>(max_workers, work_units));
+}
+
+std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CreateParallelDrainWorker(
+    uint32_t drain_workers) {
+  return std::make_unique<SpilledHashJoinDrainWorkerOp>(state_, drain_workers);
 }
 
 }  // namespace rocksql

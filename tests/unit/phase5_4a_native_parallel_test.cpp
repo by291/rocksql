@@ -39,6 +39,7 @@
 #include "execution/operator_base.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/window_setop_operators.hpp"
@@ -1293,6 +1294,260 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
       EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
     }
   }
+}
+
+// =============================================================================
+// Task 4: Spilled `HashJoin` Partition-Parallel Probe & Concurrent Drain
+// =============================================================================
+
+namespace {
+
+// Parallel source emitting `(k_nullable, payload)` rows where `k == INT32_MIN`
+// encodes SQL `NULL` so all 8 join types test NULL-key build & probe rows too.
+struct JoinTestRow {
+  std::optional<int32_t> key;
+  int32_t val = 0;
+};
+
+struct JoinRowsGlobalState final : public GlobalSourceState {
+  std::vector<JoinTestRow> rows;
+  std::atomic<size_t> cursor{0};
+};
+
+class JoinRowsWorkerSource final : public PhysicalSource {
+ public:
+  explicit JoinRowsWorkerSource(std::shared_ptr<JoinRowsGlobalState> gs)
+      : gs_(std::move(gs)),
+        types_{LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}} {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    const size_t start = gs_->cursor.fetch_add(256, std::memory_order_relaxed);
+    if (start >= gs_->rows.size()) {
+      return SourceResult::FINISHED;
+    }
+    const size_t end = std::min(start + 256, gs_->rows.size());
+    chunk->Reset();
+    for (size_t i = start; i < end; ++i) {
+      if (gs_->rows[i].key.has_value()) {
+        chunk->data(0).SetValue(i - start, Value::MakeInt4(*gs_->rows[i].key));
+      } else {
+        chunk->data(0).SetNull(i - start);
+      }
+      chunk->data(1).SetValue(i - start, Value::MakeInt4(gs_->rows[i].val));
+    }
+    chunk->SetCardinality(end - start);
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+ private:
+  std::shared_ptr<JoinRowsGlobalState> gs_;
+  std::vector<LogicalType> types_;
+};
+
+class JoinRowsSource final : public PhysicalSource {
+ public:
+  explicit JoinRowsSource(std::vector<JoinTestRow> rows)
+      : rows_(std::move(rows)),
+        types_{LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}} {}
+
+  [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+      const noexcept override {
+    return types_;
+  }
+
+  [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+    if (pos_ >= rows_.size()) {
+      return SourceResult::FINISHED;
+    }
+    const size_t end = std::min(pos_ + 256, rows_.size());
+    chunk->Reset();
+    for (size_t i = pos_; i < end; ++i) {
+      if (rows_[i].key.has_value()) {
+        chunk->data(0).SetValue(i - pos_, Value::MakeInt4(*rows_[i].key));
+      } else {
+        chunk->data(0).SetNull(i - pos_);
+      }
+      chunk->data(1).SetValue(i - pos_, Value::MakeInt4(rows_[i].val));
+    }
+    chunk->SetCardinality(end - pos_);
+    pos_ = end;
+    return SourceResult::HAVE_MORE_OUTPUT;
+  }
+
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest&) override {
+    auto gs = std::make_shared<JoinRowsGlobalState>();
+    gs->rows = rows_;
+    return gs;
+  }
+
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> gs, uint32_t) const override {
+    return std::make_unique<JoinRowsWorkerSource>(
+        std::static_pointer_cast<JoinRowsGlobalState>(std::move(gs)));
+  }
+
+ private:
+  std::vector<JoinTestRow> rows_;
+  std::vector<LogicalType> types_;
+  size_t pos_ = 0;
+};
+
+std::string CanonicalRowKey(const std::vector<Value>& row) {
+  std::string s;
+  for (size_t i = 0; i < row.size(); ++i) {
+    if (i > 0) {
+      s.push_back('|');
+    }
+    if (row[i].IsNull()) {
+      s += "NULL";
+    } else if (row[i].Type().id == TypeId::BOOLEAN) {
+      s += row[i].GetBool() ? "T" : "F";
+    } else {
+      s += std::to_string(row[i].GetInt4());
+    }
+  }
+  return s;
+}
+
+}  // namespace
+
+TEST(Phase54aTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
+  ScopedTestTempDir spill_tmp("task4_hj_spills");
+  ParallelExecutor par_exec(/*num_threads=*/4);
+  MemoryManager mem_mgr;
+
+  const std::vector<LogicalType> side_types{LogicalType{TypeId::INT4},
+                                            LogicalType{TypeId::INT4}};
+
+  // Build side: 2000 rows (unique keys 0..1799 + 100 unmatched keys 5000..5099
+  // + 100 NULL keys), small enough to be fast yet forces 16-way spill under
+  // `work_mem_bytes = 24 * 1024`.
+  std::vector<JoinTestRow> build_rows;
+  build_rows.reserve(2000);
+  for (int32_t i = 0; i < 1800; ++i) {
+    build_rows.push_back(JoinTestRow{i, i * 10});
+  }
+  for (int32_t i = 0; i < 100; ++i) {
+    build_rows.push_back(JoinTestRow{5000 + i, 50000 + i});
+  }
+  for (int32_t i = 0; i < 100; ++i) {
+    build_rows.push_back(JoinTestRow{std::nullopt, -i});
+  }
+
+  // Probe side: 2200 rows (keys 200..2199 overlapping 200..1799 + 200 NULLs).
+  std::vector<JoinTestRow> probe_rows;
+  probe_rows.reserve(2200);
+  for (int32_t i = 200; i < 2200; ++i) {
+    probe_rows.push_back(JoinTestRow{i, i * 3});
+  }
+  for (int32_t i = 0; i < 200; ++i) {
+    probe_rows.push_back(JoinTestRow{std::nullopt, -1000 - i});
+  }
+
+  auto run_join = [&](JoinType jt, uint32_t workers, uint32_t* out_probe_w) {
+    ExecContext ctx;
+    ctx.parallel_executor = &par_exec;
+    ctx.max_parallel_workers = workers;
+    ctx.enable_aqe = false;
+    ctx.memory_manager = &mem_mgr;
+    ctx.work_mem_bytes = 24 * 1024;  // force Grace-Hash build spill!
+    ctx.spill_dir = spill_tmp.path();
+
+    auto st = std::make_shared<HashJoinState>(&ctx, nullptr, nullptr);
+    st->join_type = jt;
+    st->build_outer = (jt == JoinType::LEFT || jt == JoinType::FULL);
+    st->probe_outer = (jt == JoinType::RIGHT || jt == JoinType::FULL);
+    st->build_types = side_types;
+    st->probe_types = side_types;
+    st->null_safe_keys = {false};
+
+    if (jt == JoinType::SEMI || jt == JoinType::ANTI) {
+      st->output_build_first = false;
+      st->output_types = side_types;
+    } else if (jt == JoinType::MARK) {
+      st->output_build_first = false;
+      st->mark_uncorrelated_equi = true;
+      st->output_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::BOOLEAN}};
+    } else if (jt == JoinType::SINGLE) {
+      st->output_build_first = false;
+      st->output_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
+    } else {
+      st->output_build_first = true;
+      st->output_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> bkeys;
+    bkeys.push_back(std::make_unique<BoundColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}, "bk"));
+    Pipeline build_pipe(
+        std::make_unique<JoinRowsSource>(build_rows), {},
+        std::make_unique<HashJoinBuildSink>(st, std::move(bkeys), &ctx));
+    build_pipe.SetExecContext(&ctx);
+    Status bst = build_pipe.Execute();
+    EXPECT_TRUE(bst.ok()) << bst.message();
+    EXPECT_TRUE(st->spilled);
+
+    detail::PipelineTelemetryTable tel;
+    PhysicalSeqScanNode dummy_node(nullptr, {}, {});
+    std::vector<std::unique_ptr<BoundExpr>> pkeys;
+    pkeys.push_back(std::make_unique<BoundColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}, "pk"));
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        st, std::move(pkeys), /*residual_condition=*/nullptr, &ctx));
+    auto qrs = std::make_unique<QueryResultSink>();
+    QueryResultSink* qrs_ptr = qrs.get();
+
+    Pipeline probe_pipe(std::make_unique<JoinRowsSource>(probe_rows),
+                        std::move(ops), std::move(qrs), &dummy_node,
+                        {&dummy_node}, nullptr, &tel, &ctx);
+    Status pst = probe_pipe.Execute();
+    EXPECT_TRUE(pst.ok()) << pst.message();
+
+    if (out_probe_w != nullptr) {
+      *out_probe_w = tel.records.empty() ? 0u : tel.records[0].workers_used;
+    }
+
+    std::vector<std::string> canonical;
+    auto rows = qrs_ptr->TakeRows();
+    canonical.reserve(rows.size());
+    for (const auto& r : rows) {
+      canonical.push_back(CanonicalRowKey(r));
+    }
+    std::sort(canonical.begin(), canonical.end());
+    return canonical;
+  };
+
+  for (JoinType jt : {JoinType::INNER, JoinType::LEFT, JoinType::RIGHT,
+                      JoinType::FULL, JoinType::SEMI, JoinType::ANTI,
+                      JoinType::MARK, JoinType::SINGLE}) {
+    uint32_t par_w = 0;
+    auto seq_out = run_join(jt, /*workers=*/1, nullptr);
+    auto par_out = run_join(jt, /*workers=*/4, &par_w);
+    EXPECT_GT(par_w, 1u) << "JoinType=" << static_cast<int>(jt);
+    EXPECT_EQ(par_out, seq_out) << "JoinType=" << static_cast<int>(jt);
+    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  }
+
+  // Zero leftover `.spill` files on disk after all 8 join types complete.
+  size_t spill_files = 0;
+  for (const auto& entry : fs::directory_iterator(spill_tmp.path())) {
+    if (entry.path().extension() == ".spill") {
+      ++spill_files;
+    }
+  }
+  EXPECT_EQ(spill_files, 0u);
 }
 
 }  // namespace

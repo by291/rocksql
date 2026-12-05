@@ -14,11 +14,13 @@
 //   - Sort-Merge Join:  `MergeJoinSource`
 // =============================================================================
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -130,7 +132,8 @@ struct HashJoinState {
 
   explicit HashJoinState(const ExecContext* ctx = nullptr,
                          detail::PipelineTelemetryTable* tel = nullptr,
-                         const PhysicalPlanNode* node = nullptr);
+                         const PhysicalPlanNode* node = nullptr,
+                         uint64_t work_mem_override = 0);
   ~HashJoinState() noexcept;
 
   HashJoinState(const HashJoinState&) = delete;
@@ -176,8 +179,13 @@ struct HashJoinState {
       std::vector<std::shared_ptr<HashJoinState>>* local_states);
 
   // Prepares spilled `(build, probe)` partition pairs for streaming join
-  // draining (idempotent; called by `HashJoinProbeOp::Drain()`).
+  // draining (idempotent; called by `HashJoinProbeOp::Drain()` and
+  // `HashJoinProbeOp::PrepareParallelDrain()`).
   [[nodiscard]] Status PrepareSpilledPairs();
+
+  // Lazily allocates all `kNumPartitions` depth-0 probe partition files once
+  // before sequential or parallel spilled probe partitioning begins.
+  void EnsureProbePartitionsInitialized();
 
   // Shared two-stage prefetching batch probe populating `local->probe_heads`
   // (`head_id` or `kNoNext`) and `local->probe_has_null_key` (`0`/`1`) across
@@ -305,6 +313,21 @@ struct HashJoinState {
   bool pairs_prepared = false;
   bool build_finalized = false;
   bool closed = false;
+  // Set `true` ONLY on worker-local `HashJoinState`s owned by
+  // `SpilledHashJoinDrainWorkerOp` so finishing one claimed `PendingPair`
+  // returns `SourceResult::FINISHED` without closing `local_state_`.
+  bool keep_open_on_empty_pairs = false;
+
+  // Phase 5.4a parallel spilled Grace-Hash synchronization:
+  //   - `probe_part_mu`: 16-way lock striping protecting chunk-batched writes
+  //     into `probe_partitions[p]` during parallel probe partitioning.
+  //   - `parallel_drain_mu`: protects claiming/pushing `pending_pairs` during
+  //     concurrent partition-pair draining.
+  //   - `parallel_null_key_claimed`: guarantees `null_key_build_file` is
+  //     emitted at most once across concurrent drain workers.
+  std::array<std::mutex, kNumPartitions> probe_part_mu;
+  std::mutex parallel_drain_mu;
+  std::atomic<bool> parallel_null_key_claimed{false};
 };
 
 // Build-side pipeline sink materializing `children[0]` rows into `HashJoinState`
@@ -375,8 +398,14 @@ class HashJoinProbeOp final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
+  // Native parallel operator contract (Phase 5.4a):
+  //   - In-memory: lock-free concurrent probing; coordinator post-parallel
+  //     `Drain()` emits unmatched `LEFT`/`FULL` build rows.
+  //   - Spilled: chunk-batched 16-way lock-striped probe partitioning followed
+  //     by concurrent Grace-Hash partition-pair draining with worker-scaled
+  //     `work_mem = max(kMinWorkMemBytes, parent_work_mem / drain_workers)`.
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return !IsSpilled();
+    return state_ != nullptr;
   }
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override;
@@ -385,12 +414,19 @@ class HashJoinProbeOp final : public PhysicalOperator {
     return state_ != nullptr && state_->spilled;
   }
 
-  // Returns true iff this in-memory `build_outer` (`LEFT`/`FULL`) probe
-  // requires a coordinator-side post-parallel `Drain()` pass after all worker
-  // probe threads join.
   [[nodiscard]] bool NeedsParallelDrain() const noexcept override {
-    return state_ != nullptr && state_->build_outer && !state_->spilled;
+    return state_ != nullptr && (state_->spilled || state_->build_outer);
   }
+
+  [[nodiscard]] bool SupportsConcurrentParallelDrain() const noexcept override {
+    return state_ != nullptr && state_->spilled;
+  }
+
+  [[nodiscard]] Result<uint32_t> PrepareParallelDrain(
+      uint32_t max_workers) override;
+
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CreateParallelDrainWorker(
+      uint32_t drain_workers) override;
 
  private:
   [[nodiscard]] Result<OperatorResult> PartitionSpilledProbeBatch(
@@ -410,6 +446,11 @@ class HashJoinProbeOp final : public PhysicalOperator {
   HashJoinProbeLocalState probe_local_;
   std::vector<Vector> active_key_vecs_;
   std::vector<Vector> combined_probe_;
+
+  // Reusable per-worker chunk staging buckets for 16-way lock-striped spilled
+  // probe partitioning (`owns_shared_cleanup_ == false`).
+  std::array<std::vector<std::string>, HashJoinState::kNumPartitions>
+      worker_part_batches_;
 };
 
 // Shared right-side compact materialization and match tracking state for
