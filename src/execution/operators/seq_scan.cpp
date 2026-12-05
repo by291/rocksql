@@ -1159,6 +1159,23 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   return global;
 }
 
+Result<std::shared_ptr<GlobalSourceState>>
+PhysicalSeqScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
+  auto gs_res = CreateGlobalState(req.max_workers);
+  if (!gs_res.ok()) {
+    return gs_res.status();
+  }
+  return std::shared_ptr<GlobalSourceState>(std::move(gs_res.value()));
+}
+
+std::unique_ptr<PhysicalSource> PhysicalSeqScan::CreateWorkerSource(
+    std::shared_ptr<GlobalSourceState> global_state,
+    uint32_t /*worker_id*/) const {
+  auto typed = std::static_pointer_cast<SeqScanGlobalState>(
+      std::move(global_state));
+  return CreateWorkerSource(std::move(typed));
+}
+
 std::unique_ptr<PhysicalSource> PhysicalSeqScan::CreateWorkerSource(
     std::shared_ptr<SeqScanGlobalState> global_state) const {
   return std::make_unique<SeqScanWorkerSource>(std::move(global_state));

@@ -2133,7 +2133,7 @@ bool HashAggSink::HasDistinctAgg() const noexcept {
   return false;
 }
 
-std::unique_ptr<HashAggSink> HashAggSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
   auto local_state =
       std::make_shared<HashAggState>(exec_ctx_, /*tel=*/nullptr,
                                      /*node=*/nullptr);

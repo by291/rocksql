@@ -752,7 +752,7 @@ Status SortSink::Finalize() {
   return Status::Ok();
 }
 
-std::unique_ptr<SortSink> SortSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> SortSink::CreateWorkerSink() const {
   auto local_state = std::make_shared<SortState>(exec_ctx_, /*tel=*/nullptr,
                                                  /*node=*/nullptr);
   std::vector<BoundOrderByItem> cloned_ob;

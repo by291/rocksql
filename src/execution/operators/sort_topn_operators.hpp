@@ -136,9 +136,10 @@ class SortSink final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] Status FlushInMemoryRun();
-  [[nodiscard]] std::unique_ptr<SortSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
   [[nodiscard]] const std::shared_ptr<SortState>& state() const noexcept {
     return state_;
   }
@@ -319,9 +320,12 @@ class TopNSink final : public PhysicalSink {
   [[nodiscard]] bool IsZeroLimit() const noexcept {
     return state_ != nullptr && state_->mode == TopNState::Mode::ZERO_LIMIT;
   }
-  [[nodiscard]] std::unique_ptr<TopNSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !IsZeroLimit();
+  }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
   [[nodiscard]] std::vector<BoundOrderByItem> CloneOrderByForFallback() const;

@@ -26,6 +26,10 @@
 //   until `SourceResult::FINISHED` is reached.
 // =============================================================================
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -36,6 +40,50 @@
 #include "execution/validity_mask.hpp"
 
 namespace rocksql {
+
+struct PhysicalPlanNode;
+
+// Minimum point-lookup key count before parallelizing multi-key `IN (...)`
+// point lookups inside `PhysicalIndexScan`. Single PK lookups (`WHERE id = $1`)
+// and small `IN` lists stay strictly on the zero-overhead sequential path
+// (Roadmap OLTP Protection Guardrails G1 & G2).
+inline constexpr size_t kMinParallelIndexPointKeys = 256;
+
+// Request parameters passed by `Pipeline::ExecuteParallel` to
+// `PhysicalSource::CreateGlobalSourceState()`.
+struct ParallelSourceRequest {
+  uint32_t max_workers = 1;
+
+  // Non-zero strictly when `operators_[0]` requires worker slices snapped to
+  // contiguous leading key boundaries (e.g. `PhysicalWindowOperator` with
+  // `partition_by.size() == required_partition_keys`).
+  size_t required_partition_keys = 0;
+};
+
+// Shared read-mostly / morsel-coordinating state created once on the
+// coordinator thread before dispatching parallel worker sources.
+class GlobalSourceState {
+ public:
+  virtual ~GlobalSourceState() = default;
+
+  // Idempotently releases any shared iterators, spill readers, or coordinator
+  // resources strictly before `CombineWorkerSinks()` / `Finalize()` or error.
+  virtual void Close() noexcept {}
+
+  // True iff coordinator-side pruning (e.g. AlwaysFalse Runtime Filter or
+  // empty materialized collection) proved this source emits 0 rows, allowing
+  // `Pipeline` to bypass worker dispatch completely.
+  [[nodiscard]] virtual bool IsShortCircuited() const noexcept { return false; }
+
+  // Returns the effective worker count (`1 .. requested`) after applying
+  // range/partition counts, point-key thresholds, and partition snapping.
+  // Returning `<= 1` instructs `Pipeline` to close this global state and fall
+  // back directly to the zero-allocation sequential path (Guardrails G1/G2).
+  [[nodiscard]] virtual uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept {
+    return requested;
+  }
+};
 
 // Status returned by `PhysicalSource::GetData`.
 //   - HAVE_MORE_OUTPUT: Produced a batch; caller should process it and poll
@@ -92,6 +140,67 @@ class PhysicalSource {
   // stops early (e.g., LIMIT), ensuring no `TxnIterator` stays alive across
   // `Transaction::CommitStatement()`.
   virtual void Close() noexcept {}
+
+  // --- Native Parallel Source Lifecycle (Phase 5.4a) -------------------------
+
+  [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
+
+  // Returns exact finalized in-memory row count when cheaply known before
+  // `GetData()` (`CteScanSource`, in-memory `HashAggSource`, `DistinctSource`,
+  // `SortSource`, `UnionSource`), or `std::nullopt` for streaming/spilled
+  // sources. Enables generic AQE-4 / Guardrails G1 & G2 DOP gating in
+  // `Pipeline::Execute()` without allocating `GlobalSourceState` on small
+  // stages.
+  [[nodiscard]] virtual std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept {
+    return std::nullopt;
+  }
+
+  // True iff this source can slice its output into disjoint worker ranges
+  // snapped strictly on boundaries of its first `partition_key_count` key
+  // columns (implemented by `SortSource` directly feeding `Window`).
+  [[nodiscard]] virtual bool SupportsPartitionAlignedParallel(
+      size_t /*partition_key_count*/) const noexcept {
+    return false;
+  }
+
+  // True iff parallel execution of this source must preserve deterministic
+  // worker-ID (`0 .. W-1`) output order across downstream stages (e.g.
+  // `SortSource` emitting sorted tuples).
+  [[nodiscard]] virtual bool RequiresParallelOrderPreservation()
+      const noexcept {
+    return false;
+  }
+
+  // Optional primary plan node overriding `source_plan_node` when a fused
+  // filter sets `source_plan_node = nullptr` (`PhysicalSeqScan`), paired with
+  // `ParallelExtraExprPlanNode()` for expression auditing and `workers=`
+  // telemetry.
+  [[nodiscard]] virtual const PhysicalPlanNode* ParallelPrimaryPlanNode()
+      const noexcept {
+    return nullptr;
+  }
+
+  // Optional secondary plan node whose bound expressions must also be audited
+  // for `VOLATILE` / `SUBQUERY` safety before parallelizing (e.g. fused pure
+  // `PhysicalFilter` owned by `PhysicalSeqScan`).
+  [[nodiscard]] virtual const PhysicalPlanNode* ParallelExtraExprPlanNode()
+      const noexcept {
+    return nullptr;
+  }
+
+  [[nodiscard]] virtual Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& /*req*/) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalSource::CreateGlobalSourceState called on non-parallel source");
+  }
+
+  [[nodiscard]] virtual std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> /*global_state*/,
+      uint32_t /*worker_id*/) const {
+    return nullptr;
+  }
 };
 
 // Streaming row-batch transformer positioned between a source and a sink.
@@ -123,6 +232,60 @@ class PhysicalOperator {
   // (such as `IndexNestedLoopProbeOp`) when a pipeline finishes or stops early
   // (e.g., `LIMIT` or runtime error) before `Transaction::CommitStatement()`.
   virtual void Close() noexcept {}
+
+  // --- Native Parallel Operator Lifecycle (Phase 5.4a) -----------------------
+
+  [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
+
+  // Non-zero iff this operator requires the pipeline's source (`op_idx == 0`)
+  // to snap worker slices to complete leading key partitions (`Window`).
+  [[nodiscard]] virtual size_t RequiredSourcePartitionKeyCount()
+      const noexcept {
+    return 0;
+  }
+
+  // True iff every parallel worker must call `Drain()` on its OWN cloned
+  // operator instance after its worker source finishes (e.g.
+  // `PhysicalWindowOperator` flushing its final open partition).
+  [[nodiscard]] virtual bool NeedsWorkerLocalDrain() const noexcept {
+    return false;
+  }
+
+  // True iff a coordinator-driven post-parallel drain phase is required after
+  // all probe workers finish `Execute()` (e.g. in-memory `LEFT`/`FULL`
+  // `HashJoinProbeOp` unmatched build emission OR spilled Grace-Hash pairs).
+  [[nodiscard]] virtual bool NeedsParallelDrain() const noexcept {
+    return false;
+  }
+
+  // True iff post-parallel `Drain()` can execute concurrently across multiple
+  // worker threads via `PrepareParallelDrain(max_workers)` +
+  // `CreateParallelDrainWorker(drain_workers)` (spilled Grace-Hash
+  // `HashJoinProbeOp`). Note: breaks worker-ID order.
+  [[nodiscard]] virtual bool SupportsConcurrentParallelDrain() const noexcept {
+    return false;
+  }
+
+  [[nodiscard]] virtual std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const {
+    return nullptr;
+  }
+
+  // Coordinator hook invoked once after parallel probe workers finish
+  // `Execute()` and strictly before concurrent drain dispatch. Returns the
+  // effective drain worker count (`0 .. max_workers`, where `0` skips the
+  // concurrent drain pass cleanly).
+  [[nodiscard]] virtual Result<uint32_t> PrepareParallelDrain(
+      uint32_t /*max_workers*/) {
+    return uint32_t{0};
+  }
+
+  // Spawns one worker-local draining operator sized for `drain_workers`
+  // concurrent drain threads (so per-worker `work_mem` budgets scale cleanly).
+  [[nodiscard]] virtual std::unique_ptr<PhysicalOperator>
+  CreateParallelDrainWorker(uint32_t /*drain_workers*/) {
+    return nullptr;
+  }
 };
 
 // Terminal consumer at the tail of a push pipeline.
@@ -135,6 +298,27 @@ class PhysicalSink {
 
   // Flushes/finalizes sink state after the pipeline finishes draining.
   [[nodiscard]] virtual Status Finalize() = 0;
+
+  // --- Native Parallel Sink Lifecycle (Phase 5.4a) ---------------------------
+
+  [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
+
+  // True iff `CombineWorkerSinks()` preserves deterministic worker-ID order
+  // (`0 .. W-1`) OR the sink is order-independent.
+  [[nodiscard]] virtual bool SupportsOrderedParallelCombine() const noexcept {
+    return true;
+  }
+
+  [[nodiscard]] virtual std::unique_ptr<PhysicalSink> CreateWorkerSink() const {
+    return nullptr;
+  }
+
+  [[nodiscard]] virtual Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* /*worker_sinks*/) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalSink::CombineWorkerSinks called on non-parallel sink");
+  }
 };
 
 // Materializing sink that collects result rows from a `SELECT` pipeline as
@@ -154,9 +338,10 @@ class QueryResultSink final : public PhysicalSink {
 
   // Parallel worker support: spawns an independent worker-local row sink and
   // appends worker buffers in deterministic `worker_id` order.
-  [[nodiscard]] std::unique_ptr<QueryResultSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
   std::vector<std::vector<Value>> rows_;

@@ -159,7 +159,7 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
 
 Status QueryResultSink::Finalize() { return Status::Ok(); }
 
-std::unique_ptr<QueryResultSink> QueryResultSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> QueryResultSink::CreateWorkerSink() const {
   return std::make_unique<QueryResultSink>();
 }
 
@@ -168,20 +168,26 @@ Status QueryResultSink::CombineWorkerSinks(
   if (worker_sinks == nullptr) {
     return Status::Ok();
   }
+
+  // Every worker sink passed here was allocated by `CreateWorkerSink()` on
+  // this same `QueryResultSink`, so `static_cast` is exact without RTTI.
   size_t total_extra = 0;
   for (const auto& s : *worker_sinks) {
-    if (const auto* q = dynamic_cast<const QueryResultSink*>(s.get())) {
-      total_extra += q->rows_.size();
+    if (s != nullptr) {
+      total_extra += static_cast<const QueryResultSink*>(s.get())->rows_.size();
     }
   }
+
   rows_.reserve(rows_.size() + total_extra);
   for (auto& s : *worker_sinks) {
-    if (auto* q = dynamic_cast<QueryResultSink*>(s.get())) {
-      for (auto& row : q->rows_) {
-        rows_.push_back(std::move(row));
-      }
-      q->rows_.clear();
+    if (s == nullptr) {
+      continue;
     }
+    auto* q = static_cast<QueryResultSink*>(s.get());
+    for (auto& row : q->rows_) {
+      rows_.push_back(std::move(row));
+    }
+    q->rows_.clear();
   }
   return Status::Ok();
 }
@@ -492,71 +498,6 @@ bool PlanNodeHasUnsafeParallelExpr(const PhysicalPlanNode* node) noexcept {
   return unsafe;
 }
 
-// Clones an allow-listed streaming operator for worker-local execution.
-std::unique_ptr<PhysicalOperator> CloneOperatorForWorker(
-    const PhysicalOperator* op) {
-  if (const auto* filter = dynamic_cast<const PhysicalFilter*>(op)) {
-    return filter->CloneForWorker();
-  }
-  if (const auto* proj = dynamic_cast<const PhysicalProjection*>(op)) {
-    return proj->CloneForWorker();
-  }
-  if (const auto* probe = dynamic_cast<const HashJoinProbeOp*>(op)) {
-    return probe->CloneForWorker();
-  }
-  return nullptr;
-}
-
-// Creates a worker-local sink for an allow-listed blocking/result sink.
-std::unique_ptr<PhysicalSink> CreateWorkerSinkFor(const PhysicalSink* sink) {
-  if (const auto* agg = dynamic_cast<const HashAggSink*>(sink)) {
-    return agg->CreateWorkerSink();
-  }
-  if (const auto* sort = dynamic_cast<const SortSink*>(sink)) {
-    return sort->CreateWorkerSink();
-  }
-  if (const auto* topn = dynamic_cast<const TopNSink*>(sink)) {
-    return topn->CreateWorkerSink();
-  }
-  if (const auto* dist = dynamic_cast<const DistinctSink*>(sink)) {
-    return dist->CreateWorkerSink();
-  }
-  if (const auto* hjb = dynamic_cast<const HashJoinBuildSink*>(sink)) {
-    return hjb->CreateWorkerSink();
-  }
-  if (const auto* qrs = dynamic_cast<const QueryResultSink*>(sink)) {
-    return qrs->CreateWorkerSink();
-  }
-  return nullptr;
-}
-
-// Combines worker-local sinks into the coordinator's global `sink`.
-Status CombineWorkerSinksInto(
-    PhysicalSink* sink,
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (auto* agg = dynamic_cast<HashAggSink*>(sink)) {
-    return agg->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* sort = dynamic_cast<SortSink*>(sink)) {
-    return sort->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* topn = dynamic_cast<TopNSink*>(sink)) {
-    return topn->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* dist = dynamic_cast<DistinctSink*>(sink)) {
-    return dist->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* hjb = dynamic_cast<HashJoinBuildSink*>(sink)) {
-    return hjb->CombineWorkerSinks(worker_sinks);
-  }
-  if (auto* qrs = dynamic_cast<QueryResultSink*>(sink)) {
-    return qrs->CombineWorkerSinks(worker_sinks);
-  }
-  return Status::Error(
-      SqlState::INTERNAL_ERROR,
-      "Pipeline::ExecuteParallel: unsupported sink in CombineWorkerSinksInto");
-}
-
 }  // namespace
 
 bool Pipeline::CanParallelizePipeline() const noexcept {
@@ -571,76 +512,67 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
     return false;
   }
 
-  // Strict source allow-list: `PhysicalSeqScan` (when downstream does not rely
-  // on PK ascending order) or materialized `CteScanSource`. Check
-  // `seq_scan->preserve_order()` directly because fused `FILTER(SEQ_SCAN)`
-  // sets `source_plan_node_ = nullptr` for disjoint telemetry ownership.
-  if (source_plan_node_ != nullptr &&
-      source_plan_node_->kind == PhysicalPlanKind::SEQ_SCAN &&
-      static_cast<const PhysicalSeqScanNode*>(source_plan_node_)
-          ->preserve_order) {
+  if (source_ == nullptr || !source_->SupportsParallel()) {
     return false;
   }
-  const auto* seq_scan = dynamic_cast<const PhysicalSeqScan*>(source_.get());
-  if (seq_scan != nullptr && seq_scan->preserve_order()) {
-    return false;
-  }
-  const bool valid_source =
-      (seq_scan != nullptr) ||
-      (dynamic_cast<const CteScanSource*>(source_.get()) != nullptr);
-  if (!valid_source) {
+  if (sink_ == nullptr || !sink_->SupportsParallel()) {
     return false;
   }
 
-  // Strict operator allow-list: `PhysicalFilter`, `PhysicalProjection`, and
-  // in-memory `HashJoinProbeOp` (spilled Grace-Hash probe falls back cleanly to
-  // sequential execution).
-  for (const auto& op : operators_) {
-    if (op == nullptr) {
+  // Validate every streaming operator through native virtual hooks:
+  //   - Partition-aligned operators (e.g. `PhysicalWindowOperator`) may only
+  //     sit directly after a source supporting partition-aligned slicing
+  //     (`op_idx == 0` and `SupportsPartitionAlignedParallel(k)`).
+  //   - Count coordinator/concurrent post-parallel drain operators so mixed
+  //     drain topologies stay cleanly on the sequential path.
+  size_t total_parallel_drain_ops = 0;
+  size_t concurrent_drain_ops = 0;
+  for (size_t op_idx = 0; op_idx < operators_.size(); ++op_idx) {
+    const auto& op = operators_[op_idx];
+    if (op == nullptr || !op->SupportsParallel()) {
       return false;
     }
-    if (dynamic_cast<const PhysicalFilter*>(op.get()) != nullptr) {
-      continue;
-    }
-    if (dynamic_cast<const PhysicalProjection*>(op.get()) != nullptr) {
-      continue;
-    }
-    if (const auto* probe = dynamic_cast<const HashJoinProbeOp*>(op.get())) {
-      if (probe->IsSpilled()) {
+
+    const size_t req_part = op->RequiredSourcePartitionKeyCount();
+    if (req_part > 0) {
+      if (op_idx != 0 || !source_->SupportsPartitionAlignedParallel(req_part)) {
         return false;
       }
-      continue;
     }
+
+    if (op->NeedsParallelDrain()) {
+      ++total_parallel_drain_ops;
+    }
+    if (op->SupportsConcurrentParallelDrain()) {
+      ++concurrent_drain_ops;
+    }
+  }
+
+  // Mixed-drain safety guard: reject any stage mixing multiple concurrent-drain
+  // operators OR a concurrent-drain operator with another post-parallel drain
+  // operator (e.g. spilled `HashJoin` followed by in-memory `LEFT`/`FULL`
+  // `HashJoin`). Both cases fall back cleanly to sequential execution.
+  if (concurrent_drain_ops > 1 ||
+      (concurrent_drain_ops == 1 && total_parallel_drain_ops > 1)) {
     return false;
   }
 
-  // Strict sink allow-list: `HashAggSink` (without `DISTINCT` aggs),
-  // `SortSink`, `TopNSink` (non-zero limit), `DistinctSink`,
-  // `HashJoinBuildSink`, or `QueryResultSink`.
-  bool valid_sink = false;
-  if (const auto* agg = dynamic_cast<const HashAggSink*>(sink_.get())) {
-    valid_sink = !agg->HasDistinctAgg();
-  } else if (dynamic_cast<const SortSink*>(sink_.get()) != nullptr) {
-    valid_sink = true;
-  } else if (const auto* topn = dynamic_cast<const TopNSink*>(sink_.get())) {
-    valid_sink = !topn->IsZeroLimit();
-  } else if (dynamic_cast<const DistinctSink*>(sink_.get()) != nullptr) {
-    valid_sink = true;
-  } else if (dynamic_cast<const HashJoinBuildSink*>(sink_.get()) != nullptr) {
-    valid_sink = true;
-  } else if (dynamic_cast<const QueryResultSink*>(sink_.get()) != nullptr) {
-    valid_sink = true;
-  }
-  if (!valid_sink) {
-    return false;
+  // Order-preserving sources (e.g. in-memory `SortSource`) require both an
+  // order-preserving sink combine AND no post-parallel drain phase that would
+  // append rows out of worker-ID order.
+  if (source_->RequiresParallelOrderPreservation()) {
+    if (!sink_->SupportsOrderedParallelCombine() ||
+        total_parallel_drain_ops > 0 || concurrent_drain_ops > 0) {
+      return false;
+    }
   }
 
   // Reject any stage whose expressions contain nested subqueries or `VOLATILE`
   // functions so side effects, sequence increments, and outer-context accesses
   // execute strictly sequentially.
   if (PlanNodeHasUnsafeParallelExpr(source_plan_node_) ||
-      (seq_scan != nullptr &&
-       PlanNodeHasUnsafeParallelExpr(seq_scan->pushed_filter_plan_node())) ||
+      PlanNodeHasUnsafeParallelExpr(source_->ParallelPrimaryPlanNode()) ||
+      PlanNodeHasUnsafeParallelExpr(source_->ParallelExtraExprPlanNode()) ||
       PlanNodeHasUnsafeParallelExpr(sink_plan_node_)) {
     return false;
   }
@@ -653,48 +585,68 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
   return true;
 }
 
-Status Pipeline::ExecuteParallel(uint32_t num_workers) {
-  auto* seq_scan = dynamic_cast<PhysicalSeqScan*>(source_.get());
-  auto* cte_scan = dynamic_cast<CteScanSource*>(source_.get());
+Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
+  // Step 1: Ask the source for its shared `GlobalSourceState` once on the
+  // coordinator thread, passing any leading partition-alignment requirement
+  // declared by `operators_[0]` (e.g. `PhysicalWindowOperator`).
+  const size_t required_partition_keys =
+      (!operators_.empty() && operators_[0] != nullptr)
+          ? operators_[0]->RequiredSourcePartitionKeyCount()
+          : 0;
+  const ParallelSourceRequest source_req{num_workers, required_partition_keys};
 
-  std::shared_ptr<SeqScanGlobalState> seq_global;
-  std::shared_ptr<CteScanGlobalState> cte_global;
+  auto gs_res = source_->CreateGlobalSourceState(source_req);
+  if (!gs_res.ok()) {
+    return gs_res.status();
+  }
+  std::shared_ptr<GlobalSourceState> global_state = std::move(gs_res.value());
+  if (global_state == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Pipeline::ExecuteParallel: source returned null GlobalSourceState");
+  }
 
-  // Always close shared global scan resources (`shared_iter` / `spill_reader`)
-  // deterministically before `CombineWorkerSinks()` / `Finalize()` or on error.
-  struct GlobalScanCloseGuard {
-    std::shared_ptr<SeqScanGlobalState>* seq;
-    std::shared_ptr<CteScanGlobalState>* cte;
-    ~GlobalScanCloseGuard() noexcept {
-      if (seq != nullptr && *seq != nullptr) {
-        (*seq)->Close();
-      }
-      if (cte != nullptr && *cte != nullptr) {
-        (*cte)->Close();
+  // Always close shared global scan resources deterministically before
+  // `CombineWorkerSinks()` / `Finalize()`, sequential fallback, or error.
+  struct GlobalSourceCloseGuard {
+    std::shared_ptr<GlobalSourceState>* gs;
+    ~GlobalSourceCloseGuard() noexcept {
+      if (gs != nullptr && *gs != nullptr) {
+        (*gs)->Close();
       }
     }
-  } global_close_guard{&seq_global, &cte_global};
+  } global_close_guard{&global_state};
 
-  uint32_t effective_workers = num_workers;
-
-  // Detect whether any streaming operator in this parallel stage is an
-  // in-memory `build_outer` (`LEFT`/`FULL`) `HashJoinProbeOp` that requires a
-  // coordinator-side post-EOF `Drain()` pass (both on `short_circuited` fast
-  // path and after parallel worker probe threads join).
-  bool any_needs_drain = false;
-  for (const auto& op : operators_) {
-    if (const auto* probe = dynamic_cast<const HashJoinProbeOp*>(op.get())) {
-      if (probe->NeedsParallelDrain()) {
-        any_needs_drain = true;
-        break;
-      }
+  // Inspect operator parallel-drain contracts once before dispatch.
+  bool any_worker_local_drain = false;
+  size_t total_parallel_drain_ops = 0;
+  size_t concurrent_drain_ops = 0;
+  size_t concurrent_drain_op_idx = operators_.size();
+  for (size_t i = 0; i < operators_.size(); ++i) {
+    if (operators_[i]->NeedsWorkerLocalDrain()) {
+      any_worker_local_drain = true;
+    }
+    if (operators_[i]->NeedsParallelDrain()) {
+      ++total_parallel_drain_ops;
+    }
+    if (operators_[i]->SupportsConcurrentParallelDrain()) {
+      ++concurrent_drain_ops;
+      concurrent_drain_op_idx = i;
     }
   }
 
+  // Helper closing coordinator-owned streaming operators deterministically.
+  auto close_coordinator_ops = [&]() noexcept {
+    for (auto& op : operators_) {
+      if (op != nullptr) {
+        op->Close();
+      }
+    }
+  };
+
   // Drains `operators_[0 .. end)` on the coordinator thread, pushing any
-  // emitted unmatched `LEFT`/`FULL` build batches through downstream operators
-  // (`Filter`, `Projection`, chained `HashJoinProbeOp`s) into `target_sink`,
-  // accumulating telemetry lock-free and flushing once on exit.
+  // emitted post-EOF batches through downstream operators into `target_sink`
+  // while accumulating telemetry lock-free and flushing once on exit.
   auto run_coordinator_drain = [&](PhysicalSink* target_sink) -> Status {
     LocalTelemetry drain_tel;
     if (telemetry_ != nullptr) {
@@ -867,69 +819,57 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     return Status::Ok();
   };
 
-  if (seq_scan != nullptr) {
-    auto gs_res = seq_scan->CreateGlobalState(num_workers);
-    if (!gs_res.ok()) {
-      return gs_res.status();
-    }
-    seq_global = std::move(gs_res.value());
+  // Step 2: Coordinator-side short-circuit fast path (e.g., AlwaysFalse
+  // Runtime Filter or empty materialized collection). Skip worker dispatch,
+  // drain any downstream `LEFT`/`FULL` join directly into `sink_`, and
+  // finalize once.
+  if (global_state->IsShortCircuited()) {
+    global_state->Close();
+    source_->Close();
 
-    // Instant Runtime Filter empty/all-NULL short-circuit: skip spawning worker
-    // pipelines. When any downstream `LEFT`/`FULL` `HashJoinProbeOp` needs
-    // post-EOF draining (e.g., parallel `LEFT JOIN` whose all-NULL build keys
-    // pushed an `AlwaysFalse` Runtime Filter), drain unmatched build rows on
-    // the coordinator into `sink_` before closing operators and calling
-    // `Finalize()`.
-    if (seq_global->short_circuited) {
-      seq_global->Close();
-      source_->Close();
-      if (any_needs_drain) {
-        if (Status drain_st = run_coordinator_drain(sink_.get());
-            !drain_st.ok()) {
-          for (auto& op : operators_) {
-            if (op != nullptr) {
-              op->Close();
-            }
-          }
-          return drain_st;
-        }
+    if (total_parallel_drain_ops > 0) {
+      if (Status drain_st = run_coordinator_drain(sink_.get());
+          !drain_st.ok()) {
+        close_coordinator_ops();
+        return drain_st;
       }
-      for (auto& op : operators_) {
-        if (op != nullptr) {
-          op->Close();
-        }
-      }
-      if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
-        const auto t0 = std::chrono::steady_clock::now();
-        Status fin_st = sink_->Finalize();
-        const auto t1 = std::chrono::steady_clock::now();
-        const double ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+    }
+
+    close_coordinator_ops();
+
+    if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
+      const auto t0 = std::chrono::steady_clock::now();
+      Status fin_st = sink_->Finalize();
+      const auto t1 = std::chrono::steady_clock::now();
+      const double ms =
+          std::chrono::duration<double, std::milli>(t1 - t0).count();
+      telemetry_->AddStats(sink_plan_node_, /*rows=*/0, ms);
+      if (!fin_st.ok()) {
         return fin_st;
       }
-      return sink_->Finalize();
+      return true;
     }
 
-    if (seq_global->use_range_morsels && !seq_global->key_ranges.empty()) {
-      effective_workers = std::min<uint32_t>(
-          effective_workers,
-          static_cast<uint32_t>(seq_global->key_ranges.size()));
+    if (Status fin_st = sink_->Finalize(); !fin_st.ok()) {
+      return fin_st;
     }
-  } else if (cte_scan != nullptr) {
-    auto gs_res = cte_scan->CreateGlobalState();
-    if (!gs_res.ok()) {
-      return gs_res.status();
-    }
-    cte_global = std::move(gs_res.value());
-  } else {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Pipeline::ExecuteParallel: unsupported parallel source");
+    return true;
   }
 
-  effective_workers = std::max<uint32_t>(1, effective_workers);
+  // Step 3: Guardrails G1/G2 effective-worker admission. If the source proves
+  // that parallelization cannot benefit this stage (e.g., single PK lookup,
+  // small `IN` list, single spilled partition, or 1 giant Window partition),
+  // close `global_state` and return `false` so `Pipeline::Execute()` falls
+  // straight into the zero-allocation sequential loop.
+  const uint32_t effective_workers = std::min<uint32_t>(
+      num_workers, global_state->EffectiveWorkers(num_workers));
+  if (effective_workers <= 1) {
+    global_state->Close();
+    return false;
+  }
 
+  // Step 4: Instantiate worker-local sources, cloned operator chains, and
+  // worker-local sinks.
   struct WorkerStage {
     std::unique_ptr<PhysicalSource> source;
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
@@ -939,14 +879,16 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   std::vector<std::unique_ptr<PhysicalSink>> worker_sinks(effective_workers);
 
   for (uint32_t wid = 0; wid < effective_workers; ++wid) {
-    if (seq_scan != nullptr) {
-      worker_stages[wid].source = seq_scan->CreateWorkerSource(seq_global);
-    } else {
-      worker_stages[wid].source = cte_scan->CreateWorkerSource(cte_global);
+    worker_stages[wid].source = source_->CreateWorkerSource(global_state, wid);
+    if (worker_stages[wid].source == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Pipeline::ExecuteParallel: failed to create worker source");
     }
+
     worker_stages[wid].ops.reserve(operators_.size());
     for (const auto& op : operators_) {
-      auto cloned = CloneOperatorForWorker(op.get());
+      auto cloned = op->CloneForWorker();
       if (cloned == nullptr) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -954,7 +896,8 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
       }
       worker_stages[wid].ops.push_back(std::move(cloned));
     }
-    worker_sinks[wid] = CreateWorkerSinkFor(sink_.get());
+
+    worker_sinks[wid] = sink_->CreateWorkerSink();
     if (worker_sinks[wid] == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -962,6 +905,9 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     }
   }
 
+  // Step 5: Dispatch `effective_workers` parallel workers, including per-worker
+  // local `Drain()` for operators declaring `NeedsWorkerLocalDrain()` (such as
+  // partition-sharded `PhysicalWindowOperator`).
   const bool track_telemetry = (telemetry_ != nullptr);
   const ExecContext* ctx = exec_ctx_;
 
@@ -1116,6 +1062,8 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
       return Status::Ok();
     };
 
+    size_t worker_drain_start = 0;
+
     while (true) {
       if (ctx != nullptr) {
         if (Status st = ctx->CheckCancelled(); !st.ok()) {
@@ -1160,8 +1108,85 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
         return st;
       }
 
-      if (finished_cutoff > 0 || source_finished) {
+      if (finished_cutoff > 0) {
+        worker_drain_start = std::max(worker_drain_start, finished_cutoff);
         break;
+      }
+
+      if (source_finished) {
+        break;
+      }
+    }
+
+    // Worker-local post-EOF drain pass: strictly drains operators declaring
+    // `NeedsWorkerLocalDrain()` (e.g. `PhysicalWindowOperator` flushing its
+    // final open partition) without prematurely draining coordinator-owned
+    // `NeedsParallelDrain()` operators (such as `HashJoinProbeOp`).
+    if (any_worker_local_drain && worker_drain_start < stage.ops.size()) {
+      for (size_t op_idx = worker_drain_start; op_idx < stage.ops.size();
+           ++op_idx) {
+        if (!stage.ops[op_idx]->NeedsWorkerLocalDrain()) {
+          continue;
+        }
+
+        while (true) {
+          if (ctx != nullptr) {
+            if (Status st = ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          for (size_t j = op_chunks.size(); j-- > op_idx;) {
+            op_chunks[j].Reset();
+          }
+
+          DataChunk& out_chunk = op_chunks[op_idx];
+          Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+          if (track_telemetry && op_idx < op_plan_nodes_.size() &&
+              op_plan_nodes_[op_idx] != nullptr) {
+            const auto t0 = std::chrono::steady_clock::now();
+            drain_res = stage.ops[op_idx]->Drain(&out_chunk);
+            const auto t1 = std::chrono::steady_clock::now();
+            local_op_ms[op_idx] +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (drain_res.ok()) {
+              local_op_rows[op_idx] += static_cast<uint64_t>(out_chunk.size());
+            }
+          } else {
+            drain_res = stage.ops[op_idx]->Drain(&out_chunk);
+          }
+
+          if (!drain_res.ok()) {
+            return drain_res.status();
+          }
+
+          const OperatorResult status_tag = drain_res.value();
+          size_t downstream_cutoff = 0;
+          if (out_chunk.size() > 0) {
+            if (Status st =
+                    push_ops(push_ops, op_idx + 1, out_chunk,
+                             &downstream_cutoff);
+                !st.ok()) {
+              return st;
+            }
+          }
+
+          if (downstream_cutoff > 0) {
+            worker_drain_start =
+                std::max(worker_drain_start, downstream_cutoff);
+            if (worker_drain_start > op_idx) {
+              break;
+            }
+          }
+
+          if (status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+            break;
+          }
+        }
+
+        if (worker_drain_start > op_idx + 1) {
+          op_idx = worker_drain_start - 1;
+        }
       }
     }
 
@@ -1173,25 +1198,12 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
 
   // Release shared scan iterators/readers and worker stages strictly after all
   // workers have unwound. Keep coordinator `operators_` open until after any
-  // post-parallel `build_outer` `Drain()` pass completes.
-  if (seq_global != nullptr) {
-    seq_global->Close();
-  }
-  if (cte_global != nullptr) {
-    cte_global->Close();
-  }
+  // post-parallel `Drain()` pass completes.
+  global_state->Close();
   worker_stages.clear();
   if (source_ != nullptr) {
     source_->Close();
   }
-
-  auto close_coordinator_ops = [&]() noexcept {
-    for (auto& op : operators_) {
-      if (op != nullptr) {
-        op->Close();
-      }
-    }
-  };
 
   if (!par_st.ok()) {
     close_coordinator_ops();
@@ -1209,13 +1221,300 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     }
   }
 
-  // Coordinator post-parallel `Drain()` pass for in-memory `LEFT`/`FULL`
-  // `HashJoinProbeOp`s: all worker atomic `build_matched` stores are strictly
-  // happens-before this point via `RunParallel()`'s mutex/CV join barrier.
-  // Drained unmatched build rows flow into one fresh worker-local sink that is
-  // merged uniformly alongside all worker sinks by `CombineWorkerSinksInto`.
-  if (any_needs_drain) {
-    std::unique_ptr<PhysicalSink> drain_sink = CreateWorkerSinkFor(sink_.get());
+  uint32_t max_workers_used = effective_workers;
+
+  // Step 6: Post-parallel Drain (mutually exclusive 6a vs 6b guaranteed by
+  // `CanParallelizePipeline()`'s mixed-drain check).
+  if (concurrent_drain_ops == 1 && total_parallel_drain_ops == 1) {
+    // Case 6a: Concurrent parallel drain (e.g. spilled Grace-Hash join pairs).
+    auto dw_res =
+        operators_[concurrent_drain_op_idx]->PrepareParallelDrain(num_workers);
+    if (!dw_res.ok()) {
+      close_coordinator_ops();
+      worker_sinks.clear();
+      return dw_res.status();
+    }
+
+    const uint32_t drain_workers =
+        std::min<uint32_t>(num_workers, dw_res.value());
+    if (drain_workers > 0) {
+      max_workers_used = std::max(max_workers_used, drain_workers);
+
+      // Grow `worker_sinks` if concurrent drain uses more workers than Step 5.
+      while (worker_sinks.size() < drain_workers) {
+        auto extra_sink = sink_->CreateWorkerSink();
+        if (extra_sink == nullptr) {
+          close_coordinator_ops();
+          worker_sinks.clear();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Pipeline::ExecuteParallel: failed to create drain worker sink");
+        }
+        worker_sinks.push_back(std::move(extra_sink));
+      }
+
+      const size_t downstream_count =
+          operators_.size() - (concurrent_drain_op_idx + 1);
+      struct DrainWorkerStage {
+        std::unique_ptr<PhysicalOperator> drain_op;
+        std::vector<std::unique_ptr<PhysicalOperator>> downstream_ops;
+      };
+
+      std::vector<DrainWorkerStage> drain_stages(drain_workers);
+      for (uint32_t wid = 0; wid < drain_workers; ++wid) {
+        drain_stages[wid].drain_op =
+            operators_[concurrent_drain_op_idx]->CreateParallelDrainWorker(
+                drain_workers);
+        if (drain_stages[wid].drain_op == nullptr) {
+          close_coordinator_ops();
+          worker_sinks.clear();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "Pipeline::ExecuteParallel: failed to create parallel drain "
+              "worker");
+        }
+
+        drain_stages[wid].downstream_ops.reserve(downstream_count);
+        for (size_t j = concurrent_drain_op_idx + 1; j < operators_.size();
+             ++j) {
+          auto cloned = operators_[j]->CloneForWorker();
+          if (cloned == nullptr) {
+            close_coordinator_ops();
+            worker_sinks.clear();
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "Pipeline::ExecuteParallel: failed to clone downstream drain "
+                "operator");
+          }
+          drain_stages[wid].downstream_ops.push_back(std::move(cloned));
+        }
+      }
+
+      auto drain_worker_fn = [&](uint32_t wid) -> Status {
+        DrainWorkerStage& stg = drain_stages[wid];
+        PhysicalSink* local_sink = worker_sinks[wid].get();
+
+        uint64_t local_drain_rows = 0;
+        double local_drain_ms = 0.0;
+        std::vector<uint64_t> local_down_rows(stg.downstream_ops.size(), 0);
+        std::vector<double> local_down_ms(stg.downstream_ops.size(), 0.0);
+        double local_sink_ms = 0.0;
+
+        struct DrainWorkerCleanupGuard {
+          DrainWorkerStage* stage;
+          bool record_tel;
+          detail::PipelineTelemetryTable* tel;
+          size_t drain_idx;
+          const std::vector<const PhysicalPlanNode*>* op_nodes;
+          const PhysicalPlanNode* sink_node;
+          uint64_t* drain_rows;
+          double* drain_ms;
+          std::vector<uint64_t>* down_rows;
+          std::vector<double>* down_ms;
+          double* sink_ms;
+
+          ~DrainWorkerCleanupGuard() noexcept {
+            for (auto& op : stage->downstream_ops) {
+              if (op != nullptr) {
+                op->Close();
+              }
+            }
+            if (stage->drain_op != nullptr) {
+              stage->drain_op->Close();
+            }
+            if (record_tel && tel != nullptr) {
+              std::vector<detail::PipelineTelemetryTable::StatDelta> deltas;
+              deltas.reserve(2 + down_rows->size());
+              const PhysicalPlanNode* drain_node =
+                  (drain_idx < op_nodes->size()) ? (*op_nodes)[drain_idx]
+                                                 : nullptr;
+              if (drain_node != nullptr &&
+                  (*drain_rows > 0 || *drain_ms > 0.0)) {
+                deltas.push_back({drain_node, *drain_rows, *drain_ms});
+              }
+              for (size_t i = 0; i < down_rows->size(); ++i) {
+                const size_t global_idx = drain_idx + 1 + i;
+                const PhysicalPlanNode* on =
+                    (global_idx < op_nodes->size()) ? (*op_nodes)[global_idx]
+                                                    : nullptr;
+                if (on != nullptr &&
+                    ((*down_rows)[i] > 0 || (*down_ms)[i] > 0.0)) {
+                  deltas.push_back({on, (*down_rows)[i], (*down_ms)[i]});
+                }
+              }
+              if (sink_node != nullptr && *sink_ms > 0.0) {
+                deltas.push_back({sink_node, /*rows=*/0, *sink_ms});
+              }
+              if (!deltas.empty()) {
+                tel->AddStatsBatch(deltas);
+              }
+            }
+          }
+        } cleanup_guard{&stg,           track_telemetry, telemetry_,
+                        concurrent_drain_op_idx, &op_plan_nodes_,
+                        sink_plan_node_, &local_drain_rows, &local_drain_ms,
+                        &local_down_rows, &local_down_ms, &local_sink_ms};
+
+        DataChunk drain_chunk;
+        drain_chunk.Initialize(stg.drain_op->OutputTypes(),
+                               kStandardVectorSize);
+
+        std::vector<DataChunk> down_chunks(stg.downstream_ops.size());
+        for (size_t i = 0; i < stg.downstream_ops.size(); ++i) {
+          down_chunks[i].Initialize(stg.downstream_ops[i]->OutputTypes(),
+                                    kStandardVectorSize);
+        }
+
+        auto push_down = [&](auto&& self, size_t d_idx, const DataChunk& input,
+                             size_t* finished_cutoff) -> Status {
+          if (d_idx == stg.downstream_ops.size()) {
+            if (input.size() == 0) {
+              return Status::Ok();
+            }
+            Result<SinkResult> sink_res = SinkResult::NEED_MORE_INPUT;
+            if (track_telemetry && sink_plan_node_ != nullptr) {
+              const auto t0 = std::chrono::steady_clock::now();
+              sink_res = local_sink->Consume(input);
+              const auto t1 = std::chrono::steady_clock::now();
+              local_sink_ms +=
+                  std::chrono::duration<double, std::milli>(t1 - t0).count();
+            } else {
+              sink_res = local_sink->Consume(input);
+            }
+            if (!sink_res.ok()) {
+              return sink_res.status();
+            }
+            if (sink_res.value() == SinkResult::FINISHED) {
+              *finished_cutoff =
+                  std::max(*finished_cutoff, stg.downstream_ops.size() + 1);
+            }
+            return Status::Ok();
+          }
+
+          while (true) {
+            if (ctx != nullptr) {
+              if (Status st = ctx->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
+
+            for (size_t j = down_chunks.size(); j-- > d_idx;) {
+              down_chunks[j].Reset();
+            }
+
+            DataChunk& out_chunk = down_chunks[d_idx];
+            const size_t global_idx = concurrent_drain_op_idx + 1 + d_idx;
+            Result<OperatorResult> op_res = OperatorResult::NEED_MORE_INPUT;
+            if (track_telemetry && global_idx < op_plan_nodes_.size() &&
+                op_plan_nodes_[global_idx] != nullptr) {
+              const auto t0 = std::chrono::steady_clock::now();
+              op_res = stg.downstream_ops[d_idx]->Execute(input, &out_chunk);
+              const auto t1 = std::chrono::steady_clock::now();
+              local_down_ms[d_idx] +=
+                  std::chrono::duration<double, std::milli>(t1 - t0).count();
+              if (op_res.ok()) {
+                local_down_rows[d_idx] +=
+                    static_cast<uint64_t>(out_chunk.size());
+              }
+            } else {
+              op_res = stg.downstream_ops[d_idx]->Execute(input, &out_chunk);
+            }
+
+            if (!op_res.ok()) {
+              return op_res.status();
+            }
+
+            const OperatorResult status_tag = op_res.value();
+            if (status_tag == OperatorResult::FINISHED) {
+              *finished_cutoff = std::max(*finished_cutoff, d_idx + 1);
+            }
+
+            size_t sub_cutoff = 0;
+            if (out_chunk.size() > 0) {
+              if (Status st = self(self, d_idx + 1, out_chunk, &sub_cutoff);
+                  !st.ok()) {
+                return st;
+              }
+            }
+
+            if (sub_cutoff > 0) {
+              *finished_cutoff = std::max(*finished_cutoff, sub_cutoff);
+            }
+
+            if (status_tag != OperatorResult::HAVE_MORE_OUTPUT ||
+                sub_cutoff > 0) {
+              break;
+            }
+          }
+
+          return Status::Ok();
+        };
+
+        while (true) {
+          if (ctx != nullptr) {
+            if (Status st = ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          for (size_t j = down_chunks.size(); j-- > 0;) {
+            down_chunks[j].Reset();
+          }
+          drain_chunk.Reset();
+
+          Result<OperatorResult> drain_res = OperatorResult::FINISHED;
+          if (track_telemetry &&
+              concurrent_drain_op_idx < op_plan_nodes_.size() &&
+              op_plan_nodes_[concurrent_drain_op_idx] != nullptr) {
+            const auto t0 = std::chrono::steady_clock::now();
+            drain_res = stg.drain_op->Drain(&drain_chunk);
+            const auto t1 = std::chrono::steady_clock::now();
+            local_drain_ms +=
+                std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (drain_res.ok()) {
+              local_drain_rows += static_cast<uint64_t>(drain_chunk.size());
+            }
+          } else {
+            drain_res = stg.drain_op->Drain(&drain_chunk);
+          }
+
+          if (!drain_res.ok()) {
+            return drain_res.status();
+          }
+
+          const OperatorResult status_tag = drain_res.value();
+          size_t finished_cutoff = 0;
+          if (drain_chunk.size() > 0) {
+            if (Status st =
+                    push_down(push_down, 0, drain_chunk, &finished_cutoff);
+                !st.ok()) {
+              return st;
+            }
+          }
+
+          if (finished_cutoff > 0 ||
+              status_tag != OperatorResult::HAVE_MORE_OUTPUT) {
+            break;
+          }
+        }
+
+        return Status::Ok();
+      };
+
+      Status drain_par_st = exec_ctx_->parallel_executor->RunParallel(
+          drain_workers, exec_ctx_, drain_worker_fn);
+      drain_stages.clear();
+      if (!drain_par_st.ok()) {
+        close_coordinator_ops();
+        worker_sinks.clear();
+        return drain_par_st;
+      }
+    }
+  } else if (total_parallel_drain_ops > 0) {
+    // Case 6b: Coordinator post-parallel `Drain()` pass (e.g. in-memory
+    // `LEFT`/`FULL` `HashJoinProbeOp`). Drained unmatched rows flow into one
+    // fresh worker-local sink merged strictly BEFORE `sink_->Finalize()`.
+    std::unique_ptr<PhysicalSink> drain_sink = sink_->CreateWorkerSink();
     if (drain_sink == nullptr) {
       close_coordinator_ops();
       worker_sinks.clear();
@@ -1235,26 +1534,29 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
   }
 
   // Release coordinator operators (and their shared `HashJoinState` memory)
-  // eagerly BEFORE `CombineWorkerSinksInto()` / `Finalize()`.
+  // eagerly BEFORE `CombineWorkerSinks()` / `Finalize()`.
   close_coordinator_ops();
 
   // Record parallelism telemetry on all participating plan nodes (recording
-  // workers on BOTH the underlying `SeqScan` node and fused `PhysicalFilter`
-  // node when filter fusion is active so `EXPLAIN ANALYZE` matches unfused
-  // execution verbatim).
+  // workers on BOTH `ParallelPrimaryPlanNode()` and
+  // `ParallelExtraExprPlanNode()` when filter fusion is active so
+  // `EXPLAIN ANALYZE` matches unfused execution verbatim).
   if (telemetry_ != nullptr) {
-    if (seq_scan != nullptr && seq_scan->has_pushed_filter()) {
-      telemetry_->RecordWorkersUsed(seq_scan->scan_plan_node(),
-                                    effective_workers);
-      telemetry_->RecordWorkersUsed(seq_scan->pushed_filter_plan_node(),
-                                    effective_workers);
+    const PhysicalPlanNode* primary_src_node =
+        source_->ParallelPrimaryPlanNode();
+    const PhysicalPlanNode* extra_src_node =
+        source_->ParallelExtraExprPlanNode();
+    if (primary_src_node != nullptr) {
+      telemetry_->RecordWorkersUsed(primary_src_node, max_workers_used);
+      telemetry_->RecordWorkersUsed(extra_src_node, max_workers_used);
     } else {
-      telemetry_->RecordWorkersUsed(source_plan_node_, effective_workers);
+      telemetry_->RecordWorkersUsed(source_plan_node_, max_workers_used);
+      telemetry_->RecordWorkersUsed(extra_src_node, max_workers_used);
     }
     for (const PhysicalPlanNode* op_node : op_plan_nodes_) {
-      telemetry_->RecordWorkersUsed(op_node, effective_workers);
+      telemetry_->RecordWorkersUsed(op_node, max_workers_used);
     }
-    telemetry_->RecordWorkersUsed(sink_plan_node_, effective_workers);
+    telemetry_->RecordWorkersUsed(sink_plan_node_, max_workers_used);
   }
 
   if (exec_ctx_ != nullptr) {
@@ -1264,11 +1566,11 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     }
   }
 
-  // Merge all worker-local sinks into the global coordinator sink, release
-  // worker memory eagerly, then finalize the global sink once.
+  // Step 7: Merge all worker-local sinks into the global coordinator sink,
+  // release worker memory eagerly, then finalize the global sink once.
   if (telemetry_ != nullptr && sink_plan_node_ != nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
-    Status comb_st = CombineWorkerSinksInto(sink_.get(), &worker_sinks);
+    Status comb_st = sink_->CombineWorkerSinks(&worker_sinks);
     worker_sinks.clear();
     if (!comb_st.ok()) {
       const auto t1 = std::chrono::steady_clock::now();
@@ -1287,10 +1589,13 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     telemetry_->AddStats(
         sink_plan_node_, /*rows=*/0,
         std::chrono::duration<double, std::milli>(t1 - t0).count());
-    return fin_st;
+    if (!fin_st.ok()) {
+      return fin_st;
+    }
+    return true;
   }
 
-  if (Status comb_st = CombineWorkerSinksInto(sink_.get(), &worker_sinks);
+  if (Status comb_st = sink_->CombineWorkerSinks(&worker_sinks);
       !comb_st.ok()) {
     worker_sinks.clear();
     return comb_st;
@@ -1303,7 +1608,10 @@ Status Pipeline::ExecuteParallel(uint32_t num_workers) {
     }
   }
 
-  return sink_->Finalize();
+  if (Status fin_st = sink_->Finalize(); !fin_st.ok()) {
+    return fin_st;
+  }
+  return true;
 }
 
 std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept {
@@ -1415,43 +1723,51 @@ Status Pipeline::Execute() {
   }
 
   // Morsel-driven parallel execution fast path when enabled by session GUC and
-  // all stages satisfy the strict allow-list + expression safety checks
-  // (bypassed when AQE-1 already skipped the source with 0 rows).
+  // all stages satisfy the native virtual parallel contracts + expression
+  // safety checks (bypassed when AQE-1 already skipped the source with 0 rows).
   if (!short_circuit_drain.has_value() && CanParallelizePipeline()) {
     uint32_t num_workers = std::min<uint32_t>(
         exec_ctx_->max_parallel_workers,
         exec_ctx_->parallel_executor->max_concurrency());
 
-    // Stage-boundary AQE-4: dynamically size DOP for materialized `CteScan`
-    // stages from exact finalized `CteMaterializeState::total_rows`, avoiding
-    // thread-spawn overhead on small stages while scaling up large stages.
+    // Unified Stage-Boundary AQE-4 + OLTP Protection Guardrails (G1 & G2):
+    // dynamically size DOP for any materialized source reporting exact
+    // finalized row count (`CteScanSource`, in-memory `HashAggSource`,
+    // `DistinctSource`, `SortSource`, `UnionSource`) BEFORE creating
+    // `GlobalSourceState`, keeping small stages strictly zero-allocation
+    // sequential while scaling up large stages.
     if (exec_ctx_->enable_aqe) {
-      if (const auto* cte_scan =
-              dynamic_cast<const CteScanSource*>(source_.get())) {
-        if (auto actual_rows_opt = cte_scan->ActualMaterializedRows();
-            actual_rows_opt.has_value()) {
-          const uint64_t threshold = static_cast<uint64_t>(
-              std::max(1.0, exec_ctx_->min_parallel_rows));
-          uint32_t adaptive_workers = 1;
-          if (*actual_rows_opt >= threshold) {
-            const uint64_t desired =
-                std::max<uint64_t>(2, *actual_rows_opt / threshold);
-            adaptive_workers =
-                static_cast<uint32_t>(std::min<uint64_t>(num_workers, desired));
-          }
-          if (adaptive_workers != num_workers && telemetry_ != nullptr &&
-              source_plan_node_ != nullptr) {
-            telemetry_->RecordAqeAction(
-                source_plan_node_,
-                static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
-          }
-          num_workers = adaptive_workers;
+      if (auto actual_rows_opt = source_->ActualMaterializedRows();
+          actual_rows_opt.has_value()) {
+        const uint64_t threshold = static_cast<uint64_t>(
+            std::max(1.0, exec_ctx_->min_parallel_rows));
+        uint32_t adaptive_workers = 1;
+        if (*actual_rows_opt >= threshold) {
+          const uint64_t desired =
+              std::max<uint64_t>(2, *actual_rows_opt / threshold);
+          adaptive_workers =
+              static_cast<uint32_t>(std::min<uint64_t>(num_workers, desired));
         }
+        if (adaptive_workers != num_workers && telemetry_ != nullptr &&
+            source_plan_node_ != nullptr) {
+          telemetry_->RecordAqeAction(
+              source_plan_node_,
+              static_cast<uint8_t>(AqeActionFlags::DOP_ADJUSTED));
+        }
+        num_workers = adaptive_workers;
       }
     }
 
     if (num_workers > 1) {
-      return ExecuteParallel(num_workers);
+      auto par_res = ExecuteParallel(num_workers);
+      if (!par_res.ok()) {
+        return par_res.status();
+      }
+      if (par_res.value()) {
+        return Status::Ok();
+      }
+      // `EffectiveWorkers(num_workers) <= 1`: fall straight through into the
+      // zero-allocation sequential execution loop below.
     }
   }
 

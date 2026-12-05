@@ -223,7 +223,11 @@ class Pipeline {
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
   [[nodiscard]] std::optional<size_t>
   FindEmptyBuildShortCircuitDrainStart() noexcept;
-  [[nodiscard]] Status ExecuteParallel(uint32_t num_workers);
+  // Attempts parallel execution with up to `num_workers` workers. Returns
+  // `true` when the pipeline ran (or short-circuited) via the parallel path,
+  // or `false` when `GlobalSourceState::EffectiveWorkers <= 1` triggered a
+  // zero-allocation fallback to the sequential path (Guardrails G1/G2).
+  [[nodiscard]] Result<bool> ExecuteParallel(uint32_t num_workers);
 
   // Declared BEFORE `source_`, `operators_`, `sink_` so operators see a valid
   // `ExecContext` throughout construction and destruction.

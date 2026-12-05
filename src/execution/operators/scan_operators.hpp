@@ -92,6 +92,24 @@ class PhysicalSeqScan final : public PhysicalSource {
     return filter_plan_node_;
   }
 
+  // Native parallel source contract (Phase 5.4a).
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !preserve_order_;
+  }
+  [[nodiscard]] const PhysicalPlanNode* ParallelPrimaryPlanNode()
+      const noexcept override {
+    return (pushed_filter_ != nullptr) ? plan_node_ : nullptr;
+  }
+  [[nodiscard]] const PhysicalPlanNode* ParallelExtraExprPlanNode()
+      const noexcept override {
+    return filter_plan_node_;
+  }
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
+
   // Initializes shared parallel morsel state on the coordinator thread
   // (checking Runtime Filter empty & disjoint PK-prefix short-circuits,
   // registering SSI read range ONCE via `RecordSsiReadRange`, selecting Mode A
@@ -167,14 +185,28 @@ class PhysicalSeqScan final : public PhysicalSource {
 //   - Mode B (`use_range_morsels == false`): MemTable / single-SST fallback
 //     where one `TxnIterator` under `iter_mu` hands out value-only raw batches
 //     (`<= 1024` rows) decoded and Runtime-Filtered in parallel across workers.
-struct SeqScanGlobalState {
+struct SeqScanGlobalState final : public GlobalSourceState {
   struct KeyRange {
     std::string start_key;
     std::string end_key;
   };
 
-  ~SeqScanGlobalState() noexcept;
-  void Close() noexcept;
+  ~SeqScanGlobalState() noexcept override;
+  void Close() noexcept override;
+
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return short_circuited;
+  }
+
+  [[nodiscard]] uint32_t EffectiveWorkers(
+      uint32_t requested) const noexcept override {
+    if (use_range_morsels && !key_ranges.empty()) {
+      const uint32_t capped = std::min<uint32_t>(
+          requested, static_cast<uint32_t>(key_ranges.size()));
+      return std::max<uint32_t>(1, capped);
+    }
+    return std::max<uint32_t>(1, requested);
+  }
 
   std::shared_ptr<const TableCatalogEntry> table;
   std::vector<uint32_t> projected_col_indices;
@@ -511,7 +543,9 @@ class PhysicalFilter final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
 
-  [[nodiscard]] std::unique_ptr<PhysicalFilter> CloneForWorker() const {
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const override {
     return std::make_unique<PhysicalFilter>(
         predicate_ ? predicate_->Clone() : nullptr, output_types_, exec_ctx_);
   }
@@ -544,7 +578,9 @@ class PhysicalProjection final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
 
-  [[nodiscard]] std::unique_ptr<PhysicalProjection> CloneForWorker() const {
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const override {
     std::vector<std::unique_ptr<BoundExpr>> cloned;
     cloned.reserve(expressions_.size());
     for (const auto& e : expressions_) {

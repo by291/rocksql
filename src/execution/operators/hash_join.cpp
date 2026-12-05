@@ -2514,7 +2514,7 @@ Status HashJoinBuildSink::Finalize() {
   return Status::Ok();
 }
 
-std::unique_ptr<HashJoinBuildSink> HashJoinBuildSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> HashJoinBuildSink::CreateWorkerSink() const {
   auto local = std::make_shared<HashJoinState>(exec_ctx_, /*tel=*/nullptr,
                                                /*node=*/nullptr);
   local->join_type = state_->join_type;
@@ -2988,7 +2988,7 @@ HashJoinProbeOp::HashJoinProbeOp(
   }
 }
 
-std::unique_ptr<HashJoinProbeOp> HashJoinProbeOp::CloneForWorker() const {
+std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CloneForWorker() const {
   std::vector<std::unique_ptr<BoundExpr>> cloned_keys;
   cloned_keys.reserve(probe_keys_.size());
   for (const auto& k : probe_keys_) {

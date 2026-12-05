@@ -109,9 +109,13 @@ class CteMaterializeSink final : public PhysicalSink {
   std::string serialize_buf_;
 };
 
-struct CteScanGlobalState {
-  ~CteScanGlobalState() noexcept;
-  void Close() noexcept;
+struct CteScanGlobalState final : public GlobalSourceState {
+  ~CteScanGlobalState() noexcept override;
+  void Close() noexcept override;
+
+  [[nodiscard]] bool IsShortCircuited() const noexcept override {
+    return state == nullptr || state->total_rows == 0;
+  }
 
   std::shared_ptr<CteMaterializeState> state;
   std::vector<LogicalType> output_types;
@@ -138,13 +142,22 @@ class CteScanSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
   void Close() noexcept override;
 
+  // Native parallel source contract (Phase 5.4a).
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  // Looks up exact materialized row count directly via `exec_ctx_->cte_registry`
+  // so `Pipeline::Execute()` can inspect it before the first `GetData()` call.
+  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
+      const noexcept override;
+  [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
+  CreateGlobalSourceState(const ParallelSourceRequest& req) override;
+  [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
+      std::shared_ptr<GlobalSourceState> global_state,
+      uint32_t worker_id) const override;
+
   [[nodiscard]] Result<std::shared_ptr<CteScanGlobalState>> CreateGlobalState()
       const;
   [[nodiscard]] std::unique_ptr<PhysicalSource> CreateWorkerSource(
       std::shared_ptr<CteScanGlobalState> global_state) const;
-  // Looks up exact materialized row count directly via `exec_ctx_->cte_registry`
-  // so `Pipeline::Execute()` can inspect it before the first `GetData()` call.
-  [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows() const noexcept;
 
  private:
   uint64_t cte_id_ = 0;

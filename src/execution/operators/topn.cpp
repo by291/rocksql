@@ -565,7 +565,7 @@ Status TopNSink::Finalize() {
   return Status::Ok();
 }
 
-std::unique_ptr<TopNSink> TopNSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> TopNSink::CreateWorkerSink() const {
   auto local_state = std::make_shared<TopNState>(
       state_->limit_opt,
       (state_->offset_val > 0) ? std::optional<int64_t>(state_->offset_val)

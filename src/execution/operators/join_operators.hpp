@@ -319,9 +319,10 @@ class HashJoinBuildSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] std::unique_ptr<HashJoinBuildSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
   [[nodiscard]] const std::shared_ptr<HashJoinState>& state() const noexcept {
     return state_;
@@ -374,7 +375,11 @@ class HashJoinProbeOp final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
-  [[nodiscard]] std::unique_ptr<HashJoinProbeOp> CloneForWorker() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !IsSpilled();
+  }
+  [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
+      const override;
 
   [[nodiscard]] bool IsSpilled() const noexcept {
     return state_ != nullptr && state_->spilled;
@@ -383,7 +388,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
   // Returns true iff this in-memory `build_outer` (`LEFT`/`FULL`) probe
   // requires a coordinator-side post-parallel `Drain()` pass after all worker
   // probe threads join.
-  [[nodiscard]] bool NeedsParallelDrain() const noexcept {
+  [[nodiscard]] bool NeedsParallelDrain() const noexcept override {
     return state_ != nullptr && state_->build_outer && !state_->spilled;
   }
 

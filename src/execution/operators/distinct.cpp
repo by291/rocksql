@@ -285,7 +285,7 @@ Status DistinctSink::Finalize() {
   return Status::Ok();
 }
 
-std::unique_ptr<DistinctSink> DistinctSink::CreateWorkerSink() const {
+std::unique_ptr<PhysicalSink> DistinctSink::CreateWorkerSink() const {
   auto local_state = std::make_shared<DistinctState>(exec_ctx_, /*tel=*/nullptr,
                                                      /*node=*/nullptr);
   return std::make_unique<DistinctSink>(std::move(local_state), schema_types_,

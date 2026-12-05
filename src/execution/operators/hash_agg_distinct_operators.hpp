@@ -103,9 +103,10 @@ class DistinctSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] std::unique_ptr<DistinctSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
   [[nodiscard]] Status TransitionToSpill(std::string* jsonb_scratch,
@@ -388,9 +389,12 @@ class HashAggSink final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] bool HasDistinctAgg() const noexcept;
-  [[nodiscard]] std::unique_ptr<HashAggSink> CreateWorkerSink() const;
+  [[nodiscard]] bool SupportsParallel() const noexcept override {
+    return !HasDistinctAgg();
+  }
+  [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
   [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks);
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
   std::shared_ptr<HashAggState> state_;
