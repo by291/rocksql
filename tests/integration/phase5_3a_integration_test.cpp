@@ -1,0 +1,440 @@
+// =============================================================================
+// tests/integration/phase5_3a_integration_test.cpp — Phase 5.3a Integration
+// =============================================================================
+//
+// End-to-end embedded SQL integration tests for Phase 5.3a (Bottleneck E2-a:
+// 16B SwissTable SIMD Hash Table & Vectorized HashJoin Probe / Prefetching):
+//   1. Multi-batch (> 3000 rows) SQL queries across ALL 8 join types (`INNER`,
+//      `LEFT`, `RIGHT`, `FULL`, `SEMI`/`IN`, `ANTI`/`NOT IN` with NULLs,
+//      `MARK`/`EXISTS` + 3VL `IN` in `SELECT`, and `SINGLE` scalar subquery)
+//      over composite multi-column keys (`INT4`, `TEXT`, `NUMERIC`, `FLOAT8`
+//      `NaN`/`-0.0`), `IS NOT DISTINCT FROM` null-safe joins, wide
+//      `TEXT`/`JSONB`/`ARRAY` probe payload columns (verifying zero-copy
+//      `ReferenceAndSlice` CoW safety across downstream `Projection`/`Filter`/
+//      `Sort`/`HashAgg`), residual filters, and high duplicate fan-out
+//      (`HAVE_MORE_OUTPUT`).
+//   2. Grace-Hash spill under tight `work_mem = 64KB` (including recursive
+//      skew splitting and `LEFT`/`FULL` unmatched build draining), verifying
+//      bit-exact hash parity between in-memory and spilled runs.
+//   3. Parallel (`max_parallel_workers_per_gather = 4`) vs sequential (`0`)
+//      exact parity, streaming portals (`Parse`/`Bind`/`ExecutePortal` + early
+//      `ClosePortal`), and zero `MemoryManager` leaks (`CurrentBytes() == 0`).
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "execution/memory_manager.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
+
+namespace rocksql {
+namespace {
+
+class ScopedDbDir {
+ public:
+  explicit ScopedDbDir(std::string_view name) {
+    path_ = std::filesystem::temp_directory_path() / std::string(name);
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+
+  ~ScopedDbDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+
+  [[nodiscard]] std::string str() const { return path_.string(); }
+
+ private:
+  std::filesystem::path path_;
+};
+
+std::unique_ptr<Database> OpenDb(const std::string& dir,
+                                 uint32_t max_parallel_workers = 4) {
+  DbConfig cfg;
+  cfg.data_dir = dir;
+  cfg.max_parallel_workers_per_gather = max_parallel_workers;
+  auto res = Database::Open(cfg);
+  EXPECT_TRUE(res.ok()) << res.status().message();
+  return res.ok() ? std::move(res).value() : nullptr;
+}
+
+void ExecOk(Session& sess, std::string_view sql) {
+  auto res = sess.Execute(sql);
+  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
+                        << res.status().message();
+}
+
+QueryResult ExecQuery(Session& sess, std::string_view sql) {
+  auto res = sess.Execute(sql);
+  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
+                        << res.status().message();
+  if (!res.ok() || res.value().empty()) {
+    return QueryResult{};
+  }
+  return std::move(res.value().back());
+}
+
+std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
+                                    bool sort_rows = false) {
+  std::vector<std::string> out;
+  out.reserve(rows.size());
+  for (const auto& r : rows) {
+    std::string line;
+    for (size_t i = 0; i < r.size(); ++i) {
+      if (i > 0) {
+        line += "|";
+      }
+      line += r[i].IsNull() ? "NULL" : r[i].ToPgText();
+    }
+    out.push_back(std::move(line));
+  }
+  if (sort_rows) {
+    std::sort(out.begin(), out.end());
+  }
+  return out;
+}
+
+// =============================================================================
+// Test 1: Multi-Batch (> 3000 Rows) All 8 Join Types, Composite Keys,
+//         Null-Safe Joins, Wide Probe Columns & High Fan-Out
+// =============================================================================
+
+TEST(Phase53aIntegrationTest,
+     MultiBatchAllEightJoinTypesCompositeKeysWidePayloadAndFanOut) {
+  ScopedDbDir dir("rocksql_p53a_all_joins");
+  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  // Build table (`dim_b`, 1200 rows) and probe table (`fact_p`, 3200 rows)
+  // spanning multiple standard 1024-row chunks with NULL keys, composite
+  // (`INT4`, `TEXT`, `NUMERIC`, `FLOAT8`) keys, and wide `TEXT`/`JSONB`/`ARRAY`
+  // probe columns.
+  ExecOk(sess,
+         "CREATE TABLE dim_b ("
+         "  id INT PRIMARY KEY,"
+         "  k_int INT,"
+         "  k_txt TEXT,"
+         "  k_num NUMERIC(10, 2),"
+         "  k_flt DOUBLE PRECISION,"
+         "  b_val INT NOT NULL,"
+         "  b_tag TEXT"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO dim_b "
+         "SELECT g, "
+         "  CASE WHEN g % 40 = 0 THEN NULL ELSE g % 250 END, "
+         "  CASE WHEN g % 40 = 0 THEN NULL ELSE 'k_' || (g % 250)::TEXT END, "
+         "  CASE WHEN g % 40 = 0 THEN NULL ELSE ((g % 250)::NUMERIC(10, 2) / 2.00::NUMERIC(10, 2)) END, "
+         "  CASE WHEN g % 100 = 0 THEN 'NaN'::DOUBLE PRECISION "
+         "       WHEN g % 50 = 0 THEN (-0.0)::DOUBLE PRECISION "
+         "       ELSE (g % 250)::DOUBLE PRECISION END, "
+         "  g * 3, "
+         "  'build_wide_payload_' || repeat('B', 24) || '_' || g::TEXT "
+         "FROM generate_series(1, 1200) AS g");
+
+  ExecOk(sess,
+         "CREATE TABLE fact_p ("
+         "  id INT PRIMARY KEY,"
+         "  k_int INT,"
+         "  k_txt TEXT,"
+         "  k_num NUMERIC(10, 2),"
+         "  k_flt DOUBLE PRECISION,"
+         "  p_val INT NOT NULL,"
+         "  p_wide TEXT,"
+         "  p_json JSONB,"
+         "  p_arr INT[]"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO fact_p "
+         "SELECT g, "
+         "  CASE WHEN g % 37 = 0 THEN NULL ELSE g % 300 END, "
+         "  CASE WHEN g % 37 = 0 THEN NULL ELSE 'k_' || (g % 300)::TEXT END, "
+         "  CASE WHEN g % 37 = 0 THEN NULL ELSE ((g % 300)::NUMERIC(10, 2) / 2.00::NUMERIC(10, 2)) END, "
+         "  CASE WHEN g % 100 = 0 THEN 'NaN'::DOUBLE PRECISION "
+         "       WHEN g % 50 = 0 THEN (0.0)::DOUBLE PRECISION "
+         "       ELSE (g % 300)::DOUBLE PRECISION END, "
+         "  g * 2, "
+         "  'probe_wide_zero_copy_' || repeat('P', 32) || '_' || g::TEXT, "
+         "  ('{\"id\":' || g::TEXT || ',\"grp\":' || (g % 10)::TEXT || '}')::JSONB, "
+         "  ARRAY[g, g + 1, g % 7] "
+         "FROM generate_series(1, 3200) AS g");
+
+  // Unique lookup table for scalar subquery (`SINGLE` join).
+  ExecOk(sess,
+         "CREATE TABLE dim_uniq ("
+         "  k INT PRIMARY KEY,"
+         "  label TEXT NOT NULL"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO dim_uniq "
+         "SELECT g, 'uniq_' || g::TEXT FROM generate_series(0, 199) AS g");
+
+  ExecOk(sess, "ANALYZE dim_b");
+  ExecOk(sess, "ANALYZE fact_p");
+  ExecOk(sess, "ANALYZE dim_uniq");
+
+  // Disable merge/nested-loop preference where appropriate by exercising hash
+  // join directly on multi-column keys + residual filter + wide probe columns.
+  // 1. INNER + composite keys (INT4, TEXT, NUMERIC, FLOAT8 NaN/-0.0) +
+  //    residual filter + downstream Projection/Sort/HashAgg over wide columns.
+  {
+    auto r = ExecQuery(
+        sess,
+        "SELECT COUNT(*), SUM(p.p_val + b.b_val), MIN(p.p_wide), MAX(b.b_tag) "
+        "FROM fact_p p "
+        "INNER JOIN dim_b b "
+        "  ON p.k_int = b.k_int "
+        " AND p.k_txt = b.k_txt "
+        " AND p.k_num = b.k_num "
+        " AND p.k_flt = b.k_flt "
+        "WHERE p.p_val > b.b_val "
+        "  AND p.p_arr[1] = p.id");
+    ASSERT_EQ(r.rows.size(), 1u);
+    EXPECT_GT(r.rows[0][0].GetInt8(), 500);
+    EXPECT_FALSE(r.rows[0][2].IsNull());
+    EXPECT_FALSE(r.rows[0][3].IsNull());
+  }
+
+  // 2. LEFT, RIGHT, FULL outer joins with residual predicate & unmatched
+  //    `Drain()` emission, verified against exact `FULL = INNER + LEFT_ONLY +
+  //    RIGHT_ONLY` set identity.
+  {
+    auto r_inner = ExecQuery(
+        sess,
+        "SELECT COUNT(*) FROM dim_b b INNER JOIN fact_p p "
+        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+    auto r_left = ExecQuery(
+        sess,
+        "SELECT COUNT(*), COUNT(p.id) FROM dim_b b LEFT JOIN fact_p p "
+        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+    auto r_right = ExecQuery(
+        sess,
+        "SELECT COUNT(*), COUNT(b.id) FROM dim_b b RIGHT JOIN fact_p p "
+        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+    auto r_full = ExecQuery(
+        sess,
+        "SELECT COUNT(*), COUNT(b.id), COUNT(p.id) FROM dim_b b FULL JOIN fact_p p "
+        "  ON b.k_int = p.k_int AND b.b_val < p.p_val");
+
+    const int64_t inner_cnt = r_inner.rows[0][0].GetInt8();
+    const int64_t left_total = r_left.rows[0][0].GetInt8();
+    const int64_t left_matched = r_left.rows[0][1].GetInt8();
+    const int64_t right_total = r_right.rows[0][0].GetInt8();
+    const int64_t right_matched = r_right.rows[0][1].GetInt8();
+    const int64_t full_total = r_full.rows[0][0].GetInt8();
+
+    EXPECT_GT(inner_cnt, 1000);
+    EXPECT_EQ(left_matched, inner_cnt);
+    EXPECT_EQ(right_matched, inner_cnt);
+    const int64_t left_only = left_total - inner_cnt;
+    const int64_t right_only = right_total - inner_cnt;
+    EXPECT_GT(left_only, 0);
+    EXPECT_GT(right_only, 0);
+    EXPECT_EQ(full_total, inner_cnt + left_only + right_only);
+  }
+
+  // 3. Null-safe `IS NOT DISTINCT FROM` join verifying NULL == NULL matches.
+  {
+    auto r_ns = ExecQuery(
+        sess,
+        "SELECT COUNT(*) FROM fact_p p JOIN dim_b b "
+        "  ON p.k_int IS NOT DISTINCT FROM b.k_int "
+        "WHERE p.k_int IS NULL AND b.k_int IS NULL");
+    // fact_p has floor(3200 / 37) = 86 NULLs; dim_b has 1200 / 40 = 30 NULLs.
+    EXPECT_EQ(r_ns.rows[0][0].GetInt8(), 86 * 30);
+  }
+
+  // 4. SEMI (`IN`), ANTI (`NOT EXISTS`), MARK (3VL `IN` in SELECT list with
+  //    NULLs in both sides + correlated `EXISTS`), and SINGLE (scalar subquery).
+  {
+    auto r_semi = ExecQuery(
+        sess,
+        "SELECT COUNT(*) FROM fact_p p "
+        "WHERE p.k_int IN (SELECT b.k_int FROM dim_b b WHERE b.k_int IS NOT NULL)");
+    auto r_anti = ExecQuery(
+        sess,
+        "SELECT COUNT(*) FROM fact_p p "
+        "WHERE NOT EXISTS ("
+        "  SELECT 1 FROM dim_b b "
+        "  WHERE b.k_int = p.k_int AND b.b_val > p.p_val"
+        ")");
+    EXPECT_GT(r_semi.rows[0][0].GetInt8(), 2000);
+    EXPECT_GT(r_anti.rows[0][0].GetInt8(), 500);
+
+    // 3VL MARK (`IN` with NULLs present in dim_b -> unmatched non-NULL probe
+    // rows yield NULL, matched yield TRUE, NULL probe yields NULL).
+    auto r_mark_3vl = ExecQuery(
+        sess,
+        "SELECT "
+        "  COUNT(*) FILTER (WHERE m = TRUE), "
+        "  COUNT(*) FILTER (WHERE m = FALSE), "
+        "  COUNT(*) FILTER (WHERE m IS NULL) "
+        "FROM ("
+        "  SELECT p.id, (p.k_int IN (SELECT b.k_int FROM dim_b b)) AS m "
+        "  FROM fact_p p"
+        ") t");
+    ASSERT_EQ(r_mark_3vl.rows.size(), 1u);
+    const int64_t t_cnt = r_mark_3vl.rows[0][0].GetInt8();
+    const int64_t f_cnt = r_mark_3vl.rows[0][1].GetInt8();
+    const int64_t n_cnt = r_mark_3vl.rows[0][2].GetInt8();
+    EXPECT_EQ(t_cnt, r_semi.rows[0][0].GetInt8());
+    EXPECT_EQ(f_cnt, 0);  // Because dim_b contains NULLs!
+    EXPECT_EQ(t_cnt + n_cnt, 3200);
+
+    // 3VL MARK without NULLs in build -> unmatched non-NULL yield FALSE,
+    // NULL probe still yields NULL!
+    auto r_mark_clean = ExecQuery(
+        sess,
+        "SELECT "
+        "  COUNT(*) FILTER (WHERE m = TRUE), "
+        "  COUNT(*) FILTER (WHERE m = FALSE), "
+        "  COUNT(*) FILTER (WHERE m IS NULL) "
+        "FROM ("
+        "  SELECT p.id, "
+        "         (p.k_int IN (SELECT b.k_int FROM dim_b b WHERE b.k_int IS NOT NULL)) AS m "
+        "  FROM fact_p p"
+        ") t");
+    EXPECT_EQ(r_mark_clean.rows[0][0].GetInt8(), t_cnt);
+    EXPECT_GT(r_mark_clean.rows[0][1].GetInt8(), 400);
+    EXPECT_EQ(r_mark_clean.rows[0][2].GetInt8(), 86);  // Exact NULL probe count
+
+    // SINGLE scalar subquery join (`LEFT`-like NULL padding on miss).
+    auto r_single = ExecQuery(
+        sess,
+        "SELECT COUNT(*), COUNT(lbl) "
+        "FROM ("
+        "  SELECT p.id, "
+        "         (SELECT u.label FROM dim_uniq u WHERE u.k = p.k_int) AS lbl "
+        "  FROM fact_p p"
+        ") s");
+    EXPECT_EQ(r_single.rows[0][0].GetInt8(), 3200);
+    EXPECT_GT(r_single.rows[0][1].GetInt8(), 1800);
+    EXPECT_LT(r_single.rows[0][1].GetInt8(), 3200);
+  }
+
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+}
+
+// =============================================================================
+// Test 2: Grace-Hash Spill Under Tight `work_mem = 64KB`, Parallel vs
+//         Sequential Parity, Streaming Portals & Zero Memory Leaks
+// =============================================================================
+
+TEST(Phase53aIntegrationTest,
+     GraceHashSpillParityParallelVsSequentialAndStreamingPortal) {
+  ScopedDbDir dir("rocksql_p53a_spill_par");
+  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  ExecOk(sess,
+         "CREATE TABLE hj_left ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  tag TEXT,"
+         "  payload TEXT"
+         ")");
+  // Include intentional heavy skew on key=1 (200 duplicate rows) alongside
+  // 2200 distributed rows + NULLs to trigger recursive Grace-Hash splitting.
+  ExecOk(sess,
+         "INSERT INTO hj_left "
+         "SELECT g, "
+         "  CASE WHEN g <= 200 THEN 1 "
+         "       WHEN g % 45 = 0 THEN NULL "
+         "       ELSE (g % 600) + 2 END, "
+         "  'L_' || (g % 17)::TEXT, "
+         "  repeat('X', 96) || '_' || g::TEXT "
+         "FROM generate_series(1, 2400) AS g");
+
+  ExecOk(sess,
+         "CREATE TABLE hj_right ("
+         "  id INT PRIMARY KEY,"
+         "  k INT,"
+         "  tag TEXT,"
+         "  payload TEXT"
+         ")");
+  ExecOk(sess,
+         "INSERT INTO hj_right "
+         "SELECT g, "
+         "  CASE WHEN g <= 25 THEN 1 "
+         "       WHEN g % 53 = 0 THEN NULL "
+         "       ELSE (g % 700) + 2 END, "
+         "  'R_' || (g % 19)::TEXT, "
+         "  repeat('Y', 96) || '_' || g::TEXT "
+         "FROM generate_series(1, 2600) AS g");
+  ExecOk(sess, "ANALYZE hj_left");
+  ExecOk(sess, "ANALYZE hj_right");
+
+  const std::string full_join_sql =
+      "SELECT COUNT(*), COUNT(l.id), COUNT(r.id), "
+      "       COALESCE(SUM(l.id), 0), COALESCE(SUM(r.id), 0) "
+      "FROM hj_left l FULL OUTER JOIN hj_right r "
+      "  ON l.k = r.k AND l.id % 5 <> r.id % 5";
+
+  const std::string left_join_sql =
+      "SELECT l.k, COUNT(*), COUNT(r.id), MIN(l.payload), MAX(r.payload) "
+      "FROM hj_left l LEFT JOIN hj_right r ON l.k = r.k "
+      "GROUP BY l.k ORDER BY l.k NULLS LAST";
+
+  // 1. In-memory sequential baseline (`work_mem = 64MB`, `DOP = 0`).
+  ExecOk(sess, "SET work_mem = '64MB'");
+  ExecOk(sess, "SET max_parallel_workers_per_gather = 0");
+  auto seq_full = ExecQuery(sess, full_join_sql);
+  auto seq_left = ExecQuery(sess, left_join_sql);
+  ASSERT_EQ(seq_full.rows.size(), 1u);
+  EXPECT_GT(seq_full.rows[0][0].GetInt8(), 8000);
+
+  // 2. Parallel in-memory (`work_mem = 64MB`, `DOP = 4`) exact parity.
+  ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
+  auto par_full = ExecQuery(sess, full_join_sql);
+  auto par_left = ExecQuery(sess, left_join_sql);
+  EXPECT_EQ(RowsToText(par_full.rows), RowsToText(seq_full.rows));
+  EXPECT_EQ(RowsToText(par_left.rows), RowsToText(seq_left.rows));
+
+  // 3. Tight `work_mem = 64KB` Grace-Hash spill (including recursive skew
+  //    splitting on key=1 + unmatched build `EMIT_UNMATCHED_BUILD` drain) must
+  //    match in-memory baseline bit-for-bit!
+  ExecOk(sess, "SET max_parallel_workers_per_gather = 0");
+  ExecOk(sess, "SET work_mem = '64KB'");
+  auto spill_full = ExecQuery(sess, full_join_sql);
+  auto spill_left = ExecQuery(sess, left_join_sql);
+  EXPECT_EQ(RowsToText(spill_full.rows), RowsToText(seq_full.rows));
+  EXPECT_EQ(RowsToText(spill_left.rows), RowsToText(seq_left.rows));
+
+  // Restore generous `work_mem` and verify streaming portal pagination + early
+  // `ClosePortal` leaves zero leaked bytes in `MemoryManager`.
+  ExecOk(sess, "SET work_mem = '16MB'");
+  const std::string portal_sql =
+      "SELECT l.id, r.id, l.payload, r.payload "
+      "FROM hj_left l LEFT JOIN hj_right r ON l.k = r.k "
+      "ORDER BY l.id, r.id NULLS LAST";
+
+  ASSERT_TRUE(sess.Parse("p53a_stmt", portal_sql, {}).ok());
+  ASSERT_TRUE(sess.Bind("p53a_portal", "p53a_stmt", {}, {}, {}).ok());
+
+  auto p1 = sess.ExecutePortal("p53a_portal", /*max_rows=*/40);
+  ASSERT_TRUE(p1.ok()) << p1.status().message();
+  EXPECT_EQ(p1.value().rows.size(), 40u);
+  EXPECT_TRUE(p1.value().suspended);
+
+  auto p2 = sess.ExecutePortal("p53a_portal", /*max_rows=*/40);
+  ASSERT_TRUE(p2.ok()) << p2.status().message();
+  EXPECT_EQ(p2.value().rows.size(), 40u);
+  EXPECT_TRUE(p2.value().suspended);
+
+  ASSERT_TRUE(sess.ClosePortal("p53a_portal").ok());
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+}
+
+}  // namespace
+}  // namespace rocksql
