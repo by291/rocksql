@@ -156,6 +156,13 @@ class Pipeline {
     exec_ctx_ = exec_ctx;
   }
 
+  // Caps intra-pipeline parallelism to at most `cap` workers (`0` = no extra
+  // cap beyond `exec_ctx_->max_parallel_workers`). Used by the DAG scheduler
+  // so concurrent sibling branches respect the query's total worker budget.
+  void SetWorkerBudgetOverride(uint32_t cap) noexcept {
+    worker_budget_override_ = cap;
+  }
+
   // Sentinel `guarded_op_idx` indicating the entire pipeline (e.g. a probe
   // dependency pipeline) can short-circuit straight to `sink_->Finalize()`.
   static constexpr size_t kGuardWholePipeline =
@@ -245,14 +252,46 @@ class Pipeline {
   std::vector<EmptyBuildGuard> empty_build_guards_;
 
   bool execute_called_ = false;
+  uint32_t worker_budget_override_ = 0;
   StreamState stream_;
 };
 
 // Executes a topologically ordered multi-pipeline DAG for queries and DML.
 class PipelineExecutor {
  public:
+  // Dependency and scheduling metadata for one DAG stage.
+  struct StageMeta {
+    // Indices of upstream stages that MUST finish before this stage starts.
+    std::vector<size_t> deps;
+    // Forces exclusive coordinator execution (`active_bg_count == 0`) for DML,
+    // locking, recursive/dependent/virtual/subquery/volatile stages, or active
+    // uncommitted transaction writes.
+    bool must_run_serial = false;
+    // Marks `HashJoinBuildSink` stages so AQE-1 `EmptyBuildGuard` scoping
+    // keeps sibling dimension builds disjoint in star joins.
+    bool is_hash_join_build = false;
+  };
+
+  // Explicit DAG stage combining a `Pipeline` with its dependency metadata.
+  struct PipelineStage {
+    std::unique_ptr<Pipeline> pipeline;
+    std::vector<size_t> deps;
+    bool must_run_serial = false;
+    bool is_hash_join_build = false;
+  };
+
   PipelineExecutor(
       std::vector<std::unique_ptr<Pipeline>> pipelines,
+      std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
+      detail::PipelineTelemetryTable* active_telemetry,
+      std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
+      const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
+      PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
+      PhysicalDelete* delete_sink,
+      std::shared_ptr<DmlReturningState> dml_returning_state = nullptr);
+
+  PipelineExecutor(
+      std::vector<PipelineStage> stages,
       std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry,
       detail::PipelineTelemetryTable* active_telemetry,
       std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
@@ -266,8 +305,9 @@ class PipelineExecutor {
   PipelineExecutor(PipelineExecutor&&) = delete;
   PipelineExecutor& operator=(PipelineExecutor&&) = delete;
 
-  // Executes every pipeline in topological order (dependency stages first, root
-  // pipeline last), stopping immediately on the first error.
+  // Executes every pipeline in dependency order (running independent non-serial
+  // sibling branches concurrently when the DAG width >= 2), stopping cleanly on
+  // the first error or cancellation.
   [[nodiscard]] Status Execute();
 
   // Returns true iff this executor's root pipeline emits query result rows
@@ -314,7 +354,14 @@ class PipelineExecutor {
     return pipelines_;
   }
 
+  [[nodiscard]] const std::vector<StageMeta>& stage_meta() const noexcept {
+    return stage_meta_;
+  }
+
  private:
+  [[nodiscard]] bool HasPotentialDagParallelism(size_t count) const noexcept;
+  [[nodiscard]] Status RunStages(size_t count);
+
   // Strict destruction ordering: `pipelines_` is destroyed FIRST, then
   // `exec_ctx_`, then `telemetry_` LAST so raw pointers to `telemetry_` and
   // `exec_ctx_` held by every stage's operators never dangle during teardown.
@@ -323,6 +370,7 @@ class PipelineExecutor {
   std::shared_ptr<ExecContext> exec_ctx_;
 
   std::vector<std::unique_ptr<Pipeline>> pipelines_;
+  std::vector<StageMeta> stage_meta_;
   PhysicalPlanKind root_kind_;
   const PhysicalPlanNode* root_plan_node_ = nullptr;
   QueryResultSink* result_sink_ = nullptr;

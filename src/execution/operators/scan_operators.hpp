@@ -716,25 +716,56 @@ class PhysicalTableFuncSource final : public PhysicalSource {
 
 // Shared materialization buffer owned jointly by upstream `UnionSink`s and
 // the downstream `UnionSource` for `PhysicalUnionNode`.
+//
+// Supports two modes:
+//   - Lock-free per-branch slots (`InitBranches(num_branches)`): each branch
+//     `bi` writes exclusively into `branch_rows[bi]` so independent DAG
+//     `UNION` branches run concurrently with zero mutex contention while
+//     preserving exact deterministic branch order `0 .. total_branches - 1`.
+//   - Legacy sequential buffer (`rows`): preserved for single-slot callers
+//     constructing `UnionSink(state, bool mark_finalized)`.
 struct UnionState {
   std::vector<LogicalType> output_types;
   std::vector<std::vector<Value>> rows;
-  bool finalized = false;
+  std::vector<std::vector<std::vector<Value>>> branch_rows;
+  std::atomic<uint32_t> completed_branches{0};
+  uint32_t total_branches = 0;
+  bool use_branch_slots = false;
+  std::atomic<bool> finalized{false};
+
+  void InitBranches(uint32_t num_branches) {
+    total_branches = (num_branches > 0) ? num_branches : 1u;
+    use_branch_slots = true;
+    branch_rows.clear();
+    branch_rows.resize(total_branches);
+    completed_branches.store(0, std::memory_order_relaxed);
+    finalized.store(false, std::memory_order_relaxed);
+  }
 
   [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
-    if (!finalized) {
+    if (!finalized.load(std::memory_order_acquire)) {
       return std::nullopt;
     }
-    return static_cast<uint64_t>(rows.size());
+    if (!use_branch_slots) {
+      return static_cast<uint64_t>(rows.size());
+    }
+    uint64_t total = 0;
+    for (const auto& br : branch_rows) {
+      total += static_cast<uint64_t>(br.size());
+    }
+    return total;
   }
 };
 
-// Pipeline sink appending one `UNION` branch's tuples into `UnionState`. The
-// final branch passes `mark_finalized == true` so `Finalize()` opens `rows`
-// to `UnionSource` after all upstream union inputs have completed.
+// Pipeline sink appending one `UNION` branch's tuples into `UnionState`.
+// Per-branch DAG construction passes `(state, branch_idx, total_branches)` so
+// each branch writes lock-free into its own `branch_rows[branch_idx]` slot and
+// atomically flips `finalized = true` once all `total_branches` complete.
 class UnionSink final : public PhysicalSink {
  public:
   UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized);
+  UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
+            uint32_t total_branches);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -748,7 +779,10 @@ class UnionSink final : public PhysicalSink {
 
  private:
   std::shared_ptr<UnionState> state_;
+  uint32_t branch_idx_ = 0;
+  uint32_t total_branches_ = 0;
   bool mark_finalized_ = false;
+  bool use_branch_slot_ = false;
 };
 
 // Streaming source emitting concatenated rows from `UnionState`.
@@ -766,7 +800,7 @@ class UnionSource final : public PhysicalSource {
 
   // Native parallel source contract (Phase 5.4a).
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return state_ != nullptr && state_->finalized;
+    return state_ != nullptr && state_->finalized.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
       const noexcept override {
@@ -781,6 +815,7 @@ class UnionSource final : public PhysicalSource {
  private:
   std::shared_ptr<UnionState> state_;
   std::vector<LogicalType> output_types_;
+  size_t branch_cursor_ = 0;
   size_t cursor_ = 0;
 };
 

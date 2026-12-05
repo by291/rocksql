@@ -23,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -331,6 +332,107 @@ using aqe_detail::SubtreeHasForbiddenAdaptiveChild;
   return safe && distinct_cols < projected_col_count;
 }
 
+// Builder-local DAG lowering state threading explicit stage dependencies,
+// CTE producer stage indices, and Runtime Filter producer stage indices across
+// recursive `BuildPipelineChain` / `BuildRootComponents` calls.
+struct DagBuildContext {
+  std::vector<PipelineExecutor::StageMeta>* stage_meta = nullptr;
+  std::unordered_map<uint64_t, size_t> cte_producer_stage;
+  std::unordered_map<uint32_t, size_t> rf_producer_stage;
+  bool txn_forces_serial = false;
+};
+
+void AddUniqueDep(std::vector<size_t>* deps, size_t stage_idx) {
+  if (deps == nullptr) {
+    return;
+  }
+  if (std::find(deps->begin(), deps->end(), stage_idx) == deps->end()) {
+    deps->push_back(stage_idx);
+  }
+}
+
+void MergeUniqueDeps(std::vector<size_t>* dst, const std::vector<size_t>& src) {
+  if (dst == nullptr) {
+    return;
+  }
+  for (size_t idx : src) {
+    AddUniqueDep(dst, idx);
+  }
+}
+
+void AddRfProbeDeps(const std::vector<RuntimeFilterProbeSpec>& rf_probes,
+                    const DagBuildContext* dag,
+                    std::vector<size_t>* out_deps) {
+  if (dag == nullptr || out_deps == nullptr) {
+    return;
+  }
+  for (const RuntimeFilterProbeSpec& probe : rf_probes) {
+    auto it = dag->rf_producer_stage.find(probe.filter_id);
+    if (it != dag->rf_producer_stage.end()) {
+      AddUniqueDep(out_deps, it->second);
+    }
+  }
+}
+
+// Returns true iff any expression on `node` contains a nested `SUBQUERY`
+// (`InitPlan`/`SubPlan`) or a `VOLATILE` scalar function, forcing the stage to
+// execute serially (`must_run_serial = true`) in the DAG scheduler.
+[[nodiscard]] bool PlanNodeExprsNeedSerial(
+    const PhysicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  bool serial = false;
+  ForEachPhysicalNodeExpr(
+      *node,
+      [&serial](const BoundExpr& expr) {
+        if (serial) {
+          return;
+        }
+        VisitBoundExpr(expr, [&serial](const BoundExpr& e) {
+          if (serial) {
+            return;
+          }
+          if (e.kind == BoundExprKind::SUBQUERY) {
+            serial = true;
+            return;
+          }
+          if (e.kind == BoundExprKind::SCALAR_FUNC) {
+            const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+            if (sf.func != nullptr &&
+                sf.func->volatility == FunctionVolatility::VOLATILE) {
+              serial = true;
+            }
+          }
+        });
+      },
+      /*include_epq_predicates=*/false);
+  return serial;
+}
+
+size_t AppendPipelineStage(std::vector<std::unique_ptr<Pipeline>>* pipelines,
+                           DagBuildContext* dag,
+                           std::unique_ptr<Pipeline> pipe,
+                           std::vector<size_t> deps, bool must_run_serial,
+                           bool is_hash_join_build) {
+  const size_t stage_idx = pipelines->size();
+  pipelines->push_back(std::move(pipe));
+  if (dag != nullptr && dag->stage_meta != nullptr) {
+    std::vector<size_t> clean_deps;
+    clean_deps.reserve(deps.size());
+    for (size_t d : deps) {
+      if (d < stage_idx) {
+        AddUniqueDep(&clean_deps, d);
+      }
+    }
+    dag->stage_meta->push_back(PipelineExecutor::StageMeta{
+        std::move(clean_deps),
+        must_run_serial || dag->txn_forces_serial,
+        is_hash_join_build});
+  }
+  return stage_idx;
+}
+
 // Unified recursive plan-to-pipeline lowering helper:
 //   - When `allow_m3 == false` (single-pipeline `PipelineBuilder::Build`),
 //     any multi-pipeline operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
@@ -339,7 +441,9 @@ using aqe_detail::SubtreeHasForbiddenAdaptiveChild;
 //     producer pipeline (ending in `*Sink` tagged with `&node`) into
 //     `*pipelines` BEFORE returning the matching `*Source` (also tagged with
 //     `&node`) to the downstream consumer pipeline. Post-order emission
-//     guarantees topological execution order across arbitrarily nested DAGs.
+//     guarantees topological execution order across arbitrarily nested DAGs,
+//     while `dag` + `out_direct_deps` record exact dependency edges so
+//     independent sibling branches execute concurrently in `PipelineExecutor`.
 Status BuildPipelineChain(
     const PhysicalPlanNode& node, Transaction* txn, bool allow_m3,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
@@ -350,7 +454,10 @@ Status BuildPipelineChain(
     std::vector<const PhysicalPlanNode*>* out_op_plans,
     std::shared_ptr<DmlReturningState>* out_dml_returning_state = nullptr,
     std::vector<Pipeline::EmptyBuildGuard>* out_guards = nullptr,
-    MaterializedRowCountFn* out_row_count_fn = nullptr) {
+    MaterializedRowCountFn* out_row_count_fn = nullptr,
+    DagBuildContext* dag = nullptr,
+    std::vector<size_t>* out_direct_deps = nullptr,
+    bool* out_chain_must_serial = nullptr) {
   auto record_source_plan = [&](const PhysicalPlanNode* p) {
     if (out_source_plan != nullptr) {
       *out_source_plan = p;
@@ -361,11 +468,16 @@ Status BuildPipelineChain(
       out_op_plans->push_back(p);
     }
   };
+  auto mark_serial = [&]() {
+    if (out_chain_must_serial != nullptr) {
+      *out_chain_must_serial = true;
+    }
+  };
 
   // Helper lowering a single-child pipeline breaker (`HashAgg`, `Sort`,
   // `Distinct`): builds its child pipeline ending in `sink` first, pushes that
-  // dependency pipeline onto `*pipelines`, and binds `source` as this
-  // downstream pipeline's head.
+  // dependency pipeline onto `*pipelines`, records its DAG stage index in
+  // `out_direct_deps`, and binds `source` as this downstream pipeline's head.
   auto emit_breaker =
       [&](std::unique_ptr<PhysicalSink> sink,
           std::unique_ptr<PhysicalSource> source,
@@ -373,7 +485,9 @@ Status BuildPipelineChain(
           const PhysicalPlanNode* child_src_plan,
           std::vector<std::unique_ptr<PhysicalOperator>> c_ops,
           std::vector<const PhysicalPlanNode*> c_op_plans,
-          std::vector<Pipeline::EmptyBuildGuard> c_guards = {}) {
+          std::vector<Pipeline::EmptyBuildGuard> c_guards = {},
+          std::vector<size_t> c_deps = {},
+          bool c_must_serial = false) {
         auto p = std::make_unique<Pipeline>(
             std::move(child_src), std::move(c_ops), std::move(sink),
             child_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx);
@@ -381,7 +495,10 @@ Status BuildPipelineChain(
           p->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
                                 g.guarded_op_idx);
         }
-        pipelines->push_back(std::move(p));
+        const size_t stage_idx = AppendPipelineStage(
+            pipelines, dag, std::move(p), std::move(c_deps), c_must_serial,
+            /*is_hash_join_build=*/false);
+        AddUniqueDep(out_direct_deps, stage_idx);
         *out_source = std::move(source);
         record_source_plan(&node);
       };
@@ -389,6 +506,7 @@ Status BuildPipelineChain(
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
+      AddRfProbeDeps(scan.rf_probes, dag, out_direct_deps);
       *out_source = std::make_unique<PhysicalSeqScan>(
           scan.table, scan.projected_col_indices, txn, scan.rf_probes, exec_ctx,
           telemetry, &node, /*pushed_filter=*/nullptr,
@@ -399,6 +517,7 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
+      mark_serial();
       *out_source = std::make_unique<PhysicalVirtualScan>(
           scan.virtual_table, scan.projected_col_indices,
           exec_ctx != nullptr ? exec_ctx->catalog : nullptr);
@@ -408,6 +527,10 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      AddRfProbeDeps(scan.rf_probes, dag, out_direct_deps);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
       *out_source = std::make_unique<PhysicalIndexScan>(
           scan.table, scan.spec.Clone(), scan.projected_col_indices, txn,
           exec_ctx, scan.rf_probes, telemetry, &node, scan.max_batch_rows,
@@ -418,6 +541,10 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      AddRfProbeDeps(scan.rf_probes, dag, out_direct_deps);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
       std::vector<IndexScanSpec> cloned_branches;
       cloned_branches.reserve(scan.branches.size());
       for (const IndexScanSpec& br : scan.branches) {
@@ -434,6 +561,9 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
       *out_source = std::make_unique<PhysicalValues>(
           ExtractSchemaTypes(vals.schema), CloneBoundRows(vals.rows), exec_ctx);
       record_source_plan(&node);
@@ -442,6 +572,9 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
+      }
       *out_source = std::make_unique<PhysicalTableFuncSource>(
           tf.func, CloneBoundExprs(tf.args), tf.bind_data,
           ExtractSchemaTypes(tf.schema), exec_ctx);
@@ -466,24 +599,41 @@ Status BuildPipelineChain(
       std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
       auto state = std::make_shared<UnionState>();
       state->output_types = out_types;
+      state->InitBranches(static_cast<uint32_t>(node.children.size()));
 
-      // Materialize left then right child into shared `UnionState` pipelines
-      // so `UnionSource` streams all combined rows once the second branch ends.
-      for (size_t branch = 0; branch < 2; ++branch) {
+      // Materialize each branch lock-free into its own `branch_rows[branch]`
+      // slot so sibling UNION branches have disjoint DAG deps and execute
+      // concurrently while `UnionSource` preserves deterministic `0 .. B-1`
+      // branch order.
+      for (size_t branch = 0; branch < node.children.size(); ++branch) {
         std::unique_ptr<PhysicalSource> c_src;
         const PhysicalPlanNode* c_src_plan = nullptr;
         std::vector<std::unique_ptr<PhysicalOperator>> c_ops;
         std::vector<const PhysicalPlanNode*> c_op_plans;
+        std::vector<Pipeline::EmptyBuildGuard> c_guards;
+        std::vector<size_t> branch_deps;
+        bool branch_serial = false;
         if (Status st = BuildPipelineChain(
                 *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
-                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans);
+                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans, nullptr,
+                &c_guards, nullptr, dag, &branch_deps, &branch_serial);
             !st.ok()) {
           return st;
         }
-        pipelines->push_back(std::make_unique<Pipeline>(
+        auto branch_pipe = std::make_unique<Pipeline>(
             std::move(c_src), std::move(c_ops),
-            std::make_unique<UnionSink>(state, /*mark_finalized=*/branch == 1),
-            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
+            std::make_unique<UnionSink>(
+                state, static_cast<uint32_t>(branch),
+                static_cast<uint32_t>(node.children.size())),
+            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx);
+        for (auto& g : c_guards) {
+          branch_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                          g.guarded_op_idx);
+        }
+        const size_t b_idx = AppendPipelineStage(
+            pipelines, dag, std::move(branch_pipe), std::move(branch_deps),
+            branch_serial, /*is_hash_join_build=*/false);
+        AddUniqueDep(out_direct_deps, b_idx);
       }
 
       if (out_row_count_fn != nullptr) {
@@ -516,22 +666,43 @@ Status BuildPipelineChain(
 
       // Materialize left (`is_right = false`) then probe/partition right
       // (`is_right = true`) into shared `SetOpState` before streaming matches.
+      // Right branch strictly depends on left branch stage index.
+      size_t left_stage_idx = 0;
       for (size_t branch = 0; branch < 2; ++branch) {
         std::unique_ptr<PhysicalSource> c_src;
         const PhysicalPlanNode* c_src_plan = nullptr;
         std::vector<std::unique_ptr<PhysicalOperator>> c_ops;
         std::vector<const PhysicalPlanNode*> c_op_plans;
+        std::vector<Pipeline::EmptyBuildGuard> c_guards;
+        std::vector<size_t> branch_deps;
+        bool branch_serial = false;
         if (Status st = BuildPipelineChain(
                 *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
-                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans);
+                pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans, nullptr,
+                &c_guards, nullptr, dag, &branch_deps, &branch_serial);
             !st.ok()) {
           return st;
         }
-        pipelines->push_back(std::make_unique<Pipeline>(
+        if (branch == 1) {
+          AddUniqueDep(&branch_deps, left_stage_idx);
+        }
+        auto branch_pipe = std::make_unique<Pipeline>(
             std::move(c_src), std::move(c_ops),
             std::make_unique<SetOpSink>(state, /*is_right=*/branch == 1,
                                         exec_ctx),
-            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx));
+            c_src_plan, std::move(c_op_plans), &node, telemetry, exec_ctx);
+        for (auto& g : c_guards) {
+          branch_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                          g.guarded_op_idx);
+        }
+        const size_t b_idx = AppendPipelineStage(
+            pipelines, dag, std::move(branch_pipe), std::move(branch_deps),
+            branch_serial, /*is_hash_join_build=*/false);
+        if (branch == 0) {
+          left_stage_idx = b_idx;
+        } else {
+          AddUniqueDep(out_direct_deps, b_idx);
+        }
       }
 
       if (out_row_count_fn != nullptr) {
@@ -572,16 +743,30 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* p_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> p_ops;
       std::vector<const PhysicalPlanNode*> p_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> p_guards;
+      std::vector<size_t> prod_deps;
+      bool prod_serial = false;
       if (Status st = BuildPipelineChain(
               *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &p_src, &p_src_plan, &p_ops, &p_op_plans);
+              &p_src, &p_src_plan, &p_ops, &p_op_plans, nullptr, &p_guards,
+              nullptr, dag, &prod_deps, &prod_serial);
           !st.ok()) {
         return st;
       }
-      pipelines->push_back(std::make_unique<Pipeline>(
+      auto prod_pipe = std::make_unique<Pipeline>(
           std::move(p_src), std::move(p_ops),
           std::make_unique<CteMaterializeSink>(state, exec_ctx), p_src_plan,
-          std::move(p_op_plans), &node, telemetry, exec_ctx));
+          std::move(p_op_plans), &node, telemetry, exec_ctx);
+      for (auto& g : p_guards) {
+        prod_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                      g.guarded_op_idx);
+      }
+      const size_t prod_idx = AppendPipelineStage(
+          pipelines, dag, std::move(prod_pipe), std::move(prod_deps),
+          prod_serial, /*is_hash_join_build=*/false);
+      if (dag != nullptr) {
+        dag->cte_producer_stage[anc.cte_id] = prod_idx;
+      }
 
       // Always overwrite (never `try_emplace`) so repeated executions inside
       // correlated subqueries or recursive terms never observe stale buffers.
@@ -591,11 +776,18 @@ Status BuildPipelineChain(
                                 telemetry, pipelines, out_source,
                                 out_source_plan, out_operators, out_op_plans,
                                 out_dml_returning_state, out_guards,
-                                out_row_count_fn);
+                                out_row_count_fn, dag, out_direct_deps,
+                                out_chain_must_serial);
     }
 
     case PhysicalPlanKind::CTE_SCAN: {
       const auto& cs = static_cast<const PhysicalCteScanNode&>(node);
+      if (dag != nullptr) {
+        auto it = dag->cte_producer_stage.find(cs.cte_id);
+        if (it != dag->cte_producer_stage.end()) {
+          AddUniqueDep(out_direct_deps, it->second);
+        }
+      }
       if (out_row_count_fn != nullptr && exec_ctx != nullptr &&
           exec_ctx->cte_registry != nullptr) {
         auto it = exec_ctx->cte_registry->find(cs.cte_id);
@@ -626,6 +818,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalRecursiveUnionNode expected 2 children");
       }
 
+      mark_serial();
       const auto& ru = static_cast<const PhysicalRecursiveUnionNode&>(node);
       Catalog* cat = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
       *out_source = std::make_unique<RecursiveUnionSource>(
@@ -638,6 +831,7 @@ Status BuildPipelineChain(
 
     case PhysicalPlanKind::WORK_TABLE_SCAN: {
       const auto& wt = static_cast<const PhysicalWorkTableScanNode&>(node);
+      mark_serial();
       *out_source = std::make_unique<WorkTableScanSource>(
           wt.cte_id, ExtractSchemaTypes(wt.schema), exec_ctx);
       record_source_plan(&node);
@@ -665,6 +859,7 @@ Status BuildPipelineChain(
             static_cast<const PhysicalSeqScanNode&>(*filter.children[0]);
         if (IsFilterSafeForSeqScanFusion(*filter.predicate,
                                          scan.projected_col_indices.size())) {
+          AddRfProbeDeps(scan.rf_probes, dag, out_direct_deps);
           *out_source = std::make_unique<PhysicalSeqScan>(
               scan.table, scan.projected_col_indices, txn, scan.rf_probes,
               exec_ctx, telemetry, filter.children[0].get(),
@@ -677,9 +872,13 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *filter.children[0], txn, allow_m3, exec_ctx, telemetry,
               pipelines, out_source, out_source_plan, out_operators,
-              out_op_plans, nullptr, out_guards);
+              out_op_plans, nullptr, out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
+      }
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
       out_operators->push_back(std::make_unique<PhysicalFilter>(
           filter.predicate->Clone(), ExtractSchemaTypes(filter.schema),
@@ -698,9 +897,13 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *proj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              out_dml_returning_state, out_guards, out_row_count_fn);
+              out_dml_returning_state, out_guards, out_row_count_fn, dag,
+              out_direct_deps, out_chain_must_serial);
           !st.ok()) {
         return st;
+      }
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
       out_operators->push_back(std::make_unique<PhysicalProjection>(
           CloneBoundExprs(proj.expressions), ExtractSchemaTypes(proj.schema),
@@ -725,9 +928,13 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *win.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              nullptr, out_guards);
+              nullptr, out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
+      }
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
 
       // Enable partition-boundary-aligned parallel `SortSource -> Window` ONLY
@@ -797,9 +1004,13 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *agg.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              nullptr, out_guards);
+              nullptr, out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
+      }
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
 
       // `PhysicalStreamAgg` is a zero-breaker streaming operator: append it
@@ -827,7 +1038,8 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *sd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              nullptr, out_guards);
+              nullptr, out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
       }
@@ -870,7 +1082,8 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *lim.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
-              nullptr, out_guards);
+              nullptr, out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
       }
@@ -925,12 +1138,17 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
       std::vector<const PhysicalPlanNode*> child_op_plans;
       std::vector<Pipeline::EmptyBuildGuard> child_guards;
+      std::vector<size_t> child_deps;
+      bool child_serial = false;
       if (Status st = BuildPipelineChain(
               *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &child_src, &child_src_plan, &child_ops, &child_op_plans,
-              nullptr, &child_guards);
+              nullptr, &child_guards, nullptr, dag, &child_deps, &child_serial);
           !st.ok()) {
         return st;
+      }
+      if (PlanNodeExprsNeedSerial(&node)) {
+        child_serial = true;
       }
 
       std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
@@ -949,7 +1167,8 @@ Status BuildPipelineChain(
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans), std::move(child_guards));
+            std::move(child_op_plans), std::move(child_guards),
+            std::move(child_deps), child_serial);
       } else if (node.kind == PhysicalPlanKind::SORT) {
         const auto& sort = static_cast<const PhysicalSortNode&>(node);
         auto state = std::make_shared<SortState>(exec_ctx, telemetry, &node);
@@ -962,7 +1181,8 @@ Status BuildPipelineChain(
             std::make_unique<SortSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans), std::move(child_guards));
+            std::move(child_op_plans), std::move(child_guards),
+            std::move(child_deps), child_serial);
       } else if (node.kind == PhysicalPlanKind::TOP_N) {
         const auto& topn = static_cast<const PhysicalTopNNode&>(node);
         auto state = std::make_shared<TopNState>(
@@ -976,7 +1196,8 @@ Status BuildPipelineChain(
             std::make_unique<TopNSource>(std::move(state),
                                          std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans), std::move(child_guards));
+            std::move(child_op_plans), std::move(child_guards),
+            std::move(child_deps), child_serial);
       } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
         const auto& ptn =
             static_cast<const PhysicalPartitionedTopNNode&>(node);
@@ -994,7 +1215,8 @@ Status BuildPipelineChain(
             std::make_unique<PartitionedTopNSource>(std::move(state),
                                                     std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans), std::move(child_guards));
+            std::move(child_op_plans), std::move(child_guards),
+            std::move(child_deps), child_serial);
       } else {
         auto state =
             std::make_shared<DistinctState>(exec_ctx, telemetry, &node);
@@ -1006,7 +1228,8 @@ Status BuildPipelineChain(
             std::make_unique<DistinctSource>(std::move(state),
                                              std::move(out_types)),
             std::move(child_src), child_src_plan, std::move(child_ops),
-            std::move(child_op_plans), std::move(child_guards));
+            std::move(child_op_plans), std::move(child_guards),
+            std::move(child_deps), child_serial);
       }
       return Status::Ok();
     }
@@ -1041,6 +1264,35 @@ Status BuildPipelineChain(
         }
       }
 
+      // Helper applying AQE-1 `EmptyBuildGuard` scoping: attach `state` to
+      // `out_guards` and to any non-`HashJoin`-build probe-side breaker stages
+      // (`!is_hash_join_build`, adding DAG edge `b_idx -> pi` so `HashJoinState`
+      // inspection is strictly race-free), while omitting `EmptyBuildGuard` from
+      // sibling `is_hash_join_build` stages so star-join dimension builds stay
+      // disjoint and execute concurrently under default `enable_aqe = on`.
+      auto attach_aqe1_guards = [&](const std::shared_ptr<HashJoinState>& st,
+                                    size_t b_idx, size_t probe_dep_start) {
+        if (pipelines != nullptr) {
+          for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
+            const bool is_hj_build =
+                (dag != nullptr && dag->stage_meta != nullptr &&
+                 pi < dag->stage_meta->size() &&
+                 (*dag->stage_meta)[pi].is_hash_join_build);
+            if (!is_hj_build) {
+              (*pipelines)[pi]->AddEmptyBuildGuard(st, &node);
+              if (dag != nullptr && dag->stage_meta != nullptr &&
+                  pi < dag->stage_meta->size()) {
+                AddUniqueDep(&(*dag->stage_meta)[pi].deps, b_idx);
+              }
+            }
+          }
+        }
+        if (out_guards != nullptr) {
+          out_guards->push_back(Pipeline::EmptyBuildGuard{
+              st, &node, /*guarded_op_idx=*/out_operators->size()});
+        }
+      };
+
       // Stage-boundary AQE-3 eligibility: when the planned Build side
       // (`children[0]`) is already materialized by an upstream breaker stage,
       // wrap the HashJoin in `AdaptiveHashJoinSource` so Build/Probe
@@ -1059,16 +1311,20 @@ Status BuildPipelineChain(
       if (aqe3_eligible) {
         AdaptiveHashJoinSource::PreLoweredSide left_side;
         std::vector<Pipeline::EmptyBuildGuard> left_guards;
+        std::vector<size_t> left_deps;
+        bool left_serial = false;
         if (Status st = BuildPipelineChain(
                 *hj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
                 &left_side.source, &left_side.source_plan, &left_side.ops,
                 &left_side.op_plans, nullptr, &left_guards,
-                &left_side.row_count_fn);
+                &left_side.row_count_fn, dag, &left_deps, &left_serial);
             !st.ok()) {
           return st;
         }
         if (left_side.row_count_fn && left_guards.empty()) {
           std::optional<AdaptiveHashJoinSource::PreLoweredSide> right_side;
+          std::vector<size_t> right_deps;
+          bool right_serial = false;
           if (IsMaterializedBreakerChain(*hj.children[1]) &&
               hj.rf_builds.empty()) {
             AdaptiveHashJoinSource::PreLoweredSide rs;
@@ -1076,7 +1332,8 @@ Status BuildPipelineChain(
             if (Status st = BuildPipelineChain(
                     *hj.children[1], txn, allow_m3, exec_ctx, telemetry,
                     pipelines, &rs.source, &rs.source_plan, &rs.ops,
-                    &rs.op_plans, nullptr, &right_guards, &rs.row_count_fn);
+                    &rs.op_plans, nullptr, &right_guards, &rs.row_count_fn, dag,
+                    &right_deps, &right_serial);
                 !st.ok()) {
               return st;
             }
@@ -1091,6 +1348,11 @@ Status BuildPipelineChain(
               }
             }
           }
+          MergeUniqueDeps(out_direct_deps, left_deps);
+          MergeUniqueDeps(out_direct_deps, right_deps);
+          // `AdaptiveHashJoinSource` may lazily lower and execute sub-pipelines
+          // and publish Runtime Filters inside `Init()`; serialize its stage.
+          mark_serial();
           const bool empty_build_skip_safe =
               (hj.join_type == JoinType::INNER) &&
               IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
@@ -1121,6 +1383,7 @@ Status BuildPipelineChain(
         state->output_types = ExtractSchemaTypes(hj.schema);
         state->rf_builds = hj.rf_builds;
 
+        size_t b_idx = 0;
         {
           auto build_pipe = std::make_unique<Pipeline>(
               std::move(left_side.source), std::move(left_side.ops),
@@ -1132,7 +1395,15 @@ Status BuildPipelineChain(
             build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
                                            g.guarded_op_idx);
           }
-          pipelines->push_back(std::move(build_pipe));
+          b_idx = AppendPipelineStage(
+              pipelines, dag, std::move(build_pipe), std::move(left_deps),
+              left_serial || PlanNodeExprsNeedSerial(&node),
+              /*is_hash_join_build=*/true);
+          if (dag != nullptr) {
+            for (const RuntimeFilterBuildSpec& rf : hj.rf_builds) {
+              dag->rf_producer_stage[rf.filter_id] = b_idx;
+            }
+          }
         }
 
         std::unique_ptr<BoundExpr> residual =
@@ -1152,19 +1423,19 @@ Status BuildPipelineChain(
                                            exec_ctx, telemetry, pipelines,
                                            out_source, out_source_plan,
                                            out_operators, out_op_plans,
-                                           nullptr, out_guards);
+                                           nullptr, out_guards, nullptr, dag,
+                                           out_direct_deps,
+                                           out_chain_must_serial);
             !st.ok()) {
           return st;
         }
 
-        if (probe_skip_eligible && pipelines != nullptr) {
-          for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
-            (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
-          }
+        AddUniqueDep(out_direct_deps, b_idx);
+        if (PlanNodeExprsNeedSerial(&node)) {
+          mark_serial();
         }
-        if (probe_skip_eligible && out_guards != nullptr) {
-          out_guards->push_back(Pipeline::EmptyBuildGuard{
-              state, &node, /*guarded_op_idx=*/out_operators->size()});
+        if (probe_skip_eligible) {
+          attach_aqe1_guards(state, b_idx, probe_dep_start);
         }
 
         out_operators->push_back(std::make_unique<HashJoinProbeOp>(
@@ -1198,15 +1469,19 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> build_ops;
       std::vector<const PhysicalPlanNode*> build_op_plans;
       std::vector<Pipeline::EmptyBuildGuard> build_guards;
+      std::vector<size_t> build_deps;
+      bool build_serial = false;
       if (Status st = BuildPipelineChain(*hj.children[0], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &build_src, &build_src_plan,
                                          &build_ops, &build_op_plans,
-                                         nullptr, &build_guards);
+                                         nullptr, &build_guards, nullptr, dag,
+                                         &build_deps, &build_serial);
           !st.ok()) {
         return st;
       }
 
+      size_t b_idx = 0;
       {
         auto build_pipe = std::make_unique<Pipeline>(
             std::move(build_src), std::move(build_ops),
@@ -1218,7 +1493,15 @@ Status BuildPipelineChain(
           build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
                                          g.guarded_op_idx);
         }
-        pipelines->push_back(std::move(build_pipe));
+        b_idx = AppendPipelineStage(
+            pipelines, dag, std::move(build_pipe), std::move(build_deps),
+            build_serial || PlanNodeExprsNeedSerial(&node),
+            /*is_hash_join_build=*/true);
+        if (dag != nullptr) {
+          for (const RuntimeFilterBuildSpec& rf : hj.rf_builds) {
+            dag->rf_producer_stage[rf.filter_id] = b_idx;
+          }
+        }
       }
 
       std::unique_ptr<BoundExpr> residual =
@@ -1244,19 +1527,19 @@ Status BuildPipelineChain(
                                          exec_ctx, telemetry, pipelines,
                                          out_source, out_source_plan,
                                          out_operators, out_op_plans, nullptr,
-                                         out_guards);
+                                         out_guards, nullptr, dag,
+                                         out_direct_deps,
+                                         out_chain_must_serial);
           !st.ok()) {
         return st;
       }
 
-      if (probe_skip_eligible && pipelines != nullptr) {
-        for (size_t pi = probe_dep_start; pi < pipelines->size(); ++pi) {
-          (*pipelines)[pi]->AddEmptyBuildGuard(state, &node);
-        }
+      AddUniqueDep(out_direct_deps, b_idx);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
-      if (probe_skip_eligible && out_guards != nullptr) {
-        out_guards->push_back(Pipeline::EmptyBuildGuard{
-            state, &node, /*guarded_op_idx=*/out_operators->size()});
+      if (probe_skip_eligible) {
+        attach_aqe1_guards(state, b_idx, probe_dep_start);
       }
 
       out_operators->push_back(std::make_unique<HashJoinProbeOp>(
@@ -1288,10 +1571,14 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* left_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
       std::vector<const PhysicalPlanNode*> left_op_plans;
+      std::vector<size_t> left_deps;
+      bool left_serial = false;
       if (Status st = BuildPipelineChain(*mj.children[0], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &left_src, &left_src_plan, &left_ops,
-                                         &left_op_plans);
+                                         &left_op_plans, nullptr, nullptr,
+                                         nullptr, dag, &left_deps,
+                                         &left_serial);
           !st.ok()) {
         return st;
       }
@@ -1300,12 +1587,22 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* right_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
       std::vector<const PhysicalPlanNode*> right_op_plans;
+      std::vector<size_t> right_deps;
+      bool right_serial = false;
       if (Status st = BuildPipelineChain(*mj.children[1], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &right_src, &right_src_plan,
-                                         &right_ops, &right_op_plans);
+                                         &right_ops, &right_op_plans, nullptr,
+                                         nullptr, nullptr, dag, &right_deps,
+                                         &right_serial);
           !st.ok()) {
         return st;
+      }
+
+      MergeUniqueDeps(out_direct_deps, left_deps);
+      MergeUniqueDeps(out_direct_deps, right_deps);
+      if (left_serial || right_serial || PlanNodeExprsNeedSerial(&node)) {
+        mark_serial();
       }
 
       auto left_pipe = std::make_unique<Pipeline>(
@@ -1366,19 +1663,31 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* right_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> right_ops;
       std::vector<const PhysicalPlanNode*> right_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> right_guards;
+      std::vector<size_t> right_deps;
+      bool right_serial = false;
       if (Status st = BuildPipelineChain(*nlj.children[1], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &right_src, &right_src_plan,
-                                         &right_ops, &right_op_plans);
+                                         &right_ops, &right_op_plans, nullptr,
+                                         &right_guards, nullptr, dag,
+                                         &right_deps, &right_serial);
           !st.ok()) {
         return st;
       }
 
-      pipelines->push_back(std::make_unique<Pipeline>(
+      auto build_pipe = std::make_unique<Pipeline>(
           std::move(right_src), std::move(right_ops),
           std::make_unique<NestedLoopBuildSink>(state, exec_ctx),
           right_src_plan, std::move(right_op_plans), &node, telemetry,
-          exec_ctx));
+          exec_ctx);
+      for (auto& g : right_guards) {
+        build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                       g.guarded_op_idx);
+      }
+      const size_t build_idx = AppendPipelineStage(
+          pipelines, dag, std::move(build_pipe), std::move(right_deps),
+          right_serial, /*is_hash_join_build=*/false);
 
       std::unique_ptr<BoundExpr> cond =
           nlj.condition ? nlj.condition->Clone() : nullptr;
@@ -1390,9 +1699,16 @@ Status BuildPipelineChain(
         if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
                                            exec_ctx, telemetry, pipelines,
                                            out_source, out_source_plan,
-                                           out_operators, out_op_plans);
+                                           out_operators, out_op_plans, nullptr,
+                                           out_guards, nullptr, dag,
+                                           out_direct_deps,
+                                           out_chain_must_serial);
             !st.ok()) {
           return st;
+        }
+        AddUniqueDep(out_direct_deps, build_idx);
+        if (PlanNodeExprsNeedSerial(&node)) {
+          mark_serial();
         }
         std::unique_ptr<BoundExpr> mark_test =
             nlj.mark_test_expr ? nlj.mark_test_expr->Clone() : nullptr;
@@ -1407,12 +1723,21 @@ Status BuildPipelineChain(
       const PhysicalPlanNode* left_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> left_ops;
       std::vector<const PhysicalPlanNode*> left_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> left_guards;
+      std::vector<size_t> left_deps;
+      bool left_serial = false;
       if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          &left_src, &left_src_plan, &left_ops,
-                                         &left_op_plans);
+                                         &left_op_plans, nullptr, &left_guards,
+                                         nullptr, dag, &left_deps,
+                                         &left_serial);
           !st.ok()) {
         return st;
+      }
+      AddUniqueDep(&left_deps, build_idx);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        left_serial = true;
       }
 
       emit_breaker(
@@ -1421,7 +1746,8 @@ Status BuildPipelineChain(
           std::make_unique<NestedLoopUnmatchedSource>(state,
                                                       state->output_types),
           std::move(left_src), left_src_plan, std::move(left_ops),
-          std::move(left_op_plans));
+          std::move(left_op_plans), std::move(left_guards),
+          std::move(left_deps), left_serial);
       return Status::Ok();
     }
 
@@ -1443,10 +1769,14 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(*dj.children[0], txn, allow_m3,
                                          exec_ctx, telemetry, pipelines,
                                          out_source, out_source_plan,
-                                         out_operators, out_op_plans);
+                                         out_operators, out_op_plans, nullptr,
+                                         out_guards, nullptr, dag,
+                                         out_direct_deps,
+                                         out_chain_must_serial);
           !st.ok()) {
         return st;
       }
+      mark_serial();
 
       Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
       out_operators->push_back(std::make_unique<DependentJoinOp>(
@@ -1488,13 +1818,19 @@ Status BuildPipelineChain(
       if (Status st = BuildPipelineChain(
               *inlj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans, nullptr,
-              out_guards, &outer_row_count_fn);
+              out_guards, &outer_row_count_fn, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
       }
 
       const auto& inner_scan_node =
           static_cast<const PhysicalIndexScanNode&>(*inlj.children[1]);
+      AddRfProbeDeps(inner_scan_node.rf_probes, dag, out_direct_deps);
+      if (PlanNodeExprsNeedSerial(&node) ||
+          PlanNodeExprsNeedSerial(&inner_scan_node)) {
+        mark_serial();
+      }
       if (outer_row_count_fn &&
           IsAdaptiveInljEligible(inlj, inner_scan_node, exec_ctx)) {
         out_operators->push_back(std::make_unique<AdaptiveInljProbeOp>(
@@ -1535,10 +1871,13 @@ Status BuildPipelineChain(
       }
       if (Status st = BuildPipelineChain(
               *lr.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              out_source, out_source_plan, out_operators, out_op_plans);
+              out_source, out_source_plan, out_operators, out_op_plans, nullptr,
+              out_guards, nullptr, dag, out_direct_deps,
+              out_chain_must_serial);
           !st.ok()) {
         return st;
       }
+      mark_serial();
       out_operators->push_back(std::make_unique<PhysicalLockRows>(
           lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
           lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
@@ -1587,10 +1926,12 @@ Status BuildPipelineChain(
       std::vector<std::unique_ptr<PhysicalOperator>> child_ops;
       std::vector<const PhysicalPlanNode*> child_op_plans;
       std::vector<Pipeline::EmptyBuildGuard> child_guards;
+      std::vector<size_t> child_deps;
+      bool child_serial = false;
       if (Status st = BuildPipelineChain(
               *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &child_src, &child_src_plan, &child_ops, &child_op_plans,
-              nullptr, &child_guards);
+              nullptr, &child_guards, nullptr, dag, &child_deps, &child_serial);
           !st.ok()) {
         return st;
       }
@@ -1647,10 +1988,12 @@ Status BuildPipelineChain(
         *out_dml_returning_state = ret_state;
       }
 
+      // DML write stage MUST run serially (`must_run_serial = true`).
       emit_breaker(std::move(dml_sink),
                    std::make_unique<DmlReturningSource>(std::move(ret_state)),
                    std::move(child_src), child_src_plan, std::move(child_ops),
-                   std::move(child_op_plans), std::move(child_guards));
+                   std::move(child_op_plans), std::move(child_guards),
+                   std::move(child_deps), /*c_must_serial=*/true);
       return Status::Ok();
     }
   }
@@ -1672,6 +2015,8 @@ struct RootPipelineComponents {
   PhysicalDelete* delete_sink = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state;
   std::vector<Pipeline::EmptyBuildGuard> empty_build_guards;
+  std::vector<size_t> root_deps;
+  bool root_must_serial = false;
 };
 
 Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
@@ -1679,7 +2024,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
                            const ExecContext* exec_ctx,
                            detail::PipelineTelemetryTable* telemetry,
                            std::vector<std::unique_ptr<Pipeline>>* pipelines,
-                           RootPipelineComponents* out) {
+                           RootPipelineComponents* out,
+                           DagBuildContext* dag = nullptr) {
   switch (plan.kind) {
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(plan);
@@ -1691,10 +2037,12 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (Status st = BuildPipelineChain(
               *ins.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
-              nullptr, &out->empty_build_guards);
+              nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
+              &out->root_must_serial);
           !st.ok()) {
         return st;
       }
+      out->root_must_serial = true;
       std::optional<BoundOnConflict> oc;
       if (ins.on_conflict.has_value()) {
         oc = ins.on_conflict->Clone();
@@ -1723,10 +2071,12 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (Status st = BuildPipelineChain(
               *upd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
-              nullptr, &out->empty_build_guards);
+              nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
+              &out->root_must_serial);
           !st.ok()) {
         return st;
       }
+      out->root_must_serial = true;
       std::vector<BoundUpdateAssignment> assigns;
       assigns.reserve(upd.assignments.size());
       for (const BoundUpdateAssignment& a : upd.assignments) {
@@ -1761,10 +2111,12 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (Status st = BuildPipelineChain(
               *del.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
-              nullptr, &out->empty_build_guards);
+              nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
+              &out->root_must_serial);
           !st.ok()) {
         return st;
       }
+      out->root_must_serial = true;
       auto s = std::make_unique<PhysicalDelete>(
           del.table, txn,
           del.where_predicate ? del.where_predicate->Clone() : nullptr,
@@ -1806,16 +2158,30 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       const PhysicalPlanNode* p_src_plan = nullptr;
       std::vector<std::unique_ptr<PhysicalOperator>> p_ops;
       std::vector<const PhysicalPlanNode*> p_op_plans;
+      std::vector<Pipeline::EmptyBuildGuard> p_guards;
+      std::vector<size_t> prod_deps;
+      bool prod_serial = false;
       if (Status st = BuildPipelineChain(
               *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
-              &p_src, &p_src_plan, &p_ops, &p_op_plans);
+              &p_src, &p_src_plan, &p_ops, &p_op_plans, nullptr, &p_guards,
+              nullptr, dag, &prod_deps, &prod_serial);
           !st.ok()) {
         return st;
       }
-      pipelines->push_back(std::make_unique<Pipeline>(
+      auto prod_pipe = std::make_unique<Pipeline>(
           std::move(p_src), std::move(p_ops),
           std::make_unique<CteMaterializeSink>(state, exec_ctx), p_src_plan,
-          std::move(p_op_plans), &plan, telemetry, exec_ctx));
+          std::move(p_op_plans), &plan, telemetry, exec_ctx);
+      for (auto& g : p_guards) {
+        prod_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                      g.guarded_op_idx);
+      }
+      const size_t prod_idx = AppendPipelineStage(
+          pipelines, dag, std::move(prod_pipe), std::move(prod_deps),
+          prod_serial, /*is_hash_join_build=*/false);
+      if (dag != nullptr) {
+        dag->cte_producer_stage[anc.cte_id] = prod_idx;
+      }
 
       // Overwrite existing entry for re-entrant / correlated executions.
       (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
@@ -1824,7 +2190,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       // non-`RETURNING` DML (`INSERT` / `UPDATE` / `DELETE`) wire their DML
       // sinks cleanly without falling through `BuildPipelineChain`.
       return BuildRootComponents(*anc.children[1], txn, catalog, allow_m3,
-                                 exec_ctx, telemetry, pipelines, out);
+                                 exec_ctx, telemetry, pipelines, out, dag);
     }
 
     case PhysicalPlanKind::SEQ_SCAN:
@@ -1858,7 +2224,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       if (Status st = BuildPipelineChain(
               plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
               &out->source_plan, &out->ops, &out->op_plans,
-              &out->dml_returning_state, &out->empty_build_guards);
+              &out->dml_returning_state, &out->empty_build_guards, nullptr, dag,
+              &out->root_deps, &out->root_must_serial);
           !st.ok()) {
         return st;
       }
@@ -1941,10 +2308,17 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   }
 
   std::vector<std::unique_ptr<Pipeline>> pipelines;
+  std::vector<PipelineExecutor::StageMeta> stage_meta;
+  DagBuildContext dag;
+  dag.stage_meta = &stage_meta;
+  dag.txn_forces_serial =
+      (txn != nullptr && txn->has_uncommitted_statement_writes()) ||
+      (effective_ctx->max_parallel_workers <= 1);
+
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
                                       effective_ctx.get(), active_telemetry,
-                                      &pipelines, &root);
+                                      &pipelines, &root, &dag);
       !st.ok()) {
     return st;
   }
@@ -1958,7 +2332,17 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       root_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
                                     g.guarded_op_idx);
     }
-    pipelines.push_back(std::move(root_pipe));
+    AppendPipelineStage(&pipelines, &dag, std::move(root_pipe),
+                        std::move(root.root_deps), root.root_must_serial,
+                        /*is_hash_join_build=*/false);
+  }
+
+  std::vector<PipelineExecutor::PipelineStage> stages;
+  stages.reserve(pipelines.size());
+  for (size_t i = 0; i < pipelines.size(); ++i) {
+    stages.push_back(PipelineExecutor::PipelineStage{
+        std::move(pipelines[i]), std::move(stage_meta[i].deps),
+        stage_meta[i].must_run_serial, stage_meta[i].is_hash_join_build});
   }
 
   // Unwrap any leading `PhysicalCteAnchorNode`s so `PipelineExecutor::Execute`
@@ -1972,7 +2356,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   }
 
   return std::make_unique<PipelineExecutor>(
-      std::move(pipelines), std::move(owned_telemetry), active_telemetry,
+      std::move(stages), std::move(owned_telemetry), active_telemetry,
       std::move(effective_ctx), effective_root->kind, effective_root,
       root.result_sink, root.insert_sink, root.update_sink, root.delete_sink,
       std::move(root.dml_returning_state));

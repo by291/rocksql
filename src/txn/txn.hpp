@@ -136,6 +136,12 @@ class Transaction {
     return write_buffer_.CommittedCount();
   }
 
+  // Returns true iff the current active statement has buffered mutations that
+  // have not yet been promoted by `CommitStatement()`.
+  [[nodiscard]] bool has_uncommitted_statement_writes() const noexcept {
+    return write_buffer_.HasUncommittedStatementWrites();
+  }
+
   [[nodiscard]] const TxnBufferConfig& spill_config() const noexcept {
     return write_buffer_.config();
   }

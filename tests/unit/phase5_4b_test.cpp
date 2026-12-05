@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "common/type.hpp"
@@ -32,15 +33,19 @@
 #include "execution/operator_base.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/range_split_utils.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "function/function_registry.hpp"
+#include "parser/parser.hpp"
+#include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -1549,6 +1554,523 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   }
   EXPECT_EQ(leftover_spills, 0u);
   std::filesystem::remove_all(spill_dir);
+}
+
+// -----------------------------------------------------------------------------
+// Task 5: Per-Branch UnionState & Dependency-Driven PipelineExecutor DAG Scheduler
+// -----------------------------------------------------------------------------
+
+TEST(Phase54bTest,
+     PipelineExecutorDagRunsIndependentBranchesConcurrentlyAndSerializesDeps) {
+  ParallelExecutor pool(/*num_threads=*/4);
+
+  // Synthetic source invoking a callback once and emitting 1 dummy row.
+  class CallbackSource final : public PhysicalSource {
+   public:
+    explicit CallbackSource(std::function<Status()> fn)
+        : fn_(std::move(fn)), types_{LogicalType(TypeId::INT4)} {}
+
+    [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+        const noexcept override {
+      return types_;
+    }
+
+    [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+      if (done_) {
+        chunk->Reset();
+        return SourceResult::FINISHED;
+      }
+      done_ = true;
+      if (fn_) {
+        if (Status st = fn_(); !st.ok()) {
+          return st;
+        }
+      }
+      chunk->Reset();
+      chunk->data(0).SetValue(0, Value::MakeInt4(1));
+      chunk->SetCardinality(1);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+   private:
+    std::function<Status()> fn_;
+    std::vector<LogicalType> types_;
+    bool done_ = false;
+  };
+
+  class NoopSink final : public PhysicalSink {
+   public:
+    [[nodiscard]] Result<SinkResult> Consume(const DataChunk&) override {
+      return SinkResult::NEED_MORE_INPUT;
+    }
+    [[nodiscard]] Status Finalize() override { return Status::Ok(); }
+  };
+
+  // Case 1: Diamond/Star DAG of 4 independent branches feeding root stage 4.
+  {
+    std::atomic<int> active{0};
+    std::atomic<int> max_concurrent{0};
+    std::atomic<int> branches_done{0};
+    std::atomic<bool> root_saw_all_done{false};
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int arrived = 0;
+
+    auto make_branch_pipe = [&]() {
+      return std::make_unique<Pipeline>(
+          std::make_unique<CallbackSource>([&]() -> Status {
+            const int cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int prev_max = max_concurrent.load(std::memory_order_relaxed);
+            while (cur > prev_max &&
+                   !max_concurrent.compare_exchange_weak(prev_max, cur)) {
+            }
+            {
+              std::unique_lock<std::mutex> lk(barrier_mu);
+              ++arrived;
+              barrier_cv.notify_all();
+              // Wait briefly for at least 2 branches to overlap concurrently.
+              barrier_cv.wait_for(lk, std::chrono::milliseconds(300),
+                                  [&]() { return arrived >= 2; });
+            }
+            active.fetch_sub(1, std::memory_order_acq_rel);
+            branches_done.fetch_add(1, std::memory_order_acq_rel);
+            return Status::Ok();
+          }),
+          std::vector<std::unique_ptr<PhysicalOperator>>{},
+          std::make_unique<NoopSink>());
+    };
+
+    auto ctx = std::make_shared<ExecContext>();
+    ctx->parallel_executor = &pool;
+    ctx->max_parallel_workers = 4;
+
+    std::vector<PipelineExecutor::PipelineStage> stages;
+    for (int i = 0; i < 4; ++i) {
+      auto p = make_branch_pipe();
+      p->SetExecContext(ctx.get());
+      stages.push_back(PipelineExecutor::PipelineStage{
+          std::move(p), /*deps=*/{}, /*must_run_serial=*/false,
+          /*is_hash_join_build=*/true});
+    }
+
+    auto root_sink = std::make_unique<QueryResultSink>();
+    QueryResultSink* root_sink_ptr = root_sink.get();
+    auto root_pipe = std::make_unique<Pipeline>(
+        std::make_unique<CallbackSource>([&]() -> Status {
+          root_saw_all_done.store(
+              branches_done.load(std::memory_order_acquire) == 4 &&
+                  active.load(std::memory_order_acquire) == 0,
+              std::memory_order_release);
+          return Status::Ok();
+        }),
+        std::vector<std::unique_ptr<PhysicalOperator>>{}, std::move(root_sink));
+    root_pipe->SetExecContext(ctx.get());
+    stages.push_back(PipelineExecutor::PipelineStage{
+        std::move(root_pipe), /*deps=*/{0, 1, 2, 3},
+        /*must_run_serial=*/false, /*is_hash_join_build=*/false});
+
+    PipelineExecutor exec(std::move(stages), nullptr, nullptr, ctx,
+                          PhysicalPlanKind::SEQ_SCAN, nullptr, root_sink_ptr,
+                          nullptr, nullptr, nullptr);
+    Status st = exec.Execute();
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_GE(max_concurrent.load(), 2);
+    EXPECT_EQ(branches_done.load(), 4);
+    EXPECT_TRUE(root_saw_all_done.load());
+    EXPECT_EQ(exec.result_rows().size(), 1u);
+  }
+
+  // Case 2: Linear 3-stage chain bypasses DAG overhead cleanly and runs 0->1->2.
+  {
+    std::vector<int> order;
+    auto ctx = std::make_shared<ExecContext>();
+    ctx->parallel_executor = &pool;
+    ctx->max_parallel_workers = 4;
+
+    std::vector<PipelineExecutor::PipelineStage> stages;
+    for (int i = 0; i < 3; ++i) {
+      auto p = std::make_unique<Pipeline>(
+          std::make_unique<CallbackSource>([&, i]() -> Status {
+            order.push_back(i);
+            return Status::Ok();
+          }),
+          std::vector<std::unique_ptr<PhysicalOperator>>{},
+          std::make_unique<NoopSink>());
+      p->SetExecContext(ctx.get());
+      std::vector<size_t> deps;
+      if (i > 0) {
+        deps.push_back(static_cast<size_t>(i - 1));
+      }
+      stages.push_back(PipelineExecutor::PipelineStage{
+          std::move(p), std::move(deps), false, false});
+    }
+
+    PipelineExecutor exec(std::move(stages), nullptr, nullptr, ctx,
+                          PhysicalPlanKind::SEQ_SCAN, nullptr, nullptr, nullptr,
+                          nullptr, nullptr);
+    ASSERT_TRUE(exec.Execute().ok());
+    EXPECT_EQ(order, (std::vector<int>{0, 1, 2}));
+  }
+
+  // Case 3: `must_run_serial = true` stage runs exclusively (`active_parallel == 0`).
+  {
+    std::atomic<int> active_parallel{0};
+    std::atomic<bool> serial_saw_zero_active{false};
+    auto ctx = std::make_shared<ExecContext>();
+    ctx->parallel_executor = &pool;
+    ctx->max_parallel_workers = 4;
+
+    std::vector<PipelineExecutor::PipelineStage> stages;
+    for (int i = 0; i < 2; ++i) {
+      auto p = std::make_unique<Pipeline>(
+          std::make_unique<CallbackSource>([&]() -> Status {
+            active_parallel.fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            active_parallel.fetch_sub(1, std::memory_order_acq_rel);
+            return Status::Ok();
+          }),
+          std::vector<std::unique_ptr<PhysicalOperator>>{},
+          std::make_unique<NoopSink>());
+      p->SetExecContext(ctx.get());
+      stages.push_back(PipelineExecutor::PipelineStage{
+          std::move(p), {}, /*must_run_serial=*/false, false});
+    }
+
+    // Serial stage has NO explicit deps yet MUST wait for `active_bg_count == 0`.
+    auto serial_p = std::make_unique<Pipeline>(
+        std::make_unique<CallbackSource>([&]() -> Status {
+          serial_saw_zero_active.store(
+              active_parallel.load(std::memory_order_acquire) == 0,
+              std::memory_order_release);
+          return Status::Ok();
+        }),
+        std::vector<std::unique_ptr<PhysicalOperator>>{},
+        std::make_unique<NoopSink>());
+    serial_p->SetExecContext(ctx.get());
+    stages.push_back(PipelineExecutor::PipelineStage{
+        std::move(serial_p), {}, /*must_run_serial=*/true, false});
+
+    PipelineExecutor exec(std::move(stages), nullptr, nullptr, ctx,
+                          PhysicalPlanKind::SEQ_SCAN, nullptr, nullptr, nullptr,
+                          nullptr, nullptr);
+    ASSERT_TRUE(exec.Execute().ok());
+    EXPECT_TRUE(serial_saw_zero_active.load());
+  }
+
+  // Case 4: Failing sibling branch latches error and waits for all in-flight
+  // siblings to unwind cleanly before returning.
+  {
+    std::atomic<int> in_flight{0};
+    std::atomic<bool> root_ran{false};
+    auto ctx = std::make_shared<ExecContext>();
+    ctx->parallel_executor = &pool;
+    ctx->max_parallel_workers = 4;
+
+    std::vector<PipelineExecutor::PipelineStage> stages;
+    for (int i = 0; i < 3; ++i) {
+      auto p = std::make_unique<Pipeline>(
+          std::make_unique<CallbackSource>([&, i]() -> Status {
+            in_flight.fetch_add(1, std::memory_order_acq_rel);
+            if (i == 1) {
+              in_flight.fetch_sub(1, std::memory_order_acq_rel);
+              return Status::Error(SqlState::INTERNAL_ERROR,
+                                   "synthetic branch 1 failure");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            in_flight.fetch_sub(1, std::memory_order_acq_rel);
+            return Status::Ok();
+          }),
+          std::vector<std::unique_ptr<PhysicalOperator>>{},
+          std::make_unique<NoopSink>());
+      p->SetExecContext(ctx.get());
+      stages.push_back(
+          PipelineExecutor::PipelineStage{std::move(p), {}, false, false});
+    }
+
+    auto root_p = std::make_unique<Pipeline>(
+        std::make_unique<CallbackSource>([&]() -> Status {
+          root_ran.store(true, std::memory_order_release);
+          return Status::Ok();
+        }),
+        std::vector<std::unique_ptr<PhysicalOperator>>{},
+        std::make_unique<NoopSink>());
+    root_p->SetExecContext(ctx.get());
+    stages.push_back(PipelineExecutor::PipelineStage{
+        std::move(root_p), {0, 1, 2}, false, false});
+
+    PipelineExecutor exec(std::move(stages), nullptr, nullptr, ctx,
+                          PhysicalPlanKind::SEQ_SCAN, nullptr, nullptr, nullptr,
+                          nullptr, nullptr);
+    Status st = exec.Execute();
+    EXPECT_FALSE(st.ok());
+    EXPECT_NE(st.message().find("synthetic branch 1 failure"),
+              std::string::npos);
+    EXPECT_EQ(in_flight.load(std::memory_order_acquire), 0);
+    EXPECT_FALSE(root_ran.load(std::memory_order_acquire));
+  }
+
+  // Case 5: Lock-free per-branch `UnionState` preserves exact deterministic
+  // branch order `0 .. 3` across 4 concurrent DAG producer branches.
+  {
+    auto ustate = std::make_shared<UnionState>();
+    ustate->output_types = {LogicalType(TypeId::INT4)};
+    ustate->InitBranches(4);
+
+    class BranchSeqSource final : public PhysicalSource {
+     public:
+      BranchSeqSource(int32_t base, int32_t count)
+          : base_(base), count_(count), types_{LogicalType(TypeId::INT4)} {}
+      [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
+          const noexcept override {
+        return types_;
+      }
+      [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override {
+        if (pos_ >= count_) {
+          chunk->Reset();
+          return SourceResult::FINISHED;
+        }
+        const int32_t n = std::min<int32_t>(
+            count_ - pos_, static_cast<int32_t>(kStandardVectorSize));
+        chunk->Reset();
+        for (int32_t i = 0; i < n; ++i) {
+          chunk->data(0).SetValue(static_cast<size_t>(i),
+                                  Value::MakeInt4(base_ + pos_ + i));
+        }
+        pos_ += n;
+        chunk->SetCardinality(static_cast<size_t>(n));
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+
+     private:
+      int32_t base_;
+      int32_t count_;
+      int32_t pos_ = 0;
+      std::vector<LogicalType> types_;
+    };
+
+    auto ctx = std::make_shared<ExecContext>();
+    ctx->parallel_executor = &pool;
+    ctx->max_parallel_workers = 4;
+
+    std::vector<PipelineExecutor::PipelineStage> stages;
+    for (uint32_t bi = 0; bi < 4; ++bi) {
+      auto p = std::make_unique<Pipeline>(
+          std::make_unique<BranchSeqSource>(static_cast<int32_t>(bi * 100), 100),
+          std::vector<std::unique_ptr<PhysicalOperator>>{},
+          std::make_unique<UnionSink>(ustate, bi, 4u));
+      p->SetExecContext(ctx.get());
+      stages.push_back(
+          PipelineExecutor::PipelineStage{std::move(p), {}, false, false});
+    }
+
+    auto qrs = std::make_unique<QueryResultSink>();
+    QueryResultSink* qrs_ptr = qrs.get();
+    auto read_p = std::make_unique<Pipeline>(
+        std::make_unique<UnionSource>(ustate, ustate->output_types),
+        std::vector<std::unique_ptr<PhysicalOperator>>{}, std::move(qrs));
+    read_p->SetExecContext(ctx.get());
+    // Force sequential UnionSource read to verify exact `0..399` branch order.
+    read_p->SetWorkerBudgetOverride(1u);
+    stages.push_back(PipelineExecutor::PipelineStage{
+        std::move(read_p), {0, 1, 2, 3}, false, false});
+
+    PipelineExecutor exec(std::move(stages), nullptr, nullptr, ctx,
+                          PhysicalPlanKind::UNION, nullptr, qrs_ptr, nullptr,
+                          nullptr, nullptr);
+    Status st = exec.Execute();
+    ASSERT_TRUE(st.ok()) << st.message();
+    ASSERT_EQ(exec.result_rows().size(), 400u);
+    for (int32_t i = 0; i < 400; ++i) {
+      ASSERT_EQ(exec.result_rows()[static_cast<size_t>(i)][0].GetInt4(), i);
+    }
+  }
+}
+
+TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
+  const std::filesystem::path db_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_p54b_dag_sql_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::remove_all(db_dir);
+
+  DbConfig cfg;
+  cfg.data_dir = db_dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  std::unique_ptr<Database> db = std::move(db_res).value();
+
+  Session sess(db.get());
+  auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
+    auto res = sess.Execute(sql);
+    EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
+    if (!res.ok() || res.value().empty()) {
+      return {};
+    }
+    return res.value()[0].rows;
+  };
+
+  run_sql("CREATE TABLE d1 (id INT PRIMARY KEY, v INT)");
+  run_sql("CREATE TABLE d2 (id INT PRIMARY KEY, v INT)");
+  run_sql("CREATE TABLE d3 (id INT PRIMARY KEY, v INT)");
+  run_sql("CREATE TABLE empty_dim (id INT PRIMARY KEY, v INT)");
+  run_sql("CREATE TABLE fact (id INT PRIMARY KEY, k1 INT, k2 INT, k3 INT, val INT)");
+  run_sql("CREATE TABLE snow_mid (id INT PRIMARY KEY, k3 INT, v INT)");
+
+  run_sql(
+      "INSERT INTO d1 SELECT g, g * 2 FROM generate_series(1, 200) AS g");
+  run_sql(
+      "INSERT INTO d2 SELECT g, g * 3 FROM generate_series(1, 200) AS g");
+  run_sql(
+      "INSERT INTO d3 SELECT g, g * 5 FROM generate_series(1, 100) AS g");
+  run_sql(
+      "INSERT INTO snow_mid SELECT g, (g % 100) + 1, g * 7 "
+      "FROM generate_series(1, 300) AS g");
+  run_sql(
+      "INSERT INTO fact SELECT g, (g % 200) + 1, (g % 200) + 1, "
+      "(g % 100) + 1, g FROM generate_series(1, 2000) AS g");
+  run_sql("ANALYZE d1; ANALYZE d2; ANALYZE d3; ANALYZE empty_dim; "
+          "ANALYZE snow_mid; ANALYZE fact;");
+
+  // 1. Inspect lowered DAG for 3-dimension star INNER JOIN under default
+  // `enable_aqe = on`: sibling `is_hash_join_build` stages MUST have disjoint
+  // `deps` so dimension builds execute concurrently!
+  const std::string star_sql =
+      "SELECT COUNT(*), SUM(f.val + d1.v + d2.v + d3.v) "
+      "FROM fact f "
+      "JOIN d1 ON f.k1 = d1.id "
+      "JOIN d2 ON f.k2 = d2.id "
+      "JOIN d3 ON f.k3 = d3.id";
+  {
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_NE(txn, nullptr);
+    auto parsed = Parser::Parse(star_sql);
+    ASSERT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    ASSERT_TRUE(bound.ok());
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(logical.ok());
+    auto opt = Planner::OptimizeLogicalPlan(
+        std::move(logical).value(), db->catalog(), txn->read_ts());
+    auto phys =
+        Planner::CreatePhysicalPlan(*opt, db->catalog(), txn->read_ts());
+    ASSERT_TRUE(phys.ok());
+
+    ExecContext inspect_ctx;
+    inspect_ctx.enable_aqe = true;
+    inspect_ctx.enable_runtime_filter = true;
+    inspect_ctx.max_parallel_workers = 4;
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *phys.value(), txn.get(), db->catalog(), false, &inspect_ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    const auto& meta = exec_res.value()->stage_meta();
+    size_t disjoint_hj_builds = 0;
+    for (const auto& sm : meta) {
+      if (sm.is_hash_join_build && sm.deps.empty()) {
+        ++disjoint_hj_builds;
+      }
+    }
+    EXPECT_GE(disjoint_hj_builds, 2u);
+    db->txn_manager()->Abort(txn.get());
+  }
+
+  // Helper verifying `max_parallel_workers_per_gather = 1` vs `4` exact SQL parity.
+  auto assert_sql_parity = [&](const std::string& sql) {
+    run_sql("SET enable_aqe = on");
+    run_sql("SET enable_runtime_filter = on");
+    run_sql("SET max_parallel_workers_per_gather = 1");
+    auto r1 = run_sql(sql);
+    run_sql("SET max_parallel_workers_per_gather = 4");
+    auto r4 = run_sql(sql);
+    EXPECT_EQ(r4, r1) << "Parity mismatch for: " << sql;
+  };
+
+  assert_sql_parity(star_sql);
+
+  // 2. Snowflake join (`d3` filters `snow_mid` -> joins `fact`).
+  assert_sql_parity(
+      "SELECT COUNT(*), SUM(f.val + m.v + d3.v) "
+      "FROM fact f "
+      "JOIN snow_mid m ON f.k1 = m.id "
+      "JOIN d3 ON m.k3 = d3.id "
+      "WHERE d3.v <= 100");
+
+  // 3. `small_empty JOIN HashAgg(big_probe)` preserves AQE-1 empty-build skip.
+  {
+    const std::string aqe1_sql =
+        "SELECT COUNT(*) FROM empty_dim e "
+        "JOIN (SELECT k1, SUM(val) AS s FROM fact GROUP BY k1) g "
+        "ON e.id = g.k1";
+    assert_sql_parity(aqe1_sql);
+    run_sql("SET max_parallel_workers_per_gather = 4");
+    run_sql("SET enable_aqe = on");
+    auto rows = run_sql(aqe1_sql);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0][0].GetInt8(), 0);
+
+    auto exp_rows = run_sql("EXPLAIN ANALYZE " + aqe1_sql);
+    std::string plan_text;
+    for (const auto& r : exp_rows) {
+      if (!r.empty()) {
+        plan_text += r[0].GetText() + "\n";
+      }
+    }
+    EXPECT_NE(plan_text.find("empty-build-skip"), std::string::npos)
+        << plan_text;
+  }
+
+  // 4. 4-branch `UNION ALL` concurrent lock-free materialization.
+  assert_sql_parity(
+      "SELECT COUNT(*), SUM(v) FROM ("
+      "  SELECT id AS v FROM d1 "
+      "  UNION ALL SELECT id AS v FROM d2 "
+      "  UNION ALL SELECT id AS v FROM d3 "
+      "  UNION ALL SELECT id AS v FROM snow_mid"
+      ") u");
+
+  // 5. 2 independent + 1 dependent materialized CTEs: verify independent CTEs
+  // have disjoint `deps` while the dependent CTE waits for its upstream CTE.
+  const std::string cte_sql =
+      "WITH a AS MATERIALIZED (SELECT id, v FROM d1 WHERE id <= 100), "
+      "     b AS MATERIALIZED (SELECT id, v FROM d2 WHERE id <= 100), "
+      "     c AS MATERIALIZED (SELECT id, v * 2 AS v2 FROM a WHERE id <= 50) "
+      "SELECT COUNT(*), SUM(c.v2 + b.v) FROM c JOIN b ON c.id = b.id";
+  {
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_NE(txn, nullptr);
+    auto parsed = Parser::Parse(cte_sql);
+    ASSERT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    ASSERT_TRUE(bound.ok());
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(logical.ok());
+    auto opt = Planner::OptimizeLogicalPlan(
+        std::move(logical).value(), db->catalog(), txn->read_ts());
+    auto phys =
+        Planner::CreatePhysicalPlan(*opt, db->catalog(), txn->read_ts());
+    ASSERT_TRUE(phys.ok());
+
+    ExecContext inspect_ctx;
+    inspect_ctx.max_parallel_workers = 4;
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *phys.value(), txn.get(), db->catalog(), false, &inspect_ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    const auto& meta = exec_res.value()->stage_meta();
+    // Stages 0 (`a`) and 1 (`b`) are independent (`deps.empty()`), while
+    // stage 2 (`c`) scans `a` so `deps` contains `0`!
+    ASSERT_GE(meta.size(), 4u);
+    EXPECT_TRUE(meta[0].deps.empty());
+    EXPECT_TRUE(meta[1].deps.empty());
+    EXPECT_NE(std::find(meta[2].deps.begin(), meta[2].deps.end(), 0u),
+              meta[2].deps.end());
+    db->txn_manager()->Abort(txn.get());
+  }
+  assert_sql_parity(cte_sql);
+
+  db.reset();
+  std::filesystem::remove_all(db_dir);
 }
 
 }  // namespace

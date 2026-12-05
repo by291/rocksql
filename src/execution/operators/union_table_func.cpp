@@ -114,7 +114,16 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 // -----------------------------------------------------------------------------
 
 UnionSink::UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized)
-    : state_(std::move(state)), mark_finalized_(mark_finalized) {}
+    : state_(std::move(state)),
+      mark_finalized_(mark_finalized),
+      use_branch_slot_(false) {}
+
+UnionSink::UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
+                     uint32_t total_branches)
+    : state_(std::move(state)),
+      branch_idx_(branch_idx),
+      total_branches_(total_branches),
+      use_branch_slot_(true) {}
 
 Result<SinkResult> UnionSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
@@ -131,9 +140,21 @@ Result<SinkResult> UnionSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  state_->rows.reserve(state_->rows.size() + row_count);
+  std::vector<std::vector<Value>>* target = nullptr;
+  if (use_branch_slot_) {
+    if (branch_idx_ >= state_->branch_rows.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "UnionSink::Consume: branch_idx out of bounds for UnionState");
+    }
+    target = &state_->branch_rows[branch_idx_];
+  } else {
+    target = &state_->rows;
+  }
+
+  target->reserve(target->size() + row_count);
   for (size_t r = 0; r < row_count; ++r) {
-    state_->rows.push_back(ExtractChunkRow(chunk, r, state_->output_types));
+    target->push_back(ExtractChunkRow(chunk, r, state_->output_types));
   }
   return SinkResult::NEED_MORE_INPUT;
 }
@@ -143,8 +164,16 @@ Status UnionSink::Finalize() {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "UnionSink::Finalize called with null state");
   }
-  if (mark_finalized_) {
-    state_->finalized = true;
+  if (use_branch_slot_) {
+    const uint32_t done =
+        state_->completed_branches.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const uint32_t expected =
+        (total_branches_ > 0) ? total_branches_ : state_->total_branches;
+    if (done >= expected) {
+      state_->finalized.store(true, std::memory_order_release);
+    }
+  } else if (mark_finalized_) {
+    state_->finalized.store(true, std::memory_order_release);
   }
   return Status::Ok();
 }
@@ -164,8 +193,21 @@ Status UnionSink::CombineWorkerSinks(
     return Status::Ok();
   }
 
+  std::vector<std::vector<Value>>* target = nullptr;
+  if (use_branch_slot_) {
+    if (branch_idx_ >= state_->branch_rows.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "UnionSink::CombineWorkerSinks: branch_idx out of bounds");
+    }
+    target = &state_->branch_rows[branch_idx_];
+  } else {
+    target = &state_->rows;
+  }
+
   // Append worker buffers in deterministic `worker_id` order (`0 .. W-1`),
-  // preserving `SupportsOrderedParallelCombine() == true`.
+  // preserving `SupportsOrderedParallelCombine() == true` and lock-free
+  // per-branch isolation when multiple DAG `UNION` branches run concurrently.
   size_t total_extra = 0;
   for (const auto& s : *worker_sinks) {
     if (const auto* w = dynamic_cast<const UnionSink*>(s.get())) {
@@ -175,14 +217,14 @@ Status UnionSink::CombineWorkerSinks(
     }
   }
 
-  state_->rows.reserve(state_->rows.size() + total_extra);
+  target->reserve(target->size() + total_extra);
   for (auto& s : *worker_sinks) {
     auto* w = dynamic_cast<UnionSink*>(s.get());
     if (w == nullptr || w->state_ == nullptr) {
       continue;
     }
     for (auto& row : w->state_->rows) {
-      state_->rows.push_back(std::move(row));
+      target->push_back(std::move(row));
     }
     w->state_->rows.clear();
   }
@@ -194,32 +236,71 @@ UnionSource::UnionSource(std::shared_ptr<UnionState> state,
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
 
 Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
-  if (state_ == nullptr || !state_->finalized) {
+  if (state_ == nullptr || !state_->finalized.load(std::memory_order_acquire)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "UnionSource::GetData called with unfinalized state");
   }
-  return EmitMaterializedRows(state_->rows, output_types_.size(), &cursor_,
-                              chunk);
+  if (!state_->use_branch_slots) {
+    return EmitMaterializedRows(state_->rows, output_types_.size(), &cursor_,
+                                chunk);
+  }
+
+  // Emit rows across per-branch buffers in exact deterministic branch order
+  // `0 .. branch_rows.size() - 1`, packing across branch boundaries up to
+  // `kStandardVectorSize` rows per chunk.
+  chunk->Reset();
+  const size_t ncols = output_types_.size();
+  size_t out_idx = 0;
+
+  while (branch_cursor_ < state_->branch_rows.size() &&
+         out_idx < kStandardVectorSize) {
+    const auto& cur_branch = state_->branch_rows[branch_cursor_];
+    if (cursor_ >= cur_branch.size()) {
+      ++branch_cursor_;
+      cursor_ = 0;
+      continue;
+    }
+    const size_t take =
+        std::min(kStandardVectorSize - out_idx, cur_branch.size() - cursor_);
+    for (size_t i = 0; i < take; ++i) {
+      const auto& row = cur_branch[cursor_ + i];
+      for (size_t c = 0; c < ncols; ++c) {
+        chunk->data(c).SetValue(out_idx + i, row[c]);
+      }
+    }
+    out_idx += take;
+    cursor_ += take;
+  }
+
+  if (out_idx == 0) {
+    return SourceResult::FINISHED;
+  }
+  chunk->SetCardinality(out_idx);
+  return SourceResult::HAVE_MORE_OUTPUT;
 }
 
 namespace {
 
 struct UnionGlobalState final : public GlobalSourceState {
   [[nodiscard]] bool IsShortCircuited() const noexcept override {
-    return state == nullptr || state->rows.empty();
+    return state == nullptr || total_rows == 0;
   }
 
   [[nodiscard]] uint32_t EffectiveWorkers(
       uint32_t requested) const noexcept override {
-    if (state == nullptr || state->rows.size() <= 1) {
+    if (state == nullptr || total_rows <= 1) {
       return 1;
     }
     return static_cast<uint32_t>(
-        std::min<uint64_t>(requested, state->rows.size()));
+        std::min<uint64_t>(requested, static_cast<uint64_t>(total_rows)));
   }
 
   std::shared_ptr<UnionState> state;
   std::vector<LogicalType> output_types;
+  // Prefix sums of per-branch sizes when `state->use_branch_slots == true`.
+  // `branch_offsets.size() == branch_rows.size() + 1`, with `branch_offsets.back() == total_rows`.
+  std::vector<size_t> branch_offsets;
+  size_t total_rows = 0;
   std::atomic<size_t> next_row{0};
 };
 
@@ -239,7 +320,7 @@ class UnionWorkerSource final : public PhysicalSource {
                            "UnionWorkerSource::GetData null argument");
     }
 
-    const size_t total = global_->state->rows.size();
+    const size_t total = global_->total_rows;
     const size_t start =
         global_->next_row.fetch_add(kStandardVectorSize,
                                     std::memory_order_relaxed);
@@ -253,10 +334,40 @@ class UnionWorkerSource final : public PhysicalSource {
     const size_t ncols = global_->output_types.size();
 
     chunk->Reset();
-    for (size_t i = 0; i < count; ++i) {
-      const auto& row = global_->state->rows[start + i];
-      for (size_t c = 0; c < ncols; ++c) {
-        chunk->data(c).SetValue(i, row[c]);
+    if (!global_->state->use_branch_slots) {
+      for (size_t i = 0; i < count; ++i) {
+        const auto& row = global_->state->rows[start + i];
+        for (size_t c = 0; c < ncols; ++c) {
+          chunk->data(c).SetValue(i, row[c]);
+        }
+      }
+    } else {
+      // Locate starting branch via prefix offsets and copy linearly across
+      // branch boundaries in deterministic `0 .. B-1` order.
+      const auto& offsets = global_->branch_offsets;
+      size_t bi = static_cast<size_t>(
+          std::upper_bound(offsets.begin(), offsets.end(), start) -
+          offsets.begin() - 1);
+      size_t local_pos = start - offsets[bi];
+      size_t copied = 0;
+
+      while (copied < count && bi < global_->state->branch_rows.size()) {
+        const auto& cur_branch = global_->state->branch_rows[bi];
+        if (local_pos >= cur_branch.size()) {
+          ++bi;
+          local_pos = 0;
+          continue;
+        }
+        const size_t take =
+            std::min(count - copied, cur_branch.size() - local_pos);
+        for (size_t i = 0; i < take; ++i) {
+          const auto& row = cur_branch[local_pos + i];
+          for (size_t c = 0; c < ncols; ++c) {
+            chunk->data(c).SetValue(copied + i, row[c]);
+          }
+        }
+        copied += take;
+        local_pos += take;
       }
     }
     chunk->SetCardinality(count);
@@ -271,7 +382,7 @@ class UnionWorkerSource final : public PhysicalSource {
 
 Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
     const ParallelSourceRequest& /*req*/) {
-  if (state_ == nullptr || !state_->finalized) {
+  if (state_ == nullptr || !state_->finalized.load(std::memory_order_acquire)) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "UnionSource::CreateGlobalSourceState called with unfinalized state");
@@ -279,6 +390,18 @@ Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
   auto gs = std::make_shared<UnionGlobalState>();
   gs->state = state_;
   gs->output_types = output_types_;
+  if (state_->use_branch_slots) {
+    gs->branch_offsets.reserve(state_->branch_rows.size() + 1);
+    size_t acc = 0;
+    gs->branch_offsets.push_back(0);
+    for (const auto& br : state_->branch_rows) {
+      acc += br.size();
+      gs->branch_offsets.push_back(acc);
+    }
+    gs->total_rows = acc;
+  } else {
+    gs->total_rows = state_->rows.size();
+  }
   return gs;
 }
 
