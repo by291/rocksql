@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include <rocksdb/comparator.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
@@ -1798,9 +1799,12 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
               ComputeMonotonicNextIndexIdToPersist(assigned_index_id + 1);
         }
 
+        std::string ts_buf;
+        rocksdb::EncodeU64Ts(commit_ts, &ts_buf);
+        const rocksdb::Slice ts_slice(ts_buf);
+
         for (const BackfillEntry& entry : backfill_entries) {
-          batch->Put(engine_->cf_data(),
-                     KeyCodec::EncodeMvccKey(entry.logical_key, commit_ts),
+          batch->Put(engine_->cf_index(), entry.logical_key, ts_slice,
                      entry.encoded_value);
         }
         batch->Put(engine_->cf_meta(), table_meta_key, serialized_json.value());

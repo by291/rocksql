@@ -23,10 +23,6 @@ void AppendUint128Le(UInt128 value, std::string* out) {
 
 }  // namespace
 
-std::string RowCodec::EncodeTombstone() {
-  return std::string(1, static_cast<char>(kTombstoneTag));
-}
-
 std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
                                     std::span<const Value> cols) {
   assert(cols.size() <= std::numeric_limits<uint16_t>::max());
@@ -39,9 +35,8 @@ std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
   std::string out(header_size, '\0');
   out.reserve(header_size + static_cast<size_t>(col_count) * 8u);
 
-  out[0] = static_cast<char>(kLiveTag);
-  binary_codec::EncodeU16Le(schema_version, &out[1]);
-  binary_codec::EncodeU16Le(col_count, &out[3]);
+  binary_codec::EncodeU16Le(schema_version, &out[0]);
+  binary_codec::EncodeU16Le(col_count, &out[2]);
 
   for (uint16_t i = 0; i < col_count; ++i) {
     if (cols[i].IsNull()) {
@@ -79,9 +74,8 @@ void RowCodec::LiveRowBuilder::Begin(uint16_t schema_version,
   }
   out_->assign(header_size_, '\0');
 
-  (*out_)[0] = static_cast<char>(kLiveTag);
-  binary_codec::EncodeU16Le(schema_version, &(*out_)[1]);
-  binary_codec::EncodeU16Le(col_count, &(*out_)[3]);
+  binary_codec::EncodeU16Le(schema_version, &(*out_)[0]);
+  binary_codec::EncodeU16Le(col_count, &(*out_)[2]);
 }
 
 void RowCodec::LiveRowBuilder::RecordColumnEndOffset() noexcept {
@@ -170,23 +164,13 @@ void RowCodec::LiveRowBuilder::Finish() noexcept {
   assert(cur_col_ == col_count_);
 }
 
-bool RowCodec::IsTombstone(std::string_view raw_val) noexcept {
-  return !raw_val.empty() && static_cast<uint8_t>(raw_val[0]) == kTombstoneTag;
-}
-
 Result<uint16_t> RowCodec::ReadSchemaVersion(std::string_view raw_val) {
   if (raw_val.size() < kHeaderFixedBytes) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RowCodec::ReadSchemaVersion: truncated row header");
   }
 
-  const uint8_t tag = static_cast<uint8_t>(raw_val[0]);
-  if (tag != kLiveTag) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "RowCodec::ReadSchemaVersion: expected live row tag");
-  }
-
-  return binary_codec::DecodeU16Le(raw_val.data() + 1);
+  return binary_codec::DecodeU16Le(raw_val.data());
 }
 
 Result<Value> RowCodec::DecodeCellValue(LogicalType type,

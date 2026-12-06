@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include <rocksdb/comparator.h>
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
@@ -2191,7 +2192,9 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
         [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
           ext_populate_tid = std::this_thread::get_id();
           ext_commit_ts = commit_ts;
-          batch->Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k_ext, commit_ts),
+          std::string ts_buf;
+          rocksdb::EncodeU64Ts(commit_ts, &ts_buf);
+          batch->Put(eng->cf_data(), k_ext, rocksdb::Slice(ts_buf),
                      MakeRowValue(20));
           return Status::Ok();
         });
@@ -2249,8 +2252,10 @@ TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
 
   // Write synthetic unpublished MVCC key at ts=10 while CurrentTimestamp() == 0.
   {
+    std::string ts10_buf;
+    rocksdb::EncodeU64Ts(10, &ts10_buf);
     rocksdb::WriteBatch raw;
-    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k1, 10), MakeRowValue(999));
+    raw.Put(eng->cf_data(), k1, rocksdb::Slice(ts10_buf), MakeRowValue(999));
     ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
@@ -2273,11 +2278,12 @@ TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
 
   {
+    std::string ts100_buf;
+    rocksdb::EncodeU64Ts(100, &ts100_buf);
+    const rocksdb::Slice ts100_slice(ts100_buf);
     rocksdb::WriteBatch raw;
-    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k2, 100),
-            MakeRowValue(777));
-    raw.Put(eng->cf_data(), KeyCodec::EncodeMvccKey(k3, 100),
-            RowCodec::EncodeTombstone());
+    raw.Put(eng->cf_data(), k2, ts100_slice, MakeRowValue(777));
+    raw.Delete(eng->cf_data(), k3, ts100_slice);
     ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
   }
 
@@ -2448,6 +2454,133 @@ TEST(TxnMvccTest, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
   EXPECT_EQ(reader->Get(MakeRowKey(1, 1002)).value().value(),
             MakeRowValue(1002));
   mgr.Abort(reader.get());
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_txn_post_snap_del_conflict_test";
+  std::filesystem::remove_all(tmp);
+  auto eng = RocksEngine::Open(tmp.string()).value();
+  GroupCommitConfig gc_cfg;
+  gc_cfg.delay_us = 0;
+  gc_cfg.max_batch_size = 64;
+  TxnManager mgr(eng.get(), /*sync_wal=*/false, gc_cfg);
+
+  const std::string k_ins_del = MakeRowKey(1, 10);
+  const std::string k_batch_del = MakeRowKey(1, 20);
+
+  // Seed k_batch_del at ts=1; k_ins_del does NOT exist yet at ts=1.
+  {
+    auto seed = mgr.Begin();
+    ASSERT_TRUE(
+        seed->BufferPut(k_batch_del, MakeRowValue(20), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(seed->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(seed.get()).ok());
+  }
+
+  // 1. Reader takes snapshot at ts=1 (k_ins_del absent).
+  //    Concurrent txn inserts k_ins_del at ts=2, then another deletes it at ts=3.
+  //    `GetLatestCommittedRow(k_ins_del)` MUST report `{exists=true,
+  //    is_tombstone=true, commit_ts=3}` via `HasPutInTimestampRange`, and an
+  //    UPDATE_OR_DELETE from the ts=1 snapshot MUST fail with 40001!
+  auto t_snap = mgr.Begin();
+  ASSERT_EQ(t_snap->read_ts(), 1u);
+
+  {
+    auto t_ins = mgr.Begin();
+    ASSERT_TRUE(
+        t_ins->BufferPut(k_ins_del, MakeRowValue(100), WriteIntent::INSERT).ok());
+    ASSERT_TRUE(t_ins->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(t_ins.get()).ok());
+  }
+  {
+    auto t_del = mgr.Begin();
+    ASSERT_TRUE(t_del->BufferDelete(k_ins_del).ok());
+    ASSERT_TRUE(t_del->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(t_del.get()).ok());
+  }
+
+  auto latest = t_snap->GetLatestCommittedRow(k_ins_del);
+  ASSERT_TRUE(latest.ok()) << latest.status().message();
+  EXPECT_TRUE(latest.value().exists);
+  EXPECT_TRUE(latest.value().is_tombstone);
+  EXPECT_GT(latest.value().commit_ts, t_snap->read_ts());
+
+  ASSERT_TRUE(
+      t_snap->BufferPut(k_ins_del, MakeRowValue(999),
+                        WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(t_snap->CommitStatement().ok());
+  Status st_snap = mgr.Commit(t_snap.get());
+  EXPECT_FALSE(st_snap.ok());
+  EXPECT_EQ(st_snap.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t_snap.get());
+
+  // 2. Same-batch tombstone 40001: T_del deletes `k_batch_del` while T_upd
+  //    updates `k_batch_del` in the EXACT SAME coalesced Group Commit batch.
+  //    T_del commits first, and T_upd MUST fail with 40001 via `in_batch_writes`!
+  auto t_hold = mgr.Begin();
+  ASSERT_TRUE(
+      t_hold->BufferPut(MakeRowKey(1, 99), MakeRowValue(99), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(t_hold->CommitStatement().ok());
+
+  auto t_del2 = mgr.Begin();
+  ASSERT_TRUE(t_del2->BufferDelete(k_batch_del).ok());
+  ASSERT_TRUE(t_del2->CommitStatement().ok());
+
+  auto t_upd2 = mgr.Begin();
+  ASSERT_TRUE(
+      t_upd2->BufferPut(k_batch_del, MakeRowValue(202),
+                        WriteIntent::UPDATE_OR_DELETE)
+          .ok());
+  ASSERT_TRUE(t_upd2->CommitStatement().ok());
+
+  std::mutex hook_mu;
+  std::condition_variable hook_cv;
+  bool hold_entered = false;
+  bool release_hold = false;
+  mgr.SetBeforeWriteBatchHookForTest([&](size_t) -> Status {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    if (!hold_entered) {
+      hold_entered = true;
+      hook_cv.notify_all();
+      hook_cv.wait(lock, [&]() { return release_hold; });
+    }
+    return Status::Ok();
+  });
+
+  Status st_hold = Status::Ok();
+  Status st_del2 = Status::Ok();
+  Status st_upd2 = Status::Ok();
+  std::thread th_hold([&]() { st_hold = mgr.Commit(t_hold.get()); });
+  {
+    std::unique_lock<std::mutex> lock(hook_mu);
+    hook_cv.wait(lock, [&]() { return hold_entered; });
+  }
+
+  std::thread th_del2([&]() { st_del2 = mgr.Commit(t_del2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
+  std::thread th_upd2([&]() { st_upd2 = mgr.Commit(t_upd2.get()); });
+  ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
+
+  {
+    std::lock_guard<std::mutex> lock(hook_mu);
+    release_hold = true;
+  }
+  hook_cv.notify_all();
+
+  th_hold.join();
+  th_del2.join();
+  th_upd2.join();
+
+  ASSERT_TRUE(st_hold.ok());
+  ASSERT_TRUE(st_del2.ok()) << st_del2.message();
+  EXPECT_FALSE(st_upd2.ok());
+  EXPECT_EQ(st_upd2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  mgr.Abort(t_upd2.get());
 
   std::filesystem::remove_all(tmp);
 }

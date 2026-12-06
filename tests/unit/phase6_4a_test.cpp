@@ -540,10 +540,8 @@ TEST(Phase6_4aTest, SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
 // =============================================================================
 
 TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
-  auto gc_state = std::make_shared<GcState>();
   detail::ActiveTxnRegistry registry;
   CommitWatermarkTracker watermark(1);
-  registry.Initialize(1, gc_state);
 
   constexpr int kThreads = 16;
   constexpr int kOpsPerThread = 400;
@@ -565,9 +563,9 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
             txn_id, [&]() { return watermark.VisibleTs(); });
 
         // Strict No-Overshoot Proof: while `txn_id` is registered,
-        // `live_safe_gc_ts` MUST NEVER exceed `read_ts`!
+        // `OldestActiveReadTs(watermark.VisibleTs())` MUST NEVER exceed `read_ts`!
         const uint64_t gc_now =
-            gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst);
+            registry.OldestActiveReadTs(watermark.VisibleTs());
         if (gc_now > read_ts) {
           overshoot_violations.fetch_add(1);
         }
@@ -575,33 +573,27 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
         // Exercise `BeginStatement` (`UpdateReadTs`) on every 4th txn.
         if ((i % 4) == 0) {
           const uint64_t stmt_ts = watermark.VisibleTs();
-          registry.UpdateReadTs(txn_id, stmt_ts, stmt_ts);
+          registry.UpdateReadTs(txn_id, stmt_ts);
           const uint64_t gc_after_stmt =
-              gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst);
+              registry.OldestActiveReadTs(watermark.VisibleTs());
           if (gc_after_stmt > stmt_ts) {
             overshoot_violations.fetch_add(1);
           }
         }
 
-        // Mix read-write commits, read-only unregisters, and external commits.
-        // Pass the contiguous published `new_vis` returned by
-        // `watermark.Complete()` (preserving the Dekker precondition
-        // `visible_ts_ >= latest_global_ts` even when concurrent spans
-        // complete out of order).
         if (((i + t) % 3) == 0) {
           auto alloc = watermark.AllocateBatch(1);
           ASSERT_TRUE(alloc.ok());
           const uint64_t cts = alloc.value();
-          const uint64_t new_vis = watermark.Complete(cts, 1);
-          registry.OnCommit(txn_id, new_vis);
+          (void)watermark.Complete(cts, 1);
+          registry.Unregister(txn_id);
         } else {
           registry.Unregister(txn_id);
           if ((i % 11) == 0) {
             auto alloc = watermark.AllocateBatch(1);
             ASSERT_TRUE(alloc.ok());
             const uint64_t ext_cts = alloc.value();
-            const uint64_t new_vis = watermark.Complete(ext_cts, 1);
-            registry.OnExternalCommit(new_vis);
+            (void)watermark.Complete(ext_cts, 1);
           }
         }
       }
@@ -615,11 +607,10 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
   EXPECT_EQ(overshoot_violations.load(), 0);
   EXPECT_EQ(registry.ActiveTxnCount(), 0u);
   const uint64_t final_visible = watermark.VisibleTs();
-  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
-            final_visible);
+  EXPECT_EQ(registry.OldestActiveReadTs(final_visible), final_visible);
 
-  // OLAP-pinned skip fast path: pin one long-lived reader at `olap_ts`, churn
-  // 1,000 commits at higher timestamps, verify `live_safe_gc_ts == olap_ts`
+  // OLAP-pinned fast path: pin one long-lived reader at `olap_ts`, churn
+  // 1,000 commits at higher timestamps, verify `OldestActiveReadTs == olap_ts`
   // throughout, then unregister OLAP and verify instant convergence!
   const uint64_t olap_id = next_txn.fetch_add(1);
   const uint64_t olap_ts = registry.RegisterWithSampler(
@@ -630,84 +621,76 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
     const uint64_t tid = next_txn.fetch_add(1);
     const uint64_t rts = registry.RegisterWithSampler(
         tid, [&]() { return watermark.VisibleTs(); });
-    EXPECT_LE(gc_state->live_safe_gc_ts.load(std::memory_order_acquire), rts);
+    EXPECT_LE(registry.OldestActiveReadTs(watermark.VisibleTs()), rts);
     auto alloc = watermark.AllocateBatch(1);
     ASSERT_TRUE(alloc.ok());
     const uint64_t cts = alloc.value();
     (void)watermark.Complete(cts, 1);
-    registry.OnCommit(tid, cts);
-    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_acquire),
-              olap_ts);
+    registry.Unregister(tid);
+    EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), olap_ts);
   }
 
   registry.Unregister(olap_id);
   EXPECT_EQ(registry.ActiveTxnCount(), 0u);
-  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
+  EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()),
             watermark.VisibleTs());
 }
 
 TEST(Phase6_4aTest,
-     ActiveTxnRegistryTransientPrePinAndPublishHandshakeNeverWedgeWatermark) {
-  auto gc_state = std::make_shared<GcState>();
+     ActiveTxnRegistryTransientPrePinAndIdleAdvanceNeverWedgeWatermark) {
   detail::ActiveTxnRegistry registry;
   CommitWatermarkTracker watermark(10);
-  registry.Initialize(10, gc_state);
-  ASSERT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 10u);
+  ASSERT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), 10u);
 
-  // 1. Deterministic reproduction of Critical Bug #1:
+  // 1. Deterministic reproduction of Dekker transient pre-pin:
   //    T1 samples `pre_ts = 10` (Step A1) and pre-pins shard `s1` to `10`
-  //    (Step A2). Before Step A3 runs, a concurrent commit `11` completes and
-  //    calls `OnExternalCommit(11)` -> `PublishWatermark()` observes T1's
-  //    transient pre-pin `10` and writes `live_safe_gc_ts = 10`. T1 then
-  //    samples `read_ts = 11` (Step A3) and publishes shard min `11` (Step A4).
-  //    `RegisterWithSampler()` MUST detect the dropped transient pre-pin and
-  //    immediately publish `live_safe_gc_ts = 11` (never wedging at `10`!).
+  //    (Step A2). Before Step A3 runs, a concurrent commit `11` completes.
+  //    While A2 holds the pre-pin, `OldestActiveReadTs(11)` observes `10` (no
+  //    overshoot); once A4 finishes, `OldestActiveReadTs(11)` immediately
+  //    converges to `11` without wedging!
   int sampler_calls = 0;
   const uint64_t t1_read_ts = registry.RegisterWithSampler(1, [&]() {
     ++sampler_calls;
     if (sampler_calls == 1) {
       return watermark.VisibleTs();  // 10
     }
-    // Simulate concurrent commit 11 publishing while A2 pre-pin == 10.
     auto alloc = watermark.AllocateBatch(1);
     EXPECT_TRUE(alloc.ok());
     const uint64_t cts = alloc.value();
     (void)watermark.Complete(cts, 1);
-    registry.OnExternalCommit(cts);
-    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 10u);
+    EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), 10u);
     return watermark.VisibleTs();  // 11
   });
 
   EXPECT_EQ(t1_read_ts, 11u);
-  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 11u);
+  EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), 11u);
 
   // Subsequent Unregister + Commit 12 MUST also keep advancing cleanly.
   registry.Unregister(1);
   auto alloc12 = watermark.AllocateBatch(1);
   ASSERT_TRUE(alloc12.ok());
   (void)watermark.Complete(alloc12.value(), 1);
-  registry.OnExternalCommit(alloc12.value());
-  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 12u);
+  EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), 12u);
 
-  // 2. Repeated burst-to-quiescence stress targeting Critical Bug #2
-  //    (concurrent OLAP Unregister + OLTP OnCommit racing with in-flight
-  //    `PublishWatermark()`): after EVERY SINGLE quiescent burst,
-  //    `live_safe_gc_ts` MUST equal `watermark.VisibleTs()` with ZERO wedges!
+  // Idle bump via `TryAdvanceIdleTs(12)` advances both `VisibleTs` and
+  // `OldestActiveReadTs` cleanly to 13.
+  EXPECT_TRUE(watermark.TryAdvanceIdleTs(12));
+  EXPECT_EQ(watermark.VisibleTs(), 13u);
+  EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), 13u);
+
+  // 2. Repeated burst-to-quiescence stress: after EVERY quiescent burst,
+  //    `OldestActiveReadTs` MUST equal `watermark.VisibleTs()` with ZERO wedges!
   std::atomic<uint64_t> next_tid{100};
   for (int burst = 0; burst < 120; ++burst) {
     const uint64_t olap_tid = next_tid.fetch_add(1);
     const uint64_t olap_ts = registry.RegisterWithSampler(
         olap_tid, [&]() { return watermark.VisibleTs(); });
 
-    // Advance watermark by 1 so `olap_ts < latest_global_ts`.
     auto a1 = watermark.AllocateBatch(1);
     ASSERT_TRUE(a1.ok());
     (void)watermark.Complete(a1.value(), 1);
-    registry.OnExternalCommit(a1.value());
-    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
-              olap_ts);
+    EXPECT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()), olap_ts);
 
-    // Register 4 OLTP txns on distinct shards at the newer timestamp.
     std::array<uint64_t, 4> oltp_tids{};
     for (size_t k = 0; k < oltp_tids.size(); ++k) {
       oltp_tids[k] = next_tid.fetch_add(1);
@@ -715,7 +698,6 @@ TEST(Phase6_4aTest,
           oltp_tids[k], [&]() { return watermark.VisibleTs(); });
     }
 
-    // Race `Unregister(olap_tid)` simultaneously against 4 `OnCommit()`s!
     std::atomic<bool> go{false};
     std::thread t_olap([&]() {
       while (!go.load(std::memory_order_acquire)) {
@@ -731,8 +713,8 @@ TEST(Phase6_4aTest,
         auto alloc = watermark.AllocateBatch(1);
         ASSERT_TRUE(alloc.ok());
         const uint64_t cts = alloc.value();
-        const uint64_t new_vis = watermark.Complete(cts, 1);
-        registry.OnCommit(tid, new_vis);
+        (void)watermark.Complete(cts, 1);
+        registry.Unregister(tid);
       });
     }
 
@@ -743,7 +725,7 @@ TEST(Phase6_4aTest,
     }
 
     ASSERT_EQ(registry.ActiveTxnCount(), 0u);
-    ASSERT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
+    ASSERT_EQ(registry.OldestActiveReadTs(watermark.VisibleTs()),
               watermark.VisibleTs())
         << "Watermark wedged on burst " << burst;
   }

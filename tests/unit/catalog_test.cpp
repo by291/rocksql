@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <rocksdb/comparator.h>
 #include <rocksdb/write_batch.h>
 
 #include "binder/binder.hpp"
@@ -327,28 +328,26 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     int64_t t1_rid2 = cat->AllocateRowId(t1_id).value();
     int64_t t2_rid1 = cat->AllocateRowId(t2_id).value();
 
-    // Populate cf_data rows for both tables.
+    // Populate cf_data rows for both tables using UDT timestamps.
     rocksdb::WriteBatch batch;
     const std::string row_val =
         RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(42)});
+    std::string ts1_buf, ts2_buf, ts3_buf;
+    rocksdb::EncodeU64Ts(1, &ts1_buf);
+    rocksdb::EncodeU64Ts(2, &ts2_buf);
+    rocksdb::EncodeU64Ts(3, &ts3_buf);
     batch.Put(eng->cf_data(),
-              KeyCodec::EncodeMvccKey(
-                  KeyCodec::EncodeTableLogicalKey(
-                      t1_id, std::vector<Value>{Value::MakeInt8(t1_rid1)}),
-                  1),
-              row_val);
+              KeyCodec::EncodeTableLogicalKey(
+                  t1_id, std::vector<Value>{Value::MakeInt8(t1_rid1)}),
+              rocksdb::Slice(ts1_buf), row_val);
     batch.Put(eng->cf_data(),
-              KeyCodec::EncodeMvccKey(
-                  KeyCodec::EncodeTableLogicalKey(
-                      t1_id, std::vector<Value>{Value::MakeInt8(t1_rid2)}),
-                  2),
-              row_val);
+              KeyCodec::EncodeTableLogicalKey(
+                  t1_id, std::vector<Value>{Value::MakeInt8(t1_rid2)}),
+              rocksdb::Slice(ts2_buf), row_val);
     batch.Put(eng->cf_data(),
-              KeyCodec::EncodeMvccKey(
-                  KeyCodec::EncodeTableLogicalKey(
-                      t2_id, std::vector<Value>{Value::MakeInt8(t2_rid1)}),
-                  3),
-              row_val);
+              KeyCodec::EncodeTableLogicalKey(
+                  t2_id, std::vector<Value>{Value::MakeInt8(t2_rid1)}),
+              rocksdb::Slice(ts3_buf), row_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     ASSERT_TRUE(cat->DropTable("public", "t1", false).ok());
@@ -364,15 +363,13 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
         eng->GetMeta("seq:rowid:" + std::to_string(t2_id)).value().has_value());
     EXPECT_TRUE(eng->GetMeta("gc_drop:00000000000000000001").value().has_value());
 
-    // t1 cf_data key range must be purged once ReclaimDeferredDrops(0) +
-    // CompactData() runs; t2 cf_data key range must remain intact.
+    // t1 cf_data key range must be purged once ReclaimDeferredDrops(3) +
+    // AdvanceFullHistoryTsLow(4) + CompactData() runs; t2 remains intact.
     auto check_prefix_count = [&](uint32_t tid) {
       const std::string prefix = KeyCodec::EncodeTablePrefix(tid);
       const std::string upper = KeyCodec::PrefixUpperBound(prefix);
-      rocksdb::ReadOptions ro;
-      rocksdb::Slice upper_slice(upper);
-      ro.iterate_upper_bound = &upper_slice;
-      auto it = eng->NewDataIterator(ro);
+      auto it = eng->NewStorageIterator(
+          prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
       int count = 0;
       for (it->Seek(prefix); it->Valid(); it->Next()) {
         ++count;
@@ -382,11 +379,12 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     };
 
     EXPECT_EQ(check_prefix_count(t1_id), 2);
-    auto reclaimed = cat->ReclaimDeferredDrops(0);
+    auto reclaimed = cat->ReclaimDeferredDrops(3);
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
     EXPECT_EQ(reclaimed.value(), 1u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     EXPECT_FALSE(eng->GetMeta("gc_drop:00000000000000000001").value().has_value());
+    ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(4).ok());
     ASSERT_TRUE(eng->CompactData().ok());
 
     EXPECT_EQ(check_prefix_count(t1_id), 0);
@@ -507,15 +505,10 @@ namespace {
 
 int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
-  rocksdb::ReadOptions ro;
-  rocksdb::Slice upper_slice(upper);
-  if (!upper.empty()) {
-    ro.iterate_upper_bound = &upper_slice;
-  }
-  auto it = eng->NewDataIterator(ro);
+  auto it = eng->NewStorageIterator(
+      prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
   int count = 0;
-  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size())); it->Valid();
-       it->Next()) {
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
     ++count;
   }
   EXPECT_TRUE(it->status().ok());
@@ -1379,8 +1372,7 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
     auto cat = Catalog::Load(eng.get(), true).value();
 
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
-    EXPECT_GE(eng->gc_state()->ddl_delete_gen.load(std::memory_order_acquire),
-              1u);
+    EXPECT_GE(eng->ddl_delete_gen(), 1u);
     EXPECT_FALSE(cat->HasReclaimableDeferredDrops(older_read_ts));
     EXPECT_TRUE(cat->HasReclaimableDeferredDrops(mgr.CurrentTimestamp()));
     EXPECT_EQ(mgr.CurrentTimestamp(), drop_ts);

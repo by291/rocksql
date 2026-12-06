@@ -6,6 +6,7 @@
 //   - Transaction::ScanRange half-open [start_key, end_key) MVCC merge semantics
 
 #include <gtest/gtest.h>
+#include <rocksdb/comparator.h>
 #include <rocksdb/write_batch.h>
 
 #include <array>
@@ -227,11 +228,10 @@ TEST(IndexCodecRangeTest, UniqueIndexNullsAreDistinctAndRoundTripPk) {
   EXPECT_EQ(dec.value().idx_vals[0].GetText(), "a");
   EXPECT_EQ(dec.value().pk_vals[0].GetInt4(), 3);
 
-  // NULL-containing unique index entry keeps PK inside key and stores 1-byte [0x01] value
+  // NULL-containing unique index entry keeps PK inside key and stores empty 0-byte value
   auto val_null =
       KeyCodec::EncodeIndexValue(false, std::vector<Value>{Value::MakeInt4(2)});
-  EXPECT_EQ(val_null.size(), 1u);
-  EXPECT_FALSE(RowCodec::IsTombstone(val_null));
+  EXPECT_TRUE(val_null.empty());
   auto dec_null =
       KeyCodec::DecodeIndexEntry(k_null2, val_null, true, idx_t, desc, pk_t);
   ASSERT_TRUE(dec_null.ok()) << dec_null.status().message();
@@ -287,7 +287,7 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
 
   auto val = KeyCodec::EncodeIndexValue(
       false, std::vector<Value>{Value::MakeText("p2"), Value::MakeInt4(2)});
-  EXPECT_EQ(val, std::string(1, '\x01'));
+  EXPECT_TRUE(val.empty());
   auto dec =
       KeyCodec::DecodeIndexEntry(k_hi, val, false, idx_t, desc, pk_t);
   ASSERT_TRUE(dec.ok()) << dec.status().message();
@@ -524,10 +524,9 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
             KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(7)}),
             val_ok, true, idx_t, desc, pk_t)
             .ok());
-    // Tombstone or non-0x01 value tag
+    // Empty value for non-NULL unique index (missing PK payload)
     EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(uniq_non_null, RowCodec::EncodeTombstone(),
-                                   true, idx_t, desc, pk_t)
+        KeyCodec::DecodeIndexEntry(uniq_non_null, "", true, idx_t, desc, pk_t)
             .ok());
     // Invalid unique discriminator byte (0x02)
     std::string bad_disc = KeyCodec::EncodeIndexPrefix(1, 2) + "\x02"s;
@@ -539,7 +538,7 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     KeyCodec::EncodeValueAsc(Value::MakeInt4(7), &bad_null_disc);
     KeyCodec::EncodeValueAsc(Value::MakeInt4(1), &bad_null_disc);
     EXPECT_FALSE(
-        KeyCodec::DecodeIndexEntry(bad_null_disc, "\x01"s, true, idx_t, desc, pk_t)
+        KeyCodec::DecodeIndexEntry(bad_null_disc, "", true, idx_t, desc, pk_t)
             .ok());
     // Trailing bytes in key or value
     EXPECT_FALSE(
@@ -552,8 +551,7 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
             .ok());
   }
 
-  // 2. Proper-prefix logical key < start_key whose ~commit_ts tail >= start_key
-  //    must be skipped by TxnIterator::FindNextVisibleDbEntry.
+  // 2. Proper-prefix logical key < start_key is cleanly excluded under UDT bounds.
   {
     auto tmp =
         std::filesystem::temp_directory_path() / "rocksql_scan_range_prefix_skip";
@@ -561,13 +559,17 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
 
+    std::string ts0_buf;
+    rocksdb::EncodeU64Ts(0, &ts0_buf);
+    const rocksdb::Slice ts0_slice(ts0_buf);
+
     rocksdb::WriteBatch batch;
     const std::string live_val =
         RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(1)});
-    batch.Put(eng->cf_data(), KeyCodec::EncodeMvccKey("a", 0), live_val);
-    batch.Put(eng->cf_data(), KeyCodec::EncodeMvccKey("a\x00"s, 0), live_val);
-    batch.Put(eng->cf_data(), KeyCodec::EncodeMvccKey("ab", 0), live_val);
-    batch.Put(eng->cf_data(), KeyCodec::EncodeMvccKey("b", 0), live_val);
+    batch.Put(eng->cf_data(), "a", ts0_slice, live_val);
+    batch.Put(eng->cf_data(), "a\x00"s, ts0_slice, live_val);
+    batch.Put(eng->cf_data(), "ab", ts0_slice, live_val);
+    batch.Put(eng->cf_data(), "b", ts0_slice, live_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto txn = mgr.Begin();

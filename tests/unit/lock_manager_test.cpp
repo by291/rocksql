@@ -769,14 +769,16 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     mgr.Abort(verify.get());
   }
 
-  // 2. GetLatestCommittedRow detects tombstones and missing keys accurately.
+  // 2. GetLatestCommittedRow detects post-snapshot tombstones and missing keys
+  //    accurately (`probe` holds snapshot at ts=3 before `del` commits at ts=4).
   {
+    auto probe = mgr.Begin();
+
     auto del = mgr.Begin();
     ASSERT_TRUE(del->BufferDelete(k1).ok());
     ASSERT_TRUE(del->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(del.get()).ok());
 
-    auto probe = mgr.Begin();
     auto latest_k1 = probe->GetLatestCommittedRow(k1);
     ASSERT_TRUE(latest_k1.ok());
     EXPECT_TRUE(latest_k1.value().exists);

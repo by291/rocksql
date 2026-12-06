@@ -44,6 +44,7 @@
 // =============================================================================
 
 #include <gtest/gtest.h>
+#include <rocksdb/comparator.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
@@ -152,8 +153,15 @@ std::string QueryTextScalar(Session* sess, std::string_view sql) {
 std::map<std::string, std::string> SnapshotColumnFamily(
     const RocksEngine* eng, rocksdb::ColumnFamilyHandle* cf) {
   std::map<std::string, std::string> snapshot;
-  std::unique_ptr<rocksdb::Iterator> it(
-      eng->db()->NewIterator(rocksdb::ReadOptions(), cf));
+  std::string max_ts_buf;
+  rocksdb::Slice max_ts_slice;
+  rocksdb::ReadOptions ro;
+  if (cf == eng->cf_data() || cf == eng->cf_index()) {
+    rocksdb::EncodeU64Ts(std::numeric_limits<uint64_t>::max(), &max_ts_buf);
+    max_ts_slice = rocksdb::Slice(max_ts_buf);
+    ro.timestamp = &max_ts_slice;
+  }
+  std::unique_ptr<rocksdb::Iterator> it(eng->db()->NewIterator(ro, cf));
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
     snapshot.emplace(it->key().ToString(), it->value().ToString());
   }
@@ -163,18 +171,13 @@ std::map<std::string, std::string> SnapshotColumnFamily(
 
 int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
-  rocksdb::ReadOptions ro;
-  rocksdb::Slice upper_slice(upper.data(), upper.size());
-  if (!upper.empty()) {
-    ro.iterate_upper_bound = &upper_slice;
-  }
-  auto it = eng->NewDataIterator(ro);
+  auto it = eng->NewStorageIterator(
+      prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
   int count = 0;
-  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size())); it->Valid();
-       it->Next()) {
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
     ++count;
   }
-  EXPECT_TRUE(it->status().ok()) << it->status().ToString();
+  EXPECT_TRUE(it->status().ok()) << it->status().message();
   return count;
 }
 
@@ -182,27 +185,18 @@ std::vector<int64_t> CollectCommittedKeylessRowIds(const RocksEngine* eng,
                                                    uint32_t table_id) {
   const std::string prefix = KeyCodec::EncodeTablePrefix(table_id);
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
-  rocksdb::ReadOptions ro;
-  rocksdb::Slice upper_slice(upper.data(), upper.size());
-  ro.iterate_upper_bound = &upper_slice;
-
-  auto it = eng->NewDataIterator(ro);
+  auto it = eng->NewStorageIterator(
+      prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
   std::vector<int64_t> rowids;
   const std::vector<LogicalType> pk_types{LogicalType{TypeId::INT8}};
-  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size())); it->Valid();
-       it->Next()) {
-    const rocksdb::Slice raw = it->key();
-    std::string_view lk;
-    uint64_t commit_ts = 0;
-    EXPECT_TRUE(KeyCodec::DecodeMvccKey(
-        std::string_view(raw.data(), raw.size()), &lk, &commit_ts));
-    auto pk = KeyCodec::DecodeTablePkValues(lk, pk_types);
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
+    auto pk = KeyCodec::DecodeTablePkValues(it->Key(), pk_types);
     EXPECT_TRUE(pk.ok()) << pk.status().message();
     if (pk.ok() && !pk.value().empty()) {
       rowids.push_back(pk.value()[0].GetInt8());
     }
   }
-  EXPECT_TRUE(it->status().ok()) << it->status().ToString();
+  EXPECT_TRUE(it->status().ok()) << it->status().message();
   return rowids;
 }
 

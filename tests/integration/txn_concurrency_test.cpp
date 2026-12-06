@@ -18,6 +18,7 @@
 // =============================================================================
 
 #include <gtest/gtest.h>
+#include <rocksdb/table_properties.h>
 
 #include <atomic>
 #include <chrono>
@@ -27,6 +28,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "storage/rocks_engine.hpp"
 
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -304,12 +307,26 @@ TEST(TxnConcurrencyTest, GcRespectsPinnedSnapshotAndReclaimsAfterRollback) {
   EXPECT_EQ(snap_id2.value()[0].rows[0][0].GetInt4(), 100);
 
   // Release pinned snapshot, then RunVacuum() reclaims obsolete versions and
-  // tombstones while preserving the latest live row for id=1.
+  // tombstones while preserving the single latest live row for id=1.
   ASSERT_TRUE(reader->Execute("ROLLBACK").ok());
   auto gc_res = db->RunVacuum();
   ASSERT_TRUE(gc_res.ok()) << gc_res.status().message();
-  EXPECT_GT(gc_res.value().versions_deleted, 0u);
-  EXPECT_GT(gc_res.value().tombstones_deleted, 0u);
+  {
+    rocksdb::TablePropertiesCollection props;
+    ASSERT_TRUE(db->engine()
+                    ->db()
+                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+                    .ok());
+    uint64_t total_entries = 0;
+    uint64_t total_deletions = 0;
+    for (const auto& [name, tp] : props) {
+      (void)name;
+      total_entries += tp->num_entries;
+      total_deletions += tp->num_deletions;
+    }
+    EXPECT_EQ(total_entries, 1u);
+    EXPECT_EQ(total_deletions, 0u);
+  }
 
   auto latest = writer->Execute("SELECT id, val FROM kv");
   ASSERT_TRUE(latest.ok());
@@ -495,7 +512,20 @@ TEST(TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection) 
   EXPECT_EQ(vac.value()[0].command_tag, "VACUUM");
   auto gc_pinned = db->RunVacuum();
   ASSERT_TRUE(gc_pinned.ok()) << gc_pinned.status().message();
-  EXPECT_EQ(gc_pinned.value().tombstones_deleted, 0u);
+  EXPECT_LE(gc_pinned.value().safe_gc_ts, conflict_ts);
+  {
+    rocksdb::TablePropertiesCollection props;
+    ASSERT_TRUE(db->engine()
+                    ->db()
+                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+                    .ok());
+    uint64_t total_deletions = 0;
+    for (const auto& [name, tp] : props) {
+      (void)name;
+      total_deletions += tp->num_deletions;
+    }
+    EXPECT_GE(total_deletions, 1u);
+  }
 
   // 5. Concurrent session 2 (READ COMMITTED) DELETE on locked row id=1 blocks
   //    on a separate thread until s1 commits `bal = 150`, then under READ
@@ -543,8 +573,25 @@ TEST(TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection) 
 
   auto gc_ro = db->RunVacuum();
   ASSERT_TRUE(gc_ro.ok()) << gc_ro.status().message();
-  EXPECT_GT(gc_ro.value().tombstones_deleted, 0u);
+  EXPECT_GE(gc_ro.value().safe_gc_ts, t_del2);
 
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
   EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+
+  // Once idle, VACUUM reclaims the remaining tombstone at t_del2 completely.
+  auto gc_idle = db->RunVacuum();
+  ASSERT_TRUE(gc_idle.ok()) << gc_idle.status().message();
+  {
+    rocksdb::TablePropertiesCollection props;
+    ASSERT_TRUE(db->engine()
+                    ->db()
+                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+                    .ok());
+    uint64_t total_entries = 0;
+    for (const auto& [name, tp] : props) {
+      (void)name;
+      total_entries += tp->num_entries;
+    }
+    EXPECT_EQ(total_entries, 0u);
+  }
 }

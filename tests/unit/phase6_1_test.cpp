@@ -151,7 +151,7 @@ TEST(Phase6_1Test, H1RocksEngineConfigAndCliValidation) {
 
   const rocksdb::DBOptions db_opts = eng->db()->GetDBOptions();
   EXPECT_EQ(db_opts.max_background_jobs, 3);
-  EXPECT_EQ(db_opts.max_subcompactions, 1u);
+  EXPECT_EQ(db_opts.max_subcompactions, 4u);
 
   // 2. Verify CLI flag parsing and bounds validation (including `0` defaults).
   {
@@ -362,9 +362,6 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  auto gc_state = db->engine()->gc_state();
-  ASSERT_NE(gc_state, nullptr);
-
   auto wait_until = [](auto pred, std::chrono::milliseconds timeout) -> bool {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -376,6 +373,17 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
     return pred();
   };
 
+  auto total_sst_entries = [&](rocksdb::ColumnFamilyHandle* cf) -> uint64_t {
+    rocksdb::TablePropertiesCollection props;
+    EXPECT_TRUE(db->engine()->db()->GetPropertiesOfAllTables(cf, &props).ok());
+    uint64_t sum = 0;
+    for (const auto& [name, tp] : props) {
+      (void)name;
+      sum += tp->num_entries;
+    }
+    return sum;
+  };
+
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE gc_t (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
@@ -383,22 +391,24 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
   ASSERT_TRUE(sess->Execute("INSERT INTO gc_t VALUES (1, 10)").ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO drop_t VALUES (1, 100)").ok());
   ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = 20 WHERE id = 1").ok());
+  const uint64_t ts_after_update = db->txn_manager()->CurrentTimestamp();
 
-  // Wait for initial background GC pass to reclaim the superseded version.
+  // Wait for initial background GC pass to advance `full_history_ts_low` and
+  // physically compact away the superseded version.
   ASSERT_TRUE(wait_until(
       [&]() {
-        return gc_state->total_versions_deleted.load(
-                   std::memory_order_acquire) >= 1u;
+        return db->engine()->FullHistoryTsLow() > ts_after_update &&
+               total_sst_entries(db->engine()->cf_data()) == 2u;
       },
       std::chrono::seconds(2)));
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
-  const uint64_t compactions_baseline =
-      gc_state->total_compactions.load(std::memory_order_acquire);
+  const uint64_t ts_low_baseline = db->engine()->FullHistoryTsLow();
 
   // Pin an OLAP snapshot (`safe_gc_ts` frozen at `last_gc_safe_ts_`).
   // Run heavy OLTP updates AND a deferred `DROP TABLE drop_t`: background GC
-  // must run ZERO wasted compactions while pinned!
+  // must skip compaction and leave both `FullHistoryTsLow()` and
+  // `PendingDeferredDropCount()` untouched while pinned!
   auto olap_snap = db->txn_manager()->Begin();
   for (int i = 0; i < 20; ++i) {
     ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = " + std::to_string(30 + i) +
@@ -406,24 +416,23 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
                     .ok());
   }
   ASSERT_TRUE(sess->Execute("DROP TABLE drop_t").ok());
+  const uint64_t ts_after_drop = db->txn_manager()->CurrentTimestamp();
 
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
-  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
-            compactions_baseline);
+  EXPECT_EQ(db->engine()->FullHistoryTsLow(), ts_low_baseline);
+  EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
 
   // Release the pinned OLAP snapshot: background GC wakes immediately, reclaims
-  // the deferred drop + all 20 accumulated obsolete MVCC versions!
-  const uint64_t deleted_before =
-      gc_state->total_versions_deleted.load(std::memory_order_acquire);
+  // the deferred drop + all 20 accumulated obsolete MVCC versions down to 1 live
+  // SST entry!
   db->txn_manager()->Abort(olap_snap.get());
   olap_snap.reset();
 
   ASSERT_TRUE(wait_until(
       [&]() {
-        return gc_state->total_compactions.load(std::memory_order_acquire) >
-                   compactions_baseline &&
-               gc_state->total_versions_deleted.load(
-                   std::memory_order_acquire) >= deleted_before + 20u;
+        return db->engine()->FullHistoryTsLow() > ts_after_drop &&
+               db->catalog()->PendingDeferredDropCount() == 0u &&
+               total_sst_entries(db->engine()->cf_data()) == 1u;
       },
       std::chrono::seconds(2)));
 }

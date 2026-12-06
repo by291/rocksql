@@ -1,44 +1,33 @@
 #pragma once
 
 // =============================================================================
-// txn/txn_iterator.hpp — Two-Way MVCC Merge Iterator
+// txn/txn_iterator.hpp — Two-Way MVCC Merge Iterator (RocksDB-Free Header)
 // =============================================================================
 //
 // `TxnIterator` presents a unified, sorted, tombstone-free logical-key scan over:
 //   1. The transaction's committed-statement write buffer via
 //      `TxnWriteBuffer::Iterator` (storage-decoupled cursor over `[start_key,
 //      end_key)`).
-//   2. RocksDB `cf_data`, filtered to MVCC versions with `commit_ts <= read_ts`
-//      whose logical key lies in `[start_key, end_key)` (empty `end_key` denotes
-//      an unbounded upper end).
+//   2. Storage (`cf_data` or `cf_index` via `StorageIterator`), natively
+//      filtered by RocksDB User-Defined Timestamps to the newest live version
+//      with `commit_ts <= read_ts` inside `[start_key, end_key)` (empty
+//      `end_key` denotes an unbounded upper end).
 //
-// Two-Way Merge, Range Bounds & Visibility Invariants:
-//   - Physical keys in `cf_data` have layout `[logical_key][~commit_ts: uint64 BE]`.
-//     Because `~commit_ts` inverts every bit, versions of the same `logical_key`
-//     sort newest-first.
-//   - Range Bounds & Prefix-Free Key Invariant:
-//     When `end_key` is non-empty, `TxnIterator` passes `end_key` directly to
-//     RocksDB as `ReadOptions::iterate_upper_bound` AND enforces
-//     `logical_key < end_key` across both RocksDB and `mem_iter_`. All
-//     `KeyCodec` table and index logical keys are strictly prefix-free within
-//     their table/index keyspace (no valid logical key `K` is a proper prefix
-//     of another valid key or search prefix `end_key`). Consequently, any
-//     `K < end_key` satisfies `K || ~commit_ts < end_key` as well, ensuring
-//     `iterate_upper_bound` stops precisely before `end_key` without missing
-//     any smaller key. At the lower bound, `Seek(start_key)` can still land on
-//     a shorter key `K < start_key` that is a proper prefix of `start_key`
-//     because of its `~commit_ts` bytes; `FindNextVisibleDbEntry()` skips those.
-//   - For each distinct `logical_key` in RocksDB, the iterator skips any version
-//     with `commit_ts > read_ts`, inspects ONLY the first (newest) version with
-//     `commit_ts <= read_ts`, and skips all older versions of that key. If that
-//     newest visible version is a tombstone, the key is suppressed completely
-//     without falling through to older live versions.
-//   - When both `mem_iter_` and RocksDB contain the same `logical_key`,
+// Two-Way Merge & Visibility Invariants:
+//   - Because RocksDB UDT resolves snapshot visibility (`commit_ts <= read_ts`)
+//     and suppresses deletion tombstones natively in both `FORWARD` and
+//     `BACKWARD` directions, `TxnIterator` performs a pure zero-copy 2-way
+//     merge between `mem_iter_` and `db_iter_`.
+//   - When both `mem_iter_` and `db_iter_` contain the same logical key,
 //     `mem_iter_` unconditionally wins (Read-Your-Own-Writes). If the
-//     write-buffer entry is a delete (`is_delete == true`), it suppresses any
-//     live version in RocksDB as well.
+//     write-buffer entry is a delete (`is_delete == true`), it suppresses the
+//     live storage version underneath as well.
 //   - `stmt_write_set_` is intentionally excluded by `TxnWriteBuffer`'s
 //     committed iterator to prevent the Halloween Problem during DML scans.
+//
+// Compile-Firewall Invariant:
+//   ZERO `<rocksdb/...>` includes in this header so `execution/` never
+//   transitively imports RocksDB headers.
 // =============================================================================
 
 #include <cstdint>
@@ -46,18 +35,17 @@
 #include <string>
 #include <string_view>
 
-#include <rocksdb/iterator.h>
-#include <rocksdb/slice.h>
-
 #include "common/status.hpp"
+#include "storage/storage_access.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 
 class RocksEngine;
 
-// Forward-only MVCC snapshot range iterator yielding live `(LogicalKey, Value)`
-// pairs in ascending logical-key byte order over `[start_key, end_key)`.
+// MVCC snapshot range iterator yielding live `(LogicalKey, Value)` pairs in
+// ascending (`FORWARD`) or descending (`BACKWARD`) logical-key byte order over
+// `[start_key, end_key)`.
 class TxnIterator {
  public:
   // Callers must ensure the underlying `TxnWriteBuffer` backing `mem_iter`
@@ -68,7 +56,7 @@ class TxnIterator {
               ScanDirection dir = ScanDirection::FORWARD,
               ScanReadOptions scan_read_opts = kOltpScanReadOptions);
 
-  // Constructs a failed iterator holding `err` without allocating a RocksDB
+  // Constructs a failed iterator holding `err` without allocating a storage
   // iterator (`Valid()` returns `false`, `Next()` is a no-op, and `status()`
   // returns `err`). Used by `Transaction::ScanRange` to propagate immediate SSI
   // serialization failures (`40001`).
@@ -87,7 +75,7 @@ class TxnIterator {
   // Advances to the next live logical key inside `[start_key_, end_key_)`.
   void Next();
 
-  // Returns the current logical key (without the 8-byte MVCC suffix).
+  // Returns the current logical key.
   // Precondition: `Valid()` is true. View remains valid until `Next()`.
   [[nodiscard]] std::string_view LogicalKey() const;
 
@@ -95,8 +83,7 @@ class TxnIterator {
   // Precondition: `Valid()` is true. View remains valid until `Next()`.
   [[nodiscard]] std::string_view Value() const;
 
-  // Returns any RocksDB, spill-read, or key-decoding error encountered during
-  // iteration.
+  // Returns any storage, spill-read, or SSI error encountered during iteration.
   [[nodiscard]] const Status& status() const noexcept { return status_; }
 
  private:
@@ -104,50 +91,28 @@ class TxnIterator {
     NONE,
     WRITE_SET,
     WRITE_SET_OVERRIDING_DB,
-    ROCKSDB,
+    STORAGE,
   };
 
   // Private error-only constructor backing `FromError()`.
   explicit TxnIterator(Status err);
 
-  // Advances `db_iter_` forward until it lands on the newest visible version
-  // (`commit_ts <= read_ts_`) of some logical key in `[start_key_, end_key_)`,
-  // or exhausts the range.
-  void FindNextVisibleDbEntry();
+  // Advances `db_iter_` by one live key in `dir_` and captures storage errors.
+  void StepDbIterator();
 
-  // Steps `db_iter_` backward (`Prev()`) across contiguous versions of each
-  // logical key (visited oldest-first due to `~commit_ts`), retaining the
-  // newest visible version (`max commit_ts <= read_ts_`) and suppressing
-  // tombstones in a single `O(V)` pass.
-  void FindPrevVisibleDbEntry();
-
-  // Skips past all remaining (older) MVCC versions of `db_logical_key_` in
-  // `db_iter_` and then positions at the next visible logical key.
-  void AdvancePastCurrentDbKey();
-
-  // Executes the two-way merge step between `mem_iter_` and `db_logical_key_`,
-  // suppressing tombstones and write-buffer deletes until a live row or EOF is
-  // reached. Leaves `mem_iter_` positioned on the active entry when yielding
-  // from the write buffer so `LogicalKey()`/`Value()` remain zero-copy.
+  // Executes the two-way merge step between `mem_iter_` and `db_iter_`,
+  // suppressing write-buffer deletes until a live entry or EOF is reached.
+  // Leaves active cursors parked on the yielded entry so `LogicalKey()` and
+  // `Value()` remain strictly zero-copy.
   void PositionToNextLiveEntry();
 
   TxnWriteBuffer::Iterator mem_iter_;
 
   ScanDirection dir_ = ScanDirection::FORWARD;
-  uint64_t read_ts_ = 0;
   std::string start_key_;
   std::string end_key_;
-  rocksdb::Slice lower_bound_slice_;
-  rocksdb::Slice upper_bound_slice_;
 
-  // Declaration order ensures `db_iter_` is destroyed BEFORE
-  // `lower_bound_slice_`, `upper_bound_slice_`, `start_key_`, and `end_key_`
-  // (which back `ReadOptions::iterate_lower_bound` / `iterate_upper_bound`).
-  std::unique_ptr<rocksdb::Iterator> db_iter_;
-
-  bool db_has_entry_ = false;
-  std::string db_logical_key_;
-  std::string db_value_;  // Materialized value for `ScanDirection::BACKWARD`
+  std::unique_ptr<StorageIterator> db_iter_;
 
   Source active_source_ = Source::NONE;
   Status status_ = Status::Ok();

@@ -15,15 +15,11 @@
 #include <utility>
 #include <vector>
 
-#include <rocksdb/iterator.h>
-#include <rocksdb/options.h>
-#include <rocksdb/slice.h>
-
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
-#include "storage/row_codec.hpp"
+#include "storage/storage_access.hpp"
 #include "txn/active_txn_registry.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -218,56 +214,68 @@ Result<Transaction::LatestCommittedRow> Transaction::GetLatestCommittedRow(
   const uint64_t visible_ts =
       watermark_ ? watermark_->VisibleTs()
                  : std::numeric_limits<uint64_t>::max();
-  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, visible_ts);
 
-  // Use `NewPointDataIterator()` (`prefix_same_as_start = true`, no
-  // cross-prefix `iterate_upper_bound`) to leverage `cf_data`'s MVCC logical-
-  // key Prefix Bloom Filter while verifying `decoded_lk == logical_key`.
-  auto db_iter = engine_->NewPointDataIterator();
-  if (!db_iter) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetLatestCommittedRow failed to allocate RocksDB "
-        "iterator");
-  }
-
-  db_iter->Seek(seek_key);
-  if (!db_iter->status().ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetLatestCommittedRow RocksDB seek failed: " +
-            db_iter->status().ToString());
-  }
-
-  if (!db_iter->Valid()) {
-    return LatestCommittedRow{};
-  }
-
-  const rocksdb::Slice raw_key_slice = db_iter->key();
-  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
-  std::string_view decoded_lk;
+  std::string value;
   uint64_t commit_ts = 0;
-  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetLatestCommittedRow encountered malformed MVCC key");
+  auto found_res =
+      engine_->GetAtTimestamp(logical_key, visible_ts, &value, &commit_ts);
+  if (!found_res.ok()) {
+    return found_res.status();
   }
 
-  if (decoded_lk != logical_key || commit_ts > visible_ts) {
+  if (found_res.value()) {
+    LatestCommittedRow result;
+    result.exists = true;
+    result.is_tombstone = false;
+    result.commit_ts = commit_ts;
+    result.value = std::move(value);
+    return result;
+  }
+
+  // `GetAtTimestamp(visible_ts)` returned NotFound: either `logical_key` never
+  // existed, or a deletion committed on or before `visible_ts`. When
+  // `visible_ts <= read_ts_`, no post-snapshot write is possible.
+  if (visible_ts <= read_ts_) {
     return LatestCommittedRow{};
   }
 
-  const rocksdb::Slice val_slice = db_iter->value();
-  const std::string_view val_view(val_slice.data(), val_slice.size());
-
-  LatestCommittedRow result;
-  result.exists = true;
-  result.commit_ts = commit_ts;
-  result.is_tombstone = RowCodec::IsTombstone(val_view);
-  if (!result.is_tombstone) {
-    result.value.assign(val_view.data(), val_view.size());
+  // Probe 1: Check whether `logical_key` was live at our snapshot (`read_ts_`).
+  // If so, its absence at `visible_ts` proves a concurrent `DELETE` committed
+  // in `(read_ts_, visible_ts]`.
+  auto snap_res =
+      engine_->GetAtTimestamp(logical_key, read_ts_, /*value_out=*/nullptr);
+  if (!snap_res.ok()) {
+    return snap_res.status();
   }
-  return result;
+  if (snap_res.value()) {
+    LatestCommittedRow result;
+    result.exists = true;
+    result.is_tombstone = true;
+    result.commit_ts = visible_ts;
+    return result;
+  }
+
+  // Probe 2: `logical_key` is absent at BOTH `read_ts_` and `visible_ts` while
+  // `visible_ts > read_ts_`. Check whether a concurrent transaction inserted and
+  // subsequently deleted `logical_key` inside `[read_ts_ + 1, visible_ts]` so
+  // `REPEATABLE READ` / `SERIALIZABLE` `ON CONFLICT DO UPDATE` and `FkEnforcer`
+  // preserve exact 40001 parity. Because this transaction is active at
+  // `read_ts_ >= full_history_ts_low`, `read_ts_ + 1` strictly satisfies
+  // RocksDB's `iter_start_ts >= full_history_ts_low` invariant.
+  auto post_put_res =
+      engine_->HasPutInTimestampRange(logical_key, read_ts_ + 1, visible_ts);
+  if (!post_put_res.ok()) {
+    return post_put_res.status();
+  }
+  if (post_put_res.value()) {
+    LatestCommittedRow result;
+    result.exists = true;
+    result.is_tombstone = true;
+    result.commit_ts = visible_ts;
+    return result;
+  }
+
+  return LatestCommittedRow{};
 }
 
 Result<bool> Transaction::HasLocalWrite(std::string_view logical_key) const {
@@ -310,55 +318,18 @@ Result<std::optional<std::string>> Transaction::Get(
     return std::optional<std::string>{std::move(local_res.value()->value)};
   }
 
-  // 2. Query RocksDB `cf_data` at `(logical_key || ~read_ts_)` via
-  // `NewPointDataIterator()` (`prefix_same_as_start = true`, prefix Bloom
-  // enabled, no cross-prefix `iterate_upper_bound`). Because MVCC versions for
-  // the same logical key are ordered newest-first via `~commit_ts`, seeking to
-  // `~read_ts_` lands directly on the newest committed version with
-  // `commit_ts <= read_ts_`.
-  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, read_ts_);
-
-  auto db_iter = engine_->NewPointDataIterator();
-  if (!db_iter) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Transaction::Get failed to allocate RocksDB iterator");
+  // 2. Point-read directly via RocksDB UDT `DB::Get` at `read_ts_` (zero
+  // iterator allocation, leveraging Whole-Key Full Bloom Filters on `cf_data`
+  // / `cf_index` with native tombstone suppression).
+  std::string value;
+  auto found_res = engine_->GetAtTimestamp(logical_key, read_ts_, &value);
+  if (!found_res.ok()) {
+    return found_res.status();
   }
-
-  db_iter->Seek(seek_key);
-  if (!db_iter->status().ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::Get RocksDB seek failed: " + db_iter->status().ToString());
-  }
-
-  if (!db_iter->Valid()) {
+  if (!found_res.value()) {
     return std::optional<std::string>{std::nullopt};
   }
-
-  const rocksdb::Slice raw_key_slice = db_iter->key();
-  const std::string_view raw_key(raw_key_slice.data(), raw_key_slice.size());
-  std::string_view decoded_lk;
-  uint64_t commit_ts = 0;
-  if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::Get encountered malformed MVCC key shorter than 8 bytes");
-  }
-
-  if (decoded_lk != logical_key || commit_ts > read_ts_) {
-    return std::optional<std::string>{std::nullopt};
-  }
-
-  const rocksdb::Slice val_slice = db_iter->value();
-  const std::string_view val_view(val_slice.data(), val_slice.size());
-  if (RowCodec::IsTombstone(val_view)) {
-    // Newest visible version is a tombstone: suppress without falling through
-    // to any older live version underneath.
-    return std::optional<std::string>{std::nullopt};
-  }
-
-  return std::optional<std::string>{
-      std::string(val_view.data(), val_view.size())};
+  return std::optional<std::string>{std::move(value)};
 }
 
 Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
@@ -416,9 +387,9 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
     return results;
   }
 
-  // 2. Sort RocksDB-bound keys ascending so duplicate keys coalesce into a
-  //    single seek and adjacent keys inside the same SST data block hit
-  //    RocksDB's same-block forward-seek fast path.
+  // 2. Sort and deduplicate RocksDB-bound keys ascending so duplicate lookups
+  //    coalesce into one probe and `DB::MultiGet(..., sorted_input = true)`
+  //    engages RocksDB's Whole-Key Full Bloom Filter and block-pinning path.
   std::sort(pending.begin(), pending.end(),
             [](const PendingLookup& a, const PendingLookup& b) {
               if (a.key != b.key) {
@@ -427,16 +398,24 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
               return a.orig_idx < b.orig_idx;
             });
 
-  // 3. Execute all unique sorted MVCC point seeks through ONE shared
-  //    `NewPointDataIterator()` (1 `SuperVersion` acquisition + Prefix Bloom
-  //    SST skipping across the entire batch).
-  auto db_iter = engine_->NewPointDataIterator();
-  if (!db_iter) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::MultiGet failed to allocate RocksDB iterator");
+  std::vector<std::string_view> unique_keys;
+  unique_keys.reserve(pending.size());
+  for (const PendingLookup& p : pending) {
+    if (unique_keys.empty() || unique_keys.back() != p.key) {
+      unique_keys.push_back(p.key);
+    }
   }
 
+  std::vector<std::optional<std::string>> unique_values;
+  if (Status st = engine_->MultiGetAtTimestamp(unique_keys, read_ts_,
+                                               &unique_values);
+      !st.ok()) {
+    return st;
+  }
+
+  // 3. Scatter resolved values back to every original caller index, moving the
+  //    payload on the final occurrence of each unique key.
+  size_t unique_idx = 0;
   size_t group_start = 0;
   while (group_start < pending.size()) {
     const std::string_view lk = pending[group_start].key;
@@ -445,45 +424,15 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
       ++group_end;
     }
 
-    const std::string seek_key = KeyCodec::EncodeMvccKey(lk, read_ts_);
-    db_iter->Seek(seek_key);
-    if (!db_iter->status().ok()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Transaction::MultiGet RocksDB seek failed: " +
-              db_iter->status().ToString());
-    }
-
-    std::optional<std::string> resolved;
-    if (db_iter->Valid()) {
-      const rocksdb::Slice raw_key_slice = db_iter->key();
-      const std::string_view raw_key(raw_key_slice.data(),
-                                     raw_key_slice.size());
-      std::string_view decoded_lk;
-      uint64_t commit_ts = 0;
-      if (!KeyCodec::DecodeMvccKey(raw_key, &decoded_lk, &commit_ts)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Transaction::MultiGet encountered malformed MVCC key shorter "
-            "than 8 bytes");
-      }
-
-      if (decoded_lk == lk && commit_ts <= read_ts_) {
-        const rocksdb::Slice val_slice = db_iter->value();
-        const std::string_view val_view(val_slice.data(), val_slice.size());
-        if (!RowCodec::IsTombstone(val_view)) {
-          resolved.emplace(val_view.data(), val_view.size());
-        }
-      }
-    }
-
-    if (resolved.has_value()) {
+    if (unique_values[unique_idx].has_value()) {
       for (size_t p = group_start; p + 1 < group_end; ++p) {
-        results[pending[p].orig_idx] = *resolved;
+        results[pending[p].orig_idx] = *unique_values[unique_idx];
       }
-      results[pending[group_end - 1].orig_idx] = std::move(resolved);
+      results[pending[group_end - 1].orig_idx] =
+          std::move(unique_values[unique_idx]);
     }
 
+    ++unique_idx;
     group_start = group_end;
   }
 
@@ -552,57 +501,27 @@ Result<std::optional<std::string>> Transaction::GetIncludingStatement(
     return std::optional<std::string>{std::move(local_res.value()->value)};
   }
 
-  // Fall back to RocksDB at `read_ts_` (same prefix-Bloom point seek as
-  // `Transaction::Get`).
-  const std::string seek_key = KeyCodec::EncodeMvccKey(logical_key, read_ts_);
-
-  auto db_iter = engine_->NewPointDataIterator();
-  if (!db_iter) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetIncludingStatement failed to allocate RocksDB iter");
+  // Fall back to RocksDB UDT `DB::Get` at `read_ts_`.
+  std::string value;
+  auto found_res = engine_->GetAtTimestamp(logical_key, read_ts_, &value);
+  if (!found_res.ok()) {
+    return found_res.status();
   }
-
-  db_iter->Seek(seek_key);
-  if (!db_iter->status().ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetIncludingStatement RocksDB seek failed: " +
-            db_iter->status().ToString());
-  }
-  if (!db_iter->Valid()) {
+  if (!found_res.value()) {
     return std::optional<std::string>{std::nullopt};
   }
-
-  const rocksdb::Slice raw_key_slice = db_iter->key();
-  std::string_view decoded_lk;
-  uint64_t commit_ts = 0;
-  if (!KeyCodec::DecodeMvccKey(
-          std::string_view(raw_key_slice.data(), raw_key_slice.size()),
-          &decoded_lk, &commit_ts)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Transaction::GetIncludingStatement encountered malformed MVCC key");
-  }
-  if (decoded_lk != logical_key || commit_ts > read_ts_) {
-    return std::optional<std::string>{std::nullopt};
-  }
-
-  const rocksdb::Slice val_slice = db_iter->value();
-  const std::string_view val_view(val_slice.data(), val_slice.size());
-  if (RowCodec::IsTombstone(val_view)) {
-    return std::optional<std::string>{std::nullopt};
-  }
-  return std::optional<std::string>{
-      std::string(val_view.data(), val_view.size())};
+  return std::optional<std::string>{std::move(value)};
 }
 
-Result<std::vector<Transaction::LatestMergedEntry>>
-Transaction::ScanPrefixIncludingLatest(std::string_view prefix) const {
+Status Transaction::ForEachPrefixIncludingLatest(
+    std::string_view prefix,
+    const std::function<Result<bool>(const LatestMergedEntryView&)>& callback)
+    const {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Transaction::ScanPrefixIncludingLatest called with null RocksEngine");
+        "Transaction::ForEachPrefixIncludingLatest called with null "
+        "RocksEngine");
   }
 
   const std::string upper_bound = KeyCodec::PrefixUpperBound(prefix);
@@ -614,158 +533,122 @@ Transaction::ScanPrefixIncludingLatest(std::string_view prefix) const {
     }
   }
 
-  auto local_res = write_buffer_.CollectEffectiveRange(prefix, upper_bound);
-  if (!local_res.ok()) {
-    return local_res.status();
-  }
-  const auto& local_map = local_res.value();
-
   const uint64_t visible_ts = (watermark_ != nullptr)
                                   ? watermark_->VisibleTs()
                                   : std::numeric_limits<uint64_t>::max();
 
-  rocksdb::ReadOptions read_opts;
-  rocksdb::Slice upper_slice(upper_bound.data(), upper_bound.size());
-  if (!upper_bound.empty()) {
-    read_opts.iterate_upper_bound = &upper_slice;
+  auto local_it =
+      write_buffer_.NewIncludingStatementIterator(prefix, upper_bound);
+  if (!local_it.status().ok()) {
+    return local_it.status();
   }
 
-  auto db_iter = engine_->NewDataIterator(read_opts);
+  auto db_iter = engine_->NewStorageIterator(prefix, visible_ts, prefix,
+                                             upper_bound, kOltpScanReadOptions);
   if (!db_iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Transaction::ScanPrefixIncludingLatest failed to open RocksDB iter");
+        "Transaction::ForEachPrefixIncludingLatest failed to open storage "
+        "iterator");
+  }
+  if (prefix.empty()) {
+    db_iter->SeekToFirst();
+  } else {
+    db_iter->Seek(prefix);
+  }
+  if (Status db_st = db_iter->status(); !db_st.ok()) {
+    return db_st;
   }
 
-  // Helper advancing `db_iter` to the newest published version
-  // (`commit_ts <= visible_ts`) of the next distinct logical key in
-  // `[prefix, upper_bound)`.
-  struct DbEntry {
-    bool valid = false;
-    std::string logical_key;
-    std::string value;
-    bool is_tombstone = false;
-    uint64_t commit_ts = 0;
-  };
+  // Stream a pure 2-way merge between `local_it` (`stmt_` > `committed_`) and
+  // `db_iter` (UDT `@ visible_ts`) in strictly O(1) RAM with early termination
+  // whenever `callback` returns `false`.
+  while (true) {
+    const bool has_local = local_it.Valid();
+    const bool has_db =
+        db_iter->Valid() &&
+        (upper_bound.empty() || db_iter->Key() < upper_bound);
 
-  auto next_db_key = [&](bool first, const std::string& skip_key)
-      -> Result<DbEntry> {
-    if (first) {
-      db_iter->Seek(prefix);
-    } else {
-      // Skip all older MVCC versions of `skip_key`.
-      while (db_iter->Valid()) {
-        const rocksdb::Slice rk = db_iter->key();
-        std::string_view lk;
-        uint64_t ts = 0;
-        if (!KeyCodec::DecodeMvccKey(std::string_view(rk.data(), rk.size()),
-                                     &lk, &ts)) {
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "ScanPrefixIncludingLatest malformed MVCC key");
+    if (!has_local && !has_db) {
+      break;
+    }
+
+    if (has_local && (!has_db || local_it.Key() < db_iter->Key())) {
+      if (!local_it.Entry().is_delete) {
+        const LatestMergedEntryView view{
+            local_it.Key(),
+            local_it.Entry().value,
+            /*from_post_snapshot_commit=*/false,
+            /*commit_ts=*/0,
+        };
+        auto cont = callback(view);
+        if (!cont.ok()) {
+          return cont.status();
         }
-        if (lk != skip_key) {
-          break;
+        if (!cont.value()) {
+          return Status::Ok();
         }
-        db_iter->Next();
       }
+      local_it.Next();
+      if (!local_it.status().ok()) {
+        return local_it.status();
+      }
+      continue;
     }
 
-    while (db_iter->Valid()) {
-      const rocksdb::Slice rk = db_iter->key();
-      std::string_view lk;
-      uint64_t ts = 0;
-      if (!KeyCodec::DecodeMvccKey(std::string_view(rk.data(), rk.size()), &lk,
-                                   &ts)) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "ScanPrefixIncludingLatest malformed MVCC key");
-      }
-      if (lk < prefix) {
-        db_iter->Next();
-        continue;
-      }
-      if (!upper_bound.empty() && lk >= upper_bound) {
-        break;
-      }
-      if (ts > visible_ts) {
-        // Unpublished in-flight commit: skip to older version of same key.
-        db_iter->Next();
-        continue;
-      }
-
-      const rocksdb::Slice vs = db_iter->value();
-      const std::string_view vv(vs.data(), vs.size());
-      DbEntry out;
-      out.valid = true;
-      out.logical_key.assign(lk.data(), lk.size());
-      out.commit_ts = ts;
-      out.is_tombstone = RowCodec::IsTombstone(vv);
-      if (!out.is_tombstone) {
-        out.value.assign(vv.data(), vv.size());
-      }
-      return out;
-    }
-
-    if (!db_iter->status().ok()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "ScanPrefixIncludingLatest RocksDB scan failed: " +
-                               db_iter->status().ToString());
-    }
-    return DbEntry{};
-  };
-
-  auto db_res = next_db_key(/*first=*/true, {});
-  if (!db_res.ok()) {
-    return db_res.status();
-  }
-  DbEntry cur_db = std::move(db_res).value();
-
-  std::vector<LatestMergedEntry> merged;
-  auto local_it = local_map.begin();
-
-  while (local_it != local_map.end() || cur_db.valid) {
-    if (local_it != local_map.end() &&
-        (!cur_db.valid || local_it->first < cur_db.logical_key)) {
-      if (!local_it->second.is_delete) {
-        merged.push_back(LatestMergedEntry{local_it->first,
-                                           local_it->second.value,
-                                           /*from_post_snapshot_commit=*/false,
-                                           /*commit_ts=*/0});
-      }
-      ++local_it;
-    } else if (cur_db.valid &&
-               (local_it == local_map.end() ||
-                cur_db.logical_key < local_it->first)) {
-      if (!cur_db.is_tombstone) {
-        merged.push_back(LatestMergedEntry{
-            cur_db.logical_key, std::move(cur_db.value),
-            /*from_post_snapshot_commit=*/cur_db.commit_ts > read_ts_,
-            cur_db.commit_ts});
-      }
-      const std::string prev_key = std::move(cur_db.logical_key);
-      db_res = next_db_key(/*first=*/false, prev_key);
-      if (!db_res.ok()) {
-        return db_res.status();
-      }
-      cur_db = std::move(db_res).value();
-    } else {
+    if (has_local && has_db && local_it.Key() == db_iter->Key()) {
       // Equal keys: local write buffer (`stmt_` over `committed_`) wins.
-      if (!local_it->second.is_delete) {
-        merged.push_back(LatestMergedEntry{local_it->first,
-                                           local_it->second.value,
-                                           /*from_post_snapshot_commit=*/false,
-                                           /*commit_ts=*/0});
+      if (!local_it.Entry().is_delete) {
+        const LatestMergedEntryView view{
+            local_it.Key(),
+            local_it.Entry().value,
+            /*from_post_snapshot_commit=*/false,
+            /*commit_ts=*/0,
+        };
+        auto cont = callback(view);
+        if (!cont.ok()) {
+          return cont.status();
+        }
+        if (!cont.value()) {
+          return Status::Ok();
+        }
       }
-      ++local_it;
-      const std::string prev_key = std::move(cur_db.logical_key);
-      db_res = next_db_key(/*first=*/false, prev_key);
-      if (!db_res.ok()) {
-        return db_res.status();
+      local_it.Next();
+      if (!local_it.status().ok()) {
+        return local_it.status();
       }
-      cur_db = std::move(db_res).value();
+      db_iter->Next();
+      if (Status db_st = db_iter->status(); !db_st.ok()) {
+        return db_st;
+      }
+      continue;
+    }
+
+    // Storage entry strictly precedes local cursor (or local cursor exhausted).
+    const uint64_t db_ts = db_iter->Timestamp();
+    const LatestMergedEntryView view{
+        db_iter->Key(),
+        db_iter->Value(),
+        /*from_post_snapshot_commit=*/db_ts > read_ts_,
+        db_ts,
+    };
+    auto cont = callback(view);
+    if (!cont.ok()) {
+      return cont.status();
+    }
+    if (!cont.value()) {
+      return Status::Ok();
+    }
+    db_iter->Next();
+    if (Status db_st = db_iter->status(); !db_st.ok()) {
+      return db_st;
     }
   }
 
-  return merged;
+  if (!local_it.status().ok()) {
+    return local_it.status();
+  }
+  return db_iter->status();
 }
 
 bool Transaction::HasTableWritesAfter(uint32_t table_id) const {

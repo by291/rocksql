@@ -32,31 +32,31 @@
 //          full chunks carry marker `0x00` (`~0xFF`) and the final chunk carries
 //          marker `0x01..0x08` (`~0xFE..~0xF7`), allowing length-free decoding.
 //
-//   3. Table Logical Key & MVCC Key Layout (`cf_data`):
+//   3. Table Logical Key Layout (`cf_data`, RocksDB UDT `BytewiseComparatorWithU64Ts`):
 //        [kTablePrefix: 0x01][table_id: uint32 BE][0x00]
 //        [encoded_pk_col_1 ... encoded_pk_col_k]
-//        [~commit_ts: uint64 BE]
+//        (MVCC commit timestamp stored natively by RocksDB UDT.)
 //
-//   4. Secondary & Unique Index Key/Value Layouts (`cf_data`):
+//   4. Secondary & Unique Index Key/Value Layouts (`cf_index`, RocksDB UDT):
 //        - Non-unique index:
 //            Key:   [0x02][table_id BE][index_id BE][idx_cols (ASC/DESC)...]
-//                   [pk_cols (ASC)...][~commit_ts BE]
-//            Value: [0x01] (1-byte live marker; distinct from 0x00 tombstone)
+//                   [pk_cols (ASC)...]
+//            Value: "" (0-byte empty payload; deletions use native UDT Delete)
 //        - Unique index (PostgreSQL semantics: multiple NULLs are distinct):
 //            * All idx_cols non-NULL:
 //                Key:   [0x02][table_id BE][index_id BE][0x01]
-//                       [idx_cols (ASC/DESC)...][~commit_ts BE]
-//                Value: [0x01][pk_cols (ASC)...]
+//                       [idx_cols (ASC/DESC)...]
+//                Value: [pk_cols (ASC)...]
 //              (Omitting PK from key guarantees duplicate non-NULL entries
 //              collide on the exact same logical key for 23505 enforcement.)
 //            * Any idx_col is NULL:
 //                Key:   [0x02][table_id BE][index_id BE][0x00]
 //                       [idx_cols (ASC/DESC)...][pk_cols (ASC)...]
-//                       [~commit_ts BE]
-//                Value: [0x01]
+//                Value: "" (0-byte empty payload)
 //
-//      Because every column encoding is prefix-free and `~commit_ts` inverts all
-//      timestamp bits, versions of the same logical key sort newest-first.
+//      Because every column encoding is prefix-free, logical keys within each
+//      table/index keyspace compare identically under unsigned `memcmp` and
+//      SQL order, while RocksDB UDT orders versions newest-first natively.
 // =============================================================================
 
 #include <concepts>
@@ -87,10 +87,6 @@ class KeyCodec {
   // non-NULL entries (0x01, without PK in the key so duplicates collide).
   static constexpr uint8_t kUniqueNullMarker = 0x00;
   static constexpr uint8_t kUniqueNonNullMarker = 0x01;
-
-  // Live index value tag matching `RowCodec::kLiveTag` so `RowCodec::IsTombstone`
-  // never mistakes a live index entry for a `0x00` MVCC deletion tombstone.
-  static constexpr uint8_t kIndexValueTag = 0x01;
 
   struct DecodedIndexEntry {
     std::vector<Value> idx_vals;
@@ -205,9 +201,10 @@ class KeyCodec {
     });
   }
 
-  // Builds the MVCC value payload for a live index entry:
-  //   - `is_unique_non_null == false`: `[0x01]`
-  //   - `is_unique_non_null == true`:  `[0x01][encoded pk_vals (ASC)...]`
+  // Builds the value payload for a live index entry (UDT deletions use native
+  // RocksDB `WriteBatch::Delete`, so no leading live-tag byte is required):
+  //   - `is_unique_non_null == false`: `""` (empty 0-byte payload)
+  //   - `is_unique_non_null == true`:  `[encoded pk_vals (ASC)...]`
   [[nodiscard]] static std::string EncodeIndexValue(
       bool is_unique_non_null, std::span<const Value> pk_vals);
 
@@ -251,21 +248,6 @@ class KeyCodec {
   // increments it by 1). Returns an empty string when `prefix` is empty or
   // consists solely of 0xFF bytes (indicating no finite upper bound).
   [[nodiscard]] static std::string PrefixUpperBound(std::string_view prefix);
-
-  // Byte width of the bitwise-inverted 64-bit big-endian `~commit_ts` MVCC
-  // suffix appended to every `cf_data` physical key.
-  static constexpr size_t kMvccTimestampBytes = 8;
-
-  // Appends the bitwise-inverted 64-bit big-endian `commit_ts` suffix so newer
-  // MVCC versions sort lexicographically before older versions.
-  [[nodiscard]] static std::string EncodeMvccKey(std::string_view logical_key,
-                                                   uint64_t commit_ts);
-
-  // Splits a raw MVCC key into its `logical_key` prefix and `commit_ts`.
-  // Returns false if `raw_key` is shorter than the 8-byte timestamp suffix.
-  [[nodiscard]] static bool DecodeMvccKey(std::string_view raw_key,
-                                          std::string_view* logical_key,
-                                          uint64_t* commit_ts);
 
  private:
   template <typename Fn>

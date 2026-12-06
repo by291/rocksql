@@ -10,7 +10,6 @@
 #include <cassert>
 #include <utility>
 
-#include "storage/row_codec.hpp"
 #include "txn/txn_write_buffer_codec.hpp"
 
 namespace rocksql {
@@ -1046,10 +1045,13 @@ Status TxnWriteBuffer::BufferPut(std::string logical_key,
 }
 
 Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
+  // Under RocksDB UDT, deletions are persisted via `WriteBatch::Delete(cf, key,
+  // ts)` rather than sentinel value bytes, so buffered deletes carry an empty
+  // value payload.
   WriteEntry tombstone{
       /*is_delete=*/true,
       WriteIntent::UPDATE_OR_DELETE,
-      RowCodec::EncodeTombstone(),
+      std::string{},
   };
 
   auto it = stmt_mem_.find(logical_key);
@@ -1592,60 +1594,164 @@ Result<std::optional<WriteEntry>> TxnWriteBuffer::FindIncludingStatement(
   return FindCommitted(logical_key);
 }
 
-Result<std::map<std::string, WriteEntry>> TxnWriteBuffer::CollectEffectiveRange(
-    std::string_view start_key, std::string_view end_key) const {
-  std::map<std::string, WriteEntry> out;
-  if (!end_key.empty() && start_key >= end_key) {
-    return out;
+// =============================================================================
+// TxnWriteBuffer::IncludingStatementIterator
+// =============================================================================
+
+TxnWriteBuffer::IncludingStatementIterator::
+    IncludingStatementIterator() noexcept = default;
+
+TxnWriteBuffer::IncludingStatementIterator::
+    ~IncludingStatementIterator() noexcept = default;
+
+TxnWriteBuffer::IncludingStatementIterator::IncludingStatementIterator(
+    IncludingStatementIterator&& other) noexcept = default;
+
+TxnWriteBuffer::IncludingStatementIterator&
+TxnWriteBuffer::IncludingStatementIterator::operator=(
+    IncludingStatementIterator&& other) noexcept = default;
+
+TxnWriteBuffer::IncludingStatementIterator::IncludingStatementIterator(
+    const TxnWriteBuffer* owner, std::string_view start_key,
+    std::string_view end_key)
+    : committed_it_(owner->NewCommittedIterator(start_key, end_key,
+                                                ScanDirection::FORWARD)),
+      stmt_cur_(owner->stmt_mem_.lower_bound(start_key)),
+      stmt_end_(owner->stmt_mem_.end()),
+      end_key_(end_key) {
+  if (!end_key_.empty() && start_key >= end_key_) {
+    stmt_cur_ = stmt_end_;
+    return;
   }
 
-  // 1. Seed with committed-statement writes in `[start_key, end_key)`.
-  {
-    Iterator it = NewCommittedIterator(start_key, end_key);
-    for (; it.Valid(); it.Next()) {
-      out.emplace(std::string(it.Key()), it.Entry());
-    }
-    if (!it.status().ok()) {
-      return it.status();
+  if (!committed_it_.status().ok()) {
+    status_ = committed_it_.status();
+    return;
+  }
+
+  if (owner->stmt_spill_.HasRuns()) {
+    stmt_spill_cur_ = std::make_unique<SpillMergeCursor>(
+        owner->stmt_spill_, MergeOrder::NEWEST_FIRST, start_key, end_key,
+        /*mem=*/nullptr, ScanDirection::FORWARD);
+    if (!stmt_spill_cur_->status().ok()) {
+      status_ = stmt_spill_cur_->status();
+      return;
     }
   }
 
-  // 2. Overlay spilled active statement runs (newest-first, keeping only the
-  //    newest spilled version per key).
-  if (stmt_spill_.HasRuns()) {
-    SpillMergeCursor cur(stmt_spill_, MergeOrder::NEWEST_FIRST, start_key,
-                         end_key, /*mem=*/nullptr);
-    std::string last_spilled_key;
-    bool has_last = false;
-    while (cur.Valid()) {
-      if (!has_last || cur.Key() != last_spilled_key) {
-        last_spilled_key.assign(cur.Key());
-        has_last = true;
-        WriteEntry decoded;
-        if (Status st =
-                TxnWriteBufferCodec::DecodeStmtEntry(cur.Value(), &decoded);
-            !st.ok()) {
-          return st;
-        }
-        out.insert_or_assign(last_spilled_key, std::move(decoded));
-      }
-      cur.Next();
+  Advance();
+}
+
+void TxnWriteBuffer::IncludingStatementIterator::Advance() {
+  valid_ = false;
+  if (!status_.ok()) {
+    return;
+  }
+
+  const bool has_mem =
+      stmt_cur_ != stmt_end_ &&
+      (end_key_.empty() || std::string_view(stmt_cur_->first) < end_key_);
+  const bool has_spill =
+      stmt_spill_cur_ != nullptr && stmt_spill_cur_->Valid();
+  const bool has_comm = committed_it_.Valid();
+
+  if (!has_mem && !has_spill && !has_comm) {
+    if (stmt_spill_cur_ != nullptr && !stmt_spill_cur_->status().ok()) {
+      status_ = stmt_spill_cur_->status();
+    } else if (!committed_it_.status().ok()) {
+      status_ = committed_it_.status();
     }
-    if (!cur.status().ok()) {
-      return cur.status();
+    return;
+  }
+
+  // Pick the lexicographically smallest key across the three sorted tiers.
+  std::string_view min_key;
+  bool have_min = false;
+  auto consider = [&](std::string_view k) {
+    if (!have_min || k < min_key) {
+      min_key = k;
+      have_min = true;
+    }
+  };
+  if (has_mem) {
+    consider(stmt_cur_->first);
+  }
+  if (has_spill) {
+    consider(stmt_spill_cur_->Key());
+  }
+  if (has_comm) {
+    consider(committed_it_.Key());
+  }
+
+  // Materialize `cur_key_` before advancing cursors (spill/merge cursors
+  // overwrite their internal key buffer on `Next()`).
+  cur_key_.assign(min_key.data(), min_key.size());
+
+  // Resolve value using strict tier precedence: `stmt_mem_` > `stmt_spill_` >
+  // `committed_`.
+  if (has_mem && stmt_cur_->first == cur_key_) {
+    cur_entry_ = stmt_cur_->second;
+  } else if (has_spill && stmt_spill_cur_->Key() == cur_key_) {
+    if (Status st = TxnWriteBufferCodec::DecodeStmtEntry(
+            stmt_spill_cur_->Value(), &cur_entry_);
+        !st.ok()) {
+      status_ = std::move(st);
+      return;
+    }
+  } else {
+    cur_entry_ = committed_it_.Entry();
+  }
+
+  // Advance every tier matching `cur_key_` (draining older spilled statement
+  // runs of the same key).
+  if (has_mem && stmt_cur_->first == cur_key_) {
+    ++stmt_cur_;
+  }
+  if (has_spill) {
+    while (stmt_spill_cur_->Valid() && stmt_spill_cur_->Key() == cur_key_) {
+      stmt_spill_cur_->Next();
+    }
+    if (!stmt_spill_cur_->status().ok()) {
+      status_ = stmt_spill_cur_->status();
+      return;
+    }
+  }
+  if (has_comm && committed_it_.Key() == cur_key_) {
+    committed_it_.Next();
+    if (!committed_it_.status().ok()) {
+      status_ = committed_it_.status();
+      return;
     }
   }
 
-  // 3. Overlay in-memory active statement writes (always newest).
-  for (auto it = stmt_mem_.lower_bound(start_key); it != stmt_mem_.end();
-       ++it) {
-    if (!end_key.empty() && it->first >= end_key) {
-      break;
-    }
-    out.insert_or_assign(it->first, it->second);
-  }
+  valid_ = true;
+}
 
-  return out;
+bool TxnWriteBuffer::IncludingStatementIterator::Valid() const noexcept {
+  return valid_ && status_.ok();
+}
+
+void TxnWriteBuffer::IncludingStatementIterator::Next() {
+  if (!Valid()) {
+    return;
+  }
+  Advance();
+}
+
+std::string_view TxnWriteBuffer::IncludingStatementIterator::Key()
+    const noexcept {
+  return cur_key_;
+}
+
+const WriteEntry& TxnWriteBuffer::IncludingStatementIterator::Entry()
+    const noexcept {
+  return cur_entry_;
+}
+
+TxnWriteBuffer::IncludingStatementIterator
+TxnWriteBuffer::NewIncludingStatementIterator(std::string_view start_key,
+                                              std::string_view end_key) const {
+  return IncludingStatementIterator(this, start_key, end_key);
 }
 
 Result<bool> TxnWriteBuffer::HasCommitted(std::string_view logical_key) const {

@@ -16,7 +16,8 @@
 //     without touching scan coordinators or query planners.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers (zero `<rocksdb/...>`).
+//   Depends ONLY on C++ standard library headers and `common/status.hpp`
+//   (zero `<rocksdb/...>`).
 // =============================================================================
 
 #include <cstddef>
@@ -25,12 +26,58 @@
 #include <string_view>
 #include <vector>
 
+#include "common/status.hpp"
+
 namespace rocksql {
 
 // Identifies the physical storage representation backing a `StorageAccess`
 // instance (reserved for future HTAP columnar/PAX engines alongside RocksDB).
 enum class StorageFormat : uint8_t {
   ROW_ROCKSDB = 0,
+};
+
+// RocksDB-free snapshot range iterator abstraction backing `TxnIterator` and
+// `Transaction::ForEachPrefixIncludingLatest` so upper layers (`txn/`,
+// `execution/`) never depend on `<rocksdb/iterator.h>` or `<rocksdb/slice.h>`.
+//
+// Visibility Contract:
+//   Implementations configured with an MVCC read timestamp `read_ts` yield
+//   strictly the newest live committed version (`commit_ts <= read_ts`) for
+//   each distinct logical key in sorted byte order (suppressing newer versions
+//   and deletion tombstones natively in both forward and backward directions).
+class StorageIterator {
+ public:
+  virtual ~StorageIterator();
+
+  // True iff positioned on a valid live entry and no storage error occurred.
+  [[nodiscard]] virtual bool Valid() const noexcept = 0;
+
+  // Positions at the first entry with logical key >= `key`.
+  virtual void Seek(std::string_view key) = 0;
+
+  // Positions at the last entry with logical key <= `key`.
+  virtual void SeekForPrev(std::string_view key) = 0;
+
+  // Positions at the first / last entry within the iterator's configured bounds.
+  virtual void SeekToFirst() = 0;
+  virtual void SeekToLast() = 0;
+
+  // Advances one live logical key forward or backward.
+  virtual void Next() = 0;
+  virtual void Prev() = 0;
+
+  // Zero-copy views of the current logical key and encoded value payload.
+  // Precondition: `Valid()` is true. Views remain valid until the next seek,
+  // `Next()`, `Prev()`, or iterator destruction.
+  [[nodiscard]] virtual std::string_view Key() const noexcept = 0;
+  [[nodiscard]] virtual std::string_view Value() const noexcept = 0;
+
+  // Returns the MVCC commit timestamp of the current entry (decoded from
+  // RocksDB's User-Defined Timestamp metadata).
+  [[nodiscard]] virtual uint64_t Timestamp() const noexcept = 0;
+
+  // Returns any underlying storage I/O or decoding error.
+  [[nodiscard]] virtual Status status() const = 0;
 };
 
 // Narrow, RocksDB-free interface exposing storage-level metadata and parallel

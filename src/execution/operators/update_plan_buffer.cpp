@@ -25,10 +25,10 @@
 namespace rocksql {
 namespace {
 
-// `RowCodec::EncodeTombstone()` emits a single `0x00` byte; matching
-// `TxnWriteBuffer::EntryEstimatedBytes` (`key.size() + val.size() +
-// sizeof(uint64_t)`) keeps projected write-cap accounting exact.
-constexpr size_t kTombstoneValBytes = 1;
+// Under RocksDB UDT, `TxnWriteBuffer::BufferDelete()` stores an empty value
+// (0 bytes); matching `TxnWriteBuffer::EntryEstimatedBytes` (`key.size() +
+// val.size() + sizeof(uint64_t)`) keeps projected write-cap accounting exact.
+constexpr size_t kTombstoneValBytes = 0;
 constexpr size_t kSetNodeOverheadBytes = 64;
 constexpr size_t kPlanOverheadBytes = 128;
 constexpr size_t kIndexRecPairOverheadBytes = 64;

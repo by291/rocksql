@@ -436,38 +436,42 @@ FkEnforcer::FindParentRowPkIncludingStatement(
   }
 
   // Fallback scan over parent table prefix (only reached when the covering
-  // UNIQUE index was created after `read_ts_`).
+  // UNIQUE index was created after `read_ts_`). Streams in O(1) RAM and stops
+  // immediately upon the first matching parent row.
   std::vector<LogicalType> full_types;
   std::vector<uint32_t> all_indices;
   detail::BuildFullTableSchemaTypes(parent_table, &full_types, &all_indices);
 
-  auto entries_res = txn_->ScanPrefixIncludingLatest(
-      KeyCodec::EncodeTablePrefix(parent_table.table_id));
-  if (!entries_res.ok()) {
-    return entries_res.status();
+  std::optional<std::string> matched_parent_key;
+  Status scan_st = txn_->ForEachPrefixIncludingLatest(
+      KeyCodec::EncodeTablePrefix(parent_table.table_id),
+      [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
+        if (entry.from_post_snapshot_commit &&
+            txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+          return true;
+        }
+        auto dec = RowCodec::DecodeRow(entry.value, full_types, all_indices);
+        if (!dec.ok()) {
+          return dec.status();
+        }
+        bool eq = true;
+        for (size_t i = 0; i < n; ++i) {
+          const auto pidx = parent_table.FindColumnIndexById(ref_col_ids[i]);
+          if (!SameTypeNonNullEqual(dec.value()[*pidx], probe_vals[i])) {
+            eq = false;
+            break;
+          }
+        }
+        if (eq) {
+          matched_parent_key.emplace(entry.logical_key);
+          return false;  // Stop immediately on first match.
+        }
+        return true;
+      });
+  if (!scan_st.ok()) {
+    return scan_st;
   }
-  for (const auto& entry : entries_res.value()) {
-    if (entry.from_post_snapshot_commit &&
-        txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-      continue;
-    }
-    auto dec = RowCodec::DecodeRow(entry.value, full_types, all_indices);
-    if (!dec.ok()) {
-      return dec.status();
-    }
-    bool eq = true;
-    for (size_t i = 0; i < n; ++i) {
-      const auto pidx = parent_table.FindColumnIndexById(ref_col_ids[i]);
-      if (!SameTypeNonNullEqual(dec.value()[*pidx], probe_vals[i])) {
-        eq = false;
-        break;
-      }
-    }
-    if (eq) {
-      return std::optional<std::string>(entry.logical_key);
-    }
-  }
-  return std::optional<std::string>(std::nullopt);
+  return matched_parent_key;
 }
 
 Result<std::vector<FkEnforcer::MatchedChildRow>>
@@ -579,89 +583,95 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
 
     std::unordered_set<std::string> seen_pks;
     for (const std::string& pfx : scan_prefixes) {
-      auto idx_entries_res = txn_->ScanPrefixIncludingLatest(pfx);
-      if (!idx_entries_res.ok()) {
-        return idx_entries_res.status();
-      }
-      for (const auto& ie : idx_entries_res.value()) {
-        auto dec_idx = KeyCodec::DecodeIndexEntry(
-            ie.logical_key, ie.value, best_idx->is_unique, idx_types,
-            idx_is_desc, pk_types);
-        if (!dec_idx.ok()) {
-          return dec_idx.status();
-        }
-        std::string child_pk_key = KeyCodec::EncodeTableLogicalKey(
-            child_table.table_id, dec_idx.value().pk_vals);
-        if (!seen_pks.insert(child_pk_key).second) {
-          continue;
-        }
-        if (deleted_row_tokens_.contains(
-                MakeRowToken(child_table.table_id, child_pk_key))) {
-          continue;
-        }
+      Status idx_scan_st = txn_->ForEachPrefixIncludingLatest(
+          pfx,
+          [&](const Transaction::LatestMergedEntryView& ie) -> Result<bool> {
+            auto dec_idx = KeyCodec::DecodeIndexEntry(
+                ie.logical_key, ie.value, best_idx->is_unique, idx_types,
+                idx_is_desc, pk_types);
+            if (!dec_idx.ok()) {
+              return dec_idx.status();
+            }
+            std::string child_pk_key = KeyCodec::EncodeTableLogicalKey(
+                child_table.table_id, dec_idx.value().pk_vals);
+            if (!seen_pks.insert(child_pk_key).second) {
+              return true;
+            }
+            if (deleted_row_tokens_.contains(
+                    MakeRowToken(child_table.table_id, child_pk_key))) {
+              return true;
+            }
 
-        // Fetch full child row (handling both local statement writes and
-        // post-snapshot committed writes cleanly).
-        std::optional<std::string> row_bytes;
-        bool post_snap = ie.from_post_snapshot_commit;
-        uint64_t row_cts = ie.commit_ts;
+            // Fetch full child row (handling both local statement writes and
+            // post-snapshot committed writes cleanly).
+            std::optional<std::string> row_bytes;
+            bool post_snap = ie.from_post_snapshot_commit;
+            uint64_t row_cts = ie.commit_ts;
 
-        auto local_or_snap = txn_->GetIncludingStatement(child_pk_key);
-        if (!local_or_snap.ok()) {
-          return local_or_snap.status();
-        }
-        if (local_or_snap.value().has_value()) {
-          row_bytes = std::move(local_or_snap).value();
-        } else {
-          auto latest = txn_->GetLatestCommittedRow(child_pk_key);
-          if (!latest.ok()) {
-            return latest.status();
-          }
-          if (!latest.value().exists || latest.value().is_tombstone) {
-            continue;
-          }
-          row_bytes = std::move(latest.value().value);
-          post_snap = (latest.value().commit_ts > txn_->read_ts());
-          row_cts = latest.value().commit_ts;
-        }
+            auto local_or_snap = txn_->GetIncludingStatement(child_pk_key);
+            if (!local_or_snap.ok()) {
+              return local_or_snap.status();
+            }
+            if (local_or_snap.value().has_value()) {
+              row_bytes = std::move(local_or_snap).value();
+            } else {
+              auto latest = txn_->GetLatestCommittedRow(child_pk_key);
+              if (!latest.ok()) {
+                return latest.status();
+              }
+              if (!latest.value().exists || latest.value().is_tombstone) {
+                return true;
+              }
+              row_bytes = std::move(latest.value().value);
+              post_snap = (latest.value().commit_ts > txn_->read_ts());
+              row_cts = latest.value().commit_ts;
+            }
 
-        auto dec_row = RowCodec::DecodeRow(*row_bytes, full_types, all_indices);
-        if (!dec_row.ok()) {
-          return dec_row.status();
-        }
-        if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
-                                        expected_child_vals)) {
-          matches.push_back(MatchedChildRow{std::move(child_pk_key),
-                                            std::move(dec_row).value(),
-                                            expected_child_vals, post_snap,
-                                            row_cts});
-        }
+            auto dec_row =
+                RowCodec::DecodeRow(*row_bytes, full_types, all_indices);
+            if (!dec_row.ok()) {
+              return dec_row.status();
+            }
+            if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
+                                            expected_child_vals)) {
+              matches.push_back(MatchedChildRow{std::move(child_pk_key),
+                                                std::move(dec_row).value(),
+                                                expected_child_vals, post_snap,
+                                                row_cts});
+            }
+            return true;
+          });
+      if (!idx_scan_st.ok()) {
+        return idx_scan_st;
       }
     }
     return matches;
   }
 
   // Table prefix scan fallback (used when no child index covers `fk.col_ids`).
-  auto entries_res = txn_->ScanPrefixIncludingLatest(
-      KeyCodec::EncodeTablePrefix(child_table.table_id));
-  if (!entries_res.ok()) {
-    return entries_res.status();
-  }
-  for (const auto& entry : entries_res.value()) {
-    if (deleted_row_tokens_.contains(
-            MakeRowToken(child_table.table_id, entry.logical_key))) {
-      continue;
-    }
-    auto dec_row = RowCodec::DecodeRow(entry.value, full_types, all_indices);
-    if (!dec_row.ok()) {
-      return dec_row.status();
-    }
-    if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
-                                    expected_child_vals)) {
-      matches.push_back(MatchedChildRow{
-          entry.logical_key, std::move(dec_row).value(), expected_child_vals,
-          entry.from_post_snapshot_commit, entry.commit_ts});
-    }
+  Status table_scan_st = txn_->ForEachPrefixIncludingLatest(
+      KeyCodec::EncodeTablePrefix(child_table.table_id),
+      [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
+        if (deleted_row_tokens_.contains(
+                MakeRowToken(child_table.table_id, entry.logical_key))) {
+          return true;
+        }
+        auto dec_row =
+            RowCodec::DecodeRow(entry.value, full_types, all_indices);
+        if (!dec_row.ok()) {
+          return dec_row.status();
+        }
+        if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
+                                        expected_child_vals)) {
+          matches.push_back(MatchedChildRow{
+              std::string(entry.logical_key), std::move(dec_row).value(),
+              expected_child_vals, entry.from_post_snapshot_commit,
+              entry.commit_ts});
+        }
+        return true;
+      });
+  if (!table_scan_st.ok()) {
+    return table_scan_st;
   }
   return matches;
 }

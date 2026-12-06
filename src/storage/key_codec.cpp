@@ -921,10 +921,10 @@ std::string KeyCodec::EncodeIndexSearchPrefix(
 std::string KeyCodec::EncodeIndexValue(bool is_unique_non_null,
                                        std::span<const Value> pk_vals) {
   std::string out;
-  // Leading 0x01 tag matches `RowCodec::kLiveTag` so `RowCodec::IsTombstone`
-  // treats live index entries as live and only 0x00 entries as tombstones.
-  out.push_back(static_cast<char>(kIndexValueTag));
 
+  // Under RocksDB UDT, deletions use native `WriteBatch::Delete(cf, key, ts)`
+  // so non-unique and unique-NULL index entries carry a zero-byte value while
+  // non-NULL unique index entries store raw `[pk_cols...]` starting at offset 0.
   if (is_unique_non_null) {
     for (const Value& pk_val : pk_vals) {
       EncodeValueAsc(pk_val, &out);
@@ -951,15 +951,8 @@ Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
         "KeyCodec::DecodeIndexEntry: invalid index logical key prefix");
   }
 
-  if (encoded_val.empty() ||
-      static_cast<uint8_t>(encoded_val[0]) != kIndexValueTag) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "KeyCodec::DecodeIndexEntry: invalid index value live tag");
-  }
-
   std::string_view key_cursor = logical_key.substr(kIndexPrefixBytes);
-  std::string_view val_cursor = encoded_val.substr(1);
+  std::string_view val_cursor = encoded_val;
 
   bool pk_in_value = false;
   bool expect_null_in_idx = false;
@@ -1048,32 +1041,6 @@ std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
 
   // Empty prefix or all-0xFF prefix matches the end of the keyspace.
   return {};
-}
-
-std::string KeyCodec::EncodeMvccKey(std::string_view logical_key,
-                                    uint64_t commit_ts) {
-  std::string out;
-  out.reserve(logical_key.size() + 8);
-  out.append(logical_key);
-  AppendUint64BE(~commit_ts, &out);
-  return out;
-}
-
-bool KeyCodec::DecodeMvccKey(std::string_view raw_key,
-                             std::string_view* logical_key,
-                             uint64_t* commit_ts) {
-  if (raw_key.size() < 8) {
-    return false;
-  }
-
-  const size_t lk_len = raw_key.size() - 8;
-  if (logical_key != nullptr) {
-    *logical_key = raw_key.substr(0, lk_len);
-  }
-  if (commit_ts != nullptr) {
-    *commit_ts = ~ReadUint64BE(raw_key.data() + lk_len);
-  }
-  return true;
 }
 
 }  // namespace rocksql

@@ -406,7 +406,7 @@ TEST(TxnWriteBufferTest,
     return key.size() + val_size + sizeof(uint64_t);
   };
 
-  const size_t tombstone_len = RowCodec::EncodeTombstone().size();
+  const size_t tombstone_len = 0;
 
   TxnWriteBuffer buf;
   EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
@@ -538,7 +538,7 @@ TEST(TxnWriteBufferTest, SpillBoundsResidentMemoryAndPreservesRyowAndRangeScan) 
 
   TxnWriteBuffer buf(/*txn_id=*/7, cfg);
   std::map<std::string, WriteEntry> oracle;
-  const std::string tombstone = RowCodec::EncodeTombstone();
+  const std::string tombstone;
 
   // Write > 5x spill_bytes across 6 statements with inserts, overwrites, and
   // deletes.

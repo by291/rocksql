@@ -627,6 +627,7 @@ TEST(Phase54aTest,
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
     ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_data()).ok());
+    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_index()).ok());
   }
 
   for (int32_t batch = 0; batch < 4; ++batch) {
@@ -645,7 +646,7 @@ TEST(Phase54aTest,
 
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_data()).ok());
+    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_index()).ok());
   }
 
   // 1. Verify `RocksEngine::CollectRangeSplitKeys(start_key, end_key, max)`

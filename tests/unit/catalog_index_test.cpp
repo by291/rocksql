@@ -38,15 +38,10 @@ std::filesystem::path FreshTestDir(const char* name) {
 
 int CountCfDataPrefix(const RocksEngine* eng, std::string_view prefix) {
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
-  rocksdb::ReadOptions ro;
-  rocksdb::Slice upper_slice(upper);
-  if (!upper.empty()) {
-    ro.iterate_upper_bound = &upper_slice;
-  }
-  auto it = eng->NewDataIterator(ro);
+  auto it = eng->NewStorageIterator(
+      prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
   int count = 0;
-  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size())); it->Valid();
-       it->Next()) {
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
     ++count;
   }
   EXPECT_TRUE(it->status().ok());

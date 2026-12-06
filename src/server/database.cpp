@@ -371,11 +371,10 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
-  const std::shared_ptr<GcState> gc_state = engine_->gc_state();
   // `acquire` load pairs with `release` increments in
-  // `RocksEngine::NotifyDataRangeDeleted()` after DDL `DeleteRange` commits.
-  const uint64_t current_ddl_gen =
-      gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire) : 0;
+  // `RocksEngine::NotifyDataRangeDeleted()` after DDL / deferred-drop
+  // `DeleteRange` commits.
+  const uint64_t current_ddl_gen = engine_->ddl_delete_gen();
 
   // Smart HTAP background-GC gate: skip compaction with strictly zero RocksDB
   // read/write I/O whenever NEITHER `safe_gc_ts` has advanced above the
@@ -428,16 +427,21 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   // Capture `ddl_delete_gen` AFTER `ReclaimDeferredDrops()` emits its
   // `DeleteRange` tombstones so this same compaction sweep absorbs them
   // without triggering a redundant follow-up compaction on the next tick.
-  const uint64_t post_reclaim_ddl_gen =
-      gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire)
-               : current_ddl_gen;
+  const uint64_t post_reclaim_ddl_gen = engine_->ddl_delete_gen();
+
+  // Because RocksDB's `full_history_ts_low` drops entries strictly `< ts_low`,
+  // advance the idle watermark by +1 when no active transaction pins
+  // `safe_gc_ts` so tombstones and deferred-drop `DeleteRange`s written at
+  // `ts == safe_gc_ts` are physically reclaimed in this same sweep.
+  const uint64_t gc_ts_low = txn_manager_->TryAdvanceIdleWatermarkForGc(
+      safe_gc_ts, /*force_bump=*/reclaimed_drops > 0);
 
   // Compaction writes immutable SSTs and MANIFEST entries atomically without
   // issuing WAL fsyncs, avoiding writer stalls. Background ticks pass
   // `&gc_cancel_requested_` so `~Database()` aborts promptly.
   std::atomic<bool>* cancel_flag =
       (trigger == "background") ? &gc_cancel_requested_ : nullptr;
-  auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, cancel_flag);
+  auto res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)
@@ -449,43 +453,39 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
         res.status().sql_state() == SqlState::QUERY_CANCELED) {
       spdlog::debug(
           "mvcc_gc_canceled_on_shutdown safe_gc_ts={} elapsed_ms={:.2f}",
-          safe_gc_ts, elapsed_ms);
+          gc_ts_low, elapsed_ms);
       return res.status();
     }
     spdlog::warn(
         "mvcc_gc_failed trigger={} safe_gc_ts={} elapsed_ms={:.2f} "
         "sqlstate={} msg=\"{}\"",
-        trigger, safe_gc_ts, elapsed_ms, SqlStateCode(res.status().sql_state()),
+        trigger, gc_ts_low, elapsed_ms, SqlStateCode(res.status().sql_state()),
         res.status().message());
     return res.status();
   }
 
   // Advance tracked watermarks ONLY after `ReclaimDeferredDrops()` and
-  // `RunOnce()` both succeed, using the pre-compaction snapshots so any
-  // commit/snapshot-release/DDL that occurred while compaction was running is
-  // picked up on the next background tick.
-  last_gc_global_ts_ = std::max(last_gc_global_ts_, current_global_ts);
-  last_gc_safe_ts_ = std::max(last_gc_safe_ts_, safe_gc_ts);
+  // `RunOnce()` both succeed. Recording `gc_ts_low` (including any idle +1
+  // bump) prevents an idle background GC tick from re-triggering on its own
+  // watermark advancement.
+  last_gc_global_ts_ =
+      std::max(last_gc_global_ts_, std::max(current_global_ts, gc_ts_low));
+  last_gc_safe_ts_ = std::max(last_gc_safe_ts_, gc_ts_low);
   last_gc_ddl_gen_ = std::max(last_gc_ddl_gen_, post_reclaim_ddl_gen);
 
   const GcStats& stats = res.value();
-  const bool reclaimed =
-      (reclaimed_drops > 0 || stats.versions_deleted > 0 ||
-       stats.tombstones_deleted > 0);
+  const bool reclaimed = (reclaimed_drops > 0 || safe_ts_advanced);
 
-  // Explicit VACUUM or background sweeps that actually reclaimed dead data
-  // log at INFO; no-op background ticks stay at DEBUG to avoid idle log noise.
+  // Explicit VACUUM or background sweeps that advanced the GC watermark or
+  // reclaimed deferred drops log at INFO; no-op background ticks stay at DEBUG.
   if (trigger == "vacuum" || reclaimed) {
     spdlog::info(
-        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} keys_scanned={} "
-        "versions_deleted={} tombstones_deleted={} elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, reclaimed_drops, stats.keys_scanned,
-        stats.versions_deleted, stats.tombstones_deleted, elapsed_ms);
+        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} elapsed_ms={:.2f}",
+        trigger, stats.safe_gc_ts, reclaimed_drops, elapsed_ms);
   } else {
     spdlog::debug(
-        "mvcc_gc trigger={} safe_gc_ts={} keys_scanned={} "
-        "versions_deleted=0 tombstones_deleted=0 elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, stats.keys_scanned, elapsed_ms);
+        "mvcc_gc trigger={} safe_gc_ts={} elapsed_ms={:.2f}",
+        trigger, stats.safe_gc_ts, elapsed_ms);
   }
 
   return res;

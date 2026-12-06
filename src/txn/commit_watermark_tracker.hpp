@@ -89,6 +89,14 @@ class CommitWatermarkTracker {
   // are never permanently stalled.
   void RollbackOrSettle(uint64_t first_ts, uint64_t count = 1);
 
+  // Atomically advances both `alloc_ts_` and `visible_ts_` from `expected_ts`
+  // to `expected_ts + 1` (with `seq_cst` visibility) iff `expected_ts > 0`,
+  // `expected_ts < UINT64_MAX`, `in_flight_.empty()`, and both watermarks equal
+  // `expected_ts`. Used by `TxnManager::TryAdvanceIdleWatermarkForGc()` so
+  // RocksDB's strict-`<` `full_history_ts_low` boundary reclaims tombstones
+  // written at `ts == expected_ts` on an idle database immediately.
+  [[nodiscard]] bool TryAdvanceIdleTs(uint64_t expected_ts) noexcept;
+
  private:
   struct SpanState {
     uint64_t count = 0;

@@ -22,15 +22,16 @@
 //   - The Leader drains waiting non-barrier DML requests up to
 //     `max_batch_size` / `max_batch_bytes` (after an optional `delay_us` window),
 //     validates MVCC + same-batch SSI conflicts sequentially using an in-batch
-//     key overlay, merges all accepted writes together with ONE monotonic
-//     `cf_meta["meta:last_commit_ts"]` into ONE atomic `rocksdb::WriteBatch`,
-//     executes `RocksEngine::WriteBatch` (paying one WAL `fsync`), publishes
-//     `watermark_->Complete()` and `SsiManager::FinalizeCommitBatch()`, hands
-//     off leadership, and wakes Followers for parallel post-commit cleanup.
+//     key overlay and chunked native `DB::MultiGet`, merges all accepted UDT
+//     writes together with ONE monotonic `cf_sys["meta:last_commit_ts"]` into
+//     ONE atomic `rocksdb::WriteBatch`, executes `RocksEngine::WriteBatch`
+//     (paying one WAL `fsync`), publishes `watermark_->Complete()` and
+//     `SsiManager::FinalizeCommitBatch()`, hands off leadership, and wakes
+//     Followers for parallel post-commit cleanup.
 //   - Transactional DDL (`has_overlay`) and `CommitExternalBatch` run as solo
 //     barriers on their own calling threads without coalescing with DML batches.
 //   - Crash recovery simply replays RocksDB's WAL and restores `watermark_`
-//     from `cf_meta["meta:last_commit_ts"]`.
+//     from `max(cf_sys["meta:last_commit_ts"], engine->FullHistoryTsLow())`.
 // =============================================================================
 
 #include <atomic>
@@ -44,6 +45,7 @@
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/config.hpp"
 #include "common/hash_utils.hpp"
@@ -53,7 +55,6 @@
 #include "txn/txn_commit_participant.hpp"
 
 namespace rocksdb {
-class Iterator;
 class WriteBatch;
 }  // namespace rocksdb
 
@@ -195,6 +196,14 @@ class TxnManager {
   [[nodiscard]] size_t ActiveTxnCount() const;
   [[nodiscard]] uint64_t OldestActiveReadTs() const;
 
+  // Advances `watermark_` from `expected_ts` to `expected_ts + 1` when the
+  // database is idle (`ActiveTxnCount() == 0` and no active commit Leader) so
+  // RocksDB's strict-`<` `full_history_ts_low` boundary reclaims tombstones and
+  // deferred-drop `DeleteRange`s at `ts == expected_ts` immediately. Always
+  // returns a Dekker-safe `gc_ts_low <= every active or future read_ts`.
+  [[nodiscard]] uint64_t TryAdvanceIdleWatermarkForGc(
+      uint64_t expected_ts, bool force_bump = false);
+
   // Returns true iff any transaction committed a table row write, `TRUNCATE`,
   // or destructive table rewrite on `table_id` with `commit_ts > read_ts`.
   [[nodiscard]] bool HasTableWritesAfter(uint32_t table_id,
@@ -232,6 +241,7 @@ class TxnManager {
  private:
   struct CommitRequest;
   struct InBatchKeyState;
+  struct StagedTxnWrites;
 
   using InBatchWriteMap =
       std::unordered_map<std::string, InBatchKeyState, TransparentStringHash,
@@ -243,16 +253,19 @@ class TxnManager {
                             uint64_t commit_ts, bool bumped_ts);
   [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
   void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
-  void CompleteCommittedTransaction(Transaction* txn, uint64_t commit_ts,
-                                    bool bumped_ts);
+  void CompleteCommittedTransaction(Transaction* txn);
   [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(
       Transaction* txn, TxnCommitParticipant* participant, bool has_overlay);
 
-  [[nodiscard]] static Status ValidateTxnMvccWrites(
-      const Transaction& txn, rocksdb::Iterator* iter,
-      const InBatchWriteMap* in_batch_writes,
-      const std::function<bool(std::string_view)>& skip_key_fn,
-      bool* has_surviving_data_writes);
+  // Single-pass commit validator & UDT WriteBatch stager shared by both
+  // `ExecuteDmlGroupBatch` and `ExecuteBarrierDdlCommit`. Wraps staged writes
+  // in `batch->SetSavePoint()` (rolling back automatically on any `23505` /
+  // `40001` / I/O error; caller pops or rolls back the savepoint after SSI
+  // validation).
+  [[nodiscard]] Status StageAndValidateTxnWrites(
+      const Transaction& txn, uint64_t candidate_ts, rocksdb::WriteBatch* batch,
+      const InBatchWriteMap* in_batch_writes, const TxnCommitPlan* plan,
+      bool track_ssi, StagedTxnWrites* out) const;
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
   [[nodiscard]] Status ExecuteBarrierDdlCommit(
@@ -280,6 +293,7 @@ class TxnManager {
   size_t queued_barrier_count_ = 0;
   size_t queued_force_solo_count_ = 0;
   uint64_t leader_dml_bytes_ = 0;
+  uint64_t last_idle_gc_bumped_ts_ = 0;
 
   std::atomic<uint64_t> stat_total_batches_{0};
   std::atomic<uint64_t> stat_coalesced_batches_{0};

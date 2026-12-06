@@ -179,6 +179,50 @@ class TxnWriteBuffer {
     Status status_{};
   };
 
+  // O(1)-RAM streaming forward iterator over effective local mutations
+  // (`stmt_mem_` > `stmt_spill_` > `committed_`) in ascending logical-key order
+  // across `[start_key, end_key)`. Includes deletion tombstones so callers
+  // (`Transaction::ForEachPrefixIncludingLatest`) suppress underlying RocksDB
+  // versions without materializing an unbounded `std::map`.
+  class IncludingStatementIterator {
+   public:
+    IncludingStatementIterator() noexcept;
+    ~IncludingStatementIterator() noexcept;
+
+    IncludingStatementIterator(const IncludingStatementIterator&) = delete;
+    IncludingStatementIterator& operator=(const IncludingStatementIterator&) =
+        delete;
+    IncludingStatementIterator(IncludingStatementIterator&& other) noexcept;
+    IncludingStatementIterator& operator=(
+        IncludingStatementIterator&& other) noexcept;
+
+    [[nodiscard]] bool Valid() const noexcept;
+    void Next();
+    [[nodiscard]] std::string_view Key() const noexcept;
+    [[nodiscard]] const WriteEntry& Entry() const noexcept;
+    [[nodiscard]] const Status& status() const noexcept { return status_; }
+
+   private:
+    friend class TxnWriteBuffer;
+
+    IncludingStatementIterator(const TxnWriteBuffer* owner,
+                               std::string_view start_key,
+                               std::string_view end_key);
+
+    void Advance();
+
+    Iterator committed_it_;
+    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_cur_{};
+    std::map<std::string, WriteEntry, std::less<>>::const_iterator stmt_end_{};
+    std::unique_ptr<SpillMergeCursor> stmt_spill_cur_;
+    std::string end_key_;
+
+    std::string cur_key_;
+    WriteEntry cur_entry_;
+    bool valid_ = false;
+    Status status_{};
+  };
+
   explicit TxnWriteBuffer(
       uint64_t txn_id = 0, TxnBufferConfig config = {},
       std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter = nullptr);
@@ -279,10 +323,11 @@ class TxnWriteBuffer {
   [[nodiscard]] Result<std::optional<WriteEntry>> FindIncludingStatement(
       std::string_view logical_key) const;
 
-  // Materializes all effective local mutations (`stmt_` overlaid on top of
-  // `committed_`, preserving deletion tombstones so callers can suppress older
-  // RocksDB versions) in ascending key order over `[start_key, end_key)`.
-  [[nodiscard]] Result<std::map<std::string, WriteEntry>> CollectEffectiveRange(
+  // Returns an O(1)-RAM streaming forward iterator over all effective local
+  // mutations (`stmt_` overlaid on top of `committed_`, preserving deletion
+  // tombstones so callers can suppress older RocksDB versions) in ascending key
+  // order over `[start_key, end_key)`.
+  [[nodiscard]] IncludingStatementIterator NewIncludingStatementIterator(
       std::string_view start_key, std::string_view end_key) const;
 
   // Returns true iff `logical_key` has a live (`PUT` or `DELETE`, non-`ERASED`)

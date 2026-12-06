@@ -4,6 +4,8 @@
 //   - RocksEngine (cf_meta / cf_data creation, reopening, WriteBatch, GetMeta, NewDataIterator)
 
 #include <gtest/gtest.h>
+#include <rocksdb/comparator.h>
+#include <rocksdb/table.h>
 
 #include <cmath>
 #include <cstdint>
@@ -235,29 +237,6 @@ TEST(StorageCodecTest, PrefixUpperBoundAndMvccTimestampSuffix) {
   EXPECT_TRUE(KeyCodec::PrefixUpperBound("").empty());
   EXPECT_TRUE(KeyCodec::PrefixUpperBound("\xFF").empty());
   EXPECT_TRUE(KeyCodec::PrefixUpperBound("\xFF\xFF\xFF").empty());
-
-  // MVCC timestamp suffix orders newest first.
-  std::string lk =
-      KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(7)});
-  std::string k_max = KeyCodec::EncodeMvccKey(lk, UINT64_MAX);
-  std::string k20 = KeyCodec::EncodeMvccKey(lk, 20);
-  std::string k10 = KeyCodec::EncodeMvccKey(lk, 10);
-  std::string k0 = KeyCodec::EncodeMvccKey(lk, 0);
-  EXPECT_LT(k_max, k20);
-  EXPECT_LT(k20, k10);
-  EXPECT_LT(k10, k0);
-
-  std::string_view decoded_lk;
-  uint64_t ts = 0;
-  ASSERT_TRUE(KeyCodec::DecodeMvccKey(k20, &decoded_lk, &ts));
-  EXPECT_EQ(decoded_lk, lk);
-  EXPECT_EQ(ts, 20u);
-
-  ASSERT_TRUE(KeyCodec::DecodeMvccKey(k_max, &decoded_lk, &ts));
-  EXPECT_EQ(decoded_lk, lk);
-  EXPECT_EQ(ts, UINT64_MAX);
-
-  EXPECT_FALSE(KeyCodec::DecodeMvccKey("short", &decoded_lk, &ts));
 }
 
 TEST(StorageCodecTest, DecodeValueAscRejectsCorruptInput) {
@@ -299,9 +278,7 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
       Value::MakeFloat8(-3.25),
       Value::MakeText("hello\0world"s)};
   std::string encoded = RowCodec::EncodeLiveRow(1, row);
-  EXPECT_FALSE(RowCodec::IsTombstone(encoded));
-  EXPECT_TRUE(RowCodec::IsTombstone(RowCodec::EncodeTombstone()));
-  EXPECT_FALSE(RowCodec::IsTombstone(""));
+  EXPECT_EQ(RowCodec::kHeaderFixedBytes, 4u);
 
   // Selective, out-of-order projection.
   auto proj = RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{2, 1, 5, 3, 4, 0});
@@ -342,22 +319,25 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   EXPECT_TRUE(wide_proj.value()[3].IsNull());
   EXPECT_EQ(wide_proj.value()[4].GetText(), "col8");
 
-  // Error handling on tombstone / out-of-bounds projection / truncated buffer.
-  EXPECT_FALSE(RowCodec::DecodeRow(RowCodec::EncodeTombstone(), schema, std::vector<uint32_t>{0}).ok());
+  // Error handling on empty / out-of-bounds projection / truncated buffer.
+  EXPECT_FALSE(RowCodec::DecodeRow("", schema, std::vector<uint32_t>{0}).ok());
   EXPECT_FALSE(RowCodec::DecodeRow(encoded, schema, std::vector<uint32_t>{99}).ok());
-  EXPECT_FALSE(RowCodec::DecodeRow(encoded.substr(0, 4), schema, std::vector<uint32_t>{0}).ok());
+  EXPECT_FALSE(RowCodec::DecodeRow(encoded.substr(0, 3), schema, std::vector<uint32_t>{0}).ok());
 
-  // RocksEngine persistence across close and reopen, plus NewDataIterator prefix scan.
+  // RocksEngine persistence across close and reopen, plus UDT StorageIterator scan.
   auto tmp = std::filesystem::temp_directory_path() / "rocksql_storage_test";
   std::filesystem::remove_all(tmp);
   std::string lk1 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(9)});
-  std::string mvcc_k1 = KeyCodec::EncodeMvccKey(lk1, 1);
+  std::string ts1_buf;
+  rocksdb::EncodeU64Ts(1, &ts1_buf);
   {
     auto eng = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng.ok()) << eng.status().message();
     ASSERT_NE(eng.value()->db(), nullptr);
     ASSERT_NE(eng.value()->cf_meta(), nullptr);
     ASSERT_NE(eng.value()->cf_data(), nullptr);
+    ASSERT_NE(eng.value()->cf_index(), nullptr);
+    ASSERT_NE(eng.value()->cf_sys(), nullptr);
 
     auto missing = eng.value()->GetMeta("nonexistent");
     ASSERT_TRUE(missing.ok());
@@ -365,7 +345,8 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
 
     rocksdb::WriteBatch batch;
     batch.Put(eng.value()->cf_meta(), "k1", "v1");
-    batch.Put(eng.value()->cf_data(), mvcc_k1, encoded);
+    batch.Put(eng.value()->cf_sys(), "sys_k", "sys_v");
+    batch.Put(eng.value()->cf_data(), lk1, rocksdb::Slice(ts1_buf), encoded);
     ASSERT_TRUE(eng.value()->WriteBatch(&batch, true).ok());
   }
   {
@@ -376,21 +357,28 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
     ASSERT_TRUE(val.value().has_value());
     EXPECT_EQ(*val.value(), "v1");
 
-    auto it = eng.value()->NewDataIterator();
+    auto sys_val = eng.value()->GetSys("sys_k");
+    ASSERT_TRUE(sys_val.ok());
+    ASSERT_TRUE(sys_val.value().has_value());
+    EXPECT_EQ(*sys_val.value(), "sys_v");
+
     std::string prefix = KeyCodec::EncodeTablePrefix(1);
     std::string upper = KeyCodec::PrefixUpperBound(prefix);
+    auto it = eng.value()->NewStorageIterator(prefix, /*read_ts=*/1, prefix, upper);
     it->Seek(prefix);
     ASSERT_TRUE(it->Valid());
-    EXPECT_LT(it->key().ToString(), upper);
-    EXPECT_EQ(it->key().ToString(), mvcc_k1);
-    EXPECT_EQ(it->value().ToString(), encoded);
+    EXPECT_LT(it->Key(), upper);
+    EXPECT_EQ(it->Key(), lk1);
+    EXPECT_EQ(it->Value(), encoded);
+    EXPECT_EQ(it->Timestamp(), 1u);
     it->Next();
     EXPECT_FALSE(it->Valid());
+    EXPECT_TRUE(it->status().ok());
   }
   std::filesystem::remove_all(tmp);
 }
 
-TEST(StorageCodecTest, RocksEngineConfiguresTieredLz4AndZstdCompression) {
+TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   const auto tmp =
       std::filesystem::temp_directory_path() / "rocksql_tiered_compression_test";
   std::filesystem::remove_all(tmp);
@@ -399,8 +387,14 @@ TEST(StorageCodecTest, RocksEngineConfiguresTieredLz4AndZstdCompression) {
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto eng = std::move(eng_res).value();
 
-  // Verify `cf_data` tiered compression policy: L0/L1 LZ4, L2+/bottommost Zstd.
+  // Verify DB-level parallel subcompactions enabled by native UDT.
+  EXPECT_EQ(eng->db()->GetDBOptions().max_subcompactions, 4u);
+
+  // Verify `cf_data` UDT comparator, tiered compression (L0/L1 LZ4, L2+/bottommost Zstd),
+  // 16 KiB block size, and Whole-Key Full Bloom Filter.
   const rocksdb::Options data_opts = eng->db()->GetOptions(eng->cf_data());
+  EXPECT_EQ(data_opts.comparator, rocksdb::BytewiseComparatorWithU64Ts());
+  EXPECT_TRUE(data_opts.persist_user_defined_timestamps);
   EXPECT_EQ(data_opts.compression, rocksdb::kLZ4Compression);
   EXPECT_EQ(data_opts.bottommost_compression, rocksdb::kZSTD);
   ASSERT_GE(data_opts.compression_per_level.size(), 7u);
@@ -410,26 +404,58 @@ TEST(StorageCodecTest, RocksEngineConfiguresTieredLz4AndZstdCompression) {
     EXPECT_EQ(data_opts.compression_per_level[lvl], rocksdb::kZSTD)
         << "level " << lvl;
   }
+  const auto* data_bbto =
+      data_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+  ASSERT_NE(data_bbto, nullptr);
+  EXPECT_EQ(data_bbto->block_size, 16u * 1024u);
+  EXPECT_TRUE(data_bbto->whole_key_filtering);
+  EXPECT_NE(data_bbto->filter_policy, nullptr);
 
-  // Verify `cf_meta` uses low-overhead LZ4 compression.
+  // Verify `cf_index` UDT comparator, all-level LZ4, 4 KiB blocks, Whole-Key Bloom.
+  const rocksdb::Options index_opts = eng->db()->GetOptions(eng->cf_index());
+  EXPECT_EQ(index_opts.comparator, rocksdb::BytewiseComparatorWithU64Ts());
+  EXPECT_TRUE(index_opts.persist_user_defined_timestamps);
+  EXPECT_EQ(index_opts.compression, rocksdb::kLZ4Compression);
+  EXPECT_EQ(index_opts.bottommost_compression, rocksdb::kLZ4Compression);
+  const auto* index_bbto =
+      index_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+  ASSERT_NE(index_bbto, nullptr);
+  EXPECT_EQ(index_bbto->block_size, 4u * 1024u);
+  EXPECT_TRUE(index_bbto->whole_key_filtering);
+  EXPECT_NE(index_bbto->filter_policy, nullptr);
+
+  // Verify `cf_meta` and `cf_sys` remain non-UDT with low-overhead LZ4 compression.
   const rocksdb::Options meta_opts = eng->db()->GetOptions(eng->cf_meta());
   EXPECT_EQ(meta_opts.compression, rocksdb::kLZ4Compression);
+  EXPECT_EQ(meta_opts.comparator->timestamp_size(), 0u);
+  const rocksdb::Options sys_opts = eng->db()->GetOptions(eng->cf_sys());
+  EXPECT_EQ(sys_opts.compression, rocksdb::kLZ4Compression);
+  EXPECT_EQ(sys_opts.comparator->timestamp_size(), 0u);
 
-  // Write highly compressible rows, flush to L0 (LZ4), compact to bottommost
-  // (Zstd), reopen, and verify byte-for-byte read integrity.
+  // Write highly compressible table + index rows, flush & compact, reopen, and
+  // verify byte-for-byte integrity via `NewStorageIterator` and mixed-CF `MultiGetAtTimestamp`.
   const std::string payload_text(4096, 'Z');
   std::vector<std::pair<std::string, std::string>> expected_entries;
+  std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
+      7, 1, std::vector<Value>{Value::MakeInt4(42)}, std::vector<bool>{false},
+      std::vector<Value>{Value::MakeInt4(0)});
+  std::string idx_val = KeyCodec::EncodeIndexValue(false, {});
+  EXPECT_TRUE(idx_val.empty());
   {
+    std::string ts_buf;
+    rocksdb::EncodeU64Ts(1, &ts_buf);
+    const rocksdb::Slice ts_slice(ts_buf);
+
     rocksdb::WriteBatch batch;
     for (int32_t i = 0; i < 64; ++i) {
       std::string lk =
           KeyCodec::EncodeTableLogicalKey(7, std::vector<Value>{Value::MakeInt4(i)});
-      std::string mvcc_k = KeyCodec::EncodeMvccKey(lk, /*commit_ts=*/1);
       std::string val = RowCodec::EncodeLiveRow(
           1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(payload_text)});
-      batch.Put(eng->cf_data(), mvcc_k, val);
-      expected_entries.emplace_back(std::move(mvcc_k), std::move(val));
+      batch.Put(eng->cf_data(), lk, ts_slice, val);
+      expected_entries.emplace_back(std::move(lk), std::move(val));
     }
+    batch.Put(eng->cf_index(), idx_key, ts_slice, idx_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, /*sync_wal=*/false).ok());
     ASSERT_TRUE(eng->CompactData().ok());
   }
@@ -441,15 +467,36 @@ TEST(StorageCodecTest, RocksEngineConfiguresTieredLz4AndZstdCompression) {
   eng = std::move(eng_res).value();
 
   {
-    auto it = eng->NewDataIterator();
+    const std::string pfx = KeyCodec::EncodeTablePrefix(7);
+    auto it = eng->NewStorageIterator(pfx, /*read_ts=*/1, pfx,
+                                      KeyCodec::PrefixUpperBound(pfx));
     size_t count = 0;
-    for (it->Seek(KeyCodec::EncodeTablePrefix(7)); it->Valid(); it->Next()) {
+    for (it->Seek(pfx); it->Valid(); it->Next()) {
       ASSERT_LT(count, expected_entries.size());
-      EXPECT_EQ(it->key().ToString(), expected_entries[count].first);
-      EXPECT_EQ(it->value().ToString(), expected_entries[count].second);
+      EXPECT_EQ(it->Key(), expected_entries[count].first);
+      EXPECT_EQ(it->Value(), expected_entries[count].second);
+      EXPECT_EQ(it->Timestamp(), 1u);
       ++count;
     }
+    EXPECT_TRUE(it->status().ok());
     EXPECT_EQ(count, expected_entries.size());
+
+    // Mixed-CF native `DB::MultiGet` across `cf_data` (`0x01`) + `cf_index` (`0x02`).
+    std::vector<std::string_view> mixed_keys = {
+        expected_entries[0].first,
+        expected_entries[10].first,
+        idx_key,
+    };
+    std::vector<std::optional<std::string>> vals;
+    std::vector<uint64_t> commit_ts;
+    std::vector<bool> found;
+    ASSERT_TRUE(eng->MultiGetAtTimestamp(mixed_keys, /*read_ts=*/1, &vals,
+                                         &commit_ts, &found)
+                    .ok());
+    ASSERT_EQ(vals.size(), 3u);
+    EXPECT_TRUE(found[0] && vals[0] == expected_entries[0].second && commit_ts[0] == 1u);
+    EXPECT_TRUE(found[1] && vals[1] == expected_entries[10].second && commit_ts[1] == 1u);
+    EXPECT_TRUE(found[2] && vals[2].has_value() && vals[2]->empty() && commit_ts[2] == 1u);
   }
 
   eng.reset();
@@ -493,7 +540,7 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   EXPECT_EQ(RowCodec::ReadSchemaVersion(row_v1).value(), 1u);
   EXPECT_EQ(RowCodec::ReadSchemaVersion(row_v2).value(), 2u);
   EXPECT_EQ(RowCodec::ReadSchemaVersion(row_v3).value(), 3u);
-  EXPECT_FALSE(RowCodec::ReadSchemaVersion(RowCodec::EncodeTombstone()).ok());
+  EXPECT_FALSE(RowCodec::ReadSchemaVersion("").ok());
   EXPECT_FALSE(RowCodec::ReadSchemaVersion(row_v1.substr(0, 3)).ok());
 
   RowVersionLayout layout_v1;

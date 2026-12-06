@@ -44,6 +44,7 @@
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/slice.h>
+#include <rocksdb/comparator.h>
 #include <rocksdb/write_batch.h>
 
 #include "storage/key_codec.hpp"
@@ -209,13 +210,19 @@ Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
 
   // Phase 2: UNLOCK `cache_mu_` strictly BEFORE issuing RocksDB `WriteBatch`
   // disk I/O so concurrent readers and unrelated DDL never stall behind range
-  // tombstone persistence. Putting both `DeleteRange(cf_data)` and
-  // `Delete(cf_meta, "gc_drop:<id>")` in ONE atomic `WriteBatch` guarantees
+  // tombstone persistence. Putting both UDT `DeleteRange(cf, start, end, ts)`
+  // and `Delete(cf_meta, "gc_drop:<id>")` in ONE atomic `WriteBatch` guarantees
   // crash atomicity (either both replay or neither replays on WAL recovery).
+  const uint64_t delete_ts =
+      std::max(safe_gc_ts, engine_->FullHistoryTsLow());
+  std::string ts_buf;
+  rocksdb::EncodeU64Ts(delete_ts, &ts_buf);
+  const rocksdb::Slice ts_slice(ts_buf);
+
   rocksdb::WriteBatch batch;
   for (const DeferredDropEntry& entry : eligible) {
     for (const auto& [start, end] : entry.data_delete_ranges) {
-      batch.DeleteRange(engine_->cf_data(), start, end);
+      batch.DeleteRange(engine_->DataCfForKey(start), start, end, ts_slice);
     }
     batch.Delete(engine_->cf_meta(), GcDropMetaKey(entry.drop_id));
   }

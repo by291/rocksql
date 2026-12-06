@@ -80,8 +80,6 @@ std::string MakeLiveRow(int32_t id, const std::string& payload) {
 // =============================================================================
 
 TEST(Phase51bTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
-  static_assert(KeyCodec::kMvccTimestampBytes == 8u);
-
   ScopedTestTempDir tmp("prefix_bloom_ssts");
   constexpr uint32_t kTableId = 42;
 
@@ -128,41 +126,27 @@ TEST(Phase51bTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
   auto rtxn = txn_mgr.Begin();
   ASSERT_NE(rtxn, nullptr);
 
-  // 1. Direct `NewPointDataIterator()` finds present keys and misses absent keys.
+  // 1. Direct `GetAtTimestamp()` (Whole-Key Full Bloom Filter) finds present
+  //    keys and misses absent keys.
   {
-    auto piter = engine->NewPointDataIterator();
-    ASSERT_NE(piter, nullptr);
-
     const std::string hit_lk = KeyCodec::EncodeTableLogicalKey(
         kTableId, std::vector<Value>{Value::MakeInt4(55)});
-    piter->Seek(KeyCodec::EncodeMvccKey(hit_lk, rtxn->read_ts()));
-    ASSERT_TRUE(piter->status().ok());
-    ASSERT_TRUE(piter->Valid());
-
-    std::string_view decoded_lk;
+    std::string hit_val;
     uint64_t ts = 0;
-    ASSERT_TRUE(KeyCodec::DecodeMvccKey(
-        std::string_view(piter->key().data(), piter->key().size()), &decoded_lk,
-        &ts));
-    EXPECT_EQ(decoded_lk, hit_lk);
+    auto hit_res = engine->GetAtTimestamp(hit_lk, rtxn->read_ts(), &hit_val, &ts);
+    ASSERT_TRUE(hit_res.ok()) << hit_res.status().message();
+    ASSERT_TRUE(hit_res.value());
     EXPECT_LE(ts, rtxn->read_ts());
 
     const std::string miss_lk = KeyCodec::EncodeTableLogicalKey(
         kTableId, std::vector<Value>{Value::MakeInt4(9999)});
-    piter->Seek(KeyCodec::EncodeMvccKey(miss_lk, rtxn->read_ts()));
-    ASSERT_TRUE(piter->status().ok());
-    if (piter->Valid()) {
-      std::string_view miss_decoded;
-      uint64_t miss_ts = 0;
-      ASSERT_TRUE(KeyCodec::DecodeMvccKey(
-          std::string_view(piter->key().data(), piter->key().size()),
-          &miss_decoded, &miss_ts));
-      EXPECT_NE(miss_decoded, miss_lk);
-    }
+    auto miss_res = engine->GetAtTimestamp(miss_lk, rtxn->read_ts(), nullptr);
+    ASSERT_TRUE(miss_res.ok());
+    EXPECT_FALSE(miss_res.value());
   }
 
-  // 2. Forward and backward `TxnIterator` scans (backed by `NewDataIterator()`
-  //    with `total_order_seek = true`) traverse all 80 keys across both SSTs.
+  // 2. Forward and backward `TxnIterator` scans (backed by `StorageIterator`)
+  //    traverse all 80 keys across both SSTs.
   const std::string prefix = KeyCodec::EncodeTablePrefix(kTableId);
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
 
@@ -1019,16 +1003,16 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
     }
   }
 
-  // Empty targets still validates row header & rejects tombstones/truncation.
+  // Empty targets still validates row header & rejects empty/truncated payloads.
   const std::vector<ProjectedColumnTarget> empty_targets;
   EXPECT_TRUE(
       DecodeLiveRowColumnsToChunk(raw0, full_schema, empty_targets,
                                   &split_chunk, 0)
           .ok());
-  Status tomb_st = DecodeLiveRowColumnsToChunk(
-      RowCodec::EncodeTombstone(), full_schema, empty_targets, &split_chunk, 0);
-  EXPECT_FALSE(tomb_st.ok());
-  EXPECT_EQ(tomb_st.sql_state(), SqlState::INTERNAL_ERROR);
+  Status empty_st = DecodeLiveRowColumnsToChunk(
+      "", full_schema, empty_targets, &split_chunk, 0);
+  EXPECT_FALSE(empty_st.ok());
+  EXPECT_EQ(empty_st.sql_state(), SqlState::INTERNAL_ERROR);
 
   Status trunc_st = DecodeLiveRowColumnsToChunk(
       "ab", full_schema, empty_targets, &split_chunk, 0);

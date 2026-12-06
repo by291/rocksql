@@ -6,6 +6,8 @@
 
 namespace rocksql {
 
+StorageIterator::~StorageIterator() = default;
+
 StorageAccess::~StorageAccess() = default;
 
 }  // namespace rocksql

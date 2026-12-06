@@ -1,16 +1,14 @@
 #pragma once
 
 // =============================================================================
-// storage/row_codec.hpp — Compact Row, Schema Evolution & Tombstone Value Codec
+// storage/row_codec.hpp — Zero-Tag Compact Row & Schema Evolution Value Codec
 // =============================================================================
 //
-// Encodes MVCC row versions stored as RocksDB values in `cf_data`:
+// Encodes live MVCC table row versions stored as RocksDB values in `cf_data`
+// (deletions use native RocksDB UDT `WriteBatch::Delete(cf, key, ts)` so no
+// per-row live/tombstone tag byte is stored):
 //
-//   - Tombstone (deleted MVCC version — retired in Wave 1b via UDT deletes):
-//       `[kTombstoneTag: 0x00]` (1 byte)
-//
-//   - Live Table Row:
-//       `[kLiveTag: 0x01]`
+//   - Live Table Row (`RowCodec v2`):
 //       `[schema_version: uint16 LE]`
 //       `[col_count: uint16 LE]`
 //       `[null_bitmap: ceil(col_count / 8) bytes]` (bit i = 1 iff col i is NULL)
@@ -77,12 +75,7 @@ struct RowVersionLayout {
 
 class RowCodec {
  public:
-  static constexpr uint8_t kTombstoneTag = 0x00;
-  static constexpr uint8_t kLiveTag = 0x01;
-  static constexpr size_t kHeaderFixedBytes = 5;  // tag(1) + ver(2) + col_count(2)
-
-  // Returns the 1-byte MVCC deletion tombstone `[0x00]`.
-  [[nodiscard]] static std::string EncodeTombstone();
+  static constexpr size_t kHeaderFixedBytes = 4;  // ver(2) + col_count(2)
 
   // Serializes a live row with its schema version, null bitmap, O(1) column
   // end-offsets, and contiguous non-NULL payloads.
@@ -133,11 +126,8 @@ class RowCodec {
     uint16_t cur_col_ = 0;
   };
 
-  // True iff `raw_val` begins with `kTombstoneTag` (`0x00`).
-  [[nodiscard]] static bool IsTombstone(std::string_view raw_val) noexcept;
-
   // Reads the 2-byte `schema_version` from a live row header after validating
-  // minimum header length and `kLiveTag`.
+  // minimum header length (`kHeaderFixedBytes == 4`).
   [[nodiscard]] static Result<uint16_t> ReadSchemaVersion(
       std::string_view raw_val);
 
@@ -168,13 +158,7 @@ class RowCodec {
                            "RowCodec::DecodeRow: truncated row header");
     }
 
-    const uint8_t tag = static_cast<uint8_t>(raw_val[0]);
-    if (tag != kLiveTag) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "RowCodec::DecodeRow: expected live row tag");
-    }
-
-    const uint16_t col_count = binary_codec::DecodeU16Le(raw_val.data() + 3);
+    const uint16_t col_count = binary_codec::DecodeU16Le(raw_val.data() + 2);
     if (col_count != schema.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -264,14 +248,7 @@ class RowCodec {
           "RowCodec::DecodeRowWithEvolution: truncated row header");
     }
 
-    const uint8_t tag = static_cast<uint8_t>(raw_val[0]);
-    if (tag != kLiveTag) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: expected live row tag");
-    }
-
-    const uint16_t row_version = binary_codec::DecodeU16Le(raw_val.data() + 1);
+    const uint16_t row_version = binary_codec::DecodeU16Le(raw_val.data());
     if (row_version == current_schema_version) {
       return ForEachProjectedCell(raw_val, current_schema,
                                   projected_col_indices,
@@ -295,7 +272,7 @@ class RowCodec {
     }
 
     const uint16_t row_col_count =
-        binary_codec::DecodeU16Le(raw_val.data() + 3);
+        binary_codec::DecodeU16Le(raw_val.data() + 2);
     if (row_col_count != layout->physical_col_count) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,

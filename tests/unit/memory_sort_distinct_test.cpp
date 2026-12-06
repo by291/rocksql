@@ -145,10 +145,11 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
   ASSERT_TRUE(
       DecodeLiveRowToChunk(enc_full, schema, {}, &empty_chunk, 0).ok());
 
-  // Corrupt payload (truncated & wrong tag) must fail with INTERNAL_ERROR.
-  std::string bad_tag = enc_full;
-  bad_tag[0] = '\x7f';
-  EXPECT_FALSE(DecodeLiveRowToChunk(bad_tag, schema, all_proj, &chunk, 0).ok());
+  // Corrupt payload (truncated & mismatched col_count) must fail with INTERNAL_ERROR.
+  std::string bad_col_count = enc_full;
+  bad_col_count[2] = '\x7f';
+  EXPECT_FALSE(
+      DecodeLiveRowToChunk(bad_col_count, schema, all_proj, &chunk, 0).ok());
 
   std::string truncated = enc_full.substr(0, 3);
   EXPECT_FALSE(

@@ -85,6 +85,29 @@ void CommitWatermarkTracker::RollbackOrSettle(uint64_t first_ts,
   (void)CompleteLocked(first_ts, count);
 }
 
+bool CommitWatermarkTracker::TryAdvanceIdleTs(uint64_t expected_ts) noexcept {
+  if (expected_ts == 0 ||
+      expected_ts == std::numeric_limits<uint64_t>::max()) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  const uint64_t cur_visible = visible_ts_.load(std::memory_order_relaxed);
+  if (!in_flight_.empty() || alloc_ts_ != expected_ts ||
+      cur_visible != expected_ts) {
+    return false;
+  }
+
+  const uint64_t next_ts = expected_ts + 1;
+  alloc_ts_ = next_ts;
+  // `seq_cst` store pairs with `ActiveTxnRegistry::RegisterWithSampler` (Dekker
+  // A1..A3) and `OldestActiveReadTs()` so no newly beginning transaction can
+  // observe `read_ts == expected_ts` after `OldestActiveReadTs()` observes
+  // `next_ts`.
+  visible_ts_.store(next_ts, std::memory_order_seq_cst);
+  return true;
+}
+
 uint64_t CommitWatermarkTracker::CompleteLocked(uint64_t first_ts,
                                                 uint64_t count) {
   // Only `CompleteLocked()` under `mu_` mutates `visible_ts_`, so a relaxed
