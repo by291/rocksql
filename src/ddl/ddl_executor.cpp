@@ -70,14 +70,8 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
     return physical_res.status();
   }
 
-  ExecContext run_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/true);
-  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  if (run_ctx.txn_start_pg_usecs == 0) {
-    run_ctx.txn_start_pg_usecs = ctx.txn->start_pg_usecs();
-  }
-  if (run_ctx.stmt_start_pg_usecs == 0) {
-    run_ctx.stmt_start_pg_usecs = now_usecs;
-  }
+  ExecContext run_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/true,
+                                            ctx.txn->start_pg_usecs());
 
   auto exec_res = PipelineBuilder::BuildExecutor(
       *physical_res.value(), ctx.txn, ctx.catalog, /*collect_telemetry=*/false,

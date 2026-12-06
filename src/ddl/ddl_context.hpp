@@ -20,6 +20,7 @@
 
 #include "common/memory_manager.hpp"
 #include "common/session_activity.hpp"
+#include "common/value.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer_context.hpp"
 
@@ -68,13 +69,24 @@ struct DdlContext {
 };
 
 // Builds an `ExecContext` layered with `DdlContext`'s session/memory/spill
-// governance parameters for expression evaluation (`ALTER TABLE` defaults,
-// `CHECK`s, `USING`, FKs) and CTAS pipeline execution.
+// governance parameters and PostgreSQL transaction/statement timestamps for
+// expression evaluation (`ALTER TABLE` defaults, `CHECK`s, `USING`, FKs) and
+// CTAS pipeline execution.
 [[nodiscard]] inline ExecContext BuildDdlExecContext(
-    const DdlContext& ctx, bool allow_parallel = false) {
+    const DdlContext& ctx, bool allow_parallel = false,
+    int64_t txn_start_pg_usecs = 0) {
   ExecContext effective_ctx;
   if (ctx.base_exec_ctx != nullptr) {
     effective_ctx = *ctx.base_exec_ctx;
+  }
+
+  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+  if (effective_ctx.txn_start_pg_usecs == 0) {
+    effective_ctx.txn_start_pg_usecs =
+        (txn_start_pg_usecs != 0) ? txn_start_pg_usecs : now_usecs;
+  }
+  if (effective_ctx.stmt_start_pg_usecs == 0) {
+    effective_ctx.stmt_start_pg_usecs = now_usecs;
   }
 
   if (effective_ctx.activity == nullptr) {

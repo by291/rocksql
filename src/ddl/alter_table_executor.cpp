@@ -2915,7 +2915,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         std::vector<size_t> multi_col_checks;
         for (size_t ci = 0; ci < new_checks_bound.size(); ++ci) {
           if (CheckExprReferencesOnlyColumn(new_checks_bound[ci].get(),
-                                            insert_pos)) {
+                                            insert_pos) &&
+              !ContainsVolatileExpr(new_checks_bound[ci].get())) {
             single_col_checks.push_back(ci);
           } else {
             multi_col_checks.push_back(ci);
@@ -3917,7 +3918,8 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     return st;
   }
 
-  ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false);
+  ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false,
+                                                  txn->start_pg_usecs());
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 

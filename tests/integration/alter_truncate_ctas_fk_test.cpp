@@ -1046,7 +1046,20 @@ TEST(AlterTruncateCtasFkTest,
   EXPECT_EQ(arr_res.rows[0][0].GetInt4(), 7);
   EXPECT_EQ(arr_res.rows[0][1].GetInt4(), 8);
 
-  // `SET DEFAULT` / `DROP DEFAULT` MUST NOT alter historical rows'
+  // Verify `STABLE` `CURRENT_TIMESTAMP` inside an explicit transaction matches
+  // `txn->start_pg_usecs()` (even after wall-clock elapsed time) with zero
+  // `cf_data` writes!
+  env.MustExec("BEGIN");
+  const Value tx_now = env.MustExec("SELECT CURRENT_TIMESTAMP").rows[0][0];
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  env.MustExec(
+      "ALTER TABLE t ADD COLUMN c_tx_ts TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP");
+  env.MustExec("COMMIT");
+  auto tx_ts_rows = env.MustExec("SELECT c_tx_ts FROM t WHERE id = 1");
+  ASSERT_EQ(tx_ts_rows.rows.size(), 1u);
+  EXPECT_EQ(tx_ts_rows.rows[0][0], tx_now);
+
+  // Verify `SET DEFAULT` / `DROP DEFAULT` MUST NOT alter historical rows'
   // `missing_default_value` (`42`), while applying to newly inserted rows!
   env.MustExec("ALTER TABLE t ALTER COLUMN c_const SET DEFAULT 999");
   env.MustExec("INSERT INTO t (id, keep_col, drop_me) VALUES (21, 210, 2100)");

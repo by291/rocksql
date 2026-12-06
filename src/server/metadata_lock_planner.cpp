@@ -334,9 +334,6 @@ Status MetadataLockPlanner::AcquireDropIndexMdl(
     return AcquireMdlTargets(owner_id, {}, ctx);
   }
 
-  const std::string norm_schema =
-      stmt.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
-                               : stmt.schema_name;
   const RowLockMode child_mode =
       stmt.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
 
@@ -474,8 +471,8 @@ Status MetadataLockPlanner::AcquireSequenceMdl(
     seq_name = s.seq_name;
   } else {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::AcquireSequenceMdl called with non-sequence "
-                         "statement");
+                         "MetadataLockPlanner::AcquireSequenceMdl called with "
+                         "non-sequence statement");
   }
 
   if (raw_schema == "pg_catalog" || seq_name.empty()) {

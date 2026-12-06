@@ -10,7 +10,7 @@
 //   - `guc_registry.cpp`         (table-driven GUC registry)
 //   - `metadata_lock_planner.cpp`(statement & closure MDL acquisition)
 //   - `plan_cache_manager.cpp`   (Generic/Custom/PSP plan caching)
-//   - `session_ddl.cpp`          (DDL, ANALYZE, EXPLAIN)
+//   - `session_utility.cpp`      (DDL bridges, ANALYZE, EXPLAIN)
 //   - `session_extended.cpp`     (PostgreSQL v3 Extended Query protocol)
 //
 // Visibility Invariant:
