@@ -1,7 +1,7 @@
 # Phase 7 Wave 1a Design Spec: Tiered RocksDB Compression, `simdjson` Binary JSONB, `RowCodec v2` Schema Evolution & `StorageAccess` Facade
 
 - **Date**: 2026-12-06
-- **Status**: Approved (Executing)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R8-compression`, `R14-row/jsonb`, `R7-storage` (Approach A — clean zero-shim pre-UDT foundation feeding Wave 1b's atomic 4-CF UDT switch)
 
