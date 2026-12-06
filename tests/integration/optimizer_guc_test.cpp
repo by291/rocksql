@@ -191,7 +191,7 @@ TEST(OptimizerGucTest,
          "'l_' || g::TEXT FROM generate_series(1, 120) AS g");
   ExecOk(*sess,
          "INSERT INTO t2 SELECT g, CASE WHEN g % 15 = 0 THEN NULL ELSE g % 60 END, "
-         "'r_' || g::TEXT FROM generate_series(1, 150) AS g");
+         "'r_' || g::TEXT FROM generate_series(1, 300) AS g");
   ExecOk(*sess, "ANALYZE t1");
   ExecOk(*sess, "ANALYZE t2");
 
