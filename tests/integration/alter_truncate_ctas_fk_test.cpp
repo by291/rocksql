@@ -1447,5 +1447,100 @@ TEST(AlterTruncateCtasFkTest,
             600);
 }
 
+TEST(AlterTruncateCtasFkTest,
+     PreBoundFkCascadesOnConflictMultiHopAndPlanCacheInvalidation) {
+  P22bTestDb env("fk_prebound_cascades");
+
+  // Multi-hop graph:
+  //   fk_a (id)
+  //     <- fk_b (a_id ON DELETE CASCADE ON UPDATE CASCADE)
+  //          <- fk_c (b_id DEFAULT 0 ON DELETE SET DEFAULT ON UPDATE SET DEFAULT,
+  //                   CHECK (b_id >= 0))
+  env.MustExec("CREATE TABLE fk_a (id INT PRIMARY KEY, tag TEXT)");
+  env.MustExec(
+      "CREATE TABLE fk_b ("
+      "  id INT PRIMARY KEY, "
+      "  a_id INT REFERENCES fk_a(id) ON DELETE CASCADE ON UPDATE CASCADE"
+      ")");
+  env.MustExec(
+      "CREATE TABLE fk_c ("
+      "  id INT PRIMARY KEY, "
+      "  b_id INT DEFAULT 0 REFERENCES fk_b(id) "
+      "    ON DELETE SET DEFAULT ON UPDATE SET DEFAULT, "
+      "  CONSTRAINT chk_c_nonneg CHECK (b_id >= 0)"
+      ")");
+
+  env.MustExec("INSERT INTO fk_a VALUES (0, 'fallback'), (1, 'one'), (2, 'two')");
+  env.MustExec("INSERT INTO fk_b VALUES (0, 0), (10, 1), (20, 2)");
+  env.MustExec("INSERT INTO fk_c VALUES (100, 10), (200, 20)");
+
+  // 1. Multi-hop `DELETE` on `fk_a`: deletes `fk_b(10)` via CASCADE, which
+  //    resets `fk_c(100).b_id` to DEFAULT `0` and validates `chk_c_nonneg`.
+  env.MustExec("DELETE FROM fk_a WHERE id = 1");
+  EXPECT_EQ(
+      env.MustExec("SELECT b_id FROM fk_c WHERE id = 100").rows[0][0].GetInt4(),
+      0);
+
+  // 2. `INSERT ... ON CONFLICT DO UPDATE` updating parent key triggers
+  //    `ON UPDATE CASCADE` on `fk_b` -> `ON UPDATE SET DEFAULT` + `CHECK` on
+  //    `fk_c`.
+  env.MustExec(
+      "CREATE TABLE fk_up_p (id INT PRIMARY KEY, k INT UNIQUE)");
+  env.MustExec(
+      "CREATE TABLE fk_up_c ("
+      "  id INT PRIMARY KEY, "
+      "  pk INT DEFAULT 1 REFERENCES fk_up_p(k) ON UPDATE SET DEFAULT, "
+      "  CONSTRAINT chk_up_pos CHECK (pk > 0)"
+      ")");
+  env.MustExec("INSERT INTO fk_up_p VALUES (1, 1), (2, 2)");
+  env.MustExec("INSERT INTO fk_up_c VALUES (10, 2)");
+  env.MustExec(
+      "INSERT INTO fk_up_p VALUES (2, 20) "
+      "ON CONFLICT (id) DO UPDATE SET k = EXCLUDED.k");
+  EXPECT_EQ(
+      env.MustExec("SELECT pk FROM fk_up_c WHERE id = 10").rows[0][0].GetInt4(),
+      1);
+
+  // 3. Prepared `DELETE` plan cached before child `ALTER TABLE` must re-bind
+  //    pre-bound `FkCascadeExprMap` after child `SET DEFAULT` / `ADD CHECK`
+  //    bumps `ddl_epoch` (and enforce the newly added child `CHECK` -> `23514`).
+  ASSERT_TRUE(env.session
+                  ->Parse("del_a", "DELETE FROM fk_a WHERE id = $1", {})
+                  .ok());
+  env.MustExec("INSERT INTO fk_a VALUES (3, 'three'), (4, 'four')");
+  env.MustExec("INSERT INTO fk_b VALUES (30, 3), (40, 4)");
+  env.MustExec("INSERT INTO fk_c VALUES (300, 30), (400, 40)");
+
+  ASSERT_TRUE(env.session->BindText("", "del_a", {"3"}).ok());
+  auto p1 = env.session->ExecutePortal("", 0);
+  ASSERT_TRUE(p1.ok()) << p1.status().message();
+  EXPECT_EQ(
+      env.MustExec("SELECT b_id FROM fk_c WHERE id = 300").rows[0][0].GetInt4(),
+      0);
+
+  // Now alter `fk_c`'s DEFAULT to `-1` (violating `chk_c_nonneg`), then reuse
+  // the prepared statement `"del_a"`: `PlanCacheManager` invalidates on
+  // `ddl_epoch`, re-binds `FkCascadeExprMap`, and fails with `23514`!
+  env.MustExec("ALTER TABLE fk_c ALTER COLUMN b_id SET DEFAULT -1");
+  ASSERT_TRUE(env.session->BindText("", "del_a", {"4"}).ok());
+  auto p2 = env.session->ExecutePortal("", 0);
+  ASSERT_FALSE(p2.ok());
+  EXPECT_EQ(p2.status().sql_state(), SqlState::CHECK_VIOLATION);
+
+  // 4. Self-FK cycle terminates cleanly during bind and execution.
+  env.MustExec(
+      "CREATE TABLE fk_self ("
+      "  id INT PRIMARY KEY, "
+      "  parent_id INT DEFAULT 0 REFERENCES fk_self(id) ON DELETE SET DEFAULT, "
+      "  CONSTRAINT chk_self CHECK (parent_id >= 0)"
+      ")");
+  env.MustExec("INSERT INTO fk_self VALUES (0, 0), (1, 0), (2, 1)");
+  env.MustExec("DELETE FROM fk_self WHERE id = 1");
+  EXPECT_EQ(env.MustExec("SELECT parent_id FROM fk_self WHERE id = 2")
+                .rows[0][0]
+                .GetInt4(),
+            0);
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -2217,7 +2217,7 @@ Status BuildPipelineChain(
         }
         dml_sink = std::make_unique<PhysicalInsert>(
             ins.table, txn, catalog, ret_state, std::move(oc), exec_ctx,
-            std::move(checks));
+            std::move(checks), ins.fk_cascade_exprs);
       } else if (node.kind == PhysicalPlanKind::UPDATE) {
         const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
         std::vector<BoundUpdateAssignment> assigns;
@@ -2236,7 +2236,8 @@ Status BuildPipelineChain(
             upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
             exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
             upd.extra_returning_col_slots, std::move(checks),
-            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr);
+            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+            upd.fk_cascade_exprs);
       } else {
         const auto& del = static_cast<const PhysicalDeleteNode&>(node);
         dml_sink = std::make_unique<PhysicalDelete>(
@@ -2244,7 +2245,8 @@ Status BuildPipelineChain(
             del.where_predicate ? del.where_predicate->Clone() : nullptr,
             exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
             del.extra_returning_col_slots,
-            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr);
+            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+            del.fk_cascade_exprs);
       }
 
       if (out_dml_returning_state != nullptr) {
@@ -2318,7 +2320,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       }
       auto s = std::make_unique<PhysicalInsert>(
           ins.table, txn, catalog, /*returning_state=*/nullptr, std::move(oc),
-          exec_ctx, std::move(checks));
+          exec_ctx, std::move(checks), ins.fk_cascade_exprs);
       out->insert_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -2358,7 +2360,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           exec_ctx, /*returning_state=*/nullptr, upd.has_from_clause,
           upd.target_col_slots, upd.extra_returning_col_slots,
           std::move(checks),
-          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr);
+          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+          upd.fk_cascade_exprs);
       out->update_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;
@@ -2386,7 +2389,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           del.where_predicate ? del.where_predicate->Clone() : nullptr,
           exec_ctx, /*returning_state=*/nullptr, del.has_from_clause,
           del.target_col_slots, del.extra_returning_col_slots,
-          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr);
+          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+          del.fk_cascade_exprs);
       out->delete_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = &plan;

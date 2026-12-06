@@ -2007,7 +2007,7 @@ Result<LoweredPlan> LowerLogicalNode(
       phys = std::make_unique<PhysicalInsertNode>(
           ins.table, ins.column_indices, std::move(child.value().node),
           ins.has_returning, ins.schema, std::move(phys_conflict),
-          std::move(phys_checks));
+          std::move(phys_checks), ins.fk_cascade_exprs);
       break;
     }
 
@@ -2100,7 +2100,8 @@ Result<LoweredPlan> LowerLogicalNode(
           upd.table, std::move(assigns), std::move(child.value().node),
           std::move(where_pred), upd.has_returning, upd.schema,
           upd.has_from_clause, std::move(target_col_slots),
-          std::move(extra_returning_col_slots), std::move(phys_checks));
+          std::move(extra_returning_col_slots), std::move(phys_checks),
+          upd.fk_cascade_exprs);
       break;
     }
 
@@ -2192,7 +2193,8 @@ Result<LoweredPlan> LowerLogicalNode(
       phys = std::make_unique<PhysicalDeleteNode>(
           del.table, std::move(child.value().node), std::move(where_pred),
           del.has_returning, del.schema, del.has_from_clause,
-          std::move(target_col_slots), std::move(extra_returning_col_slots));
+          std::move(target_col_slots), std::move(extra_returning_col_slots),
+          del.fk_cascade_exprs);
       break;
     }
   }

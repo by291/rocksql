@@ -99,12 +99,14 @@ class DmlReturningSource final : public PhysicalSource {
 // only inserted/updated rows to `returning_state_` (if requested).
 class PhysicalInsert final : public PhysicalSink {
  public:
-  PhysicalInsert(std::shared_ptr<const TableCatalogEntry> table,
-                 Transaction* txn, Catalog* catalog,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
-                 std::optional<BoundOnConflict> on_conflict = std::nullopt,
-                 const ExecContext* exec_ctx = nullptr,
-                 std::vector<BoundCheckConstraint> check_constraints = {});
+  PhysicalInsert(
+      std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
+      Catalog* catalog,
+      std::shared_ptr<DmlReturningState> returning_state = nullptr,
+      std::optional<BoundOnConflict> on_conflict = std::nullopt,
+      const ExecContext* exec_ctx = nullptr,
+      std::vector<BoundCheckConstraint> check_constraints = {},
+      std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs = nullptr);
   ~PhysicalInsert() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -126,6 +128,7 @@ class PhysicalInsert final : public PhysicalSink {
   std::shared_ptr<DmlReturningState> returning_state_;
   std::optional<BoundOnConflict> on_conflict_;
   std::vector<BoundCheckConstraint> check_constraints_;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs_;
   std::vector<LogicalType> user_schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
 
@@ -167,17 +170,17 @@ class PhysicalInsert final : public PhysicalSink {
 //        and unlinks all temporary spill files.
 class PhysicalUpdate final : public PhysicalSink {
  public:
-  PhysicalUpdate(std::shared_ptr<const TableCatalogEntry> table,
-                 std::vector<BoundUpdateAssignment> assignments,
-                 Transaction* txn,
-                 std::unique_ptr<BoundExpr> where_predicate = nullptr,
-                 const ExecContext* exec_ctx = nullptr,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
-                 bool has_from_clause = false,
-                 std::vector<uint32_t> target_col_slots = {},
-                 std::vector<uint32_t> extra_returning_col_slots = {},
-                 std::vector<BoundCheckConstraint> check_constraints = {},
-                 Catalog* catalog = nullptr);
+  PhysicalUpdate(
+      std::shared_ptr<const TableCatalogEntry> table,
+      std::vector<BoundUpdateAssignment> assignments, Transaction* txn,
+      std::unique_ptr<BoundExpr> where_predicate = nullptr,
+      const ExecContext* exec_ctx = nullptr,
+      std::shared_ptr<DmlReturningState> returning_state = nullptr,
+      bool has_from_clause = false, std::vector<uint32_t> target_col_slots = {},
+      std::vector<uint32_t> extra_returning_col_slots = {},
+      std::vector<BoundCheckConstraint> check_constraints = {},
+      Catalog* catalog = nullptr,
+      std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs = nullptr);
   ~PhysicalUpdate() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -240,6 +243,7 @@ class PhysicalUpdate final : public PhysicalSink {
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> user_schema_types_;
   std::vector<BoundCheckConstraint> check_constraints_;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs_;
   std::vector<uint32_t> all_col_indices_;
   std::vector<uint32_t> user_col_indices_;
   size_t user_col_count_ = 0;
@@ -262,15 +266,15 @@ class PhysicalUpdate final : public PhysicalSink {
 // index key.
 class PhysicalDelete final : public PhysicalSink {
  public:
-  PhysicalDelete(std::shared_ptr<const TableCatalogEntry> table,
-                 Transaction* txn,
-                 std::unique_ptr<BoundExpr> where_predicate = nullptr,
-                 const ExecContext* exec_ctx = nullptr,
-                 std::shared_ptr<DmlReturningState> returning_state = nullptr,
-                 bool has_from_clause = false,
-                 std::vector<uint32_t> target_col_slots = {},
-                 std::vector<uint32_t> extra_returning_col_slots = {},
-                 Catalog* catalog = nullptr);
+  PhysicalDelete(
+      std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
+      std::unique_ptr<BoundExpr> where_predicate = nullptr,
+      const ExecContext* exec_ctx = nullptr,
+      std::shared_ptr<DmlReturningState> returning_state = nullptr,
+      bool has_from_clause = false, std::vector<uint32_t> target_col_slots = {},
+      std::vector<uint32_t> extra_returning_col_slots = {},
+      Catalog* catalog = nullptr,
+      std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs = nullptr);
   ~PhysicalDelete() override;
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -303,6 +307,7 @@ class PhysicalDelete final : public PhysicalSink {
   std::vector<uint32_t> all_col_indices_;
   size_t user_col_count_ = 0;
   Catalog* catalog_ = nullptr;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs_;
   bool has_incoming_fks_ = false;
   std::unique_ptr<FkEnforcer> fk_enforcer_;
   uint64_t rows_deleted_ = 0;

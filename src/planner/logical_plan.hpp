@@ -1110,6 +1110,7 @@ struct LogicalInsert : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
 
   LogicalInsert(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<uint32_t> col_indices,
@@ -1117,7 +1118,8 @@ struct LogicalInsert : LogicalPlanNode {
                 bool returning_flag = false,
                 uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                 std::optional<BoundOnConflict> conflict_clause = std::nullopt,
-                std::vector<BoundCheckConstraint> checks = {})
+                std::vector<BoundCheckConstraint> checks = {},
+                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
       : LogicalPlanNode(LogicalPlanKind::INSERT,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
@@ -1125,7 +1127,8 @@ struct LogicalInsert : LogicalPlanNode {
         has_returning(returning_flag),
         table_index(tbl_idx),
         on_conflict(std::move(conflict_clause)),
-        check_constraints(std::move(checks)) {
+        check_constraints(std::move(checks)),
+        fk_cascade_exprs(std::move(fk_cascades)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
     }
@@ -1152,6 +1155,7 @@ struct LogicalUpdate : LogicalPlanNode {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   bool has_from_clause = false;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
@@ -1162,7 +1166,8 @@ struct LogicalUpdate : LogicalPlanNode {
                 bool from_clause_flag = false,
                 std::vector<ColumnSchema> extra_returning_schema = {},
                 std::vector<ColumnBinding> extra_returning_bindings = {},
-                std::vector<BoundCheckConstraint> checks = {})
+                std::vector<BoundCheckConstraint> checks = {},
+                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
       : LogicalPlanNode(LogicalPlanKind::UPDATE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
@@ -1171,7 +1176,8 @@ struct LogicalUpdate : LogicalPlanNode {
         has_returning(returning_flag),
         table_index(tbl_idx),
         has_from_clause(from_clause_flag),
-        check_constraints(std::move(checks)) {
+        check_constraints(std::move(checks)),
+        fk_cascade_exprs(std::move(fk_cascades)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
       if (has_from_clause &&
@@ -1203,6 +1209,7 @@ struct LogicalDelete : LogicalPlanNode {
   bool has_returning = false;
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
   bool has_from_clause = false;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
 
   LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::unique_ptr<LogicalPlanNode> child,
@@ -1211,14 +1218,16 @@ struct LogicalDelete : LogicalPlanNode {
                 uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
                 bool from_clause_flag = false,
                 std::vector<ColumnSchema> extra_returning_schema = {},
-                std::vector<ColumnBinding> extra_returning_bindings = {})
+                std::vector<ColumnBinding> extra_returning_bindings = {},
+                std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
       : LogicalPlanNode(LogicalPlanKind::DELETE,
                         MakeDmlReturningSchema(tbl.get(), returning_flag)),
         table(std::move(tbl)),
         where_predicate(std::move(where_pred)),
         has_returning(returning_flag),
         table_index(tbl_idx),
-        has_from_clause(from_clause_flag) {
+        has_from_clause(from_clause_flag),
+        fk_cascade_exprs(std::move(fk_cascades)) {
     if (has_returning) {
       bindings = MakeSequentialBindings(table_index, schema.size());
       if (has_from_clause &&

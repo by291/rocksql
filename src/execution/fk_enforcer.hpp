@@ -48,6 +48,7 @@
 #include <utility>
 #include <vector>
 
+#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -73,7 +74,8 @@ class FkEnforcer {
       const Value& src_val, LogicalType target_type,
       const ExecContext* exec_ctx);
 
-  FkEnforcer(Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx);
+  FkEnforcer(Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx,
+             std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs = nullptr);
 
   // Records a newly inserted or updated child row for end-of-statement parent
   // existence + `SHARE` row lock verification.
@@ -171,6 +173,7 @@ class FkEnforcer {
   Transaction* txn_ = nullptr;
   Catalog* catalog_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs_;
 
   std::vector<ChildCheckItem> child_checks_;
   std::vector<ParentEvent> parent_events_;

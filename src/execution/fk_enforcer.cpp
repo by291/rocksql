@@ -20,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
@@ -30,7 +29,6 @@
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/vector.hpp"
-#include "parser/parser.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -164,13 +162,30 @@ bool ChildRowMatchesConvertedKey(const TableCatalogEntry& child_table,
   return true;
 }
 
-// Validates all persisted `CHECK` constraints on `table` for a single full row.
-Status ValidateChildChecks(const TableCatalogEntry& table,
-                           std::span<const Value> full_row,
-                           const Catalog& catalog,
-                           const ExecContext* exec_ctx) {
+// Validates all pre-bound `CHECK` constraints on `table` for a single full row.
+Status ValidateChildChecks(
+    const TableCatalogEntry& table, std::span<const Value> full_row,
+    const std::shared_ptr<const FkCascadeExprMap>& fk_cascade_exprs,
+    const ExecContext* exec_ctx) {
   if (table.check_constraints.empty()) {
     return Status::Ok();
+  }
+
+  if (fk_cascade_exprs == nullptr) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "FkEnforcer: missing pre-bound CHECK expressions for child relation "
+        "\"{}\"",
+        table.table_name);
+  }
+  const auto it = fk_cascade_exprs->find(table.table_id);
+  if (it == fk_cascade_exprs->end() ||
+      it->second.check_constraints.size() != table.check_constraints.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "FkEnforcer: incomplete pre-bound CHECK expressions for child relation "
+        "\"{}\"",
+        table.table_name);
   }
 
   const size_t user_cnt = UserColCount(table);
@@ -181,17 +196,8 @@ Status ValidateChildChecks(const TableCatalogEntry& table,
   }
 
   const std::span<const Value> user_row(full_row.data(), user_cnt);
-  for (const CheckConstraintDef& chk : table.check_constraints) {
-    auto expr_res = Parser::ParseExpr(chk.expr_sql);
-    if (!expr_res.ok()) {
-      return expr_res.status();
-    }
-    auto bound_res =
-        Binder::BindTableCheckExpr(table, *expr_res.value(), catalog);
-    if (!bound_res.ok()) {
-      return bound_res.status();
-    }
-    auto eval_res = EvalOneRow(*bound_res.value(), user_types, user_row, exec_ctx);
+  for (const BoundCheckConstraint& chk : it->second.check_constraints) {
+    auto eval_res = EvalOneRow(*chk.expr, user_types, user_row, exec_ctx);
     if (!eval_res.ok()) {
       return eval_res.status();
     }
@@ -264,9 +270,13 @@ Result<std::optional<Value>> FkEnforcer::TryConvertForFkLookup(
 // Construction & Event Recording
 // =============================================================================
 
-FkEnforcer::FkEnforcer(Transaction* txn, Catalog* catalog,
-                       const ExecContext* exec_ctx)
-    : txn_(txn), catalog_(catalog), exec_ctx_(exec_ctx) {}
+FkEnforcer::FkEnforcer(
+    Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx,
+    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
+    : txn_(txn),
+      catalog_(catalog),
+      exec_ctx_(exec_ctx),
+      fk_cascade_exprs_(std::move(fk_cascade_exprs)) {}
 
 void FkEnforcer::RecordChildRow(
     std::shared_ptr<const TableCatalogEntry> child_table,
@@ -824,8 +834,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   std::vector<uint32_t> all_indices;
   detail::BuildFullTableSchemaTypes(*child_table, &full_types, &all_indices);
 
-  // Pre-bind column `DEFAULT` expressions once when `action == SET_DEFAULT`.
-  std::vector<std::unique_ptr<BoundExpr>> bound_defaults;
+  // Resolve pre-bound column `DEFAULT` expressions once when
+  // `action == SET_DEFAULT` (zero runtime `Parser`/`Binder` calls).
+  std::vector<const BoundExpr*> bound_defaults;
   std::vector<uint32_t> child_fk_col_indices;
   child_fk_col_indices.reserve(fk.col_ids.size());
   for (uint32_t cid : fk.col_ids) {
@@ -838,20 +849,35 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   }
 
   if (action == ForeignKeyAction::SET_DEFAULT) {
-    bound_defaults.resize(child_fk_col_indices.size());
+    bound_defaults.resize(child_fk_col_indices.size(), nullptr);
+    const FkCascadeTableExprs* child_exprs = nullptr;
+    if (fk_cascade_exprs_ != nullptr) {
+      if (auto it = fk_cascade_exprs_->find(child_table->table_id);
+          it != fk_cascade_exprs_->end()) {
+        child_exprs = &it->second;
+      }
+    }
+
     for (size_t i = 0; i < child_fk_col_indices.size(); ++i) {
       const ColumnDef& col = child_table->columns[child_fk_col_indices[i]];
       if (col.default_expr_sql.has_value()) {
-        auto ast_res = Parser::ParseExpr(*col.default_expr_sql);
-        if (!ast_res.ok()) {
-          return ast_res.status();
+        if (child_exprs == nullptr) {
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "FkEnforcer: missing pre-bound DEFAULT expression for "
+              "\"{}\".\"{}\"",
+              child_table->table_name, col.name);
         }
-        auto bind_res =
-            Binder::BindColumnDefaultExpr(*ast_res.value(), col.type, *catalog_);
-        if (!bind_res.ok()) {
-          return bind_res.status();
+        const auto def_it = child_exprs->col_defaults.find(col.col_id);
+        if (def_it == child_exprs->col_defaults.end() ||
+            def_it->second == nullptr) {
+          return Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "FkEnforcer: missing pre-bound DEFAULT expression for "
+              "\"{}\".\"{}\"",
+              child_table->table_name, col.name);
         }
-        bound_defaults[i] = std::move(bind_res).value();
+        bound_defaults[i] = def_it->second.get();
       }
     }
   }
@@ -1030,9 +1056,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       }
     }
 
-    // Enforce all `CHECK` constraints (`23514`).
-    if (Status st =
-            ValidateChildChecks(*child_table, new_row, *catalog_, exec_ctx_);
+    // Enforce all pre-bound `CHECK` constraints (`23514`).
+    if (Status st = ValidateChildChecks(*child_table, new_row,
+                                        fk_cascade_exprs_, exec_ctx_);
         !st.ok()) {
       return st;
     }

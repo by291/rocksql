@@ -99,6 +99,16 @@ class Binder {
                            uint32_t target_col_idx, LogicalType new_type,
                            const ast::Expr* using_expr,
                            const Catalog& catalog);
+
+  // Walks the transitive referencing-FK graph reachable from `target_table`
+  // under the requested root mutation kind (`DELETE` and/or `UPDATE`),
+  // pre-binding all `CHECK` constraints and `SET DEFAULT` column defaults for
+  // every reachable child table that may be mutated by a referential action.
+  // Returns `nullptr` when no cascading child updates exist.
+  [[nodiscard]] static Result<std::shared_ptr<const FkCascadeExprMap>>
+  BindFkCascadeExprs(const TableCatalogEntry& target_table,
+                     const Catalog& catalog, bool root_triggers_delete,
+                     bool root_triggers_update);
 };
 
 }  // namespace rocksql

@@ -83,13 +83,15 @@ PhysicalInsert::PhysicalInsert(
     std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
     Catalog* catalog, std::shared_ptr<DmlReturningState> returning_state,
     std::optional<BoundOnConflict> on_conflict, const ExecContext* exec_ctx,
-    std::vector<BoundCheckConstraint> check_constraints)
+    std::vector<BoundCheckConstraint> check_constraints,
+    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
     : table_(std::move(table)),
       txn_(txn),
       catalog_(catalog),
       returning_state_(std::move(returning_state)),
       on_conflict_(std::move(on_conflict)),
       check_constraints_(std::move(check_constraints)),
+      fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       exec_ctx_(exec_ctx) {
   if (table_ != nullptr && !check_constraints_.empty()) {
     const size_t total = table_->columns.size();
@@ -133,7 +135,8 @@ PhysicalInsert::PhysicalInsert(
           !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
     }
     if (!table_->foreign_keys.empty() || has_incoming_fks_) {
-      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
+                                                  fk_cascade_exprs_);
     }
   }
 }

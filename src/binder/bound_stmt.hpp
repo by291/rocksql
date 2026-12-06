@@ -9,6 +9,8 @@
 // `SELECT`, `UPDATE`, and `DELETE` lowered into `LogicalPlanNode` trees).
 // =============================================================================
 
+#include <ankerl/unordered_dense.h>
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -802,6 +804,27 @@ struct BoundOnConflict {
   }
 };
 
+// Pre-bound runtime expressions for one referencing child table that may be
+// mutated by an FK referential action (`CASCADE`, `SET NULL`, `SET DEFAULT`).
+// Pre-bound once in `Binder::BindFkCascadeExprs` so `FkEnforcer` in
+// `src/execution/` has ZERO dependency on `Parser` or `Binder`.
+struct FkCascadeTableExprs {
+  // All `CHECK` constraints of this child table bound against physical user
+  // column slots `0..user_cols-1` for direct 1-row `ExpressionExecutor` eval.
+  std::vector<BoundCheckConstraint> check_constraints;
+
+  // Map from child column `col_id` -> pre-bound `DEFAULT` expression for any
+  // FK column participating in an `ON DELETE/UPDATE SET DEFAULT` action.
+  ankerl::unordered_dense::map<uint32_t, std::unique_ptr<BoundExpr>>
+      col_defaults;
+};
+
+// Map from child `table_id` -> pre-bound cascade expressions, shared via
+// `std::shared_ptr<const FkCascadeExprMap>` across logical/physical plans so
+// plan cloning and plan-cache reuse are O(1) and thread-safe.
+using FkCascadeExprMap =
+    ankerl::unordered_dense::map<uint32_t, FkCascadeTableExprs>;
+
 // Bound `INSERT INTO table [(cols...)] { VALUES ... | SELECT ... }
 //  [ON CONFLICT ...] [RETURNING ...]`.
 //   - `table_index` identifies the target relation scope for `ON CONFLICT DO
@@ -828,6 +851,7 @@ struct BoundInsert : BoundStatement {
   std::vector<std::unique_ptr<BoundExpr>> select_col_exprs;
   std::optional<BoundOnConflict> on_conflict;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
   BoundInsert() noexcept : BoundStatement(BoundStmtKind::INSERT) {}
@@ -846,6 +870,7 @@ struct BoundUpdate : BoundStatement {
   std::vector<BoundUpdateAssignment> assignments;
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
   BoundUpdate() noexcept : BoundStatement(BoundStmtKind::UPDATE) {}
@@ -860,6 +885,7 @@ struct BoundDelete : BoundStatement {
   std::unique_ptr<BoundTableRef> using_ref;
   std::unique_ptr<BoundExpr> where_expr;
   std::vector<BoundCheckConstraint> check_constraints;
+  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
   std::vector<BoundSelectItem> returning_list;
 
   BoundDelete() noexcept : BoundStatement(BoundStmtKind::DELETE) {}

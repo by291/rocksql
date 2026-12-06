@@ -25,7 +25,8 @@ PhysicalDelete::PhysicalDelete(
     std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
-    std::vector<uint32_t> extra_returning_col_slots, Catalog* catalog)
+    std::vector<uint32_t> extra_returning_col_slots, Catalog* catalog,
+    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
     : table_(std::move(table)),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
@@ -36,7 +37,8 @@ PhysicalDelete::PhysicalDelete(
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       catalog_(catalog != nullptr ? catalog
                                   : (exec_ctx != nullptr ? exec_ctx->catalog
-                                                         : nullptr)) {
+                                                         : nullptr)),
+      fk_cascade_exprs_(std::move(fk_cascade_exprs)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
                                       &all_col_indices_);
@@ -58,7 +60,8 @@ PhysicalDelete::PhysicalDelete(
       has_incoming_fks_ =
           !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
       if (has_incoming_fks_) {
-        fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+        fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
+                                                    fk_cascade_exprs_);
       }
     }
   }

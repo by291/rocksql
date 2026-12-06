@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include "binder/binder_internal.hpp"
+#include "parser/parser.hpp"
 
 #include <fmt/format.h>
 
@@ -675,6 +676,18 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
       return oc_res.status();
     }
     bound->on_conflict = std::move(oc_res.value());
+
+    // `INSERT ... ON CONFLICT DO UPDATE` can modify parent key columns and
+    // trigger `ON UPDATE` referential cascades on referencing child tables.
+    if (bound->on_conflict->action == ast::OnConflictAction::DO_UPDATE) {
+      auto fk_res = Binder::BindFkCascadeExprs(
+          *table, catalog, /*root_triggers_delete=*/false,
+          /*root_triggers_update=*/true);
+      if (!fk_res.ok()) {
+        return fk_res.status();
+      }
+      bound->fk_cascade_exprs = std::move(fk_res).value();
+    }
   }
 
   // Bind optional `RETURNING` clause against the target relation (including
@@ -839,6 +852,14 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   }
   bound->check_constraints = std::move(checks_res.value());
 
+  auto fk_res = Binder::BindFkCascadeExprs(
+      *table, catalog, /*root_triggers_delete=*/false,
+      /*root_triggers_update=*/true);
+  if (!fk_res.ok()) {
+    return fk_res.status();
+  }
+  bound->fk_cascade_exprs = std::move(fk_res).value();
+
   auto where_res = BindBooleanPredicate(stmt.where_clause.get(), ctx, "WHERE");
   if (!where_res.ok()) {
     return where_res.status();
@@ -935,6 +956,14 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
     bound->check_constraints = std::move(checks_res).value();
   }
 
+  auto fk_res = Binder::BindFkCascadeExprs(
+      *table, catalog, /*root_triggers_delete=*/true,
+      /*root_triggers_update=*/false);
+  if (!fk_res.ok()) {
+    return fk_res.status();
+  }
+  bound->fk_cascade_exprs = std::move(fk_res).value();
+
   if (Status ret_st =
           BindReturningClause(stmt.returning, ctx, &bound->returning_list);
       !ret_st.ok()) {
@@ -946,4 +975,118 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
 
 
 }  // namespace binder_detail
+
+Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
+    const TableCatalogEntry& target_table, const Catalog& catalog,
+    bool root_triggers_delete, bool root_triggers_update) {
+  auto expr_map = std::make_shared<FkCascadeExprMap>();
+  ankerl::unordered_dense::set<uint32_t> bound_checks_for_table;
+  ankerl::unordered_dense::set<uint32_t> visited_delete;
+  ankerl::unordered_dense::set<uint32_t> visited_update;
+
+  std::vector<std::pair<uint32_t, bool>> queue;
+  if (root_triggers_delete &&
+      visited_delete.insert(target_table.table_id).second) {
+    queue.emplace_back(target_table.table_id, true);
+  }
+  if (root_triggers_update &&
+      visited_update.insert(target_table.table_id).second) {
+    queue.emplace_back(target_table.table_id, false);
+  }
+
+  for (size_t q_idx = 0; q_idx < queue.size(); ++q_idx) {
+    const auto [parent_tid, is_delete_event] = queue[q_idx];
+    const auto incoming_fks = catalog.ListReferencingForeignKeys(parent_tid);
+
+    for (const auto& [child_table, fk] : incoming_fks) {
+      if (child_table == nullptr) {
+        continue;
+      }
+
+      const ForeignKeyAction action =
+          is_delete_event ? fk.on_delete : fk.on_update;
+      const uint32_t child_tid = child_table->table_id;
+
+      if (action == ForeignKeyAction::NO_ACTION ||
+          action == ForeignKeyAction::RESTRICT) {
+        continue;
+      }
+
+      // `ON DELETE CASCADE` deletes child rows without mutating child columns
+      // or evaluating child `CHECK`/`DEFAULT`s, but may trigger further
+      // grandchild `ON DELETE` cascades.
+      if (action == ForeignKeyAction::CASCADE && is_delete_event) {
+        if (visited_delete.insert(child_tid).second) {
+          queue.emplace_back(child_tid, true);
+        }
+        continue;
+      }
+
+      // `ON UPDATE CASCADE`, `SET NULL`, and `SET DEFAULT` all update child
+      // rows, requiring child `CHECK` validation (once per child table) and,
+      // for `SET DEFAULT`, pre-bound column `DEFAULT` expressions.
+      if (!child_table->check_constraints.empty() &&
+          bound_checks_for_table.insert(child_tid).second) {
+        FkCascadeTableExprs& entry = (*expr_map)[child_tid];
+        entry.check_constraints.reserve(child_table->check_constraints.size());
+        for (const CheckConstraintDef& chk : child_table->check_constraints) {
+          auto ast_res = Parser::ParseExpr(chk.expr_sql);
+          if (!ast_res.ok()) {
+            return ast_res.status();
+          }
+          auto bound_chk =
+              Binder::BindTableCheckExpr(*child_table, *ast_res.value(), catalog);
+          if (!bound_chk.ok()) {
+            return bound_chk.status();
+          }
+          entry.check_constraints.push_back(
+              BoundCheckConstraint{chk.name, std::move(bound_chk).value()});
+        }
+      }
+
+      if (action == ForeignKeyAction::SET_DEFAULT) {
+        for (uint32_t col_id : fk.col_ids) {
+          const auto cidx = child_table->FindColumnIndexById(col_id);
+          if (!cidx.has_value()) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "Binder::BindFkCascadeExprs: child FK col_id "
+                                 "missing");
+          }
+          const ColumnDef& col = child_table->columns[*cidx];
+          if (!col.default_expr_sql.has_value()) {
+            continue;
+          }
+
+          FkCascadeTableExprs& entry = (*expr_map)[child_tid];
+          if (entry.col_defaults.contains(col_id)) {
+            continue;
+          }
+
+          auto ast_res = Parser::ParseExpr(*col.default_expr_sql);
+          if (!ast_res.ok()) {
+            return ast_res.status();
+          }
+          auto bound_def = Binder::BindColumnDefaultExpr(
+              *ast_res.value(), col.type, catalog);
+          if (!bound_def.ok()) {
+            return bound_def.status();
+          }
+          entry.col_defaults.emplace(col_id, std::move(bound_def).value());
+        }
+      }
+
+      // Because this child table's rows are updated, follow any downstream
+      // `ON UPDATE` FK edges originating from `child_tid`.
+      if (visited_update.insert(child_tid).second) {
+        queue.emplace_back(child_tid, false);
+      }
+    }
+  }
+
+  if (expr_map->empty()) {
+    return std::shared_ptr<const FkCascadeExprMap>{};
+  }
+  return std::shared_ptr<const FkCascadeExprMap>(std::move(expr_map));
+}
+
 }  // namespace rocksql

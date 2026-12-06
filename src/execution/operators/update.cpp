@@ -207,7 +207,8 @@ PhysicalUpdate::PhysicalUpdate(
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
     std::vector<uint32_t> extra_returning_col_slots,
-    std::vector<BoundCheckConstraint> check_constraints, Catalog* catalog)
+    std::vector<BoundCheckConstraint> check_constraints, Catalog* catalog,
+    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       assignment_exec_(exec_ctx),
@@ -219,6 +220,7 @@ PhysicalUpdate::PhysicalUpdate(
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       check_constraints_(std::move(check_constraints)),
+      fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       catalog_(catalog != nullptr ? catalog
                                   : (exec_ctx != nullptr ? exec_ctx->catalog
                                                          : nullptr)) {
@@ -360,7 +362,8 @@ PhysicalUpdate::PhysicalUpdate(
 
     if (txn_ != nullptr && catalog_ != nullptr &&
         (modifies_outgoing_fk_ || has_incoming_fks_)) {
-      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_);
+      fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
+                                                  fk_cascade_exprs_);
     }
   }
 }
