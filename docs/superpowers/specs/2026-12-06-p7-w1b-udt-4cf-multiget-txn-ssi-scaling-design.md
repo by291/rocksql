@@ -1,7 +1,7 @@
 # Phase 7 Wave 1b Design Spec: 4-CF RocksDB UDT Storage, Native `DB::MultiGet`, Simplified `TxnIterator`, Single-Pass Commit & SSI/Lock Scaling
 
 - **Date**: 2026-12-06
-- **Status**: Approved (Executing)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R8` (Phase 6.4b absorbed), `R11-fk`, `R13`, `R17-txn`, `R1-lower` (`storage <-> txn <-> catalog` SCC broken)
 
