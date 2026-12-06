@@ -15,23 +15,16 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/memory_manager.hpp"
-#include "execution/olap_admission_gate.hpp"
-#include "execution/parallel_executor.hpp"
-#include "server/session.hpp"
 #include "execution/stats/stats_analyzer.hpp"
+#include "server/concurrency_policy.hpp"
+#include "server/resource_scheduler.hpp"
+#include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/spill_store.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
-namespace {
-
-// Cap `wait_for` duration to 365 days so extreme `gc_interval_ms` values near
-// `UINT64_MAX` cannot overflow `steady_clock::duration` inside libc++/libstdc++.
-constexpr uint64_t kMaxGcWaitIntervalMs = uint64_t{365} * 24 * 3600 * 1000;
-
-}  // namespace
 
 Database::Database(
     DbConfig config, std::string spill_dir, std::unique_ptr<RocksEngine> engine,
@@ -39,8 +32,7 @@ Database::Database(
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
-    std::unique_ptr<ParallelExecutor> parallel_executor,
-    std::unique_ptr<OlapAdmissionGate> olap_gate) noexcept
+    std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
@@ -48,22 +40,30 @@ Database::Database(
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
-      parallel_executor_(std::move(parallel_executor)),
-      olap_gate_(std::move(olap_gate)) {}
+      resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
   return engine_.get();
 }
 
+ParallelExecutor* Database::parallel_executor() const noexcept {
+  return (resource_scheduler_ != nullptr)
+             ? resource_scheduler_->parallel_executor()
+             : nullptr;
+}
+
+OlapAdmissionGate* Database::olap_gate() const noexcept {
+  return (resource_scheduler_ != nullptr) ? resource_scheduler_->olap_gate()
+                                          : nullptr;
+}
+
 Database::~Database() {
-  // Explicitly stop the intra-query parallel pool and join background workers
-  // BEFORE `catalog_`, `session_registry_`, `txn_manager_`, `memory_manager_`,
-  // and `engine_` member destructors run.
-  if (parallel_executor_ != nullptr) {
-    parallel_executor_->Stop();
+  // Explicitly stop the intra-query parallel pool and join background
+  // maintenance workers BEFORE `catalog_`, `session_registry_`,
+  // `txn_manager_`, `memory_manager_`, and `engine_` member destructors run.
+  if (resource_scheduler_ != nullptr) {
+    resource_scheduler_->Stop();
   }
-  StopAutoAnalyzeThread();
-  StopGcThread();
   if (txn_manager_ != nullptr) {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
   }
@@ -265,31 +265,14 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         raw_catalog->RecordCommittedTableMutations(counts);
       });
 
-  auto parallel_executor =
-      std::make_unique<ParallelExecutor>(normalized.parallel_query_threads);
-
-  // Size `OlapAdmissionGate` from effective `WorkerPool` core & max threads:
-  //   - `max_concurrent_olap`: default `max(1, core_workers / 2)` so at least
-  //     half of core compute threads stay immediately available for OLTP.
-  //   - `max_queued_waiters`: `max(4, max_workers / 4)` so queued OLAP bursts
-  //     fail fast (`53300`) instead of exhausting all `max_worker_threads`.
-  const unsigned int hw = std::thread::hardware_concurrency();
-  const uint32_t eff_core_workers =
-      (normalized.worker_threads > 0)
-          ? normalized.worker_threads
-          : std::max<uint32_t>(4u, hw);
-  const uint32_t eff_max_workers =
-      (normalized.max_worker_threads > 0)
-          ? std::max(normalized.max_worker_threads, eff_core_workers)
-          : std::max<uint32_t>(eff_core_workers * 8u, 64u);
-  const uint32_t eff_max_olap =
-      (normalized.max_concurrent_olap_queries > 0)
-          ? normalized.max_concurrent_olap_queries
-          : std::max<uint32_t>(1u, eff_core_workers / 2u);
-  const uint32_t eff_max_olap_waiters =
-      std::max<uint32_t>(4u, eff_max_workers / 4u);
-  auto olap_gate = std::make_unique<OlapAdmissionGate>(eff_max_olap,
-                                                       eff_max_olap_waiters);
+  // Resolve unified concurrency & maintenance budgets from `normalized` and
+  // instantiate `ResourceScheduler` (constructs `ParallelExecutor` and
+  // `OlapAdmissionGate`; maintenance threads start strictly AFTER the startup
+  // log below so `spdlog` initializes before `pthread_create`).
+  const ConcurrencyPolicy concurrency_policy =
+      ConcurrencyPolicy::Resolve(normalized);
+  auto resource_scheduler =
+      std::make_unique<ResourceScheduler>(normalized, concurrency_policy);
 
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
@@ -297,7 +280,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   auto db = std::unique_ptr<Database>(new Database(
       normalized, spill_dir, std::move(engine), std::move(memory_manager),
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
-      std::move(parallel_executor), std::move(olap_gate)));
+      std::move(resource_scheduler)));
 
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
@@ -317,8 +300,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       elapsed_ms);
 
   // Launch background workers only after all owned subsystems are constructed.
-  db->StartGcThread();
-  db->StartAutoAnalyzeThread();
+  Database* raw_db = db.get();
+  db->resource_scheduler_->StartMaintenance(
+      [raw_db]() { (void)raw_db->RunVacuumBody("background"); },
+      [raw_db]() { (void)raw_db->RunAutoAnalyzeBody("background"); });
 
   return db;
 }
@@ -359,13 +344,12 @@ DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
   return snap;
 }
 
-Result<GcStats> Database::RunVacuum() { return RunVacuumInternal("vacuum"); }
+Result<GcStats> Database::RunVacuum() {
+  return resource_scheduler_->RunGcSerialized(
+      [this]() { return RunVacuumBody("vacuum"); });
+}
 
-Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
-  // Serialize with the background GC loop so two sweeps never overlap or issue
-  // duplicate compactions against `cf_data`.
-  std::lock_guard<std::mutex> lock(gc_run_mu_);
-
+Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
   // `acquire` load pairs with `release` increments in
@@ -435,9 +419,10 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
 
   // Compaction writes immutable SSTs and MANIFEST entries atomically without
   // issuing WAL fsyncs, avoiding writer stalls. Background ticks pass
-  // `&gc_cancel_requested_` so `~Database()` aborts promptly.
+  // `resource_scheduler_->gc_cancel_flag()` so `~Database()` aborts promptly.
   std::atomic<bool>* cancel_flag =
-      (trigger == "background") ? &gc_cancel_requested_ : nullptr;
+      (trigger == "background") ? resource_scheduler_->gc_cancel_flag()
+                                : nullptr;
   auto res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
@@ -445,8 +430,8 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
           .count();
 
   if (!res.ok()) {
-    if (trigger == "background" &&
-        gc_cancel_requested_.load(std::memory_order_acquire) &&
+    if (trigger == "background" && cancel_flag != nullptr &&
+        cancel_flag->load(std::memory_order_acquire) &&
         res.status().sql_state() == SqlState::QUERY_CANCELED) {
       spdlog::debug(
           "mvcc_gc_canceled_on_shutdown safe_gc_ts={} elapsed_ms={:.2f}",
@@ -488,56 +473,13 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   return res;
 }
 
-void Database::StartGcThread() {
-  if (config_.gc_interval_ms == 0) {
-    return;
-  }
-
-  gc_thread_ = std::thread([this]() { GcLoop(); });
-}
-
-void Database::StopGcThread() {
-  {
-    std::lock_guard<std::mutex> lock(gc_cv_mu_);
-    gc_stop_ = true;
-    gc_cancel_requested_.store(true, std::memory_order_release);
-  }
-
-  // Wake any sleeping `wait_for` immediately without holding `gc_run_mu_`,
-  // avoiding any lock-order cycle with `GcLoop()` -> `RunVacuum()`.
-  gc_cv_.notify_all();
-
-  if (gc_thread_.joinable()) {
-    gc_thread_.join();
-  }
-}
-
-void Database::GcLoop() {
-  const auto interval = std::chrono::milliseconds(
-      std::min(config_.gc_interval_ms, kMaxGcWaitIntervalMs));
-
-  while (true) {
-    {
-      std::unique_lock<std::mutex> lock(gc_cv_mu_);
-      if (gc_cv_.wait_for(lock, interval, [this]() { return gc_stop_; })) {
-        return;
-      }
-    }
-
-    // Release `gc_cv_mu_` before invoking `RunVacuumInternal()` (`gc_run_mu_`)
-    // so `StopGcThread()` can never deadlock waiting on an active sweep.
-    (void)RunVacuumInternal("background");
-  }
-}
-
 Result<AutoAnalyzeStats> Database::RunAutoAnalyzeOnce() {
-  return RunAutoAnalyzeInternal("manual");
+  return resource_scheduler_->RunAutoAnalyzeSerialized(
+      [this]() { return RunAutoAnalyzeBody("manual"); });
 }
 
-Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
+Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     std::string_view trigger) {
-  std::lock_guard<std::mutex> run_lock(auto_analyze_run_mu_);
-
   AutoAnalyzeStats summary;
   const std::vector<uint32_t> due_tables = catalog_->GetTablesDueForAutoAnalyze(
       config_.auto_analyze_threshold, config_.auto_analyze_scale_factor);
@@ -546,10 +488,12 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
   }
 
   LockManager* lock_mgr = txn_manager_->lock_manager();
+  const std::atomic<bool>* stop_flag =
+      resource_scheduler_->auto_analyze_stop_flag();
   const auto t0 = std::chrono::steady_clock::now();
 
   for (uint32_t tid : due_tables) {
-    if (auto_analyze_stop_.load(std::memory_order_relaxed)) {
+    if (stop_flag->load(std::memory_order_relaxed)) {
       break;
     }
 
@@ -635,7 +579,7 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
     // pure-CPU stats building + `cf_sys` persistence with `force_bump_version =
     // false` so steady-state OLTP avoids plan-cache thrash.
     AnalyzeRunOptions opts;
-    opts.stop_flag = &auto_analyze_stop_;
+    opts.stop_flag = stop_flag;
     opts.session_pid = 0;
     opts.force_bump_version = false;
 
@@ -665,45 +609,6 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
   }
 
   return summary;
-}
-
-void Database::StartAutoAnalyzeThread() {
-  if (config_.auto_analyze_interval_ms == 0) {
-    return;
-  }
-
-  auto_analyze_thread_ = std::thread([this]() { AutoAnalyzeLoop(); });
-}
-
-void Database::StopAutoAnalyzeThread() {
-  {
-    std::lock_guard<std::mutex> lock(auto_analyze_cv_mu_);
-    auto_analyze_stop_.store(true, std::memory_order_release);
-  }
-
-  auto_analyze_cv_.notify_all();
-
-  if (auto_analyze_thread_.joinable()) {
-    auto_analyze_thread_.join();
-  }
-}
-
-void Database::AutoAnalyzeLoop() {
-  const auto interval = std::chrono::milliseconds(
-      std::min(config_.auto_analyze_interval_ms, kMaxGcWaitIntervalMs));
-
-  while (true) {
-    {
-      std::unique_lock<std::mutex> lock(auto_analyze_cv_mu_);
-      if (auto_analyze_cv_.wait_for(lock, interval, [this]() {
-            return auto_analyze_stop_.load(std::memory_order_acquire);
-          })) {
-        return;
-      }
-    }
-
-    (void)RunAutoAnalyzeInternal("background");
-  }
 }
 
 }  // namespace rocksql

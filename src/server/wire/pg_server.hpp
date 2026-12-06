@@ -12,7 +12,7 @@
 // Header Isolation:
 //   All Asio types live behind the PIMPL `Impl` struct so callers (including
 //   `main.cpp` and integration tests) never pay `<asio.hpp>` compile overhead.
-//   `server/wire/worker_pool.hpp` has zero Asio dependencies, allowing `PgServer`
+//   `server/worker_pool.hpp` has zero Asio dependencies, allowing `PgServer`
 //   to expose `WorkerPoolStats` without leaking Asio into callers.
 //
 // Shutdown Lifecycle:
@@ -28,7 +28,7 @@
 #include <string>
 
 #include "common/status.hpp"
-#include "server/wire/worker_pool.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 

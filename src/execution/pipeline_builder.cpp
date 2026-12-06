@@ -17,7 +17,7 @@
 #include "execution/operator.hpp"
 #include "txn/txn.hpp"
 
-#include "execution/olap_admission_gate.hpp"
+#include "execution/olap_plan_classifier.hpp"
 
 #include <algorithm>
 #include <cassert>

@@ -1,5 +1,5 @@
 // =============================================================================
-// server/wire/worker_pool.cpp — Blocking-Aware Adaptive Worker Pool Implementation
+// server/worker_pool.cpp — Blocking-Aware Adaptive Worker Pool Implementation
 // =============================================================================
 //
 // Implements `rocksql::WorkerPool` with strict lock-hierarchy discipline:
@@ -30,7 +30,7 @@
 //      remaining handle.
 // =============================================================================
 
-#include "server/wire/worker_pool.hpp"
+#include "server/worker_pool.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -42,34 +42,10 @@
 #include <utility>
 
 #include "common/blocking_wait_scope.hpp"
+#include "server/concurrency_policy.hpp"
 
 namespace rocksql {
 namespace {
-
-uint32_t ResolveCoreThreads(uint32_t requested) noexcept {
-  if (requested > 0) {
-    return requested;
-  }
-  const unsigned hw = std::thread::hardware_concurrency();
-  return std::max<uint32_t>(4u, hw);
-}
-
-uint32_t ResolveMaxThreads(uint32_t requested, uint32_t core_threads) noexcept {
-  if (requested > 0) {
-    return std::max(requested, core_threads);
-  }
-  const uint64_t scaled = uint64_t{core_threads} * 8u;
-  return static_cast<uint32_t>(
-      std::min<uint64_t>(std::max<uint64_t>(scaled, 64u), UINT32_MAX));
-}
-
-uint32_t ResolveReservedHighThreads(uint32_t requested,
-                                    uint32_t core_threads) noexcept {
-  if (requested > 0) {
-    return requested;
-  }
-  return std::max<uint32_t>(2u, core_threads / 2u);
-}
 
 std::chrono::milliseconds ResolveIdleTimeout(uint64_t timeout_ms) noexcept {
   // Clamp to a 100-year upper bound so `steady_clock::now() + timeout` inside
@@ -85,11 +61,12 @@ size_t ResolveMaxQueuedTasks(size_t requested) noexcept {
 }  // namespace
 
 WorkerPool::WorkerPool(WorkerPoolConfig config)
-    : core_threads_(ResolveCoreThreads(config.core_threads)),
-      max_threads_(ResolveMaxThreads(config.max_threads, core_threads_)),
-      reserved_high_threads_(
-          ResolveReservedHighThreads(config.reserved_high_threads,
-                                     core_threads_)),
+    : core_threads_(
+          ConcurrencyPolicy::ResolveCoreWorkerThreads(config.core_threads)),
+      max_threads_(ConcurrencyPolicy::ResolveMaxWorkerThreads(
+          config.max_threads, core_threads_)),
+      reserved_high_threads_(ConcurrencyPolicy::ResolveReservedHighThreads(
+          config.reserved_high_threads, core_threads_)),
       idle_shrink_timeout_(
           ResolveIdleTimeout(config.idle_shrink_timeout_ms)),
       max_queued_tasks_(ResolveMaxQueuedTasks(config.max_queued_tasks)) {

@@ -46,11 +46,13 @@
 
 #include "common/session_activity.hpp"
 #include "common/scope_exit.hpp"
+#include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
+#include "server/resource_scheduler.hpp"
+#include "server/worker_pool.hpp"
 #include "server/wire/pg_connection.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
-#include "server/wire/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -67,27 +69,6 @@ void BestEffortSetCloexec(int fd) noexcept {
   if (flags >= 0) {
     (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
   }
-}
-
-uint32_t ResolveWorkerThreadCount(uint32_t requested) noexcept {
-  if (requested > 0) {
-    return requested;
-  }
-  const unsigned hw = std::thread::hardware_concurrency();
-  return std::max<uint32_t>(4u, hw);
-}
-
-// Mirrors `WorkerPool`'s `ResolveMaxThreads` formula so `max_worker_threads()`
-// reports the true effective cap immediately upon construction, even before
-// `Start()` instantiates `worker_pool_`.
-uint32_t ResolveMaxWorkerThreadCount(uint32_t requested,
-                                     uint32_t core_threads) noexcept {
-  if (requested > 0) {
-    return std::max(requested, core_threads);
-  }
-  const uint64_t scaled = uint64_t{core_threads} * 8u;
-  return static_cast<uint32_t>(
-      std::min<uint64_t>(std::max<uint64_t>(scaled, 64u), UINT32_MAX));
 }
 
 std::string FormatTcpEndpoint(const asio::ip::tcp::endpoint& ep) {
@@ -113,10 +94,16 @@ struct PgServer::Impl {
       : db_(db),
         host_(std::move(host)),
         port_(port),
-        worker_threads_(ResolveWorkerThreadCount(worker_threads)),
-        max_worker_threads_(
-            ResolveMaxWorkerThreadCount(max_worker_threads, worker_threads_)),
-        max_connections_(max_connections) {}
+        requested_worker_threads_(worker_threads),
+        requested_max_worker_threads_(max_worker_threads),
+        max_connections_(max_connections) {
+    const DbConfig base_cfg =
+        (db != nullptr) ? db->config() : DbConfig{};
+    const ConcurrencyPolicy resolved = ConcurrencyPolicy::Resolve(
+        base_cfg, /*hw_threads=*/0, worker_threads, max_worker_threads);
+    worker_threads_ = resolved.core_worker_threads;
+    max_worker_threads_ = resolved.max_worker_threads;
+  }
 
   // Resolves `(host_, port_)` preferring IPv4 candidates (so `"localhost"`
   // binds `127.0.0.1` cleanly for IPv4 `psql -h 127.0.0.1` clients) and opens
@@ -320,6 +307,8 @@ struct PgServer::Impl {
   std::string host_;
   uint16_t port_ = 0;
   uint16_t bound_port_ = 0;
+  uint32_t requested_worker_threads_ = 0;
+  uint32_t requested_max_worker_threads_ = 0;
   uint32_t worker_threads_ = 4;
   uint32_t max_worker_threads_ = 64;
   uint32_t max_connections_ = 1024;
@@ -396,10 +385,13 @@ Status PgServer::Start() {
     return st;
   }
 
-  auto pool = std::make_shared<WorkerPool>(WorkerPoolConfig{
-      .core_threads = impl_->worker_threads_,
-      .max_threads = impl_->max_worker_threads_,
-  });
+  // Lazily construct `WorkerPool` through `Database::resource_scheduler()` so
+  // embedded `Database::Open()` spawns zero wire worker threads and pre-Start
+  // `GetWorkerPoolStats()` reports all zeros.
+  std::shared_ptr<WorkerPool> pool =
+      impl_->db_->resource_scheduler()->CreateWorkerPool(
+          impl_->requested_worker_threads_,
+          impl_->requested_max_worker_threads_);
   {
     std::lock_guard<std::mutex> pool_lock(impl_->pool_mu_);
     impl_->worker_pool_ = std::move(pool);

@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/wire/worker_pool.hpp — Blocking-Aware Adaptive Worker Pool
+// server/worker_pool.hpp — Blocking-Aware Adaptive Worker Pool
 // =============================================================================
 //
 // Replaces fixed-size thread pools for `PgServer` query offload so synchronous

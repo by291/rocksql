@@ -29,6 +29,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/olap_admission_gate.hpp"
+#include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/tuple_utils.hpp"

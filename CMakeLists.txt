@@ -227,6 +227,7 @@ add_library(rocksql_core STATIC
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
   src/execution/fk_enforcer.cpp
+  src/execution/olap_plan_classifier.cpp
   src/execution/parallel_executor.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp
@@ -274,6 +275,7 @@ add_library(rocksql_core STATIC
   src/server/cli_config.cpp
   src/server/database.cpp
   src/server/mdl_extractor.cpp
+  src/server/resource_scheduler.cpp
   src/server/session.cpp
   src/server/plan_cache_manager.cpp
   src/server/session_streaming.cpp
@@ -281,11 +283,11 @@ add_library(rocksql_core STATIC
   src/server/metadata_lock_planner.cpp
   src/server/session_extended.cpp
   src/server/guc_registry.cpp
+  src/server/worker_pool.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp
   src/server/wire/pg_server.cpp
-  src/server/wire/worker_pool.cpp
 )
 target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_core

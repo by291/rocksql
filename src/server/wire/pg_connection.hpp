@@ -25,7 +25,7 @@
 
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
-#include "server/wire/worker_pool.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 

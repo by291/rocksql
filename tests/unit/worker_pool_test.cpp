@@ -24,12 +24,18 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 
 #include "common/blocking_wait_scope.hpp"
-#include "server/wire/worker_pool.hpp"
+#include "common/config.hpp"
+#include "execution/olap_admission_gate.hpp"
+#include "execution/parallel_executor.hpp"
+#include "server/concurrency_policy.hpp"
+#include "server/resource_scheduler.hpp"
+#include "server/worker_pool.hpp"
 
 namespace rocksql {
 namespace {
@@ -562,6 +568,131 @@ TEST(WorkerPoolTest, ReapsRetiredThreadsOnWorkersWithoutBlockingSubmit) {
 
   pool.Stop();
   EXPECT_EQ(pool.GetStats().current_threads, 0u);
+}
+
+TEST(WorkerPoolTest, ConcurrencyPolicyResolveDefaultsOverridesOverflowAndOlap) {
+  DbConfig cfg;
+  cfg.worker_threads = 0;
+  cfg.max_worker_threads = 0;
+  cfg.parallel_query_threads = 0;
+  cfg.max_concurrent_olap_queries = 0;
+  cfg.gc_interval_ms = 15000;
+  cfg.auto_analyze_interval_ms = 5000;
+
+  // Low hardware concurrency floors core workers at 4 and max workers at 64.
+  const ConcurrencyPolicy low_hw =
+      ConcurrencyPolicy::Resolve(cfg, /*hw_threads=*/2);
+  EXPECT_EQ(low_hw.core_worker_threads, 4u);
+  EXPECT_EQ(low_hw.max_worker_threads, 64u);
+  EXPECT_EQ(low_hw.reserved_high_threads, 2u);
+  EXPECT_EQ(low_hw.parallel_query_threads, 2u);
+  EXPECT_EQ(low_hw.max_concurrent_olap, 2u);
+  EXPECT_EQ(low_hw.max_olap_waiters, 16u);
+  EXPECT_EQ(low_hw.gc_interval_ms, 15000u);
+  EXPECT_EQ(low_hw.auto_analyze_interval_ms, 5000u);
+
+  // High hardware concurrency scales core workers and caps parallel_query at 8.
+  const ConcurrencyPolicy high_hw =
+      ConcurrencyPolicy::Resolve(cfg, /*hw_threads=*/16);
+  EXPECT_EQ(high_hw.core_worker_threads, 16u);
+  EXPECT_EQ(high_hw.max_worker_threads, 128u);
+  EXPECT_EQ(high_hw.reserved_high_threads, 8u);
+  EXPECT_EQ(high_hw.parallel_query_threads, 8u);
+  EXPECT_EQ(high_hw.max_concurrent_olap, 8u);
+  EXPECT_EQ(high_hw.max_olap_waiters, 32u);
+
+  // Explicit overrides take precedence over DbConfig, and max < core clamps up.
+  cfg.worker_threads = 10;
+  cfg.max_worker_threads = 50;
+  cfg.max_concurrent_olap_queries = 5;
+  cfg.parallel_query_threads = 99;
+  const ConcurrencyPolicy overridden = ConcurrencyPolicy::Resolve(
+      cfg, /*hw_threads=*/8, /*worker_threads_override=*/6,
+      /*max_worker_threads_override=*/3);
+  EXPECT_EQ(overridden.core_worker_threads, 6u);
+  EXPECT_EQ(overridden.max_worker_threads, 6u);
+  EXPECT_EQ(overridden.reserved_high_threads, 3u);
+  EXPECT_EQ(overridden.parallel_query_threads, 64u);
+  EXPECT_EQ(overridden.max_concurrent_olap, 5u);
+  EXPECT_EQ(overridden.max_olap_waiters, 4u);
+
+  // Overflow guard: `core_worker_threads * 8` saturates at UINT32_MAX without
+  // 32-bit wraparound (regression for former database.cpp multiplication).
+  DbConfig overflow_cfg;
+  overflow_cfg.worker_threads = 600'000'000u;
+  overflow_cfg.max_worker_threads = 0;
+  const ConcurrencyPolicy overflow =
+      ConcurrencyPolicy::Resolve(overflow_cfg, /*hw_threads=*/8);
+  EXPECT_EQ(overflow.core_worker_threads, 600'000'000u);
+  EXPECT_EQ(overflow.max_worker_threads, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(overflow.max_olap_waiters,
+            std::numeric_limits<uint32_t>::max() / 4u);
+}
+
+TEST(WorkerPoolTest, ResourceSchedulerLifecycleMaintenanceAndLazyWorkerPool) {
+  DbConfig cfg;
+  cfg.worker_threads = 2;
+  cfg.max_worker_threads = 8;
+  cfg.parallel_query_threads = 2;
+  cfg.max_concurrent_olap_queries = 1;
+  cfg.gc_interval_ms = 20;
+  cfg.auto_analyze_interval_ms = 20;
+
+  const ConcurrencyPolicy policy = ConcurrencyPolicy::Resolve(cfg, 4);
+  ResourceScheduler scheduler(cfg, policy);
+
+  ASSERT_NE(scheduler.parallel_executor(), nullptr);
+  ASSERT_NE(scheduler.olap_gate(), nullptr);
+  EXPECT_EQ(scheduler.parallel_executor()->thread_count(), 2u);
+  EXPECT_EQ(scheduler.olap_gate()->max_concurrent(), 1u);
+
+  // Before StartMaintenance(), no background maintenance threads are running.
+  const ResourceSchedulerSnapshot before_snap = scheduler.GetSnapshot();
+  EXPECT_FALSE(before_snap.gc_thread_running);
+  EXPECT_FALSE(before_snap.auto_analyze_thread_running);
+  EXPECT_EQ(before_snap.parallel_executor_threads, 2u);
+
+  std::atomic<int> gc_ticks{0};
+  std::atomic<int> analyze_ticks{0};
+  scheduler.StartMaintenance(
+      [&]() { gc_ticks.fetch_add(1, std::memory_order_release); },
+      [&]() { analyze_ticks.fetch_add(1, std::memory_order_release); });
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    return gc_ticks.load(std::memory_order_acquire) >= 1 &&
+           analyze_ticks.load(std::memory_order_acquire) >= 1;
+  }));
+
+  const ResourceSchedulerSnapshot running_snap = scheduler.GetSnapshot();
+  EXPECT_TRUE(running_snap.gc_thread_running);
+  EXPECT_TRUE(running_snap.auto_analyze_thread_running);
+
+  // Manual triggers run serialized against periodic ticks.
+  const int gc_before = gc_ticks.load(std::memory_order_acquire);
+  const int analyze_before = analyze_ticks.load(std::memory_order_acquire);
+  scheduler.RunGcNow();
+  scheduler.RunAutoAnalyzeNow();
+  EXPECT_GT(gc_ticks.load(std::memory_order_acquire), gc_before);
+  EXPECT_GT(analyze_ticks.load(std::memory_order_acquire), analyze_before);
+
+  // Lazy WorkerPool creation honors overrides via ConcurrencyPolicy.
+  auto pool = scheduler.CreateWorkerPool(/*override_core=*/2,
+                                         /*override_max=*/6);
+  ASSERT_NE(pool, nullptr);
+  EXPECT_EQ(pool->core_threads(), 2u);
+  EXPECT_EQ(pool->max_threads(), 6u);
+  pool->Stop();
+
+  // Stop() sets cooperative flags, joins threads, and is idempotent.
+  scheduler.Stop();
+  scheduler.Stop();
+  EXPECT_TRUE(scheduler.gc_cancel_flag()->load(std::memory_order_acquire));
+  EXPECT_TRUE(
+      scheduler.auto_analyze_stop_flag()->load(std::memory_order_acquire));
+
+  const ResourceSchedulerSnapshot stopped_snap = scheduler.GetSnapshot();
+  EXPECT_FALSE(stopped_snap.gc_thread_running);
+  EXPECT_FALSE(stopped_snap.auto_analyze_thread_running);
 }
 
 }  // namespace rocksql
