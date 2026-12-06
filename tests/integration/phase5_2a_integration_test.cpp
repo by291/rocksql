@@ -382,7 +382,7 @@ TEST(Phase52aIntegrationTest,
             .ok());
 
     auto run_like_param = [&](const std::string& pat) -> int64_t {
-      EXPECT_TRUE(sess.Bind("port_like", "p_like", {0}, {pat}, {0}).ok());
+      EXPECT_TRUE(sess.BindText("port_like", "p_like", {pat}).ok());
       auto res = sess.ExecutePortal("port_like", 0);
       EXPECT_TRUE(res.ok()) << res.status().message();
       EXPECT_TRUE(sess.ClosePortal("port_like").ok());
@@ -404,7 +404,7 @@ TEST(Phase52aIntegrationTest,
             .ok());
 
     auto run_rx_param = [&](const std::string& pat) -> int64_t {
-      EXPECT_TRUE(sess.Bind("port_rx", "p_rx", {0}, {pat}, {0}).ok());
+      EXPECT_TRUE(sess.BindText("port_rx", "p_rx", {pat}).ok());
       auto res = sess.ExecutePortal("port_rx", 0);
       EXPECT_TRUE(res.ok()) << res.status().message();
       EXPECT_TRUE(sess.ClosePortal("port_rx").ok());
@@ -449,7 +449,7 @@ TEST(Phase52aIntegrationTest,
         "FROM docs WHERE body LIKE 'ERROR_%' AND body ~ '[02468]$' "
         "ORDER BY id";
     ASSERT_TRUE(sess.Parse("p_stream", stream_sql, {}).ok());
-    ASSERT_TRUE(sess.Bind("port_stream", "p_stream", {}, {}, {}).ok());
+    ASSERT_TRUE(sess.BindText("port_stream", "p_stream", {}).ok());
 
     auto p1 = sess.ExecutePortal("port_stream", /*max_rows=*/25);
     ASSERT_TRUE(p1.ok()) << p1.status().message();

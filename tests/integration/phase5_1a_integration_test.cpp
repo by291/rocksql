@@ -227,7 +227,7 @@ TEST(Phase51aIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill
   //     across `LEFT JOIN` and `FULL JOIN`, plus early portal close mid-stream!
   ExecOk(sess, "SET max_parallel_workers_per_gather = 1");
   ASSERT_TRUE(sess.Parse("s_full", full_sql, {}).ok());
-  ASSERT_TRUE(sess.Bind("p_full", "s_full", {}, {}, {}).ok());
+  ASSERT_TRUE(sess.BindText("p_full", "s_full", {}).ok());
 
   std::vector<std::vector<Value>> streamed_full;
   while (true) {
@@ -246,7 +246,7 @@ TEST(Phase51aIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill
 
   // Early portal close after 10 rows of `LEFT JOIN` leaves zero leaked bytes.
   ASSERT_TRUE(sess.Parse("s_left", left_sql, {}).ok());
-  ASSERT_TRUE(sess.Bind("p_left_early", "s_left", {}, {}, {}).ok());
+  ASSERT_TRUE(sess.BindText("p_left_early", "s_left", {}).ok());
   auto first_ten = sess.ExecutePortal("p_left_early", /*max_rows=*/10);
   ASSERT_TRUE(first_ten.ok()) << first_ten.status().message();
   EXPECT_TRUE(first_ten.value().suspended);

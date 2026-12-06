@@ -701,7 +701,7 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
   //    deadlocking even with `max_concurrent_olap_queries == 1`.
   {
     ASSERT_TRUE(s1->Parse("p_olap", "SELECT id, grp, v FROM big_t", {}).ok());
-    ASSERT_TRUE(s1->Bind("portal_olap", "p_olap", {}, {}, {}).ok());
+    ASSERT_TRUE(s1->BindText("portal_olap", "p_olap", {}).ok());
 
     uint64_t fetched = 0;
     wire_detail::PgWireBatchSink sink1;

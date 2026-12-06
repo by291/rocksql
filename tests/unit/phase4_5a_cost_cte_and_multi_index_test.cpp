@@ -461,14 +461,13 @@ TEST(Phase45aCostCteAndMultiIndexTest,
     // Run 6 times to trigger Generic Plan caching (`BitmapAnd` with `$1, $2`),
     // then pass `NULL` for `$2` to verify runtime 0-range short-circuit!
     for (int i = 0; i < 6; ++i) {
-      ASSERT_TRUE(sess.Bind("", "p_and", {}, {std::string("3"), std::string("7")},
-                            {})
+      ASSERT_TRUE(sess.BindText("", "p_and", {std::string("3"), std::string("7")})
                       .ok());
       auto ok_res = sess.ExecutePortal("", /*max_rows=*/0);
       ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
       EXPECT_EQ(ok_res.value().rows.size(), 10u);
     }
-    ASSERT_TRUE(sess.Bind("", "p_and", {}, {std::string("3"), std::nullopt}, {})
+    ASSERT_TRUE(sess.BindText("", "p_and", {std::string("3"), std::nullopt})
                     .ok());
     auto null_res = sess.ExecutePortal("", /*max_rows=*/0);
     ASSERT_TRUE(null_res.ok()) << null_res.status().message();

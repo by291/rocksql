@@ -459,7 +459,7 @@ TEST(Phase53bIntegrationTest, SpillParallelParityAndStreamingPortalZeroLeak) {
   ExecOk(sess, "SET work_mem = '64KB'");
   ExecOk(sess, "SET max_parallel_workers_per_gather = 0");
   ASSERT_TRUE(sess.Parse("p53b_stmt", batch_agg_sql, {}).ok());
-  ASSERT_TRUE(sess.Bind("p53b_portal", "p53b_stmt", {}, {}, {}).ok());
+  ASSERT_TRUE(sess.BindText("p53b_portal", "p53b_stmt", {}).ok());
   auto page1 = sess.ExecutePortal("p53b_portal", /*max_rows=*/25);
   ASSERT_TRUE(page1.ok()) << page1.status().message();
   EXPECT_EQ(page1.value().rows.size(), 25u);

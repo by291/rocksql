@@ -15,7 +15,78 @@
 #include <string_view>
 #include <system_error>
 
+#include "common/binary_codec.hpp"
+#include "common/value.hpp"
+
 namespace rocksql::wire_detail {
+namespace {
+
+bool SupportsBinaryParamType(TypeId id) noexcept {
+  return id == TypeId::BYTEA || id == TypeId::UUID || id == TypeId::JSONB ||
+         id == TypeId::TIMESTAMPTZ || id == TypeId::INTERVAL;
+}
+
+uint32_t ReadBeU32(const char* p) noexcept {
+  return binary_codec::DecodeU32Be(p);
+}
+
+uint64_t ReadBeU64(const char* p) noexcept {
+  return binary_codec::DecodeU64Be(p);
+}
+
+Status ValidateWireFormatCodes(
+    const std::vector<int16_t>& formats, size_t expected_count,
+    std::string_view kind_name,
+    std::span<const LogicalType> param_types = {}) {
+  // PG v3 format code rules:
+  //   - 0 entries: default text (0) for all items
+  //   - 1 entry:   broadcast format code to all items
+  //   - N entries: 1:1 per item
+  if (formats.size() > 1 && formats.size() != expected_count) {
+    return Status::Errorf(
+        SqlState::PROTOCOL_VIOLATION,
+        "bind message has {} {} format codes but expected {}", formats.size(),
+        kind_name, expected_count);
+  }
+
+  for (size_t i = 0; i < formats.size(); ++i) {
+    const int16_t fmt = formats[i];
+    if (fmt == 1) {
+      // Allow PostgreSQL binary wire parameter format (`1`) for `BYTEA`,
+      // `UUID`, `JSONB`, `TIMESTAMPTZ`, and `INTERVAL` parameters (sent by
+      // default by drivers such as `psycopg`). Reject binary format for all
+      // other types and for result columns.
+      bool allowed_binary = false;
+      if (!param_types.empty() && expected_count > 0) {
+        if (formats.size() == 1) {
+          allowed_binary = true;
+          for (const LogicalType& pt : param_types) {
+            if (!SupportsBinaryParamType(pt.id)) {
+              allowed_binary = false;
+              break;
+            }
+          }
+        } else {
+          allowed_binary = SupportsBinaryParamType(param_types[i].id);
+        }
+      }
+      if (!allowed_binary) {
+        return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                              "binary {} format is not supported", kind_name);
+      }
+      continue;
+    }
+
+    if (fmt != 0) {
+      return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
+                            "unsupported {} format code: {}", kind_name, fmt);
+    }
+  }
+
+  return Status::Ok();
+}
+
+}  // namespace
 
 Status IoError(std::string_view context, int errnum) {
   return Status::Error(
@@ -183,6 +254,134 @@ void PgWireBatchSink::OnCommandComplete(std::string_view command_tag) {
 std::string PgWireBatchSink::TakeWireBytes() noexcept {
   rows_emitted_ = 0;
   return pkt_.TakeData();
+}
+
+// -----------------------------------------------------------------------------
+// PostgreSQL v3 Bind Parameter & Format-Code Decoder
+// -----------------------------------------------------------------------------
+
+Result<std::vector<Value>> DecodeBindParams(
+    std::span<const LogicalType> param_types, size_t result_column_count,
+    const std::vector<int16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& param_values,
+    const std::vector<int16_t>& result_formats) {
+  if (param_values.size() != param_types.size()) {
+    return Status::Errorf(
+        SqlState::PROTOCOL_VIOLATION,
+        "bind message supplies {} parameters, but prepared statement "
+        "requires {}",
+        param_values.size(), param_types.size());
+  }
+
+  if (Status st = ValidateWireFormatCodes(param_formats, param_values.size(),
+                                          "parameter", param_types);
+      !st.ok()) {
+    return st;
+  }
+
+  if (Status st = ValidateWireFormatCodes(result_formats, result_column_count,
+                                          "result");
+      !st.ok()) {
+    return st;
+  }
+
+  auto param_is_binary = [&](size_t idx) noexcept -> bool {
+    if (param_formats.empty()) {
+      return false;
+    }
+    if (param_formats.size() == 1) {
+      return param_formats[0] == 1;
+    }
+    return param_formats[idx] == 1;
+  };
+
+  std::vector<Value> bound_params;
+  bound_params.reserve(param_values.size());
+
+  for (size_t i = 0; i < param_values.size(); ++i) {
+    if (!param_values[i].has_value()) {
+      bound_params.push_back(Value::Null(param_types[i]));
+      continue;
+    }
+
+    if (param_is_binary(i)) {
+      const std::string& raw = *param_values[i];
+      const TypeId pt_id = param_types[i].id;
+
+      if (pt_id == TypeId::BYTEA) {
+        bound_params.push_back(Value::MakeBytea(raw));
+        continue;
+      }
+
+      if (pt_id == TypeId::UUID) {
+        if (raw.size() != 16) {
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "invalid binary uuid parameter length (expected 16 bytes)");
+        }
+        PgUuid u{};
+        std::memcpy(u.bytes.data(), raw.data(), 16);
+        bound_params.push_back(Value::MakeUuid(u));
+        continue;
+      }
+
+      if (pt_id == TypeId::JSONB) {
+        if (raw.empty() || static_cast<uint8_t>(raw[0]) != 1u) {
+          return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                               "unsupported jsonb binary format version");
+        }
+        auto parsed_jsonb = Value::ParseFromText(
+            param_types[i], std::string_view(raw.data() + 1, raw.size() - 1));
+        if (!parsed_jsonb.ok()) {
+          return parsed_jsonb.status();
+        }
+        bound_params.push_back(std::move(parsed_jsonb).value());
+        continue;
+      }
+
+      if (pt_id == TypeId::TIMESTAMPTZ) {
+        if (raw.size() != 8) {
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "invalid binary timestamptz parameter length (expected 8 bytes)");
+        }
+        const int64_t pg_usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
+        // Enforce PostgreSQL's documented timestamp range (`4713 BC` ..
+        // `294276 AD`) so timezone offset adjustments never overflow `int64_t`.
+        constexpr int64_t kMinPgTimestampUsecs = -210'866'803'200'000'000LL;
+        constexpr int64_t kMaxPgTimestampUsecs = 9'223'371'331'200'000'000LL;
+        if (pg_usecs < kMinPgTimestampUsecs ||
+            pg_usecs > kMaxPgTimestampUsecs) {
+          return Status::Error(SqlState::DATETIME_FIELD_OVERFLOW,
+                               "timestamp out of range");
+        }
+        bound_params.push_back(Value::MakeTimestampTz(pg_usecs));
+        continue;
+      }
+
+      if (pt_id == TypeId::INTERVAL) {
+        if (raw.size() != 16) {
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "invalid binary interval parameter length (expected 16 bytes)");
+        }
+        PgInterval iv;
+        iv.usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
+        iv.days = static_cast<int32_t>(ReadBeU32(raw.data() + 8));
+        iv.months = static_cast<int32_t>(ReadBeU32(raw.data() + 12));
+        bound_params.push_back(Value::MakeInterval(iv));
+        continue;
+      }
+    }
+
+    auto parsed_val = Value::ParseFromText(param_types[i], *param_values[i]);
+    if (!parsed_val.ok()) {
+      return parsed_val.status();
+    }
+    bound_params.push_back(std::move(parsed_val).value());
+  }
+
+  return bound_params;
 }
 
 }  // namespace rocksql::wire_detail

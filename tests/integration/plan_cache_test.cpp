@@ -96,7 +96,7 @@ class PlanCacheTest : public ::testing::Test {
       Session& sess, const std::string& stmt_name,
       const std::vector<std::optional<std::string>>& params = {},
       const std::string& portal_name = "") {
-    Status bind_st = sess.Bind(portal_name, stmt_name, {}, params, {});
+    Status bind_st = sess.BindText(portal_name, stmt_name, params);
     EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
                               << bind_st.message();
     if (!bind_st.ok()) {
@@ -445,7 +445,7 @@ TEST_F(PlanCacheTest, InvalidationOnDdlAnalyzeSearchPathAndOverlayBypass) {
   // --- (f) `DROP TABLE` invalidates and returns `42P01` cleanly ---
   ExecOk(*sess, "SET search_path = public");
   ExecOk(*sess, "DROP TABLE t_other");
-  ASSERT_TRUE(sess->Bind("", "q_other", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "q_other", {"1"}).ok());
   auto drop_exec = sess->ExecutePortal("", 0);
   ASSERT_FALSE(drop_exec.ok());
   EXPECT_EQ(drop_exec.status().sql_state(), SqlState::UNDEFINED_TABLE);
@@ -529,7 +529,7 @@ TEST_F(PlanCacheTest, RepeatableReadSnapshotBypassSerialMdlAndPortalAliasing) {
   ASSERT_TRUE(
       sess_main->Parse("alias_s", "SELECT id FROM rr_t WHERE id = $1", {})
           .ok());
-  ASSERT_TRUE(sess_main->Bind("p_keep", "alias_s", {}, {"7"}, {}).ok());
+  ASSERT_TRUE(sess_main->BindText("p_keep", "alias_s", {"7"}).ok());
 
   // Close and re-define `"alias_s"` with completely different SQL BEFORE
   // executing `"p_keep"`.
@@ -545,7 +545,7 @@ TEST_F(PlanCacheTest, RepeatableReadSnapshotBypassSerialMdlAndPortalAliasing) {
   // executes strictly against the snapshotted AST.
   ASSERT_TRUE(
       sess_main->Parse("", "SELECT id FROM rr_t WHERE id = $1", {}).ok());
-  ASSERT_TRUE(sess_main->Bind("p_unnamed", "", {}, {"11"}, {}).ok());
+  ASSERT_TRUE(sess_main->BindText("p_unnamed", "", {"11"}).ok());
   ASSERT_TRUE(sess_main->Parse("", "SELECT 888", {}).ok());
 
   auto p_un_res = sess_main->ExecutePortal("p_unnamed", 0);

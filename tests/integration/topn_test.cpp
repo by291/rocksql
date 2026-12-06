@@ -274,7 +274,7 @@ TEST_F(TopNTest, DynamicParamsNegative22003AndOverflowSafeBounds) {
                     {0, 0})
             .ok());
     ASSERT_TRUE(
-        sess->Bind("pt_null", "p_dyn", {}, {std::nullopt, std::string("1")}, {})
+        sess->BindText("pt_null", "p_dyn", {std::nullopt, std::string("1")})
             .ok());
     auto res = sess->ExecutePortal("pt_null", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
@@ -292,15 +292,13 @@ TEST_F(TopNTest, DynamicParamsNegative22003AndOverflowSafeBounds) {
                     "LIMIT $1 OFFSET $2",
                     {0, 0})
             .ok());
-    ASSERT_TRUE(sess->Bind("pt_neg_lim", "p_neg", {},
-                           {std::string("-1"), std::string("0")}, {})
+    ASSERT_TRUE(sess->BindText("pt_neg_lim", "p_neg", {std::string("-1"), std::string("0")})
                     .ok());
     auto res_lim = sess->ExecutePortal("pt_neg_lim", 0);
     EXPECT_FALSE(res_lim.ok());
     EXPECT_EQ(res_lim.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-    ASSERT_TRUE(sess->Bind("pt_neg_off", "p_neg", {},
-                           {std::string("5"), std::string("-2")}, {})
+    ASSERT_TRUE(sess->BindText("pt_neg_off", "p_neg", {std::string("5"), std::string("-2")})
                     .ok());
     auto res_off = sess->ExecutePortal("pt_neg_off", 0);
     EXPECT_FALSE(res_off.ok());

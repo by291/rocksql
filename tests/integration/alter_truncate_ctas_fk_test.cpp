@@ -938,7 +938,7 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
   ASSERT_TRUE(
       env.session->Parse("st_alt", "ALTER TABLE w_parent ADD COLUMN tag TEXT", {})
           .ok());
-  ASSERT_TRUE(env.session->Bind("p_alt", "st_alt", {}, {}, {}).ok());
+  ASSERT_TRUE(env.session->BindText("p_alt", "st_alt", {}).ok());
   auto alt_exec = env.session->ExecutePortal("p_alt", 0);
   ASSERT_TRUE(alt_exec.ok()) << alt_exec.status().message();
   EXPECT_EQ(alt_exec.value().command_tag, "ALTER TABLE");
@@ -947,7 +947,7 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
       env.session
           ->Parse("st_ctas", "CREATE TABLE ext_ctas AS SELECT id FROM w_parent", {})
           .ok());
-  ASSERT_TRUE(env.session->Bind("p_ctas", "st_ctas", {}, {}, {}).ok());
+  ASSERT_TRUE(env.session->BindText("p_ctas", "st_ctas", {}).ok());
   auto ctas_exec = env.session->ExecutePortal("p_ctas", 0);
   ASSERT_TRUE(ctas_exec.ok()) << ctas_exec.status().message();
   EXPECT_EQ(ctas_exec.value().command_tag, "SELECT 1");

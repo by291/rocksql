@@ -863,7 +863,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
     // `Parse` and `Bind` do not acquire a snapshot and must not block.
     ASSERT_TRUE(
         s_def->Parse("q_def", "SELECT bal FROM acct WHERE id = $1", {}).ok());
-    ASSERT_TRUE(s_def->Bind("p_def", "q_def", {}, {"1"}, {}).ok());
+    ASSERT_TRUE(s_def->BindText("p_def", "q_def", {"1"}).ok());
 
     std::promise<Result<PortalExecuteResult>> portal_promise;
     auto portal_future = portal_promise.get_future();

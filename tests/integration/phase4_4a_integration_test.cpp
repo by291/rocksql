@@ -172,7 +172,7 @@ TEST(Phase44aIntegrationTest,
     ASSERT_EQ(plan.find("Sort ("), std::string::npos) << plan;
 
     ASSERT_TRUE(sess->Parse("s_stream_agg", agg_sql, {}).ok());
-    ASSERT_TRUE(sess->Bind("p_stream_agg", "s_stream_agg", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p_stream_agg", "s_stream_agg", {}).ok());
 
     std::vector<int32_t> fetched_grps;
     while (true) {
@@ -193,7 +193,7 @@ TEST(Phase44aIntegrationTest,
     }
 
     // Early `ClosePortal()` mid-stream must release all resources cleanly.
-    ASSERT_TRUE(sess->Bind("p_stream_early", "s_stream_agg", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p_stream_early", "s_stream_agg", {}).ok());
     auto first_two = sess->ExecutePortal("p_stream_early", /*max_rows=*/2);
     ASSERT_TRUE(first_two.ok()) << first_two.status().message();
     EXPECT_TRUE(first_two.value().suspended);
@@ -210,7 +210,7 @@ TEST(Phase44aIntegrationTest,
     ASSERT_EQ(plan.find("Sort ("), std::string::npos) << plan;
 
     ASSERT_TRUE(sess->Parse("s_sorted_dist", dist_sql, {}).ok());
-    ASSERT_TRUE(sess->Bind("p_sorted_dist", "s_sorted_dist", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p_sorted_dist", "s_sorted_dist", {}).ok());
 
     std::vector<int32_t> fetched;
     while (true) {
@@ -231,7 +231,7 @@ TEST(Phase44aIntegrationTest,
     }
 
     // Early close after 1 page.
-    ASSERT_TRUE(sess->Bind("p_dist_early", "s_sorted_dist", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p_dist_early", "s_sorted_dist", {}).ok());
     auto page1 = sess->ExecutePortal("p_dist_early", /*max_rows=*/2);
     ASSERT_TRUE(page1.ok());
     EXPECT_TRUE(page1.value().suspended);
@@ -273,7 +273,7 @@ TEST(Phase44aIntegrationTest,
                           {23})
                   .ok());
   ASSERT_TRUE(
-      sess->Bind("p_explain_max", "s_explain_max_dept", {0}, {"7"}, {}).ok());
+      sess->BindText("p_explain_max", "s_explain_max_dept", {"7"}).ok());
   auto explain_generic = sess->ExecutePortal("p_explain_max", 0);
   ASSERT_TRUE(explain_generic.ok()) << explain_generic.status().message();
   std::string generic_plan;
@@ -296,7 +296,7 @@ TEST(Phase44aIntegrationTest,
                   .ok());
   for (int32_t d : {0, 3, 7, 9, 99}) {
     ASSERT_TRUE(
-        sess->Bind("p_max", "s_max_dept", {0}, {std::to_string(d)}, {}).ok());
+        sess->BindText("p_max", "s_max_dept", {std::to_string(d)}).ok());
     auto res = sess->ExecutePortal("p_max", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 1u);
@@ -310,7 +310,7 @@ TEST(Phase44aIntegrationTest,
   }
 
   // NULL parameter -> returns single row `[NULL]`.
-  ASSERT_TRUE(sess->Bind("p_max_null", "s_max_dept", {0}, {std::nullopt}, {})
+  ASSERT_TRUE(sess->BindText("p_max_null", "s_max_dept", {std::nullopt})
                   .ok());
   auto null_res = sess->ExecutePortal("p_max_null", 0);
   ASSERT_TRUE(null_res.ok()) << null_res.status().message();
@@ -326,7 +326,7 @@ TEST(Phase44aIntegrationTest,
                   .ok());
   for (int32_t lo : {0, 5, 8}) {
     ASSERT_TRUE(
-        sess->Bind("p_sa", "s_sa_dept", {0}, {std::to_string(lo)}, {}).ok());
+        sess->BindText("p_sa", "s_sa_dept", {std::to_string(lo)}).ok());
     auto res = sess->ExecutePortal("p_sa", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), static_cast<size_t>(10 - lo));

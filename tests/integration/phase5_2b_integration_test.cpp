@@ -304,7 +304,7 @@ TEST(Phase52bIntegrationTest,
       "ORDER BY id";
 
   ASSERT_TRUE(sess.Parse("p52b_stmt", portal_sql, {}).ok());
-  ASSERT_TRUE(sess.Bind("p52b_portal", "p52b_stmt", {}, {}, {}).ok());
+  ASSERT_TRUE(sess.BindText("p52b_portal", "p52b_stmt", {}).ok());
 
   auto page1 = sess.ExecutePortal("p52b_portal", /*max_rows=*/25);
   ASSERT_TRUE(page1.ok()) << page1.status().message();

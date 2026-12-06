@@ -670,8 +670,7 @@ TEST_F(DecorrelationLateralTest,
                  {})
             .ok());
     ASSERT_TRUE(
-        s->Bind("lat_dyn_p", "lat_dyn", {}, {std::string("1"), std::string("1")},
-                {})
+        s->BindText("lat_dyn_p", "lat_dyn", {std::string("1"), std::string("1")})
             .ok());
     auto res = s->ExecutePortal("lat_dyn_p", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();

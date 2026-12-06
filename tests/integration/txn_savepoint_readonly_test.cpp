@@ -722,17 +722,17 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
 
   // Portal p_before opened BEFORE SAVEPOINT sp1.
-  ASSERT_TRUE(sess->Bind("p_before", "sel", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_before", "sel", {"1"}).ok());
   ASSERT_TRUE(sess->Execute("SAVEPOINT sp1").ok());
 
   // Portal p_after opened AFTER SAVEPOINT sp1.
-  ASSERT_TRUE(sess->Bind("p_after", "sel", {}, {"2"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_after", "sel", {"2"}).ok());
 
   // Insert row 3, then cause FAILED_TXN via duplicate key on row 1.
-  ASSERT_TRUE(sess->Bind("", "ins", {}, {"3", "30"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "ins", {"3", "30"}).ok());
   ASSERT_TRUE(sess->ExecutePortal("", 0).ok());
 
-  ASSERT_TRUE(sess->Bind("", "ins", {}, {"1", "999"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "ins", {"1", "999"}).ok());
   auto dup_res = sess->ExecutePortal("", 0);
   EXPECT_FALSE(dup_res.ok());
   EXPECT_EQ(dup_res.status().sql_state(), SqlState::UNIQUE_VIOLATION);
@@ -741,7 +741,7 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   // Parse/Bind/ExecutePortal for non-recovery stmts rejected with 25P02.
   EXPECT_EQ(sess->Parse("s_fail", "SELECT 1", {}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
-  EXPECT_EQ(sess->Bind("p_fail", "sel", {}, {"1"}, {}).sql_state(),
+  EXPECT_EQ(sess->BindText("p_fail", "sel", {"1"}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
   EXPECT_EQ(sess->ExecutePortal("p_before", 0).status().sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
@@ -749,7 +749,7 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   // Extended Query ROLLBACK TO SAVEPOINT sp1 recovers 'E' -> 'T', keeps
   // p_before intact, and drops p_after (and p_rb itself cleanly without UAF).
   ASSERT_TRUE(sess->Parse("rb_sp", "ROLLBACK TO SAVEPOINT sp1", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_rb", "rb_sp", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_rb", "rb_sp", {}).ok());
   auto rb_exec = sess->ExecutePortal("p_rb", 0);
   ASSERT_TRUE(rb_exec.ok()) << rb_exec.status().message();
   EXPECT_EQ(rb_exec.value().command_tag, "ROLLBACK");
@@ -773,14 +773,14 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
 
   // Recover again via ROLLBACK TO SAVEPOINT sp1, verify row 3 was rolled back,
   // then COMMIT AND CHAIN via Extended Query clears portals and stays 'T'.
-  ASSERT_TRUE(sess->Bind("p_rb", "rb_sp", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_rb", "rb_sp", {}).ok());
   ASSERT_TRUE(sess->ExecutePortal("p_rb", 0).ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
   EXPECT_EQ(QueryIntIds(sess.get(), "SELECT id FROM p ORDER BY id"),
             (std::vector<int32_t>{1, 2}));
 
   ASSERT_TRUE(sess->Parse("cc", "COMMIT AND CHAIN", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_cc", "cc", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_cc", "cc", {}).ok());
   auto cc_exec = sess->ExecutePortal("p_cc", 0);
   ASSERT_TRUE(cc_exec.ok()) << cc_exec.status().message();
   EXPECT_EQ(cc_exec.value().command_tag, "COMMIT");
@@ -793,7 +793,7 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
 
   // Extended Query COMMIT AND CHAIN in FAILED_TXN returns "ROLLBACK" and stays 'T'.
-  ASSERT_TRUE(sess->Bind("p_cc_err", "cc", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_cc_err", "cc", {}).ok());
   auto cc_err_exec = sess->ExecutePortal("p_cc_err", 0);
   ASSERT_TRUE(cc_err_exec.ok()) << cc_err_exec.status().message();
   EXPECT_EQ(cc_err_exec.value().command_tag, "ROLLBACK");
@@ -803,10 +803,10 @@ TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   // sibling savepoint rollback does not drop portals bound before it.
   ASSERT_TRUE(sess->Execute("SAVEPOINT s_outer").ok());
   ASSERT_TRUE(sess->Execute("SAVEPOINT s_inner").ok());
-  ASSERT_TRUE(sess->Bind("p_mid", "sel", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_mid", "sel", {"1"}).ok());
   ASSERT_TRUE(sess->Execute("RELEASE SAVEPOINT s_inner").ok());
   ASSERT_TRUE(sess->Execute("SAVEPOINT s_new").ok());
-  ASSERT_TRUE(sess->Bind("p_new", "sel", {}, {"2"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_new", "sel", {"2"}).ok());
   ASSERT_TRUE(sess->Execute("ROLLBACK TO SAVEPOINT s_new").ok());
   ASSERT_TRUE(sess->DescribePortal("p_mid").ok());
   EXPECT_EQ(sess->DescribePortal("p_new").status().sql_state(),

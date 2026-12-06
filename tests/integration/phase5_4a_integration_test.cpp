@@ -464,7 +464,7 @@ TEST(Phase54aIntegrationTest,
                    "SELECT l.id, r.id FROM hj_l l FULL JOIN hj_r r ON l.k = r.k",
                    {})
             .ok());
-    ASSERT_TRUE(sess.Bind("p54a_hj_portal", "p54a_hj_stmt", {}, {}, {}).ok());
+    ASSERT_TRUE(sess.BindText("p54a_hj_portal", "p54a_hj_stmt", {}).ok());
     auto fetch_res = sess.ExecutePortal("p54a_hj_portal", /*max_rows=*/50);
     ASSERT_TRUE(fetch_res.ok()) << fetch_res.status().message();
     EXPECT_EQ(fetch_res.value().rows.size(), 50u);

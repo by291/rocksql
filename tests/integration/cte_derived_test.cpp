@@ -442,8 +442,7 @@ TEST(CteDerivedTest, JoinsPushdownSafetyOptimizerExplainAndParams) {
                  {})
             .ok());
     ASSERT_TRUE(
-        s->Bind("cte_p", "cte_q", {}, {std::string("100"), std::string("1")},
-                {})
+        s->BindText("cte_p", "cte_q", {std::string("100"), std::string("1")})
             .ok());
     auto exec_res = s->ExecutePortal("cte_p", 0);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();

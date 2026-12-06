@@ -80,9 +80,7 @@ struct P12TestDb {
       return st;
     }
 
-    const std::vector<int16_t> text_formats(text_params.size(), 0);
-    st = session->Bind(/*portal_name=*/"", stmt_name, text_formats, text_params,
-                       /*result_formats=*/{});
+    st = session->BindText(/*portal_name=*/"", stmt_name, text_params);
     if (!st.ok()) {
       return st;
     }

@@ -588,7 +588,7 @@ TEST_F(SortDistinctSpillTest,
                           "SELECT id, body FROM edge_t ORDER BY body DESC", {})
                   .ok());
   ASSERT_TRUE(
-      sess->Bind("spilled_portal", "spilled_sort_stmt", {}, {}, {}).ok());
+      sess->BindText("spilled_portal", "spilled_sort_stmt", {}).ok());
   auto partial = sess->ExecutePortal("spilled_portal", /*max_rows=*/5);
   ASSERT_TRUE(partial.ok()) << partial.status().message();
   EXPECT_TRUE(partial.value().suspended);

@@ -587,7 +587,7 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
     ASSERT_TRUE(sess->Execute("BEGIN").ok());
     ASSERT_TRUE(sess->Parse("s1", "SELECT id, payload FROM t ORDER BY id", {})
                     .ok());
-    ASSERT_TRUE(sess->Bind("p1", "s1", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p1", "s1", {}).ok());
 
     // Fetch first 5 rows -> portal suspends in live streaming state.
     uint64_t fetched = 0;

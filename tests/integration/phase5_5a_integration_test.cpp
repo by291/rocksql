@@ -265,7 +265,7 @@ TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofClean
   ASSERT_TRUE(
       sess->Parse("ps1", "SELECT id, ts, note FROM p_items ORDER BY id", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("portal_tz", "ps1", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("portal_tz", "ps1", {}).ok());
 
   // Fetch initial 10 rows -> live streaming portal suspends.
   uint64_t f1 = 0;

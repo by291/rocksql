@@ -429,7 +429,7 @@ TEST(Phase51bIntegrationTest,
   //     over fused `WHERE` late-materialized `SeqScan`.
   {
     ASSERT_TRUE(sess.Parse("p_wide", filter_sql, {}).ok());
-    ASSERT_TRUE(sess.Bind("port_wide", "p_wide", {}, {}, {}).ok());
+    ASSERT_TRUE(sess.BindText("port_wide", "p_wide", {}).ok());
 
     auto page1 = sess.ExecutePortal("port_wide", /*max_rows=*/15);
     ASSERT_TRUE(page1.ok()) << page1.status().message();

@@ -291,8 +291,7 @@ TEST(SubqueryDecorrelateBasicTest, UncorrelatedInAndCorrelatedExistsSemiAntiPlan
                  {})
             .ok());
     ASSERT_TRUE(
-        s->Bind("dec_param_p", "dec_param_q", {},
-                {std::string("100"), std::string("60")}, {})
+        s->BindText("dec_param_p", "dec_param_q", {std::string("100"), std::string("60")})
             .ok());
     auto param_res = s->ExecutePortal("dec_param_p", 0);
     ASSERT_TRUE(param_res.ok()) << param_res.status().message();

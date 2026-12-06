@@ -383,7 +383,7 @@ TEST(Phase42bIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIsolation) {
 
   ASSERT_TRUE(
       s_pc->Parse("p_chk", "SELECT id FROM t_rew WHERE z <= 0", {}).ok());
-  ASSERT_TRUE(s_pc->Bind("", "p_chk", {}, {}, {}).ok());
+  ASSERT_TRUE(s_pc->BindText("", "p_chk", {}).ok());
   auto exec_res = s_pc->ExecutePortal("", 0);
   ASSERT_FALSE(exec_res.ok());
   EXPECT_EQ(exec_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);

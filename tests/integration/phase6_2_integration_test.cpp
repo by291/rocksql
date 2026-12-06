@@ -104,7 +104,7 @@ TEST(Phase6_2IntegrationTest,
 
   // Run #1 adopts Generic Plan immediately (`0` custom warmups) and reuses the
   // `Parse`-time `CachedParseBind` (`parse_bind_reuses == 1`).
-  ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {"42"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "pk_sel", {"42"}).ok());
   auto r1 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(r1.ok()) << r1.status().message();
   ASSERT_EQ(r1.value().rows.size(), 1u);
@@ -122,7 +122,7 @@ TEST(Phase6_2IntegrationTest,
   // material change threshold).
   for (int i = 1; i <= 80; ++i) {
     ASSERT_TRUE(
-        sess->Bind("", "pk_upd", {}, {std::to_string(i), "5"}, {}).ok());
+        sess->BindText("", "pk_upd", {std::to_string(i), "5"}).ok());
     auto u = sess->ExecutePortal("", 0);
     ASSERT_TRUE(u.ok()) << u.status().message();
     EXPECT_EQ(u.value().command_tag, "UPDATE 1");
@@ -137,7 +137,7 @@ TEST(Phase6_2IntegrationTest,
             ver_after_analyze);
 
   // Subsequent `pk_sel` hits the cached Generic Plan with ZERO invalidations.
-  ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {"42"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "pk_sel", {"42"}).ok());
   auto r2 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(r2.ok()) << r2.status().message();
   EXPECT_EQ(r2.value().rows[0][0].GetInt4(), 1047);
@@ -159,7 +159,7 @@ TEST(Phase6_2IntegrationTest,
   EXPECT_GT(db->catalog()->GetTableStatsVersion(tbl->table_id),
             ver_after_analyze);
 
-  ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {"650"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "pk_sel", {"650"}).ok());
   auto r3 = sess->ExecutePortal("", 0);
   ASSERT_TRUE(r3.ok()) << r3.status().message();
   ASSERT_EQ(r3.value().rows.size(), 1u);

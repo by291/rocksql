@@ -783,7 +783,7 @@ TEST_F(ArrayStructTest, EdgeCasesAndRegressions) {
     const std::string stmt_name = "rf_p";
     ASSERT_TRUE(s->Parse(stmt_name, sql, {0}).ok()) << sql;
     ASSERT_TRUE(
-        s->Bind("rf_portal", stmt_name, {0}, {std::string(param_text)}, {})
+        s->BindText("rf_portal", stmt_name, {std::string(param_text)})
             .ok())
         << sql;
     auto exec_res = s->ExecutePortal("rf_portal", 0);

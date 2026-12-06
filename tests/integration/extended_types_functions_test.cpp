@@ -28,6 +28,7 @@
 #include "common/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -175,7 +176,7 @@ TEST_F(ExtendedTypesFunctionsTest, TimeZoneGucPlanCacheAndTemporalArithmetic) {
                           {})
                   .ok());
   for (int i = 0; i < 6; ++i) {
-    ASSERT_TRUE(sess->Bind("tz_p", "tz_stmt", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("tz_p", "tz_stmt", {}).ok());
     auto exec_res = sess->ExecutePortal("tz_p", 0);
     ASSERT_TRUE(exec_res.ok());
     EXPECT_EQ(
@@ -184,7 +185,7 @@ TEST_F(ExtendedTypesFunctionsTest, TimeZoneGucPlanCacheAndTemporalArithmetic) {
   }
 
   ExecOk(*sess, "SET TIME ZONE 'America/New_York'");
-  ASSERT_TRUE(sess->Bind("tz_p", "tz_stmt", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("tz_p", "tz_stmt", {}).ok());
   auto after_tz = sess->ExecutePortal("tz_p", 0);
   ASSERT_TRUE(after_tz.ok());
   EXPECT_EQ(
@@ -539,14 +540,20 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
             SqlState::INVALID_PARAMETER_VALUE);
 
   // Finding #11 (Low): Out-of-range binary `TIMESTAMPTZ` parameter rejects
-  // cleanly with `22008` in `Session::Bind`.
+  // cleanly with `22008` in `wire_detail::DecodeBindParams` + `BindWithDecoder`.
   ASSERT_TRUE(sess->Parse("bin_tz", "SELECT $1::timestamptz", {1184}).ok());
   std::string max_i64_be(8, '\0');
   max_i64_be[0] = '\x7f';
   for (size_t i = 1; i < 8; ++i) {
     max_i64_be[i] = '\xff';
   }
-  Status bin_st = sess->Bind("bin_tz_p", "bin_tz", {1}, {max_i64_be}, {});
+  Status bin_st = sess->BindWithDecoder(
+      "bin_tz_p", "bin_tz",
+      [&](std::span<const LogicalType> param_types,
+          size_t result_column_count) {
+        return wire_detail::DecodeBindParams(param_types, result_column_count,
+                                             {1}, {max_i64_be}, {});
+      });
   EXPECT_FALSE(bin_st.ok());
   EXPECT_EQ(bin_st.sql_state(), SqlState::DATETIME_FIELD_OVERFLOW);
 

@@ -205,7 +205,7 @@ TEST(Phase45bIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
 
   // Rare tenant: 1 row, miss #1.
   {
-    ASSERT_TRUE(sess.Bind("port_rare", "p_ev", {}, {"TINY_5"}, {}).ok());
+    ASSERT_TRUE(sess.BindText("port_rare", "p_ev", {"TINY_5"}).ok());
     auto res = sess.ExecutePortal("port_rare", 10);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_FALSE(res.value().suspended);
@@ -216,7 +216,7 @@ TEST(Phase45bIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
 
   // Hot tenant streamed in 500-row chunks via `ExecutePortal`: 1900 rows total.
   {
-    ASSERT_TRUE(sess.Bind("port_hot", "p_ev", {}, {"MEGA"}, {}).ok());
+    ASSERT_TRUE(sess.BindText("port_hot", "p_ev", {"MEGA"}).ok());
     size_t total = 0;
     while (true) {
       auto res = sess.ExecutePortal("port_hot", 500);
@@ -232,7 +232,7 @@ TEST(Phase45bIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
 
   // Another rare tenant hits the cached LOW variant directly!
   {
-    ASSERT_TRUE(sess.Bind("port_rare2", "p_ev", {}, {"TINY_17"}, {}).ok());
+    ASSERT_TRUE(sess.BindText("port_rare2", "p_ev", {"TINY_17"}).ok());
     auto res = sess.ExecutePortal("port_rare2", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 1u);
@@ -258,14 +258,14 @@ TEST(Phase45bIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
                  {})
           .ok());
   {
-    ASSERT_TRUE(sess.Bind("", "p_synergy", {}, {"TINY_999"}, {}).ok());
+    ASSERT_TRUE(sess.BindText("", "p_synergy", {"TINY_999"}).ok());
     auto res = sess.ExecutePortal("", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 1u);
     EXPECT_EQ(res.value().rows[0][0].GetInt8(), 0);
   }
   {
-    ASSERT_TRUE(sess.Bind("", "p_synergy", {}, {"TINY_1"}, {}).ok());
+    ASSERT_TRUE(sess.BindText("", "p_synergy", {"TINY_1"}).ok());
     auto res = sess.ExecutePortal("", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().rows.size(), 1u);

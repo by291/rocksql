@@ -205,14 +205,14 @@ TEST(Phase45aIntegrationTest,
           .ok());
   for (int i = 0; i < 6; ++i) {
     ASSERT_TRUE(
-        s1.Bind("", "q_or", {}, {std::string("10"), std::string("20")}, {}).ok());
+        s1.BindText("", "q_or", {std::string("10"), std::string("20")}).ok());
     auto res = s1.ExecutePortal("", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_GT(res.value().rows.size(), 0u);
   }
   ExecOk(s1, "SET enable_multi_index_scan = off");
   ASSERT_TRUE(
-      s1.Bind("", "q_or", {}, {std::string("10"), std::string("20")}, {}).ok());
+      s1.BindText("", "q_or", {std::string("10"), std::string("20")}).ok());
   auto res_off = s1.ExecutePortal("", 0);
   ASSERT_TRUE(res_off.ok()) << res_off.status().message();
   EXPECT_GT(res_off.value().rows.size(), 0u);
@@ -236,7 +236,7 @@ TEST(Phase45aIntegrationTest,
                {})
           .ok());
   ASSERT_TRUE(
-      s2.Bind("", "q_mvcc", {}, {std::string("10"), std::string("20")}, {}).ok());
+      s2.BindText("", "q_mvcc", {std::string("10"), std::string("20")}).ok());
   auto exp_res = s2.ExecutePortal("", 0);
   ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
   std::string s2_plan;

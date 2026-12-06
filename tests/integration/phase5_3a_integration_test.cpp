@@ -448,7 +448,7 @@ TEST(Phase53aIntegrationTest,
       "ORDER BY l.id, r.id NULLS LAST";
 
   ASSERT_TRUE(sess.Parse("p53a_stmt", portal_sql, {}).ok());
-  ASSERT_TRUE(sess.Bind("p53a_portal", "p53a_stmt", {}, {}, {}).ok());
+  ASSERT_TRUE(sess.BindText("p53a_portal", "p53a_stmt", {}).ok());
 
   auto p1 = sess.ExecutePortal("p53a_portal", /*max_rows=*/40);
   ASSERT_TRUE(p1.ok()) << p1.status().message();

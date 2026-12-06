@@ -345,8 +345,7 @@ TEST(Phase44bIntegrationTest, PreparedGenericPlanCacheDphypAndParetoStability) {
   for (int iter = 0; iter < 8; ++iter) {
     const int32_t tag_val = (iter == 7) ? 99 : (iter % 2);
     const std::string portal = "p_" + std::to_string(iter);
-    ASSERT_TRUE(sess->Bind(portal, "p44b_outer", {0},
-                           {std::to_string(tag_val)}, {})
+    ASSERT_TRUE(sess->BindText(portal, "p44b_outer", {std::to_string(tag_val)})
                     .ok());
     auto exec_res = sess->ExecutePortal(portal, 0);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();

@@ -38,6 +38,7 @@
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_server.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
 #include "server/session.hpp"
@@ -464,7 +465,7 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   auto empty_desc = sess->DescribeStatement("");
   ASSERT_TRUE(empty_desc.ok());
   EXPECT_FALSE(empty_desc.value().returns_rows);
-  ASSERT_TRUE(sess->Bind("", "", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "", {}).ok());
   auto empty_exec = sess->ExecutePortal("", 0);
   ASSERT_TRUE(empty_exec.ok());
   EXPECT_TRUE(empty_exec.value().empty_query);
@@ -488,41 +489,66 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   ASSERT_TRUE(sess->Parse("", "SELECT 20 AS b", {}).ok());
   EXPECT_EQ(sess->DescribeStatement("").value().columns[0].name, "b");
 
-  // 2. Bind validation: binary format `1` -> 0A000, invalid fmt -> 08P01,
-  // bad count -> 08P01, bad text -> 22P02 / 22003, missing stmt -> 26000.
-  EXPECT_EQ(sess->Bind("p_bad", "missing", {}, {}, {}).sql_state(),
+  // 2. Bind validation via `wire_detail::DecodeBindParams` + `BindWithDecoder`
+  // and `BindText` / `BindValues`: binary format `1` -> 0A000, invalid fmt ->
+  // 08P01, mismatched `result_formats` arity -> 08P01, bad count -> 08P01, bad
+  // text -> 22P02 / 22003, missing stmt -> 26000.
+  auto wire_bind = [&](const std::string& portal, const std::string& stmt,
+                       const std::vector<int16_t>& param_formats,
+                       const std::vector<std::optional<std::string>>& values,
+                       const std::vector<int16_t>& result_formats) {
+    return sess->BindWithDecoder(
+        portal, stmt,
+        [&](std::span<const LogicalType> param_types,
+            size_t result_column_count) {
+          return wire_detail::DecodeBindParams(param_types, result_column_count,
+                                               param_formats, values,
+                                               result_formats);
+        });
+  };
+
+  EXPECT_EQ(sess->BindText("p_bad", "missing", {}).sql_state(),
             SqlState::INVALID_SQL_STATEMENT_NAME);
   EXPECT_EQ(
-      sess->Bind("p_bad", "ins", {1}, {"1", "a", "1.00", "t"}, {}).sql_state(),
+      wire_bind("p_bad", "ins", {1}, {"1", "a", "1.00", "t"}, {}).sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(sess->Bind("p_bad", "ins", {0}, {"1", "a", "1.00", "t"}, {1})
+  EXPECT_EQ(wire_bind("p_bad", "ins", {0}, {"1", "a", "1.00", "t"}, {1})
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(
-      sess->Bind("p_bad", "ins", {2}, {"1", "a", "1.00", "t"}, {}).sql_state(),
+      wire_bind("p_bad", "ins", {2}, {"1", "a", "1.00", "t"}, {}).sql_state(),
       SqlState::PROTOCOL_VIOLATION);
   EXPECT_EQ(
-      sess->Bind("p_bad", "ins", {}, {"1", "a"}, {}).sql_state(),
+      wire_bind("p_bad", "ins", {}, {"1", "a"}, {}).sql_state(),
       SqlState::PROTOCOL_VIOLATION);
   EXPECT_EQ(
-      sess->Bind("p_bad", "ins", {}, {"nope", "a", "1.00", "t"}, {})
+      wire_bind("p_bad", "ins", {}, {"1", "a", "1.00", "t"}, {0, 0})
           .sql_state(),
+      SqlState::PROTOCOL_VIOLATION);
+  EXPECT_EQ(
+      sess->BindText("p_bad", "ins", {"nope", "a", "1.00", "t"}).sql_state(),
       SqlState::INVALID_TEXT_REPRESENTATION);
   EXPECT_EQ(
-      sess->Bind("p_bad", "ins", {}, {"9999999999999", "a", "1.00", "t"}, {})
+      sess->BindText("p_bad", "ins", {"9999999999999", "a", "1.00", "t"})
           .sql_state(),
       SqlState::NUMERIC_OUT_OF_RANGE);
+  // Direct typed `BindValues` rejects mismatched parameter types cleanly.
+  EXPECT_EQ(sess->BindValues(
+                    "p_bad", "ins",
+                    {Value::MakeText("wrong"), Value::MakeText("a"),
+                     Value::Null(LogicalType::Numeric(10, 2)),
+                     Value::MakeBool(true)})
+                .sql_state(),
+            SqlState::DATATYPE_MISMATCH);
 
   // 3. Insert 5 rows via prepared statement (including NULL parameter).
   for (int i = 1; i <= 5; ++i) {
     std::optional<std::string> name_param =
         (i == 3) ? std::nullopt
                  : std::optional<std::string>("item_" + std::to_string(i));
-    ASSERT_TRUE(sess->Bind("", "ins", {0},
-                           {std::to_string(i), name_param,
+    ASSERT_TRUE(sess->BindText("", "ins", {std::to_string(i), name_param,
                             std::to_string(i * 10) + ".50",
-                            (i % 2 == 0) ? "t" : "f"},
-                           {0})
+                            (i % 2 == 0) ? "t" : "f"})
                     .ok());
     // max_rows = 1 on DML executes once and never re-executes on repeat calls.
     auto r1 = sess->ExecutePortal("", 1);
@@ -549,7 +575,7 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   EXPECT_EQ(sel_desc.value().param_types[0], LogicalType{TypeId::INT4});
   ASSERT_EQ(sel_desc.value().columns.size(), 3u);
 
-  ASSERT_TRUE(sess->Bind("p_sel", "sel", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_sel", "sel", {"1"}).ok());
   // Closing statement after Bind must not break an already-bound portal.
   ASSERT_TRUE(sess->CloseStatement("sel").ok());
   // Closing non-existent statement/portal is a no-op returning Ok().
@@ -606,7 +632,7 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
 
   // 1. Prepare and bind before DROP TABLE -> Execute must fail cleanly with 42P01.
   ASSERT_TRUE(sess->Parse("s_t", "SELECT v FROM t WHERE id = $1", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_t", "s_t", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_t", "s_t", {"1"}).ok());
   ASSERT_TRUE(sess->Execute("DROP TABLE t;").ok());
 
   auto after_drop = sess->ExecutePortal("p_t", 0);
@@ -618,7 +644,7 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   ASSERT_TRUE(sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT);")
                   .ok());
   ASSERT_TRUE(sess->Execute("INSERT INTO t VALUES (1, 100), (2, 200);").ok());
-  ASSERT_TRUE(sess->Bind("p_t2", "s_t", {}, {"2"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_t2", "s_t", {"2"}).ok());
   auto after_recreate = sess->ExecutePortal("p_t2", 0);
   ASSERT_TRUE(after_recreate.ok()) << after_recreate.status().message();
   ASSERT_EQ(after_recreate.value().rows.size(), 1u);
@@ -628,7 +654,7 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   //    COMMIT clears portals while keeping prepared statements alive.
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());
   EXPECT_EQ(sess->TransactionStatusChar(), 'T');
-  ASSERT_TRUE(sess->Bind("p_hold", "s_t", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_hold", "s_t", {"1"}).ok());
   auto p1 = sess->ExecutePortal("p_hold", 1);
   ASSERT_TRUE(p1.ok());
   ASSERT_TRUE(sess->Execute("COMMIT;").ok());
@@ -641,29 +667,29 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   // Also ensure `25P02` rejections in `FAILED_TXN` do NOT clobber a previously
   // active unnamed prepared statement `""` or unnamed portal `""`.
   ASSERT_TRUE(sess->Parse("", "SELECT v + $1 FROM t WHERE id = 1", {}).ok());
-  ASSERT_TRUE(sess->Bind("", "", {}, {"5"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "", {"5"}).ok());
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());
   EXPECT_EQ(sess->Parse("bad", "SELECT * FROM missing_tbl", {}).sql_state(),
             SqlState::UNDEFINED_TABLE);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
   EXPECT_EQ(sess->Parse("s2", "SELECT 1", {}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
-  EXPECT_EQ(sess->Bind("p2", "s_t", {}, {"1"}, {}).sql_state(),
+  EXPECT_EQ(sess->BindText("p2", "s_t", {"1"}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
   EXPECT_EQ(sess->Parse("", "SELECT 1", {}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
-  EXPECT_EQ(sess->Bind("", "s_t", {}, {"1"}, {}).sql_state(),
+  EXPECT_EQ(sess->BindText("", "s_t", {"1"}).sql_state(),
             SqlState::IN_FAILED_SQL_TRANSACTION);
   ASSERT_TRUE(sess->DescribeStatement("").ok());
   ASSERT_TRUE(sess->DescribePortal("").ok());
   // Extended Query ROLLBACK recovers back to IDLE ('I') and preserves `""` stmt.
   ASSERT_TRUE(sess->Parse("rb", "ROLLBACK", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_rb", "rb", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_rb", "rb", {}).ok());
   auto rb_res = sess->ExecutePortal("p_rb", 0);
   ASSERT_TRUE(rb_res.ok());
   EXPECT_EQ(rb_res.value().command_tag, "ROLLBACK");
   EXPECT_EQ(sess->TransactionStatusChar(), 'I');
-  ASSERT_TRUE(sess->Bind("", "", {}, {"5"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "", {"5"}).ok());
   auto unnamed_res = sess->ExecutePortal("", 0);
   ASSERT_TRUE(unnamed_res.ok());
   ASSERT_EQ(unnamed_res.value().rows.size(), 1u);
@@ -671,7 +697,7 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
 
   // Failing Bind (22P02) inside IN_TXN -> FAILED_TXN ('E').
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());
-  EXPECT_EQ(sess->Bind("p_err", "s_t", {}, {"bad_int"}, {}).sql_state(),
+  EXPECT_EQ(sess->BindText("p_err", "s_t", {"bad_int"}).sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
   EXPECT_EQ(sess->TransactionStatusChar(), 'E');
   ASSERT_TRUE(sess->Execute("ROLLBACK;").ok());
@@ -693,9 +719,9 @@ TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   // and rolls back earlier statement writes on ROLLBACK.
   ASSERT_TRUE(sess->Parse("ins_t", "INSERT INTO t VALUES ($1, $2)", {}).ok());
   ASSERT_TRUE(sess->Execute("BEGIN;").ok());
-  ASSERT_TRUE(sess->Bind("", "ins_t", {}, {"3", "300"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "ins_t", {"3", "300"}).ok());
   ASSERT_TRUE(sess->ExecutePortal("", 0).ok());
-  ASSERT_TRUE(sess->Bind("", "ins_t", {}, {"1", "999"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "ins_t", {"1", "999"}).ok());
   auto pk_err = sess->ExecutePortal("", 0);
   EXPECT_FALSE(pk_err.ok());
   EXPECT_EQ(pk_err.status().sql_state(), SqlState::UNIQUE_VIOLATION);

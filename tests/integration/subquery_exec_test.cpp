@@ -513,8 +513,7 @@ TEST(SubqueryExecTest, ClausesDmlPruningPushdownExplainAndParams) {
                  {})
             .ok());
     ASSERT_TRUE(
-        s->Bind("sub_p", "sub_q", {}, {std::string("100"), std::string("gold")},
-                {})
+        s->BindText("sub_p", "sub_q", {std::string("100"), std::string("gold")})
             .ok());
     auto res = s->ExecutePortal("sub_p", 0);
     ASSERT_TRUE(res.ok()) << res.status().message();

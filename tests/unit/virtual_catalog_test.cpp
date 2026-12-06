@@ -357,10 +357,10 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
 
   // Extended Query `SET` / `SHOW` for `lock_timeout`.
   ASSERT_TRUE(s1->Parse("st_set", "SET lock_timeout = '40ms'", {}).ok());
-  ASSERT_TRUE(s1->Bind("p_set", "st_set", {}, {}, {}).ok());
+  ASSERT_TRUE(s1->BindText("p_set", "st_set", {}).ok());
   ASSERT_TRUE(s1->ExecutePortal("p_set", 0).ok());
   ASSERT_TRUE(s1->Parse("st_show", "SHOW lock_timeout", {}).ok());
-  ASSERT_TRUE(s1->Bind("p_show", "st_show", {}, {}, {}).ok());
+  ASSERT_TRUE(s1->BindText("p_show", "st_show", {}).ok());
   auto show_ext = s1->ExecutePortal("p_show", 0);
   ASSERT_TRUE(show_ext.ok());
   ASSERT_EQ(show_ext.value().rows.size(), 1u);

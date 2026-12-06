@@ -212,7 +212,7 @@ TEST(Phase6_1IntegrationTest,
       record_error("Parse stream: " + st.message());
       return;
     }
-    if (Status st = s->Bind("portal_s", "p_stream", {}, {}, {}); !st.ok()) {
+    if (Status st = s->BindText("portal_s", "p_stream", {}); !st.ok()) {
       record_error("Bind stream: " + st.message());
       return;
     }

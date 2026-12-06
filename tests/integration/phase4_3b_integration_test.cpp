@@ -46,7 +46,7 @@ PortalExecuteResult RunPrepared(
     Session& sess, const std::string& stmt_name,
     const std::vector<std::optional<std::string>>& params = {},
     const std::string& portal_name = "") {
-  Status bind_st = sess.Bind(portal_name, stmt_name, {}, params, {});
+  Status bind_st = sess.BindText(portal_name, stmt_name, params);
   EXPECT_TRUE(bind_st.ok()) << "Bind failed for " << stmt_name << ": "
                             << bind_st.message();
   if (!bind_st.ok()) {

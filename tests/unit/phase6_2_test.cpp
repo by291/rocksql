@@ -468,7 +468,7 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
           .ok());
 
   for (int i = 1; i <= 3; ++i) {
-    ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {std::to_string(i)}, {}).ok());
+    ASSERT_TRUE(sess->BindText("", "pk_sel", {std::to_string(i)}).ok());
     auto r = sess->ExecutePortal("", 0);
     ASSERT_TRUE(r.ok()) << r.status().message();
     ASSERT_EQ(r.value().rows.size(), 1u);
@@ -481,8 +481,7 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   EXPECT_TRUE(sel_st->has_cached_generic_plan);
 
   for (int i = 1; i <= 10; ++i) {
-    ASSERT_TRUE(sess->Bind("", "pk_upd", {},
-                           {std::to_string(i), std::to_string(i * 10 + 1)}, {})
+    ASSERT_TRUE(sess->BindText("", "pk_upd", {std::to_string(i), std::to_string(i * 10 + 1)})
                     .ok());
     ASSERT_TRUE(sess->ExecutePortal("", 0).ok());
   }
@@ -499,7 +498,7 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   EXPECT_EQ(aa_summary.value().tables_analyzed, 1u);
   EXPECT_EQ(db->catalog()->GetTableStatsVersion(tid), ver_after_initial);
 
-  ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {"1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("", "pk_sel", {"1"}).ok());
   auto r_post_aa = sess->ExecutePortal("", 0);
   ASSERT_TRUE(r_post_aa.ok()) << r_post_aa.status().message();
   EXPECT_EQ(r_post_aa.value().rows[0][0].GetInt4(), 11);
@@ -797,7 +796,7 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
   {
     ASSERT_TRUE(
         sess->Parse("reuse_pk", "SELECT v FROM wire_t WHERE id = $1", {}).ok());
-    ASSERT_TRUE(sess->Bind("", "reuse_pk", {}, {"2"}, {}).ok());
+    ASSERT_TRUE(sess->BindText("", "reuse_pk", {"2"}).ok());
     auto r = sess->ExecutePortal("", 0);
     ASSERT_TRUE(r.ok()) << r.status().message();
     ASSERT_EQ(r.value().rows.size(), 1u);
@@ -814,7 +813,7 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
         sess->Parse("stale_bind", "SELECT v FROM wire_t WHERE id = $1", {})
             .ok());
     ASSERT_TRUE(sess->Execute("CREATE INDEX idx_wire_v ON wire_t (v)").ok());
-    ASSERT_TRUE(sess->Bind("", "stale_bind", {}, {"3"}, {}).ok());
+    ASSERT_TRUE(sess->BindText("", "stale_bind", {"3"}).ok());
     auto r2 = sess->ExecutePortal("", 0);
     ASSERT_TRUE(r2.ok()) << r2.status().message();
     EXPECT_EQ(r2.value().rows[0][0].GetInt4(), 30);

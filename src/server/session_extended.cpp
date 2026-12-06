@@ -11,10 +11,10 @@
 //     (never `EXCLUSIVE` at prepare time, and never leaking locks across
 //     `Parse` return), binds with parameter type OID hints
 //     (`Binder::BindWithParams`), and records prepared statement metadata.
-//   - `Bind`: validates PG v3 parameter/result format codes (`0` text only;
-//     `1` binary rejects cleanly with `0A000`), parses text parameters via
-//     `Value::ParseFromText`, and snapshots SQL/metadata into a named or
-//     unnamed `Portal`.
+//   - `BindWithDecoder` / `BindValues` / `BindText`: protocol-agnostic portal
+//     binding invoking a caller-supplied decoder (e.g., PG v3
+//     `wire_detail::DecodeBindParams` in `PgConnection`) under the session's
+//     active `ScopedTimeZone`, then snapshotting SQL/metadata into a `Portal`.
 //   - `DescribeStatement` & `DescribePortal`: return parameter OIDs and
 //     `RowDescription` column schemas (`StatementDescription`).
 //   - `ExecutePortal`: lazily re-parses and re-binds on first execution under
@@ -42,13 +42,11 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "common/binary_codec.hpp"
 #include "common/scope_exit.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/tuple_utils.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "server/wire/wire_codec.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "txn/txn.hpp"
@@ -56,70 +54,6 @@
 
 namespace rocksql {
 namespace {
-
-bool SupportsBinaryParamType(TypeId id) noexcept {
-  return id == TypeId::BYTEA || id == TypeId::UUID || id == TypeId::JSONB ||
-         id == TypeId::TIMESTAMPTZ || id == TypeId::INTERVAL;
-}
-
-uint32_t ReadBeU32(const char* p) noexcept {
-  return binary_codec::DecodeU32Be(p);
-}
-
-uint64_t ReadBeU64(const char* p) noexcept {
-  return binary_codec::DecodeU64Be(p);
-}
-
-Status ValidateWireFormatCodes(
-    const std::vector<int16_t>& formats, size_t expected_count,
-    std::string_view kind_name,
-    const std::vector<LogicalType>* param_types = nullptr) {
-  // PG v3 format code rules:
-  //   - 0 entries: default text (0) for all items
-  //   - 1 entry:   broadcast format code to all items
-  //   - N entries: 1:1 per item
-  if (formats.size() > 1 && formats.size() != expected_count) {
-    return Status::Errorf(
-        SqlState::PROTOCOL_VIOLATION,
-        "bind message has {} {} format codes but expected {}", formats.size(),
-        kind_name, expected_count);
-  }
-
-  for (size_t i = 0; i < formats.size(); ++i) {
-    const int16_t fmt = formats[i];
-    if (fmt == 1) {
-      // Allow PostgreSQL binary wire parameter format (`1`) for `BYTEA`,
-      // `UUID`, and `JSONB` parameters (sent by default by drivers such as
-      // `psycopg` for `%s` placeholders). Reject binary format for all other
-      // types and results.
-      bool allowed_binary = false;
-      if (param_types != nullptr && expected_count > 0) {
-        if (formats.size() == 1) {
-          allowed_binary = true;
-          for (const LogicalType& pt : *param_types) {
-            if (!SupportsBinaryParamType(pt.id)) {
-              allowed_binary = false;
-              break;
-            }
-          }
-        } else {
-          allowed_binary = SupportsBinaryParamType((*param_types)[i].id);
-        }
-      }
-      if (!allowed_binary) {
-        return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
-                              "binary {} format is not supported", kind_name);
-      }
-      continue;
-    }
-    if (fmt != 0) {
-      return Status::Errorf(SqlState::PROTOCOL_VIOLATION,
-                            "unsupported {} format code: {}", kind_name, fmt);
-    }
-  }
-
-  return Status::Ok();
-}
 
 LogicalType ResolvePgParamOid(const Catalog* catalog, uint32_t oid) {
   LogicalType t = LogicalType::FromPgOid(oid);
@@ -384,11 +318,9 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   return Status::Ok();
 }
 
-Status Session::Bind(
-    const std::string& portal_name, const std::string& stmt_name,
-    const std::vector<int16_t>& param_formats,
-    const std::vector<std::optional<std::string>>& param_values,
-    const std::vector<int16_t>& result_formats) {
+Status Session::BindWithDecoder(const std::string& portal_name,
+                                const std::string& stmt_name,
+                                const BindParamDecoder& decode_fn) {
   const uint64_t txn_id = active_txn_ ? active_txn_->txn_id() : 0;
 
   auto fail = [&](std::string_view sql_ctx, Status st) {
@@ -398,8 +330,9 @@ Status Session::Bind(
 
   if (db_ == nullptr) {
     return fail(stmt_name,
-                Status::Error(SqlState::INTERNAL_ERROR,
-                              "Session::Bind called on uninitialized Database"));
+                Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Session::BindWithDecoder called on uninitialized Database"));
   }
 
   if (Status alive_st = CheckSessionAliveAndIdleTimeout(); !alive_st.ok()) {
@@ -444,129 +377,27 @@ Status Session::Bind(
     }
   }
 
-  if (param_values.size() != stmt.param_types.size()) {
+  if (!decode_fn) {
+    return fail(stmt.sql,
+                FailInTxn(Status::Error(
+                    SqlState::INTERNAL_ERROR,
+                    "Session::BindWithDecoder called with empty decoder")));
+  }
+
+  auto decoded_res = decode_fn(stmt.param_types, stmt.columns.size());
+  if (!decoded_res.ok()) {
+    return fail(stmt.sql, FailInTxn(decoded_res.status()));
+  }
+
+  std::vector<Value> bound_params = std::move(decoded_res).value();
+  if (bound_params.size() != stmt.param_types.size()) {
     return fail(
         stmt.sql,
         FailInTxn(Status::Errorf(
             SqlState::PROTOCOL_VIOLATION,
-            "bind message supplies {} parameters, but prepared statement \"{}\" "
+            "bind supplies {} parameters, but prepared statement \"{}\" "
             "requires {}",
-            param_values.size(), stmt_name, stmt.param_types.size())));
-  }
-
-  if (Status st = ValidateWireFormatCodes(param_formats, param_values.size(),
-                                          "parameter", &stmt.param_types);
-      !st.ok()) {
-    return fail(stmt.sql, FailInTxn(std::move(st)));
-  }
-
-  if (Status st = ValidateWireFormatCodes(result_formats, stmt.columns.size(),
-                                          "result");
-      !st.ok()) {
-    return fail(stmt.sql, FailInTxn(std::move(st)));
-  }
-
-  auto param_is_binary = [&](size_t idx) noexcept -> bool {
-    if (param_formats.empty()) {
-      return false;
-    }
-    if (param_formats.size() == 1) {
-      return param_formats[0] == 1;
-    }
-    return param_formats[idx] == 1;
-  };
-
-  std::vector<Value> bound_params;
-  bound_params.reserve(param_values.size());
-  for (size_t i = 0; i < param_values.size(); ++i) {
-    if (!param_values[i].has_value()) {
-      bound_params.push_back(Value::Null(stmt.param_types[i]));
-      continue;
-    }
-
-    if (param_is_binary(i)) {
-      const std::string& raw = *param_values[i];
-      const TypeId pt_id = stmt.param_types[i].id;
-      if (pt_id == TypeId::BYTEA) {
-        bound_params.push_back(Value::MakeBytea(raw));
-        continue;
-      }
-      if (pt_id == TypeId::UUID) {
-        if (raw.size() != 16) {
-          return fail(
-              stmt.sql,
-              FailInTxn(Status::Error(
-                  SqlState::INVALID_TEXT_REPRESENTATION,
-                  "invalid binary uuid parameter length (expected 16 bytes)")));
-        }
-        PgUuid u{};
-        std::memcpy(u.bytes.data(), raw.data(), 16);
-        bound_params.push_back(Value::MakeUuid(u));
-        continue;
-      }
-      if (pt_id == TypeId::JSONB) {
-        if (raw.empty() || static_cast<uint8_t>(raw[0]) != 1u) {
-          return fail(stmt.sql,
-                      FailInTxn(Status::Error(
-                          SqlState::INVALID_TEXT_REPRESENTATION,
-                          "unsupported jsonb binary format version")));
-        }
-        auto parsed_jsonb = Value::ParseFromText(
-            stmt.param_types[i], std::string_view(raw.data() + 1, raw.size() - 1));
-        if (!parsed_jsonb.ok()) {
-          return fail(stmt.sql, FailInTxn(parsed_jsonb.status()));
-        }
-        bound_params.push_back(std::move(parsed_jsonb).value());
-        continue;
-      }
-      if (pt_id == TypeId::TIMESTAMPTZ) {
-        if (raw.size() != 8) {
-          return fail(
-              stmt.sql,
-              FailInTxn(Status::Error(
-                  SqlState::INVALID_TEXT_REPRESENTATION,
-                  "invalid binary timestamptz parameter length (expected 8 "
-                  "bytes)")));
-        }
-        const int64_t pg_usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
-        // Enforce PostgreSQL's documented timestamp range (`4713 BC` ..
-        // `294276 AD`) so timezone offset adjustments never overflow `int64_t`.
-        constexpr int64_t kMinPgTimestampUsecs = -210'866'803'200'000'000LL;
-        constexpr int64_t kMaxPgTimestampUsecs = 9'223'371'331'200'000'000LL;
-        if (pg_usecs < kMinPgTimestampUsecs ||
-            pg_usecs > kMaxPgTimestampUsecs) {
-          return fail(
-              stmt.sql,
-              FailInTxn(Status::Error(SqlState::DATETIME_FIELD_OVERFLOW,
-                                      "timestamp out of range")));
-        }
-        bound_params.push_back(Value::MakeTimestampTz(pg_usecs));
-        continue;
-      }
-      if (pt_id == TypeId::INTERVAL) {
-        if (raw.size() != 16) {
-          return fail(
-              stmt.sql,
-              FailInTxn(Status::Error(
-                  SqlState::INVALID_TEXT_REPRESENTATION,
-                  "invalid binary interval parameter length (expected 16 "
-                  "bytes)")));
-        }
-        PgInterval iv;
-        iv.usecs = static_cast<int64_t>(ReadBeU64(raw.data()));
-        iv.days = static_cast<int32_t>(ReadBeU32(raw.data() + 8));
-        iv.months = static_cast<int32_t>(ReadBeU32(raw.data() + 12));
-        bound_params.push_back(Value::MakeInterval(iv));
-        continue;
-      }
-    }
-
-    auto parsed_val =
-        Value::ParseFromText(stmt.param_types[i], *param_values[i]);
-    if (!parsed_val.ok()) {
-      return fail(stmt.sql, FailInTxn(parsed_val.status()));
-    }
-    bound_params.push_back(std::move(parsed_val).value());
+            bound_params.size(), stmt_name, stmt.param_types.size())));
   }
 
   // Snapshot SQL, parsed AST, PlanCacheState, and type metadata onto the
@@ -589,6 +420,72 @@ Status Session::Bind(
 
   portals_.insert_or_assign(portal_name, std::move(portal));
   return Status::Ok();
+}
+
+Status Session::BindValues(const std::string& portal_name,
+                           const std::string& stmt_name,
+                           std::vector<Value> bound_params) {
+  return BindWithDecoder(
+      portal_name, stmt_name,
+      [&bound_params, &stmt_name](
+          std::span<const LogicalType> param_types,
+          size_t /*result_column_count*/) -> Result<std::vector<Value>> {
+        if (bound_params.size() != param_types.size()) {
+          return Status::Errorf(
+              SqlState::PROTOCOL_VIOLATION,
+              "bind supplies {} parameters, but prepared statement \"{}\" "
+              "requires {}",
+              bound_params.size(), stmt_name, param_types.size());
+        }
+
+        for (size_t i = 0; i < bound_params.size(); ++i) {
+          if (bound_params[i].IsNull()) {
+            bound_params[i] = Value::Null(param_types[i]);
+            continue;
+          }
+          if (param_types[i].id != TypeId::SQL_NULL &&
+              bound_params[i].Type().id != param_types[i].id) {
+            return Status::Errorf(
+                SqlState::DATATYPE_MISMATCH,
+                "parameter ${} type mismatch: expected {}, got {}", i + 1,
+                param_types[i].Name(), bound_params[i].Type().Name());
+          }
+        }
+        return std::move(bound_params);
+      });
+}
+
+Status Session::BindText(
+    const std::string& portal_name, const std::string& stmt_name,
+    const std::vector<std::optional<std::string>>& text_params) {
+  return BindWithDecoder(
+      portal_name, stmt_name,
+      [&text_params, &stmt_name](
+          std::span<const LogicalType> param_types,
+          size_t /*result_column_count*/) -> Result<std::vector<Value>> {
+        if (text_params.size() != param_types.size()) {
+          return Status::Errorf(
+              SqlState::PROTOCOL_VIOLATION,
+              "bind supplies {} parameters, but prepared statement \"{}\" "
+              "requires {}",
+              text_params.size(), stmt_name, param_types.size());
+        }
+
+        std::vector<Value> out;
+        out.reserve(text_params.size());
+        for (size_t i = 0; i < text_params.size(); ++i) {
+          if (!text_params[i].has_value()) {
+            out.push_back(Value::Null(param_types[i]));
+            continue;
+          }
+          auto parsed = Value::ParseFromText(param_types[i], *text_params[i]);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          out.push_back(std::move(parsed).value());
+        }
+        return out;
+      });
 }
 
 Result<StatementDescription> Session::DescribeStatement(

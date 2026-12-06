@@ -1534,7 +1534,7 @@ TEST(TransactionalDdlTest,
       ASSERT_TRUE(
           s1->Parse("q_ext_ddl", "SELECT id FROM ext_ddl WHERE k = $1", {})
               .ok());
-      ASSERT_TRUE(s1->Bind("p_ext_ddl", "q_ext_ddl", {}, {"88"}, {}).ok());
+      ASSERT_TRUE(s1->BindText("p_ext_ddl", "q_ext_ddl", {"88"}).ok());
       auto ext_res = s1->ExecutePortal("p_ext_ddl", 0);
       ASSERT_TRUE(ext_res.ok()) << ext_res.status().message();
       ASSERT_EQ(ext_res.value().rows.size(), 1u);

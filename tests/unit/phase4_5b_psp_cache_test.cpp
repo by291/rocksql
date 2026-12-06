@@ -386,7 +386,7 @@ namespace {
 QueryResult RunPreparedTextParams(
     Session& sess, const std::string& stmt_name,
     const std::vector<std::optional<std::string>>& params) {
-  auto bind_st = sess.Bind("", stmt_name, {}, params, {});
+  auto bind_st = sess.BindText("", stmt_name, params);
   EXPECT_TRUE(bind_st.ok()) << bind_st.message();
   auto exec_res = sess.ExecutePortal("", 0);
   EXPECT_TRUE(exec_res.ok()) << exec_res.status().message();

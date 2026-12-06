@@ -271,7 +271,7 @@ TEST(AutoAnalyzeIntegrationTest,
     ASSERT_TRUE(
         sess->Parse("q_events", "SELECT id FROM events WHERE kind = $1", {})
             .ok());
-    ASSERT_TRUE(sess->Bind("", "q_events", {}, {"cold_5"}, {}).ok());
+    ASSERT_TRUE(sess->BindText("", "q_events", {"cold_5"}).ok());
     ASSERT_TRUE(sess->ExecutePortal("", /*max_rows=*/0).ok());
     auto stats_before = sess->GetPreparedStatementStats("q_events");
     ASSERT_TRUE(stats_before.has_value());
@@ -304,7 +304,7 @@ TEST(AutoAnalyzeIntegrationTest,
 
     // Re-executing the prepared statement detects the bumped catalog stats
     // version and invalidates/rebuilds the cached generic plan cleanly.
-    ASSERT_TRUE(sess->Bind("", "q_events", {}, {"cold_105"}, {}).ok());
+    ASSERT_TRUE(sess->BindText("", "q_events", {"cold_105"}).ok());
     auto exec_after = sess->ExecutePortal("", /*max_rows=*/0);
     ASSERT_TRUE(exec_after.ok()) << exec_after.status().message();
     ASSERT_EQ(exec_after.value().rows.size(), 1u);

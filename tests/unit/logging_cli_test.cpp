@@ -513,11 +513,11 @@ TEST(LoggingTest, EmitsStructuredDatabaseDdlSlowQueryAndConflictLogs) {
 
   // Exercise Extended Query protocol logging (success + 08P01 bind error).
   ASSERT_TRUE(s1->Parse("st1", "SELECT id, v FROM items WHERE id = $1", {23}).ok());
-  const Status bad_bind = s1->Bind("p_bad", "st1", {}, {}, {});
+  const Status bad_bind = s1->BindText("p_bad", "st1", {});
   EXPECT_FALSE(bad_bind.ok());
   EXPECT_EQ(bad_bind.sql_state(), SqlState::PROTOCOL_VIOLATION);
 
-  ASSERT_TRUE(s1->Bind("p1", "st1", {}, {std::string("1")}, {}).ok());
+  ASSERT_TRUE(s1->BindText("p1", "st1", {std::string("1")}).ok());
   auto portal_res = s1->ExecutePortal("p1", 0);
   ASSERT_TRUE(portal_res.ok()) << portal_res.status().message();
 

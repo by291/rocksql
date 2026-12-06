@@ -419,7 +419,7 @@ TEST_F(AggJoinSpillTest,
                   {})
           .ok());
   ASSERT_TRUE(
-      sess->Bind("spilled_hj_portal", "spilled_hj_stmt", {}, {}, {}).ok());
+      sess->BindText("spilled_hj_portal", "spilled_hj_stmt", {}).ok());
   auto partial = sess->ExecutePortal("spilled_hj_portal", /*max_rows=*/5);
   ASSERT_TRUE(partial.ok()) << partial.status().message();
   EXPECT_TRUE(partial.value().suspended);
@@ -762,8 +762,7 @@ TEST_F(AggJoinSpillTest,
                   "FROM big_l GROUP BY k1, k2",
                   {})
           .ok());
-  ASSERT_TRUE(sess->Bind("spilled_agg_portal", "spilled_agg_portal_stmt", {},
-                         {}, {})
+  ASSERT_TRUE(sess->BindText("spilled_agg_portal", "spilled_agg_portal_stmt", {})
                   .ok());
   auto agg_part = sess->ExecutePortal("spilled_agg_portal", /*max_rows=*/3);
   ASSERT_TRUE(agg_part.ok()) << agg_part.status().message();
@@ -778,8 +777,7 @@ TEST_F(AggJoinSpillTest,
                   "FROM big_l l FULL OUTER JOIN small_r r ON l.k2 = r.k2",
                   {})
           .ok());
-  ASSERT_TRUE(sess->Bind("spilled_full_portal", "spilled_full_portal_stmt", {},
-                         {}, {})
+  ASSERT_TRUE(sess->BindText("spilled_full_portal", "spilled_full_portal_stmt", {})
                   .ok());
   auto full_part = sess->ExecutePortal("spilled_full_portal", /*max_rows=*/5);
   ASSERT_TRUE(full_part.ok()) << full_part.status().message();

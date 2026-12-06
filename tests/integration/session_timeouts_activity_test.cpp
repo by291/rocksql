@@ -282,7 +282,7 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   ASSERT_TRUE(set_desc.ok());
   EXPECT_FALSE(set_desc.value().returns_rows);
   EXPECT_TRUE(set_desc.value().columns.empty());
-  ASSERT_TRUE(sess->Bind("p_set", "st_set", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_set", "st_set", {}).ok());
   auto set_pdesc = sess->DescribePortal("p_set");
   ASSERT_TRUE(set_pdesc.ok());
   EXPECT_FALSE(set_pdesc.value().returns_rows);
@@ -298,7 +298,7 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   EXPECT_EQ(show_desc.value().columns[0].name, "statement_timeout");
   EXPECT_EQ(show_desc.value().columns[0].type, LogicalType{TypeId::TEXT});
 
-  ASSERT_TRUE(sess->Bind("p_show", "st_show", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_show", "st_show", {}).ok());
   auto show_pdesc = sess->DescribePortal("p_show");
   ASSERT_TRUE(show_pdesc.ok());
   EXPECT_TRUE(show_pdesc.value().returns_rows);
@@ -471,7 +471,7 @@ TEST(SessionTimeoutsActivityTest,
   ASSERT_TRUE(s3->Execute("BEGIN").ok());
   ASSERT_TRUE(s3->Parse("q", "SELECT v FROM t WHERE id = 1", {}).ok());
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  ASSERT_TRUE(s3->Bind("p", "q", {}, {}, {}).ok());
+  ASSERT_TRUE(s3->BindText("p", "q", {}).ok());
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   ASSERT_TRUE(s3->DescribePortal("p").ok());
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -480,7 +480,7 @@ TEST(SessionTimeoutsActivityTest,
   EXPECT_EQ(exec_ok.value().rows[0][0].GetInt4(), 10);
 
   std::this_thread::sleep_for(std::chrono::milliseconds(220));
-  Status bind_expired = s3->Bind("p2", "q", {}, {}, {});
+  Status bind_expired = s3->BindText("p2", "q", {});
   EXPECT_FALSE(bind_expired.ok());
   EXPECT_EQ(bind_expired.sql_state(),
             SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT);

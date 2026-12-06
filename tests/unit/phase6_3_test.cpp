@@ -407,7 +407,7 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
       sess->Parse("st_exp",
                   "EXPLAIN SELECT id, pad FROM big_sub ORDER BY pad", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_exp", "st_exp", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_exp", "st_exp", {}).ok());
   auto p1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
   ASSERT_TRUE(p1.ok()) << p1.status().message();
   EXPECT_TRUE(p1.value().suspended);
@@ -425,7 +425,7 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
   ASSERT_TRUE(
       sess->Parse("st_big", "SELECT id, pad FROM big_sub", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_big", "st_big", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_big", "st_big", {}).ok());
   auto p_big1 = sess->ExecutePortal("p_big", /*max_rows=*/1);
   ASSERT_TRUE(p_big1.ok()) << p_big1.status().message();
   EXPECT_TRUE(p_big1.value().suspended);
@@ -823,7 +823,7 @@ TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
                     "SELECT a.id, b.id FROM nlj_a a JOIN nlj_b b ON a.v < b.v",
                     {})
             .ok());
-    ASSERT_TRUE(sess->Bind("p_nlj", "st_nlj", {}, {}, {}).ok());
+    ASSERT_TRUE(sess->BindText("p_nlj", "st_nlj", {}).ok());
     auto nlj_p = sess->ExecutePortal("p_nlj", /*max_rows=*/1);
     ASSERT_TRUE(nlj_p.ok()) << nlj_p.status().message();
     EXPECT_TRUE(nlj_p.value().suspended);

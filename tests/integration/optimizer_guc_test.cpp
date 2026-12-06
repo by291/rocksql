@@ -280,7 +280,7 @@ TEST(OptimizerGucTest, PreparedStatementPlanCacheInvalidatesOnOptimizerGucs) {
       sess->Parse("q_pc", "SELECT id, pad FROM pc WHERE k = $1", {23}).ok());
 
   auto exec_q = [&](const std::string& param_str) -> PortalExecuteResult {
-    EXPECT_TRUE(sess->Bind("p_pc", "q_pc", {0}, {param_str}, {0}).ok());
+    EXPECT_TRUE(sess->BindText("p_pc", "q_pc", {param_str}).ok());
     auto res = sess->ExecutePortal("p_pc", 0);
     EXPECT_TRUE(res.ok()) << res.status().message();
     EXPECT_TRUE(sess->ClosePortal("p_pc").ok());

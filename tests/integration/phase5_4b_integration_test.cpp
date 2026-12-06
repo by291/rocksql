@@ -388,7 +388,7 @@ TEST(Phase54bIntegrationTest,
         s->Parse(stmt_name,
                  "SELECT id, val FROM g_items WHERE grp < 50", {})
             .ok());
-    ASSERT_TRUE(s->Bind(portal_name, stmt_name, {}, {}, {}).ok());
+    ASSERT_TRUE(s->BindText(portal_name, stmt_name, {}).ok());
     auto first = s->ExecutePortal(portal_name, /*max_rows=*/50);
     ASSERT_TRUE(first.ok()) << first.status().message();
     EXPECT_EQ(first.value().rows.size(), 50u);
@@ -452,7 +452,7 @@ TEST(Phase54bIntegrationTest,
     QueryResult expected = ExecQuery(left_sess, left_sql);
 
     ASSERT_TRUE(left_sess.Parse("left_s", left_sql, {}).ok());
-    ASSERT_TRUE(left_sess.Bind("left_p", "left_s", {}, {}, {}).ok());
+    ASSERT_TRUE(left_sess.BindText("left_p", "left_s", {}).ok());
     std::vector<std::vector<Value>> streamed;
     while (true) {
       auto step = left_sess.ExecutePortal("left_p", /*max_rows=*/250);

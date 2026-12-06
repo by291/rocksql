@@ -278,7 +278,7 @@ TEST_F(RecursiveCteTest, LazyStreamingLimitCancellationAndExplainLoops) {
               ") SELECT n FROM inf",
               {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_inf", "s_inf", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_inf", "s_inf", {}).ok());
   auto b1 = sess->ExecutePortal("p_inf", /*max_rows=*/5);
   ASSERT_TRUE(b1.ok()) << b1.status().message();
   EXPECT_TRUE(b1.value().suspended);
@@ -566,7 +566,7 @@ TEST_F(RecursiveCteTest, PostgresValidationRulesNumericParamsAndViews) {
               {})
           .ok());
   ASSERT_TRUE(
-      sess->Bind("p_rp", "s_rec_param", {}, {"2", "step", "5"}, {}).ok());
+      sess->BindText("p_rp", "s_rec_param", {"2", "step", "5"}).ok());
   auto rp_res = sess->ExecutePortal("p_rp", /*max_rows=*/0);
   ASSERT_TRUE(rp_res.ok()) << rp_res.status().message();
   ASSERT_EQ(rp_res.value().rows.size(), 4u);
@@ -640,7 +640,7 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
               "SELECT * FROM c LIMIT $1",
               {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_ea_neg", "s_ea_neg_lim", {}, {"-1"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_ea_neg", "s_ea_neg_lim", {"-1"}).ok());
   auto neg_res = sess->ExecutePortal("p_ea_neg", /*max_rows=*/0);
   ASSERT_FALSE(neg_res.ok());
   EXPECT_EQ(neg_res.status().sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);

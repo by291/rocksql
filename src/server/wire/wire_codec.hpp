@@ -17,12 +17,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/status.hpp"
+#include "common/type.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
@@ -172,5 +175,20 @@ class PgWireBatchSink final : public ResultBatchSink {
   PacketBuffer pkt_;
   size_t rows_emitted_ = 0;
 };
+
+// -----------------------------------------------------------------------------
+// PostgreSQL v3 Bind Parameter & Format-Code Decoder
+// -----------------------------------------------------------------------------
+
+// Validates PostgreSQL v3 `param_formats` and `result_formats` (including exact
+// `result_formats` arity validation against `result_column_count` -> `08P01`)
+// and decodes `param_values` (both text and supported binary wire encodings:
+// `BYTEA`, `UUID`, `JSONB`, `TIMESTAMPTZ`, `INTERVAL`) against `param_types`
+// under the caller's active `ScopedTimeZone`.
+[[nodiscard]] Result<std::vector<Value>> DecodeBindParams(
+    std::span<const LogicalType> param_types, size_t result_column_count,
+    const std::vector<int16_t>& param_formats,
+    const std::vector<std::optional<std::string>>& param_values,
+    const std::vector<int16_t>& result_formats);
 
 }  // namespace rocksql::wire_detail

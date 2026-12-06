@@ -68,9 +68,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -296,15 +298,31 @@ class Session {
       uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
   void AbortActivePortalExecute(const std::string& portal_name) noexcept;
 
-  // Extended Query Protocol Operations:
+  // Extended Query Protocol Operations (protocol-agnostic):
+  using BindParamDecoder = std::function<Result<std::vector<Value>>(
+      std::span<const LogicalType> param_types, size_t result_column_count)>;
+
   [[nodiscard]] Status Parse(const std::string& stmt_name, std::string_view sql,
                              const std::vector<uint32_t>& param_oids);
 
-  [[nodiscard]] Status Bind(
+  // Binds `portal_name` to `stmt_name` by invoking `decode_fn` under this
+  // session's active `ScopedTimeZone`, preserving unnamed-portal cleanup and
+  // `FAILED_TXN` transitions on decode errors. Wire layers pass
+  // `wire_detail::DecodeBindParams` here inside a single `WorkerPool` hop.
+  [[nodiscard]] Status BindWithDecoder(const std::string& portal_name,
+                                       const std::string& stmt_name,
+                                       const BindParamDecoder& decode_fn);
+
+  // Binds `portal_name` to `stmt_name` with pre-typed `Value` parameters.
+  [[nodiscard]] Status BindValues(const std::string& portal_name,
+                                  const std::string& stmt_name,
+                                  std::vector<Value> bound_params);
+
+  // Ergonomic embedded C++ helper decoding SQL text literals via
+  // `Value::ParseFromText` (zero wire format codes).
+  [[nodiscard]] Status BindText(
       const std::string& portal_name, const std::string& stmt_name,
-      const std::vector<int16_t>& param_formats,
-      const std::vector<std::optional<std::string>>& param_values,
-      const std::vector<int16_t>& result_formats);
+      const std::vector<std::optional<std::string>>& text_params = {});
 
   [[nodiscard]] Result<StatementDescription> DescribeStatement(
       const std::string& stmt_name);

@@ -1067,14 +1067,14 @@ TEST(Phase44bDphypAndParetoTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
     ASSERT_TRUE(env.sess_->Parse("c2a_stmt", param_sql, {23}).ok());
 
     // `$1 = 0` MUST evaluate `0 = 1` -> 0 rows!
-    ASSERT_TRUE(env.sess_->Bind("p_false", "c2a_stmt", {0}, {"0"}, {}).ok());
+    ASSERT_TRUE(env.sess_->BindText("p_false", "c2a_stmt", {"0"}).ok());
     auto res_false = env.sess_->ExecutePortal("p_false", 0);
     ASSERT_TRUE(res_false.ok()) << res_false.status().message();
     EXPECT_TRUE(res_false.value().rows.empty());
     ASSERT_TRUE(env.sess_->ClosePortal("p_false").ok());
 
     // `$1 = 1` returns both matching rows.
-    ASSERT_TRUE(env.sess_->Bind("p_true", "c2a_stmt", {0}, {"1"}, {}).ok());
+    ASSERT_TRUE(env.sess_->BindText("p_true", "c2a_stmt", {"1"}).ok());
     auto res_true = env.sess_->ExecutePortal("p_true", 0);
     ASSERT_TRUE(res_true.ok()) << res_true.status().message();
     ASSERT_EQ(res_true.value().rows.size(), 2u);

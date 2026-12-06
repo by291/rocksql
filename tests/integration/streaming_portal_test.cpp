@@ -93,7 +93,7 @@ TEST_F(StreamingPortalTest, LazyMaxRowsBoundariesAndExhaustedReuse) {
               "FROM generate_series(1, 10000) AS g",
               {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_lazy", "s_lazy", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_lazy", "s_lazy", {}).ok());
 
   auto slice = sess->ExecutePortal("p_lazy", /*max_rows=*/5);
   ASSERT_TRUE(slice.ok()) << slice.status().message();
@@ -105,7 +105,7 @@ TEST_F(StreamingPortalTest, LazyMaxRowsBoundariesAndExhaustedReuse) {
   ASSERT_TRUE(sess->ClosePortal("p_lazy").ok());
 
   // Re-bind and pull past row 5000 -> fails cleanly with `22012`.
-  ASSERT_TRUE(sess->Bind("p_fault", "s_lazy", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_fault", "s_lazy", {}).ok());
   auto first_k = sess->ExecutePortal("p_fault", /*max_rows=*/100);
   ASSERT_TRUE(first_k.ok());
   EXPECT_TRUE(first_k.value().suspended);
@@ -120,7 +120,7 @@ TEST_F(StreamingPortalTest, LazyMaxRowsBoundariesAndExhaustedReuse) {
   ASSERT_TRUE(
       sess->Parse("s_exact", "SELECT g FROM generate_series(1, 2048) AS g", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_exact", "s_exact", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_exact", "s_exact", {}).ok());
 
   auto b1 = sess->ExecutePortal("p_exact", /*max_rows=*/1024);
   ASSERT_TRUE(b1.ok()) << b1.status().message();
@@ -161,7 +161,7 @@ TEST_F(StreamingPortalTest,
                   "RETURNING id",
                   {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_ins", "s_ins", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_ins", "s_ins", {}).ok());
 
   size_t total_ret = 0;
   std::string final_tag;
@@ -183,7 +183,7 @@ TEST_F(StreamingPortalTest,
   ExecOk(*sess, "BEGIN");
   ASSERT_TRUE(
       sess->Parse("s_scan", "SELECT id, v FROM items ORDER BY id", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_snap", "s_scan", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_snap", "s_scan", {}).ok());
 
   auto snap1 = sess->ExecutePortal("p_snap", /*max_rows=*/3);
   ASSERT_TRUE(snap1.ok());
@@ -202,7 +202,7 @@ TEST_F(StreamingPortalTest,
   // (c) `SAVEPOINT` + post-savepoint portal + `FAILED_TXN` -> `ROLLBACK TO`:
   //     verifies `active_iterators_ == 0` and clean `FAILED_TXN` unwinding.
   ExecOk(*sess, "SAVEPOINT sp1");
-  ASSERT_TRUE(sess->Bind("p_after_sp", "s_scan", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_after_sp", "s_scan", {}).ok());
   auto after_sp1 = sess->ExecutePortal("p_after_sp", /*max_rows=*/5);
   ASSERT_TRUE(after_sp1.ok());
   EXPECT_TRUE(after_sp1.value().suspended);
@@ -227,7 +227,7 @@ TEST_F(StreamingPortalTest,
 
   // `ROLLBACK` with open suspended portal closes cleanly.
   ExecOk(*sess, "BEGIN");
-  ASSERT_TRUE(sess->Bind("p_rb", "s_scan", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_rb", "s_scan", {}).ok());
   auto rb1 = sess->ExecutePortal("p_rb", /*max_rows=*/10);
   ASSERT_TRUE(rb1.ok());
   EXPECT_TRUE(rb1.value().suspended);
@@ -256,7 +256,7 @@ TEST_F(StreamingPortalTest,
   ExecOk(*sess, "SET search_path = sc_stream");
   ASSERT_TRUE(
       sess->Parse("s_sp", "SELECT id, current_schema() FROM t", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_sp", "s_sp", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_sp", "s_sp", {}).ok());
 
   auto sp_b1 = sess->ExecutePortal("p_sp", /*max_rows=*/10);
   ASSERT_TRUE(sp_b1.ok());
@@ -273,7 +273,7 @@ TEST_F(StreamingPortalTest,
   ASSERT_TRUE(
       sess->Parse("s_lock", "SELECT id, v FROM t ORDER BY id FOR UPDATE", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_lock", "s_lock", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_lock", "s_lock", {}).ok());
   auto lk1 = sess->ExecutePortal("p_lock", /*max_rows=*/2);
   ASSERT_TRUE(lk1.ok());
   EXPECT_TRUE(lk1.value().suspended);
@@ -318,7 +318,7 @@ TEST_F(StreamingPortalTest,
   ASSERT_TRUE(
       sess->Parse("s_big", "SELECT g FROM generate_series(1, 20000) AS g", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_big", "s_big", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_big", "s_big", {}).ok());
 
   uint64_t fetched = 0;
   wire_detail::PgWireBatchSink big_sink;
@@ -352,7 +352,7 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
                       "FROM generate_series(1, 10000) AS g",
                       {})
                   .ok());
-  ASSERT_TRUE(sess->Bind("p_err", "s_err", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_err", "s_err", {}).ok());
 
   auto r1 = sess->ExecutePortal("p_err", /*max_rows=*/0);
   ASSERT_FALSE(r1.ok());
@@ -373,7 +373,7 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
 
   // (b) Suspended IDLE portal that fails during `MaterializeSuspendedIdlePortals`
   //     must NOT leak partial rows (6..4096) on subsequent `ExecutePortal`.
-  ASSERT_TRUE(sess->Bind("p_partial", "s_err", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_partial", "s_err", {}).ok());
   auto first5 = sess->ExecutePortal("p_partial", /*max_rows=*/5);
   ASSERT_TRUE(first5.ok());
   EXPECT_TRUE(first5.value().suspended);
@@ -425,7 +425,7 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
                   "/* long_sql_payload_to_force_heap_std_string_allocation */",
                   {})
           .ok());
-  ASSERT_TRUE(sess_term_ext->Bind("p_term", "s_term", {}, {}, {}).ok());
+  ASSERT_TRUE(sess_term_ext->BindText("p_term", "s_term", {}).ok());
   uint64_t term_fetched = 0;
   wire_detail::PgWireBatchSink term_ext_sink1;
   auto b1 = sess_term_ext->ExecutePortalBatch(
@@ -511,7 +511,7 @@ TEST_F(StreamingPortalTest,
   // 2. Verify `SHOW` portal executes cleanly via `DataChunk`-only materialization
   //    through both `ExecutePortal` and `ExecutePortalBatch`, releasing RAM at EOF.
   ASSERT_TRUE(sess->Parse("s_show", "SHOW work_mem", {}).ok());
-  ASSERT_TRUE(sess->Bind("p_show", "s_show", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_show", "s_show", {}).ok());
   auto show_res = sess->ExecutePortal("p_show", /*max_rows=*/0);
   ASSERT_TRUE(show_res.ok()) << show_res.status().message();
   EXPECT_FALSE(show_res.value().suspended);
@@ -526,7 +526,7 @@ TEST_F(StreamingPortalTest,
   ASSERT_TRUE(
       sess->Parse("s_exp", "EXPLAIN SELECT id, v FROM p_exp ORDER BY id", {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_exp", "s_exp", {}, {}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_exp", "s_exp", {}).ok());
 
   auto exp_page1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
   ASSERT_TRUE(exp_page1.ok()) << exp_page1.status().message();

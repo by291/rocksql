@@ -89,7 +89,7 @@ class P23TestDb {
     if (Status st = sess_->Parse(name, sql, {}); !st.ok()) {
       return st;
     }
-    if (Status st = sess_->Bind("", name, {}, params, {}); !st.ok()) {
+    if (Status st = sess_->BindText("", name, params); !st.ok()) {
       return st;
     }
     return sess_->ExecutePortal("", 0);

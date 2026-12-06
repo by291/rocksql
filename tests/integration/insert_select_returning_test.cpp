@@ -175,8 +175,7 @@ TEST(InsertSelectReturningTest,
 
   ASSERT_TRUE(
       env.session
-          ->Bind("ins_sel_portal", "ins_sel_p", {},
-                 {std::string("777"), std::string("1")}, {})
+          ->BindText("ins_sel_portal", "ins_sel_p", {std::string("777"), std::string("1")})
           .ok());
   auto p_res = env.session->ExecutePortal("ins_sel_portal", 0);
   ASSERT_TRUE(p_res.ok()) << p_res.status().message();
@@ -519,9 +518,7 @@ TEST(InsertSelectReturningTest,
   EXPECT_EQ(ins_desc.columns[1].name, "v1");
 
   ASSERT_TRUE(env.session
-                  ->Bind("p_ins", "s_ins", {},
-                         {std::string("1"), std::string("2"), std::string("3")},
-                         {})
+                  ->BindText("p_ins", "s_ins", {std::string("1"), std::string("2"), std::string("3")})
                   .ok());
 
   auto page1_res = env.session->ExecutePortal("p_ins", /*max_rows=*/2);
@@ -550,7 +547,7 @@ TEST(InsertSelectReturningTest,
   EXPECT_TRUE(upd_desc.value().returns_rows);
   ASSERT_EQ(upd_desc.value().columns.size(), 2u);
   ASSERT_TRUE(
-      env.session->Bind("p_upd", "s_upd", {}, {std::string("5")}, {}).ok());
+      env.session->BindText("p_upd", "s_upd", {std::string("5")}).ok());
   auto upd_exec = env.session->ExecutePortal("p_upd", /*max_rows=*/0);
   ASSERT_TRUE(upd_exec.ok()) << upd_exec.status().message();
   EXPECT_EQ(upd_exec.value().command_tag, "UPDATE 3");
@@ -563,7 +560,7 @@ TEST(InsertSelectReturningTest,
   ASSERT_TRUE(del_desc.ok());
   EXPECT_TRUE(del_desc.value().returns_rows);
   ASSERT_TRUE(
-      env.session->Bind("p_del", "s_del", {}, {std::string("3")}, {}).ok());
+      env.session->BindText("p_del", "s_del", {std::string("3")}).ok());
   auto del_exec = env.session->ExecutePortal("p_del", /*max_rows=*/0);
   ASSERT_TRUE(del_exec.ok()) << del_exec.status().message();
   EXPECT_EQ(del_exec.value().command_tag, "DELETE 1");
@@ -658,8 +655,7 @@ TEST(InsertSelectReturningTest,
 
   ASSERT_TRUE(
       env.session
-          ->Bind("p_val_lim", "s_val_lim", {},
-                 {std::string("1"), std::string("10")}, {})
+          ->BindText("p_val_lim", "s_val_lim", {std::string("1"), std::string("10")})
           .ok());
   auto val_exec = env.session->ExecutePortal("p_val_lim", /*max_rows=*/0);
   ASSERT_TRUE(val_exec.ok()) << val_exec.status().message();
@@ -684,8 +680,7 @@ TEST(InsertSelectReturningTest,
 
   ASSERT_TRUE(
       env.session
-          ->Bind("p_union_p", "s_union_p", {},
-                 {std::string("2"), std::string("3")}, {})
+          ->BindText("p_union_p", "s_union_p", {std::string("2"), std::string("3")})
           .ok());
   auto union_exec = env.session->ExecutePortal("p_union_p", /*max_rows=*/0);
   ASSERT_TRUE(union_exec.ok()) << union_exec.status().message();
@@ -709,10 +704,8 @@ TEST(InsertSelectReturningTest,
   }
 
   ASSERT_TRUE(env.session
-                  ->Bind("p_coal_case", "s_coal_case", {},
-                         {std::nullopt, std::string("4"), std::string("40"),
-                          std::string("41")},
-                         {})
+                  ->BindText("p_coal_case", "s_coal_case", {std::nullopt, std::string("4"), std::string("40"),
+                          std::string("41")})
                   .ok());
   auto cc_exec = env.session->ExecutePortal("p_coal_case", /*max_rows=*/0);
   ASSERT_TRUE(cc_exec.ok()) << cc_exec.status().message();

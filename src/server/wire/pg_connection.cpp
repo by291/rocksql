@@ -785,9 +785,14 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
 
   Status st = co_await RunOnWorkerPool(
       worker_pool_, CurrentTaskPriority(), [&]() {
-        return session_->Bind(msg.portal_name, msg.stmt_name,
-                              msg.param_formats, msg.param_values,
-                              msg.result_formats);
+        return session_->BindWithDecoder(
+            msg.portal_name, msg.stmt_name,
+            [&](std::span<const LogicalType> param_types,
+                size_t result_column_count) {
+              return wire_detail::DecodeBindParams(
+                  param_types, result_column_count, msg.param_formats,
+                  msg.param_values, msg.result_formats);
+            });
       });
   if (co_await TerminateIfFatal(st)) {
     co_return false;

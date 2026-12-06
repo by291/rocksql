@@ -441,7 +441,7 @@ TEST_F(CteDagTest, PreparedPlanCacheAndStreamingPortalsWithCteAnchor) {
   for (int run = 1; run <= 7; ++run) {
     const int cutoff = run * 3;
     ASSERT_TRUE(
-        sess->Bind("p_sel", "s_cte_sel", {}, {std::to_string(cutoff)}, {})
+        sess->BindText("p_sel", "s_cte_sel", {std::to_string(cutoff)})
             .ok());
     // Pull in small streaming batches (`max_rows = 4`) to test portal suspend.
     size_t total = 0;
@@ -468,7 +468,7 @@ TEST_F(CteDagTest, PreparedPlanCacheAndStreamingPortalsWithCteAnchor) {
               ") INSERT INTO log_tbl SELECT id, tag FROM src",
               {})
           .ok());
-  ASSERT_TRUE(sess->Bind("p_ins", "s_cte_ins", {}, {"batch_a"}, {}).ok());
+  ASSERT_TRUE(sess->BindText("p_ins", "s_cte_ins", {"batch_a"}).ok());
   auto ins_exec = sess->ExecutePortal("p_ins", /*max_rows=*/0);
   ASSERT_TRUE(ins_exec.ok()) << ins_exec.status().message();
   EXPECT_FALSE(ins_exec.value().suspended);
