@@ -735,8 +735,15 @@ Status TopNSink::CombineWorkerSinks(
       }
 
       const uint64_t need_bytes = src_entry->tracked_bytes;
+      const uint64_t stage_wm = state_->tracker.StageWorkMemBytes();
       if (state_->slots.size() < state_->heap_capacity) {
-        if (can_spill && state_->tracker.ShouldSpill(need_bytes)) {
+        // `need_bytes` is already reserved in `w->state_->tracker` and is
+        // transferred zero-sum via `TransferBytesTo`, so compare coordinator
+        // heap bytes against `stage_wm` without double-counting in
+        // `WouldExceedLimit` or dividing by `W`.
+        if (can_spill && stage_wm > 0 &&
+            (state_->tracker.used_bytes() > stage_wm ||
+             need_bytes > (stage_wm - state_->tracker.used_bytes()))) {
           if (Status st = ensure_fallback_ready(); !st.ok()) {
             w->state_->Cleanup();
             state_->Cleanup();
@@ -777,7 +784,9 @@ Status TopNSink::CombineWorkerSinks(
       // group), then transfer `need_bytes` zero-spike from worker to coordinator.
       if (need_bytes > old_bytes) {
         const uint64_t delta = need_bytes - old_bytes;
-        if (can_spill && state_->tracker.ShouldSpill(delta)) {
+        if (can_spill && stage_wm > 0 &&
+            (state_->tracker.used_bytes() > stage_wm ||
+             delta > (stage_wm - state_->tracker.used_bytes()))) {
           if (Status st = ensure_fallback_ready(); !st.ok()) {
             w->state_->Cleanup();
             state_->Cleanup();

@@ -325,6 +325,8 @@ class MemoryTracker {
   // Lazily creates (if not already attached) and returns the shared
   // `SpillableStageGroup` for this stage (`nullptr` when `manager_ == nullptr`
   // or `work_mem_bytes_ == 0`). Zero allocation on single-threaded operators.
+  // Precondition: MUST be called strictly on the single coordinator thread
+  // before launching parallel workers (never concurrently across threads).
   [[nodiscard]] std::shared_ptr<SpillableStageGroup>
   EnsureStageGroup() noexcept;
 
@@ -362,6 +364,13 @@ class MemoryTracker {
   // tracker, automatically dividing a parallel stage's fair share across all
   // active members of `stage_group_` so `W` workers never overshoot `W * pool`.
   [[nodiscard]] uint64_t EffectiveWorkMemBytes() const noexcept;
+
+  // Returns the whole-stage arbitrated working-memory budget WITHOUT dividing
+  // by `stage_group_->ActiveMemberCount()`. Used by parallel combine stages
+  // (`SortSink::CombineAndFinalizeParallel`, `HashJoinBuildSink`, `TopNSink`)
+  // comparing the stage-wide aggregate across all workers against one stage
+  // share.
+  [[nodiscard]] uint64_t StageWorkMemBytes() const noexcept;
 
   // Returns `true` iff keeping `additional_bytes` in RAM would exceed either
   // this operator's `EffectiveWorkMemBytes()` budget or the instance-wide

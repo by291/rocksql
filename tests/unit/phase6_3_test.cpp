@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -115,8 +116,12 @@ TEST(Phase6_3Test, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
     EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
 
     // `olap_cap = 4 MiB - 1 MiB = 3 MiB`; divided across 8 active stage
-    // members => `3 MiB / 8 = 384 KiB` per worker (NOT `3 MiB` each!).
+    // members => `3 MiB / 8 = 384 KiB` per worker (NOT `3 MiB` each!), while
+    // `StageWorkMemBytes()` returns the full un-divided `3 MiB` stage budget
+    // for coordinator-side post-parallel finalization (`Sort` / `HashJoin` /
+    // `TopN`).
     EXPECT_EQ(workers[0]->EffectiveWorkMemBytes(), 384 * kKiB);
+    EXPECT_EQ(workers[0]->StageWorkMemBytes(), 3 * kMiB);
 
     // Standalone tracker migrating into the group must never transiently dip
     // `ActiveSpillableTrackers()` or leak slots.
@@ -297,6 +302,40 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
       }
     }
     EXPECT_TRUE(hit_oom);
+
+    // Coalescing `ARRAY` rows into a pre-allocated chunk must check
+    // `TryReserveNonSpillable` BEFORE mutating `chunks_.back()`, preserving
+    // chunk cardinality and `ARRAY` `list_child_size` on `53200`.
+    QueryResultSink arr_sink(&ctx);
+    const std::vector<LogicalType> arr_col = {
+        LogicalType::Array(LogicalType{TypeId::TEXT})};
+    DataChunk big_arr;
+    big_arr.Initialize(arr_col, 16);
+    std::vector<Value> elems;
+    elems.reserve(16);
+    for (int e = 0; e < 16; ++e) {
+      elems.push_back(Value::MakeText(std::string(256, 'A')));
+    }
+    for (size_t r = 0; r < 16; ++r) {
+      big_arr.data(0).SetArray(r, elems);
+    }
+    big_arr.SetCardinality(16);
+
+    // First batch of 512 rows (mostly NULLs) allocates a 1024-slot chunk so
+    // subsequent 16-row batches take the coalescing path.
+    DataChunk seed_arr;
+    seed_arr.Initialize(arr_col, 512);
+    for (size_t r = 0; r < 512; ++r) {
+      seed_arr.data(0).SetNull(r);
+    }
+    seed_arr.SetCardinality(512);
+    ASSERT_TRUE(arr_sink.Consume(seed_arr).ok());
+    const uint64_t tracked_before_arr_oom = mgr.NonSpillableBytes();
+    auto arr_oom = arr_sink.Consume(big_arr);
+    ASSERT_FALSE(arr_oom.ok());
+    EXPECT_EQ(arr_oom.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(arr_sink.total_rows(), 512u);
+    EXPECT_EQ(mgr.NonSpillableBytes(), tracked_before_arr_oom);
   }
 
   // 2. `QueryResultSink` discard mode (`EXPLAIN ANALYZE`) tracks 0 bytes while
@@ -361,16 +400,51 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 
-  // Suspended non-streaming portal (`EXPLAIN`) tracks bytes in `NonSpillableBytes`
-  // until EOF/close, then drops cleanly to 0.
+  // Suspended non-streaming multi-line `EXPLAIN` portal must track resident
+  // bytes in `NonSpillableBytes()` while suspended and drop to 0 upon EOF.
   ASSERT_TRUE(
-      sess->Parse("st_exp", "EXPLAIN SELECT id, pad FROM big_sub", {}).ok());
+      sess->Parse("st_exp",
+                  "EXPLAIN SELECT id, pad FROM big_sub ORDER BY pad", {})
+          .ok());
   ASSERT_TRUE(sess->Bind("p_exp", "st_exp", {}, {}, {}).ok());
   auto p1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
   ASSERT_TRUE(p1.ok()) << p1.status().message();
-  // Drain / close portal and verify zero residual bytes.
+  EXPECT_TRUE(p1.value().suspended);
+  EXPECT_GT(db->memory_manager()->NonSpillableBytes(), 0u);
+  auto p2 = sess->ExecutePortal("p_exp", /*max_rows=*/0);
+  ASSERT_TRUE(p2.ok()) << p2.status().message();
+  EXPECT_FALSE(p2.value().suspended);
+  EXPECT_EQ(db->memory_manager()->NonSpillableBytes(), 0u);
   ASSERT_TRUE(sess->ClosePortal("p_exp").ok());
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+  // `MaterializePortalStream` `53200 OUT_OF_MEMORY` inside an explicit `BEGIN`
+  // transaction must abort the transaction (`25P02` on next command), release
+  // all buffers on `ROLLBACK`, and leave the session healthy.
+  ASSERT_TRUE(sess->Execute("BEGIN").ok());
+  ASSERT_TRUE(
+      sess->Parse("st_big", "SELECT id, pad FROM big_sub", {}).ok());
+  ASSERT_TRUE(sess->Bind("p_big", "st_big", {}, {}, {}).ok());
+  auto p_big1 = sess->ExecutePortal("p_big", /*max_rows=*/1);
+  ASSERT_TRUE(p_big1.ok()) << p_big1.status().message();
+  EXPECT_TRUE(p_big1.value().suspended);
+
+  // Interleaved query triggers `MaterializeSuspendedInTxnPortals()` -> `53200`.
+  auto mat_oom = sess->Execute("SELECT 1");
+  ASSERT_FALSE(mat_oom.ok());
+  EXPECT_EQ(mat_oom.status().sql_state(), SqlState::OUT_OF_MEMORY)
+      << mat_oom.status().message();
+
+  // Transaction must now be in `FAILED_TXN` (`25P02`).
+  auto aborted = sess->Execute("SELECT 1");
+  ASSERT_FALSE(aborted.ok());
+  EXPECT_EQ(aborted.status().sql_state(), SqlState::IN_FAILED_SQL_TRANSACTION);
+
+  ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  auto recovered = sess->Execute("SELECT 42");
+  ASSERT_TRUE(recovered.ok()) << recovered.status().message();
+  EXPECT_EQ(recovered.value().back().rows[0][0].GetInt4(), 42);
 }
 
 TEST(Phase6_3Test, H7DmlTargetPkSetSpillAndExactParity) {
@@ -543,6 +617,44 @@ TEST(Phase6_3Test, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   EXPECT_EQ(counter->Load(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
+  // Cooperative 50%-cap tightening: when global resident write-buffer bytes
+  // exceed 50% of `global_memory_cap_bytes`, a new buffer tightens its
+  // effective spill threshold to `max(256 KiB, spill_bytes / 4)` and spills
+  // well before reaching its configured `spill_bytes`.
+  {
+    auto coop_counter = std::make_shared<TxnWriteMemoryCounter>();
+    coop_counter->global_memory_cap_bytes = 2 * kMiB;
+
+    TxnBufferConfig coop_cfg;
+    coop_cfg.spill_bytes = 2 * kMiB;
+    coop_cfg.max_write_bytes = 16 * kMiB;
+    coop_cfg.spill_dir = spill_dir;
+
+    // Below 50% (< 1 MiB): ~400 KiB stays completely in RAM without spilling.
+    TxnWriteBuffer buf_loose(/*txn_id=*/201, coop_cfg, coop_counter);
+    for (int i = 0; i < 400; ++i) {
+      ASSERT_TRUE(buf_loose
+                      .BufferPut("loose_" + std::to_string(i),
+                                 std::string(1024, 'L'), WriteIntent::INSERT)
+                      .ok());
+    }
+    EXPECT_FALSE(buf_loose.HasSpilledData());
+
+    // Push global counter past 50% (`>= 1 MiB`): tightened threshold drops to
+    // `2 MiB / 4 = 512 KiB`, so ~700 KiB spills despite `spill_bytes = 2 MiB`.
+    coop_counter->Add(1 * kMiB);
+    TxnWriteBuffer buf_tight(/*txn_id=*/202, coop_cfg, coop_counter);
+    for (int i = 0; i < 700; ++i) {
+      ASSERT_TRUE(buf_tight
+                      .BufferPut("tight_" + std::to_string(i),
+                                 std::string(1024, 'T'), WriteIntent::INSERT)
+                      .ok());
+    }
+    EXPECT_TRUE(buf_tight.HasSpilledData());
+    coop_counter->Sub(1 * kMiB);
+  }
+  EXPECT_EQ(dir.CountSpillFiles(), 0u);
+
   // Verify live `Database` integration: open explicit `BEGIN` transaction keeps
   // `CurrentBytes() == 0` while tracking resident bytes in `TxnWriteBytes()`,
   // and returns to `0` on `COMMIT`.
@@ -575,7 +687,8 @@ TEST(Phase6_3Test, H7TxnWriteBufferGlobalAccountingZeroDrift) {
 TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
   TempDirGuard63 dir("h7_5_unified_budget");
 
-  // 1. CLI parsing & lower-bound validation for `--total-memory-budget`.
+  // 1. CLI + environment variable (`ROCKSQL_TOTAL_MEMORY_BUDGET`) parsing and
+  //    lower-bound validation for `--total-memory-budget`.
   {
     DbConfig parsed;
     const char* bad_argv[] = {"rocksql-server", "--total-memory-budget=1048576"};
@@ -589,6 +702,17 @@ TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     EXPECT_EQ(parsed.total_memory_budget_bytes, 100ULL * kMiB);
     EXPECT_FALSE(parsed.block_cache_bytes_explicit);
     EXPECT_FALSE(parsed.rocksdb_write_buffer_bytes_explicit);
+
+    struct EnvGuard {
+      const char* name;
+      ~EnvGuard() noexcept { ::unsetenv(name); }
+    } env_guard{"ROCKSQL_TOTAL_MEMORY_BUDGET"};
+    ASSERT_EQ(::setenv("ROCKSQL_TOTAL_MEMORY_BUDGET", "67108864", 1), 0);
+    DbConfig env_parsed;
+    const char* empty_argv[] = {"rocksql-server"};
+    auto env_res = ParseServerConfig(1, empty_argv, &env_parsed);
+    ASSERT_EQ(env_res.status, CliParseStatus::OK) << env_res.message;
+    EXPECT_EQ(env_parsed.total_memory_budget_bytes, 64ULL * kMiB);
   }
 
   // 2. Proportional derivation (35% block cache / 15% write buffer / 50% query
@@ -636,7 +760,9 @@ TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     EXPECT_EQ(set_sv.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
   }
 
-  // 3. Reject explicit storage budgets whose sum >= `total_memory_budget_bytes`.
+  // 3. Reject explicit budgets whose sum exceeds `total_memory_budget_bytes`:
+  //    both `block_cache + write_buffer >= total` and
+  //    `block_cache + write_buffer + max_query_memory > total`.
   {
     DbConfig bad_cfg;
     bad_cfg.data_dir = dir.Path() + "/db2";
@@ -651,6 +777,69 @@ TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     auto bad_db = Database::Open(bad_cfg);
     ASSERT_FALSE(bad_db.ok());
     EXPECT_EQ(bad_db.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+
+    DbConfig bad_qm_cfg;
+    bad_qm_cfg.data_dir = dir.Path() + "/db3";
+    bad_qm_cfg.sync_wal = false;
+    bad_qm_cfg.gc_interval_ms = 0;
+    bad_qm_cfg.total_memory_budget_bytes = 64ULL * kMiB;
+    bad_qm_cfg.max_query_memory_bytes = 40ULL * kMiB;  // 22 + 10 + 40 = 72 > 64
+
+    auto bad_qm_db = Database::Open(bad_qm_cfg);
+    ASSERT_FALSE(bad_qm_db.ok());
+    EXPECT_EQ(bad_qm_db.status().sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+  }
+
+  // 4. Verify `NestedLoopJoin` (`work_mem=0`) does not inflate
+  //    `ActiveSpillableTrackers()` and `UpdatePlanBuffer` PK-update tracks &
+  //    releases memory cleanly (including after `UNIQUE_VIOLATION` rollback).
+  {
+    DbConfig nlj_cfg;
+    nlj_cfg.data_dir = dir.Path() + "/db4";
+    nlj_cfg.sync_wal = false;
+    nlj_cfg.gc_interval_ms = 0;
+    auto db_res = Database::Open(nlj_cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE nlj_a (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE nlj_b (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(sess->Execute(
+                        "INSERT INTO nlj_a SELECT g, g FROM generate_series(1, 20) g")
+                    .ok());
+    ASSERT_TRUE(sess->Execute(
+                        "INSERT INTO nlj_b SELECT g, g FROM generate_series(1, 20) g")
+                    .ok());
+
+    // Open a suspended non-equi `NestedLoopJoin` portal (`ActiveSpillableTrackers`
+    // must remain 0 because `NestedLoopJoinState` uses `work_mem_bytes = 0`).
+    ASSERT_TRUE(
+        sess->Parse("st_nlj",
+                    "SELECT a.id, b.id FROM nlj_a a JOIN nlj_b b ON a.v < b.v",
+                    {})
+            .ok());
+    ASSERT_TRUE(sess->Bind("p_nlj", "st_nlj", {}, {}, {}).ok());
+    auto nlj_p = sess->ExecutePortal("p_nlj", /*max_rows=*/1);
+    ASSERT_TRUE(nlj_p.ok()) << nlj_p.status().message();
+    EXPECT_TRUE(nlj_p.value().suspended);
+    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+    ASSERT_TRUE(sess->ClosePortal("p_nlj").ok());
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    // PK-modifying `UPDATE` exercises `UpdatePlanBuffer` (both normal path and
+    // intra-statement `UNIQUE_VIOLATION` early-return path) with zero drift.
+    auto upd_ok = sess->Execute("UPDATE nlj_a SET id = id + 100");
+    ASSERT_TRUE(upd_ok.ok()) << upd_ok.status().message();
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+
+    auto upd_dup = sess->Execute("UPDATE nlj_a SET id = 999");
+    ASSERT_FALSE(upd_dup.ok());
+    EXPECT_EQ(upd_dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
   }
 }
 

@@ -549,22 +549,30 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       col_types = src.types();
     }
 
+    // Reserve incoming payload BEFORE mutating `drained_chunks.back()` so a
+    // `53200 out_of_memory` rejection leaves `StringHeap`, `ARRAY`
+    // `list_child_size`, and cardinality untouched, then reconcile exact bytes.
     if (!drained_chunks.empty() &&
         drained_chunks.back().size() + count <=
             drained_chunks.back().capacity()) {
-      const size_t prev_size = drained_chunks.back().size();
+      const uint64_t incoming_est =
+          EstimateChunkSlicePayloadBytes(src, start_row, count);
+      if (incoming_est > 0 &&
+          !local_tracker->TryReserveNonSpillable(incoming_est)) {
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "materialized portal buffer exceeded max_query_memory_bytes");
+      }
+
       AppendChunkRows(&drained_chunks.back(), src, start_row, count);
+
       const uint64_t new_bytes = EstimateChunkMemoryBytes(drained_chunks.back());
-      if (new_bytes > last_chunk_tracked_bytes) {
-        const uint64_t delta = new_bytes - last_chunk_tracked_bytes;
-        if (!local_tracker->TryReserveNonSpillable(delta)) {
-          drained_chunks.back().SetCardinality(prev_size);
-          return Status::Error(
-              SqlState::OUT_OF_MEMORY,
-              "materialized portal buffer exceeded max_query_memory_bytes");
-        }
-      } else if (new_bytes < last_chunk_tracked_bytes) {
-        local_tracker->Release(last_chunk_tracked_bytes - new_bytes);
+      const uint64_t expected_tracked =
+          last_chunk_tracked_bytes + incoming_est;
+      if (new_bytes > expected_tracked) {
+        local_tracker->Reserve(new_bytes - expected_tracked);
+      } else if (new_bytes < expected_tracked) {
+        local_tracker->Release(expected_tracked - new_bytes);
       }
       last_chunk_tracked_bytes = new_bytes;
       return Status::Ok();

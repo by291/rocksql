@@ -951,7 +951,12 @@ Status SortSink::CombineWorkerSinks(
         }
         (void)state_->in_mem_tuples->AppendCompactRow(
             w->state_->in_mem_tuples->RowPtr(r));
-        if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill() &&
+        // Compare coordinator's accumulating buffer against the full stage
+        // budget (not `stage_budget / W`) while remaining workers still sit in
+        // `stage_group_`.
+        const uint64_t stage_wm = state_->tracker.StageWorkMemBytes();
+        if (!state_->spill_dir.empty() && stage_wm > 0 &&
+            state_->tracker.used_bytes() > stage_wm &&
             state_->in_mem_tuples->RowCount() > 0) {
           if (Status st = FlushInMemoryRun(); !st.ok()) {
             w->state_->Cleanup();
@@ -1054,10 +1059,11 @@ Result<bool> SortSink::CombineAndFinalizeParallel(
       effective_workers, exec_ctx_->parallel_executor->max_concurrency());
 
   // Determine whether the combined in-memory sort + radix working set exceeds
-  // `work_mem` (when `spill_dir` is available).
+  // the whole-stage arbitrated budget (not `stage_budget / W`, since
+  // `combined_resident_bytes` already sums all `W` workers).
   const uint64_t radix_overhead =
       total_rows * (2ULL * sizeof(SortKeyEntry) + sizeof(uint64_t));
-  const uint64_t wm = state_->tracker.EffectiveWorkMemBytes();
+  const uint64_t wm = state_->tracker.StageWorkMemBytes();
   const bool must_spill =
       any_spilled ||
       (!state_->spill_dir.empty() && wm > 0 &&

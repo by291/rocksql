@@ -807,9 +807,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
             db_->memory_manager(), /*work_mem_bytes=*/0,
             MemoryClass::OLTP_SHIELDED);
         if (!mat_tracker->TryReserveNonSpillable(mat_bytes)) {
-          Status err = Status::Error(
+          Status err = FailInTxn(Status::Error(
               SqlState::OUT_OF_MEMORY,
-              "materialized portal buffer exceeded max_query_memory_bytes");
+              "materialized portal buffer exceeded max_query_memory_bytes"));
           portal.failed_status = err;
           LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
           return err;
@@ -1247,9 +1247,9 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
             db_->memory_manager(), /*work_mem_bytes=*/0,
             MemoryClass::OLTP_SHIELDED);
         if (!mat_tracker->TryReserveNonSpillable(mat_bytes)) {
-          Status err = Status::Error(
+          Status err = FailInTxn(Status::Error(
               SqlState::OUT_OF_MEMORY,
-              "materialized portal buffer exceeded max_query_memory_bytes");
+              "materialized portal buffer exceeded max_query_memory_bytes"));
           portal.failed_status = err;
           disarm_activity();
           LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());

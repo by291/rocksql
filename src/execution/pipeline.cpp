@@ -205,24 +205,28 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   }
 
   // Coalesce into `chunks_.back()` whenever the incoming batch fits cleanly in
-  // its remaining capacity, enforcing `TryReserveNonSpillable()` and rolling
-  // back cardinality cleanly on `53200 out_of_memory`.
+  // its remaining capacity. Reserve the estimated incoming payload BEFORE
+  // mutating `chunks_.back()` so a `53200 out_of_memory` rejection leaves
+  // `StringHeap`, `ARRAY` `list_child_size`, and cardinality completely intact,
+  // then reconcile exact post-append bytes for drift-free accounting.
   if (!chunks_.empty() &&
       chunks_.back().size() + row_count <= chunks_.back().capacity()) {
-    const size_t prev_size = chunks_.back().size();
+    const uint64_t incoming_est =
+        EstimateChunkSlicePayloadBytes(chunk, /*start_row=*/0, row_count);
+    if (incoming_est > 0 && !tracker_.TryReserveNonSpillable(incoming_est)) {
+      return Status::Error(
+          SqlState::OUT_OF_MEMORY,
+          "query result buffer exceeded max_query_memory_bytes");
+    }
+
     AppendChunkRows(&chunks_.back(), chunk, /*start_row=*/0, row_count);
 
     const uint64_t new_bytes = EstimateChunkMemoryBytes(chunks_.back());
-    if (new_bytes > last_chunk_tracked_bytes_) {
-      const uint64_t delta = new_bytes - last_chunk_tracked_bytes_;
-      if (!tracker_.TryReserveNonSpillable(delta)) {
-        chunks_.back().SetCardinality(prev_size);
-        return Status::Error(
-            SqlState::OUT_OF_MEMORY,
-            "query result buffer exceeded max_query_memory_bytes");
-      }
-    } else if (new_bytes < last_chunk_tracked_bytes_) {
-      tracker_.Release(last_chunk_tracked_bytes_ - new_bytes);
+    const uint64_t expected_tracked = last_chunk_tracked_bytes_ + incoming_est;
+    if (new_bytes > expected_tracked) {
+      tracker_.Reserve(new_bytes - expected_tracked);
+    } else if (new_bytes < expected_tracked) {
+      tracker_.Release(expected_tracked - new_bytes);
     }
     last_chunk_tracked_bytes_ = new_bytes;
     total_rows_ += row_count;

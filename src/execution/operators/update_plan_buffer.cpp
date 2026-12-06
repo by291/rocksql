@@ -196,6 +196,13 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
     }
   }
 
+  // Keep `tracker_` synchronized even on early `UNIQUE_VIOLATION` returns
+  // after inserting into `target_mem_`.
+  struct SyncGuard {
+    UpdatePlanBuffer* self;
+    ~SyncGuard() noexcept { self->SyncTracker(); }
+  } sync_guard{this};
+
   // Catch intra-run duplicate target PKs / non-NULL unique index keys
   // immediately via `std::set::insert` (`23505`). Cross-run duplicates across
   // spilled runs are caught in `FlushTargets()` compaction (if >= 16 runs)
@@ -313,10 +320,8 @@ void PhysicalUpdate::UpdatePlanBuffer::Reset() noexcept {
   plans_mem_bytes_ = 0;
   vacated_mem_.clear();
   vacated_mem_bytes_ = 0;
-  SyncTracker();
   target_mem_.clear();
   target_mem_bytes_ = 0;
-  SyncTracker();
   projected_write_bytes_ = 0;
   row_count_ = 0;
   plans_spill_.Reset();

@@ -147,19 +147,27 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
     const uint64_t storage_sum =
         normalized.block_cache_bytes + normalized.rocksdb_write_buffer_bytes;
+    if (storage_sum >= total) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) must be "
+          "smaller than total_memory_budget_bytes ({})",
+          normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
+          total);
+    }
+
     if (normalized.max_query_memory_bytes == 0) {
-      if (storage_sum >= total) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) must be "
-            "smaller than total_memory_budget_bytes ({})",
-            normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
-            total);
-      }
       normalized.max_query_memory_bytes = std::min<uint64_t>(
           kMaxQueryMemoryCeiling,
           std::max<uint64_t>(MemoryManager::kMinArbitratedWorkMemBytes,
                              total - storage_sum));
+    } else if (normalized.max_query_memory_bytes > total - storage_sum) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) + "
+          "max_query_memory_bytes ({}) exceeds total_memory_budget_bytes ({})",
+          normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
+          normalized.max_query_memory_bytes, total);
     }
   } else {
     if (normalized.block_cache_bytes == 0) {

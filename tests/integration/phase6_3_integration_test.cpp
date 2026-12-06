@@ -106,14 +106,20 @@ TEST(Phase6_3IntegrationTest,
                     .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE olap_big").ok());
 
-    // Light OLTP table (`300` rows < `4096`) -> OLTP_SHIELDED.
+    // Light OLTP table (`300` rows < `4096`) -> OLTP_SHIELDED. Add two
+    // secondary indexes (`grp`, `tag`) to exercise shielded `MultiIndexScan`.
     ASSERT_TRUE(seed->Execute(
                         "CREATE TABLE oltp_small ("
-                        "  id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL)")
+                        "  id INT PRIMARY KEY, grp INT NOT NULL, "
+                        "  tag INT NOT NULL, pad TEXT NOT NULL)")
                     .ok());
+    ASSERT_TRUE(
+        seed->Execute("CREATE INDEX idx_oltp_grp ON oltp_small (grp)").ok());
+    ASSERT_TRUE(
+        seed->Execute("CREATE INDEX idx_oltp_tag ON oltp_small (tag)").ok());
     ASSERT_TRUE(seed->Execute(
                         "INSERT INTO oltp_small "
-                        "SELECT g, g % 25, repeat('L', 350) || g::TEXT "
+                        "SELECT g, g % 25, g % 30, repeat('L', 350) || g::TEXT "
                         "FROM generate_series(1, 300) AS g")
                     .ok());
     ASSERT_TRUE(seed->Execute("ANALYZE oltp_small").ok());
@@ -185,20 +191,44 @@ TEST(Phase6_3IntegrationTest,
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
 
-  // Run 10 OLTP `TopN LIMIT 20` queries concurrently with the OLAP storm and
-  // assert ZERO spills on the OLTP TopN operator!
+  // Run 10 OLTP `TopN LIMIT 20` and `MultiIndexScan` queries concurrently with
+  // the OLAP storm and assert ZERO spills and ZERO `SeqScan` fallbacks across
+  // all lines of each `EXPLAIN ANALYZE` output!
   {
+    auto join_plan_lines = [](const QueryResult& qr) {
+      std::string full;
+      for (const auto& row : qr.rows) {
+        if (!row.empty()) {
+          full += row[0].GetText();
+          full += '\n';
+        }
+      }
+      return full;
+    };
+
     auto oltp = db->CreateSession();
     for (int i = 0; i < 10; ++i) {
       auto exp = oltp->Execute(
           "EXPLAIN ANALYZE SELECT id, pad FROM oltp_small "
           "ORDER BY pad DESC LIMIT 20");
       ASSERT_TRUE(exp.ok()) << exp.status().message();
-      const std::string plan = exp.value().back().rows[0][0].GetText();
+      const std::string plan = join_plan_lines(exp.value().back());
       EXPECT_NE(plan.find("TopN"), std::string::npos) << plan;
       EXPECT_EQ(plan.find("spill="), std::string::npos)
           << "OLTP TopN LIMIT 20 should be shielded from spilling:\n"
           << plan;
+
+      // Also verify OLTP `MultiIndexScan` stays shielded and never falls back
+      // to `SeqScan` while OLAP saturates the pool.
+      auto mis = oltp->Execute(
+          "EXPLAIN ANALYZE SELECT id FROM oltp_small "
+          "WHERE grp = 1 OR tag = 2");
+      ASSERT_TRUE(mis.ok()) << mis.status().message();
+      const std::string mis_plan = join_plan_lines(mis.value().back());
+      EXPECT_NE(mis_plan.find("MultiIndexScan"), std::string::npos) << mis_plan;
+      EXPECT_EQ(mis_plan.find("SeqScan"), std::string::npos)
+          << "OLTP MultiIndexScan should not fall back to SeqScan:\n"
+          << mis_plan;
     }
 
     // Run spillable `UPDATE ... FROM` under tight `work_mem` while OLAP runs.
@@ -218,6 +248,11 @@ TEST(Phase6_3IntegrationTest,
 
   EXPECT_EQ(olap_errors.load(), 0);
   EXPECT_GT(olap_completed.load(), 0);
+  // 2 parallel OLAP threads (4 workers each, collapsed via `SpillableStageGroup`
+  // to <= 1 slot per pipeline stage: Partial/Final HashAgg + Sort) plus 1 OLTP
+  // thread (`HashJoin` + `DmlTargetPkSet`) stay bounded (`<= 6` slots vs `10+`
+  // without stage-group collapsing).
+  EXPECT_LE(max_observed_slots.load(), 6u);
 
   // Strict zero-leak post-storm invariants.
   const DatabaseMemorySnapshot snap = db->GetMemorySnapshot();
@@ -274,6 +309,82 @@ TEST(Phase6_3IntegrationTest,
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
   EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
+
+  // Concurrent analytical + write storm under the unified 64 MiB budget must
+  // finish cleanly with zero errors and exact zero leaked bytes.
+  {
+    std::atomic<int> worker_errors{0};
+    std::thread reader([&]() {
+      auto s = db->CreateSession();
+      for (int i = 0; i < 10; ++i) {
+        auto r = s->Execute("SELECT COUNT(*), MAX(payload) FROM ub_t");
+        if (!r.ok()) {
+          ++worker_errors;
+          break;
+        }
+      }
+    });
+    std::thread writer([&]() {
+      auto s = db->CreateSession();
+      for (int i = 0; i < 5; ++i) {
+        auto r = s->Execute(
+            "INSERT INTO ub_t VALUES (" + std::to_string(10000 + i) +
+            ", repeat('W', 256))");
+        if (!r.ok()) {
+          ++worker_errors;
+          break;
+        }
+      }
+    });
+    reader.join();
+    writer.join();
+    EXPECT_EQ(worker_errors.load(), 0);
+  }
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->TxnWriteBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+
+  // Clean `53200 out_of_memory` recovery inside an explicit `BEGIN`
+  // transaction on a tightly capped database (`max_query_memory_bytes = 256 KiB`).
+  {
+    TempDbDir63 oom_dir("unified_oom");
+    DbConfig oom_cfg;
+    oom_cfg.data_dir = oom_dir.Path();
+    oom_cfg.sync_wal = false;
+    oom_cfg.gc_interval_ms = 0;
+    oom_cfg.max_query_memory_bytes = 256 * kKiB;
+
+    auto oom_db_res = Database::Open(oom_cfg);
+    ASSERT_TRUE(oom_db_res.ok()) << oom_db_res.status().message();
+    auto oom_db = std::move(oom_db_res).value();
+    auto oom_sess = oom_db->CreateSession();
+
+    ASSERT_TRUE(
+        oom_sess->Execute("CREATE TABLE oom_t (id INT PRIMARY KEY, body TEXT)")
+            .ok());
+    ASSERT_TRUE(oom_sess->Execute(
+                            "INSERT INTO oom_t "
+                            "SELECT g, repeat('X', 2000) || g::TEXT "
+                            "FROM generate_series(1, 250) AS g")
+                    .ok());
+
+    ASSERT_TRUE(oom_sess->Execute("BEGIN").ok());
+    auto oom_res = oom_sess->Execute(
+        "SELECT 1 WHERE (SELECT ARRAY(SELECT body FROM oom_t)) IS NOT NULL");
+    ASSERT_FALSE(oom_res.ok());
+    EXPECT_EQ(oom_res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+
+    auto ignored = oom_sess->Execute("SELECT 1");
+    ASSERT_FALSE(ignored.ok());
+    EXPECT_EQ(ignored.status().sql_state(),
+              SqlState::IN_FAILED_SQL_TRANSACTION);
+
+    ASSERT_TRUE(oom_sess->Execute("ROLLBACK").ok());
+    EXPECT_EQ(oom_db->memory_manager()->CurrentBytes(), 0u);
+    auto ok_after = oom_sess->Execute("SELECT COUNT(*) FROM oom_t");
+    ASSERT_TRUE(ok_after.ok()) << ok_after.status().message();
+    EXPECT_EQ(ok_after.value().back().rows[0][0].GetInt8(), 250);
+  }
 }
 
 }  // namespace

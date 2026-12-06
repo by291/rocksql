@@ -22,7 +22,7 @@ from collections.abc import Callable
 import psycopg
 import pytest
 
-from conftest import RockSqlServer
+from conftest import PgRawClient, RockSqlServer
 
 
 def test_phase6_3_unified_budget_and_oltp_shield_live_wire(
@@ -176,3 +176,47 @@ def test_phase6_3_non_spillable_oom_recovery_and_explain_discard_wire(
             explain_rows = cur.fetchall()
             assert explain_rows
             assert "actual rows=250" in "\n".join(r[0] for r in explain_rows)
+
+    # 3. Live-wire suspended in-transaction portal materialization hitting
+    #    `53200 out_of_memory` -> `25P02` failed transaction -> `ROLLBACK` ->
+    #    healthy recovery on the same connection.
+    with PgRawClient("127.0.0.1", server.port) as cli:
+        cli.startup("postgres", "rocksql")
+
+        cli.send_simple_query("BEGIN")
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "T"
+
+        cli.send_parse("s_p63_oom", "SELECT id, pad FROM p63_big")
+        cli.send_bind("p_p63_oom", "s_p63_oom", [], [], [])
+        cli.send_execute("p_p63_oom", max_rows=5)
+        cli.send_sync()
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "T"
+        assert len([p for t, p in msgs if t == "D"]) == 5
+        assert any(t == "s" for t, _ in msgs)  # PortalSuspended
+
+        # Interleaved query forces `MaterializeSuspendedInTxnPortals()` on the
+        # remaining ~245 rows (~490 KiB > 256 KiB cap) -> `53200` + failed txn.
+        cli.send_simple_query("SELECT 1")
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "E"
+        err_payloads = [p for t, p in msgs if t == "E"]
+        assert err_payloads and b"53200" in err_payloads[0]
+
+        # Next command in failed transaction is rejected with `25P02`.
+        cli.send_simple_query("SELECT 1")
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "E"
+        err_payloads = [p for t, p in msgs if t == "E"]
+        assert err_payloads and b"25P02" in err_payloads[0]
+
+        # `ROLLBACK` releases all buffers and restores healthy `IDLE` state.
+        cli.send_simple_query("ROLLBACK")
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "I"
+
+        cli.send_simple_query("SELECT 42")
+        msgs, txn_st = cli.read_until_ready()
+        assert txn_st == "I"
+        assert len([p for t, p in msgs if t == "D"]) == 1

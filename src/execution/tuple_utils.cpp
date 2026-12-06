@@ -715,6 +715,131 @@ namespace {
   return bytes;
 }
 
+[[nodiscard]] uint64_t FixedVectorSlotBytes(TypeId type_id) noexcept {
+  switch (type_id) {
+    case TypeId::BOOLEAN:
+      return sizeof(uint8_t);
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return sizeof(int32_t);
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return sizeof(int64_t);
+    case TypeId::FLOAT8:
+      return sizeof(double);
+    case TypeId::NUMERIC:
+      return sizeof(Int128);
+    case TypeId::INTERVAL:
+      return sizeof(PgInterval);
+    case TypeId::UUID:
+      return sizeof(PgUuid);
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      return sizeof(std::string_view);
+    case TypeId::ARRAY:
+      return sizeof(ListEntry);
+    case TypeId::STRUCT:
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 0;
+  }
+  return 0;
+}
+
+[[nodiscard]] uint64_t FixedVectorTypeSlotBytes(const Vector& vec) noexcept {
+  if (vec.type().id == TypeId::STRUCT) {
+    uint64_t sum = 0;
+    for (const auto& child : vec.StructChildren()) {
+      if (child != nullptr) {
+        sum += FixedVectorTypeSlotBytes(*child);
+      }
+    }
+    return sum;
+  }
+  return FixedVectorSlotBytes(vec.type().id);
+}
+
+// Recursively estimates incremental owned payload bytes added when copying
+// logical rows `[start_row, start_row + count)` of `vec` into a pre-allocated
+// `FLAT` destination vector via `CopySlotFrom`.
+[[nodiscard]] uint64_t EstimateVectorSlicePayloadBytes(
+    const Vector& vec, size_t start_row, size_t count) noexcept {
+  if (count == 0) {
+    return 0;
+  }
+
+  uint64_t bytes = 0;
+  switch (vec.type().id) {
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      // `CopySlotFrom` deep-copies every logical row into the destination
+      // `StringHeap`, even when `vec` is `CONSTANT` or `DICTIONARY`.
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = start_row + i;
+        if (vec.IsNull(r)) {
+          continue;
+        }
+        if (vec.type().id == TypeId::TEXT) {
+          bytes += static_cast<uint64_t>(vec.GetText(r).size());
+        } else if (vec.type().id == TypeId::BYTEA) {
+          bytes += static_cast<uint64_t>(vec.GetBytea(r).size());
+        } else {
+          bytes += static_cast<uint64_t>(vec.GetJsonb(r).size());
+        }
+      }
+      break;
+
+    case TypeId::ARRAY: {
+      if (vec.capacity() == 0) {
+        break;
+      }
+      const Vector& child = vec.ListChild();
+      const uint64_t elem_fixed_bytes = FixedVectorTypeSlotBytes(child);
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = start_row + i;
+        if (vec.IsNull(r)) {
+          continue;
+        }
+        const ListEntry entry = vec.GetListEntry(r);
+        if (entry.length == 0) {
+          continue;
+        }
+        bytes += static_cast<uint64_t>(entry.length) * elem_fixed_bytes;
+        bytes += EstimateVectorSlicePayloadBytes(child, entry.offset,
+                                                 entry.length);
+      }
+      break;
+    }
+
+    case TypeId::STRUCT: {
+      if (vec.capacity() == 0) {
+        break;
+      }
+      const size_t field_count = vec.StructChildren().size();
+      for (size_t i = 0; i < count; ++i) {
+        const size_t r = start_row + i;
+        if (vec.IsNull(r)) {
+          continue;
+        }
+        const size_t phys_row = vec.PhysicalIndex(r);
+        for (size_t f = 0; f < field_count; ++f) {
+          bytes += EstimateVectorSlicePayloadBytes(vec.StructChild(f), phys_row,
+                                                   /*count=*/1);
+        }
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  return bytes;
+}
+
 }  // namespace
 
 uint64_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
@@ -727,6 +852,22 @@ uint64_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
   const size_t active_rows = chunk.size();
   for (size_t c = 0; c < col_count; ++c) {
     total += EstimateVectorMemoryBytes(chunk.data(c), active_rows);
+  }
+  return total;
+}
+
+uint64_t EstimateChunkSlicePayloadBytes(const DataChunk& src, size_t start_row,
+                                        size_t count) noexcept {
+  if (count == 0 || start_row >= src.size()) {
+    return 0;
+  }
+
+  const size_t clamped_count = std::min(count, src.size() - start_row);
+  uint64_t total = 0;
+  const size_t col_count = src.column_count();
+  for (size_t c = 0; c < col_count; ++c) {
+    total +=
+        EstimateVectorSlicePayloadBytes(src.data(c), start_row, clamped_count);
   }
   return total;
 }

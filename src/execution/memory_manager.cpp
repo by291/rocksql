@@ -661,14 +661,22 @@ void MemoryTracker::RecordSpill(uint64_t bytes, uint32_t runs,
   spill_count_ += runs;
 }
 
+uint64_t MemoryTracker::StageWorkMemBytes() const noexcept {
+  if (work_mem_bytes_ == 0 || manager_ == nullptr ||
+      manager_->MaxQueryMemoryBytes() == 0) {
+    return work_mem_bytes_;
+  }
+  return manager_->ComputeArbitratedBudget(work_mem_bytes_, used_bytes_,
+                                           mem_class_);
+}
+
 uint64_t MemoryTracker::EffectiveWorkMemBytes() const noexcept {
   if (work_mem_bytes_ == 0 || manager_ == nullptr ||
       manager_->MaxQueryMemoryBytes() == 0) {
     return work_mem_bytes_;
   }
 
-  const uint64_t stage_budget = manager_->ComputeArbitratedBudget(
-      work_mem_bytes_, used_bytes_, mem_class_);
+  const uint64_t stage_budget = StageWorkMemBytes();
   if (stage_group_ == nullptr) {
     return stage_budget;
   }

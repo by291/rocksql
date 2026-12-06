@@ -157,6 +157,15 @@ struct ProjectedColumnTarget {
 [[nodiscard]] uint64_t EstimateChunkMemoryBytes(
     const DataChunk& chunk) noexcept;
 
+// Estimates incremental owned payload bytes (variable-length `TEXT`/`BYTEA`/
+// `JSONB` strings and `ARRAY`/`STRUCT` child storage) that `AppendChunkRows`
+// will add when coalescing logical rows `[start_row, start_row + count)` from
+// `src` into an already-allocated destination `DataChunk`. Used to run
+// `TryReserveNonSpillable()` BEFORE mutating the destination chunk so a
+// `53200 out_of_memory` failure leaves the chunk completely untouched.
+[[nodiscard]] uint64_t EstimateChunkSlicePayloadBytes(
+    const DataChunk& src, size_t start_row, size_t count) noexcept;
+
 // Computes a deterministic owned-memory byte estimate for a boxed `Value`
 // (recursively accounting `TEXT`/`BYTEA`/`JSONB`/`NUMERIC`/`ARRAY`/`STRUCT`
 // heap storage). Used by `SubqueryExecCache` and materialized `Portal`s.
