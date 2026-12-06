@@ -31,6 +31,7 @@
 #include "common/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -297,9 +298,10 @@ TEST_F(StreamingPortalTest,
   size_t batch_count = 0;
   size_t total_wire_bytes = 0;
   while (true) {
-    auto b = sess->FetchNextSimpleWireBatch();
+    wire_detail::PgWireBatchSink sink;
+    auto b = sess->FetchNextSimpleBatch(sink);
     ASSERT_TRUE(b.ok()) << b.status().message();
-    total_wire_bytes += b.value().wire_bytes.size();
+    total_wire_bytes += sink.TakeWireBytes().size();
     ++batch_count;
     if (b.value().finished) {
       break;
@@ -319,12 +321,14 @@ TEST_F(StreamingPortalTest,
   ASSERT_TRUE(sess->Bind("p_big", "s_big", {}, {}, {}).ok());
 
   uint64_t fetched = 0;
-  auto first_wire = sess->FetchPortalWireBatch("p_big", /*max_rows=*/0,
-                                               /*is_first_batch=*/true,
-                                               &fetched);
+  wire_detail::PgWireBatchSink big_sink;
+  auto first_wire = sess->ExecutePortalBatch("p_big", /*max_rows=*/0,
+                                             /*is_first_batch=*/true, &fetched,
+                                             big_sink);
   ASSERT_TRUE(first_wire.ok());
   EXPECT_FALSE(first_wire.value().finished);
   EXPECT_GT(fetched, 0u);
+  EXPECT_LE(fetched, wire_detail::kWireStreamBatchMaxRows);
 
   sess->AbortActivePortalExecute("p_big");
   ASSERT_TRUE(sess->ClosePortal("p_big").ok());
@@ -359,8 +363,10 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
   EXPECT_EQ(r2.status().sql_state(), SqlState::DIVISION_BY_ZERO);
 
   uint64_t fetched = 0;
-  auto r3 = sess->FetchPortalWireBatch("p_err", /*max_rows=*/0,
-                                       /*is_first_batch=*/true, &fetched);
+  wire_detail::PgWireBatchSink err_sink;
+  auto r3 = sess->ExecutePortalBatch("p_err", /*max_rows=*/0,
+                                     /*is_first_batch=*/true, &fetched,
+                                     err_sink);
   ASSERT_FALSE(r3.ok());
   EXPECT_EQ(r3.status().sql_state(), SqlState::DIVISION_BY_ZERO);
   ASSERT_TRUE(sess->ClosePortal("p_err").ok());
@@ -400,7 +406,8 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
 
   // Terminate externally via `sess` while `sess_term_simple` is mid-stream.
   ExecOk(*sess, "SELECT pg_terminate_backend(" + pid_simple + ")");
-  auto term_batch = sess_term_simple->FetchNextSimpleWireBatch();
+  wire_detail::PgWireBatchSink term_simple_sink;
+  auto term_batch = sess_term_simple->FetchNextSimpleBatch(term_simple_sink);
   ASSERT_FALSE(term_batch.ok());
   EXPECT_EQ(term_batch.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
   sess_term_simple.reset();
@@ -420,20 +427,132 @@ TEST_F(StreamingPortalTest, FailedPortalReExecuteAndTerminationSafety) {
           .ok());
   ASSERT_TRUE(sess_term_ext->Bind("p_term", "s_term", {}, {}, {}).ok());
   uint64_t term_fetched = 0;
-  auto b1 = sess_term_ext->FetchPortalWireBatch(
-      "p_term", /*max_rows=*/2, /*is_first_batch=*/true, &term_fetched);
+  wire_detail::PgWireBatchSink term_ext_sink1;
+  auto b1 = sess_term_ext->ExecutePortalBatch(
+      "p_term", /*max_rows=*/2, /*is_first_batch=*/true, &term_fetched,
+      term_ext_sink1);
   ASSERT_TRUE(b1.ok());
   EXPECT_TRUE(b1.value().suspended);
 
   ExecOk(*sess, "SELECT pg_terminate_backend(" + pid_ext + ")");
   uint64_t term_fetched2 = 0;
-  auto b2 = sess_term_ext->FetchPortalWireBatch(
-      "p_term", /*max_rows=*/0, /*is_first_batch=*/true, &term_fetched2);
+  wire_detail::PgWireBatchSink term_ext_sink2;
+  auto b2 = sess_term_ext->ExecutePortalBatch(
+      "p_term", /*max_rows=*/0, /*is_first_batch=*/true, &term_fetched2,
+      term_ext_sink2);
   ASSERT_FALSE(b2.ok());
   EXPECT_EQ(b2.status().sql_state(), SqlState::ADMIN_SHUTDOWN);
   sess_term_ext.reset();
 
   sess.reset();
+}
+
+TEST_F(StreamingPortalTest,
+       PgWireBatchSinkYieldBoundariesAndDataChunkOnlyShowExplainPortals) {
+  auto sess = MakeSession();
+  ExecOk(*sess, "CREATE TABLE p_exp (id INT PRIMARY KEY, v TEXT)");
+
+  // 1. Verify `PgWireBatchSink` yields strictly on both target-byte cap (across
+  //    chunk boundaries) and row cap, emitting all rows with exact terminal
+  //    `CommandComplete`.
+  ASSERT_TRUE(sess->BeginSimpleQueryStream(
+                      "SELECT g, repeat('x', 32) "
+                      "FROM generate_series(1, 5000) AS g")
+                  .ok());
+  auto st = sess->StartNextSimpleStatement();
+  ASSERT_TRUE(st.ok());
+  ASSERT_TRUE(st.value().is_streaming);
+
+  size_t byte_bounded_batches = 0;
+  size_t total_rows_via_sink = 0;
+  std::string all_wire;
+  while (true) {
+    // Tight 4 KiB byte cap forces yield on every 1024-row chunk (~45 KiB),
+    // yielding >= 5 batches instead of the 2 batches a 4096-row cap would take.
+    wire_detail::PgWireBatchSink sink(/*max_rows=*/4096,
+                                      /*target_bytes=*/4096);
+    auto b = sess->FetchNextSimpleBatch(sink);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    total_rows_via_sink += sink.rows_emitted();
+    all_wire.append(sink.TakeWireBytes());
+    ++byte_bounded_batches;
+    if (b.value().finished) {
+      break;
+    }
+  }
+  EXPECT_GE(byte_bounded_batches, 5u);
+  EXPECT_EQ(total_rows_via_sink, 5000u);
+  EXPECT_NE(all_wire.find("SELECT 5000"), std::string::npos);
+
+  // Verify row-cap slicing inside a single chunk (`max_rows = 50` with huge
+  // byte cap).
+  ASSERT_TRUE(sess->BeginSimpleQueryStream(
+                      "SELECT g FROM generate_series(1, 130) AS g")
+                  .ok());
+  auto st_row = sess->StartNextSimpleStatement();
+  ASSERT_TRUE(st_row.ok());
+  size_t row_bounded_batches = 0;
+  size_t row_cap_total = 0;
+  while (true) {
+    wire_detail::PgWireBatchSink sink(/*max_rows=*/50,
+                                      /*target_bytes=*/1024 * 1024);
+    auto b = sess->FetchNextSimpleBatch(sink);
+    ASSERT_TRUE(b.ok()) << b.status().message();
+    EXPECT_LE(sink.rows_emitted(), 50u);
+    row_cap_total += sink.rows_emitted();
+    ++row_bounded_batches;
+    if (b.value().finished) {
+      break;
+    }
+  }
+  EXPECT_EQ(row_bounded_batches, 3u);
+  EXPECT_EQ(row_cap_total, 130u);
+
+  // 2. Verify `SHOW` portal executes cleanly via `DataChunk`-only materialization
+  //    through both `ExecutePortal` and `ExecutePortalBatch`, releasing RAM at EOF.
+  ASSERT_TRUE(sess->Parse("s_show", "SHOW work_mem", {}).ok());
+  ASSERT_TRUE(sess->Bind("p_show", "s_show", {}, {}, {}).ok());
+  auto show_res = sess->ExecutePortal("p_show", /*max_rows=*/0);
+  ASSERT_TRUE(show_res.ok()) << show_res.status().message();
+  EXPECT_FALSE(show_res.value().suspended);
+  EXPECT_EQ(show_res.value().command_tag, "SHOW");
+  ASSERT_EQ(show_res.value().rows.size(), 1u);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  ASSERT_TRUE(sess->ClosePortal("p_show").ok());
+
+  // 3. Verify `EXPLAIN` portal supports `max_rows=1` pagination over
+  //    `DataChunk`-only materialization, releases `materialized_tracker` at EOF,
+  //    and returns 0 rows + `EXPLAIN` on re-execute.
+  ASSERT_TRUE(
+      sess->Parse("s_exp", "EXPLAIN SELECT id, v FROM p_exp ORDER BY id", {})
+          .ok());
+  ASSERT_TRUE(sess->Bind("p_exp", "s_exp", {}, {}, {}).ok());
+
+  auto exp_page1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
+  ASSERT_TRUE(exp_page1.ok()) << exp_page1.status().message();
+  EXPECT_TRUE(exp_page1.value().suspended);
+  ASSERT_EQ(exp_page1.value().rows.size(), 1u);
+  EXPECT_GT(db_->memory_manager()->CurrentBytes(), 0u);
+
+  uint64_t exp_tail_rows = 0;
+  wire_detail::PgWireBatchSink exp_sink;
+  auto exp_tail = sess->ExecutePortalBatch("p_exp", /*max_rows=*/0,
+                                           /*is_first_batch=*/true,
+                                           &exp_tail_rows, exp_sink);
+  ASSERT_TRUE(exp_tail.ok()) << exp_tail.status().message();
+  EXPECT_TRUE(exp_tail.value().finished);
+  EXPECT_FALSE(exp_tail.value().suspended);
+  EXPECT_GT(exp_tail_rows, 0u);
+  EXPECT_NE(exp_sink.TakeWireBytes().find("EXPLAIN"), std::string::npos);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+
+  // Re-executing exhausted `EXPLAIN` portal yields 0 rows + `EXPLAIN`.
+  auto exp_re = sess->ExecutePortal("p_exp", /*max_rows=*/0);
+  ASSERT_TRUE(exp_re.ok()) << exp_re.status().message();
+  EXPECT_FALSE(exp_re.value().suspended);
+  EXPECT_TRUE(exp_re.value().rows.empty());
+  EXPECT_EQ(exp_re.value().command_tag, "EXPLAIN");
+  ASSERT_TRUE(sess->ClosePortal("p_exp").ok());
 }
 
 }  // namespace

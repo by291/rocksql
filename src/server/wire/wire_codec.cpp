@@ -144,4 +144,45 @@ Status PayloadReader::Truncated(std::string_view field) const {
           " message while reading " + std::string(field));
 }
 
+// -----------------------------------------------------------------------------
+// PgWireBatchSink Implementation
+// -----------------------------------------------------------------------------
+
+PgWireBatchSink::PgWireBatchSink(size_t max_rows, size_t target_bytes,
+                                 size_t initial_reserve_bytes)
+    : max_rows_(max_rows), target_bytes_(target_bytes) {
+  if (initial_reserve_bytes > 0) {
+    pkt_.Reserve(initial_reserve_bytes);
+  }
+}
+
+void PgWireBatchSink::ConsumeChunkSlice(const DataChunk& chunk,
+                                        size_t start_row, size_t row_count,
+                                        const TimeZoneSpec* tz) {
+  if (row_count == 0) {
+    return;
+  }
+  AppendDataChunkRows(&pkt_, chunk, start_row, start_row + row_count, tz);
+  rows_emitted_ += row_count;
+}
+
+bool PgWireBatchSink::ShouldYieldBatch() const noexcept {
+  return rows_emitted_ >= max_rows_ || pkt_.size() >= target_bytes_;
+}
+
+size_t PgWireBatchSink::MaxRowsRemaining() const noexcept {
+  return (rows_emitted_ < max_rows_) ? (max_rows_ - rows_emitted_) : 0;
+}
+
+void PgWireBatchSink::OnPortalSuspended() { AppendPortalSuspended(&pkt_); }
+
+void PgWireBatchSink::OnCommandComplete(std::string_view command_tag) {
+  AppendCommandComplete(&pkt_, command_tag);
+}
+
+std::string PgWireBatchSink::TakeWireBytes() noexcept {
+  rows_emitted_ = 0;
+  return pkt_.TakeData();
+}
+
 }  // namespace rocksql::wire_detail

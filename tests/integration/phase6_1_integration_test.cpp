@@ -34,6 +34,7 @@
 #include "execution/olap_admission_gate.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -218,11 +219,12 @@ TEST(Phase6_1IntegrationTest,
     uint64_t total = 0;
     for (int page = 0; page < 5; ++page) {
       uint64_t fetched = 0;
-      auto b = s->FetchPortalWireBatch("portal_s", /*max_rows=*/25,
-                                       /*is_first_batch=*/(page == 0),
-                                       &fetched);
+      wire_detail::PgWireBatchSink sink;
+      auto b = s->ExecutePortalBatch("portal_s", /*max_rows=*/25,
+                                     /*is_first_batch=*/(page == 0), &fetched,
+                                     sink);
       if (!b.ok()) {
-        record_error("FetchPortalWireBatch: " + b.status().message());
+        record_error("ExecutePortalBatch: " + b.status().message());
         return;
       }
       total += fetched;

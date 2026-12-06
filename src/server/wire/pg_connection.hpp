@@ -59,6 +59,24 @@ class PgConnection {
   // mode; returns false iff writing to the client socket fails.
   [[nodiscard]] asio::awaitable<bool> EmitExtendedError(const Status& err);
 
+  // Emits `TimeZone` sync, `ErrorResponse` ('E'), and `ReadyForQuery` ('Z')
+  // for a Simple Query failure; returns false iff writing to the socket fails.
+  [[nodiscard]] asio::awaitable<bool> EmitSimpleErrorAndReady(
+      const Status& err);
+
+  enum class SimpleStmtOutcome {
+    OK,
+    HANDLED_ERROR,
+    DISCONNECT,
+  };
+
+  // Drains a single Simple Query statement (non-streaming result or streaming
+  // `RowDescription` + batches) shared identically by statement #1 (with its
+  // pre-pulled single-hop batch) and statements #2..N.
+  [[nodiscard]] asio::awaitable<SimpleStmtOutcome> DrainSimpleStatement(
+      const SimpleStatementStart& stmt, std::string first_wire_bytes,
+      StreamBatchStatus first_status, bool has_pre_pulled_first_batch);
+
   // Emits `ParameterStatus('TimeZone', ...)` ('S') whenever `session_`'s
   // effective `TimeZone` changed (via `SET`, `RESET`, `ROLLBACK`, or savepoint
   // rollback), keeping wire drivers (`psql`/`psycopg`/JDBC) synchronized.

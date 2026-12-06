@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 class DataChunk;
@@ -31,6 +32,11 @@ class Value;
 }  // namespace rocksql
 
 namespace rocksql::wire_detail {
+
+// Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
+// bounds server RAM per connection while amortizing coroutine/pool switches.
+inline constexpr size_t kWireStreamBatchMaxRows = 4096;
+inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
 
 // Formats a thread-safe errno diagnostic for socket option errors.
 [[nodiscard]] Status IoError(std::string_view context, int errnum);
@@ -128,5 +134,43 @@ void AppendCommandComplete(PacketBuffer* buf, std::string_view tag);
 
 // Appends a `PortalSuspended` ('s') frame.
 void AppendPortalSuspended(PacketBuffer* buf);
+
+// -----------------------------------------------------------------------------
+// PostgreSQL v3 Streaming Result Batch Sink
+// -----------------------------------------------------------------------------
+
+// Protocol-specific `ResultBatchSink` implementation encoding zero-copy
+// `DataChunk` slices and terminal `'C'`/`'s'` frames directly into a
+// `PacketBuffer` inside `WorkerPool` tasks (keeping `io_thread_` free of
+// wire-formatting CPU while enforcing exact 64 KiB / 4096-row flush bounds).
+class PgWireBatchSink final : public ResultBatchSink {
+ public:
+  explicit PgWireBatchSink(
+      size_t max_rows = kWireStreamBatchMaxRows,
+      size_t target_bytes = kWireStreamBatchTargetBytes,
+      size_t initial_reserve_bytes = 4096);
+
+  void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
+                         size_t row_count, const TimeZoneSpec* tz) override;
+
+  [[nodiscard]] bool ShouldYieldBatch() const noexcept override;
+  [[nodiscard]] size_t MaxRowsRemaining() const noexcept override;
+
+  void OnPortalSuspended() override;
+  void OnCommandComplete(std::string_view command_tag) override;
+
+  // Moves accumulated encoded PostgreSQL v3 wire bytes out of the internal
+  // `PacketBuffer` and resets the row counter for reuse.
+  [[nodiscard]] std::string TakeWireBytes() noexcept;
+
+  [[nodiscard]] size_t rows_emitted() const noexcept { return rows_emitted_; }
+  [[nodiscard]] size_t buffered_bytes() const noexcept { return pkt_.size(); }
+
+ private:
+  size_t max_rows_;
+  size_t target_bytes_;
+  PacketBuffer pkt_;
+  size_t rows_emitted_ = 0;
+};
 
 }  // namespace rocksql::wire_detail

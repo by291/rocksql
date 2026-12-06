@@ -68,6 +68,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -174,21 +175,56 @@ struct SimpleStatementStart {
   QueryResult non_streaming_result;
 };
 
-// One bounded wire-encoded batch produced by `Session::FetchNextSimpleWireBatch`
-// or `Session::FetchPortalWireBatch` for non-blocking TCP streaming in
-// `PgConnection`.
-struct WireStreamBatch {
-  std::string wire_bytes;
+// Outcome of pulling one bounded result batch from a Simple Query or Portal.
+struct StreamBatchStatus {
   bool finished = false;
   bool suspended = false;
   bool empty_query = false;
 };
 
+// Protocol-agnostic sink receiving zero-copy `DataChunk` slices and statement
+// completion markers during streaming execution.
+//
+// Implementations:
+//   - `wire_detail::PgWireBatchSink` (`src/server/wire/wire_codec.{hpp,cpp}`):
+//     encodes PG v3 `'D'`/`'C'`/`'s'` frames directly into a `PacketBuffer`
+//     inside `WorkerPool` tasks (zero `io_thread_` CPU, exact 64 KiB / 4096-row
+//     yield threshold, zero `Value` boxing).
+//   - `RowMaterializingSink` (internal to `src/server/`): appends boxed `Value`
+//     rows into `std::vector<std::vector<Value>>` for embedded
+//     `Session::ExecutePortal`.
+class ResultBatchSink {
+ public:
+  virtual ~ResultBatchSink() = default;
+
+  // Consumes rows `[start_row, start_row + row_count)` of `chunk`.
+  virtual void ConsumeChunkSlice(const DataChunk& chunk, size_t start_row,
+                                 size_t row_count,
+                                 const TimeZoneSpec* tz) = 0;
+
+  // Returns `true` when the sink has accumulated enough rows or encoded bytes
+  // to yield the current batch back to the caller.
+  [[nodiscard]] virtual bool ShouldYieldBatch() const noexcept { return false; }
+
+  // Maximum additional rows this sink will accept in the current batch before
+  // yielding (prevents slicing past bounded wire-batch row caps).
+  [[nodiscard]] virtual size_t MaxRowsRemaining() const noexcept {
+    return std::numeric_limits<size_t>::max();
+  }
+
+  // Framing notifications emitted at batch/statement boundaries.
+  virtual void OnPortalSuspended() {}
+  virtual void OnCommandComplete(std::string_view command_tag) {
+    (void)command_tag;
+  }
+};
+
 // Fused single-hop result for the first statement of a Simple Query
 // (`Session::ExecuteSimpleQueryFirstStep`, Phase 6.2 H6.2). Combines
-// `BeginSimpleQueryStream` + `StartNextSimpleStatement` + first bounded wire
-// batch (for streaming `SELECT`/`RETURNING`) inside ONE `WorkerPool` task so
-// single-statement OLTP queries complete in 1 hop instead of 3-4 hops.
+// `BeginSimpleQueryStream` + `StartNextSimpleStatement` + first bounded batch
+// push into `first_batch_sink` (for streaming `SELECT`/`RETURNING`) inside ONE
+// `WorkerPool` task so single-statement OLTP queries complete in 1 hop instead
+// of 3-4 hops.
 struct SimpleFirstStepResult {
   bool done = false;
   bool empty_query = false;
@@ -196,7 +232,7 @@ struct SimpleFirstStepResult {
   bool has_more_statements = false;
   std::vector<ColumnSchema> columns;
   QueryResult non_streaming_result;
-  WireStreamBatch first_batch;
+  StreamBatchStatus first_batch;
 };
 
 // Public observability snapshot for a session's named or unnamed
@@ -242,20 +278,22 @@ class Session {
   // returns that error Status (transitioning `IN_TXN` -> `FAILED_TXN`).
   [[nodiscard]] Result<std::vector<QueryResult>> Execute(std::string_view sql);
 
-  // Wire-Streaming Simple Query API (used by `PgConnection` for O(chunk)
-  // resident memory and non-blocking TCP backpressure across large results):
+  // Streaming Simple Query API (protocol-agnostic; streams zero-copy
+  // `DataChunk` slices into a caller-supplied `ResultBatchSink` for O(chunk)
+  // resident memory and non-blocking TCP backpressure):
   [[nodiscard]] Result<SimpleFirstStepResult> ExecuteSimpleQueryFirstStep(
-      std::string_view sql);
+      std::string_view sql, ResultBatchSink& first_batch_sink);
   [[nodiscard]] Status BeginSimpleQueryStream(std::string_view sql);
   [[nodiscard]] Result<SimpleStatementStart> StartNextSimpleStatement();
-  [[nodiscard]] Result<WireStreamBatch> FetchNextSimpleWireBatch();
+  [[nodiscard]] Result<StreamBatchStatus> FetchNextSimpleBatch(
+      ResultBatchSink& sink);
   void AbortSimpleQueryStream() noexcept;
 
-  // Wire-Streaming Extended Query Portal API (used by `PgConnection` to stream
-  // `ExecuteMsg` batches directly from columnar `DataChunk`s to TCP):
-  [[nodiscard]] Result<WireStreamBatch> FetchPortalWireBatch(
+  // Streaming Extended Query Portal API (streams bounded `DataChunk` slices
+  // into `sink` without materializing full result sets in server RAM):
+  [[nodiscard]] Result<StreamBatchStatus> ExecutePortalBatch(
       const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
-      uint64_t* rows_fetched_this_execute);
+      uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
   void AbortActivePortalExecute(const std::string& portal_name) noexcept;
 
   // Extended Query Protocol Operations:
@@ -419,22 +457,23 @@ class Session {
     bool executed = false;
     std::optional<Status> failed_status;
     std::unique_ptr<StreamingQueryState> stream;
-    QueryResult materialized_result;
-    size_t row_cursor = 0;
+    std::vector<ColumnSchema> materialized_columns;
+    std::vector<DataChunk> materialized_chunks;
+    std::string materialized_command_tag;
     size_t chunk_cursor = 0;
     size_t row_in_chunk_cursor = 0;
 
-    // Non-spillable tracker accounting for `materialized_result.chunks` while
-    // this portal is suspended; released immediately at EOF (`!suspended`), on
+    // Non-spillable tracker accounting for `materialized_chunks` while this
+    // portal is suspended; released immediately at EOF (`!suspended`), on
     // error/abort, on re-bind, or on `ClosePortal()` / `~Portal()`.
     std::unique_ptr<MemoryTracker> materialized_tracker;
 
     // Clears all materialized state (results, cursors, and tracked RAM).
     void ResetMaterializedState() noexcept;
 
-    // Releases materialized row/chunk buffers and `materialized_tracker` once
-    // the portal reaches EOF while retaining `columns` and `command_tag` for
-    // PostgreSQL re-execute semantics (0 rows + `SELECT <N>`).
+    // Releases materialized chunk buffers and `materialized_tracker` once
+    // the portal reaches EOF while retaining `materialized_columns` and
+    // `materialized_command_tag` for PostgreSQL re-execute semantics.
     void ReleaseMaterializedPayload() noexcept;
   };
 
@@ -516,6 +555,26 @@ class Session {
       const std::vector<LogicalType>* param_type_hints,
       const std::vector<Value>* bound_params, PlanCacheState* plan_cache,
       bool* out_streamable, QueryResult* out_non_streaming);
+  enum class StreamPullOutcome {
+    YIELD_BATCH,
+    PORTAL_SUSPENDED,
+    STREAM_EOF,
+  };
+
+  // Shared streaming chunk-slice puller unifying Simple Query and Portal
+  // streaming loops under one `OlapAdmissionGuard` burst discipline and exact
+  // `max_rows` 1-chunk lookahead boundary check.
+  [[nodiscard]] Result<StreamPullOutcome> PullStreamingBatch(
+      StreamingQueryState* state, uint32_t max_rows, bool is_portal,
+      uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);
+
+  // Unified Portal execution core shared by `ExecutePortalBatch` (wire
+  // `PgWireBatchSink`) and `ExecutePortal` (embedded `RowMaterializingSink`).
+  [[nodiscard]] Result<StreamBatchStatus> ExecutePortalWithSink(
+      const std::string& portal_name, uint32_t max_rows, bool is_first_batch,
+      uint64_t* rows_fetched_this_execute, ResultBatchSink& sink,
+      std::vector<ColumnSchema>* out_columns = nullptr);
+
   [[nodiscard]] Result<std::string> FinishStreamingState(
       StreamingQueryState* state);
   void AbortStreamingState(StreamingQueryState* state,

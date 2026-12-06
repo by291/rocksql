@@ -39,6 +39,7 @@
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -268,8 +269,9 @@ TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofClean
 
   // Fetch initial 10 rows -> live streaming portal suspends.
   uint64_t f1 = 0;
-  auto b1 = sess->FetchPortalWireBatch("portal_tz", /*max_rows=*/10,
-                                       /*is_first_batch=*/true, &f1);
+  wire_detail::PgWireBatchSink sink1;
+  auto b1 = sess->ExecutePortalBatch("portal_tz", /*max_rows=*/10,
+                                     /*is_first_batch=*/true, &f1, sink1);
   ASSERT_TRUE(b1.ok()) << b1.status().message();
   EXPECT_TRUE(b1.value().finished);
   EXPECT_TRUE(b1.value().suspended);
@@ -288,10 +290,12 @@ TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofClean
   bool first = true;
   std::string wire_tail;
   for (;;) {
-    auto b = sess->FetchPortalWireBatch("portal_tz", /*max_rows=*/0, first, &f2);
+    wire_detail::PgWireBatchSink sink2;
+    auto b = sess->ExecutePortalBatch("portal_tz", /*max_rows=*/0, first, &f2,
+                                      sink2);
     ASSERT_TRUE(b.ok()) << b.status().message();
     first = false;
-    wire_tail.append(b.value().wire_bytes);
+    wire_tail.append(sink2.TakeWireBytes());
     if (b.value().finished) {
       EXPECT_FALSE(b.value().suspended);
       break;
@@ -307,13 +311,14 @@ TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofClean
 
   // Re-executing the exhausted portal yields 0 rows + `SELECT 60`.
   uint64_t f3 = 0;
-  auto re = sess->FetchPortalWireBatch("portal_tz", /*max_rows=*/0,
-                                       /*is_first_batch=*/true, &f3);
+  wire_detail::PgWireBatchSink re_sink;
+  auto re = sess->ExecutePortalBatch("portal_tz", /*max_rows=*/0,
+                                     /*is_first_batch=*/true, &f3, re_sink);
   ASSERT_TRUE(re.ok()) << re.status().message();
   EXPECT_TRUE(re.value().finished);
   EXPECT_FALSE(re.value().suspended);
   EXPECT_EQ(f3, 0u);
-  EXPECT_NE(re.value().wire_bytes.find("SELECT 60"), std::string::npos);
+  EXPECT_NE(re_sink.TakeWireBytes().find("SELECT 60"), std::string::npos);
 
   ASSERT_TRUE(sess->ClosePortal("portal_tz").ok());
   ASSERT_TRUE(sess->Execute("COMMIT").ok());

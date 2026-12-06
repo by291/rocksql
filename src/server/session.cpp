@@ -1099,17 +1099,16 @@ Session::Portal::Portal(Portal&&) noexcept = default;
 Session::Portal& Session::Portal::operator=(Portal&&) noexcept = default;
 
 void Session::Portal::ResetMaterializedState() noexcept {
-  materialized_result = {};
-  row_cursor = 0;
+  materialized_columns.clear();
+  materialized_chunks.clear();
+  materialized_command_tag.clear();
   chunk_cursor = 0;
   row_in_chunk_cursor = 0;
   materialized_tracker.reset();
 }
 
 void Session::Portal::ReleaseMaterializedPayload() noexcept {
-  materialized_result.chunks.clear();
-  materialized_result.rows.clear();
-  row_cursor = 0;
+  materialized_chunks.clear();
   chunk_cursor = 0;
   row_in_chunk_cursor = 0;
   materialized_tracker.reset();

@@ -42,6 +42,7 @@
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -733,20 +734,22 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
   //    (`is_streaming == true`, `first_batch.finished == true`,
   //    `has_more_statements == false`).
   {
+    wire_detail::PgWireBatchSink sink;
     auto step = sess->ExecuteSimpleQueryFirstStep(
-        "SELECT id, v FROM wire_t WHERE id = 2");
+        "SELECT id, v FROM wire_t WHERE id = 2", sink);
     ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_TRUE(step.value().is_streaming);
     EXPECT_TRUE(step.value().first_batch.finished);
     EXPECT_FALSE(step.value().has_more_statements);
-    EXPECT_FALSE(step.value().first_batch.wire_bytes.empty());
+    EXPECT_FALSE(sink.TakeWireBytes().empty());
   }
 
   // 2. Single-statement Simple Query DML completes in 1 fused step
   //    (`is_streaming == false`, `has_more_statements == false`).
   {
+    wire_detail::PgWireBatchSink sink;
     auto step = sess->ExecuteSimpleQueryFirstStep(
-        "UPDATE wire_t SET v = 25 WHERE id = 2");
+        "UPDATE wire_t SET v = 25 WHERE id = 2", sink);
     ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_FALSE(step.value().is_streaming);
     EXPECT_FALSE(step.value().has_more_statements);
@@ -756,8 +759,10 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
   // 3. Multi-statement script reports `has_more_statements == true` on stmt #1
   //    and `has_more_statements == false` on the final statement (0 EOF hop).
   {
+    wire_detail::PgWireBatchSink first_sink;
     auto first = sess->ExecuteSimpleQueryFirstStep(
-        "SELECT v FROM wire_t WHERE id = 1; SELECT v FROM wire_t WHERE id = 2");
+        "SELECT v FROM wire_t WHERE id = 1; SELECT v FROM wire_t WHERE id = 2",
+        first_sink);
     ASSERT_TRUE(first.ok()) << first.status().message();
     EXPECT_TRUE(first.value().is_streaming);
     EXPECT_TRUE(first.value().first_batch.finished);
@@ -768,17 +773,21 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
     EXPECT_TRUE(second.value().is_streaming);
     EXPECT_FALSE(second.value().has_more_statements);
 
-    auto second_batch = sess->FetchNextSimpleWireBatch();
+    wire_detail::PgWireBatchSink second_sink;
+    auto second_batch = sess->FetchNextSimpleBatch(second_sink);
     ASSERT_TRUE(second_batch.ok()) << second_batch.status().message();
     EXPECT_TRUE(second_batch.value().finished);
+    EXPECT_FALSE(second_sink.TakeWireBytes().empty());
   }
 
   // 4. Immediate error in streaming statement #1 returns error status cleanly
   //    before any `RowDescription` is emitted.
   {
-    auto err_step = sess->ExecuteSimpleQueryFirstStep("SELECT 1 / 0");
+    wire_detail::PgWireBatchSink err_sink;
+    auto err_step = sess->ExecuteSimpleQueryFirstStep("SELECT 1 / 0", err_sink);
     ASSERT_FALSE(err_step.ok());
     EXPECT_EQ(err_step.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+    EXPECT_TRUE(err_sink.TakeWireBytes().empty());
   }
 
   // 5. Extended Query `Parse` bind reuse: run #1 reuses `CachedParseBind`

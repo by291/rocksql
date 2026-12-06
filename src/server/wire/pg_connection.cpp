@@ -50,6 +50,7 @@
 #include "common/scope_exit.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -553,6 +554,107 @@ asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   co_return (co_await wire_async::SendErrorResponse(*stream_, err)).ok();
 }
 
+asio::awaitable<bool> PgConnection::EmitSimpleErrorAndReady(
+    const Status& err) {
+  if (!co_await SyncReportedTimeZone()) {
+    co_return false;
+  }
+  if (!(co_await wire_async::SendErrorResponse(*stream_, err)).ok()) {
+    co_return false;
+  }
+  co_return (co_await wire_async::SendReadyForQuery(
+                 *stream_, session_->TransactionStatusChar()))
+      .ok();
+}
+
+asio::awaitable<PgConnection::SimpleStmtOutcome>
+PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
+                                   std::string first_wire_bytes,
+                                   StreamBatchStatus first_status,
+                                   bool has_pre_pulled_first_batch) {
+  auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
+    co_await RunHighCleanupOnWorker(
+        worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
+  };
+
+  if (!stmt.is_streaming) {
+    if (!co_await SyncReportedTimeZone()) {
+      co_await abort_simple_on_io_error();
+      co_return SimpleStmtOutcome::DISCONNECT;
+    }
+    if (!(co_await wire_async::SendQueryResult(
+              *stream_, stmt.non_streaming_result,
+              session_->effective_timezone().get()))
+             .ok()) {
+      co_await abort_simple_on_io_error();
+      co_return SimpleStmtOutcome::DISCONNECT;
+    }
+    co_return SimpleStmtOutcome::OK;
+  }
+
+  bool sent_row_desc = false;
+  if (has_pre_pulled_first_batch) {
+    // First batch already succeeded inside `ExecuteSimpleQueryFirstStep`, so
+    // error deferral is preserved: write `RowDescription` ('T') followed by
+    // the pre-encoded first wire batch.
+    if (!(co_await wire_async::SendRowDescription(*stream_, stmt.columns))
+             .ok()) {
+      co_await abort_simple_on_io_error();
+      co_return SimpleStmtOutcome::DISCONNECT;
+    }
+    sent_row_desc = true;
+
+    if (!first_wire_bytes.empty()) {
+      if (!(co_await wire_async::SendRawBytes(*stream_, first_wire_bytes))
+               .ok()) {
+        co_await abort_simple_on_io_error();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
+    }
+
+    if (first_status.finished) {
+      co_return SimpleStmtOutcome::OK;
+    }
+  }
+
+  while (true) {
+    wire_detail::PgWireBatchSink batch_sink;
+    auto batch_res = co_await RunOnWorkerPool(
+        worker_pool_, CurrentTaskPriority(),
+        [&]() { return session_->FetchNextSimpleBatch(batch_sink); });
+    if (co_await TerminateIfFatal(batch_res.status())) {
+      co_return SimpleStmtOutcome::DISCONNECT;
+    }
+
+    if (!batch_res.ok()) {
+      const bool write_ok = co_await EmitSimpleErrorAndReady(batch_res.status());
+      co_return write_ok ? SimpleStmtOutcome::HANDLED_ERROR
+                         : SimpleStmtOutcome::DISCONNECT;
+    }
+
+    if (!sent_row_desc) {
+      if (!(co_await wire_async::SendRowDescription(*stream_, stmt.columns))
+               .ok()) {
+        co_await abort_simple_on_io_error();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
+      sent_row_desc = true;
+    }
+
+    const std::string wire_bytes = batch_sink.TakeWireBytes();
+    if (!wire_bytes.empty()) {
+      if (!(co_await wire_async::SendRawBytes(*stream_, wire_bytes)).ok()) {
+        co_await abort_simple_on_io_error();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
+    }
+
+    if (batch_res.value().finished) {
+      co_return SimpleStmtOutcome::OK;
+    }
+  }
+}
+
 asio::awaitable<void> PgConnection::AbortForTerminationAsync() {
   if (!session_) {
     co_return;
@@ -738,10 +840,12 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
   // so large `Execute(max_rows=0)` or large `max_rows` fetches apply genuine
   // TCP backpressure without materializing full result sets in server RAM.
   while (true) {
+    wire_detail::PgWireBatchSink sink;
     auto batch_res = co_await RunOnWorkerPool(
         worker_pool_, CurrentTaskPriority(), [&]() {
-          return session_->FetchPortalWireBatch(msg.portal_name, msg.max_rows,
-                                                is_first_batch, &rows_fetched);
+          return session_->ExecutePortalBatch(msg.portal_name, msg.max_rows,
+                                              is_first_batch, &rows_fetched,
+                                              sink);
         });
     is_first_batch = false;
 
@@ -752,12 +856,12 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       co_return co_await EmitExtendedError(batch_res.status());
     }
 
-    const WireStreamBatch& batch = batch_res.value();
-    if (batch.empty_query) {
+    const StreamBatchStatus& status = batch_res.value();
+    if (status.empty_query) {
       co_return (co_await wire_async::SendEmptyQueryResponse(*stream_)).ok();
     }
 
-    if (batch.finished) {
+    if (status.finished) {
       // Sync `ParameterStatus('TimeZone', ...)` strictly BEFORE flushing the
       // final `CommandComplete` frame so drivers observe the updated GUC ahead
       // of completion (matching PostgreSQL and `SimpleQueryMsg`).
@@ -766,9 +870,9 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       }
     }
 
-    if (!batch.wire_bytes.empty()) {
-      if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
-               .ok()) {
+    const std::string wire_bytes = sink.TakeWireBytes();
+    if (!wire_bytes.empty()) {
+      if (!(co_await wire_async::SendRawBytes(*stream_, wire_bytes)).ok()) {
         // Client socket reset or external termination mid-stream: release any
         // open portal iterators and disarm statement activity immediately via
         // `Priority::HIGH` so backpressure can never block resource cleanup.
@@ -779,7 +883,7 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       }
     }
 
-    if (batch.finished) {
+    if (status.finished) {
       co_return true;
     }
   }
@@ -816,38 +920,26 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
-  auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
-    co_await RunHighCleanupOnWorker(
-        worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
-  };
-
   // Phase 6.2 H6.2 — Single-Hop Simple Query Fusion:
   //   Parse + start statement #1 + (for streaming `SELECT`/`RETURNING`) pull
-  //   the first bounded wire batch inside ONE `WorkerPool` task. Single-
-  //   statement OLTP point `SELECT` and DML complete in 1 hop (down from 4 / 3
-  //   hops); multi-batch large `SELECT`s and multi-statement scripts seamlessly
-  //   continue below without any trailing empty EOF hop.
+  //   and wire-encode the first bounded batch inside ONE `WorkerPool` task.
+  //   Single-statement OLTP point `SELECT` and DML complete in 1 hop; multi-
+  //   batch large `SELECT`s and multi-statement scripts reuse the exact same
+  //   `DrainSimpleStatement` flow below.
+  wire_detail::PgWireBatchSink first_sink;
   auto first_res = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(),
-      [&]() { return session_->ExecuteSimpleQueryFirstStep(msg.query); });
+      worker_pool_, CurrentTaskPriority(), [&]() {
+        return session_->ExecuteSimpleQueryFirstStep(msg.query, first_sink);
+      });
   if (co_await TerminateIfFatal(first_res.status())) {
     co_return false;
   }
 
   if (!first_res.ok()) {
-    if (!co_await SyncReportedTimeZone()) {
-      co_return false;
-    }
-    if (!(co_await wire_async::SendErrorResponse(*stream_, first_res.status()))
-             .ok()) {
-      co_return false;
-    }
-    co_return (co_await wire_async::SendReadyForQuery(
-                   *stream_, session_->TransactionStatusChar()))
-        .ok();
+    co_return co_await EmitSimpleErrorAndReady(first_res.status());
   }
 
-  const SimpleFirstStepResult& first = first_res.value();
+  SimpleFirstStepResult first = std::move(first_res).value();
   bool has_more_statements = first.has_more_statements;
 
   if (first.empty_query) {
@@ -856,74 +948,19 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
     has_more_statements = false;
   } else if (!first.done) {
-    if (!first.is_streaming) {
-      if (!co_await SyncReportedTimeZone()) {
-        co_await abort_simple_on_io_error();
-        co_return false;
-      }
-      if (!(co_await wire_async::SendQueryResult(
-                *stream_, first.non_streaming_result,
-                session_->effective_timezone().get()))
-               .ok()) {
-        co_await abort_simple_on_io_error();
-        co_return false;
-      }
-    } else {
-      // First batch already succeeded inside `ExecuteSimpleQueryFirstStep`, so
-      // error deferral is preserved: write `RowDescription` ('T') followed by
-      // the pre-encoded first wire batch.
-      if (!(co_await wire_async::SendRowDescription(*stream_, first.columns))
-               .ok()) {
-        co_await abort_simple_on_io_error();
-        co_return false;
-      }
-      if (!first.first_batch.wire_bytes.empty()) {
-        if (!(co_await wire_async::SendRawBytes(*stream_,
-                                                first.first_batch.wire_bytes))
-                 .ok()) {
-          co_await abort_simple_on_io_error();
-          co_return false;
-        }
-      }
+    SimpleStatementStart stmt1;
+    stmt1.is_streaming = first.is_streaming;
+    stmt1.columns = std::move(first.columns);
+    stmt1.non_streaming_result = std::move(first.non_streaming_result);
 
-      // If statement #1 spans multiple wire batches, stream the remainder.
-      if (!first.first_batch.finished) {
-        while (true) {
-          auto batch_res = co_await RunOnWorkerPool(
-              worker_pool_, CurrentTaskPriority(),
-              [&]() { return session_->FetchNextSimpleWireBatch(); });
-          if (co_await TerminateIfFatal(batch_res.status())) {
-            co_return false;
-          }
-
-          if (!batch_res.ok()) {
-            if (!co_await SyncReportedTimeZone()) {
-              co_return false;
-            }
-            if (!(co_await wire_async::SendErrorResponse(*stream_,
-                                                         batch_res.status()))
-                     .ok()) {
-              co_return false;
-            }
-            co_return (co_await wire_async::SendReadyForQuery(
-                           *stream_, session_->TransactionStatusChar()))
-                .ok();
-          }
-
-          const WireStreamBatch& batch = batch_res.value();
-          if (!batch.wire_bytes.empty()) {
-            if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
-                     .ok()) {
-              co_await abort_simple_on_io_error();
-              co_return false;
-            }
-          }
-
-          if (batch.finished) {
-            break;
-          }
-        }
-      }
+    const SimpleStmtOutcome outcome = co_await DrainSimpleStatement(
+        stmt1, first_sink.TakeWireBytes(), first.first_batch,
+        /*has_pre_pulled_first_batch=*/true);
+    if (outcome == SimpleStmtOutcome::DISCONNECT) {
+      co_return false;
+    }
+    if (outcome == SimpleStmtOutcome::HANDLED_ERROR) {
+      co_return true;
     }
   }
 
@@ -939,17 +976,7 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
 
     if (!start_res.ok()) {
-      if (!co_await SyncReportedTimeZone()) {
-        co_return false;
-      }
-      if (!(co_await wire_async::SendErrorResponse(*stream_,
-                                                   start_res.status()))
-               .ok()) {
-        co_return false;
-      }
-      co_return (co_await wire_async::SendReadyForQuery(
-                     *stream_, session_->TransactionStatusChar()))
-          .ok();
+      co_return co_await EmitSimpleErrorAndReady(start_res.status());
     }
 
     const SimpleStatementStart& start = start_res.value();
@@ -964,66 +991,14 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
       break;
     }
 
-    if (!start.is_streaming) {
-      if (!co_await SyncReportedTimeZone()) {
-        co_await abort_simple_on_io_error();
-        co_return false;
-      }
-      if (!(co_await wire_async::SendQueryResult(
-                *stream_, start.non_streaming_result,
-                session_->effective_timezone().get()))
-               .ok()) {
-        co_await abort_simple_on_io_error();
-        co_return false;
-      }
-      continue;
+    const SimpleStmtOutcome outcome = co_await DrainSimpleStatement(
+        start, /*first_wire_bytes=*/{}, StreamBatchStatus{},
+        /*has_pre_pulled_first_batch=*/false);
+    if (outcome == SimpleStmtOutcome::DISCONNECT) {
+      co_return false;
     }
-
-    bool sent_row_desc = false;
-
-    while (true) {
-      auto batch_res = co_await RunOnWorkerPool(
-          worker_pool_, CurrentTaskPriority(),
-          [&]() { return session_->FetchNextSimpleWireBatch(); });
-      if (co_await TerminateIfFatal(batch_res.status())) {
-        co_return false;
-      }
-
-      if (!batch_res.ok()) {
-        if (!co_await SyncReportedTimeZone()) {
-          co_return false;
-        }
-        if (!(co_await wire_async::SendErrorResponse(*stream_,
-                                                     batch_res.status()))
-                 .ok()) {
-          co_return false;
-        }
-        co_return (co_await wire_async::SendReadyForQuery(
-                       *stream_, session_->TransactionStatusChar()))
-            .ok();
-      }
-
-      if (!sent_row_desc) {
-        if (!(co_await wire_async::SendRowDescription(*stream_, start.columns))
-                 .ok()) {
-          co_await abort_simple_on_io_error();
-          co_return false;
-        }
-        sent_row_desc = true;
-      }
-
-      const WireStreamBatch& batch = batch_res.value();
-      if (!batch.wire_bytes.empty()) {
-        if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
-                 .ok()) {
-          co_await abort_simple_on_io_error();
-          co_return false;
-        }
-      }
-
-      if (batch.finished) {
-        break;
-      }
+    if (outcome == SimpleStmtOutcome::HANDLED_ERROR) {
+      co_return true;
     }
   }
 

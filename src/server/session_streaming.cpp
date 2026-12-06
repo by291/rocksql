@@ -3,13 +3,15 @@
 // =============================================================================
 //
 // Implements incremental pull-based query streaming shared by Extended Query
-// suspended `Portal`s and Simple Query wire batch streaming (`PgConnection`):
-//   - `CreateStreamingQueryState`, `FinishStreamingState`, `AbortStreamingState`
+// suspended `Portal`s and Simple Query batch streaming (`PgConnection`):
+//   - `OpenStreamingQuery`, `PullStreamingBatch`, `FinishStreamingState`,
+//     `AbortStreamingState`
 //   - `CloseOrAbortPortalStream`, `MaterializePortalStream`,
 //     `MaterializeSuspendedInTxnPortals`, `MaterializeSuspendedIdlePortals`,
 //     `CloseAllStreamingPortals`
-//   - `BeginSimpleQueryStream`, `StartNextSimpleStatement`,
-//     `FetchNextSimpleWireBatch`, `AbortSimpleQueryStream`
+//   - `ExecuteSimpleQueryFirstStep`, `BeginSimpleQueryStream`,
+//     `StartNextSimpleStatement`, `FetchNextSimpleBatch`,
+//     `AbortSimpleQueryStream`
 // =============================================================================
 
 #include "server/session.hpp"
@@ -44,7 +46,6 @@
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/database.hpp"
-#include "server/wire/wire_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -488,10 +489,10 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
 
   if (auto live = portals_.find(portal_name); live != portals_.end()) {
     live->second.ResetMaterializedState();
-    live->second.materialized_result.columns = std::move(columns);
-    live->second.materialized_result.chunks = std::move(drained_chunks);
-    live->second.materialized_result.command_tag = std::move(fin_res).value();
-    if (!live->second.materialized_result.chunks.empty()) {
+    live->second.materialized_columns = std::move(columns);
+    live->second.materialized_chunks = std::move(drained_chunks);
+    live->second.materialized_command_tag = std::move(fin_res).value();
+    if (!live->second.materialized_chunks.empty()) {
       live->second.materialized_tracker = std::move(local_tracker);
     }
     live->second.executed = true;
@@ -570,11 +571,139 @@ Status Session::CloseAllStreamingPortals(bool abort_txns) {
 }
 
 // =============================================================================
-// Wire-Streaming Simple Query API (used by `PgConnection::Handle(SimpleQueryMsg)`)
+// Shared Streaming Batch Pull Engine (Simple Query + Extended Query Portals)
+// =============================================================================
+
+Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
+    StreamingQueryState* state, uint32_t max_rows, bool is_portal,
+    uint64_t* rows_fetched_this_execute, ResultBatchSink& sink) {
+  uint64_t fetched_so_far =
+      (rows_fetched_this_execute != nullptr) ? *rows_fetched_this_execute : 0;
+  const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
+
+  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
+  // main batch pulls AND any portal `max_rows` lookahead peek) and ALWAYS
+  // release it BEFORE returning to callers so idle client think-time, network
+  // backpressure, or commit/rollback I/O never pins an analytical slot.
+  OlapAdmissionGuard olap_burst_guard;
+
+  auto ensure_olap_slot = [&]() -> Status {
+    if (!olap_burst_guard.holds_slot() && state->executor != nullptr &&
+        state->executor->is_heavy_olap() && db_ != nullptr &&
+        db_->olap_gate() != nullptr) {
+      auto guard_res =
+          db_->olap_gate()->Acquire(state->executor->shared_exec_ctx());
+      if (!guard_res.ok()) {
+        return guard_res.status();
+      }
+      olap_burst_guard = std::move(guard_res).value();
+    }
+    return Status::Ok();
+  };
+
+  while (!sink.ShouldYieldBatch() &&
+         (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
+    if (state->chunk_cursor >= state->current_chunk.size()) {
+      if (state->stream_exhausted || state->executor == nullptr) {
+        state->stream_exhausted = true;
+        break;
+      }
+
+      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+        olap_burst_guard.Release();
+        return slot_st;
+      }
+
+      auto pull_res = state->executor->PullNextChunk(&state->current_chunk);
+      if (!pull_res.ok()) {
+        olap_burst_guard.Release();
+        return pull_res.status();
+      }
+
+      state->chunk_cursor = 0;
+      if (pull_res.value() == SourceResult::FINISHED) {
+        state->stream_exhausted = true;
+        break;
+      }
+    }
+
+    const size_t avail = state->current_chunk.size() - state->chunk_cursor;
+    size_t limit_rows = std::min(avail, sink.MaxRowsRemaining());
+    if (max_rows > 0) {
+      const size_t rem_for_exec = static_cast<size_t>(
+          static_cast<uint64_t>(max_rows) - fetched_so_far);
+      limit_rows = std::min(limit_rows, rem_for_exec);
+    }
+    if (limit_rows == 0) {
+      break;
+    }
+
+    sink.ConsumeChunkSlice(state->current_chunk, state->chunk_cursor,
+                           limit_rows, tz);
+    state->chunk_cursor += limit_rows;
+    state->total_rows_emitted += limit_rows;
+    fetched_so_far += limit_rows;
+
+    if (state->chunk_cursor >= state->current_chunk.size()) {
+      state->current_chunk.Clear();
+      state->chunk_cursor = 0;
+    }
+  }
+
+  if (rows_fetched_this_execute != nullptr) {
+    *rows_fetched_this_execute = fetched_so_far;
+  }
+
+  const bool hit_max_rows =
+      (max_rows > 0 && fetched_so_far >= static_cast<uint64_t>(max_rows));
+  const bool at_eof = (state->stream_exhausted &&
+                       state->chunk_cursor >= state->current_chunk.size());
+
+  if (!at_eof && !hit_max_rows) {
+    olap_burst_guard.Release();
+    return StreamPullOutcome::YIELD_BATCH;
+  }
+
+  if (is_portal && hit_max_rows) {
+    // 1-chunk lookahead when `max_rows` landed exactly on a chunk boundary so
+    // `PortalSuspended` ('s') vs `CommandComplete` ('C') matches exact EOF.
+    bool has_more = false;
+    if (state->chunk_cursor < state->current_chunk.size()) {
+      has_more = true;
+    } else if (!state->stream_exhausted && state->executor != nullptr) {
+      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+        olap_burst_guard.Release();
+        return slot_st;
+      }
+      auto peek_res = state->executor->PullNextChunk(&state->current_chunk);
+      if (!peek_res.ok()) {
+        olap_burst_guard.Release();
+        return peek_res.status();
+      }
+      state->chunk_cursor = 0;
+      if (peek_res.value() == SourceResult::FINISHED) {
+        state->stream_exhausted = true;
+        has_more = false;
+      } else {
+        has_more = (state->current_chunk.size() > 0);
+      }
+    }
+
+    olap_burst_guard.Release();
+    return has_more ? StreamPullOutcome::PORTAL_SUSPENDED
+                    : StreamPullOutcome::STREAM_EOF;
+  }
+
+  olap_burst_guard.Release();
+  return StreamPullOutcome::STREAM_EOF;
+}
+
+// =============================================================================
+// Protocol-Agnostic Streaming Simple Query API
 // =============================================================================
 
 Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
-    std::string_view sql) {
+    std::string_view sql, ResultBatchSink& first_batch_sink) {
   if (Status begin_st = BeginSimpleQueryStream(sql); !begin_st.ok()) {
     return begin_st;
   }
@@ -593,16 +722,16 @@ Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
   out.columns = std::move(start.columns);
   out.non_streaming_result = std::move(start.non_streaming_result);
 
-  // For streamable `SELECT` / `DML RETURNING`, pull and wire-encode the first
-  // bounded batch inside the exact same `WorkerPool` hop. Any immediate error
-  // (`SELECT 1 / 0`) propagates out BEFORE `PgConnection` writes `'T'`,
-  // preserving wire error deferral identically.
+  // For streamable `SELECT` / `DML RETURNING`, pull and push the first bounded
+  // batch into `first_batch_sink` inside the exact same `WorkerPool` hop. Any
+  // immediate error (`SELECT 1 / 0`) propagates out BEFORE `PgConnection`
+  // writes `'T'`, preserving wire error deferral identically.
   if (out.is_streaming) {
-    auto batch_res = FetchNextSimpleWireBatch();
+    auto batch_res = FetchNextSimpleBatch(first_batch_sink);
     if (!batch_res.ok()) {
       return batch_res.status();
     }
-    out.first_batch = std::move(batch_res).value();
+    out.first_batch = batch_res.value();
   }
 
   return out;
@@ -767,9 +896,9 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
   return out;
 }
 
-Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
+Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
   if (simple_stream_ == nullptr || simple_stream_->active_stmt == nullptr) {
-    return WireStreamBatch{.finished = true};
+    return StreamBatchStatus{.finished = true};
   }
 
   SimpleQueryStream& sq = *simple_stream_;
@@ -791,14 +920,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
         .count();
   };
 
-  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (never
-  // across Asio async_write, commit/rollback I/O, or stream teardown). Declared
-  // before `fail_stream` so error paths release the slot BEFORE destroying
-  // `StreamingQueryState` and its owned `PipelineExecutor`.
-  OlapAdmissionGuard olap_burst_guard;
-
   auto fail_stream = [&](Status err) -> Status {
-    olap_burst_guard.Release();
     std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
     AbortStreamingState(owned_st.get(),
                         /*fail_in_txn=*/!owned_st->is_idle_autocommit());
@@ -817,100 +939,52 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
     return err;
   };
 
-  wire_detail::PacketBuffer pkt;
-  pkt.Reserve(4096);
-  size_t batch_rows = 0;
-
-  while (batch_rows < session_detail::kWireStreamBatchMaxRows &&
-         pkt.size() < session_detail::kWireStreamBatchTargetBytes) {
-    if (st->chunk_cursor >= st->current_chunk.size()) {
-      if (st->stream_exhausted || st->executor == nullptr) {
-        st->stream_exhausted = true;
-        break;
-      }
-
-      if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
-          db_ != nullptr && db_->olap_gate() != nullptr) {
-        auto guard_res =
-            db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
-        if (!guard_res.ok()) {
-          return fail_stream(guard_res.status());
-        }
-        olap_burst_guard = std::move(guard_res).value();
-      }
-
-      auto pull_res = st->executor->PullNextChunk(&st->current_chunk);
-      if (!pull_res.ok()) {
-        return fail_stream(pull_res.status());
-      }
-
-      st->chunk_cursor = 0;
-      if (pull_res.value() == SourceResult::FINISHED) {
-        st->stream_exhausted = true;
-        break;
-      }
-    }
-
-    const size_t avail = st->current_chunk.size() - st->chunk_cursor;
-    const size_t take = std::min(
-        avail, session_detail::kWireStreamBatchMaxRows - batch_rows);
-    wire_detail::AppendDataChunkRows(&pkt, st->current_chunk, st->chunk_cursor,
-                                     st->chunk_cursor + take);
-    st->chunk_cursor += take;
-    st->total_rows_emitted += take;
-    batch_rows += take;
-
-    if (st->chunk_cursor >= st->current_chunk.size()) {
-      st->current_chunk.Clear();
-      st->chunk_cursor = 0;
-    }
+  uint64_t batch_rows = 0;
+  auto pull_res = PullStreamingBatch(st, /*max_rows=*/0, /*is_portal=*/false,
+                                     &batch_rows, sink);
+  if (!pull_res.ok()) {
+    return fail_stream(pull_res.status());
   }
 
-  // Release the analytical slot immediately once chunk pulling ends, BEFORE
-  // `FinishStreamingState` commits/tears down `StreamingQueryState`.
-  olap_burst_guard.Release();
+  if (pull_res.value() == StreamPullOutcome::YIELD_BATCH) {
+    return StreamBatchStatus{.finished = false};
+  }
 
-  WireStreamBatch batch;
-  if (st->stream_exhausted && st->chunk_cursor >= st->current_chunk.size()) {
-    const uint64_t total_rows = st->total_rows_emitted;
-    std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
-    auto fin_res = FinishStreamingState(owned_st.get());
-    owned_st.reset();
-    if (!fin_res.ok()) {
-      Status err = fin_res.status();
-      LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
-      if (simple_stream_ != nullptr) {
-        if (simple_stream_->stmt_activity_armed) {
-          EndStreamingStatementActivity();
-          simple_stream_->stmt_activity_armed = false;
-        }
-        simple_stream_.reset();
-      }
-      return err;
-    }
-
-    const std::string tag = std::move(fin_res).value();
-    wire_detail::AppendCommandComplete(&pkt, tag);
-
-    const double ms = elapsed_ms();
-    if (ShouldLogQueryComplete(ms)) {
-      LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
-    }
+  const uint64_t total_rows = st->total_rows_emitted;
+  std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
+  auto fin_res = FinishStreamingState(owned_st.get());
+  owned_st.reset();
+  if (!fin_res.ok()) {
+    Status err = fin_res.status();
+    LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
     if (simple_stream_ != nullptr) {
       if (simple_stream_->stmt_activity_armed) {
         EndStreamingStatementActivity();
         simple_stream_->stmt_activity_armed = false;
       }
-      if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
-        simple_stream_.reset();
-      }
+      simple_stream_.reset();
     }
-
-    batch.finished = true;
+    return err;
   }
 
-  batch.wire_bytes = pkt.TakeData();
-  return batch;
+  const std::string tag = std::move(fin_res).value();
+  sink.OnCommandComplete(tag);
+
+  const double ms = elapsed_ms();
+  if (ShouldLogQueryComplete(ms)) {
+    LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
+  }
+  if (simple_stream_ != nullptr) {
+    if (simple_stream_->stmt_activity_armed) {
+      EndStreamingStatementActivity();
+      simple_stream_->stmt_activity_armed = false;
+    }
+    if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
+      simple_stream_.reset();
+    }
+  }
+
+  return StreamBatchStatus{.finished = true};
 }
 
 void Session::AbortSimpleQueryStream() noexcept {

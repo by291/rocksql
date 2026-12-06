@@ -87,11 +87,6 @@ namespace session_detail {
                                                uint64_t rows_affected,
                                                uint64_t row_count);
 
-// Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
-// bounds server RAM per connection while amortizing coroutine/pool switches.
-inline constexpr size_t kWireStreamBatchMaxRows = 4096;
-inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
-
 }  // namespace session_detail
 
 // -----------------------------------------------------------------------------

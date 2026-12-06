@@ -48,6 +48,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/pg_wire.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "wire_test_utils.hpp"
 
 namespace rocksql {
@@ -590,8 +591,10 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
 
     // Fetch first 5 rows -> portal suspends in live streaming state.
     uint64_t fetched = 0;
-    auto batch1 = sess->FetchPortalWireBatch("p1", /*max_rows=*/5,
-                                             /*is_first_batch=*/true, &fetched);
+    wire_detail::PgWireBatchSink sink1;
+    auto batch1 = sess->ExecutePortalBatch("p1", /*max_rows=*/5,
+                                           /*is_first_batch=*/true, &fetched,
+                                           sink1);
     ASSERT_TRUE(batch1.ok()) << batch1.status().message();
     EXPECT_TRUE(batch1.value().finished);
     EXPECT_TRUE(batch1.value().suspended);
@@ -606,9 +609,10 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
 
     // Fetch 10 more rows from materialized chunks -> still suspended & tracked.
     uint64_t fetched2 = 0;
-    auto batch2 = sess->FetchPortalWireBatch("p1", /*max_rows=*/10,
-                                             /*is_first_batch=*/true,
-                                             &fetched2);
+    wire_detail::PgWireBatchSink sink2;
+    auto batch2 = sess->ExecutePortalBatch("p1", /*max_rows=*/10,
+                                           /*is_first_batch=*/true, &fetched2,
+                                           sink2);
     ASSERT_TRUE(batch2.ok()) << batch2.status().message();
     EXPECT_TRUE(batch2.value().finished);
     EXPECT_TRUE(batch2.value().suspended);
@@ -620,11 +624,12 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
     bool first = true;
     std::string final_wire;
     for (;;) {
-      auto b = sess->FetchPortalWireBatch("p1", /*max_rows=*/0, first,
-                                          &fetched3);
+      wire_detail::PgWireBatchSink sink3;
+      auto b = sess->ExecutePortalBatch("p1", /*max_rows=*/0, first, &fetched3,
+                                        sink3);
       ASSERT_TRUE(b.ok()) << b.status().message();
       first = false;
-      final_wire.append(b.value().wire_bytes);
+      final_wire.append(sink3.TakeWireBytes());
       if (b.value().finished) {
         EXPECT_FALSE(b.value().suspended);
         break;
@@ -639,14 +644,15 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
 
     // Re-executing the exhausted portal MUST still return 0 rows + `SELECT 40`.
     uint64_t re_fetched = 0;
-    auto re_exec = sess->FetchPortalWireBatch("p1", /*max_rows=*/0,
-                                              /*is_first_batch=*/true,
-                                              &re_fetched);
+    wire_detail::PgWireBatchSink re_sink;
+    auto re_exec = sess->ExecutePortalBatch("p1", /*max_rows=*/0,
+                                            /*is_first_batch=*/true,
+                                            &re_fetched, re_sink);
     ASSERT_TRUE(re_exec.ok()) << re_exec.status().message();
     EXPECT_TRUE(re_exec.value().finished);
     EXPECT_FALSE(re_exec.value().suspended);
     EXPECT_EQ(re_fetched, 0u);
-    EXPECT_NE(re_exec.value().wire_bytes.find("SELECT 40"), std::string::npos);
+    EXPECT_NE(re_sink.TakeWireBytes().find("SELECT 40"), std::string::npos);
     EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 
     ASSERT_TRUE(sess->ClosePortal("p1").ok());

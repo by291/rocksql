@@ -43,6 +43,7 @@
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -703,8 +704,10 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
     ASSERT_TRUE(s1->Bind("portal_olap", "p_olap", {}, {}, {}).ok());
 
     uint64_t fetched = 0;
-    auto batch1 = s1->FetchPortalWireBatch("portal_olap", /*max_rows=*/5,
-                                           /*is_first_batch=*/true, &fetched);
+    wire_detail::PgWireBatchSink sink1;
+    auto batch1 = s1->ExecutePortalBatch("portal_olap", /*max_rows=*/5,
+                                         /*is_first_batch=*/true, &fetched,
+                                         sink1);
     ASSERT_TRUE(batch1.ok()) << batch1.status().message();
     EXPECT_TRUE(batch1.value().suspended);
     EXPECT_EQ(fetched, 5u);
@@ -717,7 +720,7 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
     EXPECT_EQ(s2_olap.value()[0].rows[0][0].GetInt8(), 5000);
     EXPECT_EQ(db->olap_gate()->active_count(), 0u);
 
-    // Verify that a subsequent `FetchPortalWireBatch` which drains the exact
+    // Verify that a subsequent `ExecutePortalBatch` which drains the exact
     // residual rows of chunk 0 (`1024 - 5 = 1019`) and triggers ONLY the
     // chunk-boundary lookahead peek still acquires `OlapAdmissionGate`.
     {
@@ -728,10 +731,12 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
 
       std::atomic<bool> peek_done{false};
       uint64_t fetched2 = 0;
-      Result<WireStreamBatch> batch2 = Status::Ok();
+      Result<StreamBatchStatus> batch2 = Status::Ok();
+      wire_detail::PgWireBatchSink sink2;
       std::thread t_peek([&]() {
-        batch2 = s1->FetchPortalWireBatch("portal_olap", /*max_rows=*/1019,
-                                          /*is_first_batch=*/false, &fetched2);
+        batch2 = s1->ExecutePortalBatch("portal_olap", /*max_rows=*/1019,
+                                        /*is_first_batch=*/false, &fetched2,
+                                        sink2);
         peek_done.store(true, std::memory_order_release);
       });
 
