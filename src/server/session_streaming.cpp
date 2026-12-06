@@ -532,14 +532,17 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   }
 
   auto local_tracker = std::make_unique<MemoryTracker>(
-      db_ != nullptr ? db_->memory_manager() : nullptr, /*work_mem_bytes=*/0);
+      db_ != nullptr ? db_->memory_manager() : nullptr, /*work_mem_bytes=*/0,
+      (st->executor != nullptr && !st->executor->is_heavy_olap())
+          ? MemoryClass::OLTP_SHIELDED
+          : MemoryClass::STANDARD);
   std::vector<DataChunk> drained_chunks;
   uint64_t last_chunk_tracked_bytes = 0;
 
   auto append_slice = [&](const DataChunk& src, size_t start_row,
-                          size_t count) {
+                          size_t count) -> Status {
     if (count == 0) {
-      return;
+      return Status::Ok();
     }
 
     if (col_types.empty() && src.column_count() > 0) {
@@ -549,19 +552,26 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     if (!drained_chunks.empty() &&
         drained_chunks.back().size() + count <=
             drained_chunks.back().capacity()) {
+      const size_t prev_size = drained_chunks.back().size();
       AppendChunkRows(&drained_chunks.back(), src, start_row, count);
       const uint64_t new_bytes = EstimateChunkMemoryBytes(drained_chunks.back());
-      if (new_bytes >= last_chunk_tracked_bytes) {
-        local_tracker->Reserve(new_bytes - last_chunk_tracked_bytes);
-      } else {
+      if (new_bytes > last_chunk_tracked_bytes) {
+        const uint64_t delta = new_bytes - last_chunk_tracked_bytes;
+        if (!local_tracker->TryReserveNonSpillable(delta)) {
+          drained_chunks.back().SetCardinality(prev_size);
+          return Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "materialized portal buffer exceeded max_query_memory_bytes");
+        }
+      } else if (new_bytes < last_chunk_tracked_bytes) {
         local_tracker->Release(last_chunk_tracked_bytes - new_bytes);
       }
       last_chunk_tracked_bytes = new_bytes;
-      return;
+      return Status::Ok();
     }
 
     const size_t new_cap =
-        (drained_chunks.empty() && count < 256u)
+        (drained_chunks.empty() && count < 512u)
             ? count
             : std::max<size_t>(kStandardVectorSize, count);
     DataChunk owned;
@@ -569,15 +579,29 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     AppendChunkRows(&owned, src, start_row, count);
 
     const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
-    local_tracker->Reserve(chunk_bytes);
+    if (!local_tracker->TryReserveNonSpillable(chunk_bytes)) {
+      return Status::Error(
+          SqlState::OUT_OF_MEMORY,
+          "materialized portal buffer exceeded max_query_memory_bytes");
+    }
     last_chunk_tracked_bytes = chunk_bytes;
     drained_chunks.push_back(std::move(owned));
+    return Status::Ok();
   };
 
   // First append any unread residual rows from `current_chunk`.
   if (st->chunk_cursor < st->current_chunk.size()) {
     const size_t rem = st->current_chunk.size() - st->chunk_cursor;
-    append_slice(st->current_chunk, st->chunk_cursor, rem);
+    if (Status app_st = append_slice(st->current_chunk, st->chunk_cursor, rem);
+        !app_st.ok()) {
+      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+      stream.reset();
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.ResetMaterializedState();
+        live->second.failed_status = app_st;
+      }
+      return app_st;
+    }
     st->total_rows_emitted += rem;
     st->chunk_cursor = st->current_chunk.size();
   }
@@ -633,7 +657,17 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     }
 
     const size_t n = chunk.size();
-    append_slice(chunk, /*start_row=*/0, n);
+    if (Status app_st = append_slice(chunk, /*start_row=*/0, n);
+        !app_st.ok()) {
+      olap_burst_guard.Release();
+      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+      stream.reset();
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.ResetMaterializedState();
+        live->second.failed_status = app_st;
+      }
+      return app_st;
+    }
     st->total_rows_emitted += n;
   }
 

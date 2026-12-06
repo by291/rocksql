@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "execution/operators/dml_operators.hpp"
+#include "execution/operators/dml_target_pk_set.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -190,8 +191,18 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     // PostgreSQL `DELETE ... USING` deduplication: when multiple joined `USING`
     // rows match the same target row, delete the target row at most once (on
     // the first match) and skip subsequent duplicates without re-locking.
-    if (has_from_clause_ && !seen_target_pks_.insert(old_pk_key).second) {
-      continue;
+    // Backed by spillable `DmlTargetPkSet` to bound RAM on large joins.
+    if (has_from_clause_) {
+      if (seen_target_pks_ == nullptr) {
+        seen_target_pks_ = std::make_unique<DmlTargetPkSet>(exec_ctx_, txn_);
+      }
+      auto first_res = seen_target_pks_->MarkAndCheckFirstSeen(old_pk_key);
+      if (!first_res.ok()) {
+        return first_res.status();
+      }
+      if (!first_res.value()) {
+        continue;
+      }
     }
 
     const size_t row_lock_mark = txn_->CaptureLockUndoMark();

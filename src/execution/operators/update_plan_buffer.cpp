@@ -100,8 +100,12 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
 PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
     std::span<const size_t> affected_index_indices,
-    bool enable_spill_compression)
-    : table_(table),
+    bool enable_spill_compression, MemoryManager* memory_manager,
+    MemoryClass mem_class)
+    : tracker_(memory_manager,
+               (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
+               mem_class),
+      table_(table),
       txn_(txn),
       modifies_pk_(modifies_pk),
       affected_index_indices_(affected_index_indices.begin(),
@@ -240,6 +244,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
   plans_mem_.push_back(std::move(plan));
   projected_write_bytes_ += delta_projected_bytes;
   ++row_count_;
+  SyncTracker();
 
   return MaybeSpill();
 }
@@ -308,13 +313,26 @@ void PhysicalUpdate::UpdatePlanBuffer::Reset() noexcept {
   plans_mem_bytes_ = 0;
   vacated_mem_.clear();
   vacated_mem_bytes_ = 0;
+  SyncTracker();
   target_mem_.clear();
   target_mem_bytes_ = 0;
+  SyncTracker();
   projected_write_bytes_ = 0;
   row_count_ = 0;
   plans_spill_.Reset();
   vacated_spill_.Reset();
   target_spill_.Reset();
+  SyncTracker();
+}
+
+void PhysicalUpdate::UpdatePlanBuffer::SyncTracker() noexcept {
+  const uint64_t want = static_cast<uint64_t>(ResidentMemBytes());
+  const uint64_t cur = tracker_.used_bytes();
+  if (want > cur) {
+    tracker_.Reserve(want - cur);
+  } else if (cur > want) {
+    tracker_.Release(cur - want);
+  }
 }
 
 size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
@@ -512,7 +530,8 @@ Status PhysicalUpdate::UpdatePlanBuffer::MaybeSpill() {
     return Status::Ok();
   }
 
-  while (ResidentMemBytes() >= spill_bytes_) {
+  while (ResidentMemBytes() >= spill_bytes_ ||
+         (ResidentMemBytes() > 0 && tracker_.ShouldSpill())) {
     if (!plans_mem_.empty() && plans_mem_bytes_ >= vacated_mem_bytes_ &&
         plans_mem_bytes_ >= target_mem_bytes_) {
       if (Status st = FlushPlans(); !st.ok()) {
@@ -554,6 +573,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushPlans() {
 
   plans_mem_.clear();
   plans_mem_bytes_ = 0;
+  SyncTracker();
   return Status::Ok();
 }
 
@@ -579,6 +599,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushVacated() {
 
   vacated_mem_.clear();
   vacated_mem_bytes_ = 0;
+  SyncTracker();
 
   if (vacated_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
     if (Status st = vacated_spill_.CompactRuns(/*merge_fn=*/nullptr);
@@ -613,6 +634,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushTargets() {
 
   target_mem_.clear();
   target_mem_bytes_ = 0;
+  SyncTracker();
 
   if (target_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
     // Every run came from a `std::set`, so any collision encountered during

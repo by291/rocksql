@@ -731,6 +731,62 @@ uint64_t EstimateChunkMemoryBytes(const DataChunk& chunk) noexcept {
   return total;
 }
 
+uint64_t EstimateValueMemoryBytes(const Value& val) noexcept {
+  uint64_t bytes = static_cast<uint64_t>(sizeof(Value));
+  if (val.IsNull()) {
+    return bytes;
+  }
+
+  switch (val.Type().id) {
+    case TypeId::TEXT:
+      bytes += static_cast<uint64_t>(val.GetText().size());
+      break;
+    case TypeId::BYTEA:
+      bytes += static_cast<uint64_t>(val.GetBytea().size());
+      break;
+    case TypeId::JSONB:
+      bytes += static_cast<uint64_t>(val.GetJsonb().size());
+      break;
+    case TypeId::ARRAY: {
+      const auto& elems = val.GetArray();
+      bytes += static_cast<uint64_t>(elems.capacity()) * sizeof(Value);
+      for (const Value& elem : elems) {
+        bytes += EstimateValueMemoryBytes(elem);
+      }
+      break;
+    }
+    case TypeId::STRUCT: {
+      const auto& fields = val.GetStruct();
+      bytes += static_cast<uint64_t>(fields.capacity()) * sizeof(Value);
+      for (const Value& field : fields) {
+        bytes += EstimateValueMemoryBytes(field);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  return bytes;
+}
+
+uint64_t EstimateRowsMemoryBytes(
+    const std::vector<std::vector<Value>>& rows) noexcept {
+  if (rows.empty()) {
+    return 0;
+  }
+
+  uint64_t total = static_cast<uint64_t>(rows.capacity()) *
+                   sizeof(std::vector<Value>);
+  for (const auto& row : rows) {
+    total += static_cast<uint64_t>(row.capacity()) * sizeof(Value);
+    for (const Value& v : row) {
+      total += EstimateValueMemoryBytes(v);
+    }
+  }
+  return total;
+}
+
 void AppendChunkRows(DataChunk* dst, const DataChunk& src, size_t start_row,
                      size_t count) {
   assert(dst != nullptr);

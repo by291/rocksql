@@ -29,6 +29,7 @@
 
 #include "common/status.hpp"
 #include "common/value.hpp"
+#include "execution/memory_manager.hpp"
 #include "execution/operators/dml_operators.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "txn/spill_store.hpp"
@@ -55,7 +56,9 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   UpdatePlanBuffer(const TableCatalogEntry* table, Transaction* txn,
                    bool modifies_pk,
                    std::span<const size_t> affected_index_indices,
-                   bool enable_spill_compression = true);
+                   bool enable_spill_compression = true,
+                   MemoryManager* memory_manager = nullptr,
+                   MemoryClass mem_class = MemoryClass::STANDARD);
 
   ~UpdatePlanBuffer() noexcept;
 
@@ -138,7 +141,9 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   [[nodiscard]] Status FlushPlans();
   [[nodiscard]] Status FlushVacated();
   [[nodiscard]] Status FlushTargets();
+  void SyncTracker() noexcept;
 
+  MemoryTracker tracker_;
   const TableCatalogEntry* table_ = nullptr;
   Transaction* txn_ = nullptr;
   bool modifies_pk_ = false;

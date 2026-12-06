@@ -3,6 +3,7 @@
 // =============================================================================
 
 #include "execution/operators/dml_operators.hpp"
+#include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/operators/update_plan_buffer.hpp"
 
 #include <algorithm>
@@ -316,7 +317,9 @@ PhysicalUpdate::PhysicalUpdate(
           (exec_ctx_ == nullptr || exec_ctx_->enable_spill_compression);
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
           table_.get(), txn_, modifies_pk_, affected_index_indices_,
-          compress_spill);
+          compress_spill,
+          (exec_ctx_ != nullptr) ? exec_ctx_->memory_manager : nullptr,
+          ExecMemoryClass(exec_ctx_));
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least
@@ -616,11 +619,21 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
     // PostgreSQL `UPDATE ... FROM` semantics: when multiple joined `FROM` rows
     // match the same target row, only the first matched row updates the target;
-    // subsequent matches are silently skipped.
-    if (has_from_clause_ && !seen_target_pks_.insert(old_pk_key).second) {
-      prep[r].skipped = true;
-      any_skipped = true;
-      continue;
+    // subsequent matches are silently skipped. Backed by spillable
+    // `DmlTargetPkSet` so huge multi-table updates stay bounded in RAM.
+    if (has_from_clause_) {
+      if (seen_target_pks_ == nullptr) {
+        seen_target_pks_ = std::make_unique<DmlTargetPkSet>(exec_ctx_, txn_);
+      }
+      auto first_res = seen_target_pks_->MarkAndCheckFirstSeen(old_pk_key);
+      if (!first_res.ok()) {
+        return first_res.status();
+      }
+      if (!first_res.value()) {
+        prep[r].skipped = true;
+        any_skipped = true;
+        continue;
+      }
     }
 
     const size_t row_lock_mark = txn_->CaptureLockUndoMark();

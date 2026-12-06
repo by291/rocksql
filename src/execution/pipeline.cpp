@@ -35,7 +35,8 @@
 
 namespace rocksql {
 
-SubqueryExecCache::SubqueryExecCache() = default;
+SubqueryExecCache::SubqueryExecCache(MemoryManager* mgr, MemoryClass mem_class)
+    : tracker(mgr, /*work_mem_bytes=*/0, mem_class) {}
 SubqueryExecCache::~SubqueryExecCache() = default;
 
 // =============================================================================
@@ -177,14 +178,23 @@ void PipelineTelemetryTable::AddProfileStats(
 // QueryResultSink
 // =============================================================================
 
-QueryResultSink::QueryResultSink(const ExecContext* exec_ctx)
+QueryResultSink::QueryResultSink(const ExecContext* exec_ctx,
+                                 bool discard_results)
     : exec_ctx_(exec_ctx),
+      discard_results_(discard_results),
       tracker_(exec_ctx != nullptr ? exec_ctx->memory_manager : nullptr,
-               /*work_mem_bytes=*/0) {}
+               /*work_mem_bytes=*/0, ExecMemoryClass(exec_ctx)) {}
 
 Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   const size_t row_count = chunk.size();
   if (row_count == 0) {
+    return SinkResult::NEED_MORE_INPUT;
+  }
+
+  // `EXPLAIN ANALYZE` discard sink: count output rows without materializing
+  // or reserving result-buffer memory.
+  if (discard_results_) {
+    total_rows_ += row_count;
     return SinkResult::NEED_MORE_INPUT;
   }
 
@@ -195,15 +205,23 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   }
 
   // Coalesce into `chunks_.back()` whenever the incoming batch fits cleanly in
-  // its remaining capacity, updating `tracker_` by the exact signed byte delta.
+  // its remaining capacity, enforcing `TryReserveNonSpillable()` and rolling
+  // back cardinality cleanly on `53200 out_of_memory`.
   if (!chunks_.empty() &&
       chunks_.back().size() + row_count <= chunks_.back().capacity()) {
+    const size_t prev_size = chunks_.back().size();
     AppendChunkRows(&chunks_.back(), chunk, /*start_row=*/0, row_count);
 
     const uint64_t new_bytes = EstimateChunkMemoryBytes(chunks_.back());
-    if (new_bytes >= last_chunk_tracked_bytes_) {
-      tracker_.Reserve(new_bytes - last_chunk_tracked_bytes_);
-    } else {
+    if (new_bytes > last_chunk_tracked_bytes_) {
+      const uint64_t delta = new_bytes - last_chunk_tracked_bytes_;
+      if (!tracker_.TryReserveNonSpillable(delta)) {
+        chunks_.back().SetCardinality(prev_size);
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "query result buffer exceeded max_query_memory_bytes");
+      }
+    } else if (new_bytes < last_chunk_tracked_bytes_) {
       tracker_.Release(last_chunk_tracked_bytes_ - new_bytes);
     }
     last_chunk_tracked_bytes_ = new_bytes;
@@ -211,13 +229,12 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  // OLTP point-query fast sizing (Guardrail G1): keep the very first small
-  // batch tight (`cap == row_count` when `< 256` rows) so 1-row `SELECT`
-  // queries never pre-allocate a 1024-slot columnar chunk, while scaling to
-  // full `kStandardVectorSize` (`1024`) once a second chunk arrives or the
-  // batch is already substantial (`>= 256` rows).
+  // OLTP / small-result compact sizing: keep the first small batch tight
+  // (`cap == row_count` when `< 512` rows) so small queries avoid pre-allocating
+  // a 1024-slot columnar chunk, while scaling to `kStandardVectorSize` (`1024`)
+  // once a second chunk arrives or the batch is substantial (`>= 512` rows).
   const size_t new_cap =
-      (chunks_.empty() && row_count < 256u)
+      (chunks_.empty() && row_count < 512u)
           ? row_count
           : std::max<size_t>(kStandardVectorSize, row_count);
 
@@ -226,7 +243,11 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   AppendChunkRows(&owned, chunk, /*start_row=*/0, row_count);
 
   const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
-  tracker_.Reserve(chunk_bytes);
+  if (!tracker_.TryReserveNonSpillable(chunk_bytes)) {
+    return Status::Error(
+        SqlState::OUT_OF_MEMORY,
+        "query result buffer exceeded max_query_memory_bytes");
+  }
   last_chunk_tracked_bytes_ = chunk_bytes;
 
   chunks_.push_back(std::move(owned));
@@ -236,8 +257,13 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
 
 Status QueryResultSink::Finalize() { return Status::Ok(); }
 
-std::vector<DataChunk> QueryResultSink::TakeChunks() noexcept {
-  tracker_.Release(tracker_.used_bytes());
+std::vector<DataChunk> QueryResultSink::TakeChunks(
+    MemoryTracker* dst_tracker) noexcept {
+  if (dst_tracker != nullptr) {
+    tracker_.TransferBytesTo(dst_tracker, tracker_.used_bytes());
+  } else {
+    tracker_.Release(tracker_.used_bytes());
+  }
   total_rows_ = 0;
   last_chunk_tracked_bytes_ = 0;
   InvalidateCachedRows();
@@ -284,7 +310,7 @@ const std::vector<std::vector<Value>>& QueryResultSink::rows() const {
 }
 
 std::unique_ptr<PhysicalSink> QueryResultSink::CreateWorkerSink() const {
-  return std::make_unique<QueryResultSink>(exec_ctx_);
+  return std::make_unique<QueryResultSink>(exec_ctx_, discard_results_);
 }
 
 Status QueryResultSink::CombineWorkerSinks(
@@ -323,6 +349,8 @@ Status QueryResultSink::CombineWorkerSinks(
       }
       total_rows_ += worker->total_rows_;
       last_chunk_tracked_bytes_ = worker->last_chunk_tracked_bytes_;
+    } else if (worker->total_rows_ > 0) {
+      total_rows_ += worker->total_rows_;
     }
 
     // Transfer tracked bytes directly without inflating `PeakBytes()` or
@@ -3901,11 +3929,12 @@ void PipelineExecutor::CloseStream() noexcept {
   }
 }
 
-std::vector<DataChunk> PipelineExecutor::TakeResultChunks() {
+std::vector<DataChunk> PipelineExecutor::TakeResultChunks(
+    MemoryTracker* dst_tracker) {
   if (result_sink_ == nullptr) {
     return {};
   }
-  return result_sink_->TakeChunks();
+  return result_sink_->TakeChunks(dst_tracker);
 }
 
 uint64_t PipelineExecutor::result_row_count() const noexcept {

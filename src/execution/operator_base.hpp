@@ -368,7 +368,8 @@ class PhysicalSink {
 // bytes and released immediately upon `TakeChunks()` / `TakeRows()` / teardown.
 class QueryResultSink final : public PhysicalSink {
  public:
-  explicit QueryResultSink(const ExecContext* exec_ctx = nullptr);
+  explicit QueryResultSink(const ExecContext* exec_ctx = nullptr,
+                           bool discard_results = false);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
@@ -376,10 +377,12 @@ class QueryResultSink final : public PhysicalSink {
   // Total accumulated logical row count across all coalesced chunks.
   [[nodiscard]] uint64_t total_rows() const noexcept { return total_rows_; }
 
-  // Moves accumulated owned `DataChunk`s out in O(1), immediately releasing
-  // the execution-scoped `MemoryTracker` reservation and clearing any lazy row
-  // cache.
-  [[nodiscard]] std::vector<DataChunk> TakeChunks() noexcept;
+  // Moves accumulated owned `DataChunk`s out in O(1). When `dst_tracker !=
+  // nullptr`, transfers tracked bytes zero-spike via `TransferBytesTo()` so
+  // suspended `Portal`s never lose continuous accounting; when `nullptr`,
+  // releases `tracker_` immediately for embedded `Session::Execute()` callers.
+  [[nodiscard]] std::vector<DataChunk> TakeChunks(
+      MemoryTracker* dst_tracker = nullptr) noexcept;
 
   // Materializes all buffered rows as `std::vector<std::vector<Value>>`,
   // clearing `chunks_` and releasing `tracker_` immediately.
@@ -405,6 +408,7 @@ class QueryResultSink final : public PhysicalSink {
   }
 
   const ExecContext* exec_ctx_ = nullptr;
+  bool discard_results_ = false;
   MemoryTracker tracker_;
   std::vector<DataChunk> chunks_;
   std::vector<LogicalType> column_types_;

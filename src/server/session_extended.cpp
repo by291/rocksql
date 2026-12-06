@@ -796,6 +796,26 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       }
 
       portal.ResetMaterializedState();
+      // Account resident non-streaming portal payloads (`SHOW` / `EXPLAIN` /
+      // chunk results) inside `portal.materialized_tracker` until EOF or close.
+      uint64_t mat_bytes = EstimateRowsMemoryBytes(non_streaming.rows);
+      for (const DataChunk& c : non_streaming.chunks) {
+        mat_bytes += EstimateChunkMemoryBytes(c);
+      }
+      if (mat_bytes > 0 && db_ != nullptr && db_->memory_manager() != nullptr) {
+        auto mat_tracker = std::make_unique<MemoryTracker>(
+            db_->memory_manager(), /*work_mem_bytes=*/0,
+            MemoryClass::OLTP_SHIELDED);
+        if (!mat_tracker->TryReserveNonSpillable(mat_bytes)) {
+          Status err = Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "materialized portal buffer exceeded max_query_memory_bytes");
+          portal.failed_status = err;
+          LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+          return err;
+        }
+        portal.materialized_tracker = std::move(mat_tracker);
+      }
       portal.materialized_result = std::move(non_streaming);
       portal.executed = true;
     } else {
@@ -1051,7 +1071,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
   out.suspended = (portal.row_cursor < total);
   if (!out.suspended) {
     out.command_tag = portal.materialized_result.command_tag;
-    portal.materialized_tracker.reset();
+    // Release both resident row payload and `materialized_tracker` at EOF while
+    // retaining `columns` + `command_tag` for PG re-execute semantics.
+    portal.ReleaseMaterializedPayload();
   }
 
   return out;
@@ -1216,6 +1238,25 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
       }
 
       portal.ResetMaterializedState();
+      uint64_t mat_bytes = EstimateRowsMemoryBytes(non_streaming.rows);
+      for (const DataChunk& c : non_streaming.chunks) {
+        mat_bytes += EstimateChunkMemoryBytes(c);
+      }
+      if (mat_bytes > 0 && db_ != nullptr && db_->memory_manager() != nullptr) {
+        auto mat_tracker = std::make_unique<MemoryTracker>(
+            db_->memory_manager(), /*work_mem_bytes=*/0,
+            MemoryClass::OLTP_SHIELDED);
+        if (!mat_tracker->TryReserveNonSpillable(mat_bytes)) {
+          Status err = Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "materialized portal buffer exceeded max_query_memory_bytes");
+          portal.failed_status = err;
+          disarm_activity();
+          LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
+          return err;
+        }
+        portal.materialized_tracker = std::move(mat_tracker);
+      }
       portal.materialized_result = std::move(non_streaming);
       portal.executed = true;
     } else {

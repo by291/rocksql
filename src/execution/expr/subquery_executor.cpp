@@ -348,6 +348,25 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
   return Status::Ok();
 }
 
+// Estimates total resident RAM owned by a `CachedSubqueryResult` (scalar/array
+// payload, `rhs_values`, and `encoded_keys` hash-set strings + node overhead)
+// for `SubqueryExecCache::tracker` accounting and `53200` OOM backpressure.
+uint64_t EstimateCachedSubqueryResultBytes(
+    const CachedSubqueryResult& res) noexcept {
+  uint64_t bytes = static_cast<uint64_t>(sizeof(CachedSubqueryResult)) +
+                   EstimateValueMemoryBytes(res.scalar_value);
+
+  bytes += static_cast<uint64_t>(res.rhs_values.capacity()) * sizeof(Value);
+  for (const Value& v : res.rhs_values) {
+    bytes += EstimateValueMemoryBytes(v);
+  }
+
+  for (const std::string& k : res.encoded_keys) {
+    bytes += static_cast<uint64_t>(sizeof(std::string) + k.size() + 48u);
+  }
+  return bytes;
+}
+
 Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
                     Vector* out, const ExecContext* ctx,
                     const Vector* pre_eval_test_vec) {
@@ -399,21 +418,25 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   // `subquery_id`, gated strictly on `!sub.is_correlated` so subqueries that
   // skip an immediate parent to reference a grandparent are never mis-cached).
   if (!sub.is_correlated) {
-    CachedSubqueryResult computed;
+    CachedSubqueryResult local_computed;
+    std::shared_ptr<const CachedSubqueryResult> cached_owner;
     const CachedSubqueryResult* rhs = nullptr;
 
     if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+      std::lock_guard<std::mutex> lk(ctx->subquery_cache->mu);
       auto it =
           ctx->subquery_cache->uncorrelated_results.find(sub.subquery_id);
       if (it != ctx->subquery_cache->uncorrelated_results.end()) {
-        rhs = &it->second;
+        cached_owner = it->second;
+        rhs = cached_owner.get();
       }
     }
 
     if (rhs == nullptr) {
       // Copy `*ctx` in full so new `ExecContext` fields (`olap_gate`,
-      // `olap_slot_acquired`, etc.) propagate automatically, clearing only
-      // `outer_rows` (uncorrelated) and `runtime_filters` (fresh per plan).
+      // `olap_slot_acquired`, `inside_olap_query`, etc.) propagate
+      // automatically, clearing only `outer_rows` (uncorrelated) and
+      // `runtime_filters` (fresh per plan).
       ExecContext uncorr_ctx = *ctx;
       uncorr_ctx.outer_rows = nullptr;
       uncorr_ctx.runtime_filters.reset();
@@ -430,16 +453,34 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       if (!mat_res.ok()) {
         return mat_res.status();
       }
-      computed = std::move(mat_res).value();
+      local_computed = std::move(mat_res).value();
 
       if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
-        auto [ins_it, inserted] =
-            ctx->subquery_cache->uncorrelated_results.emplace(
-                sub.subquery_id, std::move(computed));
-        (void)inserted;
-        rhs = &ins_it->second;
+        const uint64_t est_bytes =
+            EstimateCachedSubqueryResultBytes(local_computed);
+        std::lock_guard<std::mutex> lk(ctx->subquery_cache->mu);
+
+        // Double-check under `mu` BEFORE reserving so racing threads never
+        // double-charge `SubqueryExecCache::tracker` or spuriously trip `53200`.
+        auto it =
+            ctx->subquery_cache->uncorrelated_results.find(sub.subquery_id);
+        if (it != ctx->subquery_cache->uncorrelated_results.end()) {
+          cached_owner = it->second;
+          rhs = cached_owner.get();
+        } else {
+          if (!ctx->subquery_cache->tracker.TryReserveNonSpillable(est_bytes)) {
+            return Status::Error(
+                SqlState::OUT_OF_MEMORY,
+                "uncorrelated subquery cache exceeded max_query_memory_bytes");
+          }
+          cached_owner = std::make_shared<CachedSubqueryResult>(
+              std::move(local_computed));
+          ctx->subquery_cache->uncorrelated_results.emplace(sub.subquery_id,
+                                                            cached_owner);
+          rhs = cached_owner.get();
+        }
       } else {
-        rhs = &computed;
+        rhs = &local_computed;
       }
     }
 

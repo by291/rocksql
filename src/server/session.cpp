@@ -476,7 +476,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> BuildPhysicalPlan(
 Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx,
-    double* out_elapsed_ms) {
+    double* out_elapsed_ms, bool discard_results) {
   ExecContext run_ctx;
   if (exec_ctx != nullptr) {
     run_ctx = *exec_ctx;
@@ -491,7 +491,8 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
   }
 
   auto exec_res = PipelineBuilder::BuildExecutor(
-      physical_plan, txn, catalog, collect_telemetry, &run_ctx);
+      physical_plan, txn, catalog, collect_telemetry, &run_ctx,
+      discard_results);
   if (!exec_res.ok()) {
     return exec_res.status();
   }

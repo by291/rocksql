@@ -38,6 +38,7 @@ namespace rocksql {
 
 class Catalog;
 class FkEnforcer;
+class DmlTargetPkSet;
 class Transaction;
 
 // Shared columnar buffer connecting a DML sink (`PhysicalInsert`,
@@ -226,15 +227,15 @@ class PhysicalUpdate final : public PhysicalSink {
   //     columns appended after target user columns in `RETURNING` output.
   //   - `seen_target_pks_` enforces PostgreSQL's "update each target row at
   //     most once" rule when multiple `FROM` rows match the same target PK
-  //     (only populated when `has_from_clause_ == true`). Kept in memory per
-  //     statement (bounded by distinct matched target rows; spill-backed dedup
-  //     is deferred to future large-batch hardening).
+  //     (lazily allocated ONLY when `has_from_clause_ == true`). Governed by
+  //     `MemoryTracker` with automatic `SortedSpillStore` overflow on large
+  //     multi-table updates (Phase 6.3 H7.3).
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;
   std::vector<LogicalType> extra_returning_types_;
   std::vector<uint32_t> extra_returning_indices_;
-  std::unordered_set<std::string> seen_target_pks_;
+  std::unique_ptr<DmlTargetPkSet> seen_target_pks_;
 
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> user_schema_types_;
@@ -291,11 +292,12 @@ class PhysicalDelete final : public PhysicalSink {
   //   - `extra_returning_col_slots_` locates joined `USING` columns appended
   //     after target user columns for `RETURNING`.
   //   - `seen_target_pks_` deduplicates repeated target PK matches across
-  //     multiple joined `USING` rows.
+  //     multiple joined `USING` rows (lazily allocated ONLY when
+  //     `has_from_clause_ == true`, with automatic `SortedSpillStore` spill).
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;
-  std::unordered_set<std::string> seen_target_pks_;
+  std::unique_ptr<DmlTargetPkSet> seen_target_pks_;
 
   std::vector<LogicalType> full_schema_types_;
   std::vector<uint32_t> all_col_indices_;

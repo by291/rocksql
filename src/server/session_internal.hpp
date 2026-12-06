@@ -76,7 +76,7 @@ namespace session_detail {
 [[nodiscard]] Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     const PhysicalPlanNode& physical_plan, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx,
-    double* out_elapsed_ms);
+    double* out_elapsed_ms, bool discard_results = false);
 
 // Builds an effective `ExecContext` for statement execution / `EXPLAIN ANALYZE`
 // by layering session activity, registry, sequence state, memory governance

@@ -174,7 +174,8 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   }
 
   if (needs.subquery_cache && effective->subquery_cache == nullptr) {
-    effective->subquery_cache = std::make_shared<SubqueryExecCache>();
+    effective->subquery_cache = std::make_shared<SubqueryExecCache>(
+        effective->memory_manager, ExecMemoryClass(effective.get()));
   }
   if (needs.cte_registry && effective->cte_registry == nullptr) {
     effective->cte_registry = std::make_shared<CteExecRegistry>();
@@ -2382,7 +2383,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
                            detail::PipelineTelemetryTable* telemetry,
                            std::vector<std::unique_ptr<Pipeline>>* pipelines,
                            RootPipelineComponents* out,
-                           DagBuildContext* dag = nullptr) {
+                           DagBuildContext* dag = nullptr,
+                           bool discard_results = false) {
   switch (plan.kind) {
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(plan);
@@ -2547,7 +2549,8 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       // non-`RETURNING` DML (`INSERT` / `UPDATE` / `DELETE`) wire their DML
       // sinks cleanly without falling through `BuildPipelineChain`.
       return BuildRootComponents(*anc.children[1], txn, catalog, allow_m3,
-                                 exec_ctx, telemetry, pipelines, out, dag);
+                                 exec_ctx, telemetry, pipelines, out, dag,
+                                 discard_results);
     }
 
     case PhysicalPlanKind::SEQ_SCAN:
@@ -2588,7 +2591,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           !st.ok()) {
         return st;
       }
-      auto s = std::make_unique<QueryResultSink>(exec_ctx);
+      auto s = std::make_unique<QueryResultSink>(exec_ctx, discard_results);
       out->result_sink = s.get();
       out->sink = std::move(s);
       out->sink_plan = nullptr;
@@ -2633,7 +2636,8 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
 
 Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-    bool collect_telemetry, const ExecContext* exec_ctx) {
+    bool collect_telemetry, const ExecContext* exec_ctx,
+    bool discard_results) {
   // Declare `owned_telemetry` BEFORE `effective_ctx` so any early error return
   // destroys `effective_ctx` (and `cte_registry` / `CteMaterializeState`
   // destructors calling `ReportTelemetry()`) strictly before `owned_telemetry`
@@ -2679,7 +2683,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
                                       effective_ctx.get(), active_telemetry,
-                                      &pipelines, &root, &dag);
+                                      &pipelines, &root, &dag,
+                                      discard_results);
       !st.ok()) {
     return st;
   }

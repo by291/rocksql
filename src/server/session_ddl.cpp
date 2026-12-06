@@ -1773,9 +1773,11 @@ Result<QueryResult> Session::ExecuteExplain(
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   double elapsed_ms = 0.0;
+  // Pass `discard_results = true` so `EXPLAIN ANALYZE` never buffers output
+  // rows in `QueryResultSink` (0 result-buffer RAM even under tight caps).
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       physical_plan, run_txn, catalog, /*collect_telemetry=*/true,
-      &effective_ctx, &elapsed_ms);
+      &effective_ctx, &elapsed_ms, /*discard_results=*/true);
   if (!exec_res.ok()) {
     if (owned_txn) {
       txn_mgr->Abort(owned_txn.get());

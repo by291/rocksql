@@ -131,6 +131,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/multi_index_scan.cpp
   src/execution/operators/update.cpp
   src/execution/operators/update_plan_buffer.cpp
+  src/execution/operators/dml_target_pk_set.cpp
   src/execution/operators/delete.cpp
   src/execution/operators/lock_rows.cpp
   src/execution/operators/limit.cpp

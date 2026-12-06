@@ -157,6 +157,16 @@ struct ProjectedColumnTarget {
 [[nodiscard]] uint64_t EstimateChunkMemoryBytes(
     const DataChunk& chunk) noexcept;
 
+// Computes a deterministic owned-memory byte estimate for a boxed `Value`
+// (recursively accounting `TEXT`/`BYTEA`/`JSONB`/`NUMERIC`/`ARRAY`/`STRUCT`
+// heap storage). Used by `SubqueryExecCache` and materialized `Portal`s.
+[[nodiscard]] uint64_t EstimateValueMemoryBytes(const Value& val) noexcept;
+
+// Computes a deterministic owned-memory byte estimate for materialized
+// `std::vector<std::vector<Value>>` row payloads.
+[[nodiscard]] uint64_t EstimateRowsMemoryBytes(
+    const std::vector<std::vector<Value>>& rows) noexcept;
+
 // Appends `count` rows `[start_row, start_row + count)` from `src` (handling
 // `FLAT`, `CONSTANT`, and `DICTIONARY` layouts cleanly via `CopySlotFrom`)
 // into `dst` starting at `dst->size()`, advancing `dst->SetCardinality(...)`.

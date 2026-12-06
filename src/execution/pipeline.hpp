@@ -359,8 +359,11 @@ class PipelineExecutor {
   void CloseStream() noexcept;
 
   // Moves accumulated owned `DataChunk`s out of the root `QueryResultSink` in
-  // O(1) without `Value` boxing (releasing its execution-scoped tracker).
-  [[nodiscard]] std::vector<DataChunk> TakeResultChunks();
+  // O(1) without `Value` boxing. When `dst_tracker != nullptr`, transfers
+  // tracked bytes zero-spike onto `dst_tracker`; otherwise releases the
+  // execution-scoped tracker immediately.
+  [[nodiscard]] std::vector<DataChunk> TakeResultChunks(
+      MemoryTracker* dst_tracker = nullptr);
 
   // Returns total accumulated result row count in the root `QueryResultSink`
   // (0 for DML plans without `RETURNING` or after `TakeResultChunks()` /
@@ -452,9 +455,13 @@ class PipelineBuilder {
   // Lowers any `PhysicalPlanNode` tree into a topologically ordered
   // `PipelineExecutor` DAG, optionally enabling `OperatorTelemetry` timing
   // and row counting (`collect_telemetry == true` for `EXPLAIN ANALYZE`).
+  // When `discard_results == true` (used exclusively by `EXPLAIN ANALYZE`),
+  // the root `QueryResultSink` counts rows and discards chunks with 0 buffered
+  // result bytes.
   [[nodiscard]] static Result<std::unique_ptr<PipelineExecutor>> BuildExecutor(
       const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-      bool collect_telemetry = false, const ExecContext* exec_ctx = nullptr);
+      bool collect_telemetry = false, const ExecContext* exec_ctx = nullptr,
+      bool discard_results = false);
 
   // Lowers a child `PhysicalPlanNode` into its prerequisite dependency
   // pipelines plus its open `(source, operators)` chain, sharing the caller's

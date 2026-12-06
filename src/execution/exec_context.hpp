@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -74,14 +75,24 @@ struct CachedSubqueryResult {
 // `BoundSubqueryExpr::compiled_plan` (lowered eagerly by
 // `Planner::CreatePhysicalPlan`), keeping `execution` completely decoupled from
 // `Planner`.
+// Per-statement uncorrelated subquery cache guarded by `mu` and bounded by
+// `tracker` (`NON_SPILLABLE` bucket with `53200 out_of_memory` backpressure).
+// Entries are stored as `std::shared_ptr<const CachedSubqueryResult>` so
+// callers can safely read cached outcomes outside `mu` without risk of pointer
+// invalidation across concurrent insertions/rehashes.
 struct SubqueryExecCache {
-  SubqueryExecCache();
+  explicit SubqueryExecCache(
+      MemoryManager* mgr = nullptr,
+      MemoryClass mem_class = MemoryClass::STANDARD);
   ~SubqueryExecCache();
 
   SubqueryExecCache(const SubqueryExecCache&) = delete;
   SubqueryExecCache& operator=(const SubqueryExecCache&) = delete;
 
-  std::unordered_map<uint64_t, CachedSubqueryResult> uncorrelated_results;
+  mutable std::mutex mu;
+  MemoryTracker tracker;
+  std::unordered_map<uint64_t, std::shared_ptr<const CachedSubqueryResult>>
+      uncorrelated_results;
 };
 
 // Per-session sequence state backing PostgreSQL `currval()` and `lastval()`.
