@@ -50,6 +50,7 @@
 #include "common/status.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/txn.hpp"
+#include "txn/txn_commit_participant.hpp"
 
 namespace rocksdb {
 class Iterator;
@@ -58,8 +59,6 @@ class WriteBatch;
 
 namespace rocksql {
 
-class Catalog;
-struct CatalogCommitPlan;
 class RocksEngine;
 
 // Lightweight atomic pipeline counters summarizing Group Commit batching
@@ -153,12 +152,14 @@ class TxnManager {
   //     `23505` / `40001` conflicts and executing post-commit lock release /
   //     registry cleanup in parallel after `watermark_->Complete()` and
   //     `SsiManager::FinalizeCommitBatch()`.
-  //   - Transactional DDL commits (`has_overlay`) extract `CatalogCommitPlan`
-  //     BEFORE entering the commit pipeline (preserving `LockManager` MDL ->
-  //     `Catalog::cache_mu_` -> `[Active Leader Role]`), execute as a solo
-  //     barrier on the calling thread, release leadership BEFORE calling
-  //     `ApplyTxnOverlayCommit`, and release MDL/row locks strictly last.
-  [[nodiscard]] Status Commit(Transaction* txn, Catalog* catalog = nullptr);
+  //   - Transactional DDL commits (`has_overlay`) extract `TxnCommitPlan`
+  //     via `participant->PrepareCommit()` BEFORE entering the commit pipeline
+  //     (preserving `LockManager` MDL -> `Catalog::cache_mu_` -> `[Active
+  //     Leader Role]`), execute as a solo barrier on the calling thread,
+  //     release leadership BEFORE calling `participant->ApplyCommit()`, and
+  //     release MDL/row locks strictly last.
+  [[nodiscard]] Status Commit(Transaction* txn,
+                              TxnCommitParticipant* participant = nullptr);
 
   // Atomically commits an externally constructed RocksDB batch (such as DDL
   // index backfill + catalog metadata updates) as a solo barrier on the calling
@@ -193,6 +194,11 @@ class TxnManager {
   // watermarks: `min(active read_ts, CurrentTimestamp())`).
   [[nodiscard]] size_t ActiveTxnCount() const;
   [[nodiscard]] uint64_t OldestActiveReadTs() const;
+
+  // Returns true iff any transaction committed a table row write, `TRUNCATE`,
+  // or destructive table rewrite on `table_id` with `commit_ts > read_ts`.
+  [[nodiscard]] bool HasTableWritesAfter(uint32_t table_id,
+                                         uint64_t read_ts) const;
 
   // Returns a point-in-time snapshot of Group Commit pipeline counters.
   [[nodiscard]] CommitPipelineStats GetCommitPipelineStats() const noexcept;
@@ -239,9 +245,8 @@ class TxnManager {
   void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
   void CompleteCommittedTransaction(Transaction* txn, uint64_t commit_ts,
                                     bool bumped_ts);
-  [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(Transaction* txn,
-                                                     Catalog* catalog,
-                                                     bool has_overlay);
+  [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(
+      Transaction* txn, TxnCommitParticipant* participant, bool has_overlay);
 
   [[nodiscard]] static Status ValidateTxnMvccWrites(
       const Transaction& txn, rocksdb::Iterator* iter,
@@ -251,8 +256,8 @@ class TxnManager {
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
   [[nodiscard]] Status ExecuteBarrierDdlCommit(
-      Transaction* txn, Catalog* catalog, bool has_overlay,
-      const CatalogCommitPlan& plan);
+      Transaction* txn, TxnCommitParticipant* participant, bool has_overlay,
+      TxnCommitPlan* plan);
 
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
@@ -295,6 +300,7 @@ class TxnManager {
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
+  std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
   std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter_;
 };
 

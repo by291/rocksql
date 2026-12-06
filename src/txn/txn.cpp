@@ -35,7 +35,9 @@ Transaction::Transaction(
     RocksEngine* engine, std::shared_ptr<CommitWatermarkTracker> watermark,
     std::shared_ptr<detail::ActiveTxnRegistry> registry,
     std::shared_ptr<LockManager> lock_manager,
-    std::shared_ptr<SsiManager> ssi_manager, TxnBufferConfig txn_buffer_config,
+    std::shared_ptr<SsiManager> ssi_manager,
+    std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker,
+    TxnBufferConfig txn_buffer_config,
     std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter)
     : txn_id_(txn_id),
       read_ts_(read_ts),
@@ -49,6 +51,7 @@ Transaction::Transaction(
       registry_(std::move(registry)),
       lock_manager_(std::move(lock_manager)),
       ssi_manager_(std::move(ssi_manager)),
+      table_write_ts_tracker_(std::move(table_write_ts_tracker)),
       write_buffer_(txn_id, std::move(txn_buffer_config),
                     std::move(write_mem_counter)) {}
 
@@ -763,6 +766,11 @@ Transaction::ScanPrefixIncludingLatest(std::string_view prefix) const {
   }
 
   return merged;
+}
+
+bool Transaction::HasTableWritesAfter(uint32_t table_id) const {
+  return table_write_ts_tracker_ != nullptr &&
+         table_write_ts_tracker_->HasWritesAfter(table_id, read_ts_);
 }
 
 }  // namespace rocksql

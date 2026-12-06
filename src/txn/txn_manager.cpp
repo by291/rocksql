@@ -20,8 +20,6 @@
 #include <rocksdb/slice.h>
 #include <rocksdb/write_batch.h>
 
-#include "catalog/catalog.hpp"
-#include "catalog/catalog_codec.hpp"
 #include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "storage/key_codec.hpp"
@@ -41,35 +39,6 @@ std::string EncodeUint64BE(uint64_t value) {
 
 uint64_t DecodeUint64BE(std::string_view bytes) {
   return binary_codec::DecodeU64Be(bytes.data());
-}
-
-// Returns true iff `lk` belongs to a table or secondary index dropped (or rolled
-// back via savepoint) in the same DDL transaction, so `Commit()` neither
-// validates stale entries nor emits `Put` after `DeleteRange`.
-bool IsKeyDroppedByPlan(std::string_view lk, bool has_overlay,
-                        const CatalogCommitPlan& plan) {
-  if (!has_overlay) {
-    return false;
-  }
-
-  const uint32_t tid = SsiManager::DecodeKeyTableId(lk);
-  if (plan.dropped_table_ids.contains(tid)) {
-    return true;
-  }
-
-  if (lk.size() >= 9 &&
-      static_cast<uint8_t>(lk[0]) == KeyCodec::kIndexPrefix) {
-    const uint32_t iid =
-        (static_cast<uint32_t>(static_cast<uint8_t>(lk[5])) << 24) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lk[6])) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(lk[7])) << 8) |
-        static_cast<uint32_t>(static_cast<uint8_t>(lk[8]));
-    const uint64_t idx_key = (static_cast<uint64_t>(tid) << 32) | iid;
-    if (plan.dropped_index_keys.contains(idx_key)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 }  // namespace
@@ -121,6 +90,7 @@ TxnManager::TxnManager(
       registry_(std::make_shared<detail::ActiveTxnRegistry>()),
       lock_manager_(std::make_shared<LockManager>()),
       ssi_manager_(std::make_shared<SsiManager>()),
+      table_write_ts_tracker_(std::make_shared<TableWriteTsTracker>()),
       write_mem_counter_(std::move(write_mem_counter)) {
   // Clamp batch ceilings so programmatic callers passing 0 never wedge or spin
   // the group-commit drain loop (`always commit at least 1 txn per batch`).
@@ -198,8 +168,8 @@ std::unique_ptr<Transaction> TxnManager::Begin(
 
   return std::unique_ptr<Transaction>(new Transaction(
       txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
-      registry_, lock_manager_, ssi_manager_, txn_buffer_config_,
-      write_mem_counter_));
+      registry_, lock_manager_, ssi_manager_, table_write_ts_tracker_,
+      txn_buffer_config_, write_mem_counter_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
@@ -504,9 +474,8 @@ void TxnManager::CompleteCommittedTransaction(Transaction* txn,
   }
 }
 
-Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn,
-                                                 Catalog* catalog,
-                                                 bool has_overlay) {
+Status TxnManager::ExecuteReadOnlyCommitFastPath(
+    Transaction* txn, TxnCommitParticipant* participant, bool has_overlay) {
   if (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
       !txn->safe_snapshot_exempt_ && ssi_manager_) {
     if (Status ssi_st = ssi_manager_->OnReadOnlyCommit(
@@ -516,8 +485,9 @@ Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn,
     }
   }
 
-  if (has_overlay) {
-    catalog->ApplyTxnOverlayCommit(txn->txn_id_);
+  if (has_overlay && participant != nullptr) {
+    participant->ApplyCommit(txn->txn_id_, /*plan=*/nullptr,
+                             /*effective_commit_ts=*/0);
   }
   CompleteCommittedTransaction(txn, /*commit_ts=*/0, /*bumped_ts=*/false);
   return Status::Ok();
@@ -714,6 +684,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     bool track_ssi = false;
     std::unordered_map<uint32_t, std::vector<std::string>>
         written_keys_by_table;
+    std::vector<uint32_t> written_table_ids;
     SsiPreparedCommit ssi_prepared;
   };
 
@@ -833,8 +804,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       continue;
     }
 
+    std::vector<uint32_t> txn_written_table_ids;
+    txn_written_table_ids.reserve(txn_table_mutations.size());
     for (const auto& [tid, cnt] : txn_table_mutations) {
       batch_table_mutations[tid] += cnt;
+      txn_written_table_ids.push_back(tid);
     }
     (void)merged_batch.PopSavePoint();
 
@@ -846,6 +820,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         .commit_ts = candidate_ts,
         .track_ssi = track_ssi,
         .written_keys_by_table = std::move(written_keys_by_table),
+        .written_table_ids = std::move(txn_written_table_ids),
         .ssi_prepared = std::move(ssi_prepared),
     });
   }
@@ -932,13 +907,23 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   }
 
   // Phase 4: Strict publication & handoff order after durable `WriteBatch`:
-  //   1. `watermark_->Complete()` publishes `visible_ts_ = max_ts`.
-  //   2. `ssi_manager_->FinalizeCommitBatch()` finalizes all accepted
+  //   1. Record per-table `last_write_ts_` strictly BEFORE `watermark_->Complete()`
+  //      so any concurrent reader observing `VisibleTs() >= commit_ts` or running
+  //      `HasTableWritesAfter` immediately sees the committed writes.
+  //   2. `watermark_->Complete()` publishes `visible_ts_ = max_ts`.
+  //   3. `ssi_manager_->FinalizeCommitBatch()` finalizes all accepted
   //      `SERIALIZABLE` txns in ascending `commit_ts` order under one lock.
-  //   3. `ReleaseOrHandoffLeader()` immediately promotes the next queued
+  //   4. `ReleaseOrHandoffLeader()` immediately promotes the next queued
   //      Leader (allowing the next batch to start draining in parallel).
-  //   4. Notify all Followers so they release locks and unregister in parallel.
-  //   5. Run the Leader's own post-commit cleanup if `leader_req` succeeded.
+  //   5. Notify all Followers so they release locks and unregister in parallel.
+  //   6. Run the Leader's own post-commit cleanup if `leader_req` succeeded.
+  if (table_write_ts_tracker_) {
+    for (const AcceptedTxn& item : accepted_txns) {
+      for (uint32_t tid : item.written_table_ids) {
+        table_write_ts_tracker_->RecordTableWrite(tid, item.commit_ts);
+      }
+    }
+  }
   watermark_->Complete(first_ts, accepted_count);
 
   if (!pending_ssi_ids.empty() && ssi_manager_) {
@@ -994,11 +979,12 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   return Status::Ok();
 }
 
-Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
+Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
+                                           TxnCommitParticipant* participant,
                                            bool has_overlay,
-                                           const CatalogCommitPlan& plan) {
+                                           TxnCommitPlan* plan) {
   auto is_key_dropped = [&](std::string_view lk) -> bool {
-    return IsKeyDroppedByPlan(lk, has_overlay, plan);
+    return has_overlay && plan != nullptr && plan->IsKeyDropped(lk);
   };
 
   // Step 1: Validate every surviving written logical key against RocksDB
@@ -1024,29 +1010,21 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
 
   // If every buffered write belonged to objects dropped (or rolled back) in the
   // same transaction AND no net DDL mutations survive, release leadership
-  // strictly BEFORE calling `ApplyTxnOverlayCommit` via the fast path.
-  const bool has_ddl_changes = (has_overlay && plan.has_ddl_changes);
+  // strictly BEFORE calling `participant->ApplyCommit()` via the fast path.
+  const bool has_ddl_changes =
+      (has_overlay && plan != nullptr && plan->HasDdlChanges());
   if (!has_surviving_data_writes && !has_ddl_changes) {
     ReleaseOrHandoffLeader();
-    return ExecuteReadOnlyCommitFastPath(txn, catalog, has_overlay);
+    return ExecuteReadOnlyCommitFastPath(txn, participant, has_overlay);
   }
 
   // Step 1.5: Assign candidate `commit_ts` and perform pure SSI validation
   // strictly BEFORE writing RocksDB (covering ALL durable commits, including
   // pure-metadata `SERIALIZABLE` DDL with zero `cf_data` writes).
-  //
-  // Why deferred drops MUST force `bump_global_ts = true`:
-  //   Any pre-existing active transaction `T1` holds `T1.read_ts < commit_ts ==
-  //   drop_ts`, so `OldestActiveReadTs() < drop_ts` guarantees `ReclaimDeferredDrops`
-  //   never emits `DeleteRange(cf_data)` while `T1` is open, even with zero
-  //   intervening DML writes. Once `T1` closes, `safe_gc_ts` advances to
-  //   `>= drop_ts` and unlocks physical reclamation immediately.
-  const bool has_deferred_drops =
-      has_overlay && !plan.deferred_drop_ranges.empty();
-  const bool has_rewritten_tables =
-      has_overlay && !plan.rewritten_table_ids.empty();
+  const bool participant_needs_bump =
+      (has_overlay && plan != nullptr && plan->NeedsTimestampBump());
   const bool bump_global_ts =
-      has_surviving_data_writes || has_deferred_drops || has_rewritten_tables ||
+      has_surviving_data_writes || participant_needs_bump ||
       (txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
        has_ddl_changes);
   const uint64_t current_ts = watermark_->AllocatedTs();
@@ -1058,6 +1036,11 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   }
   const uint64_t commit_ts = current_ts + 1;
   const uint64_t effective_commit_ts = bump_global_ts ? commit_ts : current_ts;
+
+  static const std::unordered_set<uint32_t> kEmptyTableIds;
+  const std::unordered_set<uint32_t>& dropped_committed_table_ids =
+      (has_overlay && plan != nullptr) ? plan->DroppedCommittedTableIds()
+                                       : kEmptyTableIds;
 
   const bool track_ssi =
       txn->isolation_level_ == IsolationLevel::SERIALIZABLE &&
@@ -1082,23 +1065,22 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
 
     if (Status ssi_st = ssi_manager_->ValidateCommit(
             txn->txn_id_, commit_ts, written_keys_by_table, &ssi_prepared,
-            plan.dropped_committed_table_ids);
+            dropped_committed_table_ids);
         !ssi_st.ok()) {
       ReleaseOrHandoffLeader();
       return ssi_st;
     }
   }
 
-  // Step 2: Assemble ONE single atomic WAL `WriteBatch` across both CFs:
-  //   2a. Surviving `cf_data` MVCC puts/tombstones (NO `cf_data` `DeleteRange`
-  //       is emitted during commit — drops enqueue `cf_meta["gc_drop:<id>"]`).
-  //   2b. `cf_meta` deletes, puts, stamped `table:<tid>` entries, and
-  //       `cf_meta["gc_drop:<20-digit-id>"]`.
-  //   2c. `cf_meta["meta:last_commit_ts"]` when `bump_global_ts` is true.
+  // Step 2: Assemble ONE single atomic WAL `WriteBatch` across CFs.
   const std::string fallback_tombstone = RowCodec::EncodeTombstone();
 
   rocksdb::WriteBatch batch;
   std::unordered_map<uint32_t, uint64_t> committed_table_mutations;
+  std::unordered_set<uint32_t> written_table_ids;
+  const std::unordered_set<uint32_t>& cleared_stats_table_ids =
+      (has_overlay && plan != nullptr) ? plan->ClearedStatsTableIds()
+                                       : kEmptyTableIds;
   const Status emit_st = txn->write_buffer_.ForEachCommittedWrite(
       [&](std::string_view logical_key, const WriteEntry& entry) -> bool {
         if (is_key_dropped(logical_key)) {
@@ -1119,12 +1101,11 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[2])) << 16) |
               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[3])) << 8) |
               static_cast<uint32_t>(static_cast<uint8_t>(logical_key[4]));
-          // Exclude tables whose stats were explicitly cleared (`TRUNCATE`) or
-          // dropped in this transaction so `TRUNCATE` tombstones do not trigger
-          // a pointless background `ANALYZE` on an empty table.
-          if (!has_overlay ||
-              (!plan.cleared_stats_table_ids.contains(tid) &&
-               !plan.dropped_committed_table_ids.contains(tid))) {
+          // Always track `tid` for `TableWriteTsTracker`, even when `TRUNCATE`
+          // or row-rewriting `ALTER TABLE` skips `AUTO-ANALYZE` counting.
+          written_table_ids.insert(tid);
+          if (!has_overlay || (!cleared_stats_table_ids.contains(tid) &&
+                               !dropped_committed_table_ids.contains(tid))) {
             ++committed_table_mutations[tid];
           }
         }
@@ -1138,47 +1119,15 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
     return emit_st;
   }
 
-  std::optional<DeferredDropEntry> committed_drop;
-  if (has_overlay) {
-    for (const std::string& meta_del_key : plan.meta_deletes) {
-      batch.Delete(engine_->cf_meta(), meta_del_key);
+  if (has_overlay && plan != nullptr) {
+    for (uint32_t tid : plan->RewrittenTableIds()) {
+      written_table_ids.insert(tid);
     }
-    for (const auto& [meta_key, meta_val] : plan.meta_puts) {
-      batch.Put(engine_->cf_meta(), meta_key, meta_val);
+    for (uint32_t tid : cleared_stats_table_ids) {
+      written_table_ids.insert(tid);
     }
-
-    for (const std::shared_ptr<const TableCatalogEntry>& tbl_ptr :
-         plan.tables_to_stamp) {
-      auto stamped_json = Catalog::BuildTableMetaJsonForCommit(
-          *tbl_ptr, plan, effective_commit_ts);
-      if (!stamped_json.ok()) {
-        if (track_ssi) {
-          ssi_manager_->OnAbort(txn->txn_id_);
-        }
-        ReleaseOrHandoffLeader();
-        return stamped_json.status();
-      }
-      batch.Put(engine_->cf_meta(),
-                std::string(Catalog::kTableKeyPrefix) +
-                    std::to_string(tbl_ptr->table_id),
-                stamped_json.value());
-    }
-
-    if (has_deferred_drops) {
-      const uint64_t drop_id = catalog->AllocateDeferredDropId();
-      DeferredDropEntry drop_entry{drop_id, effective_commit_ts,
-                                   plan.deferred_drop_ranges};
-      auto drop_json = catalog_detail::SerializeDeferredDropJson(drop_entry);
-      if (!drop_json.ok()) {
-        if (track_ssi) {
-          ssi_manager_->OnAbort(txn->txn_id_);
-        }
-        ReleaseOrHandoffLeader();
-        return drop_json.status();
-      }
-      batch.Put(engine_->cf_meta(), Catalog::GcDropMetaKey(drop_id),
-                drop_json.value());
-      committed_drop = std::move(drop_entry);
+    for (uint32_t tid : dropped_committed_table_ids) {
+      written_table_ids.insert(tid);
     }
   }
 
@@ -1197,68 +1146,14 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   }
 
   // Step 3: Persist to RocksDB BEFORE advancing `watermark_->VisibleTs()`.
-  // When persisting `seq:next_table_id` / `seq:next_index_id`, serialize
-  // `(ComputeMonotonicNext*IdToPersist + batch.Put + WriteBatch)` under
-  // `Catalog::meta_seq_persist_mu_` so concurrent out-of-order commits or
-  // `Catalog::CreateTable` calls never regress persisted sequence high-water
-  // marks on disk.
+  // Delegate participant metadata staging + atomic persistence lock wrapping
+  // (e.g. `Catalog::meta_seq_persist_mu_`) through `StageAndWriteBatch()`.
   Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
   if (write_status.ok()) {
-    if (has_overlay && catalog != nullptr &&
-        (plan.min_next_table_id > 0 || plan.min_next_index_id > 0 ||
-         plan.min_next_seq_id > 0 || plan.min_next_schema_id > 0 ||
-         plan.min_next_view_id > 0 || plan.min_next_type_id > 0 ||
-         plan.min_next_stat_id > 0)) {
-      auto persist_lock = catalog->AcquireMetaSeqPersistLock();
-      if (plan.min_next_table_id > 0) {
-        const uint32_t next_tid =
-            catalog->ComputeMonotonicNextTableIdToPersist(
-                plan.min_next_table_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextTableIdKey,
-                  std::to_string(next_tid));
-      }
-      if (plan.min_next_index_id > 0) {
-        const uint32_t next_iid =
-            catalog->ComputeMonotonicNextIndexIdToPersist(
-                plan.min_next_index_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextIndexIdKey,
-                  std::to_string(next_iid));
-      }
-      if (plan.min_next_seq_id > 0) {
-        const uint32_t next_sid =
-            catalog->ComputeMonotonicNextSeqIdToPersist(plan.min_next_seq_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextSeqIdKey,
-                  std::to_string(next_sid));
-      }
-      if (plan.min_next_schema_id > 0) {
-        const uint32_t next_sch_id =
-            catalog->ComputeMonotonicNextSchemaIdToPersist(
-                plan.min_next_schema_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextSchemaIdKey,
-                  std::to_string(next_sch_id));
-      }
-      if (plan.min_next_view_id > 0) {
-        const uint32_t next_vid =
-            catalog->ComputeMonotonicNextViewIdToPersist(
-                plan.min_next_view_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextViewIdKey,
-                  std::to_string(next_vid));
-      }
-      if (plan.min_next_type_id > 0) {
-        const uint32_t next_typid =
-            catalog->ComputeMonotonicNextTypeIdToPersist(
-                plan.min_next_type_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextTypeIdKey,
-                  std::to_string(next_typid));
-      }
-      if (plan.min_next_stat_id > 0) {
-        const uint32_t next_stat_id =
-            catalog->ComputeMonotonicNextStatIdToPersist(
-                plan.min_next_stat_id);
-        batch.Put(engine_->cf_meta(), Catalog::kNextStatIdKey,
-                  std::to_string(next_stat_id));
-      }
-      write_status = engine_->WriteBatch(&batch, sync_wal_);
+    if (has_overlay && participant != nullptr && plan != nullptr) {
+      write_status = participant->StageAndWriteBatch(
+          plan, effective_commit_ts, &batch,
+          [&]() { return engine_->WriteBatch(&batch, sync_wal_); });
     } else {
       write_status = engine_->WriteBatch(&batch, sync_wal_);
     }
@@ -1278,19 +1173,25 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   }
 
   // Step 4: Strict publish-before-handoff & release order:
-  //   1. `watermark_->Complete()` BEFORE `SsiManager::FinalizeCommit()`.
+  //   1. Record `table_write_ts_tracker_` and `watermark_->Complete()` BEFORE
+  //      `SsiManager::FinalizeCommit()`.
   //   2. `ReleaseOrHandoffLeader()` strictly BEFORE
-  //      `catalog->ApplyTxnOverlayCommit()` so `Catalog::cache_mu_` is NEVER
+  //      `participant->ApplyCommit()` so `Catalog::cache_mu_` is NEVER
   //      acquired while holding the active Leader role.
   //   3. `LockManager::ReleaseAll()` strictly last inside
   //      `CompleteCommittedTransaction()`.
+  if (table_write_ts_tracker_ && effective_commit_ts > 0) {
+    for (uint32_t tid : written_table_ids) {
+      table_write_ts_tracker_->RecordTableWrite(tid, effective_commit_ts);
+    }
+  }
   if (bump_global_ts) {
     watermark_->Complete(commit_ts, 1);
   }
   if (track_ssi) {
     ssi_manager_->FinalizeCommit(txn->txn_id_, commit_ts,
                                  std::move(written_keys_by_table), ssi_prepared,
-                                 plan.dropped_committed_table_ids);
+                                 dropped_committed_table_ids);
   }
 
   stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1300,9 +1201,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
 
   ReleaseOrHandoffLeader();
 
-  if (has_overlay) {
-    catalog->ApplyTxnOverlayCommit(txn->txn_id_, effective_commit_ts,
-                                   std::move(committed_drop));
+  if (has_overlay && participant != nullptr) {
+    participant->ApplyCommit(txn->txn_id_, plan, effective_commit_ts);
   }
   if (!committed_table_mutations.empty()) {
     PostCommitMutationCallback cb;
@@ -1318,7 +1218,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
   return Status::Ok();
 }
 
-Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
+Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant) {
   if (txn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called with null transaction");
@@ -1348,15 +1248,15 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   // commit pipeline so the global lock hierarchy (`LockManager` MDL ->
   // `Catalog::cache_mu_` -> `[Active Leader Role]`) is never inverted.
   const bool has_overlay =
-      (catalog != nullptr && catalog->HasActiveTxnOverlay(txn->txn_id_));
-  CatalogCommitPlan plan;
+      (participant != nullptr && participant->HasActiveOverlay(txn->txn_id_));
+  std::unique_ptr<TxnCommitPlan> plan;
   if (has_overlay) {
     if (txn->is_read_only()) {
       return Status::Error(
           SqlState::READ_ONLY_SQL_TRANSACTION,
           "cannot execute COMMIT with DDL changes in a read-only transaction");
     }
-    auto plan_res = catalog->PrepareTxnOverlayCommit(txn->txn_id_);
+    auto plan_res = participant->PrepareCommit(txn->txn_id_);
     if (!plan_res.ok()) {
       return plan_res.status();
     }
@@ -1364,25 +1264,26 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
   }
 
   // Always release any per-slot sequence/`_rowid` DDL barrier freezes installed
-  // by `PrepareTxnOverlayCommit()` on EVERY exit path (fast path, validation
-  // failure, WAL failure, or post-commit cleanup; no-op once
-  // `ApplyTxnOverlayCommit()` has already applied and unfrozen them).
+  // by `PrepareCommit()` on EVERY exit path (fast path, validation failure,
+  // WAL failure, or post-commit cleanup; no-op once `ApplyCommit()` has
+  // already applied and unfrozen them).
   struct ScopedOverlayBarrierRelease {
-    Catalog* cat = nullptr;
+    TxnCommitParticipant* p = nullptr;
     uint64_t tid = 0;
     ~ScopedOverlayBarrierRelease() {
-      if (cat != nullptr) {
-        cat->ReleasePreparedOverlayBarriers(tid);
+      if (p != nullptr) {
+        p->ReleasePreparedBarriers(tid);
       }
     }
-  } overlay_barrier_guard{has_overlay ? catalog : nullptr, txn->txn_id_};
+  } overlay_barrier_guard{has_overlay ? participant : nullptr, txn->txn_id_};
 
   // Read-only / net-empty fast path: skip commit pipeline, timestamp
   // increment, and WAL write when neither buffered `cf_data` writes nor
   // durable DDL mutations exist, while checking SSI read-only Pattern B
   // anomalies BEFORE clearing any no-op overlay.
-  if (txn->write_buffer_.Empty() && (!has_overlay || !plan.has_ddl_changes)) {
-    return ExecuteReadOnlyCommitFastPath(txn, catalog, has_overlay);
+  if (txn->write_buffer_.Empty() &&
+      (!has_overlay || plan == nullptr || !plan->HasDdlChanges())) {
+    return ExecuteReadOnlyCommitFastPath(txn, participant, has_overlay);
   }
 
   // Classify commit request:
@@ -1402,7 +1303,7 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
     assert(is_leader &&
            "Barrier DDL CommitRequest must always wake as Leader");
     (void)is_leader;
-    return ExecuteBarrierDdlCommit(txn, catalog, has_overlay, plan);
+    return ExecuteBarrierDdlCommit(txn, participant, has_overlay, plan.get());
   }
 
   if (is_leader) {
@@ -1530,6 +1431,12 @@ size_t TxnManager::ActiveTxnCount() const {
 
 uint64_t TxnManager::OldestActiveReadTs() const {
   return registry_->OldestActiveReadTs(watermark_->VisibleTs());
+}
+
+bool TxnManager::HasTableWritesAfter(uint32_t table_id,
+                                     uint64_t read_ts) const {
+  return table_write_ts_tracker_ != nullptr &&
+         table_write_ts_tracker_->HasWritesAfter(table_id, read_ts);
 }
 
 CommitPipelineStats TxnManager::GetCommitPipelineStats() const noexcept {

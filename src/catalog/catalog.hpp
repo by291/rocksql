@@ -75,6 +75,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
+#include "txn/txn_commit_participant.hpp"
 
 namespace rocksdb {
 class WriteBatch;
@@ -226,8 +227,21 @@ struct CatalogCommitPlan {
   std::vector<std::string> meta_deletes;
 };
 
-class Catalog {
+class Catalog : public TxnCommitParticipant {
  public:
+  // `TxnCommitParticipant` interface implemented so `TxnManager` coordinates
+  // transactional DDL barrier commits without including `catalog/` headers.
+  [[nodiscard]] bool HasActiveOverlay(uint64_t txn_id) const override;
+  [[nodiscard]] Result<std::unique_ptr<TxnCommitPlan>> PrepareCommit(
+      uint64_t txn_id) override;
+  [[nodiscard]] Status StageAndWriteBatch(
+      TxnCommitPlan* plan, uint64_t effective_commit_ts,
+      rocksdb::WriteBatch* batch,
+      const std::function<Status()>& write_batch_fn) override;
+  void ApplyCommit(uint64_t txn_id, const TxnCommitPlan* plan,
+                   uint64_t effective_commit_ts) override;
+  void ReleasePreparedBarriers(uint64_t txn_id) override;
+
   // `_rowid` high-water marks are persisted to `cf_meta` in batches of 64 so
   // 63 of 64 inserts allocate in memory without touching RocksDB, while crashes
   // or restarts strictly resume past the last persisted high-water mark.

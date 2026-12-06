@@ -32,10 +32,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "common/status.hpp"
 #include "txn/commit_watermark_tracker.hpp"
@@ -54,6 +57,42 @@ class TxnManager;
 namespace detail {
 struct ActiveTxnRegistry;
 }  // namespace detail
+
+// Lightweight thread-safe per-table high-water commit-timestamp tracker shared
+// between `TxnManager` and active `Transaction`s.
+//
+// Updated strictly BEFORE `watermark_->Complete()` for every committed table
+// row write (`KeyCodec::kTablePrefix`), `TRUNCATE`, or destructive table
+// rewrite (`ALTER TABLE`). Enables O(1) concurrent-write detection in
+// `Catalog::CreateIndexInTxn` and `Catalog::HasPostSnapshotCommittedWrites`
+// (including post-snapshot `DELETE`s) without scanning RocksDB.
+class TableWriteTsTracker {
+ public:
+  void RecordTableWrite(uint32_t table_id, uint64_t commit_ts) {
+    if (table_id == 0 || commit_ts == 0) {
+      return;
+    }
+    std::unique_lock<std::shared_mutex> lock(mu_);
+    auto& slot = last_write_ts_[table_id];
+    if (commit_ts > slot) {
+      slot = commit_ts;
+    }
+  }
+
+  [[nodiscard]] bool HasWritesAfter(uint32_t table_id,
+                                    uint64_t read_ts) const {
+    if (table_id == 0) {
+      return false;
+    }
+    std::shared_lock<std::shared_mutex> lock(mu_);
+    const auto it = last_write_ts_.find(table_id);
+    return it != last_write_ts_.end() && it->second > read_ts;
+  }
+
+ private:
+  mutable std::shared_mutex mu_;
+  ankerl::unordered_dense::map<uint32_t, uint64_t> last_write_ts_;
+};
 
 // Active MVCC transaction handle owned by callers via `std::unique_ptr`.
 // Must not outlive the `RocksEngine` passed to `TxnManager`.
@@ -312,6 +351,10 @@ class Transaction {
   [[nodiscard]] Result<std::vector<LatestMergedEntry>>
   ScanPrefixIncludingLatest(std::string_view prefix) const;
 
+  // Returns true iff any transaction committed a table row write, `TRUNCATE`,
+  // or destructive table rewrite on `table_id` with `commit_ts > read_ts_`.
+  [[nodiscard]] bool HasTableWritesAfter(uint32_t table_id) const;
+
  private:
   friend class TxnManager;
 
@@ -323,6 +366,7 @@ class Transaction {
       std::shared_ptr<detail::ActiveTxnRegistry> registry,
       std::shared_ptr<LockManager> lock_manager,
       std::shared_ptr<SsiManager> ssi_manager,
+      std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker = nullptr,
       TxnBufferConfig txn_buffer_config = {},
       std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter = nullptr);
 
@@ -340,6 +384,7 @@ class Transaction {
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
+  std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;

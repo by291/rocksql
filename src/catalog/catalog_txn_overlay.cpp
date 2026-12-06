@@ -726,59 +726,17 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
 
   const std::string table_prefix =
       KeyCodec::EncodeTablePrefix(old_table_ptr->table_id);
-  auto table_upper_res = catalog_detail::ComputePrefixUpper(
-      table_prefix, "Catalog::CreateIndexInTxn table");
-  if (!table_upper_res.ok()) {
-    return table_upper_res.status();
-  }
-  const std::string& table_upper = table_upper_res.value();
 
-  // Phase 2: Under REPEATABLE READ or SERIALIZABLE, a pre-existing committed
-  // table MUST NOT have any committed MVCC entry in RocksDB `cf_data` with
-  // `commit_ts > txn->read_ts()`. Because `OldestActiveReadTs() <=
-  // txn->read_ts()`, MVCC GC cannot have purged any version newer than
-  // `txn->read_ts()`. Rejecting with `40001` prevents omitting concurrent
-  // inserts or indexing stale values.
+  // Phase 2: Under `REPEATABLE READ` / `SERIALIZABLE`, reject concurrent table
+  // writes committed after `txn->read_ts()` in O(1) via `TableWriteTsTracker`
+  // (covering INSERT, UPDATE, DELETE, TRUNCATE, and destructive ALTER TABLE).
   if (!is_created_in_txn &&
-      txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
-    rocksdb::ReadOptions ro;
-    ro.fill_cache = false;
-    ro.auto_readahead_size = true;
-    rocksdb::Slice upper_slice(table_upper.data(), table_upper.size());
-    ro.iterate_upper_bound = &upper_slice;
-    auto db_iter = engine_->NewDataIterator(ro);
-    if (!db_iter) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog::CreateIndexInTxn failed to allocate RocksDB iterator");
-    }
-
-    for (db_iter->Seek(
-             rocksdb::Slice(table_prefix.data(), table_prefix.size()));
-         db_iter->Valid(); db_iter->Next()) {
-      const rocksdb::Slice raw_key_slice = db_iter->key();
-      std::string_view lk;
-      uint64_t commit_ts = 0;
-      if (!KeyCodec::DecodeMvccKey(
-              std::string_view(raw_key_slice.data(), raw_key_slice.size()),
-              &lk, &commit_ts)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog::CreateIndexInTxn encountered malformed MVCC key");
-      }
-      if (commit_ts > txn->read_ts()) {
-        return Status::Error(
-            SqlState::SERIALIZATION_FAILURE,
-            "could not serialize access due to concurrent update on table "
-            "during CREATE INDEX");
-      }
-    }
-    if (!db_iter->status().ok()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog::CreateIndexInTxn failed scanning table versions: " +
-              db_iter->status().ToString());
-    }
+      txn->isolation_level() != IsolationLevel::READ_COMMITTED &&
+      txn->HasTableWritesAfter(old_table_ptr->table_id)) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "could not serialize access due to concurrent update on table "
+        "during CREATE INDEX");
   }
 
   // Phase 3: Allocate `assigned_index_id` directly from global
@@ -2731,50 +2689,197 @@ Result<bool> Catalog::HasPostSnapshotCommittedWrites(
     }
   }
 
-  const std::string table_prefix = KeyCodec::EncodeTablePrefix(table_id);
-  auto table_upper_res = catalog_detail::ComputePrefixUpper(
-      table_prefix, "Catalog::HasPostSnapshotCommittedWrites");
-  if (!table_upper_res.ok()) {
-    return table_upper_res.status();
-  }
-  const std::string& table_upper = table_upper_res.value();
+  return txn.HasTableWritesAfter(table_id);
+}
 
-  rocksdb::ReadOptions ro;
-  rocksdb::Slice upper_slice(table_upper.data(), table_upper.size());
-  ro.iterate_upper_bound = &upper_slice;
-  auto db_iter = engine_->NewDataIterator(ro);
-  if (!db_iter) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog::HasPostSnapshotCommittedWrites failed to allocate iterator");
+// =============================================================================
+// TxnCommitParticipant Adapter (`TxnManager` <-> `Catalog` Inversion)
+// =============================================================================
+
+namespace {
+
+class CatalogCommitPlanAdapter final : public TxnCommitPlan {
+ public:
+  explicit CatalogCommitPlanAdapter(CatalogCommitPlan plan)
+      : plan_(std::move(plan)) {}
+
+  [[nodiscard]] bool HasDdlChanges() const noexcept override {
+    return plan_.has_ddl_changes;
   }
 
-  for (db_iter->Seek(rocksdb::Slice(table_prefix.data(), table_prefix.size()));
-       db_iter->Valid(); db_iter->Next()) {
-    const rocksdb::Slice raw_key_slice = db_iter->key();
-    std::string_view lk;
-    uint64_t commit_ts = 0;
-    if (!KeyCodec::DecodeMvccKey(
-            std::string_view(raw_key_slice.data(), raw_key_slice.size()), &lk,
-            &commit_ts)) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog::HasPostSnapshotCommittedWrites encountered malformed MVCC "
-          "key");
-    }
-    if (commit_ts > txn.read_ts()) {
+  [[nodiscard]] bool NeedsTimestampBump() const noexcept override {
+    return !plan_.deferred_drop_ranges.empty() ||
+           !plan_.rewritten_table_ids.empty();
+  }
+
+  [[nodiscard]] bool IsKeyDropped(
+      std::string_view logical_key) const noexcept override {
+    const uint32_t tid = SsiManager::DecodeKeyTableId(logical_key);
+    if (plan_.dropped_table_ids.contains(tid)) {
       return true;
     }
+
+    if (logical_key.size() >= 9 &&
+        static_cast<uint8_t>(logical_key[0]) == KeyCodec::kIndexPrefix) {
+      const uint32_t iid =
+          (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5])) << 24) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[6])) << 16) |
+          (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[7])) << 8) |
+          static_cast<uint32_t>(static_cast<uint8_t>(logical_key[8]));
+      const uint64_t idx_key = (static_cast<uint64_t>(tid) << 32) | iid;
+      if (plan_.dropped_index_keys.contains(idx_key)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
-  if (!db_iter->status().ok()) {
+  [[nodiscard]] const std::unordered_set<uint32_t>& DroppedCommittedTableIds()
+      const noexcept override {
+    return plan_.dropped_committed_table_ids;
+  }
+
+  [[nodiscard]] const std::unordered_set<uint32_t>& RewrittenTableIds()
+      const noexcept override {
+    return plan_.rewritten_table_ids;
+  }
+
+  [[nodiscard]] const std::unordered_set<uint32_t>& ClearedStatsTableIds()
+      const noexcept override {
+    return plan_.cleared_stats_table_ids;
+  }
+
+  CatalogCommitPlan plan_;
+  std::optional<DeferredDropEntry> committed_drop_;
+};
+
+}  // namespace
+
+bool Catalog::HasActiveOverlay(uint64_t txn_id) const {
+  return HasActiveTxnOverlay(txn_id);
+}
+
+Result<std::unique_ptr<TxnCommitPlan>> Catalog::PrepareCommit(uint64_t txn_id) {
+  auto plan_res = PrepareTxnOverlayCommit(txn_id);
+  if (!plan_res.ok()) {
+    return plan_res.status();
+  }
+  return std::unique_ptr<TxnCommitPlan>(
+      std::make_unique<CatalogCommitPlanAdapter>(std::move(plan_res).value()));
+}
+
+Status Catalog::StageAndWriteBatch(
+    TxnCommitPlan* base_plan, uint64_t effective_commit_ts,
+    rocksdb::WriteBatch* batch,
+    const std::function<Status()>& write_batch_fn) {
+  if (base_plan == nullptr || batch == nullptr || !write_batch_fn) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::HasPostSnapshotCommittedWrites failed scanning table "
-        "versions: " +
-            db_iter->status().ToString());
+        "Catalog::StageAndWriteBatch called with null arguments");
   }
-  return false;
+
+  auto* adapter = static_cast<CatalogCommitPlanAdapter*>(base_plan);
+  const CatalogCommitPlan& plan = adapter->plan_;
+
+  for (const std::string& meta_del_key : plan.meta_deletes) {
+    batch->Delete(engine_->cf_meta(), meta_del_key);
+  }
+  for (const auto& [meta_key, meta_val] : plan.meta_puts) {
+    batch->Put(engine_->cf_meta(), meta_key, meta_val);
+  }
+
+  for (const std::shared_ptr<const TableCatalogEntry>& tbl_ptr :
+       plan.tables_to_stamp) {
+    auto stamped_json =
+        BuildTableMetaJsonForCommit(*tbl_ptr, plan, effective_commit_ts);
+    if (!stamped_json.ok()) {
+      return stamped_json.status();
+    }
+    batch->Put(engine_->cf_meta(),
+               std::string(kTableKeyPrefix) + std::to_string(tbl_ptr->table_id),
+               stamped_json.value());
+  }
+
+  if (!plan.deferred_drop_ranges.empty()) {
+    const uint64_t drop_id = AllocateDeferredDropId();
+    DeferredDropEntry drop_entry{drop_id, effective_commit_ts,
+                                 plan.deferred_drop_ranges};
+    auto drop_json = catalog_detail::SerializeDeferredDropJson(drop_entry);
+    if (!drop_json.ok()) {
+      return drop_json.status();
+    }
+    batch->Put(engine_->cf_meta(), GcDropMetaKey(drop_id), drop_json.value());
+    adapter->committed_drop_ = std::move(drop_entry);
+  }
+
+  // Serialize `(ComputeMonotonicNext*IdToPersist + batch->Put + WriteBatch)`
+  // under `meta_seq_persist_mu_` so concurrent out-of-order commits or
+  // `Catalog::CreateTable` calls never regress persisted sequence high-water
+  // marks on disk.
+  if (plan.min_next_table_id > 0 || plan.min_next_index_id > 0 ||
+      plan.min_next_seq_id > 0 || plan.min_next_schema_id > 0 ||
+      plan.min_next_view_id > 0 || plan.min_next_type_id > 0 ||
+      plan.min_next_stat_id > 0) {
+    auto persist_lock = AcquireMetaSeqPersistLock();
+    if (plan.min_next_table_id > 0) {
+      const uint32_t next_tid =
+          ComputeMonotonicNextTableIdToPersist(plan.min_next_table_id);
+      batch->Put(engine_->cf_meta(), kNextTableIdKey, std::to_string(next_tid));
+    }
+    if (plan.min_next_index_id > 0) {
+      const uint32_t next_iid =
+          ComputeMonotonicNextIndexIdToPersist(plan.min_next_index_id);
+      batch->Put(engine_->cf_meta(), kNextIndexIdKey, std::to_string(next_iid));
+    }
+    if (plan.min_next_seq_id > 0) {
+      const uint32_t next_sid =
+          ComputeMonotonicNextSeqIdToPersist(plan.min_next_seq_id);
+      batch->Put(engine_->cf_meta(), kNextSeqIdKey, std::to_string(next_sid));
+    }
+    if (plan.min_next_schema_id > 0) {
+      const uint32_t next_sch_id =
+          ComputeMonotonicNextSchemaIdToPersist(plan.min_next_schema_id);
+      batch->Put(engine_->cf_meta(), kNextSchemaIdKey,
+                 std::to_string(next_sch_id));
+    }
+    if (plan.min_next_view_id > 0) {
+      const uint32_t next_vid =
+          ComputeMonotonicNextViewIdToPersist(plan.min_next_view_id);
+      batch->Put(engine_->cf_meta(), kNextViewIdKey, std::to_string(next_vid));
+    }
+    if (plan.min_next_type_id > 0) {
+      const uint32_t next_typid =
+          ComputeMonotonicNextTypeIdToPersist(plan.min_next_type_id);
+      batch->Put(engine_->cf_meta(), kNextTypeIdKey,
+                 std::to_string(next_typid));
+    }
+    if (plan.min_next_stat_id > 0) {
+      const uint32_t next_stat_id =
+          ComputeMonotonicNextStatIdToPersist(plan.min_next_stat_id);
+      batch->Put(engine_->cf_meta(), kNextStatIdKey,
+                 std::to_string(next_stat_id));
+    }
+    return write_batch_fn();
+  }
+
+  return write_batch_fn();
+}
+
+void Catalog::ApplyCommit(uint64_t txn_id, const TxnCommitPlan* base_plan,
+                          uint64_t effective_commit_ts) {
+  if (base_plan == nullptr) {
+    ApplyTxnOverlayCommit(txn_id);
+    return;
+  }
+
+  const auto* adapter =
+      static_cast<const CatalogCommitPlanAdapter*>(base_plan);
+  ApplyTxnOverlayCommit(txn_id, effective_commit_ts, adapter->committed_drop_);
+}
+
+void Catalog::ReleasePreparedBarriers(uint64_t txn_id) {
+  ReleasePreparedOverlayBarriers(txn_id);
 }
 
 // =============================================================================
