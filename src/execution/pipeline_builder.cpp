@@ -39,12 +39,94 @@ namespace rocksql {
 
 namespace {
 
+// Bitmask of optional statement-scoped `ExecContext` registries actually
+// referenced by a compiled `PhysicalPlanNode` tree (Phase 6.2 H6.3). Simple
+// OLTP plans (point lookup, single-table DML, small LIMIT) leave all four flags
+// false, dropping `MakeEffectiveExecContext` from 5 `std::make_shared` heap
+// allocations down to 1.
+struct PlanRegistryNeeds {
+  bool subquery_cache = false;
+  bool cte_registry = false;
+  bool work_table_registry = false;
+  bool runtime_filters = false;
+};
+
+void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
+                              PlanRegistryNeeds* needs) {
+  if (node == nullptr) {
+    return;
+  }
+
+  switch (node->kind) {
+    case PhysicalPlanKind::CTE_ANCHOR:
+    case PhysicalPlanKind::CTE_SCAN:
+      needs->cte_registry = true;
+      break;
+    case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::WORK_TABLE_SCAN:
+      needs->work_table_registry = true;
+      break;
+    case PhysicalPlanKind::HASH_JOIN: {
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(*node);
+      if (!hj.rf_builds.empty()) {
+        needs->runtime_filters = true;
+      }
+      break;
+    }
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& sc = static_cast<const PhysicalSeqScanNode&>(*node);
+      if (!sc.rf_probes.empty()) {
+        needs->runtime_filters = true;
+      }
+      break;
+    }
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& isc = static_cast<const PhysicalIndexScanNode&>(*node);
+      if (!isc.rf_probes.empty()) {
+        needs->runtime_filters = true;
+      }
+      break;
+    }
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& msc = static_cast<const PhysicalMultiIndexScanNode&>(*node);
+      if (!msc.rf_probes.empty()) {
+        needs->runtime_filters = true;
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  if (!needs->subquery_cache) {
+    ForEachPhysicalNodeExpr(
+        *node,
+        [&](const BoundExpr& root_expr) {
+          if (needs->subquery_cache) {
+            return;
+          }
+          VisitBoundExpr(root_expr, [&](const BoundExpr& expr) {
+            if (expr.kind == BoundExprKind::SUBQUERY) {
+              needs->subquery_cache = true;
+            }
+          });
+        },
+        /*include_epq_predicates=*/true);
+  }
+
+  for (const auto& child : node->children) {
+    ScanPlanRegistryNeedsRec(child.get(), needs);
+  }
+}
+
 // Materializes a shared effective `ExecContext` carrying `txn`, `catalog`,
-// inherited `params` / `outer_rows`, and a statement-scoped `SubqueryExecCache`.
-// Reuses the caller's `subquery_cache` when already present so nested
-// subqueries share one uncorrelated-result cache.
+// inherited `params` / `outer_rows`, and ONLY the statement-scoped registries
+// actually referenced by `plan` (Phase 6.2 H6.3). Reuses the caller's
+// `subquery_cache` / `cte_registry` / `work_table_registry` when already
+// present, and always isolates `runtime_filters` per plan execution.
 std::shared_ptr<ExecContext> MakeEffectiveExecContext(
-    Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx) {
+    Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx,
+    const PhysicalPlanNode* plan) {
   auto effective = std::make_shared<ExecContext>();
   if (caller_ctx != nullptr) {
     // Copy `*caller_ctx` in full so cancellation, registries, `olap_gate`,
@@ -52,7 +134,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     // pipeline stage and nested subplan.
     *effective = *caller_ctx;
     // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
-    // own isolated `RuntimeFilterRegistry` so nested
+    // own isolated `RuntimeFilterRegistry` (when needed) so nested
     // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
     // collide on `filter_id = 0, 1, ...`.
     effective->runtime_filters.reset();
@@ -65,19 +147,29 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
           ? catalog
           : (caller_ctx != nullptr ? caller_ctx->catalog : nullptr);
 
-  if (effective->subquery_cache == nullptr) {
+  PlanRegistryNeeds needs;
+  if (plan != nullptr) {
+    ScanPlanRegistryNeedsRec(plan, &needs);
+  } else {
+    needs.subquery_cache = true;
+    needs.cte_registry = true;
+    needs.work_table_registry = true;
+    needs.runtime_filters = true;
+  }
+
+  if (needs.subquery_cache && effective->subquery_cache == nullptr) {
     effective->subquery_cache = std::make_shared<SubqueryExecCache>();
   }
-  if (effective->cte_registry == nullptr) {
+  if (needs.cte_registry && effective->cte_registry == nullptr) {
     effective->cte_registry = std::make_shared<CteExecRegistry>();
   }
-  if (effective->work_table_registry == nullptr) {
+  if (needs.work_table_registry && effective->work_table_registry == nullptr) {
     effective->work_table_registry = std::make_shared<WorkTableRegistry>();
   }
-  // Always allocate a fresh `RuntimeFilterRegistry` per plan execution so
-  // nested `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations
-  // never collide on `filter_id = 0, 1, ...`.
-  effective->runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+  if (needs.runtime_filters) {
+    effective->runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+  }
+
   return effective;
 }
 
@@ -2501,7 +2593,7 @@ Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
     const ExecContext* exec_ctx) {
   std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx);
+      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan);
   // Standalone `PipelineBuilder::Build` does not collect telemetry; clear any
   // inherited telemetry pointer so nested subqueries or dynamic LIMIT startup
   // evaluation never mutate a caller's telemetry table unexpectedly.
@@ -2532,7 +2624,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   detail::PipelineTelemetryTable* active_telemetry = nullptr;
 
   std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx);
+      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan);
 
   // Three telemetry modes:
   //   1. Borrowed (`collect_telemetry && exec_ctx->telemetry != nullptr`):

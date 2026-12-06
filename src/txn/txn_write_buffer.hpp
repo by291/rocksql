@@ -382,6 +382,12 @@ class TxnWriteBuffer {
     return config_;
   }
 
+  // Returns true iff the four spill stores have been lazily configured on
+  // first spill (false for all read-only and non-spilling OLTP transactions).
+  [[nodiscard]] bool spill_stores_configured() const noexcept {
+    return spill_stores_configured_;
+  }
+
   // Resets all staged writes, committed writes, conflict timestamps, savepoints,
   // undo records, and spill files back to an empty initial state.
   void Clear() noexcept;
@@ -401,7 +407,7 @@ class TxnWriteBuffer {
         std::numeric_limits<uint64_t>::max();
   };
 
-  void ConfigureSpillStores() noexcept;
+  void EnsureSpillStoresConfigured() noexcept;
 
   [[nodiscard]] Status CheckMaxWriteCap(size_t base_stmt_bytes,
                                         size_t new_entry_bytes) const;
@@ -450,6 +456,7 @@ class TxnWriteBuffer {
   std::vector<SavepointEntry> savepoints_;
 
   size_t spill_count_ = 0;
+  bool spill_stores_configured_ = false;
 
   // Tracks active `TxnWriteBuffer::Iterator` instances so statement-boundary
   // mutations/spills (`CommitStatement`, `RollbackToSavepoint`, `Clear`,

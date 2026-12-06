@@ -36,8 +36,11 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
+#include "binder/bound_expr_visitor.hpp"
 #include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
 #include "function/table_function.hpp"
@@ -773,14 +776,219 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     return nullptr;
   }
 
-  // Stage 1: Pre-rewrite normalization & subquery/LATERAL decorrelation.
-  // Constant folding runs first so `WHERE FALSE AND EXISTS (...)` prunes dead
-  // subqueries before decorrelation unnests them.
+  // Stage 1a: Pre-rewrite constant folding & trivial simplification.
+  // Runs before BOTH the OLTP fast-path check and subquery decorrelation so
+  // `WHERE id = 1 + 2` folds to `WHERE id = 3` and `WHERE FALSE` collapses to
+  // empty `LogicalValues` immediately.
   plan = FoldConstantsAndSimplifyPlan(std::move(plan));
   if (plan == nullptr) {
     return nullptr;
   }
 
+  // Phase 6.2 H6.1 — Single-Table OLTP Fast-Path Bypass:
+  //   Simple linear single-table plans (`SELECT/UPDATE/DELETE WHERE pk = $1`,
+  //   `INSERT VALUES`, small `LIMIT`, `FOR UPDATE`) with zero joins, CTEs,
+  //   subqueries, aggregates, windows, `OR`/`NEQ`/`IS NULL` predicates,
+  //   same-column contradictions, or `CHECK` constraints (when constraint
+  //   rewrites are enabled) skip `DecorrelateSubqueries`, the entire Stage 2
+  //   fixed-point loop + double `ComputePlanRewriteSignature` tree hashing,
+  //   Stage 2.5 CTE/Eager-Agg, and Stage 3 Join-Reorder / Large-IN passes.
+  auto is_simple_oltp_plan = [&](const LogicalPlanNode* root) -> bool {
+    auto expr_has_subquery = [](const BoundExpr* e) -> bool {
+      if (e == nullptr) {
+        return false;
+      }
+      bool found = false;
+      VisitBoundExpr(*e, [&](const BoundExpr& n) {
+        if (n.kind == BoundExprKind::SUBQUERY) {
+          found = true;
+        }
+      });
+      return found;
+    };
+
+    auto filter_is_simple_conjunction = [&](const BoundExpr* pred) -> bool {
+      if (pred == nullptr) {
+        return true;
+      }
+      std::vector<const BoundExpr*> stack{pred};
+      std::unordered_set<uint64_t> seen_cols;
+      while (!stack.empty()) {
+        const BoundExpr* cur = stack.back();
+        stack.pop_back();
+        if (cur == nullptr) {
+          continue;
+        }
+        if (cur->kind == BoundExprKind::BOOL) {
+          const auto& b = static_cast<const BoundBoolExpr&>(*cur);
+          if (b.op == BoolOp::AND) {
+            for (const auto& arg : b.args) {
+              stack.push_back(arg.get());
+            }
+            continue;
+          }
+          return false;
+        }
+        if (cur->kind != BoundExprKind::BINARY) {
+          return false;
+        }
+        const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
+        const bool allowed_op =
+            (bin.op == BinaryOp::EQ || bin.op == BinaryOp::LT ||
+             bin.op == BinaryOp::LTE || bin.op == BinaryOp::GT ||
+             bin.op == BinaryOp::GTE);
+        if (!allowed_op || bin.left == nullptr || bin.right == nullptr) {
+          return false;
+        }
+
+        const BoundColumnRefExpr* col = nullptr;
+        const BoundExpr* rhs = nullptr;
+        if (bin.left->kind == BoundExprKind::COLUMN_REF &&
+            (bin.right->kind == BoundExprKind::CONSTANT ||
+             bin.right->kind == BoundExprKind::PARAM)) {
+          col = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+          rhs = bin.right.get();
+        } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
+                   (bin.left->kind == BoundExprKind::CONSTANT ||
+                    bin.left->kind == BoundExprKind::PARAM)) {
+          col = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+          rhs = bin.left.get();
+        } else {
+          return false;
+        }
+        (void)rhs;
+
+        // Require each column to appear at most once across conjuncts so
+        // same-column contradictions (`id = 1 AND id = 2`, `id = 5 AND id > 5`)
+        // still pass through `EquivalenceClassSet`.
+        const uint64_t col_key =
+            (col->binding.table_index << 32) ^ col->binding.column_index;
+        if (!seen_cols.insert(col_key).second) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    bool seen_filter = false;
+    const LogicalPlanNode* cur = root;
+    while (cur != nullptr) {
+      if (cur->children.size() > 1) {
+        return false;
+      }
+
+      switch (cur->kind) {
+        case LogicalPlanKind::PROJECTION: {
+          // Reject `Filter(Projection(...))` so predicate pushdown still runs.
+          if (seen_filter) {
+            return false;
+          }
+          const auto& p = static_cast<const LogicalProjection&>(*cur);
+          for (const auto& e : p.expressions) {
+            if (expr_has_subquery(e.get())) {
+              return false;
+            }
+          }
+          break;
+        }
+        case LogicalPlanKind::FILTER: {
+          seen_filter = true;
+          const auto& f = static_cast<const LogicalFilter&>(*cur);
+          if (expr_has_subquery(f.predicate.get()) ||
+              !filter_is_simple_conjunction(f.predicate.get())) {
+            return false;
+          }
+          break;
+        }
+        case LogicalPlanKind::LIMIT: {
+          const auto& l = static_cast<const LogicalLimit&>(*cur);
+          if (expr_has_subquery(l.limit.get()) ||
+              expr_has_subquery(l.offset.get())) {
+            return false;
+          }
+          break;
+        }
+        case LogicalPlanKind::LOCK_ROWS:
+          break;
+        case LogicalPlanKind::UPDATE: {
+          const auto& u = static_cast<const LogicalUpdate&>(*cur);
+          if (u.has_from_clause || expr_has_subquery(u.where_predicate.get())) {
+            return false;
+          }
+          for (const auto& a : u.assignments) {
+            if (expr_has_subquery(a.value.get())) {
+              return false;
+            }
+          }
+          break;
+        }
+        case LogicalPlanKind::DELETE: {
+          const auto& d = static_cast<const LogicalDelete&>(*cur);
+          if (d.has_from_clause || expr_has_subquery(d.where_predicate.get())) {
+            return false;
+          }
+          break;
+        }
+        case LogicalPlanKind::INSERT: {
+          const auto& ins = static_cast<const LogicalInsert&>(*cur);
+          if (ins.on_conflict.has_value()) {
+            if (expr_has_subquery(ins.on_conflict->where_expr.get())) {
+              return false;
+            }
+            for (const auto& a : ins.on_conflict->assignments) {
+              if (expr_has_subquery(a.value.get())) {
+                return false;
+              }
+            }
+          }
+          break;
+        }
+        case LogicalPlanKind::VALUES: {
+          const auto& v = static_cast<const LogicalValues&>(*cur);
+          for (const auto& row : v.rows) {
+            for (const auto& e : row) {
+              if (expr_has_subquery(e.get())) {
+                return false;
+              }
+            }
+          }
+          break;
+        }
+        case LogicalPlanKind::GET: {
+          const auto& g = static_cast<const LogicalGet&>(*cur);
+          if (ctx.config.enable_constraint_rewrites &&
+              (!g.check_constraints.empty() ||
+               (g.table != nullptr && !g.table->check_constraints.empty()))) {
+            return false;
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+
+      cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    return true;
+  };
+
+  if (is_simple_oltp_plan(plan.get())) {
+    if (ctx.stats != nullptr) {
+      ctx.stats->rewrite_iterations = 0;
+      ctx.stats->rewrite_converged = true;
+    }
+
+    plan = SelectIndexesInPlan(std::move(plan), ctx);
+    if (plan == nullptr) {
+      return nullptr;
+    }
+
+    PruneColumnsInPlan(plan.get());
+    FinalizeCoveringFlags(plan.get());
+    return plan;
+  }
+
+  // Stage 1b: Subquery & LATERAL decorrelation (full OLAP / complex path).
   plan = Optimizer::DecorrelateSubqueries(std::move(plan));
   if (plan == nullptr) {
     return nullptr;

@@ -546,7 +546,9 @@ std::optional<uint64_t> TxnWriteBuffer::Iterator::ConflictTs() const noexcept {
 
 TxnWriteBuffer::TxnWriteBuffer(uint64_t txn_id, TxnBufferConfig config)
     : txn_id_(txn_id), config_(std::move(config)) {
-  ConfigureSpillStores();
+  // Spill stores are configured lazily in `EnsureSpillStoresConfigured()` on
+  // first spill (Phase 6.2 H6.3), eliminating 4 `spill_dir` string copies and
+  // 4 `fmt::format` allocations on every read-only and non-spilling OLTP txn.
 }
 
 TxnWriteBuffer::~TxnWriteBuffer() noexcept { Clear(); }
@@ -574,7 +576,9 @@ TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
       undo_total_bytes_(std::exchange(other.undo_total_bytes_, 0)),
       undo_spill_(std::move(other.undo_spill_)),
       savepoints_(std::move(other.savepoints_)),
-      spill_count_(std::exchange(other.spill_count_, 0)) {
+      spill_count_(std::exchange(other.spill_count_, 0)),
+      spill_stores_configured_(
+          std::exchange(other.spill_stores_configured_, false)) {
   assert(other.active_iterators_.load(std::memory_order_relaxed) == 0 &&
          "Cannot move TxnWriteBuffer while TxnIterator is active");
 }
@@ -610,10 +614,15 @@ TxnWriteBuffer& TxnWriteBuffer::operator=(TxnWriteBuffer&& other) noexcept {
   undo_spill_ = std::move(other.undo_spill_);
   savepoints_ = std::move(other.savepoints_);
   spill_count_ = std::exchange(other.spill_count_, 0);
+  spill_stores_configured_ =
+      std::exchange(other.spill_stores_configured_, false);
   return *this;
 }
 
-void TxnWriteBuffer::ConfigureSpillStores() noexcept {
+void TxnWriteBuffer::EnsureSpillStoresConfigured() noexcept {
+  if (spill_stores_configured_) {
+    return;
+  }
   stmt_spill_.Configure(config_.spill_dir,
                         fmt::format("txn_{}_stmt", txn_id_));
   stmt_override_spill_.Configure(config_.spill_dir,
@@ -622,6 +631,7 @@ void TxnWriteBuffer::ConfigureSpillStores() noexcept {
                              fmt::format("txn_{}_committed", txn_id_));
   undo_spill_.Configure(config_.spill_dir,
                         fmt::format("txn_{}_undo", txn_id_));
+  spill_stores_configured_ = true;
 }
 
 Status TxnWriteBuffer::CheckMaxWriteCap(size_t base_stmt_bytes,
@@ -693,6 +703,7 @@ Status TxnWriteBuffer::FlushStmt() {
   if (stmt_mem_.empty()) {
     return Status::Ok();
   }
+  EnsureSpillStoresConfigured();
 
   auto it = stmt_mem_.begin();
   std::string encoded_val;
@@ -752,6 +763,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
   if (stmt_conflict_ts_overrides_.empty()) {
     return Status::Ok();
   }
+  EnsureSpillStoresConfigured();
 
   auto it = stmt_conflict_ts_overrides_.begin();
   std::string encoded_val;
@@ -808,6 +820,7 @@ Status TxnWriteBuffer::FlushCommitted() {
   if (committed_mem_.empty()) {
     return Status::Ok();
   }
+  EnsureSpillStoresConfigured();
 
   auto it = committed_mem_.begin();
   std::string encoded_val;
@@ -863,6 +876,7 @@ Status TxnWriteBuffer::FlushUndo() {
   if (undo_mem_.empty()) {
     return Status::Ok();
   }
+  EnsureSpillStoresConfigured();
 
   std::string serialized_chunk;
   if (Status st =

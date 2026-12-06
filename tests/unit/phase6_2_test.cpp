@@ -29,9 +29,11 @@
 #include "execution/aqe_safety_gates.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/pipeline.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "optimizer/physical_optimizer.hpp"
 #include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
@@ -39,6 +41,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
+#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 namespace {
@@ -513,6 +516,169 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   const uint64_t ver_before_manual = db->catalog()->GetTableStatsVersion(tid);
   ASSERT_TRUE(sess->Execute("ANALYZE pk_cache_t").ok());
   EXPECT_GT(db->catalog()->GetTableStatsVersion(tid), ver_before_manual);
+}
+
+// =============================================================================
+// H6.1: Single-Table OLTP Optimizer Fast-Path Bypass & Safety Guards
+// =============================================================================
+
+TEST(Phase6_2Test, H6OptimizerOltpFastPathAndSafetyGuards) {
+  TempDirGuard dir("h6_opt_fastpath");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fast_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE chk_t (id INT PRIMARY KEY, v INT CHECK (v > 0))")
+          .ok());
+
+  auto run_opt = [&](std::string_view sql) -> OptimizerStats {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    EXPECT_TRUE(bound.ok()) << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << logical.status().message();
+
+    OptimizerStats stats;
+    OptimizerContext ctx;
+    ctx.catalog = db->catalog();
+    ctx.stats = &stats;
+    auto opt = Optimizer::Optimize(std::move(logical).value(), ctx);
+    EXPECT_NE(opt, nullptr);
+    return stats;
+  };
+
+  // 1. Simple single-table PK SELECT, UPDATE, DELETE, and INSERT VALUES MUST
+  //    take the OLTP fast path (`rewrite_iterations == 0`).
+  {
+    auto st_sel = run_opt("SELECT v FROM fast_t WHERE id = 1 + 2");
+    EXPECT_EQ(st_sel.rewrite_iterations, 0u);
+    EXPECT_TRUE(st_sel.rewrite_converged);
+
+    auto st_upd = run_opt("UPDATE fast_t SET v = 99 WHERE id = 5");
+    EXPECT_EQ(st_upd.rewrite_iterations, 0u);
+
+    auto st_del = run_opt("DELETE FROM fast_t WHERE id = 5");
+    EXPECT_EQ(st_del.rewrite_iterations, 0u);
+
+    auto st_ins = run_opt("INSERT INTO fast_t VALUES (1, 10)");
+    EXPECT_EQ(st_ins.rewrite_iterations, 0u);
+  }
+
+  // 2. Safety guards: CHECK constraints, same-column contradictions, `IS NULL`,
+  //    `NOT IN`, and joins MUST fall through to the full Stage 2 optimizer
+  //    (`rewrite_iterations >= 1`).
+  {
+    EXPECT_GE(run_opt("SELECT v FROM chk_t WHERE v < 0").rewrite_iterations,
+              1u);
+    EXPECT_GE(run_opt("SELECT v FROM fast_t WHERE id = 1 AND id = 2")
+                  .rewrite_iterations,
+              1u);
+    EXPECT_GE(run_opt("SELECT v FROM fast_t WHERE id IS NULL").rewrite_iterations,
+              1u);
+    EXPECT_GE(
+        run_opt("SELECT v FROM fast_t WHERE id NOT IN (1, 2)").rewrite_iterations,
+        1u);
+    EXPECT_GE(
+        run_opt("SELECT a.id FROM fast_t a JOIN fast_t b ON a.id = b.id")
+            .rewrite_iterations,
+        1u);
+  }
+}
+
+// =============================================================================
+// H6.3: Lazy TxnWriteBuffer Spill Stores & Lazy ExecContext Registries
+// =============================================================================
+
+TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
+  TempDirGuard dir("h6_lazy_allocs");
+
+  // 1. `TxnWriteBuffer` leaves `spill_stores_configured() == false` on
+  //    read-only and small-write transactions, configuring lazily ONLY on first
+  //    spill.
+  {
+    TxnBufferConfig buf_cfg;
+    buf_cfg.spill_dir = dir.Path();
+    buf_cfg.spill_bytes = 256;
+
+    TxnWriteBuffer buf(/*txn_id=*/42, buf_cfg);
+    EXPECT_FALSE(buf.spill_stores_configured());
+
+    // Small write below spill threshold still avoids configuring spill stores.
+    ASSERT_TRUE(buf.BufferPut("k1", "v1", WriteIntent::INSERT).ok());
+    EXPECT_FALSE(buf.spill_stores_configured());
+
+    // Large write exceeding `spill_bytes` triggers lazy spill config.
+    ASSERT_TRUE(
+        buf.BufferPut("k2", std::string(512, 'x'), WriteIntent::INSERT).ok());
+    EXPECT_TRUE(buf.spill_stores_configured());
+    EXPECT_TRUE(buf.HasSpilledData());
+  }
+
+  // 2. Simple OLTP physical plan leaves all 4 optional `ExecContext`
+  //    registries `nullptr`, while a CTE + subquery plan allocates only what
+  //    it needs.
+  {
+    DbConfig cfg;
+    cfg.data_dir = dir.Path();
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ASSERT_TRUE(
+        sess->Execute("CREATE TABLE lazy_t (id INT PRIMARY KEY, v INT)").ok());
+
+    auto build_exec = [&](std::string_view sql) {
+      auto parsed = Parser::Parse(sql);
+      EXPECT_TRUE(parsed.ok());
+      auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+      EXPECT_TRUE(bound.ok());
+      auto logical = Planner::CreateLogicalPlan(*bound.value());
+      EXPECT_TRUE(logical.ok());
+      OptimizerContext octx;
+      octx.catalog = db->catalog();
+      auto opt = Optimizer::Optimize(std::move(logical).value(), octx);
+      auto phys = PhysicalOptimizer::Optimize(*opt, octx);
+      EXPECT_TRUE(phys.ok());
+      auto txn = db->txn_manager()->Begin();
+      auto exec_res = PipelineBuilder::BuildExecutor(
+          *phys.value(), txn.get(), db->catalog(), /*collect_telemetry=*/false);
+      EXPECT_TRUE(exec_res.ok());
+      (void)db->txn_manager()->Commit(txn.get());
+      return std::move(exec_res).value();
+    };
+
+    auto olap_free_exec = build_exec("SELECT v FROM lazy_t WHERE id = 1");
+    const ExecContext* ctx_simple = olap_free_exec->mutable_exec_ctx();
+    ASSERT_NE(ctx_simple, nullptr);
+    EXPECT_EQ(ctx_simple->subquery_cache, nullptr);
+    EXPECT_EQ(ctx_simple->cte_registry, nullptr);
+    EXPECT_EQ(ctx_simple->work_table_registry, nullptr);
+    EXPECT_EQ(ctx_simple->runtime_filters, nullptr);
+
+    auto cte_exec = build_exec(
+        "WITH c AS MATERIALIZED (SELECT id, v FROM lazy_t) "
+        "SELECT id FROM c WHERE v = (SELECT MAX(v) FROM lazy_t)");
+    const ExecContext* ctx_cte = cte_exec->mutable_exec_ctx();
+    ASSERT_NE(ctx_cte, nullptr);
+    EXPECT_NE(ctx_cte->cte_registry, nullptr);
+    EXPECT_NE(ctx_cte->subquery_cache, nullptr);
+    EXPECT_EQ(ctx_cte->work_table_registry, nullptr);
+  }
 }
 
 }  // namespace
