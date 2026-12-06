@@ -283,6 +283,7 @@ add_library(rocksql_core STATIC
   src/server/metadata_lock_planner.cpp
   src/server/session_extended.cpp
   src/server/guc_registry.cpp
+  src/server/txn_statement_scope.cpp
   src/server/worker_pool.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp

@@ -377,9 +377,6 @@ class PipelineExecutor {
   // Moves accumulated result rows out of the root `QueryResultSink`.
   [[nodiscard]] std::vector<std::vector<Value>> TakeResultRows();
 
-  // Non-mutating view of result rows (empty for DML statements).
-  [[nodiscard]] const std::vector<std::vector<Value>>& result_rows() const;
-
   // Returns rows inserted/updated/deleted for DML plans, or 0 for SELECT.
   [[nodiscard]] uint64_t rows_affected() const noexcept;
 

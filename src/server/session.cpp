@@ -591,6 +591,92 @@ OptimizerContext Session::BuildOptimizerContext(
                                                  snapshot_read_ts);
 }
 
+ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
+                                      bool allow_parallel) noexcept {
+  const SessionGucs& eff = config_.effective();
+
+  ExecContext effective_ctx;
+  if (base_ctx != nullptr) {
+    effective_ctx = *base_ctx;
+  }
+
+  if (effective_ctx.activity == nullptr) {
+    effective_ctx.activity = activity_.get();
+  }
+  if (effective_ctx.session_registry == nullptr && db_ != nullptr) {
+    effective_ctx.session_registry = db_->session_registry();
+  }
+  if (effective_ctx.seq_state == nullptr) {
+    effective_ctx.seq_state = &seq_state_;
+  }
+  if (effective_ctx.memory_manager == nullptr && db_ != nullptr) {
+    effective_ctx.memory_manager = db_->memory_manager();
+  }
+  if (effective_ctx.spill_dir.empty() && db_ != nullptr &&
+      !db_->spill_dir().empty()) {
+    effective_ctx.spill_dir = db_->spill_dir();
+  }
+  if (allow_parallel) {
+    if (effective_ctx.parallel_executor == nullptr && db_ != nullptr) {
+      effective_ctx.parallel_executor = db_->parallel_executor();
+    }
+    effective_ctx.max_parallel_workers = eff.optimizer.max_parallel_workers;
+  } else {
+    effective_ctx.parallel_executor = nullptr;
+    effective_ctx.max_parallel_workers = 0;
+  }
+  if (effective_ctx.olap_gate == nullptr && db_ != nullptr) {
+    effective_ctx.olap_gate = db_->olap_gate();
+  }
+
+  effective_ctx.lock_timeout_ms = eff.lock_timeout_ms;
+  effective_ctx.work_mem_bytes = eff.optimizer.work_mem_bytes;
+  effective_ctx.enable_runtime_filter =
+      eff.optimizer.toggles.enable_runtime_filter;
+  effective_ctx.enable_aqe = eff.enable_aqe;
+  effective_ctx.enable_spill_compression = eff.enable_spill_compression;
+  effective_ctx.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
+  effective_ctx.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
+  effective_ctx.enable_seqscan = eff.optimizer.toggles.enable_seqscan;
+  return effective_ctx;
+}
+
+namespace session_detail {
+
+const PhysicalPlanNode* UnwrapCteAnchorPlan(
+    const PhysicalPlanNode* plan) noexcept {
+  const PhysicalPlanNode* effective = plan;
+  while (effective != nullptr &&
+         effective->kind == PhysicalPlanKind::CTE_ANCHOR &&
+         effective->children.size() >= 2 &&
+         effective->children[1] != nullptr) {
+    effective = effective->children[1].get();
+  }
+  return effective;
+}
+
+std::string FormatPlanCommandTag(const PhysicalPlanNode* root,
+                                 BoundStmtKind bound_kind,
+                                 uint64_t rows_affected, uint64_t row_count) {
+  const PhysicalPlanNode* effective = UnwrapCteAnchorPlan(root);
+
+  if ((effective != nullptr && effective->kind == PhysicalPlanKind::INSERT) ||
+      bound_kind == BoundStmtKind::INSERT) {
+    return fmt::format("INSERT 0 {}", rows_affected);
+  }
+  if ((effective != nullptr && effective->kind == PhysicalPlanKind::UPDATE) ||
+      bound_kind == BoundStmtKind::UPDATE) {
+    return fmt::format("UPDATE {}", rows_affected);
+  }
+  if ((effective != nullptr && effective->kind == PhysicalPlanKind::DELETE) ||
+      bound_kind == BoundStmtKind::DELETE) {
+    return fmt::format("DELETE {}", rows_affected);
+  }
+  return fmt::format("SELECT {}", row_count);
+}
+
+}  // namespace session_detail
+
 MdlExecContext Session::BuildMdlExecContext() const noexcept {
   return MdlExecContext{
       .activity = activity_.get(),
@@ -1139,7 +1225,7 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
   //        so it stays readable after `ROLLBACK TO SAVEPOINT`.
   std::vector<std::string> to_materialize;
   for (auto& [pname, portal] : portals_) {
-    if (portal.stream == nullptr || portal.stream->is_idle_autocommit) {
+    if (portal.stream == nullptr || portal.stream->is_idle_autocommit()) {
       continue;
     }
     if (portal.created_at_savepoint_depth > *target_idx) {
@@ -1588,87 +1674,25 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // Auto-Commit DML / `SELECT`
   // ---------------------------------------------------------------------------
-  const TxnCharacteristics& def_chars = config_.default_txn_chars();
-  if (Status ro_st = CheckReadOnlyReject(stmt, def_chars.access_mode);
-      !ro_st.ok()) {
-    return ro_st;
+  auto scope_res = TxnStatementScope::BeginForStatement(
+      this, stmt,
+      TxnScopeOptions{
+          .is_ddl = false,
+          .allow_lock_free_admin = true,
+          .check_read_only = true,
+      });
+  if (!scope_res.ok()) {
+    return scope_res.status();
   }
+  TxnStatementScope scope = std::move(scope_res).value();
 
-  // Acquire table/index `SHARE` MDL across bind -> optimize -> plan -> execute
-  // -> commit using a pre-allocated `owner_id` adopted into `Transaction` so
-  // MDL locks and any row locks share the exact same `LockManager` owner ID.
-  //
-  // Lock-free admin SELECTs (`pg_catalog.pg_locks`,
-  // `pg_catalog.pg_stat_activity`, `pg_cancel_backend`, `pg_sleep`) emit zero
-  // MDL targets and skip `EnsureSafeSnapshot()` so monitoring never stalls.
-  //
-  // For `SERIALIZABLE READ ONLY DEFERRABLE`, start `Transaction` and finish
-  // `EnsureSafeSnapshot()` FIRST before acquiring MDL so sleeping on
-  // `SsiManager::State::cv` holds zero MDL locks and cannot deadlock against
-  // concurrent RW DDL. For all other modes, acquire MDL strictly BEFORE
-  // `txn_mgr->Begin(..., owner_id)` so `read_ts_` observes all committed DDL
-  // on target tables.
-  const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-  ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-
-  const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
-  const bool defer_mdl =
-      !lock_free_admin &&
-      def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
-      def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
-
-  if (lock_free_admin || defer_mdl) {
-    if (activity_) {
-      if (Status st = activity_->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-  } else {
-    if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
-      return mdl_st;
-    }
-  }
-
-  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-      def_chars.isolation_level, def_chars.access_mode, def_chars.deferrable,
-      conn_id_, owner_id);
-  if (!txn) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::Execute failed to begin transaction");
-  }
-  owner_guard.Disarm();
-  last_txn_id_ = txn->txn_id();
-
-  if (!lock_free_admin) {
-    if (Status safe_st = EnsureSafeSnapshot(txn.get()); !safe_st.ok()) {
-      txn_mgr->Abort(txn.get());
-      if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      }
-      return safe_st;
-    }
-
-    if (defer_mdl) {
-      if (Status mdl_st = AcquireStatementMdl(txn->txn_id(), stmt);
-          !mdl_st.ok()) {
-        txn_mgr->Abort(txn.get());
-        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        }
-        return mdl_st;
-      }
-    }
-  }
-
-  auto exec_res = ExecutePlanInTxn(stmt, txn.get(), param_type_hints, exec_ctx,
-                                   plan_cache);
+  auto exec_res = ExecutePlanInTxn(stmt, scope.txn(), param_type_hints,
+                                   exec_ctx, plan_cache);
   if (!exec_res.ok()) {
-    txn_mgr->Abort(txn.get());
-    return exec_res.status();
+    return scope.Fail(exec_res.status());
   }
 
-  if (Status commit_st = txn_mgr->Commit(txn.get()); !commit_st.ok()) {
-    txn_mgr->Abort(txn.get());
+  if (Status commit_st = scope.Commit(); !commit_st.ok()) {
     return commit_st;
   }
 
@@ -1891,60 +1915,28 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // `IN_TXN` (Per-Object `AccessExclusiveLock` MDL)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
-    if (!active_txn_) {
-      txn_state_ = TxnState::FAILED_TXN;
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Session missing active transaction");
+    auto scope_res = TxnStatementScope::BeginForStatement(
+        this, stmt,
+        TxnScopeOptions{
+            .is_ddl = true,
+            .allow_lock_free_admin = false,
+            .check_read_only = true,
+        });
+    if (!scope_res.ok()) {
+      return scope_res.status();
     }
-
-    // Check read-only rejection (`25006`) strictly BEFORE acquiring
-    // `AccessExclusiveLock` MDL so a `READ ONLY` transaction never blocks DDL
-    // writers or triggers deadlock detection.
-    if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
-        !ro_st.ok()) {
-      return FailInTxn(std::move(ro_st));
-    }
-
-    if (Status mdl_st = AcquireStatementMdl(active_txn_->txn_id(), stmt);
-        !mdl_st.ok()) {
-      active_txn_->RollbackStatement();
-      if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-        return mdl_st;
-      }
-      return FailInTxn(std::move(mdl_st));
-    }
-
-    // Mark the transaction as having consumed snapshot/catalog state (forbidding
-    // subsequent `SET TRANSACTION` with `25001`), and refresh `READ COMMITTED`
-    // `read_ts_` strictly AFTER acquiring `AccessExclusiveLock` MDL so
-    // `CREATE INDEX` backfills observe `read_ts_ == global_ts_` on the table.
-    active_txn_->MarkQueryExecuted();
-    txn_mgr->BeginStatement(active_txn_.get());
+    TxnStatementScope scope = std::move(scope_res).value();
 
     auto ddl_res = ExecuteDdlInTxn(stmt, exec_ctx);
     if (!ddl_res.ok()) {
-      active_txn_->RollbackStatement();
-      if (ddl_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      } else {
-        txn_state_ = TxnState::FAILED_TXN;
-      }
-      return ddl_res.status();
+      return scope.Fail(ddl_res.status());
     }
 
     // Promote newly acquired `AccessExclusiveLock` MDL past `stmt_undo_mark`
     // even for pure-metadata DDL (`CREATE/DROP TABLE`, `DROP INDEX`) so a
     // later statement failure cannot unwind an earlier succeeded DDL's MDL,
     // while `ROLLBACK TO SAVEPOINT` still unwinds it cleanly.
-    if (Status commit_stmt_st = active_txn_->CommitStatement();
-        !commit_stmt_st.ok()) {
-      active_txn_->RollbackStatement();
-      if (commit_stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      } else {
-        txn_state_ = TxnState::FAILED_TXN;
-      }
+    if (Status commit_stmt_st = scope.Commit(); !commit_stmt_st.ok()) {
       return commit_stmt_st;
     }
     return ddl_res;
@@ -1982,59 +1974,26 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // ---------------------------------------------------------------------------
   // DML & `SELECT` Inside `IN_TXN` (Lazy Per-Statement `SHARE` MDL)
   // ---------------------------------------------------------------------------
-  if (!active_txn_) {
-    txn_state_ = TxnState::FAILED_TXN;
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session missing active transaction");
+  auto scope_res = TxnStatementScope::BeginForStatement(
+      this, stmt,
+      TxnScopeOptions{
+          .is_ddl = false,
+          .allow_lock_free_admin = false,
+          .check_read_only = true,
+      });
+  if (!scope_res.ok()) {
+    return scope_res.status();
   }
+  TxnStatementScope scope = std::move(scope_res).value();
 
-  if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
-      !ro_st.ok()) {
-    return FailInTxn(std::move(ro_st));
-  }
-
-  // Acquire a provably safe snapshot on the first snapshot-consuming query of
-  // a `SERIALIZABLE READ ONLY DEFERRABLE` transaction strictly BEFORE
-  // acquiring statement MDL so sleeping on `SsiManager::State::cv` holds zero
-  // MDL locks and cannot deadlock against concurrent RW DDL.
-  if (Status safe_st = EnsureSafeSnapshot(active_txn_.get()); !safe_st.ok()) {
-    if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-      return safe_st;
-    }
-    return FailInTxn(std::move(safe_st));
-  }
-
-  if (Status mdl_st = AcquireStatementMdl(active_txn_->txn_id(), stmt);
-      !mdl_st.ok()) {
-    active_txn_->RollbackStatement();
-    if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-      return mdl_st;
-    }
-    return FailInTxn(std::move(mdl_st));
-  }
-
-  // Record that a snapshot-consuming query/DML ran in this transaction so any
-  // subsequent `SET TRANSACTION` rejects with `25001`.
-  active_txn_->MarkQueryExecuted();
-
-  // Refresh statement snapshot `read_ts_` if `READ_COMMITTED`.
-  txn_mgr->BeginStatement(active_txn_.get());
-
-  auto exec_res = ExecutePlanInTxn(stmt, active_txn_.get(), param_type_hints,
+  auto exec_res = ExecutePlanInTxn(stmt, scope.txn(), param_type_hints,
                                    exec_ctx, plan_cache);
   if (!exec_res.ok()) {
-    // Discard only the failing statement's buffered mutations and newly
-    // acquired locks, then mark the explicit transaction block aborted (`'E'`)
-    // until `ROLLBACK`/`COMMIT` (or abort immediately on `57P01`).
-    active_txn_->RollbackStatement();
-    if (exec_res.status().sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-    } else {
-      txn_state_ = TxnState::FAILED_TXN;
-    }
-    return exec_res.status();
+    return scope.Fail(exec_res.status());
+  }
+
+  if (Status commit_st = scope.Commit(); !commit_st.ok()) {
+    return commit_st;
   }
 
   return exec_res;
@@ -2052,22 +2011,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
 
   Catalog* catalog = db_->catalog();
-  const SessionGucs& eff = config_.effective();
-  ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-      exec_ctx, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      eff.optimizer.max_parallel_workers,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
+  ExecContext effective_ctx = BuildExecContext(exec_ctx);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,
@@ -2077,53 +2021,33 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
   std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
-  // Unwrap leading `PhysicalCteAnchorNode`s to inspect the true consumer kind
-  // (`WITH ... INSERT/UPDATE/DELETE` without `RETURNING` wraps the DML sink
-  // beneath one or more `CTE_ANCHOR` nodes).
-  const PhysicalPlanNode* effective_plan = prepared.physical_plan.get();
-  while (effective_plan->kind == PhysicalPlanKind::CTE_ANCHOR &&
-         effective_plan->children.size() >= 2 &&
-         effective_plan->children[1] != nullptr) {
-    effective_plan = effective_plan->children[1].get();
-  }
+  const PhysicalPlanNode* effective_plan =
+      session_detail::UnwrapCteAnchorPlan(prepared.physical_plan.get());
+  const bool is_non_returning_dml =
+      effective_plan != nullptr &&
+      (effective_plan->kind == PhysicalPlanKind::INSERT ||
+       effective_plan->kind == PhysicalPlanKind::UPDATE ||
+       effective_plan->kind == PhysicalPlanKind::DELETE);
 
   QueryResult result;
-  if (effective_plan->kind == PhysicalPlanKind::INSERT) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("INSERT 0 {}", affected);
-    result.rows_affected = affected;
-    return result;
-  }
-
-  if (effective_plan->kind == PhysicalPlanKind::UPDATE) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("UPDATE {}", affected);
-    result.rows_affected = affected;
-    return result;
-  }
-
-  if (effective_plan->kind == PhysicalPlanKind::DELETE) {
-    const uint64_t affected = exec->rows_affected();
-    result.command_tag = fmt::format("DELETE {}", affected);
-    result.rows_affected = affected;
+  if (is_non_returning_dml) {
+    result.rows_affected = exec->rows_affected();
+    result.command_tag = session_detail::FormatPlanCommandTag(
+        prepared.physical_plan.get(), prepared.bound_kind,
+        result.rows_affected, /*row_count=*/0);
     return result;
   }
 
   result.columns = prepared.physical_plan->schema;
   result.rows = exec->TakeResultRows();
-
-  if (prepared.bound_kind == BoundStmtKind::INSERT) {
+  if (prepared.bound_kind == BoundStmtKind::INSERT ||
+      prepared.bound_kind == BoundStmtKind::UPDATE ||
+      prepared.bound_kind == BoundStmtKind::DELETE) {
     result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("INSERT 0 {}", result.rows_affected);
-  } else if (prepared.bound_kind == BoundStmtKind::UPDATE) {
-    result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("UPDATE {}", result.rows_affected);
-  } else if (prepared.bound_kind == BoundStmtKind::DELETE) {
-    result.rows_affected = exec->rows_affected();
-    result.command_tag = fmt::format("DELETE {}", result.rows_affected);
-  } else {
-    result.command_tag = fmt::format("SELECT {}", result.TotalRowCount());
   }
+  result.command_tag = session_detail::FormatPlanCommandTag(
+      prepared.physical_plan.get(), prepared.bound_kind, result.rows_affected,
+      result.TotalRowCount());
   return result;
 }
 

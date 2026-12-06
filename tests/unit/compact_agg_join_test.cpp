@@ -228,7 +228,7 @@ TEST(CompactAggJoinUnitTest, PipelineExecuteAndPullNextChunkDrainStateMachine) {
     std::vector<int32_t> actual;
     if (!use_pull) {
       ASSERT_TRUE(pipe.Execute().ok());
-      for (const auto& row : sink_ptr->rows()) {
+      for (const auto& row : sink_ptr->TakeRows()) {
         actual.push_back(row[0].GetInt4());
       }
     } else {
@@ -277,7 +277,7 @@ TEST(CompactAggJoinUnitTest, PipelineExecuteAndPullNextChunkDrainStateMachine) {
     size_t row_count = 0;
     if (!use_pull) {
       ASSERT_TRUE(pipe.Execute().ok());
-      row_count = sink_ptr->rows().size();
+      row_count = sink_ptr->TakeRows().size();
     } else {
       DataChunk out;
       while (true) {
@@ -601,7 +601,7 @@ TEST(CompactAggJoinUnitTest,
     std::vector<int32_t> actual;
     if (!use_pull) {
       ASSERT_TRUE(pipe.Execute().ok());
-      for (const auto& row : sink_ptr->rows()) {
+      for (const auto& row : sink_ptr->TakeRows()) {
         actual.push_back(row[0].GetInt4());
       }
     } else {

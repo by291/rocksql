@@ -417,9 +417,10 @@ TEST(EmbeddedCoreTest, PipelineFinishedWithNonEmptyChunkFlowsDownstream) {
     ASSERT_TRUE(pipeline.Execute().ok());
 
     EXPECT_EQ(source_calls, 1u);
-    ASSERT_EQ(sink_ptr->rows().size(), 2u);
-    EXPECT_EQ(sink_ptr->rows()[0][0].GetInt4(), 101);
-    EXPECT_EQ(sink_ptr->rows()[1][0].GetInt4(), 201);
+    const auto out_rows = sink_ptr->TakeRows();
+    ASSERT_EQ(out_rows.size(), 2u);
+    EXPECT_EQ(out_rows[0][0].GetInt4(), 101);
+    EXPECT_EQ(out_rows[1][0].GetInt4(), 201);
   }
 
   // Case 2: Operator returns FINISHED with 0 rows (LIMIT 0) -> downstream
@@ -447,6 +448,6 @@ TEST(EmbeddedCoreTest, PipelineFinishedWithNonEmptyChunkFlowsDownstream) {
     ASSERT_TRUE(pipeline.Execute().ok());
 
     EXPECT_EQ(source_calls, 1u);
-    EXPECT_TRUE(sink_ptr->rows().empty());
+    EXPECT_TRUE(sink_ptr->TakeRows().empty());
   }
 }

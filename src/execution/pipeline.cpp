@@ -201,8 +201,6 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  InvalidateCachedRows();
-
   if (chunks_.empty() && column_types_.empty()) {
     column_types_ = chunk.types();
   }
@@ -273,7 +271,6 @@ std::vector<DataChunk> QueryResultSink::TakeChunks(
   }
   total_rows_ = 0;
   last_chunk_tracked_bytes_ = 0;
-  InvalidateCachedRows();
 
   std::vector<DataChunk> out = std::move(chunks_);
   chunks_.clear();
@@ -295,25 +292,7 @@ std::vector<std::vector<Value>> QueryResultSink::TakeRows() {
   chunks_.clear();
   total_rows_ = 0;
   last_chunk_tracked_bytes_ = 0;
-  InvalidateCachedRows();
   return out;
-}
-
-const std::vector<std::vector<Value>>& QueryResultSink::rows() const {
-  if (!cached_rows_built_) {
-    cached_rows_.clear();
-    cached_rows_.reserve(static_cast<size_t>(total_rows_));
-
-    for (const DataChunk& chunk : chunks_) {
-      const size_t n = chunk.size();
-      for (size_t r = 0; r < n; ++r) {
-        cached_rows_.push_back(ExtractChunkRow(chunk, r, column_types_));
-      }
-    }
-    cached_rows_built_ = true;
-  }
-
-  return cached_rows_;
 }
 
 std::unique_ptr<PhysicalSink> QueryResultSink::CreateWorkerSink() const {
@@ -325,8 +304,6 @@ Status QueryResultSink::CombineWorkerSinks(
   if (worker_sinks == nullptr) {
     return Status::Ok();
   }
-
-  InvalidateCachedRows();
 
   // Every worker sink passed here was allocated by `CreateWorkerSink()` on
   // this same `QueryResultSink`, so `static_cast` is exact without RTTI.
@@ -369,7 +346,6 @@ Status QueryResultSink::CombineWorkerSinks(
     worker->chunks_.clear();
     worker->total_rows_ = 0;
     worker->last_chunk_tracked_bytes_ = 0;
-    worker->InvalidateCachedRows();
   }
 
   return Status::Ok();
@@ -3956,14 +3932,6 @@ std::vector<std::vector<Value>> PipelineExecutor::TakeResultRows() {
     return {};
   }
   return result_sink_->TakeRows();
-}
-
-const std::vector<std::vector<Value>>& PipelineExecutor::result_rows() const {
-  static const std::vector<std::vector<Value>> kEmptyRows;
-  if (result_sink_ == nullptr) {
-    return kEmptyRows;
-  }
-  return result_sink_->rows();
 }
 
 uint64_t PipelineExecutor::rows_affected() const noexcept {

@@ -311,10 +311,6 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
     EXPECT_GT(mgr.CurrentBytes(), 0u);
     EXPECT_EQ(mgr.NonSpillableBytes(), mgr.CurrentBytes());
 
-    // Materialize lazy `rows()` cache, then verify `Consume()` invalidates it.
-    ASSERT_EQ(sink.rows().size(), 1u);
-    EXPECT_EQ(sink.rows()[0][0].GetInt4(), 1);
-
     // Feed 50 small batches (10 rows each = 500 more rows): chunk 0 stayed
     // tight (cap == 1), chunk 1 allocates `kStandardVectorSize (1024)` and
     // coalesces all 50 batches into ONE chunk!
@@ -324,23 +320,21 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
     }
     EXPECT_EQ(sink.total_rows(), 501u);
 
-    // Lazy `rows()` must reflect the newly consumed rows cleanly.
-    ASSERT_EQ(sink.rows().size(), 501u);
-    EXPECT_EQ(sink.rows()[500][0].GetInt4(), 501);
-
     // `CurrentBytes()` must match exact sum of `EstimateChunkMemoryBytes` across
     // all resident chunks, then drop immediately to 0 upon `TakeChunks()`.
     const uint64_t bytes_before_take = mgr.CurrentBytes();
     std::vector<DataChunk> taken = sink.TakeChunks();
     EXPECT_EQ(mgr.CurrentBytes(), 0u);
     EXPECT_EQ(sink.total_rows(), 0u);
-    EXPECT_TRUE(sink.rows().empty());
+    EXPECT_TRUE(sink.TakeRows().empty());
 
     ASSERT_EQ(taken.size(), 2u);
     EXPECT_EQ(taken[0].capacity(), 1u);
     EXPECT_EQ(taken[0].size(), 1u);
+    EXPECT_EQ(taken[0].data(0).GetValue(0).GetInt4(), 1);
     EXPECT_EQ(taken[1].capacity(), kStandardVectorSize);
     EXPECT_EQ(taken[1].size(), 500u);
+    EXPECT_EQ(taken[1].data(0).GetValue(499).GetInt4(), 501);
 
     uint64_t expected_bytes = 0;
     for (const DataChunk& c : taken) {

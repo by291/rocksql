@@ -385,7 +385,7 @@ TEST(Phase44aPhysicalOptTest,
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
     Status st = exec_res.value()->Execute();
     ASSERT_TRUE(st.ok()) << st.message();
-    const auto& out_rows = exec_res.value()->result_rows();
+    const auto out_rows = exec_res.value()->TakeResultRows();
     ASSERT_EQ(out_rows.size(), 2u);
     EXPECT_EQ(out_rows[0][0].GetInt4(), 1);
     EXPECT_EQ(out_rows[0][1].GetInt8(), 30);
@@ -525,7 +525,7 @@ TEST(Phase44aPhysicalOptTest,
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
   Status st = exec_res.value()->Execute();
   ASSERT_TRUE(st.ok()) << st.message();
-  const auto& out_rows = exec_res.value()->result_rows();
+  const auto out_rows = exec_res.value()->TakeResultRows();
   ASSERT_EQ(out_rows.size(), 2u);
   EXPECT_EQ(out_rows[0][0].GetInt4(), 1);
   EXPECT_EQ(out_rows[1][0].GetInt4(), 2);

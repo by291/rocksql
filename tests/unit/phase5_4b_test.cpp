@@ -1680,7 +1680,7 @@ TEST(Phase54bTest,
     EXPECT_GE(max_concurrent.load(), 2);
     EXPECT_EQ(branches_done.load(), 4);
     EXPECT_TRUE(root_saw_all_done.load());
-    EXPECT_EQ(exec.result_rows().size(), 1u);
+    EXPECT_EQ(exec.TakeResultRows().size(), 1u);
   }
 
   // Case 2: Linear 3-stage chain bypasses DAG overhead cleanly and runs 0->1->2.
@@ -1882,9 +1882,10 @@ TEST(Phase54bTest,
                           nullptr, nullptr);
     Status st = exec.Execute();
     ASSERT_TRUE(st.ok()) << st.message();
-    ASSERT_EQ(exec.result_rows().size(), 400u);
+    const auto out_rows = exec.TakeResultRows();
+    ASSERT_EQ(out_rows.size(), 400u);
     for (int32_t i = 0; i < 400; ++i) {
-      ASSERT_EQ(exec.result_rows()[static_cast<size_t>(i)][0].GetInt4(), i);
+      ASSERT_EQ(out_rows[static_cast<size_t>(i)][0].GetInt4(), i);
     }
   }
 }

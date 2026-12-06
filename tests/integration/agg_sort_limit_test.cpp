@@ -511,12 +511,13 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
 
     // Fan-out emits: [0, 1, 2], [100, 101, 102], [200, 201, 202]
     // OFFSET 2 LIMIT 5 -> [2, 100, 101, 102, 200]
-    ASSERT_EQ(sink_ptr->rows().size(), 5u);
-    EXPECT_EQ(sink_ptr->rows()[0][0].GetInt4(), 2);
-    EXPECT_EQ(sink_ptr->rows()[1][0].GetInt4(), 100);
-    EXPECT_EQ(sink_ptr->rows()[2][0].GetInt4(), 101);
-    EXPECT_EQ(sink_ptr->rows()[3][0].GetInt4(), 102);
-    EXPECT_EQ(sink_ptr->rows()[4][0].GetInt4(), 200);
+    const auto out_rows = sink_ptr->TakeRows();
+    ASSERT_EQ(out_rows.size(), 5u);
+    EXPECT_EQ(out_rows[0][0].GetInt4(), 2);
+    EXPECT_EQ(out_rows[1][0].GetInt4(), 100);
+    EXPECT_EQ(out_rows[2][0].GetInt4(), 101);
+    EXPECT_EQ(out_rows[3][0].GetInt4(), 102);
+    EXPECT_EQ(out_rows[4][0].GetInt4(), 200);
   }
 
   // Regression: upstream `PhysicalLimit` returning `OperatorResult::FINISHED`
@@ -537,13 +538,14 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
 
     // Limit slices [0, 1] and returns FINISHED; FanOutDuplicateOp(3) emits
     // [0, 1], [100, 101], [200, 201].
-    ASSERT_EQ(sink_ptr->rows().size(), 6u);
-    EXPECT_EQ(sink_ptr->rows()[0][0].GetInt4(), 0);
-    EXPECT_EQ(sink_ptr->rows()[1][0].GetInt4(), 1);
-    EXPECT_EQ(sink_ptr->rows()[2][0].GetInt4(), 100);
-    EXPECT_EQ(sink_ptr->rows()[3][0].GetInt4(), 101);
-    EXPECT_EQ(sink_ptr->rows()[4][0].GetInt4(), 200);
-    EXPECT_EQ(sink_ptr->rows()[5][0].GetInt4(), 201);
+    const auto out_rows = sink_ptr->TakeRows();
+    ASSERT_EQ(out_rows.size(), 6u);
+    EXPECT_EQ(out_rows[0][0].GetInt4(), 0);
+    EXPECT_EQ(out_rows[1][0].GetInt4(), 1);
+    EXPECT_EQ(out_rows[2][0].GetInt4(), 100);
+    EXPECT_EQ(out_rows[3][0].GetInt4(), 101);
+    EXPECT_EQ(out_rows[4][0].GetInt4(), 200);
+    EXPECT_EQ(out_rows[5][0].GetInt4(), 201);
   }
 
   // single-pipeline `PipelineBuilder::Build` rejects joins with 0A000,

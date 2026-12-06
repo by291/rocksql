@@ -210,9 +210,10 @@ TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
     QueryResultSink* out_ptr = out_sink.get();
     Pipeline drain_pipe(std::move(sort_src), {}, std::move(out_sink));
     ASSERT_TRUE(drain_pipe.Execute().ok());
-    ASSERT_EQ(out_ptr->rows().size(), 1200u);
-    EXPECT_EQ(out_ptr->rows().front()[0].GetInt4(), 1);
-    EXPECT_EQ(out_ptr->rows().back()[0].GetInt4(), 1200);
+    const auto out_rows = out_ptr->TakeRows();
+    ASSERT_EQ(out_rows.size(), 1200u);
+    EXPECT_EQ(out_rows.front()[0].GetInt4(), 1);
+    EXPECT_EQ(out_rows.back()[0].GetInt4(), 1200);
     EXPECT_EQ(mgr.CurrentBytes(), 0u);
   };
 
@@ -420,7 +421,7 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
     Pipeline pipe(std::move(src), std::move(ops), std::move(sink));
     Status st = pipe.Execute();
     EXPECT_TRUE(st.ok()) << st.message();
-    return NormalizeIntRows(sink_ptr->rows());
+    return NormalizeIntRows(sink_ptr->TakeRows());
   };
 
   // Expected `LEFT JOIN` with `bv < pv`, `output_build_first = true`:
@@ -478,7 +479,7 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
     QueryResultSink* sink_ptr = sink.get();
     Pipeline pipe(std::move(src), std::move(ops), std::move(sink));
     ASSERT_TRUE(pipe.Execute().ok());
-    EXPECT_EQ(sink_ptr->rows().size(), 5u);
+    EXPECT_EQ(sink_ptr->TakeRows().size(), 5u);
   }
 
   EXPECT_LE(pulled_rows, 64u);
@@ -546,7 +547,7 @@ TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
                               /*guarded_op_idx=*/0);
       Status st = pipe.Execute();
       EXPECT_TRUE(st.ok()) << st.message();
-      result_rows = sink_ptr->rows();
+      result_rows = sink_ptr->TakeRows();
     }
 
     // Upstream probe scan MUST be skipped completely (0 rows read), yet
@@ -631,7 +632,7 @@ TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
       {std::nullopt, 101, std::nullopt, std::nullopt},
       {std::nullopt, 202, std::nullopt, std::nullopt},
   };
-  EXPECT_EQ(NormalizeIntRows(sink_ptr->rows()), expected);
+  EXPECT_EQ(NormalizeIntRows(sink_ptr->TakeRows()), expected);
   ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
@@ -710,7 +711,7 @@ TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
     Pipeline pipe(std::move(cte_src), std::move(ops), std::move(sink), nullptr,
                   {nullptr, nullptr}, nullptr, nullptr, &ctx);
     EXPECT_TRUE(pipe.Execute().ok());
-    return NormalizeIntRows(sink_ptr->rows());
+    return NormalizeIntRows(sink_ptr->TakeRows());
   };
 
   const auto seq_rows = run_chained(/*max_workers=*/1);
@@ -802,7 +803,7 @@ TEST(Phase51aTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
     Pipeline pipe(std::move(src), std::move(ops), std::move(sink), &src_node,
                   {&filter_node, &proj_node}, &sink_node, &tel);
     ASSERT_TRUE(pipe.Execute().ok());
-    EXPECT_EQ(sink_ptr->rows().size(), 150u);
+    EXPECT_EQ(sink_ptr->TakeRows().size(), 150u);
 
     auto find_rows = [&](const PhysicalPlanNode* n) -> uint64_t {
       auto it = tel.index_by_node.find(n);

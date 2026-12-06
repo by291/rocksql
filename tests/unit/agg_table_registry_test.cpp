@@ -886,7 +886,7 @@ TEST(AggTableRegistryTest,
                                                  env.db->catalog());
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
   ASSERT_TRUE(exec_res.value()->Execute().ok());
-  const auto& rows = exec_res.value()->result_rows();
+  const auto rows = exec_res.value()->TakeResultRows();
   ASSERT_EQ(rows.size(), 3u);
   EXPECT_EQ(rows[0][0].GetText(), "v1");
   EXPECT_EQ(rows[1][0].GetText(), "v2");

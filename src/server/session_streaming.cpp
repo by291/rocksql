@@ -68,22 +68,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                                stmt.kind == ast::StmtKind::DELETE);
 
   if (txn_state_ == TxnState::FAILED_TXN || !candidate_kind) {
-    const SessionGucs& eff = config_.effective();
-    ExecContext exec_ctx = session_detail::BuildEffectiveExecContext(
-        nullptr, activity_.get(),
-        (db_ != nullptr) ? db_->session_registry() : nullptr,
-        eff.lock_timeout_ms, &seq_state_,
-        (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        eff.optimizer.work_mem_bytes,
-        (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                         : std::string_view{},
-        (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        eff.optimizer.max_parallel_workers,
-        eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-        eff.optimizer.cost.min_parallel_rows,
-        eff.optimizer.toggles.enable_hashjoin,
-        eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-        (db_ != nullptr) ? db_->olap_gate() : nullptr);
+    ExecContext exec_ctx = BuildExecContext();
     exec_ctx.params = bound_params;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
@@ -97,214 +82,84 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   }
 
   Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
   const SessionGucs& eff = config_.effective();
   ScopedSearchPath search_path_guard(eff.search_path);
   ScopedTimeZone tz_guard(eff.timezone_spec);
 
   const bool is_idle = (txn_state_ == TxnState::IDLE);
-  std::unique_ptr<Transaction> owned_txn;
-  Transaction* txn = nullptr;
 
+  // Drain any other suspended portals BEFORE acquiring MDL / `BeginStatement`
+  // so `active_iterators_ == 0` and no same-session locks conflict.
   if (is_idle) {
     if (Status mat_st = MaterializeSuspendedIdlePortals(); !mat_st.ok()) {
       return mat_st;
     }
-
-    const TxnCharacteristics& def_chars = config_.default_txn_chars();
-    if (Status ro_st = CheckReadOnlyReject(stmt, def_chars.access_mode);
-        !ro_st.ok()) {
-      return ro_st;
-    }
-
-    const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-    ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-
-    const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
-    const bool defer_mdl =
-        !lock_free_admin &&
-        def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
-        def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
-
-    if (lock_free_admin || defer_mdl) {
-      if (activity_) {
-        if (Status st = activity_->CheckCancelled(); !st.ok()) {
-          if (st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-            AbortForTermination();
-          }
-          return st;
-        }
-      }
-    } else {
-      if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
-        if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        }
-        return mdl_st;
-      }
-    }
-
-    owned_txn = txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
-                               def_chars.deferrable, conn_id_, owner_id);
-    if (!owned_txn) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Session failed to begin streaming transaction");
-    }
-    owner_guard.Disarm();
-    last_txn_id_ = owned_txn->txn_id();
-    txn = owned_txn.get();
-
-    if (!lock_free_admin) {
-      if (Status safe_st = EnsureSafeSnapshot(txn); !safe_st.ok()) {
-        txn_mgr->Abort(owned_txn.get());
-        if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        }
-        return safe_st;
-      }
-
-      if (defer_mdl) {
-        if (Status mdl_st = AcquireStatementMdl(txn->txn_id(), stmt);
-            !mdl_st.ok()) {
-          txn_mgr->Abort(owned_txn.get());
-          if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-            AbortForTermination();
-          }
-          return mdl_st;
-        }
-      }
-    }
   } else {
-    // `IN_TXN`: materialize any other suspended `IN_TXN` portals first so
-    // `active_iterators_ == 0` before MDL / `BeginStatement`.
     if (!active_txn_) {
       txn_state_ = TxnState::FAILED_TXN;
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session missing active transaction");
     }
-
-    ScopedCatalogTxnView catalog_view(active_txn_.get());
-
+    ScopedCatalogTxnView pre_mat_view(active_txn_.get());
     if (Status mat_st = MaterializeSuspendedInTxnPortals(); !mat_st.ok()) {
       return mat_st;
     }
-
-    if (Status ro_st = CheckReadOnlyReject(stmt, active_txn_->access_mode());
-        !ro_st.ok()) {
-      return FailInTxn(std::move(ro_st));
-    }
-
-    if (Status safe_st = EnsureSafeSnapshot(active_txn_.get()); !safe_st.ok()) {
-      if (safe_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-        return safe_st;
-      }
-      return FailInTxn(std::move(safe_st));
-    }
-
-    if (Status mdl_st = AcquireStatementMdl(active_txn_->txn_id(), stmt);
-        !mdl_st.ok()) {
-      active_txn_->RollbackStatement();
-      if (mdl_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-        return mdl_st;
-      }
-      return FailInTxn(std::move(mdl_st));
-    }
-
-    active_txn_->MarkQueryExecuted();
-    txn_mgr->BeginStatement(active_txn_.get());
-    last_txn_id_ = active_txn_->txn_id();
-    txn = active_txn_.get();
   }
 
-  ScopedCatalogTxnView catalog_view(is_idle ? nullptr : txn);
+  auto scope_res = TxnStatementScope::BeginForStatement(
+      this, stmt,
+      TxnScopeOptions{
+          .is_ddl = false,
+          .allow_lock_free_admin = is_idle,
+          .check_read_only = true,
+      });
+  if (!scope_res.ok()) {
+    return scope_res.status();
+  }
+  TxnStatementScope scope = std::move(scope_res).value();
 
-  auto fail_setup = [&](Status err) -> Status {
-    if (is_idle) {
-      txn_mgr->Abort(owned_txn.get());
-      owned_txn.reset();
-      if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-        AbortForTermination();
-      }
-      return err;
-    }
-    txn->RollbackStatement();
-    if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-      AbortForTermination();
-    } else {
-      txn_state_ = TxnState::FAILED_TXN;
-    }
-    return err;
-  };
+  ScopedCatalogTxnView catalog_view(is_idle ? nullptr : scope.txn());
 
-  ExecContext temp_ctx = session_detail::BuildEffectiveExecContext(
-      nullptr, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      eff.optimizer.max_parallel_workers,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
+  ExecContext temp_ctx = BuildExecContext();
   temp_ctx.params = bound_params;
 
-  auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
-                                              &temp_ctx, plan_cache);
+  auto prepared_res = PreparePlanForExecution(stmt, scope.txn(),
+                                              param_type_hints, &temp_ctx,
+                                              plan_cache);
   if (!prepared_res.ok()) {
-    return fail_setup(prepared_res.status());
+    return scope.Fail(prepared_res.status());
   }
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
 
   // Plain non-`RETURNING` DML (`INSERT`, `UPDATE`, `DELETE`) — including DML
   // wrapped beneath one or more materialized `PhysicalCteAnchorNode`s —
   // executes directly via `ExecutePhysicalPlanInTxn` with no result rows.
-  const PhysicalPlanNode* effective_plan = prepared.physical_plan.get();
-  while (effective_plan->kind == PhysicalPlanKind::CTE_ANCHOR &&
-         effective_plan->children.size() >= 2 &&
-         effective_plan->children[1] != nullptr) {
-    effective_plan = effective_plan->children[1].get();
-  }
-
+  const PhysicalPlanNode* effective_plan =
+      session_detail::UnwrapCteAnchorPlan(prepared.physical_plan.get());
   const bool is_streamable_plan =
-      effective_plan->kind != PhysicalPlanKind::INSERT &&
-      effective_plan->kind != PhysicalPlanKind::UPDATE &&
-      effective_plan->kind != PhysicalPlanKind::DELETE;
+      effective_plan == nullptr ||
+      (effective_plan->kind != PhysicalPlanKind::INSERT &&
+       effective_plan->kind != PhysicalPlanKind::UPDATE &&
+       effective_plan->kind != PhysicalPlanKind::DELETE);
 
   if (!is_streamable_plan) {
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
-        *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,
-        &temp_ctx, nullptr);
+        *prepared.physical_plan, scope.txn(), catalog,
+        /*collect_telemetry=*/false, &temp_ctx, nullptr);
     if (!exec_res.ok()) {
-      return fail_setup(exec_res.status());
+      return scope.Fail(exec_res.status());
     }
     std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
-    if (is_idle) {
-      if (Status commit_st = txn_mgr->Commit(owned_txn.get());
-          !commit_st.ok()) {
-        txn_mgr->Abort(owned_txn.get());
-        return commit_st;
-      }
-      owned_txn.reset();
+    if (Status commit_st = scope.Commit(); !commit_st.ok()) {
+      return commit_st;
     }
 
     QueryResult result;
-    const uint64_t affected = exec->rows_affected();
-    result.rows_affected = affected;
-    if (effective_plan->kind == PhysicalPlanKind::INSERT) {
-      result.command_tag = fmt::format("INSERT 0 {}", affected);
-    } else if (effective_plan->kind == PhysicalPlanKind::UPDATE) {
-      result.command_tag = fmt::format("UPDATE {}", affected);
-    } else {
-      result.command_tag = fmt::format("DELETE {}", affected);
-    }
+    result.rows_affected = exec->rows_affected();
+    result.command_tag = session_detail::FormatPlanCommandTag(
+        prepared.physical_plan.get(), prepared.bound_kind,
+        result.rows_affected, /*row_count=*/0);
     if (out_non_streaming != nullptr) {
       *out_non_streaming = std::move(result);
     }
@@ -319,27 +174,25 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   if (bound_params != nullptr) {
     state->bound_params_keepalive = *bound_params;
   }
-  state->owned_txn = std::move(owned_txn);
-  state->txn = txn;
-  state->is_idle_autocommit = is_idle;
+  state->txn_scope = std::move(scope);
   state->bound_kind = prepared.bound_kind;
   state->columns = state->plan_keepalive->schema;
   state->sql = std::string(sql);
   state->started_at = std::chrono::steady_clock::now();
 
-  // Reuse `temp_ctx` directly instead of calling `BuildEffectiveExecContext` a
-  // second time (avoiding duplicate `spill_dir` string copies on every query).
+  // Reuse `temp_ctx` directly instead of calling `BuildExecContext` a second
+  // time (avoiding duplicate `spill_dir` string copies on every query).
   ExecContext& stream_ctx = temp_ctx;
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
   stream_ctx.txn_start_pg_usecs =
-      (state->txn != nullptr) ? state->txn->start_pg_usecs() : now_usecs;
+      (state->txn() != nullptr) ? state->txn()->start_pg_usecs() : now_usecs;
   stream_ctx.stmt_start_pg_usecs = now_usecs;
 
   auto exec_res = PipelineBuilder::BuildExecutor(
-      *state->plan_keepalive, state->txn, catalog, /*collect_telemetry=*/false,
-      &stream_ctx);
+      *state->plan_keepalive, state->txn(), catalog,
+      /*collect_telemetry=*/false, &stream_ctx);
   if (!exec_res.ok()) {
     Status err = exec_res.status();
     AbortStreamingState(state.get(), /*fail_in_txn=*/!is_idle);
@@ -373,8 +226,8 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   ScopedSearchPath search_path_guard(config_.effective().search_path);
   ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (state->is_idle_autocommit || state->txn == nullptr) ? nullptr
-                                                           : state->txn);
+      (state->is_idle_autocommit() || state->txn() == nullptr) ? nullptr
+                                                               : state->txn());
 
   uint64_t dml_affected = 0;
   if (state->executor != nullptr) {
@@ -386,65 +239,21 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   state->stream_exhausted = true;
   state->executor.reset();
 
-  std::string command_tag;
-  if (state->bound_kind == BoundStmtKind::INSERT) {
-    command_tag = fmt::format("INSERT 0 {}", dml_affected);
-  } else if (state->bound_kind == BoundStmtKind::UPDATE) {
-    command_tag = fmt::format("UPDATE {}", dml_affected);
-  } else if (state->bound_kind == BoundStmtKind::DELETE) {
-    command_tag = fmt::format("DELETE {}", dml_affected);
-  } else {
-    command_tag = fmt::format("SELECT {}", state->total_rows_emitted);
-  }
+  const std::string command_tag = session_detail::FormatPlanCommandTag(
+      /*root=*/nullptr, state->bound_kind, dml_affected,
+      state->total_rows_emitted);
 
   if (state->finalized) {
     return command_tag;
   }
 
-  TxnManager* txn_mgr = (db_ != nullptr) ? db_->txn_manager() : nullptr;
-
-  if (state->txn != nullptr) {
-    if (Status stmt_st = state->txn->CommitStatement(); !stmt_st.ok()) {
-      state->txn->RollbackStatement();
-      if (state->is_idle_autocommit && state->owned_txn && txn_mgr != nullptr) {
-        txn_mgr->Abort(state->owned_txn.get());
-        state->owned_txn.reset();
-        state->finalized = true;
-        if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        }
-        return stmt_st;
-      }
-
-      // Mark finalized BEFORE `AbortForTermination()` because termination
-      // clears `portals_` and `simple_stream_`, which may own `state`.
-      state->finalized = true;
-      if (!state->is_idle_autocommit) {
-        if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        } else {
-          txn_state_ = TxnState::FAILED_TXN;
-        }
-      }
-      return stmt_st;
-    }
-
-    if (state->is_idle_autocommit && state->owned_txn && txn_mgr != nullptr) {
-      if (Status commit_st = txn_mgr->Commit(state->owned_txn.get());
-          !commit_st.ok()) {
-        txn_mgr->Abort(state->owned_txn.get());
-        state->owned_txn.reset();
-        state->finalized = true;
-        if (commit_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
-          AbortForTermination();
-        }
-        return commit_st;
-      }
-      state->owned_txn.reset();
-    }
-  }
-
+  // Mark finalized BEFORE `txn_scope.Commit()` because an `ADMIN_SHUTDOWN`
+  // error inside `Commit()` invokes `AbortForTermination()`, which clears
+  // `portals_` and `simple_stream_` and may destroy `*state`.
   state->finalized = true;
+  if (Status commit_st = state->txn_scope.Commit(); !commit_st.ok()) {
+    return commit_st;
+  }
   return command_tag;
 }
 
@@ -462,19 +271,10 @@ void Session::AbortStreamingState(StreamingQueryState* state,
   state->stream_exhausted = true;
   state->executor.reset();
 
-  if (!state->finalized && state->txn != nullptr) {
-    state->txn->RollbackStatement();
-    if (state->is_idle_autocommit && state->owned_txn) {
-      if (db_ != nullptr && db_->txn_manager() != nullptr) {
-        db_->txn_manager()->Abort(state->owned_txn.get());
-      }
-      state->owned_txn.reset();
-    } else if (!state->is_idle_autocommit && fail_in_txn) {
-      txn_state_ = TxnState::FAILED_TXN;
-    }
+  if (!state->finalized) {
+    state->finalized = true;
+    state->txn_scope.Abort(fail_in_txn);
   }
-
-  state->finalized = true;
 }
 
 Status Session::CloseOrAbortPortalStream(Portal* portal) {
@@ -483,7 +283,7 @@ Status Session::CloseOrAbortPortalStream(Portal* portal) {
   }
 
   std::unique_ptr<StreamingQueryState> stream = std::move(portal->stream);
-  if (!stream->is_idle_autocommit && txn_state_ == TxnState::FAILED_TXN) {
+  if (!stream->is_idle_autocommit() && txn_state_ == TxnState::FAILED_TXN) {
     AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
     return Status::Ok();
   }
@@ -509,7 +309,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   ScopedSearchPath search_path_guard(config_.effective().search_path);
   ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
+      (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
   // accounted in a local `MemoryTracker` (`work_mem = 0`) so:
@@ -595,7 +395,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     const size_t rem = st->current_chunk.size() - st->chunk_cursor;
     if (Status app_st = append_slice(st->current_chunk, st->chunk_cursor, rem);
         !app_st.ok()) {
-      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
         live->second.ResetMaterializedState();
@@ -623,7 +423,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       if (!guard_res.ok()) {
         Status err = guard_res.status();
         olap_burst_guard.Release();
-        AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+        AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
         stream.reset();
         if (auto live = portals_.find(portal_name); live != portals_.end()) {
           live->second.ResetMaterializedState();
@@ -639,7 +439,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     if (!pull_res.ok()) {
       Status err = pull_res.status();
       olap_burst_guard.Release();
-      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
 
       if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
@@ -661,7 +461,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     if (Status app_st = append_slice(chunk, /*start_row=*/0, n);
         !app_st.ok()) {
       olap_burst_guard.Release();
-      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+      AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
         live->second.ResetMaterializedState();
@@ -707,7 +507,7 @@ Status Session::MaterializeSuspendedInTxnPortals(
     if (skip_portal_name != nullptr && pname == *skip_portal_name) {
       continue;
     }
-    if (portal.stream == nullptr || portal.stream->is_idle_autocommit) {
+    if (portal.stream == nullptr || portal.stream->is_idle_autocommit()) {
       continue;
     }
     targets.push_back(pname);
@@ -728,7 +528,7 @@ Status Session::MaterializeSuspendedIdlePortals(
     if (skip_portal_name != nullptr && pname == *skip_portal_name) {
       continue;
     }
-    if (portal.stream == nullptr || !portal.stream->is_idle_autocommit) {
+    if (portal.stream == nullptr || !portal.stream->is_idle_autocommit()) {
       continue;
     }
     targets.push_back(pname);
@@ -757,7 +557,7 @@ Status Session::CloseAllStreamingPortals(bool abort_txns) {
   Status first_err = Status::Ok();
   for (auto& stream : streams) {
     if (abort_txns ||
-        (!stream->is_idle_autocommit && txn_state_ == TxnState::FAILED_TXN)) {
+        (!stream->is_idle_autocommit() && txn_state_ == TxnState::FAILED_TXN)) {
       AbortStreamingState(stream.get(), /*fail_in_txn=*/false);
     } else {
       auto fin_res = FinishStreamingState(stream.get());
@@ -983,7 +783,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   ScopedSearchPath search_path_guard(config_.effective().search_path);
   ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
+      (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 
   auto elapsed_ms = [&stmt_started_at]() {
     return std::chrono::duration<double, std::milli>(
@@ -1001,7 +801,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
     olap_burst_guard.Release();
     std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
     AbortStreamingState(owned_st.get(),
-                        /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+                        /*fail_in_txn=*/!owned_st->is_idle_autocommit());
     owned_st.reset();
     if (err.sql_state() == SqlState::ADMIN_SHUTDOWN) {
       AbortForTermination();

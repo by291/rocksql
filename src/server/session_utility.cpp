@@ -107,47 +107,32 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
 
 Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
                                         const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-
-  // Acquire `AccessExclusiveLock` MDL strictly on the target table/index-name
-  // resources under a temporary `owner_id` so DDL on disjoint tables executes
-  // concurrently while same-table DML/SELECT/DDL serializes cleanly.
-  const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-  ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-  if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
-    return mdl_st;
+  // Autocommit DDL runs through one implicit `READ_COMMITTED` / `READ_WRITE`
+  // transaction adopting its pre-allocated MDL `owner_id` and committing
+  // atomically with `Database::catalog()`.
+  auto scope_res = TxnStatementScope::BeginForStatement(
+      this, stmt,
+      TxnScopeOptions{
+          .is_ddl = true,
+          .allow_lock_free_admin = false,
+          .check_read_only = false,
+      });
+  if (!scope_res.ok()) {
+    return scope_res.status();
   }
-
-  // Every autocommit DDL statement executes through one implicit `Transaction`
-  // adopting `owner_id`, unifying standalone and explicit-transaction DDL on
-  // the exact same MVCC UDT `cf_meta` (`0x03`) + `TxnDdlJournal` commit path.
-  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-      IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
-      /*deferrable=*/false, conn_id_, owner_id);
-  if (!txn) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteDdl failed to begin implicit txn");
-  }
-  owner_guard.Disarm();
-  last_txn_id_ = txn->txn_id();
+  TxnStatementScope scope = std::move(scope_res).value();
 
   Result<ddl::DdlResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
   {
-    ScopedCatalogTxnView view(txn.get());
-    body_res = ddl::ExecuteDdlStatement(stmt, BuildDdlContext(txn.get(), exec_ctx));
+    ScopedCatalogTxnView view(scope.txn());
+    body_res =
+        ddl::ExecuteDdlStatement(stmt, BuildDdlContext(scope.txn(), exec_ctx));
   }
   if (!body_res.ok()) {
-    txn_mgr->Abort(txn.get());
-    return body_res.status();
+    return scope.Fail(body_res.status());
   }
 
-  if (Status stmt_st = txn->CommitStatement(); !stmt_st.ok()) {
-    txn_mgr->Abort(txn.get());
-    return stmt_st;
-  }
-  if (Status commit_st = txn_mgr->Commit(txn.get(), catalog); !commit_st.ok()) {
-    txn_mgr->Abort(txn.get());
+  if (Status commit_st = scope.Commit(); !commit_st.ok()) {
     return commit_st;
   }
 
@@ -202,21 +187,8 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   }
 
   const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
-  const SessionGucs& eff = config_.effective();
-  const ExecContext analyze_ctx = session_detail::BuildEffectiveExecContext(
-      /*exec_ctx=*/nullptr, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
+  const ExecContext analyze_ctx =
+      BuildExecContext(/*base_ctx=*/nullptr, /*allow_parallel=*/false);
 
   uint64_t total_rows = 0;
   size_t analyzed_tables = 0;
@@ -597,21 +569,7 @@ Result<QueryResult> Session::ExecuteExplain(
     return seq_mdl_st;
   }
 
-  ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-      exec_ctx, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      eff.optimizer.max_parallel_workers,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
+  ExecContext effective_ctx = BuildExecContext(exec_ctx);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

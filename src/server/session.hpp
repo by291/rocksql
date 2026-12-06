@@ -98,6 +98,7 @@ struct ExecContext;
 struct PhysicalPlanNode;
 struct SessionInitInfo;
 class Transaction;
+class TxnStatementScope;
 
 namespace ddl {
 struct DdlContext;
@@ -347,6 +348,15 @@ class Session {
   [[nodiscard]] char TransactionStatusChar() const noexcept;
 
  private:
+  friend class TxnStatementScope;
+
+  // Builds an effective `ExecContext` by layering this session's activity,
+  // registry, sequence state, memory governance, parallel executor, OLAP
+  // admission gate, and active execution GUCs onto `base_ctx`.
+  [[nodiscard]] ExecContext BuildExecContext(
+      const ExecContext* base_ctx = nullptr,
+      bool allow_parallel = true) noexcept;
+
   // RAII guard wrapping per-statement execution (`Session::Execute` loop,
   // `Session::Parse`, and `Session::ExecutePortal`):
   //   - Construction arms `statement_timeout` BEFORE publishing `"active"` +

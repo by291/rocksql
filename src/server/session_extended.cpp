@@ -844,7 +844,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     ScopedSearchPath search_path_guard(config_.effective().search_path);
   ScopedTimeZone tz_guard(config_.effective().timezone_spec);
     ScopedCatalogTxnView catalog_view(
-        (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
+        (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr
+                                                           : st->txn());
 
     PortalExecuteResult out;
     out.columns = st->columns;
@@ -859,7 +860,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       olap_burst_guard.Release();
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
       AbortStreamingState(owned_st.get(),
-                          /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+                          /*fail_in_txn=*/!owned_st->is_idle_autocommit());
       owned_st.reset();
       portal.ResetMaterializedState();
       portal.failed_status = err;
@@ -1277,7 +1278,8 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     ScopedSearchPath search_path_guard(config_.effective().search_path);
   ScopedTimeZone tz_guard(config_.effective().timezone_spec);
     ScopedCatalogTxnView catalog_view(
-        (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
+        (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr
+                                                           : st->txn());
 
     // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
     // main batch pulls AND the chunk-boundary lookahead peek) and release it
@@ -1290,7 +1292,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
       olap_burst_guard.Release();
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
       AbortStreamingState(owned_st.get(),
-                          /*fail_in_txn=*/!owned_st->is_idle_autocommit);
+                          /*fail_in_txn=*/!owned_st->is_idle_autocommit());
       owned_st.reset();
       portal.ResetMaterializedState();
       portal.failed_status = err;

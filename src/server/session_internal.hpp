@@ -37,6 +37,7 @@
 #include "parser/ast.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/session.hpp"
+#include "server/txn_statement_scope.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_write_buffer.hpp"
 
@@ -73,66 +74,18 @@ namespace session_detail {
     bool collect_telemetry, const ExecContext* exec_ctx,
     double* out_elapsed_ms, bool discard_results = false);
 
-// Builds an effective `ExecContext` for statement execution / `EXPLAIN ANALYZE`
-// by layering session activity, registry, sequence state, memory governance
-// (`memory_manager`, `work_mem_bytes`, `spill_dir`), and the active
-// `lock_timeout` GUC onto `base_ctx`.
-[[nodiscard]] inline ExecContext BuildEffectiveExecContext(
-    const ExecContext* base_ctx, SessionActivity* activity,
-    SessionRegistry* session_registry, uint64_t lock_timeout_ms,
-    SessionSequenceState* seq_state = nullptr,
-    MemoryManager* memory_manager = nullptr,
-    uint64_t work_mem_bytes = kDefaultWorkMemBytes,
-    std::string_view spill_dir = {},
-    ParallelExecutor* parallel_executor = nullptr,
-    uint32_t max_parallel_workers = 0,
-    bool enable_runtime_filter = true,
-    bool enable_aqe = true,
-    double min_parallel_rows = 4096.0,
-    bool enable_hashjoin = true,
-    bool enable_seqscan = true,
-    bool enable_spill_compression = true,
-    OlapAdmissionGate* olap_gate = nullptr) {
-  ExecContext effective_ctx;
-  if (base_ctx != nullptr) {
-    effective_ctx = *base_ctx;
-  }
-  if (effective_ctx.activity == nullptr) {
-    effective_ctx.activity = activity;
-  }
-  if (effective_ctx.session_registry == nullptr) {
-    effective_ctx.session_registry = session_registry;
-  }
-  if (effective_ctx.seq_state == nullptr) {
-    effective_ctx.seq_state = seq_state;
-  }
-  if (effective_ctx.memory_manager == nullptr) {
-    effective_ctx.memory_manager = memory_manager;
-  }
-  if (effective_ctx.spill_dir.empty() && !spill_dir.empty()) {
-    effective_ctx.spill_dir = std::string(spill_dir);
-  }
-  if (effective_ctx.parallel_executor == nullptr) {
-    effective_ctx.parallel_executor = parallel_executor;
-  }
-  if (effective_ctx.olap_gate == nullptr) {
-    effective_ctx.olap_gate = olap_gate;
-  }
-  // Thread the session's active `lock_timeout`, `work_mem`,
-  // `max_parallel_workers_per_gather`, `enable_runtime_filter`,
-  // `enable_spill_compression`, and AQE GUCs into execution operators and
-  // pipelines.
-  effective_ctx.lock_timeout_ms = lock_timeout_ms;
-  effective_ctx.work_mem_bytes = work_mem_bytes;
-  effective_ctx.max_parallel_workers = max_parallel_workers;
-  effective_ctx.enable_runtime_filter = enable_runtime_filter;
-  effective_ctx.enable_aqe = enable_aqe;
-  effective_ctx.enable_spill_compression = enable_spill_compression;
-  effective_ctx.min_parallel_rows = min_parallel_rows;
-  effective_ctx.enable_hashjoin = enable_hashjoin;
-  effective_ctx.enable_seqscan = enable_seqscan;
-  return effective_ctx;
-}
+// Unwraps leading `PhysicalCteAnchorNode`s to inspect the true consumer plan
+// node (e.g., `WITH ... INSERT/UPDATE/DELETE` wraps its DML sink beneath one
+// or more `CTE_ANCHOR` nodes).
+[[nodiscard]] const PhysicalPlanNode* UnwrapCteAnchorPlan(
+    const PhysicalPlanNode* plan) noexcept;
+
+// Formats the PostgreSQL command tag (`INSERT 0 N`, `UPDATE N`, `DELETE N`,
+// `SELECT N`) consistently across materialized and streaming execution paths.
+[[nodiscard]] std::string FormatPlanCommandTag(const PhysicalPlanNode* root,
+                                               BoundStmtKind bound_kind,
+                                               uint64_t rows_affected,
+                                               uint64_t row_count);
 
 // Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
 // bounds server RAM per connection while amortizing coroutine/pool switches.
@@ -150,19 +103,17 @@ inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
 // active Simple Query wire streams).
 //
 // Strict Member Declaration Order (Reverse-Order Destruction Safety):
-//   `plan_keepalive`, `bound_params_keepalive`, and `owned_txn` are declared
+//   `plan_keepalive`, `bound_params_keepalive`, and `txn_scope` are declared
 //   STRICTLY BEFORE `executor` and `current_chunk` so C++ teardown always
-//   closes and destroys `executor`'s `TxnIterator`s before releasing `owned_txn`
-//   or `plan_keepalive`. Always heap-allocate via `std::make_unique` and
-//   populate `bound_params_keepalive` BEFORE taking `&bound_params_keepalive`
-//   for `ExecContext::params`.
+//   closes and destroys `executor`'s `TxnIterator`s before `txn_scope`
+//   commits/aborts the owning `Transaction` or releases `plan_keepalive`.
+//   Always heap-allocate via `std::make_unique` and populate
+//   `bound_params_keepalive` BEFORE taking `&bound_params_keepalive` for
+//   `ExecContext::params`.
 struct Session::StreamingQueryState {
   std::shared_ptr<const PhysicalPlanNode> plan_keepalive;
   std::vector<Value> bound_params_keepalive;
-  std::unique_ptr<Transaction> owned_txn;
-
-  Transaction* txn = nullptr;
-  bool is_idle_autocommit = false;
+  TxnStatementScope txn_scope;
 
   BoundStmtKind bound_kind = BoundStmtKind::SELECT;
   std::vector<ColumnSchema> columns;
@@ -176,6 +127,11 @@ struct Session::StreamingQueryState {
   uint64_t total_rows_emitted = 0;
   std::string sql;
   std::chrono::steady_clock::time_point started_at{};
+
+  [[nodiscard]] Transaction* txn() const noexcept { return txn_scope.txn(); }
+  [[nodiscard]] bool is_idle_autocommit() const noexcept {
+    return txn_scope.is_idle_autocommit();
+  }
 };
 
 // Multi-statement Simple Query streaming cursor owned by `Session` while

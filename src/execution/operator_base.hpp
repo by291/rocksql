@@ -362,9 +362,8 @@ class PhysicalSink {
 // `DML ... RETURNING` pipeline as owned, coalesced, memory-tracked `DataChunk`s.
 //
 // Zero-copy PG Wire callers consume `TakeChunks()` directly with zero `Value`
-// boxing, while legacy embedded C++ callers continue using `TakeRows()` and
-// `rows()` seamlessly (materializing `std::vector<std::vector<Value>>` on
-// demand). Execution-scoped RAM is accounted in `tracker_` as non-spillable
+// boxing, while embedded C++ callers materialize owned rows via `TakeRows()`
+// on demand. Execution-scoped RAM is accounted in `tracker_` as non-spillable
 // bytes and released immediately upon `TakeChunks()` / `TakeRows()` / teardown.
 class QueryResultSink final : public PhysicalSink {
  public:
@@ -388,11 +387,6 @@ class QueryResultSink final : public PhysicalSink {
   // clearing `chunks_` and releasing `tracker_` immediately.
   [[nodiscard]] std::vector<std::vector<Value>> TakeRows();
 
-  // Lazily materializes and returns a const view of buffered rows (preserving
-  // `PipelineExecutor::result_rows()` compatibility). Cache is automatically
-  // invalidated on `Consume()`, `CombineWorkerSinks()`, and `TakeChunks()`.
-  [[nodiscard]] const std::vector<std::vector<Value>>& rows() const;
-
   // Parallel worker support: spawns an independent worker-local chunk sink
   // sharing `exec_ctx_` and merges worker chunks in deterministic `worker_id`
   // order via zero-spike `MemoryTracker::TransferBytesTo()`.
@@ -402,11 +396,6 @@ class QueryResultSink final : public PhysicalSink {
       std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
 
  private:
-  void InvalidateCachedRows() const noexcept {
-    cached_rows_.clear();
-    cached_rows_built_ = false;
-  }
-
   const ExecContext* exec_ctx_ = nullptr;
   bool discard_results_ = false;
   MemoryTracker tracker_;
@@ -417,10 +406,6 @@ class QueryResultSink final : public PhysicalSink {
   // Exact tracked byte count of `chunks_.back()` so in-place coalescing applies
   // exact signed `Reserve`/`Release` deltas with zero cumulative drift.
   uint64_t last_chunk_tracked_bytes_ = 0;
-
-  // Lazily materialized row view for legacy `rows()` callers.
-  mutable std::vector<std::vector<Value>> cached_rows_;
-  mutable bool cached_rows_built_ = false;
 };
 
 }  // namespace rocksql
