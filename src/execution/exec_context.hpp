@@ -33,6 +33,7 @@ namespace rocksql {
 
 class Catalog;
 class MemoryManager;
+class OlapAdmissionGate;
 class ParallelExecutor;
 class Transaction;
 
@@ -185,6 +186,13 @@ struct ExecContext {
   bool enable_hashjoin = true;
   bool enable_seqscan = true;
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
+
+  // HTAP analytical concurrency gate (`nullptr` in standalone unit tests) and
+  // re-entrancy marker set to `true` once the top-level query acquires a slot
+  // so nested subqueries, CTEs, and parallel workers never re-acquire a second
+  // slot and self-deadlock.
+  OlapAdmissionGate* olap_gate = nullptr;
+  bool olap_slot_acquired = false;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).

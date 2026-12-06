@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/blocking_wait_scope.hpp"
 #include "common/timezone.hpp"
 #include "execution/exec_context.hpp"
 
@@ -335,10 +336,21 @@ Status ParallelExecutor::RunParallel(
 
   // Wait unconditionally under `done_mu` until every enqueued helper callback
   // has returned from `RunWorkerSlot` and decremented `remaining_tasks`.
+  // Check fast-path readiness before constructing `ScopedBlockingWait`, and
+  // construct/destroy `ScopedBlockingWait` strictly outside `done_mu` so
+  // `WorkerPool::mu_` never nests inside `done_mu`.
   {
     std::unique_lock<std::mutex> done_lk(group->done_mu);
-    group->done_cv.wait(done_lk,
-                        [&]() { return group->remaining_tasks == 0; });
+    if (group->remaining_tasks > 0) {
+      done_lk.unlock();
+      {
+        ScopedBlockingWait blocking_wait;
+        done_lk.lock();
+        group->done_cv.wait(done_lk,
+                            [&]() { return group->remaining_tasks == 0; });
+        done_lk.unlock();
+      }
+    }
   }
 
   return group->first_error;

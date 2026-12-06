@@ -38,6 +38,7 @@ namespace rocksql {
 
 class Catalog;
 class MemoryManager;
+class OlapAdmissionGate;
 class ParallelExecutor;
 class RocksEngine;
 class Session;
@@ -108,6 +109,9 @@ class Database {
   [[nodiscard]] ParallelExecutor* parallel_executor() const noexcept {
     return parallel_executor_.get();
   }
+  [[nodiscard]] OlapAdmissionGate* olap_gate() const noexcept {
+    return olap_gate_.get();
+  }
   [[nodiscard]] const std::string& spill_dir() const noexcept {
     return spill_dir_;
   }
@@ -120,7 +124,8 @@ class Database {
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog,
-           std::unique_ptr<ParallelExecutor> parallel_executor) noexcept;
+           std::unique_ptr<ParallelExecutor> parallel_executor,
+           std::unique_ptr<OlapAdmissionGate> olap_gate) noexcept;
 
   [[nodiscard]] Result<GcStats> RunVacuumInternal(std::string_view trigger);
   [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeInternal(
@@ -148,6 +153,7 @@ class Database {
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<ParallelExecutor> parallel_executor_;
+  std::unique_ptr<OlapAdmissionGate> olap_gate_;
 
   // Protects `gc_stop_` and wakes `gc_cv_` immediately on shutdown so
   // `~Database()` never stalls waiting out `config_.gc_interval_ms`.

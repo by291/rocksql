@@ -33,6 +33,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "execution/olap_admission_gate.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
@@ -82,7 +83,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
         gucs_.effective.optimizer.cost.min_parallel_rows,
         gucs_.effective.optimizer.toggles.enable_hashjoin,
         gucs_.effective.optimizer.toggles.enable_seqscan,
-        gucs_.effective.enable_spill_compression);
+        gucs_.effective.enable_spill_compression,
+        (db_ != nullptr) ? db_->olap_gate() : nullptr);
     exec_ctx.params = bound_params;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
@@ -255,7 +257,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
       gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      gucs_.effective.enable_spill_compression,
+      (db_ != nullptr) ? db_->olap_gate() : nullptr);
   temp_ctx.params = bound_params;
 
   auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
@@ -345,7 +348,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
       gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      gucs_.effective.enable_spill_compression,
+      (db_ != nullptr) ? db_->olap_gate() : nullptr);
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
@@ -594,8 +598,27 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   st->current_chunk.Clear();
   st->chunk_cursor = 0;
 
-  // Drain all remaining chunks from `executor`.
+  // Drain all remaining chunks from `executor` under one burst-scoped
+  // `OlapAdmissionGuard` if this stream is a Heavy OLAP query.
+  OlapAdmissionGuard olap_burst_guard;
   while (!st->stream_exhausted && st->executor != nullptr) {
+    if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
+        db_ != nullptr && db_->olap_gate() != nullptr) {
+      auto guard_res =
+          db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+      if (!guard_res.ok()) {
+        Status err = guard_res.status();
+        AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
+        stream.reset();
+        if (auto live = portals_.find(portal_name); live != portals_.end()) {
+          live->second.ResetMaterializedState();
+          live->second.failed_status = err;
+        }
+        return err;
+      }
+      olap_burst_guard = std::move(guard_res).value();
+    }
+
     DataChunk chunk;
     auto pull_res = st->executor->PullNextChunk(&chunk);
     if (!pull_res.ok()) {
@@ -921,12 +944,26 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   pkt.Reserve(4096);
   size_t batch_rows = 0;
 
+  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst
+  // (never across Asio async_write or idle client pauses).
+  OlapAdmissionGuard olap_burst_guard;
+
   while (batch_rows < session_detail::kWireStreamBatchMaxRows &&
          pkt.size() < session_detail::kWireStreamBatchTargetBytes) {
     if (st->chunk_cursor >= st->current_chunk.size()) {
       if (st->stream_exhausted || st->executor == nullptr) {
         st->stream_exhausted = true;
         break;
+      }
+
+      if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
+          db_ != nullptr && db_->olap_gate() != nullptr) {
+        auto guard_res =
+            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+        if (!guard_res.ok()) {
+          return fail_stream(guard_res.status());
+        }
+        olap_burst_guard = std::move(guard_res).value();
       }
 
       auto pull_res = st->executor->PullNextChunk(&st->current_chunk);

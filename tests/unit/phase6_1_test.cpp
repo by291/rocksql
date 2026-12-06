@@ -35,7 +35,10 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 
+#include "common/blocking_wait_scope.hpp"
 #include "common/config.hpp"
+#include "common/session_activity.hpp"
+#include "execution/olap_admission_gate.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -457,6 +460,232 @@ TEST(Phase6_1Test, H2PrefixBloomConflictValidationAndCompactCancel) {
   Status cancel_st = db->engine()->CompactData(&pre_canceled);
   ASSERT_FALSE(cancel_st.ok());
   EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
+}
+
+// =============================================================================
+// H3: OlapAdmissionGate Concurrency, Waiter Cap, Cancel, Re-Entrancy & Portals
+// =============================================================================
+
+TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
+  OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/2);
+
+  // 1. Acquire slot 1 on coordinator thread; verify both same-thread nested
+  //    re-entry AND cross-thread `ExecContext::olap_slot_acquired` propagation
+  //    return a no-op guard with zero deadlock.
+  ExecContext outer_ctx;
+  auto g1_res = gate.Acquire(&outer_ctx);
+  ASSERT_TRUE(g1_res.ok()) << g1_res.status().message();
+  EXPECT_TRUE(g1_res.value().holds_slot());
+  EXPECT_TRUE(outer_ctx.olap_slot_acquired);
+  EXPECT_EQ(gate.active_count(), 1u);
+
+  {
+    auto nested_same = gate.Acquire(&outer_ctx);
+    ASSERT_TRUE(nested_same.ok());
+    EXPECT_FALSE(nested_same.value().holds_slot());
+    EXPECT_EQ(gate.active_count(), 1u);
+  }
+
+  {
+    std::atomic<bool> helper_ok{false};
+    std::thread helper([&]() {
+      auto nested_worker = gate.Acquire(&outer_ctx);
+      helper_ok.store(nested_worker.ok() && !nested_worker.value().holds_slot(),
+                      std::memory_order_release);
+    });
+    helper.join();
+    EXPECT_TRUE(helper_ok.load(std::memory_order_acquire));
+  }
+
+  // 2. Spawn 2 waiters (saturating `max_queued_waiters == 2`) with blocking
+  //    wait hooks installed so we also verify `ScopedBlockingWait` fires.
+  struct HookCounters {
+    std::atomic<int> enters{0};
+    std::atomic<int> exits{0};
+  } counters;
+
+  BlockingWaitHooks hooks{
+      .on_enter =
+          [](void* ctx) noexcept {
+            static_cast<HookCounters*>(ctx)->enters.fetch_add(
+                1, std::memory_order_acq_rel);
+          },
+      .on_exit =
+          [](void* ctx) noexcept {
+            static_cast<HookCounters*>(ctx)->exits.fetch_add(
+                1, std::memory_order_acq_rel);
+          },
+      .ctx = &counters,
+  };
+
+  SessionActivity cancel_act(101, 1);
+  cancel_act.BeginStatementExecution(/*statement_timeout_ms=*/0);
+  ExecContext cancel_ctx;
+  cancel_ctx.activity = &cancel_act;
+
+  std::atomic<bool> w1_done{false};
+  Status w1_status = Status::Ok();
+  std::thread w1([&]() {
+    ScopedBlockingWaitHooks install(hooks);
+    auto res = gate.Acquire(&cancel_ctx);
+    w1_status = res.ok() ? Status::Ok() : res.status();
+    w1_done.store(true, std::memory_order_release);
+  });
+
+  std::atomic<bool> w2_acquired{false};
+  std::thread w2([&]() {
+    ScopedBlockingWaitHooks install(hooks);
+    ExecContext ctx2;
+    auto res = gate.Acquire(&ctx2);
+    if (res.ok() && res.value().holds_slot()) {
+      w2_acquired.store(true, std::memory_order_release);
+    }
+  });
+
+  // Wait until both waiters have entered `ScopedBlockingWait`.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (counters.enters.load(std::memory_order_acquire) < 2 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_GE(counters.enters.load(std::memory_order_acquire), 2);
+
+  // 3. A 3rd waiter exceeds `max_queued_waiters == 2` and fails immediately
+  //    with PostgreSQL `53300` (`TOO_MANY_CONNECTIONS`) on a fresh thread.
+  {
+    Status overflow_st = Status::Ok();
+    std::thread overflow([&]() {
+      ExecContext ctx3;
+      auto res = gate.Acquire(&ctx3);
+      overflow_st = res.ok() ? Status::Ok() : res.status();
+    });
+    overflow.join();
+    ASSERT_FALSE(overflow_st.ok());
+    EXPECT_EQ(overflow_st.sql_state(), SqlState::TOO_MANY_CONNECTIONS);
+    EXPECT_GE(gate.total_rejected(), 1u);
+  }
+
+  // 4. Cancel waiter 1: must wake within 10ms slice and exit with `57014`.
+  cancel_act.RequestCancel();
+  w1.join();
+  EXPECT_TRUE(w1_done.load(std::memory_order_acquire));
+  EXPECT_EQ(w1_status.sql_state(), SqlState::QUERY_CANCELED);
+
+  // 5. Release slot 1: waiter 2 wakes up, acquires and releases cleanly, and
+  //    every `on_enter` matches its `on_exit`.
+  g1_res.value().Release();
+  w2.join();
+  EXPECT_TRUE(w2_acquired.load(std::memory_order_acquire));
+  EXPECT_EQ(gate.active_count(), 0u);
+  EXPECT_FALSE(outer_ctx.olap_slot_acquired);
+  EXPECT_EQ(counters.enters.load(std::memory_order_acquire),
+            counters.exits.load(std::memory_order_acquire));
+
+  // 6. Verify proportional DOP cap scaling.
+  OlapAdmissionGate multi_gate(/*max_concurrent=*/4, /*max_queued_waiters=*/8);
+  EXPECT_EQ(multi_gate.RecommendedWorkerCap(8), 8u);
+  ExecContext c_a;
+  ExecContext c_b;
+  auto ga = multi_gate.Acquire(&c_a);
+  ASSERT_TRUE(ga.ok());
+  std::atomic<uint32_t> cap_at_two{0};
+  std::thread t_b([&]() {
+    auto gb = multi_gate.Acquire(&c_b);
+    if (gb.ok()) {
+      cap_at_two.store(multi_gate.RecommendedWorkerCap(8),
+                       std::memory_order_release);
+    }
+  });
+  t_b.join();
+  EXPECT_EQ(cap_at_two.load(std::memory_order_acquire), 4u);
+}
+
+TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
+  TempDirGuard dir("h3_olap_exec");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_concurrent_olap_queries = 1;  // Strict single-slot stress test
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+
+  ASSERT_NE(db->olap_gate(), nullptr);
+  EXPECT_EQ(db->olap_gate()->max_concurrent(), 1u);
+
+  ASSERT_TRUE(
+      s1->Execute(
+            "CREATE TABLE big_t (id INT PRIMARY KEY, grp INT, v INT)")
+          .ok());
+  ASSERT_TRUE(
+      s1->Execute(
+            "INSERT INTO big_t "
+            "SELECT g, g % 20, g * 2 FROM generate_series(1, 5000) AS g")
+          .ok());
+  ASSERT_TRUE(s1->Execute("ANALYZE big_t").ok());
+
+  const uint64_t admitted_before_limit = db->olap_gate()->total_admitted();
+
+  // 1. Small unfiltered `LIMIT 5` and PK point lookup must NOT be classified
+  //    as Heavy OLAP (zero `OlapAdmissionGate` acquisitions).
+  {
+    auto lim = s1->Execute("SELECT id, grp FROM big_t LIMIT 5");
+    ASSERT_TRUE(lim.ok()) << lim.status().message();
+    ASSERT_EQ(lim.value()[0].rows.size(), 5u);
+
+    auto pt = s1->Execute("SELECT v FROM big_t WHERE id = 42");
+    ASSERT_TRUE(pt.ok()) << pt.status().message();
+    ASSERT_EQ(pt.value()[0].rows.size(), 1u);
+
+    EXPECT_EQ(db->olap_gate()->total_admitted(), admitted_before_limit);
+  }
+
+  // 2. Heavy OLAP query with nested CTE + uncorrelated subquery MUST NOT
+  //    self-deadlock when `max_concurrent_olap_queries == 1`.
+  {
+    auto nested_res = s1->Execute(
+        "WITH big_cte AS (SELECT id, grp, v FROM big_t) "
+        "SELECT COUNT(*) FROM big_cte "
+        "WHERE grp IN (SELECT DISTINCT grp FROM big_t WHERE grp < 5)");
+    ASSERT_TRUE(nested_res.ok()) << nested_res.status().message();
+    ASSERT_EQ(nested_res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(nested_res.value()[0].rows[0][0].GetInt8(), 1250);
+    EXPECT_GT(db->olap_gate()->total_admitted(), admitted_before_limit);
+    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+  }
+
+  // 3. Extended Query `PortalSuspended` (`max_rows = 5`) on a Heavy OLAP query
+  //    MUST release its `OlapAdmissionGate` slot before returning `suspended`,
+  //    allowing `s2` to execute another Heavy OLAP query immediately without
+  //    deadlocking even with `max_concurrent_olap_queries == 1`.
+  {
+    ASSERT_TRUE(s1->Parse("p_olap", "SELECT id, grp, v FROM big_t", {}).ok());
+    ASSERT_TRUE(s1->Bind("portal_olap", "p_olap", {}, {}, {}).ok());
+
+    uint64_t fetched = 0;
+    auto batch1 = s1->FetchPortalWireBatch("portal_olap", /*max_rows=*/5,
+                                           /*is_first_batch=*/true, &fetched);
+    ASSERT_TRUE(batch1.ok()) << batch1.status().message();
+    EXPECT_TRUE(batch1.value().suspended);
+    EXPECT_EQ(fetched, 5u);
+
+    // Crucial invariant: suspended portal holds ZERO OLAP admission slots!
+    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+
+    auto s2_olap = s2->Execute("SELECT COUNT(*), SUM(v) FROM big_t");
+    ASSERT_TRUE(s2_olap.ok()) << s2_olap.status().message();
+    EXPECT_EQ(s2_olap.value()[0].rows[0][0].GetInt8(), 5000);
+    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+
+    // Cleanly close the suspended portal.
+    ASSERT_TRUE(s1->ClosePortal("portal_olap").ok());
+    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+  }
 }
 
 }  // namespace

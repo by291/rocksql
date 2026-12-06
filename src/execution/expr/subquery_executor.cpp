@@ -411,34 +411,12 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     }
 
     if (rhs == nullptr) {
-      ExecContext uncorr_ctx;
-      uncorr_ctx.params = ctx->params;
-      uncorr_ctx.txn = ctx->txn;
-      uncorr_ctx.catalog = ctx->catalog;
-      // Preserve `subquery_cache`, cancellation/registry pointers, and
-      // `lock_timeout_ms` across nested uncorrelated subqueries, while clearing
-      // `outer_rows` since `!sub.is_correlated` binds zero outer refs.
-      uncorr_ctx.subquery_cache = ctx->subquery_cache;
-      uncorr_ctx.activity = ctx->activity;
-      uncorr_ctx.session_registry = ctx->session_registry;
-      uncorr_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
-      uncorr_ctx.telemetry = ctx->telemetry;
-      uncorr_ctx.seq_state = ctx->seq_state;
-      uncorr_ctx.txn_start_pg_usecs = ctx->txn_start_pg_usecs;
-      uncorr_ctx.stmt_start_pg_usecs = ctx->stmt_start_pg_usecs;
-      uncorr_ctx.memory_manager = ctx->memory_manager;
-      uncorr_ctx.work_mem_bytes = ctx->work_mem_bytes;
-      uncorr_ctx.spill_dir = ctx->spill_dir;
-      uncorr_ctx.cte_registry = ctx->cte_registry;
-      uncorr_ctx.work_table_registry = ctx->work_table_registry;
-      uncorr_ctx.parallel_executor = ctx->parallel_executor;
-      uncorr_ctx.max_parallel_workers = ctx->max_parallel_workers;
-      uncorr_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
-      uncorr_ctx.enable_aqe = ctx->enable_aqe;
-      uncorr_ctx.enable_spill_compression = ctx->enable_spill_compression;
-      uncorr_ctx.min_parallel_rows = ctx->min_parallel_rows;
-      uncorr_ctx.enable_hashjoin = ctx->enable_hashjoin;
-      uncorr_ctx.enable_seqscan = ctx->enable_seqscan;
+      // Copy `*ctx` in full so new `ExecContext` fields (`olap_gate`,
+      // `olap_slot_acquired`, etc.) propagate automatically, clearing only
+      // `outer_rows` (uncorrelated) and `runtime_filters` (fresh per plan).
+      ExecContext uncorr_ctx = *ctx;
+      uncorr_ctx.outer_rows = nullptr;
+      uncorr_ctx.runtime_filters.reset();
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -518,34 +496,14 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
 
   const std::vector<LogicalType> chunk_types = chunk.types();
 
-  ExecContext row_ctx;
-  row_ctx.params = ctx->params;
-  row_ctx.txn = ctx->txn;
-  row_ctx.catalog = ctx->catalog;
+  // Copy `*ctx` in full so `olap_gate`, `olap_slot_acquired`, and all session
+  // pointers propagate into correlated inner plans; override only `outer_rows`,
+  // `max_parallel_workers = 0` (avoiding per-row dispatch churn), and fresh
+  // `runtime_filters`.
+  ExecContext row_ctx = *ctx;
   row_ctx.outer_rows = &outer_stack;
-  row_ctx.subquery_cache = ctx->subquery_cache;
-  row_ctx.activity = ctx->activity;
-  row_ctx.session_registry = ctx->session_registry;
-  row_ctx.lock_timeout_ms = ctx->lock_timeout_ms;
-  row_ctx.telemetry = ctx->telemetry;
-  row_ctx.seq_state = ctx->seq_state;
-  row_ctx.txn_start_pg_usecs = ctx->txn_start_pg_usecs;
-  row_ctx.stmt_start_pg_usecs = ctx->stmt_start_pg_usecs;
-  row_ctx.memory_manager = ctx->memory_manager;
-  row_ctx.work_mem_bytes = ctx->work_mem_bytes;
-  row_ctx.spill_dir = ctx->spill_dir;
-  row_ctx.cte_registry = ctx->cte_registry;
-  row_ctx.work_table_registry = ctx->work_table_registry;
-  row_ctx.parallel_executor = ctx->parallel_executor;
-  // Disable inner parallelism inside per-row correlated loops to prevent
-  // thread-dispatch churn on tiny inner subplans.
   row_ctx.max_parallel_workers = 0;
-  row_ctx.enable_runtime_filter = ctx->enable_runtime_filter;
-  row_ctx.enable_aqe = ctx->enable_aqe;
-  row_ctx.enable_spill_compression = ctx->enable_spill_compression;
-  row_ctx.min_parallel_rows = ctx->min_parallel_rows;
-  row_ctx.enable_hashjoin = ctx->enable_hashjoin;
-  row_ctx.enable_seqscan = ctx->enable_seqscan;
+  row_ctx.runtime_filters.reset();
 
   out->Reset(count);
   std::string scratch_key;

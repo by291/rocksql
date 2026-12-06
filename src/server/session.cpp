@@ -2022,7 +2022,8 @@ Result<QueryResult> Session::ExecutePlanInTxn(
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
       gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      gucs_.effective.enable_spill_compression,
+      (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
       *prepared.physical_plan, txn, catalog, /*collect_telemetry=*/false,

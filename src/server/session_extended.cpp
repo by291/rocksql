@@ -26,6 +26,7 @@
 
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
+#include "execution/olap_admission_gate.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1217,6 +1218,11 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     pkt.Reserve(4096);
     size_t batch_rows = 0;
 
+    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst and
+    // release it immediately before returning `PortalSuspended` (or EOF) to
+    // Asio so idle client think-time never pins an analytical slot.
+    OlapAdmissionGuard olap_burst_guard;
+
     while (batch_rows < session_detail::kWireStreamBatchMaxRows &&
            pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
            (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
@@ -1224,6 +1230,16 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         if (st->stream_exhausted || st->executor == nullptr) {
           st->stream_exhausted = true;
           break;
+        }
+
+        if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
+            db_ != nullptr && db_->olap_gate() != nullptr) {
+          auto guard_res =
+              db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+          if (!guard_res.ok()) {
+            return fail_portal_stream(guard_res.status());
+          }
+          olap_burst_guard = std::move(guard_res).value();
         }
 
         auto pull_res = st->executor->PullNextChunk(&st->current_chunk);

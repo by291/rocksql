@@ -670,7 +670,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         gucs_.effective.optimizer.cost.min_parallel_rows,
         gucs_.effective.optimizer.toggles.enable_hashjoin,
         gucs_.effective.optimizer.toggles.enable_seqscan,
-        gucs_.effective.enable_spill_compression);
+        gucs_.effective.enable_spill_compression,
+        (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
         *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
@@ -1466,7 +1467,8 @@ Result<QueryResult> Session::ExecuteAnalyze(
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
       gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      gucs_.effective.enable_spill_compression,
+      (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   for (size_t i = 0; i < targets.size(); ++i) {
     const auto& table = targets[i];
@@ -1767,7 +1769,8 @@ Result<QueryResult> Session::ExecuteExplain(
       gucs_.effective.optimizer.cost.min_parallel_rows,
       gucs_.effective.optimizer.toggles.enable_hashjoin,
       gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      gucs_.effective.enable_spill_compression,
+      (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   double elapsed_ms = 0.0;
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

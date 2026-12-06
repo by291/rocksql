@@ -22,6 +22,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
+#include "common/blocking_wait_scope.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -415,11 +416,24 @@ bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
   }
 
   // Wait outside `commit_queue_mu_` so `commit_queue_mu_` and
-  // `CommitRequest::mu` remain strictly independent leaf mutexes.
+  // `CommitRequest::mu` remain strictly independent leaf mutexes. Wrap the
+  // contended sleep in `ScopedBlockingWait` (strictly outside `req->mu`) so a
+  // follower waiting behind a group-commit WAL fsync never pins a `WorkerPool`
+  // compute slot.
   std::unique_lock<std::mutex> req_lock(req->mu);
-  req->cv.wait(req_lock, [&]() {
-    return req->role != CommitRequest::Role::FOLLOWER;
-  });
+  if (req->role == CommitRequest::Role::FOLLOWER) {
+    req_lock.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      req_lock.lock();
+      req->cv.wait(req_lock, [&]() {
+        return req->role != CommitRequest::Role::FOLLOWER;
+      });
+      const bool is_leader = (req->role == CommitRequest::Role::LEADER);
+      req_lock.unlock();
+      return is_leader;
+    }
+  }
   return req->role == CommitRequest::Role::LEADER;
 }
 
@@ -669,7 +683,14 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
                    group_commit_config_.max_batch_bytes;
       };
       if (!ready_to_seal()) {
-        (void)leader_wait_cv_.wait_until(q_lock, deadline, ready_to_seal);
+        q_lock.unlock();
+        {
+          ScopedBlockingWait blocking_wait;
+          q_lock.lock();
+          (void)leader_wait_cv_.wait_until(q_lock, deadline, ready_to_seal);
+          q_lock.unlock();
+        }
+        q_lock.lock();
       }
     }
 

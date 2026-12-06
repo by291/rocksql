@@ -15,6 +15,8 @@
 
 #include "execution/pipeline.hpp"
 
+#include "execution/olap_admission_gate.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -45,36 +47,15 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx) {
   auto effective = std::make_shared<ExecContext>();
   if (caller_ctx != nullptr) {
-    effective->params = caller_ctx->params;
-    effective->outer_rows = caller_ctx->outer_rows;
-    effective->subquery_cache = caller_ctx->subquery_cache;
-    // Propagate session cancellation, registry, and `lock_timeout` settings
-    // into every pipeline stage and operator (preserved across nested
-    // subqueries too).
-    effective->activity = caller_ctx->activity;
-    effective->session_registry = caller_ctx->session_registry;
-    effective->lock_timeout_ms = caller_ctx->lock_timeout_ms;
-    effective->telemetry = caller_ctx->telemetry;
-    effective->seq_state = caller_ctx->seq_state;
-    effective->txn_start_pg_usecs = caller_ctx->txn_start_pg_usecs;
-    effective->stmt_start_pg_usecs = caller_ctx->stmt_start_pg_usecs;
-    effective->memory_manager = caller_ctx->memory_manager;
-    effective->work_mem_bytes = caller_ctx->work_mem_bytes;
-    effective->spill_dir = caller_ctx->spill_dir;
-    effective->cte_registry = caller_ctx->cte_registry;
-    effective->work_table_registry = caller_ctx->work_table_registry;
-    effective->parallel_executor = caller_ctx->parallel_executor;
-    effective->max_parallel_workers = caller_ctx->max_parallel_workers;
-    effective->enable_runtime_filter = caller_ctx->enable_runtime_filter;
-    effective->enable_aqe = caller_ctx->enable_aqe;
-    effective->enable_spill_compression = caller_ctx->enable_spill_compression;
-    effective->min_parallel_rows = caller_ctx->min_parallel_rows;
-    effective->enable_hashjoin = caller_ctx->enable_hashjoin;
-    effective->enable_seqscan = caller_ctx->enable_seqscan;
+    // Copy `*caller_ctx` in full so cancellation, registries, `olap_gate`,
+    // `olap_slot_acquired`, and all session GUCs propagate cleanly into every
+    // pipeline stage and nested subplan.
+    *effective = *caller_ctx;
     // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
     // own isolated `RuntimeFilterRegistry` so nested
     // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
     // collide on `filter_id = 0, 1, ...`.
+    effective->runtime_filters.reset();
   }
 
   effective->txn =
@@ -2620,11 +2601,14 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     effective_root = effective_root->children[1].get();
   }
 
+  const bool is_heavy_olap =
+      IsHeavyOlapPlan(plan, effective_ctx->min_parallel_rows);
+
   return std::make_unique<PipelineExecutor>(
       std::move(stages), std::move(owned_telemetry), active_telemetry,
       std::move(effective_ctx), effective_root->kind, effective_root,
       root.result_sink, root.insert_sink, root.update_sink, root.delete_sink,
-      std::move(root.dml_returning_state));
+      std::move(root.dml_returning_state), is_heavy_olap);
 }
 
 Status PipelineBuilder::BuildSubplanChain(

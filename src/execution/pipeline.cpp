@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/blocking_wait_scope.hpp"
+#include "execution/olap_admission_gate.hpp"
 #include "execution/parallel_executor.hpp"
 #include "execution/tuple_utils.hpp"
 
@@ -2007,8 +2009,12 @@ Status Pipeline::Execute() {
     if (worker_budget_override_ > 0) {
       effective_cap = std::min(effective_cap, worker_budget_override_);
     }
-    uint32_t num_workers = std::min<uint32_t>(
-        effective_cap, exec_ctx_->parallel_executor->max_concurrency());
+    uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
+    if (exec_ctx_->olap_gate != nullptr) {
+      pool_cap = std::min(pool_cap,
+                          exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+    }
+    uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
 
     // Unified Stage-Boundary AQE-4 + OLTP Protection Guardrails (G1 & G2):
     // dynamically size DOP for any materialized source reporting exact
@@ -2800,8 +2806,12 @@ Result<bool> Pipeline::TryInitParallelGather() {
   if (worker_budget_override_ > 0) {
     effective_cap = std::min(effective_cap, worker_budget_override_);
   }
-  uint32_t num_workers = std::min<uint32_t>(
-      effective_cap, exec_ctx_->parallel_executor->max_concurrency());
+  uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
+  if (exec_ctx_->olap_gate != nullptr) {
+    pool_cap = std::min(pool_cap,
+                        exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+  }
+  uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
 
   // Unified Stage-Boundary AQE-4 + G1 materialized-row threshold check.
   if (exec_ctx_->enable_aqe) {
@@ -2958,7 +2968,15 @@ void Pipeline::CloseParallelGather() noexcept {
   {
     std::unique_lock<std::mutex> lk(g->mu);
     g->not_empty_cv.notify_all();
-    g->idle_cv.wait(lk, [&]() { return g->active_in_flight == 0; });
+    if (g->active_in_flight > 0) {
+      lk.unlock();
+      {
+        ScopedBlockingWait blocking_wait;
+        lk.lock();
+        g->idle_cv.wait(lk, [&]() { return g->active_in_flight == 0; });
+        lk.unlock();
+      }
+    }
   }
 
   for (auto& slot : g->slots) {
@@ -3103,11 +3121,19 @@ Result<std::optional<SourceResult>> Pipeline::PullNextChunkParallelGather(
           }
         }
       } else {
-        g->not_empty_cv.wait(lk, [&]() {
-          return !g->ready_queue.empty() || g->remaining_workers == 0 ||
-                 g->has_error || g->active_in_flight == 0 ||
-                 g->cancelled.load(std::memory_order_acquire);
-        });
+        // Release `g->mu` strictly before entering `ScopedBlockingWait` so
+        // `WorkerPool::mu_` never nests inside `g->mu`.
+        lk.unlock();
+        {
+          ScopedBlockingWait blocking_wait;
+          lk.lock();
+          g->not_empty_cv.wait(lk, [&]() {
+            return !g->ready_queue.empty() || g->remaining_workers == 0 ||
+                   g->has_error || g->active_in_flight == 0 ||
+                   g->cancelled.load(std::memory_order_acquire);
+          });
+          lk.unlock();
+        }
         continue;
       }
     }
@@ -3464,7 +3490,8 @@ PipelineExecutor::PipelineExecutor(
     const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
     PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
     PhysicalDelete* delete_sink,
-    std::shared_ptr<DmlReturningState> dml_returning_state)
+    std::shared_ptr<DmlReturningState> dml_returning_state,
+    bool is_heavy_olap)
     : telemetry_(std::move(owned_telemetry)),
       active_telemetry_(active_telemetry),
       exec_ctx_(std::move(exec_ctx)),
@@ -3474,7 +3501,8 @@ PipelineExecutor::PipelineExecutor(
       insert_sink_(insert_sink),
       update_sink_(update_sink),
       delete_sink_(delete_sink),
-      dml_returning_state_(std::move(dml_returning_state)) {
+      dml_returning_state_(std::move(dml_returning_state)),
+      is_heavy_olap_(is_heavy_olap) {
   pipelines_.reserve(stages.size());
   stage_meta_.reserve(stages.size());
   for (PipelineStage& st : stages) {
@@ -3554,9 +3582,14 @@ Status PipelineExecutor::RunStages(size_t count) {
   //     while forked siblings run concurrently without oversubscription).
   //   - `must_run_serial` stages execute exclusively on the coordinator thread
   //     only when `active_bg_count == 0`.
-  const uint32_t W = std::max<uint32_t>(
-      1u, std::min<uint32_t>(exec_ctx_->max_parallel_workers,
-                             exec_ctx_->parallel_executor->max_concurrency()));
+  uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
+  if (exec_ctx_->olap_gate != nullptr) {
+    pool_cap = std::min(pool_cap,
+                        exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+  }
+  const uint32_t W =
+      std::max<uint32_t>(1u, std::min<uint32_t>(exec_ctx_->max_parallel_workers,
+                                                pool_cap));
   const uint64_t fair_key = exec_ctx_->parallel_executor->NextFairKey();
 
   std::vector<size_t> in_degree(count, 0);
@@ -3624,8 +3657,7 @@ Status PipelineExecutor::RunStages(size_t count) {
     std::vector<size_t> bg_stages;
 
     {
-      std::unique_lock<std::mutex> lk(dag_mu);
-      dag_cv.wait(lk, [&]() {
+      auto dag_ready = [&]() -> bool {
         if (aborted) {
           return active_bg_count == 0;
         }
@@ -3640,7 +3672,19 @@ Status PipelineExecutor::RunStages(size_t count) {
         }
         // Defensive wakeup if a malformed cyclic DAG has zero runnable work.
         return active_bg_count == 0;
-      });
+      };
+
+      std::unique_lock<std::mutex> lk(dag_mu);
+      while (!dag_ready()) {
+        lk.unlock();
+        {
+          ScopedBlockingWait blocking_wait;
+          lk.lock();
+          dag_cv.wait(lk, dag_ready);
+          lk.unlock();
+        }
+        lk.lock();
+      }
 
       if (aborted) {
         return first_error;
@@ -3736,6 +3780,21 @@ Status PipelineExecutor::Execute() {
                          "PipelineExecutor::Execute called more than once or "
                          "after streaming began");
   }
+
+  // Acquire one bounded analytical slot for heavy OLAP plans BEFORE marking
+  // `executed_` / launching stages. Nested subqueries, CTEs, and parallel
+  // workers observe `exec_ctx_->olap_slot_acquired == true` and skip
+  // re-acquiring, preventing any self-deadlock.
+  OlapAdmissionGuard olap_guard;
+  if (is_heavy_olap_ && exec_ctx_ != nullptr &&
+      exec_ctx_->olap_gate != nullptr) {
+    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_.get());
+    if (!guard_res.ok()) {
+      return guard_res.status();
+    }
+    olap_guard = std::move(guard_res).value();
+  }
+
   executed_ = true;
 
   if (Status st = RunStages(pipelines_.size()); !st.ok()) {
@@ -3768,6 +3827,20 @@ Status PipelineExecutor::ExecuteDependencies() {
   }
 
   const size_t dep_count = pipelines_.size() - 1;
+
+  // Hold the analytical admission slot strictly around prerequisite breaker
+  // execution (`HashJoin` build, `Sort`, `HashAgg`, CTEs) and release it
+  // before returning a suspended `StreamingQueryState` to Asio.
+  OlapAdmissionGuard olap_guard;
+  if (is_heavy_olap_ && dep_count > 0 && exec_ctx_ != nullptr &&
+      exec_ctx_->olap_gate != nullptr) {
+    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_.get());
+    if (!guard_res.ok()) {
+      return guard_res.status();
+    }
+    olap_guard = std::move(guard_res).value();
+  }
+
   if (Status st = RunStages(dep_count); !st.ok()) {
     return st;
   }

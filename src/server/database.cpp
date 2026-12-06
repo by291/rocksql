@@ -15,6 +15,7 @@
 
 #include "catalog/catalog.hpp"
 #include "execution/memory_manager.hpp"
+#include "execution/olap_admission_gate.hpp"
 #include "execution/parallel_executor.hpp"
 #include "server/session.hpp"
 #include "server/stats_analyzer.hpp"
@@ -38,7 +39,8 @@ Database::Database(
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
-    std::unique_ptr<ParallelExecutor> parallel_executor) noexcept
+    std::unique_ptr<ParallelExecutor> parallel_executor,
+    std::unique_ptr<OlapAdmissionGate> olap_gate) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
@@ -46,7 +48,8 @@ Database::Database(
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
-      parallel_executor_(std::move(parallel_executor)) {}
+      parallel_executor_(std::move(parallel_executor)),
+      olap_gate_(std::move(olap_gate)) {}
 
 Database::~Database() {
   // Explicitly stop the intra-query parallel pool and join background workers
@@ -184,13 +187,36 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   auto parallel_executor =
       std::make_unique<ParallelExecutor>(normalized.parallel_query_threads);
 
+  // Size `OlapAdmissionGate` from effective `WorkerPool` core & max threads:
+  //   - `max_concurrent_olap`: default `max(1, core_workers / 2)` so at least
+  //     half of core compute threads stay immediately available for OLTP.
+  //   - `max_queued_waiters`: `max(4, max_workers / 4)` so queued OLAP bursts
+  //     fail fast (`53300`) instead of exhausting all `max_worker_threads`.
+  const unsigned int hw = std::thread::hardware_concurrency();
+  const uint32_t eff_core_workers =
+      (normalized.worker_threads > 0)
+          ? normalized.worker_threads
+          : std::max<uint32_t>(4u, hw);
+  const uint32_t eff_max_workers =
+      (normalized.max_worker_threads > 0)
+          ? std::max(normalized.max_worker_threads, eff_core_workers)
+          : std::max<uint32_t>(eff_core_workers * 8u, 64u);
+  const uint32_t eff_max_olap =
+      (normalized.max_concurrent_olap_queries > 0)
+          ? normalized.max_concurrent_olap_queries
+          : std::max<uint32_t>(1u, eff_core_workers / 2u);
+  const uint32_t eff_max_olap_waiters =
+      std::max<uint32_t>(4u, eff_max_workers / 4u);
+  auto olap_gate = std::make_unique<OlapAdmissionGate>(eff_max_olap,
+                                                       eff_max_olap_waiters);
+
   const size_t table_count = catalog->ListTables().size();
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
       normalized, spill_dir, std::move(engine), std::move(memory_manager),
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
-      std::move(parallel_executor)));
+      std::move(parallel_executor), std::move(olap_gate)));
 
   // Launch background workers only after all owned subsystems are constructed.
   db->StartGcThread();

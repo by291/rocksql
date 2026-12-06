@@ -96,7 +96,8 @@ namespace session_detail {
     double min_parallel_rows = 4096.0,
     bool enable_hashjoin = true,
     bool enable_seqscan = true,
-    bool enable_spill_compression = true) {
+    bool enable_spill_compression = true,
+    OlapAdmissionGate* olap_gate = nullptr) {
   ExecContext effective_ctx;
   if (base_ctx != nullptr) {
     effective_ctx = *base_ctx;
@@ -118,6 +119,9 @@ namespace session_detail {
   }
   if (effective_ctx.parallel_executor == nullptr) {
     effective_ctx.parallel_executor = parallel_executor;
+  }
+  if (effective_ctx.olap_gate == nullptr) {
+    effective_ctx.olap_gate = olap_gate;
   }
   // Thread the session's active `lock_timeout`, `work_mem`,
   // `max_parallel_workers_per_gather`, `enable_runtime_filter`,
