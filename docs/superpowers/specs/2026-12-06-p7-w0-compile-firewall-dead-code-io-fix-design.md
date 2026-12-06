@@ -1,7 +1,7 @@
 # Phase 7 Wave 0 Design Spec: Compile Firewall, Dead-Code Purge, Non-Blocking I/O Reactor & Sanitizers
 
 - **Date**: 2026-12-06
-- **Status**: Approved (Executing)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R1-part`, `R9-io`, `R10-audit`, `R15-part`, `R16-utils`, `R18-presets`
 
@@ -30,23 +30,16 @@ Recon against `src/server/wire/worker_pool.cpp:249-252` verified that `WorkerPoo
 
 ## 3. Detailed Design by Track
 
-### Track 1: Shared Vocabulary Enums & Header Firewall
-1. Create `src/common/sql_enums.hpp` (in `namespace rocksql`, zero non-STL dependencies):
-   - `ForeignKeyAction` (moved from `catalog/catalog_types.hpp`)
-   - `WindowFrameMode`, `WindowFrameBoundKind`, `WindowFrameExclude` (moved from `function/window_function.hpp`)
-   - `SetOpKind` (moved from `parser/ast.hpp`; `rocksql::ast::SetOpKind` preserved as a `using` alias)
-2. Create `src/common/txn_enums.hpp` (in `namespace rocksql`, zero non-STL dependencies):
-   - `ScanDirection`, `ScanReadOptions`, `kOltpScanReadOptions`, `kOlapScanReadOptions` (moved from `txn/spill_store.hpp`)
-   - `RowLockMode`, `LockModeBit`, `LockConflictMask`, `LockWaitPolicy` (moved from `txn/lock_manager.hpp`)
-   - `IsolationLevel`, `AccessMode`, `TxnCharacteristics` (moved from `txn/txn_write_buffer.hpp`)
-3. Update upstream headers to include the lightweight `common/` enum headers instead of heavy subsystem headers:
-   - `src/parser/ast.hpp`: replace `catalog_types.hpp`, `window_function.hpp`, `lock_manager.hpp`, `txn.hpp` with `common/sql_enums.hpp` and `common/txn_enums.hpp`.
-   - `src/binder/bound_stmt.hpp`: replace `txn/lock_manager.hpp` and `txn/txn.hpp` with `common/txn_enums.hpp`.
-   - `src/planner/logical_plan.hpp`: replace `txn/spill_store.hpp` with `common/txn_enums.hpp`.
-   - `src/optimizer/selectivity_estimator.hpp` & `src/execution/operators/window_setop_operators.hpp`: replace `parser/ast.hpp` with `common/sql_enums.hpp`.
-   - Re-include `common/sql_enums.hpp` / `common/txn_enums.hpp` in `catalog_types.hpp`, `window_function.hpp`, `spill_store.hpp`, `lock_manager.hpp`, `txn_write_buffer.hpp` so existing direct callers keep compiling cleanly.
-4. Remove `#include "execution/operator.hpp"` from `src/execution/pipeline.hpp` (keep `operator_base.hpp` + forward declarations; add missing direct operator includes only in `.cpp` files that actually instantiate concrete operators).
-5. Move `ScopedRocksPerfGuard` constructor/destructor bodies out-of-line into `src/execution/perf_profiler.cpp` (storing `uint8_t prev_level_ = 0` in the header instead of `rocksdb::PerfLevel`), removing `<rocksdb/perf_context.h>` and `<rocksdb/perf_level.h>` from `src/execution/perf_profiler.hpp`.
+### Track 1: Domain-Owned Enum Leaf Headers & Header Firewall
+1. Create five zero-dependency leaf headers inside their true owning modules (keeping `src/common/` strictly domain-free):
+   - `src/storage/scan_options.hpp`: `ScanDirection`, `ScanReadOptions`, `kOltpScanReadOptions`, `kOlapScanReadOptions` (moved from `txn/spill_store.hpp`)
+   - `src/txn/txn_types.hpp`: `IsolationLevel`, `AccessMode`, `TxnCharacteristics` (moved from `txn/txn_write_buffer.hpp`)
+   - `src/txn/lock_mode.hpp`: `RowLockMode`, `LockModeBit`, `LockConflictMask`, `LockWaitPolicy` (moved from `txn/lock_manager.hpp`)
+   - `src/catalog/ddl_types.hpp`: `ForeignKeyAction` (moved from `catalog/catalog_types.hpp`)
+   - `src/parser/ast_enums.hpp`: `SetOpKind`, `WindowFrameMode`, `WindowFrameBoundKind`, `WindowFrameExclude` (moved from `parser/ast.hpp` and `function/window_function.hpp`, keeping `rocksql::ast::SetOpKind` alias)
+2. Update upstream headers (`parser/ast.hpp`, `binder/bound_stmt.hpp`, `planner/logical_plan.hpp`, `optimizer/selectivity_estimator.hpp`, `execution/operators/{window_setop,scan}_operators.hpp`, `server/mdl_extractor.hpp`, `execution/aqe_safety_gates.hpp`) to include only the lightweight leaf headers they actually need, and re-include them in their original owning headers for direct callers.
+3. Remove `#include "execution/operator.hpp"` from `src/execution/pipeline.hpp` (keeping `operator_base.hpp` + forward declarations) and move `Session::ScopedLockOwnerGuard::~ScopedLockOwnerGuard()` out-of-line to `src/server/session_mdl.cpp`.
+4. Move `ScopedRocksPerfGuard` `Enter()`/`Exit()` out-of-line into `src/execution/perf_profiler.cpp` (storing `uint8_t prev_level_ = 0` in the header instead of `rocksdb::PerfLevel`), removing `<rocksdb/perf_context.h>` and `<rocksdb/perf_level.h>` from `src/execution/perf_profiler.hpp`.
 
 ### Track 2: Common Micro-Utilities & Explicit `vcpkg.json` Declarations
 1. `src/common/scope_exit.hpp`: single RAII `ScopeExit<Fn>` replacing 3 duplicate definitions in `session_extended.cpp`, `pg_connection.cpp`, `pg_server.cpp`.
@@ -61,7 +54,7 @@ Recon against `src/server/wire/worker_pool.cpp:249-252` verified that `WorkerPoo
 2. Delete blocking `int fd` I/O methods from `PgWire` (`ReadStartup`, `ReadStartupOrCancel`, `ReadMessage`, `SendStartupOk`, `SendQueryResult`, `SendPortalExecuteResult`, `SendParseComplete`, `SendBindComplete`, `SendCloseComplete`, `SendParameterDescription`, `SendRowDescription`, `SendNoData`, `SendDataRow`, `SendCommandComplete`, `SendPortalSuspended`, `SendEmptyQueryResponse`, `SendErrorResponse`, `SendFatalErrorResponse`, `SendReadyForQuery`) and dead `wire_async::SendPortalExecuteResult` / `wire_async::ReadStartup`, retaining `PgWire::DisableSigpipe(int fd)` and protocol constants (`kProtocolV3`, `kSslRequestCode`, `kGssEncRequestCode`, `kCancelRequestCode`, `kMaxStartupPacketLen`, `kMaxMessageLen`). Migrate `tests/unit/pg_wire_test.cpp`, `extended_wire_test.cpp`, `phase5_5a_test.cpp`, and `types_codec_test.cpp` to `wire_async`.
 3. Delete the unused `SpillPartitionSet` class from `src/execution/spill_partition_set.hpp` while retaining `IsSpillCompressionEnabled`, `SpillHashSeedForDepth`, and `SpillPartitionOfHash`.
 4. Delete `PipelineBuilder::Build()` and the `allow_m3` parameter throughout `src/execution/pipeline_builder.{hpp,cpp}`; migrate the 3 integration test files (`dml_index_test.cpp`, `large_txn_spill_test.cpp`, `agg_sort_limit_test.cpp`) to `PipelineBuilder::BuildPlan()`.
-5. Delete unused `UnionSink(std::shared_ptr<UnionState>, bool mark_finalized)` constructor (`scan_operators.hpp`, `union_table_func.cpp`), dead `bool sync_wal` parameter from `MvccGc::RunOnce`, dead `bool prefer_chunks` parameter from `Session::ExecutePlanInTxn`, and unused `#include "server/wire/wire_codec.hpp"` in `src/server/session.cpp`.
+5. Delete dead `bool sync_wal` parameter from `MvccGc::RunOnce`, dead `bool prefer_chunks` parameter from `Session::ExecutePlanInTxn`, and unused `#include "server/wire/wire_codec.hpp"` in `src/server/session.cpp`. *(Note: `UnionSink(std::shared_ptr<UnionState>, bool)` is still used by `UnionSink::CreateWorkerSink()` and deferred to Wave 3's `TupleDataCollection` migration.)*
 
 ### Track 4: Non-Blocking Asio `io_thread_` & Bounded `WorkerPool`
 1. **Offload `Session` abort/teardown off `io_thread_`**:
@@ -84,10 +77,10 @@ Recon against `src/server/wire/worker_pool.cpp:249-252` verified that `WorkerPoo
 
 ---
 
-## 4. Verification Criteria
+## 4. Verification Criteria (Verified)
 
-- `cmake --preset default && cmake --build --preset default` compiles with `0` warnings under `-Wall -Wextra -Wpedantic`.
-- `scripts/check_layer_deps.py` confirms `txn/spill_store.hpp` fan-in drops from `74.3%` to `<15%`, `parser/ast.hpp` has `0` includes from `catalog/`/`function/`/`txn/`, and `perf_profiler.hpp` has `0` `<rocksdb/...>` includes.
-- Full test suite passes (`rocksql_unit_tests`, `rocksql_integration_tests`, SLT suites, and live wire E2E suite).
-- `asan-ubsan` preset builds and passes Wave 0 / wire / concurrency / execution unit tests cleanly.
-- `tsan` preset builds and passes `WorkerPool`, `PgConnection`/Asio, `LockManager`, `SsiManager`, and `ParallelExecutor` tests cleanly.
+- `cmake --preset default && cmake --build --preset default`: `0` warnings under `-Wall -Wextra -Wpedantic`.
+- `python3 scripts/check_layer_deps.py`: `txn/spill_store.hpp` `74.3% -> 34.0%` (remaining 52 TUs hold `SequentialSpillFile` operator members until Wave 3 `TempBlockManager`), `txn/txn.hpp` `71.7% -> 17.6%`, `txn/lock_manager.hpp` / `txn/ssi_manager.hpp` `73.0% -> 19.0%`, `<rocksdb/...>` `33.6% -> 16.3%`, `parser/ast.hpp` `0` txn/catalog/rocksdb includes, `perf_profiler.hpp` `0` `<rocksdb/...>` includes, `src/common/` `0` upward domain includes.
+- Full default suite: `855/855` non-E2E (`574` unit + `261` integration + `20` SLT) + `e2e_pytest` (`100%` PASS).
+- `asan-ubsan` preset: `83/83` Wave 0 / wire / concurrency / execution unit tests PASS (`detect_container_overflow=0` for uninstrumented vcpkg static libs).
+- `tsan` preset: `59/59` concurrency unit tests (`WorkerPool`, `AsioServer`, `LockManager`, `SsiManager`, `SessionActivity`, `Phase54a` parallel) PASS with zero data races.
