@@ -35,6 +35,7 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 
+#include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/config.hpp"
 #include "common/session_activity.hpp"
@@ -685,6 +686,336 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
     // Cleanly close the suspended portal.
     ASSERT_TRUE(s1->ClosePortal("portal_olap").ok());
     EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+  }
+}
+
+// =============================================================================
+// H4: O(1) Reverse FK Index & Non-Blocking Catalog Stats / Index / Sequences
+// =============================================================================
+
+TEST(Phase6_1Test, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
+  TempDirGuard dir("h4_rev_fk");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  uint32_t parent_id = 0;
+  uint32_t unref_id = 0;
+  uint32_t child_a_id = 0;
+  uint32_t child_c_id = 0;
+
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto s1 = db->CreateSession();
+    auto s2 = db->CreateSession();
+    Catalog* cat = db->catalog();
+
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE parent_p (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(s1->Execute("CREATE TABLE unref_u (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE child_a ("
+                    "id INT PRIMARY KEY, "
+                    "pid INT REFERENCES parent_p(id))")
+            .ok());
+    ASSERT_TRUE(
+        s1->Execute("CREATE TABLE child_c (id INT PRIMARY KEY, pid INT)").ok());
+
+    parent_id = cat->GetTable("public", "parent_p").value()->table_id;
+    unref_id = cat->GetTable("public", "unref_u").value()->table_id;
+    child_a_id = cat->GetTable("public", "child_a").value()->table_id;
+    child_c_id = cat->GetTable("public", "child_c").value()->table_id;
+
+    // 1. Unreferenced table hits O(1) empty fast path.
+    EXPECT_TRUE(cat->ListReferencingForeignKeys(unref_id).empty());
+
+    // 2. Committed `CREATE TABLE` FK is indexed immediately.
+    {
+      auto refs = cat->ListReferencingForeignKeys(parent_id);
+      ASSERT_EQ(refs.size(), 1u);
+      EXPECT_EQ(refs[0].first->table_id, child_a_id);
+    }
+
+    // 3. Transactional `ALTER TABLE ADD CONSTRAINT FOREIGN KEY` in `s1`
+    //    (paired with a DML write so `commit_ts > 0` stamps
+    //    `fk.created_commit_ts`): invisible to `s2` before `COMMIT`, visible
+    //    with stamped `created_commit_ts > 0` in the reverse-FK index after
+    //    `COMMIT`!
+    ASSERT_TRUE(s1->Execute("BEGIN").ok());
+    ASSERT_TRUE(s1->Execute("INSERT INTO parent_p VALUES (1)").ok());
+    ASSERT_TRUE(
+        s1->Execute("ALTER TABLE child_c ADD CONSTRAINT fk_c_p "
+                    "FOREIGN KEY (pid) REFERENCES parent_p(id)")
+            .ok());
+    {
+      // `s2` (no overlay) still sees only `child_a`.
+      auto refs_before = cat->ListReferencingForeignKeys(parent_id);
+      ASSERT_EQ(refs_before.size(), 1u);
+      EXPECT_EQ(refs_before[0].first->table_id, child_a_id);
+    }
+    ASSERT_TRUE(s1->Execute("COMMIT").ok());
+
+    {
+      auto refs_after = cat->ListReferencingForeignKeys(parent_id);
+      ASSERT_EQ(refs_after.size(), 2u);
+      EXPECT_EQ(refs_after[0].first->table_id, child_a_id);
+      EXPECT_EQ(refs_after[1].first->table_id, child_c_id);
+      EXPECT_GT(refs_after[1].second.created_commit_ts, 0u);
+    }
+
+    // 4. Transactional `DROP CONSTRAINT` + `ROLLBACK` leaves reverse FK intact;
+    //    `DROP TABLE child_a` unindexes `child_a` cleanly.
+    ASSERT_TRUE(s1->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        s1->Execute("ALTER TABLE child_c DROP CONSTRAINT fk_c_p").ok());
+    ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+    EXPECT_EQ(cat->ListReferencingForeignKeys(parent_id).size(), 2u);
+
+    ASSERT_TRUE(s1->Execute("DROP TABLE child_a").ok());
+    {
+      auto refs_post_drop = cat->ListReferencingForeignKeys(parent_id);
+      ASSERT_EQ(refs_post_drop.size(), 1u);
+      EXPECT_EQ(refs_post_drop[0].first->table_id, child_c_id);
+    }
+  }
+
+  // 5. Reopen via `Catalog::Load()` and verify `RebuildReverseFkIndexLocked()`
+  //    reconstructs the exact same reverse FK map.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto refs = db->catalog()->ListReferencingForeignKeys(parent_id);
+    ASSERT_EQ(refs.size(), 1u);
+    EXPECT_EQ(refs[0].first->table_id, child_c_id);
+    EXPECT_TRUE(db->catalog()->ListReferencingForeignKeys(unref_id).empty());
+  }
+}
+
+TEST(Phase6_1Test, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
+  TempDirGuard dir("h4_nonblocking_catalog");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto setup = db->CreateSession();
+
+  ASSERT_TRUE(
+      setup->Execute("CREATE TABLE idx_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      setup->Execute(
+               "INSERT INTO idx_t "
+               "SELECT g, (g * 31) % 997 FROM generate_series(1, 3000) AS g")
+          .ok());
+  ASSERT_TRUE(setup->Execute("CREATE TABLE keyless_t (v INT)").ok());
+  ASSERT_TRUE(setup->Execute("CREATE SEQUENCE seq_a START 1").ok());
+  ASSERT_TRUE(setup->Execute("CREATE SEQUENCE seq_b START 1000").ok());
+
+  const uint32_t keyless_tid =
+      db->catalog()->GetTable("public", "keyless_t").value()->table_id;
+  const uint32_t seq_a_id =
+      db->catalog()->GetSequence("public", "seq_a").value().seq_id;
+  const uint32_t seq_b_id =
+      db->catalog()->GetSequence("public", "seq_b").value().seq_id;
+
+  // Run `CREATE INDEX`, `ANALYZE`, concurrent `GetTable`, concurrent `_rowid`
+  // rollovers (> 3 * 64 chunk rollovers), and independent `NextVal` streams
+  // simultaneously across threads.
+  std::atomic<bool> failed{false};
+  std::atomic<int> meta_reads{0};
+
+  std::thread t_idx([&]() {
+    auto s = db->CreateSession();
+    if (!s->Execute("CREATE INDEX idx_t_v ON idx_t (v)").ok()) {
+      failed.store(true, std::memory_order_release);
+    }
+  });
+
+  std::thread t_analyze([&]() {
+    auto s = db->CreateSession();
+    if (!s->Execute("ANALYZE idx_t").ok()) {
+      failed.store(true, std::memory_order_release);
+    }
+  });
+
+  std::thread t_meta([&]() {
+    for (int i = 0; i < 200; ++i) {
+      if (!db->catalog()->GetTable("public", "keyless_t").ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      meta_reads.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+
+  std::vector<int64_t> rowids_1;
+  std::vector<int64_t> rowids_2;
+  std::thread t_r1([&]() {
+    for (int i = 0; i < 150; ++i) {
+      auto r = db->catalog()->AllocateRowId(keyless_tid);
+      if (!r.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      rowids_1.push_back(r.value());
+    }
+  });
+  std::thread t_r2([&]() {
+    for (int i = 0; i < 150; ++i) {
+      auto r = db->catalog()->AllocateRowId(keyless_tid);
+      if (!r.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      rowids_2.push_back(r.value());
+    }
+  });
+
+  std::vector<int64_t> vals_a;
+  std::vector<int64_t> vals_b;
+  std::thread t_sa([&]() {
+    for (int i = 0; i < 150; ++i) {
+      auto r = db->catalog()->NextVal(seq_a_id);
+      if (!r.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      vals_a.push_back(r.value());
+    }
+  });
+  std::thread t_sb([&]() {
+    for (int i = 0; i < 150; ++i) {
+      auto r = db->catalog()->NextVal(seq_b_id);
+      if (!r.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      vals_b.push_back(r.value());
+    }
+  });
+
+  t_idx.join();
+  t_analyze.join();
+  t_meta.join();
+  t_r1.join();
+  t_r2.join();
+  t_sa.join();
+  t_sb.join();
+
+  ASSERT_FALSE(failed.load(std::memory_order_acquire));
+  EXPECT_EQ(meta_reads.load(std::memory_order_relaxed), 200);
+
+  // Verify 300 strictly unique `_rowid`s across both threads (`1..300`).
+  std::vector<int64_t> all_rowids;
+  all_rowids.insert(all_rowids.end(), rowids_1.begin(), rowids_1.end());
+  all_rowids.insert(all_rowids.end(), rowids_2.begin(), rowids_2.end());
+  std::sort(all_rowids.begin(), all_rowids.end());
+  ASSERT_EQ(all_rowids.size(), 300u);
+  EXPECT_EQ(all_rowids.front(), 1);
+  EXPECT_EQ(all_rowids.back(), 300);
+  EXPECT_EQ(std::unique(all_rowids.begin(), all_rowids.end()), all_rowids.end());
+
+  // Verify independent sequences `seq_a` (`1..150`) and `seq_b` (`1000..1149`).
+  ASSERT_EQ(vals_a.size(), 150u);
+  EXPECT_EQ(vals_a.front(), 1);
+  EXPECT_EQ(vals_a.back(), 150);
+  ASSERT_EQ(vals_b.size(), 150u);
+  EXPECT_EQ(vals_b.front(), 1000);
+  EXPECT_EQ(vals_b.back(), 1149);
+
+  // Verify index backfilled accurately.
+  auto idx_q = setup->Execute("SELECT COUNT(*) FROM idx_t WHERE v = 31");
+  ASSERT_TRUE(idx_q.ok()) << idx_q.status().message();
+  EXPECT_GE(idx_q.value()[0].rows[0][0].GetInt8(), 1);
+}
+
+TEST(Phase6_1Test, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
+  TempDirGuard dir("h4_race_reopen");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto s = db->CreateSession();
+
+    ASSERT_TRUE(s->Execute("CREATE SEQUENCE race_seq START 1 MAXVALUE 10000").ok());
+    ASSERT_TRUE(s->Execute("CREATE SEQUENCE drop_seq START 1").ok());
+    ASSERT_TRUE(s->Execute("CREATE TABLE drop_rid_t (v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE trunc_t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO trunc_t "
+                   "SELECT g, g FROM generate_series(1, 200) AS g")
+            .ok());
+
+    const uint32_t race_sid =
+        db->catalog()->GetSequence("public", "race_seq").value().seq_id;
+    const uint32_t drop_sid =
+        db->catalog()->GetSequence("public", "drop_seq").value().seq_id;
+    const uint32_t drop_tid =
+        db->catalog()->GetTable("public", "drop_rid_t").value()->table_id;
+
+    // 1. Race `NextVal` against `ALTER SEQUENCE ... RESTART WITH 5 MAXVALUE 50`
+    //    and `DROP SEQUENCE drop_seq`, plus `AllocateRowId` against
+    //    `DROP TABLE drop_rid_t`.
+    std::thread t_nv([&]() {
+      for (int i = 0; i < 120; ++i) {
+        (void)db->catalog()->NextVal(race_sid);
+        (void)db->catalog()->NextVal(drop_sid);
+        (void)db->catalog()->AllocateRowId(drop_tid);
+      }
+    });
+
+    std::thread t_ddl([&]() {
+      auto sd = db->CreateSession();
+      (void)sd->Execute(
+          "ALTER SEQUENCE race_seq RESTART WITH 5 MINVALUE 1 MAXVALUE 50");
+      (void)sd->Execute("DROP SEQUENCE drop_seq");
+      (void)sd->Execute("DROP TABLE drop_rid_t");
+    });
+
+    // 2. Race `ANALYZE trunc_t` against `TRUNCATE trunc_t`.
+    std::thread t_stat([&]() {
+      auto sa = db->CreateSession();
+      for (int i = 0; i < 5; ++i) {
+        (void)sa->Execute("ANALYZE trunc_t");
+      }
+    });
+    std::thread t_trunc([&]() {
+      auto st = db->CreateSession();
+      (void)st->Execute("TRUNCATE trunc_t");
+    });
+
+    t_nv.join();
+    t_ddl.join();
+    t_stat.join();
+    t_trunc.join();
+  }
+
+  // 3. Reopen the database via `Catalog::Load()`: MUST succeed cleanly with
+  //    zero out-of-bounds `seq_val` errors and zero resurrected dropped objects!
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    EXPECT_FALSE(db->catalog()->GetSequence("public", "drop_seq").ok());
+    EXPECT_FALSE(db->catalog()->GetTable("public", "drop_rid_t").ok());
+    ASSERT_TRUE(db->catalog()->GetSequence("public", "race_seq").ok());
+    ASSERT_TRUE(db->catalog()->GetTable("public", "trunc_t").ok());
   }
 }
 

@@ -1458,8 +1458,9 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         // whenever increment direction flipped or `persisted_hwm` fell outside
         // the tightened bounds.
         if (const auto live_it = seq_runtime_.find(sid);
-            live_it != seq_runtime_.end()) {
-          const SequenceRuntimeState& live_rt = live_it->second;
+            live_it != seq_runtime_.end() && live_it->second != nullptr) {
+          std::lock_guard<std::mutex> slot_lock(live_it->second->mu);
+          const SequenceRuntimeState& live_rt = live_it->second->rt;
           if (live_rt.is_called &&
               (live_rt.cur_val < seq_entry.min_value ||
                live_rt.cur_val > seq_entry.max_value)) {
@@ -1771,12 +1772,24 @@ void Catalog::ApplyTxnOverlayCommit(
             tbl_it->second->table_id == tid) {
           tables_by_name_.erase(tbl_it);
         }
+        UnindexTableForeignKeysLocked(*git->second);
         tables_by_id_.erase(git);
       }
       stats_by_table_id_.erase(tid);
       {
-        std::lock_guard<std::mutex> seq_lock(seq_mu_);
-        rowid_seqs_.erase(tid);
+        std::shared_ptr<RowIdSequenceSlot> dropped_slot;
+        {
+          std::lock_guard<std::mutex> seq_lock(seq_mu_);
+          if (const auto rit = rowid_seqs_.find(tid);
+              rit != rowid_seqs_.end()) {
+            dropped_slot = rit->second;
+            rowid_seqs_.erase(rit);
+          }
+        }
+        if (dropped_slot) {
+          std::lock_guard<std::mutex> slot_lock(dropped_slot->mu);
+          dropped_slot->dropped = true;
+        }
       }
     }
 
@@ -1793,8 +1806,19 @@ void Catalog::ApplyTxnOverlayCommit(
         sequences_by_id_.erase(sit);
       }
       {
-        std::lock_guard<std::mutex> seq_lock(seq_mu_);
-        seq_runtime_.erase(sid);
+        std::shared_ptr<SequenceRuntimeSlot> dropped_slot;
+        {
+          std::lock_guard<std::mutex> seq_lock(seq_mu_);
+          if (const auto sit = seq_runtime_.find(sid);
+              sit != seq_runtime_.end()) {
+            dropped_slot = sit->second;
+            seq_runtime_.erase(sit);
+          }
+        }
+        if (dropped_slot) {
+          std::lock_guard<std::mutex> slot_lock(dropped_slot->mu);
+          dropped_slot->dropped = true;
+        }
       }
     }
 
@@ -2054,9 +2078,18 @@ void Catalog::ApplyTxnOverlayCommit(
         }
       }
 
+      // Unindex any previous committed table entry FIRST, then publish and
+      // index the post-stamp `promoted` entry (which carries stamped
+      // `fk.created_commit_ts = commit_ts`).
+      if (const auto old_tbl_it = tables_by_id_.find(tid);
+          old_tbl_it != tables_by_id_.end() && old_tbl_it->second != nullptr) {
+        UnindexTableForeignKeysLocked(*old_tbl_it->second);
+      }
+
       tables_by_id_[tid] = promoted;
       tables_by_name_[SchemaObjectKey{promoted->schema_name,
                                       promoted->table_name}] = promoted;
+      IndexTableForeignKeysLocked(*promoted);
       for (const IndexCatalogEntry& idx : promoted->indexes) {
         indexes_by_name_[SchemaObjectKey{idx.schema_name, idx.index_name}] =
             IndexLocation{tid, idx.index_id};
@@ -2090,15 +2123,17 @@ void Catalog::ApplyTxnOverlayCommit(
         if (const auto seq_it = ov->staged_rowid_next.find(tid);
             seq_it != ov->staged_rowid_next.end() && seq_it->second > 1) {
           const int64_t hwm = ComputeStagedRowIdHwm(seq_it->second);
-          rowid_seqs_[tid] = RowIdSequence{seq_it->second, hwm};
+          rowid_seqs_[tid] =
+              std::make_shared<RowIdSequenceSlot>(seq_it->second, hwm);
         }
       }
     }
 
     // 3b. Promote surviving created/altered sequences and their staged runtime
-    //     states into global maps.
+    //     states into global maps (synchronizing per-sequence `slot->def` and
+    //     `slot->rt` under `slot->mu` so lock-free-catalog `NextVal`/`SetVal`
+    //     immediately sees updated bounds/increment/cycle).
     if (!st.upserted_sequences.empty()) {
-      std::lock_guard<std::mutex> seq_lock(seq_mu_);
       for (const auto& [sid, seq_entry] : st.upserted_sequences) {
         if (st.deleted_seq_ids.contains(sid)) {
           continue;
@@ -2111,16 +2146,62 @@ void Catalog::ApplyTxnOverlayCommit(
         sequences_by_id_[sid] = seq_entry;
         sequences_by_name_[SchemaObjectKey{seq_entry.schema_name,
                                            seq_entry.seq_name}] = sid;
-        if (const auto rt_it = st.staged_seq_runtime.find(sid);
-            rt_it != st.staged_seq_runtime.end()) {
-          seq_runtime_[sid] = rt_it->second;
-        } else if (const auto live_it = seq_runtime_.find(sid);
-                   live_it != seq_runtime_.end()) {
+
+        std::shared_ptr<SequenceRuntimeSlot> slot;
+        bool had_staged_rt = false;
+        SequenceRuntimeState staged_rt{};
+        {
+          std::lock_guard<std::mutex> seq_lock(seq_mu_);
+          if (const auto rt_it = st.staged_seq_runtime.find(sid);
+              rt_it != st.staged_seq_runtime.end()) {
+            had_staged_rt = true;
+            staged_rt = rt_it->second;
+          }
+          auto& slot_ptr = seq_runtime_[sid];
+          if (!slot_ptr) {
+            const SequenceRuntimeState init_rt =
+                had_staged_rt
+                    ? staged_rt
+                    : SequenceRuntimeState{seq_entry.start_value,
+                                           /*is_called=*/false,
+                                           seq_entry.start_value,
+                                           /*persisted_is_called=*/false};
+            slot_ptr =
+                std::make_shared<SequenceRuntimeSlot>(seq_entry, init_rt);
+            continue;
+          }
+          slot = slot_ptr;
+        }
+
+        std::lock_guard<std::mutex> slot_lock(slot->mu);
+        slot->def = seq_entry;
+        if (had_staged_rt) {
+          slot->rt = staged_rt;
+        } else {
+          // Guard against a concurrent dynamic `nextval(col)` that ran between
+          // `PrepareTxnOverlayCommit` and `ApplyTxnOverlayCommit` and pushed
+          // `cur_val`/`persisted_hwm` outside newly tightened bounds.
+          if (slot->rt.cur_val < seq_entry.min_value ||
+              slot->rt.cur_val > seq_entry.max_value) {
+            slot->rt.cur_val = std::clamp(slot->rt.cur_val, seq_entry.min_value,
+                                          seq_entry.max_value);
+          }
           if (dir_flipped ||
-              live_it->second.persisted_hwm < seq_entry.min_value ||
-              live_it->second.persisted_hwm > seq_entry.max_value) {
-            live_it->second.persisted_hwm = live_it->second.cur_val;
-            live_it->second.persisted_is_called = live_it->second.is_called;
+              slot->rt.persisted_hwm < seq_entry.min_value ||
+              slot->rt.persisted_hwm > seq_entry.max_value) {
+            slot->rt.persisted_hwm = slot->rt.cur_val;
+            slot->rt.persisted_is_called = slot->rt.is_called;
+            if (engine_ != nullptr) {
+              if (auto val_json = catalog_detail::SerializeSequenceValueJson(
+                      slot->rt.cur_val, slot->rt.is_called);
+                  val_json.ok()) {
+                rocksdb::WriteBatch fix_batch;
+                fix_batch.Put(engine_->cf_meta(),
+                              catalog_detail::SeqValMetaKey(sid),
+                              val_json.value());
+                (void)engine_->WriteBatch(&fix_batch, /*sync_wal=*/false);
+              }
+            }
           }
         }
       }

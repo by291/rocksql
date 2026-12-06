@@ -863,9 +863,11 @@ Result<SequenceCatalogEntry> Catalog::CreateSequence(
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
     seq_runtime_.emplace(
         assigned_id,
-        SequenceRuntimeState{new_entry.start_value, /*is_called=*/false,
-                             new_entry.start_value,
-                             /*persisted_is_called=*/false});
+        std::make_shared<SequenceRuntimeSlot>(
+            new_entry,
+            SequenceRuntimeState{new_entry.start_value, /*is_called=*/false,
+                                 new_entry.start_value,
+                                 /*persisted_is_called=*/false}));
   }
 
   ddl_epoch_.fetch_add(1, std::memory_order_release);
@@ -934,10 +936,26 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
     }
   }
 
-  // Acquire `seq_mu_` (strict lock order: `cache_mu_` -> `seq_mu_`) to inspect
-  // current runtime value and apply any `RESTART` atomically.
-  std::lock_guard<std::mutex> seq_lock(seq_mu_);
-  SequenceRuntimeState& rt = seq_runtime_[existing->seq_id];
+  // Acquire `seq_mu_` -> `slot->mu` (strict lock hierarchy:
+  // `cache_mu_ -> seq_mu_ -> slot->mu`) to inspect live runtime state and
+  // synchronize `cf_meta` persistence atomically against concurrent
+  // lock-free-catalog `NextVal()` / `SetVal()` callers.
+  std::shared_ptr<SequenceRuntimeSlot> slot;
+  {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    auto& entry_slot = seq_runtime_[existing->seq_id];
+    if (!entry_slot) {
+      entry_slot = std::make_shared<SequenceRuntimeSlot>(
+          *existing,
+          SequenceRuntimeState{existing->start_value, /*is_called=*/false,
+                               existing->start_value,
+                               /*persisted_is_called=*/false});
+    }
+    slot = entry_slot;
+  }
+
+  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  SequenceRuntimeState& rt = slot->rt;
 
   SequenceCatalogEntry validated;
   int64_t new_val = rt.cur_val;
@@ -981,6 +999,7 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
   }
 
   sequences_by_id_[validated.seq_id] = validated;
+  slot->def = validated;
   if (flush_val) {
     rt.cur_val = new_val;
     rt.is_called = new_is_called;
@@ -1021,6 +1040,23 @@ Status Catalog::DropSequence(std::string_view schema, std::string_view seq_name,
             "\" because another object depends on it");
   }
 
+  // Lock `slot->mu` across the `cf_meta` delete and mark `slot->dropped = true`
+  // on success so any concurrent lock-free-catalog `NextVal()` / `SetVal()`
+  // holding this `shared_ptr<SequenceRuntimeSlot>` cannot resurrect
+  // `seq_val:<sid>` after `DropSequence` deletes it.
+  std::shared_ptr<SequenceRuntimeSlot> slot;
+  {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    if (const auto it = seq_runtime_.find(existing->seq_id);
+        it != seq_runtime_.end()) {
+      slot = it->second;
+    }
+  }
+  std::unique_lock<std::mutex> slot_lock;
+  if (slot) {
+    slot_lock = std::unique_lock<std::mutex>(slot->mu);
+  }
+
   rocksdb::WriteBatch batch;
   batch.Delete(engine_->cf_meta(),
                catalog_detail::SeqDefMetaKey(existing->seq_id));
@@ -1030,6 +1066,10 @@ Status Catalog::DropSequence(std::string_view schema, std::string_view seq_name,
     return st;
   }
 
+  if (slot) {
+    slot->dropped = true;
+    slot_lock.unlock();
+  }
   sequences_by_name_.erase(
       SchemaObjectKey{existing->schema_name, existing->seq_name});
   sequences_by_id_.erase(existing->seq_id);
@@ -1221,22 +1261,30 @@ Status Catalog::AlterSequenceInTxn(const AlterSequenceRequest& req,
   int64_t base_cur_val = existing->start_value;
   bool base_is_called = false;
   {
-    std::lock_guard<std::mutex> seq_lock(seq_mu_);
-    if (existing_ov != nullptr) {
-      if (const auto rt_it =
-              existing_ov->state.staged_seq_runtime.find(existing->seq_id);
-          rt_it != existing_ov->state.staged_seq_runtime.end()) {
-        base_cur_val = rt_it->second.cur_val;
-        base_is_called = rt_it->second.is_called;
-      } else if (const auto git = seq_runtime_.find(existing->seq_id);
-                 git != seq_runtime_.end()) {
-        base_cur_val = git->second.cur_val;
-        base_is_called = git->second.is_called;
+    std::shared_ptr<SequenceRuntimeSlot> live_slot;
+    bool from_overlay = false;
+    {
+      std::lock_guard<std::mutex> seq_lock(seq_mu_);
+      if (existing_ov != nullptr) {
+        if (const auto rt_it =
+                existing_ov->state.staged_seq_runtime.find(existing->seq_id);
+            rt_it != existing_ov->state.staged_seq_runtime.end()) {
+          base_cur_val = rt_it->second.cur_val;
+          base_is_called = rt_it->second.is_called;
+          from_overlay = true;
+        }
       }
-    } else if (const auto git = seq_runtime_.find(existing->seq_id);
-               git != seq_runtime_.end()) {
-      base_cur_val = git->second.cur_val;
-      base_is_called = git->second.is_called;
+      if (!from_overlay) {
+        if (const auto git = seq_runtime_.find(existing->seq_id);
+            git != seq_runtime_.end()) {
+          live_slot = git->second;
+        }
+      }
+    }
+    if (!from_overlay && live_slot) {
+      std::lock_guard<std::mutex> slot_lock(live_slot->mu);
+      base_cur_val = live_slot->rt.cur_val;
+      base_is_called = live_slot->rt.is_called;
     }
   }
 
@@ -1425,48 +1473,65 @@ Result<int64_t> Catalog::NextVal(uint32_t seq_id) {
   }
 
   // Lock order: `cache_mu_` (shared) -> `seq_mu_` (leaf).
-  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
-  TxnCatalogOverlay* viewer_ov =
-      FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  std::shared_ptr<SequenceRuntimeSlot> slot;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    TxnCatalogOverlay* viewer_ov =
+        FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
 
-  const auto resolved = ResolveSequenceByIdLocked(seq_id, viewer_ov);
-  if (!resolved.has_value()) {
+    const auto resolved = ResolveSequenceByIdLocked(seq_id, viewer_ov);
+    if (!resolved.has_value()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "sequence with id " + std::to_string(seq_id) + " does not exist");
+    }
+    const SequenceCatalogEntry& entry = *resolved;
+
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+
+    // If this transaction created or altered `seq_id` inside its own
+    // uncommitted overlay, advance the staged overlay runtime strictly in
+    // memory (zero disk I/O until `COMMIT`).
+    if (viewer_ov != nullptr) {
+      auto& st = viewer_ov->state;
+      if (const auto rt_it = st.staged_seq_runtime.find(seq_id);
+          rt_it != st.staged_seq_runtime.end()) {
+        auto step = ComputeNextSequenceValue(entry, rt_it->second.cur_val,
+                                             rt_it->second.is_called);
+        if (!step.ok()) {
+          return step.status();
+        }
+        rt_it->second.cur_val = step.value().first;
+        rt_it->second.is_called = true;
+        rt_it->second.persisted_hwm = step.value().first;
+        rt_it->second.persisted_is_called = true;
+        return step.value().first;
+      }
+    }
+
+    auto& entry_slot = seq_runtime_[seq_id];
+    if (!entry_slot) {
+      entry_slot = std::make_shared<SequenceRuntimeSlot>(
+          entry, SequenceRuntimeState{entry.start_value, /*is_called=*/false,
+                                      entry.start_value,
+                                      /*persisted_is_called=*/false});
+    }
+    slot = entry_slot;
+  }
+
+  // Advance committed sequence and run chunk rollover WAL fsync strictly under
+  // per-sequence `slot->mu` with ZERO lock on `cache_mu_` or `seq_mu_`, using
+  // authoritative `slot->def` so concurrent `AlterSequence`/`DropSequence`
+  // can never produce out-of-bounds persisted values or key resurrection.
+  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
-  const SequenceCatalogEntry& entry = *resolved;
 
-  std::lock_guard<std::mutex> seq_lock(seq_mu_);
-
-  // If this transaction created or altered `seq_id` inside its own uncommitted
-  // overlay, advance the staged overlay runtime strictly in memory (flushed to
-  // `cf_meta` atomically on commit, discarded on rollback).
-  if (viewer_ov != nullptr) {
-    auto& st = viewer_ov->state;
-    if (const auto rt_it = st.staged_seq_runtime.find(seq_id);
-        rt_it != st.staged_seq_runtime.end()) {
-      auto step = ComputeNextSequenceValue(entry, rt_it->second.cur_val,
-                                           rt_it->second.is_called);
-      if (!step.ok()) {
-        return step.status();
-      }
-      rt_it->second.cur_val = step.value().first;
-      rt_it->second.is_called = true;
-      rt_it->second.persisted_hwm = step.value().first;
-      rt_it->second.persisted_is_called = true;
-      return step.value().first;
-    }
-  }
-
-  // Committed sequence: advance non-transactionally with chunked high-water
-  // persistence to `cf_meta["seq_val:<seq_id>"]`.
-  auto [rt_it, inserted] = seq_runtime_.emplace(
-      seq_id, SequenceRuntimeState{entry.start_value, /*is_called=*/false,
-                                   entry.start_value,
-                                   /*persisted_is_called=*/false});
-  (void)inserted;
-  SequenceRuntimeState& rt = rt_it->second;
+  const SequenceCatalogEntry& entry = slot->def;
+  SequenceRuntimeState& rt = slot->rt;
 
   auto step = ComputeNextSequenceValue(entry, rt.cur_val, rt.is_called);
   if (!step.ok()) {
@@ -1509,34 +1574,61 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
                          "Catalog::SetVal called with null RocksEngine");
   }
 
-  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
-  TxnCatalogOverlay* viewer_ov =
-      FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  std::shared_ptr<SequenceRuntimeSlot> slot;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    TxnCatalogOverlay* viewer_ov =
+        FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
 
-  const auto resolved = ResolveSequenceByIdLocked(seq_id, viewer_ov);
-  if (!resolved.has_value()) {
+    const auto resolved = ResolveSequenceByIdLocked(seq_id, viewer_ov);
+    if (!resolved.has_value()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "sequence with id " + std::to_string(seq_id) + " does not exist");
+    }
+    const SequenceCatalogEntry& entry = *resolved;
+
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    if (viewer_ov != nullptr) {
+      auto& st = viewer_ov->state;
+      if (const auto rt_it = st.staged_seq_runtime.find(seq_id);
+          rt_it != st.staged_seq_runtime.end()) {
+        if (val < entry.min_value || val > entry.max_value) {
+          return Status::Errorf(
+              SqlState::NUMERIC_OUT_OF_RANGE,
+              "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
+              val, entry.seq_name, entry.min_value, entry.max_value);
+        }
+        rt_it->second = SequenceRuntimeState{val, is_called, val, is_called};
+        return Status::Ok();
+      }
+    }
+
+    auto& entry_slot = seq_runtime_[seq_id];
+    if (!entry_slot) {
+      entry_slot = std::make_shared<SequenceRuntimeSlot>(
+          entry, SequenceRuntimeState{entry.start_value, /*is_called=*/false,
+                                      entry.start_value,
+                                      /*persisted_is_called=*/false});
+    }
+    slot = entry_slot;
+  }
+
+  // Validate bounds against authoritative `slot->def` and persist `seq_val`
+  // strictly under per-sequence `slot->mu` outside `cache_mu_` and `seq_mu_`.
+  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
-  const SequenceCatalogEntry& entry = *resolved;
 
+  const SequenceCatalogEntry& entry = slot->def;
   if (val < entry.min_value || val > entry.max_value) {
     return Status::Errorf(
         SqlState::NUMERIC_OUT_OF_RANGE,
         "setval: value {} is out of bounds for sequence \"{}\" ({}..{})", val,
         entry.seq_name, entry.min_value, entry.max_value);
-  }
-
-  std::lock_guard<std::mutex> seq_lock(seq_mu_);
-
-  if (viewer_ov != nullptr) {
-    auto& st = viewer_ov->state;
-    if (const auto rt_it = st.staged_seq_runtime.find(seq_id);
-        rt_it != st.staged_seq_runtime.end()) {
-      rt_it->second = SequenceRuntimeState{val, is_called, val, is_called};
-      return Status::Ok();
-    }
   }
 
   auto val_json = catalog_detail::SerializeSequenceValueJson(val, is_called);
@@ -1551,7 +1643,7 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
     return st;
   }
 
-  seq_runtime_[seq_id] = SequenceRuntimeState{val, is_called, val, is_called};
+  slot->rt = SequenceRuntimeState{val, is_called, val, is_called};
   return Status::Ok();
 }
 

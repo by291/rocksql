@@ -937,16 +937,22 @@ class Catalog {
     uint32_t stat_id = 0;
   };
 
-  // Tracks in-memory chunk progress for one table's `_rowid` sequence.
-  // Invariant: `next_id <= persisted_hwm + 1`; whenever `next_id > persisted_hwm`
-  // a new chunk up to `persisted_hwm + kRowIdChunkSize` is flushed to `cf_meta`
-  // before issuing `next_id`.
-  struct RowIdSequence {
+  // Per-table heap-stable `_rowid` allocator slot guarded strictly by `mu`.
+  // Strict lock hierarchy: `cache_mu_ -> seq_mu_ -> slot->mu` (`AllocateRowId`
+  // releases BOTH `cache_mu_` and `seq_mu_` before locking `slot->mu` so
+  // 64-ID chunk WAL rollover never blocks metadata readers or other tables).
+  struct RowIdSequenceSlot {
+    std::mutex mu;
+    bool dropped = false;
     int64_t next_id = 1;
     int64_t persisted_hwm = 0;
+
+    RowIdSequenceSlot() = default;
+    RowIdSequenceSlot(int64_t next, int64_t hwm) noexcept
+        : next_id(next), persisted_hwm(hwm) {}
   };
 
-  // Runtime state for one `SequenceCatalogEntry`, protected by `seq_mu_`.
+  // Runtime state for one `SequenceCatalogEntry`.
   // Invariant: `min_value <= cur_val <= max_value`. When `!is_called`, the
   // next `NextVal()` returns `cur_val` directly and flips `is_called = true`;
   // when `is_called`, `NextVal()` steps by `increment` (wrapping if `cycle` or
@@ -956,6 +962,29 @@ class Catalog {
     bool is_called = false;
     int64_t persisted_hwm = 1;
     bool persisted_is_called = false;
+  };
+
+  // Per-sequence heap-stable runtime slot guarded strictly by `mu`. Holds
+  // authoritative `def` (`min_value`, `max_value`, `increment`, `cycle`) and
+  // `dropped` flag alongside `rt` so lock-free-catalog `NextVal`/`SetVal`
+  // never operates on a stale metadata copy across concurrent `AlterSequence`
+  // or `DropSequence`.
+  struct SequenceRuntimeSlot {
+    std::mutex mu;
+    bool dropped = false;
+    SequenceCatalogEntry def;
+    SequenceRuntimeState rt;
+
+    SequenceRuntimeSlot(SequenceCatalogEntry d, SequenceRuntimeState r)
+        : def(std::move(d)), rt(r) {}
+  };
+
+  // Committed reverse foreign-key index entry (`parent_table_id ->` sorted
+  // `(child_table_id, fk_id)`). Eliminates O(all tables) `ListTables()` scans
+  // on every OLTP `UPDATE`/`DELETE`.
+  struct ReverseFkEntry {
+    uint32_t child_table_id = 0;
+    ForeignKeyConstraintDef fk;
   };
 
   // Delta-based transactional DDL overlay owned by a single transaction
@@ -1148,6 +1177,13 @@ class Catalog {
       const std::function<void(rocksdb::WriteBatch*)>& add_meta_mutations,
       DeferredDropEntry* out_drop);
 
+  // Reverse foreign-key index maintenance helpers (caller holds unique
+  // `cache_mu_`). Keeps `referencing_fks_by_target_id_` deterministically
+  // sorted by `(child_table_id, fk_id)` across all committed table mutations.
+  void IndexTableForeignKeysLocked(const TableCatalogEntry& table);
+  void UnindexTableForeignKeysLocked(const TableCatalogEntry& table);
+  void RebuildReverseFkIndexLocked();
+
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;
   SessionRegistry* session_registry_ = nullptr;
@@ -1164,6 +1200,8 @@ class Catalog {
       tables_by_name_;
   std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
       tables_by_id_;
+  std::unordered_map<uint32_t, std::vector<ReverseFkEntry>>
+      referencing_fks_by_target_id_;
   std::map<SchemaObjectKey, IndexLocation, SchemaObjectLess> indexes_by_name_;
   std::map<SchemaObjectKey, ExtStatLocation, SchemaObjectLess>
       ext_stats_by_name_;
@@ -1209,17 +1247,24 @@ class Catalog {
   std::atomic<uint32_t> persisted_next_stat_id_{1};
   std::atomic<uint64_t> next_gc_drop_id_{1};
 
+  // Serializes `Catalog::UpdateTableStats` WAL writes strictly ABOVE
+  // `cache_mu_` (`stats_persist_mu_ -> cache_mu_`) so slow `ANALYZE` /
+  // `AUTO-ANALYZE` fsyncs run without holding `cache_mu_`.
+  mutable std::mutex stats_persist_mu_;
+
   // Leaf mutex serializing `(ComputeMonotonicNext*IdToPersist + batch.Put +
   // engine_->WriteBatch)` across `CreateTable`, `CreateSequence`, and
   // `ExecuteBarrierDdlCommit`.
   mutable std::mutex meta_seq_persist_mu_;
 
-  // Protects `rowid_seqs_`, `seq_runtime_`, and overlay staged runtime states
-  // under `cache_mu_` so concurrent DML transactions allocate `_rowid`s and
-  // advance user sequences safely.
+  // Protects map lookups/insertions/erasures on `rowid_seqs_`, `seq_runtime_`,
+  // and overlay staged runtime states. Strict lock hierarchy:
+  // `cache_mu_ -> seq_mu_ -> slot->mu` (`AllocateRowId`/`NextVal`/`SetVal`
+  // release `cache_mu_` and `seq_mu_` before acquiring `slot->mu`).
   mutable std::mutex seq_mu_;
-  std::unordered_map<uint32_t, RowIdSequence> rowid_seqs_;
-  std::unordered_map<uint32_t, SequenceRuntimeState> seq_runtime_;
+  std::unordered_map<uint32_t, std::shared_ptr<RowIdSequenceSlot>> rowid_seqs_;
+  std::unordered_map<uint32_t, std::shared_ptr<SequenceRuntimeSlot>>
+      seq_runtime_;
 
   // Dedicated leaf mutex protecting per-table committed modification counters
   // for `AUTO-ANALYZE`. NEVER acquired while holding `cache_mu_` or any

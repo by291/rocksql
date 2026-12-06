@@ -195,16 +195,19 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
             0);
 
   // A subsequent non-unique index on the exact same column succeeds and receives
-  // index_id 1.
+  // a monotonic `index_id` (aborted Phase-2 backfills never reuse IDs in-memory
+  // so concurrent DDL cannot collide on `index_id`).
   uniq_req.is_unique = false;
   auto ok_res = cat->CreateIndex(uniq_req, &mgr);
   ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
-  EXPECT_EQ(ok_res.value().index_id, 1u);
+  const uint32_t committed_iid = ok_res.value().index_id;
+  EXPECT_GE(committed_iid, 1u);
   EXPECT_GT(mgr.CurrentTimestamp(), ts_before);
 
   auto reader = mgr.Begin();
   {
-    auto it = reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, 1));
+    auto it =
+        reader->ScanPrefix(KeyCodec::EncodeIndexPrefix(table_id, committed_iid));
     int count = 0;
     for (; it->Valid(); it->Next()) {
       ++count;

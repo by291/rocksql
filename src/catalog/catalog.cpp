@@ -530,6 +530,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
             meta_iter->status().ToString());
   }
 
+  // Build the committed O(1) reverse foreign-key index once all table
+  // definitions have been loaded.
+  catalog->RebuildReverseFkIndexLocked();
+
   // 2. Recover `seq:next_table_id`, ensuring it stays strictly above every
   // already-persisted `table_id` even if metadata was written partially.
   uint64_t next_id = max_table_id + 1;
@@ -646,7 +650,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const int64_t resume_next =
         (hwm == std::numeric_limits<int64_t>::max()) ? hwm : (hwm + 1);
-    catalog->rowid_seqs_.emplace(tid, RowIdSequence{resume_next, hwm});
+    catalog->rowid_seqs_.emplace(
+        tid, std::make_shared<RowIdSequenceSlot>(resume_next, hwm));
   }
   if (!meta_iter->status().ok()) {
     return Status::Error(
@@ -763,6 +768,11 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
 
   catalog->next_gc_drop_id_.store(max_drop_id + 1, std::memory_order_relaxed);
+  if (!catalog->pending_drops_.empty()) {
+    // Wake background GC after crash-recovery restart so recovered deferred
+    // drops reclaim immediately (no active snapshots exist at `Load()` time).
+    engine->NotifyDataRangeDeleted();
+  }
 
   // 7. Load persisted `SEQUENCE` definitions under `"seq_def:"`, recover
   //    monotonic `seq:next_seq_id`, and load runtime values under `"seq_val:"`.
@@ -809,10 +819,13 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
               parsed_seq.value().seq_name + "'");
     }
     const int64_t start_val = parsed_seq.value().start_value;
+    const SequenceCatalogEntry seq_copy = parsed_seq.value();
     catalog->sequences_by_id_.emplace(sid, std::move(parsed_seq).value());
     catalog->seq_runtime_.emplace(
-        sid, SequenceRuntimeState{start_val, /*is_called=*/false, start_val,
-                                  /*persisted_is_called=*/false});
+        sid, std::make_shared<SequenceRuntimeSlot>(
+                 seq_copy,
+                 SequenceRuntimeState{start_val, /*is_called=*/false, start_val,
+                                      /*persisted_is_called=*/false}));
     max_seq_id = std::max<uint64_t>(max_seq_id, sid);
   }
   if (!meta_iter->status().ok()) {
@@ -886,8 +899,15 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
           "Catalog::Load encountered out-of-bounds sequence value for seq_id " +
               std::to_string(sid));
     }
-    catalog->seq_runtime_[sid] =
-        SequenceRuntimeState{last_val, is_called, last_val, is_called};
+    auto& slot_ptr = catalog->seq_runtime_[sid];
+    if (!slot_ptr) {
+      slot_ptr = std::make_shared<SequenceRuntimeSlot>(
+          def_it->second,
+          SequenceRuntimeState{last_val, is_called, last_val, is_called});
+    } else {
+      slot_ptr->rt =
+          SequenceRuntimeState{last_val, is_called, last_val, is_called};
+    }
   }
   if (!meta_iter->status().ok()) {
     return Status::Error(
@@ -1311,6 +1331,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   const SchemaObjectKey map_key{entry_ptr->schema_name, entry_ptr->table_name};
   tables_by_name_.emplace(map_key, entry_ptr);
   tables_by_id_.emplace(assigned_id, entry_ptr);
+  IndexTableForeignKeysLocked(*entry_ptr);
   for (const IndexCatalogEntry& idx : entry_ptr->indexes) {
     indexes_by_name_.emplace(SchemaObjectKey{idx.schema_name, idx.index_name},
                              IndexLocation{assigned_id, idx.index_id});
@@ -1323,8 +1344,10 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
                                  seq.seq_id);
       seq_runtime_.emplace(
           seq.seq_id,
-          SequenceRuntimeState{seq.start_value, /*is_called=*/false,
-                               seq.start_value, /*persisted_is_called=*/false});
+          std::make_shared<SequenceRuntimeSlot>(
+              seq, SequenceRuntimeState{seq.start_value, /*is_called=*/false,
+                                        seq.start_value,
+                                        /*persisted_is_called=*/false}));
     }
   }
 
@@ -1428,6 +1451,44 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
       }
     }
 
+    // Lock the table's `_rowid` slot and all owned sequence slots (sorted by
+    // `seq_id` for deterministic multi-slot lock order) across the `cf_meta`
+    // delete batch so no concurrent lock-free-catalog `AllocateRowId()` /
+    // `NextVal()` / `SetVal()` can resurrect `seq:rowid:<tid>` or
+    // `seq_val:<sid>` after `DropTable` deletes them.
+    std::shared_ptr<RowIdSequenceSlot> rowid_slot;
+    std::vector<std::shared_ptr<SequenceRuntimeSlot>> owned_seq_slots;
+    {
+      std::lock_guard<std::mutex> seq_lock(seq_mu_);
+      if (const auto rit = rowid_seqs_.find(entry->table_id);
+          rit != rowid_seqs_.end()) {
+        rowid_slot = rit->second;
+      }
+      std::vector<uint32_t> sorted_seq_ids;
+      sorted_seq_ids.reserve(owned_seqs.size());
+      for (const SequenceCatalogEntry& seq : owned_seqs) {
+        sorted_seq_ids.push_back(seq.seq_id);
+      }
+      std::sort(sorted_seq_ids.begin(), sorted_seq_ids.end());
+      owned_seq_slots.reserve(sorted_seq_ids.size());
+      for (uint32_t sid : sorted_seq_ids) {
+        if (const auto sit = seq_runtime_.find(sid);
+            sit != seq_runtime_.end() && sit->second != nullptr) {
+          owned_seq_slots.push_back(sit->second);
+        }
+      }
+    }
+
+    std::unique_lock<std::mutex> rowid_slot_lock;
+    if (rowid_slot) {
+      rowid_slot_lock = std::unique_lock<std::mutex>(rowid_slot->mu);
+    }
+    std::vector<std::unique_lock<std::mutex>> seq_slot_locks;
+    seq_slot_locks.reserve(owned_seq_slots.size());
+    for (const auto& s : owned_seq_slots) {
+      seq_slot_locks.emplace_back(s->mu);
+    }
+
     // Never write `cf_data` `DeleteRange` tombstones synchronously during
     // `DropTable`: older active snapshots may still read this table's key
     // ranges until they finish. Instead, atomically remove `cf_meta` schema
@@ -1458,6 +1519,15 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
       return st;
     }
 
+    if (rowid_slot) {
+      rowid_slot->dropped = true;
+      rowid_slot_lock.unlock();
+    }
+    for (size_t i = 0; i < owned_seq_slots.size(); ++i) {
+      owned_seq_slots[i]->dropped = true;
+    }
+    seq_slot_locks.clear();
+
     // Update in-memory catalog and deferred drop queue strictly after durable
     // persistence succeeds. Lock order: `cache_mu_` (held) -> `seq_mu_`.
     pending_drops_.emplace(committed_drop.drop_id, std::move(committed_drop));
@@ -1481,6 +1551,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
       sequences_by_name_.erase(SchemaObjectKey{seq.schema_name, seq.seq_name});
       sequences_by_id_.erase(seq.seq_id);
     }
+    UnindexTableForeignKeysLocked(*entry);
     tables_by_name_.erase(it);
     tables_by_id_.erase(entry->table_id);
     stats_by_table_id_.erase(entry->table_id);
@@ -1520,96 +1591,112 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   const std::string_view norm_schema =
       catalog_detail::NormalizeSchema(req.schema_name);
 
-  // Strict lock hierarchy: `cache_mu_` -> `[TxnManager Active Leader Role]`
-  // (acquired inside `CommitExternalBatch`) -> `meta_seq_persist_mu_`.
-  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+  // Phase 1 (microsecond unique `cache_mu_`): validate table/index names and
+  // key columns, capture immutable `old_table_ptr`, and monotonically advance
+  // `next_index_id_++` BEFORE releasing `cache_mu_` so no concurrent
+  // `CreateTable` / `CreateIndexInTxn` can ever allocate a duplicate `index_id`.
+  std::shared_ptr<const TableCatalogEntry> old_table_ptr;
+  uint32_t table_id = 0;
+  uint32_t assigned_index_id = 0;
+  IndexCatalogEntry new_index;
+  TableCatalogEntry updated_table;
+  std::string table_prefix;
+  std::string table_upper;
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
 
-  const auto tbl_it =
-      tables_by_name_.find(SchemaObjectView{norm_schema, req.table_name});
-  if (tbl_it == tables_by_name_.end()) {
-    return Status::Error(
-        SqlState::UNDEFINED_TABLE,
-        "relation \"" + std::string(norm_schema) + "." + req.table_name +
-            "\" does not exist");
-  }
-  const std::shared_ptr<const TableCatalogEntry> old_table_ptr = tbl_it->second;
-  const TableCatalogEntry& old_table = *old_table_ptr;
-  const uint32_t table_id = old_table.table_id;
+    const auto tbl_it =
+        tables_by_name_.find(SchemaObjectView{norm_schema, req.table_name});
+    if (tbl_it == tables_by_name_.end()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "relation \"" + std::string(norm_schema) + "." + req.table_name +
+              "\" does not exist");
+    }
+    old_table_ptr = tbl_it->second;
+    const TableCatalogEntry& old_table = *old_table_ptr;
+    table_id = old_table.table_id;
 
-  // Index names are unique within a schema. When `if_not_exists` is set and an
-  // index with that name already exists in the schema, return the existing
-  // `IndexCatalogEntry` cleanly without modifying storage or sequences.
-  if (const auto idx_it = indexes_by_name_.find(
-          SchemaObjectView{norm_schema, req.index_name});
-      idx_it != indexes_by_name_.end()) {
-    if (req.if_not_exists) {
-      const auto owner_it = tables_by_id_.find(idx_it->second.table_id);
-      if (owner_it != tables_by_id_.end()) {
-        for (const IndexCatalogEntry& existing : owner_it->second->indexes) {
-          if (existing.index_id == idx_it->second.index_id) {
-            return existing;
+    // Index names are unique within a schema. When `if_not_exists` is set and
+    // an index with that name already exists in the schema, return the existing
+    // `IndexCatalogEntry` cleanly without modifying storage or sequences.
+    if (const auto idx_it = indexes_by_name_.find(
+            SchemaObjectView{norm_schema, req.index_name});
+        idx_it != indexes_by_name_.end()) {
+      if (req.if_not_exists) {
+        const auto owner_it = tables_by_id_.find(idx_it->second.table_id);
+        if (owner_it != tables_by_id_.end()) {
+          for (const IndexCatalogEntry& existing : owner_it->second->indexes) {
+            if (existing.index_id == idx_it->second.index_id) {
+              return existing;
+            }
           }
         }
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog::CreateIndex inconsistent indexes_by_name_ entry");
       }
+
       return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog::CreateIndex inconsistent indexes_by_name_ entry");
+          SqlState::DUPLICATE_OBJECT,
+          "relation \"" + req.index_name + "\" already exists");
     }
 
-    return Status::Error(
-        SqlState::DUPLICATE_OBJECT,
-        "relation \"" + req.index_name + "\" already exists");
+    // Enforce PostgreSQL's unified schema relation namespace across tables,
+    // implicit `<tbl>_pkey` primary keys, sequences, and secondary indexes.
+    if (RelationNameExistsLocked(norm_schema, req.index_name, nullptr)) {
+      return Status::Error(
+          SqlState::DUPLICATE_TABLE,
+          "relation \"" + req.index_name + "\" already exists");
+    }
+
+    if (Status st = catalog_detail::ValidateIndexKeyColumns(
+            old_table, req.index_name, req.key_columns);
+        !st.ok()) {
+      return st;
+    }
+
+    if (next_index_id_ == std::numeric_limits<uint32_t>::max()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog::CreateIndex exhausted uint32_t index IDs");
+    }
+
+    assigned_index_id = next_index_id_;
+    new_index = IndexCatalogEntry{
+        assigned_index_id,
+        old_table.table_id,
+        old_table.schema_name,
+        req.index_name,
+        req.is_unique,
+        req.key_columns,
+        /*created_commit_ts=*/0,
+    };
+
+    updated_table = old_table;
+    updated_table.indexes.push_back(new_index);
+    if (auto pre_check = catalog_detail::SerializeTableJson(updated_table);
+        !pre_check.ok()) {
+      return pre_check.status();
+    }
+
+    table_prefix = KeyCodec::EncodeTablePrefix(old_table.table_id);
+    auto table_upper_res = catalog_detail::ComputePrefixUpper(
+        table_prefix, "Catalog::CreateIndex table");
+    if (!table_upper_res.ok()) {
+      return table_upper_res.status();
+    }
+    table_upper = std::move(table_upper_res).value();
+
+    // Advance `next_index_id_` monotonically BEFORE releasing `cache_mu_` so
+    // aborted runs never reuse IDs and concurrent DDL can never collide.
+    next_index_id_ = assigned_index_id + 1;
   }
 
-  // Enforce PostgreSQL's unified schema relation namespace across tables,
-  // implicit `<tbl>_pkey` primary keys, sequences, and secondary indexes.
-  if (RelationNameExistsLocked(norm_schema, req.index_name, nullptr)) {
-    return Status::Error(
-        SqlState::DUPLICATE_TABLE,
-        "relation \"" + req.index_name + "\" already exists");
-  }
-
-  if (Status st = catalog_detail::ValidateIndexKeyColumns(
-          old_table, req.index_name, req.key_columns);
-      !st.ok()) {
-    return st;
-  }
-
-  if (next_index_id_ == std::numeric_limits<uint32_t>::max()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog::CreateIndex exhausted uint32_t index IDs");
-  }
-
-  const uint32_t assigned_index_id = next_index_id_;
-  IndexCatalogEntry new_index{
-      assigned_index_id,
-      old_table.table_id,
-      old_table.schema_name,
-      req.index_name,
-      req.is_unique,
-      req.key_columns,
-      /*created_commit_ts=*/0,
-  };
-
-  TableCatalogEntry updated_table = old_table;
-  updated_table.indexes.push_back(new_index);
-  if (auto pre_check = catalog_detail::SerializeTableJson(updated_table);
-      !pre_check.ok()) {
-    return pre_check.status();
-  }
-
-  // Scan all live committed rows of `old_table` at `CurrentTimestamp()` using
-  // a read-only `TxnIterator` backed by an empty write set (avoiding active
-  // transaction registry churn while honoring all MVCC tombstones/versions).
-  const std::string table_prefix =
-      KeyCodec::EncodeTablePrefix(old_table.table_id);
-  auto table_upper_res = catalog_detail::ComputePrefixUpper(
-      table_prefix, "Catalog::CreateIndex table");
-  if (!table_upper_res.ok()) {
-    return table_upper_res.status();
-  }
-  const std::string& table_upper = table_upper_res.value();
-
+  // Phase 2 (ZERO `cache_mu_` held): scan all live committed rows of
+  // `old_table_ptr` at `CurrentTimestamp()` using `kOlapScanReadOptions`
+  // (`fill_cache = false`, `auto_readahead = true`) so OLTP metadata lookups,
+  // DML on all other tables, and OLTP Block Cache residency stay 100%
+  // unblocked across the full-table backfill scan.
   struct BackfillEntry {
     std::string logical_key;
     std::string encoded_value;
@@ -1627,7 +1714,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
       kOlapScanReadOptions);
 
   if (Status backfill_st = catalog_detail::CollectIndexBackfillEntries(
-          old_table, assigned_index_id, req, &iter,
+          *old_table_ptr, assigned_index_id, req, &iter,
           [&](std::string idx_key, std::string idx_val) -> Status {
             backfill_entries.push_back(
                 BackfillEntry{std::move(idx_key), std::move(idx_val)});
@@ -1637,14 +1724,56 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
     return backfill_st;
   }
 
-  // Atomically stamp `created_commit_ts = commit_ts` before serializing the
-  // updated `"table:<table_id>"` JSON, commit all backfilled MVCC index
-  // entries in `cf_data`, monotonic `"seq:next_index_id"` in `cf_meta`, and
-  // `"meta:last_commit_ts"` under `TxnManager`'s solo barrier. Stamping
-  // `created_commit_ts` ensures pre-existing older snapshots skip this index
-  // and fall back to `SeqScan` rather than reading post-snapshot backfill keys.
+  // Phase 3 (re-acquire unique `cache_mu_` BEFORE `CommitExternalBatch`):
+  // Re-verify that `old_table_ptr` was not altered/dropped and `req.index_name`
+  // is still free (preventing TOCTOU resurrection on embedded callers bypassing
+  // MDL), then execute `CommitExternalBatch` + map publication atomically under
+  // `cache_mu_` (strictly preserving `cache_mu_ -> [TxnManager Active Leader
+  // Role] -> meta_seq_persist_mu_` with zero AB-BA deadlock).
+  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+
+  const auto cur_tbl_it = tables_by_id_.find(table_id);
+  if (cur_tbl_it == tables_by_id_.end()) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "relation \"" + std::string(norm_schema) + "." + req.table_name +
+            "\" does not exist");
+  }
+  if (cur_tbl_it->second != old_table_ptr) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "table \"" + req.table_name +
+            "\" was modified concurrently during CREATE INDEX");
+  }
+
+  if (const auto idx_it = indexes_by_name_.find(
+          SchemaObjectView{norm_schema, req.index_name});
+      idx_it != indexes_by_name_.end()) {
+    if (req.if_not_exists) {
+      const auto owner_it = tables_by_id_.find(idx_it->second.table_id);
+      if (owner_it != tables_by_id_.end()) {
+        for (const IndexCatalogEntry& existing : owner_it->second->indexes) {
+          if (existing.index_id == idx_it->second.index_id) {
+            return existing;
+          }
+        }
+      }
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::CreateIndex inconsistent indexes_by_name_ entry");
+    }
+    return Status::Error(
+        SqlState::DUPLICATE_OBJECT,
+        "relation \"" + req.index_name + "\" already exists");
+  }
+  if (RelationNameExistsLocked(norm_schema, req.index_name, nullptr)) {
+    return Status::Error(
+        SqlState::DUPLICATE_TABLE,
+        "relation \"" + req.index_name + "\" already exists");
+  }
+
   const std::string table_meta_key =
-      catalog_detail::TableMetaKey(old_table.table_id);
+      catalog_detail::TableMetaKey(old_table_ptr->table_id);
   uint64_t committed_ts = 0;
 
   Status commit_st = txn_mgr->CommitExternalBatch(
@@ -1683,7 +1812,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   // ONLY after atomic RocksDB commit succeeds.
   new_index.created_commit_ts = committed_ts;
   updated_table.indexes.back().created_commit_ts = committed_ts;
-  next_index_id_ = assigned_index_id + 1;
+  next_index_id_ = std::max(next_index_id_, assigned_index_id + 1);
 
   auto updated_ptr =
       std::make_shared<const TableCatalogEntry>(std::move(updated_table));
@@ -1924,17 +2053,26 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
         "Catalog::UpdateTableStats called with null RocksEngine");
   }
 
-  uint32_t tid = 0;
-  {
-    // Hold `cache_mu_` uniquely across verification, RocksDB persistence, and
-    // cache publication so concurrent `ANALYZE` runs serialize cleanly and
-    // `DropTable` cannot interleave after the existence check.
-    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
-    const TxnCatalogOverlay* viewer_ov =
-        FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+  // Strict lock hierarchy: `stats_persist_mu_` -> `cache_mu_`. Serializing
+  // stats WAL persistence under `stats_persist_mu_` allows the slow RocksDB
+  // `WriteBatch(sync_wal_)` fsync to execute completely OUTSIDE `cache_mu_`,
+  // preventing `ANALYZE` / `AUTO-ANALYZE` from stalling OLTP metadata readers.
+  std::lock_guard<std::mutex> persist_lock(stats_persist_mu_);
 
-    const std::shared_ptr<const TableCatalogEntry> tbl =
-        ResolveTableByIdLocked(stats.table_id, viewer_ov);
+  const uint64_t viewer_txn_id = ScopedCatalogTxnView::CurrentTxnId();
+  std::shared_ptr<const TableCatalogEntry> tbl;
+  std::shared_ptr<const TableCatalogEntry> initial_committed_ptr;
+  uint64_t initial_stats_ver = 0;
+  bool is_overlay_upserted = false;
+  uint32_t tid = 0;
+
+  // Phase 1 (microsecond shared `cache_mu_`): snapshot table metadata and
+  // `stats_versions_[tid]` so Phase 3 detects any concurrent `DROP TABLE`,
+  // `TRUNCATE`, or `ALTER TABLE`.
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    const TxnCatalogOverlay* viewer_ov = FindOverlayLocked(viewer_txn_id);
+    tbl = ResolveTableByIdLocked(stats.table_id, viewer_ov);
     if (!tbl) {
       return Status::Error(
           SqlState::UNDEFINED_TABLE,
@@ -1942,18 +2080,33 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
               " does not exist");
     }
 
-    TableStats normalized;
-    if (Status st = catalog_detail::ValidateAndNormalizeTableStats(
-            stats, *tbl, &normalized);
-        !st.ok()) {
-      return st;
+    tid = tbl->table_id;
+    is_overlay_upserted =
+        (viewer_ov != nullptr && viewer_ov->state.upserted_tables.contains(tid));
+    if (const auto cit = tables_by_id_.find(tid); cit != tables_by_id_.end()) {
+      initial_committed_ptr = cit->second;
     }
-
-    auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
-    if (!serialized.ok()) {
-      return serialized.status();
+    if (const auto vit = stats_versions_.find(tid);
+        vit != stats_versions_.end()) {
+      initial_stats_ver = vit->second;
     }
+  }
 
+  // Phase 2 (ZERO `cache_mu_` held): validate, serialize, and persist stats to
+  // `cf_meta` without blocking any concurrent metadata reader or writer.
+  TableStats normalized;
+  if (Status st = catalog_detail::ValidateAndNormalizeTableStats(stats, *tbl,
+                                                                 &normalized);
+      !st.ok()) {
+    return st;
+  }
+
+  auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
+  if (!serialized.ok()) {
+    return serialized.status();
+  }
+
+  {
     rocksdb::WriteBatch batch;
     batch.Put(engine_->cf_meta(),
               catalog_detail::StatsMetaKey(normalized.table_id),
@@ -1961,10 +2114,72 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
     }
+  }
 
-    tid = normalized.table_id;
-    stats_by_table_id_[tid] = std::move(normalized);
-    stats_versions_[tid] = next_stats_version_++;
+  // Phase 3 (microsecond unique `cache_mu_`): publish in-memory stats ONLY if
+  // neither the table definition nor `stats_versions_[tid]` changed while the
+  // WAL write was in flight; otherwise repair/delete the stale `cf_meta` key
+  // outside `cache_mu_` so `DROP`/`TRUNCATE`/`ALTER` clears never resurrect.
+  bool published = false;
+  bool table_dropped = false;
+  bool repair_delete_key = false;
+  std::optional<TableStats> repair_repersist;
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (!is_overlay_upserted) {
+      const auto cur_tbl_it = tables_by_id_.find(tid);
+      const uint64_t cur_ver =
+          stats_versions_.contains(tid) ? stats_versions_.at(tid) : 0;
+      if (cur_tbl_it == tables_by_id_.end()) {
+        table_dropped = true;
+        repair_delete_key = true;
+      } else if (cur_tbl_it->second != initial_committed_ptr ||
+                 cur_ver != initial_stats_ver) {
+        if (const auto cur_st_it = stats_by_table_id_.find(tid);
+            cur_st_it != stats_by_table_id_.end()) {
+          repair_repersist = cur_st_it->second;
+        } else {
+          repair_delete_key = true;
+        }
+      } else {
+        stats_by_table_id_[tid] = std::move(normalized);
+        stats_versions_[tid] = next_stats_version_++;
+        published = true;
+      }
+    } else {
+      const TxnCatalogOverlay* viewer_ov = FindOverlayLocked(viewer_txn_id);
+      if (ResolveTableByIdLocked(tid, viewer_ov) == nullptr) {
+        table_dropped = true;
+        repair_delete_key = true;
+      } else {
+        stats_by_table_id_[tid] = std::move(normalized);
+        stats_versions_[tid] = next_stats_version_++;
+        published = true;
+      }
+    }
+  }
+
+  if (!published) {
+    if (repair_delete_key) {
+      rocksdb::WriteBatch cleanup;
+      cleanup.Delete(engine_->cf_meta(), catalog_detail::StatsMetaKey(tid));
+      (void)engine_->WriteBatch(&cleanup, /*sync_wal=*/false);
+    } else if (repair_repersist.has_value()) {
+      if (auto re_json =
+              catalog_detail::SerializeTableStatsJson(*repair_repersist);
+          re_json.ok()) {
+        rocksdb::WriteBatch repair;
+        repair.Put(engine_->cf_meta(), catalog_detail::StatsMetaKey(tid),
+                   re_json.value());
+        (void)engine_->WriteBatch(&repair, /*sync_wal=*/false);
+      }
+    }
+    if (table_dropped) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(tid) + " does not exist");
+    }
+    return Status::Ok();
   }
 
   // Advance `analyzed_at_modifications` strictly AFTER releasing `cache_mu_` so
@@ -2286,62 +2501,79 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
                          "Catalog::AllocateRowId called with null RocksEngine");
   }
 
-  // Lock order: `cache_mu_` (shared) -> `seq_mu_`.
-  // Shared `cache_mu_` lets concurrent DML threads look up tables and allocate
-  // `_rowid`s simultaneously without blocking each other on `cache_mu_`, while
-  // preventing `DropTable` from erasing `rowid_seqs_` concurrently.
-  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
-  if (TxnCatalogOverlay* viewer_ov =
-          FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
-      viewer_ov != nullptr) {
-    const auto& st = viewer_ov->state;
-    if (st.deleted_table_ids.contains(table_id)) {
+  // Phase 1 (microsecond shared `cache_mu_` -> `seq_mu_`): handle uncommitted
+  // overlay tables strictly in-memory, or fetch/create the per-table
+  // `RowIdSequenceSlot` and immediately release BOTH `seq_mu_` and `cache_mu_`!
+  std::shared_ptr<RowIdSequenceSlot> slot;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (TxnCatalogOverlay* viewer_ov =
+            FindMutableOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+        viewer_ov != nullptr) {
+      const auto& st = viewer_ov->state;
+      if (st.deleted_table_ids.contains(table_id)) {
+        return Status::Error(
+            SqlState::UNDEFINED_TABLE,
+            "table with id " + std::to_string(table_id) + " does not exist");
+      }
+      if (st.created_table_ids.contains(table_id)) {
+        // Uncommitted tables created in the current transaction allocate
+        // `_rowid` strictly in memory without writing `seq:rowid:<tid>` to
+        // `cf_meta` until `COMMIT`.
+        std::lock_guard<std::mutex> seq_lock(seq_mu_);
+        auto [seq_it, inserted] =
+            viewer_ov->staged_rowid_next.emplace(table_id, 1);
+        (void)inserted;
+        if (seq_it->second == std::numeric_limits<int64_t>::max()) {
+          return Status::Error(
+              SqlState::NUMERIC_OUT_OF_RANGE,
+              "rowid sequence exhausted for table " + std::to_string(table_id));
+        }
+        const int64_t allocated = seq_it->second;
+        ++(seq_it->second);
+        return allocated;
+      }
+    }
+
+    if (tables_by_id_.find(table_id) == tables_by_id_.end()) {
       return Status::Error(
           SqlState::UNDEFINED_TABLE,
           "table with id " + std::to_string(table_id) + " does not exist");
     }
-    if (st.created_table_ids.contains(table_id)) {
-      // Uncommitted tables created in the current transaction allocate `_rowid`
-      // strictly in memory without writing `seq:rowid:<tid>` to `cf_meta`
-      // until `COMMIT`.
-      std::lock_guard<std::mutex> seq_lock(seq_mu_);
-      auto [seq_it, inserted] = viewer_ov->staged_rowid_next.emplace(table_id, 1);
-      (void)inserted;
-      if (seq_it->second == std::numeric_limits<int64_t>::max()) {
-        return Status::Error(
-            SqlState::NUMERIC_OUT_OF_RANGE,
-            "rowid sequence exhausted for table " + std::to_string(table_id));
-      }
-      const int64_t allocated = seq_it->second;
-      ++(seq_it->second);
-      return allocated;
+
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    auto& slot_ptr = rowid_seqs_[table_id];
+    if (!slot_ptr) {
+      slot_ptr = std::make_shared<RowIdSequenceSlot>();
     }
+    slot = slot_ptr;
   }
 
-  if (tables_by_id_.find(table_id) == tables_by_id_.end()) {
+  // Phase 2 (strictly per-table `slot->mu`, ZERO `cache_mu_` or `seq_mu_`
+  // held): advance `slot->next_id` and persist 64-ID chunk rollover WAL fsync
+  // without stalling metadata readers or inserts into any other table.
+  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "table with id " + std::to_string(table_id) + " does not exist");
   }
 
-  std::lock_guard<std::mutex> seq_lock(seq_mu_);
-  RowIdSequence& seq = rowid_seqs_[table_id];
-
   // When the in-memory chunk is exhausted (`next_id > persisted_hwm`), persist
   // the next 64-ID high-water mark to `cf_meta` BEFORE handing out `next_id`.
   // This guarantees crash/restart safety: any ID ever returned to a caller is
   // strictly <= `persisted_hwm`, and recovery starts at `persisted_hwm + 1`.
-  if (seq.next_id > seq.persisted_hwm) {
+  if (slot->next_id > slot->persisted_hwm) {
     constexpr int64_t kMaxRowId = std::numeric_limits<int64_t>::max();
-    if (seq.persisted_hwm >= kMaxRowId) {
+    if (slot->persisted_hwm >= kMaxRowId) {
       return Status::Error(
           SqlState::NUMERIC_OUT_OF_RANGE,
           "rowid sequence exhausted for table " + std::to_string(table_id));
     }
 
     const int64_t step = std::min<int64_t>(kRowIdChunkSize,
-                                           kMaxRowId - seq.persisted_hwm);
-    const int64_t new_hwm = seq.persisted_hwm + step;
+                                           kMaxRowId - slot->persisted_hwm);
+    const int64_t new_hwm = slot->persisted_hwm + step;
 
     rocksdb::WriteBatch batch;
     batch.Put(engine_->cf_meta(), catalog_detail::RowIdSeqMetaKey(table_id),
@@ -2350,12 +2582,51 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
       return st;
     }
 
-    seq.persisted_hwm = new_hwm;
+    slot->persisted_hwm = new_hwm;
   }
 
-  const int64_t allocated = seq.next_id;
-  ++seq.next_id;
+  const int64_t allocated = slot->next_id;
+  ++slot->next_id;
   return allocated;
+}
+
+void Catalog::IndexTableForeignKeysLocked(const TableCatalogEntry& table) {
+  for (const ForeignKeyConstraintDef& fk : table.foreign_keys) {
+    auto& bucket = referencing_fks_by_target_id_[fk.ref_table_id];
+    bucket.push_back(ReverseFkEntry{table.table_id, fk});
+    std::sort(bucket.begin(), bucket.end(),
+              [](const ReverseFkEntry& a, const ReverseFkEntry& b) {
+                if (a.child_table_id != b.child_table_id) {
+                  return a.child_table_id < b.child_table_id;
+                }
+                return a.fk.fk_id < b.fk.fk_id;
+              });
+  }
+}
+
+void Catalog::UnindexTableForeignKeysLocked(const TableCatalogEntry& table) {
+  for (const ForeignKeyConstraintDef& fk : table.foreign_keys) {
+    const auto it = referencing_fks_by_target_id_.find(fk.ref_table_id);
+    if (it == referencing_fks_by_target_id_.end()) {
+      continue;
+    }
+    std::erase_if(it->second, [&](const ReverseFkEntry& entry) {
+      return entry.child_table_id == table.table_id;
+    });
+    if (it->second.empty()) {
+      referencing_fks_by_target_id_.erase(it);
+    }
+  }
+}
+
+void Catalog::RebuildReverseFkIndexLocked() {
+  referencing_fks_by_target_id_.clear();
+  for (const auto& [tid, tbl] : tables_by_id_) {
+    (void)tid;
+    if (tbl != nullptr && !tbl->foreign_keys.empty()) {
+      IndexTableForeignKeysLocked(*tbl);
+    }
+  }
 }
 
 std::vector<
@@ -2364,10 +2635,51 @@ Catalog::ListReferencingForeignKeys(uint32_t parent_table_id) const {
   std::vector<
       std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
       result;
-  // `ListTables()` is already viewer-aware (`ScopedCatalogTxnView`) and
-  // sorted deterministically by `table_id`.
-  for (const auto& tbl : ListTables()) {
-    if (tbl == nullptr || tbl->foreign_keys.empty()) {
+
+  std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+  const TxnCatalogOverlay* viewer_ov =
+      FindOverlayLocked(ScopedCatalogTxnView::CurrentTxnId());
+
+  // OLTP O(1) fast path (`viewer_ov == nullptr` — 99.9% of UPDATE/DELETE):
+  // single hash probe into `referencing_fks_by_target_id_`, returning empty
+  // immediately with zero allocations when no child table references
+  // `parent_table_id`!
+  if (viewer_ov == nullptr) {
+    const auto it = referencing_fks_by_target_id_.find(parent_table_id);
+    if (it == referencing_fks_by_target_id_.end()) {
+      return result;
+    }
+    result.reserve(it->second.size());
+    for (const ReverseFkEntry& entry : it->second) {
+      if (const auto tbl_it = tables_by_id_.find(entry.child_table_id);
+          tbl_it != tables_by_id_.end() && tbl_it->second != nullptr) {
+        result.emplace_back(tbl_it->second, entry.fk);
+      }
+    }
+    return result;
+  }
+
+  // Transactional-DDL overlay path: merge committed reverse-FK entries
+  // (excluding overlay-deleted or overlay-upserted child tables) with only
+  // `viewer_ov->state.upserted_tables`.
+  const auto& st = viewer_ov->state;
+  if (const auto it = referencing_fks_by_target_id_.find(parent_table_id);
+      it != referencing_fks_by_target_id_.end()) {
+    for (const ReverseFkEntry& entry : it->second) {
+      if (st.deleted_table_ids.contains(entry.child_table_id) ||
+          st.upserted_tables.contains(entry.child_table_id)) {
+        continue;
+      }
+      if (const auto tbl_it = tables_by_id_.find(entry.child_table_id);
+          tbl_it != tables_by_id_.end() && tbl_it->second != nullptr) {
+        result.emplace_back(tbl_it->second, entry.fk);
+      }
+    }
+  }
+
+  for (const auto& [tid, tbl] : st.upserted_tables) {
+    if (st.deleted_table_ids.contains(tid) || tbl == nullptr ||
+        tbl->foreign_keys.empty()) {
       continue;
     }
     for (const ForeignKeyConstraintDef& fk : tbl->foreign_keys) {
@@ -2376,6 +2688,7 @@ Catalog::ListReferencingForeignKeys(uint32_t parent_table_id) const {
       }
     }
   }
+
   std::sort(result.begin(), result.end(),
             [](const auto& a, const auto& b) {
               if (a.first->table_id != b.first->table_id) {
