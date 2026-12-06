@@ -9,6 +9,7 @@ include(CTest)
 
 find_package(RocksDB CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
+find_package(simdjson CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
 find_package(re2 CONFIG REQUIRED)
@@ -191,6 +192,7 @@ target_link_libraries(rocksql_core
     unofficial::libpg-query::libpg-query
     nlohmann_json::nlohmann_json
     lz4::lz4
+    simdjson::simdjson
     re2::re2
     CLI11::CLI11
     asio::asio

@@ -3,8 +3,15 @@
   "version-string": "0.1.0",
   "description": "Single-node PostgreSQL-compatible SQL database built on RocksDB in C++20",
   "dependencies": [
-    "rocksdb",
+    {
+      "name": "rocksdb",
+      "features": [
+        "lz4",
+        "zstd"
+      ]
+    },
     "lz4",
+    "simdjson",
     "xxhash",
     "unordered-dense",
     "re2",

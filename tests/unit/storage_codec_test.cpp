@@ -389,3 +389,69 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   }
   std::filesystem::remove_all(tmp);
 }
+
+TEST(StorageCodecTest, RocksEngineConfiguresTieredLz4AndZstdCompression) {
+  const auto tmp =
+      std::filesystem::temp_directory_path() / "rocksql_tiered_compression_test";
+  std::filesystem::remove_all(tmp);
+
+  auto eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto eng = std::move(eng_res).value();
+
+  // Verify `cf_data` tiered compression policy: L0/L1 LZ4, L2+/bottommost Zstd.
+  const rocksdb::Options data_opts = eng->db()->GetOptions(eng->cf_data());
+  EXPECT_EQ(data_opts.compression, rocksdb::kLZ4Compression);
+  EXPECT_EQ(data_opts.bottommost_compression, rocksdb::kZSTD);
+  ASSERT_GE(data_opts.compression_per_level.size(), 7u);
+  EXPECT_EQ(data_opts.compression_per_level[0], rocksdb::kLZ4Compression);
+  EXPECT_EQ(data_opts.compression_per_level[1], rocksdb::kLZ4Compression);
+  for (size_t lvl = 2; lvl < data_opts.compression_per_level.size(); ++lvl) {
+    EXPECT_EQ(data_opts.compression_per_level[lvl], rocksdb::kZSTD)
+        << "level " << lvl;
+  }
+
+  // Verify `cf_meta` uses low-overhead LZ4 compression.
+  const rocksdb::Options meta_opts = eng->db()->GetOptions(eng->cf_meta());
+  EXPECT_EQ(meta_opts.compression, rocksdb::kLZ4Compression);
+
+  // Write highly compressible rows, flush to L0 (LZ4), compact to bottommost
+  // (Zstd), reopen, and verify byte-for-byte read integrity.
+  const std::string payload_text(4096, 'Z');
+  std::vector<std::pair<std::string, std::string>> expected_entries;
+  {
+    rocksdb::WriteBatch batch;
+    for (int32_t i = 0; i < 64; ++i) {
+      std::string lk =
+          KeyCodec::EncodeTableLogicalKey(7, std::vector<Value>{Value::MakeInt4(i)});
+      std::string mvcc_k = KeyCodec::EncodeMvccKey(lk, /*commit_ts=*/1);
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(payload_text)});
+      batch.Put(eng->cf_data(), mvcc_k, val);
+      expected_entries.emplace_back(std::move(mvcc_k), std::move(val));
+    }
+    ASSERT_TRUE(eng->WriteBatch(&batch, /*sync_wal=*/false).ok());
+    ASSERT_TRUE(eng->CompactData().ok());
+  }
+
+  // Close and reopen to ensure compressed SSTs read cleanly from disk.
+  eng.reset();
+  eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  eng = std::move(eng_res).value();
+
+  {
+    auto it = eng->NewDataIterator();
+    size_t count = 0;
+    for (it->Seek(KeyCodec::EncodeTablePrefix(7)); it->Valid(); it->Next()) {
+      ASSERT_LT(count, expected_entries.size());
+      EXPECT_EQ(it->key().ToString(), expected_entries[count].first);
+      EXPECT_EQ(it->value().ToString(), expected_entries[count].second);
+      ++count;
+    }
+    EXPECT_EQ(count, expected_entries.size());
+  }
+
+  eng.reset();
+  std::filesystem::remove_all(tmp);
+}

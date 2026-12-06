@@ -156,8 +156,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   db_options.max_subcompactions = 1;
 
   // Attach the shared LRU block cache to `default` and `cf_meta` while keeping
-  // them free of MVCC compaction filtering and prefix extraction.
+  // them free of MVCC compaction filtering and prefix extraction. Use fast
+  // `kLZ4Compression` so small catalog/metadata SSTs stay CPU-light.
   rocksdb::ColumnFamilyOptions cf_default_options;
+  cf_default_options.compression = rocksdb::kLZ4Compression;
+
   rocksdb::BlockBasedTableOptions cf_default_table_opts;
   cf_default_table_opts.block_cache = block_cache;
   cf_default_options.table_factory.reset(
@@ -166,10 +169,25 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // Only `cf_data` carries MVCC-encoded keys (`[logical_key][~commit_ts BE]`)
   // and receives both `MvccCompactionFilterFactory` and the logical-key Prefix
   // Bloom Filter (`whole_key_filtering = false`, since MVCC point lookups seek
-  // `(logical_key || ~read_ts)` rather than exact `commit_ts` bytes). Cache
-  // index/filter blocks inside `block_cache` and pin L0 index/filter blocks so
-  // OLTP point lookups stay hot even alongside cold analytical scans.
+  // `(logical_key || ~read_ts)` rather than exact `commit_ts` bytes).
+  //
+  // HTAP Tiered Compression Policy (`rocksdb[lz4,zstd]`):
+  //   - L0 / L1 (`kLZ4Compression`): minimizes flush & shallow compaction CPU
+  //     overhead so high-throughput OLTP writes and hot point reads stay fast.
+  //   - L2+ & Bottommost (`kZSTD`): maximizes disk & block-cache density for
+  //     cold/historical data and wide analytical scans where I/O dominates.
   rocksdb::ColumnFamilyOptions cf_data_options;
+  cf_data_options.compression = rocksdb::kLZ4Compression;
+  cf_data_options.compression_per_level = {
+      rocksdb::kLZ4Compression,  // L0: memtable flush
+      rocksdb::kLZ4Compression,  // L1: hot OLTP compaction tier
+      rocksdb::kZSTD,            // L2: warm/cold HTAP tier
+      rocksdb::kZSTD,            // L3
+      rocksdb::kZSTD,            // L4
+      rocksdb::kZSTD,            // L5
+      rocksdb::kZSTD,            // L6
+  };
+  cf_data_options.bottommost_compression = rocksdb::kZSTD;
   cf_data_options.compaction_filter_factory =
       CreateMvccCompactionFilterFactory(gc_state);
   cf_data_options.prefix_extractor =
