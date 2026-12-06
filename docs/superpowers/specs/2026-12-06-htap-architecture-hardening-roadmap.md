@@ -39,14 +39,14 @@ Every Phase 6 sub-phase is governed by five non-negotiable HTAP invariants:
 ## 2. Master Capability Checklist
 
 ### 1. HTAP Isolation Bleed-Stop: Storage Cache, GC, CPU & Catalog Locks (Phase 6.1)
-- [ ] Explicit RocksDB `BlockCache` + `WriteBufferManager` + background compaction/flush thread configuration in `DbConfig` & `RocksEngine`
-- [ ] `ScanReadOptions{fill_cache, readahead_size}` plumbed through `Transaction::ScanRange*` / `TxnIterator` (`fill_cache = false` + `auto_readahead_size` on OLAP `SeqScan`, `ANALYZE`, `AUTO-ANALYZE`, and DDL backfills)
-- [ ] Smart `GcLoop` compaction trigger (skip full-DB `CompactData()` when `safe_gc_ts` has not advanced and no deferred drops are reclaimable; track tombstone/version debt before triggering bottommost compaction)
-- [ ] Switch `TxnManager::ValidateTxnMvccWrites` (`ExecuteDmlGroupBatch` & `ExecuteBarrierDdlCommit`) from `NewDataIterator()` to `NewPointDataIterator()` so OLTP write-conflict checks use `MvccLogicalKeyPrefixTransform` Bloom
-- [ ] Wrap all 4 missing blocking waits (`ParallelExecutor::RunParallel`, `Pipeline` gather/idle wait, `PipelineExecutor::RunStages` DAG wait, `TxnManager::AcquireLeadershipOrWait`) in `ScopedBlockingWait`
-- [ ] HTAP-aware `WorkerPool` admission & priority lanes: auto-commit OLTP and short transactions never starve behind CPU-bound OLAP; `IN_TXN` long OLAP queries cannot monopolize OLTP priority; coordinate total runnable threads across `WorkerPool` + `ParallelExecutor`
-- [ ] Decouple `Catalog::CreateIndex` full-table scan/backfill and `Catalog::UpdateTableStats` WAL fsync from global exclusive `Catalog::cache_mu_`
-- [ ] Add O(1) reverse foreign-key index cache (`referencing_fks_by_target_id_`) in `Catalog` (eliminating full-catalog `ListTables()` copy+sort on every `UPDATE`/`DELETE`) and decouple `AllocateRowId`/`NextVal` WAL persistence from global `cache_mu_`
+- [x] Explicit RocksDB `BlockCache` + `WriteBufferManager` + background compaction/flush thread configuration in `DbConfig` & `RocksEngine`
+- [x] `ScanReadOptions{fill_cache, readahead_size}` plumbed through `Transaction::ScanRange*` / `TxnIterator` (`fill_cache = false` + `auto_readahead_size` on OLAP `SeqScan`, `ANALYZE`, `AUTO-ANALYZE`, and DDL backfills)
+- [x] Smart `GcLoop` compaction trigger (skip full-DB `CompactData()` when `safe_gc_ts` has not advanced and no deferred drops are reclaimable; cooperative shutdown cancellation while keeping `exclusive_manual_compaction = true` for deterministic tombstone purging)
+- [x] Switch `TxnManager::ValidateTxnMvccWrites` (`ExecuteDmlGroupBatch` & `ExecuteBarrierDdlCommit`) from `NewDataIterator()` to `NewPointDataIterator()` so OLTP write-conflict checks use `MvccLogicalKeyPrefixTransform` Bloom
+- [x] Wrap all 4 missing blocking waits (`ParallelExecutor::RunParallel`, `Pipeline` gather/idle wait, `PipelineExecutor::RunStages` DAG wait, `TxnManager::AcquireLeadershipOrWait` & `delay_us`) in `ScopedBlockingWait`
+- [x] HTAP-aware `OlapAdmissionGate` concurrency & bounded waiter isolation (with nested pipeline re-entrancy safety, `PortalSuspended` burst release, `LIMIT` row-cap classification, and coordinated `ParallelExecutor` DOP cap)
+- [x] Decouple `Catalog::CreateIndex` full-table scan/backfill and `Catalog::UpdateTableStats` WAL fsync from global exclusive `Catalog::cache_mu_`
+- [x] Add O(1) reverse foreign-key index cache (`referencing_fks_by_target_id_`) in `Catalog` (eliminating full-catalog `ListTables()` copy+sort on every `UPDATE`/`DELETE`) and decouple `AllocateRowId`/`NextVal`/`SetVal` WAL persistence into per-object slots outside `cache_mu_`
 
 ### 2. Zero-Overhead OLTP Hot Path, Cost Calibration & PlanCache/RF Gates (Phase 6.2)
 - [ ] Fix `PhysicalIndexScan::SupportsParallel()` to reject single-point / small-list lookups upfront (zero `IndexScanGlobalState` churn, zero double bound evaluation, direct `txn_->Get()` for 1-key lookup)
@@ -147,7 +147,7 @@ Beyond the standard unit/integration/SLT/E2E gates, Phase 6 introduces a dedicat
 
 | Phase | Milestone | Targets | Status | Spec / Plan | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **6.1** | HTAP Isolation Bleed-Stop: Cache/GC/Bloom, CPU Priority Lanes & Non-Blocking Catalog | H1–H4 | `[ ]` Pending | — | Explicit `BlockCache`/`WriteBufferManager`, `fill_cache=false` for OLAP/`ANALYZE`, `safe_gc_ts`-gated `CompactData()`, `NewPointDataIterator()` in conflict validation, 4 missing `ScopedBlockingWait` sites, HTAP `WorkerPool`/`ParallelExecutor` isolation, lock-free-I/O `CreateIndex`/`UpdateTableStats`, O(1) reverse FK cache |
+| **6.1** | HTAP Isolation Bleed-Stop: Cache/GC/Bloom, CPU Priority Lanes & Non-Blocking Catalog | H1–H4 | `[x]` Complete | [Spec](2026-12-06-p6-1-htap-isolation-bleed-stop-design.md) / [Plan](../plans/2026-12-06-p6-1-htap-isolation-bleed-stop.md) | Explicit `BlockCache`/`WriteBufferManager`, `fill_cache=false` + `auto_readahead` for OLAP/`ANALYZE`/backfill, `safe_gc_ts`-gated `GcLoop` + shutdown cancel, `NewPointDataIterator()` in conflict validation, 4 missing `ScopedBlockingWait` sites, `OlapAdmissionGate` (bounded queue + re-entrancy + `PortalSuspended` burst release), lock-free-I/O `CreateIndex`/`UpdateTableStats`/per-object sequence slots, O(1) reverse FK cache |
 | **6.2** | Zero-Overhead OLTP Hot Path, RocksDB Cost Calibration & Smart PlanCache/RF Gates | H5–H6 | `[ ]` Pending | — | Static `IndexScan::SupportsParallel()` & direct `Get()`, PK range `1.2->1.0` & parallel cost parity, RF probe threshold, unique-PK PlanCache & selective invalidation, drop Simple Query 4th hop & double bind/MDL, lazy spill/registries, small-cap OLTP chunks, pruned PK `DELETE`/`UPDATE` & zero-copy `SeqScan` late-mat |
 | **6.3** | Unified Memory Governance & OLTP-Shielded Cooperative Arbitration | H7 | `[ ]` Pending | — | `alignas(64)` atomics, stage-level slots + OLTP mini-breaker floor, `Portal` byte transfer, tracked `seen_target_pks_`/`SubqueryExecCache`, RocksDB+TxnWriteBuffer budget coordination |
 | **6.4a** | Sharded Locks/SSI/Registry, Multi-Granularity MDL & Short-Snapshot `ANALYZE` | H8, H9-a | `[ ]` Pending | — | Striped `LockManager`/`ActiveTxnRegistry`, multi-granularity online MDL, table-sharded `SsiManager` with bounded OLAP retention, per-table short-snapshot `ANALYZE`/`AUTO-ANALYZE` |
