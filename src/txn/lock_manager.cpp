@@ -1,5 +1,5 @@
 // =============================================================================
-// txn/lock_manager.cpp — Zero-Polling Pessimistic Row-Level Lock Manager
+// txn/lock_manager.cpp — Striped 64-Shard Pessimistic Row & Metadata Lock Manager
 // =============================================================================
 
 #include "txn/lock_manager.hpp"
@@ -43,26 +43,27 @@ int64_t MinPositiveDeadline(int64_t a_ns, int64_t b_ns) noexcept {
 }
 
 // Tests whether `candidate` currently blocks `txn_id` requesting `mode` on
-// `bucket` (either as a conflicting holder or as an earlier conflicting waiter).
+// `bucket` under the 6-mode symmetric conflict bitmask matrix (either as a
+// conflicting holder or, for non-upgrades, as an earlier conflicting waiter).
 bool IsCurrentBlocker(const auto& bucket, uint64_t txn_id, RowLockMode mode,
-                      uint64_t candidate) {
+                      uint64_t candidate) noexcept {
   if (candidate == txn_id) {
     return false;
   }
 
+  const uint8_t conflict_mask = LockConflictMask(mode);
   const bool is_holder = bucket.holders.contains(txn_id);
-  const auto h_it = bucket.holders.find(candidate);
-  if (h_it != bucket.holders.end()) {
-    if (mode == RowLockMode::EXCLUSIVE ||
-        h_it->second == RowLockMode::EXCLUSIVE) {
+
+  if (const auto h_it = bucket.holders.find(candidate);
+      h_it != bucket.holders.end()) {
+    if ((h_it->second.mode_mask & conflict_mask) != 0) {
       return true;
     }
   }
 
   // Upgrade waiters (`is_holder == true`) are blocked ONLY by conflicting
-  // holders — non-holder waiters queued ahead or behind are waiting on our
-  // existing SHARE lock, so treating them as blockers would create spurious
-  // cycles in the Wait-For Graph.
+  // holders — non-holder waiters queued ahead are waiting on our existing lock,
+  // so treating them as blockers would create spurious WFG cycles.
   if (is_holder) {
     return false;
   }
@@ -71,11 +72,9 @@ bool IsCurrentBlocker(const auto& bucket, uint64_t txn_id, RowLockMode mode,
     if (w.txn_id == txn_id) {
       break;
     }
-    if (w.txn_id == candidate) {
-      if (mode == RowLockMode::EXCLUSIVE ||
-          w.requested_mode == RowLockMode::EXCLUSIVE) {
-        return true;
-      }
+    if (w.txn_id == candidate &&
+        (LockModeBit(w.requested_mode) & conflict_mask) != 0) {
+      return true;
     }
   }
 
@@ -101,8 +100,6 @@ std::string LockManager::EncodeTableMdlKey(std::string_view norm_schema,
 
 std::string LockManager::EncodeIndexMdlKey(std::string_view norm_schema,
                                            std::string_view index_name) {
-  // Distinct `"mdl:idx:"` prefix ensures index-name MDL keys never collide with
-  // table MDL keys or data-layer `0x01`/`0x02` KV keys.
   std::string key;
   key.reserve(1 + 8 + norm_schema.size() + 1 + index_name.size());
   key.push_back('\0');
@@ -115,8 +112,6 @@ std::string LockManager::EncodeIndexMdlKey(std::string_view norm_schema,
 
 std::string LockManager::EncodeSequenceMdlKey(std::string_view norm_schema,
                                               std::string_view seq_name) {
-  // Distinct `"mdl:seq:"` prefix keeps sequence MDL keys disjoint from tables,
-  // indexes, and KV data keys.
   std::string key;
   key.reserve(1 + 8 + norm_schema.size() + 1 + seq_name.size());
   key.push_back('\0');
@@ -129,8 +124,6 @@ std::string LockManager::EncodeSequenceMdlKey(std::string_view norm_schema,
 
 std::string LockManager::EncodeTypeMdlKey(std::string_view norm_schema,
                                           std::string_view type_name) {
-  // Distinct `"mdl:typ:"` prefix keeps composite type MDL keys disjoint from
-  // tables, indexes, sequences, schemas, and KV data keys.
   std::string key;
   key.reserve(1 + 8 + norm_schema.size() + 1 + type_name.size());
   key.push_back('\0');
@@ -143,8 +136,6 @@ std::string LockManager::EncodeTypeMdlKey(std::string_view norm_schema,
 
 std::string LockManager::EncodeStatisticMdlKey(std::string_view norm_schema,
                                                std::string_view stat_name) {
-  // Distinct `"mdl:stx:"` prefix keeps extended statistics MDL keys disjoint
-  // from tables, indexes, sequences, types, schemas, and KV data keys.
   std::string key;
   key.reserve(1 + 8 + norm_schema.size() + 1 + stat_name.size());
   key.push_back('\0');
@@ -156,8 +147,6 @@ std::string LockManager::EncodeStatisticMdlKey(std::string_view norm_schema,
 }
 
 std::string LockManager::EncodeSchemaMdlKey(std::string_view schema_name) {
-  // Distinct `"mdl:sch:"` prefix keeps schema MDL keys disjoint from tables,
-  // indexes, sequences, and KV data keys.
   std::string key;
   key.reserve(1 + 8 + schema_name.size());
   key.push_back('\0');
@@ -171,137 +160,95 @@ bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
   const auto held_it = bucket.holders.find(txn_id);
   const bool is_holder = (held_it != bucket.holders.end());
   if (is_holder &&
-      static_cast<uint8_t>(held_it->second) >= static_cast<uint8_t>(mode)) {
-    // Re-entrant fast path: `txn_id` already holds at least `mode`.
+      (held_it->second.mode_mask & LockDominatedByMask(mode)) != 0) {
+    // Re-entrant fast path: `txn_id` already holds `mode` or a dominating mode.
     return true;
   }
 
-  if (mode == RowLockMode::SHARE) {
-    for (const auto& [holder_id, holder_mode] : bucket.holders) {
-      if (holder_id != txn_id && holder_mode == RowLockMode::EXCLUSIVE) {
-        return false;
-      }
+  // Conflict check against every OTHER active holder's mode bitmask.
+  const uint8_t conflict_mask = LockConflictMask(mode);
+  for (const auto& [holder_id, holder_info] : bucket.holders) {
+    if (holder_id != txn_id && (holder_info.mode_mask & conflict_mask) != 0) {
+      return false;
     }
-
-    // Writer-fair queueing: a fresh SHARE requester must queue behind any
-    // earlier EXCLUSIVE waiter so continuous readers cannot starve writers.
-    if (!is_holder) {
-      for (const WaitEntry& w : bucket.waiters) {
-        if (w.txn_id == txn_id) {
-          break;
-        }
-        if (w.requested_mode == RowLockMode::EXCLUSIVE) {
-          return false;
-        }
-      }
-    }
-    return true;
   }
 
-  // RowLockMode::EXCLUSIVE:
+  // Existing-holder upgrades take priority ahead of queued non-holder waiters
+  // so upgrading transactions can make progress and release their existing lock
+  // rather than self-deadlocking behind waiters blocked on that same lock.
   if (is_holder) {
-    // Upgrade `SHARE -> EXCLUSIVE`: grant as soon as all other SHARE holders
-    // leave, taking priority ahead of newly arriving non-holder waiters.
-    return bucket.holders.size() == 1;
+    return true;
   }
 
-  // Fresh `EXCLUSIVE` request: require no holders and no earlier waiter ahead
-  // of `txn_id` in FIFO order.
-  if (!bucket.holders.empty()) {
-    return false;
-  }
+  // Conflict-aware fairness for fresh requesters: queue behind an earlier
+  // waiter ONLY when that waiter's requested mode conflicts with `mode`.
+  // Thus a queued `ShareRowExclusiveLock` (CREATE INDEX) or
+  // `ShareUpdateExclusiveLock` (ANALYZE/CREATE STATISTICS) never stalls
+  // incoming `AccessShareLock` (SELECT) readers, while a queued
+  // `AccessExclusiveLock` (DROP/ALTER TABLE) still prevents reader starvation.
   for (const WaitEntry& w : bucket.waiters) {
     if (w.txn_id == txn_id) {
       break;
     }
-    return false;
+    if ((LockModeBit(w.requested_mode) & conflict_mask) != 0) {
+      return false;
+    }
   }
+
   return true;
 }
 
 std::unordered_set<uint64_t> LockManager::ComputeDirectBlockersLocked(
     const LockBucket& bucket, uint64_t txn_id, RowLockMode mode) {
   std::unordered_set<uint64_t> blockers;
+  const uint8_t conflict_mask = LockConflictMask(mode);
   const bool is_holder = bucket.holders.contains(txn_id);
 
-  if (mode == RowLockMode::SHARE) {
-    for (const auto& [holder_id, holder_mode] : bucket.holders) {
-      if (holder_id != txn_id && holder_mode == RowLockMode::EXCLUSIVE) {
-        blockers.insert(holder_id);
-      }
-    }
-    if (!is_holder) {
-      for (const WaitEntry& w : bucket.waiters) {
-        if (w.txn_id == txn_id) {
-          break;
-        }
-        if (w.requested_mode == RowLockMode::EXCLUSIVE) {
-          blockers.insert(w.txn_id);
-        }
-      }
-    }
-    return blockers;
-  }
-
-  // RowLockMode::EXCLUSIVE: blocked by every other holder (both SHARE and
-  // EXCLUSIVE) plus, for non-upgrades, every earlier waiter in `bucket.waiters`.
-  for (const auto& [holder_id, holder_mode] : bucket.holders) {
-    (void)holder_mode;
-    if (holder_id != txn_id) {
+  for (const auto& [holder_id, holder_info] : bucket.holders) {
+    if (holder_id != txn_id && (holder_info.mode_mask & conflict_mask) != 0) {
       blockers.insert(holder_id);
     }
   }
+
+  // Non-upgrade requesters also record earlier conflicting waiters as direct
+  // blockers so multi-hop FIFO deadlock cycles are detected immediately.
   if (!is_holder) {
     for (const WaitEntry& w : bucket.waiters) {
       if (w.txn_id == txn_id) {
         break;
       }
-      blockers.insert(w.txn_id);
+      if ((LockModeBit(w.requested_mode) & conflict_mask) != 0) {
+        blockers.insert(w.txn_id);
+      }
     }
   }
+
   return blockers;
 }
 
 bool LockManager::BlockersMatchLocked(
     const LockBucket& bucket, uint64_t txn_id, RowLockMode mode,
     const std::unordered_set<uint64_t>& recorded) {
+  const uint8_t conflict_mask = LockConflictMask(mode);
   const bool is_holder = bucket.holders.contains(txn_id);
 
-  // Verify A subset-of B (every current blocker is present in `recorded`) with
-  // zero heap allocations inside `cv.wait` predicates.
-  if (mode == RowLockMode::SHARE) {
-    for (const auto& [holder_id, holder_mode] : bucket.holders) {
-      if (holder_id != txn_id && holder_mode == RowLockMode::EXCLUSIVE &&
-          !recorded.contains(holder_id)) {
+  // Verify A subset-of B (every current blocker is present in stack-local
+  // `recorded`) with zero heap allocations inside `cv.wait` predicates.
+  for (const auto& [holder_id, holder_info] : bucket.holders) {
+    if (holder_id != txn_id && (holder_info.mode_mask & conflict_mask) != 0 &&
+        !recorded.contains(holder_id)) {
+      return false;
+    }
+  }
+
+  if (!is_holder) {
+    for (const WaitEntry& w : bucket.waiters) {
+      if (w.txn_id == txn_id) {
+        break;
+      }
+      if ((LockModeBit(w.requested_mode) & conflict_mask) != 0 &&
+          !recorded.contains(w.txn_id)) {
         return false;
-      }
-    }
-    if (!is_holder) {
-      for (const WaitEntry& w : bucket.waiters) {
-        if (w.txn_id == txn_id) {
-          break;
-        }
-        if (w.requested_mode == RowLockMode::EXCLUSIVE &&
-            !recorded.contains(w.txn_id)) {
-          return false;
-        }
-      }
-    }
-  } else {
-    for (const auto& [holder_id, holder_mode] : bucket.holders) {
-      (void)holder_mode;
-      if (holder_id != txn_id && !recorded.contains(holder_id)) {
-        return false;
-      }
-    }
-    if (!is_holder) {
-      for (const WaitEntry& w : bucket.waiters) {
-        if (w.txn_id == txn_id) {
-          break;
-        }
-        if (!recorded.contains(w.txn_id)) {
-          return false;
-        }
       }
     }
   }
@@ -323,9 +270,9 @@ bool LockManager::HasCycleLocked(
     return false;
   }
 
-  // Iterative DFS over `state.wait_for`: adding edges `start_waiter -> b` for
-  // each `b` in `direct_blockers` creates a cycle iff `start_waiter` is
-  // reachable from at least one `b` along existing wait-for edges.
+  // Iterative DFS over `state.wait_for` (caller holds `state.wfg_mu`): adding
+  // edges `start_waiter -> b` creates a cycle iff `start_waiter` is reachable
+  // from at least one `b` in `direct_blockers`.
   std::vector<uint64_t> stack;
   std::unordered_set<uint64_t> visited;
   stack.reserve(direct_blockers.size());
@@ -361,7 +308,7 @@ bool LockManager::HasCycleLocked(
   return false;
 }
 
-void LockManager::GrantLockLocked(State& state, LockBucket& bucket,
+bool LockManager::GrantLockLocked(TxnShard& txn_shard, LockBucket& bucket,
                                   uint64_t txn_id, uint32_t session_pid,
                                   uint32_t table_id, LockResourceKind kind,
                                   std::string_view logical_key,
@@ -375,64 +322,158 @@ void LockManager::GrantLockLocked(State& state, LockBucket& bucket,
     bucket.table_id = table_id;
   }
 
+  const uint8_t req_bit = LockModeBit(mode);
   const auto prev_it = bucket.holders.find(txn_id);
-  if (prev_it != bucket.holders.end() &&
-      static_cast<uint8_t>(prev_it->second) >= static_cast<uint8_t>(mode)) {
-    // Re-entrant acquisition: already holds `>= mode`, so emit no undo entry.
-    return;
-  }
-
-  std::optional<RowLockMode> prev_mode;
   if (prev_it != bucket.holders.end()) {
-    prev_mode = prev_it->second;
-    prev_it->second = mode;
-  } else {
-    bucket.holders.emplace(txn_id, mode);
+    if (prev_it->second.session_pid == 0 && session_pid != 0) {
+      prev_it->second.session_pid = session_pid;
+    }
+    if ((prev_it->second.mode_mask & LockDominatedByMask(mode)) != 0) {
+      // Re-entrant acquisition: already holds `mode` or a dominating mode, so
+      // emit no undo entry and refresh `txn_state.session_pid` if needed.
+      if (session_pid != 0) {
+        if (const auto t_it = txn_shard.txns.find(txn_id);
+            t_it != txn_shard.txns.end() && t_it->second.session_pid == 0) {
+          t_it->second.session_pid = session_pid;
+        }
+      }
+      return false;
+    }
   }
 
-  TxnLockState& txn_state = state.txns[txn_id];
+  uint8_t prev_mask = 0;
+  uint8_t new_mask = req_bit;
+  if (prev_it != bucket.holders.end()) {
+    prev_mask = prev_it->second.mode_mask;
+    new_mask = static_cast<uint8_t>(prev_mask | req_bit);
+    prev_it->second.mode_mask = new_mask;
+    if (session_pid != 0) {
+      prev_it->second.session_pid = session_pid;
+    }
+  } else {
+    bucket.holders.emplace(txn_id, HolderInfo{new_mask, session_pid});
+  }
+
+  TxnLockState& txn_state = txn_shard.txns[txn_id];
   if (session_pid != 0) {
     txn_state.session_pid = session_pid;
   }
 
   const auto held_it = txn_state.held_locks.find(logical_key);
   if (held_it != txn_state.held_locks.end()) {
-    held_it->second = mode;
+    held_it->second = new_mask;
   } else {
-    txn_state.held_locks.emplace(std::string(logical_key), mode);
+    txn_state.held_locks.emplace(std::string(logical_key), new_mask);
   }
 
   txn_state.undo_log.push_back(
-      LockUndoEntry{std::string(logical_key), prev_mode});
+      LockUndoEntry{std::string(logical_key), prev_mask});
+
+  // Return `true` iff an existing holder expanded its mode bitmask while other
+  // transactions are queued on this bucket (e.g. `ACCESS_SHARE -> ROW_EXCLUSIVE`
+  // while a `SHARE_LOCK` waiter is queued), so the caller refreshes WFG edges
+  // for queued waiters and prevents missed dynamic upgrade cycles.
+  return (prev_mask != 0 && new_mask != prev_mask && !bucket.waiters.empty());
 }
 
-bool LockManager::UndoEntryLocked(State& state, TxnLockState& txn,
-                                  uint64_t txn_id,
-                                  const LockUndoEntry& entry) {
-  const auto bucket_it = state.table.find(entry.key);
+void LockManager::RefreshBucketWaitersWfgLocked(State& state,
+                                                const LockBucket& bucket) {
+  for (const WaitEntry& w : bucket.waiters) {
+    state.wait_for[w.txn_id] =
+        ComputeDirectBlockersLocked(bucket, w.txn_id, w.requested_mode);
+  }
+}
 
-  if (entry.prev_mode.has_value()) {
-    // Downgrade an upgraded lock (e.g. EXCLUSIVE -> SHARE), which may unblock
-    // queued SHARE waiters on that same row.
-    txn.held_locks[entry.key] = *entry.prev_mode;
-    if (bucket_it != state.table.end()) {
-      bucket_it->second.holders[txn_id] = *entry.prev_mode;
-      return !bucket_it->second.waiters.empty();
+void LockManager::RefreshWfgAndNotifyContended(
+    std::vector<ContendedKeyRef> contended_keys) const {
+  if (contended_keys.empty()) {
+    return;
+  }
+
+  // Sort by ascending `shard_idx` so `KeyShard` acquisitions strictly obey
+  // `wfg_mu` (L0) -> `KeyShard` (L2) without ever nesting two `KeyShard`s.
+  std::sort(contended_keys.begin(), contended_keys.end(),
+            [](const ContendedKeyRef& a, const ContendedKeyRef& b) {
+              if (a.shard_idx != b.shard_idx) {
+                return a.shard_idx < b.shard_idx;
+              }
+              return a.key < b.key;
+            });
+
+  std::vector<size_t> shards_to_notify;
+  shards_to_notify.reserve(contended_keys.size());
+
+  {
+    std::lock_guard<std::mutex> wfg_lock(state_->wfg_mu);
+    size_t i = 0;
+    while (i < contended_keys.size()) {
+      const size_t shard_idx = contended_keys[i].shard_idx;
+      shards_to_notify.push_back(shard_idx);
+
+      KeyShard& key_shard = state_->key_shards[shard_idx];
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      while (i < contended_keys.size() &&
+             contended_keys[i].shard_idx == shard_idx) {
+        if (const auto b_it = key_shard.table.find(contended_keys[i].key);
+            b_it != key_shard.table.end() && !b_it->second.waiters.empty()) {
+          RefreshBucketWaitersWfgLocked(*state_, b_it->second);
+        }
+        ++i;
+      }
     }
-    return false;
+  }
+
+  // Wake ONLY the exact key shards that had waiting transactions, strictly
+  // outside all mutexes to eliminate global thundering herd.
+  for (size_t shard_idx : shards_to_notify) {
+    state_->key_shards[shard_idx].cv.notify_all();
+  }
+}
+
+void LockManager::UndoEntryLocked(
+    State& state, TxnLockState& txn, uint64_t txn_id,
+    const LockUndoEntry& entry, std::vector<ContendedKeyRef>* contended_keys) {
+  const size_t shard_idx = KeyShardIndex(entry.key);
+  KeyShard& key_shard = state.key_shards[shard_idx];
+
+  if (entry.prev_mask != 0) {
+    // Downgrade an upgraded lock back to `entry.prev_mask` (e.g.,
+    // `ACCESS_EXCLUSIVE -> ACCESS_SHARE` or `SHARE_ROW_EXCLUSIVE ->
+    // ROW_EXCLUSIVE`), notifying queued waiters iff at least one mode bit was
+    // actually dropped.
+    const auto held_it = txn.held_locks.find(entry.key);
+    const uint8_t old_mask =
+        (held_it != txn.held_locks.end()) ? held_it->second : 0;
+    txn.held_locks[entry.key] = entry.prev_mask;
+
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+    if (const auto bucket_it = key_shard.table.find(entry.key);
+        bucket_it != key_shard.table.end()) {
+      if (const auto h_it = bucket_it->second.holders.find(txn_id);
+          h_it != bucket_it->second.holders.end()) {
+        h_it->second.mode_mask = entry.prev_mask;
+      }
+      if ((old_mask & static_cast<uint8_t>(~entry.prev_mask)) != 0 &&
+          !bucket_it->second.waiters.empty()) {
+        contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+      }
+    }
+    return;
   }
 
   // Newly acquired lock: release completely and prune empty bucket.
   txn.held_locks.erase(entry.key);
-  if (bucket_it != state.table.end()) {
+
+  std::lock_guard<std::mutex> key_lock(key_shard.mu);
+  if (const auto bucket_it = key_shard.table.find(entry.key);
+      bucket_it != key_shard.table.end()) {
     bucket_it->second.holders.erase(txn_id);
-    const bool has_waiters = !bucket_it->second.waiters.empty();
-    if (bucket_it->second.holders.empty() && !has_waiters) {
-      state.table.erase(bucket_it);
+    if (!bucket_it->second.waiters.empty()) {
+      contended_keys->push_back(ContendedKeyRef{entry.key, shard_idx});
+    } else if (bucket_it->second.holders.empty()) {
+      key_shard.table.erase(bucket_it);
     }
-    return has_waiters;
   }
-  return false;
 }
 
 Result<LockAcquireOutcome> LockManager::Acquire(
@@ -440,94 +481,133 @@ Result<LockAcquireOutcome> LockManager::Acquire(
     std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
     SessionActivity* activity, uint64_t lock_timeout_ms,
     LockResourceKind kind) {
-  // Phase 1: Fast path & non-blocking conflict handling under `state_->mu`
-  // without touching `SessionActivity::mu_` in the uncontended case.
+  const size_t txn_shard_idx = TxnShardIndex(txn_id);
+  const size_t key_shard_idx = KeyShardIndex(logical_key);
+  TxnShard& txn_shard = state_->txn_shards[txn_shard_idx];
+  KeyShard& key_shard = state_->key_shards[key_shard_idx];
+
+  // ---------------------------------------------------------------------------
+  // Phase 1: Lock-Free-of-WFG Hot Path (`TxnShard` L1 -> `KeyShard` L2 ONLY)
+  // ---------------------------------------------------------------------------
+  bool hot_upgrade_with_waiters = false;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
+    std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+
     if (activity != nullptr) {
       if (Status st = activity->CheckCancelled(); !st.ok()) {
         return st;
       }
     }
 
-    auto bucket_it = state_->table.find(logical_key);
-    if (bucket_it == state_->table.end()) {
-      auto [inserted_it, inserted] = state_->table.emplace(
+    auto bucket_it = key_shard.table.find(logical_key);
+    if (bucket_it == key_shard.table.end()) {
+      auto [inserted_it, inserted] = key_shard.table.emplace(
           std::string(logical_key), LockBucket{table_id, kind, {}, {}});
       (void)inserted;
-      GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                      table_id, kind, logical_key, mode);
+      (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
+                            table_id, kind, logical_key, mode);
       return LockAcquireOutcome::ACQUIRED;
     }
 
     if (CanGrantLocked(bucket_it->second, txn_id, mode)) {
-      GrantLockLocked(*state_, bucket_it->second, txn_id, session_pid,
-                      table_id, kind, logical_key, mode);
-      return LockAcquireOutcome::ACQUIRED;
-    }
-
-    // Lock is currently contended: honor NOWAIT / SKIP_LOCKED immediately.
-    if (wait_policy == LockWaitPolicy::NOWAIT) {
-      return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
-                           "could not obtain lock on row");
-    }
-    if (wait_policy == LockWaitPolicy::SKIP_LOCKED) {
-      return LockAcquireOutcome::SKIPPED;
-    }
-
-    // Fast deadlock reject before even registering a wait cancel callback.
-    const std::unordered_set<uint64_t> pre_blockers =
-        ComputeDirectBlockersLocked(bucket_it->second, txn_id, mode);
-    if (HasCycleLocked(*state_, txn_id, pre_blockers)) {
-      return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
+      hot_upgrade_with_waiters =
+          GrantLockLocked(txn_shard, bucket_it->second, txn_id, session_pid,
+                          table_id, kind, logical_key, mode);
+      if (!hot_upgrade_with_waiters) {
+        return LockAcquireOutcome::ACQUIRED;
+      }
+    } else {
+      // Lock is contended: honor NOWAIT / SKIP_LOCKED without ever touching
+      // `wfg_mu` or `SessionActivity::mu_`.
+      if (wait_policy == LockWaitPolicy::NOWAIT) {
+        return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
+                             "could not obtain lock on row");
+      }
+      if (wait_policy == LockWaitPolicy::SKIP_LOCKED) {
+        return LockAcquireOutcome::SKIPPED;
+      }
     }
   }
 
-  // Phase 2: Blocking wait (`LockWaitPolicy::BLOCK`).
+  // If a 6-mode holder upgrade succeeded while other transactions were waiting
+  // on this key, refresh their WFG blocker sets and wake the shard CV strictly
+  // after releasing L1 & L2 so dynamic cross-shard cycles cannot be missed.
+  if (hot_upgrade_with_waiters) {
+    RefreshWfgAndNotifyContended(
+        {ContendedKeyRef{std::string(logical_key), key_shard_idx}});
+    return LockAcquireOutcome::ACQUIRED;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 2: Cold Blocking Wait (`wfg_mu` L0 -> `TxnShard` L1 -> `KeyShard` L2)
+  // ---------------------------------------------------------------------------
   // Arm `lock_timeout` once before sleeping and register
-  // `ScopedWaitCancelCallback` STRICTLY OUTSIDE `state_->mu` so `state_->mu`
-  // and `SessionActivity::mu_` are never nested and wakeups can never be lost.
+  // `ScopedWaitCancelCallback` STRICTLY OUTSIDE all internal mutexes so
+  // `SessionActivity::mu_` and `KeyShard::mu` are never nested, and wake only
+  // the single target key shard on cancel/terminate.
   const int64_t lock_deadline_ns =
       (lock_timeout_ms > 0) ? SaturatedAddNs(NowSteadyNs(), lock_timeout_ms)
                             : 0;
   const int64_t wait_start_pg_usecs = CurrentPgTimestampUsecs();
 
   ScopedWaitCancelCallback wait_guard(
-      activity, [weak = std::weak_ptr<State>(state_)]() {
+      activity, [weak = std::weak_ptr<State>(state_), key_shard_idx]() {
         if (auto s = weak.lock()) {
-          std::lock_guard<std::mutex> g(s->mu);
-          s->cv.notify_all();
+          KeyShard& shard = s->key_shards[key_shard_idx];
+          {
+            std::lock_guard<std::mutex> g(shard.mu);
+          }
+          shard.cv.notify_all();
         }
       });
 
-  std::unique_lock<std::mutex> lk(state_->mu);
+  // Stack-local copy of this waiter's recorded direct blockers so `wake_pred`
+  // (which holds ONLY `key_lock`) NEVER reads `state_->wait_for` (eliminating
+  // cross-shard data races on `state_->wait_for`).
+  std::unordered_set<uint64_t> recorded_blockers;
+
+  std::unique_lock<std::mutex> wfg_lock(state_->wfg_mu);
+  std::unique_lock<std::mutex> txn_lock(txn_shard.mu);
+  std::unique_lock<std::mutex> key_lock(key_shard.mu);
+
   if (activity != nullptr) {
     if (Status st = activity->CheckCancelled(); !st.ok()) {
       return st;
     }
   }
 
-  // Re-check availability after re-locking `state_->mu` (the holder may have
-  // released while `wait_guard` was being installed).
-  auto initial_it = state_->table.find(logical_key);
-  if (initial_it == state_->table.end()) {
-    auto [inserted_it, inserted] = state_->table.emplace(
+  // Re-check availability after acquiring full L0 -> L1 -> L2 order (holder
+  // may have released while `wait_guard` was installed).
+  auto initial_it = key_shard.table.find(logical_key);
+  if (initial_it == key_shard.table.end()) {
+    auto [inserted_it, inserted] = key_shard.table.emplace(
         std::string(logical_key), LockBucket{table_id, kind, {}, {}});
     (void)inserted;
-    GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                    table_id, kind, logical_key, mode);
+    (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
+                          table_id, kind, logical_key, mode);
     return LockAcquireOutcome::ACQUIRED;
   }
 
   if (CanGrantLocked(initial_it->second, txn_id, mode)) {
-    GrantLockLocked(*state_, initial_it->second, txn_id, session_pid,
-                    table_id, kind, logical_key, mode);
+    const bool expanded =
+        GrantLockLocked(txn_shard, initial_it->second, txn_id, session_pid,
+                        table_id, kind, logical_key, mode);
+    if (expanded) {
+      RefreshBucketWaitersWfgLocked(*state_, initial_it->second);
+    }
+    key_lock.unlock();
+    txn_lock.unlock();
+    wfg_lock.unlock();
+    if (expanded) {
+      key_shard.cv.notify_all();
+    }
     return LockAcquireOutcome::ACQUIRED;
   }
 
-  std::unordered_set<uint64_t> direct_blockers =
+  recorded_blockers =
       ComputeDirectBlockersLocked(initial_it->second, txn_id, mode);
-  if (HasCycleLocked(*state_, txn_id, direct_blockers)) {
+  if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
     return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
   }
 
@@ -538,35 +618,35 @@ Result<LockAcquireOutcome> LockManager::Acquire(
 
   initial_it->second.waiters.push_back(
       WaitEntry{txn_id, session_pid, mode, wait_start_pg_usecs});
-  state_->wait_for[txn_id] = std::move(direct_blockers);
+  state_->wait_for[txn_id] = recorded_blockers;
 
-  TxnLockState& wait_txn = state_->txns[txn_id];
+  TxnLockState& wait_txn = txn_shard.txns[txn_id];
   if (session_pid != 0) {
     wait_txn.session_pid = session_pid;
   }
   wait_txn.waiting_key.assign(logical_key);
   wait_txn.waiting_mode = mode;
 
-  // Removes this waiter cleanly on error exit, prunes empty buckets and idle
-  // `TxnLockState` records, and sets `*need_notify_others = true` if
-  // remaining waiters in the bucket may now be unblocked (e.g. a SHARE waiter
-  // behind our leaving EXCLUSIVE waiter).
+  // Removes this waiter cleanly on error exit (caller holds L0, L1, L2),
+  // refreshes WFG edges for any remaining waiters on this bucket, prunes empty
+  // buckets / idle `TxnLockState`, and sets `*need_notify_others = true` when
+  // remaining waiters may now be unblocked.
   auto cleanup_waiter_locked = [&](bool* need_notify_others) {
     *need_notify_others = false;
     state_->wait_for.erase(txn_id);
 
-    if (const auto txn_it = state_->txns.find(txn_id);
-        txn_it != state_->txns.end()) {
+    if (const auto txn_it = txn_shard.txns.find(txn_id);
+        txn_it != txn_shard.txns.end()) {
       txn_it->second.waiting_key.clear();
       if (txn_it->second.held_locks.empty() &&
           txn_it->second.savepoint_undo_marks.empty() &&
           txn_it->second.undo_log.empty()) {
-        state_->txns.erase(txn_it);
+        txn_shard.txns.erase(txn_it);
       }
     }
 
-    const auto it = state_->table.find(logical_key);
-    if (it == state_->table.end()) {
+    const auto it = key_shard.table.find(logical_key);
+    if (it == key_shard.table.end()) {
       return;
     }
 
@@ -575,85 +655,18 @@ Result<LockAcquireOutcome> LockManager::Acquire(
                   [&](const WaitEntry& w) { return w.txn_id == txn_id; });
 
     if (it->second.holders.empty() && waiters.empty()) {
-      state_->table.erase(it);
+      key_shard.table.erase(it);
     } else if (!waiters.empty()) {
+      RefreshBucketWaitersWfgLocked(*state_, it->second);
       *need_notify_others = true;
     }
   };
 
+  // Release L1 and L0 while keeping ONLY `key_lock` (L2) across the CV sleep.
+  txn_lock.unlock();
+  wfg_lock.unlock();
+
   while (true) {
-    // Error precedence 1: cancellation, statement_timeout, or termination
-    // (`57P01` / `57014`) always wins over grant availability and `lock_timeout`.
-    if (activity != nullptr) {
-      if (Status st = activity->CheckCancelled(); !st.ok()) {
-        bool notify = false;
-        cleanup_waiter_locked(&notify);
-        lk.unlock();
-        if (notify) {
-          state_->cv.notify_all();
-        }
-        return st;
-      }
-    }
-
-    // Re-lookup the bucket after re-locking `state_->mu` (returning from
-    // `cv.wait()`), because `state_->table` may have changed or rehashed while
-    // `lk` was released.
-    const auto it = state_->table.find(logical_key);
-    if (it == state_->table.end()) {
-      state_->wait_for.erase(txn_id);
-      if (const auto txn_it = state_->txns.find(txn_id);
-          txn_it != state_->txns.end()) {
-        txn_it->second.waiting_key.clear();
-      }
-      auto [inserted_it, inserted] = state_->table.emplace(
-          std::string(logical_key), LockBucket{table_id, kind, {}, {}});
-      (void)inserted;
-      GrantLockLocked(*state_, inserted_it->second, txn_id, session_pid,
-                      table_id, kind, logical_key, mode);
-      return LockAcquireOutcome::ACQUIRED;
-    }
-
-    if (CanGrantLocked(it->second, txn_id, mode)) {
-      std::erase_if(it->second.waiters,
-                    [&](const WaitEntry& w) { return w.txn_id == txn_id; });
-      state_->wait_for.erase(txn_id);
-      if (const auto txn_it = state_->txns.find(txn_id);
-          txn_it != state_->txns.end()) {
-        txn_it->second.waiting_key.clear();
-      }
-      GrantLockLocked(*state_, it->second, txn_id, session_pid, table_id, kind,
-                      logical_key, mode);
-      return LockAcquireOutcome::ACQUIRED;
-    }
-
-    // Error precedence 2: `lock_timeout` (`55P03`).
-    if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
-      bool notify = false;
-      cleanup_waiter_locked(&notify);
-      lk.unlock();
-      if (notify) {
-        state_->cv.notify_all();
-      }
-      return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
-                           "canceling statement due to lock timeout");
-    }
-
-    // Still blocked: recompute direct blockers and re-check Wait-For Graph to
-    // detect dynamic upgrade deadlocks cleanly without sleeping forever.
-    std::unordered_set<uint64_t> updated_blockers =
-        ComputeDirectBlockersLocked(it->second, txn_id, mode);
-    if (HasCycleLocked(*state_, txn_id, updated_blockers)) {
-      bool notify = false;
-      cleanup_waiter_locked(&notify);
-      lk.unlock();
-      if (notify) {
-        state_->cv.notify_all();
-      }
-      return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
-    }
-    state_->wait_for[txn_id] = std::move(updated_blockers);
-
     const int64_t stmt_deadline_ns =
         activity != nullptr ? activity->StatementDeadlineNs() : 0;
     const int64_t wait_deadline_ns =
@@ -667,51 +680,144 @@ Result<LockAcquireOutcome> LockManager::Acquire(
         return true;
       }
 
-      const auto cur_it = state_->table.find(logical_key);
-      if (cur_it == state_->table.end() ||
+      const auto cur_it = key_shard.table.find(logical_key);
+      if (cur_it == key_shard.table.end() ||
           CanGrantLocked(cur_it->second, txn_id, mode)) {
         return true;
       }
 
-      // Re-awaken if the blocker set changed so `wait_for_` stays accurate
-      // and dynamic upgrade deadlocks are caught immediately.
-      const auto wf_it = state_->wait_for.find(txn_id);
-      if (wf_it == state_->wait_for.end() ||
-          !BlockersMatchLocked(cur_it->second, txn_id, mode, wf_it->second)) {
+      // Compare live bucket blockers against stack-local `recorded_blockers`
+      // without touching `state_->wait_for` under `key_lock` alone.
+      if (!BlockersMatchLocked(cur_it->second, txn_id, mode,
+                               recorded_blockers)) {
         return true;
       }
       return false;
     };
 
-    // Notify `WorkerPool` strictly around the condition-variable sleep so
-    // uncontended acquires, NOWAIT/SKIP_LOCKED, and WFG deadlocks incur zero
-    // blocking-hook overhead.
-    {
+    // Notify `WorkerPool` strictly around actual condition-variable sleeps.
+    if (!wake_pred()) {
       ScopedBlockingWait blocking_wait;
       if (wait_deadline_ns == 0) {
-        state_->cv.wait(lk, wake_pred);
+        key_shard.cv.wait(key_lock, wake_pred);
       } else {
         const auto deadline_tp = std::chrono::steady_clock::time_point(
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                 std::chrono::nanoseconds(wait_deadline_ns)));
-        state_->cv.wait_until(lk, deadline_tp, wake_pred);
+        key_shard.cv.wait_until(key_lock, deadline_tp, wake_pred);
       }
     }
+
+    // Drop `key_lock` (L2) and re-acquire in strict DAG order L0 -> L1 -> L2
+    // to finalize grant, abort, or WFG update atomically.
+    key_lock.unlock();
+    wfg_lock.lock();
+    txn_lock.lock();
+    key_lock.lock();
+
+    // Error precedence 1: cancellation, statement_timeout, or termination
+    // (`57P01` > `57014`) always wins over grant availability & `lock_timeout`.
+    if (activity != nullptr) {
+      if (Status st = activity->CheckCancelled(); !st.ok()) {
+        bool notify = false;
+        cleanup_waiter_locked(&notify);
+        key_lock.unlock();
+        txn_lock.unlock();
+        wfg_lock.unlock();
+        if (notify) {
+          key_shard.cv.notify_all();
+        }
+        return st;
+      }
+    }
+
+    const auto it = key_shard.table.find(logical_key);
+    if (it == key_shard.table.end()) {
+      state_->wait_for.erase(txn_id);
+      if (const auto txn_it = txn_shard.txns.find(txn_id);
+          txn_it != txn_shard.txns.end()) {
+        txn_it->second.waiting_key.clear();
+      }
+      auto [inserted_it, inserted] = key_shard.table.emplace(
+          std::string(logical_key), LockBucket{table_id, kind, {}, {}});
+      (void)inserted;
+      (void)GrantLockLocked(txn_shard, inserted_it->second, txn_id, session_pid,
+                            table_id, kind, logical_key, mode);
+      return LockAcquireOutcome::ACQUIRED;
+    }
+
+    if (CanGrantLocked(it->second, txn_id, mode)) {
+      std::erase_if(it->second.waiters,
+                    [&](const WaitEntry& w) { return w.txn_id == txn_id; });
+      state_->wait_for.erase(txn_id);
+      if (const auto txn_it = txn_shard.txns.find(txn_id);
+          txn_it != txn_shard.txns.end()) {
+        txn_it->second.waiting_key.clear();
+      }
+      (void)GrantLockLocked(txn_shard, it->second, txn_id, session_pid,
+                            table_id, kind, logical_key, mode);
+
+      const bool notify_others = !it->second.waiters.empty();
+      if (notify_others) {
+        RefreshBucketWaitersWfgLocked(*state_, it->second);
+      }
+      key_lock.unlock();
+      txn_lock.unlock();
+      wfg_lock.unlock();
+      if (notify_others) {
+        key_shard.cv.notify_all();
+      }
+      return LockAcquireOutcome::ACQUIRED;
+    }
+
+    // Error precedence 2: `lock_timeout` (`55P03`).
+    if (lock_deadline_ns != 0 && NowSteadyNs() >= lock_deadline_ns) {
+      bool notify = false;
+      cleanup_waiter_locked(&notify);
+      key_lock.unlock();
+      txn_lock.unlock();
+      wfg_lock.unlock();
+      if (notify) {
+        key_shard.cv.notify_all();
+      }
+      return Status::Error(SqlState::LOCK_NOT_AVAILABLE,
+                           "canceling statement due to lock timeout");
+    }
+
+    // Still blocked: recompute direct blockers and check for dynamic cycles.
+    recorded_blockers = ComputeDirectBlockersLocked(it->second, txn_id, mode);
+    if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
+      bool notify = false;
+      cleanup_waiter_locked(&notify);
+      key_lock.unlock();
+      txn_lock.unlock();
+      wfg_lock.unlock();
+      if (notify) {
+        key_shard.cv.notify_all();
+      }
+      return Status::Error(SqlState::DEADLOCK_DETECTED, "deadlock detected");
+    }
+    state_->wait_for[txn_id] = recorded_blockers;
+
+    // Release L1 & L0 while keeping `key_lock` (L2) for the next wait round.
+    txn_lock.unlock();
+    wfg_lock.unlock();
   }
 }
 
 void LockManager::CommitStatement(uint64_t txn_id) {
-  std::lock_guard<std::mutex> lk(state_->mu);
-  const auto it = state_->txns.find(txn_id);
-  if (it == state_->txns.end()) {
+  TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+  std::lock_guard<std::mutex> lk(txn_shard.mu);
+
+  const auto it = txn_shard.txns.find(txn_id);
+  if (it == txn_shard.txns.end()) {
     return;
   }
 
   TxnLockState& txn = it->second;
   if (txn.savepoint_undo_marks.empty()) {
     // Zero-growth fast path when no savepoints are active: earlier statement
-    // locks remain in `held_locks` until `ReleaseAll()`, and we only ever need
-    // undo records for the active statement.
+    // locks remain in `held_locks` until `ReleaseAll()`.
     txn.undo_log.clear();
     txn.stmt_undo_mark = 0;
   } else {
@@ -719,14 +825,14 @@ void LockManager::CommitStatement(uint64_t txn_id) {
   }
 }
 
-bool LockManager::RollbackToUndoMarkLocked(State& state, uint64_t txn_id,
-                                           size_t mark) {
-  const auto it = state.txns.find(txn_id);
-  if (it == state.txns.end()) {
-    return false;
+void LockManager::RollbackToUndoMarkLocked(
+    State& state, TxnShard& txn_shard, uint64_t txn_id, size_t mark,
+    std::vector<ContendedKeyRef>* contended_keys) {
+  const auto it = txn_shard.txns.find(txn_id);
+  if (it == txn_shard.txns.end()) {
+    return;
   }
 
-  bool should_notify = false;
   TxnLockState& txn = it->second;
   // Never unwind past `stmt_undo_mark` so locks owned by earlier committed
   // statements or outer savepoints remain strictly protected.
@@ -734,45 +840,46 @@ bool LockManager::RollbackToUndoMarkLocked(State& state, uint64_t txn_id,
   while (txn.undo_log.size() > effective_mark) {
     LockUndoEntry rec = std::move(txn.undo_log.back());
     txn.undo_log.pop_back();
-    if (UndoEntryLocked(state, txn, txn_id, rec)) {
-      should_notify = true;
-    }
+    UndoEntryLocked(state, txn, txn_id, rec, contended_keys);
   }
 
   if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
       txn.undo_log.empty()) {
-    state.txns.erase(it);
+    txn_shard.txns.erase(it);
   }
-  return should_notify;
 }
 
 void LockManager::RollbackStatement(uint64_t txn_id) {
-  bool should_notify = false;
+  std::vector<ContendedKeyRef> contended_keys;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    should_notify = RollbackToUndoMarkLocked(*state_, txn_id, /*mark=*/0);
+    TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+    std::lock_guard<std::mutex> lk(txn_shard.mu);
+    RollbackToUndoMarkLocked(*state_, txn_shard, txn_id, /*mark=*/0,
+                             &contended_keys);
   }
 
-  if (should_notify) {
-    state_->cv.notify_all();
-  }
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 void LockManager::Savepoint(uint64_t txn_id) {
-  std::lock_guard<std::mutex> lk(state_->mu);
+  TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+  std::lock_guard<std::mutex> lk(txn_shard.mu);
+
   // Always create `TxnLockState` so `savepoint_undo_marks` stays in 1:1
-  // index lockstep with `TxnWriteBuffer::savepoints_`, even before any row lock
+  // index lockstep with `TxnWriteBuffer::savepoints_`, even before any lock
   // has been acquired.
-  TxnLockState& txn = state_->txns[txn_id];
+  TxnLockState& txn = txn_shard.txns[txn_id];
   txn.savepoint_undo_marks.push_back(txn.undo_log.size());
 }
 
 void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
-  bool should_notify = false;
+  std::vector<ContendedKeyRef> contended_keys;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    const auto it = state_->txns.find(txn_id);
-    if (it == state_->txns.end() ||
+    TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+    std::lock_guard<std::mutex> lk(txn_shard.mu);
+
+    const auto it = txn_shard.txns.find(txn_id);
+    if (it == txn_shard.txns.end() ||
         target_depth >= it->second.savepoint_undo_marks.size()) {
       return;
     }
@@ -782,9 +889,7 @@ void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
     while (txn.undo_log.size() > target_pos) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      if (UndoEntryLocked(*state_, txn, txn_id, rec)) {
-        should_notify = true;
-      }
+      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys);
     }
 
     // PostgreSQL semantics: keep the target savepoint active for subsequent
@@ -793,15 +898,15 @@ void LockManager::RollbackToSavepoint(uint64_t txn_id, size_t target_depth) {
     txn.stmt_undo_mark = txn.undo_log.size();
   }
 
-  if (should_notify) {
-    state_->cv.notify_all();
-  }
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 void LockManager::ReleaseSavepoint(uint64_t txn_id, size_t target_depth) {
-  std::lock_guard<std::mutex> lk(state_->mu);
-  const auto it = state_->txns.find(txn_id);
-  if (it == state_->txns.end() ||
+  TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+  std::lock_guard<std::mutex> lk(txn_shard.mu);
+
+  const auto it = txn_shard.txns.find(txn_id);
+  if (it == txn_shard.txns.end() ||
       target_depth >= it->second.savepoint_undo_marks.size()) {
     return;
   }
@@ -815,17 +920,19 @@ void LockManager::ReleaseSavepoint(uint64_t txn_id, size_t target_depth) {
   }
   if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
       txn.undo_log.empty()) {
-    state_->txns.erase(it);
+    txn_shard.txns.erase(it);
   }
 }
 
 void LockManager::RollbackUncommittedLock(uint64_t txn_id,
                                           std::string_view logical_key) {
-  bool should_notify = false;
+  std::vector<ContendedKeyRef> contended_keys;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    const auto it = state_->txns.find(txn_id);
-    if (it == state_->txns.end()) {
+    TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+    std::lock_guard<std::mutex> lk(txn_shard.mu);
+
+    const auto it = txn_shard.txns.find(txn_id);
+    if (it == txn_shard.txns.end()) {
       return;
     }
 
@@ -834,72 +941,76 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
         txn.undo_log.back().key == logical_key) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
-      should_notify = UndoEntryLocked(*state_, txn, txn_id, rec);
+      UndoEntryLocked(*state_, txn, txn_id, rec, &contended_keys);
       if (txn.held_locks.empty() && txn.savepoint_undo_marks.empty() &&
           txn.undo_log.empty()) {
-        state_->txns.erase(it);
+        txn_shard.txns.erase(it);
       }
     }
   }
 
-  if (should_notify) {
-    state_->cv.notify_all();
-  }
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 size_t LockManager::CaptureUndoMark(uint64_t txn_id) const {
-  std::lock_guard<std::mutex> lk(state_->mu);
-  const auto it = state_->txns.find(txn_id);
-  if (it == state_->txns.end()) {
+  const TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+  std::lock_guard<std::mutex> lk(txn_shard.mu);
+
+  const auto it = txn_shard.txns.find(txn_id);
+  if (it == txn_shard.txns.end()) {
     return 0;
   }
   return it->second.undo_log.size();
 }
 
 void LockManager::RollbackToUndoMark(uint64_t txn_id, size_t mark) {
-  bool should_notify = false;
+  std::vector<ContendedKeyRef> contended_keys;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    should_notify = RollbackToUndoMarkLocked(*state_, txn_id, mark);
+    TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+    std::lock_guard<std::mutex> lk(txn_shard.mu);
+    RollbackToUndoMarkLocked(*state_, txn_shard, txn_id, mark, &contended_keys);
   }
 
-  if (should_notify) {
-    state_->cv.notify_all();
-  }
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 void LockManager::ReleaseAll(uint64_t txn_id) {
-  bool should_notify = false;
+  std::vector<ContendedKeyRef> contended_keys;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    state_->wait_for.erase(txn_id);
+    TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(txn_id)];
+    std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
 
-    const auto txn_it = state_->txns.find(txn_id);
-    if (txn_it == state_->txns.end()) {
+    const auto txn_it = txn_shard.txns.find(txn_id);
+    if (txn_it == txn_shard.txns.end()) {
       return;
     }
 
-    for (const auto& [key, mode] : txn_it->second.held_locks) {
-      (void)mode;
-      const auto bucket_it = state_->table.find(key);
-      if (bucket_it == state_->table.end()) {
+    // Release each held lock by acquiring its `KeyShard::mu` (L2) one shard at
+    // a time while holding `TxnShard::mu` (L1), strictly respecting L1 -> L2
+    // and never touching `wfg_mu` on the uncontended fast path.
+    for (const auto& [key, mode_mask] : txn_it->second.held_locks) {
+      (void)mode_mask;
+      const size_t shard_idx = KeyShardIndex(key);
+      KeyShard& key_shard = state_->key_shards[shard_idx];
+
+      std::lock_guard<std::mutex> key_lock(key_shard.mu);
+      const auto bucket_it = key_shard.table.find(key);
+      if (bucket_it == key_shard.table.end()) {
         continue;
       }
 
       bucket_it->second.holders.erase(txn_id);
       if (!bucket_it->second.waiters.empty()) {
-        should_notify = true;
+        contended_keys.push_back(ContendedKeyRef{key, shard_idx});
       } else if (bucket_it->second.holders.empty()) {
-        state_->table.erase(bucket_it);
+        key_shard.table.erase(bucket_it);
       }
     }
 
-    state_->txns.erase(txn_it);
+    txn_shard.txns.erase(txn_it);
   }
 
-  if (should_notify) {
-    state_->cv.notify_all();
-  }
+  RefreshWfgAndNotifyContended(std::move(contended_keys));
 }
 
 std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
@@ -910,48 +1021,67 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
 
   std::vector<SortableEntry> items;
   {
-    std::lock_guard<std::mutex> lk(state_->mu);
-    for (const auto& [key, bucket] : state_->table) {
-      for (const auto& [txn_id, mode] : bucket.holders) {
-        uint32_t pid = 0;
-        if (const auto txn_it = state_->txns.find(txn_id);
-            txn_it != state_->txns.end()) {
-          pid = txn_it->second.session_pid;
-        }
-        items.push_back(SortableEntry{
-            key,
-            LockSnapshotEntry{
-                bucket.table_id,
-                txn_id,
-                pid,
-                mode,
-                /*granted=*/true,
-                /*wait_start_pg_usecs=*/std::nullopt,
-                bucket.kind,
-            },
-        });
-      }
+    // Lock all 64 `KeyShard`s in strictly ascending index order (`0..63`, L2
+    // only — `HolderInfo` carries `session_pid`) for a consistent point-in-time
+    // `pg_locks` view without touching `wfg_mu` or `TxnShard`s.
+    std::array<std::unique_lock<std::mutex>, kNumKeyShards> key_locks;
+    for (size_t i = 0; i < kNumKeyShards; ++i) {
+      key_locks[i] = std::unique_lock<std::mutex>(state_->key_shards[i].mu);
+    }
 
-      for (const WaitEntry& w : bucket.waiters) {
-        items.push_back(SortableEntry{
-            key,
-            LockSnapshotEntry{
-                bucket.table_id,
-                w.txn_id,
-                w.session_pid,
-                w.requested_mode,
-                /*granted=*/false,
-                w.wait_start_pg_usecs,
-                bucket.kind,
-            },
-        });
+    for (size_t i = 0; i < kNumKeyShards; ++i) {
+      for (const auto& [key, bucket] : state_->key_shards[i].table) {
+        for (const auto& [txn_id, holder_info] : bucket.holders) {
+          // Emit every un-dominated mode bit in `holder_info.mode_mask` (any
+          // linear upgrade chain emits exactly 1 entry; incomparable pairs such
+          // as `{ROW_EXCLUSIVE, SHARE_LOCK}` emit both).
+          for (uint8_t m = 1; m <= 6; ++m) {
+            const auto mode = static_cast<RowLockMode>(m);
+            const uint8_t bit = LockModeBit(mode);
+            if ((holder_info.mode_mask & bit) == 0) {
+              continue;
+            }
+            const uint8_t strictly_stronger = static_cast<uint8_t>(
+                LockDominatedByMask(mode) & static_cast<uint8_t>(~bit));
+            if ((holder_info.mode_mask & strictly_stronger) != 0) {
+              continue;
+            }
+
+            items.push_back(SortableEntry{
+                key,
+                LockSnapshotEntry{
+                    bucket.table_id,
+                    txn_id,
+                    holder_info.session_pid,
+                    mode,
+                    /*granted=*/true,
+                    /*wait_start_pg_usecs=*/std::nullopt,
+                    bucket.kind,
+                },
+            });
+          }
+        }
+
+        for (const WaitEntry& w : bucket.waiters) {
+          items.push_back(SortableEntry{
+              key,
+              LockSnapshotEntry{
+                  bucket.table_id,
+                  w.txn_id,
+                  w.session_pid,
+                  w.requested_mode,
+                  /*granted=*/false,
+                  w.wait_start_pg_usecs,
+                  bucket.kind,
+              },
+          });
+        }
       }
     }
   }
 
-  // Sort deterministically by `(txn_id, kind, table_id, !granted)` (breaking
-  // remaining ties by mode and canonical key) so `pg_locks` and tests see a
-  // stable, reproducible lock table order.
+  // Sort deterministically by `(txn_id, kind, table_id, !granted, mode, key)`
+  // so `pg_locks` and tests observe a stable, reproducible lock table order.
   std::sort(items.begin(), items.end(),
             [](const SortableEntry& a, const SortableEntry& b) {
               if (a.entry.txn_id != b.entry.txn_id) {
@@ -983,29 +1113,40 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
 }
 
 bool LockManager::HasWaiterOnKey(std::string_view logical_key) const {
-  std::lock_guard<std::mutex> lk(state_->mu);
-  const auto it = state_->table.find(logical_key);
-  return it != state_->table.end() && !it->second.waiters.empty();
+  const KeyShard& key_shard = state_->key_shards[KeyShardIndex(logical_key)];
+  std::lock_guard<std::mutex> lk(key_shard.mu);
+
+  const auto it = key_shard.table.find(logical_key);
+  return it != key_shard.table.end() && !it->second.waiters.empty();
 }
 
 bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
-  std::lock_guard<std::mutex> lk(state_->mu);
+  // Acquire full strict DAG `wfg_mu` (L0) -> `TxnShard[0..63]` (L1 asc) ->
+  // `KeyShard[0..63]` (L2 asc) to compute live transitive WFG paths directly
+  // from each waiter's `LockBucket` (test-only synchronization helper).
+  std::lock_guard<std::mutex> wfg_lock(state_->wfg_mu);
 
-  // Traverse the live Wait-For Graph starting from every transaction currently
-  // blocked in `Acquire()`, checking whether any direct or transitive edge
-  // path reaches `holder_txn_id`. Computing direct blockers live from each
-  // `LockBucket` (instead of cached `wait_for` sets) ensures zero stale
-  // edges if `holder_txn_id` just released a row lock before blocked waiters
-  // woke up from `cv`.
+  std::array<std::unique_lock<std::mutex>, kNumTxnShards> txn_locks;
+  for (size_t i = 0; i < kNumTxnShards; ++i) {
+    txn_locks[i] = std::unique_lock<std::mutex>(state_->txn_shards[i].mu);
+  }
+
+  std::array<std::unique_lock<std::mutex>, kNumKeyShards> key_locks;
+  for (size_t i = 0; i < kNumKeyShards; ++i) {
+    key_locks[i] = std::unique_lock<std::mutex>(state_->key_shards[i].mu);
+  }
+
   std::vector<uint64_t> stack;
   std::unordered_set<uint64_t> visited;
 
-  for (const auto& [txn_id, txn_state] : state_->txns) {
-    if (txn_id == holder_txn_id || txn_state.waiting_key.empty()) {
-      continue;
-    }
-    if (visited.insert(txn_id).second) {
-      stack.push_back(txn_id);
+  for (size_t i = 0; i < kNumTxnShards; ++i) {
+    for (const auto& [txn_id, txn_state] : state_->txn_shards[i].txns) {
+      if (txn_id == holder_txn_id || txn_state.waiting_key.empty()) {
+        continue;
+      }
+      if (visited.insert(txn_id).second) {
+        stack.push_back(txn_id);
+      }
     }
   }
 
@@ -1013,13 +1154,16 @@ bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
     const uint64_t curr = stack.back();
     stack.pop_back();
 
-    const auto txn_it = state_->txns.find(curr);
-    if (txn_it == state_->txns.end() || txn_it->second.waiting_key.empty()) {
+    const TxnShard& ts = state_->txn_shards[TxnShardIndex(curr)];
+    const auto txn_it = ts.txns.find(curr);
+    if (txn_it == ts.txns.end() || txn_it->second.waiting_key.empty()) {
       continue;
     }
 
-    const auto bucket_it = state_->table.find(txn_it->second.waiting_key);
-    if (bucket_it == state_->table.end()) {
+    const KeyShard& ks =
+        state_->key_shards[KeyShardIndex(txn_it->second.waiting_key)];
+    const auto bucket_it = ks.table.find(txn_it->second.waiting_key);
+    if (bucket_it == ks.table.end()) {
       continue;
     }
 

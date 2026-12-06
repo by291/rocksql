@@ -1,49 +1,55 @@
 #pragma once
 
 // =============================================================================
-// txn/lock_manager.hpp — Zero-Polling Pessimistic Row-Level Lock Manager
+// txn/lock_manager.hpp — Striped 64-Shard Pessimistic Row & Metadata Lock Manager
 // =============================================================================
 //
-// Coordinates pessimistic row-level concurrency across `SELECT ... FOR UPDATE`,
-// `SELECT ... FOR SHARE`, `UPDATE`, and `DELETE`, keyed by clustered
-// MemComparable row logical key (`KeyCodec::EncodeTableLogicalKey`).
+// Coordinates pessimistic row-level concurrency (`SELECT ... FOR UPDATE/SHARE`,
+// `UPDATE`, `DELETE`) and PostgreSQL-compatible 6-mode table/object Metadata
+// Locks (MDL) across a unified namespace (`0x01`/`0x02` KV keys vs leading-NUL
+// `"\x00mdl:..."` keys).
 //
 // Key Architectural Properties:
-//   1. Two Core Lock Modes (`SHARE`, `EXCLUSIVE`):
-//        - `SHARE` (`FOR SHARE`, `FOR KEY SHARE`) allows concurrent readers but
-//          blocks writers.
-//        - `EXCLUSIVE` (`FOR UPDATE`, `FOR NO KEY UPDATE`, `UPDATE`, `DELETE`)
-//          grants exclusive row access and supports atomic upgrade from `SHARE`.
-//        - Re-entrancy: a transaction already holding `>= mode` succeeds
-//          immediately with zero overhead and no duplicate undo entry.
-//        - Writer-fair queueing: incoming non-holder `SHARE` requests queue
-//          behind pending `EXCLUSIVE` waiters so continuous readers cannot
-//          starve writers, while `SHARE -> EXCLUSIVE` upgrades take priority
-//          ahead of newly queued non-holder waiters.
-//   2. Zero-Polling Interruptible Waits & Lifetime Safety:
-//        Synchronization state (`mu`, `cv`, lock buckets, wait-for graph) lives
-//        inside `struct State` owned via `std::shared_ptr<State> state_`.
-//        Blocked waiters register a `ScopedWaitCancelCallback` capturing
-//        `std::weak_ptr<State>` strictly BEFORE locking `state_->mu`:
-//          - Zero nested locks (`SessionActivity::mu_` and `state_->mu` are
-//            strict leaf locks, never held simultaneously).
-//          - Zero lost wakeups and 0% idle CPU via `cv.wait` / `cv.wait_until`.
-//          - Supports `lock_timeout` (`55P03`), `statement_timeout` (`57014`),
-//            `CancelRequest`/`pg_cancel_backend` (`57014`), and
-//            `pg_terminate_backend`/shutdown (`57P01`).
-//   3. Immediate Wait-For-Graph Deadlock Detection (`40P01`):
-//        Tracks `wait_for_[waiter_txn_id] -> {blocker_txn_ids}` across both
-//        conflicting holders and earlier conflicting queued waiters, running
-//        iterative DFS cycle detection BEFORE sleeping and on every wakeup to
-//        catch both static AB-BA cycles and dynamic upgrade deadlocks.
-//   4. Statement & Savepoint Undo Log + `pg_locks` Observability:
-//        Maintains per-transaction `undo_log`, `stmt_undo_mark`, and
-//        `savepoint_undo_marks` so statement rollbacks and `ROLLBACK TO
-//        SAVEPOINT` cleanly release new locks and downgrade `SHARE ->
-//        EXCLUSIVE` upgrades back to `SHARE`, while `Snapshot()` exports a
-//        deterministic lock table view for `pg_catalog.pg_locks`.
+//   1. PostgreSQL 6-Mode Multi-Granularity Matrix + Backward-Compatible Aliases:
+//        - `ACCESS_SHARE` (`AccessShareLock`; `TUPLE`: `ShareLock`, alias `SHARE`)
+//        - `ROW_EXCLUSIVE` (`RowExclusiveLock`: DML target & cascading FK child)
+//        - `SHARE_UPDATE_EXCLUSIVE` (`ShareUpdateExclusiveLock`: ANALYZE,
+//          AUTO-ANALYZE, CREATE/DROP STATISTICS — concurrent with SELECT & DML)
+//        - `SHARE_LOCK` (`ShareLock`: self-compatible read-only schema lock)
+//        - `SHARE_ROW_EXCLUSIVE` (`ShareRowExclusiveLock`: CREATE INDEX, FK
+//          parent DDL — concurrent with SELECT while serializing writes/DDL)
+//        - `ACCESS_EXCLUSIVE` (`AccessExclusiveLock`; `TUPLE`: `ExclusiveLock`,
+//          alias `EXCLUSIVE`)
+//        - Per-holder 1-byte mode bitmasks (`HolderInfo::mode_mask`) match
+//          PostgreSQL `PROCLOCK.holdMask`, preserving exact multi-mode
+//          re-entrancy and savepoint downgrades without losing prior modes.
+//        - Conflict-aware fairness: incoming non-holder requesters queue behind
+//          earlier *conflicting* waiters only (a queued `ShareRowExclusiveLock`
+//          or `ShareUpdateExclusiveLock` never stalls incoming `AccessShareLock`
+//          readers), while existing-holder upgrades take priority ahead of
+//          non-holder waiters to prevent false self-deadlocks.
+//   2. Striped 64-Shard Locking & Zero-Thundering-Herd Wakeups:
+//        - Replaces single global `mu`/`cv` with 64 cache-line-aligned
+//          `TxnShard`s (L1) and 64 cache-line-aligned `KeyShard`s (L2, each with
+//          its own `mu` + `cv`), plus a cold-path `wfg_mu` (L0) touched ONLY
+//          during blocking contention, contended WFG refreshes, and
+//          `HasWaiterForHolder()`.
+//        - Strict 3-level lock DAG (zero mutex cycles):
+//            `wfg_mu` (L0) -> `TxnShard[0..63]` (L1, asc) -> `KeyShard[0..63]` (L2, asc)
+//        - Uncontended `Acquire`, `CommitStatement`, `Savepoint`,
+//          `ReleaseSavepoint`, `CaptureUndoMark`, and uncontended `ReleaseAll` /
+//          `Rollback*` never touch `wfg_mu` or any global lock.
+//   3. Zero-Polling Interruptible Waits & Cross-Layer Deadlock Detection:
+//        - `ScopedWaitCancelCallback` is registered strictly outside all
+//          `LockManager` mutexes, capturing `std::weak_ptr<State>` and the
+//          target `key_shard_idx` so cancellation wakes only that shard's CV.
+//        - `Acquire()` evaluates `wake_pred` against a stack-local
+//          `recorded_blockers` set under `KeyShard::mu` (zero data races on
+//          `state->wait_for`) and runs full cross-layer `RowLock <-> MDL` DFS
+//          cycle detection under `wfg_mu`.
 // =============================================================================
 
+#include <array>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -62,12 +68,107 @@
 
 namespace rocksql {
 
-// Row-level and metadata lock strength. Ordered so numeric comparison (`>=`)
-// encodes mode dominance (`EXCLUSIVE > SHARE`).
+// Row-level and PostgreSQL-compatible 6-mode metadata lock strength.
+//
+// `TUPLE` row locks restrict themselves to `SHARE` (`ACCESS_SHARE`) and
+// `EXCLUSIVE` (`ACCESS_EXCLUSIVE`), whose conflict bitmasks reproduce the exact
+// 2-mode row-lock compatibility matrix.
 enum class RowLockMode : uint8_t {
-  SHARE = 1,
-  EXCLUSIVE = 2,
+  ACCESS_SHARE = 1,            // PG AccessShareLock       (TUPLE: ShareLock)
+  ROW_EXCLUSIVE = 2,           // PG RowExclusiveLock      (DML target/FK child)
+  SHARE_UPDATE_EXCLUSIVE = 3,  // PG ShareUpdateExclusiveLock (ANALYZE/STATS)
+  SHARE_LOCK = 4,              // PG ShareLock             (self-compatible)
+  SHARE_ROW_EXCLUSIVE = 5,     // PG ShareRowExclusiveLock (CREATE INDEX/FK)
+  ACCESS_EXCLUSIVE = 6,        // PG AccessExclusiveLock   (TUPLE: ExclusiveLock)
+
+  // Backward-compatible aliases for TUPLE row locks and 2-mode callers.
+  SHARE = ACCESS_SHARE,
+  EXCLUSIVE = ACCESS_EXCLUSIVE,
 };
+
+// Returns the single bitmask bit representing `mode` (bits 1..6 fit in uint8_t).
+[[nodiscard]] constexpr uint8_t LockModeBit(RowLockMode mode) noexcept {
+  return static_cast<uint8_t>(1u << static_cast<uint8_t>(mode));
+}
+
+// Symmetric conflict bitmask for `mode` across all 6 lock strengths:
+//   - ACCESS_SHARE (1)           conflicts with {6}
+//   - ROW_EXCLUSIVE (2)          conflicts with {4, 5, 6}
+//   - SHARE_UPDATE_EXCLUSIVE (3) conflicts with {3, 4, 5, 6}
+//   - SHARE_LOCK (4)             conflicts with {2, 3, 5, 6}
+//   - SHARE_ROW_EXCLUSIVE (5)    conflicts with {2, 3, 4, 5, 6}
+//   - ACCESS_EXCLUSIVE (6)       conflicts with {1, 2, 3, 4, 5, 6}
+[[nodiscard]] constexpr uint8_t LockConflictMask(RowLockMode mode) noexcept {
+  constexpr uint8_t kB1 = LockModeBit(RowLockMode::ACCESS_SHARE);
+  constexpr uint8_t kB2 = LockModeBit(RowLockMode::ROW_EXCLUSIVE);
+  constexpr uint8_t kB3 = LockModeBit(RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+  constexpr uint8_t kB4 = LockModeBit(RowLockMode::SHARE_LOCK);
+  constexpr uint8_t kB5 = LockModeBit(RowLockMode::SHARE_ROW_EXCLUSIVE);
+  constexpr uint8_t kB6 = LockModeBit(RowLockMode::ACCESS_EXCLUSIVE);
+
+  constexpr std::array<uint8_t, 7> kTable = {
+      0u,
+      kB6,
+      static_cast<uint8_t>(kB4 | kB5 | kB6),
+      static_cast<uint8_t>(kB3 | kB4 | kB5 | kB6),
+      static_cast<uint8_t>(kB2 | kB3 | kB5 | kB6),
+      static_cast<uint8_t>(kB2 | kB3 | kB4 | kB5 | kB6),
+      static_cast<uint8_t>(kB1 | kB2 | kB3 | kB4 | kB5 | kB6),
+  };
+
+  const uint8_t idx = static_cast<uint8_t>(mode);
+  return (idx < kTable.size()) ? kTable[idx] : kTable[6];
+}
+
+// Bitmask of held modes that dominate `mode` for re-entrancy checks (i.e., if
+// `(held_mask & LockDominatedByMask(mode)) != 0`, the transaction already holds
+// `mode` or a strictly stronger mode covering all its conflicts).
+[[nodiscard]] constexpr uint8_t LockDominatedByMask(RowLockMode mode) noexcept {
+  constexpr uint8_t kB1 = LockModeBit(RowLockMode::ACCESS_SHARE);
+  constexpr uint8_t kB2 = LockModeBit(RowLockMode::ROW_EXCLUSIVE);
+  constexpr uint8_t kB3 = LockModeBit(RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+  constexpr uint8_t kB4 = LockModeBit(RowLockMode::SHARE_LOCK);
+  constexpr uint8_t kB5 = LockModeBit(RowLockMode::SHARE_ROW_EXCLUSIVE);
+  constexpr uint8_t kB6 = LockModeBit(RowLockMode::ACCESS_EXCLUSIVE);
+
+  constexpr std::array<uint8_t, 7> kTable = {
+      0u,
+      static_cast<uint8_t>(kB1 | kB2 | kB3 | kB4 | kB5 | kB6),
+      static_cast<uint8_t>(kB2 | kB5 | kB6),
+      static_cast<uint8_t>(kB3 | kB5 | kB6),
+      static_cast<uint8_t>(kB4 | kB5 | kB6),
+      static_cast<uint8_t>(kB5 | kB6),
+      kB6,
+  };
+
+  const uint8_t idx = static_cast<uint8_t>(mode);
+  return (idx < kTable.size()) ? kTable[idx] : kTable[6];
+}
+
+// Returns true iff lock modes `a` and `b` conflict with each other.
+[[nodiscard]] constexpr bool LockModesConflict(RowLockMode a,
+                                               RowLockMode b) noexcept {
+  return (LockConflictMask(a) & LockModeBit(b)) != 0;
+}
+
+// Lattice join (`lub(a, b)`) for merging two MDL requests targeting the same
+// object within a single statement (`CanonicalizeMdlTargets`):
+//   - `(ROW_EXCLUSIVE, SHARE_LOCK)` and `(SHARE_UPDATE_EXCLUSIVE, SHARE_LOCK)`
+//     are incomparable in the PostgreSQL lock lattice and promote cleanly to
+//     `SHARE_ROW_EXCLUSIVE` (their exact conflict-set union).
+//   - All other pairs are totally ordered and return `std::max(a, b)`.
+[[nodiscard]] constexpr RowLockMode MergeLockMode(RowLockMode a,
+                                                  RowLockMode b) noexcept {
+  if ((a == RowLockMode::SHARE_LOCK &&
+       (b == RowLockMode::ROW_EXCLUSIVE ||
+        b == RowLockMode::SHARE_UPDATE_EXCLUSIVE)) ||
+      (b == RowLockMode::SHARE_LOCK &&
+       (a == RowLockMode::ROW_EXCLUSIVE ||
+        a == RowLockMode::SHARE_UPDATE_EXCLUSIVE))) {
+    return RowLockMode::SHARE_ROW_EXCLUSIVE;
+  }
+  return static_cast<uint8_t>(a) >= static_cast<uint8_t>(b) ? a : b;
+}
 
 // Resource granularity / category managed by `LockManager` and projected into
 // `pg_catalog.pg_locks.locktype`. Ordered canonically for `Snapshot()` sorting.
@@ -104,6 +205,9 @@ struct LockSnapshotEntry {
 
 class LockManager {
  public:
+  static constexpr size_t kNumKeyShards = 64;
+  static constexpr size_t kNumTxnShards = 64;
+
   LockManager() : state_(std::make_shared<State>()) {}
   ~LockManager() = default;
 
@@ -124,16 +228,11 @@ class LockManager {
 
   // Encodes a canonical index-name MDL key:
   // `"\x00mdl:idx:" + norm_schema + "\x00" + index_name`.
-  //
-  // Disjoint from both KV row keys and table MDL keys so an index and table
-  // sharing the same name never contend inside `LockManager`.
   [[nodiscard]] static std::string EncodeIndexMdlKey(
       std::string_view norm_schema, std::string_view index_name);
 
   // Encodes a canonical sequence-name MDL key:
   // `"\x00mdl:seq:" + norm_schema + "\x00" + seq_name`.
-  //
-  // Disjoint from KV row keys, table MDL keys, and index MDL keys.
   [[nodiscard]] static std::string EncodeSequenceMdlKey(
       std::string_view norm_schema, std::string_view seq_name);
 
@@ -142,28 +241,19 @@ class LockManager {
   [[nodiscard]] static std::string EncodeTypeMdlKey(
       std::string_view norm_schema, std::string_view type_name);
 
+  // Encodes a canonical extended-statistics MDL key:
+  // `"\x00mdl:stx:" + norm_schema + "\x00" + stat_name`.
   [[nodiscard]] static std::string EncodeStatisticMdlKey(
       std::string_view norm_schema, std::string_view stat_name);
 
   // Encodes a canonical schema-level MDL key:
   // `"\x00mdl:sch:" + schema_name`.
-  //
-  // Disjoint from KV row keys and all table/index/sequence MDL keys; acquired
-  // strictly ahead of `TABLE < INDEX < SEQUENCE` so `DROP/ALTER SCHEMA`
-  // serializes cleanly against concurrent object DDL and queries.
   [[nodiscard]] static std::string EncodeSchemaMdlKey(
       std::string_view schema_name);
 
   // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
   // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
   // behalf of `txn_id`.
-  //
-  // Behavior under conflict depends on `wait_policy`:
-  //   - `NOWAIT`: immediately returns `55P03` (`LOCK_NOT_AVAILABLE`).
-  //   - `SKIP_LOCKED`: immediately returns `LockAcquireOutcome::SKIPPED`.
-  //   - `BLOCK`: checks Wait-For-Graph for deadlocks (`40P01`) and sleeps
-  //     without polling until granted, cancelled/terminated (`57014`/`57P01`),
-  //     timed out on `lock_timeout_ms` (`55P03`), or dynamically deadlocked.
   [[nodiscard]] Result<LockAcquireOutcome> Acquire(
       uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
       std::string_view logical_key, RowLockMode mode,
@@ -175,8 +265,8 @@ class LockManager {
   // `undo_log` memory immediately when no savepoints are active).
   void CommitStatement(uint64_t txn_id);
 
-  // Undoes all row locks/upgrades acquired since `stmt_undo_mark` and wakes
-  // any unblocked waiters.
+  // Undoes all locks/upgrades acquired since `stmt_undo_mark`, refreshes WFG
+  // edges for any contended buckets, and wakes only the affected key shards.
   void RollbackStatement(uint64_t txn_id);
 
   // Records a savepoint mark at the current `undo_log` position (keeping
@@ -189,31 +279,26 @@ class LockManager {
   void RollbackToSavepoint(uint64_t txn_id, size_t target_depth);
 
   // Discards savepoint marks at and above `target_depth` without releasing any
-  // held row locks.
+  // held locks.
   void ReleaseSavepoint(uint64_t txn_id, size_t target_depth);
 
   // Rolls back the most recent uncommitted statement lock entry iff its key
-  // matches `logical_key` and it sits above `stmt_undo_mark` (used when EPQ or
-  // multi-table `SKIP LOCKED` discards a candidate row without disturbing locks
-  // retained from earlier statements or earlier rows).
+  // matches `logical_key` and it sits above `stmt_undo_mark`.
   void RollbackUncommittedLock(uint64_t txn_id, std::string_view logical_key);
 
-  // Captures the current `undo_log` depth for `txn_id` (used before acquiring
-  // per-row locks across one or more target tables so a partial `SKIP LOCKED`
-  // or EPQ rejection unwinds ONLY newly added locks/upgrades for that row,
-  // preserving re-entrant locks already held from earlier rows or statements).
+  // Captures the current `undo_log` depth for `txn_id`.
   [[nodiscard]] size_t CaptureUndoMark(uint64_t txn_id) const;
 
   // Unwinds `undo_log` back to `std::max(mark, stmt_undo_mark)` and wakes any
-  // unblocked waiters outside `state_->mu`.
+  // unblocked waiters outside all internal mutexes.
   void RollbackToUndoMark(uint64_t txn_id, size_t mark);
 
-  // Releases every lock held by `txn_id`, cleans up empty buckets and wait-for
-  // entries, and wakes any unblocked waiters.
+  // Releases every lock held by `txn_id`, cleans up empty buckets, refreshes
+  // WFG edges for any contended buckets, and wakes only those key shards.
   void ReleaseAll(uint64_t txn_id);
 
   // Returns a deterministic snapshot of all currently granted holders and active
-  // waiters, sorted by `(txn_id, kind, table_id, !granted)`.
+  // waiters, sorted by `(txn_id, kind, table_id, !granted, mode)`.
   [[nodiscard]] std::vector<LockSnapshotEntry> Snapshot() const;
 
   // Returns true iff at least one transaction is currently queued waiting on
@@ -237,28 +322,33 @@ class LockManager {
     }
   };
 
+  struct HolderInfo {
+    uint8_t mode_mask = 0;
+    uint32_t session_pid = 0;
+  };
+
   struct WaitEntry {
     uint64_t txn_id = 0;
     uint32_t session_pid = 0;
-    RowLockMode requested_mode = RowLockMode::SHARE;
+    RowLockMode requested_mode = RowLockMode::ACCESS_SHARE;
     int64_t wait_start_pg_usecs = 0;
   };
 
   struct LockBucket {
     uint32_t table_id = 0;
     LockResourceKind kind = LockResourceKind::TUPLE;
-    std::unordered_map<uint64_t, RowLockMode> holders;
+    std::unordered_map<uint64_t, HolderInfo> holders;
     std::vector<WaitEntry> waiters;
   };
 
   struct LockUndoEntry {
     std::string key;
-    std::optional<RowLockMode> prev_mode;
+    uint8_t prev_mask = 0;  // 0 => newly acquired lock; non-zero => downgrade
   };
 
   struct TxnLockState {
     uint32_t session_pid = 0;
-    std::unordered_map<std::string, RowLockMode, TransparentStringHash,
+    std::unordered_map<std::string, uint8_t, TransparentStringHash,
                        std::equal_to<>>
         held_locks;
     std::vector<LockUndoEntry> undo_log;
@@ -267,20 +357,49 @@ class LockManager {
 
     // Populated strictly while this transaction is blocked inside `Acquire()`
     // so `HasWaiterForHolder()` can traverse live Wait-For edges directly from
-    // `state_->table` buckets.
+    // `KeyShard::table` buckets.
     std::string waiting_key;
-    RowLockMode waiting_mode = RowLockMode::SHARE;
+    RowLockMode waiting_mode = RowLockMode::ACCESS_SHARE;
   };
 
-  struct State {
-    std::mutex mu;
+  struct ContendedKeyRef {
+    std::string key;
+    size_t shard_idx = 0;
+  };
+
+  struct alignas(64) TxnShard {
+    mutable std::mutex mu;
+    std::unordered_map<uint64_t, TxnLockState> txns;
+  };
+
+  struct alignas(64) KeyShard {
+    mutable std::mutex mu;
     std::condition_variable cv;
     std::unordered_map<std::string, LockBucket, TransparentStringHash,
                        std::equal_to<>>
         table;
-    std::unordered_map<uint64_t, TxnLockState> txns;
-    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> wait_for;
   };
+
+  // Shared state owned via `std::shared_ptr` so `ScopedWaitCancelCallback`
+  // captures `std::weak_ptr<State>` safely across `LockManager` teardown.
+  //
+  // Strict 3-Level Lock Hierarchy (NEVER invert):
+  //   `wfg_mu` (L0) -> `txn_shards[0..63].mu` (L1, asc) -> `key_shards[0..63].mu` (L2, asc)
+  struct State {
+    mutable std::mutex wfg_mu;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> wait_for;
+
+    std::array<TxnShard, kNumTxnShards> txn_shards;
+    std::array<KeyShard, kNumKeyShards> key_shards;
+  };
+
+  [[nodiscard]] static size_t KeyShardIndex(std::string_view key) noexcept {
+    return std::hash<std::string_view>{}(key) & (kNumKeyShards - 1);
+  }
+
+  [[nodiscard]] static size_t TxnShardIndex(uint64_t txn_id) noexcept {
+    return static_cast<size_t>((txn_id ^ (txn_id >> 6)) & (kNumTxnShards - 1));
+  }
 
   [[nodiscard]] static bool CanGrantLocked(const LockBucket& bucket,
                                            uint64_t txn_id, RowLockMode mode);
@@ -296,18 +415,37 @@ class LockManager {
       const State& state, uint64_t start_waiter,
       const std::unordered_set<uint64_t>& direct_blockers);
 
-  static void GrantLockLocked(State& state, LockBucket& bucket, uint64_t txn_id,
-                              uint32_t session_pid, uint32_t table_id,
-                              LockResourceKind kind,
-                              std::string_view logical_key, RowLockMode mode);
+  // Grants `mode` into `bucket` and `txn_state` (caller holds `TxnShard::mu`
+  // and `KeyShard::mu`). Returns `true` iff an existing holder expanded its
+  // held `mode_mask` while `bucket.waiters` was non-empty (requiring a WFG
+  // refresh and shard CV wakeup so queued waiters observe any new conflict).
+  [[nodiscard]] static bool GrantLockLocked(
+      TxnShard& txn_shard, LockBucket& bucket, uint64_t txn_id,
+      uint32_t session_pid, uint32_t table_id, LockResourceKind kind,
+      std::string_view logical_key, RowLockMode mode);
 
-  [[nodiscard]] static bool UndoEntryLocked(State& state, TxnLockState& txn,
-                                            uint64_t txn_id,
-                                            const LockUndoEntry& entry);
+  // Refreshes `state.wait_for[w.txn_id]` for every waiter currently queued on
+  // `bucket` (caller holds `wfg_mu` and `KeyShard::mu`).
+  static void RefreshBucketWaitersWfgLocked(State& state,
+                                            const LockBucket& bucket);
 
-  [[nodiscard]] static bool RollbackToUndoMarkLocked(State& state,
-                                                     uint64_t txn_id,
-                                                     size_t mark);
+  // Acquires `wfg_mu` -> each distinct contended `KeyShard::mu` in ascending
+  // order to refresh WFG edges for remaining waiters on `contended_keys`,
+  // unlocks all locks, and calls `cv.notify_all()` on those shards only.
+  void RefreshWfgAndNotifyContended(
+      std::vector<ContendedKeyRef> contended_keys) const;
+
+  // Undoes a single `LockUndoEntry` while caller holds `TxnShard::mu` (acquires
+  // and releases the entry's `KeyShard::mu` internally). Appends to
+  // `*contended_keys` iff the bucket has waiting transactions that may be
+  // unblocked or whose WFG blockers changed.
+  static void UndoEntryLocked(State& state, TxnLockState& txn, uint64_t txn_id,
+                              const LockUndoEntry& entry,
+                              std::vector<ContendedKeyRef>* contended_keys);
+
+  static void RollbackToUndoMarkLocked(
+      State& state, TxnShard& txn_shard, uint64_t txn_id, size_t mark,
+      std::vector<ContendedKeyRef>* contended_keys);
 
   std::shared_ptr<State> state_;
 };

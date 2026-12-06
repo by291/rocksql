@@ -887,11 +887,33 @@ std::vector<std::vector<Value>> MaterializePgLocks(
         (!is_mdl || entry.table_id != 0)
             ? Value::MakeInt8(PgTableOid(entry.table_id))
             : Value::Null(LogicalType{TypeId::INT8});
-    const char* mode_str =
-        is_mdl ? (entry.mode == RowLockMode::EXCLUSIVE ? "AccessExclusiveLock"
-                                                       : "AccessShareLock")
-               : (entry.mode == RowLockMode::EXCLUSIVE ? "ExclusiveLock"
-                                                       : "ShareLock");
+
+    const char* mode_str = "AccessShareLock";
+    if (!is_mdl) {
+      mode_str = (entry.mode == RowLockMode::EXCLUSIVE) ? "ExclusiveLock"
+                                                        : "ShareLock";
+    } else {
+      switch (entry.mode) {
+        case RowLockMode::ACCESS_SHARE:
+          mode_str = "AccessShareLock";
+          break;
+        case RowLockMode::ROW_EXCLUSIVE:
+          mode_str = "RowExclusiveLock";
+          break;
+        case RowLockMode::SHARE_UPDATE_EXCLUSIVE:
+          mode_str = "ShareUpdateExclusiveLock";
+          break;
+        case RowLockMode::SHARE_LOCK:
+          mode_str = "ShareLock";
+          break;
+        case RowLockMode::SHARE_ROW_EXCLUSIVE:
+          mode_str = "ShareRowExclusiveLock";
+          break;
+        case RowLockMode::ACCESS_EXCLUSIVE:
+          mode_str = "AccessExclusiveLock";
+          break;
+      }
+    }
 
     const std::vector<Value> full_row = {
         Value::MakeText(locktype),
