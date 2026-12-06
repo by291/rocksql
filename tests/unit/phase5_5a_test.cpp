@@ -545,7 +545,7 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
   // 2. Suspended in-txn streaming portal materialized via interleaved DML:
   //    tracked in `MemoryManager::CurrentBytes() > 0` while suspended, then
   //    immediately drops to `CurrentBytes() == 0` upon reaching EOF in
-  //    `FetchPortalWireBatch()` (even BEFORE `ClosePortal()`), and re-executing
+  //    `ExecutePortalBatch()` (even BEFORE `ClosePortal()`), and re-executing
   //    the exhausted portal yields 0 rows + `SELECT <N>` command tag.
   {
     const auto unique_tag =

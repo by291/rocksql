@@ -532,11 +532,19 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
       sess->BindText("p_bad", "ins", {"9999999999999", "a", "1.00", "t"})
           .sql_state(),
       SqlState::NUMERIC_OUT_OF_RANGE);
-  // Direct typed `BindValues` rejects mismatched parameter types cleanly.
+  // Direct typed `BindValues` rejects mismatched parameter types cleanly
+  // (including parameterized `NUMERIC(18, 6)` vs `NUMERIC(10, 2)` precision/scale).
   EXPECT_EQ(sess->BindValues(
                     "p_bad", "ins",
                     {Value::MakeText("wrong"), Value::MakeText("a"),
                      Value::Null(LogicalType::Numeric(10, 2)),
+                     Value::MakeBool(true)})
+                .sql_state(),
+            SqlState::DATATYPE_MISMATCH);
+  EXPECT_EQ(sess->BindValues(
+                    "p_bad", "ins",
+                    {Value::MakeInt4(1), Value::MakeText("a"),
+                     Value::MakeNumeric(Int128{100}, 18, 6),
                      Value::MakeBool(true)})
                 .sql_state(),
             SqlState::DATATYPE_MISMATCH);

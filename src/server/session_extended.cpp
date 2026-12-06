@@ -4,8 +4,8 @@
 //
 // Implements `Session`'s stateful PostgreSQL v3 Extended Query operations
 // (keeping Simple Query execution and txn state transitions in `session.cpp`,
-// GUCs in `session_guc.cpp`, and MDL/DDL/`ANALYZE`/`EXPLAIN` in
-// `session_ddl.cpp`):
+// GUCs in `guc_registry.cpp` / `session_config.hpp`, and DDL/`ANALYZE`/`EXPLAIN`
+// in `session_utility.cpp`):
 //   - `Parse`: parses SQL, rejects multi-command strings (`42601`), installs
 //     `ScopedCatalogTxnView` when `IN_TXN`, acquires transient `SHARE` MDL
 //     (never `EXCLUSIVE` at prepare time, and never leaking locks across
@@ -347,7 +347,10 @@ Status Session::BindWithDecoder(const std::string& portal_name,
     if (portal_name.empty() && txn_state_ != TxnState::FAILED_TXN) {
       if (auto old_it = portals_.find(""); old_it != portals_.end()) {
         (void)CloseOrAbortPortalStream(&old_it->second);
-        portals_.erase(old_it);
+        // Use key-based erase: `CloseOrAbortPortalStream` may trigger
+        // `AbortForTermination()` on `57P01`, which clears `portals_` and
+        // invalidates `old_it`.
+        portals_.erase("");
       }
     }
     return fail(stmt_name,
@@ -371,7 +374,9 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   // `TxnIterator` or auto-commit `owned_txn` is abandoned silently.
   if (auto old_it = portals_.find(portal_name); old_it != portals_.end()) {
     Status close_st = CloseOrAbortPortalStream(&old_it->second);
-    portals_.erase(old_it);
+    // Key-based erase avoids iterator invalidation if `ADMIN_SHUTDOWN` cleared
+    // `portals_` inside `CloseOrAbortPortalStream`.
+    portals_.erase(portal_name);
     if (!close_st.ok()) {
       return fail(stmt.sql, FailInTxn(std::move(close_st)));
     }
@@ -444,7 +449,7 @@ Status Session::BindValues(const std::string& portal_name,
             continue;
           }
           if (param_types[i].id != TypeId::SQL_NULL &&
-              bound_params[i].Type().id != param_types[i].id) {
+              bound_params[i].Type() != param_types[i]) {
             return Status::Errorf(
                 SqlState::DATATYPE_MISMATCH,
                 "parameter ${} type mismatch: expected {}, got {}", i + 1,
@@ -648,8 +653,9 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     if (active_portal_exec_armed_) {
       EndStreamingStatementActivity();
       active_portal_exec_armed_ = false;
+    } else {
+      OnNonQueryProtocolStepEnd();
     }
-    OnNonQueryProtocolStepEnd();
   };
 
   if (db_ == nullptr || db_->catalog() == nullptr ||
@@ -1041,7 +1047,9 @@ Status Session::ClosePortal(const std::string& portal_name) {
 
   if (auto it = portals_.find(portal_name); it != portals_.end()) {
     Status close_st = CloseOrAbortPortalStream(&it->second);
-    portals_.erase(it);
+    // Key-based erase avoids iterator invalidation if `ADMIN_SHUTDOWN` cleared
+    // `portals_` inside `CloseOrAbortPortalStream`.
+    portals_.erase(portal_name);
     if (!close_st.ok()) {
       return FailInTxn(std::move(close_st));
     }

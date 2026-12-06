@@ -11,7 +11,7 @@
 //   2. `SuspendedPortalChunkMaterializationWireAndEofCleanup`:
 //      In-txn streaming portal suspended -> materialized via interleaved DML
 //      and GUC change (`MaterializeSuspendedInTxnPortals()`) -> streamed via
-//      `FetchPortalWireBatch()` (including non-UTC `TIMESTAMPTZ`) -> immediate
+//      `ExecutePortalBatch()` (including non-UTC `TIMESTAMPTZ`) -> immediate
 //      `CurrentBytes() == 0` at EOF before `ClosePortal()`, and PG re-execute
 //      returns 0 rows + `SELECT <N>`.
 //   3. `OutOfCoreBlockPagedWindowSqlParityAndParallelSpill`:

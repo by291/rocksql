@@ -79,6 +79,20 @@ void ResourceScheduler::Stop() {
   }
   stopped_ = true;
 
+  // Signal both maintenance threads to cancel/stop upfront so an in-flight
+  // RocksDB compaction and `AUTO-ANALYZE` abort concurrently during shutdown.
+  {
+    std::lock_guard<std::mutex> aa_lock(auto_analyze_cv_mu_);
+    auto_analyze_stop_.store(true, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> gc_lock(gc_cv_mu_);
+    gc_stop_ = true;
+    gc_cancel_requested_.store(true, std::memory_order_release);
+  }
+  auto_analyze_cv_.notify_all();
+  gc_cv_.notify_all();
+
   // Stop the intra-query parallel worker pool first so no helper threads remain
   // active before maintenance threads and database subsystems tear down.
   if (parallel_executor_ != nullptr) {

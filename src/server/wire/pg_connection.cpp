@@ -619,14 +619,18 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
 
   while (true) {
     wire_detail::PgWireBatchSink batch_sink;
+    // Dispatch continuation batches at `Priority::HIGH` so an in-flight stream
+    // already holding autocommit MDL locks and an MVCC snapshot is never shed
+    // mid-stream by `NORMAL` queue backpressure.
     auto batch_res = co_await RunOnWorkerPool(
-        worker_pool_, CurrentTaskPriority(),
+        worker_pool_, WorkerPool::Priority::HIGH,
         [&]() { return session_->FetchNextSimpleBatch(batch_sink); });
     if (co_await TerminateIfFatal(batch_res.status())) {
       co_return SimpleStmtOutcome::DISCONNECT;
     }
 
     if (!batch_res.ok()) {
+      co_await abort_simple_on_io_error();
       const bool write_ok = co_await EmitSimpleErrorAndReady(batch_res.status());
       co_return write_ok ? SimpleStmtOutcome::HANDLED_ERROR
                          : SimpleStmtOutcome::DISCONNECT;
@@ -846,10 +850,16 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
   // TCP backpressure without materializing full result sets in server RAM.
   while (true) {
     wire_detail::PgWireBatchSink sink;
+    const bool batch_is_first = is_first_batch;
+    // Dispatch continuation batches (`!batch_is_first`) at `Priority::HIGH` so
+    // an already-started streaming `Execute` holding MDL/MVCC snapshots and
+    // armed statement activity is never shed mid-stream by `NORMAL` queue caps.
+    const WorkerPool::Priority prio =
+        batch_is_first ? CurrentTaskPriority() : WorkerPool::Priority::HIGH;
     auto batch_res = co_await RunOnWorkerPool(
-        worker_pool_, CurrentTaskPriority(), [&]() {
+        worker_pool_, prio, [&]() {
           return session_->ExecutePortalBatch(msg.portal_name, msg.max_rows,
-                                              is_first_batch, &rows_fetched,
+                                              batch_is_first, &rows_fetched,
                                               sink);
         });
     is_first_batch = false;
@@ -858,6 +868,12 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       co_return false;
     }
     if (!batch_res.ok()) {
+      if (!batch_is_first ||
+          batch_res.status().sql_state() == SqlState::TOO_MANY_CONNECTIONS) {
+        co_await RunHighCleanupOnWorker(worker_pool_, [&]() {
+          session_->AbortActivePortalExecute(msg.portal_name);
+        });
+      }
       co_return co_await EmitExtendedError(batch_res.status());
     }
 
@@ -974,13 +990,15 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   // statement with zero trailing empty EOF hop.
   while (has_more_statements) {
     auto start_res = co_await RunOnWorkerPool(
-        worker_pool_, CurrentTaskPriority(),
+        worker_pool_, WorkerPool::Priority::HIGH,
         [&]() { return session_->StartNextSimpleStatement(); });
     if (co_await TerminateIfFatal(start_res.status())) {
       co_return false;
     }
 
     if (!start_res.ok()) {
+      co_await RunHighCleanupOnWorker(
+          worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
       co_return co_await EmitSimpleErrorAndReady(start_res.status());
     }
 

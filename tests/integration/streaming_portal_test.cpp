@@ -14,7 +14,7 @@
 //   3. `IDLE` suspended portal deadlock protection (`FOR UPDATE` + `UPDATE` /
 //      `DROP TABLE`), thread-local `ScopedSearchPath` + `ScopedCatalogTxnView`
 //      preservation on resumed batches, and `SimpleQueryStream` /
-//      `FetchPortalWireBatch` multi-batch wire encoding & mid-stream abort.
+//      `ExecutePortalBatch` multi-batch wire encoding & mid-stream abort.
 // =============================================================================
 
 #include <gtest/gtest.h>
