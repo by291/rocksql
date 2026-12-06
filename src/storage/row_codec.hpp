@@ -286,6 +286,14 @@ class RowCodec {
           row_version);
     }
 
+    if (layout->schema_version != row_version) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "RowCodec::DecodeRowWithEvolution: lookup returned schema_version {} "
+          "for row schema_version {}",
+          layout->schema_version, row_version);
+    }
+
     const uint16_t row_col_count =
         binary_codec::DecodeU16Le(raw_val.data() + 3);
     if (row_col_count != layout->physical_col_count) {
@@ -326,7 +334,20 @@ class RowCodec {
 
       const EvolvedColumnBinding& binding =
           layout->logical_to_physical[logical_idx];
+      if (binding.type != current_schema[logical_idx]) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "RowCodec::DecodeRowWithEvolution: evolved column binding type "
+            "does not match current schema");
+      }
+
       if (binding.physical_slot == EvolvedColumnBinding::kAbsentSlot) {
+        if (binding.default_value.Type() != current_schema[logical_idx]) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RowCodec::DecodeRowWithEvolution: absent column default value "
+              "type does not match current schema");
+        }
         if (Status st = on_default_value(out_c, binding.default_value);
             !st.ok()) {
           return st;

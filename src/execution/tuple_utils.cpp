@@ -21,10 +21,10 @@
 #include <utility>
 #include <vector>
 
+#include "common/composite_codec.hpp"
 #include "common/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
-#include "common/composite_codec.hpp"
 #include "storage/row_codec.hpp"
 
 namespace rocksql {

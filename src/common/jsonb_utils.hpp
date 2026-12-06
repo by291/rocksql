@@ -131,11 +131,6 @@ struct JsonbNode {
 // `JsonbNumber`.
 [[nodiscard]] Result<JsonbNumber> ParseJsonbNumber(std::string_view raw);
 
-// Compares two `JsonbNumber` values numerically (`-1`, `0`, `+1`).
-// Guarantees `1 == 1.0 == 1e0` and `-0.0 == 0`.
-[[nodiscard]] int CompareJsonbNumber(const JsonbNumber& a,
-                                     const JsonbNumber& b) noexcept;
-
 // -----------------------------------------------------------------------------
 // Ingestion (`simdjson` On-Demand), Binary Encoding & PG Text Formatting
 // -----------------------------------------------------------------------------
@@ -161,13 +156,6 @@ struct JsonbNode {
 // Decodes a Binary JSONB slice into a mutable `JsonbNode` tree (used by
 // mutating operators such as `jsonb_set`, `||`, `-`, `#-`, `jsonb_strip_nulls`).
 [[nodiscard]] Result<JsonbNode> DecodeBinaryToNode(std::string_view bin);
-
-// Parses raw JSON text into a `JsonbNode` tree (convenience bridge over
-// `ParseTextToBinary` + `DecodeBinaryToNode`).
-[[nodiscard]] Result<JsonbNode> ParseJsonb(std::string_view text);
-
-// Serializes a `JsonbNode` into PostgreSQL's canonical `jsonb_out` text.
-[[nodiscard]] std::string SerializeJsonb(const JsonbNode& node);
 
 // -----------------------------------------------------------------------------
 // Zero-DOM Read-Only Binary JSONB Operators
@@ -215,10 +203,6 @@ struct JsonbNode {
 // `+1`) directly on Binary JSONB slices.
 [[nodiscard]] int CompareBinary(std::string_view a,
                                 std::string_view b) noexcept;
-
-// Exact PostgreSQL `compareJsonbContainers` total ordering on `JsonbNode`s.
-[[nodiscard]] int CompareJsonbNodes(const JsonbNode& a,
-                                    const JsonbNode& b) noexcept;
 
 // Zero-DOM scalar extractors for `Value::CastTo` (`jsonb::boolean`,
 // `jsonb::int4/int8/float8/numeric`).

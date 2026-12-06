@@ -134,14 +134,14 @@ inline void MixBytes(uint64_t* h, std::string_view sv) noexcept {
   }
 }
 
-inline void MixJsonb(uint64_t* h, std::string_view canonical_jsonb,
+inline void MixJsonb(uint64_t* h, std::string_view binary_jsonb,
                      std::string* scratch) {
   // Encode via MemComparable `EncodeJsonbAsc` so numerically equal JSONB values
   // with distinct display text (e.g., `1` vs `1.0` vs `1e0`) hash identically.
   std::string local_buf;
   std::string* target = (scratch != nullptr) ? scratch : &local_buf;
   target->clear();
-  jsonb::EncodeJsonbAsc(canonical_jsonb, target);
+  jsonb::EncodeJsonbAsc(binary_jsonb, target);
   MixBytes(h, *target);
 }
 

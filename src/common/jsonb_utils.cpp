@@ -440,14 +440,24 @@ struct BinaryArrayView {
   uint32_t count = 0;
   size_t payload_start = 0;
 
-  [[nodiscard]] std::string_view Elem(uint32_t i) const noexcept {
-    const uint32_t start =
+  // Bounds-checked element slice extraction; returns `false` on corrupt or
+  // non-monotonic end offsets rather than throwing inside `noexcept` code.
+  [[nodiscard]] bool TryElem(uint32_t i,
+                             std::string_view* out) const noexcept {
+    if (i >= count) {
+      return false;
+    }
+    const size_t start =
         (i == 0) ? 0u
-                 : binary_codec::DecodeU32Le(bin.data() + 5u +
-                                             static_cast<size_t>(i - 1u) * 4u);
-    const uint32_t end = binary_codec::DecodeU32Le(
-        bin.data() + 5u + static_cast<size_t>(i) * 4u);
-    return bin.substr(payload_start + start, end - start);
+                 : static_cast<size_t>(binary_codec::DecodeU32Le(
+                       bin.data() + 5u + static_cast<size_t>(i - 1u) * 4u));
+    const size_t end = static_cast<size_t>(binary_codec::DecodeU32Le(
+        bin.data() + 5u + static_cast<size_t>(i) * 4u));
+    if (start > end || end > bin.size() - payload_start) {
+      return false;
+    }
+    *out = bin.substr(payload_start + start, end - start);
+    return true;
   }
 };
 
@@ -460,8 +470,16 @@ struct BinaryArrayView {
   }
 
   const uint32_t count = binary_codec::DecodeU32Le(bin.data() + 1);
+  if (static_cast<size_t>(count) > (bin.size() - 5u) / 4u) {
+    return false;
+  }
+
   const size_t payload_start = 5u + static_cast<size_t>(count) * 4u;
-  if (bin.size() < payload_start) {
+  const size_t total_payload_bytes =
+      (count == 0) ? 0u
+                   : static_cast<size_t>(binary_codec::DecodeU32Le(
+                         bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
+  if (total_payload_bytes != bin.size() - payload_start) {
     return false;
   }
 
@@ -478,24 +496,45 @@ struct BinaryObjectView {
   size_t keys_start = 0;
   size_t vals_start = 0;
 
-  [[nodiscard]] std::string_view Key(uint32_t i) const noexcept {
-    const uint32_t start =
+  // Bounds-checked key slice extraction constrained strictly to `[keys_start,
+  // vals_start)` so corrupt offsets can never throw or bleed into values.
+  [[nodiscard]] bool TryKey(uint32_t i,
+                            std::string_view* out) const noexcept {
+    if (i >= count) {
+      return false;
+    }
+    const size_t start =
         (i == 0) ? 0u
-                 : binary_codec::DecodeU32Le(bin.data() + 5u +
-                                             static_cast<size_t>(i - 1u) * 4u);
-    const uint32_t end = binary_codec::DecodeU32Le(
-        bin.data() + 5u + static_cast<size_t>(i) * 4u);
-    return bin.substr(keys_start + start, end - start);
+                 : static_cast<size_t>(binary_codec::DecodeU32Le(
+                       bin.data() + 5u + static_cast<size_t>(i - 1u) * 4u));
+    const size_t end = static_cast<size_t>(binary_codec::DecodeU32Le(
+        bin.data() + 5u + static_cast<size_t>(i) * 4u));
+    if (start > end || end > vals_start - keys_start) {
+      return false;
+    }
+    *out = bin.substr(keys_start + start, end - start);
+    return true;
   }
 
-  [[nodiscard]] std::string_view Val(uint32_t i) const noexcept {
-    const uint32_t start =
+  // Bounds-checked value slice extraction constrained strictly to `[vals_start,
+  // bin.size())`.
+  [[nodiscard]] bool TryVal(uint32_t i,
+                            std::string_view* out) const noexcept {
+    if (i >= count) {
+      return false;
+    }
+    const size_t start =
         (i == 0) ? 0u
-                 : binary_codec::DecodeU32Le(bin.data() + val_offs_pos +
-                                             static_cast<size_t>(i - 1u) * 4u);
-    const uint32_t end = binary_codec::DecodeU32Le(
-        bin.data() + val_offs_pos + static_cast<size_t>(i) * 4u);
-    return bin.substr(vals_start + start, end - start);
+                 : static_cast<size_t>(binary_codec::DecodeU32Le(
+                       bin.data() + val_offs_pos +
+                       static_cast<size_t>(i - 1u) * 4u));
+    const size_t end = static_cast<size_t>(binary_codec::DecodeU32Le(
+        bin.data() + val_offs_pos + static_cast<size_t>(i) * 4u));
+    if (start > end || end > bin.size() - vals_start) {
+      return false;
+    }
+    *out = bin.substr(vals_start + start, end - start);
+    return true;
   }
 };
 
@@ -508,18 +547,28 @@ struct BinaryObjectView {
   }
 
   const uint32_t count = binary_codec::DecodeU32Le(bin.data() + 1);
-  const size_t val_offs_pos = 5u + static_cast<size_t>(count) * 4u;
-  const size_t keys_start = val_offs_pos + static_cast<size_t>(count) * 4u;
-  if (bin.size() < keys_start) {
+  if (static_cast<size_t>(count) > (bin.size() - 5u) / 8u) {
     return false;
   }
+
+  const size_t val_offs_pos = 5u + static_cast<size_t>(count) * 4u;
+  const size_t keys_start = val_offs_pos + static_cast<size_t>(count) * 4u;
 
   const size_t total_key_bytes =
       (count == 0) ? 0u
                    : static_cast<size_t>(binary_codec::DecodeU32Le(
                          bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
+  if (total_key_bytes > bin.size() - keys_start) {
+    return false;
+  }
+
   const size_t vals_start = keys_start + total_key_bytes;
-  if (bin.size() < vals_start) {
+  const size_t total_val_bytes =
+      (count == 0) ? 0u
+                   : static_cast<size_t>(binary_codec::DecodeU32Le(
+                         bin.data() + val_offs_pos +
+                         static_cast<size_t>(count - 1u) * 4u));
+  if (total_val_bytes != bin.size() - vals_start) {
     return false;
   }
 
@@ -793,7 +842,12 @@ void FormatBinaryToTextRec(std::string_view bin, std::string* out) {
         if (i > 0) {
           out->append(", ");
         }
-        FormatBinaryToTextRec(av.Elem(i), out);
+        std::string_view elem;
+        if (av.TryElem(i, &elem)) {
+          FormatBinaryToTextRec(elem, out);
+        } else {
+          out->append("null");
+        }
       }
       out->push_back(']');
       return;
@@ -810,9 +864,14 @@ void FormatBinaryToTextRec(std::string_view bin, std::string* out) {
         if (i > 0) {
           out->append(", ");
         }
-        AppendEscapedJsonString(ov.Key(i), out);
+        std::string_view k;
+        std::string_view v;
+        if (!ov.TryKey(i, &k) || !ov.TryVal(i, &v)) {
+          break;
+        }
+        AppendEscapedJsonString(k, out);
         out->append(": ");
-        FormatBinaryToTextRec(ov.Val(i), out);
+        FormatBinaryToTextRec(v, out);
       }
       out->push_back('}');
       return;
@@ -842,7 +901,12 @@ void FormatBinaryPrettyRec(std::string_view bin, int indent, std::string* out) {
     out->append("[\n");
     for (uint32_t i = 0; i < av.count; ++i) {
       out->append(static_cast<size_t>(indent + 4), ' ');
-      FormatBinaryPrettyRec(av.Elem(i), indent + 4, out);
+      std::string_view elem;
+      if (av.TryElem(i, &elem)) {
+        FormatBinaryPrettyRec(elem, indent + 4, out);
+      } else {
+        out->append("null");
+      }
       if (i + 1 < av.count) {
         out->push_back(',');
       }
@@ -861,10 +925,15 @@ void FormatBinaryPrettyRec(std::string_view bin, int indent, std::string* out) {
 
   out->append("{\n");
   for (uint32_t i = 0; i < ov.count; ++i) {
+    std::string_view k;
+    std::string_view v;
+    if (!ov.TryKey(i, &k) || !ov.TryVal(i, &v)) {
+      break;
+    }
     out->append(static_cast<size_t>(indent + 4), ' ');
-    AppendEscapedJsonString(ov.Key(i), out);
+    AppendEscapedJsonString(k, out);
     out->append(": ");
-    FormatBinaryPrettyRec(ov.Val(i), indent + 4, out);
+    FormatBinaryPrettyRec(v, indent + 4, out);
     if (i + 1 < ov.count) {
       out->push_back(',');
     }
@@ -1009,7 +1078,13 @@ Result<JsonbNode> DecodeBinaryToNodeRec(std::string_view bin, size_t depth) {
       std::vector<JsonbNode> elems;
       elems.reserve(av.count);
       for (uint32_t i = 0; i < av.count; ++i) {
-        auto child = DecodeBinaryToNodeRec(av.Elem(i), depth + 1);
+        std::string_view elem;
+        if (!av.TryElem(i, &elem)) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Corrupt binary JSONB: invalid array element "
+                               "offset");
+        }
+        auto child = DecodeBinaryToNodeRec(elem, depth + 1);
         if (!child.ok()) {
           return child.status();
         }
@@ -1027,11 +1102,18 @@ Result<JsonbNode> DecodeBinaryToNodeRec(std::string_view bin, size_t depth) {
       std::vector<JsonbNode::ObjectEntry> entries;
       entries.reserve(ov.count);
       for (uint32_t i = 0; i < ov.count; ++i) {
-        auto child = DecodeBinaryToNodeRec(ov.Val(i), depth + 1);
+        std::string_view k;
+        std::string_view v;
+        if (!ov.TryKey(i, &k) || !ov.TryVal(i, &v)) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Corrupt binary JSONB: invalid object entry "
+                               "offset");
+        }
+        auto child = DecodeBinaryToNodeRec(v, depth + 1);
         if (!child.ok()) {
           return child.status();
         }
-        entries.emplace_back(std::string(ov.Key(i)), std::move(child).value());
+        entries.emplace_back(std::string(k), std::move(child).value());
       }
       // Entries in binary `kObject` are already deduplicated and PG-sorted.
       JsonbNode n;
@@ -1115,7 +1197,9 @@ void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
       }
       binary_codec::AppendU32Be(out, av.count);
       for (uint32_t i = 0; i < av.count; ++i) {
-        EncodeBinaryAscRec(av.Elem(i), out);
+        std::string_view elem;
+        EncodeBinaryAscRec(av.TryElem(i, &elem) ? elem : std::string_view{},
+                           out);
       }
       return;
     }
@@ -1131,10 +1215,14 @@ void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
       for (uint32_t i = 0; i < ov.count; ++i) {
         // Length-prefixed key matches PostgreSQL `(key.size(), memcmp(key))`
         // object key ordering directly in MemComparable bytes.
-        const std::string_view k = ov.Key(i);
-        binary_codec::AppendU32Be(out, static_cast<uint32_t>(k.size()));
-        out->append(k);
-        EncodeBinaryAscRec(ov.Val(i), out);
+        std::string_view k;
+        std::string_view v;
+        const bool ok = ov.TryKey(i, &k) && ov.TryVal(i, &v);
+        binary_codec::AppendU32Be(out, static_cast<uint32_t>(ok ? k.size() : 0u));
+        if (ok) {
+          out->append(k);
+        }
+        EncodeBinaryAscRec(ok ? v : std::string_view{}, out);
       }
       return;
     }
@@ -1259,7 +1347,9 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
                              "Corrupt JSONB key: truncated array count");
       }
       std::vector<JsonbNode> elems;
-      elems.reserve(count);
+      // Each encoded array element consumes at least 1 byte; cap preallocation
+      // to avoid `std::bad_alloc` on corrupt key counts.
+      elems.reserve(std::min<size_t>(count, cursor->size()));
       for (uint32_t i = 0; i < count; ++i) {
         auto elem = DecodeNodeAsc(cursor, depth + 1);
         if (!elem.ok()) {
@@ -1277,7 +1367,9 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
                              "Corrupt JSONB key: truncated object count");
       }
       std::vector<JsonbNode::ObjectEntry> entries;
-      entries.reserve(count);
+      // Each object entry consumes at least 5 bytes (4B key length + 1B value
+      // tag); cap preallocation to avoid `std::bad_alloc` on corrupt keys.
+      entries.reserve(std::min<size_t>(count, cursor->size() / 5u));
       for (uint32_t i = 0; i < count; ++i) {
         uint32_t klen = 0;
         if (!ReadBe32(cursor, &klen) || cursor->size() < klen) {
@@ -1439,7 +1531,8 @@ bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
     }
 
     for (uint32_t i = 0; i < lav.count; ++i) {
-      if (CompareBinary(lav.Elem(i), rhs) == 0) {
+      std::string_view elem;
+      if (lav.TryElem(i, &elem) && CompareBinary(elem, rhs) == 0) {
         return true;
       }
     }
@@ -1475,10 +1568,15 @@ bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
         return false;
       }
       for (uint32_t ri = 0; ri < rav.count; ++ri) {
-        const std::string_view re = rav.Elem(ri);
+        std::string_view re;
+        if (!rav.TryElem(ri, &re)) {
+          return false;
+        }
         bool matched = false;
         for (uint32_t li = 0; li < lav.count; ++li) {
-          if (BinaryContainsImpl(lav.Elem(li), re, /*top_level=*/false)) {
+          std::string_view le;
+          if (lav.TryElem(li, &le) &&
+              BinaryContainsImpl(le, re, /*top_level=*/false)) {
             matched = true;
             break;
           }
@@ -1497,10 +1595,18 @@ bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
           !ReadBinaryObjectView(rhs, &rov)) {
         return false;
       }
+      if (rov.count > lov.count) {
+        return false;
+      }
       for (uint32_t ri = 0; ri < rov.count; ++ri) {
-        auto lv = BinaryGetField(lhs, rov.Key(ri));
+        std::string_view rk;
+        std::string_view rv;
+        if (!rov.TryKey(ri, &rk) || !rov.TryVal(ri, &rv)) {
+          return false;
+        }
+        auto lv = BinaryGetField(lhs, rk);
         if (!lv.has_value() ||
-            !BinaryContainsImpl(*lv, rov.Val(ri), /*top_level=*/false)) {
+            !BinaryContainsImpl(*lv, rv, /*top_level=*/false)) {
           return false;
         }
       }
@@ -1847,12 +1953,6 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
   return out;
 }
 
-int CompareJsonbNumber(const JsonbNumber& a, const JsonbNumber& b) noexcept {
-  const BinaryNumberView va{a.neg, a.exp10, a.sig_digits, a.raw};
-  const BinaryNumberView vb{b.neg, b.exp10, b.sig_digits, b.raw};
-  return CompareBinaryNumberViews(va, vb);
-}
-
 // -----------------------------------------------------------------------------
 // Ingestion (`simdjson` On-Demand), Binary Encoding & PG Text Formatting
 // -----------------------------------------------------------------------------
@@ -1868,19 +1968,25 @@ Result<std::string> ParseTextToBinary(std::string_view text) {
                          "invalid input syntax for type jsonb: empty input");
   }
 
-  // Thread-local reusable `simdjson` parser and padded scratch buffer avoid
-  // per-row allocations on hot OLTP/OLAP ingestion paths.
+  // Thread-local reusable `simdjson` parser and bounded padded scratch buffer
+  // avoid per-row allocations on hot OLTP/OLAP ingestion paths without
+  // permanently retaining multi-MB buffers on worker threads after a single
+  // oversized document.
+  constexpr size_t kMaxTlsPaddedBytes = 1u << 20;  // 1 MiB
   thread_local simdjson::ondemand::parser tls_parser;
   thread_local std::string tls_padded;
 
+  std::string local_padded;
   const size_t total_len = text.size() + simdjson::SIMDJSON_PADDING;
-  tls_padded.resize(total_len);
-  std::memcpy(tls_padded.data(), text.data(), text.size());
-  std::memset(tls_padded.data() + text.size(), '\0',
+  std::string& padded_buf =
+      (total_len <= kMaxTlsPaddedBytes) ? tls_padded : local_padded;
+  padded_buf.resize(total_len);
+  std::memcpy(padded_buf.data(), text.data(), text.size());
+  std::memset(padded_buf.data() + text.size(), '\0',
               simdjson::SIMDJSON_PADDING);
 
-  const simdjson::padded_string_view padded_view(tls_padded.data(), text.size(),
-                                                 tls_padded.size());
+  const simdjson::padded_string_view padded_view(padded_buf.data(), text.size(),
+                                                 padded_buf.size());
 
   simdjson::ondemand::document doc;
   if (const auto ec = tls_parser.iterate(padded_view).get(doc);
@@ -2042,18 +2148,6 @@ Result<JsonbNode> DecodeBinaryToNode(std::string_view bin) {
   return DecodeBinaryToNodeRec(bin, /*depth=*/0);
 }
 
-Result<JsonbNode> ParseJsonb(std::string_view text) {
-  auto bin = ParseTextToBinary(text);
-  if (!bin.ok()) {
-    return bin.status();
-  }
-  return DecodeBinaryToNode(bin.value());
-}
-
-std::string SerializeJsonb(const JsonbNode& node) {
-  return FormatBinaryToText(EncodeNodeToBinary(node));
-}
-
 // -----------------------------------------------------------------------------
 // Zero-DOM Read-Only Binary JSONB Operators
 // -----------------------------------------------------------------------------
@@ -2110,7 +2204,10 @@ std::optional<std::string_view> BinaryGetField(std::string_view bin,
   uint32_t hi = ov.count;
   while (lo < hi) {
     const uint32_t mid = lo + (hi - lo) / 2u;
-    const std::string_view mk = ov.Key(mid);
+    std::string_view mk;
+    if (!ov.TryKey(mid, &mk)) {
+      return std::nullopt;
+    }
     if (PgJsonbKeyLess(mk, key)) {
       lo = mid + 1u;
     } else {
@@ -2118,8 +2215,11 @@ std::optional<std::string_view> BinaryGetField(std::string_view bin,
     }
   }
 
-  if (lo < ov.count && ov.Key(lo) == key) {
-    return ov.Val(lo);
+  std::string_view matched_key;
+  std::string_view matched_val;
+  if (lo < ov.count && ov.TryKey(lo, &matched_key) && matched_key == key &&
+      ov.TryVal(lo, &matched_val)) {
+    return matched_val;
   }
 
   return std::nullopt;
@@ -2140,7 +2240,11 @@ std::optional<std::string_view> BinaryGetIndex(std::string_view bin,
     return std::nullopt;
   }
 
-  return av.Elem(static_cast<uint32_t>(idx));
+  std::string_view elem;
+  if (!av.TryElem(static_cast<uint32_t>(idx), &elem)) {
+    return std::nullopt;
+  }
+  return elem;
 }
 
 std::optional<std::string_view> BinaryExtractPath(
@@ -2211,8 +2315,9 @@ bool BinaryExists(std::string_view bin, std::string_view key) noexcept {
       return false;
     }
     for (uint32_t i = 0; i < av.count; ++i) {
+      std::string_view elem;
       std::string_view s;
-      if (ReadBinaryStringView(av.Elem(i), &s) && s == key) {
+      if (av.TryElem(i, &elem) && ReadBinaryStringView(elem, &s) && s == key) {
         return true;
       }
     }
@@ -2279,7 +2384,12 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
         return (aa.count < ab.count) ? -1 : 1;
       }
       for (uint32_t i = 0; i < aa.count; ++i) {
-        const int cmp = CompareBinary(aa.Elem(i), ab.Elem(i));
+        std::string_view ea;
+        std::string_view eb;
+        if (!aa.TryElem(i, &ea) || !ab.TryElem(i, &eb)) {
+          return (a < b) ? -1 : ((a > b) ? 1 : 0);
+        }
+        const int cmp = CompareBinary(ea, eb);
         if (cmp != 0) {
           return cmp;
         }
@@ -2297,77 +2407,27 @@ int CompareBinary(std::string_view a, std::string_view b) noexcept {
         return (oa.count < ob.count) ? -1 : 1;
       }
       for (uint32_t i = 0; i < oa.count; ++i) {
-        const std::string_view ka = oa.Key(i);
-        const std::string_view kb = ob.Key(i);
+        std::string_view ka;
+        std::string_view kb;
+        std::string_view va;
+        std::string_view vb;
+        if (!oa.TryKey(i, &ka) || !ob.TryKey(i, &kb) || !oa.TryVal(i, &va) ||
+            !ob.TryVal(i, &vb)) {
+          return (a < b) ? -1 : ((a > b) ? 1 : 0);
+        }
         if (PgJsonbKeyLess(ka, kb)) {
           return -1;
         }
         if (PgJsonbKeyLess(kb, ka)) {
           return 1;
         }
-        const int vcmp = CompareBinary(oa.Val(i), ob.Val(i));
+        const int vcmp = CompareBinary(va, vb);
         if (vcmp != 0) {
           return vcmp;
         }
       }
       return 0;
     }
-  }
-
-  return 0;
-}
-
-int CompareJsonbNodes(const JsonbNode& a, const JsonbNode& b) noexcept {
-  if (a.kind != b.kind) {
-    return (static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind)) ? -1
-                                                                         : 1;
-  }
-
-  switch (a.kind) {
-    case JsonbKind::NULL_VAL:
-      return 0;
-
-    case JsonbKind::STRING:
-      return (a.str_val < b.str_val) ? -1 : ((a.str_val > b.str_val) ? 1 : 0);
-
-    case JsonbKind::NUMBER:
-      return CompareJsonbNumber(a.num_val, b.num_val);
-
-    case JsonbKind::BOOL:
-      return (a.bool_val == b.bool_val) ? 0 : (a.bool_val ? 1 : -1);
-
-    case JsonbKind::ARRAY:
-      if (a.array_elems.size() != b.array_elems.size()) {
-        return (a.array_elems.size() < b.array_elems.size()) ? -1 : 1;
-      }
-      for (size_t i = 0; i < a.array_elems.size(); ++i) {
-        const int cmp = CompareJsonbNodes(a.array_elems[i], b.array_elems[i]);
-        if (cmp != 0) {
-          return cmp;
-        }
-      }
-      return 0;
-
-    case JsonbKind::OBJECT:
-      if (a.object_entries.size() != b.object_entries.size()) {
-        return (a.object_entries.size() < b.object_entries.size()) ? -1 : 1;
-      }
-      for (size_t i = 0; i < a.object_entries.size(); ++i) {
-        const std::string& ka = a.object_entries[i].first;
-        const std::string& kb = b.object_entries[i].first;
-        if (PgJsonbKeyLess(ka, kb)) {
-          return -1;
-        }
-        if (PgJsonbKeyLess(kb, ka)) {
-          return 1;
-        }
-        const int vcmp = CompareJsonbNodes(a.object_entries[i].second,
-                                           b.object_entries[i].second);
-        if (vcmp != 0) {
-          return vcmp;
-        }
-      }
-      return 0;
   }
 
   return 0;

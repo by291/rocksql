@@ -598,4 +598,76 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
                    [&](uint16_t) { return &bad_count; },
                    std::vector<uint32_t>{0})
                    .ok());
+
+  // 5. Direct `ForEachProjectedCellWithEvolution` visitor check (verifying
+  //    `on_cell` vs `on_default_value` routing) and defensive invariant checks.
+  {
+    const std::vector<uint32_t> proj = {0, 2, 4};  // physical, default, default
+    size_t cell_calls = 0;
+    size_t default_calls = 0;
+    Status st = RowCodec::ForEachProjectedCellWithEvolution(
+        row_v1, /*current_schema_version=*/3, v3_schema, lookup_fn, proj,
+        [&](size_t out_c, const LogicalType& t, bool is_null,
+            std::string_view cell) -> Status {
+          ++cell_calls;
+          EXPECT_EQ(out_c, 0u);
+          EXPECT_EQ(t.id, TypeId::INT4);
+          EXPECT_FALSE(is_null);
+          EXPECT_EQ(cell.size(), 4u);
+          return Status::Ok();
+        },
+        [&](size_t out_c, const Value& def_val) -> Status {
+          ++default_calls;
+          if (out_c == 1u) {
+            EXPECT_EQ(def_val, Value::MakeInt4(100));
+          } else {
+            EXPECT_EQ(out_c, 2u);
+            EXPECT_EQ(def_val, Value::MakeBool(true));
+          }
+          return Status::Ok();
+        });
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(cell_calls, 1u);
+    EXPECT_EQ(default_calls, 2u);
+  }
+
+  RowVersionLayout bad_ver = layout_v1;
+  bad_ver.schema_version = 2;
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+                   row_v1, 3, v3_schema,
+                   [&](uint16_t) { return &bad_ver; },
+                   std::vector<uint32_t>{0})
+                   .ok());
+
+  RowVersionLayout bad_type = layout_v1;
+  bad_type.logical_to_physical[0].type = LogicalType{TypeId::TEXT};
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+                   row_v1, 3, v3_schema,
+                   [&](uint16_t) { return &bad_type; },
+                   std::vector<uint32_t>{0})
+                   .ok());
+
+  RowVersionLayout bad_default_type = layout_v1;
+  bad_default_type.logical_to_physical[2].default_value = Value::MakeText("x");
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+                   row_v1, 3, v3_schema,
+                   [&](uint16_t) { return &bad_default_type; },
+                   std::vector<uint32_t>{2})
+                   .ok());
+
+  RowVersionLayout bad_slot = layout_v1;
+  bad_slot.logical_to_physical[0].physical_slot = 99u;
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+                   row_v1, 3, v3_schema,
+                   [&](uint16_t) { return &bad_slot; },
+                   std::vector<uint32_t>{0})
+                   .ok());
+
+  RowVersionLayout bad_map_size = layout_v1;
+  bad_map_size.logical_to_physical.pop_back();
+  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+                   row_v1, 3, v3_schema,
+                   [&](uint16_t) { return &bad_map_size; },
+                   std::vector<uint32_t>{0})
+                   .ok());
 }

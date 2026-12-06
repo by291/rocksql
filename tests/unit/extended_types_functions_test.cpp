@@ -119,7 +119,9 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbStrictParsingAndCanonicalization) {
             R"({"a": 4, "b": "hello", "aa": 3, "zz": 1})");
 
   // UTF-16 surrogate pair decoding (U+1F600 GRINNING FACE).
-  auto emoji = jsonb::ParseJsonb(R"("\uD83D\uDE00")");
+  auto emoji_bin = jsonb::ParseTextToBinary(R"("\uD83D\uDE00")");
+  ASSERT_TRUE(emoji_bin.ok()) << emoji_bin.status().message();
+  auto emoji = jsonb::DecodeBinaryToNode(emoji_bin.value());
   ASSERT_TRUE(emoji.ok()) << emoji.status().message();
   EXPECT_EQ(emoji.value().str_val, "\xF0\x9F\x98\x80");
 
@@ -273,6 +275,41 @@ TEST(ExtendedTypesFunctionsUnitTest, JsonbBinaryZeroDomOperatorsAndRoundTrip) {
   ASSERT_TRUE(small.ok());
   EXPECT_EQ(jsonb::FormatBinaryPretty(small.value()),
             "{\n    \"a\": [\n        1,\n        true\n    ]\n}");
+
+  // Corrupt / truncated binary array & object offsets must NEVER throw or
+  // terminate inside `noexcept` operators and must return `INTERNAL_ERROR` from
+  // `DecodeBinaryToNode`.
+  const std::string corrupt_arr("\x06\x02\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00", 13);
+  EXPECT_FALSE(jsonb::DecodeBinaryToNode(corrupt_arr).ok());
+  EXPECT_FALSE(jsonb::BinaryGetIndex(corrupt_arr, 1).has_value());
+  EXPECT_FALSE(jsonb::BinaryExists(corrupt_arr, "x"));
+  EXPECT_FALSE(jsonb::BinaryContains(corrupt_arr, small.value()));
+  (void)jsonb::CompareBinary(corrupt_arr, corrupt_arr);
+  (void)jsonb::FormatBinaryToText(corrupt_arr);
+
+  const std::string corrupt_obj(
+      "\x07\x02\x00\x00\x00\xff\x00\x00\x00\x00\x00\x00\x00"
+      "\x00\x00\x00\x00\x00\x00\x00\x00",
+      21);
+  EXPECT_FALSE(jsonb::DecodeBinaryToNode(corrupt_obj).ok());
+  EXPECT_FALSE(jsonb::BinaryGetField(corrupt_obj, "a").has_value());
+  EXPECT_FALSE(jsonb::BinaryExists(corrupt_obj, "a"));
+  EXPECT_FALSE(jsonb::BinaryContains(corrupt_obj, small.value()));
+  (void)jsonb::CompareBinary(corrupt_obj, corrupt_obj);
+  (void)jsonb::FormatBinaryToText(corrupt_obj);
+
+  // Non-monotonic inner offsets in an array/object whose final end matches
+  // `bin.size()` must also fail cleanly without throwing.
+  const std::string non_mono_arr(
+      "\x06\x02\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x01", 14);
+  EXPECT_FALSE(jsonb::DecodeBinaryToNode(non_mono_arr).ok());
+  EXPECT_FALSE(jsonb::BinaryGetIndex(non_mono_arr, 1).has_value());
+
+  // Corrupt `KeyCodec` JSONB key with huge `0xFFFFFFFF` element count must fail
+  // cleanly without `std::bad_alloc`.
+  const std::string huge_key_arr("\x05\xff\xff\xff\xff", 5);
+  std::string_view huge_cur = huge_key_arr;
+  EXPECT_FALSE(jsonb::DecodeJsonbAsc(&huge_cur).ok());
 }
 
 TEST(ExtendedTypesFunctionsUnitTest, JsonbMemComparableAscAndDescMonotonicity) {

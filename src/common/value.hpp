@@ -41,7 +41,7 @@ class TimeZoneSpec;
 //   - INTERVAL:    `PgInterval` (`{months, days, usecs}`, 16 bytes)
 //   - UUID:        `PgUuid` (16 big-endian bytes)
 //   - BYTEA:       `std::string` (arbitrary binary bytes)
-//   - JSONB:       `std::string` (canonical PG-sorted UTF-8 JSONB text)
+//   - JSONB:       `std::string` (self-contained Binary JSONB bytes)
 //   (Shared C++ storage types are strictly disambiguated via `type_.id` in
 //   `Expect<T>`.)
 class Value {

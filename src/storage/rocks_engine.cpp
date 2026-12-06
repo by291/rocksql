@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <rocksdb/cache.h>
+#include <rocksdb/convenience.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/metadata.h>
 #include <rocksdb/slice_transform.h>
@@ -166,6 +167,22 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   cf_default_options.table_factory.reset(
       rocksdb::NewBlockBasedTableFactory(cf_default_table_opts));
 
+  // Verify that the linked RocksDB library was compiled with both LZ4 and ZSTD
+  // support before configuring our tiered compression policy.
+  const auto& supported_compressions = rocksdb::GetSupportedCompressions();
+  const bool has_lz4 =
+      std::find(supported_compressions.begin(), supported_compressions.end(),
+                rocksdb::kLZ4Compression) != supported_compressions.end();
+  const bool has_zstd =
+      std::find(supported_compressions.begin(), supported_compressions.end(),
+                rocksdb::kZSTD) != supported_compressions.end();
+  if (!has_lz4 || !has_zstd) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::Open: RocksDB build lacks required LZ4/ZSTD compression "
+        "support");
+  }
+
   // Only `cf_data` carries MVCC-encoded keys (`[logical_key][~commit_ts BE]`)
   // and receives both `MvccCompactionFilterFactory` and the logical-key Prefix
   // Bloom Filter (`whole_key_filtering = false`, since MVCC point lookups seek
@@ -177,6 +194,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   //   - L2+ & Bottommost (`kZSTD`): maximizes disk & block-cache density for
   //     cold/historical data and wide analytical scans where I/O dominates.
   rocksdb::ColumnFamilyOptions cf_data_options;
+  cf_data_options.num_levels = 7;
   cf_data_options.compression = rocksdb::kLZ4Compression;
   cf_data_options.compression_per_level = {
       rocksdb::kLZ4Compression,  // L0: memtable flush
