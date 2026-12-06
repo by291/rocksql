@@ -9,7 +9,7 @@
 //     by `Planner::CreatePhysicalPlan` (never invoking `Planner` at runtime).
 //   - Evaluates globally uncorrelated subqueries (`!sub.is_correlated`) once
 //     per query and caches their reduced `CachedSubqueryResult` in
-//     `ctx->subquery_cache->uncorrelated_results`.
+//     `ctx->state.subquery_cache->uncorrelated_results`.
 //   - Evaluates correlated subqueries row-by-row over `chunk`, pushing the
 //     current outer row onto `ExecContext::outer_rows` while preserving
 //     statement-wide `uncorrelated_results` caches and cooperative cancellation.
@@ -37,13 +37,13 @@ namespace {
 // -----------------------------------------------------------------------------
 
 // Executes a precompiled subquery physical plan under `ctx` and collects its
-// materialized result rows. When `ctx->telemetry != nullptr` (`EXPLAIN
-// ANALYZE`), `PipelineBuilder::BuildExecutor` borrows `ctx->telemetry` to
+// materialized result rows. When `ctx->state.telemetry != nullptr` (`EXPLAIN
+// ANALYZE`), `PipelineBuilder::BuildExecutor` borrows `ctx->state.telemetry` to
 // accumulate this subplan's `actual_rows`, `elapsed_ms`, and `loops`.
 Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
     const PhysicalPlanNode& plan, const ExecContext* ctx) {
-  const bool collect_telemetry = (ctx != nullptr && ctx->telemetry != nullptr);
-  auto exec_res = PipelineBuilder::BuildExecutor(plan, ctx->txn, ctx->catalog,
+  const bool collect_telemetry = (ctx != nullptr && ctx->state.telemetry != nullptr);
+  auto exec_res = PipelineBuilder::BuildExecutor(plan, ctx->config.txn, ctx->services.catalog,
                                                  collect_telemetry, ctx);
   if (!exec_res.ok()) {
     return exec_res.status();
@@ -299,8 +299,8 @@ void WriteInResultAtRow(const CachedSubqueryResult& rhs, const Vector& test_vec,
 Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
                           const DataChunk& chunk, Vector* out,
                           const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->outer_rows == nullptr || outer.outer_depth == 0 ||
-      outer.outer_depth > ctx->outer_rows->size()) {
+  if (ctx == nullptr || ctx->state.outer_rows == nullptr || outer.outer_depth == 0 ||
+      outer.outer_depth > ctx->state.outer_rows->size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: missing/out-of-range outer_rows for outer "
@@ -309,7 +309,7 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
   }
 
   const std::vector<Value>& frame =
-      (*ctx->outer_rows)[ctx->outer_rows->size() - outer.outer_depth];
+      (*ctx->state.outer_rows)[ctx->state.outer_rows->size() - outer.outer_depth];
   if (outer.outer_col_idx >= frame.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -385,7 +385,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->txn == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->config.txn == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: ExecContext missing txn/catalog for subquery");
@@ -414,7 +414,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   }
 
   // Fast path: globally uncorrelated subqueries execute at most once per
-  // query and cache their reduced outcome in `ctx->subquery_cache` (keyed by
+  // query and cache their reduced outcome in `ctx->state.subquery_cache` (keyed by
   // `subquery_id`, gated strictly on `!sub.is_correlated` so subqueries that
   // skip an immediate parent to reference a grandparent are never mis-cached).
   if (!sub.is_correlated) {
@@ -422,11 +422,11 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     std::shared_ptr<const CachedSubqueryResult> cached_owner;
     const CachedSubqueryResult* rhs = nullptr;
 
-    if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
-      std::lock_guard<std::mutex> lk(ctx->subquery_cache->mu);
+    if (ctx->state.subquery_cache != nullptr && sub.subquery_id != 0) {
+      std::lock_guard<std::mutex> lk(ctx->state.subquery_cache->mu);
       auto it =
-          ctx->subquery_cache->uncorrelated_results.find(sub.subquery_id);
-      if (it != ctx->subquery_cache->uncorrelated_results.end()) {
+          ctx->state.subquery_cache->uncorrelated_results.find(sub.subquery_id);
+      if (it != ctx->state.subquery_cache->uncorrelated_results.end()) {
         cached_owner = it->second;
         rhs = cached_owner.get();
       }
@@ -438,8 +438,8 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       // automatically, clearing only `outer_rows` (uncorrelated) and
       // `runtime_filters` (fresh per plan).
       ExecContext uncorr_ctx = *ctx;
-      uncorr_ctx.outer_rows = nullptr;
-      uncorr_ctx.runtime_filters.reset();
+      uncorr_ctx.state.outer_rows = nullptr;
+      uncorr_ctx.state.runtime_filters.reset();
 
       auto rows_res = RunSubqueryPlan(sub_plan, &uncorr_ctx);
       if (!rows_res.ok()) {
@@ -455,27 +455,27 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       }
       local_computed = std::move(mat_res).value();
 
-      if (ctx->subquery_cache != nullptr && sub.subquery_id != 0) {
+      if (ctx->state.subquery_cache != nullptr && sub.subquery_id != 0) {
         const uint64_t est_bytes =
             EstimateCachedSubqueryResultBytes(local_computed);
-        std::lock_guard<std::mutex> lk(ctx->subquery_cache->mu);
+        std::lock_guard<std::mutex> lk(ctx->state.subquery_cache->mu);
 
         // Double-check under `mu` BEFORE reserving so racing threads never
         // double-charge `SubqueryExecCache::tracker` or spuriously trip `53200`.
         auto it =
-            ctx->subquery_cache->uncorrelated_results.find(sub.subquery_id);
-        if (it != ctx->subquery_cache->uncorrelated_results.end()) {
+            ctx->state.subquery_cache->uncorrelated_results.find(sub.subquery_id);
+        if (it != ctx->state.subquery_cache->uncorrelated_results.end()) {
           cached_owner = it->second;
           rhs = cached_owner.get();
         } else {
-          if (!ctx->subquery_cache->tracker.TryReserveNonSpillable(est_bytes)) {
+          if (!ctx->state.subquery_cache->tracker.TryReserveNonSpillable(est_bytes)) {
             return Status::Error(
                 SqlState::OUT_OF_MEMORY,
                 "uncorrelated subquery cache exceeded max_query_memory_bytes");
           }
           cached_owner = std::make_shared<CachedSubqueryResult>(
               std::move(local_computed));
-          ctx->subquery_cache->uncorrelated_results.emplace(sub.subquery_id,
+          ctx->state.subquery_cache->uncorrelated_results.emplace(sub.subquery_id,
                                                             cached_owner);
           rhs = cached_owner.get();
         }
@@ -528,10 +528,10 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   // Correlated path: append the current chunk's row onto the outer-row scope
   // stack and run the precompiled plan per outer row.
   std::vector<std::vector<Value>> outer_stack;
-  if (ctx->outer_rows != nullptr) {
-    outer_stack.reserve(ctx->outer_rows->size() + 1);
-    outer_stack.insert(outer_stack.end(), ctx->outer_rows->begin(),
-                       ctx->outer_rows->end());
+  if (ctx->state.outer_rows != nullptr) {
+    outer_stack.reserve(ctx->state.outer_rows->size() + 1);
+    outer_stack.insert(outer_stack.end(), ctx->state.outer_rows->begin(),
+                       ctx->state.outer_rows->end());
   }
   outer_stack.emplace_back();
 
@@ -542,9 +542,9 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
   // `max_parallel_workers = 0` (avoiding per-row dispatch churn), and fresh
   // `runtime_filters`.
   ExecContext row_ctx = *ctx;
-  row_ctx.outer_rows = &outer_stack;
-  row_ctx.max_parallel_workers = 0;
-  row_ctx.runtime_filters.reset();
+  row_ctx.state.outer_rows = &outer_stack;
+  row_ctx.config.max_parallel_workers = 0;
+  row_ctx.state.runtime_filters.reset();
 
   out->Reset(count);
   std::string scratch_key;

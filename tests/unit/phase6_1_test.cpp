@@ -512,7 +512,7 @@ TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   auto g1_res = gate.Acquire(&outer_ctx);
   ASSERT_TRUE(g1_res.ok()) << g1_res.status().message();
   EXPECT_TRUE(g1_res.value().holds_slot());
-  EXPECT_TRUE(outer_ctx.olap_slot_acquired);
+  EXPECT_TRUE(outer_ctx.state.olap_slot_acquired);
   EXPECT_EQ(gate.active_count(), 1u);
 
   {
@@ -557,7 +557,7 @@ TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   SessionActivity cancel_act(101, 1);
   cancel_act.BeginStatementExecution(/*statement_timeout_ms=*/0);
   ExecContext cancel_ctx;
-  cancel_ctx.activity = &cancel_act;
+  cancel_ctx.services.activity = &cancel_act;
 
   std::atomic<bool> w1_done{false};
   Status w1_status = Status::Ok();
@@ -613,7 +613,7 @@ TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   w2.join();
   EXPECT_TRUE(w2_acquired.load(std::memory_order_acquire));
   EXPECT_EQ(gate.active_count(), 0u);
-  EXPECT_FALSE(outer_ctx.olap_slot_acquired);
+  EXPECT_FALSE(outer_ctx.state.olap_slot_acquired);
   EXPECT_EQ(counters.enters.load(std::memory_order_acquire),
             counters.exits.load(std::memory_order_acquire));
 
@@ -772,7 +772,7 @@ TEST(Phase6_1Test, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
     auto guard_res = gate.Acquire(ctx);
     ASSERT_TRUE(guard_res.ok()) << guard_res.status().message();
     EXPECT_TRUE(guard_res.value().holds_slot());
-    EXPECT_TRUE(ctx->olap_slot_acquired);
+    EXPECT_TRUE(ctx->state.olap_slot_acquired);
     EXPECT_EQ(gate.active_count(), 1u);
 
     // Destroy the `ExecContext` BEFORE `OlapAdmissionGuard` destructs (simulating

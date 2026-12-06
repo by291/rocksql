@@ -867,11 +867,16 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
             new_path = std::move(parsed_res).value();
           }
         }
+        auto new_snapshot =
+            std::make_shared<const std::vector<std::string>>(new_path);
         if (persist_session) {
           ctx.config->mutable_session().search_path = new_path;
+          ctx.config->mutable_session().search_path_snapshot = new_snapshot;
         }
         if (apply_effective) {
           ctx.config->mutable_effective().search_path = std::move(new_path);
+          ctx.config->mutable_effective().search_path_snapshot =
+              std::move(new_snapshot);
         }
         return Status::Ok();
       },

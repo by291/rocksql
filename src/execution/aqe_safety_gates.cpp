@@ -524,7 +524,7 @@ bool IsParallelSeqScanSubtree(const PhysicalPlanNode& node) noexcept {
 // `Pipeline::ExecuteParallel` path is preserved without serializing probes.
 bool ShouldPreserveParallelProbe(const PhysicalHashJoinNode& hj,
                                  const ExecContext* exec_ctx) noexcept {
-  if (exec_ctx == nullptr || exec_ctx->max_parallel_workers <= 1) {
+  if (exec_ctx == nullptr || exec_ctx->config.max_parallel_workers <= 1) {
     return false;
   }
   if (hj.children.size() < 2 || hj.children[1] == nullptr) {
@@ -532,7 +532,7 @@ bool ShouldPreserveParallelProbe(const PhysicalHashJoinNode& hj,
   }
   return IsParallelSeqScanSubtree(*hj.children[1]) &&
          hj.children[1]->estimated_rows >=
-             static_cast<double>(exec_ctx->min_parallel_rows);
+             static_cast<double>(exec_ctx->config.min_parallel_rows);
 }
 
 // Returns true iff `inlj` + `inner_scan_node` can safely switch at the stage
@@ -542,8 +542,8 @@ bool IsAdaptiveInljEligible(
     const PhysicalIndexScanNode& inner_scan_node,
     const ExecContext* exec_ctx) noexcept {
   if (exec_ctx != nullptr &&
-      (!exec_ctx->enable_aqe || !exec_ctx->enable_hashjoin ||
-       !exec_ctx->enable_seqscan)) {
+      (!exec_ctx->config.enable_aqe || !exec_ctx->config.enable_hashjoin ||
+       !exec_ctx->config.enable_seqscan)) {
     return false;
   }
   if (inlj.join_type != JoinType::INNER && inlj.join_type != JoinType::LEFT &&

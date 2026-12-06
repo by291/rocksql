@@ -1018,16 +1018,16 @@ HashAggState::HashAggState(const ExecContext* ctx,
                            detail::PipelineTelemetryTable* tel,
                            const PhysicalPlanNode* node,
                            uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
               (work_mem_override > 0)
                   ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->work_mem_bytes
+                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                       : kDefaultWorkMemBytes),
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       group_ht(&tracker),
       state_arena(&tracker) {}
 
@@ -2570,7 +2570,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   // or below the minimum parallel-finalize group threshold.
   constexpr size_t kMinParallelFinalizeGroups = 2048;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
-      exec_ctx_->parallel_executor == nullptr ||
+      exec_ctx_->services.parallel_executor == nullptr ||
       ParallelExecutor::InParallelWorker() || state_->NumKeyCols() == 0) {
     return false;
   }
@@ -2644,7 +2644,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   }
 
   const uint32_t pool_workers = std::min<uint32_t>(
-      effective_workers, exec_ctx_->parallel_executor->max_concurrency());
+      effective_workers, exec_ctx_->services.parallel_executor->max_concurrency());
 
   // ---------------------------------------------------------------------------
   // Path A: Spilled Parallel Radix Combine & Finalize
@@ -2656,7 +2656,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
         std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
-    Status p1_st = exec_ctx_->parallel_executor->RunParallel(
+    Status p1_st = exec_ctx_->services.parallel_executor->RunParallel(
         spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
           std::string jsonb_scratch;
           std::string key_buf;
@@ -2696,7 +2696,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
         std::min<size_t>(pool_workers, HashAggState::kNumPartitions));
     std::atomic<size_t> next_part{0};
 
-    Status p2_st = exec_ctx_->parallel_executor->RunParallel(
+    Status p2_st = exec_ctx_->services.parallel_executor->RunParallel(
         merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
           while (true) {
             const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
@@ -2764,7 +2764,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
       std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
-  Status hash_st = exec_ctx_->parallel_executor->RunParallel(
+  Status hash_st = exec_ctx_->services.parallel_executor->RunParallel(
       hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
@@ -2821,12 +2821,12 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   const uint32_t part_w = static_cast<uint32_t>(
       std::min<size_t>(pool_workers, HashAggState::kNumPartitions));
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
-                                 ? state_->exec_ctx->work_mem_bytes
+                                 ? state_->exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes;
   const bool has_global_arbitration =
       state_->exec_ctx != nullptr &&
-      state_->exec_ctx->memory_manager != nullptr &&
-      state_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
+      state_->exec_ctx->services.memory_manager != nullptr &&
+      state_->exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
   // When global `MemoryManager` arbitration is active, pass `parent_wm`
   // directly so `MemoryManager` divides `pool / N` once instead of double-
   // dividing `(parent_wm / part_w) / N`.
@@ -2851,7 +2851,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   auto stage_group = state_->tracker.EnsureStageGroup();
   std::atomic<size_t> next_part{0};
 
-  Status part_st = exec_ctx_->parallel_executor->RunParallel(
+  Status part_st = exec_ctx_->services.parallel_executor->RunParallel(
       part_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         std::string key_buf;
@@ -4123,12 +4123,12 @@ HashAggSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   gs->effective_workers_cap = eff_w;
 
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
-                                 ? state_->exec_ctx->work_mem_bytes
+                                 ? state_->exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes;
   const bool has_global_arbitration =
       state_->exec_ctx != nullptr &&
-      state_->exec_ctx->memory_manager != nullptr &&
-      state_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
+      state_->exec_ctx->services.memory_manager != nullptr &&
+      state_->exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
   gs->worker_work_mem_bytes =
       (parent_wm == 0)
           ? 0

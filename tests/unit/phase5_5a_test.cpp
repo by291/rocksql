@@ -302,7 +302,7 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
+    ctx.services.memory_manager = &mgr;
 
     QueryResultSink sink(&ctx);
     DataChunk single = make_batch(1, 1);
@@ -379,7 +379,7 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
+    ctx.services.memory_manager = &mgr;
 
     QueryResultSink sink(&ctx);
     DataChunk empty_cols;
@@ -402,7 +402,7 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
+    ctx.services.memory_manager = &mgr;
 
     QueryResultSink coord_sink(&ctx);
     std::vector<std::unique_ptr<PhysicalSink>> worker_sinks;
@@ -742,9 +742,9 @@ TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
 
     MemoryManager mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
-    ctx.spill_dir = spill_dir.string();
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
+    ctx.config.spill_dir = spill_dir.string();
 
     const std::vector<LogicalType> child_types = {
         LogicalType{TypeId::INT4},
@@ -947,9 +947,9 @@ TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
     auto run_direct_sliding = [&](uint64_t work_mem, uint64_t* out_peak) {
       MemoryManager mgr(/*max_query_memory_bytes=*/0);
       ExecContext ctx;
-      ctx.memory_manager = &mgr;
-      ctx.work_mem_bytes = work_mem;
-      ctx.spill_dir = win_spill_dir.string();
+      ctx.services.memory_manager = &mgr;
+      ctx.config.work_mem_bytes = work_mem;
+      ctx.config.spill_dir = win_spill_dir.string();
 
       std::vector<BoundOrderByItem> ob;
       ob.push_back(BoundOrderByItem{

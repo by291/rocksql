@@ -367,7 +367,7 @@ TEST(PipelineCancellationTest,
   {
     SessionActivity activity(301);
     ExecContext ctx;
-    ctx.activity = &activity;
+    ctx.services.activity = &activity;
 
     auto plan = make_nlj_plan(JoinType::INNER);
     auto exec_res = PipelineBuilder::BuildExecutor(
@@ -392,7 +392,7 @@ TEST(PipelineCancellationTest,
   {
     SessionActivity activity(302);
     ExecContext ctx;
-    ctx.activity = &activity;
+    ctx.services.activity = &activity;
 
     auto plan = make_nlj_plan(JoinType::SEMI);
     auto exec_res = PipelineBuilder::BuildExecutor(
@@ -422,7 +422,7 @@ TEST(PipelineCancellationTest,
   {
     SessionActivity activity(303);
     ExecContext ctx;
-    ctx.activity = &activity;
+    ctx.services.activity = &activity;
 
     auto plan = make_nlj_plan(JoinType::RIGHT);
     auto exec_res = PipelineBuilder::BuildExecutor(
@@ -445,7 +445,7 @@ TEST(PipelineCancellationTest,
   {
     SessionActivity activity(304);
     ExecContext ctx;
-    ctx.activity = &activity;
+    ctx.services.activity = &activity;
 
     auto plan = MakeGenerateSeriesNode(1'000'000);
     auto exec_res = PipelineBuilder::BuildExecutor(

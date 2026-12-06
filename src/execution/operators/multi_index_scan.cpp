@@ -64,8 +64,8 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                      : kDefaultWorkMemBytes,
                ExecMemoryClass(exec_ctx)),
       table_(std::move(table)),
@@ -185,8 +185,8 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
   // Activate Runtime Filters and check for `IsAlwaysFalse()` short-circuit.
   active_rfs_.clear();
   if (!rf_probes_.empty() && exec_ctx_ != nullptr &&
-      exec_ctx_->enable_runtime_filter &&
-      exec_ctx_->runtime_filters != nullptr) {
+      exec_ctx_->config.enable_runtime_filter &&
+      exec_ctx_->state.runtime_filters != nullptr) {
     for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
       if (spec.IsComposite()) {
         bool valid = true;
@@ -202,7 +202,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
       } else if (spec.probe_col_idx >= output_types_.size()) {
         continue;
       }
-      auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
+      auto state = exec_ctx_->state.runtime_filters->Find(spec.filter_id);
       if (state == nullptr || !state->published) {
         continue;
       }

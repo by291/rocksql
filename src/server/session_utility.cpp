@@ -98,6 +98,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.olap_gate = (db_ != nullptr) ? db_->olap_gate() : nullptr;
   ctx.spill_dir = (db_ != nullptr) ? std::string_view(db_->spill_dir())
                                    : std::string_view{};
+  ctx.timezone = eff.timezone_spec;
+  ctx.search_path = eff.search_path_snapshot;
   ctx.lock_timeout_ms = eff.lock_timeout_ms;
   ctx.optimizer_config = &eff.optimizer;
   ctx.enable_aqe = eff.enable_aqe;
@@ -516,10 +518,10 @@ Result<QueryResult> Session::ExecuteExplain(
   const SessionGucs& eff = config_.effective();
   OptimizerContext opt_ctx = BuildOptimizerContext(catalog, snapshot_read_ts);
   if (eff.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
-      exec_ctx != nullptr && exec_ctx->params != nullptr &&
-      !exec_ctx->params->empty()) {
+      exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
+      !exec_ctx->config.params->empty()) {
     if (Status sub_st = SubstituteParamsInBoundStatement(explain.inner.get(),
-                                                         *exec_ctx->params);
+                                                         *exec_ctx->config.params);
         !sub_st.ok()) {
       rollback_transient_explain_mdl();
       if (owned_txn) {
@@ -529,11 +531,11 @@ Result<QueryResult> Session::ExecuteExplain(
     }
   } else if (eff.plan_cache_mode == PlanCacheMode::AUTO &&
              eff.enable_psp_cache && exec_ctx != nullptr &&
-             exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
+             exec_ctx->config.params != nullptr && !exec_ctx->config.params->empty()) {
     const PspStatementProfile psp_prof =
         AnalyzePspSensitivity(*explain.inner, *catalog, snapshot_read_ts);
     if (psp_prof.is_sensitive) {
-      opt_ctx.psp_sample_params = exec_ctx->params;
+      opt_ctx.psp_sample_params = exec_ctx->config.params;
     }
   }
 

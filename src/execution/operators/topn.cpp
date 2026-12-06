@@ -100,8 +100,8 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
                      std::optional<int64_t> off_val, const ExecContext* ctx,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
@@ -460,7 +460,7 @@ Result<SinkResult> TopNSink::Consume(const DataChunk& chunk) {
   const TopNMaxHeapLess heap_comp{&state_->layout, specs, &state_->slots};
 
   const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->spill_dir.empty());
+      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
 
   for (size_t r = 0; r < row_count; ++r) {
     if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
@@ -703,7 +703,7 @@ Status TopNSink::CombineWorkerSinks(
   const TopNMaxHeapLess heap_comp{&state_->layout, state_->order_specs,
                                   &state_->slots};
   const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->spill_dir.empty());
+      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
 
   for (auto& s : *worker_sinks) {
     auto* w = dynamic_cast<TopNSink*>(s.get());

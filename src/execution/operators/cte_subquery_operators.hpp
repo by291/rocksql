@@ -152,7 +152,7 @@ class CteScanSource final : public PhysicalSource {
 
   // Native parallel source contract (Phase 5.4a).
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
-  // Looks up exact materialized row count directly via `exec_ctx_->cte_registry`
+  // Looks up exact materialized row count directly via `exec_ctx_->state.cte_registry`
   // so `Pipeline::Execute()` can inspect it before the first `GetData()` call.
   [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
       const noexcept override;

@@ -191,9 +191,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
   constexpr int kMaxConflictRetries = 16;
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   // Build the canonical list of ALL non-NULL unique keys this proposed row
   // could insert: non-NULL unique secondary index keys sorted by ascending

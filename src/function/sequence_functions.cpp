@@ -268,31 +268,31 @@ Status EvalNextValRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "nextval() requires ExecContext::catalog");
   }
-  if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
+  if (ctx->config.txn != nullptr && ctx->config.txn->is_read_only()) {
     return Status::Error(
         SqlState::READ_ONLY_SQL_TRANSACTION,
         "cannot execute nextval() in a read-only transaction");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
   if (!seq_res.ok()) {
     return seq_res.status();
   }
 
   const uint32_t seq_id = seq_res.value().seq_id;
-  auto val_res = ctx->catalog->NextVal(seq_id);
+  auto val_res = ctx->services.catalog->NextVal(seq_id);
   if (!val_res.ok()) {
     return val_res.status();
   }
 
   const int64_t val = val_res.value();
-  if (ctx->seq_state != nullptr) {
-    ctx->seq_state->last_values[seq_id] = val;
-    ctx->seq_state->last_val = val;
+  if (ctx->services.seq_state != nullptr) {
+    ctx->services.seq_state->last_values[seq_id] = val;
+    ctx->services.seq_state->last_val = val;
   }
 
   dst->SetInt8(out_idx, val);
@@ -307,20 +307,20 @@ Status EvalCurrValRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "currval() requires ExecContext::catalog");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
   if (!seq_res.ok()) {
     return seq_res.status();
   }
 
   const SequenceCatalogEntry& seq = seq_res.value();
-  if (ctx->seq_state != nullptr) {
-    const auto it = ctx->seq_state->last_values.find(seq.seq_id);
-    if (it != ctx->seq_state->last_values.end()) {
+  if (ctx->services.seq_state != nullptr) {
+    const auto it = ctx->services.seq_state->last_values.find(seq.seq_id);
+    if (it != ctx->services.seq_state->last_values.end()) {
       dst->SetInt8(out_idx, it->second);
       return Status::Ok();
     }
@@ -341,17 +341,17 @@ Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "setval() requires ExecContext::catalog");
   }
-  if (ctx->txn != nullptr && ctx->txn->is_read_only()) {
+  if (ctx->config.txn != nullptr && ctx->config.txn->is_read_only()) {
     return Status::Error(
         SqlState::READ_ONLY_SQL_TRANSACTION,
         "cannot execute setval() in a read-only transaction");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
   if (!seq_res.ok()) {
     return seq_res.status();
   }
@@ -361,14 +361,14 @@ Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
   const bool is_called =
       (arg_vecs.size() == 3) ? arg_vecs[2].GetBool(in_idx) : true;
 
-  Status st = ctx->catalog->SetVal(seq_id, val, is_called);
+  Status st = ctx->services.catalog->SetVal(seq_id, val, is_called);
   if (!st.ok()) {
     return st;
   }
 
-  if (ctx->seq_state != nullptr) {
-    ctx->seq_state->last_values[seq_id] = val;
-    ctx->seq_state->last_val = val;
+  if (ctx->services.seq_state != nullptr) {
+    ctx->services.seq_state->last_values[seq_id] = val;
+    ctx->services.seq_state->last_val = val;
   }
 
   dst->SetInt8(out_idx, val);
@@ -379,13 +379,13 @@ Status EvalLastValRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& /*arg_vecs*/,
                       size_t /*in_idx*/, Vector* dst, size_t out_idx,
                       const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->seq_state == nullptr ||
-      !ctx->seq_state->last_val.has_value()) {
+  if (ctx == nullptr || ctx->services.seq_state == nullptr ||
+      !ctx->services.seq_state->last_val.has_value()) {
     return Status::Error(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                          "lastval is not yet defined in this session");
   }
 
-  dst->SetInt8(out_idx, *ctx->seq_state->last_val);
+  dst->SetInt8(out_idx, *ctx->services.seq_state->last_val);
   return Status::Ok();
 }
 
@@ -398,7 +398,7 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "pg_get_serial_sequence() requires ExecContext::catalog");
@@ -413,7 +413,7 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
                           arg_vecs[0].GetText(in_idx));
   }
 
-  auto tbl_res = ctx->catalog->ResolveTable(schema, table_name);
+  auto tbl_res = ctx->services.catalog->ResolveTable(schema, table_name);
   if (!tbl_res.ok()) {
     return tbl_res.status();
   }
@@ -434,7 +434,7 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
   const uint32_t target_col_id = table.columns[*col_idx_opt].col_id;
 
   for (const SequenceCatalogEntry& seq :
-       ctx->catalog->ListOwnedSequences(table.table_id)) {
+       ctx->services.catalog->ListOwnedSequences(table.table_id)) {
     if (seq.owned_by_col_id == target_col_id) {
       std::string qualified = QuoteIdentIfNeeded(seq.schema_name) + "." +
                               QuoteIdentIfNeeded(seq.seq_name);

@@ -253,15 +253,15 @@ Result<std::unique_ptr<BoundExpr>> BindClockFunc(
 }
 
 int64_t ReadTxnStartUsecs(const ExecContext* ctx) noexcept {
-  if (ctx != nullptr && ctx->txn_start_pg_usecs != 0) {
-    return ctx->txn_start_pg_usecs;
+  if (ctx != nullptr && ctx->config.txn_start_pg_usecs != 0) {
+    return ctx->config.txn_start_pg_usecs;
   }
   return datetime_utils::CurrentUtcPgUsecs();
 }
 
 int64_t ReadStmtStartUsecs(const ExecContext* ctx) noexcept {
-  if (ctx != nullptr && ctx->stmt_start_pg_usecs != 0) {
-    return ctx->stmt_start_pg_usecs;
+  if (ctx != nullptr && ctx->config.stmt_start_pg_usecs != 0) {
+    return ctx->config.stmt_start_pg_usecs;
   }
   return ReadTxnStartUsecs(ctx);
 }

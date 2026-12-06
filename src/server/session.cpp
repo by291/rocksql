@@ -483,12 +483,12 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
     run_ctx = *exec_ctx;
   }
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  if (run_ctx.txn_start_pg_usecs == 0) {
-    run_ctx.txn_start_pg_usecs =
+  if (run_ctx.config.txn_start_pg_usecs == 0) {
+    run_ctx.config.txn_start_pg_usecs =
         (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
   }
-  if (run_ctx.stmt_start_pg_usecs == 0) {
-    run_ctx.stmt_start_pg_usecs = now_usecs;
+  if (run_ctx.config.stmt_start_pg_usecs == 0) {
+    run_ctx.config.stmt_start_pg_usecs = now_usecs;
   }
 
   auto exec_res = PipelineBuilder::BuildExecutor(
@@ -600,47 +600,49 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
     effective_ctx = *base_ctx;
   }
 
-  if (effective_ctx.activity == nullptr) {
-    effective_ctx.activity = activity_.get();
+  if (effective_ctx.services.activity == nullptr) {
+    effective_ctx.services.activity = activity_.get();
   }
-  if (effective_ctx.session_registry == nullptr && db_ != nullptr) {
-    effective_ctx.session_registry = db_->session_registry();
+  if (effective_ctx.services.session_registry == nullptr && db_ != nullptr) {
+    effective_ctx.services.session_registry = db_->session_registry();
   }
-  if (effective_ctx.seq_state == nullptr) {
-    effective_ctx.seq_state = &seq_state_;
+  if (effective_ctx.services.seq_state == nullptr) {
+    effective_ctx.services.seq_state = &seq_state_;
   }
-  if (effective_ctx.memory_manager == nullptr && db_ != nullptr) {
-    effective_ctx.memory_manager = db_->memory_manager();
+  if (effective_ctx.services.memory_manager == nullptr && db_ != nullptr) {
+    effective_ctx.services.memory_manager = db_->memory_manager();
   }
-  if (effective_ctx.temp_block_manager == nullptr && db_ != nullptr) {
-    effective_ctx.temp_block_manager = db_->temp_block_manager();
+  if (effective_ctx.services.temp_block_manager == nullptr && db_ != nullptr) {
+    effective_ctx.services.temp_block_manager = db_->temp_block_manager();
   }
-  if (effective_ctx.spill_dir.empty() && db_ != nullptr &&
+  if (effective_ctx.config.spill_dir.empty() && db_ != nullptr &&
       !db_->spill_dir().empty()) {
-    effective_ctx.spill_dir = db_->spill_dir();
+    effective_ctx.config.spill_dir = db_->spill_dir();
   }
   if (allow_parallel) {
-    if (effective_ctx.parallel_executor == nullptr && db_ != nullptr) {
-      effective_ctx.parallel_executor = db_->parallel_executor();
+    if (effective_ctx.services.parallel_executor == nullptr && db_ != nullptr) {
+      effective_ctx.services.parallel_executor = db_->parallel_executor();
     }
-    effective_ctx.max_parallel_workers = eff.optimizer.max_parallel_workers;
+    effective_ctx.config.max_parallel_workers = eff.optimizer.max_parallel_workers;
   } else {
-    effective_ctx.parallel_executor = nullptr;
-    effective_ctx.max_parallel_workers = 0;
+    effective_ctx.services.parallel_executor = nullptr;
+    effective_ctx.config.max_parallel_workers = 0;
   }
-  if (effective_ctx.olap_gate == nullptr && db_ != nullptr) {
-    effective_ctx.olap_gate = db_->olap_gate();
+  if (effective_ctx.services.olap_gate == nullptr && db_ != nullptr) {
+    effective_ctx.services.olap_gate = db_->olap_gate();
   }
 
-  effective_ctx.lock_timeout_ms = eff.lock_timeout_ms;
-  effective_ctx.work_mem_bytes = eff.optimizer.work_mem_bytes;
-  effective_ctx.enable_runtime_filter =
+  effective_ctx.config.timezone = eff.timezone_spec;
+  effective_ctx.config.search_path = eff.search_path_snapshot;
+  effective_ctx.config.lock_timeout_ms = eff.lock_timeout_ms;
+  effective_ctx.config.work_mem_bytes = eff.optimizer.work_mem_bytes;
+  effective_ctx.config.enable_runtime_filter =
       eff.optimizer.toggles.enable_runtime_filter;
-  effective_ctx.enable_aqe = eff.enable_aqe;
-  effective_ctx.spill_compression = eff.spill_compression;
-  effective_ctx.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
-  effective_ctx.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
-  effective_ctx.enable_seqscan = eff.optimizer.toggles.enable_seqscan;
+  effective_ctx.config.enable_aqe = eff.enable_aqe;
+  effective_ctx.config.spill_compression = eff.spill_compression;
+  effective_ctx.config.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
+  effective_ctx.config.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
+  effective_ctx.config.enable_seqscan = eff.optimizer.toggles.enable_seqscan;
   return effective_ctx;
 }
 

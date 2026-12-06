@@ -242,7 +242,7 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 // Correlated Outer References & Subqueries (`src/execution/expr/subquery_executor.cpp`)
 // -----------------------------------------------------------------------------
 
-// Resolves a `BoundOuterColRefExpr` against `ctx->outer_rows`, rescaling
+// Resolves a `BoundOuterColRefExpr` against `ctx->state.outer_rows`, rescaling
 // `NUMERIC` modifiers if needed and broadcasting the outer scalar value.
 [[nodiscard]] Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
                                         const DataChunk& chunk, Vector* out,

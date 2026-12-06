@@ -555,7 +555,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
     {
       std::vector<Value> params{Value::MakeText("[")};
       ExecContext ctx;
-      ctx.params = &params;
+      ctx.config.params = &params;
       rx_exec.SetContext(&ctx);
 
       DataChunk all_null = make_chunk({
@@ -587,7 +587,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
 
       std::vector<Value> p1{Value::MakeText("^alpha")};
       ExecContext ctx1;
-      ctx1.params = &p1;
+      ctx1.config.params = &p1;
       rx_exec.SetContext(&ctx1);
       ASSERT_TRUE(rx_exec.EvaluateExpression(chunk, &out).ok());
       EXPECT_TRUE(out.GetBool(0));
@@ -596,7 +596,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
 
       std::vector<Value> p2{Value::MakeText("beta$")};
       ExecContext ctx2;
-      ctx2.params = &p2;
+      ctx2.config.params = &p2;
       rx_exec.SetContext(&ctx2);
       ASSERT_TRUE(rx_exec.EvaluateExpression(chunk, &out).ok());
       EXPECT_FALSE(out.GetBool(0));
@@ -605,7 +605,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
 
       // Same dynamic `$1` cache check for `ILIKE`.
       std::vector<Value> lp1{Value::MakeText("%ALPHA%")};
-      ctx1.params = &lp1;
+      ctx1.config.params = &lp1;
       like_exec.SetContext(&ctx1);
       ASSERT_TRUE(like_exec.EvaluateExpression(chunk, &out).ok());
       EXPECT_TRUE(out.GetBool(0));
@@ -613,7 +613,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
       EXPECT_TRUE(out.IsNull(2));
 
       std::vector<Value> lp2{Value::MakeText("%BETA")};
-      ctx2.params = &lp2;
+      ctx2.config.params = &lp2;
       like_exec.SetContext(&ctx2);
       ASSERT_TRUE(like_exec.EvaluateExpression(chunk, &out).ok());
       EXPECT_FALSE(out.GetBool(0));

@@ -136,19 +136,19 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     // `olap_slot_acquired`, `inside_olap_query`, and all session GUCs propagate
     // cleanly into every pipeline stage and nested subplan.
     *effective = *caller_ctx;
-    // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
+    // Never inherit `caller_ctx->state.runtime_filters`: each plan execution gets its
     // own isolated `RuntimeFilterRegistry` (when needed) so nested
     // `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion` invocations never
     // collide on `filter_id = 0, 1, ...`.
-    effective->runtime_filters.reset();
+    effective->state.runtime_filters.reset();
   }
 
-  effective->txn =
-      (txn != nullptr) ? txn : (caller_ctx != nullptr ? caller_ctx->txn : nullptr);
-  effective->catalog =
+  effective->config.txn =
+      (txn != nullptr) ? txn : (caller_ctx != nullptr ? caller_ctx->config.txn : nullptr);
+  effective->services.catalog =
       (catalog != nullptr)
           ? catalog
-          : (caller_ctx != nullptr ? caller_ctx->catalog : nullptr);
+          : (caller_ctx != nullptr ? caller_ctx->services.catalog : nullptr);
 
   // Classify Heavy OLAP vs OLTP-shielded memory class strictly BEFORE
   // `BuildRootComponents` constructs any operator or `MemoryTracker`, and
@@ -156,14 +156,14 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   // analytical root never claim `OLTP_SHIELDED` headroom.
   const bool heavy_olap =
       (plan != nullptr) &&
-      IsHeavyOlapPlan(*plan, effective->min_parallel_rows);
+      IsHeavyOlapPlan(*plan, effective->config.min_parallel_rows);
   if (out_is_heavy_olap != nullptr) {
     *out_is_heavy_olap = heavy_olap;
   }
-  effective->inside_olap_query =
-      (caller_ctx != nullptr && caller_ctx->inside_olap_query) || heavy_olap;
-  effective->is_oltp_shielded =
-      !effective->inside_olap_query && !effective->olap_slot_acquired;
+  effective->state.inside_olap_query =
+      (caller_ctx != nullptr && caller_ctx->state.inside_olap_query) || heavy_olap;
+  effective->state.is_oltp_shielded =
+      !effective->state.inside_olap_query && !effective->state.olap_slot_acquired;
 
   PlanRegistryNeeds needs;
   if (plan != nullptr) {
@@ -175,18 +175,18 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     needs.runtime_filters = true;
   }
 
-  if (needs.subquery_cache && effective->subquery_cache == nullptr) {
-    effective->subquery_cache = std::make_shared<SubqueryExecCache>(
-        effective->memory_manager, ExecMemoryClass(effective.get()));
+  if (needs.subquery_cache && effective->state.subquery_cache == nullptr) {
+    effective->state.subquery_cache = std::make_shared<SubqueryExecCache>(
+        effective->services.memory_manager, ExecMemoryClass(effective.get()));
   }
-  if (needs.cte_registry && effective->cte_registry == nullptr) {
-    effective->cte_registry = std::make_shared<CteExecRegistry>();
+  if (needs.cte_registry && effective->state.cte_registry == nullptr) {
+    effective->state.cte_registry = std::make_shared<CteExecRegistry>();
   }
-  if (needs.work_table_registry && effective->work_table_registry == nullptr) {
-    effective->work_table_registry = std::make_shared<WorkTableRegistry>();
+  if (needs.work_table_registry && effective->state.work_table_registry == nullptr) {
+    effective->state.work_table_registry = std::make_shared<WorkTableRegistry>();
   }
   if (needs.runtime_filters) {
-    effective->runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+    effective->state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
   }
 
   return effective;
@@ -657,7 +657,7 @@ Status BuildPipelineChain(
       mark_serial();
       *out_source = std::make_unique<PhysicalVirtualScan>(
           scan.virtual_table, scan.projected_col_indices,
-          exec_ctx != nullptr ? exec_ctx->catalog : nullptr);
+          exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr);
       record_source_plan(&node);
       return Status::Ok();
     }
@@ -846,7 +846,7 @@ Status BuildPipelineChain(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: PhysicalCteAnchorNode expected 2 children");
       }
-      if (exec_ctx == nullptr || exec_ctx->cte_registry == nullptr) {
+      if (exec_ctx == nullptr || exec_ctx->state.cte_registry == nullptr) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: CTE_ANCHOR missing ExecContext cte_registry");
@@ -889,7 +889,7 @@ Status BuildPipelineChain(
 
       // Always overwrite (never `try_emplace`) so repeated executions inside
       // correlated subqueries or recursive terms never observe stale buffers.
-      (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
+      (*exec_ctx->state.cte_registry)[anc.cte_id] = std::move(state);
 
       return BuildPipelineChain(*anc.children[1], txn, exec_ctx,
                                 telemetry, pipelines, out_source,
@@ -908,9 +908,9 @@ Status BuildPipelineChain(
         }
       }
       if (out_row_count_fn != nullptr && exec_ctx != nullptr &&
-          exec_ctx->cte_registry != nullptr) {
-        auto it = exec_ctx->cte_registry->find(cs.cte_id);
-        if (it != exec_ctx->cte_registry->end() && it->second != nullptr) {
+          exec_ctx->state.cte_registry != nullptr) {
+        auto it = exec_ctx->state.cte_registry->find(cs.cte_id);
+        if (it != exec_ctx->state.cte_registry->end() && it->second != nullptr) {
           std::shared_ptr<CteMaterializeState> cte_state = it->second;
           *out_row_count_fn = [s = std::move(cte_state)]() {
             return s->ActualOutputRows();
@@ -933,7 +933,7 @@ Status BuildPipelineChain(
 
       mark_serial();
       const auto& ru = static_cast<const PhysicalRecursiveUnionNode&>(node);
-      Catalog* cat = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+      Catalog* cat = (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr;
       *out_source = std::make_unique<RecursiveUnionSource>(
           ru.cte_id, ru.union_all, ExtractSchemaTypes(ru.schema),
           ru.children[0].get(), ru.children[1].get(), &node, txn, cat,
@@ -1405,7 +1405,7 @@ Status BuildPipelineChain(
           (hj.join_type == JoinType::INNER || hj.join_type == JoinType::LEFT ||
            hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
       const bool aqe3_eligible =
-          (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
+          (exec_ctx == nullptr || exec_ctx->config.enable_aqe) &&
           aqe3_join_kind_ok &&
           IsMaterializedBreakerChain(*hj.children[0]) &&
           !SubtreeHasForbiddenAdaptiveChild(*hj.children[1]) &&
@@ -1520,7 +1520,7 @@ Status BuildPipelineChain(
         std::unique_ptr<BoundExpr> residual =
             hj.residual_condition ? hj.residual_condition->Clone() : nullptr;
         const bool probe_skip_eligible =
-            (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
+            (exec_ctx == nullptr || exec_ctx->config.enable_aqe) &&
             (hj.join_type == JoinType::INNER ||
              hj.join_type == JoinType::SEMI) &&
             IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
@@ -1624,7 +1624,7 @@ Status BuildPipelineChain(
       // prefix up to this operator whenever the build hash table finalizes
       // empty (while still draining any downstream `LEFT`/`FULL` joins).
       const bool probe_skip_eligible =
-          (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
+          (exec_ctx == nullptr || exec_ctx->config.enable_aqe) &&
           (hj.join_type == JoinType::INNER || hj.join_type == JoinType::SEMI) &&
           IsSubtreeSafeForEmptyBuildSkip(*hj.children[1], txn);
 
@@ -2047,7 +2047,7 @@ Status BuildPipelineChain(
       }
       mark_serial();
 
-      Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+      Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr;
       out_operators->push_back(std::make_unique<DependentJoinOp>(
           dj.join_type, dj.children[1].get(),
           dj.condition ? dj.condition->Clone() : nullptr,
@@ -2205,7 +2205,7 @@ Status BuildPipelineChain(
       std::unique_ptr<PhysicalSink> dml_sink;
       if (node.kind == PhysicalPlanKind::INSERT) {
         const auto& ins = static_cast<const PhysicalInsertNode&>(node);
-        Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr;
+        Catalog* catalog = (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr;
         std::optional<BoundOnConflict> oc;
         if (ins.on_conflict.has_value()) {
           oc = ins.on_conflict->Clone();
@@ -2236,7 +2236,7 @@ Status BuildPipelineChain(
             upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
             exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
             upd.extra_returning_col_slots, std::move(checks),
-            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+            (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr,
             upd.fk_cascade_exprs);
       } else {
         const auto& del = static_cast<const PhysicalDeleteNode&>(node);
@@ -2245,7 +2245,7 @@ Status BuildPipelineChain(
             del.where_predicate ? del.where_predicate->Clone() : nullptr,
             exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
             del.extra_returning_col_slots,
-            (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+            (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr,
             del.fk_cascade_exprs);
       }
 
@@ -2360,7 +2360,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           exec_ctx, /*returning_state=*/nullptr, upd.has_from_clause,
           upd.target_col_slots, upd.extra_returning_col_slots,
           std::move(checks),
-          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+          (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr,
           upd.fk_cascade_exprs);
       out->update_sink = s.get();
       out->sink = std::move(s);
@@ -2389,7 +2389,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
           del.where_predicate ? del.where_predicate->Clone() : nullptr,
           exec_ctx, /*returning_state=*/nullptr, del.has_from_clause,
           del.target_col_slots, del.extra_returning_col_slots,
-          (exec_ctx != nullptr) ? exec_ctx->catalog : nullptr,
+          (exec_ctx != nullptr) ? exec_ctx->services.catalog : nullptr,
           del.fk_cascade_exprs);
       out->delete_sink = s.get();
       out->sink = std::move(s);
@@ -2404,7 +2404,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: PhysicalCteAnchorNode expected 2 children");
       }
-      if (exec_ctx == nullptr || exec_ctx->cte_registry == nullptr) {
+      if (exec_ctx == nullptr || exec_ctx->state.cte_registry == nullptr) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PipelineBuilder: CTE_ANCHOR missing ExecContext cte_registry");
@@ -2446,7 +2446,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       }
 
       // Overwrite existing entry for re-entrant / correlated executions.
-      (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
+      (*exec_ctx->state.cte_registry)[anc.cte_id] = std::move(state);
 
       // Recurse into `BuildRootComponents` so consumer plans rooted at
       // non-`RETURNING` DML (`INSERT` / `UPDATE` / `DELETE`) wire their DML
@@ -2528,7 +2528,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan, &is_heavy_olap);
 
   // Three telemetry modes:
-  //   1. Borrowed (`collect_telemetry && exec_ctx->telemetry != nullptr`):
+  //   1. Borrowed (`collect_telemetry && exec_ctx->state.telemetry != nullptr`):
   //      nested `InitPlan` or `SubPlan` execution under an enclosing
   //      `EXPLAIN ANALYZE`; accumulate rows, timing, and `loops += 1` directly
   //      into the root telemetry table.
@@ -2538,16 +2538,16 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   //   3. Disabled (`!collect_telemetry`): explicitly clear `telemetry` on
   //      `effective_ctx` so callers opting out never mutate an inherited table.
   if (collect_telemetry && exec_ctx != nullptr &&
-      exec_ctx->telemetry != nullptr) {
-    active_telemetry = exec_ctx->telemetry;
+      exec_ctx->state.telemetry != nullptr) {
+    active_telemetry = exec_ctx->state.telemetry;
     IncrementPlanLoops(plan, active_telemetry);
   } else if (collect_telemetry) {
     owned_telemetry = std::make_unique<detail::PipelineTelemetryTable>();
     active_telemetry = owned_telemetry.get();
-    effective_ctx->telemetry = active_telemetry;
+    effective_ctx->state.telemetry = active_telemetry;
     RegisterPlanTelemetry(plan, active_telemetry, /*increment_loops=*/true);
   } else {
-    effective_ctx->telemetry = nullptr;
+    effective_ctx->state.telemetry = nullptr;
   }
 
   std::vector<std::unique_ptr<Pipeline>> pipelines;
@@ -2556,7 +2556,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   dag.stage_meta = &stage_meta;
   dag.txn_forces_serial =
       (txn != nullptr && txn->has_uncommitted_statement_writes()) ||
-      (effective_ctx->max_parallel_workers <= 1);
+      (effective_ctx->config.max_parallel_workers <= 1);
 
   RootPipelineComponents root;
   if (Status st = BuildRootComponents(plan, txn, catalog, 

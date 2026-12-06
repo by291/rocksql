@@ -61,6 +61,8 @@ struct DdlContext {
   OlapAdmissionGate* olap_gate = nullptr;
 
   std::string_view spill_dir;
+  std::shared_ptr<const TimeZoneSpec> timezone;
+  std::shared_ptr<const std::vector<std::string>> search_path;
   uint64_t lock_timeout_ms = 0;
   const OptimizerConfig* optimizer_config = nullptr;
   bool enable_aqe = true;
@@ -83,54 +85,61 @@ struct DdlContext {
   }
 
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  if (effective_ctx.txn_start_pg_usecs == 0) {
-    effective_ctx.txn_start_pg_usecs =
+  if (effective_ctx.config.txn_start_pg_usecs == 0) {
+    effective_ctx.config.txn_start_pg_usecs =
         (txn_start_pg_usecs != 0) ? txn_start_pg_usecs : now_usecs;
   }
-  if (effective_ctx.stmt_start_pg_usecs == 0) {
-    effective_ctx.stmt_start_pg_usecs = now_usecs;
+  if (effective_ctx.config.stmt_start_pg_usecs == 0) {
+    effective_ctx.config.stmt_start_pg_usecs = now_usecs;
   }
 
-  if (effective_ctx.activity == nullptr) {
-    effective_ctx.activity = ctx.activity;
+  if (effective_ctx.services.activity == nullptr) {
+    effective_ctx.services.activity = ctx.activity;
   }
-  if (effective_ctx.session_registry == nullptr) {
-    effective_ctx.session_registry = ctx.session_registry;
+  if (effective_ctx.services.session_registry == nullptr) {
+    effective_ctx.services.session_registry = ctx.session_registry;
   }
-  if (effective_ctx.seq_state == nullptr) {
-    effective_ctx.seq_state = ctx.seq_state;
+  if (effective_ctx.services.seq_state == nullptr) {
+    effective_ctx.services.seq_state = ctx.seq_state;
   }
-  if (effective_ctx.memory_manager == nullptr) {
-    effective_ctx.memory_manager = ctx.memory_manager;
+  if (effective_ctx.services.memory_manager == nullptr) {
+    effective_ctx.services.memory_manager = ctx.memory_manager;
   }
-  if (effective_ctx.temp_block_manager == nullptr) {
-    effective_ctx.temp_block_manager = ctx.temp_block_manager;
+  if (effective_ctx.services.temp_block_manager == nullptr) {
+    effective_ctx.services.temp_block_manager = ctx.temp_block_manager;
   }
-  if (effective_ctx.spill_dir.empty() && !ctx.spill_dir.empty()) {
-    effective_ctx.spill_dir = std::string(ctx.spill_dir);
+  if (effective_ctx.config.spill_dir.empty() && !ctx.spill_dir.empty()) {
+    effective_ctx.config.spill_dir = std::string(ctx.spill_dir);
   }
-  if (allow_parallel && effective_ctx.parallel_executor == nullptr) {
-    effective_ctx.parallel_executor = ctx.parallel_executor;
+  if (allow_parallel && effective_ctx.services.parallel_executor == nullptr) {
+    effective_ctx.services.parallel_executor = ctx.parallel_executor;
   }
-  if (effective_ctx.olap_gate == nullptr) {
-    effective_ctx.olap_gate = ctx.olap_gate;
+  if (effective_ctx.services.olap_gate == nullptr) {
+    effective_ctx.services.olap_gate = ctx.olap_gate;
   }
 
-  effective_ctx.lock_timeout_ms = ctx.lock_timeout_ms;
-  effective_ctx.enable_aqe = ctx.enable_aqe;
-  effective_ctx.spill_compression = ctx.spill_compression;
+  if (effective_ctx.config.timezone == nullptr && ctx.timezone != nullptr) {
+    effective_ctx.config.timezone = ctx.timezone;
+  }
+  if (effective_ctx.config.search_path == nullptr &&
+      ctx.search_path != nullptr) {
+    effective_ctx.config.search_path = ctx.search_path;
+  }
+  effective_ctx.config.lock_timeout_ms = ctx.lock_timeout_ms;
+  effective_ctx.config.enable_aqe = ctx.enable_aqe;
+  effective_ctx.config.spill_compression = ctx.spill_compression;
 
   if (ctx.optimizer_config != nullptr) {
-    effective_ctx.work_mem_bytes = ctx.optimizer_config->work_mem_bytes;
-    effective_ctx.max_parallel_workers =
+    effective_ctx.config.work_mem_bytes = ctx.optimizer_config->work_mem_bytes;
+    effective_ctx.config.max_parallel_workers =
         allow_parallel ? ctx.optimizer_config->max_parallel_workers : 0;
-    effective_ctx.enable_runtime_filter =
+    effective_ctx.config.enable_runtime_filter =
         ctx.optimizer_config->toggles.enable_runtime_filter;
-    effective_ctx.min_parallel_rows =
+    effective_ctx.config.min_parallel_rows =
         ctx.optimizer_config->cost.min_parallel_rows;
-    effective_ctx.enable_hashjoin =
+    effective_ctx.config.enable_hashjoin =
         ctx.optimizer_config->toggles.enable_hashjoin;
-    effective_ctx.enable_seqscan =
+    effective_ctx.config.enable_seqscan =
         ctx.optimizer_config->toggles.enable_seqscan;
   }
 

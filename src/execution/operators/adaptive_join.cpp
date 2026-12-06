@@ -137,8 +137,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
   bool should_switch = false;
   const bool aqe_allowed =
       exec_ctx_ == nullptr ||
-      (exec_ctx_->enable_aqe && exec_ctx_->enable_hashjoin &&
-       exec_ctx_->enable_seqscan);
+      (exec_ctx_->config.enable_aqe && exec_ctx_->config.enable_hashjoin &&
+       exec_ctx_->config.enable_seqscan);
 
   if (aqe_allowed && outer_row_count_fn_ && inner_table_ != nullptr &&
       inner_spec_.ranges.size() == 1 &&
@@ -149,9 +149,9 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
       const double est_outer = std::max(1.0, estimated_outer_rows_);
       if (actual_outer >= est_outer * kAqeInljUnderestimateRatio) {
         std::optional<TableStats> inner_stats;
-        if (exec_ctx_ != nullptr && exec_ctx_->catalog != nullptr) {
+        if (exec_ctx_ != nullptr && exec_ctx_->services.catalog != nullptr) {
           inner_stats =
-              exec_ctx_->catalog->GetTableStats(inner_table_->table_id);
+              exec_ctx_->services.catalog->GetTableStats(inner_table_->table_id);
         }
         const double inner_rows =
             inner_stats.has_value()
@@ -176,7 +176,7 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
             (cp.inlj_probe_setup_cost + est_matches_per_probe * inner_row_cost);
 
         const uint64_t work_mem_bytes =
-            (exec_ctx_ != nullptr) ? exec_ctx_->work_mem_bytes
+            (exec_ctx_ != nullptr) ? exec_ctx_->config.work_mem_bytes
                                    : kDefaultWorkMemBytes;
         const double est_build_bytes = inner_rows * inner_row_width;
         const double spill_extra =
@@ -289,7 +289,7 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
     if (exec_ctx_ != nullptr) {
       build_ctx = *exec_ctx_;
     }
-    build_ctx.max_parallel_workers = 0;
+    build_ctx.config.max_parallel_workers = 0;
     active_build_ctx = &build_ctx;
   }
 
@@ -488,7 +488,7 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
 
   // Empty-build short-circuit for INNER joins when probe side passed AQE-1
   // safety gate (non-SERIALIZABLE, snapshot-compatible, pure & fault-free).
-  if ((exec_ctx_ == nullptr || exec_ctx_->enable_aqe) &&
+  if ((exec_ctx_ == nullptr || exec_ctx_->config.enable_aqe) &&
       actual_build_opt.has_value() && *actual_build_opt == 0 &&
       empty_build_skip_safe_) {
     if (telemetry_ != nullptr) {
@@ -510,7 +510,7 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
       actual_probe_opt.has_value();
 
   const bool do_swap =
-      (exec_ctx_ == nullptr || exec_ctx_->enable_aqe) &&
+      (exec_ctx_ == nullptr || exec_ctx_->config.enable_aqe) &&
       actual_build_opt.has_value() && right_count_known_or_unmaterialized &&
       *actual_build_opt >= kAqeSwapMinRows &&
       static_cast<double>(*actual_build_opt) >
@@ -623,7 +623,7 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
   // `build_ht` and Phase 5.4b 16-partition `in_mem_partitions` via
   // `HasAnyInMemoryBuildKeys()`) before lowering or executing unmaterialized
   // probe dependency pipelines.
-  if (!do_swap && (exec_ctx_ == nullptr || exec_ctx_->enable_aqe) &&
+  if (!do_swap && (exec_ctx_ == nullptr || exec_ctx_->config.enable_aqe) &&
       empty_build_skip_safe_ && hj_state_->build_finalized &&
       !hj_state_->spilled &&
       (hj_state_->total_build_rows == 0 ||

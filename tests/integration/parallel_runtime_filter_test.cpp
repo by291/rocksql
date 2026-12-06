@@ -266,7 +266,7 @@ TEST_F(ParallelRuntimeFilterTest,
     activity->BeginStatementExecution(/*statement_timeout_ms=*/0);
     activity->RequestCancel();
     ExecContext ctx;
-    ctx.activity = activity.get();
+    ctx.services.activity = activity.get();
 
     Status st = pool.RunParallel(4, &ctx, [&](uint32_t) -> Status {
       return ctx.CheckCancelled();

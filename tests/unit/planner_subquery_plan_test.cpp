@@ -337,7 +337,7 @@ TEST(PlannerSubqueryPlanTest,
   Vector out(uncompiled.return_type, 1);
 
   ExecContext ctx;
-  ctx.catalog = env.db->catalog();
+  ctx.services.catalog = env.db->catalog();
   Status st = ExpressionExecutor::Evaluate(uncompiled, chunk, &out, &ctx);
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
@@ -644,12 +644,12 @@ TEST(PlannerSubqueryPlanTest,
   EXPECT_NE(nlj_an.find("loops=1)"), std::string::npos) << nlj_an;
 
   // 3. `PipelineBuilder::BuildExecutor(..., /*collect_telemetry=*/false, &ctx)`
-  //    honors opt-out even when `ctx.telemetry != nullptr`.
+  //    honors opt-out even when `ctx.state.telemetry != nullptr`.
   auto sub_phys = BuildPhysPlan(
       *env.db, "SELECT id FROM t WHERE 1 NOT IN (SELECT id FROM u)");
   detail::PipelineTelemetryTable foreign_table;
   ExecContext opt_out_ctx;
-  opt_out_ctx.telemetry = &foreign_table;
+  opt_out_ctx.state.telemetry = &foreign_table;
 
   auto txn = env.db->txn_manager()->Begin();
   auto exec_res = PipelineBuilder::BuildExecutor(

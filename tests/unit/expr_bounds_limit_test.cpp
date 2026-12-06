@@ -236,9 +236,9 @@ TEST(ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit) {
 
     std::vector<Value> params{param_val};
     ExecContext exec_ctx;
-    exec_ctx.txn = txn.get();
-    exec_ctx.catalog = env.db->catalog();
-    exec_ctx.params = &params;
+    exec_ctx.config.txn = txn.get();
+    exec_ctx.services.catalog = env.db->catalog();
+    exec_ctx.config.params = &params;
 
     PhysicalIndexScan scan(table, std::move(spec), {0u, 1u}, txn.get(),
                            &exec_ctx);
@@ -306,9 +306,9 @@ TEST(ExprBoundsLimitTest, PhysicalIndexScanPropagatesBoundEvalError) {
 
   std::vector<Value> params{Value::MakeInt4(0)};
   ExecContext exec_ctx;
-  exec_ctx.txn = txn.get();
-  exec_ctx.catalog = env.db->catalog();
-  exec_ctx.params = &params;
+  exec_ctx.config.txn = txn.get();
+  exec_ctx.services.catalog = env.db->catalog();
+  exec_ctx.config.params = &params;
 
   PhysicalIndexScan scan(tbl_res.value(), std::move(spec), {0u}, txn.get(),
                          &exec_ctx);

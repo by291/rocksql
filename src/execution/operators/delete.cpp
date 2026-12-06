@@ -36,7 +36,7 @@ PhysicalDelete::PhysicalDelete(
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       catalog_(catalog != nullptr ? catalog
-                                  : (exec_ctx != nullptr ? exec_ctx->catalog
+                                  : (exec_ctx != nullptr ? exec_ctx->services.catalog
                                                          : nullptr)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)) {
   if (table_ != nullptr) {
@@ -160,9 +160,9 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   }
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   // Phase 6.2 H6.5a: zero-full-row-boxing fast path when `table_` has no
   // secondary indexes, no incoming FKs, and no `RETURNING` clause — extract

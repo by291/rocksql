@@ -61,16 +61,16 @@ DistinctState::DistinctState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
                              const PhysicalPlanNode* node,
                              uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
               (work_mem_override > 0)
                   ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->work_mem_bytes
+                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                       : kDefaultWorkMemBytes),
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       ht(&tracker) {}
 
 DistinctState::~DistinctState() noexcept { Cleanup(); }
@@ -1029,12 +1029,12 @@ DistinctSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   gs->effective_workers_cap = eff_w;
 
   const uint64_t parent_wm = (state_->exec_ctx != nullptr)
-                                 ? state_->exec_ctx->work_mem_bytes
+                                 ? state_->exec_ctx->config.work_mem_bytes
                                  : kDefaultWorkMemBytes;
   const bool has_global_arbitration =
       state_->exec_ctx != nullptr &&
-      state_->exec_ctx->memory_manager != nullptr &&
-      state_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
+      state_->exec_ctx->services.memory_manager != nullptr &&
+      state_->exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
   gs->worker_work_mem_bytes =
       (parent_wm == 0)
           ? 0

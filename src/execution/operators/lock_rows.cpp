@@ -297,9 +297,9 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
   }
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   const bool record_lock_wait =
       (telemetry_ != nullptr && plan_node_ != nullptr);

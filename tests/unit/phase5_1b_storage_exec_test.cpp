@@ -1095,8 +1095,8 @@ TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
     auto reg = std::make_shared<RuntimeFilterRegistry>();
     reg->Publish(1, make_int4_rf(1, 6, 10));
     ExecContext ctx;
-    ctx.enable_runtime_filter = true;
-    ctx.runtime_filters = reg;
+    ctx.config.enable_runtime_filter = true;
+    ctx.state.runtime_filters = reg;
 
     const std::vector<RuntimeFilterProbeSpec> probes{
         RuntimeFilterProbeSpec{/*filter_id=*/1, /*probe_col_idx=*/0,
@@ -1140,8 +1140,8 @@ TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
     reg->Publish(1, make_int4_rf(1, 1, 5));
     reg->Publish(2, make_int4_rf(2, 12, 18));
     ExecContext ctx;
-    ctx.enable_runtime_filter = true;
-    ctx.runtime_filters = reg;
+    ctx.config.enable_runtime_filter = true;
+    ctx.state.runtime_filters = reg;
 
     const std::vector<RuntimeFilterProbeSpec> probes{
         RuntimeFilterProbeSpec{1, 0, 0},
@@ -1215,8 +1215,8 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
     reg->Publish(1, rf);
 
     ExecContext ctx;
-    ctx.enable_runtime_filter = true;
-    ctx.runtime_filters = reg;
+    ctx.config.enable_runtime_filter = true;
+    ctx.state.runtime_filters = reg;
 
     detail::PipelineTelemetryTable tel;
     PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
@@ -1302,8 +1302,8 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
     reg->Publish(7, rf);
 
     ExecContext ctx;
-    ctx.enable_runtime_filter = true;
-    ctx.runtime_filters = reg;
+    ctx.config.enable_runtime_filter = true;
+    ctx.state.runtime_filters = reg;
 
     auto grp_eq_3 = std::make_unique<BoundBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},

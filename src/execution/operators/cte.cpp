@@ -38,13 +38,13 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
                                          const ExecContext* ctx,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       layout(std::move(types)) {
   in_mem_tuples = std::make_unique<TupleDataCollection>(layout, &tracker);
 }
@@ -202,7 +202,7 @@ Status CteMaterializeSink::Finalize() {
 }
 
 std::unique_ptr<PhysicalSink> CteMaterializeSink::CreateWorkerSink() const {
-  // Worker-local `CteMaterializeState` shares `exec_ctx_->memory_manager`
+  // Worker-local `CteMaterializeState` shares `exec_ctx_->services.memory_manager`
   // without registering in `cte_registry` or touching coordinator telemetry.
   auto local = std::make_shared<CteMaterializeState>(
       state_->layout.types(), exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
@@ -430,13 +430,13 @@ Result<SourceResult> CteScanSource::GetData(DataChunk* output) {
   // `CteMaterializeSink::Finalize()` has guaranteed flushed the spill file
   // before we open an independent positional-`pread()` reader.
   if (!initialized_) {
-    if (exec_ctx_ == nullptr || exec_ctx_->cte_registry == nullptr) {
+    if (exec_ctx_ == nullptr || exec_ctx_->state.cte_registry == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "CteScanSource: missing ExecContext cte_registry");
     }
 
-    const auto it = exec_ctx_->cte_registry->find(cte_id_);
-    if (it == exec_ctx_->cte_registry->end() || it->second == nullptr) {
+    const auto it = exec_ctx_->state.cte_registry->find(cte_id_);
+    if (it == exec_ctx_->state.cte_registry->end() || it->second == nullptr) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
           "CteScanSource: materialized CTE id {} not found in registry",
@@ -525,11 +525,11 @@ std::optional<uint64_t> CteScanSource::ActualMaterializedRows() const noexcept {
   if (state_ != nullptr) {
     return state_->ActualOutputRows();
   }
-  if (exec_ctx_ == nullptr || exec_ctx_->cte_registry == nullptr) {
+  if (exec_ctx_ == nullptr || exec_ctx_->state.cte_registry == nullptr) {
     return std::nullopt;
   }
-  auto it = exec_ctx_->cte_registry->find(cte_id_);
-  if (it == exec_ctx_->cte_registry->end() || it->second == nullptr) {
+  auto it = exec_ctx_->state.cte_registry->find(cte_id_);
+  if (it == exec_ctx_->state.cte_registry->end() || it->second == nullptr) {
     return std::nullopt;
   }
   return it->second->ActualOutputRows();
@@ -654,13 +654,13 @@ class CteScanWorkerSource final : public PhysicalSource {
 
 Result<std::shared_ptr<CteScanGlobalState>> CteScanSource::CreateGlobalState()
     const {
-  if (exec_ctx_ == nullptr || exec_ctx_->cte_registry == nullptr) {
+  if (exec_ctx_ == nullptr || exec_ctx_->state.cte_registry == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "CteScanSource::CreateGlobalState missing ExecContext cte_registry");
   }
-  const auto it = exec_ctx_->cte_registry->find(cte_id_);
-  if (it == exec_ctx_->cte_registry->end() || it->second == nullptr) {
+  const auto it = exec_ctx_->state.cte_registry->find(cte_id_);
+  if (it == exec_ctx_->state.cte_registry->end() || it->second == nullptr) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
         "CteScanSource: materialized CTE id {} not found in registry", cte_id_);
@@ -714,15 +714,15 @@ WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
     : telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       layout(std::move(types)) {
   if (external_tracker != nullptr) {
     tracker = external_tracker;
     owns_tracker = false;
   } else {
     owned_tracker.emplace(
-        (ctx != nullptr) ? ctx->memory_manager : nullptr,
-        (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+        (ctx != nullptr) ? ctx->services.memory_manager : nullptr,
+        (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
         ExecMemoryClass(ctx));
     tracker = &(*owned_tracker);
     owns_tracker = true;
@@ -919,14 +919,14 @@ Result<SourceResult> WorkTableScanSource::GetData(DataChunk* output) {
   }
 
   if (!initialized_) {
-    if (exec_ctx_ == nullptr || exec_ctx_->work_table_registry == nullptr) {
+    if (exec_ctx_ == nullptr || exec_ctx_->state.work_table_registry == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "WorkTableScanSource: missing ExecContext work_table_registry");
     }
 
-    const auto it = exec_ctx_->work_table_registry->find(cte_id_);
-    if (it == exec_ctx_->work_table_registry->end() || it->second == nullptr) {
+    const auto it = exec_ctx_->state.work_table_registry->find(cte_id_);
+    if (it == exec_ctx_->state.work_table_registry->end() || it->second == nullptr) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
           "WorkTableScanSource: working table for CTE id {} not found",
@@ -1033,8 +1033,8 @@ RecursiveUnionSource::RecursiveUnionSource(
     const PhysicalPlanNode* anchor_plan, const PhysicalPlanNode* recursive_plan,
     const PhysicalPlanNode* plan_node, Transaction* txn, Catalog* catalog,
     detail::PipelineTelemetryTable* tel, const ExecContext* exec_ctx)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                      : kDefaultWorkMemBytes,
                ExecMemoryClass(exec_ctx)),
       cte_id_(cte_id),
@@ -1048,7 +1048,7 @@ RecursiveUnionSource::RecursiveUnionSource(
       catalog_(catalog),
       telemetry_(tel),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
       seen_ht_(&tracker_) {
   if (!union_all_) {
     in_mem_seen_ = std::make_unique<TupleDataCollection>(layout_, &tracker_);
@@ -1508,8 +1508,8 @@ Status RecursiveUnionSource::FinishIterationAndAdvance() {
     working_table_->Cleanup();
     working_table_.reset();
   }
-  if (exec_ctx_ != nullptr && exec_ctx_->work_table_registry != nullptr) {
-    exec_ctx_->work_table_registry->erase(cte_id_);
+  if (exec_ctx_ != nullptr && exec_ctx_->state.work_table_registry != nullptr) {
+    exec_ctx_->state.work_table_registry->erase(cte_id_);
   }
 
   if (seen_spilled_) {
@@ -1549,7 +1549,7 @@ Status RecursiveUnionSource::FinishIterationAndAdvance() {
     }
 
     working_table_ = std::move(next_working_table_);
-    (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+    (*exec_ctx_->state.work_table_registry)[cte_id_] = working_table_;
     phase_ = Phase::RECURSIVE_ITER;
     return Status::Ok();
   }
@@ -1563,7 +1563,7 @@ Status RecursiveUnionSource::FinishIterationAndAdvance() {
   }
 
   working_table_ = std::move(next_working_table_);
-  (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+  (*exec_ctx_->state.work_table_registry)[cte_id_] = working_table_;
   phase_ = Phase::RECURSIVE_ITER;
   return Status::Ok();
 }
@@ -1579,7 +1579,7 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
     return SourceResult::FINISHED;
   }
 
-  if (exec_ctx_ == nullptr || exec_ctx_->work_table_registry == nullptr) {
+  if (exec_ctx_ == nullptr || exec_ctx_->state.work_table_registry == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "RecursiveUnionSource: missing ExecContext work_table_registry");
@@ -1607,7 +1607,7 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
           continue;
         }
         working_table_ = std::move(next_working_table_);
-        (*exec_ctx_->work_table_registry)[cte_id_] = working_table_;
+        (*exec_ctx_->state.work_table_registry)[cte_id_] = working_table_;
         phase_ = Phase::RECURSIVE_ITER;
         continue;
       }
@@ -1728,8 +1728,8 @@ void RecursiveUnionSource::Close() noexcept {
     next_working_table_->Cleanup();
     next_working_table_.reset();
   }
-  if (exec_ctx_ != nullptr && exec_ctx_->work_table_registry != nullptr) {
-    exec_ctx_->work_table_registry->erase(cte_id_);
+  if (exec_ctx_ != nullptr && exec_ctx_->state.work_table_registry != nullptr) {
+    exec_ctx_->state.work_table_registry->erase(cte_id_);
   }
 
   seen_ht_.Reset();

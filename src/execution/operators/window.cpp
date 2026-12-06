@@ -2191,14 +2191,14 @@ PhysicalWindowOperator::PhysicalWindowOperator(
     std::vector<LogicalType> child_types, std::vector<LogicalType> output_types,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                      : kDefaultWorkMemBytes,
                ExecMemoryClass(exec_ctx)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
       partition_by_(std::move(partition_by)),
       order_by_(std::move(order_by)),
       windows_(std::move(windows)),

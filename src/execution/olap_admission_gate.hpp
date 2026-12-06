@@ -109,8 +109,8 @@ class OlapAdmissionGuard {
     if (gate_ != nullptr) {
       ++detail::ThreadOlapSlotDepth();
       if (exec_ctx != nullptr) {
-        prev_ctx_acquired_ = exec_ctx->olap_slot_acquired;
-        exec_ctx->olap_slot_acquired = true;
+        prev_ctx_acquired_ = exec_ctx->state.olap_slot_acquired;
+        exec_ctx->state.olap_slot_acquired = true;
       }
     }
   }
@@ -152,7 +152,7 @@ class OlapAdmissionGate {
     // Re-entrancy fast path (zero lock, zero atomic): nested subqueries, CTEs,
     // `DependentJoin`, `AdaptiveJoin`, and `bg_stages` inherit the outer
     // query's slot instead of competing for a second one.
-    if ((exec_ctx != nullptr && exec_ctx->olap_slot_acquired) ||
+    if ((exec_ctx != nullptr && exec_ctx->state.olap_slot_acquired) ||
         detail::ThreadOlapSlotDepth() > 0) {
       return OlapAdmissionGuard{};
     }
@@ -287,9 +287,9 @@ inline void OlapAdmissionGuard::Release() noexcept {
   // alive. Production `PipelineExecutor` callers bind `weak_exec_ctx_` so early
   // stream teardown cannot write into freed memory.
   if (auto owned_ctx = weak_exec_ctx_.lock()) {
-    owned_ctx->olap_slot_acquired = prev_ctx_acquired_;
+    owned_ctx->state.olap_slot_acquired = prev_ctx_acquired_;
   } else if (raw_exec_ctx_ != nullptr) {
-    raw_exec_ctx_->olap_slot_acquired = prev_ctx_acquired_;
+    raw_exec_ctx_->state.olap_slot_acquired = prev_ctx_acquired_;
   }
   weak_exec_ctx_.reset();
   raw_exec_ctx_ = nullptr;

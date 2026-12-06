@@ -53,6 +53,12 @@ struct SessionGucs {
   OptimizerConfig optimizer;
   std::string application_name;
   std::vector<std::string> search_path = {"$user", "public"};
+  // Immutable snapshot kept in lockstep with `search_path` so
+  // `Session::BuildExecContext` shares it into `QueryConfig::search_path` with
+  // zero per-query vector allocation.
+  std::shared_ptr<const std::vector<std::string>> search_path_snapshot =
+      std::make_shared<const std::vector<std::string>>(
+          std::vector<std::string>{"$user", "public"});
   PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
   bool enable_aqe = true;
   bool enable_psp_cache = true;

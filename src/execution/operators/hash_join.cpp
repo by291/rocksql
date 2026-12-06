@@ -529,16 +529,16 @@ HashJoinState::HashJoinState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
                              const PhysicalPlanNode* node,
                              uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
               (work_mem_override > 0)
                   ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->work_mem_bytes
+                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
                                       : kDefaultWorkMemBytes),
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->spill_dir : std::string{}),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
       build_ht(&tracker) {}
 
 HashJoinState::~HashJoinState() noexcept { Cleanup(); }
@@ -2346,14 +2346,14 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
   // so rows already buffered in RAM are captured alongside subsequent spilled
   // batches.
   const bool track_spilled_rf =
-      (exec_ctx_ != nullptr && exec_ctx_->enable_runtime_filter &&
-       exec_ctx_->runtime_filters != nullptr && !state_->rf_builds.empty());
+      (exec_ctx_ != nullptr && exec_ctx_->config.enable_runtime_filter &&
+       exec_ctx_->state.runtime_filters != nullptr && !state_->rf_builds.empty());
   if (track_spilled_rf && state_->spilled_rf_states.empty()) {
     state_->spilled_rf_states.reserve(state_->rf_builds.size());
     for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                       exec_ctx_->memory_manager, rf_wm,
+                                       exec_ctx_->services.memory_manager, rf_wm,
                                        state_->tracker.mem_class());
       rf->BeginIncrementalSpilled(rf_wm);
       state_->spilled_rf_states.push_back(std::move(rf));
@@ -2668,8 +2668,8 @@ Status HashJoinBuildSink::Finalize() {
     }
   }
 
-  if (exec_ctx_ != nullptr && exec_ctx_->enable_runtime_filter &&
-      exec_ctx_->runtime_filters != nullptr && !state_->rf_builds.empty()) {
+  if (exec_ctx_ != nullptr && exec_ctx_->config.enable_runtime_filter &&
+      exec_ctx_->state.runtime_filters != nullptr && !state_->rf_builds.empty()) {
     if (state_->spilled) {
       for (size_t idx = 0; idx < state_->rf_builds.size(); ++idx) {
         std::shared_ptr<RuntimeFilterState> rf;
@@ -2679,20 +2679,20 @@ Status HashJoinBuildSink::Finalize() {
         } else {
           rf = MakeRuntimeFilterState(
               state_->rf_builds[idx], state_->key_types,
-              exec_ctx_->memory_manager,
+              exec_ctx_->services.memory_manager,
               state_->tracker.EffectiveWorkMemBytes(),
               state_->tracker.mem_class());
         }
         rf->total_build_rows = state_->total_build_rows;
         rf->FinalizeExactOrBitset();
         rf->published = true;
-        exec_ctx_->runtime_filters->Publish(rf->filter_id, std::move(rf));
+        exec_ctx_->state.runtime_filters->Publish(rf->filter_id, std::move(rf));
       }
     } else if (state_->build_tuples != nullptr) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
         auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                         exec_ctx_->memory_manager, rf_wm,
+                                         exec_ctx_->services.memory_manager, rf_wm,
                                          state_->tracker.mem_class());
         if (spec.IsComposite()) {
           rf->BuildCompositeFromInMemoryBuild(
@@ -2706,7 +2706,7 @@ Status HashJoinBuildSink::Finalize() {
               state_->total_build_rows, state_->key_buckets.size(),
               state_->null_safe_keys, state_->key_types.size(), rf_wm);
         }
-        exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(rf));
+        exec_ctx_->state.runtime_filters->Publish(spec.filter_id, std::move(rf));
       }
     }
   }
@@ -2792,8 +2792,8 @@ Status HashJoinState::CombineBuildStates(
   std::string spill_buf;
 
   const bool track_spilled_rf =
-      (exec_ctx != nullptr && exec_ctx->enable_runtime_filter &&
-       exec_ctx->runtime_filters != nullptr && !rf_builds.empty());
+      (exec_ctx != nullptr && exec_ctx->config.enable_runtime_filter &&
+       exec_ctx->state.runtime_filters != nullptr && !rf_builds.empty());
 
   auto read_compact_key = [&](const uint8_t* ptr, size_t col) -> Value {
     const LogicalType t = build_layout.types()[col];
@@ -2859,7 +2859,7 @@ Status HashJoinState::CombineBuildStates(
       const uint64_t rf_wm = tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : rf_builds) {
         auto rf = MakeRuntimeFilterState(spec, key_types,
-                                         exec_ctx->memory_manager, rf_wm,
+                                         exec_ctx->services.memory_manager, rf_wm,
                                          tracker.mem_class());
         rf->BeginIncrementalSpilled(rf_wm);
         spilled_rf_states.push_back(std::move(rf));
@@ -3217,7 +3217,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   // nested pool workers, or small build sides (`< 4096` rows).
   constexpr uint64_t kMinParallelFinalizeRows = 4096;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
-      exec_ctx_->parallel_executor == nullptr ||
+      exec_ctx_->services.parallel_executor == nullptr ||
       ParallelExecutor::InParallelWorker() || !state_->layouts_initialized) {
     return false;
   }
@@ -3294,11 +3294,11 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   const size_t k = state_->key_types.size();
   const RowLayout& build_layout = state_->build_layout;
   const uint64_t seed0 = HashSeedForDepth(0);
-  const bool want_rf = exec_ctx_->enable_runtime_filter &&
-                       exec_ctx_->runtime_filters != nullptr &&
+  const bool want_rf = exec_ctx_->config.enable_runtime_filter &&
+                       exec_ctx_->state.runtime_filters != nullptr &&
                        !state_->rf_builds.empty();
   const uint32_t pool_workers = std::min<uint32_t>(
-      effective_workers, exec_ctx_->parallel_executor->max_concurrency());
+      effective_workers, exec_ctx_->services.parallel_executor->max_concurrency());
 
   auto read_compact_key = [&](const uint8_t* ptr, size_t col) -> Value {
     if (RowLayout::IsNull(ptr, col)) {
@@ -3372,7 +3372,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
         std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
-    Status p1_st = exec_ctx_->parallel_executor->RunParallel(
+    Status p1_st = exec_ctx_->services.parallel_executor->RunParallel(
         spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
           std::string jsonb_scratch;
           std::string spill_buf;
@@ -3401,7 +3401,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
               src->spilled_rf_states.reserve(state_->rf_builds.size());
               for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
                 auto rf = MakeRuntimeFilterState(
-                    spec, state_->key_types, exec_ctx_->memory_manager, wm,
+                    spec, state_->key_types, exec_ctx_->services.memory_manager, wm,
                     state_->tracker.mem_class());
                 rf->BeginIncrementalSpilled(wm);
                 src->spilled_rf_states.push_back(std::move(rf));
@@ -3481,7 +3481,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
         std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
     std::atomic<size_t> next_part{0};
 
-    Status p2_st = exec_ctx_->parallel_executor->RunParallel(
+    Status p2_st = exec_ctx_->services.parallel_executor->RunParallel(
         merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
           while (true) {
             const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
@@ -3514,7 +3514,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
       state_->spilled_rf_states.reserve(state_->rf_builds.size());
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
         auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                         exec_ctx_->memory_manager, wm,
+                                         exec_ctx_->services.memory_manager, wm,
                                          state_->tracker.mem_class());
         rf->BeginIncrementalSpilled(wm);
         state_->spilled_rf_states.push_back(std::move(rf));
@@ -3572,7 +3572,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
       std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
-  Status hash_st = exec_ctx_->parallel_executor->RunParallel(
+  Status hash_st = exec_ctx_->services.parallel_executor->RunParallel(
       hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
@@ -3644,7 +3644,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
       std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
   std::atomic<size_t> next_part{0};
 
-  Status build_st = exec_ctx_->parallel_executor->RunParallel(
+  Status build_st = exec_ctx_->services.parallel_executor->RunParallel(
       build_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
@@ -3669,7 +3669,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
             local_rfs.reserve(state_->rf_builds.size());
             for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
               auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                               exec_ctx_->memory_manager, wm,
+                                               exec_ctx_->services.memory_manager, wm,
                                                state_->tracker.mem_class());
               rf->BeginIncrementalSpilled(wm);
               local_rfs.push_back(std::move(rf));
@@ -3790,7 +3790,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
     for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
       const RuntimeFilterBuildSpec& spec = state_->rf_builds[rf_i];
       auto merged_rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                              exec_ctx_->memory_manager, wm,
+                                              exec_ctx_->services.memory_manager, wm,
                                               state_->tracker.mem_class());
       merged_rf->BeginIncrementalSpilled(wm);
       for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
@@ -3801,7 +3801,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
       merged_rf->total_build_rows = state_->total_build_rows;
       merged_rf->FinalizeExactOrBitset();
       merged_rf->published = true;
-      exec_ctx_->runtime_filters->Publish(spec.filter_id, std::move(merged_rf));
+      exec_ctx_->state.runtime_filters->Publish(spec.filter_id, std::move(merged_rf));
     }
   }
 
@@ -4286,12 +4286,12 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
 
     const uint32_t eff_w = std::max<uint32_t>(1, drain_workers);
     const uint64_t parent_wm = (parent_->exec_ctx != nullptr)
-                                   ? parent_->exec_ctx->work_mem_bytes
+                                   ? parent_->exec_ctx->config.work_mem_bytes
                                    : kDefaultWorkMemBytes;
     const bool has_global_arbitration =
         parent_->exec_ctx != nullptr &&
-        parent_->exec_ctx->memory_manager != nullptr &&
-        parent_->exec_ctx->memory_manager->MaxQueryMemoryBytes() > 0;
+        parent_->exec_ctx->services.memory_manager != nullptr &&
+        parent_->exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
     const uint64_t worker_wm =
         (parent_wm == 0)
             ? 0

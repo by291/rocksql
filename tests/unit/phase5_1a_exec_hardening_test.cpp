@@ -180,10 +180,10 @@ TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
                       uint64_t* out_raw_bytes) {
     MemoryManager mgr(0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 32u * 1024u;
-    ctx.spill_dir = tmp.path();
-    ctx.spill_compression = enable_compression ? SpillCompressionCodec::LZ4
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 32u * 1024u;
+    ctx.config.spill_dir = tmp.path();
+    ctx.config.spill_compression = enable_compression ? SpillCompressionCodec::LZ4
                                                : SpillCompressionCodec::NONE;
 
     auto state = std::make_shared<SortState>(&ctx);
@@ -373,8 +373,8 @@ std::vector<std::vector<Value>> PullAllRows(Pipeline* pipe) {
 TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
   MemoryManager mgr(0);
   ExecContext ctx;
-  ctx.memory_manager = &mgr;
-  ctx.work_mem_bytes = 4ULL * 1024ULL * 1024ULL;
+  ctx.services.memory_manager = &mgr;
+  ctx.config.work_mem_bytes = 4ULL * 1024ULL * 1024ULL;
 
   // 1. `LEFT` and `FULL` with NULL keys, duplicate keys, residual condition
   //    (`build.val < probe.val`), and `output_build_first = false` across BOTH
@@ -490,8 +490,8 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
 TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
   MemoryManager mgr(0);
   ExecContext ctx;
-  ctx.memory_manager = &mgr;
-  ctx.enable_aqe = true;
+  ctx.services.memory_manager = &mgr;
+  ctx.config.enable_aqe = true;
 
   auto run_guarded = [&](bool streaming) {
     // Stage 0: INNER join against an EMPTY build table (`empty_state`).
@@ -589,12 +589,12 @@ TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
   ParallelExecutor par_exec(4);
 
   ExecContext ctx;
-  ctx.memory_manager = &mgr;
-  ctx.parallel_executor = &par_exec;
-  ctx.max_parallel_workers = 4;
-  ctx.min_parallel_rows = 1;
-  ctx.enable_runtime_filter = true;
-  ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+  ctx.services.memory_manager = &mgr;
+  ctx.services.parallel_executor = &par_exec;
+  ctx.config.max_parallel_workers = 4;
+  ctx.config.min_parallel_rows = 1;
+  ctx.config.enable_runtime_filter = true;
+  ctx.state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
 
   // Build side has ALL-NULL join keys -> publishes an `AlwaysFalse` Runtime
   // Filter (filter_id = 1) so `SeqScanGlobalState::short_circuited == true`!
@@ -645,12 +645,12 @@ TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
   auto run_chained = [&](uint32_t max_workers) {
     auto cte_reg = std::make_shared<CteExecRegistry>();
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.parallel_executor = &par_exec;
-    ctx.max_parallel_workers = max_workers;
-    ctx.min_parallel_rows = 1;
-    ctx.enable_aqe = false;
-    ctx.cte_registry = cte_reg;
+    ctx.services.memory_manager = &mgr;
+    ctx.services.parallel_executor = &par_exec;
+    ctx.config.max_parallel_workers = max_workers;
+    ctx.config.min_parallel_rows = 1;
+    ctx.config.enable_aqe = false;
+    ctx.state.cte_registry = cte_reg;
 
     // Probe source `c`: keys 0, 2, 4, ..., 198 (100 rows, materialized as a
     // parallelizable CTE so `Pipeline::ExecuteParallel` runs with 4 workers).

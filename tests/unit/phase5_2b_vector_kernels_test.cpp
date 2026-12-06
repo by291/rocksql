@@ -1466,7 +1466,7 @@ TEST(Phase52bTest,
     ExpressionExecutor re_exec(*regex_p);
     std::vector<Value> params = {Value::MakeText("^alpha_[0-9]+$")};
     ExecContext ctx;
-    ctx.params = &params;
+    ctx.config.params = &params;
     re_exec.SetContext(&ctx);
     SelectionVector sel;
     ASSERT_TRUE(re_exec.Select(chunk, &sel).ok());

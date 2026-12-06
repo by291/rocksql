@@ -713,9 +713,9 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
-    ctx.work_mem_bytes = 256 * 1024;
-    ctx.spill_dir = spill_root.string();
+    ctx.services.memory_manager = &mm;
+    ctx.config.work_mem_bytes = 256 * 1024;
+    ctx.config.spill_dir = spill_root.string();
 
     auto state = std::make_shared<HashAggState>(&ctx);
     state->output_types = {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
@@ -789,9 +789,9 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
-    ctx.work_mem_bytes = 8 * 1024;  // Tight enough to force Partition-Freeze.
-    ctx.spill_dir = spill_root.string();
+    ctx.services.memory_manager = &mm;
+    ctx.config.work_mem_bytes = 8 * 1024;  // Tight enough to force Partition-Freeze.
+    ctx.config.spill_dir = spill_root.string();
 
     auto state = std::make_shared<HashAggState>(&ctx);
     state->output_types = {LogicalType{TypeId::INT4}};
@@ -845,9 +845,9 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
-    ctx.work_mem_bytes = 24 * 1024;
-    ctx.spill_dir = spill_root.string();
+    ctx.services.memory_manager = &mm;
+    ctx.config.work_mem_bytes = 24 * 1024;
+    ctx.config.spill_dir = spill_root.string();
 
     auto global_state = std::make_shared<HashAggState>(&ctx);
     global_state->output_types = {LogicalType{TypeId::INT4},
@@ -936,9 +936,9 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
-    ctx.work_mem_bytes = 256 * 1024;
-    ctx.spill_dir = spill_root.string();
+    ctx.services.memory_manager = &mm;
+    ctx.config.work_mem_bytes = 256 * 1024;
+    ctx.config.spill_dir = spill_root.string();
 
     std::vector<LogicalType> out_types = {
         LogicalType{TypeId::INT4}, LogicalType{TypeId::INT8},
@@ -1417,8 +1417,8 @@ TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
-    ctx.work_mem_bytes = 64 * 1024 * 1024;
+    ctx.services.memory_manager = &mm;
+    ctx.config.work_mem_bytes = 64 * 1024 * 1024;
 
     constexpr size_t kRows = 10000;
     const std::vector<LogicalType> schema = {LogicalType{TypeId::TEXT},
@@ -1517,7 +1517,7 @@ TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
   {
     MemoryManager mm(0);
     ExecContext ctx;
-    ctx.memory_manager = &mm;
+    ctx.services.memory_manager = &mm;
 
     const std::vector<LogicalType> schema = {LogicalType{TypeId::INT8}};
     auto state = std::make_shared<SortState>(&ctx);

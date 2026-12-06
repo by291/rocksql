@@ -166,7 +166,7 @@ class Pipeline {
   }
 
   // Caps intra-pipeline parallelism to at most `cap` workers (`0` = no extra
-  // cap beyond `exec_ctx_->max_parallel_workers`). Used by the DAG scheduler
+  // cap beyond `exec_ctx_->config.max_parallel_workers`). Used by the DAG scheduler
   // so concurrent sibling branches respect the query's total worker budget.
   void SetWorkerBudgetOverride(uint32_t cap) noexcept {
     worker_budget_override_ = cap;

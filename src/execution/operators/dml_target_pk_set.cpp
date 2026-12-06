@@ -34,7 +34,7 @@ struct TransparentStringEq {
 
 struct DmlTargetPkSet::Impl {
   explicit Impl(const ExecContext* exec_ctx, const Transaction* txn)
-      : tracker((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
+      : tracker((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
                 ComputeBudgetBytes(exec_ctx, txn), ExecMemoryClass(exec_ctx)),
         spill_dir(ResolveSpillDir(exec_ctx, txn)),
         max_write_bytes((txn != nullptr) ? txn->spill_config().max_write_bytes
@@ -54,8 +54,8 @@ struct DmlTargetPkSet::Impl {
 
   static uint64_t ComputeBudgetBytes(const ExecContext* exec_ctx,
                                      const Transaction* txn) noexcept {
-    if (exec_ctx != nullptr && exec_ctx->work_mem_bytes > 0) {
-      return exec_ctx->work_mem_bytes;
+    if (exec_ctx != nullptr && exec_ctx->config.work_mem_bytes > 0) {
+      return exec_ctx->config.work_mem_bytes;
     }
     if (txn != nullptr && txn->spill_config().spill_bytes > 0) {
       return txn->spill_config().spill_bytes;
@@ -65,8 +65,8 @@ struct DmlTargetPkSet::Impl {
 
   static std::string ResolveSpillDir(const ExecContext* exec_ctx,
                                      const Transaction* txn) {
-    if (exec_ctx != nullptr && !exec_ctx->spill_dir.empty()) {
-      return exec_ctx->spill_dir;
+    if (exec_ctx != nullptr && !exec_ctx->config.spill_dir.empty()) {
+      return exec_ctx->config.spill_dir;
     }
     if (txn != nullptr && !txn->spill_config().spill_dir.empty()) {
       return txn->spill_config().spill_dir;

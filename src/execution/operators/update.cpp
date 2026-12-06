@@ -222,7 +222,7 @@ PhysicalUpdate::PhysicalUpdate(
       check_constraints_(std::move(check_constraints)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       catalog_(catalog != nullptr ? catalog
-                                  : (exec_ctx != nullptr ? exec_ctx->catalog
+                                  : (exec_ctx != nullptr ? exec_ctx->services.catalog
                                                          : nullptr)) {
   if (table_ != nullptr) {
     detail::BuildFullTableSchemaTypes(*table_, &full_schema_types_,
@@ -316,13 +316,13 @@ PhysicalUpdate::PhysicalUpdate(
 
     if (txn_ != nullptr && (modifies_pk_ || modifies_unique_index_)) {
       const SpillCompressionCodec spill_codec =
-          (exec_ctx_ != nullptr) ? exec_ctx_->spill_compression
+          (exec_ctx_ != nullptr) ? exec_ctx_->config.spill_compression
                                  : SpillCompressionCodec::LZ4;
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
           table_.get(), txn_, modifies_pk_, affected_index_indices_, spill_codec,
-          (exec_ctx_ != nullptr) ? exec_ctx_->memory_manager : nullptr,
+          (exec_ctx_ != nullptr) ? exec_ctx_->services.memory_manager : nullptr,
           ExecMemoryClass(exec_ctx_),
-          (exec_ctx_ != nullptr) ? exec_ctx_->temp_block_manager : nullptr);
+          (exec_ctx_ != nullptr) ? exec_ctx_->services.temp_block_manager : nullptr);
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least
@@ -579,9 +579,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   } err_guard{slow_path_buffer_.get()};
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   // Phase 1: Acquire an EXCLUSIVE row lock on every candidate `old_pk_key`
   // BEFORE evaluating `SET` assignments so:
@@ -970,9 +970,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   }
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   // Check whether a non-vacated destination PK or unique-index key currently
   // exists:

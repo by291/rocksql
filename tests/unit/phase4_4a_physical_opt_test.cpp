@@ -271,8 +271,8 @@ TEST(Phase44aPhysicalOptTest,
   //    must spill partitions and drain them BEFORE `finalize()`.
   {
     ExecContext exec_ctx;
-    exec_ctx.work_mem_bytes = 64 * 1024;
-    exec_ctx.spill_dir = spill_dir.string();
+    exec_ctx.config.work_mem_bytes = 64 * 1024;
+    exec_ctx.config.spill_dir = spill_dir.string();
 
     std::vector<std::unique_ptr<BoundExpr>> gb;
     gb.push_back(MakeColRef(0, kInt4, "grp"));

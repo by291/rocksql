@@ -185,7 +185,7 @@ QueryResultSink::QueryResultSink(const ExecContext* exec_ctx,
                                  bool discard_results)
     : exec_ctx_(exec_ctx),
       discard_results_(discard_results),
-      tracker_(exec_ctx != nullptr ? exec_ctx->memory_manager : nullptr,
+      tracker_(exec_ctx != nullptr ? exec_ctx->services.memory_manager : nullptr,
                /*work_mem_bytes=*/0, ExecMemoryClass(exec_ctx)) {}
 
 Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
@@ -681,8 +681,8 @@ bool PlanNodeHasUnsafeParallelExpr(const PhysicalPlanNode* node) noexcept {
 }  // namespace
 
 bool Pipeline::CanParallelizePipeline() const noexcept {
-  if (exec_ctx_ == nullptr || exec_ctx_->parallel_executor == nullptr ||
-      exec_ctx_->max_parallel_workers <= 1) {
+  if (exec_ctx_ == nullptr || exec_ctx_->services.parallel_executor == nullptr ||
+      exec_ctx_->config.max_parallel_workers <= 1) {
     return false;
   }
   if (worker_budget_override_ == 1) {
@@ -691,7 +691,7 @@ bool Pipeline::CanParallelizePipeline() const noexcept {
   if (ParallelExecutor::InParallelWorker()) {
     return false;
   }
-  if (exec_ctx_->parallel_executor->max_concurrency() <= 1) {
+  if (exec_ctx_->services.parallel_executor->max_concurrency() <= 1) {
     return false;
   }
 
@@ -1376,7 +1376,7 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
     return Status::Ok();
   };
 
-  Status par_st = exec_ctx_->parallel_executor->RunParallel(
+  Status par_st = exec_ctx_->services.parallel_executor->RunParallel(
       effective_workers, exec_ctx_, worker_fn);
 
   // Release shared scan iterators/readers and worker stages strictly after all
@@ -1756,7 +1756,7 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
         return Status::Ok();
       };
 
-      Status drain_par_st = exec_ctx_->parallel_executor->RunParallel(
+      Status drain_par_st = exec_ctx_->services.parallel_executor->RunParallel(
           drain_workers, exec_ctx_, drain_worker_fn);
       drain_stages.clear();
       if (!drain_par_st.ok()) {
@@ -1906,7 +1906,7 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
 
 std::optional<size_t> Pipeline::FindEmptyBuildShortCircuitDrainStart() noexcept {
   if (empty_build_guards_.empty() ||
-      (exec_ctx_ != nullptr && !exec_ctx_->enable_aqe)) {
+      (exec_ctx_ != nullptr && !exec_ctx_->config.enable_aqe)) {
     return std::nullopt;
   }
 
@@ -2016,14 +2016,14 @@ Status Pipeline::Execute() {
   // all stages satisfy the native virtual parallel contracts + expression
   // safety checks (bypassed when AQE-1 already skipped the source with 0 rows).
   if (!short_circuit_drain.has_value() && CanParallelizePipeline()) {
-    uint32_t effective_cap = exec_ctx_->max_parallel_workers;
+    uint32_t effective_cap = exec_ctx_->config.max_parallel_workers;
     if (worker_budget_override_ > 0) {
       effective_cap = std::min(effective_cap, worker_budget_override_);
     }
-    uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
-    if (exec_ctx_->olap_gate != nullptr) {
+    uint32_t pool_cap = exec_ctx_->services.parallel_executor->max_concurrency();
+    if (exec_ctx_->services.olap_gate != nullptr) {
       pool_cap = std::min(pool_cap,
-                          exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+                          exec_ctx_->services.olap_gate->RecommendedWorkerCap(pool_cap));
     }
     uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
 
@@ -2033,11 +2033,11 @@ Status Pipeline::Execute() {
     // `DistinctSource`, `SortSource`, `UnionSource`) BEFORE creating
     // `GlobalSourceState`, keeping small stages strictly zero-allocation
     // sequential while scaling up large stages.
-    if (exec_ctx_->enable_aqe) {
+    if (exec_ctx_->config.enable_aqe) {
       if (auto actual_rows_opt = source_->ActualMaterializedRows();
           actual_rows_opt.has_value()) {
         const uint64_t threshold = static_cast<uint64_t>(
-            std::max(1.0, exec_ctx_->min_parallel_rows));
+            std::max(1.0, exec_ctx_->config.min_parallel_rows));
         uint32_t adaptive_workers = 1;
         if (*actual_rows_opt >= threshold) {
           const uint64_t desired =
@@ -2678,7 +2678,7 @@ struct Pipeline::ParallelGatherState {
       return;
     }
 
-    const bool submitted = exec_ctx->parallel_executor->SubmitAsync(
+    const bool submitted = exec_ctx->services.parallel_executor->SubmitAsync(
         g->fair_key,
         [g, wid, exec_ctx, telemetry, source_plan_node, &op_plan_nodes]() {
           RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx, telemetry,
@@ -2722,7 +2722,7 @@ struct Pipeline::ParallelGatherState {
     lk->unlock();
     std::vector<size_t> failed;
     for (size_t wid : to_launch) {
-      const bool submitted = exec_ctx->parallel_executor->SubmitAsync(
+      const bool submitted = exec_ctx->services.parallel_executor->SubmitAsync(
           g->fair_key,
           [g, wid, exec_ctx, telemetry, source_plan_node, &op_plan_nodes]() {
             RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx, telemetry,
@@ -2767,8 +2767,8 @@ size_t Pipeline::ComputeSequentialBatchCapacity() const noexcept {
 }
 
 bool Pipeline::CanParallelizeStreamingGather() const noexcept {
-  if (exec_ctx_ == nullptr || exec_ctx_->parallel_executor == nullptr ||
-      exec_ctx_->max_parallel_workers <= 1) {
+  if (exec_ctx_ == nullptr || exec_ctx_->services.parallel_executor == nullptr ||
+      exec_ctx_->config.max_parallel_workers <= 1) {
     return false;
   }
   if (worker_budget_override_ == 1) {
@@ -2777,7 +2777,7 @@ bool Pipeline::CanParallelizeStreamingGather() const noexcept {
   if (ParallelExecutor::InParallelWorker()) {
     return false;
   }
-  if (exec_ctx_->parallel_executor->max_concurrency() <= 1) {
+  if (exec_ctx_->services.parallel_executor->max_concurrency() <= 1) {
     return false;
   }
   if (source_ == nullptr || !source_->SupportsParallel()) {
@@ -2820,23 +2820,23 @@ Result<bool> Pipeline::TryInitParallelGather() {
     return false;
   }
 
-  uint32_t effective_cap = exec_ctx_->max_parallel_workers;
+  uint32_t effective_cap = exec_ctx_->config.max_parallel_workers;
   if (worker_budget_override_ > 0) {
     effective_cap = std::min(effective_cap, worker_budget_override_);
   }
-  uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
-  if (exec_ctx_->olap_gate != nullptr) {
+  uint32_t pool_cap = exec_ctx_->services.parallel_executor->max_concurrency();
+  if (exec_ctx_->services.olap_gate != nullptr) {
     pool_cap = std::min(pool_cap,
-                        exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+                        exec_ctx_->services.olap_gate->RecommendedWorkerCap(pool_cap));
   }
   uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
 
   // Unified Stage-Boundary AQE-4 + G1 materialized-row threshold check.
-  if (exec_ctx_->enable_aqe) {
+  if (exec_ctx_->config.enable_aqe) {
     if (auto actual_rows_opt = source_->ActualMaterializedRows();
         actual_rows_opt.has_value()) {
       const uint64_t threshold =
-          static_cast<uint64_t>(std::max(1.0, exec_ctx_->min_parallel_rows));
+          static_cast<uint64_t>(std::max(1.0, exec_ctx_->config.min_parallel_rows));
       if (*actual_rows_opt < threshold) {
         if (telemetry_ != nullptr) {
           const PhysicalPlanNode* primary =
@@ -2899,7 +2899,7 @@ Result<bool> Pipeline::TryInitParallelGather() {
   g->output_types = operators_.empty() ? source_->OutputTypes()
                                        : operators_.back()->OutputTypes();
   g->effective_workers = effective_workers;
-  g->fair_key = exec_ctx_->parallel_executor->NextFairKey();
+  g->fair_key = exec_ctx_->services.parallel_executor->NextFairKey();
   g->capacity = std::clamp<size_t>(static_cast<size_t>(effective_workers) * 2u,
                                    4u, 16u);
   g->high_water = g->capacity;
@@ -3567,9 +3567,9 @@ Status PipelineExecutor::RunStages(size_t count) {
   // sessions, or nested pool workers execute the direct sequential loop with
   // zero DAG mutex/CV/queue allocation.
   const bool can_run_dag =
-      exec_ctx_ != nullptr && exec_ctx_->parallel_executor != nullptr &&
-      exec_ctx_->max_parallel_workers > 1 &&
-      exec_ctx_->parallel_executor->max_concurrency() > 1 &&
+      exec_ctx_ != nullptr && exec_ctx_->services.parallel_executor != nullptr &&
+      exec_ctx_->config.max_parallel_workers > 1 &&
+      exec_ctx_->services.parallel_executor->max_concurrency() > 1 &&
       !ParallelExecutor::InParallelWorker() &&
       HasPotentialDagParallelism(count);
 
@@ -3600,15 +3600,15 @@ Status PipelineExecutor::RunStages(size_t count) {
   //     while forked siblings run concurrently without oversubscription).
   //   - `must_run_serial` stages execute exclusively on the coordinator thread
   //     only when `active_bg_count == 0`.
-  uint32_t pool_cap = exec_ctx_->parallel_executor->max_concurrency();
-  if (exec_ctx_->olap_gate != nullptr) {
+  uint32_t pool_cap = exec_ctx_->services.parallel_executor->max_concurrency();
+  if (exec_ctx_->services.olap_gate != nullptr) {
     pool_cap = std::min(pool_cap,
-                        exec_ctx_->olap_gate->RecommendedWorkerCap(pool_cap));
+                        exec_ctx_->services.olap_gate->RecommendedWorkerCap(pool_cap));
   }
   const uint32_t W =
-      std::max<uint32_t>(1u, std::min<uint32_t>(exec_ctx_->max_parallel_workers,
+      std::max<uint32_t>(1u, std::min<uint32_t>(exec_ctx_->config.max_parallel_workers,
                                                 pool_cap));
-  const uint64_t fair_key = exec_ctx_->parallel_executor->NextFairKey();
+  const uint64_t fair_key = exec_ctx_->services.parallel_executor->NextFairKey();
 
   std::vector<size_t> in_degree(count, 0);
   std::vector<std::vector<size_t>> dependents(count);
@@ -3744,7 +3744,7 @@ Status PipelineExecutor::RunStages(size_t count) {
 
     for (size_t bg_idx : bg_stages) {
       pipelines_[bg_idx]->SetWorkerBudgetOverride(1u);
-      const bool submitted = exec_ctx_->parallel_executor->SubmitAsync(
+      const bool submitted = exec_ctx_->services.parallel_executor->SubmitAsync(
           fair_key, [this, bg_idx, &dag_mu, &dag_cv, &active_bg_count,
                      &aborted, &finish_stage_locked]() {
             {
@@ -3801,12 +3801,12 @@ Status PipelineExecutor::Execute() {
 
   // Acquire one bounded analytical slot for heavy OLAP plans BEFORE marking
   // `executed_` / launching stages. Nested subqueries, CTEs, and parallel
-  // workers observe `exec_ctx_->olap_slot_acquired == true` and skip
+  // workers observe `exec_ctx_->state.olap_slot_acquired == true` and skip
   // re-acquiring, preventing any self-deadlock.
   OlapAdmissionGuard olap_guard;
   if (is_heavy_olap_ && exec_ctx_ != nullptr &&
-      exec_ctx_->olap_gate != nullptr) {
-    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_);
+      exec_ctx_->services.olap_gate != nullptr) {
+    auto guard_res = exec_ctx_->services.olap_gate->Acquire(exec_ctx_);
     if (!guard_res.ok()) {
       return guard_res.status();
     }
@@ -3851,8 +3851,8 @@ Status PipelineExecutor::ExecuteDependencies() {
   // before returning a suspended `StreamingQueryState` to Asio.
   OlapAdmissionGuard olap_guard;
   if (is_heavy_olap_ && dep_count > 0 && exec_ctx_ != nullptr &&
-      exec_ctx_->olap_gate != nullptr) {
-    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_);
+      exec_ctx_->services.olap_gate != nullptr) {
+    auto guard_res = exec_ctx_->services.olap_gate->Acquire(exec_ctx_);
     if (!guard_res.ok()) {
       return guard_res.status();
     }

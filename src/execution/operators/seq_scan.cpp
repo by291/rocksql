@@ -525,8 +525,8 @@ void PhysicalSeqScan::ResolveRuntimeFilters() {
   active_rfs_.clear();
   rf_short_circuited_ = false;
   if (rf_probes_.empty() || exec_ctx_ == nullptr ||
-      !exec_ctx_->enable_runtime_filter ||
-      exec_ctx_->runtime_filters == nullptr) {
+      !exec_ctx_->config.enable_runtime_filter ||
+      exec_ctx_->state.runtime_filters == nullptr) {
     return;
   }
 
@@ -545,7 +545,7 @@ void PhysicalSeqScan::ResolveRuntimeFilters() {
     } else if (spec.probe_col_idx >= output_types_.size()) {
       continue;
     }
-    auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
+    auto state = exec_ctx_->state.runtime_filters->Find(spec.filter_id);
     if (state == nullptr || !state->published) {
       continue;
     }
@@ -1207,8 +1207,8 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
 
   // 1. Resolve published Runtime Filters once on coordinator.
   if (!rf_probes_.empty() && exec_ctx_ != nullptr &&
-      exec_ctx_->enable_runtime_filter &&
-      exec_ctx_->runtime_filters != nullptr) {
+      exec_ctx_->config.enable_runtime_filter &&
+      exec_ctx_->state.runtime_filters != nullptr) {
     for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
       if (spec.IsComposite()) {
         bool valid = true;
@@ -1224,7 +1224,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
       } else if (spec.probe_col_idx >= output_types_.size()) {
         continue;
       }
-      auto state = exec_ctx_->runtime_filters->Find(spec.filter_id);
+      auto state = exec_ctx_->state.runtime_filters->Find(spec.filter_id);
       if (state == nullptr || !state->published) {
         continue;
       }

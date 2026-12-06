@@ -57,7 +57,7 @@ constexpr size_t kCancelCheckStride = 1024;
 NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
               /*work_mem_bytes=*/0, ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),

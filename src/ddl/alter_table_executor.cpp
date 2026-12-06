@@ -1524,13 +1524,13 @@ Status StreamRewritePkChangingTable(
   BuildTableTypes(new_tbl, &new_full_types, &new_full_indices, &new_user_types);
 
   SpillableRowStream row_stream(
-      (exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-      (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes : kDefaultWorkMemBytes,
-      (exec_ctx != nullptr) ? std::string_view(exec_ctx->spill_dir)
+      (exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+      (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+      (exec_ctx != nullptr) ? std::string_view(exec_ctx->config.spill_dir)
                             : std::string_view{},
-      (exec_ctx != nullptr) ? exec_ctx->spill_compression
+      (exec_ctx != nullptr) ? exec_ctx->config.spill_compression
                             : SpillCompressionCodec::LZ4,
-      (exec_ctx != nullptr) ? exec_ctx->temp_block_manager : nullptr);
+      (exec_ctx != nullptr) ? exec_ctx->services.temp_block_manager : nullptr);
 
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {
@@ -3801,8 +3801,8 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
   ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false,
                                                   txn->start_pg_usecs());
-  effective_ctx.txn = txn;
-  effective_ctx.catalog = catalog;
+  effective_ctx.config.txn = txn;
+  effective_ctx.services.catalog = catalog;
 
   const uint32_t target_tid = initial_tbl->table_id;
   std::string current_table_name = initial_tbl->table_name;

@@ -771,8 +771,8 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
                       Status* out_status = nullptr) {
     MemoryManager mgr(0);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
 
     auto state = std::make_shared<HashJoinState>(&ctx);
     state->join_type = jtype;

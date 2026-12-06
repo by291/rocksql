@@ -366,10 +366,10 @@ class MockSumSink final : public PhysicalSink {
 TEST(Phase54aTest, NativeVirtualParallelInterfacesMockPipelineAndFallback) {
   ParallelExecutor pool(4);
   ExecContext ctx;
-  ctx.parallel_executor = &pool;
-  ctx.max_parallel_workers = 4;
-  ctx.enable_aqe = true;
-  ctx.min_parallel_rows = 4096.0;
+  ctx.services.parallel_executor = &pool;
+  ctx.config.max_parallel_workers = 4;
+  ctx.config.enable_aqe = true;
+  ctx.config.min_parallel_rows = 4096.0;
 
   std::vector<int64_t> vals(512);
   std::iota(vals.begin(), vals.end(), int64_t{1});
@@ -695,11 +695,11 @@ TEST(Phase54aTest,
 
   ParallelExecutor par_exec(/*num_threads=*/4);
   ExecContext par_ctx;
-  par_ctx.parallel_executor = &par_exec;
-  par_ctx.max_parallel_workers = 4;
+  par_ctx.services.parallel_executor = &par_exec;
+  par_ctx.config.max_parallel_workers = 4;
 
   ExecContext seq_ctx;
-  seq_ctx.max_parallel_workers = 1;
+  seq_ctx.config.max_parallel_workers = 1;
 
   auto run_scan = [&](const Transaction* txn, const IndexScanSpec& spec,
                       const std::vector<uint32_t>& cols, bool preserve_order,
@@ -981,12 +981,12 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
   MemoryManager mem_mgr;
 
   ExecContext ctx;
-  ctx.parallel_executor = &par_exec;
-  ctx.max_parallel_workers = 4;
-  ctx.enable_aqe = false;  // exercise parallel paths directly at unit scale
-  ctx.memory_manager = &mem_mgr;
-  ctx.work_mem_bytes = 4 * 1024 * 1024;
-  ctx.spill_dir = spill_tmp.path();
+  ctx.services.parallel_executor = &par_exec;
+  ctx.config.max_parallel_workers = 4;
+  ctx.config.enable_aqe = false;  // exercise parallel paths directly at unit scale
+  ctx.services.memory_manager = &mem_mgr;
+  ctx.config.work_mem_bytes = 4 * 1024 * 1024;
+  ctx.config.spill_dir = spill_tmp.path();
 
   const std::vector<LogicalType> two_int4{LogicalType{TypeId::INT4},
                                           LogicalType{TypeId::INT4}};
@@ -1007,7 +1007,7 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
     for (bool force_spill : {false, true}) {
       ExecContext run_ctx = ctx;
       if (force_spill) {
-        run_ctx.work_mem_bytes = 32 * 1024;  // force 16-way partition spill
+        run_ctx.config.work_mem_bytes = 32 * 1024;  // force 16-way partition spill
       }
 
       std::vector<std::pair<int32_t, int32_t>> agg_input;
@@ -1069,7 +1069,7 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
     for (bool force_spill : {false, true}) {
       ExecContext run_ctx = ctx;
       if (force_spill) {
-        run_ctx.work_mem_bytes = 32 * 1024;
+        run_ctx.config.work_mem_bytes = 32 * 1024;
       }
 
       std::vector<std::pair<int32_t, int32_t>> dist_input;
@@ -1135,10 +1135,10 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
     for (bool force_spill : {false, true}) {
       ExecContext run_ctx = ctx;
       if (force_spill) {
-        run_ctx.work_mem_bytes = 16 * 1024;
+        run_ctx.config.work_mem_bytes = 16 * 1024;
       }
       auto reg = std::make_shared<CteExecRegistry>();
-      run_ctx.cte_registry = reg;
+      run_ctx.state.cte_registry = reg;
 
       auto cstate = std::make_shared<CteMaterializeState>(two_int4, &run_ctx);
       (*reg)[1] = cstate;
@@ -1465,12 +1465,12 @@ TEST(Phase54aTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
 
   auto run_join = [&](JoinType jt, uint32_t workers, uint32_t* out_probe_w) {
     ExecContext ctx;
-    ctx.parallel_executor = &par_exec;
-    ctx.max_parallel_workers = workers;
-    ctx.enable_aqe = false;
-    ctx.memory_manager = &mem_mgr;
-    ctx.work_mem_bytes = 24 * 1024;  // force Grace-Hash build spill!
-    ctx.spill_dir = spill_tmp.path();
+    ctx.services.parallel_executor = &par_exec;
+    ctx.config.max_parallel_workers = workers;
+    ctx.config.enable_aqe = false;
+    ctx.services.memory_manager = &mem_mgr;
+    ctx.config.work_mem_bytes = 24 * 1024;  // force Grace-Hash build spill!
+    ctx.config.spill_dir = spill_tmp.path();
 
     auto st = std::make_shared<HashJoinState>(&ctx, nullptr, nullptr);
     st->join_type = jt;

@@ -706,9 +706,9 @@ Status FkEnforcer::ApplyChildWaveDelete(
   detail::BuildFullTableSchemaTypes(*child_table, &full_types, &all_indices);
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   std::vector<Value> pk_vals;
   for (const MatchedChildRow& m : matches) {
@@ -883,9 +883,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   }
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   struct PlannedChildMutation {
     std::string old_pk_key;
@@ -1288,9 +1288,9 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
   const std::vector<Value>& child_row = dec_child.value();
 
   SessionActivity* activity =
-      (exec_ctx_ != nullptr) ? exec_ctx_->activity : nullptr;
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
   const uint64_t lock_timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
   for (const ForeignKeyConstraintDef& fk : child_table.foreign_keys) {
     if (exec_ctx_ != nullptr) {

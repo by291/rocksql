@@ -29,6 +29,7 @@
 #include "common/config.hpp"
 #include "common/io/temp_block_manager.hpp"
 #include "common/session_activity.hpp"
+#include "common/timezone.hpp"
 #include "common/value.hpp"
 #include "execution/memory_manager.hpp"
 
@@ -114,22 +115,71 @@ struct SessionSequenceState {
   std::optional<int64_t> last_val;
 };
 
-// Per-execution runtime state threaded into `PipelineBuilder`, physical
-// operators, and `ExpressionExecutor::{Evaluate, Select}`.
+// Non-owning database and session service handles threaded into execution.
+// Callers must keep all non-null pointed-to services alive for the duration of
+// statement execution.
+struct EngineServices {
+  Catalog* catalog = nullptr;
+  MemoryManager* memory_manager = nullptr;
+  TempBlockManager* temp_block_manager = nullptr;
+  ParallelExecutor* parallel_executor = nullptr;
+  OlapAdmissionGate* olap_gate = nullptr;
+  SessionRegistry* session_registry = nullptr;
+  SessionActivity* activity = nullptr;
+  SessionSequenceState* seq_state = nullptr;
+};
+
+// Immutable per-statement configuration and session snapshots.
 //
-// Lifetime: `PipelineExecutor` / `Pipeline` retains a shared effective copy of
-// `ExecContext` for the duration of execution so raw pointers to it held by
-// operators remain valid across the entire statement. Callers must still keep
-// `*params` (and `*outer_rows` if supplied directly) alive during `Execute()`.
-struct ExecContext {
+// `timezone`, `search_path`, and `spill_dir` are self-contained (`shared_ptr`
+// or value) so `ExecContext` can be safely copied into suspended portals and
+// parallel worker threads without dangling references if session GUCs mutate
+// mid-portal.
+struct QueryConfig {
   // 0-indexed array of bound parameter values (`(*params)[i]` corresponds to
   // 1-based positional SQL parameter `$(i + 1)`).
   const std::vector<Value>* params = nullptr;
 
-  // Active transaction and catalog snapshot used when executing subqueries.
+  // Active transaction used when reading/writing storage and subqueries.
   Transaction* txn = nullptr;
-  Catalog* catalog = nullptr;
 
+  // Resolved immutable session timezone snapshot (`nullptr` -> UTC).
+  std::shared_ptr<const TimeZoneSpec> timezone;
+
+  // Resolved immutable session `search_path` snapshot (`nullptr` -> PG default
+  // `{"$user", "public"}`; non-null pointer to an empty vector -> explicit
+  // `SET search_path = ''` with zero user schemas).
+  std::shared_ptr<const std::vector<std::string>> search_path;
+
+  // Maximum milliseconds an operator may wait on a contended row lock (`0`
+  // disables `lock_timeout`), enforced with SQLSTATE `55P03`.
+  uint64_t lock_timeout_ms = 0;
+
+  // Transaction-start and statement-start timestamps in UTC PostgreSQL
+  // microseconds (`0` sentinel falls back to current system clock in
+  // standalone unit tests).
+  int64_t txn_start_pg_usecs = 0;
+  int64_t stmt_start_pg_usecs = 0;
+
+  // Active session `work_mem` byte budget, temporary spill directory
+  // (`<data_dir>/tmp`), and spill compression codec (`LZ4` default, `ZSTD`
+  // level 1, or `NONE`).
+  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
+  std::string spill_dir;
+  SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
+
+  // Intra-query parallelism and runtime optimization knobs.
+  uint32_t max_parallel_workers = 0;
+  bool enable_runtime_filter = true;
+  bool enable_aqe = true;
+  double min_parallel_rows = 4096.0;
+  bool enable_hashjoin = true;
+  bool enable_seqscan = true;
+};
+
+// Mutable per-scope / per-plan execution state shared across operators and
+// nested subplans within one statement execution.
+struct QueryState {
   // Correlated outer-row scope stack ordered from outermost ancestor at
   // index `0` to the immediate enclosing row at `outer_rows->back()`.
   // 1-based `BoundOuterColRefExpr::outer_depth` indexes from the back via
@@ -140,44 +190,9 @@ struct ExecContext {
   // populated by `PipelineBuilder`.
   std::shared_ptr<SubqueryExecCache> subquery_cache;
 
-  // Non-owning pointer to the owning session's cooperative cancellation,
-  // statement deadline, and wakeup state (`nullptr` in standalone unit tests).
-  SessionActivity* activity = nullptr;
-
-  // Non-owning pointer to the owning `Database`'s live session registry
-  // (`nullptr` in standalone unit tests without a `Database`).
-  SessionRegistry* session_registry = nullptr;
-
-  // Maximum milliseconds an operator may wait on a contended row lock (`0`
-  // disables `lock_timeout`), propagated from `Session`'s `lock_timeout` GUC
-  // and enforced by `LockManager::Acquire` with SQLSTATE `55P03`.
-  uint64_t lock_timeout_ms = 0;
-
   // Non-owning pointer to the active statement's `PipelineTelemetryTable`
-  // during `EXPLAIN ANALYZE` (`nullptr` for normal execution). Propagated into
-  // nested `InitPlan` / `SubPlan` executions so their `actual_rows`,
-  // `elapsed_ms`, and `loops` accumulate directly into the root report.
+  // during `EXPLAIN ANALYZE` (`nullptr` for normal execution).
   detail::PipelineTelemetryTable* telemetry = nullptr;
-
-  // Non-owning pointer to the owning `Session`'s `SessionSequenceState` for
-  // `nextval` / `currval` / `setval` / `lastval` (`nullptr` in standalone unit
-  // tests that do not execute sequence functions).
-  SessionSequenceState* seq_state = nullptr;
-
-  // Transaction-start and statement-start timestamps in UTC PostgreSQL
-  // microseconds (`0` sentinel falls back to current system clock in
-  // standalone unit tests). Backs `now()` / `current_timestamp` /
-  // `transaction_timestamp()` and `statement_timestamp()`.
-  int64_t txn_start_pg_usecs = 0;
-  int64_t stmt_start_pg_usecs = 0;
-
-  // Instance-wide query memory manager (`nullptr` in standalone unit tests),
-  // active session `work_mem` byte budget, and temporary spill directory
-  // (`<data_dir>/tmp`, empty disables spilling in standalone unit tests).
-  MemoryManager* memory_manager = nullptr;
-  TempBlockManager* temp_block_manager = nullptr;
-  uint64_t work_mem_bytes = kDefaultWorkMemBytes;
-  std::string spill_dir;
 
   // Statement-scoped materialized CTE buffers (`CTE_ANCHOR` -> `CTE_SCAN`)
   // and active recursive working tables (`RECURSIVE_UNION` ->
@@ -185,42 +200,62 @@ struct ExecContext {
   std::shared_ptr<CteExecRegistry> cte_registry;
   std::shared_ptr<WorkTableRegistry> work_table_registry;
 
-  // Intra-query morsel-driven parallel worker pool (`nullptr` in standalone
-  // unit tests without a `Database`), session `max_parallel_workers_per_gather`
-  // GUC (0 disables parallelism), `enable_runtime_filter` GUC, and per-plan
-  // `RuntimeFilterRegistry` (always freshly allocated per `PipelineBuilder`
-  // invocation so nested `InitPlan`/`SubPlan`/`DependentJoin`/`RecursiveUnion`
-  // executions never collide on `filter_id = 0, 1, ...`).
-  ParallelExecutor* parallel_executor = nullptr;
-  uint32_t max_parallel_workers = 0;
-  bool enable_runtime_filter = true;
-  bool enable_aqe = true;
-  SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
-  double min_parallel_rows = 4096.0;
-  bool enable_hashjoin = true;
-  bool enable_seqscan = true;
+  // Per-plan `RuntimeFilterRegistry` freshly allocated per `PipelineBuilder`
+  // invocation so nested subplans never collide on `filter_id = 0, 1, ...`.
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
-  // HTAP analytical concurrency gate (`nullptr` in standalone unit tests) and
-  // re-entrancy / workload isolation markers:
+  // HTAP analytical admission re-entrancy & workload isolation markers:
   //   - `olap_slot_acquired`: set while this query holds an `OlapAdmissionGate`
   //     slot so nested subqueries/CTEs/parallel workers never self-deadlock.
   //   - `inside_olap_query`: monotonic flag set at `PipelineBuilder` startup
-  //     whenever this plan or any enclosing root plan is classified as Heavy
-  //     OLAP (even when `olap_gate == nullptr` in unit tests).
+  //     whenever this plan or any enclosing root plan is classified Heavy OLAP.
   //   - `is_oltp_shielded`: true iff this execution is a light non-OLAP query
   //     eligible for `MemoryClass::OLTP_SHIELDED` small-operator RAM protection.
-  OlapAdmissionGate* olap_gate = nullptr;
   bool olap_slot_acquired = false;
   bool inside_olap_query = false;
   bool is_oltp_shielded = false;
+};
+
+// Per-execution runtime state threaded into `PipelineBuilder`, physical
+// operators, and `ExpressionExecutor::{Evaluate, Select}`.
+//
+// Lifetime: `PipelineExecutor` / `Pipeline` retains a shared effective copy of
+// `ExecContext` for the duration of execution so raw pointers to it held by
+// operators remain valid across the entire statement. Callers must still keep
+// `*config.params` (and `*state.outer_rows` if supplied directly) alive during
+// `Execute()`.
+struct ExecContext {
+  EngineServices services;
+  QueryConfig config;
+  QueryState state;
+
+  // Concise factory for parameterized unit tests.
+  [[nodiscard]] static ExecContext WithParams(
+      const std::vector<Value>* params) noexcept {
+    ExecContext ctx;
+    ctx.config.params = params;
+    return ctx;
+  }
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).
   // Performs ONLY lock-free atomic loads (zero syscalls) when
-  // `statement_timeout == 0` or `activity == nullptr`.
+  // `statement_timeout == 0` or `services.activity == nullptr`.
   [[nodiscard]] Status CheckCancelled() const noexcept {
-    return (activity != nullptr) ? activity->CheckCancelled() : Status::Ok();
+    return (services.activity != nullptr) ? services.activity->CheckCancelled()
+                                          : Status::Ok();
+  }
+
+  // Returns the active `const TimeZoneSpec*` (never null; defaults to UTC).
+  [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {
+    return (config.timezone != nullptr) ? config.timezone.get()
+                                        : UtcTimeZone().get();
+  }
+
+  // Returns `MemoryClass::OLTP_SHIELDED` or `MemoryClass::STANDARD`.
+  [[nodiscard]] MemoryClass MemoryClassForQuery() const noexcept {
+    return state.is_oltp_shielded ? MemoryClass::OLTP_SHIELDED
+                                  : MemoryClass::STANDARD;
   }
 };
 
@@ -228,9 +263,7 @@ struct ExecContext {
 // spillable operator `MemoryTracker` construction.
 [[nodiscard]] inline MemoryClass ExecMemoryClass(
     const ExecContext* ctx) noexcept {
-  return (ctx != nullptr && ctx->is_oltp_shielded)
-             ? MemoryClass::OLTP_SHIELDED
-             : MemoryClass::STANDARD;
+  return (ctx != nullptr) ? ctx->MemoryClassForQuery() : MemoryClass::STANDARD;
 }
 
 }  // namespace rocksql

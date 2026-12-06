@@ -1373,20 +1373,20 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
 
 Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
                  Vector* out, const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->params == nullptr) {
+  if (ctx == nullptr || ctx->config.params == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: missing ExecContext parameters for $" +
             std::to_string(param.param_idx));
   }
-  if (param.param_idx == 0 || param.param_idx > ctx->params->size()) {
+  if (param.param_idx == 0 || param.param_idx > ctx->config.params->size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExpressionExecutor: parameter $" + std::to_string(param.param_idx) +
             " index out of bounds");
   }
 
-  const Value& val = (*ctx->params)[param.param_idx - 1];
+  const Value& val = (*ctx->config.params)[param.param_idx - 1];
   if (!val.IsNull() && val.Type() != param.return_type) {
     if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
       auto rescaled = val.CastTo(param.return_type);

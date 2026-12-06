@@ -70,7 +70,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
 
   if (txn_state_ == TxnState::FAILED_TXN || !candidate_kind) {
     ExecContext exec_ctx = BuildExecContext();
-    exec_ctx.params = bound_params;
+    exec_ctx.config.params = bound_params;
 
     auto res = ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
     if (!res.ok()) {
@@ -122,7 +122,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   ScopedCatalogTxnView catalog_view(is_idle ? nullptr : scope.txn());
 
   ExecContext temp_ctx = BuildExecContext();
-  temp_ctx.params = bound_params;
+  temp_ctx.config.params = bound_params;
 
   auto prepared_res = PreparePlanForExecution(stmt, scope.txn(),
                                               param_type_hints, &temp_ctx,
@@ -184,12 +184,12 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   // Reuse `temp_ctx` directly instead of calling `BuildExecContext` a second
   // time (avoiding duplicate `spill_dir` string copies on every query).
   ExecContext& stream_ctx = temp_ctx;
-  stream_ctx.params =
+  stream_ctx.config.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  stream_ctx.txn_start_pg_usecs =
+  stream_ctx.config.txn_start_pg_usecs =
       (state->txn() != nullptr) ? state->txn()->start_pg_usecs() : now_usecs;
-  stream_ctx.stmt_start_pg_usecs = now_usecs;
+  stream_ctx.config.stmt_start_pg_usecs = now_usecs;
 
   auto exec_res = PipelineBuilder::BuildExecutor(
       *state->plan_keepalive, state->txn(), catalog,

@@ -89,7 +89,7 @@ class ExpressionExecutor {
 
   // Evaluates `expr` across all `chunk.size()` rows into `out`.
   // Handles `FLAT`, `CONSTANT`, and `DICTIONARY` input vectors uniformly, and
-  // resolves `BoundParamExpr` nodes from `ctx->params` when supplied.
+  // resolves `BoundParamExpr` nodes from `ctx->config.params` when supplied.
   [[nodiscard]] static Status Evaluate(const BoundExpr& expr,
                                        const DataChunk& chunk, Vector* out,
                                        const ExecContext* ctx = nullptr);

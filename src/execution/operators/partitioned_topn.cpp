@@ -162,8 +162,8 @@ bool PartitionedTopNState::PeerKeyLess::operator()(const uint8_t* lhs,
 PartitionedTopNState::PartitionedTopNState(
     PartitionedTopNFunc fk, int64_t k, const ExecContext* ctx,
     detail::PipelineTelemetryTable* tel, const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
+              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
               ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
@@ -598,7 +598,7 @@ Result<SinkResult> PartitionedTopNSink::Consume(const DataChunk& chunk) {
   const std::span<const Vector> part_vecs(all_vecs_.data(), P);
   const std::span<const Vector> order_vecs(all_vecs_.data() + P, O);
   const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->spill_dir.empty());
+      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
 
   const RowNumberMaxHeapLess heap_comp{&state_->layout, P, state_->order_specs};
 

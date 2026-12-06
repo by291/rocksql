@@ -114,10 +114,10 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
 
   // Reusable outer-row scope stack preserving any enclosing ancestor scopes.
   std::vector<std::vector<Value>> outer_stack;
-  if (exec_ctx_ != nullptr && exec_ctx_->outer_rows != nullptr) {
-    outer_stack.reserve(exec_ctx_->outer_rows->size() + 1);
-    outer_stack.insert(outer_stack.end(), exec_ctx_->outer_rows->begin(),
-                       exec_ctx_->outer_rows->end());
+  if (exec_ctx_ != nullptr && exec_ctx_->state.outer_rows != nullptr) {
+    outer_stack.reserve(exec_ctx_->state.outer_rows->size() + 1);
+    outer_stack.insert(outer_stack.end(), exec_ctx_->state.outer_rows->begin(),
+                       exec_ctx_->state.outer_rows->end());
   }
   outer_stack.emplace_back();
 
@@ -134,28 +134,28 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
     if (exec_ctx_ != nullptr) {
       row_ctx = *exec_ctx_;
     }
-    row_ctx.txn = txn_;
-    row_ctx.catalog = catalog_;
-    row_ctx.outer_rows = &outer_stack;
+    row_ctx.config.txn = txn_;
+    row_ctx.services.catalog = catalog_;
+    row_ctx.state.outer_rows = &outer_stack;
     // Disable inner parallelism inside per-row correlated LATERAL loops and
     // isolate runtime filters per inner execution.
-    row_ctx.max_parallel_workers = 0;
-    row_ctx.runtime_filters.reset();
+    row_ctx.config.max_parallel_workers = 0;
+    row_ctx.state.runtime_filters.reset();
 
     // Shallow-copy `cte_registry` and `work_table_registry` so enclosing CTEs
     // remain visible while local CTEs inside `right_plan_` are isolated per
     // outer row and cleaned up immediately when `exec` destructs.
-    if (exec_ctx_ != nullptr && exec_ctx_->cte_registry != nullptr) {
-      row_ctx.cte_registry =
-          std::make_shared<CteExecRegistry>(*exec_ctx_->cte_registry);
+    if (exec_ctx_ != nullptr && exec_ctx_->state.cte_registry != nullptr) {
+      row_ctx.state.cte_registry =
+          std::make_shared<CteExecRegistry>(*exec_ctx_->state.cte_registry);
     } else {
-      row_ctx.cte_registry = std::make_shared<CteExecRegistry>();
+      row_ctx.state.cte_registry = std::make_shared<CteExecRegistry>();
     }
-    if (exec_ctx_ != nullptr && exec_ctx_->work_table_registry != nullptr) {
-      row_ctx.work_table_registry =
-          std::make_shared<WorkTableRegistry>(*exec_ctx_->work_table_registry);
+    if (exec_ctx_ != nullptr && exec_ctx_->state.work_table_registry != nullptr) {
+      row_ctx.state.work_table_registry =
+          std::make_shared<WorkTableRegistry>(*exec_ctx_->state.work_table_registry);
     } else {
-      row_ctx.work_table_registry = std::make_shared<WorkTableRegistry>();
+      row_ctx.state.work_table_registry = std::make_shared<WorkTableRegistry>();
     }
 
     auto exec_res = PipelineBuilder::BuildExecutor(

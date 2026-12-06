@@ -252,14 +252,14 @@ MergeJoinSource::MergeJoinSource(
     std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                      : kDefaultWorkMemBytes,
                ExecMemoryClass(exec_ctx)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
       join_type_(join_type),
       left_types_(std::move(left_types)),
       right_types_(std::move(right_types)),

@@ -373,10 +373,10 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
 
     if (plan_cache != nullptr &&
         config.effective().plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
-        exec_ctx != nullptr && exec_ctx->params != nullptr &&
-        !exec_ctx->params->empty()) {
+        exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
+        !exec_ctx->config.params->empty()) {
       if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
-                                                           *exec_ctx->params);
+                                                           *exec_ctx->config.params);
           !sub_st.ok()) {
         return sub_st;
       }
@@ -541,10 +541,10 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     const auto bound_tables = CollectBoundStatementTables(*bound);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
 
-    if (exec_ctx != nullptr && exec_ctx->params != nullptr &&
-        !exec_ctx->params->empty()) {
+    if (exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
+        !exec_ctx->config.params->empty()) {
       if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
-                                                           *exec_ctx->params);
+                                                           *exec_ctx->config.params);
           !sub_st.ok()) {
         return sub_st;
       }
@@ -713,7 +713,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   //      heuristic.
   std::unique_ptr<BoundStatement> first_bound;
   if (config.effective().enable_psp_cache && exec_ctx != nullptr &&
-      exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
+      exec_ctx->config.params != nullptr && !exec_ctx->config.params->empty()) {
     PspStatementProfile local_profile;
     const PspStatementProfile* active_profile = nullptr;
     if (plan_cache->psp_profile_computed) {
@@ -755,7 +755,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
 
     if (active_profile != nullptr && active_profile->is_sensitive) {
       const uint32_t bucket_key =
-          ClassifyPspBucket(*active_profile, *exec_ctx->params, *catalog);
+          ClassifyPspBucket(*active_profile, *exec_ctx->config.params, *catalog);
       auto& variants = plan_cache->psp_variants;
       auto hit_it = std::find_if(
           variants.begin(), variants.end(),
@@ -782,7 +782,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       }
 
       auto variant_res =
-          build_generic_plan(exec_ctx->params, std::move(first_bound));
+          build_generic_plan(exec_ctx->config.params, std::move(first_bound));
       if (!variant_res.ok()) {
         return variant_res.status();
       }

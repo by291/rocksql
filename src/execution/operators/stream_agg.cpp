@@ -69,14 +69,14 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
+    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
+               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
                                      : kDefaultWorkMemBytes,
                ExecMemoryClass(exec_ctx)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->spill_dir : std::string{}),
+      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir : std::string{}),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
       output_types_(std::move(output_types)),

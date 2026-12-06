@@ -38,7 +38,7 @@ struct PhysicalPlanNode;
 // `LZ4` when `exec_ctx == nullptr` in standalone unit tests).
 [[nodiscard]] inline SpillCompressionCodec SpillCompressionForExec(
     const ExecContext* exec_ctx) noexcept {
-  return (exec_ctx != nullptr) ? exec_ctx->spill_compression
+  return (exec_ctx != nullptr) ? exec_ctx->config.spill_compression
                                : SpillCompressionCodec::LZ4;
 }
 
@@ -46,7 +46,7 @@ struct PhysicalPlanNode;
 // standalone unit tests).
 [[nodiscard]] inline TempBlockManager* TempBlockManagerForExec(
     const ExecContext* exec_ctx) noexcept {
-  return (exec_ctx != nullptr) ? exec_ctx->temp_block_manager : nullptr;
+  return (exec_ctx != nullptr) ? exec_ctx->services.temp_block_manager : nullptr;
 }
 
 // Returns true iff spill block compression is enabled in `exec_ctx`.

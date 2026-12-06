@@ -712,8 +712,8 @@ void ApplyRuntimeFiltersToRangesShared(
     std::string* jsonb_scratch) {
   active_rfs->clear();
   if (rf_probes.empty() || exec_ctx == nullptr ||
-      !exec_ctx->enable_runtime_filter ||
-      exec_ctx->runtime_filters == nullptr) {
+      !exec_ctx->config.enable_runtime_filter ||
+      exec_ctx->state.runtime_filters == nullptr) {
     return;
   }
 
@@ -733,7 +733,7 @@ void ApplyRuntimeFiltersToRangesShared(
       continue;
     }
 
-    auto state = exec_ctx->runtime_filters->Find(rspec.filter_id);
+    auto state = exec_ctx->state.runtime_filters->Find(rspec.filter_id);
     if (state == nullptr || !state->published) {
       continue;
     }

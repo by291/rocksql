@@ -57,13 +57,13 @@ Status EvalCurrentSchemaRow(const BoundScalarFuncExpr& /*sf*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const ExecContext* ctx) {
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "current_schema requires ExecContext::catalog");
   }
 
   const std::vector<std::string> path =
-      ctx->catalog->ResolveEffectiveSearchPath(
+      ctx->services.catalog->ResolveEffectiveSearchPath(
           /*include_implicit_pg_catalog=*/false);
   if (path.empty()) {
     dst->SetNull(out_idx);
@@ -102,14 +102,14 @@ Status EvalCurrentSchemasRow(const BoundScalarFuncExpr& /*sf*/,
     dst->SetNull(out_idx);
     return Status::Ok();
   }
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "current_schemas requires ExecContext::catalog");
   }
 
   const bool include_implicit = arg_vecs[0].GetBool(in_idx);
   const std::vector<std::string> path =
-      ctx->catalog->ResolveEffectiveSearchPath(include_implicit);
+      ctx->services.catalog->ResolveEffectiveSearchPath(include_implicit);
 
   std::string out = "{";
   for (size_t i = 0; i < path.size(); ++i) {
@@ -152,13 +152,13 @@ Status EvalPgTableIsVisibleRow(const BoundScalarFuncExpr& /*sf*/,
     dst->SetNull(out_idx);
     return Status::Ok();
   }
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_table_is_visible requires ExecContext::catalog");
   }
 
   dst->SetBool(out_idx,
-               IsPgRelationVisible(*ctx->catalog, arg_vecs[0].GetInt8(in_idx)));
+               IsPgRelationVisible(*ctx->services.catalog, arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }
 
@@ -205,7 +205,7 @@ Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
   const int64_t type_oid = arg_vecs[0].GetInt8(in_idx);
   const int32_t typmod =
       arg_vecs[1].IsNull(in_idx) ? -1 : arg_vecs[1].GetInt4(in_idx);
-  const Catalog* catalog = (ctx != nullptr) ? ctx->catalog : nullptr;
+  const Catalog* catalog = (ctx != nullptr) ? ctx->services.catalog : nullptr;
   dst->SetText(out_idx, FormatPgTypeName(type_oid, typmod, catalog));
   return Status::Ok();
 }
@@ -317,7 +317,7 @@ Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_indexdef requires ExecContext::catalog");
   }
@@ -326,7 +326,7 @@ Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
   const int32_t colno =
       (arg_vecs.size() >= 2) ? arg_vecs[1].GetInt4(in_idx) : 0;
   const std::optional<std::string> def =
-      FormatPgIndexDef(*ctx->catalog, idx_oid, colno);
+      FormatPgIndexDef(*ctx->services.catalog, idx_oid, colno);
   if (!def.has_value()) {
     dst->SetNull(out_idx);
   } else {
@@ -379,14 +379,14 @@ Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_constraintdef requires ExecContext::catalog");
   }
 
   const int64_t con_oid = arg_vecs[0].GetInt8(in_idx);
   const std::optional<std::string> def =
-      FormatPgConstraintDef(*ctx->catalog, con_oid);
+      FormatPgConstraintDef(*ctx->services.catalog, con_oid);
   if (!def.has_value()) {
     dst->SetNull(out_idx);
   } else {
@@ -449,7 +449,7 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
       return Status::Ok();
     }
   }
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "pg_get_viewdef requires ExecContext::catalog");
   }
@@ -529,7 +529,7 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
       name = parse_ident(trimmed);
     }
 
-    auto rel_res = ctx->catalog->ResolveRelation(schema, name);
+    auto rel_res = ctx->services.catalog->ResolveRelation(schema, name);
     if (!rel_res.ok()) {
       return rel_res.status();
     }
@@ -539,9 +539,9 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
                             "relation \"{}\" is not a view or does not exist",
                             raw);
     }
-    def = FormatPgViewDef(*ctx->catalog, PgViewOid(rel_res.value().view->view_id));
+    def = FormatPgViewDef(*ctx->services.catalog, PgViewOid(rel_res.value().view->view_id));
   } else {
-    def = FormatPgViewDef(*ctx->catalog, arg_vecs[0].GetInt8(in_idx));
+    def = FormatPgViewDef(*ctx->services.catalog, arg_vecs[0].GetInt8(in_idx));
   }
 
   if (!def.has_value()) {
@@ -584,14 +584,14 @@ Status EvalPgRelationIsPublishableRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  if (ctx == nullptr || ctx->catalog == nullptr) {
+  if (ctx == nullptr || ctx->services.catalog == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "pg_relation_is_publishable requires ExecContext::catalog");
   }
 
   dst->SetBool(out_idx,
-               detail::IsPgRelationPublishable(*ctx->catalog,
+               detail::IsPgRelationPublishable(*ctx->services.catalog,
                                                arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }
@@ -691,8 +691,8 @@ Status EvalPgBackendPidRow(const BoundScalarFuncExpr& /*sf*/,
                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
                            const ExecContext* ctx) {
   const int32_t pid =
-      (ctx != nullptr && ctx->activity != nullptr)
-          ? static_cast<int32_t>(ctx->activity->pid())
+      (ctx != nullptr && ctx->services.activity != nullptr)
+          ? static_cast<int32_t>(ctx->services.activity->pid())
           : 0;
   dst->SetInt4(out_idx, pid);
   return Status::Ok();
@@ -709,8 +709,8 @@ Status EvalPgCancelBackendRow(const BoundScalarFuncExpr& /*sf*/,
 
   const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
   const bool cancelled =
-      (target_pid > 0 && ctx != nullptr && ctx->session_registry != nullptr)
-          ? ctx->session_registry->CancelByPid(static_cast<uint32_t>(target_pid))
+      (target_pid > 0 && ctx != nullptr && ctx->services.session_registry != nullptr)
+          ? ctx->services.session_registry->CancelByPid(static_cast<uint32_t>(target_pid))
           : false;
   dst->SetBool(out_idx, cancelled);
   return Status::Ok();
@@ -727,8 +727,8 @@ Status EvalPgTerminateBackendRow(const BoundScalarFuncExpr& /*sf*/,
 
   const int32_t target_pid = arg_vecs[0].GetInt4(in_idx);
   const bool terminated =
-      (target_pid > 0 && ctx != nullptr && ctx->session_registry != nullptr)
-          ? ctx->session_registry->TerminateByPid(
+      (target_pid > 0 && ctx != nullptr && ctx->services.session_registry != nullptr)
+          ? ctx->services.session_registry->TerminateByPid(
                 static_cast<uint32_t>(target_pid))
           : false;
   dst->SetBool(out_idx, terminated);
@@ -777,8 +777,8 @@ Status EvalPgSleepRow(const BoundScalarFuncExpr& /*sf*/,
   // Zero-polling OS condition-variable wait when wired to `SessionActivity`:
   // wakes instantaneously on `CancelRequest`, `pg_cancel_backend`,
   // `pg_terminate_backend`, server shutdown, or `statement_timeout`.
-  if (ctx != nullptr && ctx->activity != nullptr) {
-    Status st = ctx->activity->SleepUntilInterruptible(wake_at);
+  if (ctx != nullptr && ctx->services.activity != nullptr) {
+    Status st = ctx->services.activity->SleepUntilInterruptible(wake_at);
     if (!st.ok()) {
       return st;
     }

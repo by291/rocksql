@@ -266,7 +266,7 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/128 * kKiB);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
+    ctx.services.memory_manager = &mgr;
 
     QueryResultSink sink(&ctx);
     const std::vector<LogicalType> text_col = {LogicalType{TypeId::TEXT}};
@@ -344,7 +344,7 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/64 * kKiB);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
+    ctx.services.memory_manager = &mgr;
 
     QueryResultSink discard_sink(&ctx, /*discard_results=*/true);
     const std::vector<LogicalType> text_col = {LogicalType{TypeId::TEXT}};
@@ -456,10 +456,10 @@ TEST(Phase6_3Test, H7DmlTargetPkSetSpillAndExactParity) {
   {
     MemoryManager mgr(/*max_query_memory_bytes=*/512 * kKiB);
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 64 * kKiB;
-    ctx.spill_dir = dir.Path() + "/tmp";
-    std::filesystem::create_directories(ctx.spill_dir);
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 64 * kKiB;
+    ctx.config.spill_dir = dir.Path() + "/tmp";
+    std::filesystem::create_directories(ctx.config.spill_dir);
 
     {
       DmlTargetPkSet pk_set(&ctx, /*txn=*/nullptr);

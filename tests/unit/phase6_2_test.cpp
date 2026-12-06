@@ -691,19 +691,19 @@ TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
     auto olap_free_exec = build_exec("SELECT v FROM lazy_t WHERE id = 1");
     const ExecContext* ctx_simple = olap_free_exec->mutable_exec_ctx();
     ASSERT_NE(ctx_simple, nullptr);
-    EXPECT_EQ(ctx_simple->subquery_cache, nullptr);
-    EXPECT_EQ(ctx_simple->cte_registry, nullptr);
-    EXPECT_EQ(ctx_simple->work_table_registry, nullptr);
-    EXPECT_EQ(ctx_simple->runtime_filters, nullptr);
+    EXPECT_EQ(ctx_simple->state.subquery_cache, nullptr);
+    EXPECT_EQ(ctx_simple->state.cte_registry, nullptr);
+    EXPECT_EQ(ctx_simple->state.work_table_registry, nullptr);
+    EXPECT_EQ(ctx_simple->state.runtime_filters, nullptr);
 
     auto cte_exec = build_exec(
         "WITH c AS MATERIALIZED (SELECT id, v FROM lazy_t) "
         "SELECT id FROM c WHERE v = (SELECT MAX(v) FROM lazy_t)");
     const ExecContext* ctx_cte = cte_exec->mutable_exec_ctx();
     ASSERT_NE(ctx_cte, nullptr);
-    EXPECT_NE(ctx_cte->cte_registry, nullptr);
-    EXPECT_NE(ctx_cte->subquery_cache, nullptr);
-    EXPECT_EQ(ctx_cte->work_table_registry, nullptr);
+    EXPECT_NE(ctx_cte->state.cte_registry, nullptr);
+    EXPECT_NE(ctx_cte->state.subquery_cache, nullptr);
+    EXPECT_EQ(ctx_cte->state.work_table_registry, nullptr);
   }
 }
 
@@ -894,7 +894,7 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
     ASSERT_NE(plan, nullptr);
     auto txn = db->txn_manager()->Begin();
     ExecContext ectx;
-    ectx.catalog = db->catalog();
+    ectx.services.catalog = db->catalog();
     auto exec_res = PipelineBuilder::BuildExecutor(
         *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
     ASSERT_TRUE(exec_res.ok());
@@ -922,7 +922,7 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
     ASSERT_NE(plan, nullptr);
     auto txn = db->txn_manager()->Begin();
     ExecContext ectx;
-    ectx.catalog = db->catalog();
+    ectx.services.catalog = db->catalog();
     auto exec_res = PipelineBuilder::BuildExecutor(
         *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
     ASSERT_TRUE(exec_res.ok());
@@ -949,7 +949,7 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
 
     auto txn = db->txn_manager()->Begin();
     ExecContext ectx;
-    ectx.catalog = db->catalog();
+    ectx.services.catalog = db->catalog();
     auto exec_res = PipelineBuilder::BuildExecutor(
         *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
     ASSERT_TRUE(exec_res.ok());

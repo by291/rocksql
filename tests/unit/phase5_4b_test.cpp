@@ -387,8 +387,8 @@ TEST(Phase54bTest, PipelineCallsCombineAndFinalizeParallelHook) {
 
   auto run_case = [&](bool handle_parallel) -> StubSinkCounters {
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     StubSinkCounters counters;
     Pipeline pipe(
@@ -832,11 +832,11 @@ TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   // declines (`false`) with zero `partitioned_results` allocation.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<HashAggState>(&ctx);
     auto sink = make_agg_sink(state, &ctx);
@@ -865,11 +865,11 @@ TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   // `partitioned_results`, and matches sequential `HashAgg` bit-for-bit.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto par_state = std::make_shared<HashAggState>(&ctx);
     auto par_sink = make_agg_sink(par_state, &ctx);
@@ -927,11 +927,11 @@ TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   // verifies zero memory leaks and zero leftover `.spill` files.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 64ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto par_state = std::make_shared<HashAggState>(&ctx);
     auto par_sink = make_agg_sink(par_state, &ctx);
@@ -1034,11 +1034,11 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   // Case 1 (G1 Bypass): 500 rows < 4096 -> declines parallel finalize.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
     auto sink = make_sort_sink(state, &ctx);
@@ -1063,11 +1063,11 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   // Stability + Partition-Aligned `SortSource`): 16,384 rows across 4 workers.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
     auto sink = make_sort_sink(state, &ctx);
@@ -1169,11 +1169,11 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   // Case 3 (Spilled Parallel Run Flush): tight `work_mem = 64KB`.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 64ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
     auto sink = make_sort_sink(state, &ctx);
@@ -1278,7 +1278,7 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
     }
     state->null_safe_keys = {false};
     state->InitLayouts({LogicalType{TypeId::INT4}});
-    if (with_rf && ctx->runtime_filters != nullptr) {
+    if (with_rf && ctx->state.runtime_filters != nullptr) {
       state->rf_builds.push_back(RuntimeFilterBuildSpec{/*filter_id=*/0,
                                                         /*build_key_idx=*/0});
     }
@@ -1407,11 +1407,11 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   // Case 1 (G1 Bypass): 200 build rows < 4096 -> `use_partitioned_build == false`.
   {
     ExecContext ctx;
-    ctx.memory_manager = &mgr;
-    ctx.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
-    ctx.spill_dir = spill_dir.string();
-    ctx.parallel_executor = &pool;
-    ctx.max_parallel_workers = 4;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
+    ctx.config.spill_dir = spill_dir.string();
+    ctx.services.parallel_executor = &pool;
+    ctx.config.max_parallel_workers = 4;
 
     auto state = make_join_state(JoinType::INNER, &ctx, /*with_rf=*/false);
     auto sink = make_build_sink(state, &ctx);
@@ -1444,12 +1444,12 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
     const bool unique_keys = (jt == JoinType::SINGLE);
 
     ExecContext par_ctx;
-    par_ctx.memory_manager = &mgr;
-    par_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
-    par_ctx.spill_dir = spill_dir.string();
-    par_ctx.parallel_executor = &pool;
-    par_ctx.max_parallel_workers = 4;
-    par_ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+    par_ctx.services.memory_manager = &mgr;
+    par_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    par_ctx.config.spill_dir = spill_dir.string();
+    par_ctx.services.parallel_executor = &pool;
+    par_ctx.config.max_parallel_workers = 4;
+    par_ctx.state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
 
     auto par_state =
         make_join_state(jt, &par_ctx, /*with_rf=*/(jt == JoinType::INNER));
@@ -1470,7 +1470,7 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
     EXPECT_TRUE(par_state->HasAnyInMemoryBuildKeys());
 
     if (jt == JoinType::INNER) {
-      auto rf = par_ctx.runtime_filters->Find(0);
+      auto rf = par_ctx.state.runtime_filters->Find(0);
       ASSERT_NE(rf, nullptr);
       EXPECT_TRUE(rf->published);
       EXPECT_FALSE(rf->MayContainValue(Value::MakeInt4(1)));  // idx%3000==0 => NULL
@@ -1485,9 +1485,9 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
 
     // Compare against 1-worker sequential build.
     ExecContext seq_ctx;
-    seq_ctx.memory_manager = &mgr;
-    seq_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
-    seq_ctx.spill_dir = spill_dir.string();
+    seq_ctx.services.memory_manager = &mgr;
+    seq_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    seq_ctx.config.spill_dir = spill_dir.string();
     auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
     auto seq_sink = make_build_sink(seq_state, &seq_ctx);
     for (size_t w = 0; w < 4; ++w) {
@@ -1505,12 +1505,12 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   for (JoinType jt :
        {JoinType::INNER, JoinType::LEFT, JoinType::FULL, JoinType::ANTI}) {
     ExecContext par_ctx;
-    par_ctx.memory_manager = &mgr;
-    par_ctx.work_mem_bytes = 64ULL * 1024ULL;
-    par_ctx.spill_dir = spill_dir.string();
-    par_ctx.parallel_executor = &pool;
-    par_ctx.max_parallel_workers = 4;
-    par_ctx.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
+    par_ctx.services.memory_manager = &mgr;
+    par_ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+    par_ctx.config.spill_dir = spill_dir.string();
+    par_ctx.services.parallel_executor = &pool;
+    par_ctx.config.max_parallel_workers = 4;
+    par_ctx.state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
 
     auto par_state =
         make_join_state(jt, &par_ctx, /*with_rf=*/(jt == JoinType::INNER));
@@ -1532,9 +1532,9 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
     par_state->Cleanup();
 
     ExecContext seq_ctx;
-    seq_ctx.memory_manager = &mgr;
-    seq_ctx.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
-    seq_ctx.spill_dir = spill_dir.string();
+    seq_ctx.services.memory_manager = &mgr;
+    seq_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    seq_ctx.config.spill_dir = spill_dir.string();
     auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
     auto seq_sink = make_build_sink(seq_state, &seq_ctx);
     for (size_t w = 0; w < 4; ++w) {
@@ -1644,8 +1644,8 @@ TEST(Phase54bTest,
     };
 
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (int i = 0; i < 4; ++i) {
@@ -1687,8 +1687,8 @@ TEST(Phase54bTest,
   {
     std::vector<int> order;
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (int i = 0; i < 3; ++i) {
@@ -1720,8 +1720,8 @@ TEST(Phase54bTest,
     std::atomic<int> active_parallel{0};
     std::atomic<bool> serial_saw_zero_active{false};
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (int i = 0; i < 2; ++i) {
@@ -1766,8 +1766,8 @@ TEST(Phase54bTest,
     std::atomic<int> in_flight{0};
     std::atomic<bool> root_ran{false};
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (int i = 0; i < 3; ++i) {
@@ -1852,8 +1852,8 @@ TEST(Phase54bTest,
     };
 
     auto ctx = std::make_shared<ExecContext>();
-    ctx->parallel_executor = &pool;
-    ctx->max_parallel_workers = 4;
+    ctx->services.parallel_executor = &pool;
+    ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
     for (uint32_t bi = 0; bi < 4; ++bi) {
@@ -1961,9 +1961,9 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
-    inspect_ctx.enable_aqe = true;
-    inspect_ctx.enable_runtime_filter = true;
-    inspect_ctx.max_parallel_workers = 4;
+    inspect_ctx.config.enable_aqe = true;
+    inspect_ctx.config.enable_runtime_filter = true;
+    inspect_ctx.config.max_parallel_workers = 4;
     auto exec_res = PipelineBuilder::BuildExecutor(
         *phys.value(), txn.get(), db->catalog(), false, &inspect_ctx);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
@@ -2056,7 +2056,7 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
-    inspect_ctx.max_parallel_workers = 4;
+    inspect_ctx.config.max_parallel_workers = 4;
     auto exec_res = PipelineBuilder::BuildExecutor(
         *phys.value(), txn.get(), db->catalog(), false, &inspect_ctx);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
@@ -2202,11 +2202,11 @@ TEST(Phase54bTest,
   };
 
   auto ctx = std::make_shared<ExecContext>();
-  ctx->memory_manager = &mgr;
-  ctx->parallel_executor = &pool;
-  ctx->max_parallel_workers = 4;
-  ctx->enable_aqe = true;
-  ctx->min_parallel_rows = 2000.0;
+  ctx->services.memory_manager = &mgr;
+  ctx->services.parallel_executor = &pool;
+  ctx->config.max_parallel_workers = 4;
+  ctx->config.enable_aqe = true;
+  ctx->config.min_parallel_rows = 2000.0;
 
   // 1. Open 16 concurrently suspended streaming pipelines on a 2-thread pool:
   //    each pulls 1 chunk and suspends!
@@ -2314,7 +2314,7 @@ TEST(Phase54bTest,
     auto run_join = [&](uint32_t workers, bool* saw_gather)
         -> std::pair<uint64_t, int64_t> {
       ExecContext run_ctx = *ctx;
-      run_ctx.max_parallel_workers = workers;
+      run_ctx.config.max_parallel_workers = workers;
 
       auto state = std::make_shared<HashJoinState>(&run_ctx);
       state->join_type = jt;

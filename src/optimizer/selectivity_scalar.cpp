@@ -1049,7 +1049,7 @@ std::optional<Value> ResolveConstantOrSampleParam(
   dummy_chunk.SetCardinality(1);
   Vector out_vec(expr->return_type, 1);
   ExecContext eval_ctx;
-  eval_ctx.params = sample_params;
+  eval_ctx.config.params = sample_params;
   if (Status st =
           ExpressionExecutor::Evaluate(*expr, dummy_chunk, &out_vec, &eval_ctx);
       !st.ok()) {

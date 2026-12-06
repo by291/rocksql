@@ -121,7 +121,7 @@ Result<std::vector<std::vector<Value>>> RunParameterizedSql(
 
   auto txn = env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
   ExecContext ctx;
-  ctx.params = &params;
+  ctx.config.params = &params;
 
   auto exec_res = PipelineBuilder::BuildExecutor(
       *phys.value(), txn.get(), env.catalog.get(), /*collect_telemetry=*/false,
@@ -773,7 +773,7 @@ TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) 
     // Mismatched runtime Value type -> 42883 / 22P02.
     std::vector<Value> bad_params = {Value::MakeText("not_an_int")};
     ExecContext bad_ctx;
-    bad_ctx.params = &bad_params;
+    bad_ctx.config.params = &bad_params;
     auto exec_bad = PipelineBuilder::BuildExecutor(
         *phys, txn.get(), env.catalog.get(), false, &bad_ctx);
     ASSERT_TRUE(exec_bad.ok());

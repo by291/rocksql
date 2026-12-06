@@ -35,7 +35,7 @@ class Transaction;
 
 class DmlTargetPkSet {
  public:
-  // Creates a deduplication set governed by `exec_ctx->memory_manager` /
+  // Creates a deduplication set governed by `exec_ctx->services.memory_manager` /
   // `work_mem_bytes` and falling back to `txn->spill_config()` for `spill_dir`
   // and `max_write_bytes`.
   DmlTargetPkSet(const ExecContext* exec_ctx, const Transaction* txn);

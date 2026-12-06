@@ -270,7 +270,7 @@ class LogicalPlanCloner {
         }
 
         // Allocate a fresh `cte_id` for nested CTE anchors so cloned copies
-        // never collide in `exec_ctx->cte_registry`.
+        // never collide in `exec_ctx->state.cte_registry`.
         const uint64_t fresh_cte_id = AllocateCteId();
         std::optional<uint64_t> prev_id;
         if (auto it = cte_id_remap_.find(anc.cte_id);
