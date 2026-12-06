@@ -1575,4 +1575,10 @@ CollectTransitiveDependentViewsReverseTopo(
 
 }  // namespace session_detail
 
+Session::ScopedLockOwnerGuard::~ScopedLockOwnerGuard() {
+  if (lock_manager_ != nullptr && owner_id_ != 0) {
+    lock_manager_->ReleaseAll(owner_id_);
+  }
+}
+
 }  // namespace rocksql

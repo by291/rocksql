@@ -50,31 +50,9 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "storage/scan_options.hpp"
 
 namespace rocksql {
-
-// Logical key scan direction shared across spilled runs, `TxnWriteBuffer`,
-// `TxnIterator`, `Transaction::ScanRange`, and `IndexScanSpec`.
-enum class ScanDirection : uint8_t {
-  FORWARD = 0,
-  BACKWARD = 1,
-};
-
-// RocksDB scan I/O hint propagated through `Transaction::Scan*` and
-// `TxnIterator` so cold full-table OLAP scans, `ANALYZE`, `AUTO-ANALYZE`, and
-// index backfills bypass the shared LRU Block Cache while engaging adaptive
-// sequential readahead, leaving hot OLTP working sets cache-resident.
-struct ScanReadOptions {
-  bool fill_cache = true;
-  bool auto_readahead = false;
-  size_t readahead_size = 0;  // 0 = default (or adaptive when auto_readahead)
-};
-
-inline constexpr ScanReadOptions kOltpScanReadOptions{
-    /*fill_cache=*/true, /*auto_readahead=*/false, /*readahead_size=*/0};
-
-inline constexpr ScanReadOptions kOlapScanReadOptions{
-    /*fill_cache=*/false, /*auto_readahead=*/true, /*readahead_size=*/0};
 
 namespace detail {
 

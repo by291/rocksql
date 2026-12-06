@@ -14,7 +14,10 @@
 #include "binder/bound_expr.hpp"
 #include "execution/exec_context.hpp"
 #include "planner/physical_plan.hpp"
-#include "txn/txn.hpp"
+
+namespace rocksql {
+class Transaction;
+}  // namespace rocksql
 
 namespace rocksql::aqe_detail {
 

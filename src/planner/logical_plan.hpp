@@ -34,14 +34,14 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "txn/spill_store.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "function/table_function.hpp"
-#include "txn/lock_manager.hpp"
+#include "storage/scan_options.hpp"
+#include "txn/lock_mode.hpp"
 
 namespace rocksql {
 

@@ -66,12 +66,12 @@
 #include <utility>
 #include <vector>
 
-#include "catalog/catalog_types.hpp"
+#include "catalog/ddl_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "function/window_function.hpp"
-#include "txn/lock_manager.hpp"
-#include "txn/txn.hpp"
+#include "parser/ast_enums.hpp"
+#include "txn/lock_mode.hpp"
+#include "txn/txn_types.hpp"
 
 namespace rocksql::ast {
 
@@ -750,17 +750,6 @@ enum class TableExprKind {
   SUBQUERY,
   JOIN,
   TABLE_FUNC
-};
-
-// Discriminator for `SELECT` set operations.
-enum class SetOpKind {
-  NONE,
-  UNION,
-  UNION_ALL,
-  INTERSECT,
-  INTERSECT_ALL,
-  EXCEPT,
-  EXCEPT_ALL
 };
 
 // Base class for unbound `FROM` tree nodes (`TableRefExpr`, `SubqueryTableExpr`,

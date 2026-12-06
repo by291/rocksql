@@ -21,7 +21,7 @@
 #include <string>
 #include <vector>
 
-#include "txn/lock_manager.hpp"
+#include "txn/lock_mode.hpp"
 
 namespace rocksql {
 

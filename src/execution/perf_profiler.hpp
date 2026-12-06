@@ -17,17 +17,18 @@
 //
 // Guardrail G1 (Zero Normal-Query Overhead):
 //   When `active == false` (`telemetry == nullptr`), `ScopedRocksPerfGuard`
-//   executes a single predictable branch and NEVER calls
-//   `rocksdb::GetPerfLevel()`, `rocksdb::SetPerfLevel()`, or
-//   `rocksdb::get_perf_context()`, ensuring zero TLS overhead on regular OLTP
-//   and OLAP queries.
+//   executes a single predictable inline branch and NEVER enters `Enter()` /
+//   `Exit()` or touches RocksDB TLS counters, ensuring zero overhead on
+//   regular OLTP and OLAP queries.
+//
+// Header Isolation Invariant:
+//   `rocksdb/perf_context.h` and `rocksdb/perf_level.h` are intentionally
+//   confined to `perf_profiler.cpp` so including `perf_profiler.hpp` never
+//   drags RocksDB headers into pure compute operators or server headers.
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
-
-#include <rocksdb/perf_context.h>
-#include <rocksdb/perf_level.h>
 
 namespace rocksql {
 
@@ -70,61 +71,27 @@ class ScopedRocksPerfGuard {
  public:
   ScopedRocksPerfGuard(bool active, RocksPerfAccum* accum) noexcept
       : active_(active && accum != nullptr), accum_(accum) {
-    if (!active_) {
-      return;
+    if (active_) {
+      Enter();
     }
-
-    prev_level_ = rocksdb::GetPerfLevel();
-    if (prev_level_ < rocksdb::PerfLevel::kEnableTime) {
-      rocksdb::SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
-    }
-
-    const rocksdb::PerfContext* ctx = rocksdb::get_perf_context();
-    start_block_read_time_ = ctx->block_read_time;
-    start_cache_hits_ = ctx->block_cache_hit_count;
-    start_cache_misses_ = ctx->block_read_count;
-    start_logical_bytes_ =
-        ctx->get_read_bytes + ctx->multiget_read_bytes + ctx->iter_read_bytes;
   }
 
   ScopedRocksPerfGuard(const ScopedRocksPerfGuard&) = delete;
   ScopedRocksPerfGuard& operator=(const ScopedRocksPerfGuard&) = delete;
 
   ~ScopedRocksPerfGuard() noexcept {
-    if (!active_) {
-      return;
-    }
-
-    const rocksdb::PerfContext* ctx = rocksdb::get_perf_context();
-    if (ctx->block_read_time >= start_block_read_time_) {
-      accum_->io_wait_ms +=
-          static_cast<double>(ctx->block_read_time - start_block_read_time_) /
-          1'000'000.0;
-    }
-    if (ctx->block_cache_hit_count >= start_cache_hits_) {
-      accum_->block_cache_hits +=
-          (ctx->block_cache_hit_count - start_cache_hits_);
-    }
-    if (ctx->block_read_count >= start_cache_misses_) {
-      accum_->block_cache_misses +=
-          (ctx->block_read_count - start_cache_misses_);
-    }
-
-    const uint64_t end_logical_bytes =
-        ctx->get_read_bytes + ctx->multiget_read_bytes + ctx->iter_read_bytes;
-    if (end_logical_bytes >= start_logical_bytes_) {
-      accum_->storage_bytes_read += (end_logical_bytes - start_logical_bytes_);
-    }
-
-    if (prev_level_ < rocksdb::PerfLevel::kEnableTime) {
-      rocksdb::SetPerfLevel(prev_level_);
+    if (active_) {
+      Exit();
     }
   }
 
  private:
+  void Enter() noexcept;
+  void Exit() noexcept;
+
   bool active_ = false;
   RocksPerfAccum* accum_ = nullptr;
-  rocksdb::PerfLevel prev_level_ = rocksdb::PerfLevel::kDisable;
+  uint8_t prev_level_ = 0;
   uint64_t start_block_read_time_ = 0;
   uint64_t start_cache_hits_ = 0;
   uint64_t start_cache_misses_ = 0;

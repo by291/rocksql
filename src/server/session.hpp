@@ -430,11 +430,7 @@ class Session {
     ScopedLockOwnerGuard(LockManager* lock_manager,
                          uint64_t owner_id) noexcept
         : lock_manager_(lock_manager), owner_id_(owner_id) {}
-    ~ScopedLockOwnerGuard() {
-      if (lock_manager_ != nullptr && owner_id_ != 0) {
-        lock_manager_->ReleaseAll(owner_id_);
-      }
-    }
+    ~ScopedLockOwnerGuard();
 
     ScopedLockOwnerGuard(const ScopedLockOwnerGuard&) = delete;
     ScopedLockOwnerGuard& operator=(const ScopedLockOwnerGuard&) = delete;

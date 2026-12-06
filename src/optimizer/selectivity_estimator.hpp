@@ -20,9 +20,9 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "function/table_function.hpp"
+#include "parser/ast_enums.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "parser/ast.hpp"
 #include "planner/logical_plan.hpp"
 
 namespace rocksql::optimizer_detail {

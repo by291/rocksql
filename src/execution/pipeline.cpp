@@ -14,6 +14,9 @@
 
 #include "execution/pipeline.hpp"
 
+#include "execution/operators/dml_operators.hpp"
+#include "execution/operators/join_operators.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <chrono>

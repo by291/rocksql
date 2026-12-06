@@ -13,31 +13,9 @@
 #include <optional>
 #include <string_view>
 
+#include "parser/ast_enums.hpp"
+
 namespace rocksql {
-
-// Window frame unit (`ROWS`, `RANGE`, `GROUPS`).
-enum class WindowFrameMode {
-  RANGE,
-  ROWS,
-  GROUPS
-};
-
-// Window frame boundary kind.
-enum class WindowFrameBoundKind {
-  UNBOUNDED_PRECEDING,
-  OFFSET_PRECEDING,
-  CURRENT_ROW,
-  OFFSET_FOLLOWING,
-  UNBOUNDED_FOLLOWING
-};
-
-// Window frame exclusion clause (`EXCLUDE NO OTHERS / CURRENT ROW / GROUP / TIES`).
-enum class WindowFrameExclude {
-  NO_OTHERS,
-  CURRENT_ROW,
-  GROUP,
-  TIES
-};
 
 // Discriminator for built-in window functions (`OVER (...)`).
 enum class WindowFuncKind {

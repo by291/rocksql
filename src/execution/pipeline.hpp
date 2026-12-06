@@ -39,13 +39,17 @@
 
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/operator.hpp"
+#include "execution/operator_base.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql {
 
 class Catalog;
+class PhysicalDelete;
+class PhysicalInsert;
+class PhysicalUpdate;
 class Transaction;
+struct DmlReturningState;
 struct HashJoinState;
 
 namespace detail {

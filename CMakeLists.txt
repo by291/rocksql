@@ -114,6 +114,7 @@ add_library(rocksql_core STATIC
   src/execution/fk_enforcer.cpp
   src/execution/memory_manager.cpp
   src/execution/parallel_executor.cpp
+  src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp
   src/execution/aqe_safety_gates.cpp
   src/execution/pipeline_builder.cpp

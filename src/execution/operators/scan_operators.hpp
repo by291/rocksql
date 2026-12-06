@@ -42,7 +42,7 @@
 #include "function/table_function.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
-#include "txn/spill_store.hpp"
+#include "storage/scan_options.hpp"
 
 namespace rocksql {
 

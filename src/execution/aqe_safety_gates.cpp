@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "txn/txn.hpp"
 
 namespace rocksql::aqe_detail {
 

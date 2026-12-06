@@ -20,8 +20,8 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/table_function.hpp"
 #include "parser/ast.hpp"
-#include "txn/lock_manager.hpp"
-#include "txn/txn.hpp"
+#include "txn/lock_mode.hpp"
+#include "txn/txn_types.hpp"
 
 namespace rocksql {
 

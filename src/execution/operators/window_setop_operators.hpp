@@ -30,8 +30,8 @@
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "parser/ast_enums.hpp"
 #include "execution/tuple_data_collection.hpp"
-#include "parser/ast.hpp"
 #include "txn/spill_store.hpp"
 
 namespace rocksql {

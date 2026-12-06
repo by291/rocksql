@@ -14,6 +14,8 @@
 // =============================================================================
 
 #include "execution/pipeline.hpp"
+#include "execution/operator.hpp"
+#include "txn/txn.hpp"
 
 #include "execution/olap_admission_gate.hpp"
 
