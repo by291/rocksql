@@ -765,7 +765,8 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   }
 
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(table.table_id);
-  std::unique_ptr<TxnIterator> iter = txn.ScanPrefix(table_prefix);
+  std::unique_ptr<TxnIterator> iter =
+      txn.ScanPrefix(table_prefix, kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

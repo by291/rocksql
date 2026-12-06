@@ -1629,7 +1629,8 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   TxnIterator iter(
       engine_,
       empty_write_buffer.NewCommittedIterator(table_prefix, table_upper),
-      read_ts, table_prefix, table_upper);
+      read_ts, table_prefix, table_upper, ScanDirection::FORWARD,
+      kOlapScanReadOptions);
 
   if (Status backfill_st = catalog_detail::CollectIndexBackfillEntries(
           old_table, assigned_index_id, req, &iter,

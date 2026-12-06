@@ -267,6 +267,42 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(0.0, 10.0))
           ->capture_default_str();
 
+  // HTAP storage cache, write-buffer, background job, and OLAP concurrency
+  // isolation knobs (Phase 6.1).
+  CLI::Option* opt_block_cache_bytes =
+      app.add_option("--block-cache-bytes", cfg.block_cache_bytes,
+                     "RocksDB shared LRU block cache budget in bytes "
+                     "(0 = 128MiB default, range 1MiB..64GiB)")
+          ->envname("ROCKSQL_BLOCK_CACHE_BYTES")
+          ->check(CLI::Range(uint64_t{0}, kMaxBlockCacheBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_rocksdb_write_buffer_bytes =
+      app.add_option("--rocksdb-write-buffer-bytes",
+                     cfg.rocksdb_write_buffer_bytes,
+                     "RocksDB shared WriteBufferManager budget in bytes "
+                     "(0 = 64MiB default, range 4MiB..16GiB)")
+          ->envname("ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES")
+          ->check(CLI::Range(uint64_t{0}, kMaxRocksDbWriteBufferBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_rocksdb_background_jobs =
+      app.add_option("--rocksdb-background-jobs",
+                     cfg.rocksdb_max_background_jobs,
+                     "RocksDB background flush/compaction jobs (0 = auto)")
+          ->envname("ROCKSQL_ROCKSDB_BACKGROUND_JOBS")
+          ->check(CLI::Range(uint32_t{0}, kMaxRocksDbBackgroundJobs))
+          ->capture_default_str();
+
+  CLI::Option* opt_max_concurrent_olap =
+      app.add_option("--max-concurrent-olap-queries",
+                     cfg.max_concurrent_olap_queries,
+                     "Max concurrent heavy OLAP queries across all sessions "
+                     "(0 = auto)")
+          ->envname("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES")
+          ->check(CLI::Range(uint32_t{0}, kMaxConcurrentOlapQueriesCeiling))
+          ->capture_default_str();
+
   try {
     app.parse(argc, argv);
   } catch (const CLI::CallForHelp&) {
@@ -290,9 +326,35 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
        opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
        opt_work_mem, opt_max_query_memory, opt_auto_analyze_interval,
-       opt_auto_analyze_threshold, opt_auto_analyze_scale});
+       opt_auto_analyze_threshold, opt_auto_analyze_scale,
+       opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
+       opt_rocksdb_background_jobs, opt_max_concurrent_olap});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
+  }
+
+  // Enforce non-zero lower bounds for storage cache & write-buffer budgets
+  // while still accepting `0` as "use default".
+  if (cfg.block_cache_bytes != 0 &&
+      cfg.block_cache_bytes < kMinBlockCacheBytes) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = fmt::format(
+            "--block-cache-bytes must be 0 or in [{}, {}].\n"
+            "Run with --help for usage.",
+            kMinBlockCacheBytes, kMaxBlockCacheBytes),
+    };
+  }
+
+  if (cfg.rocksdb_write_buffer_bytes != 0 &&
+      cfg.rocksdb_write_buffer_bytes < kMinRocksDbWriteBufferBytes) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = fmt::format(
+            "--rocksdb-write-buffer-bytes must be 0 or in [{}, {}].\n"
+            "Run with --help for usage.",
+            kMinRocksDbWriteBufferBytes, kMaxRocksDbWriteBufferBytes),
+    };
   }
 
   // `CLI::Range(0.0, 10.0)` allows IEEE-754 NaN because NaN comparisons return

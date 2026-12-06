@@ -96,7 +96,34 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     normalized.auto_analyze_scale_factor = 10.0;
   }
 
-  auto engine_res = RocksEngine::Open(normalized.data_dir);
+  // Normalize HTAP RocksDB cache, write-buffer, background job, and OLAP
+  // concurrency knobs.
+  if (normalized.block_cache_bytes == 0) {
+    normalized.block_cache_bytes = kDefaultBlockCacheBytes;
+  } else {
+    normalized.block_cache_bytes = std::clamp(
+        normalized.block_cache_bytes, kMinBlockCacheBytes, kMaxBlockCacheBytes);
+  }
+
+  if (normalized.rocksdb_write_buffer_bytes == 0) {
+    normalized.rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
+  } else {
+    normalized.rocksdb_write_buffer_bytes = std::clamp(
+        normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
+        kMaxRocksDbWriteBufferBytes);
+  }
+
+  normalized.rocksdb_max_background_jobs = std::min(
+      normalized.rocksdb_max_background_jobs, kMaxRocksDbBackgroundJobs);
+  normalized.max_concurrent_olap_queries = std::min(
+      normalized.max_concurrent_olap_queries, kMaxConcurrentOlapQueriesCeiling);
+
+  const RocksEngineOptions rocks_opts{
+      .block_cache_bytes = normalized.block_cache_bytes,
+      .write_buffer_bytes = normalized.rocksdb_write_buffer_bytes,
+      .max_background_jobs = normalized.rocksdb_max_background_jobs,
+  };
+  auto engine_res = RocksEngine::Open(normalized.data_dir, rocks_opts);
   if (!engine_res.ok()) {
     return engine_res.status();
   }

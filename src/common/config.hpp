@@ -26,6 +26,23 @@ inline constexpr uint64_t kMaxWorkMemBytes = 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kDefaultMaxParallelWorkersPerGather = 2;
 inline constexpr uint32_t kMaxParallelWorkersPerGather = 64;
 
+// RocksDB storage cache & write-buffer bounds shared by `DbConfig`,
+// `CliConfig`, `Database::Open`, and `RocksEngine::Open`.
+inline constexpr uint64_t kMinBlockCacheBytes = 1ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDefaultBlockCacheBytes = 128ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxBlockCacheBytes =
+    64ULL * 1024ULL * 1024ULL * 1024ULL;
+
+inline constexpr uint64_t kMinRocksDbWriteBufferBytes =
+    4ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kDefaultRocksDbWriteBufferBytes =
+    64ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
+    16ULL * 1024ULL * 1024ULL * 1024ULL;
+
+inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
+inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
+
 // Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
 // WAL batch coalescing pipeline.
 struct GroupCommitConfig {
@@ -172,6 +189,24 @@ struct DbConfig {
   uint32_t max_parallel_workers_per_gather =
       kDefaultMaxParallelWorkersPerGather;
   bool enable_runtime_filter = true;
+
+  // HTAP storage cache, write-buffer, background job, and OLAP concurrency
+  // isolation knobs (Phase 6.1):
+  //   - `block_cache_bytes`: RocksDB shared LRU block cache budget across all
+  //     column families (`0` = 128 MiB default; range `[1 MiB, 64 GiB]`).
+  //   - `rocksdb_write_buffer_bytes`: RocksDB shared `WriteBufferManager`
+  //     budget across all column families (`0` = 64 MiB default; range
+  //     `[4 MiB, 16 GiB]`). Accounted independently of `block_cache_bytes` so
+  //     OLTP write bursts do not silently evict hot OLTP read blocks.
+  //   - `rocksdb_max_background_jobs`: RocksDB background flush + compaction
+  //     concurrency (`0` = auto `clamp(hw / 2, 2, 4)`; range `[0, 64]`).
+  //   - `max_concurrent_olap_queries`: maximum concurrent heavy analytical
+  //     queries admitted simultaneously across all sessions (`0` = auto
+  //     `max(1, core_worker_threads / 2)`; range `[0, 1024]`).
+  uint64_t block_cache_bytes = kDefaultBlockCacheBytes;
+  uint64_t rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
+  uint32_t rocksdb_max_background_jobs = 0;
+  uint32_t max_concurrent_olap_queries = 0;
 };
 
 }  // namespace rocksql

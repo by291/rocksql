@@ -18,7 +18,7 @@ namespace rocksql {
 TxnIterator::TxnIterator(const RocksEngine* engine,
                          TxnWriteBuffer::Iterator mem_iter, uint64_t read_ts,
                          std::string_view start_key, std::string_view end_key,
-                         ScanDirection dir)
+                         ScanDirection dir, ScanReadOptions scan_read_opts)
     : mem_iter_(std::move(mem_iter)),
       dir_(dir),
       read_ts_(read_ts),
@@ -66,8 +66,15 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
   }
 
   // Bound the RocksDB iterator to `[start_key_, end_key_)` so RocksDB skips
-  // out-of-range tables, indexes, and SSTs in both forward and backward scans.
+  // out-of-range tables, indexes, and SSTs in both forward and backward scans,
+  // and apply HTAP cache/readahead hints (`kOltpScanReadOptions` vs
+  // `kOlapScanReadOptions`).
   rocksdb::ReadOptions read_opts;
+  read_opts.fill_cache = scan_read_opts.fill_cache;
+  read_opts.auto_readahead_size = scan_read_opts.auto_readahead;
+  if (scan_read_opts.readahead_size > 0) {
+    read_opts.readahead_size = scan_read_opts.readahead_size;
+  }
   if (!start_key_.empty() && dir_ == ScanDirection::BACKWARD) {
     read_opts.iterate_lower_bound = &lower_bound_slice_;
   }

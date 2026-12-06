@@ -65,7 +65,8 @@ class TxnIterator {
   TxnIterator(const RocksEngine* engine, TxnWriteBuffer::Iterator mem_iter,
               uint64_t read_ts, std::string_view start_key,
               std::string_view end_key,
-              ScanDirection dir = ScanDirection::FORWARD);
+              ScanDirection dir = ScanDirection::FORWARD,
+              ScanReadOptions scan_read_opts = kOltpScanReadOptions);
 
   // Constructs a failed iterator holding `err` without allocating a RocksDB
   // iterator (`Valid()` returns `false`, `Next()` is a no-op, and `status()`

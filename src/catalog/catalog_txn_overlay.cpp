@@ -737,6 +737,8 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
   if (!is_created_in_txn &&
       txn->isolation_level() != IsolationLevel::READ_COMMITTED) {
     rocksdb::ReadOptions ro;
+    ro.fill_cache = false;
+    ro.auto_readahead_size = true;
     rocksdb::Slice upper_slice(table_upper.data(), table_upper.size());
     ro.iterate_upper_bound = &upper_slice;
     auto db_iter = engine_->NewDataIterator(ro);
@@ -824,7 +826,8 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
   // `cache_mu_ <-> SsiManager::State::mu` nesting) via `txn->ScanPrefix()`,
   // covering both committed rows at `txn->read_ts()` and uncommitted rows
   // buffered earlier in `txn`.
-  std::unique_ptr<TxnIterator> iter = txn->ScanPrefix(table_prefix);
+  std::unique_ptr<TxnIterator> iter =
+      txn->ScanPrefix(table_prefix, kOlapScanReadOptions);
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

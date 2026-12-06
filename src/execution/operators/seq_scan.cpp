@@ -53,6 +53,13 @@
 namespace rocksql {
 namespace {
 
+// Estimated row floor at or above which `PhysicalSeqScan` defaults to
+// `kOlapScanReadOptions` (`fill_cache = false`, `auto_readahead = true`).
+// Matches `CostModel::kDefaultTableRows` (`1000.0`) so both analyzed large
+// tables and unanalyzed tables protect OLTP hot blocks, while small analyzed
+// tables (`< 1000` rows) and unfiltered small `LIMIT N` probes stay cached.
+constexpr double kColdScanCacheBypassRows = 1000.0;
+
 // Partitions `projected_col_indices` into:
 //   - `early_targets`: columns referenced by `active_rfs` or `pushed_filter`
 //     (decoded in Stage 1 before predicate evaluation).
@@ -439,7 +446,11 @@ PhysicalSeqScan::PhysicalSeqScan(
       pushed_filter_(std::move(pushed_filter)),
       filter_exec_(exec_ctx),
       filter_plan_node_(filter_plan_node),
-      preserve_order_(preserve_order) {
+      preserve_order_(preserve_order),
+      read_opts_((plan_node == nullptr ||
+                  plan_node->estimated_rows >= kColdScanCacheBypassRows)
+                     ? kOlapScanReadOptions
+                     : kOltpScanReadOptions) {
   if (pushed_filter_ != nullptr) {
     filter_exec_.AddExpression(*pushed_filter_);
   }
@@ -616,7 +627,8 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
                        pushed_filter_.get(), &early_targets_, &late_targets_,
                        &use_two_stage_);
 
-    iter_ = txn_->ScanRange(narrowed_start, narrowed_end);
+    iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
+                            ScanDirection::FORWARD, read_opts_);
     if (!iter_) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -988,7 +1000,9 @@ class SeqScanWorkerSource final : public PhysicalSource {
       local_end_ = rng.end_key;
       rows_in_range_ = 0;
 
-      range_iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key);
+      range_iter_ = global_->txn->ScanRangeNoSsi(
+          rng.start_key, rng.end_key, ScanDirection::FORWARD,
+          global_->read_opts);
       if (!range_iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1147,6 +1161,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   global->pushed_filter =
       pushed_filter_ != nullptr ? pushed_filter_->Clone() : nullptr;
   global->filter_plan_node = filter_plan_node_;
+  global->read_opts = read_opts_;
 
   // 1. Resolve published Runtime Filters once on coordinator.
   if (!rf_probes_.empty() && exec_ctx_ != nullptr &&
@@ -1252,7 +1267,9 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
     RocksPerfAccum init_perf;
     {
       ScopedRocksPerfGuard init_guard(telemetry_ != nullptr, &init_perf);
-      global->shared_iter = txn_->ScanRangeNoSsi(narrowed_start, narrowed_end);
+      global->shared_iter = txn_->ScanRangeNoSsi(
+          narrowed_start, narrowed_end, ScanDirection::FORWARD,
+          global->read_opts);
     }
     if (telemetry_ != nullptr && plan_node_ != nullptr && init_perf.HasAny()) {
       telemetry_->AddProfileStats(

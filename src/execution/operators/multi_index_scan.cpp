@@ -160,7 +160,8 @@ Status PhysicalMultiIndexScan::EnterSeqScanFallback() {
   const std::string end_key = KeyCodec::PrefixUpperBound(start_key);
   {
     ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
-    fallback_iter_ = txn_->ScanRange(start_key, end_key, ScanDirection::FORWARD);
+    fallback_iter_ = txn_->ScanRange(start_key, end_key, ScanDirection::FORWARD,
+                                     kOlapScanReadOptions);
   }
   if (!fallback_iter_) {
     return Status::Error(

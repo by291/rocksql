@@ -19,22 +19,34 @@
 //   this ordering unconditionally.
 // =============================================================================
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <rocksdb/cache.h>
 #include <rocksdb/db.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/options.h>
 #include <rocksdb/write_batch.h>
+#include <rocksdb/write_buffer_manager.h>
 
 #include "common/status.hpp"
 
 namespace rocksql {
 
 struct GcState;
+
+// Tuning options for `RocksEngine::Open`. Zero values select safe HTAP
+// defaults (128 MiB shared LRU block cache, 64 MiB independent write-buffer
+// budget, and `clamp(hardware_concurrency / 2, 2, 4)` background jobs).
+struct RocksEngineOptions {
+  uint64_t block_cache_bytes = 0;
+  uint64_t write_buffer_bytes = 0;
+  uint32_t max_background_jobs = 0;
+};
 
 // Owns the RocksDB instance and its `default`, `cf_meta`, and `cf_data` handles.
 // Non-copyable and non-movable so callers manage ownership via `unique_ptr`.
@@ -53,9 +65,22 @@ class RocksEngine {
   // Opens an existing RocksDB directory or initializes a fresh one with the
   // `default`, `cf_meta`, and `cf_data` column families.
   [[nodiscard]] static Result<std::unique_ptr<RocksEngine>> Open(
-      const std::string& data_dir);
+      const std::string& data_dir, const RocksEngineOptions& opts = {});
 
   [[nodiscard]] rocksdb::DB* db() const noexcept { return db_.get(); }
+
+  // Returns the shared RocksDB LRU block cache attached to all column families
+  // (`default`, `cf_meta`, `cf_data`).
+  [[nodiscard]] std::shared_ptr<rocksdb::Cache> block_cache() const noexcept {
+    return block_cache_;
+  }
+
+  // Returns the shared RocksDB `WriteBufferManager` bounding memtables across
+  // all column families independently of `block_cache_`.
+  [[nodiscard]] std::shared_ptr<rocksdb::WriteBufferManager>
+  write_buffer_manager() const noexcept {
+    return write_buffer_manager_;
+  }
 
   // Returns the filesystem directory passed to `RocksEngine::Open()`.
   // Used by `Database::Open()` and `TxnManager` to place transaction-private
@@ -142,6 +167,8 @@ class RocksEngine {
  private:
   RocksEngine(std::string data_dir,
               std::shared_ptr<GcState> gc_state,
+              std::shared_ptr<rocksdb::Cache> block_cache,
+              std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager,
               std::unique_ptr<rocksdb::DB> db,
               rocksdb::ColumnFamilyHandle* cf_default,
               rocksdb::ColumnFamilyHandle* cf_meta,
@@ -150,9 +177,10 @@ class RocksEngine {
   std::string data_dir_;
 
   // Declared BEFORE `db_` so C++ reverse member destruction destroys `db_`
-  // before `gc_state_` as an extra lifetime safety net alongside the filter
-  // factory's own shared ownership.
+  // before `gc_state_`, `block_cache_`, and `write_buffer_manager_`.
   std::shared_ptr<GcState> gc_state_;
+  std::shared_ptr<rocksdb::Cache> block_cache_;
+  std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager_;
 
   // Declaration order is deliberate as an extra safety net, while ~RocksEngine
   // explicitly destroys all CF handles before resetting `db_`.

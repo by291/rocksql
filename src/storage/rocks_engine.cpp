@@ -7,14 +7,18 @@
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <rocksdb/cache.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/metadata.h>
 #include <rocksdb/slice_transform.h>
 #include <rocksdb/table.h>
+#include <rocksdb/write_buffer_manager.h>
 
+#include "common/config.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/mvcc_gc.hpp"
 
@@ -51,14 +55,17 @@ class MvccLogicalKeyPrefixTransform final : public rocksdb::SliceTransform {
 
 }  // namespace
 
-RocksEngine::RocksEngine(std::string data_dir,
-                         std::shared_ptr<GcState> gc_state,
-                         std::unique_ptr<rocksdb::DB> db,
-                         rocksdb::ColumnFamilyHandle* cf_default,
-                         rocksdb::ColumnFamilyHandle* cf_meta,
-                         rocksdb::ColumnFamilyHandle* cf_data) noexcept
+RocksEngine::RocksEngine(
+    std::string data_dir, std::shared_ptr<GcState> gc_state,
+    std::shared_ptr<rocksdb::Cache> block_cache,
+    std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager,
+    std::unique_ptr<rocksdb::DB> db, rocksdb::ColumnFamilyHandle* cf_default,
+    rocksdb::ColumnFamilyHandle* cf_meta,
+    rocksdb::ColumnFamilyHandle* cf_data) noexcept
     : data_dir_(std::move(data_dir)),
       gc_state_(std::move(gc_state)),
+      block_cache_(std::move(block_cache)),
+      write_buffer_manager_(std::move(write_buffer_manager)),
       db_(std::move(db)),
       cf_default_(cf_default),
       cf_meta_(cf_meta),
@@ -91,7 +98,7 @@ RocksEngine::~RocksEngine() {
 }
 
 Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
-    const std::string& data_dir) {
+    const std::string& data_dir, const RocksEngineOptions& opts) {
   std::error_code ec;
   std::filesystem::create_directories(data_dir, ec);
   if (ec) {
@@ -101,11 +108,45 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
             "': " + ec.message());
   }
 
+  // Normalize HTAP storage budgets so standalone callers and tests using
+  // zero-initialized `RocksEngineOptions` inherit safe bounded defaults.
+  const uint64_t eff_block_cache_bytes =
+      (opts.block_cache_bytes == 0)
+          ? kDefaultBlockCacheBytes
+          : std::clamp(opts.block_cache_bytes, kMinBlockCacheBytes,
+                       kMaxBlockCacheBytes);
+
+  const uint64_t eff_write_buffer_bytes =
+      (opts.write_buffer_bytes == 0)
+          ? kDefaultRocksDbWriteBufferBytes
+          : std::clamp(opts.write_buffer_bytes, kMinRocksDbWriteBufferBytes,
+                       kMaxRocksDbWriteBufferBytes);
+
+  uint32_t eff_bg_jobs = opts.max_background_jobs;
+  if (eff_bg_jobs == 0) {
+    const unsigned int hw = std::thread::hardware_concurrency();
+    eff_bg_jobs = std::clamp<uint32_t>(hw / 2u, 2u, 4u);
+  } else {
+    eff_bg_jobs = std::clamp<uint32_t>(eff_bg_jobs, 1u,
+                                       kMaxRocksDbBackgroundJobs);
+  }
+
   auto gc_state = std::make_shared<GcState>();
+
+  // Create one explicit shared LRU Block Cache across all column families and
+  // one independent `WriteBufferManager` (`cache = nullptr`) so OLTP write
+  // memtables are bounded without silently evicting hot OLTP read blocks from
+  // the LRU cache.
+  std::shared_ptr<rocksdb::Cache> block_cache =
+      rocksdb::NewLRUCache(static_cast<size_t>(eff_block_cache_bytes));
+  auto write_buffer_manager = std::make_shared<rocksdb::WriteBufferManager>(
+      static_cast<size_t>(eff_write_buffer_bytes), /*cache=*/nullptr);
 
   rocksdb::DBOptions db_options;
   db_options.create_if_missing = true;
   db_options.create_missing_column_families = true;
+  db_options.write_buffer_manager = write_buffer_manager;
+  db_options.max_background_jobs = static_cast<int>(eff_bg_jobs);
 
   // Invariant: Keep `max_subcompactions = 1` across the entire DB so RocksDB
   // never splits a compaction key range across parallel threads. Parallel
@@ -114,13 +155,20 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // slice from observing the newest live/tombstone baseline above it.
   db_options.max_subcompactions = 1;
 
+  // Attach the shared LRU block cache to `default` and `cf_meta` while keeping
+  // them free of MVCC compaction filtering and prefix extraction.
+  rocksdb::ColumnFamilyOptions cf_default_options;
+  rocksdb::BlockBasedTableOptions cf_default_table_opts;
+  cf_default_table_opts.block_cache = block_cache;
+  cf_default_options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(cf_default_table_opts));
+
   // Only `cf_data` carries MVCC-encoded keys (`[logical_key][~commit_ts BE]`)
   // and receives both `MvccCompactionFilterFactory` and the logical-key Prefix
   // Bloom Filter (`whole_key_filtering = false`, since MVCC point lookups seek
-  // `(logical_key || ~read_ts)` rather than exact `commit_ts` bytes). Keep
-  // `default` and `cf_meta` unfiltered so non-MVCC metadata keys are never
-  // inspected by MVCC GC or prefix extraction.
-  const rocksdb::ColumnFamilyOptions cf_default_options;
+  // `(logical_key || ~read_ts)` rather than exact `commit_ts` bytes). Cache
+  // index/filter blocks inside `block_cache` and pin L0 index/filter blocks so
+  // OLTP point lookups stay hot even alongside cold analytical scans.
   rocksdb::ColumnFamilyOptions cf_data_options;
   cf_data_options.compaction_filter_factory =
       CreateMvccCompactionFilterFactory(gc_state);
@@ -131,6 +179,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   cf_data_table_opts.filter_policy.reset(
       rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
   cf_data_table_opts.whole_key_filtering = false;
+  cf_data_table_opts.block_cache = block_cache;
+  cf_data_table_opts.cache_index_and_filter_blocks = true;
+  cf_data_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
   cf_data_options.table_factory.reset(
       rocksdb::NewBlockBasedTableFactory(cf_data_table_opts));
 
@@ -159,9 +210,10 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
         "Failed to open RocksDB at '" + data_dir + "': " + status.ToString());
   }
 
-  return std::unique_ptr<RocksEngine>(
-      new RocksEngine(data_dir, std::move(gc_state), std::move(db), handles[0],
-                      handles[1], handles[2]));
+  return std::unique_ptr<RocksEngine>(new RocksEngine(
+      data_dir, std::move(gc_state), std::move(block_cache),
+      std::move(write_buffer_manager), std::move(db), handles[0], handles[1],
+      handles[2]));
 }
 
 void RocksEngine::NotifyDataRangeDeleted() noexcept {

@@ -148,6 +148,11 @@ class PhysicalSource {
   // `Transaction::CommitStatement()`.
   virtual void Close() noexcept {}
 
+  // Hints that this source feeds a small bounded probe (e.g., unfiltered
+  // `LIMIT N`) and should keep RocksDB `fill_cache = true` rather than
+  // bypassing the shared Block Cache.
+  virtual void PreferCachedReads() noexcept {}
+
   // --- Native Parallel Source Lifecycle (Phase 5.4a) -------------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }

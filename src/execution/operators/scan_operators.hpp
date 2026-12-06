@@ -42,6 +42,7 @@
 #include "function/table_function.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
+#include "txn/spill_store.hpp"
 
 namespace rocksql {
 
@@ -81,6 +82,13 @@ class PhysicalSeqScan final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+  void PreferCachedReads() noexcept override {
+    // Only keep Block Cache fills enabled when no pushed filter can force a
+    // full-table scan beneath a small `LIMIT N`.
+    if (pushed_filter_ == nullptr) {
+      read_opts_ = kOltpScanReadOptions;
+    }
+  }
 
   [[nodiscard]] bool preserve_order() const noexcept { return preserve_order_; }
   [[nodiscard]] bool has_pushed_filter() const noexcept {
@@ -184,6 +192,7 @@ class PhysicalSeqScan final : public PhysicalSource {
 
   // Initialized lazily on the first `GetData()` call so constructor remains
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
+  ScanReadOptions read_opts_ = kOltpScanReadOptions;
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
 };
@@ -240,6 +249,7 @@ struct SeqScanGlobalState final : public GlobalSourceState {
 
   // Mode A: skew-resilient work-stealing `[start_key, end_key)` morsels built
   // from SST interior splits + prefix-free midpoint bisection.
+  ScanReadOptions read_opts = kOlapScanReadOptions;
   bool use_range_morsels = false;
   DynamicRangeQueue range_queue;
 

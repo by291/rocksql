@@ -494,28 +494,29 @@ Status Transaction::RecordSsiReadRange(std::string_view start_key,
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanRangeNoSsi(
-    std::string_view start_key, std::string_view end_key,
-    ScanDirection dir) const {
+    std::string_view start_key, std::string_view end_key, ScanDirection dir,
+    ScanReadOptions read_opts) const {
   return std::make_unique<TxnIterator>(
       engine_, write_buffer_.NewCommittedIterator(start_key, end_key, dir),
-      read_ts_, start_key, end_key, dir);
+      read_ts_, start_key, end_key, dir, read_opts);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanRange(
-    std::string_view start_key, std::string_view end_key,
-    ScanDirection dir) const {
+    std::string_view start_key, std::string_view end_key, ScanDirection dir,
+    ScanReadOptions read_opts) const {
   // Register the identical half-open `[start_key, end_key)` SIRead range lock
   // regardless of scan direction so SSI conflict detection is direction-invariant.
   if (Status st = RecordSsiReadRange(start_key, end_key); !st.ok()) {
     return TxnIterator::FromError(std::move(st));
   }
 
-  return ScanRangeNoSsi(start_key, end_key, dir);
+  return ScanRangeNoSsi(start_key, end_key, dir, read_opts);
 }
 
 std::unique_ptr<TxnIterator> Transaction::ScanPrefix(
-    std::string_view prefix) const {
-  return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix));
+    std::string_view prefix, ScanReadOptions read_opts) const {
+  return ScanRange(prefix, KeyCodec::PrefixUpperBound(prefix),
+                   ScanDirection::FORWARD, read_opts);
 }
 
 Result<std::optional<std::string>> Transaction::GetIncludingStatement(
