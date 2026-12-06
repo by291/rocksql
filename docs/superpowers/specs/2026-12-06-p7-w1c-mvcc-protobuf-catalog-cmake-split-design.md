@@ -1,7 +1,7 @@
 # Phase 7 Wave 1c Design Spec: Option B MVCC-Native Protobuf Catalog, Catalog Decomposition & Lower-Layer CMake Split
 
 - **Date**: 2026-12-06
-- **Status**: Approved (Executing)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R1-lower`, `R6`, `R15-catalog`, `R17-codec`, `R11-backfill` (completes all of Wave 1)
 
@@ -251,3 +251,16 @@ Split the 18.2k-LOC `src/catalog/` monolith into 5 focused, cohesive modules (ke
    - Full live PG wire E2E `ctest --preset default -L e2e` (`100%` pass).
    - `asan-ubsan` on storage, txn, catalog, MVCC GC, MDL, and Phase 6 suites (`0` errors).
    - `tsan` on concurrency, MVCC GC, SSI, LockManager, transactional DDL, and server suites (`0` races).
+
+---
+
+## 5. Verification Summary
+
+All Wave 1c deliverables landed across commits `d4e5287`, `675859e`, `b3489e7`, `5851ec9`, and `d9deba3` and cleared every verification gate after the final code edit:
+
+- **Compile-Firewall & Layer DAG (`python3 scripts/check_layer_deps.py`)**: **PASSED** — `<rocksdb/...>` fan-in dropped from `10/155 (6.5%)` to **`2/157 (1.3%)`** (strictly `storage/rocks_engine.cpp` and `storage/storage_perf.cpp`), zero `nlohmann-json` across `src/` + `tests/`, `.pb.h` / `<google/protobuf/...>` confined exclusively to `catalog/catalog_codec.cpp`, zero upward includes in `common/`, `storage/`, `txn/`, `catalog/`, and 5 acyclic static CMake libraries (`rocksql_common -> rocksql_storage -> rocksql_txn -> rocksql_catalog -> rocksql_core`) with strict `PRIVATE` third-party isolation.
+- **Compiler & Linker Warnings**: **0 warnings** across `default`, `asan-ubsan`, and `tsan` presets under `-Wall -Wextra -Wpedantic`.
+- **Full Non-E2E Regression (`ctest --preset default -LE e2e -j4`)**: **859 / 859 (100%) PASSED** (`578` unit + `261` integration + `20` SLT, `58.90s`).
+- **Live PostgreSQL Wire E2E (`ctest --preset default -L e2e`)**: **1 / 1 (100%) PASSED** (`e2e_pytest`).
+- **ASan + UBSan (`ctest --preset asan-ubsan`)**: **187 / 187 (100%) PASSED** (`0` memory/UB errors, `22.24s`; `PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` applied on `rocksql_catalog` to match prebuilt non-ASan vcpkg `libprotobuf.a` ABI).
+- **TSan (`ctest --preset tsan`)**: **149 / 149 (100%) PASSED** (`0` data races, `25.78s`).
