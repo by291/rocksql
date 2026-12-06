@@ -643,7 +643,8 @@ void FinalizeCandidateEval(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
+    uint32_t max_parallel_workers = 1) {
   const bool all_points = eval->spec.AllPointLookups();
   eval->is_pk_point = eval->is_pk && all_points;
   eval->is_unique_point = !eval->is_pk && index.has_value() &&
@@ -693,9 +694,15 @@ void FinalizeCandidateEval(
       CostModel::EstimateTableRowWidthBytes(table, tbl_stats);
   const double index_width =
       CostModel::EstimateIndexKeyWidthBytes(table, eval->spec, tbl_stats);
+  const bool is_pk_range = eval->is_pk && !eval->is_pk_point;
+  const uint32_t par_workers =
+      (!get.prefer_pk_order &&
+       !(all_points && eval->spec.ranges.size() < kMinParallelIndexPointKeys))
+          ? max_parallel_workers
+          : 1u;
   eval->est_cost = CostModel::EstimateIndexScanCost(
       est_rows, eval->no_extra_lookup, eval->spec.ranges.size(), cost_params,
-      eval->is_pk_point, table_width, index_width);
+      eval->is_pk_point, table_width, index_width, is_pk_range, par_workers);
 }
 
 // Evaluates a single-range index candidate from top-level non-OR `conjuncts`.
@@ -708,7 +715,8 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
+    uint32_t max_parallel_workers = 1) {
   const bool unique_candidate = !index.has_value() || index->is_unique;
   SingleRangeExtraction ext =
       ExtractSingleRangeForKeyCols(key_cols, unique_candidate, extracted);
@@ -727,7 +735,7 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                         parent_needed_table_cols, tbl_stats, catalog,
-                        cost_params, sel_cfg);
+                        cost_params, sel_cfg, max_parallel_workers);
   return eval;
 }
 
@@ -755,7 +763,8 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
     const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
-    const CostParameters& cost_params, SelectivityConfig sel_cfg = {}) {
+    const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
+    uint32_t max_parallel_workers = 1) {
   if (branch_combos.empty()) {
     return std::nullopt;
   }
@@ -875,7 +884,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     }
     FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                           parent_needed_table_cols, tbl_stats, catalog,
-                          cost_params, sel_cfg);
+                          cost_params, sel_cfg, max_parallel_workers);
     return eval;
   }
 
@@ -899,7 +908,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
 
   FinalizeCandidateEval(&eval, table, index, conjuncts, get,
                         parent_needed_table_cols, tbl_stats, catalog,
-                        cost_params, sel_cfg);
+                        cost_params, sel_cfg, max_parallel_workers);
   return eval;
 }
 
@@ -1057,7 +1066,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     // 1. Baseline single-range candidate from top-level non-OR predicates.
     auto single_cand = EvaluateSingleRangeCandidate(
         *get.table, idx_opt, key_cols, conjuncts, extracted, get,
-        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg);
+        parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg,
+        ctx.config.max_parallel_workers);
     if (single_cand.has_value()) {
       if (ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order) {
         // Save a lightweight clone for `BITMAP_AND` intersection evaluation.
@@ -1084,7 +1094,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       accept_if_better(EvaluateMultiRangeCandidate(
           *get.table, idx_opt, key_cols, conjuncts, extracted,
           {info.conjunct_idx}, combos, get, parent_needed_table_cols,
-          tbl_stats, catalog, cost_params, sel_cfg));
+          tbl_stats, catalog, cost_params, sel_cfg,
+          ctx.config.max_parallel_workers));
     }
 
     // 3. Bounded 2-OR cross-product candidates (`a IN (1, 2) AND b IN (10, 20)`
@@ -1108,7 +1119,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
               *get.table, idx_opt, key_cols, conjuncts, extracted,
               {top_ors[i].conjunct_idx, top_ors[j].conjunct_idx}, combos, get,
               parent_needed_table_cols, tbl_stats, catalog, cost_params,
-              sel_cfg));
+              sel_cfg, ctx.config.max_parallel_workers));
         }
       }
     }

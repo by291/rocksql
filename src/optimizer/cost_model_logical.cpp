@@ -330,7 +330,9 @@ double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
                                         const CostParameters& params,
                                         bool is_pk_point_get,
                                         double table_width_bytes,
-                                        double index_width_bytes) noexcept {
+                                        double index_width_bytes,
+                                        bool is_pk_range,
+                                        uint32_t max_parallel_workers) noexcept {
   const double clamped = std::max(0.0, est_rows);
   const double seeks = static_cast<double>(std::max<size_t>(1, range_count));
 
@@ -342,16 +344,33 @@ double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
                WidthFactor(table_width_bytes, params);
   }
 
-  // Covering secondary indexes scan compact index entries (`index_width_bytes`)
-  // without touching wide base-table payloads; non-covering lookups perform a
-  // random RocksDB point-Get per matched row scaled by `table_width_bytes`.
+  // Clustered RocksDB PK range scans read the exact same `cf_data` SST keyspace
+  // sequentially as `SeqScan` (`seq_page_cost = 1.0`, scaled by
+  // `table_width_bytes`). Covering secondary indexes scan compact index entries
+  // (`index_covering_row_cost = 1.2`, scaled by `index_width_bytes`), while
+  // non-covering lookups perform a random point-Get per matched row.
   const double row_cost =
-      no_extra_lookup
-          ? (params.index_covering_row_cost *
-             WidthFactor(index_width_bytes, params))
-          : (params.random_page_cost *
-             WidthFactor(table_width_bytes, params));
-  return clamped * row_cost + params.index_seek_cost * seeks;
+      is_pk_range
+          ? (params.seq_page_cost * WidthFactor(table_width_bytes, params))
+          : (no_extra_lookup
+                 ? (params.index_covering_row_cost *
+                    WidthFactor(index_width_bytes, params))
+                 : (params.random_page_cost *
+                    WidthFactor(table_width_bytes, params)));
+  const double scan_cost = clamped * row_cost + params.index_seek_cost * seeks;
+
+  // Apply the same Amdahl parallel speedup as `EstimateSeqScanCost` for
+  // eligible multi-worker range scans so `SelectIndexesForFilterGet` does not
+  // reject a selective PK range scan in favor of a full-table parallel SeqScan.
+  const uint32_t dop =
+      EffectiveParallelDop(clamped, max_parallel_workers, params);
+  if (dop <= 1u) {
+    return scan_cost;
+  }
+
+  const double par_cost =
+      params.parallel_setup_cost + scan_cost / AmdahlSpeedup(dop, params);
+  return std::min(scan_cost, par_cost);
 }
 
 double CostModel::EstimateMultiIndexScanCost(
@@ -559,6 +578,13 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           !scan.spec.index.has_value() || scan.spec.is_covering;
       const bool is_pk_point_get =
           !scan.spec.index.has_value() && scan.spec.AllPointLookups();
+      const bool is_pk_range =
+          !scan.spec.index.has_value() && !is_pk_point_get;
+      const bool parallel_eligible =
+          !(scan.spec.AllPointLookups() &&
+            scan.spec.ranges.size() < kMinParallelIndexPointKeys);
+      const uint32_t par_workers =
+          parallel_eligible ? ctx.config.max_parallel_workers : 1u;
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
       const double table_width =
           EstimateTableRowWidthBytes(*scan.table, tbl_stats);
@@ -566,7 +592,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
           EstimateIndexKeyWidthBytes(*scan.table, scan.spec, tbl_stats);
       const double total_cost = EstimateIndexScanCost(
           props.estimated_rows, no_extra, scan.spec.ranges.size(), params,
-          is_pk_point_get, table_width, index_width);
+          is_pk_point_get, table_width, index_width, is_pk_range, par_workers);
       const double seek_unit =
           is_pk_point_get ? params.point_get_cost : params.index_seek_cost;
       const double startup =
@@ -1546,6 +1572,16 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::CTE_SCAN:
       return true;
 
+    case LogicalPlanKind::INDEX_SCAN: {
+      // Align logical parallel source detection with
+      // `PhysicalIndexScan::SupportsParallel()` (Phase 6.2 H5.2): small point
+      // lookup sets (`< kMinParallelIndexPointKeys`) stay strictly sequential,
+      // while wide range scans and large multi-key lookups are parallelizable.
+      const auto& scan = static_cast<const LogicalIndexScan&>(node);
+      return !(scan.spec.AllPointLookups() &&
+               scan.spec.ranges.size() < kMinParallelIndexPointKeys);
+    }
+
     case LogicalPlanKind::CTE_ANCHOR: {
       // `PipelineBuilder` compiles `children[0]` into an upstream pipeline and
       // tail-recurses into `children[1]`, placing the consumer directly in the
@@ -1635,7 +1671,6 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN:
-    case LogicalPlanKind::INDEX_SCAN:
     case LogicalPlanKind::MULTI_INDEX_SCAN:
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::TABLE_FUNC:

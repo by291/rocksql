@@ -124,6 +124,12 @@ struct IndexScanRange {
   }
 };
 
+// Minimum point-lookup key count before parallelizing multi-key `IN (...)`
+// point lookups across `PhysicalIndexScan`, CBO parallel-source checks, and
+// AQE safety gates. Single PK lookups (`WHERE id = $1`) and small `IN` lists
+// stay strictly on the zero-overhead sequential path (Guardrails G1 & G2).
+inline constexpr size_t kMinParallelIndexPointKeys = 256;
+
 // Access-path specification selected by the Planner/Optimizer:
 //   - `index == std::nullopt`: Primary Key scan on `table->pk_col_indices`.
 //   - `index.has_value()`: Secondary or unique index scan on `*index`.

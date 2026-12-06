@@ -138,7 +138,8 @@ class CostModel {
       double est_rows, bool no_extra_lookup, size_t range_count = 1,
       const CostParameters& params = kDefaultCostParameters,
       bool is_pk_point_get = false, double table_width_bytes = 64.0,
-      double index_width_bytes = 64.0) noexcept;
+      double index_width_bytes = 64.0, bool is_pk_range = false,
+      uint32_t max_parallel_workers = 1) noexcept;
 
   // Estimates total cost of a `MultiIndexScan` (`BITMAP_OR` or `BITMAP_AND`)
   // combining per-branch index collection, PK sort/merge, and clustered PK

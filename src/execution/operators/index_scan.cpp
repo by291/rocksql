@@ -1106,14 +1106,19 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     initialized_ = true;
   }
 
-  const size_t batch_cap =
+  size_t batch_cap =
       (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
                             : kStandardVectorSize;
+  if (chunk->capacity() > 0) {
+    batch_cap = std::min(batch_cap, chunk->capacity());
+  }
   size_t row_count = 0;
 
-  // Fetch up to `batch_cap - row_count` point keys per `Transaction::MultiGet`
-  // round so multi-key `IN (...)` / `OR` point lookups share one sorted point
-  // iterator while strictly preserving `point_keys_` order (`ASC` or `DESC`).
+  // Fetch up to `batch_cap - row_count` point keys per round. Single-key OLTP
+  // point lookups (`slice_len == 1`) invoke `Transaction::Get()` directly to
+  // bypass `MultiGet` vector/sort allocations; multi-key `IN (...)` / `OR`
+  // lookups batch via `Transaction::MultiGet` while strictly preserving
+  // `point_keys_` order (`ASC` or `DESC`).
   while (row_count < batch_cap && point_cursor_ < point_keys_.size()) {
     if (exec_ctx_ != nullptr) {
       if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -1125,6 +1130,91 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         std::min(batch_cap - row_count, point_keys_.size() - point_cursor_);
     const size_t slice_start = point_cursor_;
     point_cursor_ += slice_len;
+
+    // 1-key fast path: direct `Transaction::Get()` with zero intermediate
+    // `key_views` / `MultiGet` result vectors or key sorting.
+    if (slice_len == 1) {
+      const std::string_view lk = point_keys_[slice_start];
+
+      if (!spec_.index.has_value()) {
+        auto row_res = txn_->Get(lk);
+        if (!row_res.ok()) {
+          return row_res.status();
+        }
+        if (row_res.value().has_value()) {
+          if (Status st = DecodeLiveRowToChunk(
+                  *row_res.value(), full_schema_types_, projected_col_indices_,
+                  chunk, row_count);
+              !st.ok()) {
+            return st;
+          }
+          ++row_count;
+        }
+        continue;
+      }
+
+      auto idx_res = txn_->Get(lk);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      if (!idx_res.value().has_value()) {
+        continue;
+      }
+
+      if (spec_.is_covering) {
+        if (projected_col_indices_.empty()) {
+          ++row_count;
+          continue;
+        }
+
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            lk, *idx_res.value(), /*is_unique=*/true, idx_types_, idx_is_desc_,
+            pk_types_);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+
+        const auto& idx_vals = decoded_idx.value().idx_vals;
+        const auto& pk_vals = decoded_idx.value().pk_vals;
+        for (size_t c = 0; c < covering_slots_.size(); ++c) {
+          const CoveringSlot slot = covering_slots_[c];
+          const Value& val =
+              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
+          chunk->data(c).SetValue(row_count, val);
+        }
+        ++row_count;
+        continue;
+      }
+
+      auto decoded_idx = KeyCodec::DecodeIndexEntry(
+          lk, *idx_res.value(), /*is_unique=*/true, idx_types_, idx_is_desc_,
+          pk_types_);
+      if (!decoded_idx.ok()) {
+        return decoded_idx.status();
+      }
+
+      const std::string pk_key = KeyCodec::EncodeTableLogicalKey(
+          table_->table_id, decoded_idx.value().pk_vals);
+      auto base_res = txn_->Get(pk_key);
+      if (!base_res.ok()) {
+        return base_res.status();
+      }
+      if (!base_res.value().has_value()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalIndexScan: secondary index entry references missing table "
+            "row");
+      }
+
+      if (Status st = DecodeLiveRowToChunk(
+              *base_res.value(), full_schema_types_, projected_col_indices_,
+              chunk, row_count);
+          !st.ok()) {
+        return st;
+      }
+      ++row_count;
+      continue;
+    }
 
     std::vector<std::string_view> key_views;
     key_views.reserve(slice_len);
@@ -1508,9 +1598,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     return iter_->status();
   }
 
-  const size_t batch_cap =
+  size_t batch_cap =
       (max_batch_rows_ > 0) ? std::min(max_batch_rows_, kStandardVectorSize)
                             : kStandardVectorSize;
+  if (chunk->capacity() > 0) {
+    batch_cap = std::min(batch_cap, chunk->capacity());
+  }
 
   // Non-covering secondary index range scans: collect up to `batch_cap` PKs
   // across coalesced ranges in exact index (`ASC`/`DESC`) order and fetch all
@@ -2314,6 +2407,11 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
     }
 
     if (global->point_keys.size() < kMinParallelIndexPointKeys) {
+      // Cache evaluated bounds & active RFs onto `this` before sequential
+      // fallback so `GetData()` skips a redundant second `EvaluateSpecRanges`.
+      resolved_ranges_ = std::move(resolved);
+      active_rfs_ = std::move(global->active_rfs);
+      bounds_evaluated_ = true;
       global->effective_workers_cap = 1;
       return global;
     }
@@ -2380,8 +2478,13 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   }
 
   // Guardrail G1: narrow single-SST / single-range scans fall back zero-cost
-  // to sequential BEFORE recording SSI locks or opening iterators.
+  // to sequential BEFORE recording SSI locks or opening iterators. Persist
+  // already-evaluated `resolved` bounds & active RFs onto `this` so sequential
+  // `GetData()` never re-evaluates scalar range expressions a second time.
   if (initial_ranges.size() <= 1) {
+    resolved_ranges_ = std::move(resolved);
+    active_rfs_ = std::move(global->active_rfs);
+    bounds_evaluated_ = true;
     global->effective_workers_cap = 1;
     return global;
   }

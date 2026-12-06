@@ -617,6 +617,14 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           !scan.spec.index.has_value() || scan.spec.is_covering;
       const bool is_pk_point_get =
           !scan.spec.index.has_value() && scan.spec.AllPointLookups();
+      const bool is_pk_range =
+          !scan.spec.index.has_value() && !is_pk_point_get;
+      const bool parallel_eligible =
+          !scan.preserve_order &&
+          !(scan.spec.AllPointLookups() &&
+            scan.spec.ranges.size() < kMinParallelIndexPointKeys);
+      const uint32_t par_workers =
+          parallel_eligible ? ctx.config.max_parallel_workers : 1u;
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
       const double table_width =
           EstimateTableRowWidthBytes(*scan.table, tbl_stats);
@@ -624,7 +632,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           EstimateIndexKeyWidthBytes(*scan.table, scan.spec, tbl_stats);
       const double total_cost = EstimateIndexScanCost(
           est_rows, no_extra, scan.spec.ranges.size(), params, is_pk_point_get,
-          table_width, index_width);
+          table_width, index_width, is_pk_range, par_workers);
       const double seek_unit =
           is_pk_point_get ? params.point_get_cost : params.index_seek_cost;
       const double startup =
@@ -1603,8 +1611,12 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN:
       return !static_cast<const PhysicalSeqScanNode&>(node).preserve_order;
-    case PhysicalPlanKind::INDEX_SCAN:
-      return !static_cast<const PhysicalIndexScanNode&>(node).preserve_order;
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      return !scan.preserve_order &&
+             !(scan.spec.AllPointLookups() &&
+               scan.spec.ranges.size() < kMinParallelIndexPointKeys);
+    }
     case PhysicalPlanKind::CTE_SCAN:
       return true;
 

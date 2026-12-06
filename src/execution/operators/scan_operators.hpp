@@ -329,17 +329,32 @@ class PhysicalIndexScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
-  // Native parallel source contract (Phase 5.4a):
+  // Native parallel source contract (Phase 5.4a & Phase 6.2 H5.1):
   //   - Disabled when `preserve_order_` is true (parent depends on index order)
-  //     or `max_batch_rows_ > 0` (`Index-Only MIN/MAX` 1-row seek).
+  //     or `max_batch_rows_ > 0` (`Index-Only MIN/MAX` / small-LIMIT seek).
+  //   - Statically disabled for small point-lookup sets (`AllPointLookups()`
+  //     with `< kMinParallelIndexPointKeys` keys, including 1-row `WHERE pk =
+  //     $1`): `ApplyRuntimeFiltersToRangesShared` can only prune point ranges
+  //     (exact RF expansion requires `!is_point_lookup` and `<= 128` keys), so
+  //     short-circuiting here eliminates `IndexScanGlobalState` allocation,
+  //     double bound evaluation, and double key encoding on OLTP hot paths.
   //   - Otherwise dispatches lock-free parallel `MultiGet` point slices
   //     (`>= kMinParallelIndexPointKeys` keys) or disjoint range morsels
   //     (coalesced multi-range or SST-split wide range via
   //     `RocksEngine::CollectRangeSplitKeys`), falling back zero-overhead to
   //     sequential when `EffectiveWorkers <= 1` (Guardrails G1 & G2).
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return !preserve_order_ && max_batch_rows_ == 0 && txn_ != nullptr &&
-           table_ != nullptr;
+    if (preserve_order_ || max_batch_rows_ > 0 || txn_ == nullptr ||
+        table_ == nullptr) {
+      return false;
+    }
+
+    if (spec_.AllPointLookups() &&
+        spec_.ranges.size() < kMinParallelIndexPointKeys) {
+      return false;
+    }
+
+    return true;
   }
   [[nodiscard]] Result<std::shared_ptr<GlobalSourceState>>
   CreateGlobalSourceState(const ParallelSourceRequest& req) override;

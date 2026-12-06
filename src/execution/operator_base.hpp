@@ -45,12 +45,6 @@ namespace rocksql {
 struct ExecContext;
 struct PhysicalPlanNode;
 
-// Minimum point-lookup key count before parallelizing multi-key `IN (...)`
-// point lookups inside `PhysicalIndexScan`. Single PK lookups (`WHERE id = $1`)
-// and small `IN` lists stay strictly on the zero-overhead sequential path
-// (Roadmap OLTP Protection Guardrails G1 & G2).
-inline constexpr size_t kMinParallelIndexPointKeys = 256;
-
 // Request parameters passed by `Pipeline::ExecuteParallel` to
 // `PhysicalSource::CreateGlobalSourceState()`.
 struct ParallelSourceRequest {
