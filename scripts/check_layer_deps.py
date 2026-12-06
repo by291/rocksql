@@ -474,6 +474,106 @@ def main() -> int:
             "and olap_admission_gate.hpp has zero binder/planner includes"
         )
 
+    # 2m. `src/execution/` must never include `parser/parser.hpp` or
+    #     `binder/binder.hpp` (FK cascade & runtime expression trees are
+    #     pre-bound during Binder / DDL rather than re-parsed at runtime).
+    exec_frontend_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("execution/")
+        for inc in incs
+        if inc in {"parser/parser.hpp", "binder/binder.hpp"}
+    )
+    if exec_frontend_leaks:
+        failures.append(
+            f"src/execution/ includes parser/binder headers: {exec_frontend_leaks}"
+        )
+        print(f"  [FAIL] src/execution/ parser/binder leaks: {exec_frontend_leaks}")
+    else:
+        print(
+            "  [OK]   src/execution/ has zero transitive parser/parser.hpp or "
+            "binder/binder.hpp includes"
+        )
+
+    # 2n. Zero session/query `thread_local` globals across `src/`:
+    #     - Deleted TLS RAII guards (`ScopedCatalogTxnView`, `ScopedSearchPath`,
+    #       `ScopedTimeZone`, `ScopedViewExpandState`) and `CurrentTimeZone(`
+    #       must never reappear in code.
+    #     - Every `thread_local` keyword in non-comment code across `src/` is
+    #       confined to the strict mechanical runtime/PRNG/scratch allowlist.
+    forbidden_tls_re = re.compile(
+        r"\b(?:ScopedCatalogTxnView|ScopedSearchPath|ScopedTimeZone|"
+        r"ScopedViewExpandState)\b|\bCurrentTimeZone\s*\("
+    )
+    thread_local_re = re.compile(r"\bthread_local\b")
+    tls_allowlist = {
+        "common/blocking_wait_scope.cpp",
+        "common/jsonb_utils.cpp",
+        "execution/olap_admission_gate.hpp",
+        "execution/parallel_executor.cpp",
+        "function/math_functions.cpp",
+        "function/string_functions.cpp",
+    }
+    forbidden_tls_hits: list[str] = []
+    unexpected_tls_files: set[str] = set()
+
+    for path in all_files:
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        # Strip `/* ... */` block comments and `// ...` line comments before
+        # scanning so doc comments explaining why TLS was removed do not
+        # trigger false positives.
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        for lineno, raw_line in enumerate(code.splitlines(), 1):
+            line = re.sub(r"//.*", "", raw_line)
+            if forbidden_tls_re.search(line):
+                forbidden_tls_hits.append(f"{rel}:{lineno}")
+            if thread_local_re.search(line) and rel not in tls_allowlist:
+                unexpected_tls_files.add(rel)
+
+    if forbidden_tls_hits or unexpected_tls_files:
+        failures.append(
+            f"Session/execution TLS violation: forbidden={forbidden_tls_hits}, "
+            f"unexpected_thread_local={sorted(unexpected_tls_files)}"
+        )
+        print(
+            f"  [FAIL] TLS firewall violations: "
+            f"forbidden={forbidden_tls_hits}, unexpected={sorted(unexpected_tls_files)}"
+        )
+    else:
+        print(
+            "  [OK]   zero session/query TLS guards and all thread_local uses "
+            "confined to the 6-file mechanical allowlist"
+        )
+
+    # 2o. Unified `TempBlockManager` spill I/O firewall: `src/ddl/` and
+    #     `src/execution/` must never call raw POSIX `::open`, `::lseek`,
+    #     `::pread`, or `::pwrite` directly (all temporary spill I/O routes
+    #     through `TempBlockManager`).
+    raw_posix_io_re = re.compile(r"::(?:open|lseek|pread|pwrite)\s*\(")
+    raw_posix_hits: list[str] = []
+    for path in all_files:
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        if not (rel.startswith("ddl/") or rel.startswith("execution/")):
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        for lineno, raw_line in enumerate(code.splitlines(), 1):
+            line = re.sub(r"//.*", "", raw_line)
+            if raw_posix_io_re.search(line):
+                raw_posix_hits.append(f"{rel}:{lineno}")
+
+    if raw_posix_hits:
+        failures.append(
+            f"Raw POSIX spill I/O in ddl/ or execution/: {raw_posix_hits}"
+        )
+        print(f"  [FAIL] raw POSIX spill I/O violations: {raw_posix_hits}")
+    else:
+        print(
+            "  [OK]   src/ddl/ and src/execution/ have zero raw POSIX "
+            "::open/::lseek/::pread/::pwrite calls"
+        )
+
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
