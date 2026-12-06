@@ -134,7 +134,7 @@ enum class RowLockMode : uint8_t {
   constexpr std::array<uint8_t, 7> kTable = {
       0u,
       static_cast<uint8_t>(kB1 | kB2 | kB3 | kB4 | kB5 | kB6),
-      static_cast<uint8_t>(kB2 | kB5 | kB6),
+      static_cast<uint8_t>(kB2 | kB3 | kB5 | kB6),
       static_cast<uint8_t>(kB3 | kB5 | kB6),
       static_cast<uint8_t>(kB4 | kB5 | kB6),
       static_cast<uint8_t>(kB5 | kB6),

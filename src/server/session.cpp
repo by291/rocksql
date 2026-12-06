@@ -1488,20 +1488,36 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // `ANALYZE [table]` (Table & Column Optimizer Statistics Collection)
   // ---------------------------------------------------------------------------
-  // Holds `SHARE` MDL on the target table(s) so concurrent SELECT/DML runs
-  // freely while DDL on those same tables serializes around `ANALYZE`.
+  // Named `ANALYZE [schema.]tbl` holds `SCHEMA(ACCESS_SHARE)` +
+  // `TABLE(SHARE_UPDATE_EXCLUSIVE)` upfront across the two-phase scan/persist
+  // pipeline while releasing the MVCC snapshot immediately after Phase 1 scan.
+  //
+  // Bare `ANALYZE;` acquires `SCHEMA(ACCESS_SHARE)` +
+  // `TABLE(SHARE_UPDATE_EXCLUSIVE)` dynamically per table inside
+  // `ExecuteAnalyze` so whole-database statistics refreshes never hold
+  // database-wide MDL or block unrelated concurrent DDL.
   if (stmt.kind == ast::StmtKind::ANALYZE) {
-    const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-    ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+    const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
+    if (analyze_stmt.table.has_value()) {
+      const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+      ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
 
-    std::vector<MdlLockTarget> locked_targets;
-    if (Status mdl_st = AcquireStatementMdl(owner_id, stmt,
-                                            /*force_share=*/false,
-                                            &locked_targets);
-        !mdl_st.ok()) {
-      return mdl_st;
+      std::vector<MdlLockTarget> locked_targets;
+      if (Status mdl_st = AcquireStatementMdl(owner_id, stmt,
+                                              /*force_share=*/false,
+                                              &locked_targets);
+          !mdl_st.ok()) {
+        return mdl_st;
+      }
+      return ExecuteAnalyze(stmt);
     }
-    return ExecuteAnalyze(stmt, &locked_targets);
+
+    if (activity_) {
+      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+    return ExecuteAnalyze(stmt);
   }
 
   // ---------------------------------------------------------------------------

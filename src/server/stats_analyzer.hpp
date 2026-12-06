@@ -5,41 +5,121 @@
 // =============================================================================
 //
 // Collects persistent optimizer statistics (`TableStats` / `ColumnStats`) for a
-// single relation under a pinned `READ_ONLY` `REPEATABLE_READ` MVCC snapshot.
+// single relation using a decoupled two-phase pipeline (Phase 6.4a H9-a):
+//
+//   - Phase 1 (`ScanAndSampleTable`): Scans live committed rows under a short
+//     pinned `READ_ONLY` `REPEATABLE_READ` MVCC snapshot, accumulating exact
+//     row counts, null fractions, exact/capped NDV sets, canonical min/max, and
+//     bounded deterministic Vitter Algorithm R reservoir samples into a
+//     self-contained `TableAnalyzeSample` that holds ZERO references to the
+//     `Transaction` or RocksDB iterators.
+//   - Phase 2 (`BuildTableStatsFromSample`): Runs pure-CPU MCV qualification,
+//     equi-depth histogram boundary construction, and multi-column extended
+//     statistics (`ndistinct`, `dependencies`, `mcv`) strictly AFTER the caller
+//     commits and destroys the MVCC snapshot — preventing `ANALYZE` and
+//     `AUTO-ANALYZE` from pinning `OldestActiveReadTs()` during CPU computation
+//     or synchronous `Catalog::UpdateTableStats()` WAL persistence.
 //
 // Shared by both:
 //   - Manual `ANALYZE [table]` (`Session::ExecuteAnalyze`), checking query
 //     cancellation/timeouts via `exec_ctx`.
 //   - Background `AUTO-ANALYZE` (`Database::RunAutoAnalyzeOnce`), checking
 //     cooperative shutdown via `stop_flag`.
-//
-// Collection Strategy (Single Sequential Snapshot Pass):
-//   1. Exact full-table counts: `row_count`, per-column `null_frac`, exact
-//      `min_val` / `max_val` (via canonical `KeyCodec::EncodeValueAsc` order),
-//      and exact-up-to-65,536 / linearly-extrapolated `ndv`.
-//   2. Bounded-memory Reservoir Sampling (deterministic Vitter Algorithm R,
-//      capped at `kAnalyzeSampleRows = 30,000` non-NULL values per column):
-//      builds Top-`kMaxMcvEntries` Most Common Values (`mcv`) and up to
-//      `kMaxHistogramBuckets` equi-depth quantile boundaries (`histogram_bounds`)
-//      over the remaining non-MCV sample values.
 // =============================================================================
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
+#include "common/value.hpp"
 #include "execution/exec_context.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
 
-// Scans live committed rows of `table` through the pinned MVCC snapshot `txn`
-// and computes `TableStats` (row count, null fractions, NDV, min/max, MCVs,
-// and equi-depth histogram bounds) across all user columns (excluding hidden
-// `_rowid`).
+// Per-column streaming accumulator populated during Phase 1
+// (`ScanAndSampleTable`) and consumed during Phase 2
+// (`BuildTableStatsFromSample`).
+struct ColumnStatsAccumulator {
+  uint64_t null_count = 0;
+  uint64_t non_null_count = 0;
+  uint64_t total_width_bytes = 0;
+
+  std::unordered_set<std::string> distinct_keys;
+  bool distinct_capped = false;
+  uint64_t non_null_at_cap = 0;
+
+  bool has_min_max = false;
+  std::string min_key;
+  std::string max_key;
+  std::optional<Value> min_val;
+  std::optional<Value> max_val;
+
+  // Deterministic Vitter Algorithm R reservoir sample over eligible non-NULL
+  // values (`<= kAnalyzeSampleRows`).
+  uint64_t summary_seen = 0;
+  std::vector<Value> sample;
+};
+
+// One row-aligned reservoir entry used for multi-column extended statistics
+// (`ndistinct`, `dependencies`, `mcv`) when the table defines at least one
+// `ExtendedStatDef`.
+struct RowReservoirEntry {
+  // Projected values aligned 1-to-1 with `TableAnalyzeSample::ext_col_indices`
+  // (NULLs preserved).
+  std::vector<Value> values;
+
+  // `1` if the value is NULL or satisfies `IsEligibleForValueSummary`; `0` for
+  // oversized varlens (> `kMaxStatStringBytes`) or composite/array values.
+  std::vector<uint8_t> eligible;
+};
+
+// Self-contained output of Phase 1 (`ScanAndSampleTable`). Holds zero
+// references to `Transaction` or RocksDB iterators so callers can immediately
+// commit and destroy the MVCC snapshot before invoking Phase 2.
+struct TableAnalyzeSample {
+  uint32_t table_id = 0;
+  size_t user_col_count = 0;
+  uint64_t row_count = 0;
+
+  std::vector<ColumnStatsAccumulator> accs;
+  std::vector<uint32_t> ext_col_indices;
+  std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
+  std::vector<RowReservoirEntry> row_sample;
+};
+
+// Phase 1: Scans live committed rows of `table` through the pinned MVCC
+// snapshot `txn` and builds a self-contained `TableAnalyzeSample`. Callers
+// should commit/destroy `txn` immediately upon return before invoking
+// `BuildTableStatsFromSample()`.
 //
 // Returns `Status::Error(SqlState::QUERY_CANCELED, ...)` promptly if
 // `exec_ctx->CheckCancelled()` trips or `*stop_flag` becomes `true`.
+[[nodiscard]] Result<TableAnalyzeSample> ScanAndSampleTable(
+    const Transaction& txn, const TableCatalogEntry& table,
+    const ExecContext* exec_ctx = nullptr,
+    const std::atomic<bool>* stop_flag = nullptr);
+
+// Phase 2: Pure-CPU MCV, equi-depth histogram, and multi-column extended
+// statistics construction from `sample` with zero `Transaction` or storage
+// access.
+//
+// Checks `exec_ctx->CheckCancelled()` and `*stop_flag` periodically so
+// long-running CPU builds abort promptly on timeout, cancel, or shutdown.
+[[nodiscard]] Result<TableStats> BuildTableStatsFromSample(
+    const TableCatalogEntry& table, TableAnalyzeSample sample,
+    const ExecContext* exec_ctx = nullptr,
+    const std::atomic<bool>* stop_flag = nullptr);
+
+// Convenience wrapper combining `ScanAndSampleTable` +
+// `BuildTableStatsFromSample` for unit tests and single-call callers.
 [[nodiscard]] Result<TableStats> AnalyzeSingleTable(
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,

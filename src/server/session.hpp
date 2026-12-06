@@ -672,9 +672,7 @@ class Session {
   [[nodiscard]] Result<QueryResult> ExecuteAlterTableTxn(
       const ast::AlterTableStmt& stmt, Transaction* txn,
       const ExecContext* exec_ctx);
-  [[nodiscard]] Result<QueryResult> ExecuteAnalyze(
-      const ast::Statement& stmt,
-      const std::vector<MdlLockTarget>* locked_targets = nullptr);
+  [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteExplain(
       const ast::Statement& stmt, Transaction* active_txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,

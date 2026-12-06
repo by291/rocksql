@@ -290,6 +290,7 @@ if(BUILD_TESTING)
     tests/unit/composite_type_codec_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
+    tests/unit/phase6_4a_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
@@ -371,6 +372,7 @@ if(BUILD_TESTING)
     tests/integration/phase6_1_integration_test.cpp
     tests/integration/phase6_2_integration_test.cpp
     tests/integration/phase6_3_integration_test.cpp
+    tests/integration/phase6_4a_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

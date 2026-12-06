@@ -239,7 +239,9 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     EXPECT_EQ(ExtractMdlTargets(*exp2), e2);
   }
 
-  // Named and bare ANALYZE (`SHARE_UPDATE_EXCLUSIVE`).
+  // Named `ANALYZE` emits upfront `SHARE_UPDATE_EXCLUSIVE`; bare `ANALYZE;`
+  // emits empty upfront targets because `Session::ExecuteAnalyze` acquires
+  // per-table dynamic MDL one table at a time (Phase 6.4a H9-a).
   {
     auto named = ParseOne("ANALYZE s1.c_tbl");
     std::vector<MdlLockTarget> exp_named = {
@@ -250,16 +252,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
 
     auto bare = ParseOne("ANALYZE");
     EXPECT_TRUE(ExtractMdlTargets(*bare, nullptr).empty());
-
-    std::vector<MdlLockTarget> exp_bare = {
-        {LockResourceKind::RELATION, "public", "a_tbl",
-         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "b_tbl",
-         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
-        {LockResourceKind::RELATION, "s1", "c_tbl",
-         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
-    };
-    EXPECT_EQ(ExtractMdlTargets(*bare, cat.get()), exp_bare);
+    EXPECT_TRUE(ExtractMdlTargets(*bare, cat.get()).empty());
   }
 
   // CREATE/DROP TABLE|INDEX.

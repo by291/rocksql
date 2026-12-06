@@ -43,8 +43,25 @@ namespace {
 // exact up to 65,536 distinct values and extrapolating linearly above that.
 constexpr uint64_t kMaxExactNdvSamples = 65536;
 
-// Periodic cancellation & shutdown poll interval during the MVCC table scan.
+// Periodic cancellation & shutdown poll interval during the MVCC table scan
+// and Phase 2 row-sample encoding.
 constexpr uint64_t kAnalyzeCancelCheckStride = 1024;
+
+// Shared cooperative cancellation / shutdown check used across both Phase 1
+// (`ScanAndSampleTable`) and Phase 2 (`BuildTableStatsFromSample`).
+Status CheckAnalyzeCancelled(const ExecContext* exec_ctx,
+                             const std::atomic<bool>* stop_flag) {
+  if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "auto-analyze canceled during shutdown");
+  }
+  if (exec_ctx != nullptr) {
+    if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
 
 // PostgreSQL-style skew multiplier: in general high-cardinality columns, a
 // value qualifies as an MCV only when it appears at least twice AND more than
@@ -131,27 +148,6 @@ uint64_t EstimateValueByteWidth(const Value& val, int depth = 0) noexcept {
   }
   return 8;
 }
-
-struct ColumnStatsAccumulator {
-  uint64_t null_count = 0;
-  uint64_t non_null_count = 0;
-  uint64_t total_width_bytes = 0;
-
-  std::unordered_set<std::string> distinct_keys;
-  bool distinct_capped = false;
-  uint64_t non_null_at_cap = 0;
-
-  bool has_min_max = false;
-  std::string min_key;
-  std::string max_key;
-  std::optional<Value> min_val;
-  std::optional<Value> max_val;
-
-  // Deterministic Vitter Algorithm R reservoir sample over eligible non-NULL
-  // values (`<= kAnalyzeSampleRows`).
-  uint64_t summary_seen = 0;
-  std::vector<Value> sample;
-};
 
 struct GroupedSampleEntry {
   std::string enc_key;
@@ -336,14 +332,6 @@ void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac
 // =============================================================================
 // Extended Multi-Column Statistics Builders (`ndistinct`, `dependencies`, `mcv`)
 // =============================================================================
-
-struct RowReservoirEntry {
-  // Projected values aligned 1-to-1 with `ext_col_indices` (NULLs preserved).
-  std::vector<Value> values;
-  // `1` if the value is NULL or satisfies `IsEligibleForValueSummary`; `0` for
-  // oversized varlens (> `kMaxStatStringBytes`) or composite/array values.
-  std::vector<uint8_t> eligible;
-};
 
 // Computes single-column marginal frequency for one element of an MCV tuple so
 // `MultiColMcvEntry::base_freq` matches the independent-column baseline.
@@ -739,10 +727,9 @@ void BuildMultiColMcv(
 
 }  // namespace
 
-Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
-                                      const TableCatalogEntry& table,
-                                      const ExecContext* exec_ctx,
-                                      const std::atomic<bool>* stop_flag) {
+Result<TableAnalyzeSample> ScanAndSampleTable(
+    const Transaction& txn, const TableCatalogEntry& table,
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
   if (Status st = Catalog::CheckTableSnapshotCompatible(table, txn); !st.ok()) {
     return st;
   }
@@ -770,11 +757,14 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "AnalyzeSingleTable failed to open MVCC prefix iterator");
+        "ScanAndSampleTable failed to open MVCC prefix iterator");
   }
 
-  std::vector<ColumnStatsAccumulator> accs(user_col_count);
-  uint64_t row_count = 0;
+  TableAnalyzeSample out;
+  out.table_id = table.table_id;
+  out.user_col_count = user_col_count;
+  out.accs.resize(user_col_count);
+
   std::string encoded_key;
 
   // Deterministic PRNG seeded by `table_id` so repeated `ANALYZE` runs over
@@ -784,8 +774,6 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 
   // Optional row-level Vitter Algorithm R reservoir populated ONLY when the
   // table defines at least one `ExtendedStatDef` (zero overhead otherwise).
-  std::vector<uint32_t> ext_col_indices;
-  std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
   if (!table.extended_stats.empty()) {
     std::unordered_set<uint32_t> ext_idx_set;
     for (const ExtendedStatDef& def : table.extended_stats) {
@@ -796,30 +784,23 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
         }
       }
     }
-    ext_col_indices.assign(ext_idx_set.begin(), ext_idx_set.end());
-    std::sort(ext_col_indices.begin(), ext_col_indices.end());
-    for (size_t i = 0; i < ext_col_indices.size(); ++i) {
-      col_idx_to_ext_slot.emplace(ext_col_indices[i], i);
+    out.ext_col_indices.assign(ext_idx_set.begin(), ext_idx_set.end());
+    std::sort(out.ext_col_indices.begin(), out.ext_col_indices.end());
+    for (size_t i = 0; i < out.ext_col_indices.size(); ++i) {
+      out.col_idx_to_ext_slot.emplace(out.ext_col_indices[i], i);
     }
   }
 
-  std::vector<RowReservoirEntry> row_sample;
   std::mt19937_64 ext_rng(0x4558545354415453ULL ^
                           static_cast<uint64_t>(table.table_id));
-  if (!ext_col_indices.empty()) {
-    row_sample.reserve(1024);
+  if (!out.ext_col_indices.empty()) {
+    out.row_sample.reserve(1024);
   }
 
   for (; iter->Valid(); iter->Next()) {
-    if ((row_count % kAnalyzeCancelCheckStride) == 0) {
-      if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
-        return Status::Error(SqlState::QUERY_CANCELED,
-                             "auto-analyze canceled during shutdown");
-      }
-      if (exec_ctx != nullptr) {
-        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-          return st;
-        }
+    if ((out.row_count % kAnalyzeCancelCheckStride) == 0) {
+      if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+        return st;
       }
     }
 
@@ -829,12 +810,12 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
       return decoded.status();
     }
 
-    ++row_count;
+    ++out.row_count;
     const std::vector<Value>& row_vals = decoded.value();
 
     for (size_t c = 0; c < user_col_count; ++c) {
       const Value& val = row_vals[c];
-      ColumnStatsAccumulator& acc = accs[c];
+      ColumnStatsAccumulator& acc = out.accs[c];
       if (val.IsNull()) {
         ++acc.null_count;
         continue;
@@ -887,12 +868,12 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 
     // Feed aligned row projection into the row-level reservoir when extended
     // statistics are defined on `table`.
-    if (!ext_col_indices.empty()) {
+    if (!out.ext_col_indices.empty()) {
       auto make_row_entry = [&]() {
         RowReservoirEntry entry;
-        entry.values.reserve(ext_col_indices.size());
-        entry.eligible.reserve(ext_col_indices.size());
-        for (uint32_t cidx : ext_col_indices) {
+        entry.values.reserve(out.ext_col_indices.size());
+        entry.eligible.reserve(out.ext_col_indices.size());
+        for (uint32_t cidx : out.ext_col_indices) {
           const Value& v = row_vals[cidx];
           if (v.IsNull()) {
             entry.values.push_back(v);
@@ -908,20 +889,41 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
         return entry;
       };
 
-      if (row_sample.size() < kAnalyzeSampleRows) {
-        row_sample.push_back(make_row_entry());
+      if (out.row_sample.size() < kAnalyzeSampleRows) {
+        out.row_sample.push_back(make_row_entry());
       } else {
-        std::uniform_int_distribution<uint64_t> dist(0, row_count - 1);
+        std::uniform_int_distribution<uint64_t> dist(0, out.row_count - 1);
         const uint64_t slot = dist(ext_rng);
         if (slot < kAnalyzeSampleRows) {
-          row_sample[static_cast<size_t>(slot)] = make_row_entry();
+          out.row_sample[static_cast<size_t>(slot)] = make_row_entry();
         }
       }
     }
   }
+
   if (!iter->status().ok()) {
     return iter->status();
   }
+
+  return out;
+}
+
+Result<TableStats> BuildTableStatsFromSample(
+    const TableCatalogEntry& table, TableAnalyzeSample sample,
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
+  if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+    return st;
+  }
+
+  if (sample.accs.size() != sample.user_col_count ||
+      sample.user_col_count > table.columns.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "BuildTableStatsFromSample received mismatched sample column count");
+  }
+
+  const size_t user_col_count = sample.user_col_count;
+  const uint64_t row_count = sample.row_count;
 
   TableStats stats;
   stats.table_id = table.table_id;
@@ -929,7 +931,11 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   stats.column_stats.reserve(user_col_count);
 
   for (size_t c = 0; c < user_col_count; ++c) {
-    ColumnStatsAccumulator& acc = accs[c];
+    if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+      return st;
+    }
+
+    ColumnStatsAccumulator& acc = sample.accs[c];
     ColumnStats cs;
     cs.col_id = table.columns[c].col_id;
     cs.null_frac = (row_count == 0)
@@ -974,14 +980,21 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   // Compute multi-column extended statistics (`ndistinct`, `dependencies`,
   // `mcv`) over the row-level reservoir sample, pre-encoding each sampled
   // `(row, ext_slot)` once via canonical `KeyCodec::EncodeValueAsc`.
-  if (!table.extended_stats.empty() && !row_sample.empty() &&
-      !ext_col_indices.empty()) {
+  if (!table.extended_stats.empty() && !sample.row_sample.empty() &&
+      !sample.ext_col_indices.empty()) {
     std::vector<std::vector<std::string>> encoded_sample(
-        row_sample.size(), std::vector<std::string>(ext_col_indices.size()));
-    for (size_t r = 0; r < row_sample.size(); ++r) {
-      for (size_t s = 0; s < ext_col_indices.size(); ++s) {
-        if (row_sample[r].eligible[s] != 0) {
-          KeyCodec::EncodeValueAsc(row_sample[r].values[s],
+        sample.row_sample.size(),
+        std::vector<std::string>(sample.ext_col_indices.size()));
+
+    for (size_t r = 0; r < sample.row_sample.size(); ++r) {
+      if ((r % kAnalyzeCancelCheckStride) == 0) {
+        if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+          return st;
+        }
+      }
+      for (size_t s = 0; s < sample.ext_col_indices.size(); ++s) {
+        if (sample.row_sample[r].eligible[s] != 0) {
+          KeyCodec::EncodeValueAsc(sample.row_sample[r].values[s],
                                    &encoded_sample[r][s]);
         }
       }
@@ -995,6 +1008,10 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
 
     stats.extended_stats.reserve(table.extended_stats.size());
     for (const ExtendedStatDef& def : table.extended_stats) {
+      if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+        return st;
+      }
+
       std::vector<size_t> stat_slots;
       std::vector<const ColumnStats*> stat_cs;
       stat_slots.reserve(def.col_ids.size());
@@ -1007,8 +1024,8 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
           all_mapped = false;
           break;
         }
-        auto slot_it = col_idx_to_ext_slot.find(*cidx);
-        if (slot_it == col_idx_to_ext_slot.end()) {
+        auto slot_it = sample.col_idx_to_ext_slot.find(*cidx);
+        if (slot_it == sample.col_idx_to_ext_slot.end()) {
           all_mapped = false;
           break;
         }
@@ -1026,15 +1043,15 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
       ext_data.col_ids = def.col_ids;
 
       if ((def.kinds & kExtStatNdistinct) != 0) {
-        BuildMultiColNdistinct(def.col_ids, stat_slots, row_sample,
+        BuildMultiColNdistinct(def.col_ids, stat_slots, sample.row_sample,
                                encoded_sample, row_count, &ext_data.ndistinct);
       }
       if ((def.kinds & kExtStatDependencies) != 0) {
-        BuildMultiColDependencies(def.col_ids, stat_slots, row_sample,
+        BuildMultiColDependencies(def.col_ids, stat_slots, sample.row_sample,
                                   encoded_sample, &ext_data.dependencies);
       }
       if ((def.kinds & kExtStatMcv) != 0) {
-        BuildMultiColMcv(stat_slots, stat_cs, row_sample, encoded_sample,
+        BuildMultiColMcv(stat_slots, stat_cs, sample.row_sample, encoded_sample,
                          &ext_data.mcv);
       }
 
@@ -1043,6 +1060,18 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   }
 
   return stats;
+}
+
+Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
+                                      const TableCatalogEntry& table,
+                                      const ExecContext* exec_ctx,
+                                      const std::atomic<bool>* stop_flag) {
+  auto sample_res = ScanAndSampleTable(txn, table, exec_ctx, stop_flag);
+  if (!sample_res.ok()) {
+    return sample_res.status();
+  }
+  return BuildTableStatsFromSample(table, std::move(sample_res.value()),
+                                   exec_ctx, stop_flag);
 }
 
 }  // namespace rocksql

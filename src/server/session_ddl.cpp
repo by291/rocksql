@@ -1384,75 +1384,17 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
   }
 }
 
-Result<QueryResult> Session::ExecuteAnalyze(
-    const ast::Statement& stmt,
-    const std::vector<MdlLockTarget>* locked_targets) {
+Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
   const auto t0 = std::chrono::steady_clock::now();
 
-  auto bound_res = Binder::Bind(stmt, *catalog);
-  if (!bound_res.ok()) {
-    return bound_res.status();
-  }
-  if (bound_res.value()->kind != BoundStmtKind::ANALYZE) {
+  if (stmt.kind != ast::StmtKind::ANALYZE) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteAnalyze expected BoundAnalyze");
+                         "Session::ExecuteAnalyze expected AnalyzeStmt");
   }
 
-  const auto& bound = static_cast<const BoundAnalyze&>(*bound_res.value());
-  std::vector<std::shared_ptr<const TableCatalogEntry>> targets;
-  if (bound.table.has_value()) {
-    targets.push_back(*bound.table);
-  } else {
-    targets = catalog->ListTables();
-    if (locked_targets != nullptr) {
-      // Bare `ANALYZE;` only inspects tables whose `SHARE` MDL was acquired
-      // before execution so concurrently created tables without MDL are skipped
-      // safely rather than racing with concurrent `DROP TABLE`.
-      std::erase_if(targets, [&](const std::shared_ptr<const TableCatalogEntry>&
-                                     tbl) {
-        if (!tbl) {
-          return true;
-        }
-        return std::none_of(
-            locked_targets->begin(), locked_targets->end(),
-            [&](const MdlLockTarget& mdl) {
-              return mdl.kind == LockResourceKind::RELATION &&
-                     mdl.schema == tbl->schema_name &&
-                     mdl.name == tbl->table_name;
-            });
-      });
-    }
-  }
-
-  // Snapshot committed mutation counts for every target table STRICTLY BEFORE
-  // `txn_mgr->Begin()` so concurrent DML commits that land after our snapshot
-  // `read_ts` are never masked out when `UpdateTableStats` advances the
-  // baseline counter.
-  std::vector<uint64_t> observed_mods_per_target;
-  observed_mods_per_target.reserve(targets.size());
-  for (const auto& table : targets) {
-    observed_mods_per_target.push_back(
-        table ? catalog->SnapshotTableModificationCount(table->table_id) : 0u);
-  }
-
-  // Pin a read-only REPEATABLE_READ snapshot in `TxnManager::ActiveTxnRegistry`
-  // so `OldestActiveReadTs()` stays `<= txn->read_ts()` throughout the scan
-  // across one or all tables, preventing concurrent `MvccGc` / `VACUUM` from
-  // reclaiming versions visible to `ANALYZE`. Read-only `Commit()` fast-paths
-  // without entering the commit pipeline or touching WAL.
-  std::unique_ptr<Transaction> txn =
-      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
-                     /*deferrable=*/false, conn_id_);
-  if (!txn) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteAnalyze failed to begin transaction");
-  }
-  last_txn_id_ = txn->txn_id();
-
-  uint64_t total_rows = 0;
-  size_t analyzed_tables = 0;
+  const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
   const ExecContext analyze_ctx = session_detail::BuildEffectiveExecContext(
       /*exec_ctx=*/nullptr, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
@@ -1470,34 +1412,186 @@ Result<QueryResult> Session::ExecuteAnalyze(
       gucs_.effective.enable_spill_compression,
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
-  for (size_t i = 0; i < targets.size(); ++i) {
-    const auto& table = targets[i];
+  uint64_t total_rows = 0;
+  size_t analyzed_tables = 0;
+
+  // Executes the H9-a two-phase short-snapshot statistics refresh for one
+  // table while the caller holds `SHARE_UPDATE_EXCLUSIVE` MDL:
+  //   1. Snapshot `observed_mods` STRICTLY BEFORE `Begin()`.
+  //   2. Phase 1 (`ScanAndSampleTable`) under a short `READ_ONLY`
+  //      `REPEATABLE_READ` snapshot (WITHOUT adopting the caller's MDL
+  //      `owner_id`), then IMMEDIATELY `Commit()` + `txn.reset()` so
+  //      `OldestActiveReadTs()` advances before CPU work or WAL persistence.
+  //   3. Phase 2 (`BuildTableStatsFromSample`) + `Catalog::UpdateTableStats`
+  //      with zero active MVCC snapshot.
+  auto analyze_one_table =
+      [&](const std::shared_ptr<const TableCatalogEntry>& table) -> Status {
     if (!table) {
-      continue;
+      return Status::Ok();
     }
 
-    const uint64_t observed_mods = observed_mods_per_target[i];
+    const uint64_t observed_mods =
+        catalog->SnapshotTableModificationCount(table->table_id);
 
-    auto stats_res = AnalyzeSingleTable(*txn, *table, &analyze_ctx);
-    if (!stats_res.ok()) {
+    std::unique_ptr<Transaction> txn =
+        txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+                       /*deferrable=*/false, conn_id_);
+    if (!txn) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Session::ExecuteAnalyze failed to begin transaction");
+    }
+    last_txn_id_ = txn->txn_id();
+
+    auto sample_res = ScanAndSampleTable(*txn, *table, &analyze_ctx);
+    if (!sample_res.ok()) {
       txn_mgr->Abort(txn.get());
+      txn.reset();
+      return sample_res.status();
+    }
+
+    // Immediately unpin our MVCC snapshot in `ActiveTxnRegistry` before
+    // CPU-bound MCV/histogram construction and synchronous `cf_meta` WAL
+    // persistence so concurrent OLTP MVCC GC / `VACUUM` is never stalled.
+    if (Status commit_st = txn_mgr->Commit(txn.get()); !commit_st.ok()) {
+      txn_mgr->Abort(txn.get());
+      txn.reset();
+      return commit_st;
+    }
+    txn.reset();
+
+    auto stats_res = BuildTableStatsFromSample(
+        *table, std::move(sample_res.value()), &analyze_ctx);
+    if (!stats_res.ok()) {
       return stats_res.status();
+    }
+
+    if (Status st = catalog->UpdateTableStats(stats_res.value(), observed_mods);
+        !st.ok()) {
+      return st;
     }
 
     total_rows += stats_res.value().row_count;
     ++analyzed_tables;
+    return Status::Ok();
+  };
 
-    if (Status st =
-            catalog->UpdateTableStats(stats_res.value(), observed_mods);
-        !st.ok()) {
-      txn_mgr->Abort(txn.get());
-      return st;
+  if (analyze_stmt.table.has_value()) {
+    // Named `ANALYZE [schema.]tbl`: caller (`ExecuteInIdleState`) already
+    // holds `SCHEMA(ACCESS_SHARE)` + `TABLE(SHARE_UPDATE_EXCLUSIVE)`.
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
     }
-  }
+    if (bound_res.value()->kind != BoundStmtKind::ANALYZE) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Session::ExecuteAnalyze expected BoundAnalyze");
+    }
+    const auto& bound = static_cast<const BoundAnalyze&>(*bound_res.value());
+    if (bound.table.has_value()) {
+      if (Status st = analyze_one_table(*bound.table); !st.ok()) {
+        return st;
+      }
+    }
+  } else {
+    // Bare `ANALYZE;`: snapshot persistent user tables and process ONE table
+    // at a time with per-table dynamic `SCHEMA(ACCESS_SHARE)` +
+    // `TABLE(SHARE_UPDATE_EXCLUSIVE)` MDL and per-table short MVCC snapshots.
+    std::vector<std::shared_ptr<const TableCatalogEntry>> candidates =
+        catalog->ListTables();
+    std::sort(candidates.begin(), candidates.end(),
+              [](const std::shared_ptr<const TableCatalogEntry>& a,
+                 const std::shared_ptr<const TableCatalogEntry>& b) {
+                if (!a || !b) {
+                  return static_cast<bool>(b);
+                }
+                if (a->schema_name != b->schema_name) {
+                  return a->schema_name < b->schema_name;
+                }
+                if (a->table_name != b->table_name) {
+                  return a->table_name < b->table_name;
+                }
+                return a->table_id < b->table_id;
+              });
 
-  if (Status commit_st = txn_mgr->Commit(txn.get()); !commit_st.ok()) {
-    txn_mgr->Abort(txn.get());
-    return commit_st;
+    if (candidates.empty()) {
+      if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    for (const auto& candidate : candidates) {
+      if (!candidate || candidate->schema_name == Catalog::kPgCatalogSchema) {
+        continue;
+      }
+
+      const uint32_t tid = candidate->table_id;
+
+      // Retry once if a concurrent `ALTER TABLE RENAME` or `SET SCHEMA`
+      // shifted `(schema_name, table_name)` between the lock-free peek and
+      // MDL acquisition so we always analyze under the live identity lock.
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
+          return st;
+        }
+
+        auto peek_res = catalog->GetTableById(tid);
+        if (!peek_res.ok() || !peek_res.value()) {
+          // Table was concurrently dropped before we started analyzing it.
+          break;
+        }
+
+        const std::string peek_schema = peek_res.value()->schema_name;
+        const std::string peek_name = peek_res.value()->table_name;
+        if (peek_schema == Catalog::kPgCatalogSchema) {
+          break;
+        }
+
+        const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
+        ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
+
+        std::vector<MdlLockTarget> per_table_targets;
+        per_table_targets.push_back(MdlLockTarget{
+            LockResourceKind::OBJECT,
+            peek_schema,
+            "",
+            RowLockMode::ACCESS_SHARE,
+            MdlObjectDomain::SCHEMA,
+        });
+        per_table_targets.push_back(MdlLockTarget{
+            LockResourceKind::RELATION,
+            peek_schema,
+            peek_name,
+            RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+            MdlObjectDomain::TABLE,
+        });
+        CanonicalizeMdlTargets(&per_table_targets);
+
+        if (Status mdl_st = AcquireMdlTargets(owner_id, per_table_targets);
+            !mdl_st.ok()) {
+          return mdl_st;
+        }
+
+        // Re-verify live table existence and `(schema_name, table_name)` AFTER
+        // acquiring MDL to defend against concurrent `DROP TABLE` / `RENAME` /
+        // `SET SCHEMA`.
+        auto verified_res = catalog->GetTableById(tid);
+        if (!verified_res.ok() || !verified_res.value()) {
+          break;
+        }
+        const std::shared_ptr<const TableCatalogEntry>& verified_table =
+            verified_res.value();
+        if (verified_table->schema_name != peek_schema ||
+            verified_table->table_name != peek_name) {
+          continue;
+        }
+
+        if (Status st = analyze_one_table(verified_table); !st.ok()) {
+          return st;
+        }
+        break;
+      }
+    }
   }
 
   const double elapsed_ms =

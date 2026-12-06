@@ -760,20 +760,13 @@ class MdlCollector {
           AddTarget(LockResourceKind::RELATION, s.table->schema_name,
                     s.table->table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                     /*check_virtual_unqualified=*/true);
-          return;
         }
 
-        // Bare `ANALYZE;` acquires `ShareUpdateExclusiveLock` on persistent
-        // tables (refactored to per-table dynamic MDL in H9-a).
-        if (catalog_ != nullptr) {
-          for (const auto& tbl : catalog_->ListTables()) {
-            if (tbl != nullptr) {
-              AddTarget(LockResourceKind::RELATION, tbl->schema_name,
-                        tbl->table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                        /*check_virtual_unqualified=*/false);
-            }
-          }
-        }
+        // Bare `ANALYZE;` intentionally emits zero upfront MDL targets
+        // (Phase 6.4a H9-a): `Session::ExecuteAnalyze` acquires
+        // `SCHEMA(ACCESS_SHARE)` + `TABLE(SHARE_UPDATE_EXCLUSIVE)` dynamically
+        // one table at a time and releases each table's MDL and MVCC snapshot
+        // before advancing, preventing whole-database lock holds.
         return;
       }
 

@@ -604,11 +604,20 @@ TEST(StatsAnalyzeTest,
           stop.store(true);
           break;
         }
-        if (iter % 2 == 0 &&
-            (sta->column_stats[1].min_val->GetInt4() !=
-                 stb->column_stats[1].min_val->GetInt4() ||
-             sta->column_stats[1].max_val->GetInt4() !=
-                 stb->column_stats[1].max_val->GetInt4())) {
+        // Phase 6.4a H9-a: bare `ANALYZE;` intentionally uses a separate
+        // short-lived MVCC snapshot per table (unpinning `snap_a` before
+        // scanning `snap_b` so GC is never pinned across the whole database).
+        // Therefore each individual table's snapshot MUST be internally
+        // consistent (`max - min == kRows - 1`, zero torn rows or reclaimed
+        // versions), and since `snap_b` is scanned after `snap_a` in
+        // canonical alphabetical order, `stb` observes a snapshot >= `sta`.
+        const int32_t a_min = sta->column_stats[1].min_val->GetInt4();
+        const int32_t a_max = sta->column_stats[1].max_val->GetInt4();
+        const int32_t b_min = stb->column_stats[1].min_val->GetInt4();
+        const int32_t b_max = stb->column_stats[1].max_val->GetInt4();
+        if ((a_max - a_min) != (kRows - 1) ||
+            (b_max - b_min) != (kRows - 1) ||
+            (iter % 2 == 0 && b_min < a_min)) {
           failures.fetch_add(1);
           stop.store(true);
           break;

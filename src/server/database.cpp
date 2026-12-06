@@ -637,22 +637,54 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
     const uint64_t observed_mods =
         catalog_->SnapshotTableModificationCount(tid);
 
-    // Open a pinned `READ_ONLY` `REPEATABLE_READ` snapshot adopting `owner_id`.
+    // Open a short-lived `READ_ONLY` `REPEATABLE_READ` snapshot strictly for
+    // Phase 1 (MVCC scan + reservoir sampling). CRITICAL (Phase 6.4a H9-a):
+    // do NOT pass `owner_id` to `Begin()`! Keeping MDL owned exclusively by
+    // `owner_guard` (`ScopedOwnerRelease`) lets us commit and destroy `txn`
+    // immediately after `ScanAndSampleTable()` — unpinning MVCC GC before
+    // CPU-bound histogram/MCV construction and synchronous WAL stats fsync —
+    // while `SHARE_UPDATE_EXCLUSIVE` MDL remains held through
+    // `UpdateTableStats()`.
     std::unique_ptr<Transaction> txn = txn_manager_->Begin(
         IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
-        /*deferrable=*/false, /*session_pid=*/0, owner_id);
+        /*deferrable=*/false, /*session_pid=*/0);
     if (!txn) {
       continue;
     }
 
-    auto stats_res = AnalyzeSingleTable(*txn, *table, /*exec_ctx=*/nullptr,
-                                        &auto_analyze_stop_);
-    if (!stats_res.ok()) {
+    auto sample_res = ScanAndSampleTable(*txn, *table, /*exec_ctx=*/nullptr,
+                                         &auto_analyze_stop_);
+    if (!sample_res.ok()) {
       txn_manager_->Abort(txn.get());
-      if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
+      txn.reset();
+      if (sample_res.status().sql_state() == SqlState::QUERY_CANCELED) {
         break;
       }
       spdlog::warn("auto_analyze_table_failed table_id={} table={} reason=\"{}\"",
+                   tid, table->table_name, sample_res.status().message());
+      continue;
+    }
+
+    // Immediately unpin our MVCC snapshot in `ActiveTxnRegistry` before
+    // CPU-bound MCV/histogram building and synchronous WAL persistence.
+    if (Status commit_st = txn_manager_->Commit(txn.get()); !commit_st.ok()) {
+      txn_manager_->Abort(txn.get());
+      txn.reset();
+      spdlog::warn(
+          "auto_analyze_commit_failed table_id={} table={} reason=\"{}\"", tid,
+          table->table_name, commit_st.message());
+      continue;
+    }
+    txn.reset();
+
+    auto stats_res = BuildTableStatsFromSample(
+        *table, std::move(sample_res.value()), /*exec_ctx=*/nullptr,
+        &auto_analyze_stop_);
+    if (!stats_res.ok()) {
+      if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
+        break;
+      }
+      spdlog::warn("auto_analyze_build_failed table_id={} table={} reason=\"{}\"",
                    tid, table->table_name, stats_res.status().message());
       continue;
     }
@@ -664,15 +696,12 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
     if (Status upd_st = catalog_->UpdateTableStats(
             stats_res.value(), observed_mods, /*force_bump_version=*/false);
         !upd_st.ok()) {
-      txn_manager_->Abort(txn.get());
-      spdlog::warn("auto_analyze_persist_failed table_id={} table={} reason=\"{}\"",
-                   tid, table->table_name, upd_st.message());
+      spdlog::warn(
+          "auto_analyze_persist_failed table_id={} table={} reason=\"{}\"", tid,
+          table->table_name, upd_st.message());
       continue;
     }
 
-    if (Status commit_st = txn_manager_->Commit(txn.get()); !commit_st.ok()) {
-      txn_manager_->Abort(txn.get());
-    }
     ++summary.tables_analyzed;
   }
 
