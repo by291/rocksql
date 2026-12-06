@@ -4,9 +4,6 @@
 
 #include "server/database.hpp"
 
-#include <rocksdb/advanced_cache.h>
-#include <rocksdb/write_buffer_manager.h>
-
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -349,14 +346,11 @@ DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
   }
 
   if (engine_ != nullptr) {
-    if (const auto& bc = engine_->block_cache(); bc != nullptr) {
-      snap.block_cache_capacity_bytes = bc->GetCapacity();
-      snap.block_cache_usage_bytes = bc->GetUsage();
-    }
-    if (const auto& wbm = engine_->write_buffer_manager(); wbm != nullptr) {
-      snap.rocksdb_write_buffer_capacity_bytes = wbm->buffer_size();
-      snap.rocksdb_write_buffer_usage_bytes = wbm->memory_usage();
-    }
+    snap.block_cache_capacity_bytes = engine_->BlockCacheCapacityBytes();
+    snap.block_cache_usage_bytes = engine_->BlockCacheUsageBytes();
+    snap.rocksdb_write_buffer_capacity_bytes =
+        engine_->WriteBufferCapacityBytes();
+    snap.rocksdb_write_buffer_usage_bytes = engine_->WriteBufferUsageBytes();
   }
 
   return snap;

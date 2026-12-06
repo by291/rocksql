@@ -329,25 +329,18 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     int64_t t2_rid1 = cat->AllocateRowId(t2_id).value();
 
     // Populate cf_data rows for both tables using UDT timestamps.
-    rocksdb::WriteBatch batch;
+    StorageWriteBatch batch = eng->NewWriteBatch();
     const std::string row_val =
         RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(42)});
-    std::string ts1_buf, ts2_buf, ts3_buf;
-    rocksdb::EncodeU64Ts(1, &ts1_buf);
-    rocksdb::EncodeU64Ts(2, &ts2_buf);
-    rocksdb::EncodeU64Ts(3, &ts3_buf);
-    batch.Put(eng->cf_data(),
-              KeyCodec::EncodeTableLogicalKey(
-                  t1_id, std::vector<Value>{Value::MakeInt8(t1_rid1)}),
-              rocksdb::Slice(ts1_buf), row_val);
-    batch.Put(eng->cf_data(),
-              KeyCodec::EncodeTableLogicalKey(
-                  t1_id, std::vector<Value>{Value::MakeInt8(t1_rid2)}),
-              rocksdb::Slice(ts2_buf), row_val);
-    batch.Put(eng->cf_data(),
-              KeyCodec::EncodeTableLogicalKey(
-                  t2_id, std::vector<Value>{Value::MakeInt8(t2_rid1)}),
-              rocksdb::Slice(ts3_buf), row_val);
+    batch.PutUdt(KeyCodec::EncodeTableLogicalKey(
+                     t1_id, std::vector<Value>{Value::MakeInt8(t1_rid1)}),
+                 /*ts=*/1, row_val);
+    batch.PutUdt(KeyCodec::EncodeTableLogicalKey(
+                     t1_id, std::vector<Value>{Value::MakeInt8(t1_rid2)}),
+                 /*ts=*/2, row_val);
+    batch.PutUdt(KeyCodec::EncodeTableLogicalKey(
+                     t2_id, std::vector<Value>{Value::MakeInt8(t2_rid1)}),
+                 /*ts=*/3, row_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     ASSERT_TRUE(cat->DropTable("public", "t1", false).ok());
@@ -476,8 +469,8 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
 
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:1", "{not valid json!!!");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("table:1", "{not valid json!!!");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
@@ -488,9 +481,8 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
   // Valid JSON syntax but wrong schema/field types must also return INTERNAL_ERROR.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:1",
-              R"({"table_id":"bad_type","schema_name":123})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("table:1", R"({"table_id":"bad_type","schema_name":123})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

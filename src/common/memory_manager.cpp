@@ -1,5 +1,5 @@
 // =============================================================================
-// execution/memory_manager.cpp — Unified Query Memory Manager & Operator Tracker
+// common/memory_manager.cpp — Unified Query Memory Manager & Operator Tracker
 // =============================================================================
 //
 // Implements lock-free instance-wide query memory accounting with:
@@ -18,7 +18,7 @@
 //     without altering `CurrentBytes()` query-leak semantics.
 // =============================================================================
 
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 
 #include <algorithm>
 #include <limits>

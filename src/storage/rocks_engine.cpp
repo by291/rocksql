@@ -1,6 +1,11 @@
 // =============================================================================
 // storage/rocks_engine.cpp — 4-CF RocksDB User-Defined Timestamp Storage Engine
 // =============================================================================
+//
+// Owns all direct `<rocksdb/...>` calls behind `RocksEngine::Impl` and
+// `StorageWriteBatch::Impl` so `RocksDB::rocksdb` stays strictly `PRIVATE`
+// inside `rocksql_storage`.
+// =============================================================================
 
 #include "storage/rocks_engine.hpp"
 
@@ -12,20 +17,219 @@
 #include <utility>
 #include <vector>
 
+#include <rocksdb/advanced_cache.h>
 #include <rocksdb/cache.h>
 #include <rocksdb/comparator.h>
 #include <rocksdb/convenience.h>
+#include <rocksdb/db.h>
 #include <rocksdb/filter_policy.h>
 #include <rocksdb/iterator.h>
 #include <rocksdb/metadata.h>
+#include <rocksdb/options.h>
 #include <rocksdb/slice.h>
 #include <rocksdb/table.h>
+#include <rocksdb/write_batch.h>
 #include <rocksdb/write_buffer_manager.h>
 
 #include "common/config.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 
 namespace rocksql {
+
+// =============================================================================
+// RocksEngine::Impl — Owned RocksDB Instance & Column Family Handles
+// =============================================================================
+
+struct RocksEngine::Impl {
+  // Declared BEFORE `db` so C++ reverse member destruction destroys `db`
+  // before `block_cache` and `write_buffer_manager`.
+  std::shared_ptr<rocksdb::Cache> block_cache;
+  std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager;
+
+  std::unique_ptr<rocksdb::DB> db;
+  rocksdb::ColumnFamilyHandle* cf_default = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_meta = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_data = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_index = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_sys = nullptr;
+
+  ~Impl() {
+    if (!db) {
+      return;
+    }
+
+    // RocksDB mandates destroying every ColumnFamilyHandle opened via DB::Open
+    // BEFORE closing or deleting the DB object; otherwise RocksDB leaks handles
+    // and trips internal debug assertions on teardown.
+    if (cf_sys != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_sys);
+      cf_sys = nullptr;
+    }
+    if (cf_index != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_index);
+      cf_index = nullptr;
+    }
+    if (cf_data != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_data);
+      cf_data = nullptr;
+    }
+    if (cf_meta != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_meta);
+      cf_meta = nullptr;
+    }
+    if (cf_default != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_default);
+      cf_default = nullptr;
+    }
+
+    (void)db->Close();
+    db.reset();
+  }
+
+  // Routes a logical key (or keyspace prefix) to its owning UDT Column Family:
+  // `cf_index` iff `key[0] == KeyCodec::kIndexPrefix (0x02)`, else `cf_data`.
+  // (Extended to route `kMetaPrefix (0x03) -> cf_meta` when `cf_meta` flips to
+  // UDT in Wave 1c Task 3.)
+  [[nodiscard]] rocksdb::ColumnFamilyHandle* DataCfForKey(
+      std::string_view logical_key) const noexcept {
+    if (!logical_key.empty() &&
+        static_cast<uint8_t>(logical_key[0]) == KeyCodec::kIndexPrefix) {
+      return cf_index;
+    }
+    return cf_data;
+  }
+};
+
+// =============================================================================
+// StorageWriteBatch::Impl — Opaque RocksDB WriteBatch Wrapper
+// =============================================================================
+
+struct StorageWriteBatch::Impl {
+  const RocksEngine* engine = nullptr;
+  rocksdb::WriteBatch batch;
+};
+
+StorageWriteBatch::StorageWriteBatch(const RocksEngine* engine)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->engine = engine;
+}
+
+StorageWriteBatch::~StorageWriteBatch() = default;
+StorageWriteBatch::StorageWriteBatch(StorageWriteBatch&& other) noexcept =
+    default;
+StorageWriteBatch& StorageWriteBatch::operator=(
+    StorageWriteBatch&& other) noexcept = default;
+
+void StorageWriteBatch::PutUdt(std::string_view logical_key, uint64_t ts,
+                               std::string_view value) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  std::string ts_buf;
+  rocksdb::EncodeU64Ts(ts, &ts_buf);
+  rocksdb::ColumnFamilyHandle* cf =
+      impl_->engine->impl_->DataCfForKey(logical_key);
+  impl_->batch.Put(cf, rocksdb::Slice(logical_key.data(), logical_key.size()),
+                   rocksdb::Slice(ts_buf),
+                   rocksdb::Slice(value.data(), value.size()));
+}
+
+void StorageWriteBatch::DeleteUdt(std::string_view logical_key, uint64_t ts) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  std::string ts_buf;
+  rocksdb::EncodeU64Ts(ts, &ts_buf);
+  rocksdb::ColumnFamilyHandle* cf =
+      impl_->engine->impl_->DataCfForKey(logical_key);
+  impl_->batch.Delete(cf,
+                      rocksdb::Slice(logical_key.data(), logical_key.size()),
+                      rocksdb::Slice(ts_buf));
+}
+
+void StorageWriteBatch::DeleteRangeUdt(std::string_view start_key,
+                                       std::string_view end_key, uint64_t ts) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  std::string ts_buf;
+  rocksdb::EncodeU64Ts(ts, &ts_buf);
+  rocksdb::ColumnFamilyHandle* cf =
+      impl_->engine->impl_->DataCfForKey(start_key);
+  impl_->batch.DeleteRange(cf,
+                           rocksdb::Slice(start_key.data(), start_key.size()),
+                           rocksdb::Slice(end_key.data(), end_key.size()),
+                           rocksdb::Slice(ts_buf));
+}
+
+void StorageWriteBatch::PutSys(std::string_view key, std::string_view value) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  impl_->batch.Put(impl_->engine->impl_->cf_sys,
+                   rocksdb::Slice(key.data(), key.size()),
+                   rocksdb::Slice(value.data(), value.size()));
+}
+
+void StorageWriteBatch::DeleteSys(std::string_view key) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  impl_->batch.Delete(impl_->engine->impl_->cf_sys,
+                      rocksdb::Slice(key.data(), key.size()));
+}
+
+void StorageWriteBatch::PutMeta(std::string_view key, std::string_view value) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  impl_->batch.Put(impl_->engine->impl_->cf_meta,
+                   rocksdb::Slice(key.data(), key.size()),
+                   rocksdb::Slice(value.data(), value.size()));
+}
+
+void StorageWriteBatch::DeleteMeta(std::string_view key) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr);
+  impl_->batch.Delete(impl_->engine->impl_->cf_meta,
+                      rocksdb::Slice(key.data(), key.size()));
+}
+
+void StorageWriteBatch::SetSavePoint() {
+  assert(impl_ != nullptr);
+  impl_->batch.SetSavePoint();
+}
+
+Status StorageWriteBatch::RollbackToSavePoint() {
+  assert(impl_ != nullptr);
+  const rocksdb::Status st = impl_->batch.RollbackToSavePoint();
+  if (!st.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StorageWriteBatch::RollbackToSavePoint failed: " + st.ToString());
+  }
+  return Status::Ok();
+}
+
+Status StorageWriteBatch::PopSavePoint() {
+  assert(impl_ != nullptr);
+  const rocksdb::Status st = impl_->batch.PopSavePoint();
+  if (!st.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "StorageWriteBatch::PopSavePoint failed: " + st.ToString());
+  }
+  return Status::Ok();
+}
+
+void StorageWriteBatch::Clear() {
+  assert(impl_ != nullptr);
+  impl_->batch.Clear();
+}
+
+uint32_t StorageWriteBatch::Count() const noexcept {
+  return impl_ != nullptr ? impl_->batch.Count() : 0u;
+}
+
+size_t StorageWriteBatch::ApproximateDataSize() const noexcept {
+  return impl_ != nullptr ? impl_->batch.GetDataSize() : 0u;
+}
+
 namespace {
 
 constexpr size_t kUdtTimestampBytes = sizeof(uint64_t);
@@ -183,63 +387,169 @@ class RocksStorageIterator final : public StorageIterator {
   std::unique_ptr<rocksdb::Iterator> iter_;
 };
 
+// RocksDB-backed concrete implementation of `StorageIterator` for non-UDT
+// column families (`cf_sys` and transitional non-UDT `cf_meta`).
+class RocksPlainStorageIterator final : public StorageIterator {
+ public:
+  RocksPlainStorageIterator(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf,
+                            std::string_view lower_bound,
+                            std::string_view upper_bound)
+      : lower_bound_buf_(lower_bound), upper_bound_buf_(upper_bound) {
+    rocksdb::ReadOptions read_opts;
+    if (!lower_bound_buf_.empty()) {
+      lower_bound_slice_ = rocksdb::Slice(lower_bound_buf_);
+      read_opts.iterate_lower_bound = &lower_bound_slice_;
+    }
+    if (!upper_bound_buf_.empty()) {
+      upper_bound_slice_ = rocksdb::Slice(upper_bound_buf_);
+      read_opts.iterate_upper_bound = &upper_bound_slice_;
+    }
+    iter_.reset(db->NewIterator(read_opts, cf));
+  }
+
+  ~RocksPlainStorageIterator() override = default;
+
+  bool Valid() const noexcept override {
+    return iter_ != nullptr && iter_->Valid();
+  }
+
+  void Seek(std::string_view key) override {
+    if (iter_ != nullptr) {
+      iter_->Seek(rocksdb::Slice(key.data(), key.size()));
+    }
+  }
+
+  void SeekForPrev(std::string_view key) override {
+    if (iter_ != nullptr) {
+      iter_->SeekForPrev(rocksdb::Slice(key.data(), key.size()));
+    }
+  }
+
+  void SeekToFirst() override {
+    if (iter_ != nullptr) {
+      iter_->SeekToFirst();
+    }
+  }
+
+  void SeekToLast() override {
+    if (iter_ != nullptr) {
+      iter_->SeekToLast();
+    }
+  }
+
+  void Next() override {
+    if (iter_ != nullptr) {
+      iter_->Next();
+    }
+  }
+
+  void Prev() override {
+    if (iter_ != nullptr) {
+      iter_->Prev();
+    }
+  }
+
+  std::string_view Key() const noexcept override {
+    const rocksdb::Slice k = iter_->key();
+    return std::string_view(k.data(), k.size());
+  }
+
+  std::string_view Value() const noexcept override {
+    const rocksdb::Slice v = iter_->value();
+    return std::string_view(v.data(), v.size());
+  }
+
+  uint64_t Timestamp() const noexcept override { return 0; }
+
+  Status status() const override {
+    if (iter_ == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RocksPlainStorageIterator failed to allocate "
+                           "underlying RocksDB iterator");
+    }
+    const rocksdb::Status st = iter_->status();
+    if (!st.ok()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RocksDB plain scan failed: " + st.ToString());
+    }
+    return Status::Ok();
+  }
+
+ private:
+  std::string lower_bound_buf_;
+  std::string upper_bound_buf_;
+  rocksdb::Slice lower_bound_slice_;
+  rocksdb::Slice upper_bound_slice_;
+
+  // Destroyed FIRST before any owned Slice backing buffer above.
+  std::unique_ptr<rocksdb::Iterator> iter_;
+};
+
 }  // namespace
+
+// =============================================================================
+// RocksEngineTestAccess — White-Box Test-Only Handle Inspector
+// =============================================================================
+
+rocksdb::DB* RocksEngineTestAccess::Db(const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->db.get()
+             : nullptr;
+}
+
+rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfMeta(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->cf_meta
+             : nullptr;
+}
+
+rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfData(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->cf_data
+             : nullptr;
+}
+
+rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfIndex(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->cf_index
+             : nullptr;
+}
+
+rocksdb::ColumnFamilyHandle* RocksEngineTestAccess::CfSys(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->cf_sys
+             : nullptr;
+}
+
+std::shared_ptr<rocksdb::Cache> RocksEngineTestAccess::BlockCache(
+    const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->block_cache
+             : nullptr;
+}
+
+std::shared_ptr<rocksdb::WriteBufferManager>
+RocksEngineTestAccess::WriteBufferManager(const RocksEngine* engine) noexcept {
+  return (engine != nullptr && engine->impl_ != nullptr)
+             ? engine->impl_->write_buffer_manager
+             : nullptr;
+}
 
 // =============================================================================
 // RocksEngine Lifecycle
 // =============================================================================
 
-RocksEngine::RocksEngine(
-    std::string data_dir, std::shared_ptr<rocksdb::Cache> block_cache,
-    std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager,
-    std::unique_ptr<rocksdb::DB> db, rocksdb::ColumnFamilyHandle* cf_default,
-    rocksdb::ColumnFamilyHandle* cf_meta, rocksdb::ColumnFamilyHandle* cf_data,
-    rocksdb::ColumnFamilyHandle* cf_index, rocksdb::ColumnFamilyHandle* cf_sys,
-    uint64_t initial_ts_low) noexcept
+RocksEngine::RocksEngine(std::string data_dir, std::unique_ptr<Impl> impl,
+                         uint64_t initial_ts_low) noexcept
     : data_dir_(std::move(data_dir)),
-      block_cache_(std::move(block_cache)),
-      write_buffer_manager_(std::move(write_buffer_manager)),
-      db_(std::move(db)),
-      cf_default_(cf_default),
-      cf_meta_(cf_meta),
-      cf_data_(cf_data),
-      cf_index_(cf_index),
-      cf_sys_(cf_sys),
+      impl_(std::move(impl)),
       last_ts_low_(initial_ts_low) {}
 
-RocksEngine::~RocksEngine() {
-  if (!db_) {
-    return;
-  }
-
-  // RocksDB mandates destroying every ColumnFamilyHandle opened via DB::Open
-  // BEFORE closing or deleting the DB object; otherwise RocksDB leaks handles
-  // and trips internal debug assertions on teardown.
-  if (cf_sys_ != nullptr) {
-    db_->DestroyColumnFamilyHandle(cf_sys_);
-    cf_sys_ = nullptr;
-  }
-  if (cf_index_ != nullptr) {
-    db_->DestroyColumnFamilyHandle(cf_index_);
-    cf_index_ = nullptr;
-  }
-  if (cf_data_ != nullptr) {
-    db_->DestroyColumnFamilyHandle(cf_data_);
-    cf_data_ = nullptr;
-  }
-  if (cf_meta_ != nullptr) {
-    db_->DestroyColumnFamilyHandle(cf_meta_);
-    cf_meta_ = nullptr;
-  }
-  if (cf_default_ != nullptr) {
-    db_->DestroyColumnFamilyHandle(cf_default_);
-    cf_default_ = nullptr;
-  }
-
-  // Explicitly close files/background threads before releasing the DB pointer.
-  (void)db_->Close();
-  db_.reset();
-}
+RocksEngine::~RocksEngine() = default;
 
 Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     const std::string& data_dir, const RocksEngineOptions& opts) {
@@ -310,8 +620,8 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // unlocking parallel subcompactions across large LSM ranges.
   db_options.max_subcompactions = 4;
 
-  // Non-UDT options shared by `default`, `cf_meta` (stays non-UDT until Wave
-  // 1c atomic Protobuf catalog switch), and `cf_sys` (system watermarks).
+  // Non-UDT options shared by `default`, `cf_meta` (stays non-UDT until Task 3
+  // atomic UDT catalog switch), and `cf_sys` (system watermarks).
   rocksdb::ColumnFamilyOptions cf_plain_options;
   cf_plain_options.compression = rocksdb::kLZ4Compression;
 
@@ -469,23 +779,46 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     }
   }
 
-  return std::unique_ptr<RocksEngine>(new RocksEngine(
-      data_dir, std::move(block_cache), std::move(write_buffer_manager),
-      std::move(db), cf_default, cf_meta, cf_data, cf_index, cf_sys,
-      recovered_ts_low));
+  auto impl = std::make_unique<Impl>();
+  impl->block_cache = std::move(block_cache);
+  impl->write_buffer_manager = std::move(write_buffer_manager);
+  impl->db = std::move(db);
+  impl->cf_default = cf_default;
+  impl->cf_meta = cf_meta;
+  impl->cf_data = cf_data;
+  impl->cf_index = cf_index;
+  impl->cf_sys = cf_sys;
+
+  return std::unique_ptr<RocksEngine>(
+      new RocksEngine(data_dir, std::move(impl), recovered_ts_low));
 }
 
 // =============================================================================
-// Column Family Routing, Watermark Advancement & Compaction
+// Cache / WriteBuffer Telemetry, Watermark Advancement & Compaction
 // =============================================================================
 
-rocksdb::ColumnFamilyHandle* RocksEngine::DataCfForKey(
-    std::string_view logical_key) const noexcept {
-  if (!logical_key.empty() &&
-      static_cast<uint8_t>(logical_key[0]) == KeyCodec::kIndexPrefix) {
-    return cf_index_;
-  }
-  return cf_data_;
+uint64_t RocksEngine::BlockCacheCapacityBytes() const noexcept {
+  return (impl_ != nullptr && impl_->block_cache != nullptr)
+             ? impl_->block_cache->GetCapacity()
+             : 0u;
+}
+
+uint64_t RocksEngine::BlockCacheUsageBytes() const noexcept {
+  return (impl_ != nullptr && impl_->block_cache != nullptr)
+             ? impl_->block_cache->GetUsage()
+             : 0u;
+}
+
+uint64_t RocksEngine::WriteBufferCapacityBytes() const noexcept {
+  return (impl_ != nullptr && impl_->write_buffer_manager != nullptr)
+             ? impl_->write_buffer_manager->buffer_size()
+             : 0u;
+}
+
+uint64_t RocksEngine::WriteBufferUsageBytes() const noexcept {
+  return (impl_ != nullptr && impl_->write_buffer_manager != nullptr)
+             ? impl_->write_buffer_manager->memory_usage()
+             : 0u;
 }
 
 void RocksEngine::NotifyDataRangeDeleted() noexcept {
@@ -514,7 +847,7 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
   rocksdb::EncodeU64Ts(ts_low, &ts_buf);
 
   const rocksdb::Status s_data =
-      db_->IncreaseFullHistoryTsLow(cf_data_, ts_buf);
+      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_data, ts_buf);
   if (!s_data.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -523,7 +856,7 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
   }
 
   const rocksdb::Status s_index =
-      db_->IncreaseFullHistoryTsLow(cf_index_, ts_buf);
+      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_index, ts_buf);
   if (!s_index.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -560,8 +893,8 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
                            "RocksDB CompactData canceled");
     }
 
-    const rocksdb::Status st = db_->CompactRange(compact_opts, cf, nullptr,
-                                                 nullptr);
+    const rocksdb::Status st =
+        impl_->db->CompactRange(compact_opts, cf, nullptr, nullptr);
     if (!st.ok()) {
       if (check_canceled() && st.IsIncomplete()) {
         return Status::Error(SqlState::QUERY_CANCELED,
@@ -574,10 +907,10 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
     return Status::Ok();
   };
 
-  if (Status st = compact_cf(cf_data_, kCfDataName); !st.ok()) {
+  if (Status st = compact_cf(impl_->cf_data, kCfDataName); !st.ok()) {
     return st;
   }
-  if (Status st = compact_cf(cf_index_, kCfIndexName); !st.ok()) {
+  if (Status st = compact_cf(impl_->cf_index, kCfIndexName); !st.ok()) {
     return st;
   }
 
@@ -585,14 +918,14 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
 }
 
 // =============================================================================
-// Plain CF Reads & Atomic WriteBatch Persistence
+// Plain CF Reads/Writes & Atomic WriteBatch Persistence
 // =============================================================================
 
 Result<std::optional<std::string>> RocksEngine::GetMeta(
     std::string_view key) const {
   std::string value;
-  const rocksdb::Status status = db_->Get(
-      rocksdb::ReadOptions(), cf_meta_,
+  const rocksdb::Status status = impl_->db->Get(
+      rocksdb::ReadOptions(), impl_->cf_meta,
       rocksdb::Slice(key.data(), key.size()), &value);
 
   if (status.IsNotFound()) {
@@ -607,11 +940,16 @@ Result<std::optional<std::string>> RocksEngine::GetMeta(
   return std::optional<std::string>{std::move(value)};
 }
 
+std::unique_ptr<StorageIterator> RocksEngine::NewMetaIterator() const {
+  return std::make_unique<RocksPlainStorageIterator>(
+      impl_->db.get(), impl_->cf_meta, std::string_view{}, std::string_view{});
+}
+
 Result<std::optional<std::string>> RocksEngine::GetSys(
     std::string_view key) const {
   std::string value;
-  const rocksdb::Status status = db_->Get(
-      rocksdb::ReadOptions(), cf_sys_,
+  const rocksdb::Status status = impl_->db->Get(
+      rocksdb::ReadOptions(), impl_->cf_sys,
       rocksdb::Slice(key.data(), key.size()), &value);
 
   if (status.IsNotFound()) {
@@ -626,8 +964,47 @@ Result<std::optional<std::string>> RocksEngine::GetSys(
   return std::optional<std::string>{std::move(value)};
 }
 
-Status RocksEngine::WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal) {
-  if (batch == nullptr) {
+Status RocksEngine::PutSys(std::string_view key, std::string_view value,
+                           bool sync_wal) {
+  rocksdb::WriteOptions write_opts;
+  write_opts.sync = sync_wal;
+  write_opts.disableWAL = false;
+
+  const rocksdb::Status status = impl_->db->Put(
+      write_opts, impl_->cf_sys, rocksdb::Slice(key.data(), key.size()),
+      rocksdb::Slice(value.data(), value.size()));
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB PutSys failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
+Status RocksEngine::DeleteSys(std::string_view key, bool sync_wal) {
+  rocksdb::WriteOptions write_opts;
+  write_opts.sync = sync_wal;
+  write_opts.disableWAL = false;
+
+  const rocksdb::Status status = impl_->db->Delete(
+      write_opts, impl_->cf_sys, rocksdb::Slice(key.data(), key.size()));
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB DeleteSys failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
+std::unique_ptr<StorageIterator> RocksEngine::NewSysPrefixIterator(
+    std::string_view prefix) const {
+  const std::string upper = KeyCodec::PrefixUpperBound(prefix);
+  return std::make_unique<RocksPlainStorageIterator>(
+      impl_->db.get(), impl_->cf_sys, prefix, upper);
+}
+
+Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {
+  if (batch == nullptr || batch->impl_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksEngine::WriteBatch called with null batch");
   }
@@ -636,7 +1013,8 @@ Status RocksEngine::WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal) {
   write_opts.sync = sync_wal;
   write_opts.disableWAL = false;
 
-  const rocksdb::Status status = db_->Write(write_opts, batch);
+  const rocksdb::Status status = impl_->db->Write(write_opts,
+                                                  &batch->impl_->batch);
   if (!status.ok()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksDB WriteBatch failed: " + status.ToString());
@@ -662,8 +1040,8 @@ Result<bool> RocksEngine::GetAtTimestamp(std::string_view logical_key,
 
   rocksdb::PinnableSlice pinnable_val;
   std::string out_ts_buf;
-  const rocksdb::Status st = db_->Get(
-      read_opts, DataCfForKey(logical_key),
+  const rocksdb::Status st = impl_->db->Get(
+      read_opts, impl_->DataCfForKey(logical_key),
       rocksdb::Slice(logical_key.data(), logical_key.size()), &pinnable_val,
       commit_ts_out != nullptr ? &out_ts_buf : nullptr);
 
@@ -718,9 +1096,9 @@ Status RocksEngine::MultiGetAtTimestamp(
   read_opts.timestamp = &ts_slice;
 
   // Partition `sorted_keys` into contiguous same-CF runs. Because `0x01`
-  // (`cf_data`) sorts before `0x02` (`cf_index`), homogeneous lookups issue 1
-  // native batched `DB::MultiGet` call and mixed table+index batches issue 2,
-  // all preserving `sorted_input = true` for RocksDB's block-pinning fast path.
+  // (`cf_data`) sorts before `0x02` (`cf_index`) and `0x03` (`cf_meta`),
+  // homogeneous lookups issue 1 native batched `DB::MultiGet` call and mixed
+  // batches issue at most 3, all preserving `sorted_input = true`.
   std::vector<rocksdb::Slice> key_slices;
   std::vector<rocksdb::PinnableSlice> pinnable_vals;
   std::vector<std::string> ts_outs;
@@ -728,9 +1106,10 @@ Status RocksEngine::MultiGetAtTimestamp(
 
   size_t run_start = 0;
   while (run_start < n) {
-    rocksdb::ColumnFamilyHandle* cf = DataCfForKey(sorted_keys[run_start]);
+    rocksdb::ColumnFamilyHandle* cf =
+        impl_->DataCfForKey(sorted_keys[run_start]);
     size_t run_end = run_start + 1;
-    while (run_end < n && DataCfForKey(sorted_keys[run_end]) == cf) {
+    while (run_end < n && impl_->DataCfForKey(sorted_keys[run_end]) == cf) {
       ++run_end;
     }
 
@@ -751,9 +1130,9 @@ Status RocksEngine::MultiGetAtTimestamp(
       ts_ptr = ts_outs.data();
     }
 
-    db_->MultiGet(read_opts, cf, run_len, key_slices.data(),
-                  pinnable_vals.data(), ts_ptr, statuses.data(),
-                  /*sorted_input=*/true);
+    impl_->db->MultiGet(read_opts, cf, run_len, key_slices.data(),
+                        pinnable_vals.data(), ts_ptr, statuses.data(),
+                        /*sorted_input=*/true);
 
     for (size_t j = 0; j < run_len; ++j) {
       const rocksdb::Status& st = statuses[j];
@@ -821,7 +1200,7 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
   read_opts.timestamp = &end_ts_slice;
 
   std::unique_ptr<rocksdb::Iterator> iter(
-      db_->NewIterator(read_opts, DataCfForKey(logical_key)));
+      impl_->db->NewIterator(read_opts, impl_->DataCfForKey(logical_key)));
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -865,8 +1244,8 @@ std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
     std::string_view cf_key_hint, uint64_t read_ts, std::string_view start_key,
     std::string_view end_key, ScanReadOptions scan_opts) const {
   return std::make_unique<RocksStorageIterator>(
-      db_.get(), DataCfForKey(cf_key_hint), read_ts, start_key, end_key,
-      scan_opts);
+      impl_->db.get(), impl_->DataCfForKey(cf_key_hint), read_ts, start_key,
+      end_key, scan_opts);
 }
 
 // =============================================================================
@@ -875,13 +1254,14 @@ std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
 
 std::vector<std::string> RocksEngine::CollectTableSplitKeys(
     uint32_t table_id, size_t max_splits) const {
-  if (db_ == nullptr || cf_data_ == nullptr || max_splits <= 1) {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_data == nullptr ||
+      max_splits <= 1) {
     return {};
   }
 
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(table_id);
   rocksdb::ColumnFamilyMetaData meta;
-  db_->GetColumnFamilyMetaData(cf_data_, &meta);
+  impl_->db->GetColumnFamilyMetaData(impl_->cf_data, &meta);
 
   std::vector<std::string> endpoints;
   for (const rocksdb::LevelMetaData& level : meta.levels) {
@@ -945,9 +1325,13 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
 std::vector<std::string> RocksEngine::CollectRangeSplitKeys(
     std::string_view start_key, std::string_view end_key,
     size_t max_splits) const {
+  if (impl_ == nullptr || impl_->db == nullptr || max_splits <= 1) {
+    return {};
+  }
+
   rocksdb::ColumnFamilyHandle* target_cf =
-      DataCfForKey(!start_key.empty() ? start_key : end_key);
-  if (db_ == nullptr || target_cf == nullptr || max_splits <= 1) {
+      impl_->DataCfForKey(!start_key.empty() ? start_key : end_key);
+  if (target_cf == nullptr) {
     return {};
   }
   if (!end_key.empty() && start_key >= end_key) {
@@ -955,7 +1339,7 @@ std::vector<std::string> RocksEngine::CollectRangeSplitKeys(
   }
 
   rocksdb::ColumnFamilyMetaData meta;
-  db_->GetColumnFamilyMetaData(target_cf, &meta);
+  impl_->db->GetColumnFamilyMetaData(target_cf, &meta);
 
   // Collect every SST boundary logical key strictly inside `(start_key,
   // end_key)` BEFORE downsampling so narrow sub-ranges never lose interior

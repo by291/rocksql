@@ -41,6 +41,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_manager.hpp"
@@ -71,7 +72,7 @@ CfSstStats InspectCfSstStats(RocksEngine* eng,
                              rocksdb::ColumnFamilyHandle* cf) {
   CfSstStats stats;
   rocksdb::TablePropertiesCollection props;
-  EXPECT_TRUE(eng->db()->GetPropertiesOfAllTables(cf, &props).ok());
+  EXPECT_TRUE(RocksEngineTestAccess::Db(eng)->GetPropertiesOfAllTables(cf, &props).ok());
   for (const auto& [name, tp] : props) {
     (void)name;
     stats.num_entries += tp->num_entries;
@@ -79,7 +80,7 @@ CfSstStats InspectCfSstStats(RocksEngine* eng,
     stats.num_range_deletions += tp->num_range_deletions;
   }
   rocksdb::ColumnFamilyMetaData meta;
-  eng->db()->GetColumnFamilyMetaData(cf, &meta);
+  RocksEngineTestAccess::Db(eng)->GetColumnFamilyMetaData(cf, &meta);
   stats.file_count = meta.file_count;
   return stats;
 }
@@ -138,7 +139,7 @@ TEST(MvccGcTest, PreservesPinnedSnapshotAndReclaimsObsoleteVersionsAndTombstones
   EXPECT_EQ(s1.value().safe_gc_ts, 1u);
   EXPECT_EQ(eng->FullHistoryTsLow(), 1u);
   {
-    const CfSstStats sst = InspectCfSstStats(eng, eng->cf_data());
+    const CfSstStats sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
     EXPECT_EQ(sst.num_entries, 3u);
     EXPECT_EQ(sst.num_deletions, 1u);
   }
@@ -153,7 +154,7 @@ TEST(MvccGcTest, PreservesPinnedSnapshotAndReclaimsObsoleteVersionsAndTombstones
   EXPECT_EQ(s2.value().safe_gc_ts, 4u);
   EXPECT_EQ(eng->FullHistoryTsLow(), 4u);
   {
-    const CfSstStats sst = InspectCfSstStats(eng, eng->cf_data());
+    const CfSstStats sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
     EXPECT_EQ(sst.num_entries, 0u);
     EXPECT_EQ(sst.num_deletions, 0u);
   }
@@ -216,7 +217,7 @@ TEST(MvccGcTest, RetainsVersionsAboveSafeTsAndSingleLiveBaseline) {
   auto s1 = db->RunVacuum();
   ASSERT_TRUE(s1.ok()) << s1.status().message();
   EXPECT_EQ(s1.value().safe_gc_ts, 3u);
-  EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).num_entries, 3u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 3u);
   EXPECT_EQ(pinned->Get(k).value().value(), v3);
 
   mgr->Abort(pinned.get());
@@ -226,7 +227,7 @@ TEST(MvccGcTest, RetainsVersionsAboveSafeTsAndSingleLiveBaseline) {
   auto s2 = db->RunVacuum();
   ASSERT_TRUE(s2.ok()) << s2.status().message();
   EXPECT_EQ(s2.value().safe_gc_ts, 5u);
-  EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).num_entries, 1u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 1u);
 
   auto reader = mgr->Begin();
   EXPECT_EQ(reader->Get(k).value().value(), v4);
@@ -278,7 +279,7 @@ TEST(MvccGcTest, ReclaimsMultiTombstoneHistoryAndRestartRecoversFullHistoryTsLow
     EXPECT_EQ(expected_ts_low, 7u);
     EXPECT_EQ(eng->FullHistoryTsLow(), 7u);
 
-    const CfSstStats sst = InspectCfSstStats(eng, eng->cf_data());
+    const CfSstStats sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
     EXPECT_EQ(sst.num_entries, 0u);
     EXPECT_EQ(sst.num_deletions, 0u);
 
@@ -347,7 +348,7 @@ TEST(MvccGcTest, SafeGcTsZeroAndEmptyDbPreserveAllCommittedVersions) {
   auto s1 = db->RunVacuum();
   ASSERT_TRUE(s1.ok());
   EXPECT_EQ(s1.value().safe_gc_ts, 0u);
-  EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).num_entries, 2u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 2u);
   EXPECT_FALSE(pre_commit_reader->Get(k).value().has_value());
 
   mgr->Abort(pre_commit_reader.get());
@@ -416,11 +417,11 @@ TEST(MvccGcTest, ReclaimsAcrossBothCfDataAndCfIndexAndDeferredDropDeleteRange) {
   auto stats = db->RunVacuum();
   ASSERT_TRUE(stats.ok()) << stats.status().message();
   {
-    const CfSstStats data_sst = InspectCfSstStats(eng, eng->cf_data());
+    const CfSstStats data_sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
     EXPECT_EQ(data_sst.num_entries, static_cast<uint64_t>(kKeyCount));
     EXPECT_EQ(data_sst.num_deletions, 0u);
 
-    const CfSstStats idx_sst = InspectCfSstStats(eng, eng->cf_index());
+    const CfSstStats idx_sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfIndex(eng));
     EXPECT_EQ(idx_sst.num_entries, 1u);
     EXPECT_EQ(idx_sst.num_deletions, 0u);
   }
@@ -451,11 +452,11 @@ TEST(MvccGcTest, ReclaimsAcrossBothCfDataAndCfIndexAndDeferredDropDeleteRange) {
   ASSERT_TRUE(drop_vac.ok()) << drop_vac.status().message();
   EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
   {
-    const CfSstStats data_sst = InspectCfSstStats(eng, eng->cf_data());
+    const CfSstStats data_sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
     EXPECT_EQ(data_sst.num_entries, static_cast<uint64_t>(kKeyCount));
     EXPECT_EQ(data_sst.num_range_deletions, 0u);
 
-    const CfSstStats idx_sst = InspectCfSstStats(eng, eng->cf_index());
+    const CfSstStats idx_sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfIndex(eng));
     EXPECT_EQ(idx_sst.num_entries, 1u);
     EXPECT_EQ(idx_sst.num_range_deletions, 0u);
   }
@@ -502,12 +503,12 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while ((eng->FullHistoryTsLow() < 4u ||
-            InspectCfSstStats(eng, eng->cf_data()).num_entries > 0u) &&
+            InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries > 0u) &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_GE(eng->FullHistoryTsLow(), 4u);
-    EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).num_entries, 0u);
+    EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 0u);
     db.reset();
   }
 
@@ -551,11 +552,11 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
 
-  ASSERT_TRUE(eng->db()->Flush(rocksdb::FlushOptions{}, eng->cf_data()).ok());
+  ASSERT_TRUE(RocksEngineTestAccess::Db(eng)->Flush(rocksdb::FlushOptions{}, RocksEngineTestAccess::CfData(eng)).ok());
   ASSERT_TRUE(eng->CompactData().ok());
 
   rocksdb::ColumnFamilyMetaData meta_after_lower;
-  eng->db()->GetColumnFamilyMetaData(eng->cf_data(), &meta_after_lower);
+  RocksEngineTestAccess::Db(eng)->GetColumnFamilyMetaData(RocksEngineTestAccess::CfData(eng), &meta_after_lower);
   std::string lower_sst_file;
   int lower_sst_level = -1;
   for (const auto& lvl : meta_after_lower.levels) {
@@ -569,8 +570,8 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   ASSERT_FALSE(lower_sst_file.empty());
 
   ASSERT_TRUE(
-      eng->db()
-          ->SetOptions(eng->cf_data(), {{"disable_auto_compactions", "true"}})
+      RocksEngineTestAccess::Db(eng)
+          ->SetOptions(RocksEngineTestAccess::CfData(eng), {{"disable_auto_compactions", "true"}})
           .ok());
 
   // Step 2: Commit `(k, ts=2, v2)` and `(k, ts=3, Delete)` and flush to L0.
@@ -586,10 +587,10 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
     ASSERT_TRUE(t->CommitStatement().ok());
     ASSERT_TRUE(mgr->Commit(t.get()).ok());
   }
-  ASSERT_TRUE(eng->db()->Flush(rocksdb::FlushOptions{}, eng->cf_data()).ok());
+  ASSERT_TRUE(RocksEngineTestAccess::Db(eng)->Flush(rocksdb::FlushOptions{}, RocksEngineTestAccess::CfData(eng)).ok());
 
   rocksdb::ColumnFamilyMetaData meta_with_l0;
-  eng->db()->GetColumnFamilyMetaData(eng->cf_data(), &meta_with_l0);
+  RocksEngineTestAccess::Db(eng)->GetColumnFamilyMetaData(RocksEngineTestAccess::CfData(eng), &meta_with_l0);
   ASSERT_FALSE(meta_with_l0.levels.empty());
   ASSERT_EQ(meta_with_l0.levels[0].files.size(), 1u);
   const std::string l0_file = meta_with_l0.levels[0].files[0].name;
@@ -601,8 +602,8 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   const uint64_t ts_low = mgr->TryAdvanceIdleWatermarkForGc(3u);
   ASSERT_EQ(ts_low, 4u);
   ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(ts_low).ok());
-  ASSERT_TRUE(eng->db()
-                  ->CompactFiles(rocksdb::CompactionOptions{}, eng->cf_data(),
+  ASSERT_TRUE(RocksEngineTestAccess::Db(eng)
+                  ->CompactFiles(rocksdb::CompactionOptions{}, RocksEngineTestAccess::CfData(eng),
                                  {l0_file}, /*output_level=*/1)
                   .ok());
 
@@ -617,11 +618,11 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   // Step 4: Re-enable auto-compactions and run full `RunVacuum()` — both the
   // tombstone and `v1` are physically reclaimed with zero resurrection.
   ASSERT_TRUE(
-      eng->db()
-          ->SetOptions(eng->cf_data(), {{"disable_auto_compactions", "false"}})
+      RocksEngineTestAccess::Db(eng)
+          ->SetOptions(RocksEngineTestAccess::CfData(eng), {{"disable_auto_compactions", "false"}})
           .ok());
   ASSERT_TRUE(db->RunVacuum().ok());
-  EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).num_entries, 0u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 0u);
 
   {
     auto reader = mgr->Begin();
@@ -656,7 +657,7 @@ TEST(MvccGcTest,
   // Idle empty DB must never advance `full_history_ts_low` or flush SSTs.
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
   EXPECT_EQ(eng->FullHistoryTsLow(), 0u);
-  EXPECT_EQ(InspectCfSstStats(eng, eng->cf_data()).file_count, 0u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).file_count, 0u);
 
   // DML commits wake background GC and compact obsolete versions down to 1 SST entry.
   auto sess = db->CreateSession();
@@ -669,7 +670,7 @@ TEST(MvccGcTest,
   ASSERT_TRUE(wait_until(
       [&]() {
         return eng->FullHistoryTsLow() > ts_after_dml &&
-               InspectCfSstStats(eng, eng->cf_data()).num_entries == 1u;
+               InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries == 1u;
       },
       std::chrono::seconds(2)));
 
@@ -705,7 +706,7 @@ TEST(MvccGcTest,
   ASSERT_TRUE(wait_until(
       [&]() {
         return eng->FullHistoryTsLow() > ts_after_pinned_updates &&
-               InspectCfSstStats(eng, eng->cf_data()).num_entries == 1u;
+               InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries == 1u;
       },
       std::chrono::seconds(2)));
 
@@ -717,7 +718,7 @@ TEST(MvccGcTest,
 
   ASSERT_TRUE(wait_until(
       [&]() {
-        const CfSstStats sst = InspectCfSstStats(eng, eng->cf_data());
+        const CfSstStats sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
         return eng->ddl_delete_gen() >= ddl_gen_before + 1 &&
                db->catalog()->PendingDeferredDropCount() == 0u &&
                sst.num_entries == 0u && sst.num_range_deletions == 0u;

@@ -45,6 +45,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -660,12 +661,10 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
-  ASSERT_TRUE(
-      db->engine()
-          ->db()
-          ->SetOptions(db->engine()->cf_data(),
-                       {{"disable_auto_compactions", "true"}})
-          .ok());
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->SetOptions(RocksEngineTestAccess::CfData(db->engine()),
+                               {{"disable_auto_compactions", "true"}})
+                  .ok());
   Session sess(db.get());
 
   ASSERT_TRUE(
@@ -685,14 +684,18 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
                      std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
             .ok());
     ASSERT_TRUE(
-        db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+        RocksEngineTestAccess::Db(db->engine())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+            .ok());
     ASSERT_TRUE(
         sess.Execute("INSERT INTO t_txt SELECT 'key_' || lpad(g::TEXT, 6, '0'), g "
                      "FROM generate_series(" +
                      std::to_string(lo) + ", " + std::to_string(hi) + ") AS g")
             .ok());
     ASSERT_TRUE(
-        db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+        RocksEngineTestAccess::Db(db->engine())
+            ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+            .ok());
   }
 
   ASSERT_TRUE(sess.Execute("ANALYZE t_int").ok());

@@ -42,12 +42,6 @@
 #include <utility>
 #include <vector>
 
-#include <rocksdb/comparator.h>
-#include <rocksdb/iterator.h>
-#include <rocksdb/options.h>
-#include <rocksdb/slice.h>
-#include <rocksdb/write_batch.h>
-
 #include "common/blocking_wait_scope.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -417,16 +411,14 @@ Catalog::~Catalog() = default;
 
 Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                                                bool sync_wal) {
-  if (engine == nullptr || engine->db() == nullptr ||
-      engine->cf_meta() == nullptr) {
+  if (engine == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Catalog::Load called with invalid RocksEngine");
   }
 
   std::unique_ptr<Catalog> catalog(new Catalog(engine, sync_wal));
 
-  std::unique_ptr<rocksdb::Iterator> meta_iter(
-      engine->db()->NewIterator(rocksdb::ReadOptions(), engine->cf_meta()));
+  std::unique_ptr<StorageIterator> meta_iter = engine->NewMetaIterator();
   if (!meta_iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Catalog::Load failed to create cf_meta iterator");
@@ -441,10 +433,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   std::unordered_set<uint32_t> seen_stat_ids;
 
   const std::string_view table_prefix(kTableKeyPrefix);
-  for (meta_iter->Seek(rocksdb::Slice(table_prefix.data(), table_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(table_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(table_prefix)) {
       break;
     }
@@ -460,8 +450,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     const uint32_t table_id = static_cast<uint32_t>(parsed_id);
-    const rocksdb::Slice val_slice = meta_iter->value();
-    const std::string_view val(val_slice.data(), val_slice.size());
+    const std::string_view val = meta_iter->Value();
     auto parsed_entry = catalog_detail::DeserializeTableJson(val, table_id);
     if (!parsed_entry.ok()) {
       return parsed_entry.status();
@@ -525,11 +514,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     max_table_id = std::max<uint64_t>(max_table_id, table_id);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning table metadata: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning table metadata: " + it_st.message());
   }
 
   // Build the committed O(1) reverse foreign-key index once all table
@@ -617,10 +605,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   // On recovery, `next_id` starts at `persisted_hwm + 1` so previously issued
   // (or crashed in-flight) IDs inside the last 64-ID chunk are never reused.
   const std::string_view rowid_prefix(kRowIdSeqKeyPrefix);
-  for (meta_iter->Seek(rocksdb::Slice(rowid_prefix.data(), rowid_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(rowid_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(rowid_prefix)) {
       break;
     }
@@ -640,10 +626,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
       continue;
     }
 
-    const rocksdb::Slice val_slice = meta_iter->value();
     int64_t hwm = 0;
-    if (!ParseNonNegativeInt64(
-            std::string_view(val_slice.data(), val_slice.size()), &hwm)) {
+    if (!ParseNonNegativeInt64(meta_iter->Value(), &hwm)) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Catalog::Load encountered corrupt rowid sequence value for table " +
@@ -655,11 +639,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     catalog->rowid_seqs_.emplace(
         tid, std::make_shared<RowIdSequenceSlot>(resume_next, hwm));
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning rowid sequences: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning rowid sequences: " + it_st.message());
   }
 
   // 5. Load persisted optimizer statistics under `"stats:"` AFTER all table
@@ -667,10 +650,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   // `tables_by_id_`. Orphaned stats for deleted/non-existent tables are
   // ignored safely.
   const std::string_view stats_prefix(kStatsKeyPrefix);
-  for (meta_iter->Seek(rocksdb::Slice(stats_prefix.data(), stats_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(stats_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(stats_prefix)) {
       break;
     }
@@ -691,8 +672,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
       continue;
     }
 
-    const rocksdb::Slice val_slice = meta_iter->value();
-    const std::string_view val(val_slice.data(), val_slice.size());
+    const std::string_view val = meta_iter->Value();
     auto parsed_stats =
         catalog_detail::DeserializeTableStatsJson(val, *tbl_it->second);
     if (!parsed_stats.ok()) {
@@ -714,11 +694,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
     catalog->versioned_stats_by_table_id_[tid] = std::move(loaded_stats);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning table stats: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning table stats: " + it_st.message());
   }
 
   // 6. Recover persistent deferred physical drop records (`cf_meta["gc_drop:"]`)
@@ -726,11 +705,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   //    to a crash or restart is safely reclaimed once `safe_gc_ts >= drop_ts`.
   uint64_t max_drop_id = 0;
   const std::string_view gc_drop_prefix(kGcDropKeyPrefix);
-  for (meta_iter->Seek(
-           rocksdb::Slice(gc_drop_prefix.data(), gc_drop_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(gc_drop_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(gc_drop_prefix)) {
       break;
     }
@@ -744,8 +720,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
               std::string(key) + "'");
     }
 
-    const rocksdb::Slice val_slice = meta_iter->value();
-    const std::string_view val(val_slice.data(), val_slice.size());
+    const std::string_view val = meta_iter->Value();
     auto parsed_drop =
         catalog_detail::DeserializeDeferredDropJson(val, parsed_drop_id);
     if (!parsed_drop.ok()) {
@@ -762,11 +737,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
     max_drop_id = std::max(max_drop_id, parsed_drop_id);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning deferred drops: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning deferred drops: " + it_st.message());
   }
 
   catalog->next_gc_drop_id_.store(max_drop_id + 1, std::memory_order_relaxed);
@@ -780,11 +754,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   //    monotonic `seq:next_seq_id`, and load runtime values under `"seq_val:"`.
   uint64_t max_seq_id = 0;
   const std::string_view seq_def_prefix(kSeqDefKeyPrefix);
-  for (meta_iter->Seek(
-           rocksdb::Slice(seq_def_prefix.data(), seq_def_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(seq_def_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(seq_def_prefix)) {
       break;
     }
@@ -800,9 +771,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     const uint32_t sid = static_cast<uint32_t>(parsed_sid);
-    const rocksdb::Slice val_slice = meta_iter->value();
-    auto parsed_seq = catalog_detail::DeserializeSequenceJson(
-        std::string_view(val_slice.data(), val_slice.size()), sid);
+    auto parsed_seq =
+        catalog_detail::DeserializeSequenceJson(meta_iter->Value(), sid);
     if (!parsed_seq.ok()) {
       return parsed_seq.status();
     }
@@ -830,11 +800,11 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                                       /*persisted_is_called=*/false}));
     max_seq_id = std::max<uint64_t>(max_seq_id, sid);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog::Load failed scanning sequence definitions: " +
-            meta_iter->status().ToString());
+            it_st.message());
   }
 
   uint64_t next_sid = max_seq_id + 1;
@@ -861,11 +831,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
                                         std::memory_order_relaxed);
 
   const std::string_view seq_val_prefix(kSeqValKeyPrefix);
-  for (meta_iter->Seek(
-           rocksdb::Slice(seq_val_prefix.data(), seq_val_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(seq_val_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(seq_val_prefix)) {
       break;
     }
@@ -886,9 +853,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
       continue;
     }
 
-    const rocksdb::Slice val_slice = meta_iter->value();
-    auto parsed_val = catalog_detail::DeserializeSequenceValueJson(
-        std::string_view(val_slice.data(), val_slice.size()));
+    auto parsed_val =
+        catalog_detail::DeserializeSequenceValueJson(meta_iter->Value());
     if (!parsed_val.ok()) {
       return parsed_val.status();
     }
@@ -911,11 +877,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
           SequenceRuntimeState{last_val, is_called, last_val, is_called};
     }
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning sequence values: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning sequence values: " + it_st.message());
   }
 
   // 8. Load persisted `SCHEMA` entries under `"schema:"`, check
@@ -923,11 +888,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   //    monotonic `seq:next_schema_id`.
   uint64_t max_schema_id = kPublicSchemaId;
   const std::string_view schema_prefix(kSchemaKeyPrefix);
-  for (meta_iter->Seek(
-           rocksdb::Slice(schema_prefix.data(), schema_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(schema_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(schema_prefix)) {
       break;
     }
@@ -943,9 +905,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     const uint32_t sch_id = static_cast<uint32_t>(parsed_sch_id);
-    const rocksdb::Slice val_slice = meta_iter->value();
-    auto parsed_schema = catalog_detail::DeserializeSchemaJson(
-        std::string_view(val_slice.data(), val_slice.size()), sch_id);
+    auto parsed_schema =
+        catalog_detail::DeserializeSchemaJson(meta_iter->Value(), sch_id);
     if (!parsed_schema.ok()) {
       return parsed_schema.status();
     }
@@ -959,11 +920,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     catalog->schemas_by_id_.emplace(sch_id, std::move(parsed_schema).value());
     max_schema_id = std::max<uint64_t>(max_schema_id, sch_id);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning schema metadata: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning schema metadata: " + it_st.message());
   }
 
   auto sch_init_meta = engine->GetMeta(kSchemasInitializedKey);
@@ -1034,18 +994,16 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     // atomically during `Catalog::Load()` so concurrent runtime transactions
     // (`DROP SCHEMA public` + `CREATE SCHEMA s2`) never race on lazy on-disk
     // initialization in `PrepareTxnOverlayCommit`.
-    rocksdb::WriteBatch init_batch;
+    StorageWriteBatch init_batch = engine->NewWriteBatch();
     for (const auto& [sid, entry] : catalog->schemas_by_id_) {
       auto json_res = catalog_detail::SerializeSchemaJson(entry);
       if (!json_res.ok()) {
         return json_res.status();
       }
-      init_batch.Put(engine->cf_meta(), catalog_detail::SchemaMetaKey(sid),
-                     json_res.value());
+      init_batch.PutMeta(catalog_detail::SchemaMetaKey(sid), json_res.value());
     }
-    init_batch.Put(engine->cf_meta(), kSchemasInitializedKey, "1");
-    init_batch.Put(engine->cf_meta(), kNextSchemaIdKey,
-                   std::to_string(next_sch_id));
+    init_batch.PutMeta(kSchemasInitializedKey, "1");
+    init_batch.PutMeta(kNextSchemaIdKey, std::to_string(next_sch_id));
     if (Status wb_st = engine->WriteBatch(&init_batch, /*sync_wal=*/true);
         !wb_st.ok()) {
       return wb_st;
@@ -1065,10 +1023,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   //    `seq:next_view_id`.
   uint64_t max_view_id = 0;
   const std::string_view view_prefix(kViewKeyPrefix);
-  for (meta_iter->Seek(rocksdb::Slice(view_prefix.data(), view_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(view_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(view_prefix)) {
       break;
     }
@@ -1084,9 +1040,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     const uint32_t vid = static_cast<uint32_t>(parsed_vid);
-    const rocksdb::Slice val_slice = meta_iter->value();
-    auto parsed_view = catalog_detail::DeserializeViewJson(
-        std::string_view(val_slice.data(), val_slice.size()), vid);
+    auto parsed_view =
+        catalog_detail::DeserializeViewJson(meta_iter->Value(), vid);
     if (!parsed_view.ok()) {
       return parsed_view.status();
     }
@@ -1103,11 +1058,10 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     catalog->views_by_id_.emplace(vid, std::move(view_ptr));
     max_view_id = std::max<uint64_t>(max_view_id, vid);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog::Load failed scanning view metadata: " +
-            meta_iter->status().ToString());
+        "Catalog::Load failed scanning view metadata: " + it_st.message());
   }
 
   uint64_t next_vid = max_view_id + 1;
@@ -1137,10 +1091,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   //     monotonic `seq:next_type_id` (>= `kFirstUserTypeId`).
   uint64_t max_type_id = static_cast<uint64_t>(kFirstUserTypeId) - 1;
   const std::string_view type_prefix(kTypeKeyPrefix);
-  for (meta_iter->Seek(rocksdb::Slice(type_prefix.data(), type_prefix.size()));
-       meta_iter->Valid(); meta_iter->Next()) {
-    const rocksdb::Slice key_slice = meta_iter->key();
-    const std::string_view key(key_slice.data(), key_slice.size());
+  for (meta_iter->Seek(type_prefix); meta_iter->Valid(); meta_iter->Next()) {
+    const std::string_view key = meta_iter->Key();
     if (!key.starts_with(type_prefix)) {
       break;
     }
@@ -1156,9 +1108,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     const uint32_t tid = static_cast<uint32_t>(parsed_tid);
-    const rocksdb::Slice val_slice = meta_iter->value();
-    auto parsed_type = catalog_detail::DeserializeCompositeTypeJson(
-        std::string_view(val_slice.data(), val_slice.size()), tid);
+    auto parsed_type =
+        catalog_detail::DeserializeCompositeTypeJson(meta_iter->Value(), tid);
     if (!parsed_type.ok()) {
       return parsed_type.status();
     }
@@ -1175,11 +1126,11 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     catalog->types_by_id_.emplace(tid, std::move(type_ptr));
     max_type_id = std::max<uint64_t>(max_type_id, tid);
   }
-  if (!meta_iter->status().ok()) {
+  if (Status it_st = meta_iter->status(); !it_st.ok()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Catalog::Load failed scanning composite type metadata: " +
-            meta_iter->status().ToString());
+            it_st.message());
   }
 
   uint64_t next_typid = max_type_id + 1;
@@ -1299,24 +1250,21 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
     const uint32_t next_tid_to_persist =
         ComputeMonotonicNextTableIdToPersist(assigned_id + 1);
 
-    rocksdb::WriteBatch batch;
-    batch.Put(engine_->cf_meta(), catalog_detail::TableMetaKey(assigned_id),
-              serialized.value());
-    batch.Put(engine_->cf_meta(), kNextTableIdKey,
-              std::to_string(next_tid_to_persist));
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    batch.PutMeta(catalog_detail::TableMetaKey(assigned_id),
+                  serialized.value());
+    batch.PutMeta(kNextTableIdKey, std::to_string(next_tid_to_persist));
     if (!new_entry.indexes.empty()) {
       const uint32_t next_iid_to_persist =
           ComputeMonotonicNextIndexIdToPersist(next_idx_cursor);
-      batch.Put(engine_->cf_meta(), kNextIndexIdKey,
-                std::to_string(next_iid_to_persist));
+      batch.PutMeta(kNextIndexIdKey, std::to_string(next_iid_to_persist));
     }
     if (!extra_sequences.empty()) {
       const uint32_t next_sid_to_persist =
           ComputeMonotonicNextSeqIdToPersist(next_seq_cursor);
-      batch.Put(engine_->cf_meta(), kNextSeqIdKey,
-                std::to_string(next_sid_to_persist));
+      batch.PutMeta(kNextSeqIdKey, std::to_string(next_sid_to_persist));
       for (const auto& [k, v] : seq_meta_puts) {
-        batch.Put(engine_->cf_meta(), k, v);
+        batch.PutMeta(k, v);
       }
     }
 
@@ -1360,10 +1308,10 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
 Status Catalog::PersistDeferredDropBatchLocked(
     TxnManager* txn_mgr,
     std::vector<std::pair<std::string, std::string>> delete_ranges,
-    const std::function<void(rocksdb::WriteBatch*)>& add_meta_mutations,
+    const std::function<void(StorageWriteBatch*)>& add_meta_mutations,
     DeferredDropEntry* out_drop) {
   auto populate_batch = [&](uint64_t drop_ts,
-                            rocksdb::WriteBatch* batch) -> Status {
+                            StorageWriteBatch* batch) -> Status {
     const uint64_t drop_id = AllocateDeferredDropId();
     DeferredDropEntry drop_entry{drop_id, drop_ts, delete_ranges};
     auto json_res = catalog_detail::SerializeDeferredDropJson(drop_entry);
@@ -1372,19 +1320,19 @@ Status Catalog::PersistDeferredDropBatchLocked(
     }
 
     add_meta_mutations(batch);
-    batch->Put(engine_->cf_meta(), GcDropMetaKey(drop_id), json_res.value());
+    batch->PutMeta(GcDropMetaKey(drop_id), json_res.value());
     *out_drop = std::move(drop_entry);
     return Status::Ok();
   };
 
   if (txn_mgr != nullptr) {
     return txn_mgr->CommitExternalBatch(
-        [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
           return populate_batch(commit_ts, batch);
         });
   }
 
-  rocksdb::WriteBatch batch;
+  StorageWriteBatch batch = engine_->NewWriteBatch();
   if (Status st = populate_batch(/*drop_ts=*/0, &batch); !st.ok()) {
     return st;
   }
@@ -1502,18 +1450,14 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     DeferredDropEntry committed_drop;
     if (Status st = PersistDeferredDropBatchLocked(
             txn_mgr, std::move(delete_ranges),
-            [&](rocksdb::WriteBatch* batch) {
-              batch->Delete(engine_->cf_meta(),
-                            catalog_detail::TableMetaKey(entry->table_id));
-              batch->Delete(engine_->cf_meta(),
-                            catalog_detail::RowIdSeqMetaKey(entry->table_id));
-              batch->Delete(engine_->cf_meta(),
-                            catalog_detail::StatsMetaKey(entry->table_id));
+            [&](StorageWriteBatch* batch) {
+              batch->DeleteMeta(catalog_detail::TableMetaKey(entry->table_id));
+              batch->DeleteMeta(
+                  catalog_detail::RowIdSeqMetaKey(entry->table_id));
+              batch->DeleteMeta(catalog_detail::StatsMetaKey(entry->table_id));
               for (const SequenceCatalogEntry& seq : owned_seqs) {
-                batch->Delete(engine_->cf_meta(),
-                              catalog_detail::SeqDefMetaKey(seq.seq_id));
-                batch->Delete(engine_->cf_meta(),
-                              catalog_detail::SeqValMetaKey(seq.seq_id));
+                batch->DeleteMeta(catalog_detail::SeqDefMetaKey(seq.seq_id));
+                batch->DeleteMeta(catalog_detail::SeqValMetaKey(seq.seq_id));
               }
             },
             &committed_drop);
@@ -1783,7 +1727,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
   uint64_t committed_ts = 0;
 
   Status commit_st = txn_mgr->CommitExternalBatch(
-      [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+      [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
         TableCatalogEntry stamped_table = updated_table;
         stamped_table.indexes.back().created_commit_ts = commit_ts;
         auto serialized_json =
@@ -1799,17 +1743,11 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
               ComputeMonotonicNextIndexIdToPersist(assigned_index_id + 1);
         }
 
-        std::string ts_buf;
-        rocksdb::EncodeU64Ts(commit_ts, &ts_buf);
-        const rocksdb::Slice ts_slice(ts_buf);
-
         for (const BackfillEntry& entry : backfill_entries) {
-          batch->Put(engine_->cf_index(), entry.logical_key, ts_slice,
-                     entry.encoded_value);
+          batch->PutUdt(entry.logical_key, commit_ts, entry.encoded_value);
         }
-        batch->Put(engine_->cf_meta(), table_meta_key, serialized_json.value());
-        batch->Put(engine_->cf_meta(), kNextIndexIdKey,
-                   std::to_string(next_idx_to_persist));
+        batch->PutMeta(table_meta_key, serialized_json.value());
+        batch->PutMeta(kNextIndexIdKey, std::to_string(next_idx_to_persist));
         committed_ts = commit_ts;
         return Status::Ok();
       });
@@ -1939,10 +1877,9 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
     DeferredDropEntry committed_drop;
     if (Status st = PersistDeferredDropBatchLocked(
             txn_mgr, std::move(delete_ranges),
-            [&](rocksdb::WriteBatch* batch) {
-              batch->Put(engine_->cf_meta(),
-                         catalog_detail::TableMetaKey(loc.table_id),
-                         serialized.value());
+            [&](StorageWriteBatch* batch) {
+              batch->PutMeta(catalog_detail::TableMetaKey(loc.table_id),
+                             serialized.value());
             },
             &committed_drop);
         !st.ok()) {
@@ -2189,10 +2126,9 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
   }
 
   {
-    rocksdb::WriteBatch batch;
-    batch.Put(engine_->cf_meta(),
-              catalog_detail::StatsMetaKey(normalized.table_id),
-              serialized.value());
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    batch.PutMeta(catalog_detail::StatsMetaKey(normalized.table_id),
+                  serialized.value());
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
     }
@@ -2241,16 +2177,15 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
 
   if (!published) {
     if (repair_delete_key) {
-      rocksdb::WriteBatch cleanup;
-      cleanup.Delete(engine_->cf_meta(), catalog_detail::StatsMetaKey(tid));
+      StorageWriteBatch cleanup = engine_->NewWriteBatch();
+      cleanup.DeleteMeta(catalog_detail::StatsMetaKey(tid));
       (void)engine_->WriteBatch(&cleanup, /*sync_wal=*/false);
     } else if (repair_repersist.has_value()) {
       if (auto re_json =
               catalog_detail::SerializeTableStatsJson(*repair_repersist);
           re_json.ok()) {
-        rocksdb::WriteBatch repair;
-        repair.Put(engine_->cf_meta(), catalog_detail::StatsMetaKey(tid),
-                   re_json.value());
+        StorageWriteBatch repair = engine_->NewWriteBatch();
+        repair.PutMeta(catalog_detail::StatsMetaKey(tid), re_json.value());
         (void)engine_->WriteBatch(&repair, /*sync_wal=*/false);
       }
     }
@@ -2669,9 +2604,9 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
                                            kMaxRowId - slot->persisted_hwm);
     const int64_t new_hwm = slot->persisted_hwm + step;
 
-    rocksdb::WriteBatch batch;
-    batch.Put(engine_->cf_meta(), catalog_detail::RowIdSeqMetaKey(table_id),
-              std::to_string(new_hwm));
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    batch.PutMeta(catalog_detail::RowIdSeqMetaKey(table_id),
+                  std::to_string(new_hwm));
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
     }

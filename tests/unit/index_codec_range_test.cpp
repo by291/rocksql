@@ -559,17 +559,13 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
 
-    std::string ts0_buf;
-    rocksdb::EncodeU64Ts(0, &ts0_buf);
-    const rocksdb::Slice ts0_slice(ts0_buf);
-
-    rocksdb::WriteBatch batch;
+    StorageWriteBatch batch = eng->NewWriteBatch();
     const std::string live_val =
         RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(1)});
-    batch.Put(eng->cf_data(), "a", ts0_slice, live_val);
-    batch.Put(eng->cf_data(), "a\x00"s, ts0_slice, live_val);
-    batch.Put(eng->cf_data(), "ab", ts0_slice, live_val);
-    batch.Put(eng->cf_data(), "b", ts0_slice, live_val);
+    batch.PutUdt("a", /*ts=*/0, live_val);
+    batch.PutUdt("a\x00"s, /*ts=*/0, live_val);
+    batch.PutUdt("ab", /*ts=*/0, live_val);
+    batch.PutUdt("b", /*ts=*/0, live_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto txn = mgr.Begin();

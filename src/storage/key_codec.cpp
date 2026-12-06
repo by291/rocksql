@@ -1025,6 +1025,31 @@ Result<KeyCodec::DecodedIndexEntry> KeyCodec::DecodeIndexEntry(
                           is_desc, logical_pk);
 }
 
+std::string KeyCodec::EncodeMetaKey(char kind, uint32_t object_id) {
+  std::string key;
+  key.reserve(kMetaKeyBytes);
+  key.push_back(static_cast<char>(kMetaPrefix));
+  key.push_back(kind);
+  AppendUint32BE(object_id, &key);
+  return key;
+}
+
+bool KeyCodec::DecodeMetaKey(std::string_view key, char* kind_out,
+                             uint32_t* object_id_out) noexcept {
+  if (key.size() != kMetaKeyBytes ||
+      static_cast<uint8_t>(key[0]) != kMetaPrefix) {
+    return false;
+  }
+
+  if (kind_out != nullptr) {
+    *kind_out = key[1];
+  }
+  if (object_id_out != nullptr) {
+    *object_id_out = ReadUint32BE(key.data() + 2);
+  }
+  return true;
+}
+
 std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
   // Scan backwards for the rightmost byte strictly less than 0xFF.
   // Truncating after that index and incrementing that byte yields the exact

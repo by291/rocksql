@@ -38,6 +38,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 
 namespace rocksql {
 namespace {
@@ -150,9 +151,8 @@ TEST(Phase54aIntegrationTest,
 
   // Disable auto-compaction during bulk batch inserts so flushed L0 SSTs stay
   // distinct across PK keyspace boundaries (testing `CollectRangeSplitKeys`).
-  ASSERT_TRUE(db->engine()
-                  ->db()
-                  ->SetOptions(db->engine()->cf_data(),
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->SetOptions(RocksEngineTestAccess::CfData(db->engine()),
                                {{"disable_auto_compactions", "true"}})
                   .ok());
 
@@ -163,8 +163,9 @@ TEST(Phase54aIntegrationTest,
                      std::to_string(lo) + ", " + std::to_string(hi) + ") AS g");
     rocksdb::FlushOptions fopts;
     fopts.wait = true;
-    ASSERT_TRUE(
-        db->engine()->db()->Flush(fopts, db->engine()->cf_data()).ok());
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->Flush(fopts, RocksEngineTestAccess::CfData(db->engine()))
+                    .ok());
   }
 
   ExecOk(sess, "CREATE INDEX idx_t_grp ON idx_t(grp)");

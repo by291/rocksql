@@ -37,6 +37,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 
 namespace rocksql {
 namespace {
@@ -478,9 +479,9 @@ TEST(Phase51bIntegrationTest, PkPrefixRuntimeFilterRangeNarrowingAcrossFlushedSs
            "FROM generate_series(" +
                std::to_string(lo) + ", " + std::to_string(hi) +
                ") AS g, generate_series(1, 3) AS s");
-    ASSERT_TRUE(db->engine()
-                    ->db()
-                    ->Flush(rocksdb::FlushOptions(), db->engine()->cf_data())
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->Flush(rocksdb::FlushOptions(),
+                            RocksEngineTestAccess::CfData(db->engine()))
                     .ok());
   }
 

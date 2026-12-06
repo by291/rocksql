@@ -40,6 +40,7 @@
 #include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
@@ -109,8 +110,9 @@ TEST(Phase51bTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
 
       // Flush memtable to SST after each batch to produce multiple SST files.
       ASSERT_TRUE(
-          engine->db()
-              ->Flush(rocksdb::FlushOptions(), engine->cf_data())
+          RocksEngineTestAccess::Db(engine.get())
+              ->Flush(rocksdb::FlushOptions(),
+                      RocksEngineTestAccess::CfData(engine.get()))
               .ok());
     }
   }
@@ -1061,8 +1063,9 @@ TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
     ASSERT_TRUE(wtxn->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
     ASSERT_TRUE(
-        engine->db()
-            ->Flush(rocksdb::FlushOptions(), engine->cf_data())
+        RocksEngineTestAccess::Db(engine.get())
+            ->Flush(rocksdb::FlushOptions(),
+                    RocksEngineTestAccess::CfData(engine.get()))
             .ok());
   }
 

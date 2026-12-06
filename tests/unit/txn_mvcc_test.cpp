@@ -2189,13 +2189,10 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
   std::thread th_ext([&]() {
     ext_caller_tid = std::this_thread::get_id();
     st_ext = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
           ext_populate_tid = std::this_thread::get_id();
           ext_commit_ts = commit_ts;
-          std::string ts_buf;
-          rocksdb::EncodeU64Ts(commit_ts, &ts_buf);
-          batch->Put(eng->cf_data(), k_ext, rocksdb::Slice(ts_buf),
-                     MakeRowValue(20));
+          batch->PutUdt(k_ext, commit_ts, MakeRowValue(20));
           return Status::Ok();
         });
   });
@@ -2252,10 +2249,8 @@ TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
 
   // Write synthetic unpublished MVCC key at ts=10 while CurrentTimestamp() == 0.
   {
-    std::string ts10_buf;
-    rocksdb::EncodeU64Ts(10, &ts10_buf);
-    rocksdb::WriteBatch raw;
-    raw.Put(eng->cf_data(), k1, rocksdb::Slice(ts10_buf), MakeRowValue(999));
+    StorageWriteBatch raw = eng->NewWriteBatch();
+    raw.PutUdt(k1, /*ts=*/10, MakeRowValue(999));
     ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
@@ -2278,12 +2273,9 @@ TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
   EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
 
   {
-    std::string ts100_buf;
-    rocksdb::EncodeU64Ts(100, &ts100_buf);
-    const rocksdb::Slice ts100_slice(ts100_buf);
-    rocksdb::WriteBatch raw;
-    raw.Put(eng->cf_data(), k2, ts100_slice, MakeRowValue(777));
-    raw.Delete(eng->cf_data(), k3, ts100_slice);
+    StorageWriteBatch raw = eng->NewWriteBatch();
+    raw.PutUdt(k2, /*ts=*/100, MakeRowValue(777));
+    raw.DeleteUdt(k3, /*ts=*/100);
     ASSERT_TRUE(eng->WriteBatch(&raw, false).ok());
   }
 

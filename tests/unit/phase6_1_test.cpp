@@ -44,6 +44,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -143,13 +144,13 @@ TEST(Phase6_1Test, H1RocksEngineConfigAndCliValidation) {
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto eng = std::move(eng_res).value();
 
-  ASSERT_NE(eng->block_cache(), nullptr);
-  ASSERT_NE(eng->write_buffer_manager(), nullptr);
-  EXPECT_EQ(eng->block_cache()->GetCapacity(), 4ULL * 1024ULL * 1024ULL);
-  EXPECT_EQ(eng->write_buffer_manager()->buffer_size(),
-            8ULL * 1024ULL * 1024ULL);
+  ASSERT_NE(RocksEngineTestAccess::BlockCache(eng.get()), nullptr);
+  ASSERT_NE(RocksEngineTestAccess::WriteBufferManager(eng.get()), nullptr);
+  EXPECT_EQ(eng->BlockCacheCapacityBytes(), 4ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(eng->WriteBufferCapacityBytes(), 8ULL * 1024ULL * 1024ULL);
 
-  const rocksdb::DBOptions db_opts = eng->db()->GetDBOptions();
+  const rocksdb::DBOptions db_opts =
+      RocksEngineTestAccess::Db(eng.get())->GetDBOptions();
   EXPECT_EQ(db_opts.max_background_jobs, 3);
   EXPECT_EQ(db_opts.max_subcompactions, 4u);
 
@@ -260,8 +261,9 @@ TEST(Phase6_1Test, H1OlapColdScanDoesNotEvictOltpBlockCache) {
   // Flush `cf_data` memtables to SSTs so reads exercise the RocksDB Block Cache.
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(
-      db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+                  .ok());
 
   // Run `ANALYZE` on both tables (itself a cold `kOlapScanReadOptions` scan).
   ASSERT_TRUE(sess->Execute("ANALYZE hot_oltp").ok());
@@ -375,7 +377,9 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
 
   auto total_sst_entries = [&](rocksdb::ColumnFamilyHandle* cf) -> uint64_t {
     rocksdb::TablePropertiesCollection props;
-    EXPECT_TRUE(db->engine()->db()->GetPropertiesOfAllTables(cf, &props).ok());
+    EXPECT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->GetPropertiesOfAllTables(cf, &props)
+                    .ok());
     uint64_t sum = 0;
     for (const auto& [name, tp] : props) {
       (void)name;
@@ -398,7 +402,8 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
   ASSERT_TRUE(wait_until(
       [&]() {
         return db->engine()->FullHistoryTsLow() > ts_after_update &&
-               total_sst_entries(db->engine()->cf_data()) == 2u;
+               total_sst_entries(RocksEngineTestAccess::CfData(db->engine())) ==
+                   2u;
       },
       std::chrono::seconds(2)));
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -432,7 +437,8 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
       [&]() {
         return db->engine()->FullHistoryTsLow() > ts_after_drop &&
                db->catalog()->PendingDeferredDropCount() == 0u &&
-               total_sst_entries(db->engine()->cf_data()) == 1u;
+               total_sst_entries(RocksEngineTestAccess::CfData(db->engine())) ==
+                   1u;
       },
       std::chrono::seconds(2)));
 }
@@ -459,8 +465,9 @@ TEST(Phase6_1Test, H2PrefixBloomConflictValidationAndCompactCancel) {
   // Bloom filters on disk.
   rocksdb::FlushOptions flush_opts;
   flush_opts.wait = true;
-  ASSERT_TRUE(
-      db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+                  .ok());
 
   // 1. Verify duplicate PK (`23505`) detected cleanly via Prefix Bloom.
   auto dup_res = s1->Execute("INSERT INTO c_t VALUES (1, 99)");

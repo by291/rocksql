@@ -77,16 +77,13 @@
 #include "common/status.hpp"
 #include "txn/txn_commit_participant.hpp"
 
-namespace rocksdb {
-class WriteBatch;
-}  // namespace rocksdb
-
 namespace rocksql {
 
 class LockManager;
 class RocksEngine;
 class SessionRegistry;
 class SsiManager;
+class StorageWriteBatch;
 class Transaction;
 class TxnManager;
 
@@ -236,7 +233,7 @@ class Catalog : public TxnCommitParticipant {
       uint64_t txn_id) override;
   [[nodiscard]] Status StageAndWriteBatch(
       TxnCommitPlan* plan, uint64_t effective_commit_ts,
-      rocksdb::WriteBatch* batch,
+      StorageWriteBatch* batch,
       const std::function<Status()>& write_batch_fn) override;
   void ApplyCommit(uint64_t txn_id, const TxnCommitPlan* plan,
                    uint64_t effective_commit_ts) override;
@@ -1221,7 +1218,7 @@ class Catalog : public TxnCommitParticipant {
   [[nodiscard]] Status PersistDeferredDropBatchLocked(
       TxnManager* txn_mgr,
       std::vector<std::pair<std::string, std::string>> delete_ranges,
-      const std::function<void(rocksdb::WriteBatch*)>& add_meta_mutations,
+      const std::function<void(StorageWriteBatch*)>& add_meta_mutations,
       DeferredDropEntry* out_drop);
 
   // Reverse foreign-key index maintenance helpers (caller holds unique

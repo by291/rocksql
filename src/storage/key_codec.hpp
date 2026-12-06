@@ -78,6 +78,16 @@ class KeyCodec {
  public:
   static constexpr uint8_t kTablePrefix = 0x01;
   static constexpr uint8_t kIndexPrefix = 0x02;
+  static constexpr uint8_t kMetaPrefix = 0x03;
+
+  // Single-byte kind tags partitioning `cf_meta` (`0x03`) transactional catalog
+  // keys `[0x03][kind][object_id: 4B BE]`.
+  static constexpr char kMetaTableKind = 'T';
+  static constexpr char kMetaSchemaKind = 'S';
+  static constexpr char kMetaViewKind = 'V';
+  static constexpr char kMetaTypeKind = 'Y';
+  static constexpr char kMetaSequenceKind = 'Q';
+  static constexpr size_t kMetaKeyBytes = 6;
 
   static constexpr uint8_t kNonNullMarker = 0x00;
   static constexpr uint8_t kNullMarker = 0x01;
@@ -241,6 +251,41 @@ class KeyCodec {
       return DecodeIndexEntry(logical_key, encoded_val, is_unique, idx_types,
                               desc_span, pk_types);
     });
+  }
+
+  // --- Transactional Catalog Metadata Keys (`cf_meta`, `0x03` prefix) ------
+
+  // Encodes a 6-byte transactional catalog key `[0x03][kind][object_id BE]`.
+  [[nodiscard]] static std::string EncodeMetaKey(char kind, uint32_t object_id);
+
+  // Decodes a 6-byte `[0x03][kind][object_id BE]` catalog key. Returns `false`
+  // if `key` is malformed or does not start with `kMetaPrefix`.
+  [[nodiscard]] static bool DecodeMetaKey(std::string_view key, char* kind_out,
+                                          uint32_t* object_id_out) noexcept;
+
+  [[nodiscard]] static std::string EncodeMetaTableKey(uint32_t table_id) {
+    return EncodeMetaKey(kMetaTableKind, table_id);
+  }
+  [[nodiscard]] static std::string EncodeMetaSchemaKey(uint32_t schema_id) {
+    return EncodeMetaKey(kMetaSchemaKind, schema_id);
+  }
+  [[nodiscard]] static std::string EncodeMetaViewKey(uint32_t view_id) {
+    return EncodeMetaKey(kMetaViewKind, view_id);
+  }
+  [[nodiscard]] static std::string EncodeMetaTypeKey(uint32_t type_id) {
+    return EncodeMetaKey(kMetaTypeKind, type_id);
+  }
+  [[nodiscard]] static std::string EncodeMetaSequenceKey(uint32_t seq_id) {
+    return EncodeMetaKey(kMetaSequenceKind, seq_id);
+  }
+
+  // Returns the 1-byte `cf_meta` prefix `"\x03"` and its exclusive upper bound
+  // `"\x04"` for full transactional-catalog prefix scans.
+  [[nodiscard]] static std::string EncodeMetaPrefix() {
+    return std::string(1, static_cast<char>(kMetaPrefix));
+  }
+  [[nodiscard]] static std::string EncodeMetaPrefixUpperBound() {
+    return std::string(1, static_cast<char>(kMetaPrefix + 1u));
   }
 
   // Computes the tightest byte string strictly greater than every key starting

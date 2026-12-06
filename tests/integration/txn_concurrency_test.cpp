@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -313,9 +314,9 @@ TEST(TxnConcurrencyTest, GcRespectsPinnedSnapshotAndReclaimsAfterRollback) {
   ASSERT_TRUE(gc_res.ok()) << gc_res.status().message();
   {
     rocksdb::TablePropertiesCollection props;
-    ASSERT_TRUE(db->engine()
-                    ->db()
-                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->GetPropertiesOfAllTables(
+                        RocksEngineTestAccess::CfData(db->engine()), &props)
                     .ok());
     uint64_t total_entries = 0;
     uint64_t total_deletions = 0;
@@ -515,9 +516,9 @@ TEST(TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection) 
   EXPECT_LE(gc_pinned.value().safe_gc_ts, conflict_ts);
   {
     rocksdb::TablePropertiesCollection props;
-    ASSERT_TRUE(db->engine()
-                    ->db()
-                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->GetPropertiesOfAllTables(
+                        RocksEngineTestAccess::CfData(db->engine()), &props)
                     .ok());
     uint64_t total_deletions = 0;
     for (const auto& [name, tp] : props) {
@@ -583,9 +584,9 @@ TEST(TxnConcurrencyTest, ReadCommittedGcPreservesTombstoneForConflictDetection) 
   ASSERT_TRUE(gc_idle.ok()) << gc_idle.status().message();
   {
     rocksdb::TablePropertiesCollection props;
-    ASSERT_TRUE(db->engine()
-                    ->db()
-                    ->GetPropertiesOfAllTables(db->engine()->cf_data(), &props)
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->GetPropertiesOfAllTables(
+                        RocksEngineTestAccess::CfData(db->engine()), &props)
                     .ok());
     uint64_t total_entries = 0;
     for (const auto& [name, tp] : props) {

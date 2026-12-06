@@ -54,13 +54,10 @@
 #include "txn/txn.hpp"
 #include "txn/txn_commit_participant.hpp"
 
-namespace rocksdb {
-class WriteBatch;
-}  // namespace rocksdb
-
 namespace rocksql {
 
 class RocksEngine;
+class StorageWriteBatch;
 
 // Lightweight atomic pipeline counters summarizing Group Commit batching
 // efficiency and error counts.
@@ -176,7 +173,7 @@ class TxnManager {
   //      releases/hands off leadership, and calls `registry_->OnExternalCommit`.
   [[nodiscard]] Status CommitExternalBatch(
       const std::function<Status(uint64_t commit_ts,
-                                 rocksdb::WriteBatch* batch)>& populate);
+                                 StorageWriteBatch* batch)>& populate);
 
   // Discards buffered writes and unregisters `txn` as aborted.
   void Abort(Transaction* txn);
@@ -264,7 +261,7 @@ class TxnManager {
   // `40001` / I/O error; caller pops or rolls back the savepoint after SSI
   // validation).
   [[nodiscard]] Status StageAndValidateTxnWrites(
-      const Transaction& txn, uint64_t candidate_ts, rocksdb::WriteBatch* batch,
+      const Transaction& txn, uint64_t candidate_ts, StorageWriteBatch* batch,
       const InBatchWriteMap* in_batch_writes, const TxnCommitPlan* plan,
       bool track_ssi, StagedTxnWrites* out) const;
 

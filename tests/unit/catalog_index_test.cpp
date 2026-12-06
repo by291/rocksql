@@ -545,14 +545,15 @@ TEST(CatalogIndexTest, BackwardCompatibleM1TableJsonWithoutIndexesField) {
   auto tmp = FreshTestDir("rocksql_cat_idx_m1_compat_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:1",
-              R"({"table_id":1,"schema_name":"public","table_name":"legacy",)"
-              R"("schema_version":1,"has_hidden_rowid":false,)"
-              R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-              R"("type":"INT4","nullable":false},{"col_id":1,"name":"v",)"
-              R"("type":"INT4","nullable":true}]})");
-    batch.Put(eng->cf_meta(), "seq:next_table_id", "2");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta(
+        "table:1",
+        R"({"table_id":1,"schema_name":"public","table_name":"legacy",)"
+        R"("schema_version":1,"has_hidden_rowid":false,)"
+        R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
+        R"("type":"INT4","nullable":false},{"col_id":1,"name":"v",)"
+        R"("type":"INT4","nullable":true}]})");
+    batch.PutMeta("seq:next_table_id", "2");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     TxnManager mgr(eng.get(), false);
@@ -572,12 +573,13 @@ TEST(CatalogIndexTest, BackwardCompatibleM1TableJsonWithoutIndexesField) {
   // Invalid non-array "indexes" field must fail with INTERNAL_ERROR.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:2",
-              R"({"table_id":2,"schema_name":"public","table_name":"bad",)"
-              R"("schema_version":1,"has_hidden_rowid":false,)"
-              R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-              R"("type":"INT4","nullable":false}],"indexes":"corrupt"})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta(
+        "table:2",
+        R"({"table_id":2,"schema_name":"public","table_name":"bad",)"
+        R"("schema_version":1,"has_hidden_rowid":false,)"
+        R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
+        R"("type":"INT4","nullable":false}],"indexes":"corrupt"})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
@@ -597,9 +599,9 @@ TEST(CatalogIndexTest, CommitExternalBatchAtomicityAndRecovery) {
 
     // Failed callback must NOT advance global_ts_ or touch RocksDB.
     Status fail = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
           EXPECT_EQ(commit_ts, 1u);
-          batch->Put(eng->cf_meta(), "should_not_exist", "val");
+          batch->PutMeta("should_not_exist", "val");
           return Status::Error(SqlState::UNIQUE_VIOLATION, "simulated failure");
         });
     EXPECT_FALSE(fail.ok());
@@ -611,9 +613,9 @@ TEST(CatalogIndexTest, CommitExternalBatchAtomicityAndRecovery) {
 
     // Successful callback writes atomically and advances global_ts_.
     Status ok = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, rocksdb::WriteBatch* batch) -> Status {
+        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
           EXPECT_EQ(commit_ts, 1u);
-          batch->Put(eng->cf_meta(), "ext_key", "ext_val");
+          batch->PutMeta("ext_key", "ext_val");
           return Status::Ok();
         });
     ASSERT_TRUE(ok.ok()) << ok.message();

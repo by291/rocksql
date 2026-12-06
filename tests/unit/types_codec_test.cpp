@@ -460,12 +460,12 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
   // Backward compatibility: JSON without precision/scale still loads cleanly
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:99",
-              R"({"table_id":99,"schema_name":"public","table_name":"m1_old",)"
-              R"("schema_version":1,"has_hidden_rowid":false,)"
-              R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-              R"("type":"INT4","nullable":false}]})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("table:99",
+                  R"({"table_id":99,"schema_name":"public","table_name":"m1_old",)"
+                  R"("schema_version":1,"has_hidden_rowid":false,)"
+                  R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
+                  R"("type":"INT4","nullable":false}]})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
@@ -477,12 +477,12 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
   // Corrupt NUMERIC metadata (missing precision/scale) must return INTERNAL_ERROR
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "table:100",
-              R"({"table_id":100,"schema_name":"public","table_name":"bad_num",)"
-              R"("schema_version":1,"has_hidden_rowid":false,)"
-              R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"n",)"
-              R"("type":"NUMERIC","nullable":false}]})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("table:100",
+                  R"({"table_id":100,"schema_name":"public","table_name":"bad_num",)"
+                  R"("schema_version":1,"has_hidden_rowid":false,)"
+                  R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"n",)"
+                  R"("type":"NUMERIC","nullable":false}]})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

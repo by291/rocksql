@@ -70,6 +70,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -156,12 +157,14 @@ std::map<std::string, std::string> SnapshotColumnFamily(
   std::string max_ts_buf;
   rocksdb::Slice max_ts_slice;
   rocksdb::ReadOptions ro;
-  if (cf == eng->cf_data() || cf == eng->cf_index()) {
+  if (cf == RocksEngineTestAccess::CfData(eng) ||
+      cf == RocksEngineTestAccess::CfIndex(eng)) {
     rocksdb::EncodeU64Ts(std::numeric_limits<uint64_t>::max(), &max_ts_buf);
     max_ts_slice = rocksdb::Slice(max_ts_buf);
     ro.timestamp = &max_ts_slice;
   }
-  std::unique_ptr<rocksdb::Iterator> it(eng->db()->NewIterator(ro, cf));
+  std::unique_ptr<rocksdb::Iterator> it(
+      RocksEngineTestAccess::Db(eng)->NewIterator(ro, cf));
   for (it->SeekToFirst(); it->Valid(); it->Next()) {
     snapshot.emplace(it->key().ToString(), it->value().ToString());
   }
@@ -249,7 +252,7 @@ TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) 
   {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
     const auto baseline_meta =
-        SnapshotColumnFamily(db->engine(), db->engine()->cf_meta());
+        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
     auto s = db->CreateSession();
 
     ASSERT_TRUE(s->Execute("BEGIN").ok());
@@ -271,9 +274,9 @@ TEST(TransactionalDdlTest, Area1AtomicCommitInTxnIndexScanAndRestartDurability) 
 
     // Zero RocksDB metadata or data writes may hit disk before `COMMIT` so a
     // crash mid-transaction leaves zero partial DDL state.
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_meta()),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_TRUE(SnapshotColumnFamily(db->engine(), db->engine()->cf_data()).empty());
+    EXPECT_TRUE(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())).empty());
 
     // Inside the SAME uncommitted transaction, the planner sees `idx_t_k` via
     // `Catalog::active_txn_overlay_` and queries read uncommitted backfilled
@@ -347,9 +350,9 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
     ASSERT_TRUE(s->Execute("CREATE INDEX idx_base_v ON base_tbl(v)").ok());
 
     baseline_meta =
-        SnapshotColumnFamily(db->engine(), db->engine()->cf_meta());
+        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
     baseline_data =
-        SnapshotColumnFamily(db->engine(), db->engine()->cf_data());
+        SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine()));
     ASSERT_FALSE(baseline_meta.empty());
     ASSERT_FALSE(baseline_data.empty());
 
@@ -363,9 +366,9 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
 
     // While staged in `Catalog`'s overlay, `cf_meta` and `cf_data` must stay
     // byte-for-byte identical to the committed baseline.
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_meta()),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_data()),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())),
               baseline_data);
 
     EXPECT_EQ(MustExecOne(s.get(), "ROLLBACK").command_tag, "ROLLBACK");
@@ -392,9 +395,9 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
     auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
     auto s = db->CreateSession();
 
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_meta()),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfMeta(db->engine())),
               baseline_meta);
-    EXPECT_EQ(SnapshotColumnFamily(db->engine(), db->engine()->cf_data()),
+    EXPECT_EQ(SnapshotColumnFamily(db->engine(), RocksEngineTestAccess::CfData(db->engine())),
               baseline_data);
     EXPECT_EQ(s->Execute("SELECT * FROM temp_t").status().sql_state(),
               SqlState::UNDEFINED_TABLE);

@@ -209,8 +209,8 @@ TEST(StatsCostUnitTest,
     const std::string key = "stats:" + std::to_string(tid);
 
     auto put_meta = [&](const std::string& val) {
-      rocksdb::WriteBatch wb;
-      wb.Put(engine->cf_meta(), key, val);
+      StorageWriteBatch wb = engine->NewWriteBatch();
+      wb.PutMeta(key, val);
       ASSERT_TRUE(engine->WriteBatch(&wb, /*sync_wal=*/false).ok());
     };
 

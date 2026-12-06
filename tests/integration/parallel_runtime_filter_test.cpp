@@ -51,6 +51,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 
 namespace rocksql {
 namespace {
@@ -151,8 +152,9 @@ class ParallelRuntimeFilterTest : public ::testing::Test {
     ASSERT_NE(db_->engine(), nullptr);
     rocksdb::FlushOptions fopts;
     fopts.wait = true;
-    const rocksdb::Status st =
-        db_->engine()->db()->Flush(fopts, db_->engine()->cf_data());
+    const rocksdb::Status st = RocksEngineTestAccess::Db(db_->engine())
+                                   ->Flush(fopts, RocksEngineTestAccess::CfData(
+                                                      db_->engine()));
     ASSERT_TRUE(st.ok()) << st.ToString();
   }
 

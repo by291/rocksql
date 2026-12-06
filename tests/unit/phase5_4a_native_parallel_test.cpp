@@ -50,6 +50,7 @@
 #include "planner/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -586,8 +587,8 @@ TEST(Phase54aTest,
   // Disable auto-compaction during setup so the 4 PK SSTs and 4 secondary-index
   // SSTs stay distinct on disk (avoiding L0->L1 merge into 1 tiny SST under
   // `level0_file_num_compaction_trigger = 4`).
-  ASSERT_TRUE(engine->db()
-                  ->SetOptions(engine->cf_data(),
+  ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                  ->SetOptions(RocksEngineTestAccess::CfData(engine.get()),
                                {{"disable_auto_compactions", "true"}})
                   .ok());
 
@@ -626,8 +627,14 @@ TEST(Phase54aTest,
 
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_data()).ok());
-    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_index()).ok());
+    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                    ->Flush(flush_opts,
+                            RocksEngineTestAccess::CfData(engine.get()))
+                    .ok());
+    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                    ->Flush(flush_opts,
+                            RocksEngineTestAccess::CfIndex(engine.get()))
+                    .ok());
   }
 
   for (int32_t batch = 0; batch < 4; ++batch) {
@@ -646,7 +653,10 @@ TEST(Phase54aTest,
 
     rocksdb::FlushOptions flush_opts;
     flush_opts.wait = true;
-    ASSERT_TRUE(engine->db()->Flush(flush_opts, engine->cf_index()).ok());
+    ASSERT_TRUE(RocksEngineTestAccess::Db(engine.get())
+                    ->Flush(flush_opts,
+                            RocksEngineTestAccess::CfIndex(engine.get()))
+                    .ok());
   }
 
   // 1. Verify `RocksEngine::CollectRangeSplitKeys(start_key, end_key, max)`

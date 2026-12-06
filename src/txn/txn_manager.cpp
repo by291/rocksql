@@ -16,10 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include <rocksdb/comparator.h>
-#include <rocksdb/slice.h>
-#include <rocksdb/write_batch.h>
-
 #include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "storage/key_codec.hpp"
@@ -488,7 +484,7 @@ Status TxnManager::ExecuteReadOnlyCommitFastPath(
 }
 
 Status TxnManager::StageAndValidateTxnWrites(
-    const Transaction& txn, uint64_t candidate_ts, rocksdb::WriteBatch* batch,
+    const Transaction& txn, uint64_t candidate_ts, StorageWriteBatch* batch,
     const InBatchWriteMap* in_batch_writes, const TxnCommitPlan* plan,
     bool track_ssi, StagedTxnWrites* out) const {
   assert(batch != nullptr && out != nullptr);
@@ -496,10 +492,6 @@ Status TxnManager::StageAndValidateTxnWrites(
 
   constexpr size_t kValidationChunkSize = 256;
   constexpr uint64_t kMaxUdtTs = std::numeric_limits<uint64_t>::max();
-
-  std::string ts_buf;
-  rocksdb::EncodeU64Ts(candidate_ts, &ts_buf);
-  const rocksdb::Slice ts_slice(ts_buf);
 
   const uint64_t visible_ts = watermark_->VisibleTs();
 
@@ -638,11 +630,10 @@ Status TxnManager::StageAndValidateTxnWrites(
       }
 
       // Stage directly into `batch` in the same single pass.
-      rocksdb::ColumnFamilyHandle* cf = engine_->DataCfForKey(item.logical_key);
       if (item.write_entry.is_delete) {
-        batch->Delete(cf, item.logical_key, ts_slice);
+        batch->DeleteUdt(item.logical_key, candidate_ts);
       } else {
-        batch->Put(cf, item.logical_key, ts_slice, item.write_entry.value);
+        batch->PutUdt(item.logical_key, candidate_ts, item.write_entry.value);
       }
 
       if (track_ssi) {
@@ -803,7 +794,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   // transaction's write buffer spilled; skipped entirely when `batch.size() == 1`.
   const bool track_in_batch = (batch.size() > 1);
   InBatchWriteMap in_batch_writes;
-  rocksdb::WriteBatch merged_batch;
+  StorageWriteBatch merged_batch = engine_->NewWriteBatch();
 
   // Only the active Leader ever allocates from `watermark_`, so `base_ts`
   // remains constant throughout this loop and `AllocateBatch(accepted_count)`
@@ -931,8 +922,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   assert(first_ts == base_ts + 1 &&
          "Active Leader timestamp allocation diverged from base_ts");
   const uint64_t max_ts = base_ts + accepted_count;
-  merged_batch.Put(engine_->cf_sys(), kLastCommitTsMetaKey,
-                   EncodeUint64BE(max_ts));
+  merged_batch.PutSys(kLastCommitTsMetaKey, EncodeUint64BE(max_ts));
 
   Status write_status = InvokeBeforeWriteBatchHook(accepted_count);
   if (write_status.ok()) {
@@ -1057,7 +1047,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
   // Step 1: Single-pass MVCC validation + UDT WriteBatch staging across all
   // surviving buffered writes (`!plan->IsKeyDropped(lk)`).
-  rocksdb::WriteBatch batch;
+  StorageWriteBatch batch = engine_->NewWriteBatch();
   StagedTxnWrites staged;
   Status stage_st = StageAndValidateTxnWrites(
       *txn, commit_ts, &batch, /*in_batch_writes=*/nullptr, active_plan,
@@ -1135,8 +1125,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       return alloc_res.status();
     }
     assert(alloc_res.value() == commit_ts);
-    batch.Put(engine_->cf_sys(), kLastCommitTsMetaKey,
-              EncodeUint64BE(commit_ts));
+    batch.PutSys(kLastCommitTsMetaKey, EncodeUint64BE(commit_ts));
   }
 
   // Step 3: Persist to RocksDB BEFORE advancing `watermark_->VisibleTs()`.
@@ -1315,7 +1304,7 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant) {
 }
 
 Status TxnManager::CommitExternalBatch(
-    const std::function<Status(uint64_t commit_ts, rocksdb::WriteBatch* batch)>&
+    const std::function<Status(uint64_t commit_ts, StorageWriteBatch* batch)>&
         populate) {
   if (!init_status_.ok()) {
     return init_status_;
@@ -1351,7 +1340,7 @@ Status TxnManager::CommitExternalBatch(
   }
   const uint64_t commit_ts = current_ts + 1;
 
-  rocksdb::WriteBatch batch;
+  StorageWriteBatch batch = engine_->NewWriteBatch();
   if (Status st = populate(commit_ts, &batch); !st.ok()) {
     // Return callback failures cleanly without touching RocksDB, allocating a
     // watermark span, or stalling subsequent queued commits.
@@ -1366,8 +1355,7 @@ Status TxnManager::CommitExternalBatch(
   }
   assert(alloc_res.value() == commit_ts);
 
-  batch.Put(engine_->cf_sys(), kLastCommitTsMetaKey,
-            EncodeUint64BE(commit_ts));
+  batch.PutSys(kLastCommitTsMetaKey, EncodeUint64BE(commit_ts));
 
   // Persist all cf_data/cf_index/cf_meta/cf_sys mutations together with
   // `meta:last_commit_ts` BEFORE calling `watermark_->Complete()` so concurrent

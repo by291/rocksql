@@ -30,8 +30,6 @@
 #include <utility>
 #include <vector>
 
-#include <rocksdb/write_batch.h>
-
 #include "common/blocking_wait_scope.hpp"
 #include "storage/rocks_engine.hpp"
 
@@ -843,13 +841,10 @@ Result<SequenceCatalogEntry> Catalog::CreateSequence(
     const uint32_t next_sid_to_persist =
         ComputeMonotonicNextSeqIdToPersist(assigned_id + 1);
 
-    rocksdb::WriteBatch batch;
-    batch.Put(engine_->cf_meta(), catalog_detail::SeqDefMetaKey(assigned_id),
-              def_json.value());
-    batch.Put(engine_->cf_meta(), catalog_detail::SeqValMetaKey(assigned_id),
-              val_json.value());
-    batch.Put(engine_->cf_meta(), kNextSeqIdKey,
-              std::to_string(next_sid_to_persist));
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    batch.PutMeta(catalog_detail::SeqDefMetaKey(assigned_id), def_json.value());
+    batch.PutMeta(catalog_detail::SeqValMetaKey(assigned_id), val_json.value());
+    batch.PutMeta(kNextSeqIdKey, std::to_string(next_sid_to_persist));
 
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
@@ -973,9 +968,9 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
     return def_json.status();
   }
 
-  rocksdb::WriteBatch batch;
-  batch.Put(engine_->cf_meta(), catalog_detail::SeqDefMetaKey(validated.seq_id),
-            def_json.value());
+  StorageWriteBatch batch = engine_->NewWriteBatch();
+  batch.PutMeta(catalog_detail::SeqDefMetaKey(validated.seq_id),
+                def_json.value());
 
   const bool direction_flipped =
       (updated.increment > 0) != (validated.increment > 0);
@@ -990,9 +985,8 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
     if (!val_json.ok()) {
       return val_json.status();
     }
-    batch.Put(engine_->cf_meta(),
-              catalog_detail::SeqValMetaKey(validated.seq_id),
-              val_json.value());
+    batch.PutMeta(catalog_detail::SeqValMetaKey(validated.seq_id),
+                  val_json.value());
   }
 
   if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
@@ -1058,11 +1052,9 @@ Status Catalog::DropSequence(std::string_view schema, std::string_view seq_name,
     slot_lock = std::unique_lock<std::mutex>(slot->mu);
   }
 
-  rocksdb::WriteBatch batch;
-  batch.Delete(engine_->cf_meta(),
-               catalog_detail::SeqDefMetaKey(existing->seq_id));
-  batch.Delete(engine_->cf_meta(),
-               catalog_detail::SeqValMetaKey(existing->seq_id));
+  StorageWriteBatch batch = engine_->NewWriteBatch();
+  batch.DeleteMeta(catalog_detail::SeqDefMetaKey(existing->seq_id));
+  batch.DeleteMeta(catalog_detail::SeqValMetaKey(existing->seq_id));
   if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
     return st;
   }
@@ -1566,9 +1558,8 @@ Result<int64_t> Catalog::NextVal(uint32_t seq_id) {
       return val_json.status();
     }
 
-    rocksdb::WriteBatch batch;
-    batch.Put(engine_->cf_meta(), catalog_detail::SeqValMetaKey(seq_id),
-              val_json.value());
+    StorageWriteBatch batch = engine_->NewWriteBatch();
+    batch.PutMeta(catalog_detail::SeqValMetaKey(seq_id), val_json.value());
     if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
       return st;
     }
@@ -1664,9 +1655,8 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
     return val_json.status();
   }
 
-  rocksdb::WriteBatch batch;
-  batch.Put(engine_->cf_meta(), catalog_detail::SeqValMetaKey(seq_id),
-            val_json.value());
+  StorageWriteBatch batch = engine_->NewWriteBatch();
+  batch.PutMeta(catalog_detail::SeqValMetaKey(seq_id), val_json.value());
   if (Status st = engine_->WriteBatch(&batch, sync_wal_); !st.ok()) {
     return st;
   }

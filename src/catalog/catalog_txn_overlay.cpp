@@ -41,12 +41,6 @@
 #include <utility>
 #include <vector>
 
-#include <rocksdb/iterator.h>
-#include <rocksdb/options.h>
-#include <rocksdb/slice.h>
-#include <rocksdb/comparator.h>
-#include <rocksdb/write_batch.h>
-
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
@@ -215,16 +209,13 @@ Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   // crash atomicity (either both replay or neither replays on WAL recovery).
   const uint64_t delete_ts =
       std::max(safe_gc_ts, engine_->FullHistoryTsLow());
-  std::string ts_buf;
-  rocksdb::EncodeU64Ts(delete_ts, &ts_buf);
-  const rocksdb::Slice ts_slice(ts_buf);
 
-  rocksdb::WriteBatch batch;
+  StorageWriteBatch batch = engine_->NewWriteBatch();
   for (const DeferredDropEntry& entry : eligible) {
     for (const auto& [start, end] : entry.data_delete_ranges) {
-      batch.DeleteRange(engine_->DataCfForKey(start), start, end, ts_slice);
+      batch.DeleteRangeUdt(start, end, delete_ts);
     }
-    batch.Delete(engine_->cf_meta(), GcDropMetaKey(entry.drop_id));
+    batch.DeleteMeta(GcDropMetaKey(entry.drop_id));
   }
 
   if (Status st = engine_->WriteBatch(&batch, /*sync_wal=*/false); !st.ok()) {
@@ -2779,7 +2770,7 @@ Result<std::unique_ptr<TxnCommitPlan>> Catalog::PrepareCommit(uint64_t txn_id) {
 
 Status Catalog::StageAndWriteBatch(
     TxnCommitPlan* base_plan, uint64_t effective_commit_ts,
-    rocksdb::WriteBatch* batch,
+    StorageWriteBatch* batch,
     const std::function<Status()>& write_batch_fn) {
   if (base_plan == nullptr || batch == nullptr || !write_batch_fn) {
     return Status::Error(
@@ -2791,10 +2782,10 @@ Status Catalog::StageAndWriteBatch(
   const CatalogCommitPlan& plan = adapter->plan_;
 
   for (const std::string& meta_del_key : plan.meta_deletes) {
-    batch->Delete(engine_->cf_meta(), meta_del_key);
+    batch->DeleteMeta(meta_del_key);
   }
   for (const auto& [meta_key, meta_val] : plan.meta_puts) {
-    batch->Put(engine_->cf_meta(), meta_key, meta_val);
+    batch->PutMeta(meta_key, meta_val);
   }
 
   for (const std::shared_ptr<const TableCatalogEntry>& tbl_ptr :
@@ -2804,9 +2795,9 @@ Status Catalog::StageAndWriteBatch(
     if (!stamped_json.ok()) {
       return stamped_json.status();
     }
-    batch->Put(engine_->cf_meta(),
-               std::string(kTableKeyPrefix) + std::to_string(tbl_ptr->table_id),
-               stamped_json.value());
+    batch->PutMeta(
+        std::string(kTableKeyPrefix) + std::to_string(tbl_ptr->table_id),
+        stamped_json.value());
   }
 
   if (!plan.deferred_drop_ranges.empty()) {
@@ -2817,7 +2808,7 @@ Status Catalog::StageAndWriteBatch(
     if (!drop_json.ok()) {
       return drop_json.status();
     }
-    batch->Put(engine_->cf_meta(), GcDropMetaKey(drop_id), drop_json.value());
+    batch->PutMeta(GcDropMetaKey(drop_id), drop_json.value());
     adapter->committed_drop_ = std::move(drop_entry);
   }
 
@@ -2833,40 +2824,37 @@ Status Catalog::StageAndWriteBatch(
     if (plan.min_next_table_id > 0) {
       const uint32_t next_tid =
           ComputeMonotonicNextTableIdToPersist(plan.min_next_table_id);
-      batch->Put(engine_->cf_meta(), kNextTableIdKey, std::to_string(next_tid));
+      batch->PutMeta(kNextTableIdKey, std::to_string(next_tid));
     }
     if (plan.min_next_index_id > 0) {
       const uint32_t next_iid =
           ComputeMonotonicNextIndexIdToPersist(plan.min_next_index_id);
-      batch->Put(engine_->cf_meta(), kNextIndexIdKey, std::to_string(next_iid));
+      batch->PutMeta(kNextIndexIdKey, std::to_string(next_iid));
     }
     if (plan.min_next_seq_id > 0) {
       const uint32_t next_sid =
           ComputeMonotonicNextSeqIdToPersist(plan.min_next_seq_id);
-      batch->Put(engine_->cf_meta(), kNextSeqIdKey, std::to_string(next_sid));
+      batch->PutMeta(kNextSeqIdKey, std::to_string(next_sid));
     }
     if (plan.min_next_schema_id > 0) {
       const uint32_t next_sch_id =
           ComputeMonotonicNextSchemaIdToPersist(plan.min_next_schema_id);
-      batch->Put(engine_->cf_meta(), kNextSchemaIdKey,
-                 std::to_string(next_sch_id));
+      batch->PutMeta(kNextSchemaIdKey, std::to_string(next_sch_id));
     }
     if (plan.min_next_view_id > 0) {
       const uint32_t next_vid =
           ComputeMonotonicNextViewIdToPersist(plan.min_next_view_id);
-      batch->Put(engine_->cf_meta(), kNextViewIdKey, std::to_string(next_vid));
+      batch->PutMeta(kNextViewIdKey, std::to_string(next_vid));
     }
     if (plan.min_next_type_id > 0) {
       const uint32_t next_typid =
           ComputeMonotonicNextTypeIdToPersist(plan.min_next_type_id);
-      batch->Put(engine_->cf_meta(), kNextTypeIdKey,
-                 std::to_string(next_typid));
+      batch->PutMeta(kNextTypeIdKey, std::to_string(next_typid));
     }
     if (plan.min_next_stat_id > 0) {
       const uint32_t next_stat_id =
           ComputeMonotonicNextStatIdToPersist(plan.min_next_stat_id);
-      batch->Put(engine_->cf_meta(), kNextStatIdKey,
-                 std::to_string(next_stat_id));
+      batch->PutMeta(kNextStatIdKey, std::to_string(next_stat_id));
     }
     return write_batch_fn();
   }

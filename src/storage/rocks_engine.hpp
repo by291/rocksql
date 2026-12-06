@@ -4,7 +4,11 @@
 // storage/rocks_engine.hpp — 4-CF RocksDB User-Defined Timestamp Storage Engine
 // =============================================================================
 //
-// Manages the single RocksDB database instance backing a RockSQL cluster.
+// Manages the single RocksDB database instance backing a RockSQL cluster,
+// hiding every `<rocksdb/...>` header behind `RocksEngine::Impl` (Pimpl) and
+// `StorageWriteBatch` so `RocksDB::rocksdb` remains strictly `PRIVATE` inside
+// `rocksql_storage`.
+//
 // Data is partitioned across four dedicated Column Families alongside RocksDB's
 // required `default` Column Family:
 //   - `cf_data`  (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned table rows
@@ -13,21 +17,24 @@
 //   - `cf_index` (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned secondary
 //                & unique index entries (`0x02` prefix), 4 KiB data blocks,
 //                14-bit Whole-Key Full Bloom Filter, all-level LZ4.
-//   - `cf_sys`   (non-UDT, LZ4): System watermarks (`meta:last_commit_ts`).
-//   - `cf_meta`  (non-UDT in Wave 1b, LZ4): Persistent JSON catalog schemas,
-//                sequences, deferred drop markers, and table statistics.
+//   - `cf_sys`   (non-UDT, LZ4): Non-transactional runtime watermarks
+//                (`meta:last_commit_ts`, sequence counters, stats, gc_drop).
+//   - `cf_meta`  (non-UDT in Tasks 1–2, UDT in Task 3, LZ4): Persistent catalog
+//                schemas (`table`, `schema`, `view`, `type`, `seq_def`).
 //
 // Lifecycle Invariant (RocksDB Requirement):
 //   Every `rocksdb::ColumnFamilyHandle*` returned by `rocksdb::DB::Open` MUST
 //   be destroyed via `db->DestroyColumnFamilyHandle(...)` BEFORE destroying
-//   the `rocksdb::DB` instance itself. `RocksEngine::~RocksEngine()` enforces
+//   the `rocksdb::DB` instance itself. `RocksEngine::Impl::~Impl()` enforces
 //   this ordering unconditionally.
 //
 // Layer Boundary Invariant:
-//   `src/storage/` has ZERO dependencies on `txn/` or `catalog/`.
+//   `src/storage/` has ZERO dependencies on `txn/` or `catalog/`, and
+//   `storage/rocks_engine.hpp` exposes ZERO `<rocksdb/...>` types.
 // =============================================================================
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -37,17 +44,14 @@
 #include <string_view>
 #include <vector>
 
-#include <rocksdb/cache.h>
-#include <rocksdb/db.h>
-#include <rocksdb/options.h>
-#include <rocksdb/write_batch.h>
-#include <rocksdb/write_buffer_manager.h>
-
 #include "common/status.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
 
 namespace rocksql {
+
+class RocksEngine;
+class RocksEngineTestAccess;
 
 // Tuning options for `RocksEngine::Open`. Zero values select safe HTAP
 // defaults (128 MiB shared LRU block cache, 64 MiB independent write-buffer
@@ -58,10 +62,62 @@ struct RocksEngineOptions {
   uint32_t max_background_jobs = 0;
 };
 
+// Opaque, RocksDB-free atomic write batch bound to a `RocksEngine` instance.
+// Supports savepoints for single-pass commit conflict isolation and auto-routes
+// UDT keys (`0x01` -> `cf_data`, `0x02` -> `cf_index`, `0x03` -> `cf_meta`).
+class StorageWriteBatch {
+ public:
+  explicit StorageWriteBatch(const RocksEngine* engine);
+  ~StorageWriteBatch();
+
+  StorageWriteBatch(const StorageWriteBatch&) = delete;
+  StorageWriteBatch& operator=(const StorageWriteBatch&) = delete;
+  StorageWriteBatch(StorageWriteBatch&& other) noexcept;
+  StorageWriteBatch& operator=(StorageWriteBatch&& other) noexcept;
+
+  // Buffers a UDT Put into the CF owning `logical_key` (`cf_data` / `cf_index`
+  // / `cf_meta`) at commit timestamp `ts`.
+  void PutUdt(std::string_view logical_key, uint64_t ts,
+              std::string_view value);
+
+  // Buffers a UDT Delete tombstone into the CF owning `logical_key` at `ts`.
+  void DeleteUdt(std::string_view logical_key, uint64_t ts);
+
+  // Buffers a UDT DeleteRange `[start_key, end_key)` into the CF owning
+  // `start_key` at timestamp `ts`.
+  void DeleteRangeUdt(std::string_view start_key, std::string_view end_key,
+                      uint64_t ts);
+
+  // Buffers a non-UDT Put/Delete into `cf_sys`.
+  void PutSys(std::string_view key, std::string_view value);
+  void DeleteSys(std::string_view key);
+
+  // Transitional non-UDT `cf_meta` helpers (removed when `cf_meta` flips to
+  // UDT in Wave 1c Task 3).
+  void PutMeta(std::string_view key, std::string_view value);
+  void DeleteMeta(std::string_view key);
+
+  // Savepoint stack matching RocksDB `WriteBatch` semantics for single-pass
+  // conflict isolation during Group Commit staging.
+  void SetSavePoint();
+  [[nodiscard]] Status RollbackToSavePoint();
+  [[nodiscard]] Status PopSavePoint();
+  void Clear();
+
+  [[nodiscard]] uint32_t Count() const noexcept;
+  [[nodiscard]] size_t ApproximateDataSize() const noexcept;
+
+ private:
+  friend class RocksEngine;
+
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Owns the RocksDB instance and its `default`, `cf_meta`, `cf_data`,
-// `cf_index`, and `cf_sys` handles. Implements `StorageAccess` so upper layers
-// (`execution/`, `server/`) interact with storage metadata without depending
-// on `<rocksdb/...>`. Non-copyable and non-movable.
+// `cf_index`, and `cf_sys` handles behind an opaque Pimpl. Implements
+// `StorageAccess` so upper layers interact with storage without depending on
+// `<rocksdb/...>`. Non-copyable and non-movable.
 class RocksEngine final : public StorageAccess {
  public:
   static constexpr const char* kCfMetaName = "cf_meta";
@@ -78,8 +134,8 @@ class RocksEngine final : public StorageAccess {
 
   // Opens an existing RocksDB directory or initializes a fresh one with the
   // `default`, `cf_meta`, `cf_data`, `cf_index`, and `cf_sys` column families.
-  // Recovers and harmonizes `full_history_ts_low` across `cf_data` and
-  // `cf_index` from RocksDB MANIFEST metadata.
+  // Recovers and harmonizes `full_history_ts_low` across all UDT CFs from
+  // RocksDB MANIFEST metadata.
   [[nodiscard]] static Result<std::unique_ptr<RocksEngine>> Open(
       const std::string& data_dir, const RocksEngineOptions& opts = {});
 
@@ -87,45 +143,21 @@ class RocksEngine final : public StorageAccess {
     return StorageFormat::ROW_ROCKSDB;
   }
 
-  [[nodiscard]] rocksdb::DB* db() const noexcept { return db_.get(); }
-
-  // Returns the shared RocksDB LRU block cache attached to all column families.
-  [[nodiscard]] std::shared_ptr<rocksdb::Cache> block_cache() const noexcept {
-    return block_cache_;
-  }
-
-  // Returns the shared RocksDB `WriteBufferManager` bounding memtables across
-  // all column families independently of `block_cache_`.
-  [[nodiscard]] std::shared_ptr<rocksdb::WriteBufferManager>
-  write_buffer_manager() const noexcept {
-    return write_buffer_manager_;
-  }
-
   // Returns the filesystem directory passed to `RocksEngine::Open()`.
   [[nodiscard]] const std::string& data_dir() const noexcept override {
     return data_dir_;
   }
 
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* cf_meta() const noexcept {
-    return cf_meta_;
-  }
+  // Shared block-cache and write-buffer-manager telemetry (bytes).
+  [[nodiscard]] uint64_t BlockCacheCapacityBytes() const noexcept;
+  [[nodiscard]] uint64_t BlockCacheUsageBytes() const noexcept;
+  [[nodiscard]] uint64_t WriteBufferCapacityBytes() const noexcept;
+  [[nodiscard]] uint64_t WriteBufferUsageBytes() const noexcept;
 
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* cf_data() const noexcept {
-    return cf_data_;
+  // Constructs a new `StorageWriteBatch` bound to this engine.
+  [[nodiscard]] StorageWriteBatch NewWriteBatch() const {
+    return StorageWriteBatch(this);
   }
-
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* cf_index() const noexcept {
-    return cf_index_;
-  }
-
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* cf_sys() const noexcept {
-    return cf_sys_;
-  }
-
-  // Routes a logical key (or keyspace prefix) to its owning UDT Column Family:
-  // `cf_index` iff `key[0] == KeyCodec::kIndexPrefix (0x02)`, else `cf_data`.
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* DataCfForKey(
-      std::string_view logical_key) const noexcept;
 
   // Signals that DDL or deferred-drop reclamation wrote `DeleteRange`
   // tombstones into `cf_data`/`cf_index` so background GC wakes on its next
@@ -140,20 +172,20 @@ class RocksEngine final : public StorageAccess {
   }
 
   // Returns the highest `full_history_ts_low` watermark durably applied across
-  // both UDT column families (`cf_data` and `cf_index`). Recovered on `Open()`.
+  // all UDT column families. Recovered on `Open()`.
   [[nodiscard]] uint64_t FullHistoryTsLow() const noexcept {
     return last_ts_low_.load(std::memory_order_acquire);
   }
 
-  // Monotonically raises RocksDB's native `full_history_ts_low` across both
-  // `cf_data` and `cf_index` so background and manual compactions physically
-  // drop obsolete MVCC versions, point tombstones, and `DeleteRange` tombstones
+  // Monotonically raises RocksDB's native `full_history_ts_low` across all UDT
+  // column families so background and manual compactions physically drop
+  // obsolete MVCC versions, point tombstones, and `DeleteRange` tombstones
   // strictly older than `ts_low`. No-op when `ts_low == 0` or
   // `ts_low <= FullHistoryTsLow()`.
   [[nodiscard]] Status AdvanceFullHistoryTsLow(uint64_t ts_low);
 
-  // Runs an exclusive manual compaction over BOTH `cf_data` and `cf_index`
-  // with `bottommost_level_compaction = kForceOptimized` and
+  // Runs an exclusive manual compaction over all UDT column families with
+  // `bottommost_level_compaction = kForceOptimized` and
   // `max_subcompactions = 4`. Serialized by `compact_mu_` and cooperatively
   // abortable via `canceled` (returning `SqlState::QUERY_CANCELED`).
   [[nodiscard]] Status CompactData(std::atomic<bool>* canceled = nullptr);
@@ -162,14 +194,22 @@ class RocksEngine final : public StorageAccess {
   [[nodiscard]] Result<std::optional<std::string>> GetMeta(
       std::string_view key) const;
 
-  // Point-reads a system watermark entry from `cf_sys` (`std::nullopt` on
-  // NotFound).
+  // Transitional non-UDT full iterator over `cf_meta` (removed in Task 3 when
+  // `cf_meta` flips to UDT and uses `NewStorageIterator`).
+  [[nodiscard]] std::unique_ptr<StorageIterator> NewMetaIterator() const;
+
+  // Point-reads, writes, deletes, or prefix-scans non-UDT `cf_sys` entries.
   [[nodiscard]] Result<std::optional<std::string>> GetSys(
       std::string_view key) const;
+  [[nodiscard]] Status PutSys(std::string_view key, std::string_view value,
+                              bool sync_wal = false);
+  [[nodiscard]] Status DeleteSys(std::string_view key, bool sync_wal = false);
+  [[nodiscard]] std::unique_ptr<StorageIterator> NewSysPrefixIterator(
+      std::string_view prefix) const;
 
-  // Atomically commits a WriteBatch across one or more column families with WAL
+  // Atomically commits `batch` across one or more column families with WAL
   // enabled and configurable fsync durability (`sync_wal`).
-  [[nodiscard]] Status WriteBatch(rocksdb::WriteBatch* batch, bool sync_wal);
+  [[nodiscard]] Status WriteBatch(StorageWriteBatch* batch, bool sync_wal);
 
   // --- Native RocksDB UDT Read & Scan APIs (`cf_data` / `cf_index`) --------
 
@@ -184,8 +224,8 @@ class RocksEngine final : public StorageAccess {
 
   // Batched point-read of `sorted_keys` (caller MUST pass keys in ascending
   // byte order) at MVCC snapshot `read_ts` via native `DB::MultiGet`
-  // (`sorted_input = true`), partitioning seamlessly across `cf_data` and
-  // `cf_index` when mixed.
+  // (`sorted_input = true`), partitioning seamlessly across UDT column
+  // families when mixed.
   //
   // Output pointers are all optional (pass `nullptr` to skip unused work, e.g.
   // `values_out = nullptr` during commit-time conflict validation avoids
@@ -206,8 +246,8 @@ class RocksEngine final : public StorageAccess {
   [[nodiscard]] Result<bool> HasPutInTimestampRange(
       std::string_view logical_key, uint64_t start_ts, uint64_t end_ts) const;
 
-  // Opens a RocksDB-free `StorageIterator` over `DataCfForKey(cf_key_hint)`
-  // scoped to MVCC snapshot `read_ts` and logical key bounds
+  // Opens a RocksDB-free `StorageIterator` over the UDT CF owning
+  // `cf_key_hint`, scoped to MVCC snapshot `read_ts` and logical key bounds
   // `[start_key, end_key)` (empty `start_key`/`end_key` denotes unbounded end),
   // applying HTAP cache/readahead hints from `scan_opts`.
   [[nodiscard]] std::unique_ptr<StorageIterator> NewStorageIterator(
@@ -222,40 +262,25 @@ class RocksEngine final : public StorageAccess {
   [[nodiscard]] std::vector<std::string> CollectTableSplitKeys(
       uint32_t table_id, size_t max_splits) const override;
 
-  // Inspects `DataCfForKey(start_key)` SST metadata to collect up to
-  // `max_splits - 1` sorted, deduplicated **interior** logical split keys
-  // strictly inside `(start_key, end_key)` (empty `end_key` denotes `+infinity`).
+  // Inspects the UDT CF owning `start_key` (falling back to `end_key`) SST
+  // metadata to collect up to `max_splits - 1` sorted, deduplicated
+  // **interior** logical split keys strictly inside `(start_key, end_key)`
+  // (empty `end_key` denotes `+infinity`).
   [[nodiscard]] std::vector<std::string> CollectRangeSplitKeys(
       std::string_view start_key, std::string_view end_key,
       size_t max_splits) const override;
 
  private:
-  RocksEngine(std::string data_dir,
-              std::shared_ptr<rocksdb::Cache> block_cache,
-              std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager,
-              std::unique_ptr<rocksdb::DB> db,
-              rocksdb::ColumnFamilyHandle* cf_default,
-              rocksdb::ColumnFamilyHandle* cf_meta,
-              rocksdb::ColumnFamilyHandle* cf_data,
-              rocksdb::ColumnFamilyHandle* cf_index,
-              rocksdb::ColumnFamilyHandle* cf_sys,
+  friend class StorageWriteBatch;
+  friend class RocksEngineTestAccess;
+
+  struct Impl;
+
+  RocksEngine(std::string data_dir, std::unique_ptr<Impl> impl,
               uint64_t initial_ts_low) noexcept;
 
   std::string data_dir_;
-
-  // Declared BEFORE `db_` so C++ reverse member destruction destroys `db_`
-  // before `block_cache_` and `write_buffer_manager_`.
-  std::shared_ptr<rocksdb::Cache> block_cache_;
-  std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager_;
-
-  // Declaration order is deliberate as an extra safety net, while ~RocksEngine
-  // explicitly destroys all CF handles before resetting `db_`.
-  std::unique_ptr<rocksdb::DB> db_;
-  rocksdb::ColumnFamilyHandle* cf_default_ = nullptr;
-  rocksdb::ColumnFamilyHandle* cf_meta_ = nullptr;
-  rocksdb::ColumnFamilyHandle* cf_data_ = nullptr;
-  rocksdb::ColumnFamilyHandle* cf_index_ = nullptr;
-  rocksdb::ColumnFamilyHandle* cf_sys_ = nullptr;
+  std::unique_ptr<Impl> impl_;
 
   // Monotonic DDL/deferred-drop range-delete notification counter and native
   // RocksDB UDT `full_history_ts_low` coordination state.

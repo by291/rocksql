@@ -65,6 +65,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -207,7 +208,8 @@ int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
 
 int CountMetaKeysWithPrefix(const RocksEngine* eng, std::string_view prefix) {
   std::unique_ptr<rocksdb::Iterator> it(
-      eng->db()->NewIterator(rocksdb::ReadOptions(), eng->cf_meta()));
+      RocksEngineTestAccess::Db(eng)->NewIterator(
+          rocksdb::ReadOptions(), RocksEngineTestAccess::CfMeta(eng)));
   int count = 0;
   for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size()));
        it->Valid() &&

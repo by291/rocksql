@@ -17,6 +17,7 @@
 
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 
 using namespace rocksql;
@@ -328,25 +329,23 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   auto tmp = std::filesystem::temp_directory_path() / "rocksql_storage_test";
   std::filesystem::remove_all(tmp);
   std::string lk1 = KeyCodec::EncodeTableLogicalKey(1, std::vector<Value>{Value::MakeInt4(9)});
-  std::string ts1_buf;
-  rocksdb::EncodeU64Ts(1, &ts1_buf);
   {
     auto eng = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng.ok()) << eng.status().message();
-    ASSERT_NE(eng.value()->db(), nullptr);
-    ASSERT_NE(eng.value()->cf_meta(), nullptr);
-    ASSERT_NE(eng.value()->cf_data(), nullptr);
-    ASSERT_NE(eng.value()->cf_index(), nullptr);
-    ASSERT_NE(eng.value()->cf_sys(), nullptr);
+    ASSERT_NE(RocksEngineTestAccess::Db(eng.value().get()), nullptr);
+    ASSERT_NE(RocksEngineTestAccess::CfMeta(eng.value().get()), nullptr);
+    ASSERT_NE(RocksEngineTestAccess::CfData(eng.value().get()), nullptr);
+    ASSERT_NE(RocksEngineTestAccess::CfIndex(eng.value().get()), nullptr);
+    ASSERT_NE(RocksEngineTestAccess::CfSys(eng.value().get()), nullptr);
 
     auto missing = eng.value()->GetMeta("nonexistent");
     ASSERT_TRUE(missing.ok());
     EXPECT_FALSE(missing.value().has_value());
 
-    rocksdb::WriteBatch batch;
-    batch.Put(eng.value()->cf_meta(), "k1", "v1");
-    batch.Put(eng.value()->cf_sys(), "sys_k", "sys_v");
-    batch.Put(eng.value()->cf_data(), lk1, rocksdb::Slice(ts1_buf), encoded);
+    StorageWriteBatch batch = eng.value()->NewWriteBatch();
+    batch.PutMeta("k1", "v1");
+    batch.PutSys("sys_k", "sys_v");
+    batch.PutUdt(lk1, /*ts=*/1, encoded);
     ASSERT_TRUE(eng.value()->WriteBatch(&batch, true).ok());
   }
   {
@@ -388,11 +387,13 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   auto eng = std::move(eng_res).value();
 
   // Verify DB-level parallel subcompactions enabled by native UDT.
-  EXPECT_EQ(eng->db()->GetDBOptions().max_subcompactions, 4u);
+  auto* db = RocksEngineTestAccess::Db(eng.get());
+  EXPECT_EQ(db->GetDBOptions().max_subcompactions, 4u);
 
   // Verify `cf_data` UDT comparator, tiered compression (L0/L1 LZ4, L2+/bottommost Zstd),
   // 16 KiB block size, and Whole-Key Full Bloom Filter.
-  const rocksdb::Options data_opts = eng->db()->GetOptions(eng->cf_data());
+  const rocksdb::Options data_opts =
+      db->GetOptions(RocksEngineTestAccess::CfData(eng.get()));
   EXPECT_EQ(data_opts.comparator, rocksdb::BytewiseComparatorWithU64Ts());
   EXPECT_TRUE(data_opts.persist_user_defined_timestamps);
   EXPECT_EQ(data_opts.compression, rocksdb::kLZ4Compression);
@@ -412,7 +413,8 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   EXPECT_NE(data_bbto->filter_policy, nullptr);
 
   // Verify `cf_index` UDT comparator, all-level LZ4, 4 KiB blocks, Whole-Key Bloom.
-  const rocksdb::Options index_opts = eng->db()->GetOptions(eng->cf_index());
+  const rocksdb::Options index_opts =
+      db->GetOptions(RocksEngineTestAccess::CfIndex(eng.get()));
   EXPECT_EQ(index_opts.comparator, rocksdb::BytewiseComparatorWithU64Ts());
   EXPECT_TRUE(index_opts.persist_user_defined_timestamps);
   EXPECT_EQ(index_opts.compression, rocksdb::kLZ4Compression);
@@ -425,10 +427,12 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   EXPECT_NE(index_bbto->filter_policy, nullptr);
 
   // Verify `cf_meta` and `cf_sys` remain non-UDT with low-overhead LZ4 compression.
-  const rocksdb::Options meta_opts = eng->db()->GetOptions(eng->cf_meta());
+  const rocksdb::Options meta_opts =
+      db->GetOptions(RocksEngineTestAccess::CfMeta(eng.get()));
   EXPECT_EQ(meta_opts.compression, rocksdb::kLZ4Compression);
   EXPECT_EQ(meta_opts.comparator->timestamp_size(), 0u);
-  const rocksdb::Options sys_opts = eng->db()->GetOptions(eng->cf_sys());
+  const rocksdb::Options sys_opts =
+      db->GetOptions(RocksEngineTestAccess::CfSys(eng.get()));
   EXPECT_EQ(sys_opts.compression, rocksdb::kLZ4Compression);
   EXPECT_EQ(sys_opts.comparator->timestamp_size(), 0u);
 
@@ -442,20 +446,16 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   std::string idx_val = KeyCodec::EncodeIndexValue(false, {});
   EXPECT_TRUE(idx_val.empty());
   {
-    std::string ts_buf;
-    rocksdb::EncodeU64Ts(1, &ts_buf);
-    const rocksdb::Slice ts_slice(ts_buf);
-
-    rocksdb::WriteBatch batch;
+    StorageWriteBatch batch = eng->NewWriteBatch();
     for (int32_t i = 0; i < 64; ++i) {
       std::string lk =
           KeyCodec::EncodeTableLogicalKey(7, std::vector<Value>{Value::MakeInt4(i)});
       std::string val = RowCodec::EncodeLiveRow(
           1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(payload_text)});
-      batch.Put(eng->cf_data(), lk, ts_slice, val);
+      batch.PutUdt(lk, /*ts=*/1, val);
       expected_entries.emplace_back(std::move(lk), std::move(val));
     }
-    batch.Put(eng->cf_index(), idx_key, ts_slice, idx_val);
+    batch.PutUdt(idx_key, /*ts=*/1, idx_val);
     ASSERT_TRUE(eng->WriteBatch(&batch, /*sync_wal=*/false).ok());
     ASSERT_TRUE(eng->CompactData().ok());
   }

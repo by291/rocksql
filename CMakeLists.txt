@@ -26,6 +26,7 @@ add_library(rocksql_core STATIC
   src/common/composite_codec.cpp
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
+  src/common/memory_manager.cpp
   src/common/session_activity.cpp
   src/common/text_utils.cpp
   src/common/timezone.cpp
@@ -33,6 +34,7 @@ add_library(rocksql_core STATIC
   src/common/value.cpp
   src/storage/rocks_engine.cpp
   src/storage/storage_access.cpp
+  src/storage/storage_perf.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
   src/txn/commit_watermark_tracker.cpp
@@ -117,7 +119,6 @@ add_library(rocksql_core STATIC
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
   src/execution/fk_enforcer.cpp
-  src/execution/memory_manager.cpp
   src/execution/parallel_executor.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp

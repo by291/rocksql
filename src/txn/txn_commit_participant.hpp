@@ -30,11 +30,9 @@
 
 #include "common/status.hpp"
 
-namespace rocksdb {
-class WriteBatch;
-}  // namespace rocksdb
-
 namespace rocksql {
+
+class StorageWriteBatch;
 
 // Opaque prepared commit plan extracted by a `TxnCommitParticipant` prior to
 // entering `TxnManager`'s commit pipeline.
@@ -93,7 +91,7 @@ class TxnCommitParticipant {
   // `write_batch_fn()` while holding any required persistence mutex.
   [[nodiscard]] virtual Status StageAndWriteBatch(
       TxnCommitPlan* plan, uint64_t effective_commit_ts,
-      rocksdb::WriteBatch* batch,
+      StorageWriteBatch* batch,
       const std::function<Status()>& write_batch_fn) = 0;
 
   // Publishes committed metadata into the participant's in-memory cache

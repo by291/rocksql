@@ -418,9 +418,9 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     EXPECT_TRUE(cat->GetTableStats(t2_id).has_value());
 
     // Orphaned stats key for a non-existent table_id is safely ignored on Load.
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "stats:99999",
-              R"({"table_id":99999,"row_count":1,"column_stats":[]})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("stats:99999",
+                  R"({"table_id":99999,"row_count":1,"column_stats":[]})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -436,9 +436,8 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     // Corrupt JSON under stats:<t2_id> must NOT brick startup: `Catalog::Load`
     // logs a warning and skips the corrupt stats entry cleanly so the database
     // still opens and `ANALYZE` can rebuild stats.
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "stats:" + std::to_string(t2_id),
-              "{corrupt json!!!");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta("stats:" + std::to_string(t2_id), "{corrupt json!!!");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -452,10 +451,11 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
   // Unparseable min_val text is likewise warned and skipped cleanly on Load.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    rocksdb::WriteBatch batch;
-    batch.Put(eng->cf_meta(), "stats:" + std::to_string(t2_id),
-              R"({"table_id":)" + std::to_string(t2_id) +
-                  R"(,"row_count":3,"column_stats":[{"col_id":0,"null_frac":0.0,"ndv":3,"min_val":"not_an_int","max_val":"30"}]})");
+    StorageWriteBatch batch = eng->NewWriteBatch();
+    batch.PutMeta(
+        "stats:" + std::to_string(t2_id),
+        R"({"table_id":)" + std::to_string(t2_id) +
+            R"(,"row_count":3,"column_stats":[{"col_id":0,"null_frac":0.0,"ndv":3,"min_val":"not_an_int","max_val":"30"}]})");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
