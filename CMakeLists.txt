@@ -367,6 +367,7 @@ if(BUILD_TESTING)
     tests/integration/phase5_5a_integration_test.cpp
     tests/integration/phase5_5b_integration_test.cpp
     tests/integration/phase6_1_integration_test.cpp
+    tests/integration/phase6_2_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)

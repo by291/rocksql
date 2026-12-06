@@ -2095,11 +2095,9 @@ std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables()
       return true;
     }
 
-    if (p.mcv.empty() != matched->mcv.empty()) {
-      return true;
-    }
-    if (!p.mcv.empty() && !matched->mcv.empty() &&
-        std::abs(p.mcv[0].freq - matched->mcv[0].freq) >= 0.05) {
+    const double prev_top_mcv = p.mcv.empty() ? 0.0 : p.mcv[0].freq;
+    const double next_top_mcv = matched->mcv.empty() ? 0.0 : matched->mcv[0].freq;
+    if (std::abs(prev_top_mcv - next_top_mcv) >= 0.05) {
       return true;
     }
   }
