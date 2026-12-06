@@ -537,7 +537,10 @@ RocksEngine::RocksEngine(std::string data_dir, std::unique_ptr<Impl> impl,
                          uint64_t initial_ts_low) noexcept
     : data_dir_(std::move(data_dir)),
       impl_(std::move(impl)),
-      last_ts_low_(initial_ts_low) {}
+      last_ts_low_(initial_ts_low),
+      data_ts_low_(initial_ts_low),
+      index_ts_low_(initial_ts_low),
+      meta_ts_low_(initial_ts_low) {}
 
 RocksEngine::~RocksEngine() = default;
 
@@ -891,31 +894,43 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
   std::string ts_buf;
   rocksdb::EncodeU64Ts(ts_low, &ts_buf);
 
-  const rocksdb::Status s_data =
-      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_data, ts_buf);
-  if (!s_data.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::AdvanceFullHistoryTsLow(cf_data) failed: " +
-            s_data.ToString());
+  // Advance each UDT column family only if its applied watermark is strictly
+  // below `ts_low`, so a transient failure on a later CF cannot cause a retry
+  // with a smaller `ts_low` to trip RocksDB's monotonicity check.
+  if (ts_low > data_ts_low_) {
+    const rocksdb::Status s_data =
+        impl_->db->IncreaseFullHistoryTsLow(impl_->cf_data, ts_buf);
+    if (!s_data.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::AdvanceFullHistoryTsLow(cf_data) failed: " +
+              s_data.ToString());
+    }
+    data_ts_low_ = ts_low;
   }
 
-  const rocksdb::Status s_index =
-      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_index, ts_buf);
-  if (!s_index.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::AdvanceFullHistoryTsLow(cf_index) failed: " +
-            s_index.ToString());
+  if (ts_low > index_ts_low_) {
+    const rocksdb::Status s_index =
+        impl_->db->IncreaseFullHistoryTsLow(impl_->cf_index, ts_buf);
+    if (!s_index.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::AdvanceFullHistoryTsLow(cf_index) failed: " +
+              s_index.ToString());
+    }
+    index_ts_low_ = ts_low;
   }
 
-  const rocksdb::Status s_meta =
-      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_meta, ts_buf);
-  if (!s_meta.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::AdvanceFullHistoryTsLow(cf_meta) failed: " +
-            s_meta.ToString());
+  if (ts_low > meta_ts_low_) {
+    const rocksdb::Status s_meta =
+        impl_->db->IncreaseFullHistoryTsLow(impl_->cf_meta, ts_buf);
+    if (!s_meta.ok()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::AdvanceFullHistoryTsLow(cf_meta) failed: " +
+              s_meta.ToString());
+    }
+    meta_ts_low_ = ts_low;
   }
 
   last_ts_low_.store(ts_low, std::memory_order_release);

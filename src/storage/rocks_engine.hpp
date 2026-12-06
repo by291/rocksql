@@ -273,9 +273,14 @@ class RocksEngine final : public StorageAccess {
   std::unique_ptr<Impl> impl_;
 
   // Monotonic DDL/deferred-drop range-delete notification counter and native
-  // RocksDB UDT `full_history_ts_low` coordination state.
+  // RocksDB UDT `full_history_ts_low` coordination state. Per-CF applied
+  // watermarks (`data_ts_low_`, `index_ts_low_`, `meta_ts_low_`, guarded by
+  // `ts_low_mu_`) preserve monotonicity across partial-failure retries.
   std::atomic<uint64_t> ddl_delete_gen_{0};
   std::atomic<uint64_t> last_ts_low_{0};
+  uint64_t data_ts_low_ = 0;
+  uint64_t index_ts_low_ = 0;
+  uint64_t meta_ts_low_ = 0;
   std::mutex ts_low_mu_;
   std::mutex compact_mu_;
 };

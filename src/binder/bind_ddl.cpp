@@ -1849,9 +1849,10 @@ void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const Catalog& catalog,
             ref.seq_name = resolved.value().seq_name;
           } else {
             ref.seq_id = 0;
-            ref.schema_name = seq_schema.empty()
-                                  ? std::string(Catalog::kDefaultSchema)
-                                  : std::move(seq_schema);
+            // Leave `schema_name` empty when unqualified and unresolved at DDL
+            // bind time so runtime MDL extraction resolves through the active
+            // `search_path` instead of hardcoding `"public"`.
+            ref.schema_name = std::move(seq_schema);
             ref.seq_name = std::move(seq_name);
           }
 

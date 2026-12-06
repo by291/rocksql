@@ -299,14 +299,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
       std::move(parallel_executor), std::move(olap_gate)));
 
-  // Launch background workers only after all owned subsystems are constructed.
-  db->StartGcThread();
-  db->StartAutoAnalyzeThread();
-
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)
           .count();
+  // Emit the startup log strictly BEFORE spawning background worker threads so
+  // `spdlog`'s default logger is initialized before `pthread_create` establishes
+  // a happens-before edge with GC and auto-analyze threads (clean under TSan).
   spdlog::info(
       "database_opened data_dir=\"{}\" tables={} global_ts={} sync_wal={} "
       "gc_interval_ms={} group_commit_delay_us={} "
@@ -316,6 +315,10 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       config.gc_interval_ms, config.group_commit_delay_us,
       config.group_commit_max_batch_size, config.group_commit_max_batch_bytes,
       elapsed_ms);
+
+  // Launch background workers only after all owned subsystems are constructed.
+  db->StartGcThread();
+  db->StartAutoAnalyzeThread();
 
   return db;
 }

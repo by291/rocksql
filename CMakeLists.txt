@@ -144,6 +144,17 @@ add_library(rocksql_catalog STATIC
 target_include_directories(rocksql_catalog
   SYSTEM PRIVATE "${CATALOG_PROTO_GEN_DIR}"
 )
+# Prebuilt vcpkg `libprotobuf.a` is built without `-fsanitize=address` (so
+# `PROTOBUF_MESSAGE_GLOBALS` is OFF inside the library). Protobuf v36's
+# `port_def.inc` turns `PROTOBUF_MESSAGE_GLOBALS` ON whenever
+# `ABSL_HAVE_ADDRESS_SANITIZER` is active, which mismatches `libprotobuf.a`'s
+# `TcParser` table layout under `-fsanitize=address`. Opt out here so
+# `catalog.pb.cc` and `catalog_codec.cpp` stay ABI-compatible with vcpkg
+# `libprotobuf.a` while keeping full ASan instrumentation on `rocksql_catalog`.
+target_compile_definitions(rocksql_catalog
+  PRIVATE
+    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
 target_compile_options(rocksql_catalog PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_catalog
   PUBLIC

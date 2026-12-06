@@ -560,11 +560,12 @@ Result<int64_t> SequenceManager::NextVal(
                          "RocksEngine");
   }
 
-  // If `seq_id` was created or `RESTART`ed inside `viewer_txn`, advance the
-  // transaction's staged runtime state purely in memory (zero disk I/O until
-  // COMMIT, rollbackable across savepoints).
+  // 1. If `seq_id` was created or `RESTART`ed inside `viewer_txn`, advance the
+  //    transaction's staged runtime state purely in memory (zero disk I/O until
+  //    COMMIT, rollbackable across savepoints).
+  std::optional<TxnDdlJournal::StagedSeqRuntime> staged;
   if (viewer_txn != nullptr) {
-    auto staged = viewer_txn->ddl_journal().FindLatestSeqRuntime(seq_id);
+    staged = viewer_txn->ddl_journal().FindLatestSeqRuntime(seq_id);
     if (!exists_committed ||
         (staged.has_value() && !staged->altered_committed_without_restart)) {
       const int64_t cur_val =
@@ -584,19 +585,19 @@ Result<int64_t> SequenceManager::NextVal(
     }
   }
 
-  // Committed sequence: acquire per-sequence `slot->mu` outside `mu_`.
+  // 2. Committed sequence: look up the live `SeqSlot` without lazy creation so
+  //    a concurrent `DROP SEQUENCE` that already erased `seq_slots_[seq_id]`
+  //    can never be resurrected.
   std::shared_ptr<SeqSlot> slot;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    auto& entry_slot = seq_slots_[seq_id];
-    if (!entry_slot) {
-      entry_slot = std::make_shared<SeqSlot>(
-          visible_def,
-          SeqRuntimeState{visible_def.start_value, /*is_called=*/false,
-                          visible_def.start_value,
-                          /*persisted_is_called=*/false});
+    const auto it = seq_slots_.find(seq_id);
+    if (it == seq_slots_.end() || it->second == nullptr) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "sequence with id " + std::to_string(seq_id) + " does not exist");
     }
-    slot = entry_slot;
+    slot = it->second;
   }
 
   std::lock_guard<std::mutex> slot_lock(slot->mu);
@@ -606,11 +607,13 @@ Result<int64_t> SequenceManager::NextVal(
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
 
-  // Use authoritative `slot->def` (or uncommitted altered definition if
-  // `viewer_txn` altered this sequence without `RESTART`).
+  // 3. Determine the effective sequence definition: ONLY use `visible_def` when
+  //    `viewer_txn` explicitly altered THIS sequence without `RESTART`; never
+  //    fall back to unlocked `visible_def` for unrelated DDL in `viewer_txn`.
+  const bool altered_this_seq_without_restart =
+      staged.has_value() && staged->altered_committed_without_restart;
   const SequenceCatalogEntry& eff_def =
-      (viewer_txn != nullptr && viewer_txn->HasMetaWrites()) ? visible_def
-                                                             : slot->def;
+      altered_this_seq_without_restart ? visible_def : slot->def;
   SeqRuntimeState& rt = slot->rt;
 
   auto step = ComputeNextSequenceValue(eff_def, rt.cur_val, rt.is_called);
@@ -620,12 +623,32 @@ Result<int64_t> SequenceManager::NextVal(
   const int64_t next_val = step.value().first;
   const bool wrapped = step.value().second;
 
+  // If an uncommitted `ALTER SEQUENCE` widened bounds or flipped direction such
+  // that `next_val` lies OUTSIDE committed `slot->def.[min_value, max_value]`,
+  // stage the runtime in `ddl_journal()` instead of mutating `slot->rt` /
+  // `cf_sys`, so `ROLLBACK` cannot leave committed runtime permanently out of
+  // bounds of `slot->def`. Otherwise advance `slot->rt` non-transactionally
+  // (preserving RockSQL's non-transactional `nextval()` contract on rollback).
+  if (altered_this_seq_without_restart &&
+      (next_val < slot->def.min_value || next_val > slot->def.max_value)) {
+    viewer_txn->ddl_journal().RecordSeqRuntime(
+        seq_id, next_val, /*is_called=*/true, /*is_reset=*/true,
+        /*altered_committed_without_restart=*/false);
+    return next_val;
+  }
+
   const bool needs_flush =
       !rt.persisted_is_called || wrapped ||
       (eff_def.increment > 0 && next_val > rt.persisted_hwm) ||
       (eff_def.increment < 0 && next_val < rt.persisted_hwm);
   if (needs_flush) {
-    const int64_t new_hwm = ComputeSequenceChunkHwm(eff_def, next_val);
+    // Clamp chunk HWM inside committed `slot->def` bounds when advancing under
+    // an uncommitted `ALTER SEQUENCE`, so `ROLLBACK` + crash recovery never
+    // reloads an out-of-bounds persisted HWM.
+    int64_t new_hwm = ComputeSequenceChunkHwm(eff_def, next_val);
+    if (altered_this_seq_without_restart) {
+      new_hwm = std::clamp(new_hwm, slot->def.min_value, slot->def.max_value);
+    }
     auto val_pb =
         catalog_detail::SerializeSequenceValueProto(new_hwm, /*is_called=*/true);
     if (!val_pb.ok()) {
@@ -653,8 +676,11 @@ Status SequenceManager::SetVal(uint32_t seq_id,
                          "SequenceManager::SetVal called with null RocksEngine");
   }
 
+  // 1. If `seq_id` was created or `RESTART`ed inside `viewer_txn`, validate
+  //    against `visible_def` and stage in `ddl_journal()`.
+  std::optional<TxnDdlJournal::StagedSeqRuntime> staged;
   if (viewer_txn != nullptr) {
-    auto staged = viewer_txn->ddl_journal().FindLatestSeqRuntime(seq_id);
+    staged = viewer_txn->ddl_journal().FindLatestSeqRuntime(seq_id);
     if (!exists_committed ||
         (staged.has_value() && !staged->altered_committed_without_restart)) {
       if (val < visible_def.min_value || val > visible_def.max_value) {
@@ -671,18 +697,17 @@ Status SequenceManager::SetVal(uint32_t seq_id,
     }
   }
 
+  // 2. Committed sequence: look up without lazy resurrection.
   std::shared_ptr<SeqSlot> slot;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    auto& entry_slot = seq_slots_[seq_id];
-    if (!entry_slot) {
-      entry_slot = std::make_shared<SeqSlot>(
-          visible_def,
-          SeqRuntimeState{visible_def.start_value, /*is_called=*/false,
-                          visible_def.start_value,
-                          /*persisted_is_called=*/false});
+    const auto it = seq_slots_.find(seq_id);
+    if (it == seq_slots_.end() || it->second == nullptr) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "sequence with id " + std::to_string(seq_id) + " does not exist");
     }
-    slot = entry_slot;
+    slot = it->second;
   }
 
   std::lock_guard<std::mutex> slot_lock(slot->mu);
@@ -692,14 +717,26 @@ Status SequenceManager::SetVal(uint32_t seq_id,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
 
+  const bool altered_this_seq_without_restart =
+      staged.has_value() && staged->altered_committed_without_restart;
   const SequenceCatalogEntry& eff_def =
-      (viewer_txn != nullptr && viewer_txn->HasMetaWrites()) ? visible_def
-                                                             : slot->def;
+      altered_this_seq_without_restart ? visible_def : slot->def;
   if (val < eff_def.min_value || val > eff_def.max_value) {
     return Status::Errorf(
         SqlState::NUMERIC_OUT_OF_RANGE,
         "setval: value {} is out of bounds for sequence \"{}\" ({}..{})", val,
         eff_def.seq_name, eff_def.min_value, eff_def.max_value);
+  }
+
+  // If `val` lies outside committed `slot->def.[min_value, max_value]` (valid
+  // only under an uncommitted `ALTER SEQUENCE`), stage in `ddl_journal()` so
+  // `ROLLBACK` cannot persist an out-of-bounds runtime value into `cf_sys`.
+  if (altered_this_seq_without_restart &&
+      (val < slot->def.min_value || val > slot->def.max_value)) {
+    viewer_txn->ddl_journal().RecordSeqRuntime(
+        seq_id, val, is_called, /*is_reset=*/true,
+        /*altered_committed_without_restart=*/false);
+    return Status::Ok();
   }
 
   auto val_pb = catalog_detail::SerializeSequenceValueProto(val, is_called);
@@ -900,12 +937,13 @@ Status SequenceManager::CommitLockGuard::ValidateAndStageSysWrites(
       apply.new_persisted_is_called = false;
     } else if (auto slot = find_locked_seq(op.seq_id); slot != nullptr) {
       // Pre-existing committed sequence altered WITHOUT `RESTART`: re-validate
-      // locked live `cur_val` against new `[min_value, max_value]` and flush
-      // `seq_val` whenever increment direction flipped or `persisted_hwm` fell
-      // outside the tightened bounds.
+      // locked live `cur_val` unconditionally (even when `is_called == false`,
+      // matching `ApplyAlterSequenceOptions`) against new `[min_value,
+      // max_value]` and flush `seq_val` whenever increment direction flipped or
+      // `persisted_hwm` fell outside the tightened bounds.
       const SeqRuntimeState& live_rt = slot->rt;
-      if (live_rt.is_called && (live_rt.cur_val < op.new_def.min_value ||
-                                live_rt.cur_val > op.new_def.max_value)) {
+      if (live_rt.cur_val < op.new_def.min_value ||
+          live_rt.cur_val > op.new_def.max_value) {
         return Status::Errorf(
             SqlState::INVALID_PARAMETER_VALUE,
             "current value ({}) of sequence \"{}\" is out of bounds ({}..{})",

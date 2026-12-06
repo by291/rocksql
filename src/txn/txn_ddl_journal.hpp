@@ -181,8 +181,11 @@ class TxnDdlJournal {
         cur.last_val = last_val;
         cur.is_called = is_called;
         cur.is_reset = cur.is_reset || is_reset;
+        // Direct assignment (not `||`) so a subsequent `ALTER SEQUENCE ...
+        // RESTART` or staged `nextval`/`setval` clears an earlier
+        // `altered_committed_without_restart = true` marker within the same
+        // savepoint frame.
         cur.altered_committed_without_restart =
-            cur.altered_committed_without_restart ||
             altered_committed_without_restart;
         return;
       }

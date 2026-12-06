@@ -1014,11 +1014,13 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
   return merged;
 }
 
-std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
+std::pair<std::shared_ptr<const CatalogSnapshot>,
+          std::shared_ptr<const CatalogSnapshot>>
+CatalogStore::VisibleAndCommittedSnapshots(
     const Transaction* viewer_txn) const {
   std::shared_ptr<const CatalogSnapshot> committed = CommittedSnapshot();
   if (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) {
-    return committed;
+    return {committed, committed};
   }
 
   const uint64_t tid = viewer_txn->txn_id();
@@ -1032,7 +1034,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
         it->second.meta_mutation_epoch == meta_epoch &&
         it->second.committed_ddl_epoch == comm_epoch &&
         it->second.snapshot != nullptr) {
-      return it->second.snapshot;
+      return {it->second.snapshot, std::move(committed)};
     }
   }
 
@@ -1046,7 +1048,12 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
     }
     ryow_cache_[tid] = RyowCacheEntry{meta_epoch, comm_epoch, built};
   }
-  return built;
+  return {std::move(built), std::move(committed)};
+}
+
+std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(
+    const Transaction* viewer_txn) const {
+  return VisibleAndCommittedSnapshots(viewer_txn).first;
 }
 
 // =============================================================================
@@ -3619,8 +3626,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     return st;
   }
 
-  // Durable commit succeeded: publish new `CatalogSnapshot` and update
-  // `SequenceManager`, `DeferredDropQueue`, and `StatsManager` atomically.
+  // Durable commit succeeded: install new/updated/dropped `SequenceManager`
+  // slots strictly BEFORE publishing `committed_snapshot_ = next_snap`, so any
+  // concurrent dynamic `nextval()` / `setval()` observing a newly created
+  // sequence in `committed_snapshot_` always finds its initialized `SeqSlot`
+  // (including in-txn staged advances), and any reader still holding the old
+  // snapshot for a dropped sequence immediately observes `42P01`.
+  seq_guard.ApplyCommitted();
+
   if (!final_meta_ops.empty()) {
     std::unique_lock<std::shared_mutex> lock(snapshot_mu_);
     const uint64_t next_epoch =
@@ -3628,8 +3641,6 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     next_snap->ddl_epoch = next_epoch;
     committed_snapshot_ = next_snap;
   }
-
-  seq_guard.ApplyCommitted();
 
   if (staged_drop.has_value()) {
     drop_queue_->OnCommitted(std::move(*staged_drop));

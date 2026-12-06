@@ -228,6 +228,14 @@ class CatalogStore {
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> VisibleSnapshot(
       const Transaction* viewer_txn) const;
 
+  // Returns `{visible, committed}` derived from the exact same `committed`
+  // snapshot instant so callers checking `exists_committed` (such as
+  // `Catalog::NextVal`, `SetVal`, and `AllocateRowId`) avoid split-snapshot
+  // TOCTOU against concurrent `DROP SEQUENCE` / `DROP TABLE` commits.
+  [[nodiscard]] std::pair<std::shared_ptr<const CatalogSnapshot>,
+                          std::shared_ptr<const CatalogSnapshot>>
+  VisibleAndCommittedSnapshots(const Transaction* viewer_txn) const;
+
   [[nodiscard]] uint64_t ddl_epoch() const noexcept {
     return ddl_epoch_.load(std::memory_order_acquire);
   }

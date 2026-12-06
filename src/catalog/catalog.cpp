@@ -1273,28 +1273,26 @@ uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {
 
 Result<int64_t> Catalog::NextVal(uint32_t seq_id) {
   Transaction* viewer_txn = ScopedCatalogTxnView::CurrentTxn();
-  auto visible = store_->VisibleSnapshot(viewer_txn);
+  auto [visible, committed] = store_->VisibleAndCommittedSnapshots(viewer_txn);
   const auto it = visible->sequences_by_id.find(seq_id);
   if (it == visible->sequences_by_id.end()) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
-  auto committed = store_->CommittedSnapshot();
   const bool exists_committed = committed->sequences_by_id.contains(seq_id);
   return seq_mgr_->NextVal(seq_id, it->second, exists_committed, viewer_txn);
 }
 
 Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
   Transaction* viewer_txn = ScopedCatalogTxnView::CurrentTxn();
-  auto visible = store_->VisibleSnapshot(viewer_txn);
+  auto [visible, committed] = store_->VisibleAndCommittedSnapshots(viewer_txn);
   const auto it = visible->sequences_by_id.find(seq_id);
   if (it == visible->sequences_by_id.end()) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "sequence with id " + std::to_string(seq_id) + " does not exist");
   }
-  auto committed = store_->CommittedSnapshot();
   const bool exists_committed = committed->sequences_by_id.contains(seq_id);
   return seq_mgr_->SetVal(seq_id, it->second, exists_committed, val, is_called,
                           viewer_txn);
@@ -1302,13 +1300,12 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
 
 Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
   Transaction* viewer_txn = ScopedCatalogTxnView::CurrentTxn();
-  auto visible = store_->VisibleSnapshot(viewer_txn);
+  auto [visible, committed] = store_->VisibleAndCommittedSnapshots(viewer_txn);
   if (!visible->tables_by_id.contains(table_id)) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
         "table with id " + std::to_string(table_id) + " does not exist");
   }
-  auto committed = store_->CommittedSnapshot();
   const bool exists_committed = committed->tables_by_id.contains(table_id);
   return seq_mgr_->AllocateRowId(table_id, exists_committed, viewer_txn);
 }

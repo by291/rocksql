@@ -1485,11 +1485,21 @@ Status Session::AcquirePostBindDmlSequenceMdl(
           }
         }
         if (!ref.seq_name.empty()) {
+          std::string resolved_schema = ref.schema_name;
+          std::string resolved_name = ref.seq_name;
+          if (resolved_schema.empty()) {
+            if (auto seq_res = catalog->ResolveSequence("", ref.seq_name);
+                seq_res.ok()) {
+              resolved_schema = seq_res.value().schema_name;
+              resolved_name = seq_res.value().seq_name;
+            } else {
+              resolved_schema = std::string(Catalog::kDefaultSchema);
+            }
+          }
           seq_targets.push_back(MdlLockTarget{
               LockResourceKind::OBJECT,
-              ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
-                                      : ref.schema_name,
-              ref.seq_name,
+              std::move(resolved_schema),
+              std::move(resolved_name),
               RowLockMode::SHARE,
               MdlObjectDomain::SEQUENCE,
           });
