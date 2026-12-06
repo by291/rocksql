@@ -47,6 +47,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
@@ -60,6 +61,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "common/session_activity.hpp"
 #include "common/hash_utils.hpp"
@@ -207,7 +210,19 @@ class SsiManager {
   // `AcquireSafeSnapshot()`'s wait loop.
   [[nodiscard]] size_t DeferrableWaiterCount() const;
 
+  // Test-only introspection helper returning the total number of distinct
+  // `(table_id, key)` entries plus escalated table-writer entries currently
+  // retained in the per-key committed-writer secondary indexes across all 64
+  // shards (asserts zero index leakage after lazy pruning).
+  [[nodiscard]] size_t IndexedWriterKeyCountForTest() const;
+
  private:
+  using KeySet =
+      ankerl::unordered_dense::set<std::string, TransparentStringHash,
+                                   std::equal_to<>>;
+  using TxnIdSet = ankerl::unordered_dense::set<uint64_t>;
+  using TableIdSet = ankerl::unordered_dense::set<uint32_t>;
+
   struct KeyRange {
     std::string start;
     std::string end;  // Empty denotes an unbounded upper end.
@@ -219,8 +234,7 @@ class SsiManager {
 
   struct TablePredLocks {
     bool table_lock = false;
-    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>
-        point_keys;
+    KeySet point_keys;
     std::vector<KeyRange> ranges;
   };
 
@@ -228,14 +242,21 @@ class SsiManager {
   // `ValidateCommit`, `pending_written_by_table`, and `CommittedTableWrite`.
   struct TableWriteSet {
     bool table_write_lock = false;
-    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>
-        keys;
+    KeySet keys;
   };
 
   struct CommittedTableWrite {
     uint64_t txn_id = 0;
     uint64_t commit_ts = 0;
     TableWriteSet writes;
+  };
+
+  // Compact secondary-index entry mapping a written key (or escalated table
+  // write) directly to its committing transaction and timestamp for O(1)
+  // point-read rw-antidependency probes.
+  struct CommittedKeyWriter {
+    uint64_t txn_id = 0;
+    uint64_t commit_ts = 0;
   };
 
   struct DroppedTableWrite {
@@ -276,17 +297,18 @@ class SsiManager {
     // `TableSsiShard::readers_by_table`. Guarded by leaf `touched_tables_mu`
     // because concurrent `shared_lock(graph_mu)` read paths may append to it.
     mutable std::mutex touched_tables_mu;
-    std::unordered_set<uint32_t> touched_read_tables;
+    TableIdSet touched_read_tables;
 
     // Tables where this committed RW transaction inserted a
     // `CommittedTableWrite` or `DroppedTableWrite` entry (mutated only under
     // `unique_lock(graph_mu)`).
-    std::unordered_set<uint32_t> touched_write_tables;
-    std::unordered_set<uint32_t> dropped_table_ids;
+    TableIdSet touched_write_tables;
+    TableIdSet dropped_table_ids;
 
     // Pending group-commit validation window (`ValidateCommit -> Finalize`).
-    std::unordered_map<uint32_t, TableWriteSet> pending_written_by_table;
-    std::unordered_set<uint32_t> pending_dropped_table_ids;
+    ankerl::unordered_dense::map<uint32_t, TableWriteSet>
+        pending_written_by_table;
+    TableIdSet pending_dropped_table_ids;
     std::vector<uint64_t> pending_new_in_conflicts;
     std::vector<uint64_t> pending_txns_to_doom;
     uint64_t pending_min_committed_out_ts =
@@ -294,20 +316,35 @@ class SsiManager {
 
     // `in_conflicts`:  T_in  --rw--> this
     // `out_conflicts`: this  --rw--> T_out
-    std::unordered_set<uint64_t> in_conflicts;
-    std::unordered_set<uint64_t> out_conflicts;
+    TxnIdSet in_conflicts;
+    TxnIdSet out_conflicts;
 
     uint64_t min_committed_out_ts = std::numeric_limits<uint64_t>::max();
     bool has_committed_rw_in_conflict = false;
   };
 
+  using PerKeyWriterMap =
+      ankerl::unordered_dense::map<std::string, std::vector<CommittedKeyWriter>,
+                                   TransparentStringHash, std::equal_to<>>;
+
   struct alignas(64) TableSsiShard {
     mutable std::mutex mu;
-    std::unordered_map<uint32_t, std::unordered_map<uint64_t, TablePredLocks>>
+    ankerl::unordered_dense::map<
+        uint32_t, ankerl::unordered_dense::map<uint64_t, TablePredLocks>>
         readers_by_table;
-    std::unordered_map<uint32_t, std::vector<CommittedTableWrite>>
+    // Monotonic `commit_ts`-ordered deque of committed writers per table, used
+    // by range reads (`OnReadRange`) and escalated table-locked readers.
+    ankerl::unordered_dense::map<uint32_t, std::deque<CommittedTableWrite>>
         writers_by_table;
-    std::unordered_map<uint32_t, std::vector<DroppedTableWrite>>
+    // O(1) point-read secondary index over non-escalated committed writers.
+    ankerl::unordered_dense::map<uint32_t, PerKeyWriterMap>
+        writers_by_key_by_table;
+    // Compact secondary index over escalated bulk writers
+    // (`table_write_lock == true` with empty `keys` set) so non-escalated point
+    // reads never scan non-escalated writers while never missing bulk conflicts.
+    ankerl::unordered_dense::map<uint32_t, std::vector<CommittedKeyWriter>>
+        table_lock_writers_by_table;
+    ankerl::unordered_dense::map<uint32_t, std::vector<DroppedTableWrite>>
         dropped_by_table;
   };
 
@@ -317,11 +354,13 @@ class SsiManager {
     mutable std::shared_mutex graph_mu;
     std::condition_variable_any cv;
 
-    // Pointer-stable lifecycle maps (separated so active / committing /
-    // committed queries never scan unrelated transactions).
-    std::unordered_map<uint64_t, std::unique_ptr<SsiTxn>> active_txns;
-    std::unordered_map<uint64_t, std::unique_ptr<SsiTxn>> committed_txns;
-    std::unordered_set<uint64_t> committing_txn_ids;
+    // Pointer-stable lifecycle maps (`std::unique_ptr<SsiTxn>` keeps `SsiTxn*`
+    // addresses stable across flat-table rehashes).
+    ankerl::unordered_dense::map<uint64_t, std::unique_ptr<SsiTxn>>
+        active_txns;
+    ankerl::unordered_dense::map<uint64_t, std::unique_ptr<SsiTxn>>
+        committed_txns;
+    TxnIdSet committing_txn_ids;
 
     // Ordered multiset of `read_ts` over all `ACTIVE && !safe_snapshot_exempt`
     // transactions for O(1) `min_active_read_ts` computation.
@@ -367,16 +406,17 @@ class SsiManager {
   // Converts raw per-table write vectors into deduplicated `TableWriteSet`s,
   // escalating any table with `>= max_write_locks_per_table_` keys to
   // `table_write_lock = true`.
-  [[nodiscard]] std::unordered_map<uint32_t, TableWriteSet> BuildWriteSets(
-      const std::unordered_map<uint32_t, std::vector<std::string>>&
-          written_keys_by_table) const;
+  [[nodiscard]] ankerl::unordered_dense::map<uint32_t, TableWriteSet>
+  BuildWriteSets(const std::unordered_map<uint32_t, std::vector<std::string>>&
+                     written_keys_by_table) const;
 
   // Tests whether `reader`'s predicates in already-locked `table_shards`
   // overlap `written_by_table` or `dropped_table_ids`.
   [[nodiscard]] static bool HasPredicateOverlapShardedLocked(
       const State& state, uint64_t reader_id,
-      const std::unordered_map<uint32_t, TableWriteSet>& written_by_table,
-      const std::unordered_set<uint32_t>& dropped_table_ids);
+      const ankerl::unordered_dense::map<uint32_t, TableWriteSet>&
+          written_by_table,
+      const TableIdSet& dropped_table_ids);
 
   static void ClearPendingFieldsLocked(State& state, SsiTxn& txn) noexcept;
 

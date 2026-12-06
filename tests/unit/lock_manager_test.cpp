@@ -1744,4 +1744,53 @@ TEST(LockManagerTest,
   }
 }
 
+TEST(LockManagerTest, PerShardSnapshotConcurrentWithMultiThreadedLockChurn) {
+  LockManager lm;
+  std::atomic<bool> stop{false};
+
+  // Spawn 4 worker threads rapidly acquiring/releasing disjoint locks across
+  // all 64 shards while a reader thread repeatedly invokes `Snapshot()`.
+  std::vector<std::thread> workers;
+  for (int w = 0; w < 4; ++w) {
+    workers.emplace_back([&, w]() {
+      const uint64_t base_txn = static_cast<uint64_t>(w + 1) * 10000ULL;
+      for (int iter = 0; iter < 400; ++iter) {
+        const uint64_t tid = base_txn + static_cast<uint64_t>(iter);
+        const std::string k1 = MakeRowKey(1, w * 1000 + (iter % 128));
+        const std::string k2 = MakeRowKey(2, w * 1000 + ((iter + 37) % 128));
+        ASSERT_TRUE(
+            lm.Acquire(tid, static_cast<uint32_t>(w + 1), 1, k1,
+                       RowLockMode::EXCLUSIVE, LockWaitPolicy::NOWAIT)
+                .ok());
+        ASSERT_TRUE(
+            lm.Acquire(tid, static_cast<uint32_t>(w + 1), 2, k2,
+                       RowLockMode::SHARE, LockWaitPolicy::NOWAIT)
+                .ok());
+        lm.ReleaseAll(tid);
+      }
+    });
+  }
+
+  size_t snapshots_taken = 0;
+  std::thread reader([&]() {
+    while (!stop.load(std::memory_order_acquire)) {
+      auto snap = lm.Snapshot();
+      for (const auto& entry : snap) {
+        EXPECT_TRUE(entry.granted);
+        EXPECT_TRUE(entry.table_id == 1u || entry.table_id == 2u);
+      }
+      ++snapshots_taken;
+    }
+  });
+
+  for (auto& t : workers) {
+    t.join();
+  }
+  stop.store(true, std::memory_order_release);
+  reader.join();
+
+  EXPECT_GT(snapshots_taken, 0u);
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
 }  // namespace

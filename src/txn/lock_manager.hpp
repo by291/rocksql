@@ -59,9 +59,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <ankerl/unordered_dense.h>
 
 #include "common/hash_utils.hpp"
 #include "common/session_activity.hpp"
@@ -190,6 +190,8 @@ class LockManager {
   [[nodiscard]] bool HasWaiterForHolder(uint64_t holder_txn_id) const;
 
  private:
+  using TxnIdSet = ankerl::unordered_dense::set<uint64_t>;
+
   struct HolderInfo {
     uint8_t mode_mask = 0;
     uint32_t session_pid = 0;
@@ -205,7 +207,7 @@ class LockManager {
   struct LockBucket {
     uint32_t table_id = 0;
     LockResourceKind kind = LockResourceKind::TUPLE;
-    std::unordered_map<uint64_t, HolderInfo> holders;
+    ankerl::unordered_dense::map<uint64_t, HolderInfo> holders;
     std::vector<WaitEntry> waiters;
   };
 
@@ -216,8 +218,8 @@ class LockManager {
 
   struct TxnLockState {
     uint32_t session_pid = 0;
-    std::unordered_map<std::string, uint8_t, TransparentStringHash,
-                       std::equal_to<>>
+    ankerl::unordered_dense::map<std::string, uint8_t, TransparentStringHash,
+                                 std::equal_to<>>
         held_locks;
     std::vector<LockUndoEntry> undo_log;
     size_t stmt_undo_mark = 0;
@@ -237,14 +239,14 @@ class LockManager {
 
   struct alignas(64) TxnShard {
     mutable std::mutex mu;
-    std::unordered_map<uint64_t, TxnLockState> txns;
+    ankerl::unordered_dense::map<uint64_t, TxnLockState> txns;
   };
 
   struct alignas(64) KeyShard {
     mutable std::mutex mu;
     std::condition_variable cv;
-    std::unordered_map<std::string, LockBucket, TransparentStringHash,
-                       std::equal_to<>>
+    ankerl::unordered_dense::map<std::string, LockBucket, TransparentStringHash,
+                                 std::equal_to<>>
         table;
   };
 
@@ -255,14 +257,14 @@ class LockManager {
   //   `wfg_mu` (L0) -> `txn_shards[0..63].mu` (L1, asc) -> `key_shards[0..63].mu` (L2, asc)
   struct State {
     mutable std::mutex wfg_mu;
-    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> wait_for;
+    ankerl::unordered_dense::map<uint64_t, TxnIdSet> wait_for;
 
     std::array<TxnShard, kNumTxnShards> txn_shards;
     std::array<KeyShard, kNumKeyShards> key_shards;
   };
 
   [[nodiscard]] static size_t KeyShardIndex(std::string_view key) noexcept {
-    return std::hash<std::string_view>{}(key) & (kNumKeyShards - 1);
+    return static_cast<size_t>(HashBytes64(key)) & (kNumKeyShards - 1);
   }
 
   [[nodiscard]] static size_t TxnShardIndex(uint64_t txn_id) noexcept {
@@ -272,16 +274,17 @@ class LockManager {
   [[nodiscard]] static bool CanGrantLocked(const LockBucket& bucket,
                                            uint64_t txn_id, RowLockMode mode);
 
-  [[nodiscard]] static std::unordered_set<uint64_t> ComputeDirectBlockersLocked(
+  [[nodiscard]] static TxnIdSet ComputeDirectBlockersLocked(
       const LockBucket& bucket, uint64_t txn_id, RowLockMode mode);
 
-  [[nodiscard]] static bool BlockersMatchLocked(
-      const LockBucket& bucket, uint64_t txn_id, RowLockMode mode,
-      const std::unordered_set<uint64_t>& recorded);
+  [[nodiscard]] static bool BlockersMatchLocked(const LockBucket& bucket,
+                                                uint64_t txn_id,
+                                                RowLockMode mode,
+                                                const TxnIdSet& recorded);
 
-  [[nodiscard]] static bool HasCycleLocked(
-      const State& state, uint64_t start_waiter,
-      const std::unordered_set<uint64_t>& direct_blockers);
+  [[nodiscard]] static bool HasCycleLocked(const State& state,
+                                           uint64_t start_waiter,
+                                           const TxnIdSet& direct_blockers);
 
   // Grants `mode` into `bucket` and `txn_state` (caller holds `TxnShard::mu`
   // and `KeyShard::mu`). Returns `true` iff an existing holder expanded its

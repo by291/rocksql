@@ -198,9 +198,9 @@ bool LockManager::CanGrantLocked(const LockBucket& bucket, uint64_t txn_id,
   return true;
 }
 
-std::unordered_set<uint64_t> LockManager::ComputeDirectBlockersLocked(
+LockManager::TxnIdSet LockManager::ComputeDirectBlockersLocked(
     const LockBucket& bucket, uint64_t txn_id, RowLockMode mode) {
-  std::unordered_set<uint64_t> blockers;
+  TxnIdSet blockers;
   const uint8_t conflict_mask = LockConflictMask(mode);
   const bool is_holder = bucket.holders.contains(txn_id);
 
@@ -226,9 +226,9 @@ std::unordered_set<uint64_t> LockManager::ComputeDirectBlockersLocked(
   return blockers;
 }
 
-bool LockManager::BlockersMatchLocked(
-    const LockBucket& bucket, uint64_t txn_id, RowLockMode mode,
-    const std::unordered_set<uint64_t>& recorded) {
+bool LockManager::BlockersMatchLocked(const LockBucket& bucket, uint64_t txn_id,
+                                      RowLockMode mode,
+                                      const TxnIdSet& recorded) {
   const uint8_t conflict_mask = LockConflictMask(mode);
   const bool is_holder = bucket.holders.contains(txn_id);
 
@@ -263,9 +263,8 @@ bool LockManager::BlockersMatchLocked(
   return true;
 }
 
-bool LockManager::HasCycleLocked(
-    const State& state, uint64_t start_waiter,
-    const std::unordered_set<uint64_t>& direct_blockers) {
+bool LockManager::HasCycleLocked(const State& state, uint64_t start_waiter,
+                                 const TxnIdSet& direct_blockers) {
   if (direct_blockers.empty()) {
     return false;
   }
@@ -274,7 +273,7 @@ bool LockManager::HasCycleLocked(
   // edges `start_waiter -> b` creates a cycle iff `start_waiter` is reachable
   // from at least one `b` in `direct_blockers`.
   std::vector<uint64_t> stack;
-  std::unordered_set<uint64_t> visited;
+  TxnIdSet visited;
   stack.reserve(direct_blockers.size());
 
   for (uint64_t blocker : direct_blockers) {
@@ -565,7 +564,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
   // Stack-local copy of this waiter's recorded direct blockers so `wake_pred`
   // (which holds ONLY `key_lock`) NEVER reads `state_->wait_for` (eliminating
   // cross-shard data races on `state_->wait_for`).
-  std::unordered_set<uint64_t> recorded_blockers;
+  TxnIdSet recorded_blockers;
 
   std::unique_lock<std::mutex> wfg_lock(state_->wfg_mu);
   std::unique_lock<std::mutex> txn_lock(txn_shard.mu);
@@ -1020,62 +1019,58 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
   };
 
   std::vector<SortableEntry> items;
-  {
-    // Lock all 64 `KeyShard`s in strictly ascending index order (`0..63`, L2
-    // only — `HolderInfo` carries `session_pid`) for a consistent point-in-time
-    // `pg_locks` view without touching `wfg_mu` or `TxnShard`s.
-    std::array<std::unique_lock<std::mutex>, kNumKeyShards> key_locks;
-    for (size_t i = 0; i < kNumKeyShards; ++i) {
-      key_locks[i] = std::unique_lock<std::mutex>(state_->key_shards[i].mu);
-    }
 
-    for (size_t i = 0; i < kNumKeyShards; ++i) {
-      for (const auto& [key, bucket] : state_->key_shards[i].table) {
-        for (const auto& [txn_id, holder_info] : bucket.holders) {
-          // Emit every un-dominated mode bit in `holder_info.mode_mask` (any
-          // linear upgrade chain emits exactly 1 entry; incomparable pairs such
-          // as `{ROW_EXCLUSIVE, SHARE_LOCK}` emit both).
-          for (uint8_t m = 1; m <= 6; ++m) {
-            const auto mode = static_cast<RowLockMode>(m);
-            const uint8_t bit = LockModeBit(mode);
-            if ((holder_info.mode_mask & bit) == 0) {
-              continue;
-            }
-            const uint8_t strictly_stronger = static_cast<uint8_t>(
-                LockDominatedByMask(mode) & static_cast<uint8_t>(~bit));
-            if ((holder_info.mode_mask & strictly_stronger) != 0) {
-              continue;
-            }
+  // Scan each `KeyShard` one at a time (L2 only — `HolderInfo` carries
+  // `session_pid`) to eliminate 64-shard stop-the-world stalls during
+  // `SELECT * FROM pg_locks` under high OLTP concurrency.
+  for (size_t i = 0; i < kNumKeyShards; ++i) {
+    std::lock_guard<std::mutex> key_lock(state_->key_shards[i].mu);
 
-            items.push_back(SortableEntry{
-                key,
-                LockSnapshotEntry{
-                    bucket.table_id,
-                    txn_id,
-                    holder_info.session_pid,
-                    mode,
-                    /*granted=*/true,
-                    /*wait_start_pg_usecs=*/std::nullopt,
-                    bucket.kind,
-                },
-            });
+    for (const auto& [key, bucket] : state_->key_shards[i].table) {
+      for (const auto& [txn_id, holder_info] : bucket.holders) {
+        // Emit every un-dominated mode bit in `holder_info.mode_mask` (any
+        // linear upgrade chain emits exactly 1 entry; incomparable pairs such
+        // as `{ROW_EXCLUSIVE, SHARE_LOCK}` emit both).
+        for (uint8_t m = 1; m <= 6; ++m) {
+          const auto mode = static_cast<RowLockMode>(m);
+          const uint8_t bit = LockModeBit(mode);
+          if ((holder_info.mode_mask & bit) == 0) {
+            continue;
           }
-        }
+          const uint8_t strictly_stronger = static_cast<uint8_t>(
+              LockDominatedByMask(mode) & static_cast<uint8_t>(~bit));
+          if ((holder_info.mode_mask & strictly_stronger) != 0) {
+            continue;
+          }
 
-        for (const WaitEntry& w : bucket.waiters) {
           items.push_back(SortableEntry{
               key,
               LockSnapshotEntry{
                   bucket.table_id,
-                  w.txn_id,
-                  w.session_pid,
-                  w.requested_mode,
-                  /*granted=*/false,
-                  w.wait_start_pg_usecs,
+                  txn_id,
+                  holder_info.session_pid,
+                  mode,
+                  /*granted=*/true,
+                  /*wait_start_pg_usecs=*/std::nullopt,
                   bucket.kind,
               },
           });
         }
+      }
+
+      for (const WaitEntry& w : bucket.waiters) {
+        items.push_back(SortableEntry{
+            key,
+            LockSnapshotEntry{
+                bucket.table_id,
+                w.txn_id,
+                w.session_pid,
+                w.requested_mode,
+                /*granted=*/false,
+                w.wait_start_pg_usecs,
+                bucket.kind,
+            },
+        });
       }
     }
   }
@@ -1137,7 +1132,7 @@ bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
   }
 
   std::vector<uint64_t> stack;
-  std::unordered_set<uint64_t> visited;
+  TxnIdSet visited;
 
   for (size_t i = 0; i < kNumTxnShards; ++i) {
     for (const auto& [txn_id, txn_state] : state_->txn_shards[i].txns) {
@@ -1167,7 +1162,7 @@ bool LockManager::HasWaiterForHolder(uint64_t holder_txn_id) const {
       continue;
     }
 
-    const std::unordered_set<uint64_t> blockers = ComputeDirectBlockersLocked(
+    const TxnIdSet blockers = ComputeDirectBlockersLocked(
         bucket_it->second, curr, txn_it->second.waiting_mode);
     for (uint64_t blocker : blockers) {
       if (blocker == holder_txn_id) {

@@ -163,11 +163,11 @@ std::vector<std::unique_lock<std::mutex>> SsiManager::LockTableShards(
   return locks;
 }
 
-std::unordered_map<uint32_t, SsiManager::TableWriteSet>
+ankerl::unordered_dense::map<uint32_t, SsiManager::TableWriteSet>
 SsiManager::BuildWriteSets(
     const std::unordered_map<uint32_t, std::vector<std::string>>&
         written_keys_by_table) const {
-  std::unordered_map<uint32_t, TableWriteSet> result;
+  ankerl::unordered_dense::map<uint32_t, TableWriteSet> result;
   result.reserve(written_keys_by_table.size());
 
   for (const auto& [table_id, keys] : written_keys_by_table) {
@@ -200,8 +200,9 @@ SsiManager::BuildWriteSets(
 
 bool SsiManager::HasPredicateOverlapShardedLocked(
     const State& state, uint64_t reader_id,
-    const std::unordered_map<uint32_t, TableWriteSet>& written_by_table,
-    const std::unordered_set<uint32_t>& dropped_table_ids) {
+    const ankerl::unordered_dense::map<uint32_t, TableWriteSet>&
+        written_by_table,
+    const TableIdSet& dropped_table_ids) {
   for (const auto& [table_id, ws] : written_by_table) {
     const TableSsiShard& shard = state.table_shards[TableShardIndex(table_id)];
     const auto t_it = shard.readers_by_table.find(table_id);
@@ -365,10 +366,44 @@ void SsiManager::EraseTxnAndCleanEdgesLocked(State& state, uint64_t txn_id) {
     TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
     if (const auto w_it = shard.writers_by_table.find(tid);
         w_it != shard.writers_by_table.end()) {
-      std::erase_if(w_it->second, [&](const CommittedTableWrite& w) {
+      auto& writers = w_it->second;
+      for (const CommittedTableWrite& w : writers) {
+        if (w.txn_id != txn_id) {
+          continue;
+        }
+        if (w.writes.table_write_lock) {
+          if (const auto tlw_it = shard.table_lock_writers_by_table.find(tid);
+              tlw_it != shard.table_lock_writers_by_table.end()) {
+            std::erase_if(tlw_it->second, [&](const CommittedKeyWriter& cw) {
+              return cw.txn_id == txn_id;
+            });
+            if (tlw_it->second.empty()) {
+              shard.table_lock_writers_by_table.erase(tlw_it);
+            }
+          }
+        } else if (const auto km_it = shard.writers_by_key_by_table.find(tid);
+                   km_it != shard.writers_by_key_by_table.end()) {
+          for (const std::string& k : w.writes.keys) {
+            if (const auto kv_it = km_it->second.find(k);
+                kv_it != km_it->second.end()) {
+              std::erase_if(kv_it->second, [&](const CommittedKeyWriter& cw) {
+                return cw.txn_id == txn_id;
+              });
+              if (kv_it->second.empty()) {
+                km_it->second.erase(kv_it);
+              }
+            }
+          }
+          if (km_it->second.empty()) {
+            shard.writers_by_key_by_table.erase(km_it);
+          }
+        }
+      }
+
+      std::erase_if(writers, [&](const CommittedTableWrite& w) {
         return w.txn_id == txn_id;
       });
-      if (w_it->second.empty()) {
+      if (writers.empty()) {
         shard.writers_by_table.erase(w_it);
       }
     }
@@ -598,17 +633,38 @@ Status SsiManager::OnReadPoint(uint64_t txn_id, std::string_view logical_key) {
       }
     }
 
-    if (const auto w_it = shard.writers_by_table.find(table_id);
-        w_it != shard.writers_by_table.end()) {
-      for (const CommittedTableWrite& tw : w_it->second) {
-        if (tw.txn_id == txn_id || tw.commit_ts <= reader_read_ts) {
-          continue;
+    if (tl.table_lock) {
+      // Already-escalated (or freshly escalated) table-locked reader matches
+      // every committed writer on `table_id` with `commit_ts > reader_read_ts`.
+      if (const auto w_it = shard.writers_by_table.find(table_id);
+          w_it != shard.writers_by_table.end()) {
+        for (const CommittedTableWrite& tw : w_it->second) {
+          if (tw.txn_id != txn_id && tw.commit_ts > reader_read_ts) {
+            matched_writers.push_back(tw.txn_id);
+          }
         }
-        // Honor `tl.table_lock` (already-escalated reader matches all writers
-        // on `table_id`), `tw.writes.table_write_lock`, and O(1) key lookup.
-        if (tl.table_lock || tw.writes.table_write_lock ||
-            tw.writes.keys.contains(logical_key)) {
-          matched_writers.push_back(tw.txn_id);
+      }
+    } else {
+      // O(1) point-read fast path: check escalated bulk writers on `table_id`
+      // plus the exact per-key committed-writer secondary index.
+      if (const auto tlw_it = shard.table_lock_writers_by_table.find(table_id);
+          tlw_it != shard.table_lock_writers_by_table.end()) {
+        for (const CommittedKeyWriter& cw : tlw_it->second) {
+          if (cw.txn_id != txn_id && cw.commit_ts > reader_read_ts) {
+            matched_writers.push_back(cw.txn_id);
+          }
+        }
+      }
+
+      if (const auto km_it = shard.writers_by_key_by_table.find(table_id);
+          km_it != shard.writers_by_key_by_table.end()) {
+        if (const auto kv_it = km_it->second.find(logical_key);
+            kv_it != km_it->second.end()) {
+          for (const CommittedKeyWriter& cw : kv_it->second) {
+            if (cw.txn_id != txn_id && cw.commit_ts > reader_read_ts) {
+              matched_writers.push_back(cw.txn_id);
+            }
+          }
         }
       }
     }
@@ -633,7 +689,8 @@ Status SsiManager::OnReadPoints(
   // shard indices so we lock distinct `TableSsiShard`s in sorted deduplicated
   // ascending order (preventing self-deadlock when two tables hash to the same
   // shard `t1 & 63 == t2 & 63`).
-  std::unordered_map<uint32_t, std::vector<std::string_view>> keys_by_table;
+  ankerl::unordered_dense::map<uint32_t, std::vector<std::string_view>>
+      keys_by_table;
   std::vector<size_t> shard_indices;
   shard_indices.reserve(logical_keys.size());
   for (std::string_view k : logical_keys) {
@@ -692,23 +749,37 @@ Status SsiManager::OnReadPoints(
         }
       }
 
-      if (const auto w_it = shard.writers_by_table.find(table_id);
-          w_it != shard.writers_by_table.end()) {
-        for (const CommittedTableWrite& tw : w_it->second) {
-          if (tw.txn_id == txn_id || tw.commit_ts <= reader_read_ts) {
-            continue;
-          }
-          bool matched = tl.table_lock || tw.writes.table_write_lock;
-          if (!matched) {
-            for (std::string_view k : keys) {
-              if (tw.writes.keys.contains(k)) {
-                matched = true;
-                break;
-              }
+      if (tl.table_lock) {
+        if (const auto w_it = shard.writers_by_table.find(table_id);
+            w_it != shard.writers_by_table.end()) {
+          for (const CommittedTableWrite& tw : w_it->second) {
+            if (tw.txn_id != txn_id && tw.commit_ts > reader_read_ts) {
+              matched_writers.push_back(tw.txn_id);
             }
           }
-          if (matched) {
-            matched_writers.push_back(tw.txn_id);
+        }
+      } else {
+        if (const auto tlw_it =
+                shard.table_lock_writers_by_table.find(table_id);
+            tlw_it != shard.table_lock_writers_by_table.end()) {
+          for (const CommittedKeyWriter& cw : tlw_it->second) {
+            if (cw.txn_id != txn_id && cw.commit_ts > reader_read_ts) {
+              matched_writers.push_back(cw.txn_id);
+            }
+          }
+        }
+
+        if (const auto km_it = shard.writers_by_key_by_table.find(table_id);
+            km_it != shard.writers_by_key_by_table.end()) {
+          for (std::string_view k : keys) {
+            if (const auto kv_it = km_it->second.find(k);
+                kv_it != km_it->second.end()) {
+              for (const CommittedKeyWriter& cw : kv_it->second) {
+                if (cw.txn_id != txn_id && cw.commit_ts > reader_read_ts) {
+                  matched_writers.push_back(cw.txn_id);
+                }
+              }
+            }
           }
         }
       }
@@ -915,8 +986,9 @@ Status SsiManager::OnReadOnlyCommit(uint64_t txn_id,
   txn.committed_read_only = true;
   txn.finished_at_global_ts = std::max(current_global_ts, txn.read_ts);
 
-  auto node = state_->active_txns.extract(it);
-  state_->committed_txns.insert(std::move(node));
+  std::unique_ptr<SsiTxn> owned_txn = std::move(it->second);
+  state_->active_txns.erase(it);
+  state_->committed_txns.emplace(txn_id, std::move(owned_txn));
   state_->cleanup_min_heap.push(
       CleanupHeapEntry{txn.finished_at_global_ts, txn_id});
 
@@ -942,7 +1014,7 @@ Status SsiManager::ValidateCommit(
 
   // Build escalated `TableWriteSet`s outside `graph_mu` so heavy deduplication
   // never extends critical-section duration.
-  std::unordered_map<uint32_t, TableWriteSet> write_sets =
+  ankerl::unordered_dense::map<uint32_t, TableWriteSet> write_sets =
       BuildWriteSets(written_keys_by_table);
 
   std::unique_lock<std::shared_mutex> lk(state_->graph_mu);
@@ -1032,7 +1104,7 @@ Status SsiManager::ValidateCommit(
   // Step 1: Purely discover new incoming `R --rw--> T` edges by probing ONLY
   // `TableSsiShard::readers_by_table[tid]` for the modified/dropped tables
   // (never scanning unrelated transactions in `active_txns`/`committed_txns`).
-  std::unordered_set<uint64_t> discovered_in_set;
+  TxnIdSet discovered_in_set;
   auto probe_table_readers =
       [&](uint32_t table_id, const TableWriteSet* ws, bool is_drop) {
         const TableSsiShard& shard =
@@ -1222,7 +1294,11 @@ Status SsiManager::ValidateCommit(
   state_->committing_txn_ids.insert(txn_id);
   txn.pending_commit_ts = candidate_commit_ts;
   txn.pending_written_by_table = std::move(write_sets);
-  txn.pending_dropped_table_ids = dropped_table_ids;
+  txn.pending_dropped_table_ids.clear();
+  txn.pending_dropped_table_ids.reserve(dropped_table_ids.size());
+  for (uint32_t tid : dropped_table_ids) {
+    txn.pending_dropped_table_ids.insert(tid);
+  }
   txn.pending_new_in_conflicts = prepared->new_in_conflicts;
   txn.pending_txns_to_doom = prepared->txns_to_doom;
   txn.pending_min_committed_out_ts = effective_min_out_ts;
@@ -1261,7 +1337,7 @@ void SsiManager::FinalizeCommitLocked(
 
   // Reuse escalated `pending_written_by_table` if already populated by
   // `ValidateCommit`, otherwise build escalated `TableWriteSet`s now.
-  std::unordered_map<uint32_t, TableWriteSet> write_sets;
+  ankerl::unordered_dense::map<uint32_t, TableWriteSet> write_sets;
   if (txn.committing && !txn.pending_written_by_table.empty()) {
     write_sets = std::move(txn.pending_written_by_table);
   } else {
@@ -1326,6 +1402,19 @@ void SsiManager::FinalizeCommitLocked(
     for (auto& [tid, ws] : write_sets) {
       reconcile_late_active_readers(tid, &ws, /*is_drop=*/false);
       TableSsiShard& shard = state.table_shards[TableShardIndex(tid)];
+
+      // Populate O(1) point-read secondary indexes before moving `ws` into
+      // `writers_by_table[tid]`.
+      if (ws.table_write_lock) {
+        shard.table_lock_writers_by_table[tid].push_back(
+            CommittedKeyWriter{txn_id, commit_ts});
+      } else {
+        auto& key_map = shard.writers_by_key_by_table[tid];
+        for (const std::string& k : ws.keys) {
+          key_map[k].push_back(CommittedKeyWriter{txn_id, commit_ts});
+        }
+      }
+
       shard.writers_by_table[tid].push_back(
           CommittedTableWrite{txn_id, commit_ts, std::move(ws)});
       txn.touched_write_tables.insert(tid);
@@ -1365,8 +1454,9 @@ void SsiManager::FinalizeCommitLocked(
   txn.commit_ts = commit_ts;
   txn.finished_at_global_ts = commit_ts;
 
-  auto node = state.active_txns.extract(it);
-  state.committed_txns.insert(std::move(node));
+  std::unique_ptr<SsiTxn> owned_txn = std::move(it->second);
+  state.active_txns.erase(it);
+  state.committed_txns.emplace(txn_id, std::move(owned_txn));
   state.cleanup_min_heap.push(CleanupHeapEntry{commit_ts, txn_id});
 }
 
@@ -1666,6 +1756,24 @@ size_t SsiManager::TrackedTxnCount() const {
 size_t SsiManager::DeferrableWaiterCount() const {
   std::shared_lock<std::shared_mutex> lk(state_->graph_mu);
   return state_->active_deferrable_waiters;
+}
+
+size_t SsiManager::IndexedWriterKeyCountForTest() const {
+  std::shared_lock<std::shared_mutex> lk(state_->graph_mu);
+  size_t total = 0;
+  for (size_t s = 0; s < kNumTableShards; ++s) {
+    const TableSsiShard& shard = state_->table_shards[s];
+    std::lock_guard<std::mutex> shard_lock(shard.mu);
+    for (const auto& [tid, key_map] : shard.writers_by_key_by_table) {
+      (void)tid;
+      total += key_map.size();
+    }
+    for (const auto& [tid, tlw] : shard.table_lock_writers_by_table) {
+      (void)tid;
+      total += tlw.size();
+    }
+  }
+  return total;
 }
 
 }  // namespace rocksql

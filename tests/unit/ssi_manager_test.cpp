@@ -1668,4 +1668,82 @@ TEST(SsiManagerTest, CancelPendingCommitsCleansStateAndNotifiesDeferrableWaiter)
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
 
+TEST(SsiManagerTest, PerKeyWriterIndexEscalationAndCleanPruning) {
+  // Use a small write-escalation threshold (4) to exercise BOTH exact per-key
+  // `writers_by_key_by_table` lookup across 500 committed writers AND escalated
+  // `table_lock_writers_by_table` conflict detection + 100% index pruning.
+  SsiManager ssi(/*max_pred_locks_per_table=*/64,
+                 /*max_write_locks_per_table=*/4);
+  constexpr uint32_t kTableId = 42;
+
+  // Long-running OLAP reader pins `min_active_read_ts = 1`, keeping all 500
+  // subsequent OLTP writers retained in `TableSsiShard`.
+  ssi.RegisterTxn(1, 100, /*read_ts=*/1, /*declared_read_only=*/true, false);
+
+  // 1. Commit 500 distinct single-key writers (`txn 100..599` at `ts 2..501`).
+  for (uint32_t i = 0; i < 500; ++i) {
+    const uint64_t tid = 100 + i;
+    const uint64_t cts = 2 + i;
+    const std::string key = MakeRowKey(kTableId, static_cast<int32_t>(i));
+    ssi.RegisterTxn(tid, 200, /*read_ts=*/1, false, false);
+    SsiPreparedCommit prep;
+    ASSERT_TRUE(ssi.ValidateCommit(tid, cts, MakeWriteSet(kTableId, {key}), &prep).ok());
+    ssi.FinalizeCommit(tid, cts, MakeWriteSet(kTableId, {key}), prep);
+  }
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 500u);
+
+  // 2. Active RW txn T2 (`read_ts = 1`) reads key 250 (written by txn 350 at
+  //    ts=252) -> per-key index must establish `T2 --rw--> txn 350`. Then T3
+  //    (`read_ts = 1`) reads a key written by T2 -> completing dangerous
+  //    structure `T3 --rw--> T2 --rw--> txn 350` -> T2 fails with `40001`!
+  const std::string k250 = MakeRowKey(kTableId, 250);
+  const std::string k900 = MakeRowKey(kTableId, 900);
+  ssi.RegisterTxn(2, 201, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(3, 202, /*read_ts=*/1, false, false);
+  ASSERT_TRUE(ssi.OnReadPoint(2, k250).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(3, k900).ok());
+
+  SsiPreparedCommit prep2;
+  Status st2 = ssi.ValidateCommit(2, 502, MakeWriteSet(kTableId, {k900}), &prep2);
+  EXPECT_FALSE(st2.ok());
+  EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ssi.OnAbort(2);
+  ssi.OnAbort(3);
+
+  // 3. Escalated bulk writer (`txn 700` writing 5 keys >= threshold 4) lands in
+  //    `table_lock_writers_by_table`; non-escalated point read on an unrelated
+  //    key (`k999`) MUST still match `txn 700` and detect write skew (`40001`).
+  std::vector<std::string> bulk_keys;
+  for (int32_t k = 1000; k < 1005; ++k) {
+    bulk_keys.push_back(MakeRowKey(kTableId, k));
+  }
+  ssi.RegisterTxn(700, 203, /*read_ts=*/1, false, false);
+  SsiPreparedCommit prep700;
+  ASSERT_TRUE(
+      ssi.ValidateCommit(700, 503, MakeWriteSet(kTableId, bulk_keys), &prep700)
+          .ok());
+  ssi.FinalizeCommit(700, 503, MakeWriteSet(kTableId, bulk_keys), prep700);
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 501u);
+
+  const std::string k999 = MakeRowKey(kTableId, 999);
+  const std::string k998 = MakeRowKey(kTableId, 998);
+  ssi.RegisterTxn(4, 204, /*read_ts=*/1, false, false);
+  ssi.RegisterTxn(5, 205, /*read_ts=*/1, false, false);
+  ASSERT_TRUE(ssi.OnReadPoint(4, k999).ok());
+  ASSERT_TRUE(ssi.OnReadPoint(5, k998).ok());
+
+  SsiPreparedCommit prep4;
+  Status st4 = ssi.ValidateCommit(4, 504, MakeWriteSet(kTableId, {k998}), &prep4);
+  EXPECT_FALSE(st4.ok());
+  EXPECT_EQ(st4.sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ssi.OnAbort(4);
+  ssi.OnAbort(5);
+
+  // 4. Release the pinned OLAP reader -> lazy pruning must reclaim ALL 501
+  //    retained writers and leave zero leaked entries in secondary indexes.
+  ASSERT_TRUE(ssi.OnReadOnlyCommit(1, /*current_global_ts=*/600).ok());
+  EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
+  EXPECT_EQ(ssi.IndexedWriterKeyCountForTest(), 0u);
+}
+
 }  // namespace
