@@ -1029,10 +1029,47 @@ bool Catalog::HasActiveTxnOverlay(uint64_t txn_id) const {
   return FindOverlayLocked(txn_id) != nullptr;
 }
 
-Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
-    uint64_t txn_id) const {
+Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
+  std::vector<std::shared_ptr<RowIdSequenceSlot>> frozen_rowid_slots;
+  std::vector<std::shared_ptr<SequenceRuntimeSlot>> frozen_seq_slots;
+  bool barriers_transferred = false;
+
+  // Declared strictly BEFORE `cache_lock` so any early error return releases
+  // `cache_mu_` first and then decrements `pending_ddl_barriers` + wakes
+  // blocked `AllocateRowId`/`NextVal`/`SetVal` waiters with zero `cache_mu_`
+  // held.
+  struct PrepareBarrierRollback {
+    std::vector<std::shared_ptr<RowIdSequenceSlot>>* rowid_slots;
+    std::vector<std::shared_ptr<SequenceRuntimeSlot>>* seq_slots;
+    bool* transferred;
+    ~PrepareBarrierRollback() {
+      if (*transferred) {
+        return;
+      }
+      for (const auto& s : *rowid_slots) {
+        {
+          std::lock_guard<std::mutex> lock(s->mu);
+          if (s->pending_ddl_barriers > 0) {
+            --s->pending_ddl_barriers;
+          }
+        }
+        s->ddl_cv.notify_all();
+      }
+      for (const auto& s : *seq_slots) {
+        {
+          std::lock_guard<std::mutex> lock(s->mu);
+          if (s->pending_ddl_barriers > 0) {
+            --s->pending_ddl_barriers;
+          }
+        }
+        s->ddl_cv.notify_all();
+      }
+    }
+  } barrier_rollback{&frozen_rowid_slots, &frozen_seq_slots,
+                     &barriers_transferred};
+
   std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
-  const TxnCatalogOverlay* ov_ptr = FindOverlayLocked(txn_id);
+  TxnCatalogOverlay* ov_ptr = FindMutableOverlayLocked(txn_id);
   if (ov_ptr == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1068,6 +1105,24 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
     plan.meta_deletes.push_back(catalog_detail::TableMetaKey(tid));
     plan.meta_deletes.push_back(catalog_detail::StatsMetaKey(tid));
     plan.meta_deletes.push_back(catalog_detail::RowIdSeqMetaKey(tid));
+  }
+
+  // Freeze committed `_rowid` slots for every pre-existing table being dropped
+  // so concurrent `AllocateRowId` calls cannot resurrect `seq:rowid:<tid>` in
+  // `cf_meta` across the `Prepare -> Commit -> Apply` window.
+  if (!plan.dropped_committed_table_ids.empty()) {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    for (uint32_t tid : plan.dropped_committed_table_ids) {
+      auto& slot_ptr = rowid_seqs_[tid];
+      if (!slot_ptr) {
+        slot_ptr = std::make_shared<RowIdSequenceSlot>();
+      }
+      {
+        std::lock_guard<std::mutex> slot_lock(slot_ptr->mu);
+        ++slot_ptr->pending_ddl_barriers;
+      }
+      frozen_rowid_slots.push_back(slot_ptr);
+    }
   }
 
   for (uint32_t ever_tid : ov.all_ever_created_table_ids) {
@@ -1417,6 +1472,31 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   bool has_surviving_created_seq = false;
   {
     std::lock_guard<std::mutex> seq_lock(seq_mu_);
+
+    // Freeze committed `SequenceRuntimeSlot`s for every pre-existing sequence
+    // being dropped so concurrent `NextVal`/`SetVal` cannot resurrect
+    // `seq_val:<sid>` in `cf_meta` across the barrier commit window.
+    for (uint32_t sid : st.deleted_seq_ids) {
+      const auto prev_seq_it = sequences_by_id_.find(sid);
+      if (prev_seq_it == sequences_by_id_.end()) {
+        continue;
+      }
+      auto& slot_ptr = seq_runtime_[sid];
+      if (!slot_ptr) {
+        const SequenceCatalogEntry& prev_def = prev_seq_it->second;
+        slot_ptr = std::make_shared<SequenceRuntimeSlot>(
+            prev_def,
+            SequenceRuntimeState{prev_def.start_value, /*is_called=*/false,
+                                 prev_def.start_value,
+                                 /*persisted_is_called=*/false});
+      }
+      {
+        std::lock_guard<std::mutex> slot_lock(slot_ptr->mu);
+        ++slot_ptr->pending_ddl_barriers;
+      }
+      frozen_seq_slots.push_back(slot_ptr);
+    }
+
     for (uint32_t sid : surviving_sids) {
       const SequenceCatalogEntry& seq_entry = st.upserted_sequences.at(sid);
       const auto prev_seq_it = sequences_by_id_.find(sid);
@@ -1432,6 +1512,29 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
               SqlState::DUPLICATE_TABLE,
               "relation \"" + seq_entry.seq_name + "\" already exists");
         }
+      }
+
+      // Freeze pre-existing committed sequence slots BEFORE validating
+      // `live_rt` and staging `seq_val:<sid>` puts so concurrent `NextVal` /
+      // `SetVal` cannot advance past tightened bounds or race with the barrier
+      // commit `WriteBatch`.
+      std::shared_ptr<SequenceRuntimeSlot> existing_slot;
+      if (prev_seq_it != sequences_by_id_.end()) {
+        auto& slot_ptr = seq_runtime_[sid];
+        if (!slot_ptr) {
+          const SequenceCatalogEntry& prev_def = prev_seq_it->second;
+          slot_ptr = std::make_shared<SequenceRuntimeSlot>(
+              prev_def,
+              SequenceRuntimeState{prev_def.start_value, /*is_called=*/false,
+                                   prev_def.start_value,
+                                   /*persisted_is_called=*/false});
+        }
+        {
+          std::lock_guard<std::mutex> slot_lock(slot_ptr->mu);
+          ++slot_ptr->pending_ddl_barriers;
+        }
+        frozen_seq_slots.push_back(slot_ptr);
+        existing_slot = slot_ptr;
       }
 
       auto def_json = catalog_detail::SerializeSequenceJson(seq_entry);
@@ -1450,39 +1553,35 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
         }
         plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
                                     std::move(val_json).value());
-      } else if (const auto prev_it = sequences_by_id_.find(sid);
-                 prev_it != sequences_by_id_.end()) {
-        // Pre-existing sequence altered WITHOUT `RESTART`: re-validate live
-        // committed `cur_val` against the new `[min_value, max_value]` (in case
-        // concurrent dynamic `nextval(col)` advanced it) and flush `seq_val`
-        // whenever increment direction flipped or `persisted_hwm` fell outside
-        // the tightened bounds.
-        if (const auto live_it = seq_runtime_.find(sid);
-            live_it != seq_runtime_.end() && live_it->second != nullptr) {
-          std::lock_guard<std::mutex> slot_lock(live_it->second->mu);
-          const SequenceRuntimeState& live_rt = live_it->second->rt;
-          if (live_rt.is_called &&
-              (live_rt.cur_val < seq_entry.min_value ||
-               live_rt.cur_val > seq_entry.max_value)) {
-            return Status::Errorf(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "current value ({}) of sequence \"{}\" is out of bounds "
-                "({}..{})",
-                live_rt.cur_val, seq_entry.seq_name, seq_entry.min_value,
-                seq_entry.max_value);
+      } else if (prev_seq_it != sequences_by_id_.end() &&
+                 existing_slot != nullptr) {
+        // Pre-existing sequence altered WITHOUT `RESTART`: re-validate frozen
+        // committed `cur_val` against the new `[min_value, max_value]` and
+        // flush `seq_val` whenever increment direction flipped or
+        // `persisted_hwm` fell outside the tightened bounds.
+        std::lock_guard<std::mutex> slot_lock(existing_slot->mu);
+        const SequenceRuntimeState& live_rt = existing_slot->rt;
+        if (live_rt.is_called &&
+            (live_rt.cur_val < seq_entry.min_value ||
+             live_rt.cur_val > seq_entry.max_value)) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "current value ({}) of sequence \"{}\" is out of bounds "
+              "({}..{})",
+              live_rt.cur_val, seq_entry.seq_name, seq_entry.min_value,
+              seq_entry.max_value);
+        }
+        const bool dir_flipped =
+            (prev_seq_it->second.increment > 0) != (seq_entry.increment > 0);
+        if (dir_flipped || live_rt.persisted_hwm < seq_entry.min_value ||
+            live_rt.persisted_hwm > seq_entry.max_value) {
+          auto val_json = catalog_detail::SerializeSequenceValueJson(
+              live_rt.cur_val, live_rt.is_called);
+          if (!val_json.ok()) {
+            return val_json.status();
           }
-          const bool dir_flipped =
-              (prev_it->second.increment > 0) != (seq_entry.increment > 0);
-          if (dir_flipped || live_rt.persisted_hwm < seq_entry.min_value ||
-              live_rt.persisted_hwm > seq_entry.max_value) {
-            auto val_json = catalog_detail::SerializeSequenceValueJson(
-                live_rt.cur_val, live_rt.is_called);
-            if (!val_json.ok()) {
-              return val_json.status();
-            }
-            plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
-                                        std::move(val_json).value());
-          }
+          plan.meta_puts.emplace_back(catalog_detail::SeqValMetaKey(sid),
+                                      std::move(val_json).value());
         }
       }
 
@@ -1714,7 +1813,57 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(
   plan.has_ddl_changes = !plan.deferred_drop_ranges.empty() ||
                          !plan.meta_puts.empty() || !plan.meta_deletes.empty() ||
                          !plan.tables_to_stamp.empty();
+
+  // Transfer barrier ownership to `ov_ptr` under `seq_mu_` strictly before
+  // returning `plan`; `TxnManager::Commit()` guarantees either
+  // `ApplyTxnOverlayCommit()` or `ReleasePreparedOverlayBarriers()` drains
+  // them on every exit path.
+  if (!frozen_rowid_slots.empty() || !frozen_seq_slots.empty()) {
+    std::lock_guard<std::mutex> seq_lock(seq_mu_);
+    ov_ptr->frozen_rowid_slots.insert(
+        ov_ptr->frozen_rowid_slots.end(),
+        std::make_move_iterator(frozen_rowid_slots.begin()),
+        std::make_move_iterator(frozen_rowid_slots.end()));
+    ov_ptr->frozen_seq_slots.insert(
+        ov_ptr->frozen_seq_slots.end(),
+        std::make_move_iterator(frozen_seq_slots.begin()),
+        std::make_move_iterator(frozen_seq_slots.end()));
+  }
+  barriers_transferred = true;
   return plan;
+}
+
+void Catalog::ReleasePreparedOverlayBarriers(uint64_t txn_id) noexcept {
+  std::vector<std::shared_ptr<RowIdSequenceSlot>> rowid_slots;
+  std::vector<std::shared_ptr<SequenceRuntimeSlot>> seq_slots;
+  {
+    std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (TxnCatalogOverlay* ov = FindMutableOverlayLocked(txn_id);
+        ov != nullptr) {
+      std::lock_guard<std::mutex> seq_lock(seq_mu_);
+      rowid_slots.swap(ov->frozen_rowid_slots);
+      seq_slots.swap(ov->frozen_seq_slots);
+    }
+  }
+
+  for (const auto& slot : rowid_slots) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
+  }
+  for (const auto& slot : seq_slots) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
+  }
 }
 
 void Catalog::ApplyTxnOverlayCommit(
@@ -1723,6 +1872,8 @@ void Catalog::ApplyTxnOverlayCommit(
   bool has_deferred_drop = false;
   std::vector<uint32_t> dropped_for_mutations;
   std::vector<uint32_t> cleared_for_mutations;
+  std::vector<std::shared_ptr<RowIdSequenceSlot>> frozen_rowid_to_release;
+  std::vector<std::shared_ptr<SequenceRuntimeSlot>> frozen_seq_to_release;
   {
     std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
     const auto ov_it = txn_overlays_.find(txn_id);
@@ -2177,32 +2328,15 @@ void Catalog::ApplyTxnOverlayCommit(
         slot->def = seq_entry;
         if (had_staged_rt) {
           slot->rt = staged_rt;
-        } else {
-          // Guard against a concurrent dynamic `nextval(col)` that ran between
-          // `PrepareTxnOverlayCommit` and `ApplyTxnOverlayCommit` and pushed
-          // `cur_val`/`persisted_hwm` outside newly tightened bounds.
-          if (slot->rt.cur_val < seq_entry.min_value ||
-              slot->rt.cur_val > seq_entry.max_value) {
-            slot->rt.cur_val = std::clamp(slot->rt.cur_val, seq_entry.min_value,
-                                          seq_entry.max_value);
-          }
-          if (dir_flipped ||
-              slot->rt.persisted_hwm < seq_entry.min_value ||
-              slot->rt.persisted_hwm > seq_entry.max_value) {
-            slot->rt.persisted_hwm = slot->rt.cur_val;
-            slot->rt.persisted_is_called = slot->rt.is_called;
-            if (engine_ != nullptr) {
-              if (auto val_json = catalog_detail::SerializeSequenceValueJson(
-                      slot->rt.cur_val, slot->rt.is_called);
-                  val_json.ok()) {
-                rocksdb::WriteBatch fix_batch;
-                fix_batch.Put(engine_->cf_meta(),
-                              catalog_detail::SeqValMetaKey(sid),
-                              val_json.value());
-                (void)engine_->WriteBatch(&fix_batch, /*sync_wal=*/false);
-              }
-            }
-          }
+        } else if (dir_flipped ||
+                   slot->rt.persisted_hwm < seq_entry.min_value ||
+                   slot->rt.persisted_hwm > seq_entry.max_value) {
+          // `PrepareTxnOverlayCommit()` froze this slot via
+          // `pending_ddl_barriers` and persisted `(cur_val, is_called)`
+          // atomically in the barrier commit `WriteBatch`; mirror that HWM
+          // strictly in memory with zero disk I/O inside `cache_mu_`.
+          slot->rt.persisted_hwm = slot->rt.cur_val;
+          slot->rt.persisted_is_called = slot->rt.is_called;
         }
       }
     }
@@ -2264,6 +2398,34 @@ void Catalog::ApplyTxnOverlayCommit(
     if (any_ddl_mutation) {
       ddl_epoch_.fetch_add(1, std::memory_order_release);
     }
+
+    // Detach frozen slots under `seq_mu_` so we wake waiters strictly AFTER
+    // releasing `cache_mu_` (preventing woken threads from immediately piling
+    // onto our exclusive `cache_mu_`).
+    {
+      std::lock_guard<std::mutex> seq_lock(seq_mu_);
+      frozen_rowid_to_release.swap(ov->frozen_rowid_slots);
+      frozen_seq_to_release.swap(ov->frozen_seq_slots);
+    }
+  }
+
+  for (const auto& slot : frozen_rowid_to_release) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
+  }
+  for (const auto& slot : frozen_seq_to_release) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
   }
 
   // Update per-table `AUTO-ANALYZE` mutation counters strictly AFTER releasing
@@ -2281,11 +2443,42 @@ void Catalog::ApplyTxnOverlayCommit(
 }
 
 void Catalog::AbortTxnOverlay(uint64_t txn_id) {
-  std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
-  // Erasing `txn_id`'s overlay discards staged metadata while keeping global
-  // `next_table_id_` / `next_index_id_` monotonic so aborted IDs never reuse
-  // in-process (and writes zero `cf_meta` bytes).
-  txn_overlays_.erase(txn_id);
+  std::vector<std::shared_ptr<RowIdSequenceSlot>> frozen_rowid_to_release;
+  std::vector<std::shared_ptr<SequenceRuntimeSlot>> frozen_seq_to_release;
+  {
+    std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
+    if (const auto ov_it = txn_overlays_.find(txn_id);
+        ov_it != txn_overlays_.end()) {
+      {
+        std::lock_guard<std::mutex> seq_lock(seq_mu_);
+        frozen_rowid_to_release.swap(ov_it->second->frozen_rowid_slots);
+        frozen_seq_to_release.swap(ov_it->second->frozen_seq_slots);
+      }
+      // Erasing `txn_id`'s overlay discards staged metadata while keeping
+      // global `next_table_id_` / `next_index_id_` monotonic so aborted IDs
+      // never reuse in-process (and writes zero `cf_meta` bytes).
+      txn_overlays_.erase(ov_it);
+    }
+  }
+
+  for (const auto& slot : frozen_rowid_to_release) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
+  }
+  for (const auto& slot : frozen_seq_to_release) {
+    {
+      std::lock_guard<std::mutex> slot_lock(slot->mu);
+      if (slot->pending_ddl_barriers > 0) {
+        --slot->pending_ddl_barriers;
+      }
+    }
+    slot->ddl_cv.notify_all();
+  }
 }
 
 // =============================================================================

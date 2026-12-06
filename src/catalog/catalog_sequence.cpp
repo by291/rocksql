@@ -32,6 +32,7 @@
 
 #include <rocksdb/write_batch.h>
 
+#include "common/blocking_wait_scope.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
@@ -1519,11 +1520,24 @@ Result<int64_t> Catalog::NextVal(uint32_t seq_id) {
     slot = entry_slot;
   }
 
-  // Advance committed sequence and run chunk rollover WAL fsync strictly under
-  // per-sequence `slot->mu` with ZERO lock on `cache_mu_` or `seq_mu_`, using
-  // authoritative `slot->def` so concurrent `AlterSequence`/`DropSequence`
-  // can never produce out-of-bounds persisted values or key resurrection.
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  // Wait for any in-flight transactional `ALTER/DROP SEQUENCE` barrier on this
+  // slot, then advance committed sequence and run chunk rollover WAL fsync
+  // strictly under per-sequence `slot->mu` with ZERO lock on `cache_mu_` or
+  // `seq_mu_`, using authoritative `slot->def` so concurrent DDL can never
+  // produce out-of-bounds persisted values or key resurrection.
+  std::unique_lock<std::mutex> slot_lock(slot->mu);
+  while (slot->pending_ddl_barriers > 0) {
+    slot_lock.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      slot_lock.lock();
+      slot->ddl_cv.wait(slot_lock, [&]() {
+        return slot->pending_ddl_barriers == 0;
+      });
+      slot_lock.unlock();
+    }
+    slot_lock.lock();
+  }
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,
@@ -1614,9 +1628,23 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
     slot = entry_slot;
   }
 
-  // Validate bounds against authoritative `slot->def` and persist `seq_val`
-  // strictly under per-sequence `slot->mu` outside `cache_mu_` and `seq_mu_`.
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  // Wait for any in-flight transactional `ALTER/DROP SEQUENCE` barrier on this
+  // slot, then validate bounds against authoritative `slot->def` and persist
+  // `seq_val` strictly under per-sequence `slot->mu` outside `cache_mu_` and
+  // `seq_mu_`.
+  std::unique_lock<std::mutex> slot_lock(slot->mu);
+  while (slot->pending_ddl_barriers > 0) {
+    slot_lock.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      slot_lock.lock();
+      slot->ddl_cv.wait(slot_lock, [&]() {
+        return slot->pending_ddl_barriers == 0;
+      });
+      slot_lock.unlock();
+    }
+    slot_lock.lock();
+  }
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,

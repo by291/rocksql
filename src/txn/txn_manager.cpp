@@ -1387,6 +1387,20 @@ Status TxnManager::Commit(Transaction* txn, Catalog* catalog) {
     plan = std::move(plan_res).value();
   }
 
+  // Always release any per-slot sequence/`_rowid` DDL barrier freezes installed
+  // by `PrepareTxnOverlayCommit()` on EVERY exit path (fast path, validation
+  // failure, WAL failure, or post-commit cleanup; no-op once
+  // `ApplyTxnOverlayCommit()` has already applied and unfrozen them).
+  struct ScopedOverlayBarrierRelease {
+    Catalog* cat = nullptr;
+    uint64_t tid = 0;
+    ~ScopedOverlayBarrierRelease() {
+      if (cat != nullptr) {
+        cat->ReleasePreparedOverlayBarriers(tid);
+      }
+    }
+  } overlay_barrier_guard{has_overlay ? catalog : nullptr, txn->txn_id_};
+
   // Read-only / net-empty fast path: skip commit pipeline, timestamp
   // increment, and WAL write when neither buffered `cf_data` writes nor
   // durable DDL mutations exist, while checking SSI read-only Pattern B

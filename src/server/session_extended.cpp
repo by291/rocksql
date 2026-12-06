@@ -837,11 +837,33 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       return err;
     };
 
+    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
+    // main batch pulls AND the chunk-boundary lookahead peek) and release it
+    // immediately before returning `PortalSuspended` (or EOF).
+    OlapAdmissionGuard olap_burst_guard;
+    auto ensure_olap_slot = [&]() -> Status {
+      if (!olap_burst_guard.holds_slot() && st->executor != nullptr &&
+          st->executor->is_heavy_olap() && db_ != nullptr &&
+          db_->olap_gate() != nullptr) {
+        auto guard_res =
+            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+        if (!guard_res.ok()) {
+          return guard_res.status();
+        }
+        olap_burst_guard = std::move(guard_res).value();
+      }
+      return Status::Ok();
+    };
+
     while (max_rows == 0 || out.rows.size() < static_cast<size_t>(max_rows)) {
       if (st->chunk_cursor >= st->current_chunk.size()) {
         if (st->stream_exhausted || st->executor == nullptr) {
           st->stream_exhausted = true;
           break;
+        }
+
+        if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+          return fail_portal_stream(slot_st);
         }
 
         auto pull_res = st->executor->PullNextChunk(&st->current_chunk);
@@ -882,6 +904,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     if (st->chunk_cursor < st->current_chunk.size()) {
       has_more = true;
     } else if (!st->stream_exhausted && st->executor != nullptr) {
+      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+        return fail_portal_stream(slot_st);
+      }
       auto peek_res = st->executor->PullNextChunk(&st->current_chunk);
       if (!peek_res.ok()) {
         return fail_portal_stream(peek_res.status());
@@ -1218,10 +1243,24 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     pkt.Reserve(4096);
     size_t batch_rows = 0;
 
-    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst and
-    // release it immediately before returning `PortalSuspended` (or EOF) to
-    // Asio so idle client think-time never pins an analytical slot.
+    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
+    // main batch pulls AND the chunk-boundary lookahead peek) and release it
+    // immediately before returning `PortalSuspended` (or EOF) to Asio so idle
+    // client think-time never pins an analytical slot.
     OlapAdmissionGuard olap_burst_guard;
+    auto ensure_olap_slot = [&]() -> Status {
+      if (!olap_burst_guard.holds_slot() && st->executor != nullptr &&
+          st->executor->is_heavy_olap() && db_ != nullptr &&
+          db_->olap_gate() != nullptr) {
+        auto guard_res =
+            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+        if (!guard_res.ok()) {
+          return guard_res.status();
+        }
+        olap_burst_guard = std::move(guard_res).value();
+      }
+      return Status::Ok();
+    };
 
     while (batch_rows < session_detail::kWireStreamBatchMaxRows &&
            pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
@@ -1232,14 +1271,8 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
           break;
         }
 
-        if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
-            db_ != nullptr && db_->olap_gate() != nullptr) {
-          auto guard_res =
-              db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
-          if (!guard_res.ok()) {
-            return fail_portal_stream(guard_res.status());
-          }
-          olap_burst_guard = std::move(guard_res).value();
+        if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+          return fail_portal_stream(slot_st);
         }
 
         auto pull_res = st->executor->PullNextChunk(&st->current_chunk);
@@ -1300,6 +1333,9 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     if (st->chunk_cursor < st->current_chunk.size()) {
       has_more = true;
     } else if (!st->stream_exhausted && st->executor != nullptr) {
+      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
+        return fail_portal_stream(slot_st);
+      }
       auto peek_res = st->executor->PullNextChunk(&st->current_chunk);
       if (!peek_res.ok()) {
         return fail_portal_stream(peek_res.status());

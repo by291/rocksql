@@ -83,9 +83,10 @@ class PhysicalSeqScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
   void PreferCachedReads() noexcept override {
-    // Only keep Block Cache fills enabled when no pushed filter can force a
-    // full-table scan beneath a small `LIMIT N`.
-    if (pushed_filter_ == nullptr) {
+    // Only keep Block Cache fills enabled when neither a pushed filter nor
+    // Runtime Filter probes can force a full-table scan beneath a small
+    // `LIMIT N`.
+    if (pushed_filter_ == nullptr && rf_probes_.empty()) {
       read_opts_ = kOltpScanReadOptions;
     }
   }

@@ -56,6 +56,7 @@
 // =============================================================================
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -663,10 +664,20 @@ class Catalog {
 
   // Extracts deferred drop ranges, `cf_meta` puts/deletes, created-index
   // tables, monotonic ID watermarks, and dropped object filter sets for
-  // `txn_id`'s overlay. Must be called by `TxnManager::Commit()` strictly
-  // BEFORE entering the commit pipeline.
+  // `txn_id`'s overlay, freezing any committed `_rowid`/`SEQUENCE` runtime
+  // slots touched by `DROP TABLE`, `DROP SEQUENCE`, or `ALTER SEQUENCE` until
+  // `ApplyTxnOverlayCommit()` or `ReleasePreparedOverlayBarriers()` runs.
+  // Must be called by `TxnManager::Commit()` strictly BEFORE entering the
+  // commit pipeline.
   [[nodiscard]] Result<CatalogCommitPlan> PrepareTxnOverlayCommit(
-      uint64_t txn_id) const;
+      uint64_t txn_id);
+
+  // Releases any per-slot `pending_ddl_barriers` acquired during
+  // `PrepareTxnOverlayCommit(txn_id)`. Idempotent no-op once
+  // `ApplyTxnOverlayCommit(txn_id)` has promoted and erased the overlay, and
+  // guarantees `AllocateRowId`/`NextVal`/`SetVal` waiters always wake up if
+  // `TxnManager::Commit()` aborts or fails before `ApplyTxnOverlayCommit`.
+  void ReleasePreparedOverlayBarriers(uint64_t txn_id) noexcept;
 
   // Promotes surviving `txn_overlays_[txn_id]` mutations into `Catalog`'s
   // global in-memory maps (stamping `created_commit_ts = commit_ts` on newly
@@ -941,8 +952,12 @@ class Catalog {
   // Strict lock hierarchy: `cache_mu_ -> seq_mu_ -> slot->mu` (`AllocateRowId`
   // releases BOTH `cache_mu_` and `seq_mu_` before locking `slot->mu` so
   // 64-ID chunk WAL rollover never blocks metadata readers or other tables).
+  // `pending_ddl_barriers` + `ddl_cv` freeze `AllocateRowId` across
+  // transactional `DROP TABLE` `PrepareTxnOverlayCommit -> Commit -> Apply`.
   struct RowIdSequenceSlot {
     std::mutex mu;
+    std::condition_variable ddl_cv;
+    uint32_t pending_ddl_barriers = 0;
     bool dropped = false;
     int64_t next_id = 1;
     int64_t persisted_hwm = 0;
@@ -968,9 +983,12 @@ class Catalog {
   // authoritative `def` (`min_value`, `max_value`, `increment`, `cycle`) and
   // `dropped` flag alongside `rt` so lock-free-catalog `NextVal`/`SetVal`
   // never operates on a stale metadata copy across concurrent `AlterSequence`
-  // or `DropSequence`.
+  // or `DropSequence`. `pending_ddl_barriers` + `ddl_cv` freeze `NextVal` /
+  // `SetVal` across transactional `ALTER/DROP SEQUENCE` prepare -> apply.
   struct SequenceRuntimeSlot {
     std::mutex mu;
+    std::condition_variable ddl_cv;
+    uint32_t pending_ddl_barriers = 0;
     bool dropped = false;
     SequenceCatalogEntry def;
     SequenceRuntimeState rt;
@@ -1067,6 +1085,13 @@ class Catalog {
     std::unordered_set<uint32_t> all_ever_created_table_ids;
     std::unordered_set<uint64_t> all_ever_created_index_keys;
     std::vector<OverlayState> savepoint_states;
+
+    // Committed `_rowid` / `SEQUENCE` slots frozen by
+    // `PrepareTxnOverlayCommit()` (`pending_ddl_barriers++`) until
+    // `ApplyTxnOverlayCommit()` or `ReleasePreparedOverlayBarriers()` drains
+    // and wakes waiters. Guarded by `seq_mu_`.
+    std::vector<std::shared_ptr<RowIdSequenceSlot>> frozen_rowid_slots;
+    std::vector<std::shared_ptr<SequenceRuntimeSlot>> frozen_seq_slots;
   };
 
   Catalog(RocksEngine* engine, bool sync_wal) noexcept;

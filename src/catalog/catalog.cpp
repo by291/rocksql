@@ -47,6 +47,7 @@
 #include <rocksdb/slice.h>
 #include <rocksdb/write_batch.h>
 
+#include "common/blocking_wait_scope.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "storage/key_codec.hpp"
@@ -1739,13 +1740,10 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
         "relation \"" + std::string(norm_schema) + "." + req.table_name +
             "\" does not exist");
   }
-  if (cur_tbl_it->second != old_table_ptr) {
-    return Status::Error(
-        SqlState::SERIALIZATION_FAILURE,
-        "table \"" + req.table_name +
-            "\" was modified concurrently during CREATE INDEX");
-  }
 
+  // Check `indexes_by_name_` BEFORE comparing `cur_tbl_it->second !=
+  // old_table_ptr` so two concurrent `CREATE INDEX IF NOT EXISTS` calls on the
+  // same table cleanly return the winning index instead of `40001`.
   if (const auto idx_it = indexes_by_name_.find(
           SchemaObjectView{norm_schema, req.index_name});
       idx_it != indexes_by_name_.end()) {
@@ -1765,6 +1763,12 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
     return Status::Error(
         SqlState::DUPLICATE_OBJECT,
         "relation \"" + req.index_name + "\" already exists");
+  }
+  if (cur_tbl_it->second != old_table_ptr) {
+    return Status::Error(
+        SqlState::SERIALIZATION_FAILURE,
+        "table \"" + req.table_name +
+            "\" was modified concurrently during CREATE INDEX");
   }
   if (RelationNameExistsLocked(norm_schema, req.index_name, nullptr)) {
     return Status::Error(
@@ -2063,12 +2067,13 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
   std::shared_ptr<const TableCatalogEntry> tbl;
   std::shared_ptr<const TableCatalogEntry> initial_committed_ptr;
   uint64_t initial_stats_ver = 0;
-  bool is_overlay_upserted = false;
   uint32_t tid = 0;
 
   // Phase 1 (microsecond shared `cache_mu_`): snapshot table metadata and
   // `stats_versions_[tid]` so Phase 3 detects any concurrent `DROP TABLE`,
-  // `TRUNCATE`, or `ALTER TABLE`.
+  // `TRUNCATE`, or `ALTER TABLE`. Reject uncommitted transactional DDL targets
+  // so `ANALYZE` never leaks uncommitted schema/stats directly into global
+  // `cf_meta` or `stats_by_table_id_`.
   {
     std::shared_lock<std::shared_mutex> cache_lock(cache_mu_);
     const TxnCatalogOverlay* viewer_ov = FindOverlayLocked(viewer_txn_id);
@@ -2081,11 +2086,22 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
     }
 
     tid = tbl->table_id;
-    is_overlay_upserted =
-        (viewer_ov != nullptr && viewer_ov->state.upserted_tables.contains(tid));
-    if (const auto cit = tables_by_id_.find(tid); cit != tables_by_id_.end()) {
-      initial_committed_ptr = cit->second;
+    if (viewer_ov != nullptr &&
+        (viewer_ov->state.upserted_tables.contains(tid) ||
+         viewer_ov->state.deleted_table_ids.contains(tid) ||
+         viewer_ov->state.cleared_stats_table_ids.contains(tid))) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "ANALYZE cannot run on uncommitted transactional DDL changes");
     }
+
+    const auto cit = tables_by_id_.find(tid);
+    if (cit == tables_by_id_.end()) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(tid) + " does not exist");
+    }
+    initial_committed_ptr = cit->second;
     if (const auto vit = stats_versions_.find(tid);
         vit != stats_versions_.end()) {
       initial_stats_ver = vit->second;
@@ -2117,45 +2133,34 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
   }
 
   // Phase 3 (microsecond unique `cache_mu_`): publish in-memory stats ONLY if
-  // neither the table definition nor `stats_versions_[tid]` changed while the
-  // WAL write was in flight; otherwise repair/delete the stale `cf_meta` key
-  // outside `cache_mu_` so `DROP`/`TRUNCATE`/`ALTER` clears never resurrect.
+  // neither the committed table definition nor `stats_versions_[tid]` changed
+  // while the WAL write was in flight; otherwise repair/delete the stale
+  // `cf_meta` key outside `cache_mu_` so `DROP`/`TRUNCATE`/`ALTER` clears
+  // never resurrect.
   bool published = false;
   bool table_dropped = false;
   bool repair_delete_key = false;
   std::optional<TableStats> repair_repersist;
   {
     std::unique_lock<std::shared_mutex> cache_lock(cache_mu_);
-    if (!is_overlay_upserted) {
-      const auto cur_tbl_it = tables_by_id_.find(tid);
-      const uint64_t cur_ver =
-          stats_versions_.contains(tid) ? stats_versions_.at(tid) : 0;
-      if (cur_tbl_it == tables_by_id_.end()) {
-        table_dropped = true;
-        repair_delete_key = true;
-      } else if (cur_tbl_it->second != initial_committed_ptr ||
-                 cur_ver != initial_stats_ver) {
-        if (const auto cur_st_it = stats_by_table_id_.find(tid);
-            cur_st_it != stats_by_table_id_.end()) {
-          repair_repersist = cur_st_it->second;
-        } else {
-          repair_delete_key = true;
-        }
+    const auto cur_tbl_it = tables_by_id_.find(tid);
+    const uint64_t cur_ver =
+        stats_versions_.contains(tid) ? stats_versions_.at(tid) : 0;
+    if (cur_tbl_it == tables_by_id_.end()) {
+      table_dropped = true;
+      repair_delete_key = true;
+    } else if (cur_tbl_it->second != initial_committed_ptr ||
+               cur_ver != initial_stats_ver) {
+      if (const auto cur_st_it = stats_by_table_id_.find(tid);
+          cur_st_it != stats_by_table_id_.end()) {
+        repair_repersist = cur_st_it->second;
       } else {
-        stats_by_table_id_[tid] = std::move(normalized);
-        stats_versions_[tid] = next_stats_version_++;
-        published = true;
+        repair_delete_key = true;
       }
     } else {
-      const TxnCatalogOverlay* viewer_ov = FindOverlayLocked(viewer_txn_id);
-      if (ResolveTableByIdLocked(tid, viewer_ov) == nullptr) {
-        table_dropped = true;
-        repair_delete_key = true;
-      } else {
-        stats_by_table_id_[tid] = std::move(normalized);
-        stats_versions_[tid] = next_stats_version_++;
-        published = true;
-      }
+      stats_by_table_id_[tid] = std::move(normalized);
+      stats_versions_[tid] = next_stats_version_++;
+      published = true;
     }
   }
 
@@ -2550,9 +2555,23 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id) {
   }
 
   // Phase 2 (strictly per-table `slot->mu`, ZERO `cache_mu_` or `seq_mu_`
-  // held): advance `slot->next_id` and persist 64-ID chunk rollover WAL fsync
+  // held): wait for any in-flight transactional `DROP TABLE` barrier on this
+  // table to finish (so `seq:rowid:<tid>` can never resurrect after commit),
+  // then advance `slot->next_id` and persist 64-ID chunk rollover WAL fsync
   // without stalling metadata readers or inserts into any other table.
-  std::lock_guard<std::mutex> slot_lock(slot->mu);
+  std::unique_lock<std::mutex> slot_lock(slot->mu);
+  while (slot->pending_ddl_barriers > 0) {
+    slot_lock.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      slot_lock.lock();
+      slot->ddl_cv.wait(slot_lock, [&]() {
+        return slot->pending_ddl_barriers == 0;
+      });
+      slot_lock.unlock();
+    }
+    slot_lock.lock();
+  }
   if (slot->dropped) {
     return Status::Error(
         SqlState::UNDEFINED_TABLE,

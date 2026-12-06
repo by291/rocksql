@@ -1114,22 +1114,26 @@ Status BuildPipelineChain(
         return st;
       }
 
-      // When a small bounded `LIMIT` sits directly over an unfiltered source
-      // (no `PhysicalFilter` in the chain), allow `PhysicalSeqScan` to keep
-      // RocksDB Block Cache fills enabled (`SELECT ... LIMIT 5` probe).
+      // When a small bounded `LIMIT` sits directly over a pure pass-through
+      // chain (strictly `PROJECTION` / `LIMIT` operators, NO filters, joins,
+      // aggregates, or distincts that could scan an unbounded cold table to
+      // produce `N` matches), allow `PhysicalSeqScan` to keep RocksDB Block
+      // Cache fills enabled (`SELECT ... LIMIT 5` probe).
       constexpr int64_t kSmallLimitCachedScanCeiling = 1000;
       if (limit_val.value().has_value() && *out_source != nullptr) {
         const int64_t off =
             std::max<int64_t>(0, offset_val.value().value_or(0));
         const int64_t lim_n = std::max<int64_t>(0, *limit_val.value());
-        bool has_filter_below = false;
+        bool pure_passthrough_below = true;
         for (const PhysicalPlanNode* op_plan : *out_op_plans) {
-          if (op_plan != nullptr && op_plan->kind == PhysicalPlanKind::FILTER) {
-            has_filter_below = true;
+          if (op_plan != nullptr &&
+              op_plan->kind != PhysicalPlanKind::PROJECTION &&
+              op_plan->kind != PhysicalPlanKind::LIMIT) {
+            pure_passthrough_below = false;
             break;
           }
         }
-        if (!has_filter_below && off < kSmallLimitCachedScanCeiling &&
+        if (pure_passthrough_below && off < kSmallLimitCachedScanCeiling &&
             lim_n < kSmallLimitCachedScanCeiling - off) {
           (*out_source)->PreferCachedReads();
         }

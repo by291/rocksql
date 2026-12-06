@@ -311,6 +311,24 @@ TEST(Phase6_1Test, H1OlapColdScanDoesNotEvictOltpBlockCache) {
     EXPECT_NE(after_exp.find("cache_miss=0"), std::string::npos) << after_exp;
   }
 
+  // A `LIMIT 5` sitting above a blocking/filtering operator (such as a Join or
+  // HashAgg) MUST keep `fill_cache = false` on the underlying `cold_olap` scan
+  // so it never evicts `hot_oltp` blocks from the LRU cache.
+  {
+    auto join_lim = sess->Execute(
+        "SELECT c.id, h.id FROM cold_olap c "
+        "JOIN hot_oltp h ON c.id = h.id + 2900 LIMIT 5");
+    ASSERT_TRUE(join_lim.ok()) << join_lim.status().message();
+    ASSERT_EQ(join_lim.value()[0].rows.size(), 5u);
+
+    const std::string after_join_exp = ExplainText(
+        sess.get(),
+        "SELECT id, payload FROM hot_oltp WHERE id IN (1, 10, 25, 50, 75, 100)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(after_join_exp.find("cache_miss=0"), std::string::npos)
+        << after_join_exp;
+  }
+
   // Unfiltered small `LIMIT 5` probe on `cold_olap` should opt back into
   // `fill_cache = true` (second probe hits cached leading blocks).
   {
@@ -683,6 +701,43 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
     EXPECT_EQ(s2_olap.value()[0].rows[0][0].GetInt8(), 5000);
     EXPECT_EQ(db->olap_gate()->active_count(), 0u);
 
+    // Verify that a subsequent `FetchPortalWireBatch` which drains the exact
+    // residual rows of chunk 0 (`1024 - 5 = 1019`) and triggers ONLY the
+    // chunk-boundary lookahead peek still acquires `OlapAdmissionGate`.
+    {
+      const uint64_t waited_before = db->olap_gate()->total_waited();
+      ExecContext blocker_ctx;
+      auto blocker = db->olap_gate()->Acquire(&blocker_ctx);
+      ASSERT_TRUE(blocker.ok()) << blocker.status().message();
+
+      std::atomic<bool> peek_done{false};
+      uint64_t fetched2 = 0;
+      Result<WireStreamBatch> batch2 = Status::Ok();
+      std::thread t_peek([&]() {
+        batch2 = s1->FetchPortalWireBatch("portal_olap", /*max_rows=*/1019,
+                                          /*is_first_batch=*/false, &fetched2);
+        peek_done.store(true, std::memory_order_release);
+      });
+
+      const auto wait_deadline =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+      while (db->olap_gate()->total_waited() == waited_before &&
+             !peek_done.load(std::memory_order_acquire) &&
+             std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      EXPECT_GT(db->olap_gate()->total_waited(), waited_before);
+      EXPECT_FALSE(peek_done.load(std::memory_order_acquire));
+
+      blocker.value().Release();
+      t_peek.join();
+
+      ASSERT_TRUE(batch2.ok()) << batch2.status().message();
+      EXPECT_TRUE(batch2.value().suspended);
+      EXPECT_EQ(fetched2, 1019u);
+      EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+    }
+
     // Cleanly close the suspended portal.
     ASSERT_TRUE(s1->ClosePortal("portal_olap").ok());
     EXPECT_EQ(db->olap_gate()->active_count(), 0u);
@@ -1016,6 +1071,132 @@ TEST(Phase6_1Test, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
     EXPECT_FALSE(db->catalog()->GetTable("public", "drop_rid_t").ok());
     ASSERT_TRUE(db->catalog()->GetSequence("public", "race_seq").ok());
     ASSERT_TRUE(db->catalog()->GetTable("public", "trunc_t").ok());
+  }
+}
+
+TEST(Phase6_1Test, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne) {
+  TempDirGuard dir("h4_review_regressions");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto s = db->CreateSession();
+
+    // 1. Transactional `ALTER SEQUENCE` / `DROP SEQUENCE` barrier freeze raced
+    //    against concurrent `NextVal`/`SetVal`: never persists out-of-bounds
+    //    `seq_val`, never resurrects dropped `seq_val`, and never wedges on
+    //    rollback.
+    ASSERT_TRUE(
+        s->Execute("CREATE SEQUENCE tx_seq START 1 MAXVALUE 10000").ok());
+    ASSERT_TRUE(s->Execute("CREATE SEQUENCE tx_drop_seq START 1").ok());
+    const uint32_t tx_sid =
+        db->catalog()->GetSequence("public", "tx_seq").value().seq_id;
+    const uint32_t tx_drop_sid =
+        db->catalog()->GetSequence("public", "tx_drop_seq").value().seq_id;
+
+    // Rollback case must cleanly unfreeze barriers if any were staged.
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        s->Execute("ALTER SEQUENCE tx_seq RESTART WITH 5 MAXVALUE 50").ok());
+    ASSERT_TRUE(s->Execute("ROLLBACK").ok());
+    auto post_rb = db->catalog()->NextVal(tx_sid);
+    ASSERT_TRUE(post_rb.ok()) << post_rb.status().message();
+    EXPECT_EQ(post_rb.value(), 1);
+
+    std::atomic<bool> stop_workers{false};
+    std::thread t_seq_worker([&]() {
+      while (!stop_workers.load(std::memory_order_acquire)) {
+        (void)db->catalog()->NextVal(tx_sid);
+        (void)db->catalog()->NextVal(tx_drop_sid);
+      }
+    });
+
+    std::thread t_tx_ddl([&]() {
+      auto sd = db->CreateSession();
+      (void)sd->Execute("BEGIN");
+      (void)sd->Execute(
+          "ALTER SEQUENCE tx_seq RESTART WITH 10 MINVALUE 1 MAXVALUE 60");
+      (void)sd->Execute("DROP SEQUENCE tx_drop_seq");
+      (void)sd->Execute("COMMIT");
+    });
+
+    t_tx_ddl.join();
+    stop_workers.store(true, std::memory_order_release);
+    t_seq_worker.join();
+
+    // 2. `ANALYZE` on an uncommitted transactional DDL table MUST fail with
+    //    `FEATURE_NOT_SUPPORTED` (`0A000`) and leave committed stats intact
+    //    when rolled back.
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE stat_ov_t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO stat_ov_t "
+                   "SELECT g, g FROM generate_series(1, 50) AS g")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE stat_ov_t").ok());
+    const uint32_t stat_tid =
+        db->catalog()->GetTable("public", "stat_ov_t").value()->table_id;
+    ASSERT_TRUE(db->catalog()->GetTableStats(stat_tid).has_value());
+    EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
+
+    ASSERT_TRUE(s->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        s->Execute("ALTER TABLE stat_ov_t ADD COLUMN extra INT").ok());
+    auto bad_an = s->Execute("ANALYZE stat_ov_t");
+    ASSERT_FALSE(bad_an.ok());
+    EXPECT_EQ(bad_an.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+    ASSERT_TRUE(s->Execute("ROLLBACK").ok());
+
+    ASSERT_TRUE(db->catalog()->GetTableStats(stat_tid).has_value());
+    EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
+
+    // 3. Concurrent `Catalog::CreateIndex(..., if_not_exists=true)` on the same
+    //    table must cleanly return the winning `IndexCatalogEntry` instead of
+    //    `40001 SERIALIZATION_FAILURE`.
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE ine_t (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO ine_t "
+                   "SELECT g, g % 100 FROM generate_series(1, 1500) AS g")
+            .ok());
+    CreateIndexRequest ine_req;
+    ine_req.schema_name = "public";
+    ine_req.table_name = "ine_t";
+    ine_req.index_name = "idx_ine_v";
+    ine_req.key_columns = {IndexColumnDef{/*col_idx=*/1u, /*is_desc=*/false}};
+    ine_req.if_not_exists = true;
+
+    Result<IndexCatalogEntry> r1 = Status::Ok();
+    Result<IndexCatalogEntry> r2 = Status::Ok();
+    std::thread t_ine1([&]() {
+      r1 = db->catalog()->CreateIndex(ine_req, db->txn_manager());
+    });
+    std::thread t_ine2([&]() {
+      r2 = db->catalog()->CreateIndex(ine_req, db->txn_manager());
+    });
+    t_ine1.join();
+    t_ine2.join();
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    EXPECT_EQ(r1.value().index_id, r2.value().index_id);
+  }
+
+  // Reopen via `Catalog::Load()`: MUST succeed with zero out-of-bounds
+  // `seq_val` errors and zero resurrected `tx_drop_seq`.
+  {
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    EXPECT_FALSE(db->catalog()->GetSequence("public", "tx_drop_seq").ok());
+    auto seq_res = db->catalog()->GetSequence("public", "tx_seq");
+    ASSERT_TRUE(seq_res.ok()) << seq_res.status().message();
+    EXPECT_EQ(seq_res.value().max_value, 60);
   }
 }
 
