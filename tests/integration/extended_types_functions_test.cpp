@@ -549,10 +549,10 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
   }
   Status bin_st = sess->BindWithDecoder(
       "bin_tz_p", "bin_tz",
-      [&](std::span<const LogicalType> param_types,
-          size_t result_column_count) {
+      [&](std::span<const LogicalType> param_types, size_t result_column_count,
+          const TimeZoneSpec* tz) {
         return wire_detail::DecodeBindParams(param_types, result_column_count,
-                                             {1}, {max_i64_be}, {});
+                                             {1}, {max_i64_be}, {}, tz);
       });
   EXPECT_FALSE(bin_st.ok());
   EXPECT_EQ(bin_st.sql_state(), SqlState::DATETIME_FIELD_OVERFLOW);

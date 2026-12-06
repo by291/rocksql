@@ -2627,7 +2627,7 @@ JsonbNode JsonbStripNulls(const JsonbNode& node) {
   return node;
 }
 
-Result<JsonbNode> ValueToJsonbNode(const Value& val) {
+Result<JsonbNode> ValueToJsonbNode(const Value& val, const TimeZoneSpec* tz) {
   if (val.IsNull()) {
     return JsonbNode::MakeNull();
   }
@@ -2680,14 +2680,14 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val) {
     case TypeId::INTERVAL:
     case TypeId::UUID:
     case TypeId::BYTEA:
-      return JsonbNode::MakeString(val.ToPgText());
+      return JsonbNode::MakeString(val.ToPgText(tz));
 
     case TypeId::ARRAY: {
       const auto& elems = val.GetArray();
       std::vector<JsonbNode> items;
       items.reserve(elems.size());
       for (const Value& e : elems) {
-        auto child = ValueToJsonbNode(e);
+        auto child = ValueToJsonbNode(e, tz);
         if (!child.ok()) {
           return child.status();
         }
@@ -2706,7 +2706,7 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val) {
             (i < defs.size() && !defs[i].name.empty())
                 ? defs[i].name
                 : ("f" + std::to_string(i + 1));
-        auto child = ValueToJsonbNode(fields[i]);
+        auto child = ValueToJsonbNode(fields[i], tz);
         if (!child.ok()) {
           return child.status();
         }

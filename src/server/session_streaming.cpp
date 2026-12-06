@@ -85,7 +85,6 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   Catalog* catalog = db_->catalog();
   const SessionGucs& eff = config_.effective();
   ScopedSearchPath search_path_guard(eff.search_path);
-  ScopedTimeZone tz_guard(eff.timezone_spec);
 
   const bool is_idle = (txn_state_ == TxnState::IDLE);
 
@@ -225,7 +224,6 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   }
 
   ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (state->is_idle_autocommit() || state->txn() == nullptr) ? nullptr
                                                                : state->txn());
@@ -308,7 +306,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
   StreamingQueryState* st = stream.get();
   ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 
@@ -910,7 +907,6 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
   const auto stmt_started_at = sq.stmt_started_at;
 
   ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 

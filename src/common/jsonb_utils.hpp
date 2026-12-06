@@ -52,6 +52,7 @@
 
 namespace rocksql {
 
+class TimeZoneSpec;
 class Value;
 
 namespace jsonb {
@@ -263,8 +264,10 @@ void EncodeJsonbAsc(std::string_view binary_jsonb, std::string* out);
 
 // Converts any RockSQL `Value` (must be non-NULL for `to_jsonb`, or NULL ->
 // JSON `null` inside `jsonb_build_object` / `jsonb_build_array`) into a
-// `JsonbNode`. Rejects NUL bytes in text with `22P05`.
-[[nodiscard]] Result<JsonbNode> ValueToJsonbNode(const Value& val);
+// `JsonbNode`. Rejects NUL bytes in text with `22P05`. When `tz` is non-null,
+// `TIMESTAMPTZ` values format in that timezone; otherwise UTC is used.
+[[nodiscard]] Result<JsonbNode> ValueToJsonbNode(
+    const Value& val, const TimeZoneSpec* tz = nullptr);
 
 }  // namespace jsonb
 }  // namespace rocksql

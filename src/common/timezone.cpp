@@ -39,7 +39,7 @@ namespace {
 constexpr int32_t kMaxUtcOffsetSec = 15 * 3600 + 59 * 60 + 59;
 
 // Thread-local active timezone pointer (`nullptr` resolves to UTC).
-thread_local const TimeZoneSpec* g_thread_timezone = nullptr;
+// Process-wide immutable `TimeZoneSpec` cache. Zero thread-local timezone state.
 
 // -----------------------------------------------------------------------------
 // ASCII & Endian Helpers
@@ -1015,7 +1015,7 @@ int64_t TimeZoneSpec::LocalToUtc(int64_t local_pg_usecs) const noexcept {
 }
 
 // =============================================================================
-// Public Resolution, Formatting & ScopedTimeZone APIs
+// Public Resolution & Formatting APIs
 // =============================================================================
 
 const std::shared_ptr<const TimeZoneSpec>& UtcTimeZone() {
@@ -1203,20 +1203,6 @@ std::string FormatPgUtcOffset(int32_t offset_sec) {
                         static_cast<long long>(hh));
   }
   return std::string(buf, static_cast<size_t>(len));
-}
-
-const TimeZoneSpec* CurrentTimeZone() noexcept {
-  return (g_thread_timezone != nullptr) ? g_thread_timezone
-                                        : UtcTimeZone().get();
-}
-
-ScopedTimeZone::ScopedTimeZone(const TimeZoneSpec* tz) noexcept
-    : prev_(g_thread_timezone) {
-  g_thread_timezone = (tz != nullptr) ? tz : UtcTimeZone().get();
-}
-
-ScopedTimeZone::~ScopedTimeZone() noexcept {
-  g_thread_timezone = prev_;
 }
 
 }  // namespace rocksql

@@ -1404,7 +1404,6 @@ Result<QueryResult> Session::ExecuteStatement(
   // Activate this session's effective `search_path` for MDL extraction,
   // binding, planning, execution, and `pg_catalog` introspection functions.
   ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_state_) {

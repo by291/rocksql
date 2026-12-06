@@ -59,7 +59,7 @@ Result<std::vector<std::vector<Value>>> RunSubqueryPlan(
 // scalar queries and canonicalizing `IN` RHS keys via `KeyCodec::EncodeValueAsc`.
 Result<CachedSubqueryResult> MaterializeSubqueryResult(
     SubqueryKind kind, LogicalType expected_scalar_type,
-    const std::vector<std::vector<Value>>& rows) {
+    const std::vector<std::vector<Value>>& rows, const TimeZoneSpec* tz) {
   CachedSubqueryResult res;
   switch (kind) {
     case SubqueryKind::EXISTS:
@@ -89,7 +89,7 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
           expected_scalar_type.id == TypeId::NUMERIC &&
           res.scalar_value.Type().id == TypeId::NUMERIC &&
           res.scalar_value.Type() != expected_scalar_type) {
-        auto cast_res = res.scalar_value.CastTo(expected_scalar_type);
+        auto cast_res = res.scalar_value.CastTo(expected_scalar_type, tz);
         if (!cast_res.ok()) {
           return cast_res.status();
         }
@@ -115,7 +115,7 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
           if (expected_scalar_type.id != TypeId::SQL_NULL &&
               expected_scalar_type.id != TypeId::INVALID &&
               row[0].Type() != expected_scalar_type) {
-            auto cast_res = row[0].CastTo(expected_scalar_type);
+            auto cast_res = row[0].CastTo(expected_scalar_type, tz);
             if (!cast_res.ok()) {
               return cast_res.status();
             }
@@ -146,7 +146,7 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         } else if (expected_scalar_type.id != TypeId::SQL_NULL &&
                    expected_scalar_type.id != TypeId::INVALID &&
                    row[0].Type() != expected_scalar_type) {
-          auto cast_res = row[0].CastTo(expected_scalar_type);
+          auto cast_res = row[0].CastTo(expected_scalar_type, tz);
           if (!cast_res.ok()) {
             return cast_res.status();
           }
@@ -179,7 +179,7 @@ Result<CachedSubqueryResult> MaterializeSubqueryResult(
         }
         if (elem_type.id != TypeId::SQL_NULL &&
             elem_type.id != TypeId::INVALID && rows[i][0].Type() != elem_type) {
-          auto cast_res = rows[i][0].CastTo(elem_type);
+          auto cast_res = rows[i][0].CastTo(elem_type, tz);
           if (!cast_res.ok()) {
             return cast_res.status();
           }
@@ -322,7 +322,8 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
   if (!val.IsNull() && val.Type() != outer.return_type) {
     if (val.Type().id == TypeId::NUMERIC &&
         outer.return_type.id == TypeId::NUMERIC) {
-      auto rescaled = val.CastTo(outer.return_type);
+      auto rescaled = val.CastTo(
+          outer.return_type, ctx != nullptr ? ctx->TimeZone() : nullptr);
       if (!rescaled.ok()) {
         return rescaled.status();
       }
@@ -448,8 +449,9 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
       const LogicalType expected_rhs_type =
           (sub.test_expr != nullptr) ? sub.test_expr->return_type
                                      : sub.return_type;
-      auto mat_res = MaterializeSubqueryResult(sub.sub_kind, expected_rhs_type,
-                                               rows_res.value());
+      auto mat_res = MaterializeSubqueryResult(
+          sub.sub_kind, expected_rhs_type, rows_res.value(),
+          ctx != nullptr ? ctx->TimeZone() : nullptr);
       if (!mat_res.ok()) {
         return mat_res.status();
       }
@@ -565,8 +567,9 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     const LogicalType expected_rhs_type =
         (sub.test_expr != nullptr) ? sub.test_expr->return_type
                                    : sub.return_type;
-    auto mat_res = MaterializeSubqueryResult(sub.sub_kind, expected_rhs_type,
-                                             rows_res.value());
+    auto mat_res = MaterializeSubqueryResult(
+        sub.sub_kind, expected_rhs_type, rows_res.value(),
+        ctx != nullptr ? ctx->TimeZone() : nullptr);
     if (!mat_res.ok()) {
       return mat_res.status();
     }

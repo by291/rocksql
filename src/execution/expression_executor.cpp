@@ -324,7 +324,8 @@ bool NeedsRecursiveNumericRescale(const LogicalType& src,
 // non-NULL, writing into `out` at `out_idx`.
 Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
                             const Vector& right_vec, size_t row_idx,
-                            Vector* out, size_t out_idx) {
+                            Vector* out, size_t out_idx,
+                            const TimeZoneSpec* tz) {
   const TypeId l_tid = left_vec.type().id;
   const TypeId r_tid = right_vec.type().id;
 
@@ -529,7 +530,7 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       }
       iv = neg.value();
     }
-    auto res = datetime_utils::AddIntervalToTimestampTz(tz_us, iv);
+    auto res = datetime_utils::AddIntervalToTimestampTz(tz_us, iv, tz);
     if (!res.ok()) {
       return res.status();
     }
@@ -1389,7 +1390,8 @@ Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
   const Value& val = (*ctx->config.params)[param.param_idx - 1];
   if (!val.IsNull() && val.Type() != param.return_type) {
     if (NeedsRecursiveNumericRescale(val.Type(), param.return_type)) {
-      auto rescaled = val.CastTo(param.return_type);
+      auto rescaled = val.CastTo(
+          param.return_type, ctx != nullptr ? ctx->TimeZone() : nullptr);
       if (!rescaled.ok()) {
         return rescaled.status();
       }
@@ -1675,7 +1677,8 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
     }
 
     Vector& tmp = GetConstScratch(state, out->type());
-    st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0);
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+    st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0, tz);
     if (!st.ok()) {
       return st;
     }
@@ -1742,7 +1745,8 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
       continue;
     }
 
-    st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, i, out, i);
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+    st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, i, out, i, tz);
     if (!st.ok()) {
       return st;
     }
@@ -1964,8 +1968,9 @@ Status EvalCast(const BoundCastExpr& cast, ExpressionState* state,
 
   // Delegate to the unboxed vectorized CAST engine (with `NUMERIC(0, 0)`
   // normalization, timezone hoisting, and `Value::CastTo` cold fallback).
-  return expr_detail::EvalCastVectorized(arg_vec, cast.return_type, count,
-                                         &state->left_fmt, out);
+  return expr_detail::EvalCastVectorized(
+      arg_vec, cast.return_type, count, &state->left_fmt, out,
+      ctx != nullptr ? ctx->TimeZone() : nullptr);
 }
 
 // Evaluates `CASE WHEN c_0 THEN r_0 ... [ELSE e] END` with strict per-row
@@ -2840,7 +2845,10 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
             return size_t{0};
           }
           Vector& tmp = GetConstScratch(state, LogicalType{TypeId::BOOLEAN});
-          st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0);
+          const TimeZoneSpec* tz =
+              (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+          st = EvalBinaryNonNullRow(bin.op, left_vec, right_vec, 0, &tmp, 0,
+                                    tz);
           if (!st.ok()) {
             return st;
           }

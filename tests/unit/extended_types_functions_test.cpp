@@ -92,17 +92,17 @@ TEST(ExtendedTypesFunctionsUnitTest, TimezoneIanaTzifAndDstTransitions) {
   EXPECT_EQ(utc_summer.value().ToPgText(ny.value().get()),
             "2026-06-14 20:00:00-04");
 
-  // ScopedTimeZone nesting restores prior timezone cleanly.
-  {
-    ScopedTimeZone g1(shanghai.value());
-    EXPECT_EQ(CurrentTimeZone(), shanghai.value().get());
-    {
-      ScopedTimeZone g2(ny.value());
-      EXPECT_EQ(CurrentTimeZone(), ny.value().get());
-    }
-    EXPECT_EQ(CurrentTimeZone(), shanghai.value().get());
-  }
-  EXPECT_EQ(CurrentTimeZone(), UtcTimeZone().get());
+  // Explicit `const TimeZoneSpec*` parsing and casting operate without any
+  // thread-local timezone state.
+  auto local_in_sh = Value::ParseFromText(
+      TypeId::TIMESTAMPTZ, "2026-06-15 08:00:00", shanghai.value().get());
+  ASSERT_TRUE(local_in_sh.ok()) << local_in_sh.status().message();
+  EXPECT_EQ(local_in_sh.value(), utc_summer.value());
+
+  auto ts_cast_ny = utc_summer.value().CastTo(LogicalType{TypeId::TIMESTAMP},
+                                              ny.value().get());
+  ASSERT_TRUE(ts_cast_ny.ok()) << ts_cast_ny.status().message();
+  EXPECT_EQ(ts_cast_ny.value().ToPgText(), "2026-06-14 20:00:00");
 }
 
 // =============================================================================

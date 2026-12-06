@@ -13,8 +13,8 @@
 //     (`Binder::BindWithParams`), and records prepared statement metadata.
 //   - `BindWithDecoder` / `BindValues` / `BindText`: protocol-agnostic portal
 //     binding invoking a caller-supplied decoder (e.g., PG v3
-//     `wire_detail::DecodeBindParams` in `PgConnection`) under the session's
-//     active `ScopedTimeZone`, then snapshotting SQL/metadata into a `Portal`.
+//     `wire_detail::DecodeBindParams` in `PgConnection`) with the session's
+//     effective `TimeZoneSpec*`, then snapshotting SQL/metadata into a `Portal`.
 //   - `DescribeStatement` & `DescribePortal`: return parameter OIDs and
 //     `RowDescription` column schemas (`StatementDescription`).
 //   - `ExecutePortal`: lazily re-parses and re-binds on first execution under
@@ -107,7 +107,6 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
   ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
@@ -340,7 +339,6 @@ Status Session::BindWithDecoder(const std::string& portal_name,
   }
 
   ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
-  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
@@ -389,7 +387,8 @@ Status Session::BindWithDecoder(const std::string& portal_name,
                     "Session::BindWithDecoder called with empty decoder")));
   }
 
-  auto decoded_res = decode_fn(stmt.param_types, stmt.columns.size());
+  auto decoded_res = decode_fn(stmt.param_types, stmt.columns.size(),
+                               config_.effective().timezone_spec.get());
   if (!decoded_res.ok()) {
     return fail(stmt.sql, FailInTxn(decoded_res.status()));
   }
@@ -434,7 +433,8 @@ Status Session::BindValues(const std::string& portal_name,
       portal_name, stmt_name,
       [&bound_params, &stmt_name](
           std::span<const LogicalType> param_types,
-          size_t /*result_column_count*/) -> Result<std::vector<Value>> {
+          size_t /*result_column_count*/,
+          const TimeZoneSpec* /*tz*/) -> Result<std::vector<Value>> {
         if (bound_params.size() != param_types.size()) {
           return Status::Errorf(
               SqlState::PROTOCOL_VIOLATION,
@@ -467,7 +467,8 @@ Status Session::BindText(
       portal_name, stmt_name,
       [&text_params, &stmt_name](
           std::span<const LogicalType> param_types,
-          size_t /*result_column_count*/) -> Result<std::vector<Value>> {
+          size_t /*result_column_count*/,
+          const TimeZoneSpec* tz) -> Result<std::vector<Value>> {
         if (text_params.size() != param_types.size()) {
           return Status::Errorf(
               SqlState::PROTOCOL_VIOLATION,
@@ -483,7 +484,8 @@ Status Session::BindText(
             out.push_back(Value::Null(param_types[i]));
             continue;
           }
-          auto parsed = Value::ParseFromText(param_types[i], *text_params[i]);
+          auto parsed =
+              Value::ParseFromText(param_types[i], *text_params[i], tz);
           if (!parsed.ok()) {
             return parsed.status();
           }
@@ -710,7 +712,6 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   // Snapshot SQL text locally BEFORE any call that may trigger
   // `AbortForTermination()` (which clears `portals_` and frees `portal`).
   const std::string portal_sql = portal.sql;
-  ScopedTimeZone outer_tz_guard(config_.effective().timezone_spec);
 
   // Reject re-execution of a portal whose prior streaming or materialization
   // attempt failed rather than returning a bogus empty `CommandComplete`.
@@ -863,7 +864,6 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     }
 
     ScopedSearchPath search_path_guard(config_.effective().search_path);
-    ScopedTimeZone tz_guard(config_.effective().timezone_spec);
     ScopedCatalogTxnView catalog_view(
         (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr
                                                            : st->txn());

@@ -268,6 +268,7 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 // `NUMERIC(18, 6)` and delegating cold/composite casts to `Value::CastTo`.
 [[nodiscard]] Status EvalCastVectorized(const Vector& src, LogicalType target,
                                         size_t count, UnifiedVectorFormat* fmt,
-                                        Vector* out);
+                                        Vector* out,
+                                        const TimeZoneSpec* tz = nullptr);
 
 }  // namespace rocksql::expr_detail

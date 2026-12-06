@@ -264,7 +264,7 @@ Result<std::vector<Value>> DecodeBindParams(
     std::span<const LogicalType> param_types, size_t result_column_count,
     const std::vector<int16_t>& param_formats,
     const std::vector<std::optional<std::string>>& param_values,
-    const std::vector<int16_t>& result_formats) {
+    const std::vector<int16_t>& result_formats, const TimeZoneSpec* tz) {
   if (param_values.size() != param_types.size()) {
     return Status::Errorf(
         SqlState::PROTOCOL_VIOLATION,
@@ -374,7 +374,8 @@ Result<std::vector<Value>> DecodeBindParams(
       }
     }
 
-    auto parsed_val = Value::ParseFromText(param_types[i], *param_values[i]);
+    auto parsed_val =
+        Value::ParseFromText(param_types[i], *param_values[i], tz);
     if (!parsed_val.ok()) {
       return parsed_val.status();
     }

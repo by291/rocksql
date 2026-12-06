@@ -1033,9 +1033,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
       view_state.active_view_ids.insert(existing_v.value()->view_id);
     }
   }
-  binder_detail::ScopedViewExpandState view_guard(&view_state);
 
-  auto query_res = BindSelect(*stmt.query, catalog, /*params=*/nullptr);
+  auto query_res =
+      BindSelect(*stmt.query, catalog, /*params=*/nullptr, &view_state);
   if (!query_res.ok()) {
     return query_res.status();
   }

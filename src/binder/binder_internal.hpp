@@ -209,6 +209,8 @@ struct ResolvedWindowSpec {
   const ast::WindowFrame* frame = nullptr;
 };
 
+struct ViewExpandState;
+
 struct BindContext {
   std::vector<TableBinding> tables;
   std::vector<OutputColumnBinding> columns;
@@ -225,6 +227,10 @@ struct BindContext {
   const BindContext* parent = nullptr;
   const CteScope* cte_scope = nullptr;
   const Catalog* catalog = nullptr;
+  // Non-owning pointer to the enclosing bind pass's `ViewExpandState`
+  // (for recursive view depth/cycle tracking and `CREATE VIEW` dependency
+  // collection), threaded explicitly instead of via `thread_local`.
+  ViewExpandState* view_expand_state = nullptr;
 };
 
 // Tracks inline `VIEW` expansion depth, active cycle-detection set, and
@@ -248,22 +254,6 @@ struct ViewExpandState {
   // CTE definitions during `BuildLocalCteScope` (ensuring unreferenced CTEs
   // inside a `CREATE VIEW` query still record exact column dependencies).
   std::vector<std::pair<uint32_t, uint32_t>> cte_dep_table_cols;
-};
-
-// Thread-local RAII scope installing `ViewExpandState*` across nested
-// `BindSelectNode` / `BindExpr` / `BindTableExpr` calls within one bind pass.
-class ScopedViewExpandState {
- public:
-  explicit ScopedViewExpandState(ViewExpandState* state) noexcept;
-  ~ScopedViewExpandState();
-
-  ScopedViewExpandState(const ScopedViewExpandState&) = delete;
-  ScopedViewExpandState& operator=(const ScopedViewExpandState&) = delete;
-
-  [[nodiscard]] static ViewExpandState* Current() noexcept;
-
- private:
-  ViewExpandState* prev_ = nullptr;
 };
 
 // -----------------------------------------------------------------------------
@@ -414,7 +404,8 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
-    const BindContext* forbidden_lateral_ctx = nullptr);
+    const BindContext* forbidden_lateral_ctx = nullptr,
+    ViewExpandState* view_state = nullptr);
 
 // Builds lexical CTE scope and populates `out_ctes` in topological dependency
 // order (rejecting duplicates with `42712`, mutual recursion with `0A000`, and
@@ -423,7 +414,8 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const std::vector<ast::CteDef>& ctes, bool with_recursive,
     const Catalog& catalog, ParamBindState* params,
     const CteScope* outer_cte_scope, const BindContext* parent_ctx,
-    CteScope* out_scope, std::vector<std::unique_ptr<BoundCteDef>>* out_ctes);
+    CteScope* out_scope, std::vector<std::unique_ptr<BoundCteDef>>* out_ctes,
+    ViewExpandState* view_state = nullptr);
 
 // Binds a `SelectStmt` (CTE, `UNION`, `VALUES`, derived subquery, expression
 // subquery, or top-level query) against `catalog` and optional lexical parent.
@@ -434,12 +426,13 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
     const ast::SelectStmt& stmt, const Catalog& catalog,
     ParamBindState* params, const CteScope* outer_cte_scope,
     const BindContext* parent_ctx,
-    std::span<const LogicalType> fallback_col_types = {});
+    std::span<const LogicalType> fallback_col_types = {},
+    ViewExpandState* view_state = nullptr);
 
 // Top-level entry point for binding a standalone `ast::SelectStmt`.
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindSelect(
     const ast::SelectStmt& stmt, const Catalog& catalog,
-    ParamBindState* params);
+    ParamBindState* params, ViewExpandState* view_state = nullptr);
 
 // Infers PostgreSQL's default output column name for a `SELECT` or `RETURNING`
 // target expression when no explicit `AS alias` is specified.
@@ -524,12 +517,12 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindInsert(
     const ast::InsertStmt& stmt, const Catalog& catalog,
-    ParamBindState* params);
+    ParamBindState* params, ViewExpandState* view_state = nullptr);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindUpdate(
     const ast::UpdateStmt& stmt, const Catalog& catalog,
-    ParamBindState* params);
+    ParamBindState* params, ViewExpandState* view_state = nullptr);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDelete(
     const ast::DeleteStmt& stmt, const Catalog& catalog,
-    ParamBindState* params);
+    ParamBindState* params, ViewExpandState* view_state = nullptr);
 
 }  // namespace rocksql::binder_detail

@@ -57,11 +57,17 @@ struct TaskGroup {
   // helper threads. `WorkerPool::HandleEnterBlocking` decrements
   // `general_running_` (with `assert(general_running_ > 0)`) exclusively for
   // OS threads owned by `WorkerPool`; invoking it from a `ParallelExecutor`
-  // helper thread would corrupt `WorkerPool`'s active/blocked thread counts.
-  // Instead, the coordinator thread already brackets its `done_cv.wait(...)`
-  // below in `ScopedBlockingWait` so `WorkerPool` compensates while the
-  // coordinator waits on helper morsels.
-  const TimeZoneSpec* timezone = nullptr;
+  // Note: `ScopedBlockingWait` is NOT propagated into worker tasks — the
+  // worker pool threads are separate from `PgServer::WorkerPool`, so pushing
+  // `ScopedBlockingWait` onto a `ParallelExecutor` helper thread would corrupt
+  // `WorkerPool`'s active/blocked thread counts. Instead, the coordinator
+  // thread already brackets its `done_cv.wait(...)` below in
+  // `ScopedBlockingWait` so `WorkerPool` compensates while the coordinator
+  // waits on helper morsels.
+  //
+  // Session `TimeZone` travels explicitly on `ExecContext::config.timezone`
+  // (no TLS capture needed). `catalog_txn` and `search_path` remain until
+  // `CatalogView` replaces `ScopedCatalogTxnView` / `ScopedSearchPath`.
   Transaction* catalog_txn = nullptr;
   std::vector<std::string> search_path;
 
@@ -231,17 +237,15 @@ bool ParallelExecutor::SubmitAsync(uint64_t fair_key,
     return false;
   }
 
-  // Capture coordinator thread-local context at submission time so helper
-  // threads observe identical timezone, transaction catalog view, and
-  // `search_path` settings.
-  const TimeZoneSpec* tz = CurrentTimeZone();
+  // Capture coordinator thread-local catalog context at submission time
+  // (removed in Task 5 once `CatalogView` replaces catalog TLS; timezone is
+  // already propagated explicitly via `ExecContext::config.timezone`).
   Transaction* cat_txn = ScopedCatalogTxnView::CurrentTxn();
   std::vector<std::string> search_path = ScopedSearchPath::Current();
 
-  auto wrapped = [fn = std::move(task), tz, cat_txn,
+  auto wrapped = [fn = std::move(task), cat_txn,
                   sp = std::move(search_path)]() mutable {
     ScopedParallelWorkerGuard guard;
-    ScopedTimeZone tz_guard(tz);
     ScopedCatalogTxnView cat_guard(cat_txn);
     ScopedSearchPath sp_guard(sp);
     fn();
@@ -275,7 +279,6 @@ Status ParallelExecutor::RunParallel(
   group->worker_fn = &worker_fn;
   group->exec_ctx = exec_ctx;
   group->total_workers = requested_workers;
-  group->timezone = CurrentTimeZone();
   group->catalog_txn = ScopedCatalogTxnView::CurrentTxn();
   group->search_path = ScopedSearchPath::Current();
   const uint32_t helper_count = requested_workers - 1;
@@ -290,7 +293,6 @@ Status ParallelExecutor::RunParallel(
       for (uint32_t i = 0; i < helper_count; ++i) {
         EnqueueLocked(fair_key, [group]() {
           ScopedParallelWorkerGuard guard;
-          ScopedTimeZone tz_guard(group->timezone);
           ScopedCatalogTxnView cat_guard(group->catalog_txn);
           ScopedSearchPath sp_guard(group->search_path);
           const uint32_t wid =

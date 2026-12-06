@@ -299,14 +299,18 @@ class Session {
   void AbortActivePortalExecute(const std::string& portal_name) noexcept;
 
   // Extended Query Protocol Operations (protocol-agnostic):
+  // `tz` carries this session's effective timezone (never null) so wire and
+  // text parameter decoders interpret zone-less `TIMESTAMPTZ` strings without
+  // thread-local timezone state.
   using BindParamDecoder = std::function<Result<std::vector<Value>>(
-      std::span<const LogicalType> param_types, size_t result_column_count)>;
+      std::span<const LogicalType> param_types, size_t result_column_count,
+      const TimeZoneSpec* tz)>;
 
   [[nodiscard]] Status Parse(const std::string& stmt_name, std::string_view sql,
                              const std::vector<uint32_t>& param_oids);
 
-  // Binds `portal_name` to `stmt_name` by invoking `decode_fn` under this
-  // session's active `ScopedTimeZone`, preserving unnamed-portal cleanup and
+  // Binds `portal_name` to `stmt_name` by invoking `decode_fn` with this
+  // session's effective `TimeZoneSpec*`, preserving unnamed-portal cleanup and
   // `FAILED_TXN` transitions on decode errors. Wire layers pass
   // `wire_detail::DecodeBindParams` here inside a single `WorkerPool` hop.
   [[nodiscard]] Status BindWithDecoder(const std::string& portal_name,

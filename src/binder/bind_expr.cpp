@@ -1568,7 +1568,9 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   }
 
   auto sub_res = BindSelectNode(*sub_ast.subquery, *ctx.catalog, ctx.params,
-                                sub_cte_scope_ptr, &ctx);
+                                sub_cte_scope_ptr, &ctx,
+                                /*fallback_col_types=*/{},
+                                ctx.view_expand_state);
   if (!sub_res.ok()) {
     return sub_res.status();
   }

@@ -214,32 +214,35 @@ class Value {
   // `\x...` hex for BYTEA, and canonical PG JSONB text).
   //
   // When `tz != nullptr`, `TIMESTAMPTZ` values format in `*tz`; when `tz ==
-  // nullptr`, `CurrentTimeZone()` is used. Callers on shared Asio `io_context`
-  // threads MUST pass the session's `TimeZoneSpec*` explicitly.
+  // nullptr`, UTC (`UtcTimeZone().get()`) is used.
   [[nodiscard]] std::string ToPgText(const TimeZoneSpec* tz = nullptr) const;
 
   // Parses a PostgreSQL text literal into the requested concrete type.
   // `ParseFromText(TypeId::NUMERIC, text)` defaults to `NUMERIC(18, 6)`.
+  // When `tz == nullptr`, timezone-less `TIMESTAMPTZ` literals default to UTC.
   // Returns `22P02` (INVALID_TEXT_REPRESENTATION) on malformed syntax,
   // `22007` (INVALID_DATETIME_FORMAT) on invalid DATE/TIMESTAMP syntax or
   // calendar dates, or `22003` (NUMERIC_OUT_OF_RANGE) on numeric overflow.
-  [[nodiscard]] static Result<Value> ParseFromText(LogicalType type,
-                                                   std::string_view text);
+  [[nodiscard]] static Result<Value> ParseFromText(
+      LogicalType type, std::string_view text,
+      const TimeZoneSpec* tz = nullptr);
 
-  [[nodiscard]] static Result<Value> ParseFromText(TypeId type_id,
-                                                   std::string_view text) {
+  [[nodiscard]] static Result<Value> ParseFromText(
+      TypeId type_id, std::string_view text, const TimeZoneSpec* tz = nullptr) {
     const LogicalType target =
         (type_id == TypeId::NUMERIC)
             ? LogicalType::Numeric(LogicalType::kDefaultNumericPrecision,
                                    LogicalType::kDefaultNumericScale)
             : LogicalType{type_id};
-    return ParseFromText(target, text);
+    return ParseFromText(target, text, tz);
   }
 
   // Converts this Value to `target`, preserving NULLs (including target
   // precision/scale) and enforcing checked numeric range bounds (`22003` on
-  // overflow or NaN/Inf).
-  [[nodiscard]] Result<Value> CastTo(LogicalType target) const;
+  // overflow or NaN/Inf). Timezone-sensitive conversions (`DATE`/`TIMESTAMP`/
+  // `TEXT` <-> `TIMESTAMPTZ`) use `*tz` (defaulting to UTC when `nullptr`).
+  [[nodiscard]] Result<Value> CastTo(LogicalType target,
+                                     const TimeZoneSpec* tz = nullptr) const;
 
   // C++ structural equality (not SQL three-valued `=` semantics, which live in
   // ExpressionExecutor).
@@ -353,7 +356,7 @@ namespace scalar_cast {
 [[nodiscard]] Result<int64_t> ParseTimestampRaw(std::string_view text);
 
 // Parses `TIMESTAMPTZ` text using `tz` when no inline offset suffix is present
-// (falling back to `CurrentTimeZone()` when `tz == nullptr`).
+// (falling back to UTC when `tz == nullptr`).
 [[nodiscard]] Result<int64_t> ParseTimestampTzRaw(
     std::string_view text, const TimeZoneSpec* tz = nullptr);
 

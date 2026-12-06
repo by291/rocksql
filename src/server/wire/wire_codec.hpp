@@ -184,11 +184,12 @@ class PgWireBatchSink final : public ResultBatchSink {
 // `result_formats` arity validation against `result_column_count` -> `08P01`)
 // and decodes `param_values` (both text and supported binary wire encodings:
 // `BYTEA`, `UUID`, `JSONB`, `TIMESTAMPTZ`, `INTERVAL`) against `param_types`
-// under the caller's active `ScopedTimeZone`.
+// using the explicit session `tz` (defaulting to UTC when null).
 [[nodiscard]] Result<std::vector<Value>> DecodeBindParams(
     std::span<const LogicalType> param_types, size_t result_column_count,
     const std::vector<int16_t>& param_formats,
     const std::vector<std::optional<std::string>>& param_values,
-    const std::vector<int16_t>& result_formats);
+    const std::vector<int16_t>& result_formats,
+    const TimeZoneSpec* tz = nullptr);
 
 }  // namespace rocksql::wire_detail

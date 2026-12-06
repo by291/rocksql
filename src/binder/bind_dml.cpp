@@ -203,7 +203,8 @@ Result<BoundOnConflict> BindOnConflictClause(
     const ast::OnConflictClause& oc, const TableCatalogEntry& table,
     std::string_view target_alias, uint64_t target_table_index,
     const Catalog& catalog, ParamBindState* params,
-    const binder_detail::CteScope* cte_scope) {
+    const binder_detail::CteScope* cte_scope,
+    binder_detail::ViewExpandState* view_state) {
   const uint32_t user_col_count = UserColumnCount(table);
 
   BoundOnConflict out;
@@ -330,6 +331,7 @@ Result<BoundOnConflict> BindOnConflictClause(
   conflict_ctx.params = params;
   conflict_ctx.cte_scope = cte_scope;
   conflict_ctx.catalog = &catalog;
+  conflict_ctx.view_expand_state = view_state;
 
   if (Status st = AddRelationBinding(
           &conflict_ctx,
@@ -407,9 +409,9 @@ Result<BoundOnConflict> BindOnConflictClause(
   return out;
 }
 
-Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
-                                                   const Catalog& catalog,
-                                                   ParamBindState* params) {
+Result<std::unique_ptr<BoundStatement>> BindInsert(
+    const ast::InsertStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   auto table_res = ResolveDmlTargetTable(catalog, stmt.schema_name,
                                          stmt.table_name, "insert into");
   if (!table_res.ok()) {
@@ -457,7 +459,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
   if (!stmt.ctes.empty()) {
     if (Status cte_st = BuildLocalCteScope(
             stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
-            &insert_cte_scope, &bound->ctes);
+            &insert_cte_scope, &bound->ctes, view_state);
         !cte_st.ok()) {
       return cte_st;
     }
@@ -492,7 +494,8 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     }
 
     auto src_res = BindSelectNode(*stmt.query, catalog, params, cte_scope_ptr,
-                                  /*parent_ctx=*/nullptr, target_col_types);
+                                  /*parent_ctx=*/nullptr, target_col_types,
+                                  view_state);
     if (!src_res.ok()) {
       return src_res.status();
     }
@@ -580,6 +583,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     empty_ctx.params = params;
     empty_ctx.cte_scope = cte_scope_ptr;
     empty_ctx.catalog = &catalog;
+    empty_ctx.view_expand_state = view_state;
 
     for (const auto& ast_row : stmt.values_rows) {
       if (ast_row.size() != target_col_indices.size()) {
@@ -671,7 +675,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
   if (stmt.on_conflict.has_value()) {
     auto oc_res = BindOnConflictClause(*stmt.on_conflict, *table, stmt.alias,
                                        bound->table_index, catalog, params,
-                                       cte_scope_ptr);
+                                       cte_scope_ptr, view_state);
     if (!oc_res.ok()) {
       return oc_res.status();
     }
@@ -697,6 +701,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
     ret_ctx.params = params;
     ret_ctx.cte_scope = cte_scope_ptr;
     ret_ctx.catalog = &catalog;
+    ret_ctx.view_expand_state = view_state;
     Status ret_ctx_st = AddRelationBinding(
         &ret_ctx, TableBinding{table->schema_name, table->table_name,
                                stmt.alias, MakeBaseTableColumns(*table),
@@ -723,9 +728,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(const ast::InsertStmt& stmt,
 //   - Rejects duplicate assignments to the same column (`42601`).
 //   - Coerces each RHS expression to the target column's `LogicalType` using
 //     `CoerceForAssignment`.
-Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
-                                                   const Catalog& catalog,
-                                                   ParamBindState* params) {
+Result<std::unique_ptr<BoundStatement>> BindUpdate(
+    const ast::UpdateStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   if (stmt.assignments.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UPDATE must specify at least one assignment");
@@ -752,7 +757,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   if (!stmt.ctes.empty()) {
     if (Status cte_st = BuildLocalCteScope(
             stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
-            &update_cte_scope, &bound->ctes);
+            &update_cte_scope, &bound->ctes, view_state);
         !cte_st.ok()) {
       return cte_st;
     }
@@ -763,6 +768,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
   ctx.params = params;
   ctx.cte_scope = cte_scope_ptr;
   ctx.catalog = &catalog;
+  ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
                          stmt.target.alias, MakeBaseTableColumns(*table),
@@ -778,7 +784,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
     BindContext from_ctx;
     auto from_res =
         BindTableExpr(*stmt.from_expr, catalog, params, cte_scope_ptr,
-                      /*parent_ctx=*/nullptr, &from_ctx);
+                      /*parent_ctx=*/nullptr, &from_ctx,
+                      /*lateral_ctx=*/nullptr,
+                      /*forbidden_lateral_ctx=*/nullptr, view_state);
     if (!from_res.ok()) {
       return from_res.status();
     }
@@ -876,9 +884,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(const ast::UpdateStmt& stmt,
 }
 
 // Binds `DELETE FROM [schema.]table [AS alias] [WHERE ...] [RETURNING ...]`.
-Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
-                                                   const Catalog& catalog,
-                                                   ParamBindState* params) {
+Result<std::unique_ptr<BoundStatement>> BindDelete(
+    const ast::DeleteStmt& stmt, const Catalog& catalog,
+    ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   auto table_res = ResolveDmlTargetTable(
       catalog, stmt.target.schema_name, stmt.target.table_name, "delete from");
   if (!table_res.ok()) {
@@ -899,7 +907,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   if (!stmt.ctes.empty()) {
     if (Status cte_st = BuildLocalCteScope(
             stmt.ctes, stmt.with_recursive, catalog, params, nullptr, nullptr,
-            &delete_cte_scope, &bound->ctes);
+            &delete_cte_scope, &bound->ctes, view_state);
         !cte_st.ok()) {
       return cte_st;
     }
@@ -910,6 +918,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
   ctx.params = params;
   ctx.cte_scope = cte_scope_ptr;
   ctx.catalog = &catalog;
+  ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
                          stmt.target.alias, MakeBaseTableColumns(*table),
@@ -924,7 +933,9 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(const ast::DeleteStmt& stmt,
     BindContext using_ctx;
     auto using_res =
         BindTableExpr(*stmt.using_expr, catalog, params, cte_scope_ptr,
-                      /*parent_ctx=*/nullptr, &using_ctx);
+                      /*parent_ctx=*/nullptr, &using_ctx,
+                      /*lateral_ctx=*/nullptr,
+                      /*forbidden_lateral_ctx=*/nullptr, view_state);
     if (!using_res.ok()) {
       return using_res.status();
     }

@@ -535,7 +535,7 @@ Result<uint64_t> FindRangeOffsetBound(
     uint64_t row_idx, bool is_start, bool is_following, const Value& off_val,
     const TupleDataCollection& order_tuples, const RowLayout& order_layout,
     const BoundOrderByItem& ob, const PartitionPeerMeta& meta,
-    const ExecContext* /*exec_ctx*/) {
+    const ExecContext* exec_ctx) {
   if (Status st = ValidateRangeOffsetValue(off_val); !st.ok()) {
     return st;
   }
@@ -741,9 +741,12 @@ Result<uint64_t> FindRangeOffsetBound(
         (ord_type.id == TypeId::TIMESTAMP)
             ? order_layout.GetTimestamp(cur_row, 0)
             : order_layout.GetTimestampTz(cur_row, 0);
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     auto shifted = (ord_type.id == TypeId::TIMESTAMP)
                        ? datetime_utils::AddIntervalToTimestamp(cur_us, iv)
-                       : datetime_utils::AddIntervalToTimestampTz(cur_us, iv);
+                       : datetime_utils::AddIntervalToTimestampTz(cur_us, iv,
+                                                                  tz);
     if (!shifted.ok()) {
       return clamp_inf(add_offset);
     }
@@ -3737,9 +3740,12 @@ Status PhysicalWindowOperator::EmitNextPagedSpilledBatch(DataChunk* output) {
       const int64_t cur_us = (ord_type.id == TypeId::TIMESTAMP)
                                  ? cur_v.GetTimestamp()
                                  : cur_v.GetTimestampTz();
+      const TimeZoneSpec* tz =
+          (exec_ctx_ != nullptr) ? exec_ctx_->TimeZone() : nullptr;
       auto shifted = (ord_type.id == TypeId::TIMESTAMP)
                          ? datetime_utils::AddIntervalToTimestamp(cur_us, iv)
-                         : datetime_utils::AddIntervalToTimestampTz(cur_us, iv);
+                         : datetime_utils::AddIntervalToTimestampTz(cur_us, iv,
+                                                                    tz);
       if (!shifted.ok()) {
         return clamp_inf(add_offset);
       }

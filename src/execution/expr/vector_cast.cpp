@@ -9,7 +9,7 @@
 //   - Fixed-point `NUMERIC` conversions (`INT4`/`INT8`/`FLOAT8`/`NUMERIC` <->
 //     `NUMERIC(p, s)`) delegating to single-source-of-truth `scalar_cast::*`
 //   - Temporal casts (`DATE` <-> `TIMESTAMP` <-> `TIMESTAMPTZ`) hoisting
-//     `CurrentTimeZone()` once per batch
+//     `tz` (defaulting to UTC) once per batch
 //   - Hot scalar `-> TEXT` formatting directly via stack buffers into
 //     `out->AddString()` and hot `TEXT ->` scalar parsing directly into typed
 //     `out->GetData<OutT>()`
@@ -356,7 +356,8 @@ Status EvalInt8ToInt4Cast(const Vector& src, size_t count,
 // Fallback row loop delegating cold/composite casts (`ARRAY`, `STRUCT`,
 // `JSONB`, `UUID`, `BYTEA`, `INTERVAL`, unsupported pairs) to `Value::CastTo`.
 Status EvalCastFallbackRowLoop(const Vector& src, LogicalType target,
-                               size_t count, Vector* out) {
+                               size_t count, Vector* out,
+                               const TimeZoneSpec* tz) {
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
     if (src.IsNull(i)) {
@@ -364,7 +365,7 @@ Status EvalCastFallbackRowLoop(const Vector& src, LogicalType target,
       continue;
     }
 
-    auto casted = src.GetValue(i).CastTo(target);
+    auto casted = src.GetValue(i).CastTo(target, tz);
     if (!casted.ok()) {
       return casted.status();
     }
@@ -376,7 +377,9 @@ Status EvalCastFallbackRowLoop(const Vector& src, LogicalType target,
 }  // namespace
 
 Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
-                          UnifiedVectorFormat* fmt, Vector* out) {
+                          UnifiedVectorFormat* fmt, Vector* out,
+                          const TimeZoneSpec* tz) {
+  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : UtcTimeZone().get();
   if (fmt == nullptr || out == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "EvalCastVectorized requires non-null fmt and out");
@@ -424,7 +427,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
       return Status::Ok();
     }
 
-    auto casted = src.GetValue(0).CastTo(target);
+    auto casted = src.GetValue(0).CastTo(target, active_tz);
     if (!casted.ok()) {
       return casted.status();
     }
@@ -508,7 +511,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
 
       case TypeId::TIMESTAMPTZ: {
         // Hoist thread-local session timezone lookup once per batch.
-        const TimeZoneSpec* tz = CurrentTimeZone();
+        const TimeZoneSpec* tz = active_tz;
         return EvalToTextCast<int64_t>(
             src, count, *fmt, out, [tz](int64_t ts, Vector* dst_vec) {
               return dst_vec->AddString(
@@ -517,7 +520,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
       }
 
       default:
-        return EvalCastFallbackRowLoop(src, target, count, out);
+        return EvalCastFallbackRowLoop(src, target, count, out, active_tz);
     }
   }
 
@@ -567,7 +570,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
 
       case TypeId::TIMESTAMPTZ: {
         // Hoist session timezone lookup once per batch.
-        const TimeZoneSpec* tz = CurrentTimeZone();
+        const TimeZoneSpec* tz = active_tz;
         return EvalFromTextCast<int64_t>(
             src, count, *fmt, out, [tz](std::string_view sv) {
               return scalar_cast::ParseTimestampTzRaw(sv, tz);
@@ -575,7 +578,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
       }
 
       default:
-        return EvalCastFallbackRowLoop(src, target, count, out);
+        return EvalCastFallbackRowLoop(src, target, count, out, active_tz);
     }
   }
 
@@ -704,7 +707,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
             });
       }
       if (target.id == TypeId::TIMESTAMPTZ) {
-        const TimeZoneSpec* tz = CurrentTimeZone();
+        const TimeZoneSpec* tz = active_tz;
         return EvalFallibleFixedCast<int32_t, int64_t>(
             src, count, *fmt, out, [tz](int32_t d) -> Result<int64_t> {
               int64_t local_usecs = 0;
@@ -734,7 +737,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
             });
       }
       if (target.id == TypeId::TIMESTAMPTZ) {
-        const TimeZoneSpec* tz = CurrentTimeZone();
+        const TimeZoneSpec* tz = active_tz;
         return EvalInfallibleFixedCast<int64_t, int64_t>(
             src, count, *fmt, out,
             [tz](int64_t ts) noexcept { return tz->LocalToUtc(ts); });
@@ -742,7 +745,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
       break;
 
     case TypeId::TIMESTAMPTZ: {
-      const TimeZoneSpec* tz = CurrentTimeZone();
+      const TimeZoneSpec* tz = active_tz;
       if (target.id == TypeId::TIMESTAMP) {
         return EvalInfallibleFixedCast<int64_t, int64_t>(
             src, count, *fmt, out, [tz](int64_t utc_ts) noexcept {
@@ -773,7 +776,7 @@ Status EvalCastVectorized(const Vector& src, LogicalType target, size_t count,
 
   // Cold / composite / unsupported casts delegate to `Value::CastTo` for exact
   // error SQLSTATEs and nested `ARRAY`/`STRUCT`/`JSONB` conversion rules.
-  return EvalCastFallbackRowLoop(src, target, count, out);
+  return EvalCastFallbackRowLoop(src, target, count, out, active_tz);
 }
 
 }  // namespace rocksql::expr_detail

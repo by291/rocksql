@@ -235,7 +235,7 @@ Result<std::unique_ptr<BoundExpr>> BindToJsonb(
 Status EvalToJsonbRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx,
-                      const ExecContext* /*ctx*/) {
+                      const ExecContext* ctx) {
   // PostgreSQL `to_jsonb` is STRICT: SQL NULL input produces SQL NULL output,
   // unlike `jsonb_build_array(NULL)` which embeds JSON `null`.
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -243,8 +243,9 @@ Status EvalToJsonbRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
+  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
   const Value val = arg_vecs[0].GetValue(in_idx);
-  auto node_res = jsonb::ValueToJsonbNode(val);
+  auto node_res = jsonb::ValueToJsonbNode(val, tz);
   if (!node_res.ok()) {
     return node_res.status();
   }
@@ -277,9 +278,10 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBuildArray(
 Status EvalJsonbBuildArrayRow(const BoundScalarFuncExpr& /*sf*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
-                              const ExecContext* /*ctx*/) {
+                              const ExecContext* ctx) {
   std::vector<jsonb::JsonbNode> elems;
   elems.reserve(arg_vecs.size());
+  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
 
   for (const Vector& vec : arg_vecs) {
     if (vec.IsNull(in_idx)) {
@@ -287,7 +289,7 @@ Status EvalJsonbBuildArrayRow(const BoundScalarFuncExpr& /*sf*/,
       continue;
     }
 
-    auto node_res = jsonb::ValueToJsonbNode(vec.GetValue(in_idx));
+    auto node_res = jsonb::ValueToJsonbNode(vec.GetValue(in_idx), tz);
     if (!node_res.ok()) {
       return node_res.status();
     }
@@ -329,7 +331,7 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBuildObject(
 Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
-                               const ExecContext* /*ctx*/) {
+                               const ExecContext* ctx) {
   std::vector<jsonb::JsonbNode::ObjectEntry> entries;
   entries.reserve(arg_vecs.size() / 2);
 
@@ -339,7 +341,8 @@ Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
                            "key name must not be null");
     }
 
-    std::string key = arg_vecs[i].GetValue(in_idx).ToPgText();
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+    std::string key = arg_vecs[i].GetValue(in_idx).ToPgText(tz);
     if (key.find('\0') != std::string::npos) {
       return Status::Error(
           SqlState::UNTRANSLATABLE_CHARACTER,
@@ -351,7 +354,8 @@ Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
     if (arg_vecs[i + 1].IsNull(in_idx)) {
       val_node = jsonb::JsonbNode::MakeNull();
     } else {
-      auto node_res = jsonb::ValueToJsonbNode(arg_vecs[i + 1].GetValue(in_idx));
+      auto node_res =
+          jsonb::ValueToJsonbNode(arg_vecs[i + 1].GetValue(in_idx), tz);
       if (!node_res.ok()) {
         return node_res.status();
       }

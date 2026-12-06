@@ -1262,10 +1262,12 @@ std::string FormatStructPgText(const std::vector<Value>& fields,
 
 // Forward declaration for mutual recursion between array and struct parsers.
 Result<Value> ParseCompositeTextRec(const LogicalType& type,
-                                    std::string_view text, uint8_t depth);
+                                    std::string_view text, uint8_t depth,
+                                    const TimeZoneSpec* tz);
 
 Result<Value> ParseArrayTextRec(const LogicalType& array_type,
-                                std::string_view raw, uint8_t depth) {
+                                std::string_view raw, uint8_t depth,
+                                const TimeZoneSpec* tz) {
   if (depth > LogicalType::kMaxNestingDepth) {
     return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
                          "array literal exceeds maximum nesting depth");
@@ -1369,7 +1371,7 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
             "malformed array literal: \"" + std::string(raw) + "\"");
       }
       auto sub = ParseArrayTextRec(elem_type, inner.substr(start, pos - start),
-                                   static_cast<uint8_t>(depth + 1));
+                                   static_cast<uint8_t>(depth + 1), tz);
       if (!sub.ok()) {
         return sub.status();
       }
@@ -1400,7 +1402,7 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
             "malformed array literal: \"" + std::string(raw) + "\"");
       }
       auto parsed = ParseCompositeTextRec(elem_type, unescaped,
-                                          static_cast<uint8_t>(depth + 1));
+                                          static_cast<uint8_t>(depth + 1), tz);
       if (!parsed.ok()) {
         return parsed.status();
       }
@@ -1445,7 +1447,8 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
         elems.push_back(Value::Null(elem_type));
       } else {
         auto parsed = ParseCompositeTextRec(elem_type, token,
-                                            static_cast<uint8_t>(depth + 1));
+                                            static_cast<uint8_t>(depth + 1),
+                                            tz);
         if (!parsed.ok()) {
           return parsed.status();
         }
@@ -1469,7 +1472,8 @@ Result<Value> ParseArrayTextRec(const LogicalType& array_type,
 }
 
 Result<Value> ParseStructTextRec(const LogicalType& struct_type,
-                                 std::string_view raw, uint8_t depth) {
+                                 std::string_view raw, uint8_t depth,
+                                 const TimeZoneSpec* tz) {
   if (depth > LogicalType::kMaxNestingDepth) {
     return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
                          "composite literal exceeds maximum nesting depth");
@@ -1576,8 +1580,8 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
     if (!was_quoted && token.empty()) {
       values.push_back(Value::Null(ftype));
     } else {
-      auto parsed =
-          ParseCompositeTextRec(ftype, token, static_cast<uint8_t>(depth + 1));
+      auto parsed = ParseCompositeTextRec(
+          ftype, token, static_cast<uint8_t>(depth + 1), tz);
       if (!parsed.ok()) {
         return parsed.status();
       }
@@ -1606,14 +1610,15 @@ Result<Value> ParseStructTextRec(const LogicalType& struct_type,
 }
 
 Result<Value> ParseCompositeTextRec(const LogicalType& type,
-                                    std::string_view text, uint8_t depth) {
+                                    std::string_view text, uint8_t depth,
+                                    const TimeZoneSpec* tz) {
   if (type.id == TypeId::ARRAY) {
-    return ParseArrayTextRec(type, text, depth);
+    return ParseArrayTextRec(type, text, depth, tz);
   }
   if (type.id == TypeId::STRUCT) {
-    return ParseStructTextRec(type, text, depth);
+    return ParseStructTextRec(type, text, depth, tz);
   }
-  return Value::ParseFromText(type, text);
+  return Value::ParseFromText(type, text, tz);
 }
 
 }  // namespace
@@ -1735,7 +1740,8 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
   return "NULL";
 }
 
-Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
+Result<Value> Value::ParseFromText(LogicalType type, std::string_view text,
+                                   const TimeZoneSpec* tz) {
   switch (type.id) {
     case TypeId::BOOLEAN: {
       auto parsed = scalar_cast::ParseBoolRaw(text);
@@ -1799,7 +1805,7 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
     }
 
     case TypeId::TIMESTAMPTZ: {
-      auto parsed = scalar_cast::ParseTimestampTzRaw(text, nullptr);
+      auto parsed = scalar_cast::ParseTimestampTzRaw(text, tz);
       if (!parsed.ok()) {
         return parsed.status();
       }
@@ -1824,10 +1830,10 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
     }
 
     case TypeId::ARRAY:
-      return ParseArrayTextRec(type, text, /*depth=*/0);
+      return ParseArrayTextRec(type, text, /*depth=*/0, tz);
 
     case TypeId::STRUCT:
-      return ParseStructTextRec(type, text, /*depth=*/0);
+      return ParseStructTextRec(type, text, /*depth=*/0, tz);
 
     case TypeId::SQL_NULL:
     case TypeId::INVALID:
@@ -1840,7 +1846,8 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
                        "Unknown TypeId in ParseFromText");
 }
 
-Result<Value> Value::CastTo(LogicalType target) const {
+Result<Value> Value::CastTo(LogicalType target, const TimeZoneSpec* tz) const {
+  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : UtcTimeZone().get();
   if (target.id == TypeId::INVALID) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Cannot cast to INVALID type");
@@ -1873,11 +1880,11 @@ Result<Value> Value::CastTo(LogicalType target) const {
   }
 
   if (target.id == TypeId::TEXT) {
-    return Value::MakeText(ToPgText());
+    return Value::MakeText(ToPgText(active_tz));
   }
 
   if (type_.id == TypeId::TEXT) {
-    return ParseFromText(target, GetText());
+    return ParseFromText(target, GetText(), active_tz);
   }
 
   switch (type_.id) {
@@ -2013,7 +2020,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
                                "timestamp out of range");
         }
         return Value::MakeTimestampTz(
-            CurrentTimeZone()->LocalToUtc(local_usecs));
+            active_tz->LocalToUtc(local_usecs));
       }
       break;
     }
@@ -2031,7 +2038,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
       }
       if (target.id == TypeId::TIMESTAMPTZ) {
         return Value::MakeTimestampTz(
-            CurrentTimeZone()->LocalToUtc(GetTimestamp()));
+            active_tz->LocalToUtc(GetTimestamp()));
       }
       break;
     }
@@ -2039,12 +2046,12 @@ Result<Value> Value::CastTo(LogicalType target) const {
     case TypeId::TIMESTAMPTZ: {
       if (target.id == TypeId::TIMESTAMP) {
         const LocalTimeInfo local =
-            CurrentTimeZone()->UtcToLocal(GetTimestampTz());
+            active_tz->UtcToLocal(GetTimestampTz());
         return Value::MakeTimestamp(local.local_pg_usecs);
       }
       if (target.id == TypeId::DATE) {
         const LocalTimeInfo local =
-            CurrentTimeZone()->UtcToLocal(GetTimestampTz());
+            active_tz->UtcToLocal(GetTimestampTz());
         const auto [pg_days, rem_usecs] =
             FloorDivTimestamp(local.local_pg_usecs);
         (void)rem_usecs;
@@ -2090,7 +2097,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         std::vector<Value> out_elems;
         out_elems.reserve(src_elems.size());
         for (const Value& e : src_elems) {
-          auto casted = e.CastTo(dst_elem);
+          auto casted = e.CastTo(dst_elem, active_tz);
           if (!casted.ok()) {
             return casted.status();
           }
@@ -2099,7 +2106,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         return Value::MakeArray(target, std::move(out_elems));
       }
       if (target.id == TypeId::JSONB) {
-        auto node = jsonb::ValueToJsonbNode(*this);
+        auto node = jsonb::ValueToJsonbNode(*this, active_tz);
         if (!node.ok()) {
           return node.status();
         }
@@ -2120,7 +2127,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         std::vector<Value> out_fields;
         out_fields.reserve(dst_defs.size());
         for (size_t i = 0; i < dst_defs.size(); ++i) {
-          auto casted = src_fields[i].CastTo(dst_defs[i].type);
+          auto casted = src_fields[i].CastTo(dst_defs[i].type, active_tz);
           if (!casted.ok()) {
             return casted.status();
           }
@@ -2129,7 +2136,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         return Value::MakeStruct(target, std::move(out_fields));
       }
       if (target.id == TypeId::JSONB) {
-        auto node = jsonb::ValueToJsonbNode(*this);
+        auto node = jsonb::ValueToJsonbNode(*this, active_tz);
         if (!node.ok()) {
           return node.status();
         }
@@ -2260,7 +2267,7 @@ Result<int64_t> AddIntervalToTimestampTz(int64_t tz_usecs, const PgInterval& iv,
   // boundary stays at the same wall-clock hour), whereas `usecs` (`hours` /
   // `minutes` / `seconds`) shift exact elapsed UTC time.
   if (iv.months != 0 || iv.days != 0) {
-    const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : CurrentTimeZone();
+    const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : UtcTimeZone().get();
     const LocalTimeInfo local = active_tz->UtcToLocal(cur_utc);
     const PgInterval cal_only{iv.months, iv.days, 0};
     auto shifted_local = AddIntervalToTimestamp(local.local_pg_usecs, cal_only);
@@ -2800,7 +2807,7 @@ Result<int64_t> ParseTimestampTzRaw(std::string_view raw,
     return pg_days.status();
   }
 
-  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : CurrentTimeZone();
+  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : UtcTimeZone().get();
 
   if (s.size() == 10) {
     const int64_t local_usecs =
@@ -2986,7 +2993,7 @@ std::string FormatTimestampRaw(int64_t pg_usecs) {
 }
 
 std::string FormatTimestampTzRaw(int64_t utc_pg_usecs, const TimeZoneSpec* tz) {
-  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : CurrentTimeZone();
+  const TimeZoneSpec* active_tz = (tz != nullptr) ? tz : UtcTimeZone().get();
   const LocalTimeInfo local = active_tz->UtcToLocal(utc_pg_usecs);
 
   // Always append numeric UTC offset (`+00`, `+08`, `-05:30`, ...) so

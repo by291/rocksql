@@ -17,10 +17,8 @@
 // Concurrency & Async Safety:
 //   - Resolved `TimeZoneSpec` instances are immutable and cached process-wide
 //     behind a `std::shared_mutex`.
-//   - `ScopedTimeZone` installs an active `const TimeZoneSpec*` in thread-local
-//     storage for worker-thread execution (defaulting to UTC when unset).
-//   - Callers on shared Asio `io_context` threads MUST pass `const TimeZoneSpec*`
-//     explicitly rather than holding `ScopedTimeZone` across `co_await`.
+//   - Zero ambient `thread_local` timezone state: all callers pass explicit
+//     `const TimeZoneSpec*` (defaulting to `UtcTimeZone().get()` when `nullptr`).
 // =============================================================================
 
 #include <cstdint>
@@ -146,28 +144,5 @@ class TimeZoneSpec {
 // Formats a UTC offset in seconds east of UTC using PostgreSQL's canonical ISO
 // offset format (`+00`, `+08`, `-05`, `+05:30`, `+05:30:15`).
 [[nodiscard]] std::string FormatPgUtcOffset(int32_t offset_sec);
-
-// Returns the currently active thread-local `TimeZoneSpec` (defaults to UTC
-// when no `ScopedTimeZone` guard is active on this thread).
-[[nodiscard]] const TimeZoneSpec* CurrentTimeZone() noexcept;
-
-// RAII guard binding `tz` (falling back to UTC if `nullptr`) as the active
-// thread-local timezone for the current execution scope, restoring the
-// previous timezone upon destruction.
-class ScopedTimeZone {
- public:
-  explicit ScopedTimeZone(const TimeZoneSpec* tz) noexcept;
-  explicit ScopedTimeZone(const std::shared_ptr<const TimeZoneSpec>& tz) noexcept
-      : ScopedTimeZone(tz.get()) {}
-  ~ScopedTimeZone() noexcept;
-
-  ScopedTimeZone(const ScopedTimeZone&) = delete;
-  ScopedTimeZone& operator=(const ScopedTimeZone&) = delete;
-  ScopedTimeZone(ScopedTimeZone&&) = delete;
-  ScopedTimeZone& operator=(ScopedTimeZone&&) = delete;
-
- private:
-  const TimeZoneSpec* prev_ = nullptr;
-};
 
 }  // namespace rocksql

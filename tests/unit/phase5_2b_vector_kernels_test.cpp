@@ -80,24 +80,26 @@ bool ValuesEqualPg(const Value& a, const Value& b) {
 
 // Verifies `expr_detail::EvalCastVectorized` produces row-for-row identical
 // output to `Value::CastTo` across `FLAT` and `DICTIONARY` layouts.
-void ExpectCastParity(const Vector& src, size_t count, LogicalType target) {
+void ExpectCastParity(const Vector& src, size_t count, LogicalType target,
+                      const TimeZoneSpec* tz = nullptr) {
   UnifiedVectorFormat fmt;
   Vector out(target, count);
 
-  Status st = expr_detail::EvalCastVectorized(src, target, count, &fmt, &out);
+  Status st =
+      expr_detail::EvalCastVectorized(src, target, count, &fmt, &out, tz);
   ASSERT_TRUE(st.ok()) << "EvalCastVectorized failed for " << src.type().Name()
                        << " -> " << target.Name() << ": " << st.message();
 
   for (size_t i = 0; i < count; ++i) {
-    auto expected = src.GetValue(i).CastTo(target);
+    auto expected = src.GetValue(i).CastTo(target, tz);
     ASSERT_TRUE(expected.ok())
         << "Scalar CastTo unexpectedly failed at row " << i << ": "
         << expected.status().message();
     const Value actual = out.GetValue(i);
     EXPECT_TRUE(ValuesEqualPg(actual, expected.value()))
         << "Mismatch at row " << i << " for " << src.type().Name() << " -> "
-        << target.Name() << ": actual=" << actual.ToPgText()
-        << " expected=" << expected.value().ToPgText();
+        << target.Name() << ": actual=" << actual.ToPgText(tz)
+        << " expected=" << expected.value().ToPgText(tz);
   }
 }
 
@@ -296,33 +298,33 @@ TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
 
   // ---------------------------------------------------------------------------
   // 4. Temporal casts (`DATE <-> TIMESTAMP <-> TIMESTAMPTZ`) & timezone
-  //    hoisting under non-UTC `ScopedTimeZone`
+  //    hoisting under non-UTC explicit `TimeZoneSpec*`
   // ---------------------------------------------------------------------------
   auto tz_plus8 = ResolveTimeZone("+08:00");
   ASSERT_TRUE(tz_plus8.ok()) << tz_plus8.status().message();
   {
-    ScopedTimeZone tz_guard(tz_plus8.value());
+    const TimeZoneSpec* tz = tz_plus8.value().get();
 
     const std::vector<Value> dates = {
         Value::MakeDate(0), Value::MakeDate(9500), Value::MakeDate(-1),
         Value::Null(TypeId::DATE)};
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::DATE}, dates),
-                     dates.size(), LogicalType{TypeId::TIMESTAMP});
+                     dates.size(), LogicalType{TypeId::TIMESTAMP}, tz);
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::DATE}, dates),
-                     dates.size(), LogicalType{TypeId::TIMESTAMPTZ});
+                     dates.size(), LogicalType{TypeId::TIMESTAMPTZ}, tz);
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::DATE}, dates),
-                     dates.size(), LogicalType{TypeId::TEXT});
+                     dates.size(), LogicalType{TypeId::TEXT}, tz);
 
     const std::vector<Value> timestamps = {
         Value::MakeTimestamp(0), Value::MakeTimestamp(-1),
         Value::MakeTimestamp(86'400'000'000LL * 9500 + 45'123'456LL),
         Value::Null(TypeId::TIMESTAMP)};
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::TIMESTAMP}, timestamps),
-                     timestamps.size(), LogicalType{TypeId::DATE});
+                     timestamps.size(), LogicalType{TypeId::DATE}, tz);
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::TIMESTAMP}, timestamps),
-                     timestamps.size(), LogicalType{TypeId::TIMESTAMPTZ});
+                     timestamps.size(), LogicalType{TypeId::TIMESTAMPTZ}, tz);
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::TIMESTAMP}, timestamps),
-                     timestamps.size(), LogicalType{TypeId::TEXT});
+                     timestamps.size(), LogicalType{TypeId::TEXT}, tz);
 
     const std::vector<Value> timestamptzs = {
         Value::MakeTimestampTz(0), Value::MakeTimestampTz(-3600'000'000LL),
@@ -330,22 +332,22 @@ TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
         Value::Null(TypeId::TIMESTAMPTZ)};
     ExpectCastParity(
         MakeFlatVector(LogicalType{TypeId::TIMESTAMPTZ}, timestamptzs),
-        timestamptzs.size(), LogicalType{TypeId::TIMESTAMP});
+        timestamptzs.size(), LogicalType{TypeId::TIMESTAMP}, tz);
     ExpectCastParity(
         MakeFlatVector(LogicalType{TypeId::TIMESTAMPTZ}, timestamptzs),
-        timestamptzs.size(), LogicalType{TypeId::DATE});
+        timestamptzs.size(), LogicalType{TypeId::DATE}, tz);
     ExpectCastParity(
         MakeFlatVector(LogicalType{TypeId::TIMESTAMPTZ}, timestamptzs),
-        timestamptzs.size(), LogicalType{TypeId::TEXT});
+        timestamptzs.size(), LogicalType{TypeId::TEXT}, tz);
 
-    // TEXT -> TIMESTAMPTZ must respect active session timezone (+08:00).
+    // TEXT -> TIMESTAMPTZ must respect explicit session timezone (+08:00).
     const std::vector<Value> tz_texts = {
         Value::MakeText("2026-06-01 12:00:00"),
         Value::MakeText("2026-06-01 12:00:00Z"),
         Value::MakeText("2026-06-01"),
         Value::Null(TypeId::TEXT)};
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::TEXT}, tz_texts),
-                     tz_texts.size(), LogicalType{TypeId::TIMESTAMPTZ});
+                     tz_texts.size(), LogicalType{TypeId::TIMESTAMPTZ}, tz);
   }
 
   // ---------------------------------------------------------------------------

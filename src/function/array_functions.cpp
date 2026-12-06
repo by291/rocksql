@@ -280,7 +280,8 @@ int64_t CountArrayCardinality(const Value& arr_val) noexcept {
 // `delim` (PostgreSQL `array_to_string` semantics).
 void FlattenArrayToString(const Value& arr_val, std::string_view delim,
                           bool has_null_str, std::string_view null_str,
-                          bool* first, std::string* joined) {
+                          const TimeZoneSpec* tz, bool* first,
+                          std::string* joined) {
   const auto& elems = arr_val.GetArray();
   const bool nested_array =
       (arr_val.Type().ArrayElemType().id == TypeId::ARRAY);
@@ -297,13 +298,13 @@ void FlattenArrayToString(const Value& arr_val, std::string_view delim,
       continue;
     }
     if (nested_array) {
-      FlattenArrayToString(e, delim, has_null_str, null_str, first, joined);
+      FlattenArrayToString(e, delim, has_null_str, null_str, tz, first, joined);
     } else {
       if (!*first) {
         joined->append(delim);
       }
       *first = false;
-      joined->append(e.ToPgText());
+      joined->append(e.ToPgText(tz));
     }
   }
 }
@@ -746,7 +747,7 @@ Result<std::unique_ptr<BoundExpr>> BindArraySubscript(
 Status EvalArraySubscriptRow(const BoundScalarFuncExpr& sf,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
-                             const ExecContext* /*ctx*/) {
+                             const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -793,8 +794,9 @@ Status EvalArraySubscriptRow(const BoundScalarFuncExpr& sf,
     return Status::Ok();
   }
 
+  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
   auto parsed_res = Value::ParseFromText(
-      sf.return_type, *elems[static_cast<size_t>(zero_based)]);
+      sf.return_type, *elems[static_cast<size_t>(zero_based)], tz);
   if (!parsed_res.ok()) {
     return parsed_res.status();
   }
@@ -963,7 +965,7 @@ template <bool IsAll>
 Status EvalArrayQuantifiedRow(const BoundScalarFuncExpr& /*sf*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
-                              const ExecContext* /*ctx*/) {
+                              const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[2].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -1040,7 +1042,8 @@ Status EvalArrayQuantifiedRow(const BoundScalarFuncExpr& /*sf*/,
       saw_null = true;
       continue;
     }
-    auto rhs_res = Value::ParseFromText(lhs.Type(), *elem_opt);
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+    auto rhs_res = Value::ParseFromText(lhs.Type(), *elem_opt, tz);
     if (!rhs_res.ok()) {
       return rhs_res.status();
     }
@@ -1283,7 +1286,7 @@ Result<std::unique_ptr<BoundExpr>> BindArrayToString(
 Status EvalArrayToStringRow(const BoundScalarFuncExpr& /*sf*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -1298,8 +1301,9 @@ Status EvalArrayToStringRow(const BoundScalarFuncExpr& /*sf*/,
   if (arg_vecs[0].type().id == TypeId::ARRAY) {
     std::string joined;
     bool first = true;
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
     FlattenArrayToString(arg_vecs[0].GetValue(in_idx), delim, has_null_str,
-                         null_str, &first, &joined);
+                         null_str, tz, &first, &joined);
     dst->SetText(out_idx, joined);
     return Status::Ok();
   }

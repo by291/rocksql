@@ -500,10 +500,10 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
     return sess->BindWithDecoder(
         portal, stmt,
         [&](std::span<const LogicalType> param_types,
-            size_t result_column_count) {
+            size_t result_column_count, const TimeZoneSpec* tz) {
           return wire_detail::DecodeBindParams(param_types, result_column_count,
                                                param_formats, values,
-                                               result_formats);
+                                               result_formats, tz);
         });
   };
 

@@ -369,7 +369,7 @@ bool TypesPhysicallyCompatible(const LogicalType& a,
 [[nodiscard]] Status ProjectProbeColumns(
     std::span<const Vector> probe_payload_vecs,
     const SelectionVector& probe_sel, size_t out_count, DataChunk* output,
-    size_t probe_offset) {
+    size_t probe_offset, const TimeZoneSpec* tz = nullptr) {
   if (out_count == 0 || probe_payload_vecs.empty()) {
     return Status::Ok();
   }
@@ -401,7 +401,7 @@ bool TypesPhysicallyCompatible(const LogicalType& a,
           dst.SetNull(i);
           continue;
         }
-        auto cast_res = src.GetValue(src_row).CastTo(dst.type());
+        auto cast_res = src.GetValue(src_row).CastTo(dst.type(), tz);
         if (!cast_res.ok()) {
           return cast_res.status();
         }
@@ -417,7 +417,7 @@ bool TypesPhysicallyCompatible(const LogicalType& a,
 // in exact order without reordering or duplication.
 [[nodiscard]] Status ProjectProbeColumnsIdentity(
     std::span<const Vector> probe_payload_vecs, size_t input_count,
-    DataChunk* output, size_t probe_offset) {
+    DataChunk* output, size_t probe_offset, const TimeZoneSpec* tz = nullptr) {
   if (input_count == 0 || probe_payload_vecs.empty()) {
     return Status::Ok();
   }
@@ -447,7 +447,7 @@ bool TypesPhysicallyCompatible(const LogicalType& a,
           dst.SetNull(i);
           continue;
         }
-        auto cast_res = src.GetValue(i).CastTo(dst.type());
+        auto cast_res = src.GetValue(i).CastTo(dst.type(), tz);
         if (!cast_res.ok()) {
           return cast_res.status();
         }
@@ -1002,9 +1002,11 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
     }
 
     const size_t out_row = local->probe_out_sel.indices.size();
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                         local->probe_out_sel, out_row, output,
-                                        0);
+                                        0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1070,9 +1072,11 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
 
     local->cand_chunk.Reset();
     const size_t cand_count = local->cand_build_indices.size();
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                         local->probe_out_sel, cand_count,
-                                        &local->cand_chunk, 0);
+                                        &local->cand_chunk, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1110,8 +1114,10 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   }
 
   const size_t out_row = local->probe_out_sel.indices.size();
+  const TimeZoneSpec* tz =
+      (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
   if (Status st = ProjectProbeColumns(probe_payload_vecs, local->probe_out_sel,
-                                      out_row, output, 0);
+                                      out_row, output, 0, tz);
       !st.ok()) {
     local->ResetCursor();
     return st;
@@ -1137,8 +1143,10 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
   // directly on `(x = y)` with global `total_build_rows` / `build_has_null_key`
   // tracking for exact SQL 3VL (`TRUE` / `FALSE` / `NULL`).
   if (mark_uncorrelated_equi) {
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     if (Status st = ProjectProbeColumnsIdentity(probe_payload_vecs, input_count,
-                                                output, 0);
+                                                output, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1186,8 +1194,10 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
 
   // Fast 2VL `EXISTS` path with no residual filter and no `mark_test_expr`.
   if (residual_condition == nullptr && !mark_null_aware) {
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     if (Status st = ProjectProbeColumnsIdentity(probe_payload_vecs, input_count,
-                                                output, 0);
+                                                output, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1252,9 +1262,11 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
 
     local->cand_chunk.Reset();
     const size_t cand_count = local->cand_build_indices.size();
+    const TimeZoneSpec* tz =
+        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
     if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                         local->probe_out_sel, cand_count,
-                                        &local->cand_chunk, 0);
+                                        &local->cand_chunk, 0, tz);
         !st.ok()) {
       local->ResetCursor();
       return st;
@@ -1329,8 +1341,10 @@ Result<OperatorResult> HashJoinState::ProbeMarkBatch(
     }
   }
 
+  const TimeZoneSpec* tz =
+      (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
   if (Status st = ProjectProbeColumnsIdentity(probe_payload_vecs, input_count,
-                                              output, 0);
+                                              output, 0, tz);
       !st.ok()) {
     local->ResetCursor();
     return st;
@@ -1430,9 +1444,11 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
 
       local->cand_chunk.Reset();
       const size_t cand_count = local->cand_build_indices.size();
+      const TimeZoneSpec* tz =
+          (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
       if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                           local->probe_out_sel, cand_count,
-                                          &local->cand_chunk, 0);
+                                          &local->cand_chunk, 0, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;
@@ -1471,8 +1487,10 @@ Result<OperatorResult> HashJoinState::ProbeSingleBatch(
 
   // Zero-copy 1:1 probe column projection + column-major build gather
   // (`kNoNext == TupleDataCollection::kNullRowId` emits NULL padding natively).
+  const TimeZoneSpec* tz =
+      (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
   if (Status st = ProjectProbeColumnsIdentity(probe_payload_vecs, input_count,
-                                              output, 0);
+                                              output, 0, tz);
       !st.ok()) {
     local->ResetCursor();
     return st;
@@ -1615,9 +1633,12 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
           local->probe_out_sel.indices[i] =
               static_cast<uint32_t>(local->cand_probe_rows[i]);
         }
+        const TimeZoneSpec* tz =
+            (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
         if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                             local->probe_out_sel, cand_count,
-                                            &local->cand_chunk, probe_offset);
+                                            &local->cand_chunk, probe_offset,
+                                            tz);
             !st.ok()) {
           local->ResetCursor();
           return st;
@@ -1677,9 +1698,11 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
         GatherBuildColumns(local->build_gather_ids, k, build_cols, output, 0,
                            build_offset, &local->gather_row_ptrs);
       }
+      const TimeZoneSpec* tz =
+          (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
       if (Status st = ProjectProbeColumns(probe_payload_vecs,
                                           local->probe_out_sel, out_row, output,
-                                          probe_offset);
+                                          probe_offset, tz);
           !st.ok()) {
         local->ResetCursor();
         return st;

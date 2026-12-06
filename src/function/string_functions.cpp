@@ -1007,7 +1007,7 @@ Result<std::unique_ptr<BoundExpr>> BindConcatFunc(
 template <bool WithSeparator>
 Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const ExecContext* ctx) {
   std::string_view sep;
   size_t start_arg = 0;
 
@@ -1032,7 +1032,8 @@ Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
       }
       first = false;
     }
-    out.append(arg_vecs[i].GetValue(in_idx).ToPgText());
+    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+    out.append(arg_vecs[i].GetValue(in_idx).ToPgText(tz));
   }
 
   dst->SetText(out_idx, out);

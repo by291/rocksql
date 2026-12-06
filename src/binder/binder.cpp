@@ -656,19 +656,20 @@ void CollectViewSelectDepsImpl(
 
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
-    const ast::Statement& stmt, const Catalog& catalog, ParamBindState* params);
+    const ast::Statement& stmt, const Catalog& catalog, ParamBindState* params,
+    binder_detail::ViewExpandState* view_state);
 
 // Binds `EXPLAIN [ANALYZE] <inner>` and verifies `inner` is one of `SELECT`,
 // `INSERT`, `UPDATE`, or `DELETE`.
 Result<std::unique_ptr<BoundStatement>> BindExplain(
     const ast::ExplainStmt& stmt, const Catalog& catalog,
-    ParamBindState* params) {
+    ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   if (stmt.inner == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Binder: ExplainStmt missing inner statement");
   }
 
-  auto inner_res = BindStatement(*stmt.inner, catalog, params);
+  auto inner_res = BindStatement(*stmt.inner, catalog, params, view_state);
   if (!inner_res.ok()) {
     return inner_res.status();
   }
@@ -687,7 +688,7 @@ Result<std::unique_ptr<BoundStatement>> BindExplain(
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
     const ast::Statement& stmt, const Catalog& catalog,
-    ParamBindState* params) {
+    ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   switch (stmt.kind) {
     case ast::StmtKind::CREATE_TABLE:
       return BindCreateTable(static_cast<const ast::CreateTableStmt&>(stmt),
@@ -707,11 +708,11 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 
     case ast::StmtKind::INSERT:
       return BindInsert(static_cast<const ast::InsertStmt&>(stmt), catalog,
-                        params);
+                        params, view_state);
 
     case ast::StmtKind::SELECT:
       return BindSelect(static_cast<const ast::SelectStmt&>(stmt), catalog,
-                        params);
+                        params, view_state);
 
     case ast::StmtKind::BEGIN: {
       const auto& begin_stmt = static_cast<const ast::BeginStmt&>(stmt);
@@ -816,15 +817,15 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
 
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,
-                        params);
+                        params, view_state);
 
     case ast::StmtKind::DELETE:
       return BindDelete(static_cast<const ast::DeleteStmt&>(stmt), catalog,
-                        params);
+                        params, view_state);
 
     case ast::StmtKind::EXPLAIN:
       return BindExplain(static_cast<const ast::ExplainStmt&>(stmt), catalog,
-                         params);
+                         params, view_state);
 
     case ast::StmtKind::VACUUM:
       return std::make_unique<BoundVacuum>();
@@ -955,9 +956,8 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
     state.referenced.assign(state.param_types.size(), false);
 
     binder_detail::ViewExpandState view_state;
-    binder_detail::ScopedViewExpandState view_guard(&view_state);
 
-    auto bound_res = BindStatement(stmt, catalog, &state);
+    auto bound_res = BindStatement(stmt, catalog, &state, &view_state);
     if (!bound_res.ok()) {
       return bound_res.status();
     }

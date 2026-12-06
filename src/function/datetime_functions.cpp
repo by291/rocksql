@@ -307,7 +307,9 @@ Status EvalCurrentDateRow(const BoundScalarFuncExpr& /*sf*/,
                           size_t /*in_idx*/, Vector* dst, size_t out_idx,
                           const ExecContext* ctx) {
   const int64_t utc_usecs = ReadTxnStartUsecs(ctx);
-  const LocalTimeInfo local = CurrentTimeZone()->UtcToLocal(utc_usecs);
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const LocalTimeInfo local = tz->UtcToLocal(utc_usecs);
   const auto [pg_days, tod] =
       datetime_utils::FloorDivTimestamp(local.local_pg_usecs);
   (void)tod;
@@ -320,7 +322,9 @@ Status EvalLocalTimestampRow(const BoundScalarFuncExpr& /*sf*/,
                              Vector* dst, size_t out_idx,
                              const ExecContext* ctx) {
   const int64_t utc_usecs = ReadTxnStartUsecs(ctx);
-  int64_t local_usecs = CurrentTimeZone()->UtcToLocal(utc_usecs).local_pg_usecs;
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  int64_t local_usecs = tz->UtcToLocal(utc_usecs).local_pg_usecs;
 
   if (!arg_vecs.empty()) {
     if (arg_vecs[0].IsNull(in_idx)) {
@@ -632,7 +636,7 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
 
 Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
-                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -678,7 +682,9 @@ Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
 
   if (src_id == TypeId::TIMESTAMPTZ) {
     const int64_t utc_usecs = arg_vecs[1].GetTimestampTz(in_idx);
-    const LocalTimeInfo local = CurrentTimeZone()->UtcToLocal(utc_usecs);
+    const TimeZoneSpec* tz =
+        (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+    const LocalTimeInfo local = tz->UtcToLocal(utc_usecs);
     const DecomposedTimestamp d = DecomposePgTimestamp(local.local_pg_usecs);
     auto res = ExtractFromDateOrTimestamp(
         field, d, /*has_tz=*/true, local.utc_offset_sec,
@@ -910,7 +916,7 @@ Result<PgInterval> TruncateInterval(std::string_view field,
 Status EvalDateTruncRow(const BoundScalarFuncExpr& /*sf*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
-                        const ExecContext* /*ctx*/) {
+                        const ExecContext* ctx) {
   for (const Vector& vec : arg_vecs) {
     if (vec.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -941,7 +947,8 @@ Status EvalDateTruncRow(const BoundScalarFuncExpr& /*sf*/,
 
   if (src_id == TypeId::TIMESTAMPTZ) {
     std::shared_ptr<const TimeZoneSpec> explicit_tz;
-    const TimeZoneSpec* tz = CurrentTimeZone();
+    const TimeZoneSpec* tz =
+        (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
     if (arg_vecs.size() >= 3) {
       auto tz_res = ResolveTimeZone(arg_vecs[2].GetText(in_idx));
       if (!tz_res.ok()) {
@@ -1111,32 +1118,31 @@ Status EvalAgeRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
   int64_t local_a = 0;
   int64_t local_b = 0;
 
   if (arg_vecs.size() == 1) {
     // 1-arg `age(ts)`: local midnight of current transaction date minus `ts`.
     const int64_t now_utc = ReadTxnStartUsecs(ctx);
-    const LocalTimeInfo now_local = CurrentTimeZone()->UtcToLocal(now_utc);
+    const LocalTimeInfo now_local = tz->UtcToLocal(now_utc);
     const auto [today_days, tod] =
         datetime_utils::FloorDivTimestamp(now_local.local_pg_usecs);
     (void)tod;
     local_a = today_days * kUsecsPerDay;
 
     if (arg_vecs[0].type().id == TypeId::TIMESTAMPTZ) {
-      local_b = CurrentTimeZone()
-                    ->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
+      local_b = tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
                     .local_pg_usecs;
     } else {
       local_b = arg_vecs[0].GetTimestamp(in_idx);
     }
   } else {
     if (arg_vecs[0].type().id == TypeId::TIMESTAMPTZ) {
-      local_a = CurrentTimeZone()
-                    ->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
+      local_a = tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx))
                     .local_pg_usecs;
-      local_b = CurrentTimeZone()
-                    ->UtcToLocal(arg_vecs[1].GetTimestampTz(in_idx))
+      local_b = tz->UtcToLocal(arg_vecs[1].GetTimestampTz(in_idx))
                     .local_pg_usecs;
     } else {
       local_a = arg_vecs[0].GetTimestamp(in_idx);
@@ -1310,7 +1316,7 @@ template <bool WithTz>
 Status EvalMakeTimestampRow(const BoundScalarFuncExpr& /*sf*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
+                            const ExecContext* ctx) {
   for (const Vector& v : arg_vecs) {
     if (v.IsNull(in_idx)) {
       dst->SetNull(out_idx);
@@ -1327,11 +1333,13 @@ Status EvalMakeTimestampRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   if constexpr (!WithTz) {
+    (void)ctx;
     dst->SetTimestamp(out_idx, local_res.value());
     return Status::Ok();
   } else {
     std::shared_ptr<const TimeZoneSpec> explicit_tz;
-    const TimeZoneSpec* tz = CurrentTimeZone();
+    const TimeZoneSpec* tz =
+        (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
     if (arg_vecs.size() >= 7) {
       auto tz_res = ResolveTimeZone(arg_vecs[6].GetText(in_idx));
       if (!tz_res.ok()) {
@@ -1830,7 +1838,7 @@ std::string FormatIntervalToChar(std::string_view pattern,
 
 Status EvalToCharRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
-                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
+                     Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -1863,8 +1871,10 @@ Status EvalToCharRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   if (val_id == TypeId::TIMESTAMPTZ) {
+    const TimeZoneSpec* tz =
+        (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
     const LocalTimeInfo local =
-        CurrentTimeZone()->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx));
+        tz->UtcToLocal(arg_vecs[0].GetTimestampTz(in_idx));
     dst->SetText(out_idx,
                  FormatTemporalToChar(fmt_str,
                                       DecomposePgTimestamp(local.local_pg_usecs),

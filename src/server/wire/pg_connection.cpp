@@ -792,10 +792,10 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
         return session_->BindWithDecoder(
             msg.portal_name, msg.stmt_name,
             [&](std::span<const LogicalType> param_types,
-                size_t result_column_count) {
+                size_t result_column_count, const TimeZoneSpec* tz) {
               return wire_detail::DecodeBindParams(
                   param_types, result_column_count, msg.param_formats,
-                  msg.param_values, msg.result_formats);
+                  msg.param_values, msg.result_formats, tz);
             });
       });
   if (co_await TerminateIfFatal(st)) {
