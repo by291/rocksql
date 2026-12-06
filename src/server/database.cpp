@@ -111,11 +111,21 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
                                       kMaxTotalMemoryBudgetBytes);
     normalized.total_memory_budget_bytes = total;
 
+    // Round proportional storage splits to the nearest 1 MiB so derived
+    // `block_cache_bytes`, `rocksdb_write_buffer_bytes`, and
+    // `max_query_memory_bytes` stay cleanly aligned (e.g., 64 MiB -> 22/10/32
+    // MiB; 100 MiB -> 35/15/50 MiB) instead of odd byte counts.
+    constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
+    auto round_to_mib = [](uint64_t bytes) noexcept -> uint64_t {
+      return ((bytes + (kOneMiB / 2u)) / kOneMiB) * kOneMiB;
+    };
+
     if (!normalized.block_cache_bytes_explicit &&
         (normalized.block_cache_bytes == kDefaultBlockCacheBytes ||
          normalized.block_cache_bytes == 0)) {
       normalized.block_cache_bytes = std::clamp<uint64_t>(
-          (total * 35u) / 100u, kMinBlockCacheBytes, kMaxBlockCacheBytes);
+          round_to_mib((total * 35u) / 100u), kMinBlockCacheBytes,
+          kMaxBlockCacheBytes);
     } else {
       normalized.block_cache_bytes = std::clamp(
           normalized.block_cache_bytes, kMinBlockCacheBytes,
@@ -127,7 +137,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
              kDefaultRocksDbWriteBufferBytes ||
          normalized.rocksdb_write_buffer_bytes == 0)) {
       normalized.rocksdb_write_buffer_bytes = std::clamp<uint64_t>(
-          (total * 15u) / 100u, kMinRocksDbWriteBufferBytes,
+          round_to_mib((total * 15u) / 100u), kMinRocksDbWriteBufferBytes,
           kMaxRocksDbWriteBufferBytes);
     } else {
       normalized.rocksdb_write_buffer_bytes = std::clamp(
