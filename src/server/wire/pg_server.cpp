@@ -436,7 +436,7 @@ void PgServer::Stop() {
 
   // Teardown Ordering Invariant:
   //   1. `CancelAllForShutdown()` interrupts active sessions so workers
-  //      blocked in `LockManager`, `SharedGate`, `SsiManager`, or `pg_sleep`
+  //      blocked in `LockManager`, `SsiManager`, or `pg_sleep`
   //      unwind immediately.
   //   2. `InitiateShutdownOnIoThread()` closes the acceptor and active client
   //      sockets on `io_ctx_`.

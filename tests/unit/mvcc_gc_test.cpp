@@ -292,14 +292,14 @@ TEST(MvccGcTest, CountsAndReclaimsMultipleTombstonesInVersionHistory) {
 
   // Sweep at safe_gc_ts = 2: keeps v3 (5), tombstone (4), v2 (3);
   // deletes tombstone (2) and v1 (1).
-  auto s1 = MvccGc::RunOnce(eng, 2, false);
+  auto s1 = MvccGc::RunOnce(eng, 2);
   ASSERT_TRUE(s1.ok());
   EXPECT_EQ(s1.value().versions_deleted, 2u);
   EXPECT_EQ(s1.value().tombstones_deleted, 1u);
   EXPECT_EQ(CountRawVersions(eng, k), 3u);
 
   // Sweep at safe_gc_ts = 5: keeps v3 (5), deletes tombstone (4) and v2 (3).
-  auto s2 = MvccGc::RunOnce(eng, 5, false);
+  auto s2 = MvccGc::RunOnce(eng, 5);
   ASSERT_TRUE(s2.ok());
   EXPECT_EQ(s2.value().versions_deleted, 2u);
   EXPECT_EQ(s2.value().tombstones_deleted, 1u);
@@ -466,7 +466,7 @@ TEST(MvccGcTest, BatchesDeletesBeyond1024AndResetsStateAcrossTableAndIndexKeys) 
 }
 
 TEST(MvccGcTest, RejectsNullEngine) {
-  auto res = MvccGc::RunOnce(nullptr, 10, false);
+  auto res = MvccGc::RunOnce(nullptr, 10);
   EXPECT_FALSE(res.ok());
   EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }

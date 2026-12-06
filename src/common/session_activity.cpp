@@ -302,7 +302,7 @@ void SessionActivity::RequestTerminate() {
   }
 
   // Both callbacks MUST run strictly outside `mu_` so callers can safely wake
-  // `SharedGate::State::mu` or post onto an Asio executor without nesting locks.
+  // `LockManager` or post onto an Asio executor without nesting locks.
   if (wait_cb) {
     wait_cb();
   }

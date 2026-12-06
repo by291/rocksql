@@ -9,8 +9,9 @@
 //   - Independent per-recursion-depth 64-bit hash seeds (`SpillHashSeedForDepth`)
 //   - Upper-bit partition routing orthogonal to `LinearProbingHashTable`'s lower
 //     bucket mask (`SpillPartitionOfHash`)
-//   - RAII `SpillPartitionSet` managing `N` `SequentialSpillFile` handles with
-//     bulk initialization, flushing, and guaranteed `.spill` unlink on teardown
+//   - Bulk `SequentialSpillFile` initialization, flushing, and reset helpers
+//     (`InitSpillPartitionFiles`, `FlushSpillPartitionFiles`,
+//     `ResetSpillPartitionFiles`)
 //   - Idempotent delta-only spill/memory telemetry reporting
 //     (`ReportSpillTelemetry`)
 // =============================================================================
@@ -98,55 +99,6 @@ inline void ResetSpillPartitionFiles(
   }
   files->clear();
 }
-
-// RAII collection of `N` Grace-Hash spill partition files that guarantees every
-// remaining `.spill` file is unlinked on scope exit (error, cancel, or unwind).
-class SpillPartitionSet {
- public:
-  SpillPartitionSet() = default;
-  ~SpillPartitionSet() noexcept { ResetAll(); }
-
-  SpillPartitionSet(const SpillPartitionSet&) = delete;
-  SpillPartitionSet& operator=(const SpillPartitionSet&) = delete;
-  SpillPartitionSet(SpillPartitionSet&&) noexcept = default;
-  SpillPartitionSet& operator=(SpillPartitionSet&& other) noexcept {
-    if (this != &other) {
-      ResetAll();
-      files_ = std::move(other.files_);
-    }
-    return *this;
-  }
-
-  void Init(std::string_view spill_dir, std::string_view prefix,
-            uint32_t depth = 0,
-            size_t num_partitions = kDefaultSpillPartitions,
-            bool enable_compression = true) {
-    InitSpillPartitionFiles(&files_, spill_dir, prefix, depth, num_partitions,
-                            enable_compression);
-  }
-
-  [[nodiscard]] Status FlushAll() { return FlushSpillPartitionFiles(&files_); }
-
-  void ResetAll() noexcept { ResetSpillPartitionFiles(&files_); }
-
-  [[nodiscard]] bool empty() const noexcept { return files_.empty(); }
-  [[nodiscard]] size_t size() const noexcept { return files_.size(); }
-  [[nodiscard]] SequentialSpillFile& operator[](size_t i) noexcept {
-    return files_[i];
-  }
-  [[nodiscard]] const SequentialSpillFile& operator[](size_t i) const noexcept {
-    return files_[i];
-  }
-  [[nodiscard]] std::vector<SequentialSpillFile>& files() noexcept {
-    return files_;
-  }
-  [[nodiscard]] const std::vector<SequentialSpillFile>& files() const noexcept {
-    return files_;
-  }
-
- private:
-  std::vector<SequentialSpillFile> files_;
-};
 
 // Idempotently reports peak memory and unreported spill byte/run/uncompressed
 // deltas from `tracker` into `telemetry` for `plan_node`.

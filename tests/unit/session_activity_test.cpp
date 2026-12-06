@@ -1,12 +1,11 @@
 // =============================================================================
-// tests/unit/session_activity_test.cpp — SessionActivity, Registry & SharedGate
+// tests/unit/session_activity_test.cpp — SessionActivity & Registry Tests
 // =============================================================================
 //
 // Verifies PostgreSQL timeout parsing/formatting, 2000-01-01 epoch timestamps,
 // `SessionActivity` atomic cancel/timeout/terminate and zero-polling
 // `SleepUntilInterruptible`, `SessionRegistry` dispatch outside internal locks,
-// zero-polling interruptible `SharedGate` shared/exclusive waits, and
-// interruptible `LockManager` MDL waits wired to `Catalog`.
+// and interruptible `LockManager` MDL waits wired to `Catalog`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -25,7 +24,6 @@
 #include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/session_activity.hpp"
-#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
@@ -277,128 +275,10 @@ TEST(SessionActivityTest, RegistrySecretValidationSortedSnapshotAndSafeCallbacks
 }
 
 // -----------------------------------------------------------------------------
-// Zero-Polling Interruptible SharedGate & Catalog Schema Lock Tests
+// Zero-Polling Interruptible LockManager MDL & Catalog Registry Tests
 // -----------------------------------------------------------------------------
 
-TEST(SharedGateInterruptibleTest, SharedWaiterWakesInstantlyOnCancel) {
-  SharedGate gate;
-  std::unique_lock<SharedGate> writer_lock(gate);
-
-  SessionActivity reader_activity(101);
-  reader_activity.BeginStatementExecution(0);
-
-  std::atomic<bool> started{false};
-  Status waiter_status = Status::Ok();
-  std::chrono::steady_clock::duration waiter_elapsed{};
-
-  std::thread reader([&]() {
-    started.store(true, std::memory_order_release);
-    const auto t0 = std::chrono::steady_clock::now();
-    waiter_status = gate.LockSharedInterruptible(&reader_activity);
-    waiter_elapsed = std::chrono::steady_clock::now() - t0;
-  });
-
-  while (!started.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-  reader_activity.RequestCancel();
-  reader.join();
-  reader_activity.EndStatementExecution();
-
-  EXPECT_FALSE(waiter_status.ok());
-  EXPECT_EQ(waiter_status.sql_state(), SqlState::QUERY_CANCELED);
-  EXPECT_LT(waiter_elapsed, std::chrono::milliseconds(500));
-
-  writer_lock.unlock();
-}
-
-TEST(SharedGateInterruptibleTest, SharedWaiterTimesOutAtStatementDeadline) {
-  SharedGate gate;
-  std::unique_lock<SharedGate> writer_lock(gate);
-
-  SessionActivity reader_activity(102);
-  reader_activity.BeginStatementExecution(30);
-
-  const auto t0 = std::chrono::steady_clock::now();
-  Status st = gate.LockSharedInterruptible(&reader_activity);
-  const auto elapsed = std::chrono::steady_clock::now() - t0;
-  reader_activity.EndStatementExecution();
-
-  EXPECT_FALSE(st.ok());
-  EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
-  EXPECT_NE(st.message().find("statement timeout"), std::string::npos);
-  EXPECT_GE(elapsed, std::chrono::milliseconds(20));
-  EXPECT_LT(elapsed, std::chrono::milliseconds(500));
-
-  writer_lock.unlock();
-}
-
-TEST(SharedGateInterruptibleTest,
-     CancelledExclusiveWaiterDoesNotStarveQueuedReaders) {
-  SharedGate gate;
-  std::shared_lock<SharedGate> holder_reader(gate);
-
-  SessionActivity writer_activity(201);
-  writer_activity.BeginStatementExecution(0);
-
-  std::atomic<bool> writer_waiting{false};
-  Status writer_status = Status::Ok();
-  std::thread blocked_writer([&]() {
-    writer_waiting.store(true, std::memory_order_release);
-    writer_status = gate.LockExclusiveInterruptible(&writer_activity);
-  });
-
-  while (!writer_waiting.load(std::memory_order_acquire)) {
-    std::this_thread::yield();
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-
-  // Second reader arrives while `blocked_writer` is waiting; writer fairness
-  // blocks this reader until the waiting writer either acquires or cancels.
-  std::atomic<bool> second_reader_acquired{false};
-  std::thread queued_reader([&]() {
-    std::shared_lock<SharedGate> lk(gate);
-    second_reader_acquired.store(true, std::memory_order_release);
-  });
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  EXPECT_FALSE(second_reader_acquired.load(std::memory_order_acquire));
-
-  // Cancelling `blocked_writer` MUST decrement `waiting_writers` and notify
-  // `queued_reader` immediately — even before `holder_reader` unlocks!
-  writer_activity.RequestCancel();
-  blocked_writer.join();
-  writer_activity.EndStatementExecution();
-  EXPECT_FALSE(writer_status.ok());
-  EXPECT_EQ(writer_status.sql_state(), SqlState::QUERY_CANCELED);
-
-  queued_reader.join();
-  EXPECT_TRUE(second_reader_acquired.load(std::memory_order_acquire));
-
-  holder_reader.unlock();
-}
-
-TEST(SharedGateInterruptibleTest,
-     ExclusiveWaiterTimesOutAndUnblocksQueuedReaders) {
-  SharedGate gate;
-  std::shared_lock<SharedGate> holder_reader(gate);
-
-  SessionActivity writer_activity(202);
-  writer_activity.BeginStatementExecution(30);
-
-  Status writer_status = gate.LockExclusiveInterruptible(&writer_activity);
-  writer_activity.EndStatementExecution();
-  EXPECT_FALSE(writer_status.ok());
-  EXPECT_EQ(writer_status.sql_state(), SqlState::QUERY_CANCELED);
-
-  // Subsequent reader must acquire immediately (no leaked `waiting_writers`).
-  std::shared_lock<SharedGate> second_reader(gate);
-  EXPECT_TRUE(second_reader.owns_lock());
-}
-
-TEST(SharedGateInterruptibleTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
+TEST(SessionActivityTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
   auto tmp = FreshTestDir("rocksql_catalog_interruptible_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -449,244 +329,6 @@ TEST(SharedGateInterruptibleTest, LockManagerMdlInterruptibleAndCatalogRegistry)
   std::filesystem::remove_all(tmp);
 }
 
-TEST(SharedGateInterruptibleTest, UpgradeSoloAndReaderDrainAndPriority) {
-  // 1. Solo reader upgrades instantaneously without blocking.
-  {
-    SharedGate gate;
-    std::shared_lock<SharedGate> reader(gate);
-    SessionActivity act(501);
-    act.BeginStatementExecution(0);
-
-    ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
-    reader.release();
-    std::unique_lock<SharedGate> writer(gate, std::adopt_lock);
-    EXPECT_TRUE(writer.owns_lock());
-
-    // Exclusive ownership blocks other shared readers until unlocked.
-    SessionActivity probe(502);
-    probe.BeginStatementExecution(0);
-    EXPECT_EQ(gate.LockSharedInterruptible(&probe, 15).sql_state(),
-              SqlState::LOCK_NOT_AVAILABLE);
-    probe.EndStatementExecution();
-
-    writer.unlock();
-    act.EndStatementExecution();
-  }
-
-  // 2. Reader-drain `2 -> 1` wakeup and external writer priority yield.
-  {
-    SharedGate gate;
-    std::shared_lock<SharedGate> r1(gate);
-    std::shared_lock<SharedGate> r2(gate);
-
-    SessionActivity upg_act(503);
-    upg_act.BeginStatementExecution(0);
-
-    std::mutex order_mu;
-    std::vector<int> acquisition_order;
-    std::atomic<bool> upg_done{false};
-    Status upg_status = Status::Ok();
-
-    std::thread upgrader([&]() {
-      upg_status = gate.UpgradeSharedToExclusiveInterruptible(&upg_act);
-      if (upg_status.ok()) {
-        r1.release();
-        std::unique_lock<SharedGate> excl(gate, std::adopt_lock);
-        {
-          std::lock_guard<std::mutex> g(order_mu);
-          acquisition_order.push_back(1);
-        }
-        upg_done.store(true, std::memory_order_release);
-      }
-    });
-
-    while (!gate.HasActiveUpgrader()) {
-      std::this_thread::yield();
-    }
-
-    // Launch a fresh external exclusive writer AFTER the upgrader is waiting;
-    // the upgrader MUST acquire exclusive access strictly before the external
-    // writer.
-    SessionActivity ext_act(504);
-    ext_act.BeginStatementExecution(0);
-    std::atomic<bool> ext_entered{false};
-    std::thread ext_writer([&]() {
-      ext_entered.store(true, std::memory_order_release);
-      Status st = gate.LockExclusiveInterruptible(&ext_act);
-      EXPECT_TRUE(st.ok()) << st.message();
-      if (st.ok()) {
-        {
-          std::lock_guard<std::mutex> g(order_mu);
-          acquisition_order.push_back(2);
-        }
-        gate.unlock();
-      }
-    });
-
-    while (!ext_entered.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    EXPECT_FALSE(upg_done.load(std::memory_order_acquire));
-
-    // Draining `r2` drops `active_readers` from 2 -> 1 and wakes `upgrader`
-    // immediately; `ext_writer` runs only after `upgrader` unlocks.
-    r2.unlock();
-    upgrader.join();
-    ext_writer.join();
-    upg_act.EndStatementExecution();
-    ext_act.EndStatementExecution();
-
-    EXPECT_TRUE(upg_status.ok()) << upg_status.message();
-    ASSERT_EQ(acquisition_order.size(), 2u);
-    EXPECT_EQ(acquisition_order[0], 1);
-    EXPECT_EQ(acquisition_order[1], 2);
-  }
-}
-
-TEST(SharedGateInterruptibleTest,
-     UpgradeErrorsPreserveSharedHoldAndWakeOnDeadlockNotify) {
-  // 1. Dual-upgrader rejects the second upgrader immediately with `40P01`
-  //    while preserving its shared hold intact.
-  {
-    SharedGate gate;
-    std::shared_lock<SharedGate> r1(gate);
-    std::shared_lock<SharedGate> r2(gate);
-
-    SessionActivity a1(601);
-    SessionActivity a2(602);
-    a1.BeginStatementExecution(0);
-    a2.BeginStatementExecution(0);
-
-    std::atomic<bool> r1_upgraded{false};
-    std::thread t1([&]() {
-      Status st = gate.UpgradeSharedToExclusiveInterruptible(&a1);
-      EXPECT_TRUE(st.ok()) << st.message();
-      if (st.ok()) {
-        r1.release();
-        r1_upgraded.store(true, std::memory_order_release);
-        gate.unlock();
-      }
-    });
-
-    while (!gate.HasActiveUpgrader()) {
-      std::this_thread::yield();
-    }
-
-    Status r2_st = gate.UpgradeSharedToExclusiveInterruptible(&a2);
-    EXPECT_FALSE(r2_st.ok());
-    EXPECT_EQ(r2_st.sql_state(), SqlState::DEADLOCK_DETECTED);
-
-    // `r2`'s shared hold MUST remain intact (`t1` cannot upgrade yet).
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-    EXPECT_FALSE(r1_upgraded.load(std::memory_order_acquire));
-
-    // Releasing `r2`'s preserved shared lock lets `t1` complete its upgrade.
-    r2.unlock();
-    t1.join();
-    EXPECT_TRUE(r1_upgraded.load(std::memory_order_acquire));
-    a1.EndStatementExecution();
-    a2.EndStatementExecution();
-  }
-
-  // 2. `lock_timeout` (`55P03`), `RequestCancel` (`57014`), and
-  //    `RequestTerminate` (`57P01`) all preserve the caller's shared hold and
-  //    unblock queued readers.
-  for (int mode = 0; mode < 3; ++mode) {
-    SharedGate gate;
-    std::shared_lock<SharedGate> r1(gate);
-    std::shared_lock<SharedGate> r2(gate);
-
-    SessionActivity act(610 + mode);
-    act.BeginStatementExecution(0);
-
-    std::thread trigger;
-    if (mode > 0) {
-      trigger = std::thread([&]() {
-        while (!gate.HasActiveUpgrader()) {
-          std::this_thread::yield();
-        }
-        if (mode == 1) {
-          act.RequestCancel();
-        } else {
-          act.RequestTerminate();
-        }
-      });
-    }
-
-    const uint64_t lock_timeout = (mode == 0) ? 25ULL : 10'000ULL;
-    Status st = gate.UpgradeSharedToExclusiveInterruptible(&act, lock_timeout);
-    if (trigger.joinable()) {
-      trigger.join();
-    }
-    act.EndStatementExecution();
-
-    if (mode == 0) {
-      EXPECT_EQ(st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
-    } else if (mode == 1) {
-      EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
-    } else {
-      EXPECT_EQ(st.sql_state(), SqlState::ADMIN_SHUTDOWN);
-    }
-
-    // Both `r1` and `r2` still hold shared locks: a queued reader acquires
-    // alongside them immediately, and an exclusive writer still blocks until
-    // both `r1` and `r2` unlock.
-    {
-      std::shared_lock<SharedGate> r3(gate);
-      EXPECT_TRUE(r3.owns_lock());
-    }
-    SessionActivity probe(620 + mode);
-    probe.BeginStatementExecution(0);
-    EXPECT_EQ(gate.LockExclusiveInterruptible(&probe, 15).sql_state(),
-              SqlState::LOCK_NOT_AVAILABLE);
-    probe.EndStatementExecution();
-
-    r2.unlock();
-    r1.unlock();
-    // After both shared locks unlock, exclusive acquisition succeeds.
-    std::unique_lock<SharedGate> excl(gate);
-    EXPECT_TRUE(excl.owns_lock());
-  }
-
-  // 3. `deadlock_check` + `NotifyWaiters()` wakes a sleeping upgrader
-  //    immediately with `40P01` and preserves its shared hold.
-  {
-    // Direct `SharedGate::NotifyWaiters()` + `deadlock_check` -> `40P01`.
-    SharedGate gate;
-    std::shared_lock<SharedGate> g1(gate);
-    std::shared_lock<SharedGate> g2(gate);
-    std::atomic<bool> cross_deadlocked{false};
-    std::atomic<int> gate_checks{0};
-    Status gate_st = Status::Ok();
-    std::chrono::steady_clock::duration gate_elapsed{};
-
-    std::thread g_upgrader([&]() {
-      const auto t0 = std::chrono::steady_clock::now();
-      gate_st = gate.UpgradeSharedToExclusiveInterruptible(
-          nullptr, 10'000, [&]() {
-            const bool deadlocked =
-                cross_deadlocked.load(std::memory_order_acquire);
-            gate_checks.fetch_add(1, std::memory_order_release);
-            return deadlocked;
-          });
-      gate_elapsed = std::chrono::steady_clock::now() - t0;
-    });
-
-    while (!gate.HasActiveUpgrader() ||
-           gate_checks.load(std::memory_order_acquire) < 1) {
-      std::this_thread::yield();
-    }
-
-    cross_deadlocked.store(true, std::memory_order_release);
-    gate.NotifyWaiters();
-    g_upgrader.join();
-
-    EXPECT_EQ(gate_st.sql_state(), SqlState::DEADLOCK_DETECTED);
-    EXPECT_LT(gate_elapsed, std::chrono::milliseconds(1000));
-    EXPECT_TRUE(g1.owns_lock());
-  }
-}
 
 // -----------------------------------------------------------------------------
 // Pipeline & Nested-Loop Join Cooperative Cancellation Tests
@@ -799,20 +441,21 @@ TEST(PipelineCancellationTest,
     EXPECT_LT(elapsed, std::chrono::milliseconds(500));
   }
 
-  // 4. Standalone `PipelineBuilder::Build` respects pre-cancelled `ExecContext`.
+  // 4. Standalone `PipelineBuilder::BuildExecutor` respects pre-cancelled `ExecContext`.
   {
     SessionActivity activity(304);
     ExecContext ctx;
     ctx.activity = &activity;
 
     auto plan = MakeGenerateSeriesNode(1'000'000);
-    auto pipe_res = PipelineBuilder::Build(*plan, /*txn=*/nullptr,
-                                           /*catalog=*/nullptr, &ctx);
-    ASSERT_TRUE(pipe_res.ok()) << pipe_res.status().message();
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, /*txn=*/nullptr, /*catalog=*/nullptr,
+        /*collect_telemetry=*/false, &ctx);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
 
     activity.BeginStatementExecution(0);
     activity.RequestCancel();
-    Status st = pipe_res.value()->Execute();
+    Status st = exec_res.value()->Execute();
     activity.EndStatementExecution();
 
     EXPECT_FALSE(st.ok());
@@ -977,7 +620,6 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
   BlockingHookCounter counter;
   ScopedBlockingWaitHooks hooks(counter.Hooks());
 
-  SharedGate gate;
   LockManager lm;
   SsiManager ssi;
   const std::string k1 = KeyCodec::EncodeTableLogicalKey(
@@ -991,17 +633,6 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
   {
     SessionActivity act(701);
     act.BeginStatementExecution(0);
-
-    gate.lock_shared();
-    gate.unlock_shared();
-    gate.lock();
-    gate.unlock();
-
-    ASSERT_TRUE(gate.LockSharedInterruptible(&act).ok());
-    ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
-    gate.unlock();
-    ASSERT_TRUE(gate.LockExclusiveInterruptible(&act).ok());
-    gate.unlock();
 
     ASSERT_TRUE(
         lm.Acquire(1, 101, 10, k1, RowLockMode::SHARE, LockWaitPolicy::BLOCK)
@@ -1042,97 +673,6 @@ TEST(SessionActivityTest, EngineWaitSitesFireBlockingHooksOnlyWhenContended) {
   // ---------------------------------------------------------------------------
   // Part 2: Contended waits fire balanced `enter >= 1` and `exit == enter`.
   // ---------------------------------------------------------------------------
-
-  // 2a. SharedGate::lock_shared (contended).
-  {
-    counter.Reset();
-    gate.lock();
-    std::thread unlocker([&]() {
-      counter.WaitForEnterOrTimeout();
-      gate.unlock();
-    });
-    ScopedThreadJoin join_unlocker(&unlocker);
-    gate.lock_shared();
-    gate.unlock_shared();
-    unlocker.join();
-    EXPECT_GE(counter.enters.load(), 1);
-    EXPECT_EQ(counter.exits.load(), counter.enters.load());
-  }
-
-  // 2b. SharedGate::LockSharedInterruptible (contended).
-  {
-    counter.Reset();
-    gate.lock();
-    SessionActivity act(702);
-    act.BeginStatementExecution(0);
-    std::thread unlocker([&]() {
-      counter.WaitForEnterOrTimeout();
-      gate.unlock();
-    });
-    ScopedThreadJoin join_unlocker(&unlocker);
-    ASSERT_TRUE(gate.LockSharedInterruptible(&act).ok());
-    gate.unlock_shared();
-    unlocker.join();
-    act.EndStatementExecution();
-    EXPECT_GE(counter.enters.load(), 1);
-    EXPECT_EQ(counter.exits.load(), counter.enters.load());
-  }
-
-  // 2c. SharedGate::lock (contended).
-  {
-    counter.Reset();
-    gate.lock_shared();
-    std::thread unlocker([&]() {
-      counter.WaitForEnterOrTimeout();
-      gate.unlock_shared();
-    });
-    ScopedThreadJoin join_unlocker(&unlocker);
-    gate.lock();
-    gate.unlock();
-    unlocker.join();
-    EXPECT_GE(counter.enters.load(), 1);
-    EXPECT_EQ(counter.exits.load(), counter.enters.load());
-  }
-
-  // 2d. SharedGate::LockExclusiveInterruptible (contended).
-  {
-    counter.Reset();
-    gate.lock_shared();
-    SessionActivity act(703);
-    act.BeginStatementExecution(0);
-    std::thread unlocker([&]() {
-      counter.WaitForEnterOrTimeout();
-      gate.unlock_shared();
-    });
-    ScopedThreadJoin join_unlocker(&unlocker);
-    ASSERT_TRUE(gate.LockExclusiveInterruptible(&act).ok());
-    gate.unlock();
-    unlocker.join();
-    act.EndStatementExecution();
-    EXPECT_GE(counter.enters.load(), 1);
-    EXPECT_EQ(counter.exits.load(), counter.enters.load());
-  }
-
-  // 2e. SharedGate::UpgradeSharedToExclusiveInterruptible (contended).
-  {
-    counter.Reset();
-    std::shared_lock<SharedGate> r1(gate);
-    gate.lock_shared();
-    SessionActivity act(704);
-    act.BeginStatementExecution(0);
-    std::thread unlocker([&]() {
-      counter.WaitForEnterOrTimeout();
-      gate.unlock_shared();
-    });
-    ScopedThreadJoin join_unlocker(&unlocker);
-    ASSERT_TRUE(gate.UpgradeSharedToExclusiveInterruptible(&act).ok());
-    r1.release();
-    gate.unlock();
-    unlocker.join();
-    act.EndStatementExecution();
-    EXPECT_GE(counter.enters.load(), 1);
-    EXPECT_EQ(counter.exits.load(), counter.enters.load());
-  }
 
   // 2f. LockManager::Acquire (contended).
   {

@@ -28,6 +28,7 @@
 #include "planner/logical_plan.hpp"
 #include "planner/planner.hpp"
 #include "server/wire/pg_wire.hpp"
+#include "wire_test_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -505,7 +506,10 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
       Value::ParseFromText(LogicalType{TypeId::DATE}, "2026-11-27").value(),
       Value::ParseFromText(LogicalType{TypeId::TIMESTAMP}, "2026-11-27 10:00:00").value(),
   }};
-  ASSERT_TRUE(PgWire::SendQueryResult(fds[1], qr).ok());
+  ASSERT_TRUE(
+      wire_test::RunOnFd(fds[1], [&](wire_async::AsyncStream& s) {
+        return wire_async::SendQueryResult(s, qr);
+      }).ok());
 
   char msg_type = 0;
   uint32_t net_len = 0;

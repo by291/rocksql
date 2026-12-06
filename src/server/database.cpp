@@ -428,13 +428,12 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
       gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire)
                : current_ddl_gen;
 
-  // `sync_wal = false`: compaction writes immutable SSTs and MANIFEST entries
-  // atomically without issuing WAL fsyncs, avoiding writer stalls. Background
-  // ticks pass `&gc_cancel_requested_` so `~Database()` aborts promptly.
+  // Compaction writes immutable SSTs and MANIFEST entries atomically without
+  // issuing WAL fsyncs, avoiding writer stalls. Background ticks pass
+  // `&gc_cancel_requested_` so `~Database()` aborts promptly.
   std::atomic<bool>* cancel_flag =
       (trigger == "background") ? &gc_cancel_requested_ : nullptr;
-  auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, /*sync_wal=*/false,
-                             cancel_flag);
+  auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, cancel_flag);
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)

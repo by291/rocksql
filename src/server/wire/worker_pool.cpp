@@ -4,7 +4,7 @@
 //
 // Implements `rocksql::WorkerPool` with strict lock-hierarchy discipline:
 //   1. Leaf `mu_`: `OnEnterBlocking` and `OnExitBlocking` execute while an
-//      engine wait mutex (`SharedGate::State::mu`, `LockManager::State::mu`,
+//      engine wait mutex (`LockManager::State::mu`,
 //      `SsiManager::State::mu`, or `SessionActivity::mu_`) is held. Therefore
 //      `mu_` is a strict leaf mutex: while holding `mu_`, we never execute user
 //      callbacks, never destroy user captures, never construct `std::thread`,

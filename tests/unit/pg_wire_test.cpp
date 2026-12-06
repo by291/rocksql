@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "server/wire/pg_wire.hpp"
+#include "wire_test_utils.hpp"
 
 using namespace rocksql;
 
@@ -149,7 +150,7 @@ TEST(PgWireTest, SslRequestRejectedCleanlyAndStartupAccepted) {
   WriteRaw(sp.fds[0], &proto, 4);
   WriteRaw(sp.fds[0], payload, sizeof(payload));
 
-  auto startup = PgWire::ReadStartup(sp.fds[1]);
+  auto startup = wire_test::ReadStartup(sp.fds[1]);
   ASSERT_TRUE(startup.ok()) << startup.status().message();
   EXPECT_EQ(startup.value().protocol_version, 196608u);
   EXPECT_EQ(startup.value().user, "test");
@@ -175,7 +176,7 @@ TEST(PgWireTest, GssEncAndExtraStartupParametersHandledCleanly) {
       "client_encoding\0UTF8\0";
   SendStartupPacket(sp.fds[0], 196608, std::string_view(kv, sizeof(kv)));
 
-  auto startup = PgWire::ReadStartup(sp.fds[1]);
+  auto startup = wire_test::ReadStartup(sp.fds[1]);
   ASSERT_TRUE(startup.ok()) << startup.status().message();
   EXPECT_EQ(startup.value().user, "alice");
   EXPECT_EQ(startup.value().database, "rocksql");
@@ -195,7 +196,7 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
     WriteRaw(sp.fds[0], &huge_len, 4);
     WriteRaw(sp.fds[0], &proto, 4);
 
-    auto res = PgWire::ReadStartup(sp.fds[1]);
+    auto res = wire_test::ReadStartup(sp.fds[1]);
     EXPECT_FALSE(res.ok());
   }
 
@@ -207,7 +208,7 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
     WriteRaw(sp.fds[0], &tiny_len, 4);
     WriteRaw(sp.fds[0], &proto, 4);
 
-    auto res = PgWire::ReadStartup(sp.fds[1]);
+    auto res = wire_test::ReadStartup(sp.fds[1]);
     EXPECT_FALSE(res.ok());
   }
 
@@ -217,7 +218,7 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
     const char kv[] = "user\0bob\0";
     SendStartupPacket(sp.fds[0], 2u << 16, std::string_view(kv, sizeof(kv)));
 
-    auto res = PgWire::ReadStartup(sp.fds[1]);
+    auto res = wire_test::ReadStartup(sp.fds[1]);
     EXPECT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
   }
@@ -227,7 +228,7 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
     SocketPairGuard sp;
     SendStartupPacket(sp.fds[0], 196608, "unterminated");
 
-    auto res = PgWire::ReadStartup(sp.fds[1]);
+    auto res = wire_test::ReadStartup(sp.fds[1]);
     EXPECT_FALSE(res.ok());
   }
 }
@@ -235,7 +236,9 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
 TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
   SocketPairGuard sp;
 
-  ASSERT_TRUE(PgWire::SendStartupOk(sp.fds[1], 4242).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendStartupOk(s, 4242);
+              }).ok());
 
   // 1. AuthenticationOk ('R', len=8, auth_type=0)
   BackendPacket auth = ReadBackendPacket(sp.fds[0]);
@@ -291,28 +294,34 @@ TEST(PgWireTest, ReadMessageHandlesQueryUnsupportedTerminateEofAndPartial) {
   // 3. Terminate ('X')
   SendFrontendPacket(sp.fds[0], 'X', "");
 
-  auto m1 = PgWire::ReadMessage(sp.fds[1]);
+  auto read_msg = [&]() {
+    return wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadMessage(s);
+    });
+  };
+
+  auto m1 = read_msg();
   ASSERT_TRUE(m1.ok());
   ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(m1.value()));
   EXPECT_EQ(std::get<SimpleQueryMsg>(m1.value()).query, "SELECT 1;");
 
-  auto m2 = PgWire::ReadMessage(sp.fds[1]);
+  auto m2 = read_msg();
   ASSERT_TRUE(m2.ok());
   ASSERT_TRUE(std::holds_alternative<UnknownMsg>(m2.value()));
   EXPECT_EQ(std::get<UnknownMsg>(m2.value()).type, 'F');
 
-  auto m3 = PgWire::ReadMessage(sp.fds[1]);
+  auto m3 = read_msg();
   ASSERT_TRUE(m3.ok());
   ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(m3.value()));
   EXPECT_EQ(std::get<SimpleQueryMsg>(m3.value()).query, "SELECT 2;");
 
-  auto m4 = PgWire::ReadMessage(sp.fds[1]);
+  auto m4 = read_msg();
   ASSERT_TRUE(m4.ok());
   EXPECT_TRUE(std::holds_alternative<TerminateMsg>(m4.value()));
 
   // 4. Clean EOF at message boundary
   sp.CloseClient();
-  auto m5 = PgWire::ReadMessage(sp.fds[1]);
+  auto m5 = read_msg();
   ASSERT_TRUE(m5.ok());
   EXPECT_TRUE(std::holds_alternative<EofMsg>(m5.value()));
 }
@@ -326,7 +335,9 @@ TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
     WriteRaw(sp.fds[0], &type, 1);
     WriteRaw(sp.fds[0], &huge, 4);
 
-    auto res = PgWire::ReadMessage(sp.fds[1]);
+    auto res = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadMessage(s);
+    });
     EXPECT_FALSE(res.ok());
   }
 
@@ -349,7 +360,9 @@ TEST(PgWireTest, ReadMessageRejectsOversizedOrPartialCorruptFrames) {
       }
     });
 
-    auto res = PgWire::ReadMessage(sp.fds[1]);
+    auto res = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadMessage(s);
+    });
     writer.join();
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_TRUE(std::holds_alternative<SimpleQueryMsg>(res.value()));
@@ -377,7 +390,9 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
        Value::Null(TypeId::TEXT)},
   };
 
-  ASSERT_TRUE(PgWire::SendQueryResult(sp.fds[1], select_res).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendQueryResult(s, select_res);
+              }).ok());
 
   // 1. RowDescription ('T')
   BackendPacket rd = ReadBackendPacket(sp.fds[0]);
@@ -449,7 +464,9 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
   QueryResult dml_res;
   dml_res.command_tag = "INSERT 0 3";
   dml_res.rows_affected = 3;
-  ASSERT_TRUE(PgWire::SendQueryResult(sp.fds[1], dml_res).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendQueryResult(s, dml_res);
+              }).ok());
   BackendPacket dml_cc = ReadBackendPacket(sp.fds[0]);
   EXPECT_EQ(dml_cc.type, 'C');
   pos = 0;
@@ -459,14 +476,18 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
 TEST(PgWireTest, SendEmptyQueryErrorAndReadyForQuery) {
   SocketPairGuard sp;
 
-  ASSERT_TRUE(PgWire::SendEmptyQueryResponse(sp.fds[1]).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendEmptyQueryResponse(s);
+              }).ok());
   BackendPacket empty_pkt = ReadBackendPacket(sp.fds[0]);
   EXPECT_EQ(empty_pkt.type, 'I');
   EXPECT_TRUE(empty_pkt.body.empty());
 
   Status err = Status::Error(SqlState::UNDEFINED_TABLE,
                              "relation \"missing\" does not exist");
-  ASSERT_TRUE(PgWire::SendErrorResponse(sp.fds[1], err).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendErrorResponse(s, err);
+              }).ok());
   BackendPacket err_pkt = ReadBackendPacket(sp.fds[0]);
   EXPECT_EQ(err_pkt.type, 'E');
 
@@ -485,7 +506,9 @@ TEST(PgWireTest, SendEmptyQueryErrorAndReadyForQuery) {
   EXPECT_EQ(fields['C'], "42P01");
   EXPECT_EQ(fields['M'], "relation \"missing\" does not exist");
 
-  ASSERT_TRUE(PgWire::SendReadyForQuery(sp.fds[1], 'I').ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendReadyForQuery(s, 'I');
+              }).ok());
   BackendPacket rfq = ReadBackendPacket(sp.fds[0]);
   EXPECT_EQ(rfq.type, 'Z');
   ASSERT_EQ(rfq.body.size(), 1u);
@@ -504,7 +527,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], frame, sizeof(frame));
 
-    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadStartupOrCancel(s);
+    });
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
     ASSERT_TRUE(std::holds_alternative<CancelRequestPacket>(outcome.value()));
     const auto& cancel = std::get<CancelRequestPacket>(outcome.value());
@@ -522,7 +547,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], bad_len_frame, sizeof(bad_len_frame));
 
-    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadStartupOrCancel(s);
+    });
     EXPECT_FALSE(outcome.ok());
     EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
@@ -537,7 +564,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], oversized_frame, sizeof(oversized_frame));
 
-    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadStartupOrCancel(s);
+    });
     EXPECT_FALSE(outcome.ok());
     EXPECT_EQ(outcome.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
@@ -549,7 +578,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     SendStartupPacket(sp.fds[0], PgWire::kProtocolV3,
                       std::string_view(kv, sizeof(kv)));
 
-    auto outcome = PgWire::ReadStartupOrCancel(sp.fds[1]);
+    auto outcome = wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadStartupOrCancel(s);
+    });
     ASSERT_TRUE(outcome.ok()) << outcome.status().message();
     ASSERT_TRUE(std::holds_alternative<StartupPacket>(outcome.value()));
     const auto& startup = std::get<StartupPacket>(outcome.value());
@@ -569,7 +600,7 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     };
     WriteRaw(sp.fds[0], frame, sizeof(frame));
 
-    auto startup = PgWire::ReadStartup(sp.fds[1]);
+    auto startup = wire_test::ReadStartup(sp.fds[1]);
     EXPECT_FALSE(startup.ok());
     EXPECT_EQ(startup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
   }
@@ -577,7 +608,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
   // 5. `SendStartupOk` writes explicit non-zero `secret_key` into `K` frame.
   {
     SocketPairGuard sp;
-    ASSERT_TRUE(PgWire::SendStartupOk(sp.fds[1], 4242u, 0xCAFEBABEu).ok());
+    ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                  return wire_async::SendStartupOk(s, 4242u, 0xCAFEBABEu);
+                }).ok());
 
     EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, 'R');
     for (int i = 0; i < 6; ++i) {
@@ -597,7 +630,9 @@ TEST(PgWireTest, ReadStartupOrCancelHandlesCancelRequestCustomSecretAndFatal) {
     const Status err = Status::Error(
         SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
         "terminating connection due to idle-in-transaction timeout");
-    ASSERT_TRUE(PgWire::SendFatalErrorResponse(sp.fds[1], err).ok());
+    ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                  return wire_async::SendFatalErrorResponse(s, err);
+                }).ok());
 
     BackendPacket pkt = ReadBackendPacket(sp.fds[0]);
     EXPECT_EQ(pkt.type, 'E');

@@ -302,7 +302,7 @@ if(BUILD_TESTING)
     tests/unit/asio_server_test.cpp
     tests/unit/worker_pool_test.cpp
   )
-  target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core GTest::gtest_main)
+  target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core asio::asio GTest::gtest_main)
   target_compile_options(rocksql_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
 
   gtest_discover_tests(rocksql_unit_tests

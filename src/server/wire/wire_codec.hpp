@@ -8,11 +8,9 @@
 // `src/server/` (`pg_wire.cpp` and future wire extensions such as SCRAM
 // authentication, `COPY`, or binary parameter/result codecs):
 //
-//   1. Exact blocking socket I/O (`ReadExact`, `ReadTypeByteOrEof`, `WriteAll`,
-//      `DrainBytes`) handling partial reads/writes, `EINTR`, and SIGPIPE.
-//   2. `PacketBuffer`: big-endian outbound frame builder with length-patching
-//      (`BeginFrame` / `FinishFrame`) and buffered `Flush`.
-//   3. `PayloadReader`: bounds-checked big-endian inbound payload cursor that
+//   1. `PacketBuffer`: big-endian outbound frame builder with length-patching
+//      (`BeginFrame` / `FinishFrame`).
+//   2. `PayloadReader`: bounds-checked big-endian inbound payload cursor that
 //      maps every truncation or trailing-byte error to `08P01`
 //      (`SqlState::PROTOCOL_VIOLATION`) while keeping stream framing aligned.
 // =============================================================================
@@ -34,30 +32,8 @@ class Value;
 
 namespace rocksql::wire_detail {
 
-// -----------------------------------------------------------------------------
-// Exact Blocking Socket I/O Helpers
-// -----------------------------------------------------------------------------
-
-// Formats a thread-safe errno diagnostic for socket read/write/option errors.
+// Formats a thread-safe errno diagnostic for socket option errors.
 [[nodiscard]] Status IoError(std::string_view context, int errnum);
-
-// Reads exactly `len` bytes from `fd`, looping across partial reads and `EINTR`.
-// Returns an error on unexpected EOF (`read() == 0`) or socket failure.
-[[nodiscard]] Status ReadExact(int fd, void* dst, size_t len);
-
-// Reads the first byte (`msg_type`) of a post-startup frontend message while
-// distinguishing clean EOF at the message boundary from mid-stream errors.
-// Sets `*out_eof = true` iff `read()` returns 0 before any byte is received.
-[[nodiscard]] Status ReadTypeByteOrEof(int fd, char* out_type, bool* out_eof);
-
-// Writes all `len` bytes to `fd`, handling partial writes, `EINTR`, and
-// SIGPIPE suppression (`MSG_NOSIGNAL` on Linux; `SO_NOSIGPIPE`/`SIG_IGN` on
-// macOS). Falls back to `::write` on non-socket fds (`ENOTSOCK`) in tests.
-[[nodiscard]] Status WriteAll(int fd, const void* src, size_t len);
-
-// Drains `len` bytes from `fd` into a fixed stack buffer so unsupported or
-// rejected frames do not allocate large heap buffers or break stream framing.
-[[nodiscard]] Status DrainBytes(int fd, size_t len);
 
 // -----------------------------------------------------------------------------
 // Outbound Big-Endian Frame Builder
@@ -93,9 +69,6 @@ class PacketBuffer {
   // Patches the 4-byte length field at `header_offset + 1` with the total byte
   // count of `[len][body]` (excluding the 1-byte message tag).
   void FinishFrame(size_t header_offset);
-
-  // Writes all buffered bytes to `fd` and clears the internal buffer.
-  [[nodiscard]] Status Flush(int fd);
 
  private:
   std::string buf_;

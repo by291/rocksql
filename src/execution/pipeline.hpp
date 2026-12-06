@@ -446,16 +446,10 @@ class PipelineExecutor {
   bool dependencies_executed_ = false;
 };
 
-// Translates a `PhysicalPlanNode` tree into executable `Pipeline` /
-// `PipelineExecutor` objects bound to `Transaction` and `Catalog`.
+// Translates a `PhysicalPlanNode` tree into an executable `PipelineExecutor`
+// DAG bound to `Transaction` and `Catalog`.
 class PipelineBuilder {
  public:
-  // Builds a single linear `Pipeline` for `plan`. Multi-pipeline
-  // plans return `FEATURE_NOT_SUPPORTED` (`0A000`); use `BuildExecutor` instead.
-  [[nodiscard]] static Result<std::unique_ptr<Pipeline>> Build(
-      const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-      const ExecContext* exec_ctx = nullptr);
-
   // Lowers any `PhysicalPlanNode` tree into a topologically ordered
   // `PipelineExecutor` DAG, optionally enabling `OperatorTelemetry` timing
   // and row counting (`collect_telemetry == true` for `EXPLAIN ANALYZE`).

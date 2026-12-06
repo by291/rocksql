@@ -9,11 +9,7 @@
 #include "server/wire/wire_codec.hpp"
 
 #include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
-#include <array>
-#include <cerrno>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -21,106 +17,11 @@
 
 namespace rocksql::wire_detail {
 
-// -----------------------------------------------------------------------------
-// Exact Blocking Socket I/O Helpers
-// -----------------------------------------------------------------------------
-
 Status IoError(std::string_view context, int errnum) {
   return Status::Error(
       SqlState::INTERNAL_ERROR,
       std::string(context) + ": " +
           std::error_code(errnum, std::generic_category()).message());
-}
-
-Status ReadExact(int fd, void* dst, size_t len) {
-  auto* out = static_cast<uint8_t*>(dst);
-  size_t offset = 0;
-
-  while (offset < len) {
-    const ssize_t n = ::read(fd, out + offset, len - offset);
-    if (n > 0) {
-      offset += static_cast<size_t>(n);
-      continue;
-    }
-    if (n == 0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "unexpected EOF while reading from client socket");
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket read failed", errno);
-  }
-
-  return Status::Ok();
-}
-
-Status ReadTypeByteOrEof(int fd, char* out_type, bool* out_eof) {
-  *out_eof = false;
-
-  while (true) {
-    uint8_t byte = 0;
-    const ssize_t n = ::read(fd, &byte, 1);
-    if (n == 1) {
-      *out_type = static_cast<char>(byte);
-      return Status::Ok();
-    }
-    if (n == 0) {
-      *out_eof = true;
-      return Status::Ok();
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket read failed", errno);
-  }
-}
-
-Status WriteAll(int fd, const void* src, size_t len) {
-  const auto* in = static_cast<const uint8_t*>(src);
-  size_t offset = 0;
-
-  while (offset < len) {
-#ifdef MSG_NOSIGNAL
-    ssize_t n = ::send(fd, in + offset, len - offset, MSG_NOSIGNAL);
-    if (n < 0 && errno == ENOTSOCK) {
-      n = ::write(fd, in + offset, len - offset);
-    }
-#else
-    const ssize_t n = ::write(fd, in + offset, len - offset);
-#endif
-
-    if (n > 0) {
-      offset += static_cast<size_t>(n);
-      continue;
-    }
-    if (n == 0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "socket write returned 0 bytes");
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    return IoError("socket write failed", errno);
-  }
-
-  return Status::Ok();
-}
-
-Status DrainBytes(int fd, size_t len) {
-  std::array<uint8_t, 4096> scratch{};
-  size_t remaining = len;
-
-  while (remaining > 0) {
-    const size_t chunk =
-        remaining < scratch.size() ? remaining : scratch.size();
-    if (Status st = ReadExact(fd, scratch.data(), chunk); !st.ok()) {
-      return st;
-    }
-    remaining -= chunk;
-  }
-
-  return Status::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -159,15 +60,6 @@ void PacketBuffer::FinishFrame(size_t header_offset) {
       static_cast<uint32_t>(buf_.size() - header_offset - 1);
   const uint32_t be = htonl(frame_len);
   std::memcpy(buf_.data() + header_offset + 1, &be, sizeof(be));
-}
-
-Status PacketBuffer::Flush(int fd) {
-  if (buf_.empty()) {
-    return Status::Ok();
-  }
-  Status st = WriteAll(fd, buf_.data(), buf_.size());
-  buf_.clear();
-  return st;
 }
 
 // -----------------------------------------------------------------------------

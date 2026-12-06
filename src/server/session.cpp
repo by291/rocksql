@@ -48,7 +48,6 @@
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
-#include "server/wire/wire_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -2014,8 +2013,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 Result<QueryResult> Session::ExecutePlanInTxn(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
-    bool prefer_chunks) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   auto prepared_res =
       PreparePlanForExecution(stmt, txn, param_type_hints, exec_ctx, plan_cache);
   if (!prepared_res.ok()) {
@@ -2083,11 +2081,7 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
 
   result.columns = prepared.physical_plan->schema;
-  if (prefer_chunks) {
-    result.chunks = exec->TakeResultChunks();
-  } else {
-    result.rows = exec->TakeResultRows();
-  }
+  result.rows = exec->TakeResultRows();
 
   if (prepared.bound_kind == BoundStmtKind::INSERT) {
     result.rows_affected = exec->rows_affected();

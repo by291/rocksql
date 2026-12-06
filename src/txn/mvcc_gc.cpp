@@ -246,7 +246,7 @@ CreateMvccCompactionFilterFactory(std::shared_ptr<GcState> state) {
 }
 
 Result<GcStats> MvccGc::RunOnce(RocksEngine* engine, uint64_t safe_gc_ts,
-                                bool sync_wal, std::atomic<bool>* canceled) {
+                                std::atomic<bool>* canceled) {
   if (engine == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "MvccGc::RunOnce called with null RocksEngine");
@@ -257,11 +257,6 @@ Result<GcStats> MvccGc::RunOnce(RocksEngine* engine, uint64_t safe_gc_ts,
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "MvccGc::RunOnce called with null GcState");
   }
-
-  // Compaction outputs immutable SSTs and commits MANIFEST changes atomically
-  // without issuing WAL writes; keep `sync_wal` in the signature solely for
-  // API backward compatibility.
-  (void)sync_wal;
 
   // Serialize explicit manual compaction sweeps so `override_safe_gc_ts` and
   // manual-compaction counter deltas never interleave across concurrent calls.

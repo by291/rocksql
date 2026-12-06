@@ -9,7 +9,7 @@
 //   `RunOnWorkerPool(worker_pool_, priority, fn)` bridges RockSQL's custom
 //   `WorkerPool` into Asio C++20 coroutines via `asio::async_initiate` +
 //   `asio::post(io_exec, ...)` so CPU- and RocksDB-heavy `Session` operations
-//   (plus synchronous `LockManager`/`SharedGate` waits) never stall the
+//   (plus synchronous `LockManager` waits) never stall the
 //   single-threaded network `io_context`. Active explicit transactions
 //   (`IN_TXN` / `FAILED_TXN`) dispatch at `Priority::HIGH` so lock holders can
 //   always progress even when `max_worker_threads` is saturated by `IDLE`

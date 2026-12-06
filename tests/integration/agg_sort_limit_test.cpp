@@ -557,20 +557,6 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
   ASSERT_TRUE(s->Execute("CREATE TABLE a (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s->Execute("CREATE TABLE b (id INT PRIMARY KEY)").ok());
 
-  {
-    auto stmts = Parser::Parse("SELECT a.id FROM a JOIN b ON a.id = b.id").value();
-    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
-    auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
-    auto txn = db->txn_manager()->Begin();
-    auto single_pipe =
-        PipelineBuilder::Build(*phys, txn.get(), db->catalog());
-    EXPECT_FALSE(single_pipe.ok());
-    EXPECT_EQ(single_pipe.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
-    db->txn_manager()->Abort(txn.get());
-  }
-
   auto join_res = RunSqlViaExecutor(
       db.get(), "SELECT a.id FROM a JOIN b ON a.id = b.id");
   ASSERT_TRUE(join_res.ok()) << join_res.status().message();

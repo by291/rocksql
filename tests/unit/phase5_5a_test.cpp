@@ -48,6 +48,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/pg_wire.hpp"
+#include "wire_test_utils.hpp"
 
 namespace rocksql {
 namespace {
@@ -529,7 +530,10 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
         }
       });
 
-      EXPECT_TRUE(PgWire::SendQueryResult(fds[1], qr, tz.get()).ok());
+      EXPECT_TRUE(
+          wire_test::RunOnFd(fds[1], [&](wire_async::AsyncStream& s) {
+            return wire_async::SendQueryResult(s, qr, tz.get());
+          }).ok());
       ::shutdown(fds[1], SHUT_WR);
       reader.join();
       ::close(fds[0]);

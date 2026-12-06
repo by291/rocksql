@@ -143,75 +143,8 @@ class PgWire {
   static constexpr uint32_t kMaxStartupPacketLen = 64u * 1024u;     // 64 KiB
   static constexpr uint32_t kMaxMessageLen = 16u * 1024u * 1024u;   // 16 MiB
 
-  // Reads the connection startup sequence on `fd`. Handles optional
-  // `SSLRequest` and `GSSENCRequest` probes by replying `'N'` and looping until
-  // either a `StartupMessage` (v3.0) or a 16-byte `CancelRequest` arrives.
-  [[nodiscard]] static Result<StartupOutcome> ReadStartupOrCancel(int fd);
-
-  // Legacy startup helper that returns `StartupPacket` and rejects any
-  // `CancelRequest` with `SqlState::FEATURE_NOT_SUPPORTED`.
-  [[nodiscard]] static Result<StartupPacket> ReadStartup(int fd);
-
-  // Sends the post-startup handshake: `AuthenticationOk` ('R'), standard
-  // `ParameterStatus` ('S') entries (`server_version=16.0 (RockSQL)`, UTF8,
-  // DateStyle, TimeZone, standard_conforming_strings), `BackendKeyData` ('K'),
-  // and `ReadyForQuery` ('Z', 'I'). Uses `secret_key` when non-zero, falling
-  // back to `backend_pid ^ 0x524f434bU` for legacy callers omitting it.
-  [[nodiscard]] static Status SendStartupOk(int fd, uint32_t backend_pid,
-                                            uint32_t secret_key = 0);
-
-  // Reads and decodes the next post-startup frontend frame into its typed
-  // `FrontendMessage` variant alternative. Clean EOF at a message boundary
-  // yields `EofMsg{}`. Malformed Extended Query payloads consume their full
-  // frame length before returning `SqlState::PROTOCOL_VIOLATION` (`08P01`) so
-  // stream framing stays aligned; unknown message types drain safely and yield
-  // `UnknownMsg{type}`.
-  [[nodiscard]] static Result<FrontendMessage> ReadMessage(int fd);
-
-  // Emits Simple Query `RowDescription` ('T') + `DataRow` ('D') frames when
-  // `res.columns` is non-empty, followed unconditionally by `CommandComplete`
-  // ('C'). When `res.chunks` is non-empty, encodes directly from columnar
-  // `DataChunk`s with zero `Value` boxing; `tz` overrides thread-local timezone
-  // formatting for `TIMESTAMPTZ`.
-  [[nodiscard]] static Status SendQueryResult(int fd, const QueryResult& res,
-                                              const TimeZoneSpec* tz = nullptr);
-
-  // Emits Extended Query `Execute` ('E') output: zero or more `DataRow` ('D')
-  // frames (NEVER `RowDescription` 'T'), followed by either `EmptyQueryResponse`
-  // ('I'), `PortalSuspended` ('s'), or `CommandComplete` ('C').
-  [[nodiscard]] static Status SendPortalExecuteResult(
-      int fd, const PortalExecuteResult& res);
-
-  // Individual Extended Query & Simple Query backend frame encoders:
-  [[nodiscard]] static Status SendParseComplete(int fd);
-  [[nodiscard]] static Status SendBindComplete(int fd);
-  [[nodiscard]] static Status SendCloseComplete(int fd);
-  [[nodiscard]] static Status SendParameterDescription(
-      int fd, const std::vector<LogicalType>& param_types);
-  [[nodiscard]] static Status SendRowDescription(
-      int fd, const std::vector<ColumnSchema>& columns);
-  [[nodiscard]] static Status SendNoData(int fd);
-  [[nodiscard]] static Status SendDataRow(int fd,
-                                          const std::vector<Value>& row);
-  [[nodiscard]] static Status SendCommandComplete(int fd, std::string_view tag);
-  [[nodiscard]] static Status SendPortalSuspended(int fd);
-
-  // Emits `EmptyQueryResponse` ('I', length 4) when SQL parses to 0 statements.
-  [[nodiscard]] static Status SendEmptyQueryResponse(int fd);
-
-  // Emits `ErrorResponse` ('E') carrying severity ('S'/'V' = `"ERROR"`),
-  // 5-char PG SQLSTATE ('C'), and human-readable message ('M').
-  [[nodiscard]] static Status SendErrorResponse(int fd, const Status& err);
-
-  // Emits `ErrorResponse` ('E') with severity `'S'`/`'V'` set to `"FATAL"`
-  // prior to closing the connection (must NOT be followed by `ReadyForQuery`).
-  [[nodiscard]] static Status SendFatalErrorResponse(int fd, const Status& err);
-
-  // Emits `ReadyForQuery` ('Z', length 5, txn_status) e.g. 'I' / 'T' / 'E'.
-  [[nodiscard]] static Status SendReadyForQuery(int fd, char txn_status = 'I');
-
   // Suppresses SIGPIPE on BSD/macOS sockets via `SO_NOSIGPIPE` (no-op on Linux,
-  // where `WriteAll` passes `MSG_NOSIGNAL` to `send()`).
+  // where `PgServer` ignores SIGPIPE process-wide).
   [[nodiscard]] static Status DisableSigpipe(int fd);
 };
 

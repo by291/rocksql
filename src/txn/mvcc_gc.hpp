@@ -144,10 +144,10 @@ class MvccGc {
   //     partial compactions to prevent zombie resurrection from lower SSTs.
   //   - Drops all strictly older shadowed versions at any compaction level.
   //
-  // `sync_wal` is retained for API compatibility; compaction writes immutable
-  // SSTs and updates MANIFEST atomically without generating WAL records.
+  // Compaction writes immutable SSTs and updates MANIFEST atomically without
+  // generating WAL records.
   [[nodiscard]] static Result<GcStats> RunOnce(
-      RocksEngine* engine, uint64_t safe_gc_ts, bool sync_wal = false,
+      RocksEngine* engine, uint64_t safe_gc_ts,
       std::atomic<bool>* canceled = nullptr);
 };
 

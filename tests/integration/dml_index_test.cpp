@@ -88,12 +88,12 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
     auto phys = Planner::CreatePhysicalPlan(*log);
     if (!phys.ok()) return phys.status();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys.value(), txn.get(), cat.get());
-    if (!pipe.ok()) {
+    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    if (!exec.ok()) {
       mgr.Abort(txn.get());
-      return pipe.status();
+      return exec.status();
     }
-    auto st = pipe.value()->Execute();
+    auto st = exec.value()->Execute();
     if (!st.ok()) {
       txn->RollbackStatement();
       mgr.Abort(txn.get());
@@ -115,9 +115,10 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys, txn.get(), cat.get()).value();
-    EXPECT_TRUE(pipe->Execute().ok());
-    auto rows = static_cast<QueryResultSink*>(pipe->sink())->TakeRows();
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
+    EXPECT_TRUE(exec->Execute().ok());
+    auto rows = exec->TakeResultRows();
     mgr.Abort(txn.get());
     return rows;
   };
@@ -199,12 +200,12 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
     auto phys = Planner::CreatePhysicalPlan(*log);
     if (!phys.ok()) return phys.status();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys.value(), txn.get(), cat.get());
-    if (!pipe.ok()) {
+    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    if (!exec.ok()) {
       mgr.Abort(txn.get());
-      return pipe.status();
+      return exec.status();
     }
-    auto st = pipe.value()->Execute();
+    auto st = exec.value()->Execute();
     if (!st.ok()) {
       txn->RollbackStatement();
       mgr.Abort(txn.get());
@@ -226,9 +227,10 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys, txn.get(), cat.get()).value();
-    EXPECT_TRUE(pipe->Execute().ok());
-    auto rows = static_cast<QueryResultSink*>(pipe->sink())->TakeRows();
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
+    EXPECT_TRUE(exec->Execute().ok());
+    auto rows = exec->TakeResultRows();
     mgr.Abort(txn.get());
     return rows;
   };
@@ -357,12 +359,12 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
     auto phys = Planner::CreatePhysicalPlan(*log);
     if (!phys.ok()) return phys.status();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys.value(), txn.get(), cat.get());
-    if (!pipe.ok()) {
+    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), cat.get());
+    if (!exec.ok()) {
       mgr.Abort(txn.get());
-      return pipe.status();
+      return exec.status();
     }
-    auto st = pipe.value()->Execute();
+    auto st = exec.value()->Execute();
     if (!st.ok()) {
       txn->RollbackStatement();
       mgr.Abort(txn.get());
@@ -384,9 +386,10 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
     auto txn = mgr.Begin();
-    auto pipe = PipelineBuilder::Build(*phys, txn.get(), cat.get()).value();
-    EXPECT_TRUE(pipe->Execute().ok());
-    auto rows = static_cast<QueryResultSink*>(pipe->sink())->TakeRows();
+    auto exec =
+        PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
+    EXPECT_TRUE(exec->Execute().ok());
+    auto rows = exec->TakeResultRows();
     mgr.Abort(txn.get());
     return rows;
   };
@@ -532,9 +535,9 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
         Planner::CreateLogicalPlan(*bound.value()).value());
     auto phys = Planner::CreatePhysicalPlan(*log);
     if (!phys.ok()) return phys.status();
-    auto pipe = PipelineBuilder::Build(*phys.value(), txn, cat.get());
-    if (!pipe.ok()) return pipe.status();
-    if (Status st = pipe.value()->Execute(); !st.ok()) {
+    auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn, cat.get());
+    if (!exec.ok()) return exec.status();
+    if (Status st = exec.value()->Execute(); !st.ok()) {
       return st;
     }
     if (phys.value()->kind == PhysicalPlanKind::INSERT ||
@@ -542,7 +545,7 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
         phys.value()->kind == PhysicalPlanKind::DELETE) {
       return std::vector<std::vector<Value>>{};
     }
-    return static_cast<QueryResultSink*>(pipe.value()->sink())->TakeRows();
+    return exec.value()->TakeResultRows();
   };
 
   {

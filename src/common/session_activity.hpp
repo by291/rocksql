@@ -102,7 +102,7 @@ struct SessionActivitySnapshot {
 };
 
 // Per-session cooperative cancellation, timeout, wakeup, and observability
-// state shared between `Session`, `ExecContext`, `SharedGate`, `PgConnection`,
+// state shared between `Session`, `ExecContext`, `LockManager`, `PgConnection`,
 // and `SessionRegistry`.
 class SessionActivity {
  public:
@@ -176,7 +176,7 @@ class SessionActivity {
       std::chrono::steady_clock::time_point wake_at) const;
 
   // Installs or clears the callback used by contended wait sites (such as
-  // `SharedGate`) to wake condition variables immediately upon cancel/terminate.
+  // `LockManager`) to wake condition variables immediately upon cancel/terminate.
   void SetWaitCancelCallback(std::function<void()> cb);
   void ClearWaitCancelCallback() noexcept;
 

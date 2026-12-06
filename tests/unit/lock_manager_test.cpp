@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/lock_manager_test.cpp — LockManager, Deadlock, SharedGate & Txn
+// tests/unit/lock_manager_test.cpp — LockManager, Deadlock, MDL & Txn Tests
 // =============================================================================
 //
 // Exercises:
@@ -13,7 +13,7 @@
 //     cancelled writer unblocking queued SHARE waiters.
 //   - Statement rollback, savepoint rollback/release, RollbackUncommittedLock,
 //     and deterministic Snapshot() ordering.
-//   - SharedGate & Catalog lock_timeout (55P03) and queued-reader unblocking.
+//   - MDL & Catalog lock_timeout (55P03) and queued-reader unblocking.
 //   - TxnManager publish-before-unlock invariant, GetLatestCommittedRow,
 //     HasLocalWrite, RecordReadCommittedConflictTs, and Transaction savepoint
 //     / RAII lock release hooks.
@@ -37,7 +37,6 @@
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/session_activity.hpp"
-#include "common/shared_gate.hpp"
 #include "common/status.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -635,63 +634,9 @@ TEST(LockManagerTest, StatementSavepointsRollbackUncommittedAndSnapshot) {
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(LockManagerTest, SharedGateAndCatalogLockTimeout55P03) {
-  // 1. SharedGate LockSharedInterruptible with activity == nullptr & timeout.
-  {
-    SharedGate gate;
-    std::unique_lock<SharedGate> writer(gate);
-
-    const auto t0 = std::chrono::steady_clock::now();
-    Status st = gate.LockSharedInterruptible(nullptr, /*lock_timeout_ms=*/25);
-    const auto elapsed = std::chrono::steady_clock::now() - t0;
-
-    EXPECT_FALSE(st.ok());
-    EXPECT_EQ(st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
-    EXPECT_NE(st.message().find("lock timeout"), std::string::npos);
-    EXPECT_GE(elapsed, std::chrono::milliseconds(15));
-    EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
-  }
-
-  // 2. SharedGate LockExclusiveInterruptible times out (55P03) and unblocks
-  //    queued readers without leaving `waiting_writers > 0`.
-  {
-    SharedGate gate;
-    std::shared_lock<SharedGate> reader(gate);
-
-    SessionActivity writer_act(401);
-    writer_act.BeginStatementExecution(0);
-    Status st = gate.LockExclusiveInterruptible(&writer_act, 25);
-    writer_act.EndStatementExecution();
-
-    EXPECT_FALSE(st.ok());
-    EXPECT_EQ(st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
-
-    std::shared_lock<SharedGate> reader2(gate);
-    EXPECT_TRUE(reader2.owns_lock());
-  }
-
-  // 3. Error precedence: RequestTerminate (57P01) beats lock_timeout (55P03).
-  {
-    SharedGate gate;
-    std::unique_lock<SharedGate> writer(gate);
-
-    SessionActivity act(402);
-    act.BeginStatementExecution(0);
-    std::thread terminator([&]() {
-      std::this_thread::sleep_for(std::chrono::milliseconds(15));
-      act.RequestTerminate();
-    });
-
-    Status st = gate.LockSharedInterruptible(&act, 10'000);
-    terminator.join();
-    act.EndStatementExecution();
-
-    EXPECT_FALSE(st.ok());
-    EXPECT_EQ(st.sql_state(), SqlState::ADMIN_SHUTDOWN);
-  }
-
-  // 4. Catalog SetLockManager / lock_manager wiring and LockManager RELATION
-  //    MDL lock_timeout (55P03) enforcement.
+TEST(LockManagerTest, CatalogLockTimeout55P03) {
+  // Catalog SetLockManager / lock_manager wiring and LockManager RELATION
+  // MDL lock_timeout (55P03) enforcement.
   {
     auto tmp = FreshTestDir("rocksql_catalog_lock_timeout_test");
     auto eng = RocksEngine::Open(tmp.string()).value();

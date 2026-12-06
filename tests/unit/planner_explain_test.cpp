@@ -471,18 +471,18 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
   {
     auto txn = env.txn_mgr->Begin();
     auto p_idx = env.PlanSql("SELECT bio FROM users WHERE id = 42");
-    auto pipe_idx =
-        PipelineBuilder::Build(*p_idx, txn.get(), env.catalog.get());
+    auto pipe_idx = PipelineBuilder::BuildExecutor(
+        *p_idx, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_idx.ok()) << pipe_idx.status().message();
 
     auto p_upd = env.PlanSql("UPDATE users SET bio = 'x' WHERE id = 42");
-    auto pipe_upd =
-        PipelineBuilder::Build(*p_upd, txn.get(), env.catalog.get());
+    auto pipe_upd = PipelineBuilder::BuildExecutor(
+        *p_upd, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_upd.ok()) << pipe_upd.status().message();
 
     auto p_del = env.PlanSql("DELETE FROM users WHERE id = 42");
-    auto pipe_del =
-        PipelineBuilder::Build(*p_del, txn.get(), env.catalog.get());
+    auto pipe_del = PipelineBuilder::BuildExecutor(
+        *p_del, txn.get(), env.catalog.get());
     EXPECT_TRUE(pipe_del.ok()) << pipe_del.status().message();
     env.txn_mgr->Abort(txn.get());
 
@@ -590,7 +590,7 @@ TEST(PlannerExplainTest,
 
     // Task 4 pipeline builder lowers LOCK_ROWS cleanly into PhysicalLockRows.
     auto txn = env.txn_mgr->Begin();
-    auto pipe = PipelineBuilder::Build(*p, txn.get(), env.catalog.get());
+    auto pipe = PipelineBuilder::BuildExecutor(*p, txn.get(), env.catalog.get());
     ASSERT_TRUE(pipe.ok()) << pipe.status().message();
     EXPECT_TRUE(pipe.value()->Execute().ok());
     env.txn_mgr->Abort(txn.get());

@@ -247,11 +247,11 @@ Status RunDmlSqlOnTxn(Database* db, Transaction* txn, std::string_view sql) {
   if (!phys.ok()) {
     return phys.status();
   }
-  auto pipe = PipelineBuilder::Build(*phys.value(), txn, db->catalog());
-  if (!pipe.ok()) {
-    return pipe.status();
+  auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn, db->catalog());
+  if (!exec.ok()) {
+    return exec.status();
   }
-  return pipe.value()->Execute();
+  return exec.value()->Execute();
 }
 
 // Helper holding a constructed `PhysicalSeqScan -> PhysicalUpdate` pair whose
@@ -437,10 +437,10 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     auto ins_plan = std::make_unique<PhysicalInsertNode>(table, col_indices,
                                                          std::move(proj));
 
-    auto pipe_res =
-        PipelineBuilder::Build(*ins_plan, txn.get(), db->catalog());
-    ASSERT_TRUE(pipe_res.ok()) << pipe_res.status().message();
-    ASSERT_TRUE(pipe_res.value()->Execute().ok());
+    auto exec_res =
+        PipelineBuilder::BuildExecutor(*ins_plan, txn.get(), db->catalog());
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+    ASSERT_TRUE(exec_res.value()->Execute().ok());
 
     // Simultaneous scan + insert must spill statement writes (`stmt_spill_`)
     // without invalidating `PhysicalSeqScan`'s active `TxnIterator`.

@@ -571,9 +571,8 @@ size_t AppendPipelineStage(std::vector<std::unique_ptr<Pipeline>>* pipelines,
 }
 
 // Unified recursive plan-to-pipeline lowering helper:
-//   - When `allow_m3 == false` (single-pipeline `PipelineBuilder::Build`),
 //     any multi-pipeline operator returns `FEATURE_NOT_SUPPORTED` (`0A000`).
-//   - When `allow_m3 == true` (`PipelineBuilder::BuildExecutor`), pipeline
+//   - Pipeline
 //     breakers (`HASH_AGG`, `SORT`, `DISTINCT`) build and append their child
 //     producer pipeline (ending in `*Sink` tagged with `&node`) into
 //     `*pipelines` BEFORE returning the matching `*Source` (also tagged with
@@ -582,7 +581,7 @@ size_t AppendPipelineStage(std::vector<std::unique_ptr<Pipeline>>* pipelines,
 //     while `dag` + `out_direct_deps` record exact dependency edges so
 //     independent sibling branches execute concurrently in `PipelineExecutor`.
 Status BuildPipelineChain(
-    const PhysicalPlanNode& node, Transaction* txn, bool allow_m3,
+    const PhysicalPlanNode& node, Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     std::vector<std::unique_ptr<Pipeline>>* pipelines,
     std::unique_ptr<PhysicalSource>* out_source,
@@ -721,12 +720,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::UNION: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: UNION execution requires multi-pipeline "
-            "executor");
-      }
       if (node.children.size() != 2 || node.children[0] == nullptr ||
           node.children[1] == nullptr) {
         return Status::Error(
@@ -752,7 +745,7 @@ Status BuildPipelineChain(
         std::vector<size_t> branch_deps;
         bool branch_serial = false;
         if (Status st = BuildPipelineChain(
-                *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
+                *node.children[branch], txn, exec_ctx, telemetry,
                 pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans, nullptr,
                 &c_guards, nullptr, dag, &branch_deps, &branch_serial);
             !st.ok()) {
@@ -784,12 +777,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::SET_OP: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: INTERSECT/EXCEPT execution requires "
-            "multi-pipeline executor");
-      }
       if (node.children.size() != 2 || node.children[0] == nullptr ||
           node.children[1] == nullptr) {
         return Status::Error(
@@ -815,7 +802,7 @@ Status BuildPipelineChain(
         std::vector<size_t> branch_deps;
         bool branch_serial = false;
         if (Status st = BuildPipelineChain(
-                *node.children[branch], txn, allow_m3, exec_ctx, telemetry,
+                *node.children[branch], txn, exec_ctx, telemetry,
                 pipelines, &c_src, &c_src_plan, &c_ops, &c_op_plans, nullptr,
                 &c_guards, nullptr, dag, &branch_deps, &branch_serial);
             !st.ok()) {
@@ -853,12 +840,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::CTE_ANCHOR: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: materialized CTE requires multi-pipeline "
-            "executor");
-      }
       if (node.children.size() != 2 || node.children[0] == nullptr ||
           node.children[1] == nullptr) {
         return Status::Error(
@@ -885,7 +866,7 @@ Status BuildPipelineChain(
       std::vector<size_t> prod_deps;
       bool prod_serial = false;
       if (Status st = BuildPipelineChain(
-              *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *anc.children[0], txn, exec_ctx, telemetry, pipelines,
               &p_src, &p_src_plan, &p_ops, &p_op_plans, nullptr, &p_guards,
               nullptr, dag, &prod_deps, &prod_serial);
           !st.ok()) {
@@ -910,7 +891,7 @@ Status BuildPipelineChain(
       // correlated subqueries or recursive terms never observe stale buffers.
       (*exec_ctx->cte_registry)[anc.cte_id] = std::move(state);
 
-      return BuildPipelineChain(*anc.children[1], txn, allow_m3, exec_ctx,
+      return BuildPipelineChain(*anc.children[1], txn, exec_ctx,
                                 telemetry, pipelines, out_source,
                                 out_source_plan, out_operators, out_op_plans,
                                 out_dml_returning_state, out_guards,
@@ -943,12 +924,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::RECURSIVE_UNION: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: WITH RECURSIVE requires multi-pipeline "
-            "executor");
-      }
       if (node.children.size() != 2 || node.children[0] == nullptr ||
           node.children[1] == nullptr) {
         return Status::Error(
@@ -1008,7 +983,7 @@ Status BuildPipelineChain(
       }
 
       if (Status st = BuildPipelineChain(
-              *filter.children[0], txn, allow_m3, exec_ctx, telemetry,
+              *filter.children[0], txn, exec_ctx, telemetry,
               pipelines, out_source, out_source_plan, out_operators,
               out_op_plans, nullptr, out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -1033,7 +1008,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalProjectionNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *proj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *proj.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
               out_dml_returning_state, out_guards, out_row_count_fn, dag,
               out_direct_deps, out_chain_must_serial);
@@ -1051,12 +1026,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::WINDOW: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
       if (win.children.size() != 1 || win.children[0] == nullptr) {
         return Status::Error(
@@ -1064,7 +1033,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalWindowNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *win.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *win.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
               nullptr, out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -1127,12 +1096,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::STREAM_AGG: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
       if (agg.children.size() != 1 || agg.children[0] == nullptr) {
         return Status::Error(
@@ -1140,7 +1103,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalStreamAggNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *agg.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *agg.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
               nullptr, out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -1161,12 +1124,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::SORTED_DISTINCT: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& sd = static_cast<const PhysicalSortedDistinctNode&>(node);
       if (sd.children.size() != 1 || sd.children[0] == nullptr) {
         return Status::Error(
@@ -1174,7 +1131,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalSortedDistinctNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *sd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *sd.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
               nullptr, out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -1191,12 +1148,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::LIMIT: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& lim = static_cast<const PhysicalLimitNode&>(node);
       if (lim.children.size() != 1 || lim.children[0] == nullptr) {
         return Status::Error(
@@ -1218,7 +1169,7 @@ Status BuildPipelineChain(
       }
 
       if (Status st = BuildPipelineChain(
-              *lim.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *lim.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans,
               nullptr, out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -1263,12 +1214,6 @@ Status BuildPipelineChain(
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::DISTINCT: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       if (node.children.size() != 1 || node.children[0] == nullptr) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1304,7 +1249,7 @@ Status BuildPipelineChain(
       std::vector<size_t> child_deps;
       bool child_serial = false;
       if (Status st = BuildPipelineChain(
-              *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *node.children[0], txn, exec_ctx, telemetry, pipelines,
               &child_src, &child_src_plan, &child_ops, &child_op_plans,
               nullptr, &child_guards, nullptr, dag, &child_deps, &child_serial);
           !st.ok()) {
@@ -1398,12 +1343,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
       if (hj.children.size() != 2 || hj.children[0] == nullptr ||
           hj.children[1] == nullptr) {
@@ -1466,7 +1405,7 @@ Status BuildPipelineChain(
           (hj.join_type == JoinType::INNER || hj.join_type == JoinType::LEFT ||
            hj.join_type == JoinType::RIGHT || hj.join_type == JoinType::FULL);
       const bool aqe3_eligible =
-          allow_m3 && (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
+          (exec_ctx == nullptr || exec_ctx->enable_aqe) &&
           aqe3_join_kind_ok &&
           IsMaterializedBreakerChain(*hj.children[0]) &&
           !SubtreeHasForbiddenAdaptiveChild(*hj.children[1]) &&
@@ -1478,7 +1417,7 @@ Status BuildPipelineChain(
         std::vector<size_t> left_deps;
         bool left_serial = false;
         if (Status st = BuildPipelineChain(
-                *hj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+                *hj.children[0], txn, exec_ctx, telemetry, pipelines,
                 &left_side.source, &left_side.source_plan, &left_side.ops,
                 &left_side.op_plans, nullptr, &left_guards,
                 &left_side.row_count_fn, dag, &left_deps, &left_serial);
@@ -1494,7 +1433,7 @@ Status BuildPipelineChain(
             AdaptiveHashJoinSource::PreLoweredSide rs;
             std::vector<Pipeline::EmptyBuildGuard> right_guards;
             if (Status st = BuildPipelineChain(
-                    *hj.children[1], txn, allow_m3, exec_ctx, telemetry,
+                    *hj.children[1], txn, exec_ctx, telemetry,
                     pipelines, &rs.source, &rs.source_plan, &rs.ops,
                     &rs.op_plans, nullptr, &right_guards, &rs.row_count_fn, dag,
                     &right_deps, &right_serial);
@@ -1591,7 +1530,7 @@ Status BuildPipelineChain(
         // Unified streaming probe lowering for ALL join types (including
         // `LEFT`/`FULL`, which emit unmatched build rows via
         // `HashJoinProbeOp::Drain()` without any probe pipeline breaker).
-        if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
+        if (Status st = BuildPipelineChain(*hj.children[1], txn,
                                            exec_ctx, telemetry, pipelines,
                                            out_source, out_source_plan,
                                            out_operators, out_op_plans,
@@ -1643,7 +1582,7 @@ Status BuildPipelineChain(
       std::vector<Pipeline::EmptyBuildGuard> build_guards;
       std::vector<size_t> build_deps;
       bool build_serial = false;
-      if (Status st = BuildPipelineChain(*hj.children[0], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*hj.children[0], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &build_src, &build_src_plan,
                                          &build_ops, &build_op_plans,
@@ -1695,7 +1634,7 @@ Status BuildPipelineChain(
       //    build rows or spilled Grace-Hash pairs via `HashJoinProbeOp::Drain`.
       const size_t probe_dep_start =
           (pipelines != nullptr) ? pipelines->size() : 0;
-      if (Status st = BuildPipelineChain(*hj.children[1], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*hj.children[1], txn,
                                          exec_ctx, telemetry, pipelines,
                                          out_source, out_source_plan,
                                          out_operators, out_op_plans, nullptr,
@@ -1722,12 +1661,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::RANGE_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
       if (rj.children.size() != 2 || rj.children[0] == nullptr ||
           rj.children[1] == nullptr) {
@@ -1770,7 +1703,7 @@ Status BuildPipelineChain(
         std::vector<size_t> build_deps;
         bool build_serial = false;
         if (Status st = BuildPipelineChain(
-                *rj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+                *rj.children[0], txn, exec_ctx, telemetry, pipelines,
                 &build_src, &build_src_plan, &build_ops, &build_op_plans,
                 nullptr, &build_guards, nullptr, dag, &build_deps,
                 &build_serial);
@@ -1800,7 +1733,7 @@ Status BuildPipelineChain(
       //    `RangeJoinProbeOp` (running parallel when in-memory, or bounded
       //    block-spill when spilled) and drain unmatched `LEFT`/`FULL` build
       //    rows via `RangeJoinProbeOp::Drain()`.
-      if (Status st = BuildPipelineChain(*rj.children[1], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*rj.children[1], txn,
                                          exec_ctx, telemetry, pipelines,
                                          out_source, out_source_plan,
                                          out_operators, out_op_plans, nullptr,
@@ -1826,12 +1759,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::ASOF_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
       if (aj.children.size() != 2 || aj.children[0] == nullptr ||
           aj.children[1] == nullptr) {
@@ -1847,7 +1774,7 @@ Status BuildPipelineChain(
       std::vector<Pipeline::EmptyBuildGuard> left_guards;
       std::vector<size_t> left_deps;
       bool left_serial = false;
-      if (Status st = BuildPipelineChain(*aj.children[0], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*aj.children[0], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &left_src, &left_src_plan, &left_ops,
                                          &left_op_plans, nullptr, &left_guards,
@@ -1865,7 +1792,7 @@ Status BuildPipelineChain(
       std::vector<size_t> right_deps;
       bool right_serial = false;
       if (Status st = BuildPipelineChain(
-              *aj.children[1], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *aj.children[1], txn, exec_ctx, telemetry, pipelines,
               &right_src, &right_src_plan, &right_ops, &right_op_plans, nullptr,
               &right_guards, nullptr, dag, &right_deps, &right_serial);
           !st.ok()) {
@@ -1910,12 +1837,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::MERGE_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& mj = static_cast<const PhysicalMergeJoinNode&>(node);
       if (mj.children.size() != 2 || mj.children[0] == nullptr ||
           mj.children[1] == nullptr) {
@@ -1933,7 +1854,7 @@ Status BuildPipelineChain(
       std::vector<const PhysicalPlanNode*> left_op_plans;
       std::vector<size_t> left_deps;
       bool left_serial = false;
-      if (Status st = BuildPipelineChain(*mj.children[0], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*mj.children[0], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &left_src, &left_src_plan, &left_ops,
                                          &left_op_plans, nullptr, nullptr,
@@ -1949,7 +1870,7 @@ Status BuildPipelineChain(
       std::vector<const PhysicalPlanNode*> right_op_plans;
       std::vector<size_t> right_deps;
       bool right_serial = false;
-      if (Status st = BuildPipelineChain(*mj.children[1], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*mj.children[1], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &right_src, &right_src_plan,
                                          &right_ops, &right_op_plans, nullptr,
@@ -1993,12 +1914,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& nlj = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       if (nlj.children.size() != 2 || nlj.children[0] == nullptr ||
           nlj.children[1] == nullptr) {
@@ -2026,7 +1941,7 @@ Status BuildPipelineChain(
       std::vector<Pipeline::EmptyBuildGuard> right_guards;
       std::vector<size_t> right_deps;
       bool right_serial = false;
-      if (Status st = BuildPipelineChain(*nlj.children[1], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*nlj.children[1], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &right_src, &right_src_plan,
                                          &right_ops, &right_op_plans, nullptr,
@@ -2056,7 +1971,7 @@ Status BuildPipelineChain(
       //    `!right_outer` or breaking into `NestedLoopUnmatchedSource` when
       //    `right_outer` is enabled.
       if (!state->right_outer) {
-        if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
+        if (Status st = BuildPipelineChain(*nlj.children[0], txn,
                                            exec_ctx, telemetry, pipelines,
                                            out_source, out_source_plan,
                                            out_operators, out_op_plans, nullptr,
@@ -2086,7 +2001,7 @@ Status BuildPipelineChain(
       std::vector<Pipeline::EmptyBuildGuard> left_guards;
       std::vector<size_t> left_deps;
       bool left_serial = false;
-      if (Status st = BuildPipelineChain(*nlj.children[0], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*nlj.children[0], txn,
                                          exec_ctx, telemetry, pipelines,
                                          &left_src, &left_src_plan, &left_ops,
                                          &left_op_plans, nullptr, &left_guards,
@@ -2112,12 +2027,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::DEPENDENT_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& dj = static_cast<const PhysicalDependentJoinNode&>(node);
       if (dj.children.size() != 2 || dj.children[0] == nullptr ||
           dj.children[1] == nullptr) {
@@ -2126,7 +2035,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalDependentJoinNode expected 2 children");
       }
 
-      if (Status st = BuildPipelineChain(*dj.children[0], txn, allow_m3,
+      if (Status st = BuildPipelineChain(*dj.children[0], txn,
                                          exec_ctx, telemetry, pipelines,
                                          out_source, out_source_plan,
                                          out_operators, out_op_plans, nullptr,
@@ -2152,12 +2061,6 @@ Status BuildPipelineChain(
     }
 
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: multi-pipeline physical operator requires "
-            "PipelineBuilder::BuildExecutor");
-      }
       const auto& inlj =
           static_cast<const PhysicalIndexNestedLoopJoinNode&>(node);
       if (inlj.children.size() != 2 || inlj.children[0] == nullptr ||
@@ -2176,7 +2079,7 @@ Status BuildPipelineChain(
       // materialization.
       MaterializedRowCountFn outer_row_count_fn;
       if (Status st = BuildPipelineChain(
-              *inlj.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *inlj.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans, nullptr,
               out_guards, &outer_row_count_fn, dag, out_direct_deps,
               out_chain_must_serial);
@@ -2230,7 +2133,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: PhysicalLockRowsNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *lr.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *lr.children[0], txn, exec_ctx, telemetry, pipelines,
               out_source, out_source_plan, out_operators, out_op_plans, nullptr,
               out_guards, nullptr, dag, out_direct_deps,
               out_chain_must_serial);
@@ -2269,7 +2172,7 @@ Status BuildPipelineChain(
             "PipelineBuilder: non-RETURNING DML sink cannot appear inside "
             "upstream chain");
       }
-      if (!allow_m3 || pipelines == nullptr) {
+      if (pipelines == nullptr) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
             "feature not supported: DML RETURNING requires multi-pipeline "
@@ -2289,7 +2192,7 @@ Status BuildPipelineChain(
       std::vector<size_t> child_deps;
       bool child_serial = false;
       if (Status st = BuildPipelineChain(
-              *node.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *node.children[0], txn, exec_ctx, telemetry, pipelines,
               &child_src, &child_src_plan, &child_ops, &child_op_plans,
               nullptr, &child_guards, nullptr, dag, &child_deps, &child_serial);
           !st.ok()) {
@@ -2380,7 +2283,7 @@ struct RootPipelineComponents {
 };
 
 Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
-                           Catalog* catalog, bool allow_m3,
+                           Catalog* catalog,
                            const ExecContext* exec_ctx,
                            detail::PipelineTelemetryTable* telemetry,
                            std::vector<std::unique_ptr<Pipeline>>* pipelines,
@@ -2396,7 +2299,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalInsertNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *ins.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *ins.children[0], txn, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
               nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
               &out->root_must_serial);
@@ -2430,7 +2333,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalUpdateNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *upd.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *upd.children[0], txn, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
               nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
               &out->root_must_serial);
@@ -2470,7 +2373,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
             "PipelineBuilder: PhysicalDeleteNode expected 1 child");
       }
       if (Status st = BuildPipelineChain(
-              *del.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *del.children[0], txn, exec_ctx, telemetry, pipelines,
               &out->source, &out->source_plan, &out->ops, &out->op_plans,
               nullptr, &out->empty_build_guards, nullptr, dag, &out->root_deps,
               &out->root_must_serial);
@@ -2491,12 +2394,6 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     }
 
     case PhysicalPlanKind::CTE_ANCHOR: {
-      if (!allow_m3) {
-        return Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "feature not supported: materialized CTE requires multi-pipeline "
-            "executor");
-      }
       if (plan.children.size() != 2 || plan.children[0] == nullptr ||
           plan.children[1] == nullptr) {
         return Status::Error(
@@ -2523,7 +2420,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       std::vector<size_t> prod_deps;
       bool prod_serial = false;
       if (Status st = BuildPipelineChain(
-              *anc.children[0], txn, allow_m3, exec_ctx, telemetry, pipelines,
+              *anc.children[0], txn, exec_ctx, telemetry, pipelines,
               &p_src, &p_src_plan, &p_ops, &p_op_plans, nullptr, &p_guards,
               nullptr, dag, &prod_deps, &prod_serial);
           !st.ok()) {
@@ -2550,7 +2447,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
       // Recurse into `BuildRootComponents` so consumer plans rooted at
       // non-`RETURNING` DML (`INSERT` / `UPDATE` / `DELETE`) wire their DML
       // sinks cleanly without falling through `BuildPipelineChain`.
-      return BuildRootComponents(*anc.children[1], txn, catalog, allow_m3,
+      return BuildRootComponents(*anc.children[1], txn, catalog,
                                  exec_ctx, telemetry, pipelines, out, dag,
                                  discard_results);
     }
@@ -2586,7 +2483,7 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN: {
       if (Status st = BuildPipelineChain(
-              plan, txn, allow_m3, exec_ctx, telemetry, pipelines, &out->source,
+              plan, txn, exec_ctx, telemetry, pipelines, &out->source,
               &out->source_plan, &out->ops, &out->op_plans,
               &out->dml_returning_state, &out->empty_build_guards, nullptr, dag,
               &out->root_deps, &out->root_must_serial);
@@ -2610,31 +2507,6 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
 // =============================================================================
 // PipelineBuilder
 // =============================================================================
-
-Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
-    const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
-    const ExecContext* exec_ctx) {
-  bool is_heavy_olap = false;
-  std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan, &is_heavy_olap);
-  // Standalone `PipelineBuilder::Build` does not collect telemetry; clear any
-  // inherited telemetry pointer so nested subqueries or dynamic LIMIT startup
-  // evaluation never mutate a caller's telemetry table unexpectedly.
-  effective_ctx->telemetry = nullptr;
-
-  RootPipelineComponents root;
-  if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/false,
-                                      effective_ctx.get(), /*telemetry=*/nullptr,
-                                      /*pipelines=*/nullptr, &root);
-      !st.ok()) {
-    return st;
-  }
-
-  auto pipeline = std::make_unique<Pipeline>(
-      std::move(root.source), std::move(root.ops), std::move(root.sink));
-  pipeline->SetOwnedExecContext(std::move(effective_ctx));
-  return pipeline;
-}
 
 Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
@@ -2683,7 +2555,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       (effective_ctx->max_parallel_workers <= 1);
 
   RootPipelineComponents root;
-  if (Status st = BuildRootComponents(plan, txn, catalog, /*allow_m3=*/true,
+  if (Status st = BuildRootComponents(plan, txn, catalog, 
                                       effective_ctx.get(), active_telemetry,
                                       &pipelines, &root, &dag,
                                       discard_results);
@@ -2739,7 +2611,7 @@ Status PipelineBuilder::BuildSubplanChain(
     std::vector<std::unique_ptr<PhysicalOperator>>* out_operators,
     std::vector<const PhysicalPlanNode*>* out_op_plans,
     std::vector<Pipeline::EmptyBuildGuard>* out_guards) {
-  return BuildPipelineChain(node, txn, /*allow_m3=*/true, exec_ctx, telemetry,
+  return BuildPipelineChain(node, txn, exec_ctx, telemetry,
                             dep_pipelines, out_source, out_source_plan,
                             out_operators, out_op_plans,
                             /*out_dml_returning_state=*/nullptr, out_guards,

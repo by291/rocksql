@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Replaces fixed-size thread pools for `PgServer` query offload so synchronous
-// engine waits (`LockManager`, `SharedGate`, `SsiManager::AcquireSafeSnapshot`,
+// engine waits (`LockManager`, `SsiManager::AcquireSafeSnapshot`,
 // `SessionActivity::SleepUntilInterruptible`) cannot exhaust all worker threads
 // and deadlock lock-holding transactions.
 //
@@ -24,7 +24,7 @@
 //
 // Lock-Hierarchy & Lifetime Guarantees:
 //   - `mu_` is a strict leaf mutex relative to all engine wait mutexes
-//     (`SharedGate::State::mu`, `LockManager::State::mu`,
+//     (`LockManager::State::mu`,
 //     `SsiManager::State::mu`, `SessionActivity::mu_`): while holding `mu_`,
 //     `WorkerPool` NEVER runs user tasks, NEVER constructs `std::thread`,
 //     NEVER calls `std::thread::join()`, and NEVER acquires `threads_mu_`.

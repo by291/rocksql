@@ -34,9 +34,6 @@ using AsyncStream = asio::generic::stream_protocol::socket;
 [[nodiscard]] asio::awaitable<Result<StartupOutcome>> ReadStartupOrCancel(
     AsyncStream& stream);
 
-[[nodiscard]] asio::awaitable<Result<StartupPacket>> ReadStartup(
-    AsyncStream& stream);
-
 [[nodiscard]] asio::awaitable<Status> SendStartupOk(
     AsyncStream& stream, uint32_t backend_pid, uint32_t secret_key = 0,
     std::string_view timezone = "UTC");
@@ -49,10 +46,6 @@ using AsyncStream = asio::generic::stream_protocol::socket;
 
 [[nodiscard]] asio::awaitable<Status> SendQueryResult(
     AsyncStream& stream, const QueryResult& res,
-    const TimeZoneSpec* tz = nullptr);
-
-[[nodiscard]] asio::awaitable<Status> SendPortalExecuteResult(
-    AsyncStream& stream, const PortalExecuteResult& res,
     const TimeZoneSpec* tz = nullptr);
 
 // Writes pre-encoded PostgreSQL v3 backend frames (`DataRow`s plus optional

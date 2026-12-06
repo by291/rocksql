@@ -700,8 +700,7 @@ class Session {
       const ast::Statement& stmt, Transaction* txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr,
-      PlanCacheState* plan_cache = nullptr,
-      bool prefer_chunks = false);
+      PlanCacheState* plan_cache = nullptr);
 
   void AbortAndResetExplicitTxn(std::string_view reason = "rollback");
 

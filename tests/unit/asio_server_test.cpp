@@ -1,10 +1,8 @@
 // =============================================================================
-// tests/unit/asio_server_test.cpp — SharedGate & Asio Coroutine Server Tests
+// tests/unit/asio_server_test.cpp — Asio Coroutine Server Tests
 // =============================================================================
 //
 // Exercises:
-//   - `SharedGate`: cross-thread shared lock handoff (`BEGIN` on thread A,
-//     `COMMIT` on thread B) and writer-fairness under concurrent readers.
 //   - `PgServer` configuration defaults (`worker_threads()`,
 //     `max_worker_threads()`, `max_connections()`, `GetWorkerPoolStats()`).
 //   - Concurrent Asio C++20 coroutine wire connections over `socketpair()`
@@ -45,7 +43,6 @@
 
 #include "common/config.hpp"
 #include "common/session_activity.hpp"
-#include "common/shared_gate.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_connection.hpp"
 #include "server/wire/pg_server.hpp"
@@ -384,54 +381,6 @@ void DrainQueryCheckingNoError(int fd, char* out_txn_status = nullptr) {
       return;
     }
   }
-}
-
-// -----------------------------------------------------------------------------
-// SharedGate Cross-Thread Ownership & Writer Fairness
-// -----------------------------------------------------------------------------
-
-TEST(SharedGateTest, SupportsCrossThreadSharedLockHandoffAndExclusiveWait) {
-  SharedGate gate;
-
-  // Acquire shared lock on thread A, transfer `std::shared_lock` to thread B,
-  // verify an exclusive writer blocks until thread B unlocks it.
-  std::shared_lock<SharedGate> handed_off;
-  std::thread acquirer([&]() {
-    std::shared_lock<SharedGate> lk(gate);
-    handed_off = std::move(lk);
-  });
-  acquirer.join();
-  ASSERT_TRUE(handed_off.owns_lock());
-
-  std::atomic<bool> writer_acquired{false};
-  std::thread writer([&]() {
-    std::unique_lock<SharedGate> wlk(gate);
-    writer_acquired.store(true, std::memory_order_release);
-  });
-
-  // Give writer thread time to block on the gate.
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  EXPECT_FALSE(writer_acquired.load(std::memory_order_acquire));
-
-  // Writer fairness: a second reader arriving while a writer is waiting MUST
-  // block until the waiting writer has acquired and released the gate.
-  std::atomic<bool> second_reader_acquired{false};
-  std::thread second_reader([&]() {
-    std::shared_lock<SharedGate> r2(gate);
-    second_reader_acquired.store(true, std::memory_order_release);
-  });
-
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  EXPECT_FALSE(second_reader_acquired.load(std::memory_order_acquire));
-
-  // Release the shared lock on a DIFFERENT thread (thread B).
-  std::thread releaser([lk = std::move(handed_off)]() mutable { lk.unlock(); });
-  releaser.join();
-
-  writer.join();
-  second_reader.join();
-  EXPECT_TRUE(writer_acquired.load(std::memory_order_acquire));
-  EXPECT_TRUE(second_reader_acquired.load(std::memory_order_acquire));
 }
 
 // -----------------------------------------------------------------------------

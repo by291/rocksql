@@ -39,7 +39,9 @@
 #include "server/database.hpp"
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
+#include "server/wire/wire_codec.hpp"
 #include "server/session.hpp"
+#include "wire_test_utils.hpp"
 
 using namespace rocksql;
 
@@ -269,7 +271,13 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
   SendFrontendPacket(sp.fds[0], 'H', "");
   SendFrontendPacket(sp.fds[0], 'S', "");
 
-  auto m_parse = PgWire::ReadMessage(sp.fds[1]);
+  auto read_msg = [&]() {
+    return wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+      return wire_async::ReadMessage(s);
+    });
+  };
+
+  auto m_parse = read_msg();
   ASSERT_TRUE(m_parse.ok()) << m_parse.status().message();
   ASSERT_TRUE(std::holds_alternative<ParseMsg>(m_parse.value()));
   const auto& parse = std::get<ParseMsg>(m_parse.value());
@@ -277,7 +285,7 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
   EXPECT_EQ(parse.query, "SELECT $1, $2");
   EXPECT_EQ(parse.param_oids, (std::vector<uint32_t>{23u, 25u}));
 
-  auto m_bind = PgWire::ReadMessage(sp.fds[1]);
+  auto m_bind = read_msg();
   ASSERT_TRUE(m_bind.ok()) << m_bind.status().message();
   ASSERT_TRUE(std::holds_alternative<BindMsg>(m_bind.value()));
   const auto& bind = std::get<BindMsg>(m_bind.value());
@@ -289,41 +297,41 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
   EXPECT_EQ(bind.param_values[1], std::nullopt);
   EXPECT_EQ(bind.result_formats, (std::vector<int16_t>{0}));
 
-  auto m_desc_s = PgWire::ReadMessage(sp.fds[1]);
+  auto m_desc_s = read_msg();
   ASSERT_TRUE(m_desc_s.ok());
   ASSERT_TRUE(std::holds_alternative<DescribeMsg>(m_desc_s.value()));
   EXPECT_EQ(std::get<DescribeMsg>(m_desc_s.value()).target, 'S');
   EXPECT_EQ(std::get<DescribeMsg>(m_desc_s.value()).name, "s1");
 
-  auto m_desc_p = PgWire::ReadMessage(sp.fds[1]);
+  auto m_desc_p = read_msg();
   ASSERT_TRUE(m_desc_p.ok());
   ASSERT_TRUE(std::holds_alternative<DescribeMsg>(m_desc_p.value()));
   EXPECT_EQ(std::get<DescribeMsg>(m_desc_p.value()).target, 'P');
   EXPECT_EQ(std::get<DescribeMsg>(m_desc_p.value()).name, "p1");
 
-  auto m_exec = PgWire::ReadMessage(sp.fds[1]);
+  auto m_exec = read_msg();
   ASSERT_TRUE(m_exec.ok());
   ASSERT_TRUE(std::holds_alternative<ExecuteMsg>(m_exec.value()));
   EXPECT_EQ(std::get<ExecuteMsg>(m_exec.value()).portal_name, "p1");
   EXPECT_EQ(std::get<ExecuteMsg>(m_exec.value()).max_rows, 2u);
 
-  auto m_close_p = PgWire::ReadMessage(sp.fds[1]);
+  auto m_close_p = read_msg();
   ASSERT_TRUE(m_close_p.ok());
   ASSERT_TRUE(std::holds_alternative<CloseMsg>(m_close_p.value()));
   EXPECT_EQ(std::get<CloseMsg>(m_close_p.value()).target, 'P');
   EXPECT_EQ(std::get<CloseMsg>(m_close_p.value()).name, "p1");
 
-  auto m_close_s = PgWire::ReadMessage(sp.fds[1]);
+  auto m_close_s = read_msg();
   ASSERT_TRUE(m_close_s.ok());
   ASSERT_TRUE(std::holds_alternative<CloseMsg>(m_close_s.value()));
   EXPECT_EQ(std::get<CloseMsg>(m_close_s.value()).target, 'S');
   EXPECT_EQ(std::get<CloseMsg>(m_close_s.value()).name, "s1");
 
-  auto m_flush = PgWire::ReadMessage(sp.fds[1]);
+  auto m_flush = read_msg();
   ASSERT_TRUE(m_flush.ok());
   EXPECT_TRUE(std::holds_alternative<FlushMsg>(m_flush.value()));
 
-  auto m_sync = PgWire::ReadMessage(sp.fds[1]);
+  auto m_sync = read_msg();
   ASSERT_TRUE(m_sync.ok());
   EXPECT_TRUE(std::holds_alternative<SyncMsg>(m_sync.value()));
 
@@ -351,34 +359,52 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
     SendFrontendPacket(sp.fds[0], 'S', "");
 
     for (int i = 0; i < 5; ++i) {
-      auto bad = PgWire::ReadMessage(sp.fds[1]);
+      auto bad = read_msg();
       ASSERT_FALSE(bad.ok()) << "expected 08P01 at index " << i;
       EXPECT_EQ(bad.status().sql_state(), SqlState::PROTOCOL_VIOLATION);
     }
 
-    auto ok_sync = PgWire::ReadMessage(sp.fds[1]);
+    auto ok_sync = read_msg();
     ASSERT_TRUE(ok_sync.ok()) << ok_sync.status().message();
     EXPECT_TRUE(std::holds_alternative<SyncMsg>(ok_sync.value()));
   }
 
   // 3. Backend Extended Query encoders: '1', '2', '3', 't', 'T', 'n', 'D', 'C', 's'.
-  ASSERT_TRUE(PgWire::SendParseComplete(sp.fds[1]).ok());
-  ASSERT_TRUE(PgWire::SendBindComplete(sp.fds[1]).ok());
-  ASSERT_TRUE(PgWire::SendCloseComplete(sp.fds[1]).ok());
-  ASSERT_TRUE(PgWire::SendParameterDescription(
-                  sp.fds[1], {LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
-                              LogicalType::Numeric(10, 2)})
-                  .ok());
-  ASSERT_TRUE(PgWire::SendRowDescription(
-                  sp.fds[1], {ColumnSchema{"id", LogicalType{TypeId::INT4}},
-                              ColumnSchema{"name", LogicalType{TypeId::TEXT}}})
-                  .ok());
-  ASSERT_TRUE(PgWire::SendNoData(sp.fds[1]).ok());
-  ASSERT_TRUE(
-      PgWire::SendDataRow(sp.fds[1], {Value::MakeInt4(7), Value::Null(TypeId::TEXT)})
-          .ok());
-  ASSERT_TRUE(PgWire::SendPortalSuspended(sp.fds[1]).ok());
-  ASSERT_TRUE(PgWire::SendCommandComplete(sp.fds[1], "SELECT 1").ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendParseComplete(s);
+              }).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendBindComplete(s);
+              }).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendCloseComplete(s);
+              }).ok());
+
+  const std::vector<LogicalType> param_types = {
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
+      LogicalType::Numeric(10, 2)};
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendParameterDescription(s, param_types);
+              }).ok());
+
+  const std::vector<ColumnSchema> row_cols = {
+      ColumnSchema{"id", LogicalType{TypeId::INT4}},
+      ColumnSchema{"name", LogicalType{TypeId::TEXT}}};
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendRowDescription(s, row_cols);
+              }).ok());
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
+                return wire_async::SendNoData(s);
+              }).ok());
+
+  wire_detail::PacketBuffer trailing_frames;
+  wire_detail::AppendDataRow(&trailing_frames,
+                             {Value::MakeInt4(7), Value::Null(TypeId::TEXT)});
+  wire_detail::AppendPortalSuspended(&trailing_frames);
+  wire_detail::AppendCommandComplete(&trailing_frames, "SELECT 1");
+  ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
+                return wire_async::SendRawBytes(s, trailing_frames.data());
+              }).ok());
 
   EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, '1');
   EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, '2');

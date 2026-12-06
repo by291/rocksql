@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Provides a strictly unidirectional, zero-dependency signaling bridge between
-// blocking engine wait sites (`SharedGate`, `SessionActivity`, `LockManager`,
+// blocking engine wait sites (`SessionActivity`, `LockManager`,
 // `SsiManager`) and `WorkerPool`:
 //   - Layering invariant: depends ONLY on the C++ standard library (zero
 //     Asio, RocksDB, `txn/`, or `server/` includes) so `common/` and `txn/`
@@ -50,7 +50,7 @@ class ScopedBlockingWaitHooks {
 };
 
 // RAII guard placed strictly around sleeping `cv.wait` / `cv.wait_until`
-// calls in `SharedGate`, `SessionActivity`, `LockManager`, and `SsiManager`
+// calls in `SessionActivity`, `LockManager`, and `SsiManager`
 // (never around uncontended fast paths or zero-duration sleeps).
 //
 // Tracks re-entrant nesting via a `thread_local uint32_t` depth counter so
