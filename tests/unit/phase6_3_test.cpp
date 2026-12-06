@@ -32,8 +32,10 @@
 #include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/tuple_utils.hpp"
 #include "planner/physical_plan.hpp"
+#include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 namespace {
@@ -458,6 +460,198 @@ TEST(Phase6_3Test, H7DmlTargetPkSetSpillAndExactParity) {
   auto rem = sess->Execute("SELECT COUNT(*) FROM tgt");
   ASSERT_TRUE(rem.ok());
   EXPECT_EQ(rem.value().back().rows[0][0].GetInt8(), 0);
+}
+
+TEST(Phase6_3Test, H7TxnWriteBufferGlobalAccountingZeroDrift) {
+  TempDirGuard63 dir("h7_4_txn_mem");
+  const std::string spill_dir = dir.Path() + "/tmp";
+  std::filesystem::create_directories(spill_dir);
+
+  auto counter = std::make_shared<TxnWriteMemoryCounter>();
+  counter->global_memory_cap_bytes = 256 * kKiB;
+
+  TxnBufferConfig cfg;
+  cfg.spill_bytes = 32 * kKiB;
+  cfg.max_write_bytes = 16 * kMiB;
+  cfg.spill_dir = spill_dir;
+
+  {
+    TxnWriteBuffer buf1(/*txn_id=*/101, cfg, counter);
+    for (int i = 0; i < 60; ++i) {
+      ASSERT_TRUE(buf1.BufferPut("k_" + std::to_string(i),
+                                 std::string(200, 'V'),
+                                 WriteIntent::INSERT)
+                      .ok());
+    }
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_GT(counter->Load(), 0u);
+
+    // Overwrite + delete + conflict_ts override + statement commit + savepoint
+    // + spill + rollback-to-savepoint + release-savepoint.
+    ASSERT_TRUE(buf1.BufferPut("k_0", std::string(400, 'W'),
+                               WriteIntent::UPDATE_OR_DELETE)
+                    .ok());
+    ASSERT_TRUE(buf1.BufferDelete("k_1").ok());
+    ASSERT_TRUE(buf1.RecordReadCommittedConflictTs("k_2", 42).ok());
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+
+    ASSERT_TRUE(
+        buf1.CommitStatement(/*stmt_read_ts=*/1, IsolationLevel::READ_COMMITTED)
+            .ok());
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+
+    buf1.Savepoint("sp1");
+    for (int i = 0; i < 200; ++i) {
+      ASSERT_TRUE(buf1.BufferPut("sp_" + std::to_string(i),
+                                 std::string(512, 'Z'), WriteIntent::INSERT)
+                      .ok());
+    }
+    ASSERT_TRUE(
+        buf1.CommitStatement(/*stmt_read_ts=*/2, IsolationLevel::READ_COMMITTED)
+            .ok());
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_TRUE(buf1.HasSpilledData());
+
+    ASSERT_TRUE(buf1.RollbackToSavepoint("sp1").ok());
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+
+    ASSERT_TRUE(buf1.ReleaseSavepoint("sp1").ok());
+    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+
+    // Move constructor, move assignment, and self-move-assignment must never
+    // double-add or leak global counter bytes.
+    TxnWriteBuffer buf2(std::move(buf1));
+    EXPECT_EQ(counter->Load(), buf2.GetStats().resident_mem_bytes);
+
+    TxnWriteBuffer buf3(/*txn_id=*/102, cfg, counter);
+    ASSERT_TRUE(
+        buf3.BufferPut("other", std::string(100, 'O'), WriteIntent::INSERT)
+            .ok());
+    const uint64_t combined =
+        buf2.GetStats().resident_mem_bytes + buf3.GetStats().resident_mem_bytes;
+    EXPECT_EQ(counter->Load(), combined);
+
+    buf3 = std::move(buf2);
+    EXPECT_EQ(counter->Load(), buf3.GetStats().resident_mem_bytes);
+
+    TxnWriteBuffer* alias = &buf3;
+    buf3 = std::move(*alias);
+    EXPECT_EQ(counter->Load(), buf3.GetStats().resident_mem_bytes);
+  }
+
+  // Destruction of all buffers must bring global counter back to exact 0.
+  EXPECT_EQ(counter->Load(), 0u);
+  EXPECT_EQ(dir.CountSpillFiles(), 0u);
+
+  // Verify live `Database` integration: open explicit `BEGIN` transaction keeps
+  // `CurrentBytes() == 0` while tracking resident bytes in `TxnWriteBytes()`,
+  // and returns to `0` on `COMMIT`.
+  DbConfig db_cfg;
+  db_cfg.data_dir = dir.Path();
+  db_cfg.sync_wal = false;
+  db_cfg.gc_interval_ms = 0;
+  auto db_res = Database::Open(db_cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE tx_mem (id INT PRIMARY KEY, body TEXT)").ok());
+  ASSERT_TRUE(sess->Execute("BEGIN").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO tx_mem "
+                      "SELECT g, repeat('T', 200) FROM generate_series(1, 50) g")
+                  .ok());
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_GT(db->memory_manager()->TxnWriteBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->TotalTrackedBytes(),
+            db->memory_manager()->TxnWriteBytes());
+
+  ASSERT_TRUE(sess->Execute("COMMIT").ok());
+  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_manager()->TxnWriteBytes(), 0u);
+}
+
+TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
+  TempDirGuard63 dir("h7_5_unified_budget");
+
+  // 1. CLI parsing & lower-bound validation for `--total-memory-budget`.
+  {
+    DbConfig parsed;
+    const char* bad_argv[] = {"rocksql-server", "--total-memory-budget=1048576"};
+    auto bad_res = ParseServerConfig(2, bad_argv, &parsed);
+    EXPECT_EQ(bad_res.status, CliParseStatus::ERROR);
+
+    const char* ok_argv[] = {"rocksql-server",
+                             "--total-memory-budget=104857600"};  // 100 MiB
+    auto ok_res = ParseServerConfig(2, ok_argv, &parsed);
+    ASSERT_EQ(ok_res.status, CliParseStatus::OK) << ok_res.message;
+    EXPECT_EQ(parsed.total_memory_budget_bytes, 100ULL * kMiB);
+    EXPECT_FALSE(parsed.block_cache_bytes_explicit);
+    EXPECT_FALSE(parsed.rocksdb_write_buffer_bytes_explicit);
+  }
+
+  // 2. Proportional derivation (35% block cache / 15% write buffer / 50% query
+  //    memory, with 25% of query memory up to 16 MiB as OLTP shield).
+  {
+    DbConfig cfg;
+    cfg.data_dir = dir.Path() + "/db1";
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+    cfg.total_memory_budget_bytes = 100ULL * kMiB;
+
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+
+    const DatabaseMemorySnapshot snap = db->GetMemorySnapshot();
+    EXPECT_EQ(snap.total_memory_budget_bytes, 100ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_capacity_bytes, 35ULL * kMiB);
+    EXPECT_EQ(snap.rocksdb_write_buffer_capacity_bytes, 15ULL * kMiB);
+    EXPECT_EQ(snap.max_query_memory_bytes, 50ULL * kMiB);
+    EXPECT_EQ(snap.oltp_shield_bytes, (50ULL * kMiB) / 4u);
+
+    // Verify read-only `SHOW` observability and `55P02` `SET` rejection, while
+    // existing `IsReadOnlyGuc()` (`server_version`) retains `0A000`.
+    auto sess = db->CreateSession();
+    auto show_tot = sess->Execute("SHOW total_memory_budget");
+    ASSERT_TRUE(show_tot.ok()) << show_tot.status().message();
+    EXPECT_EQ(show_tot.value().back().rows[0][0].GetText(), "100MB");
+
+    auto show_qm = sess->Execute("SHOW max_query_memory");
+    ASSERT_TRUE(show_qm.ok()) << show_qm.status().message();
+    EXPECT_EQ(show_qm.value().back().rows[0][0].GetText(), "50MB");
+
+    auto set_qm = sess->Execute("SET max_query_memory = '16MB'");
+    ASSERT_FALSE(set_qm.ok());
+    EXPECT_EQ(set_qm.status().sql_state(), SqlState::CANT_CHANGE_RUNTIME_PARAM);
+
+    auto set_tot = sess->Execute("RESET total_memory_budget");
+    ASSERT_FALSE(set_tot.ok());
+    EXPECT_EQ(set_tot.status().sql_state(),
+              SqlState::CANT_CHANGE_RUNTIME_PARAM);
+
+    auto set_sv = sess->Execute("SET server_version = '17.0'");
+    ASSERT_FALSE(set_sv.ok());
+    EXPECT_EQ(set_sv.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  }
+
+  // 3. Reject explicit storage budgets whose sum >= `total_memory_budget_bytes`.
+  {
+    DbConfig bad_cfg;
+    bad_cfg.data_dir = dir.Path() + "/db2";
+    bad_cfg.sync_wal = false;
+    bad_cfg.gc_interval_ms = 0;
+    bad_cfg.total_memory_budget_bytes = 32ULL * kMiB;
+    bad_cfg.block_cache_bytes = 24ULL * kMiB;
+    bad_cfg.block_cache_bytes_explicit = true;
+    bad_cfg.rocksdb_write_buffer_bytes = 12ULL * kMiB;
+    bad_cfg.rocksdb_write_buffer_bytes_explicit = true;
+
+    auto bad_db = Database::Open(bad_cfg);
+    ASSERT_FALSE(bad_db.ok());
+    EXPECT_EQ(bad_db.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+  }
 }
 
 }  // namespace

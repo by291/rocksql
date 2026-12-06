@@ -544,8 +544,12 @@ std::optional<uint64_t> TxnWriteBuffer::Iterator::ConflictTs() const noexcept {
 // TxnWriteBuffer
 // =============================================================================
 
-TxnWriteBuffer::TxnWriteBuffer(uint64_t txn_id, TxnBufferConfig config)
-    : txn_id_(txn_id), config_(std::move(config)) {
+TxnWriteBuffer::TxnWriteBuffer(
+    uint64_t txn_id, TxnBufferConfig config,
+    std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter)
+    : txn_id_(txn_id),
+      config_(std::move(config)),
+      global_mem_counter_(std::move(global_mem_counter)) {
   // Spill stores are configured lazily in `EnsureSpillStoresConfigured()` on
   // first spill (Phase 6.2 H6.3), eliminating 4 `spill_dir` string copies and
   // 4 `fmt::format` allocations on every read-only and non-spilling OLTP txn.
@@ -556,6 +560,8 @@ TxnWriteBuffer::~TxnWriteBuffer() noexcept { Clear(); }
 TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
     : txn_id_(other.txn_id_),
       config_(std::move(other.config_)),
+      global_mem_counter_(std::move(other.global_mem_counter_)),
+      tracked_resident_bytes_(std::exchange(other.tracked_resident_bytes_, 0)),
       stmt_mem_(std::move(other.stmt_mem_)),
       stmt_mem_bytes_(std::exchange(other.stmt_mem_bytes_, 0)),
       stmt_spill_(std::move(other.stmt_spill_)),
@@ -594,6 +600,8 @@ TxnWriteBuffer& TxnWriteBuffer::operator=(TxnWriteBuffer&& other) noexcept {
   Clear();
   txn_id_ = other.txn_id_;
   config_ = std::move(other.config_);
+  global_mem_counter_ = std::move(other.global_mem_counter_);
+  tracked_resident_bytes_ = std::exchange(other.tracked_resident_bytes_, 0);
   stmt_mem_ = std::move(other.stmt_mem_);
   stmt_mem_bytes_ = std::exchange(other.stmt_mem_bytes_, 0);
   stmt_spill_ = std::move(other.stmt_spill_);
@@ -651,15 +659,54 @@ Status TxnWriteBuffer::CheckMaxWriteCap(size_t base_stmt_bytes,
   return Status::Ok();
 }
 
-Status TxnWriteBuffer::MaybeSpillStatement() {
+uint64_t TxnWriteBuffer::EffectiveSpillThresholdBytes() const noexcept {
   if (config_.spill_bytes == 0) {
+    return 0;
+  }
+
+  // Cooperatively tighten per-transaction spill thresholds when aggregate
+  // global `TxnWriteBuffer` resident RAM reaches 50% of the instance cap so
+  // concurrent bulk writers flush early rather than starving query memory.
+  // Always clamped `<= config_.spill_bytes` so tiny configured thresholds are
+  // never inflated.
+  if (global_mem_counter_ != nullptr &&
+      global_mem_counter_->global_memory_cap_bytes > 0 &&
+      global_mem_counter_->Load() >=
+          (global_mem_counter_->global_memory_cap_bytes / 2u)) {
+    constexpr uint64_t kTightFloor = 256ULL * 1024ULL;
+    return std::min<uint64_t>(
+        config_.spill_bytes,
+        std::max<uint64_t>(kTightFloor, config_.spill_bytes / 4u));
+  }
+  return config_.spill_bytes;
+}
+
+void TxnWriteBuffer::SyncGlobalMemoryAccounting() noexcept {
+  if (global_mem_counter_ == nullptr) {
+    tracked_resident_bytes_ = 0;
+    return;
+  }
+
+  const size_t cur = stmt_mem_bytes_ + stmt_override_mem_bytes_ +
+                     committed_mem_bytes_ + undo_mem_bytes_;
+  if (cur > tracked_resident_bytes_) {
+    global_mem_counter_->Add(cur - tracked_resident_bytes_);
+  } else if (tracked_resident_bytes_ > cur) {
+    global_mem_counter_->Sub(tracked_resident_bytes_ - cur);
+  }
+  tracked_resident_bytes_ = cur;
+}
+
+Status TxnWriteBuffer::MaybeSpillStatement() {
+  const uint64_t threshold = EffectiveSpillThresholdBytes();
+  if (threshold == 0) {
     return Status::Ok();
   }
 
   // Phase-restricted spilling: during active statement execution, ONLY flush
   // statement tiers so live `TxnIterator`s reading `committed_mem_` /
   // `committed_spill_` are never invalidated.
-  while ((stmt_mem_bytes_ + stmt_override_mem_bytes_) >= config_.spill_bytes) {
+  while ((stmt_mem_bytes_ + stmt_override_mem_bytes_) >= threshold) {
     if (!stmt_mem_.empty() &&
         (stmt_mem_bytes_ >= stmt_override_mem_bytes_ ||
          stmt_conflict_ts_overrides_.empty())) {
@@ -678,11 +725,12 @@ Status TxnWriteBuffer::MaybeSpillStatement() {
 }
 
 Status TxnWriteBuffer::MaybeSpillBoundary() {
-  if (config_.spill_bytes == 0) {
+  const uint64_t threshold = EffectiveSpillThresholdBytes();
+  if (threshold == 0) {
     return Status::Ok();
   }
 
-  while ((committed_mem_bytes_ + undo_mem_bytes_) >= config_.spill_bytes) {
+  while ((committed_mem_bytes_ + undo_mem_bytes_) >= threshold) {
     if (!committed_mem_.empty() &&
         (committed_mem_bytes_ >= undo_mem_bytes_ || undo_mem_.empty())) {
       if (Status st = FlushCommitted(); !st.ok()) {
@@ -724,6 +772,7 @@ Status TxnWriteBuffer::FlushStmt() {
 
   stmt_mem_.clear();
   stmt_mem_bytes_ = 0;
+  SyncGlobalMemoryAccounting();
   ++spill_count_;
 
   if (stmt_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
@@ -784,6 +833,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
 
   stmt_conflict_ts_overrides_.clear();
   stmt_override_mem_bytes_ = 0;
+  SyncGlobalMemoryAccounting();
   ++spill_count_;
 
   if (stmt_override_spill_.RunCount() >=
@@ -841,6 +891,7 @@ Status TxnWriteBuffer::FlushCommitted() {
 
   committed_mem_.clear();
   committed_mem_bytes_ = 0;
+  SyncGlobalMemoryAccounting();
   ++spill_count_;
 
   if (committed_spill_.RunCount() >=
@@ -892,6 +943,7 @@ Status TxnWriteBuffer::FlushUndo() {
 
   undo_mem_.clear();
   undo_mem_bytes_ = 0;
+  SyncGlobalMemoryAccounting();
   ++spill_count_;
   return Status::Ok();
 }
@@ -902,8 +954,10 @@ Status TxnWriteBuffer::PopUndoChunk() {
   if (Status st = undo_spill_.PopChunk(&chunk, &count); !st.ok()) {
     return st;
   }
-  return TxnWriteBufferCodec::DecodeUndoChunk(chunk, count, &undo_mem_,
-                                              &undo_mem_bytes_);
+  Status st = TxnWriteBufferCodec::DecodeUndoChunk(chunk, count, &undo_mem_,
+                                                   &undo_mem_bytes_);
+  SyncGlobalMemoryAccounting();
+  return st;
 }
 
 Result<std::optional<TxnWriteBuffer::InternalCommittedEntry>>
@@ -987,6 +1041,7 @@ Status TxnWriteBuffer::BufferPut(std::string logical_key,
     stmt_payload_bytes_ += new_payload;
   }
 
+  SyncGlobalMemoryAccounting();
   return MaybeSpillStatement();
 }
 
@@ -1035,6 +1090,7 @@ Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
     stmt_payload_bytes_ += new_payload;
   }
 
+  SyncGlobalMemoryAccounting();
   return MaybeSpillStatement();
 }
 
@@ -1061,6 +1117,7 @@ Status TxnWriteBuffer::RecordReadCommittedConflictTs(
       TxnWriteBufferCodec::OverrideMemEntryBytes(logical_key);
   stmt_conflict_ts_overrides_.emplace(std::string(logical_key), conflict_ts);
   stmt_override_mem_bytes_ += add_mem;
+  SyncGlobalMemoryAccounting();
   return MaybeSpillStatement();
 }
 
@@ -1152,6 +1209,7 @@ Status TxnWriteBuffer::PromoteStatementEntry(
     ++live_committed_count_;
   }
 
+  SyncGlobalMemoryAccounting();
   return MaybeSpillBoundary();
 }
 
@@ -1167,6 +1225,7 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
     stmt_override_mem_bytes_ = 0;
     stmt_override_spill_.Reset();
     stmt_payload_bytes_ = 0;
+    SyncGlobalMemoryAccounting();
     return Status::Ok();
   }
 
@@ -1184,6 +1243,7 @@ Status TxnWriteBuffer::CommitStatement(uint64_t stmt_read_ts,
         committed_mem_.clear();
         committed_mem_bytes_ = 0;
         committed_spill_.Reset();
+        SyncGlobalMemoryAccounting();
       } else if (err.sql_state() == SqlState::CONFIGURATION_LIMIT_EXCEEDED) {
         (void)MaybeSpillBoundary();
       }
@@ -1263,6 +1323,7 @@ void TxnWriteBuffer::RollbackStatement() noexcept {
   stmt_override_mem_bytes_ = 0;
   stmt_override_spill_.Reset();
   stmt_payload_bytes_ = 0;
+  SyncGlobalMemoryAccounting();
 }
 
 void TxnWriteBuffer::Savepoint(std::string name) {
@@ -1274,6 +1335,11 @@ void TxnWriteBuffer::Savepoint(std::string name) {
 }
 
 Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
+  struct SyncGuard {
+    TxnWriteBuffer* self;
+    ~SyncGuard() noexcept { self->SyncGlobalMemoryAccounting(); }
+  } sync_guard{this};
+
   while (UndoLogSize() > target_undo_pos) {
     if (undo_mem_.empty()) {
       if (Status st = PopUndoChunk(); !st.ok()) {
@@ -1422,6 +1488,7 @@ Status TxnWriteBuffer::RollbackToSavepoint(std::string_view name) {
     committed_mem_.clear();
     committed_mem_bytes_ = 0;
     committed_spill_.Reset();
+    SyncGlobalMemoryAccounting();
   }
 
   return MaybeSpillBoundary();
@@ -1443,6 +1510,7 @@ Status TxnWriteBuffer::ReleaseSavepoint(std::string_view name) {
     undo_mem_bytes_ = 0;
     undo_total_bytes_ = 0;
     undo_spill_.Reset();
+    SyncGlobalMemoryAccounting();
   }
 
   return Status::Ok();
@@ -1749,6 +1817,7 @@ void TxnWriteBuffer::Clear() noexcept {
   undo_spill_.Reset();
   savepoints_.clear();
   spill_count_ = 0;
+  SyncGlobalMemoryAccounting();
   assert(committed_mem_.empty() && committed_bytes_ == 0 &&
          "committed_bytes_ must be zero after Clear()");
 }

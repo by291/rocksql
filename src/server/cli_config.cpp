@@ -238,6 +238,15 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint64_t{0}, kMaxQueryMemoryCeiling))
           ->capture_default_str();
 
+  CLI::Option* opt_total_memory_budget =
+      app.add_option("--total-memory-budget", cfg.total_memory_budget_bytes,
+                     "Unified instance memory budget in bytes coordinating "
+                     "RocksDB caches and query memory (0 = independent knobs, "
+                     "range 32MiB..256GiB)")
+          ->envname("ROCKSQL_TOTAL_MEMORY_BUDGET")
+          ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))
+          ->capture_default_str();
+
   // Standalone `rocksql-server` enables background `AUTO-ANALYZE` by default
   // (`5000` ms polling interval; `0` disables).
   cfg.auto_analyze_interval_ms = 5000;
@@ -325,10 +334,11 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
       {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
        opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
-       opt_work_mem, opt_max_query_memory, opt_auto_analyze_interval,
-       opt_auto_analyze_threshold, opt_auto_analyze_scale,
-       opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
-       opt_rocksdb_background_jobs, opt_max_concurrent_olap});
+       opt_work_mem, opt_max_query_memory, opt_total_memory_budget,
+       opt_auto_analyze_interval, opt_auto_analyze_threshold,
+       opt_auto_analyze_scale, opt_block_cache_bytes,
+       opt_rocksdb_write_buffer_bytes, opt_rocksdb_background_jobs,
+       opt_max_concurrent_olap});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
   }
@@ -356,6 +366,25 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
             kMinRocksDbWriteBufferBytes, kMaxRocksDbWriteBufferBytes),
     };
   }
+
+  if (cfg.total_memory_budget_bytes != 0 &&
+      cfg.total_memory_budget_bytes < kMinTotalMemoryBudgetBytes) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = fmt::format(
+            "--total-memory-budget must be 0 or in [{}, {}].\n"
+            "Run with --help for usage.",
+            kMinTotalMemoryBudgetBytes, kMaxTotalMemoryBudgetBytes),
+    };
+  }
+
+  // Record explicit non-zero CLI/env overrides so `Database::Open()` preserves
+  // user-chosen storage budgets even when they happen to match the default.
+  cfg.block_cache_bytes_explicit =
+      (opt_block_cache_bytes->count() > 0 && cfg.block_cache_bytes != 0);
+  cfg.rocksdb_write_buffer_bytes_explicit =
+      (opt_rocksdb_write_buffer_bytes->count() > 0 &&
+       cfg.rocksdb_write_buffer_bytes != 0);
 
   // `CLI::Range(0.0, 10.0)` allows IEEE-754 NaN because NaN comparisons return
   // false; explicitly reject non-finite scale factors here.

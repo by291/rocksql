@@ -43,6 +43,14 @@ inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
 inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
 inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
 
+// Unified instance memory budget bounds (Phase 6.3 H7.5): `0` disables
+// top-level coordination (legacy independent-knob mode); when non-zero,
+// must be in `[32 MiB, 256 GiB]`.
+inline constexpr uint64_t kMinTotalMemoryBudgetBytes =
+    32ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxTotalMemoryBudgetBytes =
+    256ULL * 1024ULL * 1024ULL * 1024ULL;
+
 // Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
 // WAL batch coalescing pipeline.
 struct GroupCommitConfig {
@@ -207,6 +215,16 @@ struct DbConfig {
   uint64_t rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
   uint32_t rocksdb_max_background_jobs = 0;
   uint32_t max_concurrent_olap_queries = 0;
+
+  // Optional unified instance memory ceiling coordinating RocksDB caches/
+  // memtables and query execution memory (`0` = disabled / independent knobs;
+  // when non-zero, range `[32 MiB, 256 GiB]`). Uncustomized sub-budgets are
+  // partitioned 35% `block_cache_bytes` / 15% `rocksdb_write_buffer_bytes` /
+  // 50% `max_query_memory_bytes` (with 25% of query memory, up to 16 MiB,
+  // reserved as OLTP shield headroom).
+  uint64_t total_memory_budget_bytes = 0;
+  bool block_cache_bytes_explicit = false;
+  bool rocksdb_write_buffer_bytes_explicit = false;
 };
 
 }  // namespace rocksql

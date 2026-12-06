@@ -4,6 +4,9 @@
 
 #include "server/database.hpp"
 
+#include <rocksdb/advanced_cache.h>
+#include <rocksdb/write_buffer_manager.h>
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -99,21 +102,71 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     normalized.auto_analyze_scale_factor = 10.0;
   }
 
-  // Normalize HTAP RocksDB cache, write-buffer, background job, and OLAP
-  // concurrency knobs.
-  if (normalized.block_cache_bytes == 0) {
-    normalized.block_cache_bytes = kDefaultBlockCacheBytes;
-  } else {
-    normalized.block_cache_bytes = std::clamp(
-        normalized.block_cache_bytes, kMinBlockCacheBytes, kMaxBlockCacheBytes);
-  }
+  // Normalize HTAP RocksDB cache, write-buffer, unified total memory budget,
+  // background job, and OLAP concurrency knobs strictly BEFORE opening
+  // `RocksEngine` or `MemoryManager` (Phase 6.1 H1 + Phase 6.3 H7.5).
+  if (normalized.total_memory_budget_bytes > 0) {
+    const uint64_t total = std::clamp(normalized.total_memory_budget_bytes,
+                                      kMinTotalMemoryBudgetBytes,
+                                      kMaxTotalMemoryBudgetBytes);
+    normalized.total_memory_budget_bytes = total;
 
-  if (normalized.rocksdb_write_buffer_bytes == 0) {
-    normalized.rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
+    if (!normalized.block_cache_bytes_explicit &&
+        (normalized.block_cache_bytes == kDefaultBlockCacheBytes ||
+         normalized.block_cache_bytes == 0)) {
+      normalized.block_cache_bytes = std::clamp<uint64_t>(
+          (total * 35u) / 100u, kMinBlockCacheBytes, kMaxBlockCacheBytes);
+    } else {
+      normalized.block_cache_bytes = std::clamp(
+          normalized.block_cache_bytes, kMinBlockCacheBytes,
+          kMaxBlockCacheBytes);
+    }
+
+    if (!normalized.rocksdb_write_buffer_bytes_explicit &&
+        (normalized.rocksdb_write_buffer_bytes ==
+             kDefaultRocksDbWriteBufferBytes ||
+         normalized.rocksdb_write_buffer_bytes == 0)) {
+      normalized.rocksdb_write_buffer_bytes = std::clamp<uint64_t>(
+          (total * 15u) / 100u, kMinRocksDbWriteBufferBytes,
+          kMaxRocksDbWriteBufferBytes);
+    } else {
+      normalized.rocksdb_write_buffer_bytes = std::clamp(
+          normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
+          kMaxRocksDbWriteBufferBytes);
+    }
+
+    const uint64_t storage_sum =
+        normalized.block_cache_bytes + normalized.rocksdb_write_buffer_bytes;
+    if (normalized.max_query_memory_bytes == 0) {
+      if (storage_sum >= total) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) must be "
+            "smaller than total_memory_budget_bytes ({})",
+            normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
+            total);
+      }
+      normalized.max_query_memory_bytes = std::min<uint64_t>(
+          kMaxQueryMemoryCeiling,
+          std::max<uint64_t>(MemoryManager::kMinArbitratedWorkMemBytes,
+                             total - storage_sum));
+    }
   } else {
-    normalized.rocksdb_write_buffer_bytes = std::clamp(
-        normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
-        kMaxRocksDbWriteBufferBytes);
+    if (normalized.block_cache_bytes == 0) {
+      normalized.block_cache_bytes = kDefaultBlockCacheBytes;
+    } else {
+      normalized.block_cache_bytes = std::clamp(
+          normalized.block_cache_bytes, kMinBlockCacheBytes,
+          kMaxBlockCacheBytes);
+    }
+
+    if (normalized.rocksdb_write_buffer_bytes == 0) {
+      normalized.rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
+    } else {
+      normalized.rocksdb_write_buffer_bytes = std::clamp(
+          normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
+          kMaxRocksDbWriteBufferBytes);
+    }
   }
 
   normalized.rocksdb_max_background_jobs = std::min(
@@ -141,6 +194,17 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     return cleanup_res.status();
   }
 
+  // Construct `MemoryManager` BEFORE `TxnManager` so `TxnWriteBuffer`s share
+  // its lock-free `TxnWriteMemoryCounter` (matching `Database`'s member
+  // destruction order where `txn_manager_` destructs before `memory_manager_`).
+  const uint64_t eff_oltp_shield =
+      (normalized.max_query_memory_bytes > 0)
+          ? std::min<uint64_t>(normalized.max_query_memory_bytes / 4u,
+                               MemoryManager::kMaxOltpShieldReserveBytes)
+          : 0u;
+  auto memory_manager = std::make_unique<MemoryManager>(
+      normalized.max_query_memory_bytes, eff_oltp_shield);
+
   const GroupCommitConfig group_commit_config{
       .delay_us = normalized.group_commit_delay_us,
       .max_batch_size = normalized.group_commit_max_batch_size,
@@ -153,7 +217,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   };
   auto txn_manager = std::make_unique<TxnManager>(
       engine.get(), normalized.sync_wal, group_commit_config,
-      txn_buffer_config);
+      txn_buffer_config, memory_manager->txn_write_counter());
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }
@@ -182,8 +246,6 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         raw_catalog->RecordCommittedTableMutations(counts);
       });
 
-  auto memory_manager =
-      std::make_unique<MemoryManager>(normalized.max_query_memory_bytes);
   auto parallel_executor =
       std::make_unique<ParallelExecutor>(normalized.parallel_query_threads);
 
@@ -247,6 +309,35 @@ std::unique_ptr<Session> Database::CreateSession(uint32_t conn_id) {
 
 std::unique_ptr<Session> Database::CreateSession(SessionInitInfo init) {
   return std::make_unique<Session>(this, std::move(init));
+}
+
+DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
+  DatabaseMemorySnapshot snap;
+  snap.total_memory_budget_bytes = config_.total_memory_budget_bytes;
+  snap.max_query_memory_bytes = config_.max_query_memory_bytes;
+
+  if (memory_manager_ != nullptr) {
+    snap.oltp_shield_bytes = memory_manager_->OltpShieldBytes();
+    snap.olap_spillable_bytes = memory_manager_->OlapSpillableBytes();
+    snap.oltp_shielded_bytes = memory_manager_->OltpShieldedBytes();
+    snap.non_spillable_bytes = memory_manager_->NonSpillableBytes();
+    snap.txn_write_bytes = memory_manager_->TxnWriteBytes();
+    snap.query_peak_bytes = memory_manager_->PeakBytes();
+    snap.active_spillable_trackers = memory_manager_->ActiveSpillableTrackers();
+  }
+
+  if (engine_ != nullptr) {
+    if (const auto& bc = engine_->block_cache(); bc != nullptr) {
+      snap.block_cache_capacity_bytes = bc->GetCapacity();
+      snap.block_cache_usage_bytes = bc->GetUsage();
+    }
+    if (const auto& wbm = engine_->write_buffer_manager(); wbm != nullptr) {
+      snap.rocksdb_write_buffer_capacity_bytes = wbm->buffer_size();
+      snap.rocksdb_write_buffer_usage_bytes = wbm->memory_usage();
+    }
+  }
+
+  return snap;
 }
 
 Result<GcStats> Database::RunVacuum() { return RunVacuumInternal("vacuum"); }

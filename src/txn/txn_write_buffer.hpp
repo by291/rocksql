@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/memory_accounting.hpp"
 #include "common/status.hpp"
 #include "txn/spill_store.hpp"
 
@@ -210,7 +211,9 @@ class TxnWriteBuffer {
     Status status_{};
   };
 
-  explicit TxnWriteBuffer(uint64_t txn_id = 0, TxnBufferConfig config = {});
+  explicit TxnWriteBuffer(
+      uint64_t txn_id = 0, TxnBufferConfig config = {},
+      std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter = nullptr);
   ~TxnWriteBuffer() noexcept;
 
   TxnWriteBuffer(const TxnWriteBuffer&) = delete;
@@ -429,9 +432,13 @@ class TxnWriteBuffer {
       IsolationLevel iso, uint64_t pre_stmt_min_ts);
 
   [[nodiscard]] Status UnwindUndoTo(size_t target_undo_pos);
+  [[nodiscard]] uint64_t EffectiveSpillThresholdBytes() const noexcept;
+  void SyncGlobalMemoryAccounting() noexcept;
 
   uint64_t txn_id_ = 0;
   TxnBufferConfig config_{};
+  std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter_;
+  size_t tracked_resident_bytes_ = 0;
 
   StmtMap stmt_mem_;
   size_t stmt_mem_bytes_ = 0;

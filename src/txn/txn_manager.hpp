@@ -80,9 +80,11 @@ class TxnManager {
 
   // Initializes the manager against `engine`, recovering the monotonic commit
   // watermark from `cf_meta["meta:last_commit_ts"]` (or 0 if absent).
-  explicit TxnManager(RocksEngine* engine, bool sync_wal = true,
-                      GroupCommitConfig group_commit_config = {},
-                      TxnBufferConfig txn_buffer_config = {});
+  explicit TxnManager(
+      RocksEngine* engine, bool sync_wal = true,
+      GroupCommitConfig group_commit_config = {},
+      TxnBufferConfig txn_buffer_config = {},
+      std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter = nullptr);
 
   ~TxnManager() = default;
 
@@ -299,6 +301,7 @@ class TxnManager {
   std::shared_ptr<detail::ActiveTxnRegistry> registry_;
   std::shared_ptr<LockManager> lock_manager_;
   std::shared_ptr<SsiManager> ssi_manager_;
+  std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter_;
 };
 
 }  // namespace rocksql

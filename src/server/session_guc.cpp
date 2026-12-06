@@ -11,6 +11,7 @@
 // =============================================================================
 
 #include "server/session.hpp"
+#include "server/database.hpp"
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>
@@ -394,6 +395,12 @@ bool IsReadOnlyGuc(std::string_view name) noexcept {
          name == "default_transaction_deferrable";
 }
 
+// Startup-only instance memory governance GUCs (`SHOW`-observable, rejecting
+// runtime `SET`/`RESET` with PostgreSQL `55P02 cant_change_runtime_param`).
+bool IsStartupReadOnlyGuc(std::string_view name) noexcept {
+  return name == "max_query_memory" || name == "total_memory_budget";
+}
+
 // Parses a PostgreSQL comma-separated `search_path` string (e.g.
 // `'"$user", app, public'` or `''`) into normalized schema tokens, honoring
 // double-quoted identifiers (`""` -> `"`) and folding unquoted ASCII
@@ -566,6 +573,13 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   if (IsReadOnlyGuc(stmt.name)) {
     return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
                           "parameter \"{}\" cannot be changed", stmt.name);
+  }
+
+  if (IsStartupReadOnlyGuc(stmt.name)) {
+    return Status::Errorf(
+        SqlState::CANT_CHANGE_RUNTIME_PARAM,
+        "parameter \"{}\" cannot be changed without restarting the server",
+        stmt.name);
   }
 
   const char* tag = stmt.is_reset ? "RESET" : "SET";
@@ -885,6 +899,14 @@ Result<QueryResult> Session::ExecuteShowGuc(
     val = FormatPgTimeoutMs(gucs_.effective.lock_timeout_ms);
   } else if (stmt.name == "work_mem") {
     val = FormatWorkMemBytes(gucs_.effective.optimizer.work_mem_bytes);
+  } else if (stmt.name == "max_query_memory") {
+    const uint64_t bytes =
+        (db_ != nullptr) ? db_->config().max_query_memory_bytes : 0u;
+    val = FormatWorkMemBytes(bytes);
+  } else if (stmt.name == "total_memory_budget") {
+    const uint64_t bytes =
+        (db_ != nullptr) ? db_->config().total_memory_budget_bytes : 0u;
+    val = FormatWorkMemBytes(bytes);
   } else if (stmt.name == "max_parallel_workers_per_gather") {
     val = std::to_string(gucs_.effective.optimizer.max_parallel_workers);
   } else if (stmt.name == "enable_runtime_filter") {

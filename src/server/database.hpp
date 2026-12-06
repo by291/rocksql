@@ -62,6 +62,27 @@ struct AutoAnalyzeStats {
   uint32_t tables_skipped_locked = 0;
 };
 
+// Snapshot of instance-wide configured memory budgets and live resident usage
+// across RocksDB storage caches, query execution buckets, and transaction write
+// buffers (Phase 6.3 H7.5).
+struct DatabaseMemorySnapshot {
+  uint64_t total_memory_budget_bytes = 0;
+  uint64_t max_query_memory_bytes = 0;
+  uint64_t oltp_shield_bytes = 0;
+  uint64_t block_cache_capacity_bytes = 0;
+  uint64_t rocksdb_write_buffer_capacity_bytes = 0;
+
+  uint64_t olap_spillable_bytes = 0;
+  uint64_t oltp_shielded_bytes = 0;
+  uint64_t non_spillable_bytes = 0;
+  uint64_t txn_write_bytes = 0;
+  uint64_t query_peak_bytes = 0;
+  uint32_t active_spillable_trackers = 0;
+
+  uint64_t block_cache_usage_bytes = 0;
+  uint64_t rocksdb_write_buffer_usage_bytes = 0;
+};
+
 class Database {
  public:
   ~Database();
@@ -116,6 +137,11 @@ class Database {
     return spill_dir_;
   }
   [[nodiscard]] const DbConfig& config() const noexcept { return config_; }
+
+  // Captures a consistent, lock-free snapshot of configured memory ceilings
+  // and live resident bytes across `MemoryManager`, `TxnWriteBuffer`, and
+  // RocksDB's `BlockCache` + `WriteBufferManager`.
+  [[nodiscard]] DatabaseMemorySnapshot GetMemorySnapshot() const noexcept;
 
  private:
   Database(DbConfig config, std::string spill_dir,

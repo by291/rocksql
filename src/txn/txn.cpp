@@ -29,15 +29,14 @@
 
 namespace rocksql {
 
-Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
-                         IsolationLevel isolation_level, AccessMode access_mode,
-                         bool deferrable, uint32_t session_pid,
-                         RocksEngine* engine,
-                         std::shared_ptr<CommitWatermarkTracker> watermark,
-                         std::shared_ptr<detail::ActiveTxnRegistry> registry,
-                         std::shared_ptr<LockManager> lock_manager,
-                         std::shared_ptr<SsiManager> ssi_manager,
-                         TxnBufferConfig txn_buffer_config)
+Transaction::Transaction(
+    uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
+    AccessMode access_mode, bool deferrable, uint32_t session_pid,
+    RocksEngine* engine, std::shared_ptr<CommitWatermarkTracker> watermark,
+    std::shared_ptr<detail::ActiveTxnRegistry> registry,
+    std::shared_ptr<LockManager> lock_manager,
+    std::shared_ptr<SsiManager> ssi_manager, TxnBufferConfig txn_buffer_config,
+    std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter)
     : txn_id_(txn_id),
       read_ts_(read_ts),
       start_pg_usecs_(datetime_utils::CurrentUtcPgUsecs()),
@@ -50,7 +49,8 @@ Transaction::Transaction(uint64_t txn_id, uint64_t read_ts,
       registry_(std::move(registry)),
       lock_manager_(std::move(lock_manager)),
       ssi_manager_(std::move(ssi_manager)),
-      write_buffer_(txn_id, std::move(txn_buffer_config)) {}
+      write_buffer_(txn_id, std::move(txn_buffer_config),
+                    std::move(write_mem_counter)) {}
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {
