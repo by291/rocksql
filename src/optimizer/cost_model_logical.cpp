@@ -1732,36 +1732,6 @@ CostEstimate CostModel::EstimateMergeJoinCost(
 // Row-Width & Index-Key-Width Estimation (Phase 4.3b)
 // -----------------------------------------------------------------------------
 
-int32_t CostModel::DefaultTypeWidthBytes(const LogicalType& type) noexcept {
-  switch (type.id) {
-    case TypeId::BOOLEAN:
-      return 1;
-    case TypeId::INT4:
-    case TypeId::DATE:
-      return 4;
-    case TypeId::INT8:
-    case TypeId::FLOAT8:
-    case TypeId::TIMESTAMP:
-    case TypeId::TIMESTAMPTZ:
-      return 8;
-    case TypeId::UUID:
-    case TypeId::INTERVAL:
-    case TypeId::NUMERIC:
-      return 16;
-    case TypeId::TEXT:
-    case TypeId::BYTEA:
-    case TypeId::JSONB:
-      return 32;
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      return 64;
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      return 8;
-  }
-  return 8;
-}
-
 double CostModel::EstimateTableRowWidthBytes(
     const TableCatalogEntry& table,
     const std::optional<TableStats>& tbl_stats) noexcept {

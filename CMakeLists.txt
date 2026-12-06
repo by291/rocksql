@@ -268,6 +268,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/window.cpp
   src/execution/operators/cte.cpp
   src/execution/operators/union_table_func.cpp
+  src/execution/stats/stats_analyzer.cpp
   src/server/cli_config.cpp
   src/server/database.cpp
   src/server/mdl_extractor.cpp
@@ -279,7 +280,6 @@ add_library(rocksql_core STATIC
   src/server/session_mdl.cpp
   src/server/session_extended.cpp
   src/server/session_guc.cpp
-  src/server/stats_analyzer.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp

@@ -46,7 +46,7 @@
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
 #include "server/database.hpp"
-#include "server/stats_analyzer.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/lock_manager.hpp"
@@ -1248,45 +1248,15 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
       return Status::Ok();
     }
 
-    const uint64_t observed_mods =
-        catalog->SnapshotTableModificationCount(table->table_id);
+    AnalyzeRunOptions opts;
+    opts.exec_ctx = &analyze_ctx;
+    opts.session_pid = conn_id_;
+    opts.force_bump_version = true;
+    opts.out_txn_id = &last_txn_id_;
 
-    std::unique_ptr<Transaction> txn =
-        txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
-                       /*deferrable=*/false, conn_id_);
-    if (!txn) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session::ExecuteAnalyze failed to begin transaction");
-    }
-    last_txn_id_ = txn->txn_id();
-
-    auto sample_res = ScanAndSampleTable(*txn, *table, &analyze_ctx);
-    if (!sample_res.ok()) {
-      txn_mgr->Abort(txn.get());
-      txn.reset();
-      return sample_res.status();
-    }
-
-    // Immediately unpin our MVCC snapshot in `ActiveTxnRegistry` before
-    // CPU-bound MCV/histogram construction and synchronous `cf_meta` WAL
-    // persistence so concurrent OLTP MVCC GC / `VACUUM` is never stalled.
-    if (Status commit_st = txn_mgr->Commit(txn.get()); !commit_st.ok()) {
-      txn_mgr->Abort(txn.get());
-      txn.reset();
-      return commit_st;
-    }
-    txn.reset();
-
-    auto stats_res = BuildTableStatsFromSample(
-        *table, std::move(sample_res.value()), &analyze_ctx);
+    auto stats_res = RunTableAnalyzePass(*catalog, *txn_mgr, *table, opts);
     if (!stats_res.ok()) {
       return stats_res.status();
-    }
-
-    if (Status st = catalog->UpdateTableStats(stats_res.value(), observed_mods);
-        !st.ok()) {
-      return st;
     }
 
     total_rows += stats_res.value().row_count;

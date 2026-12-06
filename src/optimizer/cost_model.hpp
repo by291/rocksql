@@ -386,9 +386,11 @@ class CostModel {
   static constexpr double kTupleHeaderOverheadBytes = 24.0;
 
   // Returns the default non-NULL byte width for `type` when `ColumnStats` is
-  // absent or `ColumnStats::avg_width <= 0`.
+  // absent or `ColumnStats::avg_width <= 0` (forwards to `common/type.hpp`).
   [[nodiscard]] static int32_t DefaultTypeWidthBytes(
-      const LogicalType& type) noexcept;
+      const LogicalType& type) noexcept {
+    return ::rocksql::DefaultTypeWidthBytes(type);
+  }
 
   // Estimates full base-table row width in bytes using `TableStats::column_stats`
   // `avg_width` (weighted by `1 - null_frac`, falling back to type defaults).

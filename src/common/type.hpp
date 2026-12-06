@@ -315,4 +315,39 @@ struct StructTypeInfo final : ExtraTypeInfo {
 //   - Incompatible pairs -> `INVALID`.
 [[nodiscard]] LogicalType CommonSuperType(LogicalType a, LogicalType b);
 
+// Returns the default non-NULL byte width estimate for `type` when column
+// statistics are absent or `ColumnStats::avg_width <= 0`. Lives in `common/`
+// so both `execution/stats/` and `optimizer/` share one canonical table without
+// creating an `execution -> optimizer` dependency.
+[[nodiscard]] inline int32_t DefaultTypeWidthBytes(
+    const LogicalType& type) noexcept {
+  switch (type.id) {
+    case TypeId::BOOLEAN:
+      return 1;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return 4;
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      return 8;
+    case TypeId::UUID:
+    case TypeId::INTERVAL:
+    case TypeId::NUMERIC:
+      return 16;
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+      return 32;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return 64;
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return 8;
+  }
+  return 8;
+}
+
 }  // namespace rocksql

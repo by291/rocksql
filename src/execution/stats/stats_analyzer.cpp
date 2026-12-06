@@ -1,5 +1,5 @@
 // =============================================================================
-// server/stats_analyzer.cpp — Reservoir Sampling, MCV & Equi-Depth Histograms
+// execution/stats/stats_analyzer.cpp — Reservoir Sampling, MCV & Histograms
 // =============================================================================
 //
 // Implements `AnalyzeSingleTable`:
@@ -13,7 +13,7 @@
 //     histogram construction in canonical `KeyCodec::EncodeValueAsc` order.
 // =============================================================================
 
-#include "server/stats_analyzer.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -30,11 +30,12 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/type.hpp"
 #include "common/value.hpp"
-#include "optimizer/cost_model.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -972,7 +973,7 @@ Result<TableStats> BuildTableStatsFromSample(
       cs.avg_width = static_cast<int32_t>(std::clamp<int64_t>(
           std::llround(avg), 1, 1LL << 20));
     } else {
-      cs.avg_width = CostModel::DefaultTypeWidthBytes(table.columns[c].type);
+      cs.avg_width = DefaultTypeWidthBytes(table.columns[c].type);
     }
 
     stats.column_stats.push_back(std::move(cs));
@@ -1073,6 +1074,62 @@ Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
   }
   return BuildTableStatsFromSample(table, std::move(sample_res.value()),
                                    exec_ctx, stop_flag);
+}
+
+Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
+                                       const TableCatalogEntry& table,
+                                       const AnalyzeRunOptions& opts) {
+  // Snapshot cumulative DML mutation count strictly BEFORE `Begin()` so every
+  // write counted in `observed_mods` is guaranteed visible in our snapshot,
+  // while concurrent DML arriving after `Begin()` is never masked out.
+  const uint64_t observed_mods =
+      catalog.SnapshotTableModificationCount(table.table_id);
+
+  // Phase 1: open a short-lived `READ_ONLY` `REPEATABLE_READ` snapshot without
+  // adopting the caller's MDL owner, scan + reservoir sample, then immediately
+  // commit and destroy the transaction to unpin MVCC GC.
+  std::unique_ptr<Transaction> txn =
+      txn_mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+                    /*deferrable=*/false, opts.session_pid);
+  if (!txn) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RunTableAnalyzePass failed to begin READ_ONLY transaction");
+  }
+  if (opts.out_txn_id != nullptr) {
+    *opts.out_txn_id = txn->txn_id();
+  }
+
+  auto sample_res =
+      ScanAndSampleTable(*txn, table, opts.exec_ctx, opts.stop_flag);
+  if (!sample_res.ok()) {
+    txn_mgr.Abort(txn.get());
+    txn.reset();
+    return sample_res.status();
+  }
+
+  if (Status commit_st = txn_mgr.Commit(txn.get()); !commit_st.ok()) {
+    txn_mgr.Abort(txn.get());
+    txn.reset();
+    return commit_st;
+  }
+  txn.reset();
+
+  // Phase 2: pure-CPU MCV, histogram, and extended-stats construction followed
+  // by persistent `cf_sys` stats publication with zero active MVCC snapshot.
+  auto stats_res = BuildTableStatsFromSample(
+      table, std::move(sample_res.value()), opts.exec_ctx, opts.stop_flag);
+  if (!stats_res.ok()) {
+    return stats_res.status();
+  }
+
+  if (Status st = catalog.UpdateTableStats(stats_res.value(), observed_mods,
+                                           opts.force_bump_version);
+      !st.ok()) {
+    return st;
+  }
+
+  return stats_res;
 }
 
 }  // namespace rocksql

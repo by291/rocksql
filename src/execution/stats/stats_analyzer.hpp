@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// server/stats_analyzer.hpp — Shared Table Statistics, MCV & Histogram Builder
+// execution/stats/stats_analyzer.hpp — Shared Table Statistics & Histogram Builder
 // =============================================================================
 //
 // Collects persistent optimizer statistics (`TableStats` / `ColumnStats`) for a
@@ -43,6 +43,9 @@
 #include "txn/txn.hpp"
 
 namespace rocksql {
+
+class Catalog;
+class TxnManager;
 
 // Per-column streaming accumulator populated during Phase 1
 // (`ScanAndSampleTable`) and consumed during Phase 2
@@ -124,5 +127,34 @@ struct TableAnalyzeSample {
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,
     const std::atomic<bool>* stop_flag = nullptr);
+
+// Execution options for `RunTableAnalyzePass()`, unifying manual `ANALYZE`
+// (`Session::ExecuteAnalyze`) and background `AUTO-ANALYZE`
+// (`Database::RunAutoAnalyzeInternal`).
+struct AnalyzeRunOptions {
+  const ExecContext* exec_ctx = nullptr;
+  const std::atomic<bool>* stop_flag = nullptr;
+  uint32_t session_pid = 0;
+
+  // Manual `ANALYZE` always bumps `stats_version` so plan caches refresh;
+  // background `AUTO-ANALYZE` bumps only on material distribution drift.
+  bool force_bump_version = true;
+
+  // Optional out-parameter receiving the short-lived Phase 1 snapshot `txn_id`
+  // (used by `Session::ExecuteAnalyze` for `last_txn_id_` telemetry).
+  uint64_t* out_txn_id = nullptr;
+};
+
+// Executes the complete two-phase short-snapshot statistics refresh for one
+// table (caller MUST already hold `SHARE_UPDATE_EXCLUSIVE` MDL on `table`):
+//   1. Snapshots `observed_mods` STRICTLY BEFORE `txn_mgr.Begin()`.
+//   2. Opens a short `READ_ONLY` `REPEATABLE_READ` snapshot (WITHOUT adopting
+//      the caller's MDL owner), runs `ScanAndSampleTable()`, and immediately
+//      commits + destroys the snapshot so `OldestActiveReadTs()` advances.
+//   3. Runs pure-CPU `BuildTableStatsFromSample()` + `catalog.UpdateTableStats`
+//      with zero active MVCC snapshot.
+[[nodiscard]] Result<TableStats> RunTableAnalyzePass(
+    Catalog& catalog, TxnManager& txn_mgr, const TableCatalogEntry& table,
+    const AnalyzeRunOptions& opts = {});
 
 }  // namespace rocksql

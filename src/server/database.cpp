@@ -18,7 +18,7 @@
 #include "execution/olap_admission_gate.hpp"
 #include "execution/parallel_executor.hpp"
 #include "server/session.hpp"
-#include "server/stats_analyzer.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/spill_store.hpp"
@@ -629,76 +629,23 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
       continue;
     }
 
-    // Snapshot committed mutation count STRICTLY BEFORE `txn_manager_->Begin()`!
-    // Because `TxnManager` completes the commit watermark before firing the
-    // post-commit mutation callback, every commit counted in `observed_mods` is
-    // guaranteed visible in the snapshot we open next, while concurrent DML
-    // commits arriving after `Begin()` can never be masked out.
-    const uint64_t observed_mods =
-        catalog_->SnapshotTableModificationCount(tid);
+    // Run the unified two-phase short-snapshot statistics refresh (H9-a):
+    // MDL stays owned exclusively by `owner_guard` while `RunTableAnalyzePass`
+    // opens/commits its short `READ_ONLY` Phase 1 snapshot and then performs
+    // pure-CPU stats building + `cf_sys` persistence with `force_bump_version =
+    // false` so steady-state OLTP avoids plan-cache thrash.
+    AnalyzeRunOptions opts;
+    opts.stop_flag = &auto_analyze_stop_;
+    opts.session_pid = 0;
+    opts.force_bump_version = false;
 
-    // Open a short-lived `READ_ONLY` `REPEATABLE_READ` snapshot strictly for
-    // Phase 1 (MVCC scan + reservoir sampling). CRITICAL (Phase 6.4a H9-a):
-    // do NOT pass `owner_id` to `Begin()`! Keeping MDL owned exclusively by
-    // `owner_guard` (`ScopedOwnerRelease`) lets us commit and destroy `txn`
-    // immediately after `ScanAndSampleTable()` — unpinning MVCC GC before
-    // CPU-bound histogram/MCV construction and synchronous WAL stats fsync —
-    // while `SHARE_UPDATE_EXCLUSIVE` MDL remains held through
-    // `UpdateTableStats()`.
-    std::unique_ptr<Transaction> txn = txn_manager_->Begin(
-        IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
-        /*deferrable=*/false, /*session_pid=*/0);
-    if (!txn) {
-      continue;
-    }
-
-    auto sample_res = ScanAndSampleTable(*txn, *table, /*exec_ctx=*/nullptr,
-                                         &auto_analyze_stop_);
-    if (!sample_res.ok()) {
-      txn_manager_->Abort(txn.get());
-      txn.reset();
-      if (sample_res.status().sql_state() == SqlState::QUERY_CANCELED) {
-        break;
-      }
-      spdlog::warn("auto_analyze_table_failed table_id={} table={} reason=\"{}\"",
-                   tid, table->table_name, sample_res.status().message());
-      continue;
-    }
-
-    // Immediately unpin our MVCC snapshot in `ActiveTxnRegistry` before
-    // CPU-bound MCV/histogram building and synchronous WAL persistence.
-    if (Status commit_st = txn_manager_->Commit(txn.get()); !commit_st.ok()) {
-      txn_manager_->Abort(txn.get());
-      txn.reset();
-      spdlog::warn(
-          "auto_analyze_commit_failed table_id={} table={} reason=\"{}\"", tid,
-          table->table_name, commit_st.message());
-      continue;
-    }
-    txn.reset();
-
-    auto stats_res = BuildTableStatsFromSample(
-        *table, std::move(sample_res.value()), /*exec_ctx=*/nullptr,
-        &auto_analyze_stop_);
+    auto stats_res = RunTableAnalyzePass(*catalog_, *txn_manager_, *table, opts);
     if (!stats_res.ok()) {
       if (stats_res.status().sql_state() == SqlState::QUERY_CANCELED) {
         break;
       }
-      spdlog::warn("auto_analyze_build_failed table_id={} table={} reason=\"{}\"",
+      spdlog::warn("auto_analyze_table_failed table_id={} table={} reason=\"{}\"",
                    tid, table->table_name, stats_res.status().message());
-      continue;
-    }
-
-    // Background / `RunAutoAnalyzeOnce` stats refreshes always persist fresh
-    // statistics into `stats_by_table_id_`, while bumping `stats_versions_`
-    // strictly when table row count or column distributions changed materially
-    // (Phase 6.2 H5.4) so steady-state OLTP workloads avoid plan-cache thrash.
-    if (Status upd_st = catalog_->UpdateTableStats(
-            stats_res.value(), observed_mods, /*force_bump_version=*/false);
-        !upd_st.ok()) {
-      spdlog::warn(
-          "auto_analyze_persist_failed table_id={} table={} reason=\"{}\"", tid,
-          table->table_name, upd_st.message());
       continue;
     }
 

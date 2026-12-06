@@ -62,7 +62,7 @@
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
-#include "server/stats_analyzer.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/active_txn_registry.hpp"
