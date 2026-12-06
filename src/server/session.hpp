@@ -161,6 +161,7 @@ struct SimpleStatementStart {
   bool done = false;
   bool empty_query = false;
   bool is_streaming = false;
+  bool has_more_statements = false;
   std::vector<ColumnSchema> columns;
   QueryResult non_streaming_result;
 };
@@ -173,6 +174,21 @@ struct WireStreamBatch {
   bool finished = false;
   bool suspended = false;
   bool empty_query = false;
+};
+
+// Fused single-hop result for the first statement of a Simple Query
+// (`Session::ExecuteSimpleQueryFirstStep`, Phase 6.2 H6.2). Combines
+// `BeginSimpleQueryStream` + `StartNextSimpleStatement` + first bounded wire
+// batch (for streaming `SELECT`/`RETURNING`) inside ONE `WorkerPool` task so
+// single-statement OLTP queries complete in 1 hop instead of 3-4 hops.
+struct SimpleFirstStepResult {
+  bool done = false;
+  bool empty_query = false;
+  bool is_streaming = false;
+  bool has_more_statements = false;
+  std::vector<ColumnSchema> columns;
+  QueryResult non_streaming_result;
+  WireStreamBatch first_batch;
 };
 
 // PostgreSQL-compatible `plan_cache_mode` GUC controlling how prepared
@@ -197,6 +213,7 @@ struct PreparedStatementStats {
   uint64_t psp_variant_count = 0;
   uint64_t psp_cache_hits = 0;
   uint64_t psp_cache_misses = 0;
+  uint64_t parse_bind_reuses = 0;
 };
 
 class Session {
@@ -228,6 +245,8 @@ class Session {
 
   // Wire-Streaming Simple Query API (used by `PgConnection` for O(chunk)
   // resident memory and non-blocking TCP backpressure across large results):
+  [[nodiscard]] Result<SimpleFirstStepResult> ExecuteSimpleQueryFirstStep(
+      std::string_view sql);
   [[nodiscard]] Status BeginSimpleQueryStream(std::string_view sql);
   [[nodiscard]] Result<SimpleStatementStart> StartNextSimpleStatement();
   [[nodiscard]] Result<WireStreamBatch> FetchNextSimpleWireBatch();
@@ -461,6 +480,25 @@ class Session {
     static constexpr uint64_t kCustomPlanWarmupCount = 5;
     static constexpr size_t kMaxPspVariants = 8;
 
+    PlanCacheState();
+    ~PlanCacheState();
+
+    // Single-use validated `BoundStatement` captured during `Session::Parse()`
+    // (Phase 6.2 H6.2). Reused on run #1 / one-shot unnamed statements when
+    // `(ddl_epoch, search_path, timezone, param_types)` match and no active
+    // catalog overlay exists, eliminating double `Binder::BindWithParams`
+    // without requiring deep `BoundStatement::Clone()`. Stored inside
+    // `PlanCacheState` (shared onto `Portal`) so `CloseStatement` / unnamed
+    // overwrite between `Bind` and `Execute` stays 100% decoupled.
+    struct CachedParseBind {
+      std::unique_ptr<BoundStatement> bound;
+      uint64_t ddl_epoch = 0;
+      std::vector<std::string> search_path;
+      std::string timezone;
+      std::vector<LogicalType> param_types;
+    };
+    std::optional<CachedParseBind> cached_parse_bind;
+
     std::optional<CachedGenericPlan> generic_plan;
 
     // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
@@ -492,6 +530,7 @@ class Session {
     uint64_t total_custom_executions = 0;
     uint64_t total_generic_executions = 0;
     uint64_t total_invalidations = 0;
+    uint64_t total_parse_bind_reuses = 0;
   };
 
   struct PreparedStatement {

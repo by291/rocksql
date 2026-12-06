@@ -333,23 +333,9 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   state->sql = std::string(sql);
   state->started_at = std::chrono::steady_clock::now();
 
-  ExecContext stream_ctx = session_detail::BuildEffectiveExecContext(
-      nullptr, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
+  // Reuse `temp_ctx` directly instead of calling `BuildEffectiveExecContext` a
+  // second time (avoiding duplicate `spill_dir` string copies on every query).
+  ExecContext& stream_ctx = temp_ctx;
   stream_ctx.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
   const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
@@ -746,6 +732,41 @@ Status Session::CloseAllStreamingPortals(bool abort_txns) {
 // Wire-Streaming Simple Query API (used by `PgConnection::Handle(SimpleQueryMsg)`)
 // =============================================================================
 
+Result<SimpleFirstStepResult> Session::ExecuteSimpleQueryFirstStep(
+    std::string_view sql) {
+  if (Status begin_st = BeginSimpleQueryStream(sql); !begin_st.ok()) {
+    return begin_st;
+  }
+
+  auto start_res = StartNextSimpleStatement();
+  if (!start_res.ok()) {
+    return start_res.status();
+  }
+
+  SimpleStatementStart start = std::move(start_res).value();
+  SimpleFirstStepResult out;
+  out.done = start.done;
+  out.empty_query = start.empty_query;
+  out.is_streaming = start.is_streaming;
+  out.has_more_statements = start.has_more_statements;
+  out.columns = std::move(start.columns);
+  out.non_streaming_result = std::move(start.non_streaming_result);
+
+  // For streamable `SELECT` / `DML RETURNING`, pull and wire-encode the first
+  // bounded batch inside the exact same `WorkerPool` hop. Any immediate error
+  // (`SELECT 1 / 0`) propagates out BEFORE `PgConnection` writes `'T'`,
+  // preserving wire error deferral identically.
+  if (out.is_streaming) {
+    auto batch_res = FetchNextSimpleWireBatch();
+    if (!batch_res.ok()) {
+      return batch_res.status();
+    }
+    out.first_batch = std::move(batch_res).value();
+  }
+
+  return out;
+}
+
 Status Session::BeginSimpleQueryStream(std::string_view sql) {
   AbortSimpleQueryStream();
 
@@ -870,15 +891,21 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
       LogQueryComplete("simple", sql, last_txn_id_,
                        non_streaming.command_tag, rows, ms);
     }
+    bool more_stmts = false;
     if (simple_stream_ != nullptr) {
       if (simple_stream_->stmt_activity_armed) {
         EndStreamingStatementActivity();
         simple_stream_->stmt_activity_armed = false;
       }
+      more_stmts = (simple_stream_->next_idx < simple_stream_->stmts.size());
+      if (!more_stmts) {
+        simple_stream_.reset();
+      }
     }
 
     SimpleStatementStart out;
     out.is_streaming = false;
+    out.has_more_statements = more_stmts;
     out.non_streaming_result = std::move(non_streaming);
     return out;
   }
@@ -893,6 +920,8 @@ Result<SimpleStatementStart> Session::StartNextSimpleStatement() {
 
   SimpleStatementStart out;
   out.is_streaming = true;
+  out.has_more_statements =
+      (simple_stream_->next_idx < simple_stream_->stmts.size());
   out.columns = simple_stream_->active_stmt->columns;
   return out;
 }
@@ -1019,9 +1048,14 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
     if (ShouldLogQueryComplete(ms)) {
       LogQueryComplete("simple", sql, last_txn_id_, tag, total_rows, ms);
     }
-    if (simple_stream_ != nullptr && simple_stream_->stmt_activity_armed) {
-      EndStreamingStatementActivity();
-      simple_stream_->stmt_activity_armed = false;
+    if (simple_stream_ != nullptr) {
+      if (simple_stream_->stmt_activity_armed) {
+        EndStreamingStatementActivity();
+        simple_stream_->stmt_activity_armed = false;
+      }
+      if (simple_stream_->next_idx >= simple_stream_->stmts.size()) {
+        simple_stream_.reset();
+      }
     }
 
     batch.finished = true;

@@ -340,6 +340,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return fail(FailInTxn(std::move(mdl_st)));
   }
 
+  const uint64_t parse_ddl_epoch = catalog->ddl_epoch();
   std::vector<LogicalType> resolved_params;
   auto bound_res = Binder::BindWithParams(*entry.parsed_ast, *catalog,
                                           param_hints, &resolved_params);
@@ -371,6 +372,23 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   } else if (bound.kind == BoundStmtKind::EXPLAIN) {
     entry.columns = {ColumnSchema{"QUERY PLAN", LogicalType{TypeId::TEXT}}};
     entry.returns_rows = true;
+  }
+
+  // Retain the validated `BoundStatement` inside `PlanCacheState` for single-use
+  // reuse on run #1 / one-shot unnamed statements (Phase 6.2 H6.2), skipping
+  // redundant `Binder::BindWithParams` when DDL epoch / `search_path` /
+  // `timezone` / `param_types` remain unchanged and no overlay is active.
+  const bool bind_cacheable =
+      (bound.kind == BoundStmtKind::SELECT ||
+       bound.kind == BoundStmtKind::INSERT ||
+       bound.kind == BoundStmtKind::UPDATE ||
+       bound.kind == BoundStmtKind::DELETE) &&
+      !catalog->HasActiveTxnOverlay(active_txn_ ? active_txn_->txn_id() : 0);
+  if (bind_cacheable && entry.plan_cache != nullptr) {
+    entry.plan_cache->cached_parse_bind = PlanCacheState::CachedParseBind{
+        std::move(bound_res).value(), parse_ddl_epoch,
+        gucs_.effective.search_path, gucs_.effective.timezone,
+        entry.param_types};
   }
 
   prepared_statements_.insert_or_assign(stmt_name, std::move(entry));
@@ -695,7 +713,9 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     return err;
   }
 
+  bool opened_this_call = false;
   if (!portal.executed && portal.stream == nullptr) {
+    opened_this_call = true;
     const auto started_at = std::chrono::steady_clock::now();
     last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
 
@@ -800,7 +820,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
 
     // Ensure no OTHER suspended portal holds open iterators/locks if the
     // caller switched back to this portal (both `IN_TXN` and `IDLE` modes).
-    {
+    if (!opened_this_call) {
       Status mat_st = (txn_state_ == TxnState::IN_TXN)
                           ? MaterializeSuspendedInTxnPortals(&portal_name)
                           : MaterializeSuspendedIdlePortals(&portal_name);
@@ -1120,7 +1140,9 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     active_portal_exec_armed_ = true;
   }
 
+  bool opened_this_call = false;
   if (!portal.executed && portal.stream == nullptr) {
+    opened_this_call = true;
     last_txn_id_ = active_txn_ ? active_txn_->txn_id() : 0;
 
     const std::string& sql = portal_sql;
@@ -1203,7 +1225,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
   // Direct Columnar `DataChunk` -> Wire Streaming Path (`portal.stream`)
   // ---------------------------------------------------------------------------
   if (portal.stream != nullptr) {
-    if (is_first_batch) {
+    if (is_first_batch && !opened_this_call) {
       Status mat_st = (txn_state_ == TxnState::IN_TXN)
                           ? MaterializeSuspendedInTxnPortals(&portal_name)
                           : MaterializeSuspendedIdlePortals(&portal_name);
@@ -1560,6 +1582,7 @@ std::optional<PreparedStatementStats> Session::GetPreparedStatementStats(
     stats.psp_variant_count = cache->psp_variants.size();
     stats.psp_cache_hits = cache->total_psp_hits;
     stats.psp_cache_misses = cache->total_psp_misses;
+    stats.parse_bind_reuses = cache->total_parse_bind_reuses;
   }
   return stats;
 }

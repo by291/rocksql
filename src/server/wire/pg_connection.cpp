@@ -707,22 +707,6 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
-  Status begin_st = co_await RunOnWorkerPool(
-      worker_pool_, CurrentTaskPriority(),
-      [&]() { return session_->BeginSimpleQueryStream(msg.query); });
-  if (co_await TerminateIfFatal(begin_st)) {
-    co_return false;
-  }
-
-  if (!begin_st.ok()) {
-    if (!(co_await wire_async::SendErrorResponse(*stream_, begin_st)).ok()) {
-      co_return false;
-    }
-    co_return (co_await wire_async::SendReadyForQuery(
-                   *stream_, session_->TransactionStatusChar()))
-        .ok();
-  }
-
   auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
     co_await RunOnWorkerPool(worker_pool_, CurrentTaskPriority(), [this]() {
       session_->AbortSimpleQueryStream();
@@ -730,7 +714,116 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     });
   };
 
-  while (true) {
+  // Phase 6.2 H6.2 — Single-Hop Simple Query Fusion:
+  //   Parse + start statement #1 + (for streaming `SELECT`/`RETURNING`) pull
+  //   the first bounded wire batch inside ONE `WorkerPool` task. Single-
+  //   statement OLTP point `SELECT` and DML complete in 1 hop (down from 4 / 3
+  //   hops); multi-batch large `SELECT`s and multi-statement scripts seamlessly
+  //   continue below without any trailing empty EOF hop.
+  auto first_res = co_await RunOnWorkerPool(
+      worker_pool_, CurrentTaskPriority(),
+      [&]() { return session_->ExecuteSimpleQueryFirstStep(msg.query); });
+  if (co_await TerminateIfFatal(first_res.status())) {
+    co_return false;
+  }
+
+  if (!first_res.ok()) {
+    if (!co_await SyncReportedTimeZone()) {
+      co_return false;
+    }
+    if (!(co_await wire_async::SendErrorResponse(*stream_, first_res.status()))
+             .ok()) {
+      co_return false;
+    }
+    co_return (co_await wire_async::SendReadyForQuery(
+                   *stream_, session_->TransactionStatusChar()))
+        .ok();
+  }
+
+  const SimpleFirstStepResult& first = first_res.value();
+  bool has_more_statements = first.has_more_statements;
+
+  if (first.empty_query) {
+    if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
+      co_return false;
+    }
+    has_more_statements = false;
+  } else if (!first.done) {
+    if (!first.is_streaming) {
+      if (!co_await SyncReportedTimeZone()) {
+        co_await abort_simple_on_io_error();
+        co_return false;
+      }
+      if (!(co_await wire_async::SendQueryResult(
+                *stream_, first.non_streaming_result,
+                session_->effective_timezone().get()))
+               .ok()) {
+        co_await abort_simple_on_io_error();
+        co_return false;
+      }
+    } else {
+      // First batch already succeeded inside `ExecuteSimpleQueryFirstStep`, so
+      // error deferral is preserved: write `RowDescription` ('T') followed by
+      // the pre-encoded first wire batch.
+      if (!(co_await wire_async::SendRowDescription(*stream_, first.columns))
+               .ok()) {
+        co_await abort_simple_on_io_error();
+        co_return false;
+      }
+      if (!first.first_batch.wire_bytes.empty()) {
+        if (!(co_await wire_async::SendRawBytes(*stream_,
+                                                first.first_batch.wire_bytes))
+                 .ok()) {
+          co_await abort_simple_on_io_error();
+          co_return false;
+        }
+      }
+
+      // If statement #1 spans multiple wire batches, stream the remainder.
+      if (!first.first_batch.finished) {
+        while (true) {
+          auto batch_res = co_await RunOnWorkerPool(
+              worker_pool_, CurrentTaskPriority(),
+              [&]() { return session_->FetchNextSimpleWireBatch(); });
+          if (co_await TerminateIfFatal(batch_res.status())) {
+            co_return false;
+          }
+
+          if (!batch_res.ok()) {
+            if (!co_await SyncReportedTimeZone()) {
+              co_return false;
+            }
+            if (!(co_await wire_async::SendErrorResponse(*stream_,
+                                                         batch_res.status()))
+                     .ok()) {
+              co_return false;
+            }
+            co_return (co_await wire_async::SendReadyForQuery(
+                           *stream_, session_->TransactionStatusChar()))
+                .ok();
+          }
+
+          const WireStreamBatch& batch = batch_res.value();
+          if (!batch.wire_bytes.empty()) {
+            if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
+                     .ok()) {
+              co_await abort_simple_on_io_error();
+              co_return false;
+            }
+          }
+
+          if (batch.finished) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Continuation loop strictly for multi-statement Simple Query scripts
+  // (`has_more_statements == true`), terminating immediately on the last
+  // statement with zero trailing empty EOF hop.
+  while (has_more_statements) {
     auto start_res = co_await RunOnWorkerPool(
         worker_pool_, CurrentTaskPriority(),
         [&]() { return session_->StartNextSimpleStatement(); });
@@ -753,6 +846,7 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
 
     const SimpleStatementStart& start = start_res.value();
+    has_more_statements = start.has_more_statements;
     if (start.empty_query) {
       if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
         co_return false;
@@ -778,11 +872,6 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
       continue;
     }
 
-    // Streamable `SELECT` / `DML ... RETURNING`: defer sending `RowDescription`
-    // ('T') until the first bounded batch (`<= 64 KiB` / `4096` rows) succeeds
-    // and passes `TerminateIfFatal`, so immediate errors (`SELECT 1 / 0`) and
-    // self-termination (`SELECT pg_terminate_backend(pg_backend_pid())`) never
-    // emit a stray `'T'` frame ahead of `ErrorResponse` / `FATAL 57P01`.
     bool sent_row_desc = false;
 
     while (true) {

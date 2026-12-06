@@ -316,6 +316,9 @@ bool AnyMetadataHiddenBySnapshot(
 
 }  // namespace
 
+Session::PlanCacheState::PlanCacheState() = default;
+Session::PlanCacheState::~PlanCacheState() = default;
+
 Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
@@ -454,9 +457,32 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       plan_cache->psp_profile_computed = false;
       plan_cache->psp_profile = PspStatementProfile{};
       plan_cache->psp_variants.clear();
+      plan_cache->cached_parse_bind.reset();
       ++plan_cache->total_invalidations;
     }
   }
+
+  // Single-use consumer for `Session::Parse()`'s cached `BoundStatement`
+  // (Phase 6.2 H6.2). Validates `(ddl_epoch, search_path, timezone,
+  // param_types)` and always clears `cached_parse_bind` on consumption or
+  // staleness so no moved-out or outdated `BoundStatement` can ever be reused.
+  auto take_cached_parse_bind = [&]() -> std::unique_ptr<BoundStatement> {
+    if (!plan_cache->cached_parse_bind.has_value()) {
+      return nullptr;
+    }
+    auto& cpb = *plan_cache->cached_parse_bind;
+    const bool valid =
+        cpb.bound != nullptr && cpb.ddl_epoch == cur_ddl_epoch &&
+        cpb.search_path == cur_search_path && cpb.timezone == cur_timezone &&
+        cpb.param_types == cur_param_types;
+    std::unique_ptr<BoundStatement> taken;
+    if (valid) {
+      taken = std::move(cpb.bound);
+      ++plan_cache->total_parse_bind_reuses;
+    }
+    plan_cache->cached_parse_bind.reset();
+    return taken;
+  };
 
   // ---------------------------------------------------------------------------
   // Plan Builders (Custom Plan vs Generic Plan)
@@ -477,6 +503,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       [&](std::unique_ptr<BoundStatement> prebound = nullptr)
       -> Result<BuiltCustomPlan> {
     std::unique_ptr<BoundStatement> bound = std::move(prebound);
+    if (bound == nullptr) {
+      bound = take_cached_parse_bind();
+    }
     if (bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)
@@ -528,6 +557,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
           std::unique_ptr<BoundStatement> prebound = nullptr)
       -> Result<BuiltGenericPlan> {
     std::unique_ptr<BoundStatement> bound = std::move(prebound);
+    if (bound == nullptr) {
+      bound = take_cached_parse_bind();
+    }
     if (bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)
@@ -674,15 +706,18 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     if (plan_cache->psp_profile_computed) {
       active_profile = &plan_cache->psp_profile;
     } else {
-      auto bound_res =
-          (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
-                                       nullptr)
-              : Binder::Bind(stmt, *catalog);
-      if (!bound_res.ok()) {
-        return bound_res.status();
+      first_bound = take_cached_parse_bind();
+      if (first_bound == nullptr) {
+        auto bound_res =
+            (param_type_hints != nullptr)
+                ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                                         nullptr)
+                : Binder::Bind(stmt, *catalog);
+        if (!bound_res.ok()) {
+          return bound_res.status();
+        }
+        first_bound = std::move(bound_res).value();
       }
-      first_bound = std::move(bound_res).value();
       const auto bound_tables = CollectBoundStatementTables(*first_bound);
       auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
       const bool any_hidden =
@@ -764,6 +799,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   //      DML (`WHERE pk = $1`), skipping the 5-run custom-plan warmup tax.
   if (plan_cache->custom_plan_count == 0 &&
       !plan_cache->generic_plan.has_value()) {
+    if (first_bound == nullptr) {
+      first_bound = take_cached_parse_bind();
+    }
     if (first_bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)

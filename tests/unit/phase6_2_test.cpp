@@ -681,5 +681,114 @@ TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
   }
 }
 
+// =============================================================================
+// H6.2: Single-Hop Simple Query Fusion & Extended Query Parse Bind Reuse
+// =============================================================================
+
+TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
+  TempDirGuard dir("h6_wire_bind");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE wire_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO wire_t VALUES (1, 10), (2, 20), (3, 30)").ok());
+
+  // 1. Single-statement Simple Query `SELECT` completes in 1 fused step
+  //    (`is_streaming == true`, `first_batch.finished == true`,
+  //    `has_more_statements == false`).
+  {
+    auto step = sess->ExecuteSimpleQueryFirstStep(
+        "SELECT id, v FROM wire_t WHERE id = 2");
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_TRUE(step.value().is_streaming);
+    EXPECT_TRUE(step.value().first_batch.finished);
+    EXPECT_FALSE(step.value().has_more_statements);
+    EXPECT_FALSE(step.value().first_batch.wire_bytes.empty());
+  }
+
+  // 2. Single-statement Simple Query DML completes in 1 fused step
+  //    (`is_streaming == false`, `has_more_statements == false`).
+  {
+    auto step = sess->ExecuteSimpleQueryFirstStep(
+        "UPDATE wire_t SET v = 25 WHERE id = 2");
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_FALSE(step.value().is_streaming);
+    EXPECT_FALSE(step.value().has_more_statements);
+    EXPECT_EQ(step.value().non_streaming_result.rows_affected, 1u);
+  }
+
+  // 3. Multi-statement script reports `has_more_statements == true` on stmt #1
+  //    and `has_more_statements == false` on the final statement (0 EOF hop).
+  {
+    auto first = sess->ExecuteSimpleQueryFirstStep(
+        "SELECT v FROM wire_t WHERE id = 1; SELECT v FROM wire_t WHERE id = 2");
+    ASSERT_TRUE(first.ok()) << first.status().message();
+    EXPECT_TRUE(first.value().is_streaming);
+    EXPECT_TRUE(first.value().first_batch.finished);
+    EXPECT_TRUE(first.value().has_more_statements);
+
+    auto second = sess->StartNextSimpleStatement();
+    ASSERT_TRUE(second.ok()) << second.status().message();
+    EXPECT_TRUE(second.value().is_streaming);
+    EXPECT_FALSE(second.value().has_more_statements);
+
+    auto second_batch = sess->FetchNextSimpleWireBatch();
+    ASSERT_TRUE(second_batch.ok()) << second_batch.status().message();
+    EXPECT_TRUE(second_batch.value().finished);
+  }
+
+  // 4. Immediate error in streaming statement #1 returns error status cleanly
+  //    before any `RowDescription` is emitted.
+  {
+    auto err_step = sess->ExecuteSimpleQueryFirstStep("SELECT 1 / 0");
+    ASSERT_FALSE(err_step.ok());
+    EXPECT_EQ(err_step.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  }
+
+  // 5. Extended Query `Parse` bind reuse: run #1 reuses `CachedParseBind`
+  //    (`parse_bind_reuses == 1`) with zero double bind; DDL / `search_path`
+  //    change between `Parse` and `Execute` discards stale `CachedParseBind`
+  //    cleanly (`parse_bind_reuses == 0`).
+  {
+    ASSERT_TRUE(
+        sess->Parse("reuse_pk", "SELECT v FROM wire_t WHERE id = $1", {}).ok());
+    ASSERT_TRUE(sess->Bind("", "reuse_pk", {}, {"2"}, {}).ok());
+    auto r = sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().rows.size(), 1u);
+    EXPECT_EQ(r.value().rows[0][0].GetInt4(), 25);
+
+    auto st = sess->GetPreparedStatementStats("reuse_pk");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->parse_bind_reuses, 1u);
+    EXPECT_EQ(st->generic_plan_executions, 1u);
+    EXPECT_EQ(st->custom_plan_executions, 0u);
+
+    // DDL between `Parse` and `Execute` invalidates stale `CachedParseBind`.
+    ASSERT_TRUE(
+        sess->Parse("stale_bind", "SELECT v FROM wire_t WHERE id = $1", {})
+            .ok());
+    ASSERT_TRUE(sess->Execute("CREATE INDEX idx_wire_v ON wire_t (v)").ok());
+    ASSERT_TRUE(sess->Bind("", "stale_bind", {}, {"3"}, {}).ok());
+    auto r2 = sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    EXPECT_EQ(r2.value().rows[0][0].GetInt4(), 30);
+
+    auto st2 = sess->GetPreparedStatementStats("stale_bind");
+    ASSERT_TRUE(st2.has_value());
+    EXPECT_EQ(st2->parse_bind_reuses, 0u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql
