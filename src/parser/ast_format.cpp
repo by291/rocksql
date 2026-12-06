@@ -575,6 +575,20 @@ std::string FormatExpr(const Expr& expr) {
         }
       }
 
+      // SQL-standard niladic `SQLValueFunction` keywords (`CURRENT_TIMESTAMP`,
+      // `CURRENT_DATE`, `LOCALTIMESTAMP`, etc.) are rejected by PostgreSQL's
+      // grammar if followed by empty parentheses `()`. Emit bare keyword form
+      // whenever they have zero arguments and no window/filter clauses.
+      if (e.args.empty() && !e.agg_star && !e.agg_distinct &&
+          e.agg_filter == nullptr && e.over == nullptr &&
+          (e.func_name == "current_date" ||
+           e.func_name == "current_timestamp" ||
+           e.func_name == "localtimestamp" || e.func_name == "current_time" ||
+           e.func_name == "localtime" || e.func_name == "current_user" ||
+           e.func_name == "session_user" || e.func_name == "current_catalog")) {
+        return e.func_name;
+      }
+
       std::string out = e.func_name + "(";
       if (e.agg_star) {
         out += "*";

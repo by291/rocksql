@@ -269,14 +269,15 @@ add_library(rocksql_core STATIC
   src/execution/operators/cte.cpp
   src/execution/operators/union_table_func.cpp
   src/execution/stats/stats_analyzer.cpp
+  src/ddl/ddl_executor.cpp
+  src/ddl/alter_table_executor.cpp
   src/server/cli_config.cpp
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/session.cpp
   src/server/plan_cache_manager.cpp
   src/server/session_streaming.cpp
-  src/server/session_alter_table.cpp
-  src/server/session_ddl.cpp
+  src/server/session_utility.cpp
   src/server/metadata_lock_planner.cpp
   src/server/session_extended.cpp
   src/server/guc_registry.cpp

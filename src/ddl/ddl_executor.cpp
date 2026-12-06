@@ -1,35 +1,27 @@
 // =============================================================================
-// server/session_ddl.cpp — DDL, ANALYZE & EXPLAIN Execution
+// ddl/ddl_executor.cpp — Standalone Transactional DDL Execution
 // =============================================================================
 //
-// Implements `Session`'s schema modification, optimizer statistics collection,
-// and query plan inspection handlers:
-//   - Unified transactional & standalone DDL (`CREATE/DROP TABLE`,
-//     `CREATE/DROP INDEX`, `TRUNCATE`, `CREATE TABLE AS`, `CREATE/ALTER/DROP
-//     SEQUENCE`, `CREATE/DROP/ALTER SCHEMA`, `CREATE/DROP/ALTER VIEW`,
-//     `CREATE/DROP TYPE`)
-//   - `ANALYZE [table]` MVCC snapshot scanning & CBO stats persistence
-//   - `EXPLAIN [ANALYZE]` physical plan formatting & telemetry execution
-//
-// Metadata Lock (MDL) acquisition lives in `src/server/session_mdl.cpp`.
+// Executes all transactional SQL DDL statements (`CREATE/DROP TABLE`,
+// `CREATE/DROP INDEX`, `CREATE/ALTER/DROP SCHEMA`, `CREATE/ALTER/DROP VIEW`,
+// `CREATE/DROP TYPE`, `CREATE/ALTER/DROP SEQUENCE`, `CREATE/DROP STATISTICS`,
+// `CREATE TABLE AS`, `TRUNCATE`, and `ALTER TABLE`) strictly through narrow
+// `ddl::DdlContext` handles — zero `#include "server/..."` and zero wire
+// protocol dependencies.
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "ddl/ddl_executor.hpp"
 
+#include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
-#include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
-#include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -38,50 +30,90 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/status.hpp"
+#include "common/value.hpp"
+#include "ddl/alter_table_executor.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
-#include "optimizer/optimizer.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "parser/ast.hpp"
-#include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
-#include "server/database.hpp"
-#include "execution/stats/stats_analyzer.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/row_codec.hpp"
-#include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
-#include "txn/txn_manager.hpp"
 
-namespace rocksql {
+namespace rocksql::ddl {
 namespace {
 
-QueryResult FormatExplainQueryResult(const std::string& plan_text) {
-  QueryResult result;
-  result.command_tag = "EXPLAIN";
-  result.columns.push_back(
-      ColumnSchema{"QUERY PLAN", LogicalType{TypeId::TEXT}});
-
-  // Split indented multi-line physical plan text into 1-column `TEXT` rows,
-  // matching PostgreSQL's `EXPLAIN` output framing.
-  std::istringstream lines(plan_text);
-  std::string line;
-  while (std::getline(lines, line)) {
-    result.rows.push_back({Value::MakeText(std::move(line))});
+// Compiles and executes the bound `INSERT ... SELECT` driving `CREATE TABLE AS`
+// strictly inside `ctx.txn`, promoting statement writes on success or rolling
+// back statement writes on error.
+Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
+                                        const DdlContext& ctx) {
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = ctx.catalog;
+  opt_ctx.snapshot_read_ts = ctx.txn->read_ts();
+  if (ctx.optimizer_config != nullptr) {
+    opt_ctx.config = *ctx.optimizer_config;
   }
 
-  return result;
+  auto logical_res = Planner::CreateLogicalPlan(ins);
+  if (!logical_res.ok()) {
+    return logical_res.status();
+  }
+
+  std::unique_ptr<LogicalPlanNode> optimized =
+      Planner::OptimizeLogicalPlan(std::move(logical_res).value(), opt_ctx);
+
+  auto physical_res = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
+  if (!physical_res.ok()) {
+    return physical_res.status();
+  }
+
+  ExecContext run_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/true);
+  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+  if (run_ctx.txn_start_pg_usecs == 0) {
+    run_ctx.txn_start_pg_usecs = ctx.txn->start_pg_usecs();
+  }
+  if (run_ctx.stmt_start_pg_usecs == 0) {
+    run_ctx.stmt_start_pg_usecs = now_usecs;
+  }
+
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      *physical_res.value(), ctx.txn, ctx.catalog, /*collect_telemetry=*/false,
+      &run_ctx, /*discard_results=*/false);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+  std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
+
+  if (Status st = exec->Execute(); !st.ok()) {
+    ctx.txn->RollbackStatement();
+    return st;
+  }
+
+  if (Status st = ctx.txn->CommitStatement(); !st.ok()) {
+    ctx.txn->RollbackStatement();
+    return st;
+  }
+
+  return exec->rows_affected();
 }
 
 }  // namespace
 
-Result<QueryResult> Session::ExecuteUnifiedDdlBody(
-    const ast::Statement& stmt, Transaction* txn, const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
+Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
+                                      const DdlContext& ctx) {
+  if (ctx.catalog == nullptr || ctx.txn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ddl::ExecuteDdlStatement called without catalog or transaction");
+  }
+
+  Catalog* catalog = ctx.catalog;
+  Transaction* txn = ctx.txn;
   const auto t0 = std::chrono::steady_clock::now();
   const uint64_t txn_id = txn->txn_id();
-  const bool in_explicit_txn = (active_txn_.get() == txn);
 
   auto elapsed_ms = [&t0]() {
     return std::chrono::duration<double, std::milli>(
@@ -102,12 +134,13 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!tbl_res.ok()) {
       return tbl_res.status();
     }
+
     spdlog::info(
         "ddl_create_table conn_id={} txn_id={} in_txn={} schema={} table={} "
         "cols={} elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, create.request.schema_name,
+        ctx.conn_id, txn_id, ctx.in_explicit_txn, create.request.schema_name,
         create.request.table_name, create.request.columns.size(), elapsed_ms());
-    return QueryResult{.command_tag = "CREATE TABLE"};
+    return DdlResult{.command_tag = "CREATE TABLE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -121,17 +154,19 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const auto& create_idx =
         static_cast<const BoundCreateIndex&>(*bound_res.value());
     auto idx_res =
-        catalog->CreateIndexInTxn(create_idx.request, txn, activity_.get());
+        catalog->CreateIndexInTxn(create_idx.request, txn, ctx.activity);
     if (!idx_res.ok()) {
       return idx_res.status();
     }
+
     spdlog::info(
         "ddl_create_index conn_id={} txn_id={} in_txn={} schema={} index={} "
         "table={} unique={} elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, create_idx.request.schema_name,
-        create_idx.request.index_name, create_idx.request.table_name,
-        create_idx.request.is_unique, elapsed_ms());
-    return QueryResult{.command_tag = "CREATE INDEX"};
+        ctx.conn_id, txn_id, ctx.in_explicit_txn,
+        create_idx.request.schema_name, create_idx.request.index_name,
+        create_idx.request.table_name, create_idx.request.is_unique,
+        elapsed_ms());
+    return DdlResult{.command_tag = "CREATE INDEX"};
   }
 
   // ---------------------------------------------------------------------------
@@ -148,12 +183,14 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!seq_res.ok()) {
       return seq_res.status();
     }
+
     spdlog::info(
         "ddl_create_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
         "elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, create_seq.request.schema_name,
-        create_seq.request.seq_name, elapsed_ms());
-    return QueryResult{.command_tag = "CREATE SEQUENCE"};
+        ctx.conn_id, txn_id, ctx.in_explicit_txn,
+        create_seq.request.schema_name, create_seq.request.seq_name,
+        elapsed_ms());
+    return DdlResult{.command_tag = "CREATE SEQUENCE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -170,12 +207,13 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         !st.ok()) {
       return st;
     }
+
     spdlog::info(
         "ddl_alter_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
         "elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, alter_seq.request.schema_name,
+        ctx.conn_id, txn_id, ctx.in_explicit_txn, alter_seq.request.schema_name,
         alter_seq.request.seq_name, elapsed_ms());
-    return QueryResult{.command_tag = "ALTER SEQUENCE"};
+    return DdlResult{.command_tag = "ALTER SEQUENCE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -193,12 +231,13 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         !st.ok()) {
       return st;
     }
+
     spdlog::info(
         "ddl_drop_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
         "if_exists={} elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, drop_seq.schema_name,
+        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_seq.schema_name,
         drop_seq.seq_name, drop_seq.if_exists, elapsed_ms());
-    return QueryResult{.command_tag = "DROP SEQUENCE"};
+    return DdlResult{.command_tag = "DROP SEQUENCE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -215,7 +254,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!sch_res.ok()) {
       return sch_res.status();
     }
-    return QueryResult{.command_tag = "CREATE SCHEMA"};
+    return DdlResult{.command_tag = "CREATE SCHEMA"};
   }
 
   // ---------------------------------------------------------------------------
@@ -244,7 +283,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     if (schemas_to_drop.empty()) {
-      return QueryResult{.command_tag = "DROP SCHEMA"};
+      return DdlResult{.command_tag = "DROP SCHEMA"};
     }
 
     std::vector<std::shared_ptr<const TableCatalogEntry>> in_tables;
@@ -297,7 +336,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
           return st;
         }
       }
-      return QueryResult{.command_tag = "DROP SCHEMA"};
+      return DdlResult{.command_tag = "DROP SCHEMA"};
     }
 
     // Strip cross-schema extended statistics belonging to any dropped schema
@@ -328,7 +367,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     //   2. Strip referencing FKs on surviving external child tables and
     //      cross-table FKs between co-dropped tables.
     //   3. Drop all tables in the dropped schemas (also drops owned sequences).
-    //   4. Drop all remaining standalone sequences in the dropped schemas.
+    //   4. Drop all remaining standalone sequences and composite types.
     //   5. Drop the schemas themselves.
     for (const auto& tbl : in_tables) {
       for (const auto& dep_view :
@@ -336,6 +375,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         seed_views.push_back(dep_view);
       }
     }
+
     const auto views_to_drop =
         catalog->CollectTransitiveDependentViewsReverseTopo(seed_views);
     for (const auto& v : views_to_drop) {
@@ -422,7 +462,9 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
 
     for (const std::string& sch : schemas_to_drop) {
       for (const auto& ct : catalog->ListCompositeTypesInSchema(sch)) {
-        if (ct == nullptr) continue;
+        if (ct == nullptr) {
+          continue;
+        }
         if (Status st = catalog->DropCompositeTypeInTxn(
                 ct->schema_name, ct->type_name, /*if_exists=*/true,
                 /*cascade=*/true, txn);
@@ -439,7 +481,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
-    return QueryResult{.command_tag = "DROP SCHEMA"};
+    return DdlResult{.command_tag = "DROP SCHEMA"};
   }
 
   // ---------------------------------------------------------------------------
@@ -455,7 +497,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!res.ok()) {
       return res.status();
     }
-    return QueryResult{.command_tag = "CREATE TYPE"};
+    return DdlResult{.command_tag = "CREATE TYPE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -474,7 +516,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return st;
       }
     }
-    return QueryResult{.command_tag = "DROP TYPE"};
+    return DdlResult{.command_tag = "DROP TYPE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -490,7 +532,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         !st.ok()) {
       return st;
     }
-    return QueryResult{.command_tag = "ALTER SCHEMA"};
+    return DdlResult{.command_tag = "ALTER SCHEMA"};
   }
 
   // ---------------------------------------------------------------------------
@@ -506,7 +548,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!view_res.ok()) {
       return view_res.status();
     }
-    return QueryResult{.command_tag = "CREATE VIEW"};
+    return DdlResult{.command_tag = "CREATE VIEW"};
   }
 
   // ---------------------------------------------------------------------------
@@ -523,7 +565,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!id_res.ok()) {
       return id_res.status();
     }
-    return QueryResult{.command_tag = "CREATE STATISTICS"};
+    return DdlResult{.command_tag = "CREATE STATISTICS"};
   }
 
   // ---------------------------------------------------------------------------
@@ -543,7 +585,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return st;
       }
     }
-    return QueryResult{.command_tag = "DROP STATISTICS"};
+    return DdlResult{.command_tag = "DROP STATISTICS"};
   }
 
   // ---------------------------------------------------------------------------
@@ -573,7 +615,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     if (drop_views.empty()) {
-      return QueryResult{.command_tag = "DROP VIEW"};
+      return DdlResult{.command_tag = "DROP VIEW"};
     }
 
     // Under `RESTRICT`, reject if any surviving view outside `drop_vids`
@@ -591,8 +633,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
-    // Post-order DFS handles both `CASCADE` (including external transitive
-    // dependents) and multi-view `DROP VIEW v1, v2` regardless of listed order.
+    // Reverse topological order handles both `CASCADE` (including external
+    // transitive dependents) and multi-view `DROP VIEW v1, v2`.
     const auto ordered_drops =
         catalog->CollectTransitiveDependentViewsReverseTopo(drop_views);
     for (const auto& v : ordered_drops) {
@@ -606,7 +648,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
-    return QueryResult{.command_tag = "DROP VIEW"};
+    return DdlResult{.command_tag = "DROP VIEW"};
   }
 
   // ---------------------------------------------------------------------------
@@ -620,22 +662,22 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const auto& alt = static_cast<const BoundAlterView&>(*bound_res.value());
     if (alt.if_exists &&
         !catalog->GetView(alt.schema_name, alt.view_name).ok()) {
-      return QueryResult{.command_tag = "ALTER VIEW"};
+      return DdlResult{.command_tag = "ALTER VIEW"};
     }
     if (Status st = catalog->RenameViewInTxn(alt.schema_name, alt.view_name,
                                              alt.new_name, txn);
         !st.ok()) {
       return st;
     }
-    return QueryResult{.command_tag = "ALTER VIEW"};
+    return DdlResult{.command_tag = "ALTER VIEW"};
   }
 
   // ---------------------------------------------------------------------------
-  // `ALTER TABLE` (delegated to `session_alter_table.cpp` in Task 4)
+  // `ALTER TABLE` (delegated to `ddl/alter_table_executor.cpp`)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::ALTER_TABLE) {
-    return ExecuteAlterTableTxn(static_cast<const ast::AlterTableStmt&>(stmt),
-                                txn, exec_ctx);
+    return ExecuteAlterTableStatement(
+        static_cast<const ast::AlterTableStmt&>(stmt), ctx);
   }
 
   // ---------------------------------------------------------------------------
@@ -662,7 +704,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     // creation AND query execution when the relation already exists.
     if (catalog->RelationNameExists(schema, ctas.table_name)) {
       if (ctas.if_not_exists) {
-        return QueryResult{.command_tag = "SELECT 0"};
+        return DdlResult{.command_tag = "SELECT 0"};
       }
       return Status::Error(SqlState::DUPLICATE_TABLE,
                            "relation \"" + ctas.table_name + "\" already exists");
@@ -725,7 +767,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     if (ctas.skip_data) {
-      return QueryResult{.command_tag = "SELECT 0"};
+      return DdlResult{.command_tag = "SELECT 0"};
     }
 
     // Pipe the bound `SELECT` directly through `Planner -> Optimizer ->
@@ -738,40 +780,16 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
     ins.source_query = std::move(bound_sel);
 
-    auto physical_res = session_detail::BuildPhysicalPlan(
-        ins, BuildOptimizerContext(catalog, txn->read_ts()));
-    if (!physical_res.ok()) {
-      return physical_res.status();
-    }
-    const SessionGucs& eff = config_.effective();
-    ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-        exec_ctx, activity_.get(),
-        (db_ != nullptr) ? db_->session_registry() : nullptr,
-        eff.lock_timeout_ms, &seq_state_,
-        (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        eff.optimizer.work_mem_bytes,
-        (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                         : std::string_view{},
-        (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        eff.optimizer.max_parallel_workers,
-        eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-        eff.optimizer.cost.min_parallel_rows,
-        eff.optimizer.toggles.enable_hashjoin,
-        eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-        (db_ != nullptr) ? db_->olap_gate() : nullptr);
-
-    auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
-        *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
-        &effective_ctx, nullptr);
-    if (!exec_res.ok()) {
-      return exec_res.status();
+    auto rows_res = ExecuteCtasInsertInTxn(ins, ctx);
+    if (!rows_res.ok()) {
+      return rows_res.status();
     }
 
-    const uint64_t rows = exec_res.value()->rows_affected();
-    QueryResult res;
-    res.command_tag = fmt::format("SELECT {}", rows);
-    res.rows_affected = rows;
-    return res;
+    const uint64_t rows = rows_res.value();
+    return DdlResult{
+        .command_tag = fmt::format("SELECT {}", rows),
+        .rows_affected = rows,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -841,8 +859,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     // topological order before stripping FKs and dropping base tables.
     if (!direct_dep_views.empty()) {
       const auto ordered_views =
-          catalog->CollectTransitiveDependentViewsReverseTopo(
-              direct_dep_views);
+          catalog->CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
       for (const auto& v : ordered_views) {
         if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                                /*if_exists=*/false, txn);
@@ -911,9 +928,9 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     spdlog::info(
         "ddl_drop_table conn_id={} txn_id={} in_txn={} targets={} if_exists={} "
         "elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, drop_tables.size(), drop.if_exists,
-        elapsed_ms());
-    return QueryResult{.command_tag = "DROP TABLE"};
+        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_tables.size(),
+        drop.if_exists, elapsed_ms());
+    return DdlResult{.command_tag = "DROP TABLE"};
   }
 
   // ---------------------------------------------------------------------------
@@ -947,7 +964,9 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
           }
           for (const auto& [child_tid, fk_ids] : fks_to_drop_by_child) {
             auto c_res = catalog->GetTableById(child_tid);
-            if (!c_res.ok()) continue;
+            if (!c_res.ok()) {
+              continue;
+            }
             TableCatalogEntry updated = *c_res.value();
             std::erase_if(updated.foreign_keys,
                           [&](const ForeignKeyConstraintDef& f) {
@@ -971,12 +990,13 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         !st.ok()) {
       return st;
     }
+
     spdlog::info(
         "ddl_drop_index conn_id={} txn_id={} in_txn={} schema={} index={} "
         "if_exists={} elapsed_ms={:.2f}",
-        conn_id_, txn_id, in_explicit_txn, drop_idx.schema_name,
+        ctx.conn_id, txn_id, ctx.in_explicit_txn, drop_idx.schema_name,
         drop_idx.index_name, drop_idx.if_exists, elapsed_ms());
-    return QueryResult{.command_tag = "DROP INDEX"};
+    return DdlResult{.command_tag = "DROP INDEX"};
   }
 
   // ---------------------------------------------------------------------------
@@ -1040,9 +1060,16 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
-    // Buffer MVCC tombstones for all live rows and secondary/unique index keys,
+    // Buffer MVCC tombstones for all live rows and secondary/unique index keys
+    // with cooperative cancellation checks every `kDdlCancelCheckStride` rows,
     // invalidate optimizer stats, and transactionally restart owned sequences.
     for (uint32_t tid : target_order) {
+      if (ctx.activity != nullptr) {
+        if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
       auto tbl_res = catalog->GetTableById(tid);
       if (!tbl_res.ok()) {
         return tbl_res.status();
@@ -1055,20 +1082,30 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return st;
       }
 
-      const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);
-      auto iter = txn->ScanPrefix(tbl_prefix);
-      if (!iter) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "TRUNCATE failed to open table scan iterator");
-      }
-      for (; iter->Valid(); iter->Next()) {
-        if (Status st = txn->BufferDelete(std::string(iter->LogicalKey()));
-            !st.ok()) {
-          return st;
+      {
+        const std::string tbl_prefix = KeyCodec::EncodeTablePrefix(tid);
+        auto iter = txn->ScanPrefix(tbl_prefix);
+        if (!iter) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "TRUNCATE failed to open table scan iterator");
         }
-      }
-      if (!iter->status().ok()) {
-        return iter->status();
+
+        uint64_t rows_scanned = 0;
+        for (; iter->Valid(); iter->Next()) {
+          if (ctx.activity != nullptr &&
+              (rows_scanned++ % kDdlCancelCheckStride) == 0) {
+            if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+          if (Status st = txn->BufferDelete(std::string(iter->LogicalKey()));
+              !st.ok()) {
+            return st;
+          }
+        }
+        if (!iter->status().ok()) {
+          return iter->status();
+        }
       }
 
       for (const IndexCatalogEntry& idx : tbl.indexes) {
@@ -1079,7 +1116,15 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "TRUNCATE failed to open index scan iterator");
         }
+
+        uint64_t keys_scanned = 0;
         for (; idx_iter->Valid(); idx_iter->Next()) {
+          if (ctx.activity != nullptr &&
+              (keys_scanned++ % kDdlCancelCheckStride) == 0) {
+            if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
           if (Status st =
                   txn->BufferDelete(std::string(idx_iter->LogicalKey()));
               !st.ok()) {
@@ -1108,568 +1153,11 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
 
-    return QueryResult{.command_tag = "TRUNCATE TABLE"};
+    return DdlResult{.command_tag = "TRUNCATE TABLE"};
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
-                       "Session::ExecuteUnifiedDdlBody unexpected statement");
+                       "ddl::ExecuteDdlStatement unexpected statement");
 }
 
-Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
-                                        const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-
-  // Acquire `AccessExclusiveLock` MDL strictly on the target table/index-name
-  // resources under a temporary `owner_id` so DDL on disjoint tables executes
-  // concurrently while same-table DML/SELECT/DDL serializes cleanly.
-  const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-  ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-  if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
-    return mdl_st;
-  }
-
-  // Every autocommit DDL statement executes through one implicit `Transaction`
-  // adopting `owner_id`, unifying standalone and explicit-transaction DDL on
-  // the exact same MVCC UDT `cf_meta` (`0x03`) + `TxnDdlJournal` commit path.
-  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-      IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
-      /*deferrable=*/false, conn_id_, owner_id);
-  if (!txn) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteDdl failed to begin implicit txn");
-  }
-  owner_guard.Disarm();
-  last_txn_id_ = txn->txn_id();
-
-  Result<QueryResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
-  {
-    ScopedCatalogTxnView view(txn.get());
-    body_res = ExecuteUnifiedDdlBody(stmt, txn.get(), exec_ctx);
-  }
-  if (!body_res.ok()) {
-    txn_mgr->Abort(txn.get());
-    return body_res.status();
-  }
-
-  if (Status stmt_st = txn->CommitStatement(); !stmt_st.ok()) {
-    txn_mgr->Abort(txn.get());
-    return stmt_st;
-  }
-  if (Status commit_st = txn_mgr->Commit(txn.get(), catalog); !commit_st.ok()) {
-    txn_mgr->Abort(txn.get());
-    return commit_st;
-  }
-
-  return body_res;
-}
-
-Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
-                                             const ExecContext* exec_ctx) {
-  if (db_ == nullptr || db_->catalog() == nullptr || !active_txn_) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Session::ExecuteDdlInTxn called without active transaction");
-  }
-
-  // Capture an internal statement savepoint so any mid-statement failure
-  // (e.g., CTAS `1/0` after `CreateTableInTxn`, multi-action `ALTER TABLE`
-  // failing on action 2, or duplicate-key `CREATE UNIQUE INDEX`) rolls back
-  // `TxnWriteBuffer` (`0x01`/`0x02`/`0x03`) AND `TxnDdlJournal` to the exact
-  // pre-statement state while keeping user savepoints intact.
-  constexpr std::string_view kInternalSp = "__rocksql_internal_ddl_stmt";
-  active_txn_->Savepoint(std::string(kInternalSp));
-
-  auto body_res = ExecuteUnifiedDdlBody(stmt, active_txn_.get(), exec_ctx);
-  if (!body_res.ok()) {
-    active_txn_->RollbackStatement();
-    (void)active_txn_->RollbackToSavepoint(kInternalSp);
-    (void)active_txn_->ReleaseSavepoint(kInternalSp);
-    return body_res.status();
-  }
-
-  if (Status stmt_st = active_txn_->CommitStatement(); !stmt_st.ok()) {
-    active_txn_->RollbackStatement();
-    (void)active_txn_->RollbackToSavepoint(kInternalSp);
-    (void)active_txn_->ReleaseSavepoint(kInternalSp);
-    return stmt_st;
-  }
-
-  (void)active_txn_->ReleaseSavepoint(kInternalSp);
-  return body_res;
-}
-
-Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-  const auto t0 = std::chrono::steady_clock::now();
-
-  if (stmt.kind != ast::StmtKind::ANALYZE) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteAnalyze expected AnalyzeStmt");
-  }
-
-  const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
-  const SessionGucs& eff = config_.effective();
-  const ExecContext analyze_ctx = session_detail::BuildEffectiveExecContext(
-      /*exec_ctx=*/nullptr, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
-
-  uint64_t total_rows = 0;
-  size_t analyzed_tables = 0;
-
-  // Executes the H9-a two-phase short-snapshot statistics refresh for one
-  // table while the caller holds `SHARE_UPDATE_EXCLUSIVE` MDL:
-  //   1. Snapshot `observed_mods` STRICTLY BEFORE `Begin()`.
-  //   2. Phase 1 (`ScanAndSampleTable`) under a short `READ_ONLY`
-  //      `REPEATABLE_READ` snapshot (WITHOUT adopting the caller's MDL
-  //      `owner_id`), then IMMEDIATELY `Commit()` + `txn.reset()` so
-  //      `OldestActiveReadTs()` advances before CPU work or WAL persistence.
-  //   3. Phase 2 (`BuildTableStatsFromSample`) + `Catalog::UpdateTableStats`
-  //      with zero active MVCC snapshot.
-  auto analyze_one_table =
-      [&](const std::shared_ptr<const TableCatalogEntry>& table) -> Status {
-    if (!table) {
-      return Status::Ok();
-    }
-
-    AnalyzeRunOptions opts;
-    opts.exec_ctx = &analyze_ctx;
-    opts.session_pid = conn_id_;
-    opts.force_bump_version = true;
-    opts.out_txn_id = &last_txn_id_;
-
-    auto stats_res = RunTableAnalyzePass(*catalog, *txn_mgr, *table, opts);
-    if (!stats_res.ok()) {
-      return stats_res.status();
-    }
-
-    total_rows += stats_res.value().row_count;
-    ++analyzed_tables;
-    return Status::Ok();
-  };
-
-  if (analyze_stmt.table.has_value()) {
-    // Named `ANALYZE [schema.]tbl`: caller (`ExecuteInIdleState`) already
-    // holds `SCHEMA(ACCESS_SHARE)` + `TABLE(SHARE_UPDATE_EXCLUSIVE)`.
-    auto bound_res = Binder::Bind(stmt, *catalog);
-    if (!bound_res.ok()) {
-      return bound_res.status();
-    }
-    if (bound_res.value()->kind != BoundStmtKind::ANALYZE) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Session::ExecuteAnalyze expected BoundAnalyze");
-    }
-    const auto& bound = static_cast<const BoundAnalyze&>(*bound_res.value());
-    if (bound.table.has_value()) {
-      if (Status st = analyze_one_table(*bound.table); !st.ok()) {
-        return st;
-      }
-    }
-  } else {
-    // Bare `ANALYZE;`: snapshot persistent user tables and process ONE table
-    // at a time with per-table dynamic `SCHEMA(ACCESS_SHARE)` +
-    // `TABLE(SHARE_UPDATE_EXCLUSIVE)` MDL and per-table short MVCC snapshots.
-    std::vector<std::shared_ptr<const TableCatalogEntry>> candidates =
-        catalog->ListTables();
-    std::sort(candidates.begin(), candidates.end(),
-              [](const std::shared_ptr<const TableCatalogEntry>& a,
-                 const std::shared_ptr<const TableCatalogEntry>& b) {
-                if (!a || !b) {
-                  return static_cast<bool>(b);
-                }
-                if (a->schema_name != b->schema_name) {
-                  return a->schema_name < b->schema_name;
-                }
-                if (a->table_name != b->table_name) {
-                  return a->table_name < b->table_name;
-                }
-                return a->table_id < b->table_id;
-              });
-
-    if (candidates.empty()) {
-      if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-
-    for (const auto& candidate : candidates) {
-      if (!candidate || candidate->schema_name == Catalog::kPgCatalogSchema) {
-        continue;
-      }
-
-      const uint32_t tid = candidate->table_id;
-
-      // Retry once if a concurrent `ALTER TABLE RENAME` or `SET SCHEMA`
-      // shifted `(schema_name, table_name)` between the lock-free peek and
-      // MDL acquisition so we always analyze under the live identity lock.
-      for (int attempt = 0; attempt < 2; ++attempt) {
-        if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
-          return st;
-        }
-
-        auto peek_res = catalog->GetTableById(tid);
-        if (!peek_res.ok() || !peek_res.value()) {
-          // Table was concurrently dropped before we started analyzing it.
-          break;
-        }
-
-        const std::string peek_schema = peek_res.value()->schema_name;
-        const std::string peek_name = peek_res.value()->table_name;
-        if (peek_schema == Catalog::kPgCatalogSchema) {
-          break;
-        }
-
-        const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
-        ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
-
-        std::vector<MdlLockTarget> per_table_targets;
-        per_table_targets.push_back(MdlLockTarget{
-            LockResourceKind::OBJECT,
-            peek_schema,
-            "",
-            RowLockMode::ACCESS_SHARE,
-            MdlObjectDomain::SCHEMA,
-        });
-        per_table_targets.push_back(MdlLockTarget{
-            LockResourceKind::RELATION,
-            peek_schema,
-            peek_name,
-            RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-            MdlObjectDomain::TABLE,
-        });
-        CanonicalizeMdlTargets(&per_table_targets);
-
-        if (Status mdl_st = AcquireMdlTargets(owner_id, per_table_targets);
-            !mdl_st.ok()) {
-          return mdl_st;
-        }
-
-        // Re-verify live table existence and `(schema_name, table_name)` AFTER
-        // acquiring MDL to defend against concurrent `DROP TABLE` / `RENAME` /
-        // `SET SCHEMA`.
-        auto verified_res = catalog->GetTableById(tid);
-        if (!verified_res.ok() || !verified_res.value()) {
-          break;
-        }
-        const std::shared_ptr<const TableCatalogEntry>& verified_table =
-            verified_res.value();
-        if (verified_table->schema_name != peek_schema ||
-            verified_table->table_name != peek_name) {
-          continue;
-        }
-
-        if (Status st = analyze_one_table(verified_table); !st.ok()) {
-          return st;
-        }
-        break;
-      }
-    }
-  }
-
-  const double elapsed_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
-  spdlog::info(
-      "analyze_complete conn_id={} tables={} total_rows={} elapsed_ms={:.2f}",
-      conn_id_, analyzed_tables, total_rows, elapsed_ms);
-
-  return QueryResult{.command_tag = "ANALYZE"};
-}
-
-Result<QueryResult> Session::ExecuteExplain(
-    const ast::Statement& stmt, Transaction* active_txn,
-    const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-
-  const auto* explain_ast =
-      (stmt.kind == ast::StmtKind::EXPLAIN)
-          ? &static_cast<const ast::ExplainStmt&>(stmt)
-          : nullptr;
-  const bool ast_analyze = (explain_ast != nullptr && explain_ast->analyze);
-  const bool inner_lock_free_admin =
-      (explain_ast != nullptr && explain_ast->inner != nullptr &&
-       IsLockFreeAdminSelect(*explain_ast->inner));
-
-  // For `IDLE` `EXPLAIN [ANALYZE]`, pre-allocate `owner_id` so MDL locks and
-  // any `EXPLAIN ANALYZE` transaction share the exact `LockManager` owner ID
-  // (released automatically on scope exit unless adopted by `Begin`).
-  ScopedLockOwnerGuard idle_owner_guard(
-      txn_mgr->lock_manager(),
-      (active_txn == nullptr) ? txn_mgr->AllocateLockOwnerId() : 0);
-  std::unique_ptr<Transaction> owned_txn;
-  Transaction* run_txn = active_txn;
-
-  // If plain `EXPLAIN` (without `ANALYZE`) runs inside an unstarted
-  // `DEFERRABLE` transaction (`NeedsSafeSnapshot(active_txn) == true`), release
-  // its transient `SHARE` MDL immediately on return so a subsequent
-  // snapshot-consuming `SELECT` never enters `EnsureSafeSnapshot()` holding MDL.
-  std::optional<size_t> transient_explain_undo_mark;
-  auto rollback_transient_explain_mdl = [&]() {
-    if (transient_explain_undo_mark.has_value() && active_txn != nullptr &&
-        txn_mgr->lock_manager() != nullptr) {
-      txn_mgr->lock_manager()->RollbackToUndoMark(
-          active_txn->txn_id(), *transient_explain_undo_mark);
-      transient_explain_undo_mark.reset();
-    }
-  };
-
-  if (active_txn == nullptr) {
-    // IDLE `EXPLAIN [ANALYZE]`:
-    // When `EXPLAIN ANALYZE` runs on a non-lock-free query under
-    // `SERIALIZABLE READ ONLY DEFERRABLE`, start `Transaction` and acquire the
-    // safe snapshot BEFORE acquiring MDL so sleeping on `SsiManager::State::cv`
-    // holds zero MDL locks and cannot deadlock against concurrent DDL.
-    const TxnCharacteristics& def_chars = config_.default_txn_chars();
-    const bool defer_mdl =
-        ast_analyze && !inner_lock_free_admin &&
-        def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
-        def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
-
-    if (defer_mdl) {
-      if (activity_) {
-        if (Status st = activity_->CheckCancelled(); !st.ok()) {
-          return st;
-        }
-      }
-
-      owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                 def_chars.access_mode, def_chars.deferrable,
-                                 conn_id_, idle_owner_guard.owner_id());
-      if (!owned_txn) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Session::ExecuteExplain failed to begin transaction");
-      }
-      idle_owner_guard.Disarm();
-      last_txn_id_ = owned_txn->txn_id();
-      run_txn = owned_txn.get();
-
-      if (Status safe_st = EnsureSafeSnapshot(run_txn); !safe_st.ok()) {
-        txn_mgr->Abort(owned_txn.get());
-        return safe_st;
-      }
-
-      if (Status mdl_st = AcquireStatementMdl(run_txn->txn_id(), stmt);
-          !mdl_st.ok()) {
-        txn_mgr->Abort(owned_txn.get());
-        return mdl_st;
-      }
-    } else {
-      if (Status mdl_st = AcquireStatementMdl(idle_owner_guard.owner_id(), stmt);
-          !mdl_st.ok()) {
-        return mdl_st;
-      }
-
-      if (ast_analyze) {
-        owned_txn = txn_mgr->Begin(def_chars.isolation_level,
-                                   def_chars.access_mode, def_chars.deferrable,
-                                   conn_id_, idle_owner_guard.owner_id());
-        if (!owned_txn) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Session::ExecuteExplain failed to begin transaction");
-        }
-        idle_owner_guard.Disarm();
-        last_txn_id_ = owned_txn->txn_id();
-        run_txn = owned_txn.get();
-      }
-    }
-  } else if (ast_analyze) {
-    // `IN_TXN` `EXPLAIN ANALYZE`: acquire safe snapshot BEFORE acquiring MDL
-    // for this statement so `DEFERRABLE` waits hold zero MDL locks, then bind
-    // and optimize under the newly acquired `SHARE` MDL.
-    if (Status safe_st = EnsureSafeSnapshot(active_txn); !safe_st.ok()) {
-      return safe_st;
-    }
-
-    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
-        !mdl_st.ok()) {
-      return mdl_st;
-    }
-  } else {
-    if (NeedsSafeSnapshot(active_txn) && txn_mgr->lock_manager() != nullptr) {
-      transient_explain_undo_mark =
-          txn_mgr->lock_manager()->CaptureUndoMark(active_txn->txn_id());
-    }
-    if (Status mdl_st = AcquireStatementMdl(active_txn->txn_id(), stmt);
-        !mdl_st.ok()) {
-      return mdl_st;
-    }
-  }
-
-  // Finalize snapshot consumption and `READ_COMMITTED` statement `read_ts_`
-  // strictly BEFORE `BuildPhysicalPlan` so `IndexSelection` enforces
-  // `created_commit_ts <= snapshot_read_ts` using the exact execution snapshot.
-  uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
-  if (ast_analyze) {
-    run_txn->MarkQueryExecuted();
-    if (active_txn != nullptr) {
-      txn_mgr->BeginStatement(run_txn);
-    }
-    snapshot_read_ts = run_txn->read_ts();
-  } else if (active_txn == nullptr) {
-    snapshot_read_ts = txn_mgr->CurrentTimestamp();
-  } else {
-    snapshot_read_ts =
-        (active_txn->isolation_level() == IsolationLevel::READ_COMMITTED)
-            ? txn_mgr->CurrentTimestamp()
-            : active_txn->read_ts();
-  }
-
-  auto bound_res =
-      (param_type_hints != nullptr)
-          ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-          : Binder::Bind(stmt, *catalog);
-  if (!bound_res.ok()) {
-    rollback_transient_explain_mdl();
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return bound_res.status();
-  }
-  if (bound_res.value()->kind != BoundStmtKind::EXPLAIN) {
-    rollback_transient_explain_mdl();
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteExplain expected BoundExplain");
-  }
-
-  auto& explain = static_cast<BoundExplain&>(*bound_res.value());
-  if (explain.inner == nullptr) {
-    rollback_transient_explain_mdl();
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::ExecuteExplain missing inner statement");
-  }
-
-  // In `force_custom_plan` mode over Extended Query with bound parameters,
-  // substitute concrete parameter values before optimization so `EXPLAIN`
-  // displays the exact Custom Plan (e.g., prefix `LIKE $1` -> `IndexScan`).
-  // In `auto` mode with `enable_psp_cache = on`, inspect parameter sensitivity
-  // and pass selectivity-only `psp_sample_params` ONLY when the statement is
-  // PSP-sensitive (preserving `$n` placeholders!), keeping non-sensitive and
-  // `force_generic_plan` plans bit-identical to baseline `EXPLAIN`.
-  const SessionGucs& eff = config_.effective();
-  OptimizerContext opt_ctx = BuildOptimizerContext(catalog, snapshot_read_ts);
-  if (eff.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
-      exec_ctx != nullptr && exec_ctx->params != nullptr &&
-      !exec_ctx->params->empty()) {
-    if (Status sub_st = SubstituteParamsInBoundStatement(explain.inner.get(),
-                                                         *exec_ctx->params);
-        !sub_st.ok()) {
-      rollback_transient_explain_mdl();
-      if (owned_txn) {
-        txn_mgr->Abort(owned_txn.get());
-      }
-      return sub_st;
-    }
-  } else if (eff.plan_cache_mode == PlanCacheMode::AUTO &&
-             eff.enable_psp_cache && exec_ctx != nullptr &&
-             exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
-    const PspStatementProfile psp_prof =
-        AnalyzePspSensitivity(*explain.inner, *catalog, snapshot_read_ts);
-    if (psp_prof.is_sensitive) {
-      opt_ctx.psp_sample_params = exec_ctx->params;
-    }
-  }
-
-  auto physical_res = session_detail::BuildPhysicalPlan(*explain.inner, opt_ctx);
-  if (!physical_res.ok()) {
-    rollback_transient_explain_mdl();
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return physical_res.status();
-  }
-  const PhysicalPlanNode& physical_plan = *physical_res.value();
-
-  if (!explain.analyze) {
-    if (active_txn != nullptr) {
-      if (transient_explain_undo_mark.has_value()) {
-        rollback_transient_explain_mdl();
-      } else {
-        if (Status commit_stmt_st = active_txn->CommitStatement();
-            !commit_stmt_st.ok()) {
-          active_txn->RollbackStatement();
-          return commit_stmt_st;
-        }
-      }
-    }
-    return FormatExplainQueryResult(Planner::FormatExplain(physical_plan));
-  }
-
-  // `EXPLAIN ANALYZE`: execute the inner plan with per-operator telemetry inside
-  // the active explicit transaction (leaving it open for subsequent COMMIT or
-  // ROLLBACK) or inside the dedicated auto-commit transaction (committing DML
-  // changes and releasing MDL/row locks upon completion).
-  if (Status seq_mdl_st =
-          AcquirePostBindDmlSequenceMdl(run_txn->txn_id(), *explain.inner);
-      !seq_mdl_st.ok()) {
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return seq_mdl_st;
-  }
-
-  ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-      exec_ctx, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      eff.optimizer.max_parallel_workers,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
-      (db_ != nullptr) ? db_->olap_gate() : nullptr);
-
-  double elapsed_ms = 0.0;
-  // Pass `discard_results = true` so `EXPLAIN ANALYZE` never buffers output
-  // rows in `QueryResultSink` (0 result-buffer RAM even under tight caps).
-  auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
-      physical_plan, run_txn, catalog, /*collect_telemetry=*/true,
-      &effective_ctx, &elapsed_ms, /*discard_results=*/true);
-  if (!exec_res.ok()) {
-    if (owned_txn) {
-      txn_mgr->Abort(owned_txn.get());
-    }
-    return exec_res.status();
-  }
-
-  if (owned_txn) {
-    if (Status commit_st = txn_mgr->Commit(owned_txn.get()); !commit_st.ok()) {
-      txn_mgr->Abort(owned_txn.get());
-      return commit_st;
-    }
-  }
-
-  const std::string plan_text = Planner::FormatExplain(
-      physical_plan, &exec_res.value()->telemetry(), elapsed_ms,
-      explain.buffers);
-  return FormatExplainQueryResult(plan_text);
-}
-
-}  // namespace rocksql
+}  // namespace rocksql::ddl

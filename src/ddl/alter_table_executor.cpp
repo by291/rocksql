@@ -1,58 +1,56 @@
 // =============================================================================
-// server/session_alter_table.cpp — Transactional `ALTER TABLE` Execution Engine
+// ddl/alter_table_executor.cpp — Transactional `ALTER TABLE` Execution Engine
 // =============================================================================
 //
-// Implements `Session::ExecuteAlterTableTxn`, supporting PostgreSQL-compatible
+// Implements `ddl::ExecuteAlterTableStatement`, supporting PostgreSQL-compatible
 // single- and multi-action `ALTER TABLE` statements inside the unified
-// transactional DDL pipeline (`TxnCatalogOverlay` + `TxnWriteBuffer`):
+// transactional DDL pipeline (`TxnCatalogOverlay` + `TxnWriteBuffer`) with
+// zero `server/` and zero wire-protocol dependencies:
 //
-//   Metadata-only actions (zero row rewrite, zero `min_compatible_read_ts` bump):
+//   Metadata-only actions (zero `cf_data` row writes):
 //     - `RENAME TO <new_name>` (freezes explicit PK name `t_pkey` into
 //       `pk_constraint_name`, matching PostgreSQL)
-//     - `RENAME COLUMN <old> TO <new>` (rewrites `CHECK` AST SQL strings;
-//       indexes, PKs, FKs, and sequences track stable `col_id` / positional idx)
-//     - `SET DEFAULT <expr>` / `DROP DEFAULT` (rejects `IDENTITY` columns `42601`)
-//     - `SET NOT NULL` (scans live rows for `NULL` -> `23502`) / `DROP NOT NULL`
-//     - `ADD CONSTRAINT ... CHECK (...)` (scans live rows -> `23514`)
-//     - `ADD CONSTRAINT ... UNIQUE (...)` (backfills new `index_id` -> `23505`)
-//     - `ADD CONSTRAINT ... FOREIGN KEY (...)` (scans live rows -> `23503`)
-//     - `DROP CONSTRAINT [IF EXISTS] <name> [RESTRICT|CASCADE]` (for CHECK/FK/
-//       UNIQUE; dropping an explicit PRIMARY KEY migrates rows to hidden `_rowid`)
+//     - `RENAME COLUMN <old> TO <new>` (rewrites `CHECK` AST SQL strings)
+//     - `SET DEFAULT <expr>` / `DROP DEFAULT` (never touches `missing_default_value`)
+//     - `SET NOT NULL` (O(1)-RAM streaming scan -> `23502`) / `DROP NOT NULL`
+//     - `ADD CONSTRAINT ... CHECK (...)` (O(1)-RAM streaming scan -> `23514`)
+//     - `ADD CONSTRAINT ... UNIQUE (...)` (streaming index-only backfill -> `23505`)
+//     - `ADD CONSTRAINT ... FOREIGN KEY (...)` (O(1)-RAM streaming scan -> `23503`)
+//     - `DROP CONSTRAINT` for CHECK / FK / UNIQUE
+//     - O(1) `ADD COLUMN` (NULL, constant, or STABLE default, non-PK,
+//       `schema_version < UINT16_MAX`): appends `SchemaVersionEntry` to
+//       `schema_history`, persists `missing_default_value`, zero `cf_data` writes
+//     - O(1) `DROP COLUMN` (non-PK, `schema_version < UINT16_MAX`): appends
+//       `SchemaVersionEntry`, enqueues ONLY dropped-column indexes in `gc_drop`,
+//       decrements `col_idx` on surviving indexes without rebuilding them
 //
-//   Row-layout rewrite actions (sets `row_layout_rewritten = true`, stamping
-//   `min_compatible_read_ts = commit_ts` on commit so older snapshots get `40001`):
-//     - `ADD COLUMN [IF NOT EXISTS] <col_spec>` (inserts before hidden `_rowid`,
-//       evaluates per-row `DEFAULT` / `SERIAL` / `IDENTITY`, checks inline
-//       `NOT NULL`, `CHECK`, `UNIQUE`, `REFERENCES`, and `PRIMARY KEY`)
-//     - `DROP COLUMN [IF EXISTS] <col> [RESTRICT|CASCADE]` (dependency audit
-//       across PK/indexes/CHECK/own FKs/referencing FKs, drops owned sequences,
-//       shifts surviving `col_idx`s, rebuilds surviving indexes with fresh IDs)
-//     - `ALTER COLUMN <col> [SET DATA] TYPE <new_type> [USING <expr>]` (validates
-//       `IDENTITY` type + FK compatibility, rewrites rows, revalidates DEFAULT
-//       & CHECKs, rebuilds PK & indexes with fresh IDs, verifies child orphans)
-//     - `ADD [CONSTRAINT <name>] PRIMARY KEY (...)` (removes hidden `_rowid`,
-//       tombstones old `_rowid` keys, writes new PK keys, rebuilds indexes)
-//     - `DROP CONSTRAINT <pk_name>` (restores hidden `_rowid`, preserves former
-//       PK columns as `NOT NULL`, rewrites rows, rebuilds indexes)
+//   Bounded, cooperatively cancellable streaming rewrites (zero `ReadAllLiveRows`):
+//     - `StreamRewriteNonPkTable` (1-pass `ScanPrefix` -> `BufferPut` +
+//       `HasPendingStatementWrite`): non-PK `ALTER COLUMN TYPE`, volatile /
+//       `SERIAL` / `IDENTITY` `ADD COLUMN`, or `UINT16_MAX` wrap-around rewrite
+//     - `StreamRewritePkChangingTable` (2-stage with `MemoryManager`-tracked
+//       RAII `SpillableRowStream` + `HasPendingStatementWrite` `23505` checks):
+//       `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`,
+//       `ADD COLUMN ... PRIMARY KEY`, or `ALTER COLUMN <pk> TYPE`
 //
-// Snapshot & Concurrency Guarantees:
-//   - Caller holds `EXCLUSIVE` MDL on the target table plus any FK closure
-//     tables (`AcquireStatementMdl`).
-//   - Under `REPEATABLE READ` / `SERIALIZABLE`, any action that scans or
-//     rewrites live rows rejects pre-existing tables with committed writes
-//     newer than `txn->read_ts()` (`40001`).
-//   - Each row/index-mutating action calls `txn->CommitStatement()` upon
-//     completion so subsequent chained actions in a multi-action `ALTER TABLE`
-//     observe the updated rows and indexes via `txn->ScanPrefix` / `txn->Get`.
+//   All streaming loops check `ExecContext::CheckCancelled()` every
+//   `ddl::kDdlCancelCheckStride` (256) rows and wrap inside `kInternalSp`
+//   (explicit txn) or implicit autocommit txn for atomic rollback on error.
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "ddl/alter_table_executor.hpp"
 
+#include <fcntl.h>
 #include <fmt/format.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -66,9 +64,11 @@
 
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog/table_row_codec.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/table_row_codec.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -77,9 +77,9 @@
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/vector.hpp"
+#include "function/scalar_function.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "server/database.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -987,18 +987,152 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
 }
 
 // =============================================================================
-// Full-Table Transactional Row Rewrite & Index Rebuild Engine
+// Schema-Evolution & Expression Purity Helpers
 // =============================================================================
 
-struct LiveRowSnapshot {
-  std::string old_pk_key;
-  std::vector<Value> values;
-};
+// Returns `true` iff `expr` invokes a `VOLATILE` scalar function (e.g.
+// `nextval()`, `random()`, `pg_sleep()`) or contains a nested subquery.
+// `IMMUTABLE` and `STABLE` expressions (such as `CURRENT_TIMESTAMP` / `NOW()`)
+// return `false` so O(1) `ADD COLUMN` evaluates them once at DDL time.
+bool ContainsVolatileExpr(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
 
-// Reads all live rows visible in `txn` for `tbl` (decoded into full column
-// order including trailing `_rowid` when keyless).
-Result<std::vector<LiveRowSnapshot>> ReadAllLiveRows(
-    const TableCatalogEntry& tbl, const Transaction& txn) {
+  return AnyBoundExpr(*expr, [](const BoundExpr& node) -> bool {
+    if (node.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(node);
+      return sf.func == nullptr ||
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return node.kind == BoundExprKind::SUBQUERY;
+  });
+}
+
+// Returns `true` iff every column reference in `expr` refers strictly to
+// `target_col_idx` (or `expr` references zero columns), allowing an O(1)
+// single-evaluation check on `fill_val` during metadata-only `ADD COLUMN`.
+bool CheckExprReferencesOnlyColumn(const BoundExpr* expr,
+                                   uint32_t target_col_idx) noexcept {
+  if (expr == nullptr) {
+    return true;
+  }
+
+  return !AnyBoundExpr(*expr, [target_col_idx](const BoundExpr& node) -> bool {
+    if (node.kind == BoundExprKind::COLUMN_REF) {
+      const auto& cref = static_cast<const BoundColumnRefExpr&>(node);
+      return cref.col_idx != target_col_idx;
+    }
+    return node.kind == BoundExprKind::OUTER_COLUMN_REF ||
+           node.kind == BoundExprKind::SUBQUERY;
+  });
+}
+
+// Computes the next `schema_version` for a full-table rewrite that overwrites
+// every live row in `cf_data`, wrapping `UINT16_MAX -> 1` cleanly.
+[[nodiscard]] constexpr uint16_t NextRewriteSchemaVersion(
+    uint16_t old_version) noexcept {
+  return (old_version == std::numeric_limits<uint16_t>::max())
+             ? uint16_t{1}
+             : static_cast<uint16_t>(old_version + 1u);
+}
+
+// Records `cur`'s full physical `col_id` layout (including hidden `_rowid` on
+// keyless tables) into `updated->schema_history`, advances `schema_version` by
+// 1, and refreshes `updated->evolution_layouts`.
+void AppendCurrentVersionToHistory(const TableCatalogEntry& cur,
+                                   TableCatalogEntry* updated) {
+  bool already_recorded = false;
+  for (const SchemaVersionEntry& entry : updated->schema_history) {
+    if (entry.schema_version == cur.schema_version) {
+      already_recorded = true;
+      break;
+    }
+  }
+
+  if (!already_recorded) {
+    SchemaVersionEntry hist;
+    hist.schema_version = cur.schema_version;
+    hist.physical_col_ids.reserve(cur.columns.size());
+    for (const ColumnDef& col : cur.columns) {
+      hist.physical_col_ids.push_back(col.col_id);
+    }
+    updated->schema_history.push_back(std::move(hist));
+  }
+
+  updated->schema_version = static_cast<uint16_t>(cur.schema_version + 1u);
+  updated->RefreshEvolutionLayouts();
+}
+
+// Populates `flags` for any newly added `CHECK`, `FOREIGN KEY`, or `NOT NULL`
+// constraints introduced between `old_tbl` and `new_tbl` so commit timestamps
+// are stamped atomically alongside `min_compatible_read_ts`.
+void PopulateNewConstraintFlags(const TableCatalogEntry& old_tbl,
+                                TableCatalogEntry* new_tbl,
+                                TableOverlayMutationFlags* flags) {
+  std::unordered_set<std::string> old_checks;
+  old_checks.reserve(old_tbl.check_constraints.size());
+  for (const CheckConstraintDef& chk : old_tbl.check_constraints) {
+    old_checks.insert(chk.name);
+  }
+  for (CheckConstraintDef& chk : new_tbl->check_constraints) {
+    if (!old_checks.contains(chk.name)) {
+      chk.created_commit_ts = 0;
+      flags->newly_added_check_names.push_back(chk.name);
+    }
+  }
+
+  std::unordered_set<uint32_t> old_fks;
+  old_fks.reserve(old_tbl.foreign_keys.size());
+  for (const ForeignKeyConstraintDef& fk : old_tbl.foreign_keys) {
+    old_fks.insert(fk.fk_id);
+  }
+  for (ForeignKeyConstraintDef& fk : new_tbl->foreign_keys) {
+    if (!old_fks.contains(fk.fk_id)) {
+      fk.created_commit_ts = 0;
+      flags->newly_added_fk_ids.push_back(fk.fk_id);
+    }
+  }
+
+  for (ColumnDef& col : new_tbl->columns) {
+    if (col.nullable) {
+      continue;
+    }
+    auto old_idx = old_tbl.FindColumnIndexById(col.col_id);
+    if (!old_idx.has_value() || old_tbl.columns[*old_idx].nullable) {
+      col.not_null_commit_ts = 0;
+      flags->newly_set_not_null_col_ids.push_back(col.col_id);
+    }
+  }
+}
+
+// =============================================================================
+// Bounded, Cancellable Streaming Validation & Spill-Backed Rewrite Engine
+// =============================================================================
+
+// O(1) check returning `true` iff `tbl` has at least one live row visible in
+// `txn` (opens one prefix seek and closes immediately).
+Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl,
+                           const Transaction& txn) {
+  auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id));
+  if (!iter) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ALTER TABLE failed to open table existence iterator");
+  }
+  const bool found = iter->Valid();
+  if (!iter->status().ok()) {
+    return iter->status();
+  }
+  return found;
+}
+
+// Read-only O(1)-RAM streaming validation over all live rows of `tbl`,
+// decoding via `DecodeTableRow` (evolution-aware) and checking cancellation
+// every `ddl::kDdlCancelCheckStride` (256) rows.
+Status StreamValidateTableRows(
+    const TableCatalogEntry& tbl, const Transaction& txn,
+    const ExecContext* exec_ctx,
+    const std::function<Status(std::span<const Value>)>& validator) {
   std::vector<LogicalType> full_types;
   std::vector<uint32_t> full_indices;
   std::vector<LogicalType> user_types;
@@ -1007,159 +1141,651 @@ Result<std::vector<LiveRowSnapshot>> ReadAllLiveRows(
   auto iter = txn.ScanPrefix(KeyCodec::EncodeTablePrefix(tbl.table_id));
   if (!iter) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "ALTER TABLE failed to open table scan iterator");
+                         "ALTER TABLE failed to open validation scan iterator");
   }
 
-  std::vector<LiveRowSnapshot> rows;
+  uint64_t rows_scanned = 0;
   for (; iter->Valid(); iter->Next()) {
+    if (exec_ctx != nullptr &&
+        (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
     auto dec = DecodeTableRow(tbl, iter->Value(), full_types, full_indices);
     if (!dec.ok()) {
       return dec.status();
     }
-    rows.push_back(LiveRowSnapshot{std::string(iter->LogicalKey()),
-                                   std::move(dec).value()});
+    if (Status st = validator(dec.value()); !st.ok()) {
+      return st;
+    }
   }
+
   if (!iter->status().ok()) {
     return iter->status();
   }
-
-  return rows;
+  return Status::Ok();
 }
 
-// Rewrites `old_tbl` into `new_tbl` using the transformed `new_rows`:
-//   1. Bumps `new_tbl.schema_version` (`+1`).
-//   2. Marks all previous `old_tbl.indexes` IDs in `replaced_or_dropped_index_ids`
-//      and assigns fresh monotonic `index_id`s to every surviving/new index in
-//      `new_tbl.indexes` (resetting `created_commit_ts = 0` for RYOW).
-//   3. Buffers tombstones for every `old_pk_key` from `old_rows`.
-//   4. Validates PK & UNIQUE index uniqueness across `new_rows` (`23505`),
-//      encodes new live rows & index entries into `txn`'s write buffer.
-//   5. Stages `new_tbl` via `Catalog::StageTableMutationInTxn` with
-//      `row_layout_rewritten = true` and `clear_stats = true`, then calls
-//      `txn->CommitStatement()` so chained actions observe the new layout.
-Status CommitRewrittenTableAndIndexes(
-    const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
-    const std::vector<LiveRowSnapshot>& old_rows,
-    const std::vector<std::vector<Value>>& new_rows, Catalog* catalog,
-    Transaction* txn) {
-  TableOverlayMutationFlags flags;
-  flags.row_layout_rewritten = true;
-  flags.clear_stats = true;
+// RAII bounded, spill-backed stream of `(new_pk_key, new_encoded_row)` pairs
+// used between Stage 1 (tombstone old keys) and Stage 2 (insert new keys) of
+// `StreamRewritePkChangingTable`.
+//
+// Memory & Disk Guarantees:
+//   - Tracks in-memory pairs strictly against `MemoryManager` + `work_mem_bytes`.
+//   - On hitting budget, spills seamlessly to a unique temp file under
+//     `spill_dir` (framing each record as `[u32 pk_len][pk][u32 row_len][row]`)
+//     and releases all buffered RAM immediately.
+//   - Unlinks and closes any spill file unconditionally in `~SpillableRowStream()`
+//     and releases all tracked bytes BEFORE `tracker_` destroys.
+class SpillableRowStream {
+ public:
+  SpillableRowStream(MemoryManager* memory_manager, uint64_t work_mem_bytes,
+                     std::string_view spill_dir) noexcept
+      : tracker_(memory_manager, work_mem_bytes), spill_dir_(spill_dir) {}
 
-  new_tbl.schema_version =
-      static_cast<uint16_t>(old_tbl.schema_version + 1u);
+  ~SpillableRowStream() noexcept { Cleanup(); }
 
-  // Every pre-existing or earlier-staged index on `old_tbl` is detached and
-  // replaced by a fresh `index_id` so old index ranges are safely reclaimed by
-  // deferred `gc_drop` without ever colliding with newly written index keys.
-  for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
-    flags.replaced_or_dropped_index_ids.push_back(old_idx.index_id);
+  SpillableRowStream(const SpillableRowStream&) = delete;
+  SpillableRowStream& operator=(const SpillableRowStream&) = delete;
+  SpillableRowStream(SpillableRowStream&&) = delete;
+  SpillableRowStream& operator=(SpillableRowStream&&) = delete;
+
+  [[nodiscard]] Status Append(std::string pk_key, std::string encoded_row) {
+    if (spilled_) {
+      return WriteRecordToFile(pk_key, encoded_row);
+    }
+
+    const uint64_t entry_bytes =
+        static_cast<uint64_t>(sizeof(std::pair<std::string, std::string>)) +
+        pk_key.size() + encoded_row.size() + 32u;
+
+    if (!tracker_.TryReserve(entry_bytes)) {
+      if (Status st = SpillToDisk(); !st.ok()) {
+        return st;
+      }
+      return WriteRecordToFile(pk_key, encoded_row);
+    }
+
+    mem_rows_.emplace_back(std::move(pk_key), std::move(encoded_row));
+    mem_bytes_ += entry_bytes;
+    return Status::Ok();
   }
 
-  for (IndexCatalogEntry& idx : new_tbl.indexes) {
+  [[nodiscard]] Status RewindForRead() {
+    read_idx_ = 0;
+    if (!spilled_) {
+      return Status::Ok();
+    }
+
+    if (Status st = FlushWriteBuffer(); !st.ok()) {
+      return st;
+    }
+    if (::lseek(fd_, 0, SEEK_SET) < 0) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "ALTER TABLE spill seek failed: {}",
+                            std::strerror(errno));
+    }
+    read_buf_.clear();
+    read_pos_ = 0;
+    return Status::Ok();
+  }
+
+  // Reads the next `(pk_key, encoded_row)` pair; returns `false` at EOF.
+  [[nodiscard]] Result<bool> Next(std::string* out_pk_key,
+                                  std::string* out_encoded_row) {
+    if (!spilled_) {
+      if (read_idx_ >= mem_rows_.size()) {
+        return false;
+      }
+      *out_pk_key = std::move(mem_rows_[read_idx_].first);
+      *out_encoded_row = std::move(mem_rows_[read_idx_].second);
+      ++read_idx_;
+      return true;
+    }
+
+    uint32_t pk_len = 0;
+    auto has_hdr = ReadExactOrEof(&pk_len, sizeof(pk_len));
+    if (!has_hdr.ok()) {
+      return has_hdr.status();
+    }
+    if (!has_hdr.value()) {
+      return false;
+    }
+
+    out_pk_key->resize(pk_len);
+    if (pk_len > 0) {
+      if (Status st = ReadExact(out_pk_key->data(), pk_len); !st.ok()) {
+        return st;
+      }
+    }
+
+    uint32_t row_len = 0;
+    if (Status st = ReadExact(&row_len, sizeof(row_len)); !st.ok()) {
+      return st;
+    }
+
+    out_encoded_row->resize(row_len);
+    if (row_len > 0) {
+      if (Status st = ReadExact(out_encoded_row->data(), row_len); !st.ok()) {
+        return st;
+      }
+    }
+
+    return true;
+  }
+
+  [[nodiscard]] bool spilled() const noexcept { return spilled_; }
+
+ private:
+  static constexpr size_t kIoBufBytes = 64u * 1024u;
+
+  Status SpillToDisk() {
+    static std::atomic<uint64_t> next_file_seq{1};
+
+    std::filesystem::path dir =
+        spill_dir_.empty() ? std::filesystem::temp_directory_path()
+                           : std::filesystem::path(spill_dir_);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "ALTER TABLE failed to create spill directory: {}",
+                            ec.message());
+    }
+
+    const uint64_t seq = next_file_seq.fetch_add(1, std::memory_order_relaxed);
+    std::filesystem::path path =
+        dir / fmt::format("alter_pk_rewrite_{}_{}.spill",
+                          static_cast<uint64_t>(::getpid()), seq);
+
+    fd_ = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd_ < 0) {
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "ALTER TABLE failed to open spill file: {}",
+                            std::strerror(errno));
+    }
+
+    spill_path_ = path.string();
+    spilled_ = true;
+    write_buf_.reserve(kIoBufBytes);
+
+    uint64_t spilled_bytes = 0;
+    for (const auto& [pk, row] : mem_rows_) {
+      if (Status st = WriteRecordToFile(pk, row); !st.ok()) {
+        return st;
+      }
+      spilled_bytes += sizeof(uint32_t) * 2u + pk.size() + row.size();
+    }
+
+    mem_rows_.clear();
+    mem_rows_.shrink_to_fit();
+    if (mem_bytes_ > 0) {
+      tracker_.Release(mem_bytes_);
+      mem_bytes_ = 0;
+    }
+    tracker_.RecordSpill(spilled_bytes, /*runs=*/1);
+    return Status::Ok();
+  }
+
+  Status WriteRecordToFile(std::string_view pk, std::string_view row) {
+    const uint32_t pk_len = static_cast<uint32_t>(pk.size());
+    const uint32_t row_len = static_cast<uint32_t>(row.size());
+    const size_t total = sizeof(pk_len) + pk.size() + sizeof(row_len) + row.size();
+
+    if (write_buf_.size() + total > kIoBufBytes && !write_buf_.empty()) {
+      if (Status st = FlushWriteBuffer(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const size_t old_sz = write_buf_.size();
+    write_buf_.resize(old_sz + total);
+    char* dst = write_buf_.data() + old_sz;
+    std::memcpy(dst, &pk_len, sizeof(pk_len));
+    dst += sizeof(pk_len);
+    if (!pk.empty()) {
+      std::memcpy(dst, pk.data(), pk.size());
+      dst += pk.size();
+    }
+    std::memcpy(dst, &row_len, sizeof(row_len));
+    dst += sizeof(row_len);
+    if (!row.empty()) {
+      std::memcpy(dst, row.data(), row.size());
+    }
+    return Status::Ok();
+  }
+
+  Status FlushWriteBuffer() {
+    if (write_buf_.empty()) {
+      return Status::Ok();
+    }
+
+    size_t written = 0;
+    while (written < write_buf_.size()) {
+      const ssize_t n =
+          ::write(fd_, write_buf_.data() + written, write_buf_.size() - written);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "ALTER TABLE spill write failed: {}",
+                              std::strerror(errno));
+      }
+      written += static_cast<size_t>(n);
+    }
+    write_buf_.clear();
+    return Status::Ok();
+  }
+
+  Result<bool> FillReadBuffer() {
+    read_buf_.resize(kIoBufBytes);
+    read_pos_ = 0;
+    for (;;) {
+      const ssize_t n = ::read(fd_, read_buf_.data(), read_buf_.size());
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "ALTER TABLE spill read failed: {}",
+                              std::strerror(errno));
+      }
+      read_buf_.resize(static_cast<size_t>(n));
+      return n > 0;
+    }
+  }
+
+  Result<bool> ReadExactOrEof(void* dst, size_t len) {
+    char* out = static_cast<char*>(dst);
+    size_t got = 0;
+    while (got < len) {
+      if (read_pos_ >= read_buf_.size()) {
+        auto more = FillReadBuffer();
+        if (!more.ok()) {
+          return more.status();
+        }
+        if (!more.value()) {
+          if (got == 0) {
+            return false;
+          }
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "ALTER TABLE spill file truncated mid-record");
+        }
+      }
+      const size_t avail = read_buf_.size() - read_pos_;
+      const size_t take = std::min(avail, len - got);
+      std::memcpy(out + got, read_buf_.data() + read_pos_, take);
+      read_pos_ += take;
+      got += take;
+    }
+    return true;
+  }
+
+  Status ReadExact(void* dst, size_t len) {
+    auto ok_res = ReadExactOrEof(dst, len);
+    if (!ok_res.ok()) {
+      return ok_res.status();
+    }
+    if (!ok_res.value()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ALTER TABLE spill file unexpected EOF");
+    }
+    return Status::Ok();
+  }
+
+  void Cleanup() noexcept {
+    if (fd_ >= 0) {
+      (void)::close(fd_);
+      fd_ = -1;
+    }
+    if (!spill_path_.empty()) {
+      (void)::unlink(spill_path_.c_str());
+      spill_path_.clear();
+    }
+    mem_rows_.clear();
+    if (mem_bytes_ > 0) {
+      tracker_.Release(mem_bytes_);
+      mem_bytes_ = 0;
+    }
+  }
+
+  // Declare `tracker_` strictly BEFORE `mem_rows_` so cleanup always runs
+  // while `tracker_` is alive.
+  MemoryTracker tracker_;
+  std::string spill_dir_;
+
+  std::vector<std::pair<std::string, std::string>> mem_rows_;
+  uint64_t mem_bytes_ = 0;
+  size_t read_idx_ = 0;
+
+  bool spilled_ = false;
+  int fd_ = -1;
+  std::string spill_path_;
+  std::string write_buf_;
+  std::string read_buf_;
+  size_t read_pos_ = 0;
+};
+
+// Prepares `new_tbl` and `flags` for a full-table streaming rewrite:
+//   - Clears `schema_history` and every column's `missing_default_value`,
+//     advancing `schema_version` (`UINT16_MAX` wraps cleanly to `1`).
+//   - Detaches all old indexes (`replaced_or_dropped_index_ids`) and allocates
+//     fresh monotonic `index_id`s for all indexes in `new_tbl`.
+//   - Records newly added `CHECK`, `FOREIGN KEY`, and `NOT NULL` constraints.
+Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
+                                         TableCatalogEntry* new_tbl,
+                                         TableOverlayMutationFlags* flags,
+                                         Catalog* catalog) {
+  flags->row_layout_rewritten = true;
+  flags->clear_stats = true;
+
+  new_tbl->schema_version = NextRewriteSchemaVersion(old_tbl.schema_version);
+  new_tbl->schema_history.clear();
+  for (ColumnDef& col : new_tbl->columns) {
+    col.missing_default_value.reset();
+  }
+  new_tbl->RefreshEvolutionLayouts();
+
+  for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
+    flags->replaced_or_dropped_index_ids.push_back(old_idx.index_id);
+  }
+
+  for (IndexCatalogEntry& idx : new_tbl->indexes) {
     auto new_iid_res = catalog->AllocateIndexId();
     if (!new_iid_res.ok()) {
       return new_iid_res.status();
     }
     idx.index_id = new_iid_res.value();
-    idx.table_id = new_tbl.table_id;
-    idx.schema_name = new_tbl.schema_name;
+    idx.table_id = new_tbl->table_id;
+    idx.schema_name = new_tbl->schema_name;
     idx.created_commit_ts = 0;
-    flags.newly_created_index_ids.push_back(idx.index_id);
+    flags->newly_created_index_ids.push_back(idx.index_id);
   }
 
-  // Record any newly added CHECK constraints, FKs, or non-NULL columns
-  // introduced alongside this row-rewriting ALTER TABLE (e.g. `ADD COLUMN ...
-  // CHECK (...) REFERENCES ... NOT NULL`) so their commit timestamps are
-  // stamped atomically on commit alongside `min_compatible_read_ts`.
+  PopulateNewConstraintFlags(old_tbl, new_tbl, flags);
+  return Status::Ok();
+}
+
+// Single-pass O(1)-RAM streaming rewrite used when PK logical key bytes do NOT
+// change (non-PK `ALTER COLUMN TYPE`, volatile/`SERIAL`/`IDENTITY` `ADD COLUMN`,
+// or `UINT16_MAX` non-PK wrap rewrite).
+//
+// `ScanPrefix` observes only the snapshot + prior committed statements, so
+// overwriting each `old_pk_key` via `BufferPut(..., WriteIntent::UPDATE)` and
+// writing new index keys into fresh `index_id`s completes in 1 streaming pass.
+Status StreamRewriteNonPkTable(
+    const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
+    const std::function<Result<std::vector<Value>>(std::span<const Value>)>&
+        transform_row,
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx) {
+  TableOverlayMutationFlags flags;
+  if (Status st =
+          PrepareFullRewriteCatalogAndFlags(old_tbl, &new_tbl, &flags, catalog);
+      !st.ok()) {
+    return st;
+  }
+
+  std::vector<LogicalType> old_full_types;
+  std::vector<uint32_t> old_full_indices;
+  std::vector<LogicalType> old_user_types;
+  BuildTableTypes(old_tbl, &old_full_types, &old_full_indices, &old_user_types);
+
   {
-    std::unordered_set<std::string> old_checks;
-    old_checks.reserve(old_tbl.check_constraints.size());
-    for (const CheckConstraintDef& chk : old_tbl.check_constraints) {
-      old_checks.insert(chk.name);
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id));
+    if (!iter) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ALTER TABLE failed to open rewrite scan iterator");
     }
-    for (CheckConstraintDef& chk : new_tbl.check_constraints) {
-      if (!old_checks.contains(chk.name)) {
-        chk.created_commit_ts = 0;
-        flags.newly_added_check_names.push_back(chk.name);
+
+    std::vector<Value> pk_vals;
+    uint64_t rows_scanned = 0;
+
+    for (; iter->Valid(); iter->Next()) {
+      if (exec_ctx != nullptr &&
+          (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      auto dec =
+          DecodeTableRow(old_tbl, iter->Value(), old_full_types, old_full_indices);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+
+      auto new_row_res = transform_row(dec.value());
+      if (!new_row_res.ok()) {
+        return new_row_res.status();
+      }
+      const std::vector<Value>& new_row = new_row_res.value();
+
+      std::string encoded_row =
+          RowCodec::EncodeLiveRow(new_tbl.schema_version, new_row);
+      if (Status st = txn->BufferPut(std::string(iter->LogicalKey()),
+                                     std::move(encoded_row),
+                                     WriteIntent::UPDATE_OR_DELETE);
+          !st.ok()) {
+        return st;
+      }
+
+      if (!new_tbl.indexes.empty()) {
+        (void)detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
+        for (const IndexCatalogEntry& idx : new_tbl.indexes) {
+          detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
+              new_tbl.table_id, idx, new_row, pk_vals);
+          if (rec.is_unique_non_null) {
+            auto dup_res = txn->HasPendingStatementWrite(rec.key);
+            if (!dup_res.ok()) {
+              return dup_res.status();
+            }
+            if (dup_res.value()) {
+              return Status::Errorf(
+                  SqlState::UNIQUE_VIOLATION,
+                  "could not create unique index \"{}\": duplicate key value",
+                  idx.index_name);
+            }
+          }
+          if (Status st = txn->BufferPut(rec.key, std::move(rec.val),
+                                         WriteIntent::INSERT);
+              !st.ok()) {
+            return st;
+          }
+        }
       }
     }
 
-    std::unordered_set<uint32_t> old_fks;
-    old_fks.reserve(old_tbl.foreign_keys.size());
-    for (const ForeignKeyConstraintDef& fk : old_tbl.foreign_keys) {
-      old_fks.insert(fk.fk_id);
+    if (!iter->status().ok()) {
+      return iter->status();
     }
-    for (ForeignKeyConstraintDef& fk : new_tbl.foreign_keys) {
-      if (!old_fks.contains(fk.fk_id)) {
-        fk.created_commit_ts = 0;
-        flags.newly_added_fk_ids.push_back(fk.fk_id);
-      }
-    }
+  }  // Destroy `TxnIterator` strictly before `CommitStatement()`.
 
-    for (ColumnDef& col : new_tbl.columns) {
-      if (col.nullable) {
-        continue;
-      }
-      auto old_idx = old_tbl.FindColumnIndexById(col.col_id);
-      if (!old_idx.has_value() || old_tbl.columns[*old_idx].nullable) {
-        col.not_null_commit_ts = 0;
-        flags.newly_set_not_null_col_ids.push_back(col.col_id);
-      }
-    }
+  if (Status st = catalog->StageTableMutationInTxn(
+          txn, std::make_shared<const TableCatalogEntry>(std::move(new_tbl)),
+          flags);
+      !st.ok()) {
+    return st;
   }
 
-  // Tombstone all old base-table logical keys first so PK layout changes
-  // (e.g., `_rowid` <-> explicit PK, or altered PK values) leave zero ghosts.
-  for (const LiveRowSnapshot& old_row : old_rows) {
-    if (Status st = txn->BufferDelete(old_row.old_pk_key); !st.ok()) {
-      return st;
-    }
+  return txn->CommitStatement();
+}
+
+// Two-stage spill-backed streaming rewrite used when PK logical key bytes
+// change (`ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`,
+// `ADD COLUMN ... PRIMARY KEY`, or `ALTER COLUMN <pk> TYPE`):
+//   - Stage 1: Streams `old_tbl`, transforms rows, spools `(new_pk_key,
+//     new_encoded_row)` to `SpillableRowStream`, tombstones every `old_pk_key`,
+//     and calls `CommitStatement()` (inside `kInternalSp` / implicit txn).
+//   - Stage 2: Rewinds `SpillableRowStream`, checks `HasPendingStatementWrite`
+//     for duplicate PK (`23505`, immune to old-vs-new key swaps), writes new
+//     base rows and fresh secondary/unique index entries (with `23505` checks),
+//     stages `new_tbl`, and calls `CommitStatement()`.
+Status StreamRewritePkChangingTable(
+    const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
+    const std::function<Result<std::vector<Value>>(std::span<const Value>)>&
+        transform_row,
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx) {
+  TableOverlayMutationFlags flags;
+  if (Status st =
+          PrepareFullRewriteCatalogAndFlags(old_tbl, &new_tbl, &flags, catalog);
+      !st.ok()) {
+    return st;
   }
 
-  // Track PK and non-NULL UNIQUE index keys across `new_rows` to enforce
-  // uniqueness (`23505`) before staging the new catalog snapshot.
-  std::unordered_set<std::string> seen_pks;
-  seen_pks.reserve(new_rows.size());
-  std::vector<std::unordered_set<std::string>> seen_unique_idx(
-      new_tbl.indexes.size());
+  std::vector<LogicalType> old_full_types;
+  std::vector<uint32_t> old_full_indices;
+  std::vector<LogicalType> old_user_types;
+  BuildTableTypes(old_tbl, &old_full_types, &old_full_indices, &old_user_types);
 
+  std::vector<LogicalType> new_full_types;
+  std::vector<uint32_t> new_full_indices;
+  std::vector<LogicalType> new_user_types;
+  BuildTableTypes(new_tbl, &new_full_types, &new_full_indices, &new_user_types);
+
+  SpillableRowStream row_stream(
+      (exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
+      (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes : kDefaultWorkMemBytes,
+      (exec_ctx != nullptr) ? std::string_view(exec_ctx->spill_dir)
+                            : std::string_view{});
+
+  // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
+  {
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(old_tbl.table_id));
+    if (!iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ALTER TABLE failed to open PK-rewrite scan iterator");
+    }
+
+    std::vector<Value> pk_vals;
+    uint64_t rows_scanned = 0;
+
+    for (; iter->Valid(); iter->Next()) {
+      if (exec_ctx != nullptr &&
+          (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+
+      auto dec =
+          DecodeTableRow(old_tbl, iter->Value(), old_full_types, old_full_indices);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+
+      auto new_row_res = transform_row(dec.value());
+      if (!new_row_res.ok()) {
+        return new_row_res.status();
+      }
+      const std::vector<Value>& new_row = new_row_res.value();
+
+      std::string new_pk_key =
+          detail::EncodePkFromRowValues(new_tbl, new_row, &pk_vals);
+      std::string new_encoded_row =
+          RowCodec::EncodeLiveRow(new_tbl.schema_version, new_row);
+
+      if (Status st =
+              row_stream.Append(std::move(new_pk_key), std::move(new_encoded_row));
+          !st.ok()) {
+        return st;
+      }
+
+      if (Status st = txn->BufferDelete(std::string(iter->LogicalKey()));
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    if (!iter->status().ok()) {
+      return iter->status();
+    }
+  }  // Destroy `TxnIterator` strictly before `CommitStatement()`.
+
+  // Commit Stage-1 tombstones inside `kInternalSp` / implicit txn so Stage 2
+  // starts with an empty `stmt_write_set_` for collision-free `23505` checks.
+  if (Status st = txn->CommitStatement(); !st.ok()) {
+    return st;
+  }
+
+  // --- Stage 2: Stream spooled rows, verify PK/UNIQUE, and write new keys ---
+  if (Status st = row_stream.RewindForRead(); !st.ok()) {
+    return st;
+  }
+
+  const std::string pk_name = new_tbl.EffectivePkName();
+  std::string new_pk_key;
+  std::string new_encoded_row;
   std::vector<Value> pk_vals;
-  for (const std::vector<Value>& row : new_rows) {
-    const std::string pk_key =
-        detail::EncodePkFromRowValues(new_tbl, row, &pk_vals);
-    if (!seen_pks.insert(pk_key).second) {
-      const std::string pk_name = new_tbl.EffectivePkName();
+  uint64_t rows_written = 0;
+
+  for (;;) {
+    if (exec_ctx != nullptr &&
+        (rows_written++ % ddl::kDdlCancelCheckStride) == 0) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    auto next_res = row_stream.Next(&new_pk_key, &new_encoded_row);
+    if (!next_res.ok()) {
+      return next_res.status();
+    }
+    if (!next_res.value()) {
+      break;
+    }
+
+    auto pk_dup_res = txn->HasPendingStatementWrite(new_pk_key);
+    if (!pk_dup_res.ok()) {
+      return pk_dup_res.status();
+    }
+    if (pk_dup_res.value()) {
       return Status::Errorf(
           SqlState::UNIQUE_VIOLATION,
           "could not create unique index \"{}\": duplicate key value",
           pk_name.empty() ? (new_tbl.table_name + "_pkey") : pk_name);
     }
 
-    std::string encoded_row =
-        RowCodec::EncodeLiveRow(new_tbl.schema_version, row);
-    if (Status st = txn->BufferPut(pk_key, std::move(encoded_row),
+    if (!new_tbl.indexes.empty()) {
+      auto dec =
+          RowCodec::DecodeRow(new_encoded_row, new_full_types, new_full_indices);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      const std::vector<Value>& row = dec.value();
+      (void)detail::EncodePkFromRowValues(new_tbl, row, &pk_vals);
+
+      for (const IndexCatalogEntry& idx : new_tbl.indexes) {
+        detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
+            new_tbl.table_id, idx, row, pk_vals);
+        if (rec.is_unique_non_null) {
+          auto dup_res = txn->HasPendingStatementWrite(rec.key);
+          if (!dup_res.ok()) {
+            return dup_res.status();
+          }
+          if (dup_res.value()) {
+            return Status::Errorf(
+                SqlState::UNIQUE_VIOLATION,
+                "could not create unique index \"{}\": duplicate key value",
+                idx.index_name);
+          }
+        }
+        if (Status st = txn->BufferPut(rec.key, std::move(rec.val),
+                                       WriteIntent::INSERT);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    if (Status st = txn->BufferPut(std::move(new_pk_key),
+                                   std::move(new_encoded_row),
                                    WriteIntent::INSERT);
         !st.ok()) {
       return st;
-    }
-
-    for (size_t i = 0; i < new_tbl.indexes.size(); ++i) {
-      const IndexCatalogEntry& idx = new_tbl.indexes[i];
-      detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-          new_tbl.table_id, idx, row, pk_vals);
-      if (rec.is_unique_non_null &&
-          !seen_unique_idx[i].insert(rec.key).second) {
-        return Status::Errorf(
-            SqlState::UNIQUE_VIOLATION,
-            "could not create unique index \"{}\": duplicate key value",
-            idx.index_name);
-      }
-      if (Status st = txn->BufferPut(rec.key, std::move(rec.val),
-                                     WriteIntent::INSERT);
-          !st.ok()) {
-        return st;
-      }
     }
   }
 
@@ -1180,8 +1806,7 @@ Status CommitRewrittenTableAndIndexes(
 // 1. `ALTER TABLE t RENAME TO new_name`
 Status HandleRenameTable(const TableCatalogEntry& cur,
                          const ast::AlterTableAction& act, Catalog* catalog,
-                         Transaction* txn,
-                         std::string* current_table_name) {
+                         Transaction* txn, std::string* current_table_name) {
   if (act.new_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "new table name cannot be empty");
@@ -1289,6 +1914,8 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
 }
 
 // 3. `ALTER TABLE t ALTER COLUMN col SET DEFAULT <expr> | DROP DEFAULT`
+// Note: NEVER mutates `ColumnDef::missing_default_value`, keeping historical
+// O(1) `ADD COLUMN` rows permanently immune to later `SET/DROP DEFAULT`.
 Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
                               const ast::AlterTableAction& act,
                               Catalog* catalog, Transaction* txn) {
@@ -1334,7 +1961,8 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
 // 4. `ALTER TABLE t ALTER COLUMN col SET NOT NULL | DROP NOT NULL`
 Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
                               const ast::AlterTableAction& act,
-                              Catalog* catalog, Transaction* txn) {
+                              Catalog* catalog, Transaction* txn,
+                              const ExecContext* exec_ctx) {
   const size_t user_cnt = UserColCount(cur);
   const auto col_idx = cur.FindColumnIndex(act.col_name);
   if (!col_idx.has_value() || *col_idx >= user_cnt) {
@@ -1353,17 +1981,18 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
       return st;
     }
 
-    auto rows_res = ReadAllLiveRows(cur, *txn);
-    if (!rows_res.ok()) {
-      return rows_res.status();
-    }
-    for (const LiveRowSnapshot& row : rows_res.value()) {
-      if (row.values[*col_idx].IsNull()) {
-        return Status::Errorf(
-            SqlState::NOT_NULL_VIOLATION,
-            "column \"{}\" of relation \"{}\" contains null values",
-            act.col_name, cur.table_name);
-      }
+    if (Status st = StreamValidateTableRows(
+            cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+              if (row[*col_idx].IsNull()) {
+                return Status::Errorf(
+                    SqlState::NOT_NULL_VIOLATION,
+                    "column \"{}\" of relation \"{}\" contains null values",
+                    act.col_name, cur.table_name);
+              }
+              return Status::Ok();
+            });
+        !st.ok()) {
+      return st;
     }
 
     TableCatalogEntry updated = cur;
@@ -1451,24 +2080,25 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
   std::vector<LogicalType> user_types;
   BuildTableTypes(cur, &full_types, &full_indices, &user_types);
 
-  auto rows_res = ReadAllLiveRows(cur, *txn);
-  if (!rows_res.ok()) {
-    return rows_res.status();
-  }
-
-  for (const LiveRowSnapshot& row : rows_res.value()) {
-    auto eval_res = EvalSingleRowExpr(
-        *bound_chk_res.value(), user_types,
-        std::span<const Value>(row.values.data(), user_types.size()), exec_ctx);
-    if (!eval_res.ok()) {
-      return eval_res.status();
-    }
-    if (!eval_res.value().IsNull() && !eval_res.value().GetBool()) {
-      return Status::Errorf(
-          SqlState::CHECK_VIOLATION,
-          "check constraint \"{}\" of relation \"{}\" is violated by some row",
-          cname, cur.table_name);
-    }
+  if (Status st = StreamValidateTableRows(
+          cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+            auto eval_res = EvalSingleRowExpr(
+                *bound_chk_res.value(), user_types,
+                std::span<const Value>(row.data(), user_types.size()), exec_ctx);
+            if (!eval_res.ok()) {
+              return eval_res.status();
+            }
+            if (!eval_res.value().IsNull() && !eval_res.value().GetBool()) {
+              return Status::Errorf(
+                  SqlState::CHECK_VIOLATION,
+                  "check constraint \"{}\" of relation \"{}\" is violated by "
+                  "some row",
+                  cname, cur.table_name);
+            }
+            return Status::Ok();
+          });
+      !st.ok()) {
+    return st;
   }
 
   TableCatalogEntry updated = cur;
@@ -1485,7 +2115,7 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
 // 6. `ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (cols...)`
 Status HandleAddUnique(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
-                       Transaction* txn) {
+                       Transaction* txn, const ExecContext* exec_ctx) {
   if (act.unique_spec.columns.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UNIQUE constraint must specify columns");
@@ -1548,35 +2178,64 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
                             cname, /*unique=*/true, std::move(key_cols),
                             /*created_ts=*/0, /*constraint=*/true);
 
-  auto rows_res = ReadAllLiveRows(cur, *txn);
-  if (!rows_res.ok()) {
-    return rows_res.status();
-  }
+  std::vector<LogicalType> full_types;
+  std::vector<uint32_t> full_indices;
+  std::vector<LogicalType> user_types;
+  BuildTableTypes(cur, &full_types, &full_indices, &user_types);
 
-  // Bounded duplicate detection via spillable statement write buffer rather than
-  // an unbounded in-memory `std::unordered_set<std::string>`.
-  std::vector<Value> pk_vals;
-  for (const LiveRowSnapshot& row : rows_res.value()) {
-    (void)detail::EncodePkFromRowValues(cur, row.values, &pk_vals);
-    detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
-        cur.table_id, new_idx, row.values, pk_vals);
-    if (rec.is_unique_non_null) {
-      auto dup_res = txn->HasPendingStatementWrite(rec.key);
-      if (!dup_res.ok()) {
-        return dup_res.status();
+  // Stream base-table rows with bounded duplicate detection via spillable
+  // statement write buffer (`HasPendingStatementWrite`), O(1) RAM.
+  {
+    auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id));
+    if (!iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ALTER TABLE ADD UNIQUE failed to open table scan iterator");
+    }
+
+    std::vector<Value> pk_vals;
+    uint64_t rows_scanned = 0;
+
+    for (; iter->Valid(); iter->Next()) {
+      if (exec_ctx != nullptr &&
+          (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
       }
-      if (dup_res.value()) {
-        return Status::Errorf(
-            SqlState::UNIQUE_VIOLATION,
-            "could not create unique index \"{}\": duplicate key value", cname);
+
+      auto dec = DecodeTableRow(cur, iter->Value(), full_types, full_indices);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      const std::vector<Value>& row = dec.value();
+
+      (void)detail::EncodePkFromRowValues(cur, row, &pk_vals);
+      detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
+          cur.table_id, new_idx, row, pk_vals);
+      if (rec.is_unique_non_null) {
+        auto dup_res = txn->HasPendingStatementWrite(rec.key);
+        if (!dup_res.ok()) {
+          return dup_res.status();
+        }
+        if (dup_res.value()) {
+          return Status::Errorf(
+              SqlState::UNIQUE_VIOLATION,
+              "could not create unique index \"{}\": duplicate key value",
+              cname);
+        }
+      }
+      if (Status st =
+              txn->BufferPut(rec.key, std::move(rec.val), WriteIntent::INSERT);
+          !st.ok()) {
+        return st;
       }
     }
-    if (Status st =
-            txn->BufferPut(rec.key, std::move(rec.val), WriteIntent::INSERT);
-        !st.ok()) {
-      return st;
+
+    if (!iter->status().ok()) {
+      return iter->status();
     }
-  }
+  }  // Destroy `TxnIterator` strictly before `CommitStatement()`.
 
   TableCatalogEntry updated = cur;
   updated.indexes.push_back(new_idx);
@@ -1628,17 +2287,13 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
     parent_ptr = parent_holder.get();
   }
 
-  auto rows_res = ReadAllLiveRows(cur, *txn);
-  if (!rows_res.ok()) {
-    return rows_res.status();
-  }
-
-  for (const LiveRowSnapshot& row : rows_res.value()) {
-    if (Status st = VerifyChildRowMatchesParentFk(cur, fk, *parent_ptr,
-                                                  row.values, *txn, exec_ctx);
-        !st.ok()) {
-      return st;
-    }
+  if (Status st = StreamValidateTableRows(
+          cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+            return VerifyChildRowMatchesParentFk(cur, fk, *parent_ptr, row,
+                                                 *txn, exec_ctx);
+          });
+      !st.ok()) {
+    return st;
   }
 
   TableCatalogEntry updated = cur;
@@ -1657,7 +2312,7 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
 // 8. `ALTER TABLE t ADD [CONSTRAINT name] PRIMARY KEY (cols...)`
 Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                            const ast::AlterTableAction& act, Catalog* catalog,
-                           Transaction* txn) {
+                           Transaction* txn, const ExecContext* exec_ctx) {
   if (!cur.has_hidden_rowid && !cur.pk_col_indices.empty()) {
     return Status::Errorf(SqlState::INVALID_TABLE_DEFINITION,
                           "multiple primary keys for table \"{}\" are not "
@@ -1714,25 +2369,7 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
     return st;
   }
 
-  auto old_rows_res = ReadAllLiveRows(cur, *txn);
-  if (!old_rows_res.ok()) {
-    return old_rows_res.status();
-  }
-
-  // Verify every live row has non-NULL PK columns before rewriting.
-  for (const LiveRowSnapshot& row : old_rows_res.value()) {
-    for (uint32_t pk_idx : new_pk_indices) {
-      if (row.values[pk_idx].IsNull()) {
-        return Status::Errorf(
-            SqlState::NOT_NULL_VIOLATION,
-            "column \"{}\" of relation \"{}\" contains null values",
-            cur.columns[pk_idx].name, cur.table_name);
-      }
-    }
-  }
-
   TableCatalogEntry updated = cur;
-  // Strip trailing hidden `_rowid` column.
   if (updated.has_hidden_rowid && !updated.columns.empty()) {
     updated.columns.pop_back();
     updated.has_hidden_rowid = false;
@@ -1743,27 +2380,28 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
     updated.columns[pk_idx].nullable = false;
   }
 
-  // Drop the trailing `_rowid` value from every row vector.
-  std::vector<std::vector<Value>> new_rows;
-  new_rows.reserve(old_rows_res.value().size());
-  for (const LiveRowSnapshot& old_row : old_rows_res.value()) {
-    std::vector<Value> row(old_row.values.begin(),
-                           old_row.values.begin() +
-                               static_cast<std::ptrdiff_t>(user_cnt));
-    new_rows.push_back(std::move(row));
-  }
+  auto transform = [&](std::span<const Value> old_row)
+      -> Result<std::vector<Value>> {
+    for (uint32_t pk_idx : new_pk_indices) {
+      if (old_row[pk_idx].IsNull()) {
+        return Status::Errorf(
+            SqlState::NOT_NULL_VIOLATION,
+            "column \"{}\" of relation \"{}\" contains null values",
+            cur.columns[pk_idx].name, cur.table_name);
+      }
+    }
+    return std::vector<Value>(old_row.begin(),
+                              old_row.begin() +
+                                  static_cast<std::ptrdiff_t>(user_cnt));
+  };
 
-  return CommitRewrittenTableAndIndexes(cur, std::move(updated),
-                                        old_rows_res.value(), new_rows, catalog,
-                                        txn);
+  return StreamRewritePkChangingTable(cur, std::move(updated), transform,
+                                      catalog, txn, exec_ctx);
 }
 
-// Helper shared by `DROP CONSTRAINT <pk>` and `DROP COLUMN ... CASCADE` on a
-// PK column: appends a hidden `_rowid INT8 NOT NULL` column to `updated` and
-// appends freshly allocated `_rowid` values to every row in `new_rows`.
-Status AppendHiddenRowIdLayout(TableCatalogEntry* updated,
-                               std::vector<std::vector<Value>>* new_rows,
-                               Catalog* catalog) {
+// Appends a hidden `_rowid INT8 NOT NULL` column to `updated`'s metadata
+// (shared by `DROP CONSTRAINT <pk>` and `DROP COLUMN <pk> CASCADE`).
+void AppendHiddenRowIdMetadata(TableCatalogEntry* updated) {
   ColumnDef rowid_col(updated->next_col_id++, Catalog::kHiddenRowIdColumnName,
                       LogicalType{TypeId::INT8}, /*nullable=*/false);
   const uint32_t rowid_idx = static_cast<uint32_t>(updated->columns.size());
@@ -1771,20 +2409,10 @@ Status AppendHiddenRowIdLayout(TableCatalogEntry* updated,
   updated->has_hidden_rowid = true;
   updated->pk_col_indices = {rowid_idx};
   updated->pk_constraint_name.clear();
-
-  for (std::vector<Value>& row : *new_rows) {
-    auto rid_res = catalog->AllocateRowId(updated->table_id);
-    if (!rid_res.ok()) {
-      return rid_res.status();
-    }
-    row.push_back(Value::MakeInt8(rid_res.value()));
-  }
-  return Status::Ok();
 }
 
-// Helper shared by `DROP CONSTRAINT` and `DROP COLUMN`: audits or cascades
-// incoming FKs from child tables that depend on a dropped UNIQUE index,
-// explicit PK, or dropped column.
+// Audits or cascades incoming FKs from child tables depending on a dropped
+// UNIQUE index, explicit PK, or dropped column.
 Status AuditOrCascadeIncomingFks(
     const TableCatalogEntry& parent,
     const std::function<bool(const ForeignKeyConstraintDef&)>& depends_pred,
@@ -1839,7 +2467,7 @@ Status AuditOrCascadeIncomingFks(
 // 9. `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name [RESTRICT | CASCADE]`
 Status HandleDropConstraint(const TableCatalogEntry& cur,
                             const ast::AlterTableAction& act, Catalog* catalog,
-                            Transaction* txn) {
+                            Transaction* txn, const ExecContext* exec_ctx) {
   const std::string& target = act.constraint_name;
 
   // (a) CHECK constraint
@@ -1873,8 +2501,6 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       TableCatalogEntry updated = cur;
       const uint32_t dropped_iid = idx.index_id;
 
-      // Any incoming FK referencing columns no longer covered by a remaining
-      // PK or UNIQUE index depends on this UNIQUE constraint.
       auto dep_pred = [&](const ForeignKeyConstraintDef& fk) {
         return !Catalog::HasCoveringUniqueKey(
             cur, fk.ref_col_ids, /*excluded_index_id=*/dropped_iid,
@@ -1900,7 +2526,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
   }
 
   // (d) Explicit PRIMARY KEY constraint (rewrites rows to hidden `_rowid`
-  //     layout while preserving former PK columns as `NOT NULL`, matching PG).
+  //     layout via bounded two-stage streaming while preserving former PK
+  //     columns as `NOT NULL`, matching PostgreSQL).
   const std::string pk_name = cur.EffectivePkName();
   if (!pk_name.empty() && pk_name == target) {
     if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
@@ -1922,25 +2549,22 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       return st;
     }
 
-    auto old_rows_res = ReadAllLiveRows(cur, *txn);
-    if (!old_rows_res.ok()) {
-      return old_rows_res.status();
-    }
+    AppendHiddenRowIdMetadata(&updated);
+    const uint32_t tid = updated.table_id;
 
-    std::vector<std::vector<Value>> new_rows;
-    new_rows.reserve(old_rows_res.value().size());
-    for (const LiveRowSnapshot& r : old_rows_res.value()) {
-      new_rows.push_back(r.values);
-    }
+    auto transform = [&](std::span<const Value> old_row)
+        -> Result<std::vector<Value>> {
+      auto rid_res = catalog->AllocateRowId(tid);
+      if (!rid_res.ok()) {
+        return rid_res.status();
+      }
+      std::vector<Value> row(old_row.begin(), old_row.end());
+      row.push_back(Value::MakeInt8(rid_res.value()));
+      return row;
+    };
 
-    if (Status st = AppendHiddenRowIdLayout(&updated, &new_rows, catalog);
-        !st.ok()) {
-      return st;
-    }
-
-    return CommitRewrittenTableAndIndexes(cur, std::move(updated),
-                                          old_rows_res.value(), new_rows,
-                                          catalog, txn);
+    return StreamRewritePkChangingTable(cur, std::move(updated), transform,
+                                        catalog, txn, exec_ctx);
   }
 
   if (act.if_exists) {
@@ -2105,17 +2729,14 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   }
 
   if (updated.has_hidden_rowid) {
-    // Insert right before the trailing hidden `_rowid` column.
     updated.columns.insert(
         updated.columns.begin() + static_cast<std::ptrdiff_t>(insert_pos),
         std::move(new_col));
     if (spec.is_primary_key) {
-      // Inline `PRIMARY KEY` promotes the keyless table to an explicit PK!
       updated.columns.pop_back();
       updated.has_hidden_rowid = false;
       updated.pk_col_indices = {insert_pos};
     } else {
-      // `_rowid` shifted right by 1.
       updated.pk_col_indices = {
           static_cast<uint32_t>(updated.columns.size() - 1)};
     }
@@ -2123,9 +2744,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     updated.columns.push_back(std::move(new_col));
   }
 
-  // Resolve inline `PRIMARY KEY` constraint name if specified. Collect existing
-  // constraint names from `cur` (strictly BEFORE the newly promoted PK) so the
-  // default `<table>_pkey` name does not collide with itself!
+  // Resolve inline `PRIMARY KEY` constraint name if specified.
   auto used_names = CollectTableConstraintNames(cur);
   if (spec.is_primary_key) {
     std::string pk_name = spec.pk_constraint_name;
@@ -2169,7 +2788,6 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                            cur.schema_name);
     }
     used_names.insert(uname);
-    // `index_id` will be freshly assigned inside `CommitRewrittenTableAndIndexes`.
     updated.indexes.emplace_back(/*iid=*/0, updated.table_id,
                                  updated.schema_name, std::move(uname),
                                  /*unique=*/true,
@@ -2221,29 +2839,297 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     updated.foreign_keys.push_back(std::move(fk));
   }
 
-  // Read existing rows, evaluate per-row fill value, and check NOT NULL / CHECK.
-  auto old_rows_res = ReadAllLiveRows(cur, *txn);
-  if (!old_rows_res.ok()) {
-    return old_rows_res.status();
-  }
-
   std::vector<LogicalType> upd_full_types;
   std::vector<uint32_t> upd_full_indices;
   std::vector<LogicalType> upd_user_types;
   BuildTableTypes(updated, &upd_full_types, &upd_full_indices, &upd_user_types);
 
-  std::vector<std::vector<Value>> new_rows;
-  new_rows.reserve(old_rows_res.value().size());
-
   const bool col_not_null = !updated.columns[insert_pos].nullable;
-  for (const LiveRowSnapshot& old_row : old_rows_res.value()) {
-    Value fill_val = Value::Null(spec.type);
+  const std::string final_col_name = spec.name;
+
+  // =========================================================================
+  // Fast Path: O(1) Metadata-Only `ADD COLUMN` (Zero `cf_data` Row Writes)
+  // =========================================================================
+  const bool can_evolve_metadata_only =
+      !spec.is_primary_key && !spec.is_serial &&
+      spec.identity == IdentityKind::NONE &&
+      cur.schema_version < std::numeric_limits<uint16_t>::max() &&
+      (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
+
+  if (can_evolve_metadata_only) {
+    // Evaluate `missing_default_value` ONCE at `ALTER TABLE` time (supports
+    // NULL, immutable constants, and STABLE functions like `CURRENT_TIMESTAMP`).
+    Value fill_val = Value::Null(col_type);
+    if (bound_default != nullptr) {
+      auto eval_res = EvalSingleRowExpr(*bound_default, {}, {}, exec_ctx);
+      if (!eval_res.ok()) {
+        return eval_res.status();
+      }
+      fill_val = std::move(eval_res).value();
+    }
+
+    updated.columns[insert_pos].missing_default_value = fill_val;
+    AppendCurrentVersionToHistory(cur, &updated);
+
+    TableOverlayMutationFlags flags;
+    flags.row_layout_rewritten = true;
+    flags.clear_stats = true;
+    PopulateNewConstraintFlags(cur, &updated, &flags);
+
+    // Lazily probe `HasAnyLiveRow` (O(1) seek) only when constraints need it.
+    std::optional<bool> has_rows_opt;
+    auto ensure_has_rows = [&]() -> Result<bool> {
+      if (!has_rows_opt.has_value()) {
+        auto r = HasAnyLiveRow(cur, *txn);
+        if (!r.ok()) {
+          return r.status();
+        }
+        has_rows_opt = r.value();
+      }
+      return *has_rows_opt;
+    };
+
+    // 1. O(1) `NOT NULL` validation.
+    if (col_not_null && fill_val.IsNull()) {
+      auto hr = ensure_has_rows();
+      if (!hr.ok()) {
+        return hr.status();
+      }
+      if (hr.value()) {
+        return Status::Errorf(
+            SqlState::NOT_NULL_VIOLATION,
+            "column \"{}\" of relation \"{}\" contains null values", spec.name,
+            cur.table_name);
+      }
+    }
+
+    // 2. Inline `CHECK` validation: O(1) single-eval for single-column checks;
+    //    read-only streaming scan for multi-column checks (zero `cf_data` writes).
+    if (!new_checks_bound.empty()) {
+      auto hr = ensure_has_rows();
+      if (!hr.ok()) {
+        return hr.status();
+      }
+      if (hr.value()) {
+        std::vector<size_t> single_col_checks;
+        std::vector<size_t> multi_col_checks;
+        for (size_t ci = 0; ci < new_checks_bound.size(); ++ci) {
+          if (CheckExprReferencesOnlyColumn(new_checks_bound[ci].get(),
+                                            insert_pos)) {
+            single_col_checks.push_back(ci);
+          } else {
+            multi_col_checks.push_back(ci);
+          }
+        }
+
+        if (!single_col_checks.empty()) {
+          std::vector<Value> probe_row;
+          probe_row.reserve(upd_user_types.size());
+          for (size_t c = 0; c < upd_user_types.size(); ++c) {
+            probe_row.push_back((c == insert_pos)
+                                    ? fill_val
+                                    : Value::Null(upd_user_types[c]));
+          }
+          for (size_t ci : single_col_checks) {
+            auto eval_res = EvalSingleRowExpr(*new_checks_bound[ci],
+                                              upd_user_types, probe_row,
+                                              exec_ctx);
+            if (!eval_res.ok()) {
+              return eval_res.status();
+            }
+            if (!eval_res.value().IsNull() && !eval_res.value().GetBool()) {
+              return Status::Errorf(
+                  SqlState::CHECK_VIOLATION,
+                  "check constraint \"{}\" of relation \"{}\" is violated by "
+                  "some row",
+                  new_check_names[ci], cur.table_name);
+            }
+          }
+        }
+
+        if (!multi_col_checks.empty()) {
+          if (Status st = StreamValidateTableRows(
+                  cur, *txn, exec_ctx,
+                  [&](std::span<const Value> old_row) -> Status {
+                    std::vector<Value> full_user_row;
+                    full_user_row.reserve(upd_user_types.size());
+                    for (size_t c = 0; c < old_user_cnt; ++c) {
+                      full_user_row.push_back(old_row[c]);
+                    }
+                    full_user_row.push_back(fill_val);
+                    for (size_t ci : multi_col_checks) {
+                      auto eval_res = EvalSingleRowExpr(
+                          *new_checks_bound[ci], upd_user_types, full_user_row,
+                          exec_ctx);
+                      if (!eval_res.ok()) {
+                        return eval_res.status();
+                      }
+                      if (!eval_res.value().IsNull() &&
+                          !eval_res.value().GetBool()) {
+                        return Status::Errorf(
+                            SqlState::CHECK_VIOLATION,
+                            "check constraint \"{}\" of relation \"{}\" is "
+                            "violated by some row",
+                            new_check_names[ci], cur.table_name);
+                      }
+                    }
+                    return Status::Ok();
+                  });
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    // 3. Inline `UNIQUE` index-only streaming backfill (zero `cf_data` writes,
+    //    zero existing index rebuilds).
+    if (spec.is_unique) {
+      auto new_iid_res = catalog->AllocateIndexId();
+      if (!new_iid_res.ok()) {
+        return new_iid_res.status();
+      }
+      IndexCatalogEntry& new_idx = updated.indexes.back();
+      new_idx.index_id = new_iid_res.value();
+      new_idx.table_id = updated.table_id;
+      new_idx.schema_name = updated.schema_name;
+      new_idx.created_commit_ts = 0;
+      flags.newly_created_index_ids.push_back(new_idx.index_id);
+
+      std::vector<LogicalType> old_full_types;
+      std::vector<uint32_t> old_full_indices;
+      std::vector<LogicalType> old_user_types;
+      BuildTableTypes(cur, &old_full_types, &old_full_indices, &old_user_types);
+
+      {
+        auto iter = txn->ScanPrefix(KeyCodec::EncodeTablePrefix(cur.table_id));
+        if (!iter) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ALTER TABLE ADD COLUMN UNIQUE failed to open table scan");
+        }
+
+        std::vector<Value> pk_vals;
+        std::vector<Value> synthetic_row(updated.columns.size());
+        uint64_t rows_scanned = 0;
+
+        for (; iter->Valid(); iter->Next()) {
+          if (exec_ctx != nullptr &&
+              (rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+            if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+
+          auto dec =
+              DecodeTableRow(cur, iter->Value(), old_full_types, old_full_indices);
+          if (!dec.ok()) {
+            return dec.status();
+          }
+          const std::vector<Value>& old_row = dec.value();
+
+          (void)detail::EncodePkFromRowValues(cur, old_row, &pk_vals);
+          synthetic_row[insert_pos] = fill_val;
+
+          detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
+              updated.table_id, new_idx, synthetic_row, pk_vals);
+          if (rec.is_unique_non_null) {
+            auto dup_res = txn->HasPendingStatementWrite(rec.key);
+            if (!dup_res.ok()) {
+              return dup_res.status();
+            }
+            if (dup_res.value()) {
+              return Status::Errorf(
+                  SqlState::UNIQUE_VIOLATION,
+                  "could not create unique index \"{}\": duplicate key value",
+                  new_idx.index_name);
+            }
+          }
+          if (Status st = txn->BufferPut(rec.key, std::move(rec.val),
+                                         WriteIntent::INSERT);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        if (!iter->status().ok()) {
+          return iter->status();
+        }
+      }  // Destroy `TxnIterator` strictly before `CommitStatement()`.
+    }
+
+    // 4. Stage `updated` catalog entry (`0x03` meta put only when non-unique!)
+    //    and promote so subsequent actions / FK checks observe the new schema.
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    if (Status st = txn->CommitStatement(); !st.ok()) {
+      return st;
+    }
+
+    // 5. O(1) inline `REFERENCES` FK check (probe ONCE for non-NULL `fill_val`
+    //    when the table has at least one live row).
+    if (!new_fks.empty() && !fill_val.IsNull()) {
+      auto hr = ensure_has_rows();
+      if (!hr.ok()) {
+        return hr.status();
+      }
+      if (hr.value()) {
+        auto refreshed_res = catalog->GetTableById(cur.table_id);
+        if (!refreshed_res.ok()) {
+          return refreshed_res.status();
+        }
+        const TableCatalogEntry& child_now = *refreshed_res.value();
+
+        std::vector<Value> probe_row(child_now.columns.size());
+        for (size_t c = 0; c < child_now.columns.size(); ++c) {
+          probe_row[c] = (c == insert_pos)
+                             ? fill_val
+                             : Value::Null(child_now.columns[c].type);
+        }
+
+        for (const ForeignKeyConstraintDef& fk : new_fks) {
+          const TableCatalogEntry* parent_ptr = &child_now;
+          std::shared_ptr<const TableCatalogEntry> parent_holder;
+          if (fk.ref_table_id != child_now.table_id) {
+            auto p_res = catalog->GetTableById(fk.ref_table_id);
+            if (!p_res.ok()) {
+              return p_res.status();
+            }
+            parent_holder = std::move(p_res).value();
+            parent_ptr = parent_holder.get();
+          }
+          if (Status st = VerifyChildRowMatchesParentFk(
+                  child_now, fk, *parent_ptr, probe_row, *txn, exec_ctx);
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    return Status::Ok();
+  }
+
+  // =========================================================================
+  // Streaming Rewrite Fallback (`SERIAL`, `IDENTITY`, Volatile `DEFAULT`,
+  // `PRIMARY KEY`, or `schema_version == UINT16_MAX`)
+  // =========================================================================
+  const bool keep_hidden_rowid = updated.has_hidden_rowid;
+  const size_t updated_col_cnt = updated.columns.size();
+
+  auto transform = [&](std::span<const Value> old_row)
+      -> Result<std::vector<Value>> {
+    Value fill_val = Value::Null(col_type);
     if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
       auto nv_res = catalog->NextVal(created_seq->seq_id);
       if (!nv_res.ok()) {
         return nv_res.status();
       }
-      if (spec.type.id == TypeId::INT4) {
+      if (col_type.id == TypeId::INT4) {
         if (nv_res.value() < std::numeric_limits<int32_t>::min() ||
             nv_res.value() > std::numeric_limits<int32_t>::max()) {
           return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
@@ -2269,17 +3155,15 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     }
 
     std::vector<Value> row;
-    row.reserve(updated.columns.size());
+    row.reserve(updated_col_cnt);
     for (size_t c = 0; c < old_user_cnt; ++c) {
-      row.push_back(old_row.values[c]);
+      row.push_back(old_row[c]);
     }
     row.push_back(std::move(fill_val));
-    if (updated.has_hidden_rowid) {
-      // Preserve existing hidden `_rowid` at the end.
-      row.push_back(old_row.values.back());
+    if (keep_hidden_rowid) {
+      row.push_back(old_row.back());
     }
 
-    // Validate newly attached column `CHECK` constraints on this row.
     for (size_t ci = 0; ci < new_checks_bound.size(); ++ci) {
       auto eval_res = EvalSingleRowExpr(
           *new_checks_bound[ci], upd_user_types,
@@ -2295,26 +3179,28 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       }
     }
 
-    new_rows.push_back(std::move(row));
+    return row;
+  };
+
+  Status rewrite_st =
+      spec.is_primary_key
+          ? StreamRewritePkChangingTable(cur, std::move(updated), transform,
+                                         catalog, txn, exec_ctx)
+          : StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
+                                    txn, exec_ctx);
+  if (!rewrite_st.ok()) {
+    return rewrite_st;
   }
 
-  // Rewrite rows + rebuild indexes + stage `updated` + `CommitStatement()`.
-  const std::string final_col_name = spec.name;
-  if (Status st = CommitRewrittenTableAndIndexes(
-          cur, std::move(updated), old_rows_res.value(), new_rows, catalog,
-          txn);
-      !st.ok()) {
-    return st;
-  }
-
-  // Validate inline `REFERENCES` FKs AFTER rewriting (so self-referencing
-  // inline FKs observe the newly written rows & indexes cleanly).
+  // Stream-validate inline `REFERENCES` FKs against the freshly committed
+  // rows & indexes (supporting self-referencing FKs cleanly).
   if (!new_fks.empty()) {
     auto refreshed_res = catalog->GetTableById(cur.table_id);
     if (!refreshed_res.ok()) {
       return refreshed_res.status();
     }
     const TableCatalogEntry& child_now = *refreshed_res.value();
+
     for (const ForeignKeyConstraintDef& fk : new_fks) {
       const TableCatalogEntry* parent_ptr = &child_now;
       std::shared_ptr<const TableCatalogEntry> parent_holder;
@@ -2326,13 +3212,14 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         parent_holder = std::move(p_res).value();
         parent_ptr = parent_holder.get();
       }
-      for (const std::vector<Value>& row : new_rows) {
-        if (Status st = VerifyChildRowMatchesParentFk(child_now, fk,
-                                                      *parent_ptr, row, *txn,
-                                                      exec_ctx);
-            !st.ok()) {
-          return st;
-        }
+      if (Status st = StreamValidateTableRows(
+              child_now, *txn, exec_ctx,
+              [&](std::span<const Value> row) -> Status {
+                return VerifyChildRowMatchesParentFk(child_now, fk, *parent_ptr,
+                                                     row, *txn, exec_ctx);
+              });
+          !st.ok()) {
+        return st;
       }
     }
   }
@@ -2359,7 +3246,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
 // 11. `ALTER TABLE t DROP COLUMN [IF EXISTS] col [RESTRICT | CASCADE]`
 Status HandleDropColumn(const TableCatalogEntry& cur,
                         const ast::AlterTableAction& act, Catalog* catalog,
-                        Transaction* txn) {
+                        Transaction* txn, const ExecContext* exec_ctx) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
                          "cannot drop system column \"_rowid\"");
@@ -2392,9 +3279,6 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   const uint32_t drop_idx = *drop_idx_opt;
   const uint32_t drop_col_id = cur.columns[drop_idx].col_id;
 
-  // Audit views referencing `(cur.table_id, drop_col_id)` (`RESTRICT` rejects
-  // `2BP01`; `CASCADE` drops all transitively dependent views in reverse
-  // topological order after all pre-rewrite checks succeed).
   const auto direct_dep_views =
       catalog->ListDependentViewsOfTableColumn(cur.table_id, drop_col_id);
   if (!direct_dep_views.empty() && !act.cascade) {
@@ -2405,13 +3289,6 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
         act.col_name, cur.table_name, direct_dep_views.front()->view_name);
   }
 
-  // Audit dependencies on `drop_col_id`:
-  //   (a) Incoming child FKs referencing `drop_col_id` (always fail under
-  //       `RESTRICT`; dropped under `CASCADE`).
-  //   (b) Explicit PK containing `drop_idx`: in PostgreSQL, dropping a PK
-  //       column drops the PK constraint automatically (and cascades to any
-  //       incoming FKs that depended on that PK -> fail under `RESTRICT` if
-  //       such FKs exist!).
   const bool in_explicit_pk =
       !cur.has_hidden_rowid &&
       std::find(cur.pk_col_indices.begin(), cur.pk_col_indices.end(),
@@ -2420,13 +3297,10 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   TableCatalogEntry updated = cur;
 
   auto incoming_dep_pred = [&](const ForeignKeyConstraintDef& fk) {
-    // Direct reference to the dropped column.
     if (std::find(fk.ref_col_ids.begin(), fk.ref_col_ids.end(), drop_col_id) !=
         fk.ref_col_ids.end()) {
       return true;
     }
-    // Indirect reference whose covering unique key was the dropped PK or a
-    // dropped UNIQUE index touching `drop_idx`.
     bool still_covered = false;
     if (!in_explicit_pk && !cur.has_hidden_rowid &&
         cur.pk_col_indices.size() == fk.ref_col_ids.size()) {
@@ -2470,8 +3344,6 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     return st;
   }
 
-  // Under `RESTRICT`, reject dropping a column referenced by the explicit PK,
-  // any secondary/unique index, any `CHECK` constraint, or any outgoing FK.
   if (!act.cascade) {
     if (in_explicit_pk) {
       return Status::Errorf(
@@ -2536,8 +3408,11 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   }
   updated.check_constraints = std::move(surviving_checks);
 
-  // Drop indexes touching `drop_idx` and shift surviving index `col_idx`s.
+  // Partition indexes into dropped (touching `drop_idx`) vs surviving (shift
+  // `kc.col_idx > drop_idx` down by 1 while keeping `index_id` intact on the
+  // O(1) path!).
   std::vector<IndexCatalogEntry> surviving_indexes;
+  std::vector<uint32_t> dropped_index_ids;
   for (IndexCatalogEntry idx : updated.indexes) {
     bool touches = false;
     for (IndexColumnDef& kc : idx.key_columns) {
@@ -2549,15 +3424,15 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
         --kc.col_idx;
       }
     }
-    if (!touches) {
+    if (touches) {
+      dropped_index_ids.push_back(idx.index_id);
+    } else {
       surviving_indexes.push_back(std::move(idx));
     }
   }
   updated.indexes = std::move(surviving_indexes);
 
-  // Auto-drop any extended statistics object referencing `drop_col_id`
-  // (matching PostgreSQL `DEPENDENCY_AUTO` semantics: succeeds under both
-  // `RESTRICT` and `CASCADE`).
+  // Auto-drop extended statistics referencing `drop_col_id`.
   std::erase_if(updated.extended_stats, [&](const ExtendedStatDef& def) {
     return std::find(def.col_ids.begin(), def.col_ids.end(), drop_col_id) !=
            def.col_ids.end();
@@ -2567,44 +3442,9 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   updated.columns.erase(updated.columns.begin() +
                         static_cast<std::ptrdiff_t>(drop_idx));
 
-  // Read live rows and slice out `drop_idx`.
-  auto old_rows_res = ReadAllLiveRows(cur, *txn);
-  if (!old_rows_res.ok()) {
-    return old_rows_res.status();
-  }
-
-  std::vector<std::vector<Value>> new_rows;
-  new_rows.reserve(old_rows_res.value().size());
-  for (const LiveRowSnapshot& old_row : old_rows_res.value()) {
-    std::vector<Value> row;
-    row.reserve(old_row.values.size() - 1);
-    for (size_t c = 0; c < old_row.values.size(); ++c) {
-      if (c != drop_idx) {
-        row.push_back(old_row.values[c]);
-      }
-    }
-    new_rows.push_back(std::move(row));
-  }
-
-  // Update PK layout: if dropped column belonged to explicit PK, migrate to
-  // hidden `_rowid`; otherwise shift every `pk_idx > drop_idx` down by 1.
-  if (in_explicit_pk) {
-    if (Status st = AppendHiddenRowIdLayout(&updated, &new_rows, catalog);
-        !st.ok()) {
-      return st;
-    }
-  } else {
-    for (uint32_t& pk_idx : updated.pk_col_indices) {
-      if (pk_idx > drop_idx) {
-        --pk_idx;
-      }
-    }
-  }
-
-  // Drop any owned sequences (`SERIAL`, `IDENTITY`, or `OWNED BY`) attached to
-  // `(cur.table_id, drop_col_id)`.
   // Drop transitively dependent views under `CASCADE` in reverse topological
-  // order before dropping owned sequences and committing the rewritten table.
+  // order, plus any owned sequences (`SERIAL`, `IDENTITY`, or `OWNED BY`)
+  // attached to `(cur.table_id, drop_col_id)`.
   if (!direct_dep_views.empty()) {
     const auto ordered_views =
         catalog->CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
@@ -2627,9 +3467,88 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
     }
   }
 
-  return CommitRewrittenTableAndIndexes(cur, std::move(updated),
-                                        old_rows_res.value(), new_rows, catalog,
-                                        txn);
+  // =========================================================================
+  // Fast Path: O(1) Metadata-Only `DROP COLUMN` (Non-PK, `version < UINT16_MAX`)
+  // =========================================================================
+  if (!in_explicit_pk &&
+      cur.schema_version < std::numeric_limits<uint16_t>::max()) {
+    for (uint32_t& pk_idx : updated.pk_col_indices) {
+      if (pk_idx > drop_idx) {
+        --pk_idx;
+      }
+    }
+
+    AppendCurrentVersionToHistory(cur, &updated);
+
+    // Enqueue ONLY dropped-column indexes in `gc_drop`; surviving indexes keep
+    // their exact `index_id`s and existing RocksDB entries with zero rebuilds!
+    TableOverlayMutationFlags flags;
+    flags.row_layout_rewritten = true;
+    flags.clear_stats = true;
+    flags.replaced_or_dropped_index_ids = std::move(dropped_index_ids);
+
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+
+    return txn->CommitStatement();
+  }
+
+  // =========================================================================
+  // Streaming Rewrite Fallbacks:
+  //   - `in_explicit_pk == true`: migrates to hidden `_rowid` via 2-stage
+  //     `StreamRewritePkChangingTable` (all PK & index keys change).
+  //   - `!in_explicit_pk && schema_version == UINT16_MAX`: 1-pass
+  //     `StreamRewriteNonPkTable` wrapping `schema_version` back to `1`.
+  // =========================================================================
+  if (in_explicit_pk) {
+    AppendHiddenRowIdMetadata(&updated);
+    const uint32_t tid = updated.table_id;
+
+    auto transform = [&](std::span<const Value> old_row)
+        -> Result<std::vector<Value>> {
+      auto rid_res = catalog->AllocateRowId(tid);
+      if (!rid_res.ok()) {
+        return rid_res.status();
+      }
+      std::vector<Value> row;
+      row.reserve(old_row.size());
+      for (size_t c = 0; c < old_row.size(); ++c) {
+        if (c != drop_idx) {
+          row.push_back(old_row[c]);
+        }
+      }
+      row.push_back(Value::MakeInt8(rid_res.value()));
+      return row;
+    };
+
+    return StreamRewritePkChangingTable(cur, std::move(updated), transform,
+                                        catalog, txn, exec_ctx);
+  }
+
+  for (uint32_t& pk_idx : updated.pk_col_indices) {
+    if (pk_idx > drop_idx) {
+      --pk_idx;
+    }
+  }
+
+  auto transform = [&](std::span<const Value> old_row)
+      -> Result<std::vector<Value>> {
+    std::vector<Value> row;
+    row.reserve(old_row.size() - 1);
+    for (size_t c = 0; c < old_row.size(); ++c) {
+      if (c != drop_idx) {
+        row.push_back(old_row[c]);
+      }
+    }
+    return row;
+  };
+
+  return StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
+                                 txn, exec_ctx);
 }
 
 // 12. `ALTER TABLE t ALTER COLUMN col [SET DATA] TYPE <new_type> [USING expr]`
@@ -2653,8 +3572,6 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   const ColumnDef& old_col = cur.columns[col_idx];
   const uint32_t col_id = old_col.col_id;
 
-  // Reject altering the type of any column referenced by a dependent view
-  // (matching PostgreSQL's view column type dependency rule).
   if (auto dep_views =
           catalog->ListDependentViewsOfTableColumn(cur.table_id, col_id);
       !dep_views.empty()) {
@@ -2672,7 +3589,6 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   }
   const LogicalType new_type = std::move(resolved_new_type_res).value();
 
-  // Identity columns must remain integer (`INT4` or `INT8`).
   if (old_col.identity != IdentityKind::NONE &&
       new_type.id != TypeId::INT4 && new_type.id != TypeId::INT8) {
     return Status::Errorf(
@@ -2681,7 +3597,6 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         old_col.name);
   }
 
-  // No-op short-circuit when type is identical and no explicit `USING` expr.
   if (old_col.type == new_type && act.using_expr == nullptr) {
     return Status::Ok();
   }
@@ -2743,15 +3658,12 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     }
   }
 
-  // Bind conversion expression (`USING <expr>` or implicit cast `col::new_type`).
   auto conv_expr_res = Binder::BindAlterColumnUsingExpr(
       cur, col_idx, new_type, act.using_expr.get(), *catalog);
   if (!conv_expr_res.ok()) {
     return conv_expr_res.status();
   }
 
-  // Build candidate updated schema and revalidate column `DEFAULT` and all
-  // table `CHECK` constraints against the new column type.
   TableCatalogEntry updated = cur;
   updated.columns[col_idx].type = new_type;
 
@@ -2775,8 +3687,6 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return bound_checks_res.status();
   }
 
-  // Guard post-snapshot committed writes on target table and any FK-linked
-  // tables that will be scanned for referential integrity verification.
   if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
                                           "ALTER COLUMN TYPE");
       !st.ok()) {
@@ -2806,54 +3716,6 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     }
   }
 
-  std::vector<LogicalType> old_full_types;
-  std::vector<uint32_t> old_full_indices;
-  std::vector<LogicalType> old_user_types;
-  BuildTableTypes(cur, &old_full_types, &old_full_indices, &old_user_types);
-
-  std::vector<LogicalType> new_full_types;
-  std::vector<uint32_t> new_full_indices;
-  std::vector<LogicalType> new_user_types;
-  BuildTableTypes(updated, &new_full_types, &new_full_indices, &new_user_types);
-
-  auto old_rows_res = ReadAllLiveRows(cur, *txn);
-  if (!old_rows_res.ok()) {
-    return old_rows_res.status();
-  }
-
-  std::vector<std::vector<Value>> new_rows;
-  new_rows.reserve(old_rows_res.value().size());
-
-  const bool col_not_null = !updated.columns[col_idx].nullable;
-  for (const LiveRowSnapshot& old_row : old_rows_res.value()) {
-    auto new_val_res = EvalSingleRowExpr(
-        *conv_expr_res.value(), old_user_types,
-        std::span<const Value>(old_row.values.data(), old_user_types.size()),
-        exec_ctx);
-    if (!new_val_res.ok()) {
-      return new_val_res.status();
-    }
-
-    if (col_not_null && new_val_res.value().IsNull()) {
-      return Status::Errorf(
-          SqlState::NOT_NULL_VIOLATION,
-          "column \"{}\" of relation \"{}\" contains null values", old_col.name,
-          cur.table_name);
-    }
-
-    std::vector<Value> row = old_row.values;
-    row[col_idx] = std::move(new_val_res).value();
-
-    if (Status st = ValidateRowChecks(
-            updated, bound_checks_res.value(), new_user_types,
-            std::span<const Value>(row.data(), new_user_types.size()), exec_ctx);
-        !st.ok()) {
-      return st;
-    }
-
-    new_rows.push_back(std::move(row));
-  }
-
   // Sync owned identity sequence data type (`INT4 <-> INT8`) if applicable.
   if (old_col.identity != IdentityKind::NONE && old_col.identity_seq_id != 0 &&
       old_col.type != new_type) {
@@ -2870,15 +3732,68 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     }
   }
 
-  if (Status st = CommitRewrittenTableAndIndexes(
-          cur, std::move(updated), old_rows_res.value(), new_rows, catalog,
-          txn);
-      !st.ok()) {
-    return st;
+  std::vector<LogicalType> old_full_types;
+  std::vector<uint32_t> old_full_indices;
+  std::vector<LogicalType> old_user_types;
+  BuildTableTypes(cur, &old_full_types, &old_full_indices, &old_user_types);
+
+  std::vector<LogicalType> new_full_types;
+  std::vector<uint32_t> new_full_indices;
+  std::vector<LogicalType> new_user_types;
+  BuildTableTypes(updated, &new_full_types, &new_full_indices, &new_user_types);
+
+  const bool col_not_null = !updated.columns[col_idx].nullable;
+  const bool alters_pk =
+      !cur.has_hidden_rowid &&
+      std::find(cur.pk_col_indices.begin(), cur.pk_col_indices.end(),
+                col_idx) != cur.pk_col_indices.end();
+
+  // Keep a copy of `updated`'s check names/metadata for row validation while
+  // `updated` is moved into the streaming rewrite helper.
+  const TableCatalogEntry check_meta = updated;
+
+  auto transform = [&](std::span<const Value> old_row)
+      -> Result<std::vector<Value>> {
+    auto new_val_res = EvalSingleRowExpr(
+        *conv_expr_res.value(), old_user_types,
+        std::span<const Value>(old_row.data(), old_user_types.size()),
+        exec_ctx);
+    if (!new_val_res.ok()) {
+      return new_val_res.status();
+    }
+
+    if (col_not_null && new_val_res.value().IsNull()) {
+      return Status::Errorf(
+          SqlState::NOT_NULL_VIOLATION,
+          "column \"{}\" of relation \"{}\" contains null values", old_col.name,
+          cur.table_name);
+    }
+
+    std::vector<Value> row(old_row.begin(), old_row.end());
+    row[col_idx] = std::move(new_val_res).value();
+
+    if (Status st = ValidateRowChecks(
+            check_meta, bound_checks_res.value(), new_user_types,
+            std::span<const Value>(row.data(), new_user_types.size()), exec_ctx);
+        !st.ok()) {
+      return st;
+    }
+
+    return row;
+  };
+
+  Status rewrite_st =
+      alters_pk
+          ? StreamRewritePkChangingTable(cur, std::move(updated), transform,
+                                         catalog, txn, exec_ctx)
+          : StreamRewriteNonPkTable(cur, std::move(updated), transform, catalog,
+                                    txn, exec_ctx);
+  if (!rewrite_st.ok()) {
+    return rewrite_st;
   }
 
-  // Revalidate outgoing FKs referencing `col_id` and incoming child FKs
-  // referencing `col_id` against the freshly rewritten table & indexes.
+  // Stream-revalidate outgoing FKs referencing `col_id` and incoming child FKs
+  // referencing `col_id` against the freshly committed table & indexes.
   auto refreshed_res = catalog->GetTableById(cur.table_id);
   if (!refreshed_res.ok()) {
     return refreshed_res.status();
@@ -2900,41 +3815,44 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       parent_holder = std::move(p_res).value();
       parent_ptr = parent_holder.get();
     }
-    for (const std::vector<Value>& row : new_rows) {
-      if (Status st = VerifyChildRowMatchesParentFk(tbl_now, fk, *parent_ptr,
-                                                    row, *txn, exec_ctx);
-          !st.ok()) {
-        return st;
-      }
+    if (Status st = StreamValidateTableRows(
+            tbl_now, *txn, exec_ctx,
+            [&](std::span<const Value> row) -> Status {
+              return VerifyChildRowMatchesParentFk(tbl_now, fk, *parent_ptr,
+                                                   row, *txn, exec_ctx);
+            });
+        !st.ok()) {
+      return st;
     }
   }
 
   for (const auto& [child_tbl_old, fk] : incoming_fks_touching_col) {
     if (child_tbl_old->table_id == tbl_now.table_id) {
-      // Self-FK already checked above (and rows live in `new_rows`).
-      for (const std::vector<Value>& row : new_rows) {
-        if (Status st = VerifyChildRowMatchesParentFk(tbl_now, fk, tbl_now, row,
-                                                      *txn, exec_ctx);
-            !st.ok()) {
-          return st;
-        }
+      if (Status st = StreamValidateTableRows(
+              tbl_now, *txn, exec_ctx,
+              [&](std::span<const Value> row) -> Status {
+                return VerifyChildRowMatchesParentFk(tbl_now, fk, tbl_now, row,
+                                                     *txn, exec_ctx);
+              });
+          !st.ok()) {
+        return st;
       }
       continue;
     }
+
     auto child_now_res = catalog->GetTableById(child_tbl_old->table_id);
     if (!child_now_res.ok()) {
       return child_now_res.status();
     }
-    auto child_rows_res = ReadAllLiveRows(*child_now_res.value(), *txn);
-    if (!child_rows_res.ok()) {
-      return child_rows_res.status();
-    }
-    for (const LiveRowSnapshot& crow : child_rows_res.value()) {
-      if (Status st = VerifyChildRowMatchesParentFk(
-              *child_now_res.value(), fk, tbl_now, crow.values, *txn, exec_ctx);
-          !st.ok()) {
-        return st;
-      }
+    const TableCatalogEntry& child_now = *child_now_res.value();
+    if (Status st = StreamValidateTableRows(
+            child_now, *txn, exec_ctx,
+            [&](std::span<const Value> crow) -> Status {
+              return VerifyChildRowMatchesParentFk(child_now, fk, tbl_now, crow,
+                                                   *txn, exec_ctx);
+            });
+        !st.ok()) {
+      return st;
     }
   }
 
@@ -2944,13 +3862,22 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 }  // namespace
 
 // =============================================================================
-// Session::ExecuteAlterTableTxn
+// ddl::ExecuteAlterTableStatement
 // =============================================================================
 
-Result<QueryResult> Session::ExecuteAlterTableTxn(
-    const ast::AlterTableStmt& stmt, Transaction* txn,
-    const ExecContext* exec_ctx) {
-  Catalog* catalog = db_->catalog();
+namespace ddl {
+
+Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
+                                             const DdlContext& ctx) {
+  if (ctx.catalog == nullptr || ctx.txn == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ddl::ExecuteAlterTableStatement called without catalog or txn");
+  }
+
+  Catalog* catalog = ctx.catalog;
+  Transaction* txn = ctx.txn;
+
   if (stmt.schema_name == "pg_catalog") {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
@@ -2961,7 +3888,7 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
   if (!rel_res.ok()) {
     if (stmt.if_exists &&
         rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
-      return QueryResult{.command_tag = "ALTER TABLE"};
+      return DdlResult{.command_tag = "ALTER TABLE"};
     }
     return rel_res.status();
   }
@@ -2975,7 +3902,7 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
   }
   if (rel.kind == ResolvedRelationKind::NONE || rel.table == nullptr) {
     if (stmt.if_exists) {
-      return QueryResult{.command_tag = "ALTER TABLE"};
+      return DdlResult{.command_tag = "ALTER TABLE"};
     }
     return Status::Errorf(
         SqlState::UNDEFINED_TABLE, "relation \"{}\" does not exist",
@@ -2990,20 +3917,7 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
     return st;
   }
 
-  const SessionGucs& eff = config_.effective();
-  ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
-      exec_ctx, activity_.get(),
-      (db_ != nullptr) ? db_->session_registry() : nullptr,
-      eff.lock_timeout_ms, &seq_state_,
-      (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      eff.optimizer.work_mem_bytes,
-      (db_ != nullptr) ? std::string_view(db_->spill_dir())
-                       : std::string_view{},
-      /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
-      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
-      eff.optimizer.cost.min_parallel_rows,
-      eff.optimizer.toggles.enable_hashjoin,
-      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression);
+  ExecContext effective_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false);
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 
@@ -3041,7 +3955,8 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
 
       case ast::AlterTableActionKind::SET_NOT_NULL:
       case ast::AlterTableActionKind::DROP_NOT_NULL:
-        act_st = HandleSetOrDropNotNull(cur, act, catalog, txn);
+        act_st =
+            HandleSetOrDropNotNull(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_CHECK:
@@ -3049,7 +3964,7 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
         break;
 
       case ast::AlterTableActionKind::ADD_UNIQUE:
-        act_st = HandleAddUnique(cur, act, catalog, txn);
+        act_st = HandleAddUnique(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
@@ -3057,11 +3972,11 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
         break;
 
       case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
-        act_st = HandleAddPrimaryKey(cur, act, catalog, txn);
+        act_st = HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::DROP_CONSTRAINT:
-        act_st = HandleDropConstraint(cur, act, catalog, txn);
+        act_st = HandleDropConstraint(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_COLUMN:
@@ -3069,7 +3984,7 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
         break;
 
       case ast::AlterTableActionKind::DROP_COLUMN:
-        act_st = HandleDropColumn(cur, act, catalog, txn);
+        act_st = HandleDropColumn(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
@@ -3082,7 +3997,8 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
     }
   }
 
-  return QueryResult{.command_tag = "ALTER TABLE"};
+  return DdlResult{.command_tag = "ALTER TABLE"};
 }
 
+}  // namespace ddl
 }  // namespace rocksql

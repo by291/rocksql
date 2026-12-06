@@ -25,10 +25,19 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/value.hpp"
+#include "ddl/ddl_context.hpp"
+#include "ddl/ddl_executor.hpp"
+#include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -942,6 +951,487 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
   auto ctas_exec = env.session->ExecutePortal("p_ctas", 0);
   ASSERT_TRUE(ctas_exec.ok()) << ctas_exec.status().message();
   EXPECT_EQ(ctas_exec.value().command_tag, "SELECT 1");
+}
+
+// =============================================================================
+// Wave 2a: O(1) Metadata-Only `ADD/DROP COLUMN`, Multi-Version Evolution,
+// Spilled PK-Changing Streaming Rewrites, `UINT16_MAX` Wrap, & Cancellation
+// =============================================================================
+
+TEST(AlterTruncateCtasFkTest,
+     O1AddDropColumnZeroDataWritesAndSetDefaultImmunity) {
+  P22bTestDb env("w2a_o1_add_drop");
+
+  env.MustExec(
+      "CREATE TABLE t ("
+      "  id INT PRIMARY KEY, "
+      "  keep_col INT NOT NULL, "
+      "  drop_me INT NOT NULL"
+      ")");
+  env.MustExec("CREATE INDEX idx_keep ON t (keep_col)");
+  env.MustExec("CREATE INDEX idx_drop ON t (drop_me)");
+
+  for (int i = 1; i <= 20; ++i) {
+    env.MustExec("INSERT INTO t VALUES (" + std::to_string(i) + ", " +
+                 std::to_string(i * 10) + ", " + std::to_string(i * 100) + ")");
+  }
+
+  auto tbl_v1 = env.db->catalog()->GetTable("public", "t");
+  ASSERT_TRUE(tbl_v1.ok());
+  const uint32_t tid = tbl_v1.value()->table_id;
+  ASSERT_EQ(tbl_v1.value()->schema_version, 1u);
+
+  // Capture `idx_keep`'s `index_id` and every row's `cf_data` commit_ts & raw
+  // bytes before O(1) evolution.
+  uint32_t keep_index_id = 0;
+  for (const IndexCatalogEntry& idx : tbl_v1.value()->indexes) {
+    if (idx.index_name == "idx_keep") {
+      keep_index_id = idx.index_id;
+    }
+  }
+  ASSERT_NE(keep_index_id, 0u);
+
+  const uint64_t ts_before = env.db->txn_manager()->CurrentTimestamp();
+  std::vector<uint64_t> orig_commit_ts(20, 0);
+  std::vector<std::string> orig_raw_vals(20);
+  for (int i = 1; i <= 20; ++i) {
+    const std::string pk_key =
+        KeyCodec::EncodeTableLogicalKey(tid, std::array{Value::MakeInt4(i)});
+    auto get_res = env.db->engine()->GetAtTimestamp(
+        pk_key, ts_before, &orig_raw_vals[i - 1], &orig_commit_ts[i - 1]);
+    ASSERT_TRUE(get_res.ok() && get_res.value());
+  }
+
+  // Run O(1) `ADD COLUMN` across NULL, constant, STABLE (`CURRENT_TIMESTAMP`),
+  // and composite (`INT[]`) defaults.
+  env.MustExec("ALTER TABLE t ADD COLUMN c_null INT");
+  env.MustExec("ALTER TABLE t ADD COLUMN c_const INT NOT NULL DEFAULT 42");
+  env.MustExec("ALTER TABLE t ADD COLUMN c_ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP");
+  env.MustExec("ALTER TABLE t ADD COLUMN c_arr INT[] DEFAULT ARRAY[7, 8]");
+
+  // Also test O(1) `ADD COLUMN ... NOT NULL` rejection when default is NULL.
+  EXPECT_EQ(env.ExecStatus("ALTER TABLE t ADD COLUMN bad_nn INT NOT NULL")
+                .sql_state(),
+            SqlState::NOT_NULL_VIOLATION);
+
+  // Verify ZERO `cf_data` row writes occurred across all 4 O(1) ADD COLUMNs!
+  const uint64_t ts_after_add = env.db->txn_manager()->CurrentTimestamp();
+  for (int i = 1; i <= 20; ++i) {
+    const std::string pk_key =
+        KeyCodec::EncodeTableLogicalKey(tid, std::array{Value::MakeInt4(i)});
+    std::string raw_now;
+    uint64_t cts_now = 0;
+    auto get_res =
+        env.db->engine()->GetAtTimestamp(pk_key, ts_after_add, &raw_now, &cts_now);
+    ASSERT_TRUE(get_res.ok() && get_res.value());
+    EXPECT_EQ(cts_now, orig_commit_ts[i - 1]);
+    EXPECT_EQ(raw_now, orig_raw_vals[i - 1]);
+  }
+
+  // Verify `STABLE` default (`CURRENT_TIMESTAMP`) was evaluated ONCE and is
+  // identical across all 20 historical rows.
+  auto ts_rows = env.MustExec("SELECT c_ts, c_const, c_null FROM t ORDER BY id");
+  ASSERT_EQ(ts_rows.rows.size(), 20u);
+  const Value first_ts = ts_rows.rows[0][0];
+  EXPECT_FALSE(first_ts.IsNull());
+  for (size_t r = 0; r < 20; ++r) {
+    EXPECT_EQ(ts_rows.rows[r][0], first_ts);
+    EXPECT_EQ(ts_rows.rows[r][1].GetInt4(), 42);
+    EXPECT_TRUE(ts_rows.rows[r][2].IsNull());
+  }
+
+  // Verify composite `INT[]` missing default decodes accurately.
+  auto arr_res = env.MustExec("SELECT c_arr[1], c_arr[2] FROM t WHERE id = 1");
+  ASSERT_EQ(arr_res.rows.size(), 1u);
+  EXPECT_EQ(arr_res.rows[0][0].GetInt4(), 7);
+  EXPECT_EQ(arr_res.rows[0][1].GetInt4(), 8);
+
+  // `SET DEFAULT` / `DROP DEFAULT` MUST NOT alter historical rows'
+  // `missing_default_value` (`42`), while applying to newly inserted rows!
+  env.MustExec("ALTER TABLE t ALTER COLUMN c_const SET DEFAULT 999");
+  env.MustExec("INSERT INTO t (id, keep_col, drop_me) VALUES (21, 210, 2100)");
+
+  env.MustExec("ALTER TABLE t ALTER COLUMN c_const DROP NOT NULL");
+  env.MustExec("ALTER TABLE t ALTER COLUMN c_const DROP DEFAULT");
+  env.MustExec("INSERT INTO t (id, keep_col, drop_me) VALUES (22, 220, 2200)");
+
+  auto check_imm =
+      env.MustExec("SELECT id, c_const FROM t WHERE id IN (1, 20, 21, 22) ORDER BY id");
+  ASSERT_EQ(check_imm.rows.size(), 4u);
+  EXPECT_EQ(check_imm.rows[0][1].GetInt4(), 42);
+  EXPECT_EQ(check_imm.rows[1][1].GetInt4(), 42);
+  EXPECT_EQ(check_imm.rows[2][1].GetInt4(), 999);
+  EXPECT_TRUE(check_imm.rows[3][1].IsNull());
+
+  // O(1) `DROP COLUMN drop_me CASCADE`:
+  //   - ZERO `cf_data` row writes on the 20 original v1 rows.
+  //   - `idx_drop` is dropped; `idx_keep` preserves its EXACT SAME `index_id`
+  //     with shifted `col_idx` (zero rebuilds!).
+  env.MustExec("ALTER TABLE t DROP COLUMN drop_me CASCADE");
+
+  const uint64_t ts_after_drop = env.db->txn_manager()->CurrentTimestamp();
+  for (int i = 1; i <= 20; ++i) {
+    const std::string pk_key =
+        KeyCodec::EncodeTableLogicalKey(tid, std::array{Value::MakeInt4(i)});
+    std::string raw_now;
+    uint64_t cts_now = 0;
+    auto get_res = env.db->engine()->GetAtTimestamp(pk_key, ts_after_drop,
+                                                    &raw_now, &cts_now);
+    ASSERT_TRUE(get_res.ok() && get_res.value());
+    EXPECT_EQ(cts_now, orig_commit_ts[i - 1]);
+    EXPECT_EQ(raw_now, orig_raw_vals[i - 1]);
+  }
+
+  auto tbl_after = env.db->catalog()->GetTable("public", "t");
+  ASSERT_TRUE(tbl_after.ok());
+  ASSERT_EQ(tbl_after.value()->indexes.size(), 1u);
+  EXPECT_EQ(tbl_after.value()->indexes[0].index_name, "idx_keep");
+  EXPECT_EQ(tbl_after.value()->indexes[0].index_id, keep_index_id);
+
+  // Surviving `idx_keep` continues serving IndexScan queries cleanly.
+  env.MustExec("SET enable_seqscan = off");
+  auto idx_q =
+      env.MustExec("SELECT id, keep_col, c_const FROM t WHERE keep_col = 150");
+  ASSERT_EQ(idx_q.rows.size(), 1u);
+  EXPECT_EQ(idx_q.rows[0][0].GetInt4(), 15);
+  EXPECT_EQ(idx_q.rows[0][2].GetInt4(), 42);
+}
+
+TEST(AlterTruncateCtasFkTest,
+     ChainedMultiVersionEvolutionRestartAllDecodersAndMinCompatTs) {
+  P22bTestDb env("w2a_chained_evolution");
+
+  env.MustExec("CREATE TABLE parent_p (pid INT PRIMARY KEY)");
+  env.MustExec("INSERT INTO parent_p VALUES (7), (8)");
+
+  env.MustExec(
+      "CREATE TABLE t ("
+      "  id INT PRIMARY KEY, "
+      "  a INT NOT NULL, "
+      "  b TEXT NOT NULL"
+      ")");
+  env.MustExec("CREATE INDEX idx_a ON t (a)");
+  env.MustExec("CREATE INDEX idx_b ON t (b)");
+  env.MustExec(
+      "INSERT INTO t VALUES (1, 10, 'one'), (2, 20, 'two'), (3, 30, 'three')");
+
+  // Open an older `REPEATABLE READ` session BEFORE O(1) evolution and snapshot
+  // via `parent_p` (NOT `t`, so `stale_sess` does not hold `ACCESS_SHARE` MDL
+  // on `t` during `ALTER TABLE t`) to verify `min_compatible_read_ts` rejects
+  // stale snapshots with `40001`.
+  auto stale_sess = env.db->CreateSession();
+  env.MustExecOn(stale_sess.get(),
+                 "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  EXPECT_EQ(env.MustExecOn(stale_sess.get(), "SELECT COUNT(*) FROM parent_p")
+                .rows[0][0]
+                .GetInt8(),
+            2);
+
+  // Chain multi-version O(1) evolution with interleaved writes so cf_data holds
+  // live rows encoded at v1 (rows 2,3), v3 (row 4), and v4 (row 1).
+  env.MustExec("ALTER TABLE t ADD COLUMN c INT DEFAULT 100");        // v2
+  env.MustExec("ALTER TABLE t ADD COLUMN d TEXT DEFAULT 'init'");    // v3
+  env.MustExec("INSERT INTO t VALUES (4, 40, 'four', 400, 'v3row')");
+  env.MustExec("ALTER TABLE t DROP COLUMN b CASCADE");               // v4
+  env.MustExec("UPDATE t SET c = 111 WHERE id = 1");                 // row 1 -> v4
+  env.MustExec("ALTER TABLE t DROP COLUMN c");                       // v5
+  // Re-add column `c` with DIFFERENT type (`TEXT`) -> must get fresh `col_id`
+  // and NEVER alias the dropped `INT` column `c`!
+  env.MustExec("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'reborn'");  // v6
+  // O(1) inline `REFERENCES` FK validation against `parent_p(pid)`.
+  env.MustExec(
+      "ALTER TABLE t ADD COLUMN pid INT DEFAULT 7 REFERENCES parent_p(pid)");  // v7
+
+  // Verify stale `REPEATABLE READ` snapshot receives `40001` (`min_compatible_read_ts`).
+  EXPECT_EQ(env.ExecStatusOn(stale_sess.get(), "SELECT * FROM t").sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
+  env.MustExecOn(stale_sess.get(), "ROLLBACK");
+  stale_sess.reset();
+
+  // Exercise ALL 7 `cf_data` decoders across mixed v1/v3/v4 rows:
+  // 1. `SeqScan`
+  auto seq_res = env.MustExec("SELECT id, a, d, c, pid FROM t ORDER BY id");
+  ASSERT_EQ(seq_res.rows.size(), 4u);
+  EXPECT_EQ(seq_res.rows[0][2].GetText(), "init");
+  EXPECT_EQ(seq_res.rows[0][3].GetText(), "reborn");
+  EXPECT_EQ(seq_res.rows[0][4].GetInt4(), 7);
+  EXPECT_EQ(seq_res.rows[3][2].GetText(), "v3row");
+  EXPECT_EQ(seq_res.rows[3][3].GetText(), "reborn");
+
+  // 2. `catalog_store.cpp` `CREATE INDEX` backfill on mixed evolved rows +
+  // 3. `IndexScan` & `MultiIndexScan`
+  env.MustExec("CREATE INDEX idx_d ON t (d)");
+  env.MustExec("SET enable_seqscan = off");
+  auto iscan_res = env.MustExec("SELECT id, c, pid FROM t WHERE a = 20");
+  ASSERT_EQ(iscan_res.rows.size(), 1u);
+  EXPECT_EQ(iscan_res.rows[0][0].GetInt4(), 2);
+  EXPECT_EQ(iscan_res.rows[0][1].GetText(), "reborn");
+  EXPECT_EQ(iscan_res.rows[0][2].GetInt4(), 7);
+
+  auto multi_res = env.MustExec(
+      "SELECT id, d, c FROM t WHERE a = 20 OR d = 'v3row' ORDER BY id");
+  ASSERT_EQ(multi_res.rows.size(), 2u);
+  EXPECT_EQ(multi_res.rows[0][0].GetInt4(), 2);
+  EXPECT_EQ(multi_res.rows[1][0].GetInt4(), 4);
+  env.MustExec("SET enable_seqscan = on");
+
+  // 4. `INSERT ... ON CONFLICT (id) DO UPDATE` decoding an old v1 row (`id=3`)
+  env.MustExec(
+      "INSERT INTO t (id, a, d, c, pid) VALUES (3, 30, 'upserted', 'newc', 8) "
+      "ON CONFLICT (id) DO UPDATE SET d = EXCLUDED.d, pid = EXCLUDED.pid");
+  auto ups_res = env.MustExec("SELECT d, c, pid FROM t WHERE id = 3");
+  ASSERT_EQ(ups_res.rows.size(), 1u);
+  EXPECT_EQ(ups_res.rows[0][0].GetText(), "upserted");
+  EXPECT_EQ(ups_res.rows[0][1].GetText(), "reborn");
+  EXPECT_EQ(ups_res.rows[0][2].GetInt4(), 8);
+
+  // 5. `EPQ` (`READ COMMITTED` concurrent `UPDATE` + `SELECT FOR UPDATE`) on
+  //    an old v1 row (`id = 2`)
+  auto s1 = env.db->CreateSession();
+  auto s2 = env.db->CreateSession();
+  env.MustExecOn(s1.get(), "BEGIN ISOLATION LEVEL READ COMMITTED");
+  env.MustExecOn(s1.get(), "UPDATE t SET d = 'locked_by_s1' WHERE id = 2");
+
+  std::thread t2([&]() {
+    env.MustExecOn(s2.get(), "BEGIN ISOLATION LEVEL READ COMMITTED");
+    env.MustExecOn(s2.get(),
+                   "UPDATE t SET c = 'epq_updated' WHERE id = 2 AND a = 20");
+    env.MustExecOn(s2.get(), "COMMIT");
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  env.MustExecOn(s1.get(), "COMMIT");
+  t2.join();
+  s1.reset();
+  s2.reset();
+
+  auto epq_res = env.MustExec("SELECT d, c FROM t WHERE id = 2");
+  ASSERT_EQ(epq_res.rows.size(), 1u);
+  EXPECT_EQ(epq_res.rows[0][0].GetText(), "locked_by_s1");
+  EXPECT_EQ(epq_res.rows[0][1].GetText(), "epq_updated");
+
+  // 6. `FkEnforcer` DELETE on parent (`pid=7` still referenced -> `23503`)
+  EXPECT_EQ(env.ExecStatus("DELETE FROM parent_p WHERE pid = 7").sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+
+  // 7. `stats_analyzer.cpp` `ANALYZE t` on evolved table
+  env.MustExec("ANALYZE t");
+  auto tbl_stats = env.db->catalog()->GetTable("public", "t");
+  ASSERT_TRUE(tbl_stats.ok());
+  auto stats_opt =
+      env.db->catalog()->GetTableStats(tbl_stats.value()->table_id);
+  ASSERT_TRUE(stats_opt.has_value());
+  EXPECT_EQ(stats_opt->row_count, 4u);
+
+  // Full DB close + reopen: verify Protobuf `schema_history` and
+  // `missing_default_value` persist cleanly across restart!
+  env.Open();
+
+  auto reopened = env.db->catalog()->GetTable("public", "t");
+  ASSERT_TRUE(reopened.ok());
+  EXPECT_GE(reopened.value()->schema_history.size(), 5u);
+
+  auto after_restart =
+      env.MustExec("SELECT id, a, d, c, pid FROM t ORDER BY id");
+  ASSERT_EQ(after_restart.rows.size(), 4u);
+  EXPECT_EQ(after_restart.rows[0][2].GetText(), "init");
+  EXPECT_EQ(after_restart.rows[0][3].GetText(), "reborn");
+  EXPECT_EQ(after_restart.rows[0][4].GetInt4(), 7);
+  EXPECT_EQ(after_restart.rows[1][2].GetText(), "locked_by_s1");
+  EXPECT_EQ(after_restart.rows[1][3].GetText(), "epq_updated");
+  EXPECT_EQ(after_restart.rows[2][2].GetText(), "upserted");
+  EXPECT_EQ(after_restart.rows[2][3].GetText(), "reborn");
+  EXPECT_EQ(after_restart.rows[2][4].GetInt4(), 8);
+  EXPECT_EQ(after_restart.rows[3][2].GetText(), "v3row");
+  EXPECT_EQ(after_restart.rows[3][3].GetText(), "reborn");
+}
+
+TEST(AlterTruncateCtasFkTest,
+     SpilledPkRewriteKeySwapUint16MaxWrapAndCancelRollback) {
+  P22bTestDb env("w2a_spill_wrap_cancel");
+
+  auto count_alter_spill_files = [&]() -> size_t {
+    size_t count = 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(env.db->spill_dir(), ec)) {
+      return 0;
+    }
+    for (const auto& entry :
+         std::filesystem::directory_iterator(env.db->spill_dir(), ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.rfind("alter_pk_rewrite_", 0) == 0) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  // 1. Spilled PK-changing rewrites under `work_mem = '64KB'`:
+  //    120 rows * ~650 bytes each (> 78 KiB > 64 KiB) forces `SpillableRowStream`
+  //    to spill to disk during Stage 1 -> Stage 2.
+  env.MustExec(
+      "CREATE TABLE t (id INT PRIMARY KEY, payload TEXT NOT NULL, tag INT)");
+  env.MustExec("CREATE INDEX idx_tag ON t (tag)");
+
+  const std::string pad(600, 'x');
+  env.MustExec("BEGIN");
+  for (int i = 1; i <= 120; ++i) {
+    env.MustExec("INSERT INTO t VALUES (" + std::to_string(i) + ", 'r" +
+                 std::to_string(i) + "_" + pad + "', " + std::to_string(i % 17) +
+                 ")");
+  }
+  env.MustExec("COMMIT");
+
+  env.MustExec("SET work_mem = '64KB'");
+
+  // 1a. Full PK key-swap (`id -> 121 - id`): every new PK collides with an old
+  //     PK; 2-stage spill rewrite must handle it cleanly with zero ghosts.
+  env.MustExec("ALTER TABLE t ALTER COLUMN id TYPE INT USING (121 - id)");
+  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(count_alter_spill_files(), 0u);
+
+  auto swap_check =
+      env.MustExec("SELECT id, payload FROM t WHERE id IN (1, 120) ORDER BY id");
+  ASSERT_EQ(swap_check.rows.size(), 2u);
+  EXPECT_EQ(swap_check.rows[0][0].GetInt4(), 1);
+  EXPECT_TRUE(swap_check.rows[0][1].GetText().rfind("r120_", 0) == 0);
+  EXPECT_EQ(swap_check.rows[1][0].GetInt4(), 120);
+  EXPECT_TRUE(swap_check.rows[1][1].GetText().rfind("r1_", 0) == 0);
+
+  // 1b. Duplicate PK (`23505`) detected under spill + atomic rollback + 0 leaks.
+  EXPECT_EQ(
+      env.ExecStatus("ALTER TABLE t ALTER COLUMN id TYPE INT USING (id % 10)")
+          .sql_state(),
+      SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(count_alter_spill_files(), 0u);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
+
+  // 1c. `DROP CONSTRAINT t_pkey` -> `ADD PRIMARY KEY (id)` -> `DROP COLUMN id
+  //     CASCADE` (all 3 are PK-changing spill rewrites!).
+  env.MustExec("ALTER TABLE t DROP CONSTRAINT t_pkey");
+  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(count_alter_spill_files(), 0u);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
+
+  env.MustExec("ALTER TABLE t ADD PRIMARY KEY (id)");
+  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(count_alter_spill_files(), 0u);
+
+  env.MustExec("ALTER TABLE t DROP COLUMN id CASCADE");
+  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(count_alter_spill_files(), 0u);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
+
+  // 2. `schema_version == UINT16_MAX` wrap-around fallback:
+  //    Stage a table at `schema_version = 65535`, then verify both `ADD COLUMN`
+  //    and `DROP COLUMN` fall back to `StreamRewriteNonPkTable`, wrapping
+  //    `schema_version -> 1` and clearing `schema_history` + `missing_default`.
+  env.MustExec("CREATE TABLE wrap_t (id INT PRIMARY KEY, v INT)");
+  env.MustExec("INSERT INTO wrap_t VALUES (1, 10), (2, 20)");
+  {
+    auto tbl_r = env.db->catalog()->GetTable("public", "wrap_t");
+    ASSERT_TRUE(tbl_r.ok());
+    TableCatalogEntry bumped = *tbl_r.value();
+    bumped.schema_version = std::numeric_limits<uint16_t>::max();
+    bumped.schema_history.push_back(SchemaVersionEntry{1u, {1u, 2u}});
+    bumped.RefreshEvolutionLayouts();
+
+    auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                            AccessMode::READ_WRITE, false, 0);
+    ASSERT_NE(txn, nullptr);
+    {
+      ScopedCatalogTxnView view(txn.get());
+      ASSERT_TRUE(env.db->catalog()
+                      ->StageTableMutationInTxn(
+                          txn.get(),
+                          std::make_shared<const TableCatalogEntry>(
+                              std::move(bumped)),
+                          {})
+                      .ok());
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
+  }
+
+  env.MustExec("ALTER TABLE wrap_t ADD COLUMN extra INT DEFAULT 77");
+  auto wrapped = env.db->catalog()->GetTable("public", "wrap_t");
+  ASSERT_TRUE(wrapped.ok());
+  EXPECT_EQ(wrapped.value()->schema_version, 1u);
+  EXPECT_TRUE(wrapped.value()->schema_history.empty());
+  for (const ColumnDef& col : wrapped.value()->columns) {
+    EXPECT_FALSE(col.missing_default_value.has_value());
+  }
+  auto wrap_rows =
+      env.MustExec("SELECT id, v, extra FROM wrap_t ORDER BY id");
+  ASSERT_EQ(wrap_rows.rows.size(), 2u);
+  EXPECT_EQ(wrap_rows.rows[0][2].GetInt4(), 77);
+  EXPECT_EQ(wrap_rows.rows[1][2].GetInt4(), 77);
+
+  // 3. Cooperative query cancellation (`57014`) mid-`ALTER TABLE` & `TRUNCATE`:
+  env.MustExec("CREATE TABLE cancel_t (id INT PRIMARY KEY, v INT)");
+  env.MustExec("BEGIN");
+  for (int i = 1; i <= 600; ++i) {
+    env.MustExec("INSERT INTO cancel_t VALUES (" + std::to_string(i) + ", " +
+                 std::to_string(i) + ")");
+  }
+  env.MustExec("COMMIT");
+
+  // Deterministically arm a live `SessionActivity` cancellation inside a real
+  // `Transaction` and verify BOTH `ALTER TABLE` rewrite and `TRUNCATE` abort
+  // immediately with `57014 QUERY_CANCELED` and leave all 600 rows intact.
+  auto run_cancelled_ddl = [&](std::string_view sql) -> Status {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok());
+    if (!parsed.ok() || parsed.value().empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR, "parse failed");
+    }
+
+    SessionActivity act(999, 0, "rocksql", "rocksql", "cancel_test", "");
+    act.BeginStatementExecution(/*statement_timeout_ms=*/0);
+    act.RequestCancel();
+
+    auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
+                                            AccessMode::READ_WRITE, false, 999);
+    ddl::DdlContext ctx;
+    ctx.catalog = env.db->catalog();
+    ctx.txn = txn.get();
+    ctx.activity = &act;
+    ctx.memory_manager = env.db->memory_manager();
+    ctx.spill_dir = env.db->spill_dir();
+
+    Result<ddl::DdlResult> res = Status::Error(SqlState::INTERNAL_ERROR, "");
+    {
+      ScopedCatalogTxnView view(txn.get());
+      res = ddl::ExecuteDdlStatement(*parsed.value()[0], ctx);
+    }
+    env.db->txn_manager()->Abort(txn.get());
+    act.EndStatementExecution();
+    return res.ok() ? Status::Ok() : res.status();
+  };
+
+  EXPECT_EQ(
+      run_cancelled_ddl("ALTER TABLE cancel_t ALTER COLUMN v TYPE BIGINT")
+          .sql_state(),
+      SqlState::QUERY_CANCELED);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cancel_t").rows[0][0].GetInt8(),
+            600);
+
+  EXPECT_EQ(run_cancelled_ddl("TRUNCATE TABLE cancel_t").sql_state(),
+            SqlState::QUERY_CANCELED);
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cancel_t").rows[0][0].GetInt8(),
+            600);
+
+  // Also test end-to-end `Session::Execute` `statement_timeout` cancellation
+  // mid-`ALTER TABLE` rewrite via `USING` + `pg_sleep`.
+  env.MustExec("SET statement_timeout = '15ms'");
+  Status timeout_alter = env.ExecStatus(
+      "ALTER TABLE cancel_t ALTER COLUMN v TYPE BIGINT "
+      "USING (CASE WHEN id = 1 AND pg_sleep(0.1) IS NULL THEN v::BIGINT "
+      "ELSE v::BIGINT END)");
+  EXPECT_EQ(timeout_alter.sql_state(), SqlState::QUERY_CANCELED);
+  env.MustExec("SET statement_timeout = 0");
+  EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM cancel_t").rows[0][0].GetInt8(),
+            600);
 }
 
 }  // namespace

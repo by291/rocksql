@@ -1,0 +1,124 @@
+#pragma once
+
+// =============================================================================
+// ddl/ddl_context.hpp — Narrow PG-Wire-Free Context & Result for `src/ddl/`
+// =============================================================================
+//
+// Defines the dependency boundary between `src/server/` (`Session`) and the
+// standalone DDL execution subsystem in `src/ddl/`:
+//   - `ddl::DdlResult`: minimal command tag + affected-row count returned to
+//     `Session`, avoiding any dependency on `server/session.hpp`'s `QueryResult`.
+//   - `ddl::DdlContext`: explicit non-owning handles (`Catalog*`,
+//     `Transaction*`, `SessionActivity*`, `MemoryManager*`, etc.) and narrow
+//     session configuration fields copied from `SessionConfig` so `src/ddl/`
+//     has ZERO `#include "server/..."` and ZERO wire-protocol dependencies.
+// =============================================================================
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "common/memory_manager.hpp"
+#include "common/session_activity.hpp"
+#include "execution/exec_context.hpp"
+#include "optimizer/optimizer_context.hpp"
+
+namespace rocksql {
+
+class Catalog;
+class OlapAdmissionGate;
+class ParallelExecutor;
+class SessionRegistry;
+class Transaction;
+
+namespace ddl {
+
+// Cooperative cancellation check stride across all streaming DDL table/index
+// loops (`ALTER TABLE` validation/rewrites and `TRUNCATE`).
+inline constexpr uint64_t kDdlCancelCheckStride = 256;
+
+// Narrow result returned by `ddl::ExecuteDdlStatement` and
+// `ddl::ExecuteAlterTableStatement` (wrapped into `QueryResult` by `Session`).
+struct DdlResult {
+  std::string command_tag;
+  uint64_t rows_affected = 0;
+};
+
+// Narrow execution context supplied by `Session` to `src/ddl/` entry points.
+struct DdlContext {
+  Catalog* catalog = nullptr;
+  Transaction* txn = nullptr;
+  const ExecContext* base_exec_ctx = nullptr;
+
+  SessionActivity* activity = nullptr;
+  SessionRegistry* session_registry = nullptr;
+  SessionSequenceState* seq_state = nullptr;
+  MemoryManager* memory_manager = nullptr;
+  ParallelExecutor* parallel_executor = nullptr;
+  OlapAdmissionGate* olap_gate = nullptr;
+
+  std::string_view spill_dir;
+  uint64_t lock_timeout_ms = 0;
+  const OptimizerConfig* optimizer_config = nullptr;
+  bool enable_aqe = true;
+  bool enable_spill_compression = true;
+
+  uint32_t conn_id = 0;
+  bool in_explicit_txn = false;
+};
+
+// Builds an `ExecContext` layered with `DdlContext`'s session/memory/spill
+// governance parameters for expression evaluation (`ALTER TABLE` defaults,
+// `CHECK`s, `USING`, FKs) and CTAS pipeline execution.
+[[nodiscard]] inline ExecContext BuildDdlExecContext(
+    const DdlContext& ctx, bool allow_parallel = false) {
+  ExecContext effective_ctx;
+  if (ctx.base_exec_ctx != nullptr) {
+    effective_ctx = *ctx.base_exec_ctx;
+  }
+
+  if (effective_ctx.activity == nullptr) {
+    effective_ctx.activity = ctx.activity;
+  }
+  if (effective_ctx.session_registry == nullptr) {
+    effective_ctx.session_registry = ctx.session_registry;
+  }
+  if (effective_ctx.seq_state == nullptr) {
+    effective_ctx.seq_state = ctx.seq_state;
+  }
+  if (effective_ctx.memory_manager == nullptr) {
+    effective_ctx.memory_manager = ctx.memory_manager;
+  }
+  if (effective_ctx.spill_dir.empty() && !ctx.spill_dir.empty()) {
+    effective_ctx.spill_dir = std::string(ctx.spill_dir);
+  }
+  if (allow_parallel && effective_ctx.parallel_executor == nullptr) {
+    effective_ctx.parallel_executor = ctx.parallel_executor;
+  }
+  if (effective_ctx.olap_gate == nullptr) {
+    effective_ctx.olap_gate = ctx.olap_gate;
+  }
+
+  effective_ctx.lock_timeout_ms = ctx.lock_timeout_ms;
+  effective_ctx.enable_aqe = ctx.enable_aqe;
+  effective_ctx.enable_spill_compression = ctx.enable_spill_compression;
+
+  if (ctx.optimizer_config != nullptr) {
+    effective_ctx.work_mem_bytes = ctx.optimizer_config->work_mem_bytes;
+    effective_ctx.max_parallel_workers =
+        allow_parallel ? ctx.optimizer_config->max_parallel_workers : 0;
+    effective_ctx.enable_runtime_filter =
+        ctx.optimizer_config->toggles.enable_runtime_filter;
+    effective_ctx.min_parallel_rows =
+        ctx.optimizer_config->cost.min_parallel_rows;
+    effective_ctx.enable_hashjoin =
+        ctx.optimizer_config->toggles.enable_hashjoin;
+    effective_ctx.enable_seqscan =
+        ctx.optimizer_config->toggles.enable_seqscan;
+  }
+
+  return effective_ctx;
+}
+
+}  // namespace ddl
+}  // namespace rocksql
