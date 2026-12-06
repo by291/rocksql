@@ -1,7 +1,7 @@
 # Phase 7 Wave 2b Design Spec: Protocol-Agnostic `Session`, PG Wire Extraction, Unified `TxnStatementScope` / `DataChunk` Pipeline & `ResourceScheduler`
 
 - **Date**: 2026-12-07
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R2-wire/exec` (Protocol-agnostic `Session`, wire extraction into `src/server/wire/`, single `TxnStatementScope` + `DataChunk` execution pipeline, retirement of `QueryResultSink::cached_rows_`), `R9-sched` (Unified `ConcurrencyPolicy` & `ResourceScheduler` + `WorkerPool` relocation)
 - **Predecessor**: [Wave 2a](2026-12-06-p7-w2a-session-extraction-ddl-o1-alter-design.md) (`Completed`, `33c05cd`)
@@ -273,3 +273,24 @@ Add three permanent Wave 2b checks to `scripts/check_layer_deps.py`:
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS — all 100 live PostgreSQL wire E2E tests).
    - `ctest --preset asan-ubsan` on wire, extended query, streaming portal, session, scheduler, worker pool, GC, auto-analyze, and Phase 6 suites (0 errors).
    - `ctest --preset tsan` on concurrency, wire, worker pool, GC, auto-analyze, and Phase 6 suites (0 races).
+
+---
+
+## 6. Verification Summary
+
+All implementation, adversarial review fixes, compile-firewall checks, and fresh regression/sanitizer gates cleared at commit `8e67a46` (branch `main`, commits `585d7be..8e67a46`):
+
+- **Code & Footprint**:
+  - `src/server/session*.cpp`: reduced from `6,306` LOC -> `4,759` LOC (`-1,547` LOC) with zero `#include "server/wire/..."`, zero `PacketBuffer`, and zero PG wire format codes inside `Session`.
+  - Relocated `WorkerPool` to `src/server/worker_pool.{hpp,cpp}`, split `IsHeavyOlapPlan()` into `src/execution/olap_plan_classifier.{hpp,cpp}`, added `ConcurrencyPolicy`, `ResourceScheduler`, `TxnStatementScope`, `ResultBatchSink` / `PgWireBatchSink`, and `wire_detail::DecodeBindParams`, retired `QueryResultSink::cached_rows_`, converted `Portal` to 100% `DataChunk`-only, and collapsed `PgConnection::Handle(SimpleQueryMsg)`.
+  - Resolved all whole-branch adversarial review findings in `8e67a46` (`ScopedCatalogTxnView` in `EXPLICIT_IN_TXN` MDL planning, key-based `portals_.erase(...)` UAF guard on `ADMIN_SHUTDOWN`, `WorkerPool::Priority::HIGH` for in-flight streaming continuations, and full `LogicalType` equality in `Session::BindValues`).
+- **Compile-Firewall (`python3 scripts/check_layer_deps.py`)**: **PASS** (checks **2a–2l** PASS across 149 headers / 161 TUs; enforces `server/wire/*` isolation, `<asio/...>` confinement, `session_internal.hpp` privacy, and zero `binder/`/`planner/` in `olap_admission_gate.hpp`).
+- **Zero Compiler Warnings (`-Wall -Wextra -Wpedantic`)**:
+  - `cmake --build --preset default -j8`: **0 warnings**.
+  - `cmake --build --preset asan-ubsan -j8`: **0 warnings**.
+  - `cmake --build --preset tsan -j8`: **0 warnings**.
+- **Fresh Test & Sanitizer Suites (all run after `8e67a46`)**:
+  - `ctest --preset default -LE e2e --output-on-failure -j4`: **866/866 PASS (100%, 60.85s)** (`265` integration, `20` SLT, `581` unit).
+  - `ctest --preset default -L e2e --output-on-failure`: **1/1 (`e2e_pytest`) PASS (100%, 19.27s)**.
+  - `ctest --preset asan-ubsan` targeted suite: **145/145 PASS (100%, 14.43s, 0 sanitizer errors)**.
+  - `ctest --preset tsan` targeted suite: **110/110 PASS (100%, 12.70s, 0 data races)**.
