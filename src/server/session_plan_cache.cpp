@@ -16,6 +16,8 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,6 +79,180 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
       /*include_epq_predicates=*/true);
 
   return max_ts;
+}
+
+// Returns true iff `expr` (or any descendant) contains a `BoundSubqueryExpr`.
+bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+
+  bool found = false;
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::SUBQUERY) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+// Returns true iff `stmt` is a single-table `SELECT` / `UPDATE` (no `FROM`) /
+// `DELETE` (no `USING`) with zero joins, CTEs, aggregates, windows, or
+// subqueries whose top-level `WHERE` `AND`-conjuncts specify an exact
+// type-matched equality (`pk_col = $p` or `pk_col = const`, with at least one
+// `$p` binding a PK column) covering EVERY column of the table's explicit
+// PRIMARY KEY.
+//
+// Why this matters (Phase 6.2 H5.4):
+//   Unique PK columns have empty MCV lists (`any_duplicate == false` in
+//   `stats_analyzer.cpp`), so `PspDispatcher` marks `WHERE pk = $1`
+//   non-sensitive. Without this fast path, every new prepared PK lookup/DML
+//   would suffer 5 redundant custom-plan compilations (`kCustomPlanWarmupCount`)
+//   even though the optimal plan (clustered PK point `IndexScan`) is strictly
+//   invariant to the parameter value.
+bool IsGuaranteedUniquePkPointLookup(const BoundStatement& stmt) {
+  const TableCatalogEntry* table = nullptr;
+  uint64_t target_table_index = ColumnBinding::kInvalidTableIndex;
+  const BoundExpr* where_expr = nullptr;
+
+  if (stmt.kind == BoundStmtKind::SELECT) {
+    const auto& sel = static_cast<const BoundSelect&>(stmt);
+    if (!sel.ctes.empty() || sel.set_op != ast::SetOpKind::NONE ||
+        !sel.values_rows.empty() || sel.from_ref == nullptr ||
+        sel.from_ref->kind != BoundTableRefKind::BASE_TABLE ||
+        sel.table == nullptr || sel.is_distinct || !sel.group_by.empty() ||
+        !sel.aggregates.empty() || !sel.windows.empty() ||
+        sel.having_expr != nullptr || !sel.order_by.empty()) {
+      return false;
+    }
+
+    for (const BoundSelectItem& item : sel.select_list) {
+      if (ExprContainsSubquery(item.expr.get())) {
+        return false;
+      }
+    }
+    if (ExprContainsSubquery(sel.limit.get()) ||
+        ExprContainsSubquery(sel.offset.get())) {
+      return false;
+    }
+
+    const auto& base = static_cast<const BoundBaseTableRef&>(*sel.from_ref);
+    table = sel.table.get();
+    target_table_index = base.table_index;
+    where_expr = sel.where_expr.get();
+  } else if (stmt.kind == BoundStmtKind::UPDATE) {
+    const auto& upd = static_cast<const BoundUpdate&>(stmt);
+    if (!upd.ctes.empty() || upd.from_ref != nullptr || upd.table == nullptr) {
+      return false;
+    }
+
+    for (const BoundUpdateAssignment& a : upd.assignments) {
+      if (ExprContainsSubquery(a.value.get())) {
+        return false;
+      }
+    }
+    for (const BoundSelectItem& item : upd.returning_list) {
+      if (ExprContainsSubquery(item.expr.get())) {
+        return false;
+      }
+    }
+
+    table = upd.table.get();
+    target_table_index = upd.table_index;
+    where_expr = upd.where_expr.get();
+  } else if (stmt.kind == BoundStmtKind::DELETE) {
+    const auto& del = static_cast<const BoundDelete&>(stmt);
+    if (!del.ctes.empty() || del.using_ref != nullptr || del.table == nullptr) {
+      return false;
+    }
+
+    for (const BoundSelectItem& item : del.returning_list) {
+      if (ExprContainsSubquery(item.expr.get())) {
+        return false;
+      }
+    }
+
+    table = del.table.get();
+    target_table_index = del.table_index;
+    where_expr = del.where_expr.get();
+  } else {
+    return false;
+  }
+
+  if (table == nullptr || table->has_hidden_rowid ||
+      table->pk_col_indices.empty() || where_expr == nullptr) {
+    return false;
+  }
+
+  // Flatten top-level `AND` conjuncts and verify no subquery or parameter-only
+  // constant-foldable predicate (such as `$1 = 1`) is present.
+  std::vector<const BoundExpr*> stack{where_expr};
+  std::unordered_set<uint32_t> matched_pk_cols;
+  bool any_pk_param = false;
+
+  std::unordered_set<uint32_t> pk_set(table->pk_col_indices.begin(),
+                                      table->pk_col_indices.end());
+
+  while (!stack.empty()) {
+    const BoundExpr* cur = stack.back();
+    stack.pop_back();
+    if (cur == nullptr) {
+      continue;
+    }
+
+    if (cur->kind == BoundExprKind::BOOL) {
+      const auto& b = static_cast<const BoundBoolExpr&>(*cur);
+      if (b.op == BoolOp::AND) {
+        for (const auto& arg : b.args) {
+          stack.push_back(arg.get());
+        }
+        continue;
+      }
+      return false;
+    }
+
+    if (ExprContainsSubquery(cur)) {
+      return false;
+    }
+
+    if (cur->kind != BoundExprKind::BINARY) {
+      return false;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*cur);
+    if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
+      return false;
+    }
+
+    const BoundColumnRefExpr* col = nullptr;
+    const BoundExpr* rhs = nullptr;
+    if (bin.left->kind == BoundExprKind::COLUMN_REF &&
+        (bin.right->kind == BoundExprKind::PARAM ||
+         bin.right->kind == BoundExprKind::CONSTANT)) {
+      col = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+      rhs = bin.right.get();
+    } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
+               (bin.left->kind == BoundExprKind::PARAM ||
+                bin.left->kind == BoundExprKind::CONSTANT)) {
+      col = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+      rhs = bin.left.get();
+    } else {
+      return false;
+    }
+
+    if (col->binding.table_index != target_table_index ||
+        col->return_type != rhs->return_type) {
+      return false;
+    }
+
+    if (pk_set.contains(col->binding.column_index)) {
+      matched_pk_cols.insert(col->binding.column_index);
+      if (rhs->kind == BoundExprKind::PARAM) {
+        any_pk_param = true;
+      }
+    }
+  }
+
+  return any_pk_param && matched_pk_cols.size() == pk_set.size();
 }
 
 // Captures the current monotonic optimizer statistics version for each
@@ -214,10 +390,19 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       (param_type_hints != nullptr) ? *param_type_hints
                                     : std::vector<LogicalType>{};
 
+  // Query `Catalog::GetTableStatsVersion(table_id)` at most once per unique
+  // `table_id` across `generic_plan`, `warmup_tracked`, and `psp_variants` so
+  // plan-cache validation never re-acquires `Catalog::cache_mu_` redundantly.
+  std::unordered_map<uint32_t, uint64_t> observed_stats_versions;
   auto stats_versions_match =
-      [catalog](const std::vector<std::pair<uint32_t, uint64_t>>& recorded) {
+      [catalog, &observed_stats_versions](
+          const std::vector<std::pair<uint32_t, uint64_t>>& recorded) {
         for (const auto& [table_id, ver] : recorded) {
-          if (catalog->GetTableStatsVersion(table_id) != ver) {
+          auto [it, inserted] = observed_stats_versions.try_emplace(table_id, 0);
+          if (inserted) {
+            it->second = catalog->GetTableStatsVersion(table_id);
+          }
+          if (it->second != ver) {
             return false;
           }
         }
@@ -450,14 +635,36 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   }
 
   // 3. `auto` with parameters:
+  //    - Fast path A (Phase 6.2 H5.4): If a unique-PK point lookup already
+  //      adopted `generic_plan` directly (`custom_plan_count == 0`), reuse it
+  //      immediately without re-binding or checking PSP.
+  if (plan_cache->generic_plan.has_value() &&
+      plan_cache->custom_plan_count == 0 &&
+      txn->read_ts() >=
+          plan_cache->generic_plan->max_meta_created_commit_ts) {
+    if (!plan_cache->generic_plan->post_bind_seq_mdl_targets.empty()) {
+      if (Status seq_st = AcquireMdlTargets(
+              txn->txn_id(),
+              plan_cache->generic_plan->post_bind_seq_mdl_targets);
+          !seq_st.ok()) {
+        return seq_st;
+      }
+    }
+    ++plan_cache->total_generic_executions;
+    return make_prepared(plan_cache->generic_plan->physical_plan,
+                         plan_cache->generic_plan->bound_kind);
+  }
+
   //    - Phase 4.5b PSP path (when `enable_psp_cache = on`): lazily analyze
   //      parameter sensitivity once per valid cache epoch. Sensitive statements
   //      route to a bounded multi-variant LRU cache (`kMaxPspVariants = 8`)
   //      keyed by 2-bit-per-parameter selectivity buckets, compiling reusable
   //      `$n`-parameterized variant plans via selectivity-only
   //      `psp_sample_params`.
-  //    - Non-sensitive statements (or `enable_psp_cache = off`): fall through
-  //      identically to the 5-run Custom Plan warmup + single Generic Plan
+  //    - Non-sensitive statements (or `enable_psp_cache = off`): if the bound
+  //      statement is a guaranteed single-table unique-PK point lookup, adopt
+  //      the Generic Plan immediately on run #1 (`0` custom warmups); otherwise
+  //      fall through to the 5-run Custom Plan warmup + single Generic Plan
   //      heuristic.
   std::unique_ptr<BoundStatement> first_bound;
   if (gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
@@ -548,6 +755,42 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       ++plan_cache->total_psp_misses;
       ++plan_cache->total_generic_executions;
       return make_prepared(built.entry.physical_plan, built.entry.bound_kind);
+    }
+  }
+
+  //    - Fast path B (Phase 6.2 H5.4): On run #1 of a non-PSP-sensitive
+  //      parameterized statement, immediately adopt a cached Generic Plan when
+  //      the statement is a guaranteed single-table full-PK equality lookup /
+  //      DML (`WHERE pk = $1`), skipping the 5-run custom-plan warmup tax.
+  if (plan_cache->custom_plan_count == 0 &&
+      !plan_cache->generic_plan.has_value()) {
+    if (first_bound == nullptr) {
+      auto bound_res =
+          (param_type_hints != nullptr)
+              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                                       nullptr)
+              : Binder::Bind(stmt, *catalog);
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+      first_bound = std::move(bound_res).value();
+    }
+
+    if (IsGuaranteedUniquePkPointLookup(*first_bound)) {
+      auto generic_res = build_generic_plan(/*psp_sample_params=*/nullptr,
+                                            std::move(first_bound));
+      if (!generic_res.ok()) {
+        return generic_res.status();
+      }
+      BuiltGenericPlan built = std::move(generic_res).value();
+      std::shared_ptr<const PhysicalPlanNode> plan_ptr =
+          built.entry.physical_plan;
+      const BoundStmtKind kind = built.entry.bound_kind;
+      if (!built.any_index_hidden_by_snapshot) {
+        plan_cache->generic_plan = std::move(built.entry);
+      }
+      ++plan_cache->total_generic_executions;
+      return make_prepared(std::move(plan_ptr), kind);
     }
   }
 

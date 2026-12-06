@@ -231,7 +231,9 @@ TEST_F(PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
   ASSERT_TRUE(z_stats2.has_value());
   EXPECT_EQ(z_stats2->generic_plan_executions, 2u);
 
-  // --- (b) Parameterized PK lookup: 5 custom warmups -> 6th generic adopt ---
+  // --- (b1) Parameterized unique-PK equality adopts Generic Plan on run #1 ---
+  // (Phase 6.2 H5.4: a full-PK equality predicate has an invariant point-lookup
+  // plan regardless of parameter value, skipping the 5-run custom warmup.)
   ASSERT_TRUE(
       sess->Parse("pk_lookup", "SELECT payload FROM items WHERE id = $1", {})
           .ok());
@@ -244,24 +246,41 @@ TEST_F(PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
 
   auto pk_after_5 = sess->GetPreparedStatementStats("pk_lookup");
   ASSERT_TRUE(pk_after_5.has_value());
-  EXPECT_EQ(pk_after_5->custom_plan_executions, 5u);
-  EXPECT_EQ(pk_after_5->generic_plan_executions, 0u);
-  EXPECT_FALSE(pk_after_5->has_cached_generic_plan);
+  EXPECT_EQ(pk_after_5->custom_plan_executions, 0u);
+  EXPECT_EQ(pk_after_5->generic_plan_executions, 5u);
+  EXPECT_TRUE(pk_after_5->has_cached_generic_plan);
+
+  // --- (b2) Non-PK equality: 5 custom warmups -> 6th generic adoption ---
+  ASSERT_TRUE(
+      sess->Parse("nonpk_lookup", "SELECT id FROM items WHERE payload = $1", {})
+          .ok());
+
+  for (int i = 1; i <= 5; ++i) {
+    auto res = RunPrepared(*sess, "nonpk_lookup", {std::to_string(i * 10)});
+    ASSERT_EQ(res.rows.size(), 1u);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), i);
+  }
+
+  auto nonpk_after_5 = sess->GetPreparedStatementStats("nonpk_lookup");
+  ASSERT_TRUE(nonpk_after_5.has_value());
+  EXPECT_EQ(nonpk_after_5->custom_plan_executions, 5u);
+  EXPECT_EQ(nonpk_after_5->generic_plan_executions, 0u);
+  EXPECT_FALSE(nonpk_after_5->has_cached_generic_plan);
 
   // Runs 6..10 adopt and reuse the cached Generic Plan.
   for (int i = 6; i <= 10; ++i) {
-    auto res = RunPrepared(*sess, "pk_lookup", {std::to_string(i)});
+    auto res = RunPrepared(*sess, "nonpk_lookup", {std::to_string(i * 10)});
     ASSERT_EQ(res.rows.size(), 1u);
-    EXPECT_EQ(res.rows[0][0].GetInt4(), i * 10);
+    EXPECT_EQ(res.rows[0][0].GetInt4(), i);
   }
 
-  auto pk_after_10 = sess->GetPreparedStatementStats("pk_lookup");
-  ASSERT_TRUE(pk_after_10.has_value());
-  EXPECT_EQ(pk_after_10->custom_plan_executions, 5u);
-  EXPECT_EQ(pk_after_10->generic_plan_executions, 5u);
-  EXPECT_TRUE(pk_after_10->has_cached_generic_plan);
-  EXPECT_LE(pk_after_10->cached_generic_cost,
-            pk_after_10->avg_custom_cost + 1e-9);
+  auto nonpk_after_10 = sess->GetPreparedStatementStats("nonpk_lookup");
+  ASSERT_TRUE(nonpk_after_10.has_value());
+  EXPECT_EQ(nonpk_after_10->custom_plan_executions, 5u);
+  EXPECT_EQ(nonpk_after_10->generic_plan_executions, 5u);
+  EXPECT_TRUE(nonpk_after_10->has_cached_generic_plan);
+  EXPECT_LE(nonpk_after_10->cached_generic_cost,
+            nonpk_after_10->avg_custom_cost + 1e-9);
 
   // --- (c) Prefix `LIKE $1`: Generic `SeqScan` rejected -> stays Custom ---
   ASSERT_TRUE(

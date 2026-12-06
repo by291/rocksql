@@ -544,8 +544,12 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
       continue;
     }
 
-    if (Status upd_st =
-            catalog_->UpdateTableStats(stats_res.value(), observed_mods);
+    // Background / `RunAutoAnalyzeOnce` stats refreshes always persist fresh
+    // statistics into `stats_by_table_id_`, while bumping `stats_versions_`
+    // strictly when table row count or column distributions changed materially
+    // (Phase 6.2 H5.4) so steady-state OLTP workloads avoid plan-cache thrash.
+    if (Status upd_st = catalog_->UpdateTableStats(
+            stats_res.value(), observed_mods, /*force_bump_version=*/false);
         !upd_st.ok()) {
       txn_manager_->Abort(txn.get());
       spdlog::warn("auto_analyze_persist_failed table_id={} table={} reason=\"{}\"",

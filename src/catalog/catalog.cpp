@@ -2049,8 +2049,67 @@ std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables()
   return tables;
 }
 
+// Returns true iff refreshed `next` statistics differ materially from `prev`
+// (row count crossed `0` or shifted by `>= 20%`, column/extended-stats count
+// changed, any column NDV shifted by `>= 2x`, or MCV presence / top-1
+// frequency shifted by `>= 0.05`). Used by `AUTO-ANALYZE` (`force_bump_version
+// = false`) to avoid invalidating prepared statement caches on steady-state
+// OLTP updates while still triggering replans on real data-skew shifts.
+[[nodiscard]] bool TableStatsChangedMaterially(
+    const TableStats& prev, const TableStats& next) noexcept {
+  if ((prev.row_count == 0) != (next.row_count == 0)) {
+    return true;
+  }
+
+  if (prev.row_count > 0) {
+    const uint64_t diff = (next.row_count >= prev.row_count)
+                              ? (next.row_count - prev.row_count)
+                              : (prev.row_count - next.row_count);
+    if (diff >= (prev.row_count + 4) / 5) {
+      return true;
+    }
+  }
+
+  if (prev.column_stats.size() != next.column_stats.size() ||
+      prev.extended_stats.size() != next.extended_stats.size()) {
+    return true;
+  }
+
+  for (const ColumnStats& p : prev.column_stats) {
+    const ColumnStats* matched = nullptr;
+    for (const ColumnStats& n : next.column_stats) {
+      if (n.col_id == p.col_id) {
+        matched = &n;
+        break;
+      }
+    }
+    if (matched == nullptr) {
+      return true;
+    }
+
+    if ((p.ndv == 0) != (matched->ndv == 0)) {
+      return true;
+    }
+    if (p.ndv > 0 &&
+        (matched->ndv >= p.ndv * 2 || p.ndv >= matched->ndv * 2)) {
+      return true;
+    }
+
+    if (p.mcv.empty() != matched->mcv.empty()) {
+      return true;
+    }
+    if (!p.mcv.empty() && !matched->mcv.empty() &&
+        std::abs(p.mcv[0].freq - matched->mcv[0].freq) >= 0.05) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 Status Catalog::UpdateTableStats(const TableStats& stats,
-                                 std::optional<uint64_t> analyzed_at_mods) {
+                                 std::optional<uint64_t> analyzed_at_mods,
+                                 bool force_bump_version) {
   if (engine_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -2158,8 +2217,15 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
         repair_delete_key = true;
       }
     } else {
+      const auto prev_st_it = stats_by_table_id_.find(tid);
+      const bool should_bump_ver =
+          force_bump_version || prev_st_it == stats_by_table_id_.end() ||
+          TableStatsChangedMaterially(prev_st_it->second, normalized);
+
       stats_by_table_id_[tid] = std::move(normalized);
-      stats_versions_[tid] = next_stats_version_++;
+      if (should_bump_ver) {
+        stats_versions_[tid] = next_stats_version_++;
+      }
       published = true;
     }
   }

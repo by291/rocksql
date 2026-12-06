@@ -517,6 +517,42 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
   }
 }
 
+namespace {
+
+// Minimum estimated probe-side scan rows before attaching a Runtime Filter
+// (Phase 6.2 H5.3). Small OLTP probe scans (`< 256` rows) and `< 256`-key
+// point lookups never recoup RF build/publish/probe overhead, except when the
+// build side is estimated empty (`< 1.0` row) where RF enables `IsAlwaysFalse()`
+// zero-I/O short-circuiting.
+inline constexpr double kMinRfProbeRows = 256.0;
+
+[[nodiscard]] bool ShouldSkipRuntimeFilterForTarget(
+    const PhysicalPlanNode* scan_node, double build_est_rows) noexcept {
+  if (scan_node == nullptr) {
+    return true;
+  }
+
+  // Single-key and small multi-key point lookups never benefit from a runtime
+  // Bloom/bitset filter.
+  if (scan_node->kind == PhysicalPlanKind::INDEX_SCAN) {
+    const auto& idx_scan = static_cast<const PhysicalIndexScanNode&>(*scan_node);
+    if (idx_scan.spec.AllPointLookups() &&
+        idx_scan.spec.ranges.size() < kMinParallelIndexPointKeys) {
+      return true;
+    }
+  }
+
+  // Preserve empty-build `IsAlwaysFalse()` short-circuiting even on small
+  // analyzed probe tables; otherwise skip RF below `kMinRfProbeRows`.
+  if (build_est_rows >= 1.0 && scan_node->estimated_rows < kMinRfProbeRows) {
+    return true;
+  }
+
+  return false;
+}
+
+}  // namespace
+
 void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
   if (node == nullptr) {
     return;
@@ -528,6 +564,8 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         (hj.join_type == JoinType::INNER || hj.join_type == JoinType::SEMI ||
          hj.join_type == JoinType::LEFT);
     if (eligible_join && hj.children.size() == 2 && hj.children[1] != nullptr) {
+      const double build_est_rows =
+          (hj.children[0] != nullptr) ? hj.children[0]->estimated_rows : 0.0;
       struct ScanCompositeEntry {
         size_t build_key_idx = 0;
         uint32_t probe_col_idx = 0;
@@ -562,9 +600,17 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
 
         const uint32_t probe_col =
             static_cast<const BoundColumnRefExpr&>(*p_key).col_idx;
-        std::vector<RfTargetScan> targets;
+        std::vector<RfTargetScan> traced_targets;
         TraceProbeColumnToScans(hj.children[1].get(), probe_col,
-                                b_key->return_type, &targets);
+                                b_key->return_type, &traced_targets);
+
+        std::vector<RfTargetScan> targets;
+        targets.reserve(traced_targets.size());
+        for (const RfTargetScan& t : traced_targets) {
+          if (!ShouldSkipRuntimeFilterForTarget(t.scan_node, build_est_rows)) {
+            targets.push_back(t);
+          }
+        }
         if (targets.empty()) {
           continue;
         }

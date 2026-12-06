@@ -342,5 +342,178 @@ TEST(Phase6_2Test, H5PkRangeCostAndParallelParity) {
   EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
 }
 
+// =============================================================================
+// H5.3: Runtime Filter Minimum Probe-Row Gate
+// =============================================================================
+
+TEST(Phase6_2Test, H5RuntimeFilterProbeRowGate) {
+  TempDirGuard dir("h5_rf_gate");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_small_probe (id INT PRIMARY KEY, k INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_big_probe (id INT PRIMARY KEY, k INT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE rf_dim (k INT PRIMARY KEY, v INT)").ok());
+
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_small_probe "
+                    "SELECT g, g % 20 FROM generate_series(1, 50) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_big_probe "
+                    "SELECT g, g % 20 FROM generate_series(1, 1000) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO rf_dim "
+                    "SELECT g, g * 10 FROM generate_series(1, 20) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_small_probe").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_big_probe").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE rf_dim").ok());
+
+  // 1. Small analyzed probe (`50 < 256` rows) with non-empty build (`20` rows)
+  //    MUST skip Runtime Filter attachment (`enable_inlj = off` forces HashJoin).
+  ASSERT_TRUE(sess->Execute("SET enable_inlj = off").ok());
+  {
+    const std::string exp = ExplainText(
+        sess.get(),
+        "SELECT COUNT(*) FROM rf_small_probe p JOIN rf_dim d ON p.k = d.k");
+    EXPECT_NE(exp.find("HashJoin"), std::string::npos) << exp;
+    EXPECT_EQ(exp.find("rf#"), std::string::npos) << exp;
+  }
+
+  // 2. Large probe (`1000 >= 256` rows) MUST still attach a Runtime Filter.
+  {
+    const std::string exp = ExplainText(
+        sess.get(),
+        "SELECT COUNT(*) FROM rf_big_probe p JOIN rf_dim d ON p.k = d.k");
+    EXPECT_NE(exp.find("HashJoin"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("rf#"), std::string::npos) << exp;
+  }
+
+  // 3. Single-row PK `IndexScan` probe joined against a non-empty build MUST
+  //    skip RF attachment.
+  {
+    const std::string exp = ExplainText(
+        sess.get(),
+        "SELECT p.id, d.v FROM rf_big_probe p JOIN rf_dim d ON p.k = d.k "
+        "WHERE p.id = 7");
+    EXPECT_EQ(exp.find("rf#"), std::string::npos) << exp;
+  }
+}
+
+// =============================================================================
+// H5.4: Unique-PK Instant PlanCache & Smart AUTO-ANALYZE Version Bumping
+// =============================================================================
+
+TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
+  TempDirGuard dir("h5_pk_plancache");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.auto_analyze_threshold = 5;
+  cfg.auto_analyze_scale_factor = 0.0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE pk_cache_t ("
+                    "  id INT PRIMARY KEY,"
+                    "  val INT NOT NULL"
+                    ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO pk_cache_t "
+                    "SELECT g, g * 10 FROM generate_series(1, 500) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE pk_cache_t").ok());
+
+  const uint32_t tid =
+      db->catalog()->GetTable("public", "pk_cache_t").value()->table_id;
+  const uint64_t ver_after_initial = db->catalog()->GetTableStatsVersion(tid);
+
+  // 1. Unique-PK parameterized SELECT & UPDATE adopt Generic Plan on run #1
+  //    (`0` custom warmup executions).
+  ASSERT_TRUE(
+      sess->Parse("pk_sel", "SELECT val FROM pk_cache_t WHERE id = $1", {})
+          .ok());
+  ASSERT_TRUE(
+      sess->Parse("pk_upd", "UPDATE pk_cache_t SET val = $2 WHERE id = $1", {})
+          .ok());
+
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {std::to_string(i)}, {}).ok());
+    auto r = sess->ExecutePortal("", 0);
+    ASSERT_TRUE(r.ok()) << r.status().message();
+    ASSERT_EQ(r.value().rows.size(), 1u);
+    EXPECT_EQ(r.value().rows[0][0].GetInt4(), i * 10);
+  }
+  auto sel_st = sess->GetPreparedStatementStats("pk_sel");
+  ASSERT_TRUE(sel_st.has_value());
+  EXPECT_EQ(sel_st->custom_plan_executions, 0u);
+  EXPECT_EQ(sel_st->generic_plan_executions, 3u);
+  EXPECT_TRUE(sel_st->has_cached_generic_plan);
+
+  for (int i = 1; i <= 10; ++i) {
+    ASSERT_TRUE(sess->Bind("", "pk_upd", {},
+                           {std::to_string(i), std::to_string(i * 10 + 1)}, {})
+                    .ok());
+    ASSERT_TRUE(sess->ExecutePortal("", 0).ok());
+  }
+  auto upd_st = sess->GetPreparedStatementStats("pk_upd");
+  ASSERT_TRUE(upd_st.has_value());
+  EXPECT_EQ(upd_st->custom_plan_executions, 0u);
+  EXPECT_EQ(upd_st->generic_plan_executions, 10u);
+
+  // 2. Steady-state `AUTO-ANALYZE` (10 in-place updates on a 500-row table ->
+  //    0% row_count delta, unchanged NDV/MCV) updates stats WITHOUT bumping
+  //    `stats_versions_[tid]` or invalidating `pk_sel` / `pk_upd`!
+  auto aa_summary = db->RunAutoAnalyzeOnce();
+  ASSERT_TRUE(aa_summary.ok()) << aa_summary.status().message();
+  EXPECT_EQ(aa_summary.value().tables_analyzed, 1u);
+  EXPECT_EQ(db->catalog()->GetTableStatsVersion(tid), ver_after_initial);
+
+  ASSERT_TRUE(sess->Bind("", "pk_sel", {}, {"1"}, {}).ok());
+  auto r_post_aa = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(r_post_aa.ok()) << r_post_aa.status().message();
+  EXPECT_EQ(r_post_aa.value().rows[0][0].GetInt4(), 11);
+  EXPECT_EQ(sess->GetPreparedStatementStats("pk_sel")->cache_invalidations, 0u);
+
+  // 3. Large row-count shift (`>= 20%`: inserting 200 rows onto 500 = +40%)
+  //    causes `AUTO-ANALYZE` to bump `stats_versions_[tid]`.
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO pk_cache_t "
+                    "SELECT g, g * 10 FROM generate_series(501, 700) AS g")
+          .ok());
+  auto aa_big = db->RunAutoAnalyzeOnce();
+  ASSERT_TRUE(aa_big.ok()) << aa_big.status().message();
+  EXPECT_EQ(aa_big.value().tables_analyzed, 1u);
+  EXPECT_GT(db->catalog()->GetTableStatsVersion(tid), ver_after_initial);
+
+  // 4. Explicit manual `ANALYZE` ALWAYS bumps `stats_versions_[tid]`.
+  const uint64_t ver_before_manual = db->catalog()->GetTableStatsVersion(tid);
+  ASSERT_TRUE(sess->Execute("ANALYZE pk_cache_t").ok());
+  EXPECT_GT(db->catalog()->GetTableStatsVersion(tid), ver_before_manual);
+}
+
 }  // namespace
 }  // namespace rocksql

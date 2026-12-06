@@ -712,9 +712,17 @@ class Catalog {
   // `WriteBatch`, updates the in-memory `stats_by_table_id_` cache under
   // `cache_mu_`, and advances the table's `AUTO-ANALYZE` analyzed baseline
   // (`analyzed_at_mods`, defaulting to current committed modifications).
+  //
+  // When `force_bump_version` is true (explicit user SQL `ANALYZE`),
+  // `stats_versions_[tid]` always advances so prepared statements replan.
+  // When `force_bump_version` is false (`AUTO-ANALYZE`), `stats_by_table_id_`
+  // is still updated in place while `stats_versions_[tid]` advances ONLY if
+  // row count (`>= 20%` or `0`-crossing) or column distributions changed
+  // materially (Phase 6.2 H5.4).
   [[nodiscard]] Status UpdateTableStats(
       const TableStats& stats,
-      std::optional<uint64_t> analyzed_at_mods = std::nullopt);
+      std::optional<uint64_t> analyzed_at_mods = std::nullopt,
+      bool force_bump_version = true);
 
   // Returns persisted optimizer statistics for `table_id`, or `std::nullopt`
   // if `ANALYZE` has not been run on that table.
