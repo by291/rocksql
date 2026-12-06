@@ -744,6 +744,34 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
   }
 }
 
+TEST(Phase6_1Test, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
+  OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/4);
+  {
+    auto ctx = std::make_shared<ExecContext>();
+    auto guard_res = gate.Acquire(ctx);
+    ASSERT_TRUE(guard_res.ok()) << guard_res.status().message();
+    EXPECT_TRUE(guard_res.value().holds_slot());
+    EXPECT_TRUE(ctx->olap_slot_acquired);
+    EXPECT_EQ(gate.active_count(), 1u);
+
+    // Destroy the `ExecContext` BEFORE `OlapAdmissionGuard` destructs (simulating
+    // early `StreamingQueryState` / `PipelineExecutor` teardown on EOF or error).
+    // `Release()` must lock its `std::weak_ptr<ExecContext>`, skip touching the
+    // expired context, and still cleanly release the slot and thread depth.
+    ctx.reset();
+    guard_res.value().Release();
+    EXPECT_EQ(gate.active_count(), 0u);
+  }
+
+  // Subsequent acquisition on the same thread must succeed (verifying thread
+  // depth and gate slot counters were both restored cleanly).
+  auto ctx2 = std::make_shared<ExecContext>();
+  auto guard2 = gate.Acquire(ctx2);
+  ASSERT_TRUE(guard2.ok()) << guard2.status().message();
+  EXPECT_TRUE(guard2.value().holds_slot());
+  EXPECT_EQ(gate.active_count(), 1u);
+}
+
 // =============================================================================
 // H4: O(1) Reverse FK Index & Non-Blocking Catalog Stats / Index / Sequences
 // =============================================================================

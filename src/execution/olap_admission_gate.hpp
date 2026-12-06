@@ -37,6 +37,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -74,14 +75,19 @@ class OlapAdmissionGuard {
 
   OlapAdmissionGuard(OlapAdmissionGuard&& other) noexcept
       : gate_(std::exchange(other.gate_, nullptr)),
-        exec_ctx_(std::exchange(other.exec_ctx_, nullptr)),
-        prev_ctx_acquired_(std::exchange(other.prev_ctx_acquired_, false)) {}
+        weak_exec_ctx_(std::move(other.weak_exec_ctx_)),
+        raw_exec_ctx_(std::exchange(other.raw_exec_ctx_, nullptr)),
+        prev_ctx_acquired_(std::exchange(other.prev_ctx_acquired_, false)) {
+    other.weak_exec_ctx_.reset();
+  }
 
   OlapAdmissionGuard& operator=(OlapAdmissionGuard&& other) noexcept {
     if (this != &other) {
       Release();
       gate_ = std::exchange(other.gate_, nullptr);
-      exec_ctx_ = std::exchange(other.exec_ctx_, nullptr);
+      weak_exec_ctx_ = std::move(other.weak_exec_ctx_);
+      other.weak_exec_ctx_.reset();
+      raw_exec_ctx_ = std::exchange(other.raw_exec_ctx_, nullptr);
       prev_ctx_acquired_ = std::exchange(other.prev_ctx_acquired_, false);
     }
     return *this;
@@ -94,19 +100,27 @@ class OlapAdmissionGuard {
  private:
   friend class OlapAdmissionGate;
 
-  OlapAdmissionGuard(OlapAdmissionGate* gate, ExecContext* exec_ctx) noexcept
-      : gate_(gate), exec_ctx_(exec_ctx) {
+  // When `weak_exec_ctx` is non-empty, `Release()` locks the `weak_ptr` before
+  // touching `olap_slot_acquired` so destroying `PipelineExecutor` early can
+  // never cause a heap-use-after-free. `raw_exec_ctx_` is used ONLY for
+  // callers with a stack-allocated `ExecContext` (e.g., unit tests).
+  OlapAdmissionGuard(OlapAdmissionGate* gate, ExecContext* exec_ctx,
+                     std::weak_ptr<ExecContext> weak_exec_ctx) noexcept
+      : gate_(gate),
+        weak_exec_ctx_(std::move(weak_exec_ctx)),
+        raw_exec_ctx_(weak_exec_ctx_.expired() ? exec_ctx : nullptr) {
     if (gate_ != nullptr) {
       ++detail::ThreadOlapSlotDepth();
-      if (exec_ctx_ != nullptr) {
-        prev_ctx_acquired_ = exec_ctx_->olap_slot_acquired;
-        exec_ctx_->olap_slot_acquired = true;
+      if (exec_ctx != nullptr) {
+        prev_ctx_acquired_ = exec_ctx->olap_slot_acquired;
+        exec_ctx->olap_slot_acquired = true;
       }
     }
   }
 
   OlapAdmissionGate* gate_ = nullptr;
-  ExecContext* exec_ctx_ = nullptr;
+  std::weak_ptr<ExecContext> weak_exec_ctx_;
+  ExecContext* raw_exec_ctx_ = nullptr;
   bool prev_ctx_acquired_ = false;
 };
 
@@ -121,12 +135,23 @@ class OlapAdmissionGate {
   OlapAdmissionGate(const OlapAdmissionGate&) = delete;
   OlapAdmissionGate& operator=(const OlapAdmissionGate&) = delete;
 
-  // Acquires one analytical execution slot, parking inside `ScopedBlockingWait`
-  // when `max_concurrent_` is saturated and honoring `exec_ctx->CheckCancelled()`
-  // in 10ms slices. Returns an empty no-op guard if this thread or `exec_ctx`
-  // already holds a slot (nested pipeline safety). Rejects excess bursts past
-  // `max_queued_waiters_` with SQLSTATE `53300`.
+  // Preferred lifetime-safe overload for `PipelineExecutor`-owned contexts:
+  // stores a `std::weak_ptr<ExecContext>` in the returned `OlapAdmissionGuard`
+  // so `Release()` can never write to a destroyed `ExecContext`.
+  [[nodiscard]] Result<OlapAdmissionGuard> Acquire(
+      const std::shared_ptr<ExecContext>& exec_ctx) {
+    return AcquireImpl(exec_ctx.get(), std::weak_ptr<ExecContext>(exec_ctx));
+  }
+
+  // Raw-pointer overload for stack-allocated `ExecContext` objects (callers
+  // must ensure `*exec_ctx` outlives the returned `OlapAdmissionGuard`).
   [[nodiscard]] Result<OlapAdmissionGuard> Acquire(ExecContext* exec_ctx) {
+    return AcquireImpl(exec_ctx, std::weak_ptr<ExecContext>{});
+  }
+
+ private:
+  [[nodiscard]] Result<OlapAdmissionGuard> AcquireImpl(
+      ExecContext* exec_ctx, std::weak_ptr<ExecContext> weak_exec_ctx) {
     // Re-entrancy fast path (zero lock, zero atomic): nested subqueries, CTEs,
     // `DependentJoin`, `AdaptiveJoin`, and `bg_stages` inherit the outer
     // query's slot instead of competing for a second one.
@@ -146,7 +171,7 @@ class OlapAdmissionGate {
       ++active_;
       active_atomic_.store(active_, std::memory_order_relaxed);
       total_admitted_.fetch_add(1, std::memory_order_relaxed);
-      return OlapAdmissionGuard(this, exec_ctx);
+      return OlapAdmissionGuard(this, exec_ctx, std::move(weak_exec_ctx));
     }
 
     // Enforce bounded waiter queue so queued OLAP bursts cannot exhaust
@@ -193,8 +218,10 @@ class OlapAdmissionGate {
     if (!acquired) {
       return wait_err;
     }
-    return OlapAdmissionGuard(this, exec_ctx);
+    return OlapAdmissionGuard(this, exec_ctx, std::move(weak_exec_ctx));
   }
+
+ public:
 
   // Computes a fair per-query intra-query worker cap so multiple concurrent
   // OLAP queries partition `ParallelExecutor` helper threads proportionally
@@ -258,14 +285,23 @@ inline void OlapAdmissionGuard::Release() noexcept {
   if (gate_ == nullptr) {
     return;
   }
-  if (exec_ctx_ != nullptr) {
-    exec_ctx_->olap_slot_acquired = prev_ctx_acquired_;
-    exec_ctx_ = nullptr;
+
+  // Restore `olap_slot_acquired` only while the target `ExecContext` is still
+  // alive. Production `PipelineExecutor` callers bind `weak_exec_ctx_` so early
+  // stream teardown cannot write into freed memory.
+  if (auto owned_ctx = weak_exec_ctx_.lock()) {
+    owned_ctx->olap_slot_acquired = prev_ctx_acquired_;
+  } else if (raw_exec_ctx_ != nullptr) {
+    raw_exec_ctx_->olap_slot_acquired = prev_ctx_acquired_;
   }
+  weak_exec_ctx_.reset();
+  raw_exec_ctx_ = nullptr;
+
   uint32_t& depth = detail::ThreadOlapSlotDepth();
   if (depth > 0) {
     --depth;
   }
+
   OlapAdmissionGate* gate = std::exchange(gate_, nullptr);
   gate->ReleaseSlot();
 }

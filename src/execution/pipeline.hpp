@@ -406,6 +406,14 @@ class PipelineExecutor {
     return exec_ctx_.get();
   }
 
+  // Returns the shared handle to the executor's `ExecContext` so
+  // `OlapAdmissionGuard` holds a `std::weak_ptr<ExecContext>` and can never
+  // dangle if the streaming executor is torn down before guard destruction.
+  [[nodiscard]] const std::shared_ptr<ExecContext>& shared_exec_ctx()
+      const noexcept {
+    return exec_ctx_;
+  }
+
  private:
   [[nodiscard]] bool HasPotentialDagParallelism(size_t count) const noexcept;
   [[nodiscard]] Status RunStages(size_t count);

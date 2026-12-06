@@ -841,7 +841,14 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     PortalExecuteResult out;
     out.columns = st->columns;
 
+    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
+    // main batch pulls AND the chunk-boundary lookahead peek) and release it
+    // BEFORE `AbortStreamingState`, `FinishStreamingState`, or returning
+    // `PortalSuspended` (or EOF).
+    OlapAdmissionGuard olap_burst_guard;
+
     auto fail_portal_stream = [&](Status err) -> Status {
+      olap_burst_guard.Release();
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
       AbortStreamingState(owned_st.get(),
                           /*fail_in_txn=*/!owned_st->is_idle_autocommit);
@@ -857,16 +864,12 @@ Result<PortalExecuteResult> Session::ExecutePortal(
       return err;
     };
 
-    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
-    // main batch pulls AND the chunk-boundary lookahead peek) and release it
-    // immediately before returning `PortalSuspended` (or EOF).
-    OlapAdmissionGuard olap_burst_guard;
     auto ensure_olap_slot = [&]() -> Status {
       if (!olap_burst_guard.holds_slot() && st->executor != nullptr &&
           st->executor->is_heavy_olap() && db_ != nullptr &&
           db_->olap_gate() != nullptr) {
         auto guard_res =
-            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+            db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
         if (!guard_res.ok()) {
           return guard_res.status();
         }
@@ -939,6 +942,10 @@ Result<PortalExecuteResult> Session::ExecutePortal(
         has_more = (st->current_chunk.size() > 0);
       }
     }
+
+    // Release the analytical slot immediately after chunk pulling / lookahead
+    // finishes, BEFORE returning `PortalSuspended` or tearing down the stream.
+    olap_burst_guard.Release();
 
     if (has_more) {
       out.suspended = true;
@@ -1244,7 +1251,15 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         (st->is_idle_autocommit || st->txn == nullptr) ? 0
                                                        : st->txn->txn_id());
 
+    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
+    // main batch pulls AND the chunk-boundary lookahead peek) and release it
+    // BEFORE `AbortStreamingState`, `FinishStreamingState`, or returning
+    // `PortalSuspended` (or EOF) to Asio so idle client think-time and stream
+    // teardown never pin an analytical slot.
+    OlapAdmissionGuard olap_burst_guard;
+
     auto fail_portal_stream = [&](Status err) -> Status {
+      olap_burst_guard.Release();
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);
       AbortStreamingState(owned_st.get(),
                           /*fail_in_txn=*/!owned_st->is_idle_autocommit);
@@ -1265,17 +1280,12 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     pkt.Reserve(4096);
     size_t batch_rows = 0;
 
-    // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
-    // main batch pulls AND the chunk-boundary lookahead peek) and release it
-    // immediately before returning `PortalSuspended` (or EOF) to Asio so idle
-    // client think-time never pins an analytical slot.
-    OlapAdmissionGuard olap_burst_guard;
     auto ensure_olap_slot = [&]() -> Status {
       if (!olap_burst_guard.holds_slot() && st->executor != nullptr &&
           st->executor->is_heavy_olap() && db_ != nullptr &&
           db_->olap_gate() != nullptr) {
         auto guard_res =
-            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+            db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
         if (!guard_res.ok()) {
           return guard_res.status();
         }
@@ -1370,6 +1380,10 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
         has_more = (st->current_chunk.size() > 0);
       }
     }
+
+    // Release the analytical slot immediately after chunk pulling / lookahead
+    // finishes, BEFORE returning `PortalSuspended` or tearing down the stream.
+    olap_burst_guard.Release();
 
     if (has_more) {
       wire_detail::AppendPortalSuspended(&pkt);

@@ -3809,7 +3809,7 @@ Status PipelineExecutor::Execute() {
   OlapAdmissionGuard olap_guard;
   if (is_heavy_olap_ && exec_ctx_ != nullptr &&
       exec_ctx_->olap_gate != nullptr) {
-    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_.get());
+    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_);
     if (!guard_res.ok()) {
       return guard_res.status();
     }
@@ -3855,7 +3855,7 @@ Status PipelineExecutor::ExecuteDependencies() {
   OlapAdmissionGuard olap_guard;
   if (is_heavy_olap_ && dep_count > 0 && exec_ctx_ != nullptr &&
       exec_ctx_->olap_gate != nullptr) {
-    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_.get());
+    auto guard_res = exec_ctx_->olap_gate->Acquire(exec_ctx_);
     if (!guard_res.ok()) {
       return guard_res.status();
     }

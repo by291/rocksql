@@ -585,15 +585,19 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   st->chunk_cursor = 0;
 
   // Drain all remaining chunks from `executor` under one burst-scoped
-  // `OlapAdmissionGuard` if this stream is a Heavy OLAP query.
+  // `OlapAdmissionGuard` if this stream is a Heavy OLAP query. Always release
+  // the slot BEFORE `AbortStreamingState` / `FinishStreamingState` /
+  // `stream.reset()` so neither commit/rollback I/O nor executor teardown runs
+  // while holding an analytical concurrency slot.
   OlapAdmissionGuard olap_burst_guard;
   while (!st->stream_exhausted && st->executor != nullptr) {
     if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
         db_ != nullptr && db_->olap_gate() != nullptr) {
       auto guard_res =
-          db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+          db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
       if (!guard_res.ok()) {
         Status err = guard_res.status();
+        olap_burst_guard.Release();
         AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
         stream.reset();
         if (auto live = portals_.find(portal_name); live != portals_.end()) {
@@ -609,6 +613,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     auto pull_res = st->executor->PullNextChunk(&chunk);
     if (!pull_res.ok()) {
       Status err = pull_res.status();
+      olap_burst_guard.Release();
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit);
       stream.reset();
 
@@ -632,6 +637,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     st->total_rows_emitted += n;
   }
 
+  olap_burst_guard.Release();
   auto fin_res = FinishStreamingState(st);
   stream.reset();
   if (!fin_res.ok()) {
@@ -950,7 +956,14 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
         .count();
   };
 
+  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (never
+  // across Asio async_write, commit/rollback I/O, or stream teardown). Declared
+  // before `fail_stream` so error paths release the slot BEFORE destroying
+  // `StreamingQueryState` and its owned `PipelineExecutor`.
+  OlapAdmissionGuard olap_burst_guard;
+
   auto fail_stream = [&](Status err) -> Status {
+    olap_burst_guard.Release();
     std::unique_ptr<StreamingQueryState> owned_st = std::move(sq.active_stmt);
     AbortStreamingState(owned_st.get(),
                         /*fail_in_txn=*/!owned_st->is_idle_autocommit);
@@ -973,10 +986,6 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   pkt.Reserve(4096);
   size_t batch_rows = 0;
 
-  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst
-  // (never across Asio async_write or idle client pauses).
-  OlapAdmissionGuard olap_burst_guard;
-
   while (batch_rows < session_detail::kWireStreamBatchMaxRows &&
          pkt.size() < session_detail::kWireStreamBatchTargetBytes) {
     if (st->chunk_cursor >= st->current_chunk.size()) {
@@ -988,7 +997,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
       if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
           db_ != nullptr && db_->olap_gate() != nullptr) {
         auto guard_res =
-            db_->olap_gate()->Acquire(st->executor->mutable_exec_ctx());
+            db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
         if (!guard_res.ok()) {
           return fail_stream(guard_res.status());
         }
@@ -1021,6 +1030,10 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
       st->chunk_cursor = 0;
     }
   }
+
+  // Release the analytical slot immediately once chunk pulling ends, BEFORE
+  // `FinishStreamingState` commits/tears down `StreamingQueryState`.
+  olap_burst_guard.Release();
 
   WireStreamBatch batch;
   if (st->stream_exhausted && st->chunk_cursor >= st->current_chunk.size()) {
