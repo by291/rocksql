@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rocksdb/advanced_cache.h>
@@ -39,6 +40,8 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "txn/mvcc_gc.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -318,6 +321,142 @@ TEST(Phase6_1Test, H1OlapColdScanDoesNotEvictOltpBlockCache) {
     EXPECT_NE(lim2_exp.find("cache_hit="), std::string::npos) << lim2_exp;
     EXPECT_EQ(lim2_exp.find("cache_hit=0 "), std::string::npos) << lim2_exp;
   }
+}
+
+// =============================================================================
+// H2: Smart GcLoop Under Pinned OLAP Snapshots, Prefix-Bloom Conflicts & Cancel
+// =============================================================================
+
+TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
+  TempDirGuard dir("h2_smart_gc");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 15;  // Fast ticks so wasted compactions show immediately
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  auto gc_state = db->engine()->gc_state();
+  ASSERT_NE(gc_state, nullptr);
+
+  auto wait_until = [](auto pred, std::chrono::milliseconds timeout) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (pred()) {
+        return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return pred();
+  };
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE gc_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE drop_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO gc_t VALUES (1, 10)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO drop_t VALUES (1, 100)").ok());
+  ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = 20 WHERE id = 1").ok());
+
+  // Wait for initial background GC pass to reclaim the superseded version.
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_versions_deleted.load(
+                   std::memory_order_acquire) >= 1u;
+      },
+      std::chrono::seconds(2)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+  const uint64_t compactions_baseline =
+      gc_state->total_compactions.load(std::memory_order_acquire);
+
+  // Pin an OLAP snapshot (`safe_gc_ts` frozen at `last_gc_safe_ts_`).
+  // Run heavy OLTP updates AND a deferred `DROP TABLE drop_t`: background GC
+  // must run ZERO wasted compactions while pinned!
+  auto olap_snap = db->txn_manager()->Begin();
+  for (int i = 0; i < 20; ++i) {
+    ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = " + std::to_string(30 + i) +
+                              " WHERE id = 1")
+                    .ok());
+  }
+  ASSERT_TRUE(sess->Execute("DROP TABLE drop_t").ok());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
+            compactions_baseline);
+
+  // Release the pinned OLAP snapshot: background GC wakes immediately, reclaims
+  // the deferred drop + all 20 accumulated obsolete MVCC versions!
+  const uint64_t deleted_before =
+      gc_state->total_versions_deleted.load(std::memory_order_acquire);
+  db->txn_manager()->Abort(olap_snap.get());
+  olap_snap.reset();
+
+  ASSERT_TRUE(wait_until(
+      [&]() {
+        return gc_state->total_compactions.load(std::memory_order_acquire) >
+                   compactions_baseline &&
+               gc_state->total_versions_deleted.load(
+                   std::memory_order_acquire) >= deleted_before + 20u;
+      },
+      std::chrono::seconds(2)));
+}
+
+TEST(Phase6_1Test, H2PrefixBloomConflictValidationAndCompactCancel) {
+  TempDirGuard dir("h2_bloom_cancel");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE c_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(s1->Execute("INSERT INTO c_t VALUES (1, 10), (2, 20)").ok());
+
+  // Flush to SST so `NewPointDataIterator()` conflict checks probe SST Prefix
+  // Bloom filters on disk.
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  ASSERT_TRUE(
+      db->engine()->db()->Flush(flush_opts, db->engine()->cf_data()).ok());
+
+  // 1. Verify duplicate PK (`23505`) detected cleanly via Prefix Bloom.
+  auto dup_res = s1->Execute("INSERT INTO c_t VALUES (1, 99)");
+  ASSERT_FALSE(dup_res.ok());
+  EXPECT_EQ(dup_res.status().sql_state(), SqlState::UNIQUE_VIOLATION);
+
+  // 2. Verify REPEATABLE READ write-write conflict (`40001`) detected cleanly.
+  ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  ASSERT_TRUE(s1->Execute("SELECT * FROM c_t WHERE id = 2").ok());
+  ASSERT_TRUE(s2->Execute("UPDATE c_t SET v = 21 WHERE id = 2").ok());
+  ASSERT_TRUE(s2->Execute("COMMIT").ok());
+
+  auto conflict_res = s1->Execute("UPDATE c_t SET v = 22 WHERE id = 2");
+  if (conflict_res.ok()) {
+    conflict_res = s1->Execute("COMMIT");
+  }
+  ASSERT_FALSE(conflict_res.ok());
+  EXPECT_EQ(conflict_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  (void)s1->Execute("ROLLBACK");
+
+  // 3. Verify cooperative cancellation flag aborts `CompactData` cleanly with
+  //    `SqlState::QUERY_CANCELED`.
+  std::atomic<bool> pre_canceled{true};
+  Status cancel_st = db->engine()->CompactData(&pre_canceled);
+  ASSERT_FALSE(cancel_st.ok());
+  EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
 }
 
 }  // namespace

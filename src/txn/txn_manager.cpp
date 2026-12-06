@@ -696,8 +696,10 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   // key overlay (`in_batch_writes`), while rejected transactions (`23505` /
   // `40001`) leave `merged_batch`, `in_batch_writes`, and `SsiManager`
   // untouched so innocent siblings still commit together and consume no wasted
-  // timestamps.
-  auto iter = engine_->NewDataIterator();
+  // timestamps. Use `NewPointDataIterator()` so `ValidateTxnMvccWrites`'s
+  // per-key `Seek(EncodeMvccKey(lk, UINT64_MAX))` probes `cf_data`'s logical
+  // key Prefix Bloom Filter (`MvccLogicalKeyPrefixTransform`) in O(1).
+  auto iter = engine_->NewPointDataIterator();
   if (!iter) {
     Status err = Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1002,10 +1004,11 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn, Catalog* catalog,
     return IsKeyDroppedByPlan(lk, has_overlay, plan);
   };
 
-  // Step 1: Validate every surviving written logical key against RocksDB.
+  // Step 1: Validate every surviving written logical key against RocksDB
+  // using a Prefix-Bloom-accelerated point iterator (`NewPointDataIterator()`).
   bool has_surviving_data_writes = false;
   {
-    auto iter = engine_->NewDataIterator();
+    auto iter = engine_->NewPointDataIterator();
     if (!iter) {
       ReleaseOrHandoffLeader();
       return Status::Error(

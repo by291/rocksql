@@ -238,17 +238,23 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   const uint64_t current_ddl_gen =
       gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire) : 0;
 
-  // Idle-zero-I/O fast path for background `GcLoop()` ticks: when no new
-  // commits, active-snapshot advances, DDL range-deletes, or newly reclaimable
-  // deferred physical drops exist since the last successful sweep, skip
-  // compaction completely so an idle DB incurs strictly zero RocksDB
-  // read/write I/O. Explicit `VACUUM` (`trigger != "background"`) always
-  // executes unconditionally.
+  // Smart HTAP background-GC gate: skip compaction with strictly zero RocksDB
+  // read/write I/O whenever NEITHER `safe_gc_ts` has advanced above the
+  // already-compacted watermark NOR any synchronous/reclaimable DDL drop
+  // ranges exist. This covers both:
+  //   1. Idle DB (`safe_gc_ts == last_gc_safe_ts_`).
+  //   2. Active OLTP commits while a long OLAP snapshot pins `safe_gc_ts` at
+  //      or below `last_gc_safe_ts_` (where newly committed versions with
+  //      `commit_ts > safe_gc_ts` cannot be reclaimed yet, so compacting would
+  //      only burn I/O and stall OLTP writers).
+  // Explicit `VACUUM` (`trigger != "background"`) always runs unconditionally.
   const bool has_reclaimable_drops =
       catalog_->HasReclaimableDeferredDrops(safe_gc_ts);
-  if (trigger == "background" && current_global_ts <= last_gc_global_ts_ &&
-      safe_gc_ts <= last_gc_safe_ts_ &&
-      current_ddl_gen <= last_gc_ddl_gen_ && !has_reclaimable_drops) {
+  const bool safe_ts_advanced = (safe_gc_ts > last_gc_safe_ts_);
+  const bool ddl_changed =
+      (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
+
+  if (trigger == "background" && !safe_ts_advanced && !ddl_changed) {
     spdlog::debug(
         "mvcc_gc_skipped trigger=background global_ts={} safe_gc_ts={} "
         "ddl_delete_gen={}",
@@ -280,15 +286,34 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   }
   const size_t reclaimed_drops = drop_reclaim_res.value();
 
+  // Capture `ddl_delete_gen` AFTER `ReclaimDeferredDrops()` emits its
+  // `DeleteRange` tombstones so this same compaction sweep absorbs them
+  // without triggering a redundant follow-up compaction on the next tick.
+  const uint64_t post_reclaim_ddl_gen =
+      gc_state ? gc_state->ddl_delete_gen.load(std::memory_order_acquire)
+               : current_ddl_gen;
+
   // `sync_wal = false`: compaction writes immutable SSTs and MANIFEST entries
-  // atomically without issuing WAL fsyncs, avoiding writer stalls.
-  auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, /*sync_wal=*/false);
+  // atomically without issuing WAL fsyncs, avoiding writer stalls. Background
+  // ticks pass `&gc_cancel_requested_` so `~Database()` aborts promptly.
+  std::atomic<bool>* cancel_flag =
+      (trigger == "background") ? &gc_cancel_requested_ : nullptr;
+  auto res = MvccGc::RunOnce(engine_.get(), safe_gc_ts, /*sync_wal=*/false,
+                             cancel_flag);
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)
           .count();
 
   if (!res.ok()) {
+    if (trigger == "background" &&
+        gc_cancel_requested_.load(std::memory_order_acquire) &&
+        res.status().sql_state() == SqlState::QUERY_CANCELED) {
+      spdlog::debug(
+          "mvcc_gc_canceled_on_shutdown safe_gc_ts={} elapsed_ms={:.2f}",
+          safe_gc_ts, elapsed_ms);
+      return res.status();
+    }
     spdlog::warn(
         "mvcc_gc_failed trigger={} safe_gc_ts={} elapsed_ms={:.2f} "
         "sqlstate={} msg=\"{}\"",
@@ -298,12 +323,12 @@ Result<GcStats> Database::RunVacuumInternal(std::string_view trigger) {
   }
 
   // Advance tracked watermarks ONLY after `ReclaimDeferredDrops()` and
-  // `RunOnce()` both succeed, using the pre-sweep snapshots so any
+  // `RunOnce()` both succeed, using the pre-compaction snapshots so any
   // commit/snapshot-release/DDL that occurred while compaction was running is
   // picked up on the next background tick.
   last_gc_global_ts_ = std::max(last_gc_global_ts_, current_global_ts);
   last_gc_safe_ts_ = std::max(last_gc_safe_ts_, safe_gc_ts);
-  last_gc_ddl_gen_ = std::max(last_gc_ddl_gen_, current_ddl_gen);
+  last_gc_ddl_gen_ = std::max(last_gc_ddl_gen_, post_reclaim_ddl_gen);
 
   const GcStats& stats = res.value();
   const bool reclaimed =
@@ -340,6 +365,7 @@ void Database::StopGcThread() {
   {
     std::lock_guard<std::mutex> lock(gc_cv_mu_);
     gc_stop_ = true;
+    gc_cancel_requested_.store(true, std::memory_order_release);
   }
 
   // Wake any sleeping `wait_for` immediately without holding `gc_run_mu_`,

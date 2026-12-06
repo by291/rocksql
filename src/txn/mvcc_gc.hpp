@@ -146,9 +146,9 @@ class MvccGc {
   //
   // `sync_wal` is retained for API compatibility; compaction writes immutable
   // SSTs and updates MANIFEST atomically without generating WAL records.
-  [[nodiscard]] static Result<GcStats> RunOnce(RocksEngine* engine,
-                                               uint64_t safe_gc_ts,
-                                               bool sync_wal = false);
+  [[nodiscard]] static Result<GcStats> RunOnce(
+      RocksEngine* engine, uint64_t safe_gc_ts, bool sync_wal = false,
+      std::atomic<bool>* canceled = nullptr);
 };
 
 }  // namespace rocksql

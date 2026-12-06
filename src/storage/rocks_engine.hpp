@@ -19,6 +19,7 @@
 //   this ordering unconditionally.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -120,7 +121,10 @@ class RocksEngine {
   // within `max_compaction_bytes` (e.g., disjoint upper `[k||~new]` and lower
   // `[k||~old]` MVCC SSTs pushed adjacent at bottommost), runs at most one
   // bounded bottommost consolidation pass so dead tombstones can be reclaimed.
-  [[nodiscard]] Status CompactData();
+  // When `canceled` is non-null and transitions to `true`, RocksDB aborts the
+  // in-flight `CompactRange` cooperatively (returning `SqlState::QUERY_CANCELED`)
+  // so `~Database()` never stalls behind a background compaction.
+  [[nodiscard]] Status CompactData(std::atomic<bool>* canceled = nullptr);
 
   // Point-reads a metadata entry from `cf_meta`.
   // Returns `std::nullopt` when the key does not exist (NotFound is not an error).

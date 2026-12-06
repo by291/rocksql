@@ -224,6 +224,11 @@ Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
     return st;
   }
 
+  // Notify `GcState::ddl_delete_gen` ONLY once physical `DeleteRange` keys are
+  // actually written to `cf_data`, never prematurely during deferred drop
+  // registration when an older snapshot still pins `safe_gc_ts < drop_ts`.
+  engine_->NotifyDataRangeDeleted();
+
   // Phase 3: Remove reclaimed entries from `pending_drops_` ONLY after the
   // atomic `WriteBatch` succeeds.
   {
@@ -2189,9 +2194,9 @@ void Catalog::ApplyTxnOverlayCommit(
     ResetTableMutations(tid);
   }
 
-  if (has_deferred_drop && engine_ != nullptr) {
-    engine_->NotifyDataRangeDeleted();
-  }
+  // Deferred drops wake background GC via `HasReclaimableDeferredDrops(safe_gc_ts)`
+  // once `safe_gc_ts >= drop_ts`, avoiding wasted compactions while pinned.
+  (void)has_deferred_drop;
 }
 
 void Catalog::AbortTxnOverlay(uint64_t txn_id) {

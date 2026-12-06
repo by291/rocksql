@@ -763,11 +763,6 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
 
   catalog->next_gc_drop_id_.store(max_drop_id + 1, std::memory_order_relaxed);
-  if (!catalog->pending_drops_.empty()) {
-    // Wake background GC after restart so recovered deferred drops reclaim on
-    // the next sweep without waiting for new DML writes.
-    engine->NotifyDataRangeDeleted();
-  }
 
   // 7. Load persisted `SEQUENCE` definitions under `"seq_def:"`, recover
   //    monotonic `seq:next_seq_id`, and load runtime values under `"seq_val:"`.
@@ -1502,10 +1497,9 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
 
   EraseTableMutations(dropped_tid);
 
-  // Wake background `Database::GcLoop()` so once `safe_gc_ts >= drop_ts`,
-  // `ReclaimDeferredDrops` + `CompactData()` purge the dropped ranges even on
-  // an otherwise idle database.
-  engine_->NotifyDataRangeDeleted();
+  // Deferred drops wake background GC via `HasReclaimableDeferredDrops(safe_gc_ts)`
+  // once `safe_gc_ts >= drop_ts`, avoiding wasted compactions while a long
+  // OLAP snapshot still pins `safe_gc_ts < drop_ts`.
   return Status::Ok();
 }
 
@@ -1828,7 +1822,9 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
     ddl_epoch_.fetch_add(1, std::memory_order_release);
   }
 
-  engine_->NotifyDataRangeDeleted();
+  // Deferred drops wake background GC via `HasReclaimableDeferredDrops(safe_gc_ts)`
+  // once `safe_gc_ts >= drop_ts`, avoiding wasted compactions while a long
+  // OLAP snapshot still pins `safe_gc_ts < drop_ts`.
   return Status::Ok();
 }
 

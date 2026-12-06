@@ -1147,30 +1147,23 @@ TEST(MvccGcTest,
   EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
             compactions_after_dml);
 
-  // Open a pinned snapshot, execute another UPDATE, verify one
-  // background sweep runs for the new `global_ts_` (retaining the pinned older
-  // version), and verify zero repeated spinning while the snapshot stays open.
+  // Open a pinned snapshot (simulating a long-running OLAP query) and execute
+  // repeated OLTP UPDATEs: because `safe_gc_ts` remains pinned at
+  // `last_gc_safe_ts_`, background GC MUST execute strictly ZERO wasted
+  // compactions while the snapshot stays open (HTAP isolation invariant).
   auto pinned = db->txn_manager()->Begin();
   ASSERT_TRUE(sess->Execute("UPDATE t SET v = 30 WHERE id = 1").ok());
+  ASSERT_TRUE(sess->Execute("UPDATE t SET v = 40 WHERE id = 1").ok());
 
-  ASSERT_TRUE(wait_until(
-      [&]() {
-        return gc_state->total_compactions.load(std::memory_order_acquire) >
-               compactions_after_dml;
-      },
-      std::chrono::seconds(2)));
-  ASSERT_TRUE(wait_settled());
-
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
   const uint64_t compactions_while_pinned =
       gc_state->total_compactions.load(std::memory_order_acquire);
-  EXPECT_EQ(CountAllRawEntries(eng), 2u);
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
-  EXPECT_EQ(gc_state->total_compactions.load(std::memory_order_acquire),
-            compactions_while_pinned);
+  EXPECT_EQ(compactions_while_pinned, compactions_after_dml);
+  EXPECT_EQ(CountAllRawEntries(eng), 3u);
 
   // Releasing the pinned snapshot advances `OldestActiveReadTs()`
   // without any new writes; background GC must wake immediately and reclaim
-  // the newly unpinned obsolete version.
+  // ALL accumulated obsolete versions in one pass.
   const uint64_t deleted_before_release =
       gc_state->total_versions_deleted.load(std::memory_order_acquire);
   db->txn_manager()->Abort(pinned.get());
@@ -1186,10 +1179,10 @@ TEST(MvccGcTest,
       },
       std::chrono::seconds(2)));
 
-  // Executing `DROP TABLE t` writes DDL `DeleteRange` tombstones
-  // directly into `cf_data` without advancing `global_ts_`; verify
-  // `ddl_delete_gen` increments and wakes background GC to compact away the
-  // dropped table's range.
+  // Executing `DROP TABLE t` registers a deferred drop (`drop_ts <= safe_gc_ts`
+  // when idle); background GC must wake via `HasReclaimableDeferredDrops`,
+  // emit `DeleteRange` (bumping `ddl_delete_gen`), and compact away the
+  // dropped table's SST files completely.
   ASSERT_TRUE(wait_settled());
   const uint64_t compactions_before_drop =
       gc_state->total_compactions.load(std::memory_order_acquire);
@@ -1197,13 +1190,13 @@ TEST(MvccGcTest,
       gc_state->ddl_delete_gen.load(std::memory_order_acquire);
 
   ASSERT_TRUE(sess->Execute("DROP TABLE t").ok());
-  EXPECT_EQ(gc_state->ddl_delete_gen.load(std::memory_order_acquire),
-            ddl_gen_before + 1);
 
   ASSERT_TRUE(wait_until(
       [&]() {
         return gc_state->total_compactions.load(std::memory_order_acquire) >
-               compactions_before_drop;
+                   compactions_before_drop &&
+               gc_state->ddl_delete_gen.load(std::memory_order_acquire) >=
+                   ddl_gen_before + 1;
       },
       std::chrono::seconds(2)));
   ASSERT_TRUE(wait_settled());

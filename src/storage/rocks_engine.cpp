@@ -224,7 +224,12 @@ void RocksEngine::NotifyDataRangeDeleted() noexcept {
   }
 }
 
-Status RocksEngine::CompactData() {
+Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
+  if (canceled != nullptr && canceled->load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "RocksDB CompactData canceled");
+  }
+
   const uint64_t before_full =
       gc_state_
           ? gc_state_->manual_full_compactions.load(std::memory_order_acquire)
@@ -232,8 +237,9 @@ Status RocksEngine::CompactData() {
 
   rocksdb::CompactRangeOptions compact_opts;
   // Serialize against background compactions and flush active memtables
-  // inside RocksDB's exclusive manual-compaction gate so no background
-  // compaction can race between an external `Flush()` and `CompactRange()`.
+  // inside RocksDB's exclusive manual-compaction gate so RocksDB guarantees
+  // `is_full_compaction == true` and `MvccCompactionFilter` deterministically
+  // purges top-level tombstones without leaking them across partial passes.
   compact_opts.exclusive_manual_compaction = true;
   // Re-run existing bottommost SSTs through `MvccCompactionFilter` whenever
   // snapshots close, while avoiding double-compacting SSTs created in this
@@ -242,13 +248,26 @@ Status RocksEngine::CompactData() {
       rocksdb::BottommostLevelCompaction::kForceOptimized;
   // Enforce single-threaded contiguous key scanning per compaction job.
   compact_opts.max_subcompactions = 1;
+  // Wire cooperative cancellation so `~Database()` aborts in-flight background
+  // compactions promptly instead of blocking shutdown.
+  compact_opts.canceled = canceled;
 
   const rocksdb::Status status =
       db_->CompactRange(compact_opts, cf_data_, nullptr, nullptr);
   if (!status.ok()) {
+    if (canceled != nullptr && canceled->load(std::memory_order_acquire) &&
+        status.IsIncomplete()) {
+      return Status::Error(SqlState::QUERY_CANCELED,
+                           "RocksDB CompactData canceled");
+    }
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "RocksDB CompactData failed: " + status.ToString());
+  }
+
+  if (canceled != nullptr && canceled->load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "RocksDB CompactData canceled");
   }
 
   // Why a bounded bottommost consolidation pass can be needed:
@@ -282,6 +301,12 @@ Status RocksEngine::CompactData() {
         const rocksdb::Status consolidation_status =
             db_->CompactRange(compact_opts, cf_data_, nullptr, nullptr);
         if (!consolidation_status.ok()) {
+          if (canceled != nullptr &&
+              canceled->load(std::memory_order_acquire) &&
+              consolidation_status.IsIncomplete()) {
+            return Status::Error(SqlState::QUERY_CANCELED,
+                                 "RocksDB CompactData canceled");
+          }
           return Status::Error(
               SqlState::INTERNAL_ERROR,
               "RocksDB CompactData consolidation failed: " +

@@ -151,9 +151,13 @@ class Database {
 
   // Protects `gc_stop_` and wakes `gc_cv_` immediately on shutdown so
   // `~Database()` never stalls waiting out `config_.gc_interval_ms`.
+  // `gc_cancel_requested_` is passed to RocksDB `CompactRangeOptions::canceled`
+  // on background GC passes so an in-flight compaction aborts cooperatively on
+  // shutdown without hanging `~Database()`.
   std::mutex gc_cv_mu_;
   std::condition_variable gc_cv_;
   bool gc_stop_ = false;
+  std::atomic<bool> gc_cancel_requested_{false};
 
   // Serializes manual `RunVacuum()` calls with the background GC loop without
   // creating a lock-order dependency with `gc_cv_mu_`.

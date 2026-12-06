@@ -246,7 +246,7 @@ CreateMvccCompactionFilterFactory(std::shared_ptr<GcState> state) {
 }
 
 Result<GcStats> MvccGc::RunOnce(RocksEngine* engine, uint64_t safe_gc_ts,
-                                bool sync_wal) {
+                                bool sync_wal, std::atomic<bool>* canceled) {
   if (engine == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "MvccGc::RunOnce called with null RocksEngine");
@@ -280,7 +280,7 @@ Result<GcStats> MvccGc::RunOnce(RocksEngine* engine, uint64_t safe_gc_ts,
   const uint64_t before_tombstones =
       state->manual_tombstones_deleted.load(std::memory_order_acquire);
 
-  Status compact_status = engine->CompactData();
+  Status compact_status = engine->CompactData(canceled);
   if (!compact_status.ok()) {
     return compact_status;
   }
