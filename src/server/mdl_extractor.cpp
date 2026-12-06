@@ -204,16 +204,19 @@ class MdlCollector {
         const auto& s = static_cast<const ast::CreateStatisticsStmt&>(stmt);
         const std::string tbl_schema =
             ResolveLookupSchema(s.table_schema, s.table_name);
-        AddSchemaTarget(tbl_schema, RowLockMode::SHARE);
+        AddSchemaTarget(tbl_schema, RowLockMode::ACCESS_SHARE);
+        // `ShareUpdateExclusiveLock` allows concurrent `SELECT` and DML while
+        // serializing peer `ANALYZE` / stats DDL / `CREATE INDEX` / schema DDL.
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  tbl_schema, s.table_name, RowLockMode::EXCLUSIVE,
+                  tbl_schema, s.table_name,
+                  RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
         if (!s.stat_name.empty()) {
           const std::string stat_schema = ResolveCreationSchema(s.schema_name);
-          AddSchemaTarget(stat_schema, RowLockMode::SHARE);
+          AddSchemaTarget(stat_schema, RowLockMode::ACCESS_SHARE);
           AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::STATISTIC,
-                    stat_schema, s.stat_name, RowLockMode::EXCLUSIVE,
+                    stat_schema, s.stat_name, RowLockMode::ACCESS_EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
         }
         return;
@@ -236,10 +239,11 @@ class MdlCollector {
                       catalog_->GetTableById(resolved.value().table_id);
                   tbl_res.ok() && tbl_res.value() != nullptr) {
                 AddSchemaTarget(tbl_res.value()->schema_name,
-                                RowLockMode::SHARE);
+                                RowLockMode::ACCESS_SHARE);
                 AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                           tbl_res.value()->schema_name,
-                          tbl_res.value()->table_name, RowLockMode::EXCLUSIVE,
+                          tbl_res.value()->table_name,
+                          RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
             }
@@ -247,9 +251,9 @@ class MdlCollector {
           if (stat_schema.empty()) {
             stat_schema = ResolveCreationSchema("");
           }
-          AddSchemaTarget(stat_schema, RowLockMode::SHARE);
+          AddSchemaTarget(stat_schema, RowLockMode::ACCESS_SHARE);
           AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::STATISTIC,
-                    stat_schema, ref.table_name, RowLockMode::EXCLUSIVE,
+                    stat_schema, ref.table_name, RowLockMode::ACCESS_EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
         }
         return;
@@ -315,27 +319,27 @@ class MdlCollector {
                       RowLockMode::EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
-          // Inline `REFERENCES parent`: lock parent `EXCLUSIVE` under our
-          // 2-mode `LockManager` so concurrent parent `DELETE`/`UPDATE` cannot
-          // slip past the newly created FK without MDL.
+          // Inline `REFERENCES parent`: acquire `ShareRowExclusiveLock` on the
+          // parent table so concurrent parent `SELECT`s proceed unblocked while
+          // parent DML (`RowExclusiveLock`) and peer FK creations serialize.
           for (const ast::ForeignKeySpec& fk : col.foreign_keys) {
             AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                       ResolveLookupSchema(fk.ref_schema, fk.ref_table),
-                      fk.ref_table, RowLockMode::EXCLUSIVE,
+                      fk.ref_table, RowLockMode::SHARE_ROW_EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
         }
         for (const ast::UniqueConstraintSpec& uq : s.unique_constraints) {
           if (!uq.name.empty()) {
             AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                      target_schema, uq.name, RowLockMode::EXCLUSIVE,
+                      target_schema, uq.name, RowLockMode::ACCESS_EXCLUSIVE,
                       /*check_virtual_unqualified=*/false);
           }
         }
         for (const ast::ForeignKeySpec& fk : s.foreign_keys) {
           AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                     ResolveLookupSchema(fk.ref_schema, fk.ref_table),
-                    fk.ref_table, RowLockMode::EXCLUSIVE,
+                    fk.ref_table, RowLockMode::SHARE_ROW_EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
         }
         return;
@@ -394,7 +398,8 @@ class MdlCollector {
               for (const ast::ForeignKeySpec& fk :
                    act.column_spec.foreign_keys) {
                 AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                          fk.ref_schema, fk.ref_table, RowLockMode::EXCLUSIVE,
+                          ResolveLookupSchema(fk.ref_schema, fk.ref_table),
+                          fk.ref_table, RowLockMode::SHARE_ROW_EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
               if (act.column_spec.default_expr != nullptr) {
@@ -433,8 +438,10 @@ class MdlCollector {
               break;
             case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                        act.fk_spec.ref_schema, act.fk_spec.ref_table,
-                        RowLockMode::EXCLUSIVE,
+                        ResolveLookupSchema(act.fk_spec.ref_schema,
+                                            act.fk_spec.ref_table),
+                        act.fk_spec.ref_table,
+                        RowLockMode::SHARE_ROW_EXCLUSIVE,
                         /*check_virtual_unqualified=*/false);
               break;
             default:
@@ -493,11 +500,19 @@ class MdlCollector {
 
       case ast::StmtKind::CREATE_INDEX: {
         const auto& s = static_cast<const ast::CreateIndexStmt&>(stmt);
+        // Resolve the owning table's schema ONCE via `search_path` so both
+        // `TABLE` and `INDEX` targets lock the exact schema where `bind_ddl`
+        // creates the index. `ShareRowExclusiveLock` allows concurrent OLTP
+        // and OLAP `SELECT`s (`AccessShareLock`) while blocking concurrent DML
+        // writes during backfill and serializing peer `CREATE INDEX`es.
+        const std::string tbl_schema =
+            ResolveLookupSchema(s.schema_name, s.table_name);
+        AddSchemaTarget(tbl_schema, RowLockMode::ACCESS_SHARE);
         AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
-                  s.schema_name, s.table_name, RowLockMode::EXCLUSIVE,
+                  tbl_schema, s.table_name, RowLockMode::SHARE_ROW_EXCLUSIVE,
                   /*check_virtual_unqualified=*/true);
-        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                  s.schema_name, s.index_name, RowLockMode::EXCLUSIVE,
+        AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX, tbl_schema,
+                  s.index_name, RowLockMode::ACCESS_EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
         return;
       }
@@ -611,8 +626,13 @@ class MdlCollector {
 
       case ast::StmtKind::INSERT: {
         const auto& s = static_cast<const ast::InsertStmt&>(stmt);
+        // DML target tables take `RowExclusiveLock` (compatible with `SELECT`,
+        // peer DML, `ANALYZE`, and `CREATE/DROP STATISTICS`, while blocking
+        // `CREATE INDEX` and `ACCESS_EXCLUSIVE` DDL). Read-only `SELECT`
+        // sources stay at `AccessShareLock`.
         AddTarget(LockResourceKind::RELATION, s.schema_name, s.table_name,
-                  RowLockMode::SHARE, /*check_virtual_unqualified=*/true);
+                  RowLockMode::ROW_EXCLUSIVE,
+                  /*check_virtual_unqualified=*/true);
 
         // Walk top-level `WITH` CTEs in sequential lexical order before walking
         // `query` / `values_rows` so CTE-shadowed names do not acquire bogus
@@ -663,7 +683,7 @@ class MdlCollector {
       case ast::StmtKind::UPDATE: {
         const auto& s = static_cast<const ast::UpdateStmt&>(stmt);
         AddTarget(LockResourceKind::RELATION, s.target.schema_name,
-                  s.target.table_name, RowLockMode::SHARE,
+                  s.target.table_name, RowLockMode::ROW_EXCLUSIVE,
                   /*check_virtual_unqualified=*/true);
 
         // Mirror `Binder::BuildLocalCteScope`'s sequential lexical CTE scope.
@@ -698,7 +718,7 @@ class MdlCollector {
       case ast::StmtKind::DELETE: {
         const auto& s = static_cast<const ast::DeleteStmt&>(stmt);
         AddTarget(LockResourceKind::RELATION, s.target.schema_name,
-                  s.target.table_name, RowLockMode::SHARE,
+                  s.target.table_name, RowLockMode::ROW_EXCLUSIVE,
                   /*check_virtual_unqualified=*/true);
 
         CteNameSet delete_ctes;
@@ -738,17 +758,18 @@ class MdlCollector {
         const auto& s = static_cast<const ast::AnalyzeStmt&>(stmt);
         if (s.table.has_value()) {
           AddTarget(LockResourceKind::RELATION, s.table->schema_name,
-                    s.table->table_name, RowLockMode::SHARE,
+                    s.table->table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                     /*check_virtual_unqualified=*/true);
           return;
         }
 
-        // Bare `ANALYZE;` inspects every persistent table in the catalog.
+        // Bare `ANALYZE;` acquires `ShareUpdateExclusiveLock` on persistent
+        // tables (refactored to per-table dynamic MDL in H9-a).
         if (catalog_ != nullptr) {
           for (const auto& tbl : catalog_->ListTables()) {
             if (tbl != nullptr) {
               AddTarget(LockResourceKind::RELATION, tbl->schema_name,
-                        tbl->table_name, RowLockMode::SHARE,
+                        tbl->table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                         /*check_virtual_unqualified=*/false);
             }
           }
@@ -1256,8 +1277,10 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
                      static_cast<uint8_t>(b.mode);
             });
 
-  // Deduplicate adjacent `(domain, schema, name)` entries while merging modes
-  // with `EXCLUSIVE > SHARE`.
+  // Deduplicate adjacent `(domain, schema, name)` entries using the exact
+  // PostgreSQL lock-lattice join `MergeLockMode` (promoting incomparable
+  // `(ROW_EXCLUSIVE/SHARE_UPDATE_EXCLUSIVE, SHARE_LOCK)` to
+  // `SHARE_ROW_EXCLUSIVE`).
   size_t write_idx = 0;
   for (size_t i = 0; i < targets->size(); ++i) {
     MdlLockTarget& cur = (*targets)[i];
@@ -1265,10 +1288,7 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
       MdlLockTarget& prev = (*targets)[write_idx - 1];
       if (prev.domain == cur.domain && prev.schema == cur.schema &&
           prev.name == cur.name) {
-        if (static_cast<uint8_t>(cur.mode) >
-            static_cast<uint8_t>(prev.mode)) {
-          prev.mode = cur.mode;
-        }
+        prev.mode = MergeLockMode(prev.mode, cur.mode);
         continue;
       }
     }

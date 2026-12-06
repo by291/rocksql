@@ -578,8 +578,8 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
 
     # -------------------------------------------------------------------------
     # Sub-case B (Table-Level MDL DDL starvation): 2 same-table `CREATE INDEX`
-    # waiters block both core threads on `AccessExclusiveLock` MDL behind
-    # Conn 1's `AccessShareLock` hold. Conn 1's `IN_TXN` `SELECT` + `COMMIT`
+    # waiters block both core threads on `ShareRowExclusiveLock` MDL behind
+    # Conn 1's `RowExclusiveLock` hold. Conn 1's `IN_TXN` `SELECT` + `COMMIT`
     # still complete immediately on compensation/reserved threads and unblock
     # both DDL statements cleanly.
     # -------------------------------------------------------------------------
@@ -590,7 +590,7 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
         srv.connect(autocommit=True, application_name="ddl_obs") as obs,
     ):
         c1.execute("BEGIN")
-        assert c1.execute("SELECT * FROM items").fetchall() == [(1, 10)]
+        c1.execute("UPDATE items SET v = v WHERE id = 1")
 
         ddl_errors: list[BaseException] = []
         ddl_lock = threading.Lock()

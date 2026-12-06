@@ -251,10 +251,11 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
         assert sleep_err[0].sqlstate == "57014"
         assert conn_sleep.execute("SELECT 99").fetchone() == (99,)
 
-        # 2. Cancel a TCP connection whose `CREATE INDEX` is blocked waiting on
-        #    `lock_probe`'s table MDL behind `conn_holder`'s open `BEGIN`.
+        # 2. Cancel a TCP connection whose `CREATE INDEX`
+        #    (`ShareRowExclusiveLock`) is blocked waiting on `lock_probe`'s
+        #    `RowExclusiveLock` MDL behind `conn_holder`'s open DML txn.
         conn_holder.execute("BEGIN")
-        conn_holder.execute("SELECT COUNT(*) FROM lock_probe")
+        conn_holder.execute("DELETE FROM lock_probe WHERE id = -1")
 
         ddl_err: list[BaseException] = []
 

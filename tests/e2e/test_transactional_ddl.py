@@ -248,17 +248,18 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
         server.connect(autocommit=True, application_name="dl_c2") as c2,
         server.connect(autocommit=True, application_name="dl_obs") as obs,
     ):
-        # 1. Dual-connection MDL upgrade deadlock: both hold `AccessShareLock`
-        #    on `dual_base`, both attempt `CREATE INDEX ... ON dual_base`
+        # 1. Dual-connection MDL upgrade deadlock: both hold `RowExclusiveLock`
+        #    on `dual_base` via disjoint rows, both attempt
+        #    `CREATE INDEX ... ON dual_base` (`ShareRowExclusiveLock`)
         #    concurrently; strictly one gets `40P01` and rolls back while the
         #    other upgrades and commits.
         c1.execute("CREATE TABLE dual_base (id INT PRIMARY KEY, v INT NOT NULL)")
-        c1.execute("INSERT INTO dual_base VALUES (1, 10)")
+        c1.execute("INSERT INTO dual_base VALUES (1, 10), (2, 20)")
 
         c1.execute("BEGIN")
         c2.execute("BEGIN")
-        assert c1.execute("SELECT v FROM dual_base WHERE id = 1").fetchone() == (10,)
-        assert c2.execute("SELECT v FROM dual_base WHERE id = 1").fetchone() == (10,)
+        c1.execute("UPDATE dual_base SET v = 10 WHERE id = 1")
+        c2.execute("UPDATE dual_base SET v = 20 WHERE id = 2")
 
         barrier = threading.Barrier(2)
         outcomes: dict[int, BaseException | None] = {}
@@ -377,9 +378,10 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
         holder.execute("INSERT INTO probe VALUES (1, 10)")
 
         # 1. Live wire `CancelRequest` (`upg.cancel()` -> `57014`) interrupts
-        #    blocked table MDL upgrade while `pg_stat_activity` stays visible.
+        #    blocked table MDL upgrade (`ShareRowExclusiveLock` behind
+        #    `RowExclusiveLock`) while `pg_stat_activity` stays visible.
         holder.execute("BEGIN")
-        assert holder.execute("SELECT v FROM probe WHERE id = 1").fetchone() == (10,)
+        holder.execute("UPDATE probe SET v = 10 WHERE id = 1")
 
         upg.execute("BEGIN")
         upg_err: list[BaseException] = []
@@ -405,7 +407,7 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
             obs,
             upg.info.backend_pid,
             granted=False,
-            mode="AccessExclusiveLock",
+            mode="ShareRowExclusiveLock",
         )
 
         upg.cancel()

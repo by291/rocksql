@@ -763,9 +763,10 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s1->Execute("INSERT INTO t2 VALUES (1, 20)").ok());
   }
 
-  //    Order B: `T1` holds row lock on `t1.id=1`, `T2` holds `t2` SHARE MDL
-  //    and blocks FIRST on row lock `t1.id=1`, then `T1` requests `t2`
-  //    EXCLUSIVE MDL (`CREATE INDEX`) -> `T1` immediately hits `40P01`.
+  //    Order B: `T1` holds row lock on `t1.id=1`, `T2` holds `t2`
+  //    `RowExclusiveLock` MDL and blocks FIRST on row lock `t1.id=1`, then `T1`
+  //    requests `t2` `ShareRowExclusiveLock` MDL (`CREATE INDEX`) -> `T1`
+  //    immediately hits `40P01`.
   {
     ASSERT_TRUE(s1->Execute("BEGIN").ok());
     EXPECT_EQ(
@@ -773,7 +774,7 @@ TEST(TableMdlDeferredDropTest,
         10);
 
     ASSERT_TRUE(s2->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
-    EXPECT_EQ(QueryInt4Scalar(s2.get(), "SELECT v FROM t2 WHERE id = 1"), 20);
+    ASSERT_TRUE(s2->Execute("UPDATE t2 SET v = 20 WHERE id = 1").ok());
 
     Result<std::vector<QueryResult>> t2_row_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
@@ -843,7 +844,7 @@ TEST(TableMdlDeferredDropTest,
       });
 
       ASSERT_TRUE(WaitForLockEntry(obs.get(), s2->conn_id(), "relation",
-                                   "AccessExclusiveLock", false));
+                                   "ShareRowExclusiveLock", false));
       ASSERT_TRUE(WaitForLockEntry(obs.get(), s3->conn_id(), "relation",
                                    "AccessExclusiveLock", false));
 

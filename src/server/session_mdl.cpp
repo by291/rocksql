@@ -1019,7 +1019,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                   LockResourceKind::RELATION,
                   tbl_schema,
                   s.table_name,
-                  RowLockMode::EXCLUSIVE,
+                  RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                   MdlObjectDomain::TABLE,
               });
             }
@@ -1081,7 +1081,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                       LockResourceKind::RELATION,
                       tbl_r.value()->schema_name,
                       tbl_r.value()->table_name,
-                      RowLockMode::EXCLUSIVE,
+                      RowLockMode::SHARE_UPDATE_EXCLUSIVE,
                       MdlObjectDomain::TABLE,
                   });
                 }
@@ -1341,7 +1341,9 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                 }
                 const auto& tbl = *tbl_res.value();
 
-                // Outgoing parents (needed for child checks and `SET DEFAULT`).
+                // Outgoing parents (`AccessShareLock`): `FkEnforcer` only reads
+                // and row-SHARE-locks parent PKs without mutating parent rows
+                // or secondary indexes.
                 for (const ForeignKeyConstraintDef& fk : tbl.foreign_keys) {
                   if (visited.insert(fk.ref_table_id).second) {
                     if (auto p_res = cat.GetTableById(fk.ref_table_id);
@@ -1349,22 +1351,25 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
                       targets.push_back(MdlLockTarget{
                           LockResourceKind::RELATION,
                           p_res.value()->schema_name,
-                          p_res.value()->table_name, RowLockMode::SHARE,
+                          p_res.value()->table_name,
+                          RowLockMode::ACCESS_SHARE,
                           MdlObjectDomain::TABLE});
                       queue.push_back(fk.ref_table_id);
                     }
                   }
                 }
 
-                // Incoming children (needed for `DELETE`, `UPDATE`, and
-                // `INSERT ... ON CONFLICT DO UPDATE`).
+                // Incoming children (`RowExclusiveLock`): cascading `ON DELETE`
+                // / `ON UPDATE` actions mutate child rows and child secondary
+                // indexes, so they MUST conflict with concurrent `CREATE INDEX`
+                // (`ShareRowExclusiveLock`) on child tables.
                 for (const auto& [child_tbl, fk] :
                      cat.ListReferencingForeignKeys(tbl.table_id)) {
                   (void)fk;
                   if (visited.insert(child_tbl->table_id).second) {
                     targets.push_back(MdlLockTarget{
                         LockResourceKind::RELATION, child_tbl->schema_name,
-                        child_tbl->table_name, RowLockMode::SHARE,
+                        child_tbl->table_name, RowLockMode::ROW_EXCLUSIVE,
                         MdlObjectDomain::TABLE});
                     queue.push_back(child_tbl->table_id);
                   }

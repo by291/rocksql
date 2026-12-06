@@ -186,12 +186,16 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
   idx_req.key_columns = {IndexColumnDef{0, false}};
   ASSERT_TRUE(cat->CreateIndex(idx_req, &txn_mgr).ok());
 
-  // INSERT / UPDATE / DELETE including nested subqueries.
+  // INSERT / UPDATE / DELETE including nested subqueries: target tables take
+  // `ROW_EXCLUSIVE`, while read-only subquery/FROM/USING sources take
+  // `ACCESS_SHARE` (`SHARE`).
   {
     auto ins = ParseOne("INSERT INTO t1 VALUES ((SELECT max(id) FROM t2))");
     std::vector<MdlLockTarget> exp_ins = {
-        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1",
+         RowLockMode::ROW_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2",
+         RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*ins), exp_ins);
 
@@ -199,17 +203,22 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
         "UPDATE t1 SET id = (SELECT id FROM t2) "
         "WHERE id IN (SELECT id FROM t3)");
     std::vector<MdlLockTarget> exp_upd = {
-        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "t3", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1",
+         RowLockMode::ROW_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2",
+         RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t3",
+         RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*upd), exp_upd);
 
     auto del = ParseOne(
         "DELETE FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.id = t1.id)");
     std::vector<MdlLockTarget> exp_del = {
-        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1",
+         RowLockMode::ROW_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t2",
+         RowLockMode::ACCESS_SHARE},
     };
     EXPECT_EQ(ExtractMdlTargets(*del), exp_del);
   }
@@ -219,21 +228,23 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     auto exp1 = ParseOne("EXPLAIN SELECT * FROM t2 JOIN t1 ON true");
     auto exp2 = ParseOne("EXPLAIN ANALYZE DELETE FROM t1");
     std::vector<MdlLockTarget> e1 = {
-        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1", RowLockMode::ACCESS_SHARE},
+        {LockResourceKind::RELATION, "public", "t2", RowLockMode::ACCESS_SHARE},
     };
     std::vector<MdlLockTarget> e2 = {
-        {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "t1",
+         RowLockMode::ROW_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*exp1), e1);
     EXPECT_EQ(ExtractMdlTargets(*exp2), e2);
   }
 
-  // Named and bare ANALYZE.
+  // Named and bare ANALYZE (`SHARE_UPDATE_EXCLUSIVE`).
   {
     auto named = ParseOne("ANALYZE s1.c_tbl");
     std::vector<MdlLockTarget> exp_named = {
-        {LockResourceKind::RELATION, "s1", "c_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "s1", "c_tbl",
+         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*named, cat.get()), exp_named);
 
@@ -241,9 +252,12 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     EXPECT_TRUE(ExtractMdlTargets(*bare, nullptr).empty());
 
     std::vector<MdlLockTarget> exp_bare = {
-        {LockResourceKind::RELATION, "public", "a_tbl", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "public", "b_tbl", RowLockMode::SHARE},
-        {LockResourceKind::RELATION, "s1", "c_tbl", RowLockMode::SHARE},
+        {LockResourceKind::RELATION, "public", "a_tbl",
+         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "b_tbl",
+         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
+        {LockResourceKind::RELATION, "s1", "c_tbl",
+         RowLockMode::SHARE_UPDATE_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*bare, cat.get()), exp_bare);
   }
@@ -252,31 +266,47 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
   {
     auto ct = ParseOne("CREATE TABLE custom.t_new (id INT PRIMARY KEY)");
     std::vector<MdlLockTarget> exp_ct = {
-        {LockResourceKind::RELATION, "custom", "t_new", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "custom", "t_new",
+         RowLockMode::ACCESS_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*ct), exp_ct);
 
     auto dt = ParseOne("DROP TABLE t_old");
     std::vector<MdlLockTarget> exp_dt = {
-        {LockResourceKind::RELATION, "public", "t_old", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "t_old",
+         RowLockMode::ACCESS_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*dt), exp_dt);
 
+    // `CREATE INDEX` locks owning schema `ACCESS_SHARE`, owning table
+    // `SHARE_ROW_EXCLUSIVE` (online with `SELECT`), and index name
+    // `ACCESS_EXCLUSIVE`.
     auto ci = ParseOne("CREATE INDEX idx_b ON b_tbl (id)");
     std::vector<MdlLockTarget> exp_ci = {
-        {LockResourceKind::RELATION, "public", "b_tbl", RowLockMode::EXCLUSIVE},
-        {LockResourceKind::OBJECT, "public", "idx_b", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "", RowLockMode::ACCESS_SHARE,
+         MdlObjectDomain::SCHEMA},
+        {LockResourceKind::RELATION, "public", "b_tbl",
+         RowLockMode::SHARE_ROW_EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "idx_b",
+         RowLockMode::ACCESS_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*ci, cat.get()), exp_ci);
 
-    // DROP INDEX without catalog -> OBJECT only; with catalog -> RELATION +
-    // OBJECT sorted identically to CREATE INDEX.
+    // DROP INDEX without catalog -> OBJECT only; with catalog -> RELATION
+    // (`ACCESS_EXCLUSIVE`) + OBJECT (`ACCESS_EXCLUSIVE`).
     auto di = ParseOne("DROP INDEX idx_b");
     std::vector<MdlLockTarget> exp_di_no_cat = {
-        {LockResourceKind::OBJECT, "public", "idx_b", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "idx_b",
+         RowLockMode::ACCESS_EXCLUSIVE},
+    };
+    std::vector<MdlLockTarget> exp_di_with_cat = {
+        {LockResourceKind::RELATION, "public", "b_tbl",
+         RowLockMode::ACCESS_EXCLUSIVE},
+        {LockResourceKind::OBJECT, "public", "idx_b",
+         RowLockMode::ACCESS_EXCLUSIVE},
     };
     EXPECT_EQ(ExtractMdlTargets(*di, nullptr), exp_di_no_cat);
-    EXPECT_EQ(ExtractMdlTargets(*di, cat.get()), exp_ci);
+    EXPECT_EQ(ExtractMdlTargets(*di, cat.get()), exp_di_with_cat);
 
     auto di_missing = ParseOne("DROP INDEX IF EXISTS no_such_idx");
     std::vector<MdlLockTarget> exp_di_missing = {
@@ -463,27 +493,33 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
 }
 
 TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
-  // 1. CREATE TABLE ... REFERENCES parent locks BOTH child & parent EXCLUSIVE
+  // 1. CREATE TABLE ... REFERENCES parent locks child `ACCESS_EXCLUSIVE` and
+  //    parent `SHARE_ROW_EXCLUSIVE` (compatible with concurrent parent SELECT)
   //    in canonical sorted order (`child` before `parent`).
   {
     auto stmt = ParseOne(
         "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))");
     auto targets = ExtractMdlTargets(*stmt);
     std::vector<MdlLockTarget> expected = {
-        {LockResourceKind::RELATION, "public", "child", RowLockMode::EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "parent", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "child",
+         RowLockMode::ACCESS_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "parent",
+         RowLockMode::SHARE_ROW_EXCLUSIVE},
     };
     EXPECT_EQ(targets, expected);
   }
 
-  // 2. ALTER TABLE ... RENAME TO locks BOTH old and new table names EXCLUSIVE,
-  //    and ALTER TABLE ADD FOREIGN KEY locks BOTH child and parent EXCLUSIVE.
+  // 2. ALTER TABLE ... RENAME TO locks BOTH old and new table names
+  //    `ACCESS_EXCLUSIVE`, and ALTER TABLE ADD FOREIGN KEY locks child
+  //    `ACCESS_EXCLUSIVE` and parent `SHARE_ROW_EXCLUSIVE`.
   {
     auto r1 = ParseOne("ALTER TABLE zebra RENAME TO alpha");
     auto t1 = ExtractMdlTargets(*r1);
     std::vector<MdlLockTarget> e1 = {
-        {LockResourceKind::RELATION, "public", "alpha", RowLockMode::EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "zebra", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "alpha",
+         RowLockMode::ACCESS_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "zebra",
+         RowLockMode::ACCESS_EXCLUSIVE},
     };
     EXPECT_EQ(t1, e1);
 
@@ -491,8 +527,10 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
         "ALTER TABLE orders ADD CONSTRAINT fk1 FOREIGN KEY (uid) REFERENCES users(id)");
     auto t2 = ExtractMdlTargets(*r2);
     std::vector<MdlLockTarget> e2 = {
-        {LockResourceKind::RELATION, "public", "orders", RowLockMode::EXCLUSIVE},
-        {LockResourceKind::RELATION, "public", "users", RowLockMode::EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "orders",
+         RowLockMode::ACCESS_EXCLUSIVE},
+        {LockResourceKind::RELATION, "public", "users",
+         RowLockMode::SHARE_ROW_EXCLUSIVE},
     };
     EXPECT_EQ(t2, e2);
   }

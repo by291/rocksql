@@ -395,10 +395,12 @@ TEST(SessionTimeoutsActivityTest,
   ASSERT_EQ(after_sp.rows.size(), 1u);
   EXPECT_EQ(after_sp.rows[0][0].GetInt4(), 1);
 
-  // 5. Same-table DDL (`CREATE INDEX ... ON items`) blocked on `items` MDL
-  //    held by `peer`'s open transaction times out promptly at `40ms` (`57014`)
-  //    and succeeds once `peer` commits.
-  ASSERT_TRUE(peer->Execute("BEGIN; SELECT * FROM items;").ok());
+  // 5. Same-table DDL (`CREATE INDEX ... ON items`, `ShareRowExclusiveLock`)
+  //    blocked on `items` `RowExclusiveLock` MDL held by `peer`'s open DML
+  //    transaction times out promptly at `40ms` (`57014`) and succeeds once
+  //    `peer` commits.
+  ASSERT_TRUE(
+      peer->Execute("BEGIN; UPDATE items SET v = v WHERE id = 1;").ok());
   {
     const auto t0 = std::chrono::steady_clock::now();
     auto ddl_res =
@@ -644,9 +646,10 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     EXPECT_EQ(MustExecOne(s1.get(), "SELECT 42").rows[0][0].GetInt4(), 42);
   }
 
-  // 5. `pg_cancel_backend(pid1)` cancels DDL blocked on table `t` MDL.
+  // 5. `pg_cancel_backend(pid1)` cancels DDL (`ShareRowExclusiveLock`) blocked
+  //    on table `t` `RowExclusiveLock` MDL.
   {
-    ASSERT_TRUE(s2->Execute("BEGIN; SELECT * FROM t;").ok());
+    ASSERT_TRUE(s2->Execute("BEGIN; UPDATE t SET v = v WHERE id = 1;").ok());
     Result<std::vector<QueryResult>> ddl_res =
         Status::Error(SqlState::INTERNAL_ERROR, "not run");
     std::thread ddl_worker([&]() {

@@ -579,15 +579,18 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
       }
     } owner_guard{lock_mgr, owner_id};
 
-    // Acquire non-blocking `SHARE` MDL in strict canonical order
-    // (`SCHEMA` BEFORE `TABLE`) so background `AUTO-ANALYZE` never stalls DDL.
+    // Acquire non-blocking `SCHEMA(ACCESS_SHARE)` then
+    // `TABLE(SHARE_UPDATE_EXCLUSIVE)` in canonical order so background
+    // `AUTO-ANALYZE` runs concurrently with OLTP `SELECT` and DML while
+    // skipping tables locked by DDL or peer `ANALYZE`.
     if (lock_mgr != nullptr) {
       const std::string sch_key =
           LockManager::EncodeSchemaMdlKey(schema_name);
       auto sch_lock = lock_mgr->Acquire(
           owner_id, /*session_pid=*/0, /*table_id=*/0, sch_key,
-          RowLockMode::SHARE, LockWaitPolicy::NOWAIT, /*activity=*/nullptr,
-          /*lock_timeout_ms=*/0, LockResourceKind::OBJECT);
+          RowLockMode::ACCESS_SHARE, LockWaitPolicy::NOWAIT,
+          /*activity=*/nullptr, /*lock_timeout_ms=*/0,
+          LockResourceKind::OBJECT);
       if (!sch_lock.ok()) {
         if (sch_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
           ++summary.tables_skipped_locked;
@@ -599,8 +602,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeInternal(
       const std::string tbl_key =
           LockManager::EncodeTableMdlKey(schema_name, table_name);
       auto tbl_lock = lock_mgr->Acquire(
-          owner_id, /*session_pid=*/0, tid, tbl_key, RowLockMode::SHARE,
-          LockWaitPolicy::NOWAIT, /*activity=*/nullptr, /*lock_timeout_ms=*/0,
+          owner_id, /*session_pid=*/0, tid, tbl_key,
+          RowLockMode::SHARE_UPDATE_EXCLUSIVE, LockWaitPolicy::NOWAIT,
+          /*activity=*/nullptr, /*lock_timeout_ms=*/0,
           LockResourceKind::RELATION);
       if (!tbl_lock.ok()) {
         if (tbl_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
