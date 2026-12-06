@@ -59,9 +59,11 @@ class CommitWatermarkTracker {
   CommitWatermarkTracker(CommitWatermarkTracker&&) = delete;
   CommitWatermarkTracker& operator=(CommitWatermarkTracker&&) = delete;
 
-  // Lock-free acquire read of the largest contiguous committed timestamp.
+  // Lock-free `seq_cst` read of the largest contiguous committed timestamp.
+  // Participates in the `seq_cst` total order paired with `CompleteLocked()`
+  // and `ActiveTxnRegistry`'s Dekker pre-pin to guarantee zero GC overshoot.
   [[nodiscard]] uint64_t VisibleTs() const noexcept {
-    return visible_ts_.load(std::memory_order_acquire);
+    return visible_ts_.load(std::memory_order_seq_cst);
   }
 
   // Returns the highest timestamp allocated so far (for diagnostics/tests).

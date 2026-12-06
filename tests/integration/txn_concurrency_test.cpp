@@ -405,7 +405,8 @@ TEST(TxnConcurrencyTest, MultiThreadConflictsExplicitSchemaLockAndCrashRestart) 
     EXPECT_EQ(holder->TransactionStatusChar(), 'E');
     ASSERT_TRUE(holder->Execute("ROLLBACK").ok());
 
-    ASSERT_TRUE(holder->Execute("BEGIN; SELECT COUNT(*) FROM counters;").ok());
+    ASSERT_TRUE(
+        holder->Execute("BEGIN; DELETE FROM counters WHERE id = -1;").ok());
     std::atomic<bool> ddl_done{false};
     std::thread ddl_thread([&]() {
       auto ddl_sess = db->CreateSession();

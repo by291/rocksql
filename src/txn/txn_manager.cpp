@@ -182,35 +182,22 @@ std::unique_ptr<Transaction> TxnManager::Begin(
           ? *preallocated_txn_id
           : next_txn_id_.fetch_add(1, std::memory_order_relaxed);
 
-  // Pin `read_ts` and publish the active entry atomically under `registry_->mu`.
-  // For `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
-  // `SsiManager::State::mu -> ActiveTxnRegistry::mu` serializes snapshot
-  // selection against `FinalizeCommitBatch()` / `watermark_->VisibleTs()`
-  // publication (eliminating any Begin/Commit retention race).
+  // Pin `read_ts` and publish the active entry on this transaction's shard via
+  // `RegisterWithSampler` (2-step Dekker `seq_cst` pre-pin). For
+  // `SERIALIZABLE`, run sampling inside `RegisterTxnWithSnapshot` so
+  // `SsiManager::graph_mu_ -> ActiveTxnRegistry::Shard::mu` serializes
+  // snapshot selection against `FinalizeCommitBatch()`.
+  auto sample_visible = [&]() -> uint64_t { return watermark_->VisibleTs(); };
   uint64_t read_ts = 0;
   if (iso == IsolationLevel::SERIALIZABLE && ssi_manager_) {
     ssi_manager_->RegisterTxnWithSnapshot(
         txn_id, session_pid, mode == AccessMode::READ_ONLY, deferrable,
         [&]() -> uint64_t {
-          std::lock_guard<std::mutex> lock(registry_->mu);
-          read_ts = watermark_->VisibleTs();
-          registry_->active_read_ts.emplace(txn_id, read_ts);
-          registry_->latest_global_ts =
-              std::max(registry_->latest_global_ts, read_ts);
+          read_ts = registry_->RegisterWithSampler(txn_id, sample_visible);
           return read_ts;
         });
   } else {
-    std::lock_guard<std::mutex> lock(registry_->mu);
-    read_ts = watermark_->VisibleTs();
-    registry_->active_read_ts.emplace(txn_id, read_ts);
-    // Keep `latest_global_ts` monotonically synced with the observed
-    // `VisibleTs()` under `mu`. Adding a reader at `VisibleTs()` cannot
-    // overshoot `live_safe_gc_ts` because `read_ts >= latest_global_ts >=
-    // live_safe_gc_ts` holds by invariant, and keeping `latest_global_ts` fresh
-    // prevents stale fallback if a concurrent commit already published a newer
-    // watermark.
-    registry_->latest_global_ts =
-        std::max(registry_->latest_global_ts, read_ts);
+    read_ts = registry_->RegisterWithSampler(txn_id, sample_visible);
   }
 
   return std::unique_ptr<Transaction>(new Transaction(
@@ -254,19 +241,16 @@ Status TxnManager::SetTransactionCharacteristics(
   const AccessMode new_mode = mode.value_or(old_mode);
   const bool new_deferrable = deferrable.value_or(txn->deferrable_);
 
-  // Refreshes `txn->read_ts_` and publishes the GC watermark atomically under
-  // `registry_->mu`. When invoked from inside `SsiManager::RegisterTxnWithSnapshot`
-  // or `UpdateTxnModes`, this maintains `SsiManager::State::mu ->
-  // ActiveTxnRegistry::mu`.
+  // Refreshes `txn->read_ts_` and updates this transaction's shard in
+  // `ActiveTxnRegistry`. When invoked from inside
+  // `SsiManager::RegisterTxnWithSnapshot` or `UpdateTxnModes`, this maintains
+  // `SsiManager::graph_mu_ -> ActiveTxnRegistry::Shard::mu` (strict leaf).
   auto refresh_snapshot_fn = [&]() -> uint64_t {
-    std::lock_guard<std::mutex> lock(registry_->mu);
     const uint64_t refreshed_ts = watermark_->VisibleTs();
     txn->read_ts_ = refreshed_ts;
-    registry_->latest_global_ts =
-        std::max(registry_->latest_global_ts, refreshed_ts);
-    registry_->active_read_ts[txn->txn_id_] =
-        std::min(refreshed_ts, txn->write_buffer_.MinWriteConflictTs());
-    registry_->PublishWatermarkLocked();
+    registry_->UpdateReadTs(
+        txn->txn_id_, refreshed_ts,
+        std::min(refreshed_ts, txn->write_buffer_.MinWriteConflictTs()));
     return refreshed_ts;
   };
 
@@ -342,18 +326,15 @@ Status TxnManager::AcquireSafeSnapshot(Transaction* txn,
   }
 
   // `SsiManager::AcquireSafeSnapshot` runs the pin callback strictly under
-  // `SsiManager::State::mu -> ActiveTxnRegistry::mu`, pinning `S` against
-  // MVCC GC across waits and retries.
+  // `SsiManager::graph_mu_ -> ActiveTxnRegistry::Shard::mu`, pinning `S`
+  // against MVCC GC across waits and retries.
   Status st = ssi_manager_->AcquireSafeSnapshot(
       txn->txn_id_, activity, [&]() -> uint64_t {
-        std::lock_guard<std::mutex> lock(registry_->mu);
         const uint64_t sampled = watermark_->VisibleTs();
         txn->read_ts_ = sampled;
-        registry_->latest_global_ts =
-            std::max(registry_->latest_global_ts, sampled);
-        registry_->active_read_ts[txn->txn_id_] =
-            std::min(sampled, txn->write_buffer_.MinWriteConflictTs());
-        registry_->PublishWatermarkLocked();
+        registry_->UpdateReadTs(
+            txn->txn_id_, sampled,
+            std::min(sampled, txn->write_buffer_.MinWriteConflictTs()));
         return sampled;
       });
   if (!st.ok()) {
@@ -370,18 +351,14 @@ void TxnManager::BeginStatement(Transaction* txn) {
     return;
   }
 
-  std::lock_guard<std::mutex> lock(registry_->mu);
   const uint64_t new_read_ts = watermark_->VisibleTs();
   txn->read_ts_ = new_read_ts;
-  registry_->latest_global_ts =
-      std::max(registry_->latest_global_ts, new_read_ts);
-  // Pin the GC watermark to `min(new_read_ts, MinWriteConflictTs())` so
-  // read-only READ COMMITTED transactions (or ones whose savepoint rollback
-  // restored `MinWriteConflictTs()` to `UINT64_MAX`) advance freely while
-  // write-bearing ones retain concurrent tombstones for conflict checks.
-  registry_->active_read_ts[txn->txn_id_] =
-      std::min(new_read_ts, txn->write_buffer_.MinWriteConflictTs());
-  registry_->PublishWatermarkLocked();
+  // Pin the GC watermark to `min(new_read_ts, MinWriteConflictTs())` on this
+  // transaction's shard only (zero O(N) scan and zero `publish_mu` contention
+  // when another shard holds a strictly older snapshot).
+  registry_->UpdateReadTs(
+      txn->txn_id_, new_read_ts,
+      std::min(new_read_ts, txn->write_buffer_.MinWriteConflictTs()));
 }
 
 bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
@@ -1552,18 +1529,11 @@ void TxnManager::Abort(Transaction* txn) {
 }
 
 size_t TxnManager::ActiveTxnCount() const {
-  std::lock_guard<std::mutex> lock(registry_->mu);
-  return registry_->active_read_ts.size();
+  return registry_->ActiveTxnCount();
 }
 
 uint64_t TxnManager::OldestActiveReadTs() const {
-  std::lock_guard<std::mutex> lock(registry_->mu);
-  uint64_t oldest = watermark_->VisibleTs();
-  for (const auto& [txn_id, read_ts] : registry_->active_read_ts) {
-    (void)txn_id;
-    oldest = std::min(oldest, read_ts);
-  }
-  return oldest;
+  return registry_->OldestActiveReadTs(watermark_->VisibleTs());
 }
 
 CommitPipelineStats TxnManager::GetCommitPipelineStats() const noexcept {

@@ -120,10 +120,10 @@ uint64_t CommitWatermarkTracker::CompleteLocked(uint64_t first_ts,
   assert(cur_visible <= alloc_ts_ &&
          "visible_ts_ advanced past alloc_ts_");
   if (advanced) {
-    // Release store pairs with acquire loads in `VisibleTs()`, publishing all
-    // preceding durable writes / settled holes before readers observe the new
-    // watermark.
-    visible_ts_.store(cur_visible, std::memory_order_release);
+    // `seq_cst` store pairs with `VisibleTs()` (`seq_cst`) and
+    // `ActiveTxnRegistry`'s Dekker pre-pin / watermark publisher so no reader
+    // can ever observe a snapshot below a published `live_safe_gc_ts`.
+    visible_ts_.store(cur_visible, std::memory_order_seq_cst);
   }
 
   return cur_visible;
