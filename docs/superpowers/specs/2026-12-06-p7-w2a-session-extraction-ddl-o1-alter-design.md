@@ -1,7 +1,7 @@
 # Phase 7 Wave 2a Design Spec: Session Sub-Module Extraction, `src/ddl/`, O(1) `ALTER TABLE ADD/DROP COLUMN`, Streaming Table Rewrites & `src/execution/stats/`
 
 - **Date**: 2026-12-06
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R2-part` (Session slimdown), `R3` (Out-of-server DDL, O(1) `ADD/DROP COLUMN`, streaming rewrites, `PlanCacheManager`, `MetadataLockPlanner`, `GucRegistry`, `src/execution/stats/`)
 - **Follow-up**: Wave 2b will complete PG wire decoupling (`PacketBuffer`/binary param decode into `src/server/wire/`), single `TxnStatementScope` + `DataChunk` `StatementExecutor`, and `ResourceScheduler`.
@@ -256,3 +256,17 @@ Wave 1 completed the lower-engine clean-slate reset (`RocksEngine` 4-CF UDT, `Ro
    - `ctest --preset default -L e2e` (`100%` pass).
    - `asan-ubsan` on catalog, storage, DDL, ALTER TABLE, GUC, PlanCache, MDL, Stats, and Phase 6 suites (`0` errors).
    - `tsan` on concurrency, DDL, MDL, GC, SSI, and Auto-Analyze suites (`0` races).
+
+---
+
+## 5. Verification Summary (`2026-12-07`)
+
+- **Commits**: `e385d9b`, `d07695f`, `fb71568`, `accb951`, `8c8ca70`, `913d8de`, `ec34ca3`.
+- **Whole-Branch Adversarial Review (`4fea9da4`)**: 0 Critical, 2 Important (`BuildDdlExecContext` txn/stmt timestamps for `STABLE` functions; volatile guard on single-column O(1) `ADD COLUMN CHECK`), 1 Minor — all fixed in `ec34ca3`.
+- **Compile-Firewall (`python3 scripts/check_layer_deps.py`)**: PASS (`src/ddl/` zero `server/` or wire includes; `src/execution/stats/` zero `server/` or `optimizer/` includes; `<rocksdb/...>` `2/158 = 1.3%`, `txn/txn.hpp` `18.4%`, `txn/lock_manager.hpp` `19.6%`).
+- **Builds (`-Wall -Wextra -Wpedantic`)**: `default`, `asan-ubsan`, and `tsan` all built cleanly with **0 warnings**.
+- **Tests (fresh post-`ec34ca3`)**:
+  - `ctest --preset default -LE e2e -j4`: **862/863** + standalone `Phase54bTest.DynamicRangeQueueSkewWorkStealingAndNoWaitMode` **1/1 PASS** (**863/863** total, including 4 new Wave 2a unit & integration tests).
+  - `ctest --preset default -L e2e`: **1/1 PASS** (`e2e_pytest`, 100/100 live PostgreSQL wire tests).
+  - `ctest --preset asan-ubsan`: **170/170 PASS** (0 ASan/UBSan errors).
+  - `ctest --preset tsan`: **116/116 PASS** (0 data races).
