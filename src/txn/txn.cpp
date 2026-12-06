@@ -379,17 +379,19 @@ Result<std::vector<std::optional<std::string>>> Transaction::MultiGet(
   const bool track_ssi = (isolation_level_ == IsolationLevel::SERIALIZABLE &&
                           !safe_snapshot_exempt_ && ssi_manager_ != nullptr);
 
-  // 1. Record point SIRead predicate locks and resolve Read-Your-Own-Writes
+  // 1. Batch-record point SIRead predicate locks in a single `SsiManager`
+  //    round-trip (`OnReadPoints`), then resolve Read-Your-Own-Writes
   //    (committed-statement tier only, preserving pre-statement snapshot
   //    isolation identically to `Transaction::Get`).
+  if (track_ssi) {
+    if (Status st = ssi_manager_->OnReadPoints(txn_id_, logical_keys);
+        !st.ok()) {
+      return st;
+    }
+  }
+
   for (size_t i = 0; i < logical_keys.size(); ++i) {
     const std::string_view lk = logical_keys[i];
-
-    if (track_ssi) {
-      if (Status st = ssi_manager_->OnReadPoint(txn_id_, lk); !st.ok()) {
-        return st;
-      }
-    }
 
     auto local_res = write_buffer_.FindCommitted(lk);
     if (!local_res.ok()) {
