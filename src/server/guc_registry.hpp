@@ -1,0 +1,83 @@
+#pragma once
+
+// =============================================================================
+// server/guc_registry.hpp — Table-Driven PostgreSQL GUC Registry
+// =============================================================================
+//
+// Centralizes parsing, validation, formatting, mutability checks, and alias
+// dispatch for all 37 supported PostgreSQL configuration parameters (28
+// writable + `"time zone"` alias, 2 startup-read-only `55P02`, and 7 internal
+// read-only `0A000`) inside a single `ankerl::unordered_dense`-indexed
+// descriptor table.
+//
+// Keeping GUC metadata declarative decouples `Session` from ~700 lines of
+// procedural `if/else if` branching and prepares cleanly for future
+// `pg_settings` / `current_setting()` / `set_config()` introspection.
+// =============================================================================
+
+#include <functional>
+#include <string>
+#include <string_view>
+
+#include "common/status.hpp"
+#include "parser/ast.hpp"
+#include "server/session_config.hpp"
+
+namespace rocksql {
+
+struct DbConfig;
+class Transaction;
+
+// Mutability tier determining PostgreSQL error behavior on `SET`/`RESET`.
+enum class GucMutability : uint8_t {
+  USERSET = 0,        // Mutable via `SET`, `SET LOCAL`, and `RESET`.
+  POSTMASTER_RO = 1,  // Startup-only (`55P02 cant_change_runtime_param`).
+  INTERNAL_RO = 2,    // Read-only (`0A000 feature_not_supported`).
+};
+
+// Runtime context passed to `GucRegistry::ExecuteShow` for read-only GUCs
+// whose value derives from server startup config or the active transaction.
+struct GucShowContext {
+  const SessionConfig* config = nullptr;
+  const DbConfig* db_config = nullptr;
+  const Transaction* active_txn = nullptr;
+  bool in_active_txn = false;
+};
+
+// Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /
+// `RESET` / `RESET ALL`).
+struct GucSetContext {
+  SessionConfig* config = nullptr;
+  bool in_active_txn = false;
+
+  // Invoked whenever `application_name` changes on `effective()` (including
+  // `RESET ALL`) so `SessionActivity` updates `pg_stat_activity` immediately.
+  std::function<void(std::string_view)> on_application_name_changed;
+};
+
+// Stateless singleton descriptor registry for all RockSQL GUCs.
+class GucRegistry {
+ public:
+  [[nodiscard]] static const GucRegistry& Instance();
+
+  // Executes `SET [SESSION|LOCAL]`, `RESET <name>`, or `RESET ALL`, returning
+  // the PostgreSQL command tag (`"SET"` or `"RESET"`).
+  [[nodiscard]] Result<std::string> ExecuteSet(
+      const ast::SetGucStmt& stmt, const GucSetContext& ctx) const;
+
+  // Executes `SHOW <name>`, returning the formatted display string.
+  [[nodiscard]] Result<std::string> ExecuteShow(
+      std::string_view name, const GucShowContext& ctx) const;
+
+ private:
+  struct Impl;
+  GucRegistry();
+  ~GucRegistry();
+
+  GucRegistry(const GucRegistry&) = delete;
+  GucRegistry& operator=(const GucRegistry&) = delete;
+
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace rocksql

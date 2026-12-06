@@ -68,22 +68,21 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                                stmt.kind == ast::StmtKind::DELETE);
 
   if (txn_state_ == TxnState::FAILED_TXN || !candidate_kind) {
+    const SessionGucs& eff = config_.effective();
     ExecContext exec_ctx = session_detail::BuildEffectiveExecContext(
         nullptr, activity_.get(),
         (db_ != nullptr) ? db_->session_registry() : nullptr,
-        gucs_.effective.lock_timeout_ms, &seq_state_,
+        eff.lock_timeout_ms, &seq_state_,
         (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        gucs_.effective.optimizer.work_mem_bytes,
+        eff.optimizer.work_mem_bytes,
         (db_ != nullptr) ? std::string_view(db_->spill_dir())
                          : std::string_view{},
         (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        gucs_.effective.optimizer.max_parallel_workers,
-        gucs_.effective.optimizer.toggles.enable_runtime_filter,
-        gucs_.effective.enable_aqe,
-        gucs_.effective.optimizer.cost.min_parallel_rows,
-        gucs_.effective.optimizer.toggles.enable_hashjoin,
-        gucs_.effective.optimizer.toggles.enable_seqscan,
-        gucs_.effective.enable_spill_compression,
+        eff.optimizer.max_parallel_workers,
+        eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+        eff.optimizer.cost.min_parallel_rows,
+        eff.optimizer.toggles.enable_hashjoin,
+        eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
         (db_ != nullptr) ? db_->olap_gate() : nullptr);
     exec_ctx.params = bound_params;
 
@@ -99,8 +98,9 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
 
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  const SessionGucs& eff = config_.effective();
+  ScopedSearchPath search_path_guard(eff.search_path);
+  ScopedTimeZone tz_guard(eff.timezone_spec);
 
   const bool is_idle = (txn_state_ == TxnState::IDLE);
   std::unique_ptr<Transaction> owned_txn;
@@ -111,8 +111,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       return mat_st;
     }
 
-    if (Status ro_st =
-            CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+    const TxnCharacteristics& def_chars = config_.default_txn_chars();
+    if (Status ro_st = CheckReadOnlyReject(stmt, def_chars.access_mode);
         !ro_st.ok()) {
       return ro_st;
     }
@@ -123,10 +123,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
     const bool defer_mdl =
         !lock_free_admin &&
-        session_default_txn_chars_.isolation_level ==
-            IsolationLevel::SERIALIZABLE &&
-        session_default_txn_chars_.access_mode == AccessMode::READ_ONLY &&
-        session_default_txn_chars_.deferrable;
+        def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
+        def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
 
     if (lock_free_admin || defer_mdl) {
       if (activity_) {
@@ -146,10 +144,8 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       }
     }
 
-    owned_txn = txn_mgr->Begin(
-        session_default_txn_chars_.isolation_level,
-        session_default_txn_chars_.access_mode,
-        session_default_txn_chars_.deferrable, conn_id_, owner_id);
+    owned_txn = txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
+                               def_chars.deferrable, conn_id_, owner_id);
     if (!owned_txn) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session failed to begin streaming transaction");
@@ -245,19 +241,17 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   ExecContext temp_ctx = session_detail::BuildEffectiveExecContext(
       nullptr, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
+      eff.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
+      eff.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression,
+      eff.optimizer.max_parallel_workers,
+      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+      eff.optimizer.cost.min_parallel_rows,
+      eff.optimizer.toggles.enable_hashjoin,
+      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
   temp_ctx.params = bound_params;
 
@@ -376,8 +370,8 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
     return std::string{};
   }
 
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (state->is_idle_autocommit || state->txn == nullptr) ? nullptr
                                                            : state->txn);
@@ -512,8 +506,8 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   // valid for the duration of teardown and we never dereference a freed Portal.
   std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
   StreamingQueryState* st = stream.get();
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
@@ -986,8 +980,8 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   const std::string sql = sq.sql;
   const auto stmt_started_at = sq.stmt_started_at;
 
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
   ScopedCatalogTxnView catalog_view(
       (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 

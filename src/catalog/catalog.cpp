@@ -1021,6 +1021,29 @@ Catalog::ListDependentViewsOfView(uint32_t view_id) const {
 }
 
 std::vector<std::shared_ptr<const ViewCatalogEntry>>
+Catalog::CollectTransitiveDependentViewsReverseTopo(
+    std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views) const {
+  std::vector<std::shared_ptr<const ViewCatalogEntry>> ordered;
+  std::unordered_set<uint32_t> visited;
+
+  auto dfs = [&](auto&& self,
+                 const std::shared_ptr<const ViewCatalogEntry>& view) -> void {
+    if (view == nullptr || !visited.insert(view->view_id).second) {
+      return;
+    }
+    for (const auto& dep_view : ListDependentViewsOfView(view->view_id)) {
+      self(self, dep_view);
+    }
+    ordered.push_back(view);
+  };
+
+  for (const auto& seed : seed_views) {
+    dfs(dfs, seed);
+  }
+  return ordered;
+}
+
+std::vector<std::shared_ptr<const ViewCatalogEntry>>
 Catalog::ListViewsDependingOnSchema(std::string_view schema) const {
   auto snap = store_->VisibleSnapshot(ScopedCatalogTxnView::CurrentTxn());
   std::unordered_set<uint32_t> tids;

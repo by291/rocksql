@@ -5,13 +5,15 @@
 // Implements `Session`'s lifecycle, activity/timeout tracking, Simple Query
 // execution loop, PostgreSQL transaction state machine (`IDLE` / `IN_TXN` /
 // `FAILED_TXN`), and MVCC plan execution. Related modules live in:
-//   - `src/server/session_guc.cpp`      (GUC parsing/formatting, SET/SHOW/RESET)
-//   - `src/server/session_ddl.cpp`      (table-level MDL, DDL, ANALYZE, EXPLAIN)
-//   - `src/server/session_extended.cpp` (PostgreSQL v3 Extended Query protocol)
-//   - `src/server/session_plan_cache.cpp` (Plan cache, PSP dispatch & MVCC gating)
+//   - `src/server/guc_registry.cpp`          (table-driven GUC SET/SHOW/RESET)
+//   - `src/server/metadata_lock_planner.cpp` (statement & closure MDL locking)
+//   - `src/server/plan_cache_manager.cpp`    (Generic/Custom/PSP plan caching)
+//   - `src/server/session_ddl.cpp`           (DDL, ANALYZE, EXPLAIN)
+//   - `src/server/session_extended.cpp`      (PostgreSQL v3 Extended Query)
 // =============================================================================
 
 #include "server/session.hpp"
+#include "server/guc_registry.hpp"
 #include "server/session_internal.hpp"
 
 #include <fmt/format.h>
@@ -530,7 +532,7 @@ Session::ScopedStatementActivity::ScopedStatementActivity(
     // + `query` so any concurrent observer seeing `"active"` in
     // `pg_stat_activity` finds `query_active_ == true`.
     session_->activity_->BeginStatementExecution(
-        session_->gucs_.effective.statement_timeout_ms);
+        session_->config_.effective().statement_timeout_ms);
     session_->activity_->UpdateStateAndQuery("active", sql_text,
                                              /*update_query_start=*/true);
   }
@@ -560,29 +562,19 @@ Session::Session(Database* db, uint32_t conn_id)
                   }) {}
 
 Session::Session(Database* db, SessionInitInfo init)
-    : db_(db), conn_id_(init.conn_id) {
-  if (db_ != nullptr) {
-    reset_gucs_.statement_timeout_ms = db_->config().statement_timeout_ms;
-    reset_gucs_.idle_in_txn_timeout_ms =
-        db_->config().idle_in_transaction_timeout_ms;
-    reset_gucs_.lock_timeout_ms = db_->config().lock_timeout_ms;
-    reset_gucs_.optimizer.work_mem_bytes = db_->config().work_mem_bytes;
-    reset_gucs_.optimizer.max_parallel_workers =
-        db_->config().max_parallel_workers_per_gather;
-    reset_gucs_.optimizer.toggles.enable_runtime_filter =
-        db_->config().enable_runtime_filter;
-    if (conn_id_ == 0 && db_->session_registry() != nullptr) {
-      conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
-    }
+    : db_(db),
+      conn_id_(init.conn_id),
+      mdl_planner_(
+          (db != nullptr) ? db->catalog() : nullptr,
+          (db != nullptr && db->txn_manager() != nullptr)
+              ? db->txn_manager()->lock_manager()
+              : nullptr) {
+  if (db_ != nullptr && conn_id_ == 0 && db_->session_registry() != nullptr) {
+    conn_id_ = db_->session_registry()->AllocateEmbeddedPid();
   }
-  reset_gucs_.application_name = init.application_name;
-  if (!init.timezone.empty()) {
-    if (auto tz_res = ResolveTimeZone(init.timezone); tz_res.ok()) {
-      reset_gucs_.timezone_spec = std::move(tz_res).value();
-      reset_gucs_.timezone = reset_gucs_.timezone_spec->name();
-    }
-  }
-  gucs_ = GucFrame{reset_gucs_, reset_gucs_};
+
+  config_.Initialize((db_ != nullptr) ? &db_->config() : nullptr,
+                     init.application_name, init.timezone);
 
   activity_ = std::make_shared<SessionActivity>(
       conn_id_, init.secret_key, std::move(init.user),
@@ -595,11 +587,105 @@ Session::Session(Database* db, SessionInitInfo init)
 
 OptimizerContext Session::BuildOptimizerContext(
     const Catalog* catalog, uint64_t snapshot_read_ts) const noexcept {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  ctx.config = gucs_.effective.optimizer;
-  return ctx;
+  return PlanCacheManager::BuildOptimizerContext(catalog, config_,
+                                                 snapshot_read_ts);
+}
+
+MdlExecContext Session::BuildMdlExecContext() const noexcept {
+  return MdlExecContext{
+      .activity = activity_.get(),
+      .session_pid = conn_id_,
+      .lock_timeout_ms = config_.effective().lock_timeout_ms,
+  };
+}
+
+Status Session::AcquireMdlTargets(uint64_t owner_id,
+                                  const std::vector<MdlLockTarget>& targets) {
+  return mdl_planner_.AcquireMdlTargets(owner_id, targets,
+                                        BuildMdlExecContext());
+}
+
+Status Session::AcquireStatementMdl(uint64_t owner_id,
+                                    const ast::Statement& stmt,
+                                    bool force_share,
+                                    std::vector<MdlLockTarget>* out_locked) {
+  return mdl_planner_.AcquireStatementMdl(owner_id, stmt, BuildMdlExecContext(),
+                                          force_share, out_locked);
+}
+
+Status Session::AcquirePostBindDmlSequenceMdl(
+    uint64_t owner_id, const BoundStatement& bound,
+    std::vector<MdlLockTarget>* out_seq_targets) {
+  return mdl_planner_.AcquirePostBindDmlSequenceMdl(
+      owner_id, bound, BuildMdlExecContext(), out_seq_targets);
+}
+
+Result<PreparedExecutionPlan> Session::PreparePlanForExecution(
+    const ast::Statement& stmt, Transaction* txn,
+    const std::vector<LogicalType>* param_type_hints,
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+  return PlanCacheManager::PreparePlan(db_->catalog(), mdl_planner_,
+                                       BuildMdlExecContext(), config_, stmt,
+                                       txn, param_type_hints, exec_ctx,
+                                       plan_cache);
+}
+
+void Session::SyncApplicationName() noexcept {
+  if (activity_ != nullptr) {
+    activity_->SetApplicationName(config_.effective().application_name);
+  }
+}
+
+QueryResult Session::ApplySessionCharacteristics(
+    const ast::SetSessionCharacteristicsStmt& stmt) noexcept {
+  TxnCharacteristics& chars = config_.mutable_default_txn_chars();
+  if (stmt.isolation_level.has_value()) {
+    chars.isolation_level = *stmt.isolation_level;
+  }
+  if (stmt.access_mode.has_value()) {
+    chars.access_mode = *stmt.access_mode;
+  }
+  if (stmt.deferrable.has_value()) {
+    chars.deferrable = *stmt.deferrable;
+  }
+  return QueryResult{.command_tag = "SET"};
+}
+
+Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
+  GucSetContext ctx;
+  ctx.config = &config_;
+  ctx.in_active_txn = (txn_state_ == TxnState::IN_TXN);
+  ctx.on_application_name_changed = [this](std::string_view app_name) {
+    if (activity_ != nullptr) {
+      activity_->SetApplicationName(std::string(app_name));
+    }
+  };
+
+  auto tag_res = GucRegistry::Instance().ExecuteSet(stmt, ctx);
+  if (!tag_res.ok()) {
+    return tag_res.status();
+  }
+  return QueryResult{.command_tag = std::move(tag_res).value()};
+}
+
+Result<QueryResult> Session::ExecuteShowGuc(
+    const ast::ShowGucStmt& stmt) const {
+  GucShowContext ctx;
+  ctx.config = &config_;
+  ctx.db_config = (db_ != nullptr) ? &db_->config() : nullptr;
+  ctx.active_txn = active_txn_.get();
+  ctx.in_active_txn = (txn_state_ == TxnState::IN_TXN);
+
+  auto val_res = GucRegistry::Instance().ExecuteShow(stmt.name, ctx);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+
+  QueryResult res;
+  res.command_tag = "SHOW";
+  res.columns.push_back(ColumnSchema{stmt.name, LogicalType{TypeId::TEXT}});
+  res.rows.push_back({Value::MakeText(std::move(val_res).value())});
+  return res;
 }
 
 Session::~Session() {
@@ -901,13 +987,13 @@ Status Session::CheckSessionAliveAndIdleTimeout() {
   }
 
   if (txn_state_ != TxnState::IDLE &&
-      gucs_.effective.idle_in_txn_timeout_ms > 0 &&
+      config_.effective().idle_in_txn_timeout_ms > 0 &&
       idle_in_txn_since_ns_ != 0) {
     constexpr uint64_t kMaxTimeoutNs =
         static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) /
         1'000'000ULL;
     const uint64_t clamped_ms =
-        std::min(gucs_.effective.idle_in_txn_timeout_ms, kMaxTimeoutNs);
+        std::min(config_.effective().idle_in_txn_timeout_ms, kMaxTimeoutNs);
     const int64_t timeout_ns = static_cast<int64_t>(clamped_ms * 1'000'000ULL);
 
     if ((NowSteadyNs() - idle_in_txn_since_ns_) >= timeout_ns) {
@@ -945,7 +1031,8 @@ void Session::Portal::ReleaseMaterializedPayload() noexcept {
 
 void Session::BeginStreamingStatementActivity(std::string_view sql_text) {
   if (activity_ != nullptr) {
-    activity_->BeginStatementExecution(gucs_.effective.statement_timeout_ms);
+    activity_->BeginStatementExecution(
+        config_.effective().statement_timeout_ms);
     activity_->UpdateStateAndQuery("active", sql_text,
                                    /*update_query_start=*/true);
   }
@@ -979,22 +1066,9 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
     active_txn_.reset();
   }
 
-  // `SET SESSION CHARACTERISTICS` is transactional in PostgreSQL: when an
-  // explicit transaction aborts (full ROLLBACK, failed COMMIT, or disconnect),
-  // restore the session defaults saved when that transaction began.
-  if (txn_saved_session_chars_.has_value()) {
-    session_default_txn_chars_ = *txn_saved_session_chars_;
-    txn_saved_session_chars_.reset();
-  }
-  savepoint_session_chars_.clear();
-
-  // Restore transactional GUC snapshot (`SET` and `SET LOCAL`) captured at
-  // `BEGIN` so aborted transactions leave zero leaked GUC mutations.
-  if (txn_saved_gucs_.has_value()) {
-    gucs_ = *txn_saved_gucs_;
-    txn_saved_gucs_.reset();
-  }
-  savepoint_gucs_.clear();
+  // Restore transactional GUC & session-default snapshots captured at `BEGIN`
+  // so aborted transactions leave zero leaked GUC or characteristic mutations.
+  config_.OnRollback();
   SyncApplicationName();
 
   txn_state_ = TxnState::IDLE;
@@ -1021,10 +1095,7 @@ Status Session::BeginChainedTxn(TxnCharacteristics chars) {
 
   active_txn_ = std::move(txn);
   txn_state_ = TxnState::IN_TXN;
-  txn_saved_session_chars_ = session_default_txn_chars_;
-  savepoint_session_chars_.clear();
-  txn_saved_gucs_ = gucs_;
-  savepoint_gucs_.clear();
+  config_.OnBegin();
   last_txn_id_ = active_txn_->txn_id();
   SyncActivityTxnState();
 
@@ -1094,29 +1165,23 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
     return FailInTxn(std::move(st));
   }
 
-  // `savepoint_session_chars_` and `savepoint_gucs_` stay strictly parallel to
-  // `Transaction`'s savepoint stack: index `i` captures the session defaults &
-  // GUC frame active right before savepoint `i` was created. Restoring
-  // `[target_idx]` and truncating to `target_idx + 1` keeps the target
-  // savepoint's snapshot alive on the stack so repeated `ROLLBACK TO <name>`
+  // Unwind `SessionConfig`'s parallel savepoint stacks to `target_idx`,
+  // keeping the target savepoint's snapshot alive so repeated `ROLLBACK TO`
   // calls remain idempotent.
-  if (*target_idx < savepoint_session_chars_.size()) {
-    session_default_txn_chars_ = savepoint_session_chars_[*target_idx];
-    savepoint_session_chars_.resize(*target_idx + 1);
-  }
-  if (*target_idx < savepoint_gucs_.size()) {
-    gucs_ = savepoint_gucs_[*target_idx];
-    savepoint_gucs_.resize(*target_idx + 1);
-    SyncApplicationName();
-  }
-  assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
-  assert(savepoint_gucs_.size() == active_txn_->savepoint_depth());
+  config_.OnRollbackToSavepoint(*target_idx);
+  SyncApplicationName();
+  assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
   // Close portals bound strictly after the target savepoint while preserving
   // portals created at or before it (`created_at_savepoint_depth <= target_idx`).
-  std::erase_if(portals_, [target_depth = *target_idx](const auto& item) {
-    return item.second.created_at_savepoint_depth > target_depth;
-  });
+  const size_t target_depth = *target_idx;
+  for (auto it = portals_.begin(); it != portals_.end();) {
+    if (it->second.created_at_savepoint_depth > target_depth) {
+      it = portals_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 
   // `ROLLBACK TO SAVEPOINT` recovers an aborted (`FAILED_TXN` / `'E'`) block
   // back to active `IN_TXN` (`'T'`) while keeping pre-savepoint MDL/row locks.
@@ -1132,7 +1197,8 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
 Result<QueryResult> Session::ExecuteAbortOrRollback(bool chain,
                                                     std::string_view reason) {
   const TxnCharacteristics prev_chars =
-      active_txn_ ? active_txn_->characteristics() : session_default_txn_chars_;
+      active_txn_ ? active_txn_->characteristics()
+                  : config_.default_txn_chars();
 
   AbortAndResetExplicitTxn(reason);
 
@@ -1247,8 +1313,8 @@ Result<QueryResult> Session::ExecuteStatement(
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   // Activate this session's effective `search_path` for MDL extraction,
   // binding, planning, execution, and `pg_catalog` introspection functions.
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_state_) {
@@ -1336,12 +1402,13 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::BEGIN) {
     const auto& begin_stmt = static_cast<const ast::BeginStmt&>(stmt);
-    const IsolationLevel iso = begin_stmt.isolation_level.value_or(
-        session_default_txn_chars_.isolation_level);
+    const TxnCharacteristics& def_chars = config_.default_txn_chars();
+    const IsolationLevel iso =
+        begin_stmt.isolation_level.value_or(def_chars.isolation_level);
     const AccessMode mode =
-        begin_stmt.access_mode.value_or(session_default_txn_chars_.access_mode);
+        begin_stmt.access_mode.value_or(def_chars.access_mode);
     const bool deferrable =
-        begin_stmt.deferrable.value_or(session_default_txn_chars_.deferrable);
+        begin_stmt.deferrable.value_or(def_chars.deferrable);
 
     if (activity_) {
       if (Status st = activity_->CheckCancelled(); !st.ok()) {
@@ -1360,10 +1427,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
 
     active_txn_ = std::move(txn);
     txn_state_ = TxnState::IN_TXN;
-    txn_saved_session_chars_ = session_default_txn_chars_;
-    savepoint_session_chars_.clear();
-    txn_saved_gucs_ = gucs_;
-    savepoint_gucs_.clear();
+    config_.OnBegin();
     last_txn_id_ = active_txn_->txn_id();
     SyncActivityTxnState();
 
@@ -1441,8 +1505,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`)
   // ---------------------------------------------------------------------------
   if (IsDdlStmt(stmt.kind)) {
-    if (Status ro_st =
-            CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+    if (Status ro_st = CheckReadOnlyReject(
+            stmt, config_.default_txn_chars().access_mode);
         !ro_st.ok()) {
       return ro_st;
     }
@@ -1511,8 +1575,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // `EXPLAIN [ANALYZE]` (Plan Formatting & Optional Telemetry Execution)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::EXPLAIN) {
-    if (Status ro_st =
-            CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+    if (Status ro_st = CheckReadOnlyReject(
+            stmt, config_.default_txn_chars().access_mode);
         !ro_st.ok()) {
       return ro_st;
     }
@@ -1524,8 +1588,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   // Auto-Commit DML / `SELECT`
   // ---------------------------------------------------------------------------
-  if (Status ro_st =
-          CheckReadOnlyReject(stmt, session_default_txn_chars_.access_mode);
+  const TxnCharacteristics& def_chars = config_.default_txn_chars();
+  if (Status ro_st = CheckReadOnlyReject(stmt, def_chars.access_mode);
       !ro_st.ok()) {
     return ro_st;
   }
@@ -1550,10 +1614,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   const bool lock_free_admin = IsLockFreeAdminSelect(stmt);
   const bool defer_mdl =
       !lock_free_admin &&
-      session_default_txn_chars_.isolation_level ==
-          IsolationLevel::SERIALIZABLE &&
-      session_default_txn_chars_.access_mode == AccessMode::READ_ONLY &&
-      session_default_txn_chars_.deferrable;
+      def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
+      def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
 
   if (lock_free_admin || defer_mdl) {
     if (activity_) {
@@ -1568,9 +1630,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   }
 
   std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-      session_default_txn_chars_.isolation_level,
-      session_default_txn_chars_.access_mode,
-      session_default_txn_chars_.deferrable, conn_id_, owner_id);
+      def_chars.isolation_level, def_chars.access_mode, def_chars.deferrable,
+      conn_id_, owner_id);
   if (!txn) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session::Execute failed to begin transaction");
@@ -1676,14 +1737,10 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
                   conn_id_, txn_id, write_count, txn_mgr->CurrentTimestamp());
 
     active_txn_.reset();
-    txn_saved_session_chars_.reset();
-    savepoint_session_chars_.clear();
 
     // Commit persists `SET` mutations into `session` and discards `SET LOCAL`
     // overrides (`effective = session`), syncing `application_name` live.
-    gucs_.effective = gucs_.session;
-    txn_saved_gucs_.reset();
-    savepoint_gucs_.clear();
+    config_.OnCommit();
     SyncApplicationName();
     portals_.clear();
 
@@ -1723,14 +1780,12 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
     const auto& sp_stmt = static_cast<const ast::SavepointStmt&>(stmt);
 
-    // Maintain `savepoint_session_chars_`, `savepoint_gucs_`, and `Catalog`'s
-    // overlay savepoint stack strictly parallel to `active_txn_`'s savepoint
-    // stack so `ROLLBACK TO` restores pre-savepoint defaults, GUCs, and DDLs.
-    savepoint_session_chars_.push_back(session_default_txn_chars_);
-    savepoint_gucs_.push_back(gucs_);
+    // Keep `SessionConfig`'s savepoint stack strictly parallel to
+    // `active_txn_`'s savepoint stack so `ROLLBACK TO` restores pre-savepoint
+    // defaults, GUCs, and DDLs.
+    config_.OnSavepoint();
     active_txn_->Savepoint(sp_stmt.name);
-    assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
-    assert(savepoint_gucs_.size() == active_txn_->savepoint_depth());
+    assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
     spdlog::debug("txn_savepoint conn_id={} txn_id={} savepoint=\"{}\" depth={}",
                   conn_id_, active_txn_->txn_id(), sp_stmt.name,
@@ -1758,17 +1813,11 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       return FailInTxn(std::move(st));
     }
 
-    // Truncate `savepoint_session_chars_` and `savepoint_gucs_` without
-    // reverting live values so changes made inside the released savepoint
-    // persist into the enclosing scope.
-    if (*target_idx < savepoint_session_chars_.size()) {
-      savepoint_session_chars_.resize(*target_idx);
-    }
-    if (*target_idx < savepoint_gucs_.size()) {
-      savepoint_gucs_.resize(*target_idx);
-    }
-    assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
-    assert(savepoint_gucs_.size() == active_txn_->savepoint_depth());
+    // Truncate `SessionConfig`'s savepoint stack without reverting live values
+    // so changes made inside the released savepoint persist into the enclosing
+    // scope.
+    config_.OnReleaseSavepoint(*target_idx);
+    assert(config_.savepoint_depth() == active_txn_->savepoint_depth());
 
     // Clamp surviving portals' depths down to `target_idx` so rolling back a
     // future sibling savepoint at `target_idx` will not mistakenly drop portals
@@ -2003,22 +2052,21 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   PreparedExecutionPlan prepared = std::move(prepared_res).value();
 
   Catalog* catalog = db_->catalog();
+  const SessionGucs& eff = config_.effective();
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
+      eff.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
+      eff.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression,
+      eff.optimizer.max_parallel_workers,
+      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+      eff.optimizer.cost.min_parallel_rows,
+      eff.optimizer.toggles.enable_hashjoin,
+      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   auto exec_res = session_detail::ExecutePhysicalPlanInTxn(

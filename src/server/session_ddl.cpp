@@ -337,8 +337,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       }
     }
     const auto views_to_drop =
-        session_detail::CollectTransitiveDependentViewsReverseTopo(*catalog,
-                                                                   seed_views);
+        catalog->CollectTransitiveDependentViewsReverseTopo(seed_views);
     for (const auto& v : views_to_drop) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                              /*if_exists=*/false, txn);
@@ -595,8 +594,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     // Post-order DFS handles both `CASCADE` (including external transitive
     // dependents) and multi-view `DROP VIEW v1, v2` regardless of listed order.
     const auto ordered_drops =
-        session_detail::CollectTransitiveDependentViewsReverseTopo(*catalog,
-                                                                   drop_views);
+        catalog->CollectTransitiveDependentViewsReverseTopo(drop_views);
     for (const auto& v : ordered_drops) {
       if (!drop.cascade && !drop_vids.contains(v->view_id)) {
         continue;
@@ -745,22 +743,21 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     if (!physical_res.ok()) {
       return physical_res.status();
     }
+    const SessionGucs& eff = config_.effective();
     ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
         exec_ctx, activity_.get(),
         (db_ != nullptr) ? db_->session_registry() : nullptr,
-        gucs_.effective.lock_timeout_ms, &seq_state_,
+        eff.lock_timeout_ms, &seq_state_,
         (db_ != nullptr) ? db_->memory_manager() : nullptr,
-        gucs_.effective.optimizer.work_mem_bytes,
+        eff.optimizer.work_mem_bytes,
         (db_ != nullptr) ? std::string_view(db_->spill_dir())
                          : std::string_view{},
         (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-        gucs_.effective.optimizer.max_parallel_workers,
-        gucs_.effective.optimizer.toggles.enable_runtime_filter,
-        gucs_.effective.enable_aqe,
-        gucs_.effective.optimizer.cost.min_parallel_rows,
-        gucs_.effective.optimizer.toggles.enable_hashjoin,
-        gucs_.effective.optimizer.toggles.enable_seqscan,
-        gucs_.effective.enable_spill_compression,
+        eff.optimizer.max_parallel_workers,
+        eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+        eff.optimizer.cost.min_parallel_rows,
+        eff.optimizer.toggles.enable_hashjoin,
+        eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
         (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
     auto exec_res = session_detail::ExecutePhysicalPlanInTxn(
@@ -844,8 +841,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     // topological order before stripping FKs and dropping base tables.
     if (!direct_dep_views.empty()) {
       const auto ordered_views =
-          session_detail::CollectTransitiveDependentViewsReverseTopo(
-              *catalog, direct_dep_views);
+          catalog->CollectTransitiveDependentViewsReverseTopo(
+              direct_dep_views);
       for (const auto& v : ordered_views) {
         if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                                /*if_exists=*/false, txn);
@@ -1213,21 +1210,20 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   }
 
   const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
+  const SessionGucs& eff = config_.effective();
   const ExecContext analyze_ctx = session_detail::BuildEffectiveExecContext(
       /*exec_ctx=*/nullptr, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
+      eff.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
+      eff.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression,
+      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+      eff.optimizer.cost.min_parallel_rows,
+      eff.optimizer.toggles.enable_hashjoin,
+      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   uint64_t total_rows = 0;
@@ -1438,12 +1434,11 @@ Result<QueryResult> Session::ExecuteExplain(
     // `SERIALIZABLE READ ONLY DEFERRABLE`, start `Transaction` and acquire the
     // safe snapshot BEFORE acquiring MDL so sleeping on `SsiManager::State::cv`
     // holds zero MDL locks and cannot deadlock against concurrent DDL.
+    const TxnCharacteristics& def_chars = config_.default_txn_chars();
     const bool defer_mdl =
         ast_analyze && !inner_lock_free_admin &&
-        session_default_txn_chars_.isolation_level ==
-            IsolationLevel::SERIALIZABLE &&
-        session_default_txn_chars_.access_mode == AccessMode::READ_ONLY &&
-        session_default_txn_chars_.deferrable;
+        def_chars.isolation_level == IsolationLevel::SERIALIZABLE &&
+        def_chars.access_mode == AccessMode::READ_ONLY && def_chars.deferrable;
 
     if (defer_mdl) {
       if (activity_) {
@@ -1452,9 +1447,8 @@ Result<QueryResult> Session::ExecuteExplain(
         }
       }
 
-      owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                                 session_default_txn_chars_.access_mode,
-                                 session_default_txn_chars_.deferrable,
+      owned_txn = txn_mgr->Begin(def_chars.isolation_level,
+                                 def_chars.access_mode, def_chars.deferrable,
                                  conn_id_, idle_owner_guard.owner_id());
       if (!owned_txn) {
         return Status::Error(
@@ -1482,9 +1476,8 @@ Result<QueryResult> Session::ExecuteExplain(
       }
 
       if (ast_analyze) {
-        owned_txn = txn_mgr->Begin(session_default_txn_chars_.isolation_level,
-                                   session_default_txn_chars_.access_mode,
-                                   session_default_txn_chars_.deferrable,
+        owned_txn = txn_mgr->Begin(def_chars.isolation_level,
+                                   def_chars.access_mode, def_chars.deferrable,
                                    conn_id_, idle_owner_guard.owner_id());
         if (!owned_txn) {
           return Status::Error(
@@ -1575,8 +1568,9 @@ Result<QueryResult> Session::ExecuteExplain(
   // and pass selectivity-only `psp_sample_params` ONLY when the statement is
   // PSP-sensitive (preserving `$n` placeholders!), keeping non-sensitive and
   // `force_generic_plan` plans bit-identical to baseline `EXPLAIN`.
+  const SessionGucs& eff = config_.effective();
   OptimizerContext opt_ctx = BuildOptimizerContext(catalog, snapshot_read_ts);
-  if (gucs_.effective.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
+  if (eff.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
       exec_ctx != nullptr && exec_ctx->params != nullptr &&
       !exec_ctx->params->empty()) {
     if (Status sub_st = SubstituteParamsInBoundStatement(explain.inner.get(),
@@ -1588,8 +1582,8 @@ Result<QueryResult> Session::ExecuteExplain(
       }
       return sub_st;
     }
-  } else if (gucs_.effective.plan_cache_mode == PlanCacheMode::AUTO &&
-             gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
+  } else if (eff.plan_cache_mode == PlanCacheMode::AUTO &&
+             eff.enable_psp_cache && exec_ctx != nullptr &&
              exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
     const PspStatementProfile psp_prof =
         AnalyzePspSensitivity(*explain.inner, *catalog, snapshot_read_ts);
@@ -1639,19 +1633,17 @@ Result<QueryResult> Session::ExecuteExplain(
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
+      eff.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
+      eff.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       (db_ != nullptr) ? db_->parallel_executor() : nullptr,
-      gucs_.effective.optimizer.max_parallel_workers,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression,
+      eff.optimizer.max_parallel_workers,
+      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+      eff.optimizer.cost.min_parallel_rows,
+      eff.optimizer.toggles.enable_hashjoin,
+      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression,
       (db_ != nullptr) ? db_->olap_gate() : nullptr);
 
   double elapsed_ms = 0.0;

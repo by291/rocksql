@@ -348,6 +348,15 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   ListViewsDependingOnSchema(std::string_view schema) const;
 
+  // Computes the transitive closure of views depending on `seed_views`
+  // (including `seed_views` themselves) in reverse topological order (dependent
+  // outer views strictly before the inner views they reference) so cascading
+  // drops satisfy `DropViewInTxn`'s defense-in-depth `RESTRICT` check.
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  CollectTransitiveDependentViewsReverseTopo(
+      std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views)
+      const;
+
   [[nodiscard]] Result<std::shared_ptr<const CompositeTypeEntry>>
   ResolveCompositeType(std::string_view explicit_schema,
                        std::string_view type_name) const;

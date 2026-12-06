@@ -1,0 +1,1036 @@
+// =============================================================================
+// server/guc_registry.cpp — Table-Driven PostgreSQL GUC Registry Implementation
+// =============================================================================
+//
+// Implements all 37 supported configuration parameters behind a single
+// `ankerl::unordered_dense::map<std::string_view, const GucDescriptor*>` table:
+//   - 28 writable parameters (plus `"time zone"` alias for `"timezone"`)
+//   - 2 startup-read-only parameters (`max_query_memory`, `total_memory_budget`)
+//   - 7 internal-read-only parameters (`server_version`, `transaction_*`,
+//     `default_transaction_*`)
+// =============================================================================
+
+#include "server/guc_registry.hpp"
+
+#include <ankerl/unordered_dense.h>
+#include <fmt/format.h>
+
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "common/config.hpp"
+#include "common/session_activity.hpp"
+#include "common/status.hpp"
+#include "common/timezone.hpp"
+#include "txn/txn.hpp"
+
+namespace rocksql {
+namespace {
+
+// =============================================================================
+// GUC Parsing & Formatting Helpers
+// =============================================================================
+
+std::string_view TrimAsciiWs(std::string_view sv) noexcept {
+  auto is_ws = [](char ch) noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+  };
+  while (!sv.empty() && is_ws(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_ws(sv.back())) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+std::string ToLowerAscii(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char ch : sv) {
+    out.push_back(
+        (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch);
+  }
+  return out;
+}
+
+std::string_view PgIsolationDisplay(IsolationLevel iso) noexcept {
+  switch (iso) {
+    case IsolationLevel::REPEATABLE_READ:
+      return "repeatable read";
+    case IsolationLevel::READ_COMMITTED:
+      return "read committed";
+    case IsolationLevel::SERIALIZABLE:
+      return "serializable";
+  }
+  return "repeatable read";
+}
+
+std::string_view PgReadOnlyDisplay(AccessMode mode) noexcept {
+  return (mode == AccessMode::READ_ONLY) ? "on" : "off";
+}
+
+std::string_view PgDeferrableDisplay(bool deferrable) noexcept {
+  return deferrable ? "on" : "off";
+}
+
+std::string_view PgPlanCacheModeDisplay(PlanCacheMode mode) noexcept {
+  switch (mode) {
+    case PlanCacheMode::AUTO:
+      return "auto";
+    case PlanCacheMode::FORCE_GENERIC_PLAN:
+      return "force_generic_plan";
+    case PlanCacheMode::FORCE_CUSTOM_PLAN:
+      return "force_custom_plan";
+  }
+  return "auto";
+}
+
+Result<PlanCacheMode> ParsePlanCacheMode(std::string_view raw) {
+  const std::string lowered = ToLowerAscii(raw);
+  if (lowered == "auto") {
+    return PlanCacheMode::AUTO;
+  }
+  if (lowered == "force_generic_plan") {
+    return PlanCacheMode::FORCE_GENERIC_PLAN;
+  }
+  if (lowered == "force_custom_plan") {
+    return PlanCacheMode::FORCE_CUSTOM_PLAN;
+  }
+
+  return Status::Errorf(
+      SqlState::INVALID_PARAMETER_VALUE,
+      "invalid value for parameter \"plan_cache_mode\": \"{}\"", raw);
+}
+
+// Parses a PostgreSQL `work_mem` size literal into exact bytes within
+// `[kMinWorkMemBytes, kMaxWorkMemBytes]` (`[64kB, 1GB]`). Bare integers default
+// to kilobytes (`kB`), matching PostgreSQL conventions.
+Result<uint64_t> ParseWorkMemBytes(std::string_view raw) {
+  const std::string_view sv = TrimAsciiWs(raw);
+  if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"work_mem\": \"{}\"",
+                          raw);
+  }
+
+  uint64_t magnitude = 0;
+  size_t pos = 0;
+  while (pos < sv.size() && sv[pos] >= '0' && sv[pos] <= '9') {
+    const uint64_t digit = static_cast<uint64_t>(sv[pos] - '0');
+    if (magnitude > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "value \"{}\" is out of range for parameter "
+                            "\"work_mem\"",
+                            raw);
+    }
+    magnitude = magnitude * 10ULL + digit;
+    ++pos;
+  }
+
+  const std::string unit = ToLowerAscii(TrimAsciiWs(sv.substr(pos)));
+  uint64_t multiplier = 1024ULL;
+  if (unit.empty() || unit == "kb") {
+    multiplier = 1024ULL;
+  } else if (unit == "b") {
+    multiplier = 1ULL;
+  } else if (unit == "mb") {
+    multiplier = 1024ULL * 1024ULL;
+  } else if (unit == "gb") {
+    multiplier = 1024ULL * 1024ULL * 1024ULL;
+  } else {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"work_mem\": \"{}\"",
+                          raw);
+  }
+
+  if (magnitude > std::numeric_limits<uint64_t>::max() / multiplier) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "value \"{}\" is out of range for parameter "
+                          "\"work_mem\"",
+                          raw);
+  }
+
+  const uint64_t bytes = magnitude * multiplier;
+  if (bytes < kMinWorkMemBytes || bytes > kMaxWorkMemBytes) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter \"work_mem\" "
+        "(64kB .. 1GB)",
+        raw);
+  }
+
+  return bytes;
+}
+
+std::string FormatWorkMemBytes(uint64_t bytes) {
+  constexpr uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  constexpr uint64_t kKiB = 1024ULL;
+
+  if (bytes >= kGiB && (bytes % kGiB) == 0) {
+    return fmt::format("{}GB", bytes / kGiB);
+  }
+  if (bytes >= kMiB && (bytes % kMiB) == 0) {
+    return fmt::format("{}MB", bytes / kMiB);
+  }
+  if (bytes >= kKiB && (bytes % kKiB) == 0) {
+    return fmt::format("{}kB", bytes / kKiB);
+  }
+  return fmt::format("{}B", bytes);
+}
+
+Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
+  const std::string lowered = ToLowerAscii(TrimAsciiWs(raw));
+  if (lowered == "on" || lowered == "true" || lowered == "t" ||
+      lowered == "yes" || lowered == "y" || lowered == "1") {
+    return true;
+  }
+  if (lowered == "off" || lowered == "false" || lowered == "f" ||
+      lowered == "no" || lowered == "n" || lowered == "0") {
+    return false;
+  }
+  return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                        "invalid value for parameter \"{}\": \"{}\"", name,
+                        raw);
+}
+
+Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
+  std::string_view sv = TrimAsciiWs(raw);
+  if (sv.empty()) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  if (sv.front() == '+') {
+    sv.remove_prefix(1);
+    if (sv.empty() || !((sv.front() >= '0' && sv.front() <= '9') ||
+                        sv.front() == '.')) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "invalid value for parameter \"{}\": \"{}\"", name,
+                            raw);
+    }
+  }
+
+  // Reject hex floats (`0x...`, `-0x...`).
+  const std::string_view check_hex =
+      (!sv.empty() && sv.front() == '-') ? sv.substr(1) : sv;
+  if (check_hex.size() >= 2 && check_hex[0] == '0' &&
+      (check_hex[1] == 'x' || check_hex[1] == 'X')) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  double val = 0.0;
+  const char* begin = sv.data();
+  const char* end = sv.data() + sv.size();
+  const auto [ptr, ec] =
+      std::from_chars(begin, end, val, std::chars_format::general);
+  if (ec != std::errc{} || ptr != end || !std::isfinite(val)) {
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "invalid value for parameter \"{}\": \"{}\"", name,
+                          raw);
+  }
+
+  if (val < 0.0 || val > kMaxCostParamValue) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter \"{}\" (0 .. {:g})",
+        raw, name, kMaxCostParamValue);
+  }
+
+  if (val == 0.0) {
+    val = 0.0;  // Canonicalize `-0.0` -> `+0.0`.
+  }
+  return val;
+}
+
+Result<uint32_t> ParseMaxParallelWorkers(std::string_view raw) {
+  std::string_view sv = TrimAsciiWs(raw);
+  if (sv.empty()) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"max_parallel_workers_per_gather\": "
+        "\"{}\"",
+        raw);
+  }
+
+  bool negative = false;
+  if (sv.front() == '-') {
+    negative = true;
+    sv.remove_prefix(1);
+  } else if (sv.front() == '+') {
+    sv.remove_prefix(1);
+  }
+
+  if (sv.empty()) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid value for parameter \"max_parallel_workers_per_gather\": "
+        "\"{}\"",
+        raw);
+  }
+
+  uint64_t val = 0;
+  for (char ch : sv) {
+    if (ch < '0' || ch > '9') {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid value for parameter \"max_parallel_workers_per_gather\": "
+          "\"{}\"",
+          raw);
+    }
+    if (val <= 1000) {
+      val = val * 10 + static_cast<uint64_t>(ch - '0');
+    }
+  }
+
+  if (negative || val > kMaxParallelWorkersPerGather) {
+    return Status::Errorf(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "\"{}\" is outside the valid range for parameter "
+        "\"max_parallel_workers_per_gather\" (0 .. {})",
+        raw, kMaxParallelWorkersPerGather);
+  }
+
+  return static_cast<uint32_t>(val);
+}
+
+Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
+  raw = TrimAsciiWs(raw);
+  if (raw.empty()) {
+    return std::vector<std::string>{};
+  }
+
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    bool in_quotes = false;
+    const size_t start = pos;
+    while (pos < raw.size()) {
+      if (raw[pos] == '"') {
+        if (in_quotes && pos + 1 < raw.size() && raw[pos + 1] == '"') {
+          pos += 2;
+          continue;
+        }
+        in_quotes = !in_quotes;
+      } else if (raw[pos] == ',' && !in_quotes) {
+        break;
+      }
+      ++pos;
+    }
+
+    if (in_quotes) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid list syntax in parameter \"search_path\"");
+    }
+
+    std::string_view seg = TrimAsciiWs(raw.substr(start, pos - start));
+    if (seg.empty()) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid list syntax in parameter \"search_path\"");
+    }
+
+    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
+      seg.remove_prefix(1);
+      seg.remove_suffix(1);
+      std::string unquoted;
+      unquoted.reserve(seg.size());
+      for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
+          unquoted.push_back('"');
+          ++i;
+        } else {
+          unquoted.push_back(seg[i]);
+        }
+      }
+      if (!unquoted.empty()) {
+        out.push_back(std::move(unquoted));
+      }
+    } else {
+      out.push_back(ToLowerAscii(seg));
+    }
+
+    if (pos == raw.size()) {
+      break;
+    }
+    ++pos;  // Consume ','
+  }
+
+  return out;
+}
+
+std::string FormatSearchPathDisplay(const std::vector<std::string>& path) {
+  auto format_ident = [](std::string_view id) -> std::string {
+    bool simple = !id.empty();
+    if (simple) {
+      const unsigned char c0 = static_cast<unsigned char>(id[0]);
+      if (!((c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+        simple = false;
+      }
+    }
+    for (size_t i = 1; simple && i < id.size(); ++i) {
+      const unsigned char ch = static_cast<unsigned char>(id[i]);
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+            ch == '_')) {
+        simple = false;
+      }
+    }
+    if (simple) {
+      return std::string(id);
+    }
+
+    std::string quoted;
+    quoted.reserve(id.size() + 2);
+    quoted.push_back('"');
+    for (char ch : id) {
+      if (ch == '"') {
+        quoted.push_back('"');
+      }
+      quoted.push_back(ch);
+    }
+    quoted.push_back('"');
+    return quoted;
+  };
+
+  std::string out;
+  for (size_t i = 0; i < path.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += format_ident(path[i]);
+  }
+  return out;
+}
+
+// =============================================================================
+// Descriptor Table Definitions
+// =============================================================================
+
+struct GucDescriptor {
+  std::string_view name;
+  GucMutability mutability = GucMutability::USERSET;
+
+  // Parses, validates, and applies `stmt` onto `ctx.config`. Null for read-only
+  // GUCs (rejected before invocation using `mutability`).
+  std::function<Status(const ast::SetGucStmt&, bool persist_session,
+                       bool apply_effective, const GucSetContext&)>
+      set_fn;
+
+  // Formats the active display value for `SHOW <name>`.
+  std::function<std::string(const GucShowContext&)> show_fn;
+};
+
+// Transparent hash/equality for zero-allocation `std::string_view` lookup in
+// `ankerl::unordered_dense::map`.
+struct SvHash {
+  using is_transparent = void;
+  using is_avalanching = void;
+
+  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
+    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
+  }
+};
+
+struct SvEqual {
+  using is_transparent = void;
+
+  [[nodiscard]] bool operator()(std::string_view a,
+                                std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+
+// Factory helpers for repetitive typed GUC categories (timeouts, booleans,
+// cost weights) so each parameter is a single declarative line in the table.
+GucDescriptor MakeTimeoutGuc(std::string_view name,
+                             uint64_t SessionGucs::* field) {
+  return GucDescriptor{
+      name,
+      GucMutability::USERSET,
+      [field](const ast::SetGucStmt& stmt, bool persist_session,
+              bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t new_val = ctx.config->reset_baseline().*field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgTimeoutMs(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().*field = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().*field = new_val;
+        }
+        return Status::Ok();
+      },
+      [field](const GucShowContext& ctx) -> std::string {
+        return FormatPgTimeoutMs(ctx.config->effective().*field);
+      },
+  };
+}
+
+GucDescriptor MakeOptToggleBoolGuc(std::string_view name,
+                                   bool OptimizerToggles::* field) {
+  return GucDescriptor{
+      name,
+      GucMutability::USERSET,
+      [field](const ast::SetGucStmt& stmt, bool persist_session,
+              bool apply_effective, const GucSetContext& ctx) -> Status {
+        bool new_val = ctx.config->reset_baseline().optimizer.toggles.*field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().optimizer.toggles.*field = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().optimizer.toggles.*field = new_val;
+        }
+        return Status::Ok();
+      },
+      [field](const GucShowContext& ctx) -> std::string {
+        return (ctx.config->effective().optimizer.toggles.*field) ? "on"
+                                                                  : "off";
+      },
+  };
+}
+
+GucDescriptor MakeOptConfigBoolGuc(std::string_view name,
+                                   bool OptimizerConfig::* field) {
+  return GucDescriptor{
+      name,
+      GucMutability::USERSET,
+      [field](const ast::SetGucStmt& stmt, bool persist_session,
+              bool apply_effective, const GucSetContext& ctx) -> Status {
+        bool new_val = ctx.config->reset_baseline().optimizer.*field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().optimizer.*field = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().optimizer.*field = new_val;
+        }
+        return Status::Ok();
+      },
+      [field](const GucShowContext& ctx) -> std::string {
+        return (ctx.config->effective().optimizer.*field) ? "on" : "off";
+      },
+  };
+}
+
+GucDescriptor MakeSessionBoolGuc(std::string_view name,
+                                 bool SessionGucs::* field) {
+  return GucDescriptor{
+      name,
+      GucMutability::USERSET,
+      [field](const ast::SetGucStmt& stmt, bool persist_session,
+              bool apply_effective, const GucSetContext& ctx) -> Status {
+        bool new_val = ctx.config->reset_baseline().*field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgBoolGuc(stmt.name, stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().*field = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().*field = new_val;
+        }
+        return Status::Ok();
+      },
+      [field](const GucShowContext& ctx) -> std::string {
+        return (ctx.config->effective().*field) ? "on" : "off";
+      },
+  };
+}
+
+GucDescriptor MakeCostParamGuc(std::string_view name,
+                               double CostParameters::* field) {
+  return GucDescriptor{
+      name,
+      GucMutability::USERSET,
+      [field](const ast::SetGucStmt& stmt, bool persist_session,
+              bool apply_effective, const GucSetContext& ctx) -> Status {
+        double new_val = ctx.config->reset_baseline().optimizer.cost.*field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgDoubleGuc(stmt.name, stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().optimizer.cost.*field = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().optimizer.cost.*field = new_val;
+        }
+        return Status::Ok();
+      },
+      [field](const GucShowContext& ctx) -> std::string {
+        return fmt::format("{:g}", ctx.config->effective().optimizer.cost.*field);
+      },
+  };
+}
+
+}  // namespace
+
+// =============================================================================
+// GucRegistry::Impl & Table Registration
+// =============================================================================
+
+struct GucRegistry::Impl {
+  std::vector<GucDescriptor> descriptors;
+  ankerl::unordered_dense::map<std::string_view, const GucDescriptor*, SvHash,
+                               SvEqual>
+      by_name;
+};
+
+GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
+  std::vector<GucDescriptor>& d = impl_->descriptors;
+  d.reserve(40);
+
+  // --- 1. Session Timeouts (3) ---------------------------------------------
+  d.push_back(
+      MakeTimeoutGuc("statement_timeout", &SessionGucs::statement_timeout_ms));
+  d.push_back(MakeTimeoutGuc("idle_in_transaction_session_timeout",
+                             &SessionGucs::idle_in_txn_timeout_ms));
+  d.push_back(MakeTimeoutGuc("lock_timeout", &SessionGucs::lock_timeout_ms));
+
+  // --- 2. Memory & Parallelism (2 writable + 2 startup-RO) -----------------
+  d.push_back(GucDescriptor{
+      "work_mem",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t new_val =
+            ctx.config->reset_baseline().optimizer.work_mem_bytes;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseWorkMemBytes(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().optimizer.work_mem_bytes = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().optimizer.work_mem_bytes = new_val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return FormatWorkMemBytes(
+            ctx.config->effective().optimizer.work_mem_bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "max_parallel_workers_per_gather",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint32_t new_val =
+            ctx.config->reset_baseline().optimizer.max_parallel_workers;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseMaxParallelWorkers(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().optimizer.max_parallel_workers =
+              new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().optimizer.max_parallel_workers =
+              new_val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().optimizer.max_parallel_workers);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "max_query_memory",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bytes = (ctx.db_config != nullptr)
+                                   ? ctx.db_config->max_query_memory_bytes
+                                   : 0u;
+        return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "total_memory_budget",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bytes = (ctx.db_config != nullptr)
+                                   ? ctx.db_config->total_memory_budget_bytes
+                                   : 0u;
+        return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  // --- 3. Optimizer Toggles (11) & Optimizer Config Bools (2) --------------
+  d.push_back(MakeOptToggleBoolGuc("enable_runtime_filter",
+                                   &OptimizerToggles::enable_runtime_filter));
+  d.push_back(MakeOptToggleBoolGuc("enable_seqscan",
+                                   &OptimizerToggles::enable_seqscan));
+  d.push_back(MakeOptToggleBoolGuc("enable_indexscan",
+                                   &OptimizerToggles::enable_indexscan));
+  d.push_back(MakeOptToggleBoolGuc("enable_hashjoin",
+                                   &OptimizerToggles::enable_hashjoin));
+  d.push_back(MakeOptToggleBoolGuc("enable_mergejoin",
+                                   &OptimizerToggles::enable_mergejoin));
+  d.push_back(MakeOptToggleBoolGuc("enable_nestloop",
+                                   &OptimizerToggles::enable_nestloop));
+  d.push_back(
+      MakeOptToggleBoolGuc("enable_inlj", &OptimizerToggles::enable_inlj));
+  d.push_back(MakeOptToggleBoolGuc(
+      "enable_eager_aggregation", &OptimizerToggles::enable_eager_aggregation));
+  d.push_back(MakeOptToggleBoolGuc("enable_partitioned_topn",
+                                   &OptimizerToggles::enable_partitioned_topn));
+  d.push_back(MakeOptToggleBoolGuc("enable_cost_based_cte",
+                                   &OptimizerToggles::enable_cost_based_cte));
+  d.push_back(MakeOptToggleBoolGuc(
+      "enable_multi_index_scan", &OptimizerToggles::enable_multi_index_scan));
+
+  d.push_back(MakeOptConfigBoolGuc("enable_extended_stats",
+                                   &OptimizerConfig::enable_extended_stats));
+  d.push_back(MakeOptConfigBoolGuc(
+      "enable_exponential_backoff",
+      &OptimizerConfig::enable_exponential_backoff));
+
+  // --- 4. Session Runtime Bools (3) ----------------------------------------
+  d.push_back(MakeSessionBoolGuc("enable_aqe", &SessionGucs::enable_aqe));
+  d.push_back(
+      MakeSessionBoolGuc("enable_psp_cache", &SessionGucs::enable_psp_cache));
+  d.push_back(MakeSessionBoolGuc("enable_spill_compression",
+                                 &SessionGucs::enable_spill_compression));
+
+  // --- 5. Optimizer Cost Weights (4) ---------------------------------------
+  d.push_back(MakeCostParamGuc("seq_page_cost", &CostParameters::seq_page_cost));
+  d.push_back(
+      MakeCostParamGuc("random_page_cost", &CostParameters::random_page_cost));
+  d.push_back(MakeCostParamGuc("parallel_setup_cost",
+                               &CostParameters::parallel_setup_cost));
+  d.push_back(MakeCostParamGuc("parallel_tuple_cost",
+                               &CostParameters::parallel_tuple_cost));
+
+  // --- 6. Special / String / Enum GUCs (4 + "time zone" alias) -------------
+  d.push_back(GucDescriptor{
+      "application_name",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        const std::string new_val =
+            (stmt.is_default || stmt.is_reset)
+                ? ctx.config->reset_baseline().application_name
+                : stmt.value_text;
+        if (persist_session) {
+          ctx.config->mutable_session().application_name = new_val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().application_name = new_val;
+          if (ctx.on_application_name_changed) {
+            ctx.on_application_name_changed(
+                ctx.config->effective().application_name);
+          }
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return ctx.config->effective().application_name;
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "search_path",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        std::vector<std::string> new_path =
+            ctx.config->reset_baseline().search_path;
+        if (!stmt.is_default && !stmt.is_reset) {
+          if (stmt.value_list.size() > 1) {
+            new_path.clear();
+            new_path.reserve(stmt.value_list.size());
+            for (const std::string& elem : stmt.value_list) {
+              if (!elem.empty()) {
+                new_path.push_back(elem);
+              }
+            }
+          } else {
+            const std::string_view raw =
+                stmt.value_list.empty() ? std::string_view(stmt.value_text)
+                                        : std::string_view(stmt.value_list[0]);
+            auto parsed_res = ParseSearchPathString(raw);
+            if (!parsed_res.ok()) {
+              return parsed_res.status();
+            }
+            new_path = std::move(parsed_res).value();
+          }
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().search_path = new_path;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().search_path = std::move(new_path);
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return FormatSearchPathDisplay(ctx.config->effective().search_path);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "plan_cache_mode",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        PlanCacheMode new_mode = ctx.config->reset_baseline().plan_cache_mode;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePlanCacheMode(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_mode = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().plan_cache_mode = new_mode;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().plan_cache_mode = new_mode;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::string(
+            PgPlanCacheModeDisplay(ctx.config->effective().plan_cache_mode));
+      },
+  });
+
+  const size_t tz_idx = d.size();
+  d.push_back(GucDescriptor{
+      "timezone",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        std::string new_name = ctx.config->reset_baseline().timezone;
+        std::shared_ptr<const TimeZoneSpec> new_spec =
+            ctx.config->reset_baseline().timezone_spec;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto tz_res = ResolveTimeZone(stmt.value_text);
+          if (!tz_res.ok()) {
+            return tz_res.status();
+          }
+          new_spec = std::move(tz_res).value();
+          new_name = new_spec->name();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().timezone = new_name;
+          ctx.config->mutable_session().timezone_spec = new_spec;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().timezone = std::move(new_name);
+          ctx.config->mutable_effective().timezone_spec = std::move(new_spec);
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return ctx.config->effective().timezone;
+      },
+  });
+
+  // --- 7. Read-Only Internal GUCs (7) --------------------------------------
+  d.push_back(GucDescriptor{
+      "server_version",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext&) -> std::string { return "16.0 (RockSQL)"; },
+  });
+
+  d.push_back(GucDescriptor{
+      "transaction_isolation",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const IsolationLevel iso =
+            (ctx.in_active_txn && ctx.active_txn != nullptr)
+                ? ctx.active_txn->isolation_level()
+                : ctx.config->default_txn_chars().isolation_level;
+        return std::string(PgIsolationDisplay(iso));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "transaction_read_only",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const AccessMode mode =
+            (ctx.in_active_txn && ctx.active_txn != nullptr)
+                ? ctx.active_txn->access_mode()
+                : ctx.config->default_txn_chars().access_mode;
+        return std::string(PgReadOnlyDisplay(mode));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "transaction_deferrable",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const bool deferrable =
+            (ctx.in_active_txn && ctx.active_txn != nullptr)
+                ? ctx.active_txn->is_deferrable()
+                : ctx.config->default_txn_chars().deferrable;
+        return std::string(PgDeferrableDisplay(deferrable));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "default_transaction_isolation",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        return std::string(
+            PgIsolationDisplay(ctx.config->default_txn_chars().isolation_level));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "default_transaction_read_only",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        return std::string(
+            PgReadOnlyDisplay(ctx.config->default_txn_chars().access_mode));
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "default_transaction_deferrable",
+      GucMutability::INTERNAL_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        return std::string(
+            PgDeferrableDisplay(ctx.config->default_txn_chars().deferrable));
+      },
+  });
+
+  // Index all descriptors (plus PostgreSQL's `"time zone"` alias) by name.
+  impl_->by_name.reserve(d.size() + 1);
+  for (const GucDescriptor& desc : d) {
+    impl_->by_name.emplace(desc.name, &desc);
+  }
+  impl_->by_name.emplace("time zone", &d[tz_idx]);
+}
+
+GucRegistry::~GucRegistry() = default;
+
+const GucRegistry& GucRegistry::Instance() {
+  static const GucRegistry kInstance;
+  return kInstance;
+}
+
+Result<std::string> GucRegistry::ExecuteSet(const ast::SetGucStmt& stmt,
+                                            const GucSetContext& ctx) const {
+  if (ctx.config == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "GucRegistry::ExecuteSet called with null config");
+  }
+
+  if (stmt.is_reset_all) {
+    ctx.config->ResetAll();
+    if (ctx.on_application_name_changed) {
+      ctx.on_application_name_changed(
+          ctx.config->effective().application_name);
+    }
+    return std::string("RESET");
+  }
+
+  const auto it = impl_->by_name.find(stmt.name);
+  if (it == impl_->by_name.end()) {
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "unrecognized configuration parameter \"{}\"",
+                          stmt.name);
+  }
+
+  const GucDescriptor& desc = *it->second;
+  if (desc.mutability == GucMutability::INTERNAL_RO) {
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "parameter \"{}\" cannot be changed", stmt.name);
+  }
+  if (desc.mutability == GucMutability::POSTMASTER_RO) {
+    return Status::Errorf(
+        SqlState::CANT_CHANGE_RUNTIME_PARAM,
+        "parameter \"{}\" cannot be changed without restarting the server",
+        stmt.name);
+  }
+
+  // `SET LOCAL` outside an active transaction is a PostgreSQL-compatible no-op
+  // (still validated for syntax/range before returning `"SET"`!).
+  const bool persist_session = !stmt.is_local;
+  const bool apply_effective = ctx.in_active_txn || !stmt.is_local;
+
+  if (Status st = desc.set_fn(stmt, persist_session, apply_effective, ctx);
+      !st.ok()) {
+    return st;
+  }
+
+  return std::string(stmt.is_reset ? "RESET" : "SET");
+}
+
+Result<std::string> GucRegistry::ExecuteShow(std::string_view name,
+                                             const GucShowContext& ctx) const {
+  if (ctx.config == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "GucRegistry::ExecuteShow called with null config");
+  }
+
+  const auto it = impl_->by_name.find(name);
+  if (it == impl_->by_name.end()) {
+    return Status::Errorf(SqlState::UNDEFINED_OBJECT,
+                          "unrecognized configuration parameter \"{}\"", name);
+  }
+
+  return it->second->show_fn(ctx);
+}
+
+}  // namespace rocksql

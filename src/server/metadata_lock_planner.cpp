@@ -1,15 +1,16 @@
 // =============================================================================
-// server/session_mdl.cpp — Table, View, Sequence, Type & Schema MDL Closure
+// server/metadata_lock_planner.cpp — Statement & Closure MDL Acquisition Engine
 // =============================================================================
 //
-// Implements `Session`'s lazy per-statement Metadata Lock (MDL) acquisition
-// protocol, including transitive view/type/schema dependency closures,
-// peek-sort-lock-verify loops (`AcquireDropIndexMdl`, `AcquireDropTableMdl`,
-// `AcquireClosureMdl`, `AcquireSequenceMdl`), and post-bind DML sequence MDL.
+// Implements `MetadataLockPlanner` and `ScopedLockOwnerGuard`:
+//   - Canonical multi-target MDL acquisition with atomic rollback marks,
+//   - Bounded peek-sort-lock-verify closure loops across schemas, tables,
+//     views, indexes, sequences, composite types, FK graphs, and extended stats,
+//   - Unified unqualified schema resolution helper, and
+//   - Post-bind DML sequence MDL (reading pre-extracted `default_seq_refs`).
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "server/metadata_lock_planner.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -24,13 +25,11 @@
 
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "parser/ast.hpp"
-#include "parser/parser.hpp"
-#include "server/database.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
-#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -176,60 +175,93 @@ void ExpandDependentViewsClosure(const Catalog& cat,
   }
 }
 
+// Resolves an optional schema qualifier for a table/view/sequence relation
+// lookup (`explicit_schema` if non-empty, else `ResolveRelation` on active
+// `search_path`, else `ResolveCreationSchema`, else `"public"`).
+std::string ResolveRelationLookupSchema(const Catalog& cat,
+                                        std::string_view explicit_schema,
+                                        std::string_view rel_name) {
+  if (!explicit_schema.empty()) {
+    return std::string(explicit_schema);
+  }
+  if (auto rel_r = cat.ResolveRelation("", rel_name);
+      rel_r.ok() && rel_r.value().kind != ResolvedRelationKind::NONE &&
+      rel_r.value().schema_name != Catalog::kPgCatalogSchema) {
+    return rel_r.value().schema_name;
+  }
+  if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
+    return cr.value();
+  }
+  return std::string(Catalog::kDefaultSchema);
+}
+
+// Appends `EXCLUSIVE` MDL targets for every owned sequence and extended stat
+// attached to committed table `table` (`DROP TABLE`).
+void AppendTableOwnedResourcesMdl(const Catalog& cat,
+                                  const TableCatalogEntry& table,
+                                  std::vector<MdlLockTarget>* targets) {
+  for (const SequenceCatalogEntry& seq : cat.ListOwnedSequences(table.table_id)) {
+    targets->push_back(MdlLockTarget{
+        LockResourceKind::OBJECT,
+        seq.schema_name,
+        seq.seq_name,
+        RowLockMode::EXCLUSIVE,
+        MdlObjectDomain::SEQUENCE,
+    });
+  }
+  for (const ExtendedStatDef& ext : table.extended_stats) {
+    targets->push_back(MdlLockTarget{
+        LockResourceKind::OBJECT,
+        ext.schema_name,
+        ext.stat_name,
+        RowLockMode::EXCLUSIVE,
+        MdlObjectDomain::STATISTIC,
+    });
+  }
+}
+
 }  // namespace
 
-Status Session::AcquireMdlTargets(uint64_t owner_id,
-                                  const std::vector<MdlLockTarget>& targets) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-  LockManager* lock_mgr = txn_mgr->lock_manager();
-
+Status MetadataLockPlanner::AcquireMdlTargets(
+    uint64_t owner_id, const std::vector<MdlLockTarget>& targets,
+    const MdlExecContext& ctx) const {
   if (targets.empty()) {
-    // Even statements requiring zero table/index MDL (e.g., scalar queries,
-    // `pg_catalog.pg_locks`, transaction control) must still observe pending
-    // cancellation, termination, or statement timeout promptly.
-    if (activity_) {
-      if (Status st = activity_->CheckCancelled(); !st.ok()) {
+    if (ctx.activity != nullptr) {
+      if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
         return st;
       }
     }
     return Status::Ok();
   }
 
-  if (lock_mgr == nullptr) {
+  if (lock_manager_ == nullptr || catalog_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Session::AcquireMdlTargets called without LockManager");
+        "MetadataLockPlanner::AcquireMdlTargets called without Catalog or "
+        "LockManager");
   }
 
-  // Capture undo mark before acquiring multi-target MDL so any mid-list failure
-  // (`40P01`, `55P03`, `57014`, `57P01`) atomically rolls back locks granted in
-  // this call while preserving any pre-existing transaction locks.
-  const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
-  const uint32_t session_pid = activity_ ? activity_->pid() : conn_id_;
+  const size_t undo_mark = lock_manager_->CaptureUndoMark(owner_id);
+  const uint32_t session_pid =
+      (ctx.activity != nullptr) ? ctx.activity->pid() : ctx.session_pid;
 
   for (const MdlLockTarget& target : targets) {
     const std::string_view schema_sv =
         target.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
                               : std::string_view{target.schema};
 
-    // Resolve `table_id` outside `LockManager::State::mu` so `pg_locks`
-    // renders real `pg_class.oid` values for existing tables/indexes while
-    // keeping `Catalog::cache_mu_` and `LockManager::State::mu` disjoint.
-    // Sequences live in the `OBJECT` lock namespace (`mdl:seq:`) and leave
-    // `table_id = 0` so `pg_locks` does not conflate sequence IDs with tables.
     uint32_t table_id = 0;
     std::string mdl_key;
     if (target.domain == MdlObjectDomain::SCHEMA) {
       mdl_key = LockManager::EncodeSchemaMdlKey(schema_sv);
     } else if (target.domain == MdlObjectDomain::TABLE) {
-      if (auto tbl_res = catalog->GetTable(schema_sv, target.name);
+      if (auto tbl_res = catalog_->GetTable(schema_sv, target.name);
           tbl_res.ok()) {
         table_id = tbl_res.value()->table_id;
       }
       mdl_key = LockManager::EncodeTableMdlKey(schema_sv, target.name);
     } else if (target.domain == MdlObjectDomain::INDEX) {
-      if (auto idx_res = catalog->GetIndex(schema_sv, target.name);
+      if (auto idx_res = catalog_->GetIndex(schema_sv, target.name);
           idx_res.ok()) {
         table_id = idx_res.value().table_id;
       }
@@ -242,12 +274,11 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
       mdl_key = LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
     }
 
-    auto acq_res = lock_mgr->Acquire(
+    auto acq_res = lock_manager_->Acquire(
         owner_id, session_pid, table_id, mdl_key, target.mode,
-        LockWaitPolicy::BLOCK, activity_.get(),
-        gucs_.effective.lock_timeout_ms, target.kind);
+        LockWaitPolicy::BLOCK, ctx.activity, ctx.lock_timeout_ms, target.kind);
     if (!acq_res.ok()) {
-      lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+      lock_manager_->RollbackToUndoMark(owner_id, undo_mark);
       return acq_res.status();
     }
   }
@@ -255,40 +286,31 @@ Status Session::AcquireMdlTargets(uint64_t owner_id,
   return Status::Ok();
 }
 
-Status Session::AcquireClosureMdl(
+Status MetadataLockPlanner::AcquireClosureMdl(
     uint64_t owner_id,
     const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
         compute_targets,
-    std::string_view op_name, std::vector<MdlLockTarget>* out_locked) {
-  Catalog* catalog = db_->catalog();
-  TxnManager* txn_mgr = db_->txn_manager();
-  LockManager* lock_mgr = txn_mgr->lock_manager();
-  if (lock_mgr == nullptr) {
+    std::string_view op_name, const MdlExecContext& ctx,
+    std::vector<MdlLockTarget>* out_locked) const {
+  if (lock_manager_ == nullptr || catalog_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Session::AcquireClosureMdl called without LockManager");
+        "MetadataLockPlanner::AcquireClosureMdl called without Catalog or "
+        "LockManager");
   }
 
-  // Generalized bounded peek-sort-lock-verify retry loop:
-  //   1. Peek catalog to compute the full transitive MDL closure (FK parent /
-  //      child tables, owning tables, owned sequences, schemas, views).
-  //   2. Canonicalize & sort (`SCHEMA < TABLE < INDEX < SEQUENCE`,
-  //      `EXCLUSIVE > SHARE`).
-  //   3. Acquire all targets in one globally consistent order.
-  //   4. Re-peek strictly under the granted locks; if concurrent DDL altered
-  //      the closure between peek and grant, roll back only this attempt's
-  //      locks and retry.
   constexpr int kMaxClosureRetries = 8;
   for (int attempt = 0; attempt <= kMaxClosureRetries; ++attempt) {
-    std::vector<MdlLockTarget> targets = compute_targets(*catalog);
+    std::vector<MdlLockTarget> targets = compute_targets(*catalog_);
     CanonicalizeMdlTargets(&targets);
 
-    const size_t undo_mark = lock_mgr->CaptureUndoMark(owner_id);
-    if (Status acq_st = AcquireMdlTargets(owner_id, targets); !acq_st.ok()) {
+    const size_t undo_mark = lock_manager_->CaptureUndoMark(owner_id);
+    if (Status acq_st = AcquireMdlTargets(owner_id, targets, ctx);
+        !acq_st.ok()) {
       return acq_st;
     }
 
-    std::vector<MdlLockTarget> verify = compute_targets(*catalog);
+    std::vector<MdlLockTarget> verify = compute_targets(*catalog_);
     CanonicalizeMdlTargets(&verify);
     if (verify == targets) {
       if (out_locked != nullptr) {
@@ -297,7 +319,7 @@ Status Session::AcquireClosureMdl(
       return Status::Ok();
     }
 
-    lock_mgr->RollbackToUndoMark(owner_id, undo_mark);
+    lock_manager_->RollbackToUndoMark(owner_id, undo_mark);
   }
 
   return Status::Errorf(
@@ -305,10 +327,11 @@ Status Session::AcquireClosureMdl(
       "could not serialize access due to concurrent DDL during {}", op_name);
 }
 
-Status Session::AcquireDropIndexMdl(uint64_t owner_id,
-                                    const ast::DropIndexStmt& stmt) {
+Status MetadataLockPlanner::AcquireDropIndexMdl(
+    uint64_t owner_id, const ast::DropIndexStmt& stmt,
+    const MdlExecContext& ctx) const {
   if (stmt.schema_name == "pg_catalog" || stmt.index_name.empty()) {
-    return AcquireMdlTargets(owner_id, {});
+    return AcquireMdlTargets(owner_id, {}, ctx);
   }
 
   const std::string norm_schema =
@@ -366,17 +389,18 @@ Status Session::AcquireDropIndexMdl(uint64_t owner_id,
         AppendSchemaShareMdlForObjects(&targets);
         return targets;
       },
-      "DROP INDEX");
+      "DROP INDEX", ctx);
 }
 
-Status Session::AcquireDropTableMdl(uint64_t owner_id,
-                                    const ast::DropTableStmt& stmt) {
+Status MetadataLockPlanner::AcquireDropTableMdl(
+    uint64_t owner_id, const ast::DropTableStmt& stmt,
+    const MdlExecContext& ctx) const {
   std::vector<ast::TableRef> refs = stmt.targets;
   if (refs.empty() && !stmt.table_name.empty()) {
     refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
   }
   if (refs.empty()) {
-    return AcquireMdlTargets(owner_id, {});
+    return AcquireMdlTargets(owner_id, {}, ctx);
   }
 
   const RowLockMode child_mode =
@@ -391,18 +415,8 @@ Status Session::AcquireDropTableMdl(uint64_t owner_id,
           if (ref.schema_name == "pg_catalog" || ref.table_name.empty()) {
             continue;
           }
-          std::string resolved_schema = ref.schema_name;
-          if (resolved_schema.empty()) {
-            if (auto rel_r = cat.ResolveRelation("", ref.table_name);
-                rel_r.ok() && rel_r.value().kind != ResolvedRelationKind::NONE &&
-                rel_r.value().schema_name != Catalog::kPgCatalogSchema) {
-              resolved_schema = rel_r.value().schema_name;
-            } else if (auto cr = cat.ResolveCreationSchema(""); cr.ok()) {
-              resolved_schema = cr.value();
-            } else {
-              resolved_schema = Catalog::kDefaultSchema;
-            }
-          }
+          const std::string resolved_schema = ResolveRelationLookupSchema(
+              cat, ref.schema_name, ref.table_name);
           targets.push_back(MdlLockTarget{
               LockResourceKind::RELATION,
               resolved_schema,
@@ -414,24 +428,7 @@ Status Session::AcquireDropTableMdl(uint64_t owner_id,
               tbl_res.ok()) {
             const uint32_t tid = tbl_res.value()->table_id;
             root_tids.push_back(tid);
-            for (const SequenceCatalogEntry& seq : cat.ListOwnedSequences(tid)) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  seq.schema_name,
-                  seq.seq_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::SEQUENCE,
-              });
-            }
-            for (const ExtendedStatDef& ext : tbl_res.value()->extended_stats) {
-              targets.push_back(MdlLockTarget{
-                  LockResourceKind::OBJECT,
-                  ext.schema_name,
-                  ext.stat_name,
-                  RowLockMode::EXCLUSIVE,
-                  MdlObjectDomain::STATISTIC,
-              });
-            }
+            AppendTableOwnedResourcesMdl(cat, *tbl_res.value(), &targets);
             for (const auto& [child_tbl, fk] :
                  cat.ListReferencingForeignKeys(tid)) {
               (void)fk;
@@ -449,14 +446,12 @@ Status Session::AcquireDropTableMdl(uint64_t owner_id,
         AppendSchemaShareMdlForObjects(&targets);
         return targets;
       },
-      "DROP TABLE");
+      "DROP TABLE", ctx);
 }
 
-Status Session::AcquireSequenceMdl(uint64_t owner_id,
-                                   const ast::Statement& stmt) {
-  TxnManager* txn_mgr = db_->txn_manager();
-  LockManager* lock_mgr = txn_mgr->lock_manager();
-
+Status MetadataLockPlanner::AcquireSequenceMdl(
+    uint64_t owner_id, const ast::Statement& stmt,
+    const MdlExecContext& ctx) const {
   std::string raw_schema;
   std::string seq_name;
   std::string new_owner_schema;
@@ -484,12 +479,12 @@ Status Session::AcquireSequenceMdl(uint64_t owner_id,
   }
 
   if (raw_schema == "pg_catalog" || seq_name.empty()) {
-    return AcquireMdlTargets(owner_id, {});
+    return AcquireMdlTargets(owner_id, {}, ctx);
   }
-  if (lock_mgr == nullptr) {
+  if (lock_manager_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Session::AcquireSequenceMdl called without LockManager");
+        "MetadataLockPlanner::AcquireSequenceMdl called without LockManager");
   }
 
   return AcquireClosureMdl(
@@ -543,13 +538,12 @@ Status Session::AcquireSequenceMdl(uint64_t owner_id,
         AppendSchemaShareMdlForObjects(&targets);
         return targets;
       },
-      "sequence DDL");
+      "sequence DDL", ctx);
 }
 
-Status Session::AcquireStatementMdl(uint64_t owner_id,
-                                    const ast::Statement& stmt,
-                                    bool force_share,
-                                    std::vector<MdlLockTarget>* out_locked) {
+Status MetadataLockPlanner::AcquireStatementMdl(
+    uint64_t owner_id, const ast::Statement& stmt, const MdlExecContext& ctx,
+    bool force_share, std::vector<MdlLockTarget>* out_locked) const {
   // Shared transitive closure helper: given initial composite `type_id`s, adds
   // `dep_mode` MDL targets for all dependent composite types (transitively) and
   // all dependent views (transitively via `ExpandDependentViewsClosure`).
@@ -762,7 +756,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "DROP SCHEMA");
+          "DROP SCHEMA", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::ALTER_SCHEMA) {
@@ -872,7 +866,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "ALTER SCHEMA");
+          "ALTER SCHEMA", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::DROP_TYPE) {
@@ -912,7 +906,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "DROP TYPE");
+          "DROP TYPE", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::DROP_VIEW) {
@@ -958,7 +952,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "DROP VIEW");
+          "DROP VIEW", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::ALTER_VIEW) {
@@ -985,12 +979,12 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "ALTER VIEW");
+          "ALTER VIEW", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::DROP_INDEX) {
       return AcquireDropIndexMdl(
-          owner_id, static_cast<const ast::DropIndexStmt&>(stmt));
+          owner_id, static_cast<const ast::DropIndexStmt&>(stmt), ctx);
     }
 
     if (stmt.kind == ast::StmtKind::CREATE_STATISTICS) {
@@ -1056,7 +1050,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "CREATE STATISTICS");
+          "CREATE STATISTICS", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::DROP_STATISTICS) {
@@ -1104,15 +1098,15 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "DROP STATISTICS");
+          "DROP STATISTICS", ctx);
     }
     if (stmt.kind == ast::StmtKind::DROP_TABLE) {
       return AcquireDropTableMdl(
-          owner_id, static_cast<const ast::DropTableStmt&>(stmt));
+          owner_id, static_cast<const ast::DropTableStmt&>(stmt), ctx);
     }
     if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE ||
         stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
-      return AcquireSequenceMdl(owner_id, stmt);
+      return AcquireSequenceMdl(owner_id, stmt, ctx);
     }
 
     if (stmt.kind == ast::StmtKind::TRUNCATE) {
@@ -1178,7 +1172,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "TRUNCATE");
+          "TRUNCATE", ctx);
     }
 
     if (stmt.kind == ast::StmtKind::ALTER_TABLE) {
@@ -1281,7 +1275,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "ALTER TABLE", out_locked);
+          "ALTER TABLE", ctx, out_locked);
     }
 
     // DML (`INSERT`, `UPDATE`, `DELETE`) acquires `SHARE` MDL on the transitive
@@ -1378,7 +1372,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
               AppendSchemaShareMdlForObjects(&targets);
               return targets;
             },
-            "DML");
+            "DML", ctx);
       }
     }
 
@@ -1405,12 +1399,12 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
-          "query/ddl", out_locked);
+          "query/ddl", ctx, out_locked);
     }
   }
 
-  std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, db_->catalog());
-  ExpandViewReadClosure(*db_->catalog(), &targets);
+  std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, catalog_);
+  ExpandViewReadClosure(*catalog_, &targets);
   AppendSchemaShareMdlForObjects(&targets);
   CanonicalizeMdlTargets(&targets);
   if (force_share) {
@@ -1420,7 +1414,7 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
       target.mode = RowLockMode::SHARE;
     }
   }
-  if (Status acq_st = AcquireMdlTargets(owner_id, targets); !acq_st.ok()) {
+  if (Status acq_st = AcquireMdlTargets(owner_id, targets, ctx); !acq_st.ok()) {
     return acq_st;
   }
   if (out_locked != nullptr) {
@@ -1429,9 +1423,9 @@ Status Session::AcquireStatementMdl(uint64_t owner_id,
   return Status::Ok();
 }
 
-Status Session::AcquirePostBindDmlSequenceMdl(
-    uint64_t owner_id, const BoundStatement& bound,
-    std::vector<MdlLockTarget>* out_seq_targets) {
+Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
+    uint64_t owner_id, const BoundStatement& bound, const MdlExecContext& ctx,
+    std::vector<MdlLockTarget>* out_seq_targets) const {
   const TableCatalogEntry* target_table = nullptr;
   bool is_delete = false;
   bool is_update_like = false;
@@ -1447,11 +1441,11 @@ Status Session::AcquirePostBindDmlSequenceMdl(
     target_table = static_cast<const BoundDelete&>(bound).table.get();
     is_delete = true;
   }
-  if (target_table == nullptr || db_ == nullptr || db_->catalog() == nullptr) {
+  if (target_table == nullptr || catalog_ == nullptr) {
     return Status::Ok();
   }
 
-  Catalog* catalog = db_->catalog();
+  Catalog* catalog = catalog_;
   std::vector<MdlLockTarget> seq_targets;
 
   auto collect_col_sequences = [&](const ColumnDef& col) {
@@ -1563,7 +1557,8 @@ Status Session::AcquirePostBindDmlSequenceMdl(
   }
 
   CanonicalizeMdlTargets(&seq_targets);
-  if (Status acq_st = AcquireMdlTargets(owner_id, seq_targets); !acq_st.ok()) {
+  if (Status acq_st = AcquireMdlTargets(owner_id, seq_targets, ctx);
+      !acq_st.ok()) {
     return acq_st;
   }
 
@@ -1573,36 +1568,7 @@ Status Session::AcquirePostBindDmlSequenceMdl(
   return Status::Ok();
 }
 
-namespace session_detail {
-
-std::vector<std::shared_ptr<const ViewCatalogEntry>>
-CollectTransitiveDependentViewsReverseTopo(
-    const Catalog& catalog,
-    std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views) {
-  std::vector<std::shared_ptr<const ViewCatalogEntry>> ordered;
-  std::unordered_set<uint32_t> visited;
-
-  auto dfs = [&](auto&& self,
-                 const std::shared_ptr<const ViewCatalogEntry>& view) -> void {
-    if (view == nullptr || !visited.insert(view->view_id).second) {
-      return;
-    }
-    for (const auto& dep_view :
-         catalog.ListDependentViewsOfView(view->view_id)) {
-      self(self, dep_view);
-    }
-    ordered.push_back(view);
-  };
-
-  for (const auto& seed : seed_views) {
-    dfs(dfs, seed);
-  }
-  return ordered;
-}
-
-}  // namespace session_detail
-
-Session::ScopedLockOwnerGuard::~ScopedLockOwnerGuard() {
+ScopedLockOwnerGuard::~ScopedLockOwnerGuard() {
   if (lock_manager_ != nullptr && owner_id_ != 0) {
     lock_manager_->ReleaseAll(owner_id_);
   }

@@ -273,13 +273,13 @@ add_library(rocksql_core STATIC
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/session.cpp
-  src/server/session_plan_cache.cpp
+  src/server/plan_cache_manager.cpp
   src/server/session_streaming.cpp
   src/server/session_alter_table.cpp
   src/server/session_ddl.cpp
-  src/server/session_mdl.cpp
+  src/server/metadata_lock_planner.cpp
   src/server/session_extended.cpp
-  src/server/session_guc.cpp
+  src/server/guc_registry.cpp
   src/server/wire/wire_codec.cpp
   src/server/wire/pg_wire.cpp
   src/server/wire/pg_connection.cpp

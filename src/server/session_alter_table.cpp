@@ -2607,8 +2607,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // order before dropping owned sequences and committing the rewritten table.
   if (!direct_dep_views.empty()) {
     const auto ordered_views =
-        session_detail::CollectTransitiveDependentViewsReverseTopo(
-            *catalog, direct_dep_views);
+        catalog->CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
     for (const auto& v : ordered_views) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                              /*if_exists=*/false, txn);
@@ -2991,21 +2990,20 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
     return st;
   }
 
+  const SessionGucs& eff = config_.effective();
   ExecContext effective_ctx = session_detail::BuildEffectiveExecContext(
       exec_ctx, activity_.get(),
       (db_ != nullptr) ? db_->session_registry() : nullptr,
-      gucs_.effective.lock_timeout_ms, &seq_state_,
+      eff.lock_timeout_ms, &seq_state_,
       (db_ != nullptr) ? db_->memory_manager() : nullptr,
-      gucs_.effective.optimizer.work_mem_bytes,
+      eff.optimizer.work_mem_bytes,
       (db_ != nullptr) ? std::string_view(db_->spill_dir())
                        : std::string_view{},
       /*parallel_executor=*/nullptr, /*max_parallel_workers=*/0,
-      gucs_.effective.optimizer.toggles.enable_runtime_filter,
-      gucs_.effective.enable_aqe,
-      gucs_.effective.optimizer.cost.min_parallel_rows,
-      gucs_.effective.optimizer.toggles.enable_hashjoin,
-      gucs_.effective.optimizer.toggles.enable_seqscan,
-      gucs_.effective.enable_spill_compression);
+      eff.optimizer.toggles.enable_runtime_filter, eff.enable_aqe,
+      eff.optimizer.cost.min_parallel_rows,
+      eff.optimizer.toggles.enable_hashjoin,
+      eff.optimizer.toggles.enable_seqscan, eff.enable_spill_compression);
   effective_ctx.txn = txn;
   effective_ctx.catalog = catalog;
 

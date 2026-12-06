@@ -6,10 +6,12 @@
 //
 // Declares internal helpers shared strictly across the `Session` implementation
 // translation units in `src/server/`:
-//   - `session.cpp`          (core state machine, txn lifecycle, query/plan exec)
-//   - `session_guc.cpp`      (GUC parsing/formatting, SET/SHOW/RESET, characteristics)
-//   - `session_ddl.cpp`      (table-level MDL protocol, DDL, ANALYZE, EXPLAIN)
-//   - `session_extended.cpp` (PostgreSQL v3 Extended Query protocol handlers)
+//   - `session.cpp`              (core state machine, txn lifecycle, query exec)
+//   - `guc_registry.cpp`         (table-driven GUC registry)
+//   - `metadata_lock_planner.cpp`(statement & closure MDL acquisition)
+//   - `plan_cache_manager.cpp`   (Generic/Custom/PSP plan caching)
+//   - `session_ddl.cpp`          (DDL, ANALYZE, EXPLAIN)
+//   - `session_extended.cpp`     (PostgreSQL v3 Extended Query protocol)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/server/session.hpp` or any file
@@ -50,13 +52,6 @@ class Transaction;
 struct ViewCatalogEntry;
 
 namespace session_detail {
-
-// -----------------------------------------------------------------------------
-// Transaction Characteristic Display Names (defined in session_guc.cpp)
-// -----------------------------------------------------------------------------
-
-[[nodiscard]] std::string_view IsolationLevelName(IsolationLevel iso) noexcept;
-[[nodiscard]] std::string_view AccessModeName(AccessMode mode) noexcept;
 
 // -----------------------------------------------------------------------------
 // Shared Physical Planning & Execution Helpers (defined in session.cpp)
@@ -139,16 +134,6 @@ namespace session_detail {
   return effective_ctx;
 }
 
-// Computes the transitive closure of views depending on `seed_views` (including
-// `seed_views` themselves) ordered in reverse topological order (dependent
-// outer views strictly before the inner views they reference) so cascading
-// drops never violate `Catalog::DropViewInTxn`'s defense-in-depth `RESTRICT`
-// check. Defined in `session_ddl.cpp`.
-[[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
-CollectTransitiveDependentViewsReverseTopo(
-    const Catalog& catalog,
-    std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views);
-
 // Target per-hop wire batch limits between `WorkerPool` and Asio `async_write`:
 // bounds server RAM per connection while amortizing coroutine/pool switches.
 inline constexpr size_t kWireStreamBatchMaxRows = 4096;
@@ -159,11 +144,6 @@ inline constexpr size_t kWireStreamBatchTargetBytes = 64u * 1024u;
 // -----------------------------------------------------------------------------
 // Private Streaming Execution State Definitions (shared across session*.cpp)
 // -----------------------------------------------------------------------------
-
-struct Session::PreparedExecutionPlan {
-  std::shared_ptr<const PhysicalPlanNode> physical_plan;
-  BoundStmtKind bound_kind = BoundStmtKind::SELECT;
-};
 
 // Live incremental execution state for a streamable `SELECT` or
 // `DML ... RETURNING` query (shared by suspended Extended Query `Portal`s and

@@ -63,6 +63,8 @@
 //     woken waiters always observe cleaned-up catalog state.
 // =============================================================================
 
+#include <ankerl/unordered_dense.h>
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -70,7 +72,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "common/session_activity.hpp"
@@ -82,9 +83,11 @@
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
 #include "optimizer/optimizer_context.hpp"
-#include "optimizer/psp_dispatcher.hpp"
 #include "planner/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
+#include "server/metadata_lock_planner.hpp"
+#include "server/plan_cache_manager.hpp"
+#include "server/session_config.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -189,15 +192,6 @@ struct SimpleFirstStepResult {
   std::vector<ColumnSchema> columns;
   QueryResult non_streaming_result;
   WireStreamBatch first_batch;
-};
-
-// PostgreSQL-compatible `plan_cache_mode` GUC controlling how prepared
-// statements choose between Custom Plans (bound parameter values substituted
-// before optimization) and cached Generic Plans.
-enum class PlanCacheMode : uint8_t {
-  AUTO = 0,
-  FORCE_GENERIC_PLAN = 1,
-  FORCE_CUSTOM_PLAN = 2,
 };
 
 // Public observability snapshot for a session's named or unnamed
@@ -310,92 +304,45 @@ class Session {
     return active_txn_.get();
   }
   [[nodiscard]] uint64_t idle_in_txn_timeout_ms() const noexcept {
-    return gucs_.effective.idle_in_txn_timeout_ms;
+    return config_.effective().idle_in_txn_timeout_ms;
   }
   [[nodiscard]] std::shared_ptr<SessionActivity> activity() const noexcept {
     return activity_;
   }
   [[nodiscard]] const std::shared_ptr<const TimeZoneSpec>&
   effective_timezone() const noexcept {
-    return gucs_.effective.timezone_spec;
+    return config_.effective().timezone_spec;
   }
   [[nodiscard]] const std::string& effective_timezone_name() const noexcept {
-    return gucs_.effective.timezone;
+    return config_.effective().timezone;
   }
   [[nodiscard]] uint64_t effective_work_mem_bytes() const noexcept {
-    return gucs_.effective.optimizer.work_mem_bytes;
+    return config_.effective().optimizer.work_mem_bytes;
   }
   [[nodiscard]] uint32_t effective_max_parallel_workers() const noexcept {
-    return gucs_.effective.optimizer.max_parallel_workers;
+    return config_.effective().optimizer.max_parallel_workers;
   }
   [[nodiscard]] bool effective_enable_runtime_filter() const noexcept {
-    return gucs_.effective.optimizer.toggles.enable_runtime_filter;
+    return config_.effective().optimizer.toggles.enable_runtime_filter;
   }
   [[nodiscard]] bool effective_enable_aqe() const noexcept {
-    return gucs_.effective.enable_aqe;
+    return config_.effective().enable_aqe;
   }
   [[nodiscard]] bool effective_enable_psp_cache() const noexcept {
-    return gucs_.effective.enable_psp_cache;
+    return config_.effective().enable_psp_cache;
   }
   [[nodiscard]] bool effective_enable_spill_compression() const noexcept {
-    return gucs_.effective.enable_spill_compression;
+    return config_.effective().enable_spill_compression;
   }
   [[nodiscard]] const OptimizerConfig& effective_optimizer_config()
       const noexcept {
-    return gucs_.effective.optimizer;
+    return config_.effective().optimizer;
   }
 
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
 
  private:
-  // Mutable session GUC parameters managed transactionally across `BEGIN`,
-  // `SAVEPOINT`, `ROLLBACK TO SAVEPOINT`, `COMMIT`, and `ROLLBACK`.
-  // `optimizer` is the single source of truth for `work_mem`,
-  // `max_parallel_workers_per_gather`, `enable_*` toggles, and `CostParameters`.
-  struct SessionGucs {
-    uint64_t statement_timeout_ms = 0;
-    uint64_t idle_in_txn_timeout_ms = 0;
-    uint64_t lock_timeout_ms = 0;
-    OptimizerConfig optimizer;
-    std::string application_name;
-    std::vector<std::string> search_path = {"$user", "public"};
-    PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
-    bool enable_aqe = true;
-    bool enable_psp_cache = true;
-    bool enable_spill_compression = true;
-    std::string timezone = "UTC";
-    std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
-
-    bool operator==(const SessionGucs& o) const {
-      return statement_timeout_ms == o.statement_timeout_ms &&
-             idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
-             lock_timeout_ms == o.lock_timeout_ms &&
-             optimizer == o.optimizer &&
-             application_name == o.application_name &&
-             search_path == o.search_path &&
-             plan_cache_mode == o.plan_cache_mode &&
-             enable_aqe == o.enable_aqe &&
-             enable_psp_cache == o.enable_psp_cache &&
-             enable_spill_compression == o.enable_spill_compression &&
-             timezone == o.timezone;
-    }
-  };
-
-  // Transactional GUC invariant:
-  //   - `session` holds persistent `SET` values (surviving `COMMIT`).
-  //   - `effective` holds currently active values (`SET LOCAL` overrides ONLY
-  //     `effective`; `COMMIT` promotes `effective = session` to discard local
-  //     overrides while keeping `SET` changes).
-  //   - `txn_saved_gucs_` snapshots the full `{session, effective}` pair at
-  //     `BEGIN` so `ROLLBACK` or failed `COMMIT` reverts BOTH `SET` and `SET
-  //     LOCAL`, and `savepoint_gucs_` snapshots `{session, effective}` in
-  //     lockstep with `active_txn_`'s savepoint stack.
-  struct GucFrame {
-    SessionGucs session;
-    SessionGucs effective;
-  };
-
   // RAII guard wrapping per-statement execution (`Session::Execute` loop,
   // `Session::Parse`, and `Session::ExecutePortal`):
   //   - Construction arms `statement_timeout` BEFORE publishing `"active"` +
@@ -418,120 +365,6 @@ class Session {
     Session* session_ = nullptr;
   };
 
-  // RAII guard owning a pre-allocated or temporary `LockManager` owner ID.
-  //
-  // Why `ScopedLockOwnerGuard` exists:
-  //   `IDLE` statements acquire table/index MDL locks BEFORE `TxnManager::Begin`
-  //   (so `read_ts_` observes all committed DDL on target tables), or acquire
-  //   transient MDL locks for `IDLE` DDL, `ANALYZE`, plain `EXPLAIN`, and
-  //   `Parse`. Wrapping `owner_id` guarantees any error or early return before
-  //   `Transaction` adoption releases all acquired MDL locks immediately, while
-  //   `Disarm()` transfers ownership atomically to `Transaction` once `Begin`
-  //   adopts `owner_id`.
-  class ScopedLockOwnerGuard {
-   public:
-    ScopedLockOwnerGuard(LockManager* lock_manager,
-                         uint64_t owner_id) noexcept
-        : lock_manager_(lock_manager), owner_id_(owner_id) {}
-    ~ScopedLockOwnerGuard();
-
-    ScopedLockOwnerGuard(const ScopedLockOwnerGuard&) = delete;
-    ScopedLockOwnerGuard& operator=(const ScopedLockOwnerGuard&) = delete;
-    ScopedLockOwnerGuard(ScopedLockOwnerGuard&&) = delete;
-    ScopedLockOwnerGuard& operator=(ScopedLockOwnerGuard&&) = delete;
-
-    void Disarm() noexcept { owner_id_ = 0; }
-    [[nodiscard]] uint64_t owner_id() const noexcept { return owner_id_; }
-
-   private:
-    LockManager* lock_manager_ = nullptr;
-    uint64_t owner_id_ = 0;
-  };
-
-  // Immutable cached Generic Plan compiled for a `PreparedStatement` together
-  // with its invalidation fingerprint, post-bind sequence MDL requirements,
-  // and MVCC index-creation watermark.
-  struct CachedGenericPlan {
-    std::shared_ptr<const PhysicalPlanNode> physical_plan;
-    BoundStmtKind bound_kind = BoundStmtKind::SELECT;
-    std::vector<ColumnSchema> output_schema;
-    std::vector<MdlLockTarget> post_bind_seq_mdl_targets;
-    double estimated_cost = 0.0;
-
-    uint64_t ddl_epoch = 0;
-    std::vector<std::string> search_path;
-    std::string timezone;
-    std::vector<LogicalType> param_types;
-    std::vector<std::pair<uint32_t, uint64_t>> table_stats_versions;
-    OptimizerConfig optimizer_config;
-    // Maximum commit timestamp across all indexes, CHECK/FK/NOT NULL
-    // constraints, and `min_compatible_read_ts` on referenced tables used when
-    // compiling this Generic Plan. An older `REPEATABLE READ` / `SERIALIZABLE`
-    // snapshot (`txn.read_ts() < max_meta_created_commit_ts`) MUST NOT reuse
-    // this cached Generic Plan.
-    uint64_t max_meta_created_commit_ts = 0;
-  };
-
-  // Per-`PreparedStatement` plan cache state shared via `std::shared_ptr`
-  // between `PreparedStatement` and any `Portal` bound from it so closing or
-  // overwriting the statement never aliases or invalidates an open portal.
-  struct PlanCacheState {
-    static constexpr uint64_t kCustomPlanWarmupCount = 5;
-    static constexpr size_t kMaxPspVariants = 8;
-
-    PlanCacheState();
-    ~PlanCacheState();
-
-    // Single-use validated `BoundStatement` captured during `Session::Parse()`
-    // (Phase 6.2 H6.2). Reused on run #1 / one-shot unnamed statements when
-    // `(ddl_epoch, search_path, timezone, param_types)` match and no active
-    // catalog overlay exists, eliminating double `Binder::BindWithParams`
-    // without requiring deep `BoundStatement::Clone()`. Stored inside
-    // `PlanCacheState` (shared onto `Portal`) so `CloseStatement` / unnamed
-    // overwrite between `Bind` and `Execute` stays 100% decoupled.
-    struct CachedParseBind {
-      std::unique_ptr<BoundStatement> bound;
-      uint64_t ddl_epoch = 0;
-      std::vector<std::string> search_path;
-      std::string timezone;
-      std::vector<LogicalType> param_types;
-    };
-    std::optional<CachedParseBind> cached_parse_bind;
-
-    std::optional<CachedGenericPlan> generic_plan;
-
-    // Warmup-window invalidation fingerprint so DDL / `ANALYZE` / `search_path`
-    // / `TimeZone` / optimizer GUC changes during runs 1..5 (or while holding
-    // a PSP profile / variants) reset cached state cleanly.
-    bool warmup_tracked = false;
-    uint64_t tracked_ddl_epoch = 0;
-    std::vector<std::string> tracked_search_path;
-    std::string tracked_timezone;
-    std::vector<LogicalType> tracked_param_types;
-    std::vector<std::pair<uint32_t, uint64_t>> tracked_stats_versions;
-    OptimizerConfig tracked_optimizer_config;
-    uint64_t custom_plan_count = 0;
-    double total_custom_cost = 0.0;
-
-    // Phase 4.5b Parameter-Sensitive Plan Cache (PSP) multi-variant LRU cache
-    // (most-recently-used at `back()`, evict `front()` at `kMaxPspVariants`).
-    bool psp_profile_computed = false;
-    PspStatementProfile psp_profile;
-    struct PspVariantEntry {
-      uint32_t bucket_key = 0;
-      CachedGenericPlan plan;
-    };
-    std::vector<PspVariantEntry> psp_variants;
-    uint64_t total_psp_hits = 0;
-    uint64_t total_psp_misses = 0;
-
-    // Cumulative observability counters surfaced by `GetPreparedStatementStats`.
-    uint64_t total_custom_executions = 0;
-    uint64_t total_generic_executions = 0;
-    uint64_t total_invalidations = 0;
-    uint64_t total_parse_bind_reuses = 0;
-  };
-
   struct PreparedStatement {
     std::string sql;
     std::shared_ptr<const ast::Statement> parsed_ast;
@@ -547,7 +380,6 @@ class Session {
 
   struct StreamingQueryState;
   struct SimpleQueryStream;
-  struct PreparedExecutionPlan;
 
   struct Portal {
     Portal();
@@ -607,20 +439,9 @@ class Session {
   [[nodiscard]] Status HandleParseError(Status err);
   [[nodiscard]] bool NeedsSafeSnapshot(const Transaction* txn) const noexcept;
   [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
+  [[nodiscard]] MdlExecContext BuildMdlExecContext() const noexcept;
   [[nodiscard]] Status AcquireMdlTargets(
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
-  [[nodiscard]] Status AcquireClosureMdl(
-      uint64_t owner_id,
-      const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
-          compute_targets,
-      std::string_view op_name,
-      std::vector<MdlLockTarget>* out_locked = nullptr);
-  [[nodiscard]] Status AcquireDropIndexMdl(uint64_t owner_id,
-                                           const ast::DropIndexStmt& stmt);
-  [[nodiscard]] Status AcquireDropTableMdl(uint64_t owner_id,
-                                           const ast::DropTableStmt& stmt);
-  [[nodiscard]] Status AcquireSequenceMdl(uint64_t owner_id,
-                                          const ast::Statement& stmt);
   [[nodiscard]] Status AcquireStatementMdl(
       uint64_t owner_id, const ast::Statement& stmt, bool force_share = false,
       std::vector<MdlLockTarget>* out_locked = nullptr);
@@ -719,28 +540,11 @@ class Session {
   uint32_t conn_id_ = 0;
   uint64_t last_txn_id_ = 0;
 
-  // Startup GUC baseline (`DbConfig` defaults + startup `application_name`)
-  // restored by `RESET <param>`, `SET ... = DEFAULT`, and `RESET ALL`.
-  SessionGucs reset_gucs_;
+  // Transactional session GUCs and default transaction characteristics.
+  SessionConfig config_;
 
-  // Session-level default transaction characteristics inherited by `BEGIN`
-  // when options are omitted and used for auto-commit queries in `IDLE`.
-  TxnCharacteristics session_default_txn_chars_;
-
-  // Transactional GUC rollback state for `SET SESSION CHARACTERISTICS` and
-  // writable session GUCs (`statement_timeout`,
-  // `idle_in_transaction_session_timeout`, `lock_timeout`,
-  // `application_name`):
-  // - `txn_saved_session_chars_` / `txn_saved_gucs_`: snapshots captured on
-  //   `BEGIN` / chained start, restored on full `ROLLBACK` or failed `COMMIT`.
-  // - `savepoint_session_chars_` / `savepoint_gucs_`: parallel stacks indexed
-  //   identically to `active_txn_`'s savepoint stack so `ROLLBACK TO` reverts
-  //   post-savepoint changes while `RELEASE` keeps them live.
-  GucFrame gucs_;
-  std::optional<TxnCharacteristics> txn_saved_session_chars_;
-  std::vector<TxnCharacteristics> savepoint_session_chars_;
-  std::optional<GucFrame> txn_saved_gucs_;
-  std::vector<GucFrame> savepoint_gucs_;
+  // Per-statement Metadata Lock (MDL) acquisition coordinator.
+  MetadataLockPlanner mdl_planner_{nullptr, nullptr};
 
   // Steady-clock timestamp (ns) when the session last finished work while
   // `txn_state_ != IDLE` (`0` when `IDLE`), used for embedded lazy
@@ -756,8 +560,9 @@ class Session {
   // transaction boundaries for the lifetime of this connection).
   SessionSequenceState seq_state_;
 
-  std::unordered_map<std::string, PreparedStatement> prepared_statements_;
-  std::unordered_map<std::string, Portal> portals_;
+  ankerl::unordered_dense::map<std::string, PreparedStatement>
+      prepared_statements_;
+  ankerl::unordered_dense::map<std::string, Portal> portals_;
   std::unique_ptr<SimpleQueryStream> simple_stream_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_{};
   bool active_portal_exec_armed_ = false;

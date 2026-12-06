@@ -172,8 +172,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // Arm statement timeout & `pg_stat_activity` state around `Parse` so
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
-  ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
@@ -376,7 +376,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   if (bind_cacheable && entry.plan_cache != nullptr) {
     entry.plan_cache->cached_parse_bind = PlanCacheState::CachedParseBind{
         std::move(bound_res).value(), parse_ddl_epoch,
-        gucs_.effective.search_path, gucs_.effective.timezone,
+        config_.effective().search_path, config_.effective().timezone,
         entry.param_types};
   }
 
@@ -407,7 +407,7 @@ Status Session::Bind(
   }
 
   ScopeExit refresh_guard{[this]() { OnNonQueryProtocolStepEnd(); }};
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
 
   const auto stmt_it = prepared_statements_.find(stmt_name);
   if (stmt_it == prepared_statements_.end()) {
@@ -841,8 +841,8 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     }
 
     StreamingQueryState* st = portal.stream.get();
-    ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+    ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
     ScopedCatalogTxnView catalog_view(
         (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
@@ -1138,7 +1138,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
   // Snapshot SQL text locally BEFORE any call that may trigger
   // `AbortForTermination()` (which clears `portals_` and frees `portal`).
   const std::string portal_sql = portal.sql;
-  ScopedTimeZone outer_tz_guard(gucs_.effective.timezone_spec);
+  ScopedTimeZone outer_tz_guard(config_.effective().timezone_spec);
 
   // Reject re-execution of a portal whose prior streaming or materialization
   // attempt failed rather than returning a bogus empty `CommandComplete`.
@@ -1274,8 +1274,8 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     }
 
     StreamingQueryState* st = portal.stream.get();
-    ScopedSearchPath search_path_guard(gucs_.effective.search_path);
-  ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
+    ScopedSearchPath search_path_guard(config_.effective().search_path);
+  ScopedTimeZone tz_guard(config_.effective().timezone_spec);
     ScopedCatalogTxnView catalog_view(
         (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
@@ -1488,7 +1488,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
       wire_detail::AppendDataChunkRows(
           &pkt, chunk, portal.row_in_chunk_cursor,
           portal.row_in_chunk_cursor + take,
-          gucs_.effective.timezone_spec.get());
+          config_.effective().timezone_spec.get());
 
       portal.row_in_chunk_cursor += take;
       batch_rows += take;
@@ -1514,7 +1514,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
            pkt.size() < session_detail::kWireStreamBatchTargetBytes &&
            (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
       wire_detail::AppendDataRow(&pkt, all_rows[portal.row_cursor],
-                                 gucs_.effective.timezone_spec.get());
+                                 config_.effective().timezone_spec.get());
       ++portal.row_cursor;
       ++batch_rows;
       ++fetched_so_far;

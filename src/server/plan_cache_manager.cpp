@@ -1,14 +1,16 @@
 // =============================================================================
-// server/session_plan_cache.cpp — Prepared Plan Cache & PSP Dispatch
+// server/plan_cache_manager.cpp — Prepared Plan Cache & PSP Dispatch
 // =============================================================================
 //
-// Implements `Session::PreparePlanForExecution`, including Generic vs Custom
-// plan caching, Phase 4.5b Parameter-Sensitive Plan (PSP) sensitivity
-// analysis & bucketed LRU variant caching, and MVCC/stats/GUC invalidation.
+// Implements `PlanCacheManager::PreparePlan` and `BuildOptimizerContext`,
+// including Generic vs Custom plan caching, Phase 4.5b Parameter-Sensitive
+// Plan (PSP) sensitivity analysis & bucketed LRU variant caching, and
+// MVCC/stats/GUC invalidation using `ankerl::unordered_dense`.
 // =============================================================================
 
-#include "server/session.hpp"
-#include "server/session_internal.hpp"
+#include "server/plan_cache_manager.hpp"
+
+#include <ankerl/unordered_dense.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -16,8 +18,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -28,7 +28,7 @@
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer.hpp"
 #include "planner/physical_plan.hpp"
-#include "server/database.hpp"
+#include "server/session_internal.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -316,15 +316,25 @@ bool AnyMetadataHiddenBySnapshot(
 
 }  // namespace
 
-Session::PlanCacheState::PlanCacheState() = default;
-Session::PlanCacheState::~PlanCacheState() = default;
+PlanCacheState::PlanCacheState() = default;
+PlanCacheState::~PlanCacheState() = default;
 
-Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
+OptimizerContext PlanCacheManager::BuildOptimizerContext(
+    const Catalog* catalog, const SessionConfig& config,
+    uint64_t snapshot_read_ts) noexcept {
+  OptimizerContext ctx;
+  ctx.catalog = catalog;
+  ctx.snapshot_read_ts = snapshot_read_ts;
+  ctx.config = config.effective().optimizer;
+  return ctx;
+}
+
+Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
+    Catalog* catalog, const MetadataLockPlanner& mdl_planner,
+    const MdlExecContext& mdl_ctx, const SessionConfig& config,
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
-  Catalog* catalog = db_->catalog();
-
   auto make_prepared = [](std::shared_ptr<const PhysicalPlanNode> plan,
                           BoundStmtKind kind) {
     return PreparedExecutionPlan{std::move(plan), kind};
@@ -355,13 +365,14 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     // Acquire canonical `SHARE` sequence MDL (`TABLE < SEQUENCE`) for any
     // `IDENTITY` or `DEFAULT nextval(...)` sequences referenced by target table
     // columns on `INSERT` / `UPDATE`.
-    if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound);
+    if (Status seq_mdl_st = mdl_planner.AcquirePostBindDmlSequenceMdl(
+            txn->txn_id(), *bound, mdl_ctx);
         !seq_mdl_st.ok()) {
       return seq_mdl_st;
     }
 
     if (plan_cache != nullptr &&
-        gucs_.effective.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
+        config.effective().plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
         exec_ctx != nullptr && exec_ctx->params != nullptr &&
         !exec_ctx->params->empty()) {
       if (Status sub_st = SubstituteParamsInBoundStatement(bound.get(),
@@ -372,7 +383,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     }
 
     auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
+        *bound, BuildOptimizerContext(catalog, config, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -386,17 +397,17 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   // OptimizerConfig)
   // ---------------------------------------------------------------------------
   const uint64_t cur_ddl_epoch = catalog->ddl_epoch();
-  const std::vector<std::string>& cur_search_path = gucs_.effective.search_path;
-  const std::string& cur_timezone = gucs_.effective.timezone;
-  const OptimizerConfig& cur_opt_config = gucs_.effective.optimizer;
+  const std::vector<std::string>& cur_search_path =
+      config.effective().search_path;
+  const std::string& cur_timezone = config.effective().timezone;
+  const OptimizerConfig& cur_opt_config = config.effective().optimizer;
   const std::vector<LogicalType> cur_param_types =
       (param_type_hints != nullptr) ? *param_type_hints
                                     : std::vector<LogicalType>{};
 
   // Query `Catalog::GetTableStatsVersion(table_id)` at most once per unique
-  // `table_id` across `generic_plan`, `warmup_tracked`, and `psp_variants` so
-  // plan-cache validation never re-acquires `Catalog::cache_mu_` redundantly.
-  std::unordered_map<uint32_t, uint64_t> observed_stats_versions;
+  // `table_id` across `generic_plan`, `warmup_tracked`, and `psp_variants`.
+  ankerl::unordered_dense::map<uint32_t, uint64_t> observed_stats_versions;
   auto stats_versions_match =
       [catalog, &observed_stats_versions](
           const std::vector<std::pair<uint32_t, uint64_t>>& recorded) {
@@ -518,7 +529,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       bound = std::move(bound_res).value();
     }
 
-    if (Status seq_mdl_st = AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound);
+    if (Status seq_mdl_st = mdl_planner.AcquirePostBindDmlSequenceMdl(
+            txn->txn_id(), *bound, mdl_ctx);
         !seq_mdl_st.ok()) {
       return seq_mdl_st;
     }
@@ -539,7 +551,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     }
 
     auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(catalog, txn->read_ts()));
+        *bound, BuildOptimizerContext(catalog, config, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -573,8 +585,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     }
 
     std::vector<MdlLockTarget> seq_targets;
-    if (Status seq_mdl_st =
-            AcquirePostBindDmlSequenceMdl(txn->txn_id(), *bound, &seq_targets);
+    if (Status seq_mdl_st = mdl_planner.AcquirePostBindDmlSequenceMdl(
+            txn->txn_id(), *bound, mdl_ctx, &seq_targets);
         !seq_mdl_st.ok()) {
       return seq_mdl_st;
     }
@@ -584,7 +596,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
-    OptimizerContext opt_ctx = BuildOptimizerContext(catalog, txn->read_ts());
+    OptimizerContext opt_ctx =
+        BuildOptimizerContext(catalog, config, txn->read_ts());
     opt_ctx.psp_sample_params = psp_sample_params;
     auto physical_res = session_detail::BuildPhysicalPlan(*bound, opt_ctx);
     if (!physical_res.ok()) {
@@ -614,7 +627,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   // ---------------------------------------------------------------------------
   // Plan Cache Mode Decision Matrix
   // ---------------------------------------------------------------------------
-  const PlanCacheMode mode = gucs_.effective.plan_cache_mode;
+  const PlanCacheMode mode = config.effective().plan_cache_mode;
 
   // 1. `force_custom_plan`: always bind + substitute params + replan fresh.
   if (mode == PlanCacheMode::FORCE_CUSTOM_PLAN) {
@@ -637,8 +650,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
             plan_cache->generic_plan->max_meta_created_commit_ts) {
       const CachedGenericPlan& cached = *plan_cache->generic_plan;
       if (!cached.post_bind_seq_mdl_targets.empty()) {
-        if (Status seq_st = AcquireMdlTargets(
-                txn->txn_id(), cached.post_bind_seq_mdl_targets);
+        if (Status seq_st = mdl_planner.AcquireMdlTargets(
+                txn->txn_id(), cached.post_bind_seq_mdl_targets, mdl_ctx);
             !seq_st.ok()) {
           return seq_st;
         }
@@ -675,9 +688,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       txn->read_ts() >=
           plan_cache->generic_plan->max_meta_created_commit_ts) {
     if (!plan_cache->generic_plan->post_bind_seq_mdl_targets.empty()) {
-      if (Status seq_st = AcquireMdlTargets(
+      if (Status seq_st = mdl_planner.AcquireMdlTargets(
               txn->txn_id(),
-              plan_cache->generic_plan->post_bind_seq_mdl_targets);
+              plan_cache->generic_plan->post_bind_seq_mdl_targets, mdl_ctx);
           !seq_st.ok()) {
         return seq_st;
       }
@@ -699,7 +712,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
   //      fall through to the 5-run Custom Plan warmup + single Generic Plan
   //      heuristic.
   std::unique_ptr<BoundStatement> first_bound;
-  if (gucs_.effective.enable_psp_cache && exec_ctx != nullptr &&
+  if (config.effective().enable_psp_cache && exec_ctx != nullptr &&
       exec_ctx->params != nullptr && !exec_ctx->params->empty()) {
     PspStatementProfile local_profile;
     const PspStatementProfile* active_profile = nullptr;
@@ -752,8 +765,9 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
       if (hit_it != variants.end() &&
           txn->read_ts() >= hit_it->plan.max_meta_created_commit_ts) {
         if (!hit_it->plan.post_bind_seq_mdl_targets.empty()) {
-          if (Status seq_st = AcquireMdlTargets(
-                  txn->txn_id(), hit_it->plan.post_bind_seq_mdl_targets);
+          if (Status seq_st = mdl_planner.AcquireMdlTargets(
+                  txn->txn_id(), hit_it->plan.post_bind_seq_mdl_targets,
+                  mdl_ctx);
               !seq_st.ok()) {
             return seq_st;
           }
@@ -892,8 +906,8 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
 
   if (candidate->estimated_cost <= avg_custom_cost + 1e-9) {
     if (candidate_from_cache && !candidate->post_bind_seq_mdl_targets.empty()) {
-      if (Status seq_st = AcquireMdlTargets(
-              txn->txn_id(), candidate->post_bind_seq_mdl_targets);
+      if (Status seq_st = mdl_planner.AcquireMdlTargets(
+              txn->txn_id(), candidate->post_bind_seq_mdl_targets, mdl_ctx);
           !seq_st.ok()) {
         return seq_st;
       }
