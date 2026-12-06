@@ -5,6 +5,8 @@
   "dependencies": [
     "rocksdb",
     "lz4",
+    "xxhash",
+    "unordered-dense",
     "re2",
     "libpg-query",
     "nlohmann-json",

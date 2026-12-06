@@ -22,6 +22,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
+#include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -32,19 +33,14 @@ namespace rocksql {
 namespace {
 
 std::string EncodeUint64BE(uint64_t value) {
-  std::string out(8, '\0');
-  for (size_t i = 0; i < 8; ++i) {
-    out[i] = static_cast<char>((value >> ((7u - i) * 8u)) & 0xFFu);
-  }
+  std::string out;
+  out.reserve(8);
+  binary_codec::AppendU64Be(&out, value);
   return out;
 }
 
 uint64_t DecodeUint64BE(std::string_view bytes) {
-  uint64_t value = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    value = (value << 8u) | static_cast<uint8_t>(bytes[i]);
-  }
-  return value;
+  return binary_codec::DecodeU64Be(bytes.data());
 }
 
 // Returns true iff `lk` belongs to a table or secondary index dropped (or rolled

@@ -4,6 +4,8 @@
 
 #include "txn/spill_store.hpp"
 
+#include "common/binary_codec.hpp"
+
 #include <fcntl.h>
 #include <fmt/format.h>
 #include <lz4.h>
@@ -31,17 +33,11 @@ namespace fs = std::filesystem;
 std::atomic<uint64_t> g_spill_file_seq{1};
 
 void EncodeU32Le(uint32_t value, uint8_t* dst) noexcept {
-  dst[0] = static_cast<uint8_t>(value & 0xFFU);
-  dst[1] = static_cast<uint8_t>((value >> 8) & 0xFFU);
-  dst[2] = static_cast<uint8_t>((value >> 16) & 0xFFU);
-  dst[3] = static_cast<uint8_t>((value >> 24) & 0xFFU);
+  binary_codec::EncodeU32Le(value, dst);
 }
 
 uint32_t DecodeU32Le(const uint8_t* src) noexcept {
-  return static_cast<uint32_t>(src[0]) |
-         (static_cast<uint32_t>(src[1]) << 8) |
-         (static_cast<uint32_t>(src[2]) << 16) |
-         (static_cast<uint32_t>(src[3]) << 24);
+  return binary_codec::DecodeU32Le(src);
 }
 
 // Closes `fd` (never retrying close() on EINTR per POSIX fd lifecycle rules)

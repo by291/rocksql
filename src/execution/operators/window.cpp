@@ -74,13 +74,13 @@
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
+#include "common/timezone.hpp"
 #include "storage/row_codec.hpp"
 
 namespace rocksql {
 namespace {
 
 constexpr size_t kCancelCheckStride = 1024;
-constexpr int64_t kUsecsPerDay = 86400LL * 1'000'000LL;
 constexpr uint64_t kMinWindowPageTargetBytes = 8ULL * 1024ULL;
 
 // Process-wide monotonic worker sequence counter so parallel workers created

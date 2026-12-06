@@ -46,6 +46,7 @@
 #include <unordered_map>
 
 #include "common/config.hpp"
+#include "common/hash_utils.hpp"
 #include "common/status.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/txn.hpp"
@@ -225,13 +226,6 @@ class TxnManager {
  private:
   struct CommitRequest;
   struct InBatchKeyState;
-
-  struct TransparentStringHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view sv) const noexcept {
-      return std::hash<std::string_view>{}(sv);
-    }
-  };
 
   using InBatchWriteMap =
       std::unordered_map<std::string, InBatchKeyState, TransparentStringHash,

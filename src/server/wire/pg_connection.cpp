@@ -47,6 +47,7 @@
 
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
+#include "common/scope_exit.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -54,19 +55,6 @@ namespace rocksql {
 namespace {
 
 constexpr auto kAsTuple = asio::as_tuple(asio::use_awaitable);
-
-template <typename Fn>
-class ScopeExit {
- public:
-  explicit ScopeExit(Fn fn) noexcept : fn_(std::move(fn)) {}
-  ~ScopeExit() { fn_(); }
-
-  ScopeExit(const ScopeExit&) = delete;
-  ScopeExit& operator=(const ScopeExit&) = delete;
-
- private:
-  Fn fn_;
-};
 
 // Formats a frontend message type byte safely for wire error responses.
 // Printable ASCII characters render as `'X'`, whereas control bytes (including

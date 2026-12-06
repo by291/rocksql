@@ -42,6 +42,8 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/binary_codec.hpp"
+#include "common/scope_exit.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/tuple_utils.hpp"
 #include "parser/ast.hpp"
@@ -61,15 +63,11 @@ bool SupportsBinaryParamType(TypeId id) noexcept {
 }
 
 uint32_t ReadBeU32(const char* p) noexcept {
-  const auto* u = reinterpret_cast<const uint8_t*>(p);
-  return (static_cast<uint32_t>(u[0]) << 24) |
-         (static_cast<uint32_t>(u[1]) << 16) |
-         (static_cast<uint32_t>(u[2]) << 8) | static_cast<uint32_t>(u[3]);
+  return binary_codec::DecodeU32Be(p);
 }
 
 uint64_t ReadBeU64(const char* p) noexcept {
-  return (static_cast<uint64_t>(ReadBeU32(p)) << 32) |
-         static_cast<uint64_t>(ReadBeU32(p + 4));
+  return binary_codec::DecodeU64Be(p);
 }
 
 Status ValidateWireFormatCodes(
@@ -134,15 +132,6 @@ LogicalType ResolvePgParamOid(const Catalog* catalog, uint32_t oid) {
   }
   return t;
 }
-
-template <typename Fn>
-struct ScopeExit {
-  Fn fn;
-  ~ScopeExit() { fn(); }
-};
-
-template <typename Fn>
-ScopeExit(Fn) -> ScopeExit<Fn>;
 
 }  // namespace
 

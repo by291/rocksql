@@ -7,6 +7,8 @@
 #include <limits>
 #include <utility>
 
+#include "common/binary_codec.hpp"
+
 namespace rocksql::txn_write_buffer_detail {
 
 // -----------------------------------------------------------------------------
@@ -14,51 +16,33 @@ namespace rocksql::txn_write_buffer_detail {
 // -----------------------------------------------------------------------------
 
 void AppendU32Le(uint32_t value, std::string* dst) {
-  const uint8_t bytes[4] = {
-      static_cast<uint8_t>(value & 0xFFU),
-      static_cast<uint8_t>((value >> 8) & 0xFFU),
-      static_cast<uint8_t>((value >> 16) & 0xFFU),
-      static_cast<uint8_t>((value >> 24) & 0xFFU),
-  };
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+  binary_codec::AppendU32Le(dst, value);
 }
 
 std::string EncodeU32Le(uint32_t value) {
   std::string out;
   out.reserve(sizeof(uint32_t));
-  AppendU32Le(value, &out);
+  binary_codec::AppendU32Le(&out, value);
   return out;
 }
 
 uint32_t DecodeU32Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
+  return binary_codec::DecodeU32Le(src);
 }
 
 void AppendU64Le(uint64_t value, std::string* dst) {
-  uint8_t bytes[8];
-  for (size_t i = 0; i < 8; ++i) {
-    bytes[i] = static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU);
-  }
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+  binary_codec::AppendU64Le(dst, value);
 }
 
 std::string EncodeU64Le(uint64_t value) {
   std::string out;
   out.reserve(sizeof(uint64_t));
-  AppendU64Le(value, &out);
+  binary_codec::AppendU64Le(&out, value);
   return out;
 }
 
 uint64_t DecodeU64Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  uint64_t value = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    value |= static_cast<uint64_t>(p[i]) << (i * 8U);
-  }
-  return value;
+  return binary_codec::DecodeU64Le(src);
 }
 
 // -----------------------------------------------------------------------------

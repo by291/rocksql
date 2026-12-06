@@ -32,6 +32,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/sql_ident.hpp"
 #include "function/function_registry.hpp"
 
 namespace rocksql::binder_detail {
@@ -67,73 +68,12 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
                          "relation \"" + std::string(raw) + "\" does not exist");
   }
 
-  // Split optional `schema.` qualifier outside double quotes, trim whitespace,
-  // unescape PostgreSQL `""` -> `"` inside quoted identifiers, and fold
-  // unquoted ASCII identifiers to lowercase.
-  auto trim_ws = [](std::string_view sv) {
-    while (!sv.empty() &&
-           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
-            sv.front() == '\r')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() &&
-           (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\n' ||
-            sv.back() == '\r')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
-  auto parse_ident = [](std::string_view s) -> std::string {
-    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-      s.remove_prefix(1);
-      s.remove_suffix(1);
-      std::string out;
-      out.reserve(s.size());
-      for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '"' && i + 1 < s.size() && s[i + 1] == '"') {
-          out.push_back('"');
-          ++i;
-        } else {
-          out.push_back(s[i]);
-        }
-      }
-      return out;
-    }
-    std::string out;
-    out.reserve(s.size());
-    for (char ch : s) {
-      out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
-                                             : ch);
-    }
-    return out;
-  };
-
   std::string schema;
   std::string rel;
-  bool in_quotes = false;
-  size_t dot_pos = std::string_view::npos;
-  for (size_t i = 0; i < trimmed.size(); ++i) {
-    if (trimmed[i] == '"') {
-      if (in_quotes && i + 1 < trimmed.size() && trimmed[i + 1] == '"') {
-        ++i;
-      } else {
-        in_quotes = !in_quotes;
-      }
-    } else if (trimmed[i] == '.' && !in_quotes) {
-      if (dot_pos != std::string_view::npos) {
-        return Status::Error(
-            SqlState::UNDEFINED_TABLE,
-            "relation \"" + std::string(raw) + "\" does not exist");
-      }
-      dot_pos = i;
-    }
-  }
-  if (dot_pos != std::string_view::npos) {
-    schema = parse_ident(trim_ws(trimmed.substr(0, dot_pos)));
-    rel = parse_ident(trim_ws(trimmed.substr(dot_pos + 1)));
-  } else {
-    rel = parse_ident(trimmed);
+  if (!ParseQualifiedIdentifier(trimmed, &schema, &rel)) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "relation \"" + std::string(raw) + "\" does not exist");
   }
 
   // Resolve tables, views, sequences, secondary indexes, and explicit PK

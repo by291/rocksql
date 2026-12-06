@@ -37,6 +37,7 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/sql_ident.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/exec_context.hpp"
@@ -52,86 +53,6 @@ namespace {
 // -----------------------------------------------------------------------------
 // Qualified Relation / Sequence Name Parsing & Resolution Helpers
 // -----------------------------------------------------------------------------
-
-// Splits an optional `[schema.]name` string argument, trimming ASCII whitespace,
-// unquoting PostgreSQL `"..."` identifiers (unescaping `""` -> `"`), and
-// folding unquoted ASCII identifiers to lowercase.
-bool ParseQualifiedIdentifier(std::string_view raw, std::string* schema_out,
-                              std::string* name_out) {
-  auto trim = [](std::string_view sv) {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                           sv.front() == '\n' || sv.front() == '\r')) {
-      sv.remove_prefix(1);
-    }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                           sv.back() == '\n' || sv.back() == '\r')) {
-      sv.remove_suffix(1);
-    }
-    return sv;
-  };
-
-  auto parse_segment = [](std::string_view seg) -> std::string {
-    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
-      seg.remove_prefix(1);
-      seg.remove_suffix(1);
-      std::string out;
-      out.reserve(seg.size());
-      for (size_t i = 0; i < seg.size(); ++i) {
-        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
-          out.push_back('"');
-          ++i;
-        } else {
-          out.push_back(seg[i]);
-        }
-      }
-      return out;
-    }
-
-    std::string out;
-    out.reserve(seg.size());
-    for (char ch : seg) {
-      out.push_back((ch >= 'A' && ch <= 'Z')
-                        ? static_cast<char>(ch - 'A' + 'a')
-                        : ch);
-    }
-    return out;
-  };
-
-  raw = trim(raw);
-  if (raw.empty()) {
-    return false;
-  }
-
-  bool in_quotes = false;
-  size_t dot_pos = std::string_view::npos;
-  for (size_t i = 0; i < raw.size(); ++i) {
-    if (raw[i] == '"') {
-      if (in_quotes && i + 1 < raw.size() && raw[i + 1] == '"') {
-        ++i;
-      } else {
-        in_quotes = !in_quotes;
-      }
-    } else if (raw[i] == '.' && !in_quotes) {
-      if (dot_pos != std::string_view::npos) {
-        return false;
-      }
-      dot_pos = i;
-    }
-  }
-
-  if (dot_pos == std::string_view::npos) {
-    // Leave `schema_out` empty so callers resolve unqualified identifiers
-    // through `Catalog::ResolveSequence` / `Catalog::ResolveTable` using the
-    // active `ScopedSearchPath`.
-    schema_out->clear();
-    *name_out = parse_segment(raw);
-  } else {
-    *schema_out = parse_segment(trim(raw.substr(0, dot_pos)));
-    *name_out = parse_segment(trim(raw.substr(dot_pos + 1)));
-  }
-
-  return !name_out->empty();
-}
 
 // Formats a PostgreSQL identifier for `pg_get_serial_sequence` output
 // (double-quoting only when required by non-lowercase / special characters).

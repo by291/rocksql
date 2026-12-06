@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "common/status.hpp"
+#include "common/timezone.hpp"
 
 namespace rocksql {
 
@@ -51,11 +52,9 @@ namespace rocksql {
 inline constexpr uint64_t kMaxPgTimeoutMs = 2147483647ULL;
 
 // PostgreSQL DATE/TIMESTAMP epoch is `2000-01-01 00:00:00 UTC`, which sits
-// exactly 10,957 days (30 years × 365 + 7 leap years: 1972..1996) after Unix
-// epoch `1970-01-01 00:00:00 UTC`. Matches `kPgUnixEpochDayOffset` in
-// `src/common/value.cpp`.
+// exactly `kPgEpochUnixSec` seconds (10,957 days) after Unix epoch.
 inline constexpr int64_t kPgUnixEpochOffsetUsecs =
-    10957LL * 86'400LL * 1'000'000LL;
+    kPgEpochUnixSec * kUsecsPerSec;
 
 // Returns the current UTC wall-clock time as microseconds relative to the
 // PostgreSQL epoch (`2000-01-01 00:00:00 UTC`).

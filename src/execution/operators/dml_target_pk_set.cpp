@@ -12,6 +12,7 @@
 #include "common/config.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/memory_manager.hpp"
+#include "common/hash_utils.hpp"
 #include "txn/spill_store.hpp"
 #include "txn/txn.hpp"
 
@@ -21,16 +22,6 @@ namespace {
 
 constexpr size_t kDmlPkMaxRunsBeforeCompaction = 8;
 constexpr uint64_t kHashNodeOverheadBytes = 48ULL;
-
-struct TransparentStringHash {
-  using is_transparent = void;
-  size_t operator()(std::string_view sv) const noexcept {
-    return std::hash<std::string_view>{}(sv);
-  }
-  size_t operator()(const std::string& s) const noexcept {
-    return std::hash<std::string_view>{}(s);
-  }
-};
 
 struct TransparentStringEq {
   using is_transparent = void;

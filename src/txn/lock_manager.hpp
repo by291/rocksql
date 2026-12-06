@@ -63,6 +63,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "common/hash_utils.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "txn/lock_mode.hpp"
@@ -189,17 +190,6 @@ class LockManager {
   [[nodiscard]] bool HasWaiterForHolder(uint64_t holder_txn_id) const;
 
  private:
-  struct TransparentStringHash {
-    using is_transparent = void;
-
-    size_t operator()(std::string_view sv) const noexcept {
-      return std::hash<std::string_view>{}(sv);
-    }
-    size_t operator()(const std::string& s) const noexcept {
-      return std::hash<std::string_view>{}(s);
-    }
-  };
-
   struct HolderInfo {
     uint8_t mode_mask = 0;
     uint32_t session_pid = 0;

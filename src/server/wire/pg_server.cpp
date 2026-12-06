@@ -45,6 +45,7 @@
 #include <utility>
 
 #include "common/session_activity.hpp"
+#include "common/scope_exit.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_connection.hpp"
 #include "server/wire/pg_wire.hpp"
@@ -100,21 +101,6 @@ void SuppressProcessSigpipeOnce() {
   static std::once_flag sigpipe_once;
   std::call_once(sigpipe_once, []() { std::signal(SIGPIPE, SIG_IGN); });
 }
-
-// Lightweight RAII scope guard guaranteeing coroutine teardown invariants
-// (releasing `work_guard_` / `active_sockets_`) even if an exception unwinds.
-template <typename Fn>
-class ScopeExit {
- public:
-  explicit ScopeExit(Fn fn) noexcept : fn_(std::move(fn)) {}
-  ~ScopeExit() { fn_(); }
-
-  ScopeExit(const ScopeExit&) = delete;
-  ScopeExit& operator=(const ScopeExit&) = delete;
-
- private:
-  Fn fn_;
-};
 
 }  // namespace
 

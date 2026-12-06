@@ -9,6 +9,8 @@ include(CTest)
 
 find_package(RocksDB CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
+find_package(xxHash CONFIG REQUIRED)
+find_package(unordered_dense CONFIG REQUIRED)
 find_package(re2 CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
@@ -181,11 +183,13 @@ target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_core
   PUBLIC
     RocksDB::rocksdb
-    unofficial::libpg-query::libpg-query
-    nlohmann_json::nlohmann_json
+    xxHash::xxhash
+    unordered_dense::unordered_dense
     spdlog::spdlog
     fmt::fmt
   PRIVATE
+    unofficial::libpg-query::libpg-query
+    nlohmann_json::nlohmann_json
     lz4::lz4
     re2::re2
     CLI11::CLI11
@@ -220,6 +224,7 @@ if(BUILD_TESTING)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_unit_tests
     tests/unit/common_test.cpp
+    tests/unit/common_utils_test.cpp
     tests/unit/session_activity_test.cpp
     tests/unit/logging_cli_test.cpp
     tests/unit/types_codec_test.cpp

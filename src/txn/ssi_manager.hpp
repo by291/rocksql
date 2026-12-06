@@ -62,6 +62,7 @@
 #include <vector>
 
 #include "common/session_activity.hpp"
+#include "common/hash_utils.hpp"
 #include "common/status.hpp"
 
 namespace rocksql {
@@ -207,17 +208,6 @@ class SsiManager {
   [[nodiscard]] size_t DeferrableWaiterCount() const;
 
  private:
-  struct TransparentStringHash {
-    using is_transparent = void;
-
-    size_t operator()(std::string_view sv) const noexcept {
-      return std::hash<std::string_view>{}(sv);
-    }
-    size_t operator()(const std::string& s) const noexcept {
-      return std::hash<std::string_view>{}(s);
-    }
-  };
-
   struct KeyRange {
     std::string start;
     std::string end;  // Empty denotes an unbounded upper end.
