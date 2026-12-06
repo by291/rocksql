@@ -68,25 +68,39 @@ std::string FormatWireMessageType(char msg_type) {
   return fmt::format("0x{:02x}", byte);
 }
 
+template <typename T>
+struct IsResult : std::false_type {};
+
+template <typename T>
+struct IsResult<Result<T>> : std::true_type {};
+
+template <typename T>
+constexpr bool kIsResultV = IsResult<T>::value;
+
+Status WorkerQueueFullStatus() {
+  return Status::Error(
+      SqlState::TOO_MANY_CONNECTIONS,
+      "server worker queue is full; please retry later");
+}
+
 // Offloads synchronous compute/storage work `fn()` onto `pool` at `priority`
 // and posts completion back onto the awaiting coroutine's single-threaded Asio
 // `io_context` reactor (`io_exec`):
-//   1. `asio::async_initiate` + `asio::post(io_exec, ...)`: `pool.Submit()` runs
-//      `fn()` on a `WorkerPool` OS thread; posting the completion handler back
-//      to `io_exec` guarantees `PgConnection`'s coroutine frame, `AsyncStream`
+//   1. `asio::async_initiate` + `asio::post(io_exec, ...)`: `pool.TrySubmit()`
+//      runs `fn()` on a `WorkerPool` OS thread; posting completion back to
+//      `io_exec` guarantees `PgConnection`'s coroutine frame, `AsyncStream`
 //      socket writes, and `Session` access stay strictly serialized on the
 //      reactor thread.
 //   2. `io_work` + `shared_handler`: `asio::make_work_guard(io_exec)` keeps
-//      `io_context::run()` alive while `fn()` runs off-thread (even when callers
-//      do not hold an outer work guard). Wrapping Asio's move-only handler in
-//      `std::shared_ptr` satisfies `std::function<void()>` copyability, and
-//      moving it into `asio::post` ensures handler cleanup happens on `io_exec`.
-//   3. `std::exception_ptr` + `std::optional<Ret>`: `std::optional<Ret>` avoids
-//      requiring default constructibility for return types like `Result<T>`.
-//      Any thrown exception (or defensive post-`Stop()` rejection) is captured
-//      into `std::exception_ptr` and rethrown on `io_exec` via Asio's
-//      `disposition_traits<std::exception_ptr>`, preventing silent hangs or
-//      worker crashes.
+//      `io_context::run()` alive while `fn()` runs off-thread. Wrapping Asio's
+//      move-only handler in `std::shared_ptr` satisfies `std::function<void()>`
+//      copyability, and moving it into `asio::post` ensures handler cleanup
+//      happens on `io_exec`.
+//   3. Backpressure & shutdown handling: when `TrySubmit` returns `QUEUE_FULL`
+//      for a `Status` or `Result<T>` operation, we surface a structured
+//      `53300 too_many_connections` error back to the client instead of
+//      dropping the TCP connection. When `STOPPING` is returned, we raise a
+//      runtime error so the connection coroutine unwinds cleanly on shutdown.
 template <typename Fn>
 auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
     -> asio::awaitable<std::invoke_result_t<Fn>> {
@@ -107,7 +121,7 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
             std::make_shared<decltype(handler)>(std::move(handler));
         auto task_work = std::make_shared<Fn>(std::move(work));
 
-        const bool accepted = pool.Submit(
+        const WorkerPool::SubmitStatus submit_status = pool.TrySubmit(
             priority,
             [io_exec, io_work, shared_handler, task_work]() mutable {
               std::exception_ptr ex;
@@ -133,7 +147,28 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
                   });
             });
 
-        if (!accepted) {
+        if (submit_status == WorkerPool::SubmitStatus::QUEUE_FULL) {
+          task_work.reset();
+
+          std::exception_ptr ex;
+          std::optional<Ret> value;
+          if constexpr (std::is_same_v<Ret, Status> || kIsResultV<Ret>) {
+            value.emplace(WorkerQueueFullStatus());
+          } else {
+            ex = std::make_exception_ptr(
+                std::runtime_error("WorkerPool queue is full"));
+          }
+
+          asio::post(
+              io_exec,
+              [io_work = std::move(io_work),
+               shared_handler = std::move(shared_handler),
+               ex = std::move(ex),
+               value = std::move(value)]() mutable {
+                auto h = std::move(shared_handler);
+                (*h)(std::move(ex), std::move(value));
+              });
+        } else if (submit_status == WorkerPool::SubmitStatus::STOPPING) {
           // Defensive fallback: if `WorkerPool::Stop()` has already begun, post
           // an error back onto `io_exec` so the coroutine never hangs forever.
           task_work.reset();
@@ -153,6 +188,60 @@ auto RunOnWorkerPool(WorkerPool& pool, WorkerPool::Priority priority, Fn fn)
       asio::use_awaitable);
 
   co_return std::move(*result);
+}
+
+// Offloads a void teardown/abort action onto `pool` at `Priority::HIGH` so
+// `io_thread_` never blocks on `LockManager` / RocksDB / spill cleanup.
+// Falls back synchronously ONLY if `WorkerPool::Stop()` has already begun
+// during server shutdown, guaranteeing zero leaked transactions or locks.
+template <typename Fn>
+asio::awaitable<void> RunHighCleanupOnWorker(WorkerPool& pool, Fn fn) {
+  const auto io_exec = co_await asio::this_coro::executor;
+
+  co_await asio::async_initiate<decltype(asio::use_awaitable), void()>(
+      [&pool, io_exec, work = std::move(fn)](auto handler) mutable {
+        auto io_work = asio::make_work_guard(io_exec);
+        auto shared_handler =
+            std::make_shared<decltype(handler)>(std::move(handler));
+        auto task_work = std::make_shared<Fn>(std::move(work));
+
+        const WorkerPool::SubmitStatus submit_status = pool.TrySubmit(
+            WorkerPool::Priority::HIGH,
+            [io_exec, io_work, shared_handler, task_work]() mutable {
+              try {
+                (*task_work)();
+              } catch (...) {
+              }
+              task_work.reset();
+
+              asio::post(
+                  io_exec,
+                  [io_work = std::move(io_work),
+                   shared_handler = std::move(shared_handler)]() mutable {
+                    auto h = std::move(shared_handler);
+                    (*h)();
+                  });
+            });
+
+        if (submit_status != WorkerPool::SubmitStatus::ACCEPTED) {
+          // `Priority::HIGH` bypasses queue caps, so rejection only happens
+          // once `WorkerPool::Stop()` has begun draining during shutdown.
+          try {
+            (*task_work)();
+          } catch (...) {
+          }
+          task_work.reset();
+
+          asio::post(
+              io_exec,
+              [io_work = std::move(io_work),
+               shared_handler = std::move(shared_handler)]() mutable {
+                auto h = std::move(shared_handler);
+                (*h)();
+              });
+        }
+      },
+      asio::use_awaitable);
 }
 
 }  // namespace
@@ -294,9 +383,12 @@ asio::awaitable<void> PgConnection::Serve(
           });
     }
 
-    // Clear the terminate callback BEFORE resetting `conn.session_` so no
+    // Clear the terminate callback BEFORE destroying `conn.session_` so no
     // concurrent `TerminateByPid()` can invoke a stale wakeup hook or retain
-    // `wake_timer` past teardown, and any active txn/lock always unwinds cleanly.
+    // `wake_timer` past teardown. On normal exit we offload `session_.reset()`
+    // onto `worker_pool` (`Priority::HIGH`) so `io_thread_` never blocks on
+    // RocksDB / `LockManager` / spill teardown; `cleanup_session` stays as a
+    // fallback backstop if an exception unwinds the coroutine early.
     {
       ScopeExit cleanup_session([&conn]() noexcept {
         if (conn.session_ && conn.session_->activity()) {
@@ -308,7 +400,7 @@ asio::awaitable<void> PgConnection::Serve(
       while (!stop_requested.load(std::memory_order_acquire)) {
         if (conn.session_->activity() &&
             conn.session_->activity()->IsTerminated()) {
-          conn.session_->AbortForTermination();
+          co_await conn.AbortForTerminationAsync();
           (void)co_await wire_async::SendFatalErrorResponse(
               *conn.stream_,
               Status::Error(
@@ -348,7 +440,7 @@ asio::awaitable<void> PgConnection::Serve(
 
           if (conn.session_->activity() &&
               conn.session_->activity()->IsTerminated()) {
-            conn.session_->AbortForTermination();
+            co_await conn.AbortForTerminationAsync();
             (void)co_await wire_async::SendFatalErrorResponse(
                 *conn.stream_,
                 Status::Error(
@@ -359,11 +451,11 @@ asio::awaitable<void> PgConnection::Serve(
           }
 
           if (idle_timeout_ms > 0 && !timer_ec) {
-            // Idle-in-transaction deadline elapsed: abort the explicit txn
-            // immediately (releasing MVCC watermarks & `LockManager` MDL/row
-            // locks), emit `FATAL 25P03` with NO `ReadyForQuery`, and close
-            // the socket.
-            conn.session_->OnIdleInTransactionTimeout();
+            // Idle-in-transaction deadline elapsed: offload abort of the
+            // explicit txn onto `worker_pool` (releasing MVCC watermarks &
+            // `LockManager` MDL/row locks), emit `FATAL 25P03` with NO
+            // `ReadyForQuery`, and close the socket.
+            co_await conn.OnIdleInTransactionTimeoutAsync();
             (void)co_await wire_async::SendFatalErrorResponse(
                 *conn.stream_,
                 Status::Error(
@@ -407,7 +499,7 @@ asio::awaitable<void> PgConnection::Serve(
             !std::holds_alternative<TerminateMsg>(msg) &&
             conn.session_->activity() &&
             conn.session_->activity()->IsTerminated()) {
-          conn.session_->AbortForTermination();
+          co_await conn.AbortForTerminationAsync();
           (void)co_await wire_async::SendFatalErrorResponse(
               *conn.stream_,
               Status::Error(
@@ -420,6 +512,18 @@ asio::awaitable<void> PgConnection::Serve(
         if (!co_await conn.DispatchMessage(msg)) {
           break;
         }
+      }
+
+      // Offload session destruction (rollback of any open transaction, spill
+      // unlink, MDL/row lock release, and SessionRegistry unregister) onto a
+      // HIGH-priority worker so `io_thread_` stays strictly non-blocking.
+      if (conn.session_) {
+        if (conn.session_->activity()) {
+          conn.session_->activity()->ClearTerminateCallback();
+        }
+        std::unique_ptr<Session> dying_session = std::move(conn.session_);
+        co_await RunHighCleanupOnWorker(
+            worker_pool, [&dying_session]() { dying_session.reset(); });
       }
     }
 
@@ -449,6 +553,22 @@ asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   co_return (co_await wire_async::SendErrorResponse(*stream_, err)).ok();
 }
 
+asio::awaitable<void> PgConnection::AbortForTerminationAsync() {
+  if (!session_) {
+    co_return;
+  }
+  co_await RunHighCleanupOnWorker(
+      worker_pool_, [this]() { session_->AbortForTermination(); });
+}
+
+asio::awaitable<void> PgConnection::OnIdleInTransactionTimeoutAsync() {
+  if (!session_) {
+    co_return;
+  }
+  co_await RunHighCleanupOnWorker(
+      worker_pool_, [this]() { session_->OnIdleInTransactionTimeout(); });
+}
+
 asio::awaitable<bool> PgConnection::TerminateIfFatal(const Status& st) {
   // Check `25P03` before `IsTerminated()` because `OnIdleInTransactionTimeout`
   // also marks `SessionActivity` terminated; preserving `25P03` ensures clients
@@ -461,10 +581,11 @@ asio::awaitable<bool> PgConnection::TerminateIfFatal(const Status& st) {
 
   if (st.sql_state() == SqlState::ADMIN_SHUTDOWN ||
       (session_->activity() && session_->activity()->IsTerminated())) {
-    // Emit `FATAL 57P01` with NO `ReadyForQuery` ('Z') and release any held
-    // explicit transaction/lock immediately — even when self-termination
-    // (`SELECT pg_terminate_backend(pg_backend_pid())`) ran inside the query.
-    session_->AbortForTermination();
+    // Emit `FATAL 57P01` with NO `ReadyForQuery` ('Z') and offload release of
+    // any held explicit transaction/lock onto `worker_pool_` immediately — even
+    // when self-termination (`SELECT pg_terminate_backend(pg_backend_pid())`)
+    // ran inside the query.
+    co_await AbortForTerminationAsync();
     (void)co_await wire_async::SendFatalErrorResponse(
         *stream_,
         Status::Error(SqlState::ADMIN_SHUTDOWN,
@@ -649,10 +770,10 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       if (!(co_await wire_async::SendRawBytes(*stream_, batch.wire_bytes))
                .ok()) {
         // Client socket reset or external termination mid-stream: release any
-        // open portal iterators and disarm statement activity immediately.
-        co_await RunOnWorkerPool(worker_pool_, CurrentTaskPriority(), [&]() {
+        // open portal iterators and disarm statement activity immediately via
+        // `Priority::HIGH` so backpressure can never block resource cleanup.
+        co_await RunHighCleanupOnWorker(worker_pool_, [&]() {
           session_->AbortActivePortalExecute(msg.portal_name);
-          return 0;
         });
         co_return false;
       }
@@ -696,10 +817,8 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   auto abort_simple_on_io_error = [this]() -> asio::awaitable<void> {
-    co_await RunOnWorkerPool(worker_pool_, CurrentTaskPriority(), [this]() {
-      session_->AbortSimpleQueryStream();
-      return 0;
-    });
+    co_await RunHighCleanupOnWorker(
+        worker_pool_, [this]() { session_->AbortSimpleQueryStream(); });
   };
 
   // Phase 6.2 H6.2 — Single-Hop Simple Query Fusion:

@@ -51,6 +51,16 @@ struct TaskGroup {
   // uncommitted per-transaction catalog overlays behave identically across all
   // morsels. Safe because `RunParallel()` waits for all helpers via `done_cv`
   // before returning to the coordinator's RAII scope guards.
+  //
+  // IMPORTANT (BlockingWaitHooks Invariant): `WorkerPool`'s thread-local
+  // `BlockingWaitHooks` are intentionally NOT propagated to `ParallelExecutor`
+  // helper threads. `WorkerPool::HandleEnterBlocking` decrements
+  // `general_running_` (with `assert(general_running_ > 0)`) exclusively for
+  // OS threads owned by `WorkerPool`; invoking it from a `ParallelExecutor`
+  // helper thread would corrupt `WorkerPool`'s active/blocked thread counts.
+  // Instead, the coordinator thread already brackets its `done_cv.wait(...)`
+  // below in `ScopedBlockingWait` so `WorkerPool` compensates while the
+  // coordinator waits on helper morsels.
   const TimeZoneSpec* timezone = nullptr;
   uint64_t catalog_txn_id = 0;
   std::vector<std::string> search_path;

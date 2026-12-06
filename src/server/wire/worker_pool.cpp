@@ -9,12 +9,19 @@
 //      `mu_` is a strict leaf mutex: while holding `mu_`, we never execute user
 //      callbacks, never destroy user captures, never construct `std::thread`,
 //      never call `std::thread::join()`, and never lock `threads_mu_`.
-//   2. Deferred thread reaping: Retiring workers push their `worker_id` into
-//      `exited_worker_ids_` under `mu_` and exit. Joining those handles is
-//      deferred strictly to `ReapExitedThreads()` inside `Submit()` and
-//      `Stop()`, so `OnEnterBlocking` never stalls waiting on OS thread teardown
-//      while holding an engine wait mutex.
-//   3. Zero detached threads & OOM-safe handle tracking: `workers_` is a
+//   2. Deferred thread reaping off `io_thread_`: Retiring workers push their
+//      `worker_id` into `exited_worker_ids_` under `mu_` and exit. Joining
+//      those handles is deferred strictly to `ReapExitedThreads()` invoked by
+//      peer worker threads between tasks and by `Stop()` — NEVER from
+//      `Submit()` (which executes on the single-threaded Asio `io_thread_`
+//      reactor) and NEVER from `OnEnterBlocking` (which runs under engine wait
+//      mutexes).
+//   3. Bounded NORMAL queue backpressure: `TrySubmit(NORMAL, ...)` rejects new
+//      submissions immediately with `SubmitStatus::QUEUE_FULL` once
+//      `high_queue_.size() + normal_queue_.size() >= max_queued_tasks_`, while
+//      `Priority::HIGH` bypasses the cap so active transactions and teardown
+//      aborts can always drain and release locks.
+//   4. Zero detached threads & OOM-safe handle tracking: `workers_` is a
 //      `std::list<WorkerSlot>` so `FinishSpawnWorker()` pre-allocates each list
 //      node before constructing `std::thread` and moves it into `workers_` via
 //      unconditionally `noexcept` `std::list::splice`, eliminating any
@@ -71,6 +78,10 @@ std::chrono::milliseconds ResolveIdleTimeout(uint64_t timeout_ms) noexcept {
   return std::chrono::milliseconds(std::min(timeout_ms, kMaxTimeoutMs));
 }
 
+size_t ResolveMaxQueuedTasks(size_t requested) noexcept {
+  return (requested > 0) ? requested : size_t{4096};
+}
+
 }  // namespace
 
 WorkerPool::WorkerPool(WorkerPoolConfig config)
@@ -80,7 +91,8 @@ WorkerPool::WorkerPool(WorkerPoolConfig config)
           ResolveReservedHighThreads(config.reserved_high_threads,
                                      core_threads_)),
       idle_shrink_timeout_(
-          ResolveIdleTimeout(config.idle_shrink_timeout_ms)) {
+          ResolveIdleTimeout(config.idle_shrink_timeout_ms)),
+      max_queued_tasks_(ResolveMaxQueuedTasks(config.max_queued_tasks)) {
   // Launch permanent core threads. Each slot is reserved under `mu_` first, and
   // `FinishSpawnWorker()` pre-allocates a 1-element `std::list<WorkerSlot>`
   // before constructing `std::thread` outside `mu_` so OOM or thread-creation
@@ -118,6 +130,10 @@ uint32_t WorkerPool::reserved_high_threads() const noexcept {
   return reserved_high_threads_;
 }
 
+size_t WorkerPool::max_queued_tasks() const noexcept {
+  return max_queued_tasks_;
+}
+
 WorkerPoolStats WorkerPool::GetStats() const noexcept {
   std::lock_guard<std::mutex> lk(mu_);
   return WorkerPoolStats{
@@ -133,14 +149,17 @@ WorkerPoolStats WorkerPool::GetStats() const noexcept {
       .compensation_spawns = compensation_spawns_,
       .reserved_spawns = reserved_spawns_,
       .idle_retirements = idle_retirements_,
+      .rejected_submissions = rejected_submissions_,
   };
 }
 
-bool WorkerPool::Submit(Priority priority, std::function<void()> task) {
-  // Reap any workers that retired via idle timeout before admitting new work.
-  // Safe here because `Submit()` runs outside engine wait mutexes.
-  ReapExitedThreads();
-
+WorkerPool::SubmitStatus WorkerPool::TrySubmit(Priority priority,
+                                               std::function<void()> task) {
+  // Note: `ReapExitedThreads()` is intentionally NOT invoked here because
+  // `TrySubmit()` runs directly on the single-threaded Asio `io_thread_`
+  // reactor, which must never block on `std::thread::join()`. Exited elastic
+  // workers are reaped asynchronously by peer worker threads between tasks and
+  // by `Stop()`.
   bool notify_general = false;
   bool notify_reserved = false;
   SpawnTicket spawn_ticket;
@@ -150,7 +169,16 @@ bool WorkerPool::Submit(Priority priority, std::function<void()> task) {
     if (stopping_) {
       // Leave `task` untouched until `lk` is released so its destructor never
       // runs while holding `WorkerPool::mu_`.
-      return false;
+      return SubmitStatus::STOPPING;
+    }
+
+    if (priority == Priority::NORMAL &&
+        (high_queue_.size() + normal_queue_.size()) >= max_queued_tasks_) {
+      // Shed excess `IDLE` workload immediately with backpressure while
+      // letting `Priority::HIGH` bypass the cap so active transactions and
+      // teardown aborts never deadlock.
+      ++rejected_submissions_;
+      return SubmitStatus::QUEUE_FULL;
     }
 
     if (priority == Priority::HIGH) {
@@ -182,7 +210,11 @@ bool WorkerPool::Submit(Priority priority, std::function<void()> task) {
     (void)FinishSpawnWorker(spawn_ticket);
   }
 
-  return true;
+  return SubmitStatus::ACCEPTED;
+}
+
+bool WorkerPool::Submit(Priority priority, std::function<void()> task) {
+  return TrySubmit(priority, std::move(task)) == SubmitStatus::ACCEPTED;
 }
 
 void WorkerPool::Stop() {
@@ -505,11 +537,17 @@ void WorkerPool::ReapExitedThreads() {
   to_join.reserve(exited_ids.size());
 
   {
+    const std::thread::id self_id = std::this_thread::get_id();
     std::lock_guard<std::mutex> tlk(threads_mu_);
     for (const uint64_t id : exited_ids) {
       bool found = false;
       for (auto it = workers_.begin(); it != workers_.end(); ++it) {
         if (it->id == id) {
+          if (it->thread.get_id() == self_id) {
+            // Belt-and-suspenders guard: a running worker thread must never
+            // attempt to `join()` itself; re-queue the id for another thread.
+            break;
+          }
           to_join.push_back(std::move(*it));
           workers_.erase(it);
           found = true;
@@ -518,8 +556,8 @@ void WorkerPool::ReapExitedThreads() {
       }
       if (!found) {
         // Rare race: a retiring thread exited before its spawner finished
-        // `workers_.splice`. Re-queue under `mu_` so a subsequent `Submit()`
-        // or `Stop()` still joins it.
+        // `workers_.splice`. Re-queue under `mu_` so a peer worker or `Stop()`
+        // still joins it.
         unfound_ids.push_back(id);
       }
     }
@@ -611,6 +649,15 @@ void WorkerPool::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
     lk.lock();
     assert(general_running_ > 0);
     --general_running_;
+
+    // Reap any elastic workers that retired on idle timeout strictly on a
+    // worker thread between tasks (outside `mu_` and `threads_mu_`) so the
+    // Asio `io_thread_` reactor never blocks in `Submit()`.
+    if (!stopping_ && !exited_worker_ids_.empty()) {
+      lk.unlock();
+      ReapExitedThreads();
+      lk.lock();
+    }
   }
 }
 
@@ -671,6 +718,13 @@ void WorkerPool::ReservedWorkerLoop(uint64_t worker_id) {
     lk.lock();
     assert(reserved_running_ > 0);
     --reserved_running_;
+
+    // Reap retired elastic workers between tasks off `io_thread_`.
+    if (!stopping_ && !exited_worker_ids_.empty()) {
+      lk.unlock();
+      ReapExitedThreads();
+      lk.lock();
+    }
   }
 }
 

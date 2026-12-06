@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -42,6 +43,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/scope_exit.hpp"
 #include "common/session_activity.hpp"
 #include "server/database.hpp"
 #include "server/wire/pg_connection.hpp"
@@ -1048,6 +1050,165 @@ TEST(AsioServerTest,
   io_thread.join();
   pool.Stop();
   EXPECT_EQ(pool.GetStats().current_threads, 0u);
+}
+
+TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
+  ScopedTempDir tmp("worker_queue_backpressure");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  std::mutex latch_mu;
+  std::condition_variable latch_cv;
+  bool latch_released = false;
+  std::atomic<bool> worker_blocked{false};
+  std::atomic<int> filler_done{0};
+
+  // Single core thread, no compensation growth, and a 1-slot queue cap.
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 1,
+      .max_threads = 1,
+      .reserved_high_threads = 1,
+      .idle_shrink_timeout_ms = 30000,
+      .max_queued_tasks = 1,
+  });
+
+  // Always release the latch before `~WorkerPool()` joins workers.
+  ScopeExit release_latch([&]() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(latch_mu);
+      latch_released = true;
+    }
+    latch_cv.notify_all();
+  });
+
+  // Occupy the single general thread and fill the 1 queue slot so any new
+  // NORMAL submission from `PgConnection` hits `SubmitStatus::QUEUE_FULL`.
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    worker_blocked.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lk(latch_mu);
+    latch_cv.wait(lk, [&]() { return latch_released; });
+    filler_done.fetch_add(1, std::memory_order_release);
+  }));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return worker_blocked.load(std::memory_order_acquire); }));
+
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+    filler_done.fetch_add(1, std::memory_order_release);
+  }));
+
+  SocketPairGuard sp;
+  asio::io_context io(1);
+  std::atomic<bool> stop{false};
+
+  auto stream = std::make_shared<wire_async::AsyncStream>(io);
+  const int dup_fd = ::dup(sp.fds[1]);
+  ASSERT_GE(dup_fd, 0);
+  stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd);
+
+  asio::co_spawn(
+      io,
+      [stream, &db, &pool, &stop]() -> asio::awaitable<void> {
+        co_await PgConnection::Serve(stream, /*backend_pid=*/5101,
+                                     /*secret_key=*/0x13572468u, "socketpair",
+                                     db.get(), pool, stop);
+      },
+      asio::detached);
+
+  std::thread io_thread([&io]() { io.run(); });
+
+  // Handshake runs on io_thread_ and completes immediately even while the
+  // worker queue is saturated.
+  SendStartupV3(sp.fds[0], "busy_client");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  // 1. Simple Query under queue saturation -> 53300 ErrorResponse + Ready('I'),
+  //    keeping the TCP/socketpair connection open.
+  SendSimpleQuery(sp.fds[0], "SELECT 1;");
+  {
+    bool saw_53300 = false;
+    char txn_status = '\0';
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        EXPECT_EQ(fields['S'], "ERROR");
+        EXPECT_EQ(fields['C'], "53300");
+        saw_53300 = true;
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_53300);
+    EXPECT_EQ(txn_status, 'I');
+  }
+
+  // 2. Extended Query Parse + Sync under queue saturation -> 53300 + Ready('I').
+  SendParseFrame(sp.fds[0], "s_busy", "SELECT 2", {});
+  SendSyncFrame(sp.fds[0]);
+  {
+    bool saw_53300 = false;
+    char txn_status = '\0';
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'E') {
+        EXPECT_EQ(DecodeErrorFields(pkt.body)['C'], "53300");
+        saw_53300 = true;
+      } else if (pkt.type == 'Z') {
+        ASSERT_EQ(pkt.body.size(), 1u);
+        txn_status = static_cast<char>(pkt.body[0]);
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_53300);
+    EXPECT_EQ(txn_status, 'I');
+  }
+
+  EXPECT_GE(pool.GetStats().rejected_submissions, 2u);
+
+  // 3. Release the latch; the SAME connection immediately recovers and serves
+  //    normal queries cleanly.
+  {
+    std::lock_guard<std::mutex> lk(latch_mu);
+    latch_released = true;
+  }
+  latch_cv.notify_all();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return filler_done.load(std::memory_order_acquire) == 2;
+  }));
+
+  SendSimpleQuery(sp.fds[0], "SELECT 42;");
+  char txn_status = '\0';
+  bool saw_row = false;
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'D') {
+      saw_row = true;
+    } else if (pkt.type == 'E') {
+      ADD_FAILURE() << "unexpected error after recovery: "
+                    << DecodeErrorFields(pkt.body)['M'];
+    } else if (pkt.type == 'Z') {
+      ASSERT_EQ(pkt.body.size(), 1u);
+      txn_status = static_cast<char>(pkt.body[0]);
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_row);
+  EXPECT_EQ(txn_status, 'I');
+
+  SendTerminate(sp.fds[0]);
+  io_thread.join();
+  pool.Stop();
 }
 
 }  // namespace

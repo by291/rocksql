@@ -435,4 +435,133 @@ TEST(WorkerPoolTest, ExceptionInsideTaskDoesNotLeakWorkerOrSlot) {
   EXPECT_EQ(pool.GetStats().blocked_threads, 0u);
 }
 
+TEST(WorkerPoolTest, BoundedQueueRejectsNormalExcessAndAllowsHighBypass) {
+  BlockingLatch latch;
+  std::atomic<int> normal_done{0};
+  std::atomic<bool> high_done{false};
+
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 1,
+      .max_threads = 1,
+      .reserved_high_threads = 1,
+      .idle_shrink_timeout_ms = 30000,
+      .max_queued_tasks = 2,
+  });
+  ScopedLatchRelease release_guard(&latch);
+
+  EXPECT_EQ(pool.max_queued_tasks(), 2u);
+
+  // Occupy the lone general thread so subsequent NORMAL submissions queue up.
+  ASSERT_EQ(pool.TrySubmit(WorkerPool::Priority::NORMAL,
+                           [&]() {
+                             latch.Wait();
+                             normal_done.fetch_add(1,
+                                                   std::memory_order_release);
+                           }),
+            WorkerPool::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(
+      WaitUntil([&]() { return pool.GetStats().blocked_threads == 1; }));
+
+  // Fill the bounded queue to capacity (2 queued NORMAL tasks).
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(pool.TrySubmit(WorkerPool::Priority::NORMAL,
+                             [&]() {
+                               normal_done.fetch_add(
+                                   1, std::memory_order_release);
+                             }),
+              WorkerPool::SubmitStatus::ACCEPTED);
+  }
+
+  // Additional NORMAL submissions must be rejected immediately with QUEUE_FULL.
+  EXPECT_EQ(pool.TrySubmit(WorkerPool::Priority::NORMAL, []() {}),
+            WorkerPool::SubmitStatus::QUEUE_FULL);
+  EXPECT_FALSE(pool.Submit(WorkerPool::Priority::NORMAL, []() {}));
+  EXPECT_EQ(pool.GetStats().rejected_submissions, 2u);
+
+  // Priority::HIGH must bypass `max_queued_tasks` so active transactions and
+  // teardown cleanups never deadlock when the NORMAL queue is full.
+  ASSERT_EQ(pool.TrySubmit(WorkerPool::Priority::HIGH,
+                           [&]() {
+                             high_done.store(true, std::memory_order_release);
+                             latch.Release();
+                           }),
+            WorkerPool::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return high_done.load(std::memory_order_acquire) &&
+           normal_done.load(std::memory_order_acquire) == 3 &&
+           s.active_running_threads == 0 && s.blocked_threads == 0;
+  }));
+
+  EXPECT_EQ(pool.GetStats().rejected_submissions, 2u);
+
+  pool.Stop();
+  EXPECT_EQ(pool.TrySubmit(WorkerPool::Priority::NORMAL, []() {}),
+            WorkerPool::SubmitStatus::STOPPING);
+  EXPECT_EQ(pool.TrySubmit(WorkerPool::Priority::HIGH, []() {}),
+            WorkerPool::SubmitStatus::STOPPING);
+}
+
+TEST(WorkerPoolTest, ReapsRetiredThreadsOnWorkersWithoutBlockingSubmit) {
+  BlockingLatch latch;
+  std::atomic<int> completed{0};
+  std::atomic<int> post_retire_done{0};
+
+  WorkerPool pool(WorkerPoolConfig{
+      .core_threads = 1,
+      .max_threads = 4,
+      .reserved_high_threads = 2,
+      .idle_shrink_timeout_ms = 30,
+  });
+  ScopedLatchRelease release_guard(&latch);
+
+  // Spike both general compensation and reserved HIGH threads.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      latch.Wait();
+      completed.fetch_add(1, std::memory_order_release);
+    }));
+  }
+  ASSERT_TRUE(WaitUntil([&]() {
+    return pool.GetStats().blocked_threads == 4;
+  }));
+
+  ASSERT_TRUE(pool.Submit(WorkerPool::Priority::HIGH, [&]() {
+    latch.Wait();
+    completed.fetch_add(1, std::memory_order_release);
+  }));
+  ASSERT_TRUE(WaitUntil([&]() {
+    return pool.GetStats().blocked_threads == 5;
+  }));
+
+  latch.Release();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return completed.load(std::memory_order_acquire) == 5;
+  }));
+
+  // Wait for all 4 elastic threads to retire after idle timeout.
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return s.current_threads == 1 && s.idle_retirements >= 4;
+  }));
+
+  // Submit follow-up tasks; peer workers reap retired handles between tasks.
+  for (int i = 0; i < 8; ++i) {
+    ASSERT_TRUE(pool.Submit(WorkerPool::Priority::NORMAL, [&]() {
+      post_retire_done.fetch_add(1, std::memory_order_release);
+    }));
+  }
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const WorkerPoolStats s = pool.GetStats();
+    return post_retire_done.load(std::memory_order_acquire) == 8 &&
+           s.active_running_threads == 0;
+  }));
+
+  pool.Stop();
+  EXPECT_EQ(pool.GetStats().current_threads, 0u);
+}
+
 }  // namespace rocksql

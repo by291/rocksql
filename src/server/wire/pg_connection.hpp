@@ -66,10 +66,20 @@ class PgConnection {
 
   // Checks after a `worker_pool_` operation whether `25P03` (idle-in-txn
   // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
-  // occurred. If so, aborts any open transaction, sends a single `FATAL`
-  // `ErrorResponse` ('E') with NO `ReadyForQuery`, sets `disconnect_reason_`,
-  // and returns `true` so the caller terminates the connection loop.
+  // occurred. If so, offloads any open transaction abort to `worker_pool_`
+  // (`Priority::HIGH`), sends a single `FATAL` `ErrorResponse` ('E') with NO
+  // `ReadyForQuery`, sets `disconnect_reason_`, and returns `true` so the
+  // caller terminates the connection loop.
   [[nodiscard]] asio::awaitable<bool> TerminateIfFatal(const Status& st);
+
+  // Offloads `session_->AbortForTermination()` onto `worker_pool_` at
+  // `Priority::HIGH` (with synchronous fallback only if `WorkerPool::Stop()`
+  // has already begun) so `io_thread_` never blocks on lock/spill teardown.
+  [[nodiscard]] asio::awaitable<void> AbortForTerminationAsync();
+
+  // Offloads `session_->OnIdleInTransactionTimeout()` onto `worker_pool_` at
+  // `Priority::HIGH` so `io_thread_` never blocks on transaction abort.
+  [[nodiscard]] asio::awaitable<void> OnIdleInTransactionTimeoutAsync();
 
   // Returns false iff the connection loop should terminate (EOF, `'X'`, or
   // fatal socket write error).

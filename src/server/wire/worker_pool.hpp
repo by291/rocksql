@@ -30,7 +30,14 @@
 //     NEVER calls `std::thread::join()`, and NEVER acquires `threads_mu_`.
 //   - Zero detached threads: every spawned thread handle is tracked under
 //     `threads_mu_` and explicitly joined in `ReapExitedThreads()` (called
-//     from `Submit()` and `Stop()`) or in `Stop()`.
+//     exclusively from worker threads between tasks and from `Stop()`, NEVER
+//     from `Submit()` on the Asio `io_thread_` reactor).
+//   - Bounded NORMAL queue with HIGH bypass: when total queued tasks reach
+//     `max_queued_tasks`, `Priority::NORMAL` submissions are rejected
+//     immediately (`SubmitStatus::QUEUE_FULL`) so the server sheds excess load
+//     with `53300` instead of growing RAM unboundedly, while `Priority::HIGH`
+//     (active transactions & disconnect/timeout aborts) always bypasses the cap
+//     so lock holders never deadlock.
 // =============================================================================
 
 #include <chrono>
@@ -62,6 +69,13 @@ struct WorkerPoolConfig {
   // Idle timeout before an extra compensation or reserved thread retires
   // cleanly back toward `core_threads`. Default 30,000 ms (30s).
   uint64_t idle_shrink_timeout_ms = 30000;
+
+  // Hard cap on total queued tasks (`high_queue_ + normal_queue_`) before
+  // `Priority::NORMAL` submissions are rejected with backpressure
+  // (`SubmitStatus::QUEUE_FULL`). `Priority::HIGH` bypasses this cap so
+  // lock-holding transactions and teardown cleanups never deadlock.
+  // 0 auto-selects 4096.
+  size_t max_queued_tasks = 4096;
 };
 
 struct WorkerPoolStats {
@@ -77,6 +91,7 @@ struct WorkerPoolStats {
   uint64_t compensation_spawns = 0;     // Elastic general threads spawned
   uint64_t reserved_spawns = 0;         // Elastic reserved-high threads spawned
   uint64_t idle_retirements = 0;        // Extra threads retired after idle timeout
+  uint64_t rejected_submissions = 0;    // NORMAL tasks rejected by queue cap
 };
 
 class WorkerPool {
@@ -84,6 +99,12 @@ class WorkerPool {
   enum class Priority {
     NORMAL,  // IDLE session commands (auto-commit queries, BEGIN, admin reads)
     HIGH,    // IN_TXN / FAILED_TXN continuations (UPDATE, SELECT, COMMIT, etc.)
+  };
+
+  enum class SubmitStatus {
+    ACCEPTED,    // Enqueued for execution
+    QUEUE_FULL,  // Rejected: `NORMAL` submission hit `max_queued_tasks` cap
+    STOPPING,    // Rejected: `Stop()` has already begun draining
   };
 
   explicit WorkerPool(WorkerPoolConfig config = {});
@@ -94,8 +115,14 @@ class WorkerPool {
   WorkerPool(WorkerPool&&) = delete;
   WorkerPool& operator=(WorkerPool&&) = delete;
 
-  // Submits a callable for execution at the requested priority.
-  // Returns false only if called after Stop() has begun draining.
+  // Attempts to enqueue a callable at the requested priority without blocking
+  // on thread joins. Distinguishes backpressure (`QUEUE_FULL`) from shutdown
+  // (`STOPPING`) so network handlers can return SQLSTATE `53300` while keeping
+  // client connections open.
+  [[nodiscard]] SubmitStatus TrySubmit(Priority priority,
+                                       std::function<void()> task);
+
+  // Convenience wrapper returning `true` iff `TrySubmit(...) == ACCEPTED`.
   bool Submit(Priority priority, std::function<void()> task);
 
   // Drains all already-submitted tasks to completion and joins every worker
@@ -105,6 +132,7 @@ class WorkerPool {
   [[nodiscard]] uint32_t core_threads() const noexcept;
   [[nodiscard]] uint32_t max_threads() const noexcept;
   [[nodiscard]] uint32_t reserved_high_threads() const noexcept;
+  [[nodiscard]] size_t max_queued_tasks() const noexcept;
   [[nodiscard]] WorkerPoolStats GetStats() const noexcept;
 
  private:
@@ -159,7 +187,8 @@ class WorkerPool {
   bool FinishSpawnWorker(const SpawnTicket& ticket) noexcept;
 
   // Joins and removes worker handles whose OS threads already exited on idle
-  // timeout. Called strictly outside engine wait mutexes (`Submit()` / `Stop()`).
+  // timeout. Called strictly from worker threads between tasks (never from
+  // `Submit()` on `io_thread_` and never under engine wait mutexes).
   void ReapExitedThreads();
 
   void GeneralWorkerLoop(uint64_t worker_id, bool is_core);
@@ -169,6 +198,7 @@ class WorkerPool {
   const uint32_t max_threads_;
   const uint32_t reserved_high_threads_;
   const std::chrono::milliseconds idle_shrink_timeout_;
+  const size_t max_queued_tasks_;
 
   // Serializes Stop() calls so concurrent or repeated Stop() callers block
   // until every worker thread has actually finished joining.
@@ -204,6 +234,7 @@ class WorkerPool {
   uint64_t compensation_spawns_ = 0;
   uint64_t reserved_spawns_ = 0;
   uint64_t idle_retirements_ = 0;
+  uint64_t rejected_submissions_ = 0;
   std::vector<uint64_t> exited_worker_ids_;
 
   // Separate leaf mutex strictly for registering/extracting `std::thread`
