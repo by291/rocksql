@@ -120,18 +120,19 @@ void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
 }
 
 // Materializes a shared effective `ExecContext` carrying `txn`, `catalog`,
-// inherited `params` / `outer_rows`, and ONLY the statement-scoped registries
-// actually referenced by `plan` (Phase 6.2 H6.3). Reuses the caller's
-// `subquery_cache` / `cte_registry` / `work_table_registry` when already
-// present, and always isolates `runtime_filters` per plan execution.
+// inherited `params` / `outer_rows`, early OLAP/OLTP memory-class tagging, and
+// ONLY the statement-scoped registries actually referenced by `plan`
+// (Phase 6.2 H6.3 / Phase 6.3 H7.2). Reuses the caller's `subquery_cache` /
+// `cte_registry` / `work_table_registry` when already present, and always
+// isolates `runtime_filters` per plan execution.
 std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx,
-    const PhysicalPlanNode* plan) {
+    const PhysicalPlanNode* plan, bool* out_is_heavy_olap = nullptr) {
   auto effective = std::make_shared<ExecContext>();
   if (caller_ctx != nullptr) {
     // Copy `*caller_ctx` in full so cancellation, registries, `olap_gate`,
-    // `olap_slot_acquired`, and all session GUCs propagate cleanly into every
-    // pipeline stage and nested subplan.
+    // `olap_slot_acquired`, `inside_olap_query`, and all session GUCs propagate
+    // cleanly into every pipeline stage and nested subplan.
     *effective = *caller_ctx;
     // Never inherit `caller_ctx->runtime_filters`: each plan execution gets its
     // own isolated `RuntimeFilterRegistry` (when needed) so nested
@@ -146,6 +147,21 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
       (catalog != nullptr)
           ? catalog
           : (caller_ctx != nullptr ? caller_ctx->catalog : nullptr);
+
+  // Classify Heavy OLAP vs OLTP-shielded memory class strictly BEFORE
+  // `BuildRootComponents` constructs any operator or `MemoryTracker`, and
+  // propagate `inside_olap_query` monotonically so nested subqueries inside an
+  // analytical root never claim `OLTP_SHIELDED` headroom.
+  const bool heavy_olap =
+      (plan != nullptr) &&
+      IsHeavyOlapPlan(*plan, effective->min_parallel_rows);
+  if (out_is_heavy_olap != nullptr) {
+    *out_is_heavy_olap = heavy_olap;
+  }
+  effective->inside_olap_query =
+      (caller_ctx != nullptr && caller_ctx->inside_olap_query) || heavy_olap;
+  effective->is_oltp_shielded =
+      !effective->inside_olap_query && !effective->olap_slot_acquired;
 
   PlanRegistryNeeds needs;
   if (plan != nullptr) {
@@ -2593,8 +2609,9 @@ Status BuildRootComponents(const PhysicalPlanNode& plan, Transaction* txn,
 Result<std::unique_ptr<Pipeline>> PipelineBuilder::Build(
     const PhysicalPlanNode& plan, Transaction* txn, Catalog* catalog,
     const ExecContext* exec_ctx) {
+  bool is_heavy_olap = false;
   std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan);
+      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan, &is_heavy_olap);
   // Standalone `PipelineBuilder::Build` does not collect telemetry; clear any
   // inherited telemetry pointer so nested subqueries or dynamic LIMIT startup
   // evaluation never mutate a caller's telemetry table unexpectedly.
@@ -2624,8 +2641,9 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
   detail::PipelineTelemetryTable* active_telemetry = nullptr;
 
+  bool is_heavy_olap = false;
   std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan);
+      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan, &is_heavy_olap);
 
   // Three telemetry modes:
   //   1. Borrowed (`collect_telemetry && exec_ctx->telemetry != nullptr`):
@@ -2697,9 +2715,6 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
          effective_root->children[1] != nullptr) {
     effective_root = effective_root->children[1].get();
   }
-
-  const bool is_heavy_olap =
-      IsHeavyOlapPlan(plan, effective_ctx->min_parallel_rows);
 
   return std::make_unique<PipelineExecutor>(
       std::move(stages), std::move(owned_telemetry), active_telemetry,

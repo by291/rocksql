@@ -274,6 +274,7 @@ if(BUILD_TESTING)
     tests/unit/phase5_5b_test.cpp
     tests/unit/phase6_1_test.cpp
     tests/unit/phase6_2_test.cpp
+    tests/unit/phase6_3_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp

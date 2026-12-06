@@ -415,6 +415,8 @@ inline void InspectPlanForOlap(const PhysicalPlanNode& node,
     case PhysicalPlanKind::DEPENDENT_JOIN:
     case PhysicalPlanKind::HASH_AGG:
     case PhysicalPlanKind::STREAM_AGG:
+    case PhysicalPlanKind::DISTINCT:
+    case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::SORT:
     case PhysicalPlanKind::TOP_N:
     case PhysicalPlanKind::PARTITIONED_TOP_N:

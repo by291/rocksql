@@ -28,6 +28,7 @@
 #include "common/config.hpp"
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
+#include "execution/memory_manager.hpp"
 
 namespace rocksql {
 
@@ -188,11 +189,18 @@ struct ExecContext {
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
   // HTAP analytical concurrency gate (`nullptr` in standalone unit tests) and
-  // re-entrancy marker set to `true` once the top-level query acquires a slot
-  // so nested subqueries, CTEs, and parallel workers never re-acquire a second
-  // slot and self-deadlock.
+  // re-entrancy / workload isolation markers:
+  //   - `olap_slot_acquired`: set while this query holds an `OlapAdmissionGate`
+  //     slot so nested subqueries/CTEs/parallel workers never self-deadlock.
+  //   - `inside_olap_query`: monotonic flag set at `PipelineBuilder` startup
+  //     whenever this plan or any enclosing root plan is classified as Heavy
+  //     OLAP (even when `olap_gate == nullptr` in unit tests).
+  //   - `is_oltp_shielded`: true iff this execution is a light non-OLAP query
+  //     eligible for `MemoryClass::OLTP_SHIELDED` small-operator RAM protection.
   OlapAdmissionGate* olap_gate = nullptr;
   bool olap_slot_acquired = false;
+  bool inside_olap_query = false;
+  bool is_oltp_shielded = false;
 
   // Checks whether the active statement has been user-cancelled (`57014`),
   // exceeded `statement_timeout` (`57014`), or been terminated (`57P01`).
@@ -202,5 +210,14 @@ struct ExecContext {
     return (activity != nullptr) ? activity->CheckCancelled() : Status::Ok();
   }
 };
+
+// Maps an `ExecContext` pointer to the corresponding `MemoryClass` for
+// spillable operator `MemoryTracker` construction.
+[[nodiscard]] inline MemoryClass ExecMemoryClass(
+    const ExecContext* ctx) noexcept {
+  return (ctx != nullptr && ctx->is_oltp_shielded)
+             ? MemoryClass::OLTP_SHIELDED
+             : MemoryClass::STANDARD;
+}
 
 }  // namespace rocksql

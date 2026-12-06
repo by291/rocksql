@@ -85,11 +85,13 @@ enum class SqlState {
   INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
+  OUT_OF_MEMORY,                        // 53200: out_of_memory
   TOO_MANY_CONNECTIONS,                 // 53300: too_many_connections
   CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
   PROGRAM_LIMIT_EXCEEDED,               // 54000: program_limit_exceeded
   STATEMENT_TOO_COMPLEX,                // 54001: statement_too_complex (FK cascade depth)
   OBJECT_NOT_IN_PREREQUISITE_STATE,     // 55000: object_not_in_prerequisite_state
+  CANT_CHANGE_RUNTIME_PARAM,            // 55P02: cant_change_runtime_param
   LOCK_NOT_AVAILABLE,                   // 55P03: lock_not_available (NOWAIT / lock_timeout)
   QUERY_CANCELED,                       // 57014: query_canceled
   ADMIN_SHUTDOWN,                       // 57P01: admin_shutdown
@@ -219,6 +221,8 @@ enum class SqlState {
       return "40001";
     case SqlState::DEADLOCK_DETECTED:
       return "40P01";
+    case SqlState::OUT_OF_MEMORY:
+      return "53200";
     case SqlState::TOO_MANY_CONNECTIONS:
       return "53300";
     case SqlState::CONFIGURATION_LIMIT_EXCEEDED:
@@ -229,6 +233,8 @@ enum class SqlState {
       return "54001";
     case SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE:
       return "55000";
+    case SqlState::CANT_CHANGE_RUNTIME_PARAM:
+      return "55P02";
     case SqlState::LOCK_NOT_AVAILABLE:
       return "55P03";
     case SqlState::QUERY_CANCELED:
