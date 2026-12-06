@@ -75,7 +75,7 @@
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "common/timezone.hpp"
-#include "storage/row_codec.hpp"
+#include "common/composite_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -397,7 +397,7 @@ Value ReadCompactValue(const RowLayout& layout, const uint8_t* row,
       return Value::MakeUuid(layout.GetUuid(row, col));
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
-      auto res = RowCodec::DecodeCompositeCell(t, layout.GetStringView(row, col));
+      auto res = DecodeCompositeCell(t, layout.GetStringView(row, col));
       return res.ok() ? std::move(res).value() : Value::Null(t);
     }
     case TypeId::SQL_NULL:

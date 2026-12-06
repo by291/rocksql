@@ -72,11 +72,24 @@ inline void AppendU64Be(std::string* out, uint64_t v) {
 // Raw Pointer Encoders (Caller Guarantees Buffer Length)
 // -----------------------------------------------------------------------------
 
+inline void EncodeU16Le(uint16_t v, uint8_t* dst) noexcept {
+  dst[0] = static_cast<uint8_t>(v & 0xFFu);
+  dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+inline void EncodeU16Le(uint16_t v, char* dst) noexcept {
+  EncodeU16Le(v, reinterpret_cast<uint8_t*>(dst));
+}
+
 inline void EncodeU32Le(uint32_t v, uint8_t* dst) noexcept {
   dst[0] = static_cast<uint8_t>(v & 0xFFu);
   dst[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
   dst[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
   dst[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline void EncodeU32Le(uint32_t v, char* dst) noexcept {
+  EncodeU32Le(v, reinterpret_cast<uint8_t*>(dst));
 }
 
 // -----------------------------------------------------------------------------
@@ -116,6 +129,10 @@ inline void EncodeU32Le(uint32_t v, uint8_t* dst) noexcept {
   }
 
   return v;
+}
+
+[[nodiscard]] inline uint16_t DecodeU16Le(const char* p) noexcept {
+  return DecodeU16Le(reinterpret_cast<const uint8_t*>(p));
 }
 
 [[nodiscard]] inline uint32_t DecodeU32Le(const char* p) noexcept {

@@ -46,7 +46,7 @@
 #include "execution/tuple_utils.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
-#include "storage/row_codec.hpp"
+#include "common/composite_codec.hpp"
 
 namespace rocksql::function_detail {
 namespace {
@@ -326,7 +326,7 @@ Status SerializeNonNullValue(const Value& val, std::string* out) {
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
       std::string encoded;
-      RowCodec::EncodeCompositeCell(val, &encoded);
+      EncodeCompositeCell(val, &encoded);
       AppendBytes(out, encoded);
       return Status::Ok();
     }
@@ -454,7 +454,7 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "DeserializeNonNullValue: composite type mismatch");
       }
-      return RowCodec::DecodeCompositeCell(expected_type, encoded);
+      return DecodeCompositeCell(expected_type, encoded);
     }
     case TypeId::SQL_NULL:
     case TypeId::INVALID:

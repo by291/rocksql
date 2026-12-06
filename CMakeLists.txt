@@ -23,6 +23,7 @@ find_package(GTest CONFIG REQUIRED)
 
 add_library(rocksql_core STATIC
   src/common/blocking_wait_scope.cpp
+  src/common/composite_codec.cpp
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
   src/common/session_activity.cpp

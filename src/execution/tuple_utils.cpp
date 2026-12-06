@@ -24,6 +24,7 @@
 #include "common/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
 #include "storage/key_codec.hpp"
+#include "common/composite_codec.hpp"
 #include "storage/row_codec.hpp"
 
 namespace rocksql {
@@ -502,7 +503,7 @@ namespace {
 
     case TypeId::ARRAY:
     case TypeId::STRUCT: {
-      auto decoded = RowCodec::DecodeCompositeCell(col_type, cell);
+      auto decoded = DecodeCompositeCell(col_type, cell);
       if (!decoded.ok()) {
         return decoded.status();
       }

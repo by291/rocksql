@@ -36,7 +36,7 @@
 
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
-#include "storage/row_codec.hpp"
+#include "common/composite_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -121,7 +121,7 @@ uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
     size_t sz = 0;
     if (layout.types()[c].IsComposite()) {
       std::string encoded;
-      RowCodec::EncodeCompositeCell(chunk.data(c).GetValue(row_idx), &encoded);
+      EncodeCompositeCell(chunk.data(c).GetValue(row_idx), &encoded);
       sz = encoded.size();
     } else {
       const std::string_view sv =

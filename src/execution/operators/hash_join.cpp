@@ -55,7 +55,7 @@
 #include "execution/parallel_executor.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
-#include "storage/row_codec.hpp"
+#include "common/composite_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -2394,7 +2394,7 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
             std::string(build_layout.GetStringView(ptr, col)));
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
-        auto res = RowCodec::DecodeCompositeCell(
+        auto res = DecodeCompositeCell(
             t, build_layout.GetStringView(ptr, col));
         return res.ok() ? std::move(res).value() : Value::Null(t);
       }
@@ -2829,7 +2829,7 @@ Status HashJoinState::CombineBuildStates(
             std::string(build_layout.GetStringView(ptr, col)));
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
-        auto res = RowCodec::DecodeCompositeCell(
+        auto res = DecodeCompositeCell(
             t, build_layout.GetStringView(ptr, col));
         return res.ok() ? std::move(res).value() : Value::Null(t);
       }
@@ -3338,7 +3338,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
             std::string(build_layout.GetStringView(ptr, col)));
       case TypeId::ARRAY:
       case TypeId::STRUCT: {
-        auto res = RowCodec::DecodeCompositeCell(
+        auto res = DecodeCompositeCell(
             t, build_layout.GetStringView(ptr, col));
         return res.ok() ? std::move(res).value() : Value::Null(t);
       }

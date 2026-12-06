@@ -13,7 +13,7 @@
 
 #include "common/jsonb_utils.hpp"
 #include "execution/tuple_utils.hpp"
-#include "storage/row_codec.hpp"
+#include "common/composite_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -215,7 +215,7 @@ void MixCompositeValue(uint64_t* h, const Value& val,
 
 [[nodiscard]] Value DecodeCompactComposite(const LogicalType& type,
                                            std::string_view bytes) {
-  auto res = RowCodec::DecodeCompositeCell(type, bytes);
+  auto res = DecodeCompositeCell(type, bytes);
   assert(res.ok() && "Corrupt composite cell in compact row");
   return res.ok() ? std::move(res).value() : Value::Null(type);
 }
@@ -1215,7 +1215,7 @@ void RowLayout::PackVectorTupleToBuffer(std::span<const Vector> vecs,
         if (composite_bufs.empty()) {
           composite_bufs.resize(types_.size());
         }
-        RowCodec::EncodeCompositeCell(vecs[c].GetValue(row_idx),
+        EncodeCompositeCell(vecs[c].GetValue(row_idx),
                                       &composite_bufs[c]);
         sz = composite_bufs[c].size();
       } else {
@@ -2133,7 +2133,7 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
         std::string composite_buf;
         std::string_view sv;
         if (types_[c].IsComposite()) {
-          RowCodec::EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
+          EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
           sv = composite_buf;
         } else {
           sv = (tid == TypeId::TEXT)
@@ -2321,7 +2321,7 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
         } else if (tid == TypeId::JSONB) {
           dst->data(out_c).SetJsonb(dst_row, sv);
         } else {
-          auto decoded = RowCodec::DecodeCompositeCell(types_[c], sv);
+          auto decoded = DecodeCompositeCell(types_[c], sv);
           if (!decoded.ok()) {
             return decoded.status();
           }
@@ -2570,7 +2570,7 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
       std::string composite_buf;
       std::string_view sv;
       if (layout_.types()[col].IsComposite()) {
-        RowCodec::EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
+        EncodeCompositeCell(vec.GetValue(row_idx), &composite_buf);
         sv = composite_buf;
       } else {
         sv = (tid == TypeId::TEXT)
