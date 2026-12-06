@@ -28,6 +28,7 @@ DOMAIN_MODULES = {
     "planner",
     "optimizer",
     "execution",
+    "ddl",
     "server",
 }
 
@@ -352,16 +353,48 @@ def main() -> int:
         print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
     # 2h. Removed dead headers must not reappear in includes.
+    dead_headers = {"common/shared_gate.hpp", "server/stats_analyzer.hpp"}
     dead_refs = [
-        rel
+        f"{rel} -> {inc}"
         for rel, incs in direct_local.items()
-        if "common/shared_gate.hpp" in incs
+        for inc in incs
+        if inc in dead_headers
     ]
     if dead_refs:
-        failures.append(f"Deleted header common/shared_gate.hpp still included by: {dead_refs}")
-        print(f"  [FAIL] common/shared_gate.hpp still referenced by: {dead_refs}")
+        failures.append(f"Deleted legacy headers still included by: {dead_refs}")
+        print(f"  [FAIL] deleted headers still referenced: {dead_refs}")
     else:
         print("  [OK]   zero references to deleted dead headers")
+
+    # 2i. Wave 2a module isolation:
+    #     - `src/ddl/` must have ZERO transitive `server/` or PG wire includes.
+    #     - `src/execution/stats/` must have ZERO transitive `server/` or
+    #       `optimizer/` includes.
+    ddl_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("ddl/")
+        for inc in incs
+        if inc.startswith("server/") or "wire/" in inc or "pg_wire" in inc
+    )
+    if ddl_leaks:
+        failures.append(f"src/ddl/ leaks server/wire headers: {ddl_leaks}")
+        print(f"  [FAIL] src/ddl/ server/wire leaks: {ddl_leaks}")
+    else:
+        print("  [OK]   src/ddl/ has zero transitive server/ or wire includes")
+
+    stats_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("execution/stats/")
+        for inc in incs
+        if inc.startswith("server/") or inc.startswith("optimizer/")
+    )
+    if stats_leaks:
+        failures.append(f"src/execution/stats/ leaks server/optimizer headers: {stats_leaks}")
+        print(f"  [FAIL] src/execution/stats/ leaks: {stats_leaks}")
+    else:
+        print("  [OK]   src/execution/stats/ has zero transitive server/ or optimizer/ includes")
 
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
     mod_nodes: set[str] = set()
