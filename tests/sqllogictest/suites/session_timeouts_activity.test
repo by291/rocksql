@@ -609,14 +609,15 @@ SELECT COUNT(*) FROM guc_tbl WHERE id = 3
 ----
 0
 
-# DDL on `guc_tbl` blocked on table-level MDL behind `s1`'s open transaction
+# DDL on `guc_tbl` (`CREATE INDEX`, `ShareRowExclusiveLock`) blocked on
+# table-level MDL behind `s1`'s open DML transaction (`RowExclusiveLock`)
 # times out at `statement_timeout = '40ms'` (`57014`) and succeeds once `s1`
 # commits.
 
 connection s1
 
 statement ok
-BEGIN; SELECT COUNT(*) FROM guc_tbl;
+BEGIN; DELETE FROM guc_tbl WHERE id = -1;
 
 txn-state T
 
