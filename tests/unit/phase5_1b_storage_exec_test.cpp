@@ -959,13 +959,21 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
     all_cols[i] = i;
   }
 
+  TableCatalogEntry tbl;
+  tbl.schema_version = 1;
+  for (uint32_t i = 0; i < full_schema.size(); ++i) {
+    tbl.columns.emplace_back(i, "c" + std::to_string(i), full_schema[i], true);
+  }
+
   // Reference single-stage decode.
   DataChunk full_chunk;
   full_chunk.Initialize(full_schema, 2);
   ASSERT_TRUE(
-      DecodeLiveRowToChunk(raw0, full_schema, all_cols, &full_chunk, 0).ok());
+      DecodeLiveRowToChunk(raw0, tbl, full_schema, all_cols, &full_chunk, 0)
+          .ok());
   ASSERT_TRUE(
-      DecodeLiveRowToChunk(raw1, full_schema, all_cols, &full_chunk, 1).ok());
+      DecodeLiveRowToChunk(raw1, tbl, full_schema, all_cols, &full_chunk, 1)
+          .ok());
   full_chunk.SetCardinality(2);
 
   // Two-stage subset decode splitting early vs late targets arbitrarily.
@@ -980,20 +988,20 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
   DataChunk split_chunk;
   split_chunk.Initialize(full_schema, 2);
   ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, full_schema, early_targets,
+      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, early_targets,
                                   &split_chunk, 0)
           .ok());
   ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw1, full_schema, early_targets,
+      DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, early_targets,
                                   &split_chunk, 1)
           .ok());
   ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, full_schema, late_targets, &split_chunk,
-                                  0)
+      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, late_targets,
+                                  &split_chunk, 0)
           .ok());
   ASSERT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw1, full_schema, late_targets, &split_chunk,
-                                  1)
+      DecodeLiveRowColumnsToChunk(raw1, tbl, full_schema, late_targets,
+                                  &split_chunk, 1)
           .ok());
   split_chunk.SetCardinality(2);
 
@@ -1008,16 +1016,16 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
   // Empty targets still validates row header & rejects empty/truncated payloads.
   const std::vector<ProjectedColumnTarget> empty_targets;
   EXPECT_TRUE(
-      DecodeLiveRowColumnsToChunk(raw0, full_schema, empty_targets,
+      DecodeLiveRowColumnsToChunk(raw0, tbl, full_schema, empty_targets,
                                   &split_chunk, 0)
           .ok());
   Status empty_st = DecodeLiveRowColumnsToChunk(
-      "", full_schema, empty_targets, &split_chunk, 0);
+      "", tbl, full_schema, empty_targets, &split_chunk, 0);
   EXPECT_FALSE(empty_st.ok());
   EXPECT_EQ(empty_st.sql_state(), SqlState::INTERNAL_ERROR);
 
   Status trunc_st = DecodeLiveRowColumnsToChunk(
-      "ab", full_schema, empty_targets, &split_chunk, 0);
+      "ab", tbl, full_schema, empty_targets, &split_chunk, 0);
   EXPECT_FALSE(trunc_st.ok());
   EXPECT_EQ(trunc_st.sql_state(), SqlState::INTERNAL_ERROR);
 }

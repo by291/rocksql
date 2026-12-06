@@ -23,6 +23,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "common/status.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
@@ -450,7 +451,8 @@ FkEnforcer::FindParentRowPkIncludingStatement(
             txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
           return true;
         }
-        auto dec = RowCodec::DecodeRow(entry.value, full_types, all_indices);
+        auto dec =
+            DecodeTableRow(parent_table, entry.value, full_types, all_indices);
         if (!dec.ok()) {
           return dec.status();
         }
@@ -627,8 +629,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
               row_cts = latest.value().commit_ts;
             }
 
-            auto dec_row =
-                RowCodec::DecodeRow(*row_bytes, full_types, all_indices);
+            auto dec_row = DecodeTableRow(child_table, *row_bytes, full_types,
+                                          all_indices);
             if (!dec_row.ok()) {
               return dec_row.status();
             }
@@ -657,7 +659,7 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
           return true;
         }
         auto dec_row =
-            RowCodec::DecodeRow(entry.value, full_types, all_indices);
+            DecodeTableRow(child_table, entry.value, full_types, all_indices);
         if (!dec_row.ok()) {
           return dec_row.status();
         }
@@ -761,8 +763,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
               "could not serialize access due to concurrent update on child "
               "table");
         }
-        auto fresh =
-            RowCodec::DecodeRow(latest.value().value, full_types, all_indices);
+        auto fresh = DecodeTableRow(*child_table, latest.value().value,
+                                    full_types, all_indices);
         if (!fresh.ok()) {
           return fresh.status();
         }
@@ -935,8 +937,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
               "could not serialize access due to concurrent update on child "
               "table");
         }
-        auto fresh =
-            RowCodec::DecodeRow(latest.value().value, full_types, all_indices);
+        auto fresh = DecodeTableRow(*child_table, latest.value().value,
+                                    full_types, all_indices);
         if (!fresh.ok()) {
           return fresh.status();
         }
@@ -1252,9 +1254,8 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
   std::vector<uint32_t> child_all_indices;
   detail::BuildFullTableSchemaTypes(child_table, &child_full_types,
                                     &child_all_indices);
-  auto dec_child =
-      RowCodec::DecodeRow(*cur_row_res.value(), child_full_types,
-                          child_all_indices);
+  auto dec_child = DecodeTableRow(child_table, *cur_row_res.value(),
+                                  child_full_types, child_all_indices);
   if (!dec_child.ok()) {
     return dec_child.status();
   }
@@ -1396,9 +1397,8 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
       }
 
       if (latest.value().commit_ts > txn_->read_ts()) {
-        auto fresh_parent =
-            RowCodec::DecodeRow(latest.value().value, p_full_types,
-                                p_all_indices);
+        auto fresh_parent = DecodeTableRow(parent_table, latest.value().value,
+                                           p_full_types, p_all_indices);
         if (!fresh_parent.ok()) {
           return fresh_parent.status();
         }

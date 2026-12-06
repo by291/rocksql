@@ -67,6 +67,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -949,7 +950,8 @@ Status VerifyChildRowMatchesParentFk(const TableCatalogEntry& child,
                          "ALTER TABLE FK check failed to open parent iterator");
   }
   for (; p_iter->Valid(); p_iter->Next()) {
-    auto dec = RowCodec::DecodeRow(p_iter->Value(), p_full_types, p_full_indices);
+    auto dec =
+        DecodeTableRow(parent, p_iter->Value(), p_full_types, p_full_indices);
     if (!dec.ok()) {
       return dec.status();
     }
@@ -1010,7 +1012,7 @@ Result<std::vector<LiveRowSnapshot>> ReadAllLiveRows(
 
   std::vector<LiveRowSnapshot> rows;
   for (; iter->Valid(); iter->Next()) {
-    auto dec = RowCodec::DecodeRow(iter->Value(), full_types, full_indices);
+    auto dec = DecodeTableRow(tbl, iter->Value(), full_types, full_indices);
     if (!dec.ok()) {
       return dec.status();
     }

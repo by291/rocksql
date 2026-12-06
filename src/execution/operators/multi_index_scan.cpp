@@ -477,8 +477,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
       ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
       while (raw_rows < kStandardVectorSize && fallback_iter_->Valid()) {
         if (Status st = DecodeLiveRowToChunk(
-                fallback_iter_->Value(), full_schema_types_, full_col_indices_,
-                &fallback_scratch_, raw_rows);
+                fallback_iter_->Value(), *table_, full_schema_types_,
+                full_col_indices_, &fallback_scratch_, raw_rows);
             !st.ok()) {
           iter_err = std::move(st);
           break;
@@ -631,7 +631,8 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         }
 
         if (Status st = DecodeLiveRowToChunk(
-                *rows[i], full_schema_types_, projected_col_indices_, chunk, i);
+                *rows[i], *table_, full_schema_types_, projected_col_indices_,
+                chunk, i);
             !st.ok()) {
           Close();
           return st;

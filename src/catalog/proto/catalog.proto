@@ -2,29 +2,78 @@
 // catalog/proto/catalog.proto — Binary Protobuf Schema for Persistent Catalog
 // =============================================================================
 //
-// Replaces the legacy hand-rolled JSON catalog codec with compact, schema-
-// versioned binary Protobuf messages compiled strictly `PRIVATE` inside
-// `rocksql_catalog` (`catalog_codec.cpp`).
+// Compact, schema-versioned binary Protobuf definitions compiled strictly
+// `PRIVATE` inside `rocksql_catalog` (`catalog_codec.cpp`). No `.pb.h` or
+// `<google/protobuf/...>` header is ever exposed outside `catalog_codec.cpp`.
 //
-// Covers:
-//   - Transactional catalog definitions (`Table`, `Schema`, `View`,
-//     `CompositeType`, `Sequence`) persisted in `cf_meta`.
-//   - Non-transactional runtime state (`SequenceValueState`, timezone-
-//     independent binary `TableStats`, raw-bytes `DeferredDropEntry`)
-//     persisted in `cf_sys` (migrated from `cf_meta` in Task 3).
+// =============================================================================
+// Catalog On-Disk Storage Architecture Overview (RocksDB 4-CF UDT Layout)
+// =============================================================================
+//
+//   +-----------------------------------------------------------------------+
+//   |  cf_meta  (UDT MVCC — commits & rolls back atomically via TxnBuffer)  |
+//   |  Key format: [0x03][kind: 1B][object_id: 4B BE] + UDT commit_ts (8B)  |
+//   +-----------------------------------------------------------------------+
+//   |  kind=0x01  TableCatalogEntryPb        <-- Table skeleton & schema    |
+//   |     ├── columns[] (ColumnDefPb)                                       |
+//   |     │     ├── type (LogicalTypePb -> recursive StructFieldPb)         |
+//   |     │     ├── default_seq_refs[] (DefaultSequenceRefPb)               |
+//   |     │     └── missing_default_value (StatValuePb, O(1) ADD COLUMN)    |
+//   |     ├── indexes[] (IndexCatalogEntryPb -> IndexColumnDefPb[])         |
+//   |     ├── check_constraints[] (CheckConstraintDefPb)                    |
+//   |     ├── foreign_keys[] (ForeignKeyConstraintDefPb)                    |
+//   |     ├── extended_stats[] (ExtendedStatDefPb)                          |
+//   |     └── schema_history[] (SchemaVersionEntryPb, O(1) ADD/DROP COLUMN) |
+//   |                                                                       |
+//   |  kind=0x02  SchemaCatalogEntryPb       <-- SQL namespaces (schemas)   |
+//   |  kind=0x03  ViewCatalogEntryPb         <-- Views + dependency graph   |
+//   |     ├── columns[] (ViewColumnDefPb)                                   |
+//   |     └── dep_table_cols[] (TableColDepPb)                              |
+//   |  kind=0x04  CompositeTypeEntryPb       <-- CREATE TYPE AS (...)       |
+//   |  kind=0x05  SequenceCatalogEntryPb     <-- Sequence rules & ownership |
+//   +-----------------------------------------------------------------------+
+//
+//   +-----------------------------------------------------------------------+
+//   |  cf_sys  (Non-UDT — runtime watermarks, non-transactional state)      |
+//   +-----------------------------------------------------------------------+
+//   |  "seq_val:<seq_id>"      -> SequenceValueStatePb  (64-chunk HWM)      |
+//   |  "stats:<table_id>"      -> TableStatsPb          (ANALYZE binary)    |
+//   |     ├── column_stats[] (ColumnStatsPb -> McvEntryPb / StatValuePb)    |
+//   |     └── extended_stats[] (ExtendedStatDataPb -> Ndistinct/Dep/Mcv)    |
+//   |  "gc_drop:<drop_id>"     -> DeferredDropEntryPb   (KeyRangePb[])      |
+//   |                                                                       |
+//   |  Plain ASCII watermarks (not Protobuf):                               |
+//   |  "meta:last_commit_ts"   -> global monotonic commit timestamp         |
+//   |  "meta:schemas_initialized" -> bootstrap sentinel for `public`        |
+//   |  "seq:next_*_id"         -> 64-chunk monotonic object ID counters     |
+//   |  "seq:rowid:<table_id>"  -> 64-chunk hidden `_rowid` HWM              |
+//   +-----------------------------------------------------------------------+
+//
+// Why split `cf_meta` vs `cf_sys`?
+//   - Definitions in `cf_meta` participate in MVCC transactions (`BEGIN; DDL;
+//     SAVEPOINT; ROLLBACK;`) via `TxnWriteBuffer` and share commit timestamps
+//     atomically with user rows (`cf_data`) and index entries (`cf_index`).
+//   - Runtime state in `cf_sys` is intentionally non-transactional (e.g., PG
+//     `nextval()` never rewinds on ROLLBACK; `ANALYZE` stats & GC deferred-drop
+//     queues mutate independently of user DDL transactions).
 // =============================================================================
 
 syntax = "proto3";
 
 package rocksql.catalog.pb;
 
-// Recursive logical SQL type descriptor supporting scalar types,
-// `NUMERIC(precision, scale)`, nested `ARRAY<T>`, and user/anonymous `STRUCT`.
+// =============================================================================
+// 1. Shared Type & Binary Value Building Blocks
+// =============================================================================
+
+// One named field inside a user-defined or anonymous SQL `STRUCT` type.
 message StructFieldPb {
   string name = 1;
   LogicalTypePb type = 2;
 }
 
+// Recursive logical SQL type descriptor supporting scalar types,
+// `NUMERIC(precision, scale)`, nested `ARRAY<T>`, and user/anonymous `STRUCT`.
 message LogicalTypePb {
   uint32 type_id = 1;
   uint32 precision = 2;
@@ -35,6 +84,29 @@ message LogicalTypePb {
   repeated StructFieldPb struct_fields = 7;
 }
 
+// Timezone-independent binary SQL value container used by both optimizer
+// statistics (`ColumnStatsPb`, `ExtendedStatDataPb`) and O(1) `ALTER TABLE ADD
+// COLUMN` frozen defaults (`ColumnDefPb::missing_default_value`).
+//
+// Scalar primitives use typed fields directly; variable-length / fixed-16B /
+// composite values (`TEXT`, `BYTEA`, `JSONB`, `UUID`, `NUMERIC`, `INTERVAL`,
+// `ARRAY`, `STRUCT`) store raw binary `composite_codec` cell payloads in
+// `bytes_val`.
+message StatValuePb {
+  bool is_null = 1;
+  oneof data {
+    bool bool_val = 2;
+    sint32 int32_val = 3;
+    sint64 int64_val = 4;
+    double double_val = 5;
+    bytes bytes_val = 6;
+  }
+}
+
+// =============================================================================
+// 2. Transactional Table Definition (`cf_meta`, kind = 0x01)
+// =============================================================================
+
 // Pre-extracted sequence reference from a column `DEFAULT` expression so DML
 // MDL acquisition never re-parses `default_expr_sql` at runtime.
 message DefaultSequenceRefPb {
@@ -43,6 +115,15 @@ message DefaultSequenceRefPb {
   string seq_name = 3;
 }
 
+// Persistent metadata for one table column.
+//
+// Note the distinction between `default_expr_sql` and `missing_default_value`:
+//   - `default_expr_sql` is evaluated for FUTURE `INSERT` / `UPDATE ... SET col
+//     = DEFAULT` statements and changes on `ALTER COLUMN SET/DROP DEFAULT`.
+//   - `missing_default_value` is frozen at O(1) `ALTER TABLE ADD COLUMN` time
+//     so pre-existing historical rows on disk (`row_version < current`) keep
+//     materializing the original add-column value even after later `SET/DROP
+//     DEFAULT`. Cleared whenever a full-table rewrite re-encodes all rows.
 message ColumnDefPb {
   uint32 col_id = 1;
   string name = 2;
@@ -55,8 +136,11 @@ message ColumnDefPb {
   uint64 not_null_commit_ts = 9;
   bool pending_not_null_commit_ts_stamp = 10;
   repeated DefaultSequenceRefPb default_seq_refs = 11;
+  bool has_missing_default = 12;
+  StatValuePb missing_default_value = 13;
 }
 
+// One named table- or column-level `CHECK (<expr>)` constraint.
 message CheckConstraintDefPb {
   string name = 1;
   string expr_sql = 2;
@@ -64,6 +148,8 @@ message CheckConstraintDefPb {
   bool pending_commit_ts_stamp = 4;
 }
 
+// One `FOREIGN KEY (...) REFERENCES parent(...)` constraint stored on the child
+// table using stable `col_id`s and `ref_table_id` so renames never cascade.
 message ForeignKeyConstraintDefPb {
   uint32 fk_id = 1;
   string name = 2;
@@ -76,11 +162,14 @@ message ForeignKeyConstraintDefPb {
   bool pending_commit_ts_stamp = 9;
 }
 
+// One key column inside a secondary or unique index (`col_idx` indexes into
+// `TableCatalogEntryPb::columns`).
 message IndexColumnDefPb {
   uint32 col_idx = 1;
   bool is_desc = 2;
 }
 
+// Secondary or unique index metadata attached to a table.
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
   uint32 table_id = 2;
@@ -93,6 +182,7 @@ message IndexCatalogEntryPb {
   bool pending_commit_ts_stamp = 9;
 }
 
+// Multi-column extended statistics definition (`CREATE STATISTICS ...`).
 message ExtendedStatDefPb {
   uint32 stat_id = 1;
   string schema_name = 2;
@@ -101,6 +191,15 @@ message ExtendedStatDefPb {
   uint32 kinds = 5;
 }
 
+// Historical physical column-slot layout recorded before an O(1) metadata-only
+// `ALTER TABLE ADD/DROP COLUMN`. Maps each physical slot `0 .. N-1` in rows
+// tagged with `schema_version` back to its monotonic `ColumnDef::col_id`.
+message SchemaVersionEntryPb {
+  uint32 schema_version = 1;
+  repeated uint32 physical_col_ids = 2;
+}
+
+// Complete persistent definition of a table (`cf_meta` key `0x03 0x01 <tid>`).
 message TableCatalogEntryPb {
   uint32 table_id = 1;
   string schema_name = 2;
@@ -118,83 +217,56 @@ message TableCatalogEntryPb {
   repeated ForeignKeyConstraintDefPb foreign_keys = 14;
   repeated ExtendedStatDefPb extended_stats = 15;
   bool pending_min_compatible_read_ts_stamp = 16;
+  repeated SchemaVersionEntryPb schema_history = 17;
 }
 
-// Timezone-independent binary optimizer statistics value.
-// Scalar primitives use typed fields directly; variable-length / fixed-16B /
-// composite values (`TEXT`, `BYTEA`, `JSONB`, `UUID`, `NUMERIC`, `INTERVAL`,
-// `ARRAY`, `STRUCT`) store raw binary `composite_codec` cell payloads in
-// `bytes_val`.
-message StatValuePb {
-  bool is_null = 1;
-  oneof data {
-    bool bool_val = 2;
-    sint32 int32_val = 3;
-    sint64 int64_val = 4;
-    double double_val = 5;
-    bytes bytes_val = 6;
-  }
+// =============================================================================
+// 3. Other Transactional Catalog Objects (`cf_meta`, kinds 0x02 .. 0x05)
+// =============================================================================
+
+// SQL schema / namespace (`cf_meta` key `0x03 0x02 <schema_id>`).
+message SchemaCatalogEntryPb {
+  uint32 schema_id = 1;
+  string schema_name = 2;
 }
 
-message McvEntryPb {
-  StatValuePb value = 1;
-  double freq = 2;
+// Output column signature of a persisted SQL view.
+message ViewColumnDefPb {
+  string name = 1;
+  LogicalTypePb type = 2;
 }
 
-message ColumnStatsPb {
-  uint32 col_id = 1;
-  double null_frac = 2;
-  uint64 ndv = 3;
-  StatValuePb min_val = 4;
-  StatValuePb max_val = 5;
-  repeated McvEntryPb mcv = 6;
-  repeated StatValuePb histogram_bounds = 7;
-  int32 avg_width = 8;
-}
-
-message NdistinctEntryPb {
-  repeated uint32 col_ids = 1;
-  uint64 ndv = 2;
-}
-
-message DependencyEntryPb {
-  repeated uint32 det_col_ids = 1;
-  uint32 dep_col_id = 2;
-  double degree = 3;
-}
-
-message MultiColMcvEntryPb {
-  repeated StatValuePb values = 1;
-  double freq = 2;
-  double base_freq = 3;
-}
-
-message ExtendedStatDataPb {
-  uint32 stat_id = 1;
-  repeated uint32 col_ids = 2;
-  repeated NdistinctEntryPb ndistinct = 3;
-  repeated DependencyEntryPb dependencies = 4;
-  repeated MultiColMcvEntryPb mcv = 5;
-}
-
-message TableStatsPb {
+// Column-level dependency edge from a view to `(table_id, col_id)`.
+message TableColDepPb {
   uint32 table_id = 1;
-  uint64 row_count = 2;
-  repeated ColumnStatsPb column_stats = 3;
-  repeated ExtendedStatDataPb extended_stats = 4;
+  uint32 col_id = 2;
 }
 
-message KeyRangePb {
-  bytes start = 1;
-  bytes end = 2;
+// Persisted SQL view definition and dependency graph (`0x03 0x03 <view_id>`).
+message ViewCatalogEntryPb {
+  uint32 view_id = 1;
+  string schema_name = 2;
+  string view_name = 3;
+  string query_sql = 4;
+  repeated ViewColumnDefPb columns = 5;
+  repeated string created_search_path = 6;
+  repeated uint32 dep_table_ids = 7;
+  repeated uint32 dep_view_ids = 8;
+  repeated TableColDepPb dep_table_cols = 9;
+  repeated uint32 dep_type_ids = 10;
 }
 
-message DeferredDropEntryPb {
-  uint64 drop_id = 1;
-  uint64 drop_ts = 2;
-  repeated KeyRangePb ranges = 3;
+// User-defined composite type (`CREATE TYPE name AS (...)`, `0x03 0x04 <tid>`).
+message CompositeTypeEntryPb {
+  uint32 type_id = 1;
+  string schema_name = 2;
+  string type_name = 3;
+  repeated StructFieldPb fields = 4;
 }
 
+// Sequence rules & column ownership (`0x03 0x05 <seq_id>`). The live current
+// counter lives separately in `cf_sys` (`SequenceValueStatePb`) because PG
+// `nextval()` is non-transactional.
 message SequenceCatalogEntryPb {
   uint32 seq_id = 1;
   string schema_name = 2;
@@ -210,42 +282,82 @@ message SequenceCatalogEntryPb {
   uint32 owned_by_col_id = 12;
 }
 
+// =============================================================================
+// 4. Non-Transactional Runtime State (`cf_sys`, non-UDT)
+// =============================================================================
+
+// Persisted 64-chunk sequence high-water mark (`cf_sys` key `seq_val:<sid>`).
 message SequenceValueStatePb {
   sint64 last_val = 1;
   bool is_called = 2;
 }
 
-message SchemaCatalogEntryPb {
-  uint32 schema_id = 1;
-  string schema_name = 2;
+// One Most-Common-Value entry in single-column statistics.
+message McvEntryPb {
+  StatValuePb value = 1;
+  double freq = 2;
 }
 
-message ViewColumnDefPb {
-  string name = 1;
-  LogicalTypePb type = 2;
+// Single-column optimizer statistics computed by `ANALYZE` / `AUTO-ANALYZE`.
+message ColumnStatsPb {
+  uint32 col_id = 1;
+  double null_frac = 2;
+  uint64 ndv = 3;
+  StatValuePb min_val = 4;
+  StatValuePb max_val = 5;
+  repeated McvEntryPb mcv = 6;
+  repeated StatValuePb histogram_bounds = 7;
+  int32 avg_width = 8;
 }
 
-message TableColDepPb {
+// Multi-column distinct-count estimate (`CREATE STATISTICS (ndistinct)`).
+message NdistinctEntryPb {
+  repeated uint32 col_ids = 1;
+  uint64 ndv = 2;
+}
+
+// Functional dependency degree `P(dep_col | det_cols)` (`dependencies`).
+message DependencyEntryPb {
+  repeated uint32 det_col_ids = 1;
+  uint32 dep_col_id = 2;
+  double degree = 3;
+}
+
+// Multi-column Most-Common-Value tuple (`mcv`).
+message MultiColMcvEntryPb {
+  repeated StatValuePb values = 1;
+  double freq = 2;
+  double base_freq = 3;
+}
+
+// Collected multi-column extended statistics payload for one `stat_id`.
+message ExtendedStatDataPb {
+  uint32 stat_id = 1;
+  repeated uint32 col_ids = 2;
+  repeated NdistinctEntryPb ndistinct = 3;
+  repeated DependencyEntryPb dependencies = 4;
+  repeated MultiColMcvEntryPb mcv = 5;
+}
+
+// Complete optimizer statistics snapshot for one table (`cf_sys` `stats:<tid>`).
+message TableStatsPb {
   uint32 table_id = 1;
-  uint32 col_id = 2;
+  uint64 row_count = 2;
+  repeated ColumnStatsPb column_stats = 3;
+  repeated ExtendedStatDataPb extended_stats = 4;
 }
 
-message ViewCatalogEntryPb {
-  uint32 view_id = 1;
-  string schema_name = 2;
-  string view_name = 3;
-  string query_sql = 4;
-  repeated ViewColumnDefPb columns = 5;
-  repeated string created_search_path = 6;
-  repeated uint32 dep_table_ids = 7;
-  repeated uint32 dep_view_ids = 8;
-  repeated TableColDepPb dep_table_cols = 9;
-  repeated uint32 dep_type_ids = 10;
+// Half-open raw RocksDB logical key interval `[start, end)` pending GC drop.
+message KeyRangePb {
+  bytes start = 1;
+  bytes end = 2;
 }
 
-message CompositeTypeEntryPb {
-  uint32 type_id = 1;
-  string schema_name = 2;
-  string type_name = 3;
-  repeated StructFieldPb fields = 4;
+// Deferred physical drop queue entry (`cf_sys` key `gc_drop:<drop_id>`).
+// Background GC calls `DeleteRange` on `ranges` once all active MVCC snapshots
+// have advanced strictly past `drop_ts`.
+message DeferredDropEntryPb {
+  uint64 drop_id = 1;
+  uint64 drop_ts = 2;
+  repeated KeyRangePb ranges = 3;
 }

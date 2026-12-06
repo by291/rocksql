@@ -19,6 +19,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/session_activity.hpp"
@@ -1832,6 +1833,122 @@ TEST(CatalogTest, SequenceManager64ChunkRolloverSurvivesAbortAndRestart) {
     auto res = test_helpers::TestCreateTable(cat.get(), &mgr, req);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(res.value()->table_id, 129u);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
+  auto tmp = FreshTestDir("rocksql_catalog_schema_history_test");
+
+  // Build an evolved table across 3 versions:
+  //   v1: [col_id=0 id INT4, col_id=1 dropped_col TEXT]
+  //   v2: [col_id=0 id INT4, col_id=1 dropped_col TEXT, col_id=2 score INT4]
+  //   v3: [col_id=0 id INT4, col_id=2 score INT4 (missing=42),
+  //        col_id=3 tags ARRAY<TEXT> (missing={'a','b'}),
+  //        col_id=4 dropped_col INT8 (same name, fresh col_id=4, missing=NULL)]
+  const LogicalType arr_text = LogicalType::Array(LogicalType{TypeId::TEXT});
+  const Value default_arr = Value::MakeArray(
+      arr_text, {Value::MakeText("a"), Value::MakeText("b")});
+
+  const std::string row_v1 = RowCodec::EncodeLiveRow(
+      1, std::vector<Value>{Value::MakeInt4(1), Value::MakeText("old_v1")});
+  const std::string row_v2 = RowCodec::EncodeLiveRow(
+      2, std::vector<Value>{Value::MakeInt4(2), Value::MakeText("old_v2"),
+                            Value::MakeInt4(99)});
+  const std::string row_v3 = RowCodec::EncodeLiveRow(
+      3, std::vector<Value>{Value::MakeInt4(3), Value::MakeInt4(77),
+                            Value::MakeArray(arr_text, {Value::MakeText("z")}),
+                            Value::MakeInt8(555)});
+
+  uint32_t tid = 0;
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    TxnManager mgr(eng.get(), /*sync_wal=*/false);
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+
+    CreateTableRequest req;
+    req.table_name = "evolved_tbl";
+    req.columns = {{0, "id", {TypeId::INT4}, false},
+                   {1, "dropped_col", {TypeId::TEXT}, true}};
+    req.pk_column_names = {"id"};
+    auto tbl_v1 = test_helpers::TestCreateTable(cat.get(), &mgr, req).value();
+    tid = tbl_v1->table_id;
+
+    // Stage evolved v3 catalog metadata with `schema_history` +
+    // `missing_default_value` (including composite ARRAY).
+    TableCatalogEntry v3 = *tbl_v1;
+    v3.schema_version = 3;
+    v3.next_col_id = 5;
+    v3.columns = {
+        ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+        ColumnDef{2, "score", LogicalType{TypeId::INT4}, false, "42",
+                  IdentityKind::NONE, 0, 0, {}, Value::MakeInt4(42)},
+        ColumnDef{3, "tags", arr_text, true, std::nullopt, IdentityKind::NONE,
+                  0, 0, {}, default_arr},
+        ColumnDef{4, "dropped_col", LogicalType{TypeId::INT8}, true,
+                  std::nullopt, IdentityKind::NONE, 0, 0, {},
+                  Value::Null(LogicalType{TypeId::INT8})},
+    };
+    v3.pk_col_indices = {0};
+    v3.schema_history = {
+        SchemaVersionEntry{1, {0, 1}},
+        SchemaVersionEntry{2, {0, 1, 2}},
+    };
+
+    auto txn = mgr.Begin();
+    ScopedCatalogTxnView view(txn.get());
+    TableOverlayMutationFlags flags;
+    flags.row_layout_rewritten = true;
+    ASSERT_TRUE(
+        cat->StageTableMutationInTxn(
+               txn.get(), std::make_shared<const TableCatalogEntry>(v3), flags)
+            .ok());
+    ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
+  }
+
+  // Reopen from disk and verify Protobuf round-trip of `schema_history`,
+  // `missing_default_value`, `evolution_layouts`, and `DecodeFullTableRow`
+  // across v1, v2, and v3 rows.
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+    auto tbl_res = cat->GetTableById(tid);
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+    const TableCatalogEntry& tbl = *tbl_res.value();
+
+    ASSERT_EQ(tbl.schema_version, 3u);
+    ASSERT_EQ(tbl.schema_history.size(), 2u);
+    EXPECT_EQ(tbl.schema_history[0], (SchemaVersionEntry{1, {0, 1}}));
+    EXPECT_EQ(tbl.schema_history[1], (SchemaVersionEntry{2, {0, 1, 2}}));
+    ASSERT_TRUE(tbl.columns[1].missing_default_value.has_value());
+    EXPECT_EQ(*tbl.columns[1].missing_default_value, Value::MakeInt4(42));
+    ASSERT_TRUE(tbl.columns[2].missing_default_value.has_value());
+    EXPECT_EQ(*tbl.columns[2].missing_default_value, default_arr);
+    ASSERT_TRUE(tbl.columns[3].missing_default_value.has_value());
+    EXPECT_TRUE(tbl.columns[3].missing_default_value->IsNull());
+
+    auto dec_v1 = DecodeFullTableRow(tbl, row_v1);
+    ASSERT_TRUE(dec_v1.ok()) << dec_v1.status().message();
+    EXPECT_EQ(dec_v1.value()[0], Value::MakeInt4(1));
+    EXPECT_EQ(dec_v1.value()[1], Value::MakeInt4(42));
+    EXPECT_EQ(dec_v1.value()[2], default_arr);
+    EXPECT_TRUE(dec_v1.value()[3].IsNull());
+
+    auto dec_v2 = DecodeFullTableRow(tbl, row_v2);
+    ASSERT_TRUE(dec_v2.ok()) << dec_v2.status().message();
+    EXPECT_EQ(dec_v2.value()[0], Value::MakeInt4(2));
+    EXPECT_EQ(dec_v2.value()[1], Value::MakeInt4(99));
+    EXPECT_EQ(dec_v2.value()[2], default_arr);
+    EXPECT_TRUE(dec_v2.value()[3].IsNull());
+
+    auto dec_v3 = DecodeFullTableRow(tbl, row_v3);
+    ASSERT_TRUE(dec_v3.ok()) << dec_v3.status().message();
+    EXPECT_EQ(dec_v3.value()[0], Value::MakeInt4(3));
+    EXPECT_EQ(dec_v3.value()[1], Value::MakeInt4(77));
+    EXPECT_EQ(dec_v3.value()[2],
+              Value::MakeArray(arr_text, {Value::MakeText("z")}));
+    EXPECT_EQ(dec_v3.value()[3], Value::MakeInt8(555));
   }
 
   std::filesystem::remove_all(tmp);

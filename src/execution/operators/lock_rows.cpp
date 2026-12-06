@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/pipeline.hpp"
@@ -115,6 +116,7 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
 }
 
 Result<PostLockCheckResult> CheckPostLockRow(
+    const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema_types,
     std::span<const uint32_t> all_col_indices, std::string_view logical_key,
     bool allow_single_table_epq, const BoundExpr* epq_predicate,
@@ -168,8 +170,8 @@ Result<PostLockCheckResult> CheckPostLockRow(
         "could not serialize access due to concurrent update");
   }
 
-  auto decoded_res =
-      RowCodec::DecodeRow(latest.value, full_schema_types, all_col_indices);
+  auto decoded_res = DecodeTableRow(table, latest.value, full_schema_types,
+                                    all_col_indices);
   if (!decoded_res.ok()) {
     return decoded_res.status();
   }
@@ -382,8 +384,9 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       }
 
       auto epq_res = detail::CheckPostLockRow(
-          epq_full_schema_types_, epq_all_col_indices_, logical_key,
-          single_base_table_epq_, epq_filter_predicate_.get(), txn_, exec_ctx_);
+          *target.table, epq_full_schema_types_, epq_all_col_indices_,
+          logical_key, single_base_table_epq_, epq_filter_predicate_.get(),
+          txn_, exec_ctx_);
       if (!epq_res.ok()) {
         return epq_res.status();
       }

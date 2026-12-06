@@ -219,7 +219,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     // concurrent update surfaces `40001` cleanly (while concurrent delete still
     // resolves as `SKIP_ROW` under `READ COMMITTED`).
     auto epq_res = detail::CheckPostLockRow(
-        full_schema_types_, all_col_indices_, old_pk_key,
+        *table_, full_schema_types_, all_col_indices_, old_pk_key,
         /*allow_single_table_epq=*/!has_from_clause_, where_predicate_.get(),
         txn_, exec_ctx_);
     if (!epq_res.ok()) {

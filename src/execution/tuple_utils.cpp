@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/table_row_codec.hpp"
 #include "common/composite_codec.hpp"
 #include "common/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
@@ -525,6 +526,7 @@ namespace {
 }  // namespace
 
 Status DecodeLiveRowToChunk(std::string_view raw_val,
+                            const TableCatalogEntry& table,
                             std::span<const LogicalType> full_schema,
                             std::span<const uint32_t> projected_col_indices,
                             DataChunk* dst, size_t dst_row) {
@@ -534,17 +536,22 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
         "DecodeLiveRowToChunk: null chunk or column count mismatch");
   }
 
-  return RowCodec::ForEachProjectedCell(
-      raw_val, full_schema, projected_col_indices,
+  return ForEachTableRowCell(
+      table, raw_val, full_schema, projected_col_indices,
       [&](size_t out_c, LogicalType col_type, bool is_null,
           std::string_view cell) -> Status {
         return DecodeRowCellToVector(&dst->data(out_c), dst_row, col_type,
                                      is_null, cell);
+      },
+      [&](size_t out_c, const Value& default_val) -> Status {
+        dst->data(out_c).SetValue(dst_row, default_val);
+        return Status::Ok();
       });
 }
 
 Status DecodeLiveRowColumnsToChunk(
-    std::string_view raw_val, std::span<const LogicalType> full_schema,
+    std::string_view raw_val, const TableCatalogEntry& table,
+    std::span<const LogicalType> full_schema,
     std::span<const ProjectedColumnTarget> targets, DataChunk* dst,
     size_t dst_row) {
   if (dst == nullptr) {
@@ -563,8 +570,8 @@ Status DecodeLiveRowColumnsToChunk(
   }
 
   // Avoid heap allocation on the common path (`<= 64` columns per stage) while
-  // still delegating to `RowCodec::ForEachProjectedCell` so row headers are
-  // always validated even when `targets.empty()`.
+  // still delegating to `ForEachTableRowCell` so row headers and schema
+  // versions are always validated even when `targets.empty()`.
   constexpr size_t kStackCap = 64;
   uint32_t stack_cols[kStackCap];
   std::vector<uint32_t> heap_cols;
@@ -583,12 +590,16 @@ Status DecodeLiveRowColumnsToChunk(
     table_cols = heap_cols;
   }
 
-  return RowCodec::ForEachProjectedCell(
-      raw_val, full_schema, table_cols,
+  return ForEachTableRowCell(
+      table, raw_val, full_schema, table_cols,
       [&](size_t pos, LogicalType col_type, bool is_null,
           std::string_view cell) -> Status {
         return DecodeRowCellToVector(&dst->data(targets[pos].out_col_idx),
                                      dst_row, col_type, is_null, cell);
+      },
+      [&](size_t pos, const Value& default_val) -> Status {
+        dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
+        return Status::Ok();
       });
 }
 

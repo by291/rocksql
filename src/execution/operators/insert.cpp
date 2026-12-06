@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
@@ -466,8 +467,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             continue;
           }
 
-          auto dec_row = RowCodec::DecodeRow(
-              *live_row_bytes, full_schema_types_, all_col_indices_);
+          auto dec_row = DecodeTableRow(
+              *table_, *live_row_bytes, full_schema_types_, all_col_indices_);
           if (!dec_row.ok()) {
             return dec_row.status();
           }
@@ -540,7 +541,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
       // Post-lock MVCC / EPQ verification on `conflict_pk_key`.
       auto epq_res = detail::CheckPostLockRow(
-          full_schema_types_, all_col_indices_, conflict_pk_key,
+          *table_, full_schema_types_, all_col_indices_, conflict_pk_key,
           /*allow_single_table_epq=*/true, /*epq_predicate=*/nullptr, txn_,
           exec_ctx_);
       if (!epq_res.ok()) {
@@ -567,9 +568,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           txn_->RollbackLocksToMark(row_lock_mark);
           continue;
         }
-        auto dec_row = RowCodec::DecodeRow(*cur_row_res.value(),
-                                           full_schema_types_,
-                                           all_col_indices_);
+        auto dec_row = DecodeTableRow(*table_, *cur_row_res.value(),
+                                      full_schema_types_, all_col_indices_);
         if (!dec_row.ok()) {
           return dec_row.status();
         }

@@ -35,6 +35,7 @@
 #include "catalog/ddl_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "storage/row_codec.hpp"
 
 namespace rocksql {
 
@@ -85,13 +86,22 @@ struct ColumnDef {
   // Pre-extracted static sequence references from `default_expr_sql`.
   std::vector<DefaultSequenceRef> default_seq_refs;
 
+  // Frozen constant/STABLE default value captured at O(1) metadata-only
+  // `ALTER TABLE ADD COLUMN` time (distinct from `default_expr_sql`).
+  // Materialized when decoding historical rows written before this column
+  // existed; unaffected by subsequent `ALTER COLUMN SET/DROP DEFAULT`, and
+  // cleared whenever a full-table rewrite brings all rows to the latest
+  // `schema_version`.
+  std::optional<Value> missing_default_value;
+
   ColumnDef() = default;
   ColumnDef(uint32_t id, std::string col_name, LogicalType col_type,
             bool is_nullable = true,
             std::optional<std::string> default_sql = std::nullopt,
             IdentityKind id_kind = IdentityKind::NONE, uint32_t id_seq_id = 0,
             uint64_t nn_commit_ts = 0,
-            std::vector<DefaultSequenceRef> def_seq_refs = {})
+            std::vector<DefaultSequenceRef> def_seq_refs = {},
+            std::optional<Value> missing_default = std::nullopt)
       : col_id(id),
         name(std::move(col_name)),
         type(col_type),
@@ -100,7 +110,8 @@ struct ColumnDef {
         identity(id_kind),
         identity_seq_id(id_seq_id),
         not_null_commit_ts(nn_commit_ts),
-        default_seq_refs(std::move(def_seq_refs)) {}
+        default_seq_refs(std::move(def_seq_refs)),
+        missing_default_value(std::move(missing_default)) {}
 
   bool operator==(const ColumnDef&) const = default;
 };
@@ -374,6 +385,17 @@ struct CreateTableAutoSeqSpec {
   CreateSequenceRequest seq_options;
 };
 
+// Persisted historical physical column-slot layout recorded prior to an O(1)
+// metadata-only `ALTER TABLE ADD/DROP COLUMN`. Maps each physical slot `0..N-1`
+// inside rows tagged with `schema_version` back to its monotonic
+// `ColumnDef::col_id`.
+struct SchemaVersionEntry {
+  uint16_t schema_version = 1;
+  std::vector<uint32_t> physical_col_ids;
+
+  bool operator==(const SchemaVersionEntry&) const = default;
+};
+
 // Immutable catalog snapshot for one table, shared via `std::shared_ptr<const>`
 // so concurrent readers (`Binder`, `Planner`, `SeqScan`) can hold references
 // safely across statements without copying column or index metadata.
@@ -417,7 +439,110 @@ struct TableCatalogEntry {
   // the requested `ExtendedStatKind` bitmask.
   std::vector<ExtendedStatDef> extended_stats = {};
 
-  bool operator==(const TableCatalogEntry&) const = default;
+  // Historical physical layouts (sorted ascending by `schema_version`) retained
+  // across O(1) metadata-only `ALTER TABLE ADD/DROP COLUMN` operations so rows
+  // written under older versions decode transparently without rewriting
+  // `cf_data`. Cleared on any full-table rewrite.
+  std::vector<SchemaVersionEntry> schema_history = {};
+
+  // Derived, non-persisted zero-allocation lookup table built deterministically
+  // from `(columns, schema_history)` by `RefreshEvolutionLayouts()`. Sorted
+  // ascending by `RowVersionLayout::schema_version`.
+  std::vector<RowVersionLayout> evolution_layouts = {};
+
+  // Compares all canonical persistent fields (deliberately excluding derived
+  // `evolution_layouts` cache).
+  [[nodiscard]] bool operator==(const TableCatalogEntry& o) const {
+    return table_id == o.table_id && schema_name == o.schema_name &&
+           table_name == o.table_name && schema_version == o.schema_version &&
+           next_col_id == o.next_col_id && next_fk_id == o.next_fk_id &&
+           min_compatible_read_ts == o.min_compatible_read_ts &&
+           pending_min_compatible_read_ts_stamp ==
+               o.pending_min_compatible_read_ts_stamp &&
+           pk_constraint_name == o.pk_constraint_name && columns == o.columns &&
+           pk_col_indices == o.pk_col_indices &&
+           has_hidden_rowid == o.has_hidden_rowid && indexes == o.indexes &&
+           check_constraints == o.check_constraints &&
+           foreign_keys == o.foreign_keys &&
+           extended_stats == o.extended_stats &&
+           schema_history == o.schema_history;
+  }
+
+  // Deterministically rebuilds `evolution_layouts` from `(columns,
+  // schema_history)` so runtime row decoding performs O(log V) lookup with zero
+  // per-row heap allocations.
+  void RefreshEvolutionLayouts() {
+    evolution_layouts.clear();
+    if (schema_history.empty()) {
+      return;
+    }
+
+    evolution_layouts.reserve(schema_history.size());
+    for (const SchemaVersionEntry& hist : schema_history) {
+      RowVersionLayout layout;
+      layout.schema_version = hist.schema_version;
+      layout.physical_col_count =
+          static_cast<uint16_t>(hist.physical_col_ids.size());
+      layout.logical_to_physical.reserve(columns.size());
+
+      for (const ColumnDef& col : columns) {
+        uint32_t phys_slot = EvolvedColumnBinding::kAbsentSlot;
+        for (uint32_t p = 0;
+             p < static_cast<uint32_t>(hist.physical_col_ids.size()); ++p) {
+          if (hist.physical_col_ids[p] == col.col_id) {
+            phys_slot = p;
+            break;
+          }
+        }
+
+        EvolvedColumnBinding binding;
+        binding.physical_slot = phys_slot;
+        binding.type = col.type;
+        if (phys_slot == EvolvedColumnBinding::kAbsentSlot) {
+          binding.default_value = col.missing_default_value.has_value()
+                                      ? *col.missing_default_value
+                                      : Value::Null(col.type);
+        }
+        layout.logical_to_physical.push_back(std::move(binding));
+      }
+
+      evolution_layouts.push_back(std::move(layout));
+    }
+
+    // Sort `evolution_layouts` ascending by `schema_version` so binary search
+    // in `FindEvolutionLayout()` is guaranteed valid.
+    for (size_t i = 1; i < evolution_layouts.size(); ++i) {
+      RowVersionLayout key = std::move(evolution_layouts[i]);
+      size_t j = i;
+      while (j > 0 &&
+             evolution_layouts[j - 1].schema_version > key.schema_version) {
+        evolution_layouts[j] = std::move(evolution_layouts[j - 1]);
+        --j;
+      }
+      evolution_layouts[j] = std::move(key);
+    }
+  }
+
+  // Looks up the pre-built `RowVersionLayout` for historical `row_ver` in
+  // O(log V) with zero allocations. Returns `nullptr` if `row_ver` is unknown.
+  [[nodiscard]] const RowVersionLayout* FindEvolutionLayout(
+      uint16_t row_ver) const noexcept {
+    size_t lo = 0;
+    size_t hi = evolution_layouts.size();
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2;
+      const uint16_t mid_ver = evolution_layouts[mid].schema_version;
+      if (mid_ver == row_ver) {
+        return &evolution_layouts[mid];
+      }
+      if (mid_ver < row_ver) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return nullptr;
+  }
 
   // Looks up the 0-based column index for `col_name` (exact case-sensitive
   // PostgreSQL-normalized identifier match), or `std::nullopt` if absent.

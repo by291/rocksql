@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "common/value.hpp"
 #include "optimizer/cost_model.hpp"
 #include "storage/key_codec.hpp"
@@ -805,7 +806,7 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     }
 
     auto decoded =
-        RowCodec::DecodeRow(iter->Value(), full_schema, projected_cols);
+        DecodeTableRow(table, iter->Value(), full_schema, projected_cols);
     if (!decoded.ok()) {
       return decoded.status();
     }

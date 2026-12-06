@@ -453,6 +453,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       r_pb->set_schema_name(ref.schema_name);
       r_pb->set_seq_name(ref.seq_name);
     }
+
+    if (col.missing_default_value.has_value()) {
+      c_pb->set_has_missing_default(true);
+      WriteStatValuePb(*col.missing_default_value,
+                       c_pb->mutable_missing_default_value());
+    }
   }
 
   for (uint32_t pk_idx : entry.pk_col_indices) {
@@ -510,6 +516,14 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       e_pb->add_col_ids(cid);
     }
     e_pb->set_kinds(ext.kinds);
+  }
+
+  for (const SchemaVersionEntry& hist : entry.schema_history) {
+    pb::SchemaVersionEntryPb* h_pb = doc.add_schema_history();
+    h_pb->set_schema_version(hist.schema_version);
+    for (uint32_t cid : hist.physical_col_ids) {
+      h_pb->add_physical_col_ids(cid);
+    }
   }
 
   return SerializeProtoStrict(doc, "TableCatalogEntry");
@@ -635,6 +649,22 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
           r_pb.schema_name(),
           r_pb.seq_name(),
       });
+    }
+
+    if (c_pb.has_missing_default()) {
+      if (!c_pb.has_missing_default_value()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: missing_default_value payload absent when "
+            "has_missing_default is set");
+      }
+      auto mv_res = ReadStatValuePb(c_pb.missing_default_value(), col,
+                                    "missing_default_value",
+                                    /*allow_null=*/true);
+      if (!mv_res.ok()) {
+        return mv_res.status();
+      }
+      col.missing_default_value = std::move(mv_res).value();
     }
 
     max_col_id = std::max(max_col_id, col.col_id);
@@ -830,6 +860,51 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
 
     entry.extended_stats.push_back(std::move(def));
   }
+
+  // Validate and load historical physical column-slot layouts for O(1)
+  // `ALTER TABLE ADD/DROP COLUMN` row evolution.
+  entry.schema_history.reserve(static_cast<size_t>(doc.schema_history_size()));
+  std::unordered_set<uint16_t> seen_hist_versions;
+  for (const pb::SchemaVersionEntryPb& h_pb : doc.schema_history()) {
+    if (h_pb.schema_version() == 0 ||
+        h_pb.schema_version() > std::numeric_limits<uint16_t>::max() ||
+        h_pb.physical_col_ids_size() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed schema_history entry in Protobuf table metadata");
+    }
+    const uint16_t ver = static_cast<uint16_t>(h_pb.schema_version());
+    if (!seen_hist_versions.insert(ver).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate schema_version in Protobuf schema_history");
+    }
+
+    SchemaVersionEntry hist;
+    hist.schema_version = ver;
+    hist.physical_col_ids.reserve(
+        static_cast<size_t>(h_pb.physical_col_ids_size()));
+    std::unordered_set<uint32_t> seen_phys_cids;
+    for (uint32_t cid : h_pb.physical_col_ids()) {
+      if (!seen_phys_cids.insert(cid).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: duplicate col_id in Protobuf schema_history entry");
+      }
+      hist.physical_col_ids.push_back(cid);
+    }
+    entry.schema_history.push_back(std::move(hist));
+  }
+
+  std::sort(entry.schema_history.begin(), entry.schema_history.end(),
+            [](const SchemaVersionEntry& a, const SchemaVersionEntry& b) {
+              return a.schema_version < b.schema_version;
+            });
+
+  // Pre-build the zero-allocation `evolution_layouts` cache deterministically
+  // so every `TableCatalogEntry` loaded from disk or RYOW snapshots is ready
+  // for `DecodeTableRow` / `ForEachTableRowCell`.
+  entry.RefreshEvolutionLayouts();
 
   return entry;
 }

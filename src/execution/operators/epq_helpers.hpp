@@ -103,6 +103,7 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
 //         a 1-row `DataChunk`, and returns `SKIP_ROW` if false/NULL or
 //         `REFRESHED` with `(commit_ts, fresh_row)` if surviving.
 [[nodiscard]] Result<PostLockCheckResult> CheckPostLockRow(
+    const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema_types,
     std::span<const uint32_t> all_col_indices, std::string_view logical_key,
     bool allow_single_table_epq, const BoundExpr* epq_predicate,

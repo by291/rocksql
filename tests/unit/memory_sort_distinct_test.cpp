@@ -39,6 +39,7 @@
 #include "execution/hash_table.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/tuple_data_collection.hpp"
+#include "catalog/catalog_types.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/spill_store.hpp"
@@ -127,11 +128,19 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
     all_proj[i] = static_cast<uint32_t>(i);
   }
 
+  TableCatalogEntry tbl;
+  tbl.schema_version = 1;
+  for (size_t i = 0; i < schema.size(); ++i) {
+    tbl.columns.emplace_back(static_cast<uint32_t>(i),
+                             "c" + std::to_string(i), schema[i], true);
+  }
+
   DataChunk chunk;
   chunk.Initialize(schema, 4);
-  ASSERT_TRUE(DecodeLiveRowToChunk(enc_full, schema, all_proj, &chunk, 0).ok());
   ASSERT_TRUE(
-      DecodeLiveRowToChunk(enc_nulls, schema, all_proj, &chunk, 1).ok());
+      DecodeLiveRowToChunk(enc_full, tbl, schema, all_proj, &chunk, 0).ok());
+  ASSERT_TRUE(
+      DecodeLiveRowToChunk(enc_nulls, tbl, schema, all_proj, &chunk, 1).ok());
   chunk.SetCardinality(2);
 
   for (size_t c = 0; c < schema.size(); ++c) {
@@ -143,17 +152,18 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
   DataChunk empty_chunk;
   empty_chunk.Initialize({}, 2);
   ASSERT_TRUE(
-      DecodeLiveRowToChunk(enc_full, schema, {}, &empty_chunk, 0).ok());
+      DecodeLiveRowToChunk(enc_full, tbl, schema, {}, &empty_chunk, 0).ok());
 
   // Corrupt payload (truncated & mismatched col_count) must fail with INTERNAL_ERROR.
   std::string bad_col_count = enc_full;
   bad_col_count[2] = '\x7f';
   EXPECT_FALSE(
-      DecodeLiveRowToChunk(bad_col_count, schema, all_proj, &chunk, 0).ok());
+      DecodeLiveRowToChunk(bad_col_count, tbl, schema, all_proj, &chunk, 0)
+          .ok());
 
   std::string truncated = enc_full.substr(0, 3);
   EXPECT_FALSE(
-      DecodeLiveRowToChunk(truncated, schema, all_proj, &chunk, 0).ok());
+      DecodeLiveRowToChunk(truncated, tbl, schema, all_proj, &chunk, 0).ok());
 }
 
 TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRoundTrip) {

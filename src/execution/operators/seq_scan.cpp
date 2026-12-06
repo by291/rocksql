@@ -257,6 +257,7 @@ size_t RunRuntimeFilterCascade(
 [[nodiscard]] Result<bool> ExecuteTwoStageBatch(
     const PhysicalSeqScan::RawRowArena& raw_arena,
     bool early_already_decoded,
+    const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema_types,
     std::span<const ProjectedColumnTarget> early_targets,
     std::span<const ProjectedColumnTarget> late_targets,
@@ -272,7 +273,8 @@ size_t RunRuntimeFilterCascade(
   if (!early_already_decoded) {
     for (size_t r = 0; r < row_count; ++r) {
       if (Status st = DecodeLiveRowColumnsToChunk(
-              raw_arena.Row(r), full_schema_types, early_targets, chunk, r);
+              raw_arena.Row(r), table, full_schema_types, early_targets, chunk,
+              r);
           !st.ok()) {
         return st;
       }
@@ -360,8 +362,8 @@ size_t RunRuntimeFilterCascade(
   // Stage 2: decode deferred late payload columns ONLY for surviving rows.
   for (size_t i = 0; i < final_count; ++i) {
     if (Status st = DecodeLiveRowColumnsToChunk(
-            raw_arena.Row(final_raw_idx[i]), full_schema_types, late_targets,
-            chunk, i);
+            raw_arena.Row(final_raw_idx[i]), table, full_schema_types,
+            late_targets, chunk, i);
         !st.ok()) {
       return st;
     }
@@ -685,7 +687,7 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       while (raw_arena_.size() < batch_cap && iter_->Valid()) {
         const std::string_view val = iter_->Value();
         if (Status st = DecodeLiveRowColumnsToChunk(
-                val, full_schema_types_, early_targets_, chunk,
+                val, *table_, full_schema_types_, early_targets_, chunk,
                 raw_arena_.size());
             !st.ok()) {
           return st;
@@ -705,8 +707,8 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       uint64_t batch_rf_filtered = 0;
       double batch_filter_ms = 0.0;
       auto keep_res = ExecuteTwoStageBatch(
-          raw_arena_, /*early_already_decoded=*/true, full_schema_types_,
-          early_targets_, late_targets_, active_rfs_,
+          raw_arena_, /*early_already_decoded=*/true, *table_,
+          full_schema_types_, early_targets_, late_targets_, active_rfs_,
           pushed_filter_ != nullptr ? &filter_exec_ : nullptr, &filter_sel_,
           chunk, &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
           &local_filter_rows_, &batch_filter_ms, self_time);
@@ -731,7 +733,8 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     // and no fused filter). STILL evaluates `pushed_filter_` if non-null!
     size_t row_count = 0;
     while (row_count < batch_cap && iter_->Valid()) {
-      if (Status st = DecodeLiveRowToChunk(iter_->Value(), full_schema_types_,
+      if (Status st = DecodeLiveRowToChunk(iter_->Value(), *table_,
+                                           full_schema_types_,
                                            projected_col_indices_, chunk,
                                            row_count);
           !st.ok()) {
@@ -926,8 +929,9 @@ class SeqScanWorkerSource final : public PhysicalSource {
 
         double batch_filter_ms = 0.0;
         auto keep_res = ExecuteTwoStageBatch(
-            raw_arena_, early_decoded_inline, global_->full_schema_types,
-            global_->early_targets, global_->late_targets, global_->active_rfs,
+            raw_arena_, early_decoded_inline, *global_->table,
+            global_->full_schema_types, global_->early_targets,
+            global_->late_targets, global_->active_rfs,
             global_->pushed_filter != nullptr ? &filter_exec_ : nullptr,
             &filter_sel_, chunk, &rf_jsonb_scratch_, &local_rf_filtered_,
             &local_scan_rows_, &local_filter_rows_, &batch_filter_ms,
@@ -963,8 +967,9 @@ class SeqScanWorkerSource final : public PhysicalSource {
         }
         for (size_t i = 0; i < raw_arena_.size(); ++i) {
           if (Status st = DecodeLiveRowToChunk(
-                  raw_arena_.Row(i), global_->full_schema_types,
-                  global_->projected_col_indices, chunk, i);
+                  raw_arena_.Row(i), *global_->table,
+                  global_->full_schema_types, global_->projected_col_indices,
+                  chunk, i);
               !st.ok()) {
             ReleaseBuffers();
             return st;
@@ -1057,8 +1062,8 @@ class SeqScanWorkerSource final : public PhysicalSource {
       }
       const std::string_view val = range_iter_->Value();
       if (Status st = DecodeLiveRowColumnsToChunk(
-              val, global_->full_schema_types, global_->early_targets, chunk,
-              raw_arena_.size());
+              val, *global_->table, global_->full_schema_types,
+              global_->early_targets, chunk, raw_arena_.size());
           !st.ok()) {
         return st;
       }
@@ -1090,7 +1095,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
         break;
       }
       if (Status st = DecodeLiveRowToChunk(
-              range_iter_->Value(), global_->full_schema_types,
+              range_iter_->Value(), *global_->table, global_->full_schema_types,
               global_->projected_col_indices, chunk, row_count);
           !st.ok()) {
         return st;

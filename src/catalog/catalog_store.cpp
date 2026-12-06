@@ -34,6 +34,7 @@
 #include "catalog/deferred_drop_queue.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
+#include "catalog/table_row_codec.hpp"
 #include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -1732,8 +1733,8 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
       }
     }
 
-    auto decoded =
-        RowCodec::DecodeRow(iter->Value(), full_schema, projected_cols);
+    auto decoded = DecodeTableRow(*old_table_ptr, iter->Value(), full_schema,
+                                  projected_cols);
     if (!decoded.ok()) {
       backfill_st = decoded.status();
       break;

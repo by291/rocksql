@@ -452,8 +452,8 @@ Status PhysicalIndexScan::BatchPointLookup(
         continue;
       }
       if (Status st = DecodeLiveRowToChunk(
-              *lookup_vals[u], full_schema_types_, projected_col_indices_,
-              out_inner_chunk, inner_row_count);
+              *lookup_vals[u], *table_, full_schema_types_,
+              projected_col_indices_, out_inner_chunk, inner_row_count);
           !st.ok()) {
         return st;
       }
@@ -537,8 +537,8 @@ Status PhysicalIndexScan::BatchPointLookup(
         }
 
         if (Status st = DecodeLiveRowToChunk(
-                *base_vals[i], full_schema_types_, projected_col_indices_,
-                out_inner_chunk, inner_row_count);
+                *base_vals[i], *table_, full_schema_types_,
+                projected_col_indices_, out_inner_chunk, inner_row_count);
             !st.ok()) {
           return st;
         }
@@ -1144,8 +1144,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
         }
         if (row_res.value().has_value()) {
           if (Status st = DecodeLiveRowToChunk(
-                  *row_res.value(), full_schema_types_, projected_col_indices_,
-                  chunk, row_count);
+                  *row_res.value(), *table_, full_schema_types_,
+                  projected_col_indices_, chunk, row_count);
               !st.ok()) {
             return st;
           }
@@ -1208,8 +1208,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       }
 
       if (Status st = DecodeLiveRowToChunk(
-              *base_res.value(), full_schema_types_, projected_col_indices_,
-              chunk, row_count);
+              *base_res.value(), *table_, full_schema_types_,
+              projected_col_indices_, chunk, row_count);
           !st.ok()) {
         return st;
       }
@@ -1239,8 +1239,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
           continue;
         }
         if (Status st = DecodeLiveRowToChunk(
-                *rows[i], full_schema_types_, projected_col_indices_, chunk,
-                row_count);
+                *rows[i], *table_, full_schema_types_, projected_col_indices_,
+                chunk, row_count);
             !st.ok()) {
           return st;
         }
@@ -1340,8 +1340,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       }
 
       if (Status st = DecodeLiveRowToChunk(
-              *base_rows[i], full_schema_types_, projected_col_indices_, chunk,
-              row_count);
+              *base_rows[i], *table_, full_schema_types_,
+              projected_col_indices_, chunk, row_count);
           !st.ok()) {
         return st;
       }
@@ -1664,8 +1664,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       }
 
       if (Status st = DecodeLiveRowToChunk(
-              *base_rows[r], full_schema_types_, projected_col_indices_, chunk,
-              r);
+              *base_rows[r], *table_, full_schema_types_,
+              projected_col_indices_, chunk, r);
           !st.ok()) {
         return st;
       }
@@ -1682,8 +1682,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     if (!spec_.index.has_value()) {
       // Primary Key range scan: rows live directly at `iter_->Value()`.
       if (Status st = DecodeLiveRowToChunk(
-              iter_->Value(), full_schema_types_, projected_col_indices_,
-              chunk, row_count);
+              iter_->Value(), *table_, full_schema_types_,
+              projected_col_indices_, chunk, row_count);
           !st.ok()) {
         return st;
       }
@@ -1976,7 +1976,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
             continue;
           }
           if (Status st = DecodeLiveRowToChunk(
-                  *rows[i], global_->full_schema_types,
+                  *rows[i], *global_->table, global_->full_schema_types,
                   global_->projected_col_indices, chunk, row_count);
               !st.ok()) {
             return st;
@@ -2068,7 +2068,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
               "table row");
         }
         if (Status st = DecodeLiveRowToChunk(
-                *base_rows[i], global_->full_schema_types,
+                *base_rows[i], *global_->table, global_->full_schema_types,
                 global_->projected_col_indices, chunk, row_count);
             !st.ok()) {
           return st;
@@ -2204,7 +2204,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
               "table row");
         }
         if (Status st = DecodeLiveRowToChunk(
-                *base_rows[r], global_->full_schema_types,
+                *base_rows[r], *global_->table, global_->full_schema_types,
                 global_->projected_col_indices, chunk, r);
             !st.ok()) {
           return st;
@@ -2221,7 +2221,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
     while (row_count < kStandardVectorSize && ActiveIterInBounds()) {
       if (!global_->index.has_value()) {
         if (Status st = DecodeLiveRowToChunk(
-                iter_->Value(), global_->full_schema_types,
+                iter_->Value(), *global_->table, global_->full_schema_types,
                 global_->projected_col_indices, chunk, row_count);
             !st.ok()) {
           return st;

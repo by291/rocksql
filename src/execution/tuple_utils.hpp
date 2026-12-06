@@ -37,6 +37,7 @@
 namespace rocksql {
 
 class PhysicalOperator;
+struct TableCatalogEntry;
 enum class SourceResult;
 
 // -----------------------------------------------------------------------------
@@ -119,12 +120,15 @@ struct ProjectedColumnTarget {
   uint32_t out_col_idx = 0;
 };
 
-// Zero-allocation `RowCodec` direct-to-`DataChunk` decoder used by `SeqScan`
-// and `IndexScan` hot paths. Validates the live row header and writes each
-// projected column directly into `dst->data(out_c)` at row `dst_row` without
-// boxing `Value`s or allocating intermediate `std::vector<Value>`/`std::string`.
+// Zero-allocation `RowCodec` direct-to-`DataChunk` decoder used by `SeqScan`,
+// `IndexScan`, and `MultiIndexScan` hot paths. Validates the live row header,
+// transparently handles `table.schema_version` / `schema_history` evolution
+// (materializing frozen `missing_default_value`s for absent columns and
+// skipping dropped columns in O(1)), and writes each projected column directly
+// into `dst->data(out_c)` at row `dst_row`.
 [[nodiscard]] Status DecodeLiveRowToChunk(
     std::string_view raw_val,
+    const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
     std::span<const uint32_t> projected_col_indices,
     DataChunk* dst,
@@ -133,11 +137,12 @@ struct ProjectedColumnTarget {
 // Decodes only the column subset specified by `targets` from `raw_val` into
 // `dst->data(t.out_col_idx)` at row `dst_row`, enabling two-stage late
 // materialization (Stage 1: filter/RF columns only; Stage 2: deferred payload
-// columns for surviving rows only). Validates the `RowCodec` live row header
-// even when `targets.empty()` (supporting zero-column pure filters such as
-// `WHERE 1 = 0` or `WHERE $1 > 0`).
+// columns for surviving rows only) with full `RowCodec v2` schema-evolution
+// support. Validates the `RowCodec` live row header even when `targets.empty()`
+// (supporting zero-column pure filters such as `WHERE 1 = 0` or `WHERE $1 > 0`).
 [[nodiscard]] Status DecodeLiveRowColumnsToChunk(
     std::string_view raw_val,
+    const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema,
     std::span<const ProjectedColumnTarget> targets,
     DataChunk* dst,
