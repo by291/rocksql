@@ -704,14 +704,14 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
       continue;
     }
 
-    if (!catalog->stats_by_table_id_
-             .emplace(tid, std::move(parsed_stats).value())
-             .second) {
+    TableStats loaded_stats = std::move(parsed_stats).value();
+    if (!catalog->stats_by_table_id_.emplace(tid, loaded_stats).second) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Catalog::Load detected duplicate stats for table_id " +
               std::to_string(tid));
     }
+    catalog->versioned_stats_by_table_id_[tid] = std::move(loaded_stats);
   }
   if (!meta_iter->status().ok()) {
     return Status::Error(
@@ -1556,6 +1556,7 @@ Status Catalog::DropTable(std::string_view schema, std::string_view name,
     tables_by_name_.erase(it);
     tables_by_id_.erase(entry->table_id);
     stats_by_table_id_.erase(entry->table_id);
+    versioned_stats_by_table_id_.erase(entry->table_id);
     stats_versions_.erase(entry->table_id);
     ddl_epoch_.fetch_add(1, std::memory_order_release);
     {
@@ -2095,6 +2096,10 @@ std::vector<std::shared_ptr<const TableCatalogEntry>> Catalog::ListTables()
       return true;
     }
 
+    if (std::abs(p.null_frac - matched->null_frac) >= 0.05) {
+      return true;
+    }
+
     const double prev_top_mcv = p.mcv.empty() ? 0.0 : p.mcv[0].freq;
     const double next_top_mcv = matched->mcv.empty() ? 0.0 : matched->mcv[0].freq;
     if (std::abs(prev_top_mcv - next_top_mcv) >= 0.05) {
@@ -2215,15 +2220,17 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
         repair_delete_key = true;
       }
     } else {
-      const auto prev_st_it = stats_by_table_id_.find(tid);
+      const auto prev_ver_it = versioned_stats_by_table_id_.find(tid);
       const bool should_bump_ver =
-          force_bump_version || prev_st_it == stats_by_table_id_.end() ||
-          TableStatsChangedMaterially(prev_st_it->second, normalized);
+          force_bump_version ||
+          prev_ver_it == versioned_stats_by_table_id_.end() ||
+          TableStatsChangedMaterially(prev_ver_it->second, normalized);
 
-      stats_by_table_id_[tid] = std::move(normalized);
       if (should_bump_ver) {
+        versioned_stats_by_table_id_[tid] = normalized;
         stats_versions_[tid] = next_stats_version_++;
       }
+      stats_by_table_id_[tid] = std::move(normalized);
       published = true;
     }
   }

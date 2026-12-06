@@ -1609,11 +1609,20 @@ std::vector<ColumnStatSource> CostModel::ResolvePhysicalColumnSources(
 bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
                                                  const OptimizerContext* ctx) {
   switch (node.kind) {
-    case PhysicalPlanKind::SEQ_SCAN:
-      return !static_cast<const PhysicalSeqScanNode&>(node).preserve_order;
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
+      if (scan.preserve_order) {
+        return false;
+      }
+      if (scan.max_batch_rows > 0 && scan.max_batch_rows <= 16 &&
+          scan.rf_probes.empty()) {
+        return false;
+      }
+      return true;
+    }
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      return !scan.preserve_order &&
+      return !scan.preserve_order && scan.max_batch_rows == 0 &&
              !(scan.spec.AllPointLookups() &&
                scan.spec.ranges.size() < kMinParallelIndexPointKeys);
     }

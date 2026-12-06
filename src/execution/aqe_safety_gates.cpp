@@ -460,11 +460,20 @@ bool IsParallelSeqScanSubtree(const PhysicalPlanNode& node) noexcept {
   const PhysicalPlanNode* cur = &node;
   while (cur != nullptr) {
     switch (cur->kind) {
-      case PhysicalPlanKind::SEQ_SCAN:
-        return !static_cast<const PhysicalSeqScanNode*>(cur)->preserve_order;
+      case PhysicalPlanKind::SEQ_SCAN: {
+        const auto* scan = static_cast<const PhysicalSeqScanNode*>(cur);
+        if (scan->preserve_order) {
+          return false;
+        }
+        if (scan->max_batch_rows > 0 && scan->max_batch_rows <= 16 &&
+            scan->rf_probes.empty()) {
+          return false;
+        }
+        return true;
+      }
       case PhysicalPlanKind::INDEX_SCAN: {
         const auto* scan = static_cast<const PhysicalIndexScanNode*>(cur);
-        return !scan->preserve_order &&
+        return !scan->preserve_order && scan->max_batch_rows == 0 &&
                !(scan->spec.AllPointLookups() &&
                  scan->spec.ranges.size() < kMinParallelIndexPointKeys);
       }

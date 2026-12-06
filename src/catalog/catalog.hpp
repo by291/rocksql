@@ -1253,6 +1253,11 @@ class Catalog {
   std::unordered_map<uint32_t, std::shared_ptr<const CompositeTypeEntry>>
       types_by_id_;
   std::unordered_map<uint32_t, TableStats> stats_by_table_id_;
+  // Baseline snapshot at which `stats_versions_[tid]` was last bumped (Phase
+  // 6.2 H5.4). Comparing incremental `AUTO-ANALYZE` runs against this baseline
+  // prevents unbounded cumulative drift (e.g. repeated +12% growth below the
+  // 20% single-step threshold) from leaving cached plans stale indefinitely.
+  std::unordered_map<uint32_t, TableStats> versioned_stats_by_table_id_;
   std::unordered_map<uint32_t, uint64_t> stats_versions_;
   uint64_t next_stats_version_ = 1;
   std::atomic<uint64_t> ddl_epoch_{1};

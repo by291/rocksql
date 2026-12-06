@@ -518,7 +518,30 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   // 4. Explicit manual `ANALYZE` ALWAYS bumps `stats_versions_[tid]`.
   const uint64_t ver_before_manual = db->catalog()->GetTableStatsVersion(tid);
   ASSERT_TRUE(sess->Execute("ANALYZE pk_cache_t").ok());
-  EXPECT_GT(db->catalog()->GetTableStatsVersion(tid), ver_before_manual);
+  const uint64_t ver_after_manual = db->catalog()->GetTableStatsVersion(tid);
+  EXPECT_GT(ver_after_manual, ver_before_manual);
+
+  // 5. Cumulative drift regression (`versioned_stats_by_table_id_` baseline):
+  //    Two consecutive +12% increments (`700 -> 785 -> 870`, +24.3% cumulative
+  //    from the versioned baseline 700) keep `stats_version` stable on run #1
+  //    (`+12.1% < 20%`) and bump `stats_version` on run #2 (`+24.3% >= 20%`).
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO pk_cache_t "
+                    "SELECT g, g * 10 FROM generate_series(701, 785) AS g")
+          .ok());
+  auto aa_inc1 = db->RunAutoAnalyzeOnce();
+  ASSERT_TRUE(aa_inc1.ok()) << aa_inc1.status().message();
+  EXPECT_EQ(aa_inc1.value().tables_analyzed, 1u);
+  EXPECT_EQ(db->catalog()->GetTableStatsVersion(tid), ver_after_manual);
+
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO pk_cache_t "
+                    "SELECT g, g * 10 FROM generate_series(786, 870) AS g")
+          .ok());
+  auto aa_inc2 = db->RunAutoAnalyzeOnce();
+  ASSERT_TRUE(aa_inc2.ok()) << aa_inc2.status().message();
+  EXPECT_EQ(aa_inc2.value().tables_analyzed, 1u);
+  EXPECT_GT(db->catalog()->GetTableStatsVersion(tid), ver_after_manual);
 }
 
 // =============================================================================

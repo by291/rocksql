@@ -1927,6 +1927,7 @@ void Catalog::ApplyTxnOverlayCommit(
         tables_by_id_.erase(git);
       }
       stats_by_table_id_.erase(tid);
+      versioned_stats_by_table_id_.erase(tid);
       {
         std::shared_ptr<RowIdSequenceSlot> dropped_slot;
         {
@@ -2149,6 +2150,7 @@ void Catalog::ApplyTxnOverlayCommit(
     }
     for (uint32_t tid : st.cleared_stats_table_ids) {
       stats_by_table_id_.erase(tid);
+      versioned_stats_by_table_id_.erase(tid);
       if (!st.deleted_table_ids.contains(tid)) {
         stats_versions_[tid] = next_stats_version_++;
       }
@@ -2265,6 +2267,7 @@ void Catalog::ApplyTxnOverlayCommit(
           return !surviving_stat_ids.contains(d.stat_id);
         });
         if (ext_vec.size() != before_cnt) {
+          versioned_stats_by_table_id_[tid] = stat_it->second;
           stats_versions_[tid] = next_stats_version_++;
         }
       }

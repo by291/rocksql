@@ -892,6 +892,9 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
           break;
         }
         case LogicalPlanKind::FILTER: {
+          if (seen_filter) {
+            return false;
+          }
           seen_filter = true;
           const auto& f = static_cast<const LogicalFilter&>(*cur);
           if (expr_has_subquery(f.predicate.get()) ||

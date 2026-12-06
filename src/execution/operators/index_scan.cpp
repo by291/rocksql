@@ -578,6 +578,7 @@ void PhysicalIndexScan::ResetForResolvedRanges(
   point_cursor_ = 0;
   scan_ranges_.clear();
   range_cursor_ = 0;
+  active_rfs_.clear();
   initialized_ = false;
   resolved_ranges_ = std::move(ranges);
   bounds_evaluated_ = true;
