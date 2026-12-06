@@ -163,7 +163,8 @@ PartitionedTopNState::PartitionedTopNState(
     PartitionedTopNFunc fk, int64_t k, const ExecContext* ctx,
     detail::PipelineTelemetryTable* tel, const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),

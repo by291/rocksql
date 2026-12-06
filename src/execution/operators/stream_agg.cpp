@@ -71,7 +71,8 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     const PhysicalPlanNode* plan_node)
     : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
                (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
-                                     : kDefaultWorkMemBytes),
+                                     : kDefaultWorkMemBytes,
+               ExecMemoryClass(exec_ctx)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),

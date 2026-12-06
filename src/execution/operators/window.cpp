@@ -2193,7 +2193,8 @@ PhysicalWindowOperator::PhysicalWindowOperator(
     const PhysicalPlanNode* plan_node)
     : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
                (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
-                                     : kDefaultWorkMemBytes),
+                                     : kDefaultWorkMemBytes,
+               ExecMemoryClass(exec_ctx)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -5080,11 +5081,14 @@ std::unique_ptr<PhysicalOperator> PhysicalWindowOperator::CloneForWorker()
     cloned_wins.push_back(w ? w->CloneWindow() : nullptr);
   }
 
-  // Retains `exec_ctx_` (sharing `MemoryManager` across worker trackers) and
-  // thread-safe `telemetry_` / `plan_node_` for spill/peak memory accounting.
-  return std::make_unique<PhysicalWindowOperator>(
+  // Retains `exec_ctx_` (sharing `MemoryManager` and one stage-level
+  // `SpillableStageGroup` across worker clones) and thread-safe `telemetry_` /
+  // `plan_node_` for spill/peak memory accounting.
+  auto cloned = std::make_unique<PhysicalWindowOperator>(
       std::move(cloned_pby), std::move(cloned_ob), std::move(cloned_wins),
       child_types_, output_types_, exec_ctx_, telemetry_, plan_node_);
+  cloned->tracker_.AttachStageGroup(tracker_.EnsureStageGroup());
+  return cloned;
 }
 
 }  // namespace rocksql

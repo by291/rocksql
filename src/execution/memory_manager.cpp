@@ -451,6 +451,17 @@ void MemoryTracker::AttachStageGroup(
   stage_group_ = std::move(group);
 }
 
+std::shared_ptr<SpillableStageGroup>
+MemoryTracker::EnsureStageGroup() noexcept {
+  if (manager_ == nullptr || work_mem_bytes_ == 0) {
+    return nullptr;
+  }
+  if (stage_group_ == nullptr) {
+    AttachStageGroup(std::make_shared<SpillableStageGroup>(manager_));
+  }
+  return stage_group_;
+}
+
 void MemoryTracker::MaybeRegisterSpillable() noexcept {
   if (!registered_spillable_ && manager_ != nullptr &&
       manager_->MaxQueryMemoryBytes() > 0 && work_mem_bytes_ > 0 &&

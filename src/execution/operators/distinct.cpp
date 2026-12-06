@@ -65,7 +65,8 @@ DistinctState::DistinctState(const ExecContext* ctx,
               (work_mem_override > 0)
                   ? work_mem_override
                   : ((ctx != nullptr) ? ctx->work_mem_bytes
-                                      : kDefaultWorkMemBytes)),
+                                      : kDefaultWorkMemBytes),
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -294,6 +295,9 @@ Status DistinctSink::Finalize() {
 std::unique_ptr<PhysicalSink> DistinctSink::CreateWorkerSink() const {
   auto local_state = std::make_shared<DistinctState>(exec_ctx_, /*tel=*/nullptr,
                                                      /*node=*/nullptr);
+  if (state_ != nullptr) {
+    local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
+  }
   return std::make_unique<DistinctSink>(std::move(local_state), schema_types_,
                                         exec_ctx_);
 }
@@ -869,6 +873,8 @@ class DistinctWorkerSource final : public PhysicalSource {
       worker_state_ = std::make_shared<DistinctState>(
           global_->state->exec_ctx, global_->state->telemetry,
           global_->state->plan_node, global_->worker_work_mem_bytes);
+      worker_state_->tracker.AttachStageGroup(
+          global_->state->tracker.EnsureStageGroup());
       worker_state_->spill_dir = global_->state->spill_dir;
       worker_state_->layout = global_->state->layout;
       worker_state_->tuples = std::make_unique<TupleDataCollection>(

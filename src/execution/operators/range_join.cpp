@@ -168,7 +168,8 @@ RangeJoinState::RangeJoinState(const ExecContext* ctx,
                                detail::PipelineTelemetryTable* tel,
                                const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -580,9 +581,18 @@ Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
   for (size_t r = 0; r < row_count; ++r) {
     (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
 
-    // Flush bounded `<= eff_wm / 4` build blocks to `SequentialSpillFile` when
-    // resident data exceeds the block budget.
-    if (state_->build_tuples->ResidentBytes() >= state_->block_budget_bytes &&
+    // Flush bounded build blocks to `SequentialSpillFile` when resident data
+    // exceeds either the per-block budget or the cooperative global arbitration
+    // budget (`tracker.ShouldSpill()`).
+    const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
+    const uint64_t dyn_block_budget =
+        (dyn_wm > 0)
+            ? std::min<uint64_t>(
+                  state_->block_budget_bytes,
+                  std::max<uint64_t>(kMinWorkMemBytes / 4, dyn_wm / 4))
+            : state_->block_budget_bytes;
+    if ((state_->build_tuples->ResidentBytes() >= dyn_block_budget ||
+         state_->tracker.ShouldSpill()) &&
         state_->build_tuples->RowCount() > 0) {
       if (Status st = state_->FlushResidentBuildBlock(); !st.ok()) {
         release_refs();
@@ -603,8 +613,10 @@ Status RangeJoinBuildSink::Finalize() {
         "RangeJoinBuildSink::Finalize called with null state");
   }
 
+  const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
   const uint64_t eff_wm =
-      std::max<uint64_t>(kMinWorkMemBytes, state_->tracker.work_mem_bytes());
+      std::max<uint64_t>(kMinWorkMemBytes,
+                         dyn_wm > 0 ? dyn_wm : state_->tracker.work_mem_bytes());
   const uint64_t in_mem_limit =
       std::max<uint64_t>(kMinWorkMemBytes / 2, eff_wm / 2);
 
@@ -617,7 +629,8 @@ Status RangeJoinBuildSink::Finalize() {
                                                  : 0u) +
         (state_->build_outer ? n : 0u);
 
-    if (state_->build_tuples->ResidentBytes() + index_est > in_mem_limit) {
+    if (state_->build_tuples->ResidentBytes() + index_est > in_mem_limit ||
+        state_->tracker.ShouldSpill(index_est)) {
       if (Status st = state_->FlushResidentBuildBlock(); !st.ok()) {
         state_->Cleanup();
         return st;

@@ -274,7 +274,9 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   void ResetEmitState() noexcept;
   void ReportTelemetry() noexcept;
 
-  MemoryTracker tracker_;
+  // Mutable solely so `CloneForWorker() const` can lazily create and share
+  // one `SpillableStageGroup` token across coordinator and worker clones.
+  mutable MemoryTracker tracker_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;

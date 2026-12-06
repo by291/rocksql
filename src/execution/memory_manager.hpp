@@ -322,6 +322,12 @@ class MemoryTracker {
   // existing standalone slot into the group without dipping to 0).
   void AttachStageGroup(std::shared_ptr<SpillableStageGroup> group) noexcept;
 
+  // Lazily creates (if not already attached) and returns the shared
+  // `SpillableStageGroup` for this stage (`nullptr` when `manager_ == nullptr`
+  // or `work_mem_bytes_ == 0`). Zero allocation on single-threaded operators.
+  [[nodiscard]] std::shared_ptr<SpillableStageGroup>
+  EnsureStageGroup() noexcept;
+
   // Accounts for `bytes` of newly allocated resident memory in this operator
   // and propagates the reservation to the parent `MemoryManager` (if any).
   void Reserve(uint64_t bytes) noexcept;

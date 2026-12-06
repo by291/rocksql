@@ -1022,7 +1022,8 @@ HashAggState::HashAggState(const ExecContext* ctx,
               (work_mem_override > 0)
                   ? work_mem_override
                   : ((ctx != nullptr) ? ctx->work_mem_bytes
-                                      : kDefaultWorkMemBytes)),
+                                      : kDefaultWorkMemBytes),
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -2153,6 +2154,7 @@ std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
                                      /*node=*/nullptr);
   if (state_ != nullptr) {
     local_state->output_types = state_->output_types;
+    local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
   }
 
   std::vector<std::unique_ptr<BoundExpr>> gb_clone;
@@ -2844,6 +2846,9 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   std::array<uint64_t, HashAggState::kNumPartitions> part_spill_uncomp{};
   std::array<uint32_t, HashAggState::kNumPartitions> part_spill_runs{};
 
+  // Pre-create the stage group on the coordinator thread strictly BEFORE
+  // launching parallel workers so `stage_group_` is never mutated concurrently.
+  auto stage_group = state_->tracker.EnsureStageGroup();
   std::atomic<size_t> next_part{0};
 
   Status part_st = exec_ctx_->parallel_executor->RunParallel(
@@ -2871,9 +2876,12 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
 
           // Construct partition-local `HashAggState` with `telemetry = nullptr`
           // so coordinator folds peak RAM & spill deltas once without races.
+          // Attach to the parent stage group so 16 radix partitions count as 1
+          // global arbitration slot rather than 16.
           auto ps = std::make_unique<HashAggState>(
               state_->exec_ctx, /*tel=*/nullptr, /*node=*/nullptr,
               part_work_mem);
+          ps->tracker.AttachStageGroup(stage_group);
           ps->spill_dir = state_->spill_dir;
           ps->output_types = state_->output_types;
           ps->num_group_cols = state_->num_group_cols;
@@ -3900,6 +3908,8 @@ class HashAggWorkerSource final : public PhysicalSource {
       worker_state_ = std::make_shared<HashAggState>(
           parent.exec_ctx, parent.telemetry, parent.plan_node,
           global_->worker_work_mem_bytes);
+      worker_state_->tracker.AttachStageGroup(
+          global_->state->tracker.EnsureStageGroup());
       worker_state_->spill_dir = parent.spill_dir;
       worker_state_->output_types = parent.output_types;
       worker_state_->num_group_cols = parent.num_group_cols;

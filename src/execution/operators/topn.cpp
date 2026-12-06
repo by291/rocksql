@@ -101,7 +101,8 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -253,6 +254,8 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
   if (state_->mode == TopNState::Mode::FALLBACK_SORT) {
     state_->fallback_sort = std::make_shared<SortState>(
         exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+    state_->fallback_sort->tracker.AttachStageGroup(
+        state_->tracker.EnsureStageGroup());
     fallback_sink_ = std::make_unique<SortSink>(
         state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
         exec_ctx_);
@@ -342,9 +345,11 @@ Result<SinkResult> TopNSink::TransitionToSpillFallback(const DataChunk& chunk,
   }
 
   // 1. Construct internal `SortState` (`telemetry = nullptr`) + `SortSink`
-  //    (zero resident memory allocated yet).
+  //    (zero resident memory allocated yet), sharing the TopN stage group.
   state_->fallback_sort = std::make_shared<SortState>(
       exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  state_->fallback_sort->tracker.AttachStageGroup(
+      state_->tracker.EnsureStageGroup());
   fallback_sink_ = std::make_unique<SortSink>(
       state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
       exec_ctx_);
@@ -571,6 +576,9 @@ std::unique_ptr<PhysicalSink> TopNSink::CreateWorkerSink() const {
       (state_->offset_val > 0) ? std::optional<int64_t>(state_->offset_val)
                                : std::nullopt,
       exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  if (state_ != nullptr) {
+    local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
+  }
   return std::make_unique<TopNSink>(
       std::move(local_state), CloneOrderByForFallback(), schema_types_,
       exec_ctx_);
@@ -625,6 +633,8 @@ Status TopNSink::CombineWorkerSinks(
     }
     state_->fallback_sort = std::make_shared<SortState>(
         exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+    state_->fallback_sort->tracker.AttachStageGroup(
+        state_->tracker.EnsureStageGroup());
     fallback_sink_ = std::make_unique<SortSink>(
         state_->fallback_sort, CloneOrderByForFallback(), schema_types_,
         exec_ctx_);
@@ -742,8 +752,9 @@ Status TopNSink::CombineWorkerSinks(
           }
           break;
         }
-        state_->tracker.Reserve(need_bytes);
-        w->state_->tracker.Release(need_bytes);
+        // Zero-spike ownership transfer from worker to coordinator within the
+        // shared `SpillableStageGroup`.
+        w->state_->tracker.TransferBytesTo(&state_->tracker, need_bytes);
         src_entry->seq = state_->next_seq++;
         const size_t dst_slot = state_->slots.size();
         state_->slots.push_back(std::move(src_entry));
@@ -761,6 +772,9 @@ Status TopNSink::CombineWorkerSinks(
       }
 
       const uint64_t old_bytes = state_->slots[worst_slot]->tracked_bytes;
+      // Release evicted coordinator slot bytes FIRST (safe against 0-dip while
+      // `w->state_->tracker` still holds `need_bytes > 0` in the shared stage
+      // group), then transfer `need_bytes` zero-spike from worker to coordinator.
       if (need_bytes > old_bytes) {
         const uint64_t delta = need_bytes - old_bytes;
         if (can_spill && state_->tracker.ShouldSpill(delta)) {
@@ -778,11 +792,9 @@ Status TopNSink::CombineWorkerSinks(
           }
           break;
         }
-        state_->tracker.Reserve(delta);
-      } else if (old_bytes > need_bytes) {
-        state_->tracker.Release(old_bytes - need_bytes);
       }
-      w->state_->tracker.Release(need_bytes);
+      state_->tracker.Release(old_bytes);
+      w->state_->tracker.TransferBytesTo(&state_->tracker, need_bytes);
       src_entry->seq = state_->next_seq++;
       std::pop_heap(state_->heap.begin(), state_->heap.end(), heap_comp);
       state_->slots[worst_slot] = std::move(src_entry);

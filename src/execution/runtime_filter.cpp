@@ -430,8 +430,9 @@ bool BitsetContains(int64_t v, int64_t min_val,
 
 RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
                                        MemoryManager* mem_mgr,
-                                       uint64_t work_mem_bytes)
-    : tracker(mem_mgr, work_mem_bytes),
+                                       uint64_t work_mem_bytes,
+                                       MemoryClass mem_class)
+    : tracker(mem_mgr, work_mem_bytes, mem_class),
       filter_id(id),
       is_composite(false),
       key_type(type),
@@ -447,8 +448,9 @@ RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
 RuntimeFilterState::RuntimeFilterState(uint32_t id,
                                        std::vector<LogicalType> key_types,
                                        MemoryManager* mem_mgr,
-                                       uint64_t work_mem_bytes)
-    : tracker(mem_mgr, work_mem_bytes),
+                                       uint64_t work_mem_bytes,
+                                       MemoryClass mem_class)
+    : tracker(mem_mgr, work_mem_bytes, mem_class),
       filter_id(id),
       is_composite(true),
       key_type(key_types.empty() ? LogicalType{TypeId::INVALID} : key_types[0]),

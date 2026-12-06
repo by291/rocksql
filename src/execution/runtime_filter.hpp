@@ -115,12 +115,14 @@ struct RuntimeFilterState {
   // Single-column Runtime Filter constructor.
   explicit RuntimeFilterState(uint32_t id, LogicalType type,
                               MemoryManager* mem_mgr = nullptr,
-                              uint64_t work_mem_bytes = kDefaultWorkMemBytes);
+                              uint64_t work_mem_bytes = kDefaultWorkMemBytes,
+                              MemoryClass mem_class = MemoryClass::STANDARD);
 
   // Multi-column composite Runtime Filter constructor (`key_types.size() >= 2`).
   explicit RuntimeFilterState(uint32_t id, std::vector<LogicalType> key_types,
                               MemoryManager* mem_mgr = nullptr,
-                              uint64_t work_mem_bytes = kDefaultWorkMemBytes);
+                              uint64_t work_mem_bytes = kDefaultWorkMemBytes,
+                              MemoryClass mem_class = MemoryClass::STANDARD);
 
   ~RuntimeFilterState() noexcept;
 

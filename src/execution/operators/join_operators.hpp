@@ -139,8 +139,13 @@ struct HashJoinState {
   // `part_tracker` is declared FIRST so `build_tuples` and `build_ht` release
   // tracked bytes strictly before `part_tracker` destructs.
   struct BuildPartition {
-    explicit BuildPartition(MemoryManager* mgr = nullptr)
-        : part_tracker(mgr, /*work_mem_bytes=*/0), build_ht(&part_tracker) {}
+    explicit BuildPartition(
+        MemoryManager* mgr = nullptr,
+        uint64_t work_mem_bytes = 0,
+        MemoryClass mem_class = MemoryClass::STANDARD,
+        std::shared_ptr<SpillableStageGroup> stage_group = nullptr)
+        : part_tracker(mgr, work_mem_bytes, mem_class, std::move(stage_group)),
+          build_ht(&part_tracker) {}
     ~BuildPartition() noexcept { Reset(); }
 
     BuildPartition(const BuildPartition&) = delete;

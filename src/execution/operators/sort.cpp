@@ -324,7 +324,8 @@ SortState::SortState(const ExecContext* ctx,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -804,6 +805,11 @@ Status SortSink::Finalize() {
 std::unique_ptr<PhysicalSink> SortSink::CreateWorkerSink() const {
   auto local_state = std::make_shared<SortState>(exec_ctx_, /*tel=*/nullptr,
                                                  /*node=*/nullptr);
+  // Bind all parallel sort workers to one shared stage-level arbitration slot
+  // so `W` workers never inflate `active_spillable_trackers_` by `W`x.
+  if (state_ != nullptr) {
+    local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
+  }
   std::vector<BoundOrderByItem> cloned_ob;
   cloned_ob.reserve(order_by_.size());
   for (const BoundOrderByItem& ob : order_by_) {

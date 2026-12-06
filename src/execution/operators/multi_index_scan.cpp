@@ -66,7 +66,8 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
     const PhysicalPlanNode* plan_node)
     : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
                (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
-                                     : kDefaultWorkMemBytes),
+                                     : kDefaultWorkMemBytes,
+               ExecMemoryClass(exec_ctx)),
       table_(std::move(table)),
       combine_op_(combine_op),
       branches_(std::move(branches)),

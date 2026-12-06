@@ -75,7 +75,7 @@ constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 std::shared_ptr<RuntimeFilterState> MakeRuntimeFilterState(
     const RuntimeFilterBuildSpec& spec,
     const std::vector<LogicalType>& key_types, MemoryManager* mem_mgr,
-    uint64_t work_mem_bytes) {
+    uint64_t work_mem_bytes, MemoryClass mem_class = MemoryClass::STANDARD) {
   if (spec.IsComposite()) {
     std::vector<LogicalType> c_types;
     c_types.reserve(spec.build_key_indices.size());
@@ -83,10 +83,11 @@ std::shared_ptr<RuntimeFilterState> MakeRuntimeFilterState(
       c_types.push_back(key_types[kcol]);
     }
     return std::make_shared<RuntimeFilterState>(
-        spec.filter_id, std::move(c_types), mem_mgr, work_mem_bytes);
+        spec.filter_id, std::move(c_types), mem_mgr, work_mem_bytes, mem_class);
   }
   return std::make_shared<RuntimeFilterState>(
-      spec.filter_id, key_types[spec.build_key_idx], mem_mgr, work_mem_bytes);
+      spec.filter_id, key_types[spec.build_key_idx], mem_mgr, work_mem_bytes,
+      mem_class);
 }
 
 // Feeds one compact build row into an incremental single-column or composite
@@ -532,7 +533,8 @@ HashJoinState::HashJoinState(const ExecContext* ctx,
               (work_mem_override > 0)
                   ? work_mem_override
                   : ((ctx != nullptr) ? ctx->work_mem_bytes
-                                      : kDefaultWorkMemBytes)),
+                                      : kDefaultWorkMemBytes),
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -2723,6 +2725,9 @@ Status HashJoinBuildSink::Finalize() {
 std::unique_ptr<PhysicalSink> HashJoinBuildSink::CreateWorkerSink() const {
   auto local = std::make_shared<HashJoinState>(exec_ctx_, /*tel=*/nullptr,
                                                /*node=*/nullptr);
+  if (state_ != nullptr) {
+    local->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
+  }
   local->join_type = state_->join_type;
   local->build_outer = state_->build_outer;
   local->probe_outer = state_->probe_outer;
@@ -3607,11 +3612,17 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   // `p in [0..15]` concurrently across workers to populate each partition's
   // `TupleDataCollection`, SwissTable `LinearProbingHashTable`, FIFO duplicate
   // chains, atomic `build_matched` bitmap, and partition-local Runtime Filters.
+  // Each partition inherits `state_->tracker`'s spillable budget, `MemoryClass`,
+  // and `SpillableStageGroup` so in-memory build hash tables stay in the
+  // spillable bucket (sharing 1 stage slot) instead of inflating
+  // `non_spillable_bytes_`.
+  auto stage_group = state_->tracker.EnsureStageGroup();
   state_->in_mem_partitions.clear();
   state_->in_mem_partitions.reserve(HashJoinState::kNumPartitions);
   for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
-    auto part =
-        std::make_unique<HashJoinState::BuildPartition>(state_->tracker.manager());
+    auto part = std::make_unique<HashJoinState::BuildPartition>(
+        state_->tracker.manager(), state_->tracker.work_mem_bytes(),
+        state_->tracker.mem_class(), stage_group);
     part->build_tuples = std::make_unique<TupleDataCollection>(
         build_layout, &part->part_tracker);
     state_->in_mem_partitions.push_back(std::move(part));
@@ -4280,6 +4291,8 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
 
     local_state_ = std::make_shared<HashJoinState>(
         parent_->exec_ctx, parent_->telemetry, parent_->plan_node, worker_wm);
+    local_state_->tracker.AttachStageGroup(
+        parent_->tracker.EnsureStageGroup());
     local_state_->spill_dir = parent_->spill_dir;
     local_state_->join_type = parent_->join_type;
     local_state_->build_outer = parent_->build_outer;

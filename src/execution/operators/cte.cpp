@@ -39,7 +39,8 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+              ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -204,6 +205,9 @@ std::unique_ptr<PhysicalSink> CteMaterializeSink::CreateWorkerSink() const {
   // without registering in `cte_registry` or touching coordinator telemetry.
   auto local = std::make_shared<CteMaterializeState>(
       state_->layout.types(), exec_ctx_, /*tel=*/nullptr, /*node=*/nullptr);
+  if (state_ != nullptr) {
+    local->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
+  }
   return std::make_unique<CteMaterializeSink>(std::move(local), exec_ctx_);
 }
 
@@ -717,7 +721,8 @@ WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
   } else {
     owned_tracker.emplace(
         (ctx != nullptr) ? ctx->memory_manager : nullptr,
-        (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes);
+        (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes,
+        ExecMemoryClass(ctx));
     tracker = &(*owned_tracker);
     owns_tracker = true;
   }
@@ -1028,7 +1033,8 @@ RecursiveUnionSource::RecursiveUnionSource(
     detail::PipelineTelemetryTable* tel, const ExecContext* exec_ctx)
     : tracker_((exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
                (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes
-                                     : kDefaultWorkMemBytes),
+                                     : kDefaultWorkMemBytes,
+               ExecMemoryClass(exec_ctx)),
       cte_id_(cte_id),
       union_all_(union_all),
       output_types_(std::move(output_types)),

@@ -51,11 +51,14 @@ constexpr size_t kCancelCheckStride = 1024;
 // NestedLoopJoinState
 // =============================================================================
 
+// `NestedLoopBuildSink` materializes the right side in RAM without spilling, so
+// account its tracker in `NON_SPILLABLE` (`work_mem_bytes = 0`) rather than
+// falsely inflating `MemoryManager::active_spillable_trackers_`.
 NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
     : tracker((ctx != nullptr) ? ctx->memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->work_mem_bytes : kDefaultWorkMemBytes),
+              /*work_mem_bytes=*/0, ExecMemoryClass(ctx)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx) {}
