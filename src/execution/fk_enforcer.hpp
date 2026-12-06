@@ -34,8 +34,9 @@
 //            (`23505`), numeric cast overflow (`22003`), and index maintenance.
 //          * Cycle termination via global `(table_id, pk_key)` delete set.
 //          * Depth guard `kMaxFkCascadeDepth = 64` (`54001`).
-//          * Post-snapshot committed child detection (`ScanPrefixIncludingLatest`)
-//            raising `40001` under `REPEATABLE READ`/`SERIALIZABLE`.
+//          * Post-snapshot committed child detection
+//            (`ForEachPrefixIncludingLatest`) raising `40001` under
+//            `REPEATABLE READ`/`SERIALIZABLE`.
 // =============================================================================
 
 #include <cstddef>

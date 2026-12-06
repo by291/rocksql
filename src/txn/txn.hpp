@@ -285,8 +285,9 @@ class Transaction {
   // (`out[i]` is `std::nullopt` when `logical_keys[i]` is absent or shadowed
   // by a tombstone). Preserves identical MVCC, RYOW, and `SERIALIZABLE` SSI
   // semantics to calling `Get(logical_keys[i])` for every key, while
-  // amortizing RocksDB iterator allocation, exploiting sorted SST block
-  // locality, and probing `cf_data`'s MVCC Prefix Bloom Filter.
+  // amortizing RocksDB lookup overhead, exploiting sorted SST block locality,
+  // and probing `cf_data` / `cf_index` Whole-Key Full Bloom Filters via native
+  // `DB::MultiGet`.
   [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGet(
       std::span<const std::string_view> logical_keys) const;
 
@@ -349,7 +350,9 @@ class Transaction {
   //     <- `stmt_write_set_`
   // Invokes `callback(entry)` for each live entry in ascending logical-key
   // order; returning `false` stops the scan immediately (e.g., on first parent
-  // match or first violation). Used by `FkEnforcer` to detect both local
+  // match or first violation). Callers must not mutate `write_buffer_`
+  // (`BufferPut`, `BufferDelete`, `CommitStatement`, or `RollbackToSavepoint`)
+  // from inside `callback`. Used by `FkEnforcer` to detect both local
   // uncommitted child rows AND post-snapshot committed child rows.
   [[nodiscard]] Status ForEachPrefixIncludingLatest(
       std::string_view prefix,

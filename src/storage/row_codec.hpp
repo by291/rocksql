@@ -140,7 +140,7 @@ class RowCodec {
 
   // Zero-allocation visitor decoding projected columns from a live row payload
   // without boxing `Value`s or allocating `std::vector<Value>` / `std::string`.
-  // Validates the row header (`kLiveTag`, `col_count == schema.size()`,
+  // Validates the row header (`schema_version`, `col_count == schema.size()`,
   // directory bounds, and monotonic per-column `[start_off, end_off]` spans)
   // identically to `DecodeRow`, then invokes:
   //   `Status on_cell(size_t out_col_idx, LogicalType col_type,

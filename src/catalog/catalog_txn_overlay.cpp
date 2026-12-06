@@ -231,9 +231,10 @@ Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
     return st;
   }
 
-  // Notify `GcState::ddl_delete_gen` ONLY once physical `DeleteRange` keys are
-  // actually written to `cf_data`, never prematurely during deferred drop
-  // registration when an older snapshot still pins `safe_gc_ts < drop_ts`.
+  // Notify `RocksEngine::ddl_delete_gen_` ONLY once physical `DeleteRange` keys
+  // are actually written to `cf_data` / `cf_index`, never prematurely during
+  // deferred drop registration when an older snapshot still pins
+  // `safe_gc_ts < drop_ts`.
   engine_->NotifyDataRangeDeleted();
 
   // Phase 3: Remove reclaimed entries from `pending_drops_` ONLY after the

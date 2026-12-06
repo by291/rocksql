@@ -80,7 +80,8 @@ class TxnManager {
   static constexpr const char* kLastCommitTsMetaKey = "meta:last_commit_ts";
 
   // Initializes the manager against `engine`, recovering the monotonic commit
-  // watermark from `cf_meta["meta:last_commit_ts"]` (or 0 if absent).
+  // watermark from `cf_sys["meta:last_commit_ts"]` (or 0 if absent), harmonized
+  // with `engine->FullHistoryTsLow()`.
   explicit TxnManager(
       RocksEngine* engine, bool sync_wal = true,
       GroupCommitConfig group_commit_config = {},
@@ -139,8 +140,8 @@ class TxnManager {
   // watermark pinned at `min(new_read_ts, write_buffer_.MinWriteConflictTs())`.
   void BeginStatement(Transaction* txn);
 
-  // Commits `txn` (and any active transactional DDL overlay in `catalog` when
-  // `catalog != nullptr`):
+  // Commits `txn` (and any active transactional DDL overlay in `participant`
+  // when `participant != nullptr`):
   //   - Rejects writes or DDL overlays in a `READ_ONLY` transaction with
   //     SQLSTATE 25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
   //   - Read-only / net-empty commits (no surviving `cf_data` writes and no
@@ -170,7 +171,7 @@ class TxnManager {
   //      returns an error, releases leadership cleanly without touching
   //      RocksDB or advancing `watermark_`.
   //   3. Allocates `commit_ts` from `watermark_`, appends
-  //      `cf_meta["meta:last_commit_ts"]`, and executes `WriteBatch`.
+  //      `cf_sys["meta:last_commit_ts"]`, and executes `WriteBatch`.
   //   4. Calls `watermark_->Complete()` (or `RollbackOrSettle()` on failure),
   //      releases/hands off leadership, and calls `registry_->OnExternalCommit`.
   [[nodiscard]] Status CommitExternalBatch(
@@ -281,9 +282,11 @@ class TxnManager {
   std::shared_ptr<CommitWatermarkTracker> watermark_;
   std::atomic<uint64_t> next_txn_id_{1};
 
-  // Independent leaf mutex protecting `commit_queue_`, `active_leader_`,
-  // queue accounting, and `delay_us` leader wakeup. Never held across MVCC
-  // validation, SSI calls, watermark calls, `CommitRequest::mu`, or RocksDB I/O.
+  // Independent mutex protecting `commit_queue_`, `active_leader_`,
+  // queue accounting, `last_idle_gc_bumped_ts_`, and `delay_us` leader wakeup.
+  // Never held across MVCC validation, SSI calls, `CommitRequest::mu`, or
+  // RocksDB I/O (only nests the leaf `watermark_->mu_` inside
+  // `TryAdvanceIdleWatermarkForGc`).
   mutable std::mutex commit_queue_mu_;
   std::condition_variable leader_wait_cv_;
   std::deque<CommitRequest*> commit_queue_;

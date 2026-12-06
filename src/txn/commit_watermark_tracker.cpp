@@ -144,8 +144,8 @@ uint64_t CommitWatermarkTracker::CompleteLocked(uint64_t first_ts,
          "visible_ts_ advanced past alloc_ts_");
   if (advanced) {
     // `seq_cst` store pairs with `VisibleTs()` (`seq_cst`) and
-    // `ActiveTxnRegistry`'s Dekker pre-pin / watermark publisher so no reader
-    // can ever observe a snapshot below a published `live_safe_gc_ts`.
+    // `ActiveTxnRegistry`'s Dekker pre-pin / `full_history_ts_low` publisher so
+    // no reader can ever observe a snapshot below a published GC floor.
     visible_ts_.store(cur_visible, std::memory_order_seq_cst);
   }
 

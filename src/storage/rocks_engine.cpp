@@ -945,7 +945,8 @@ std::vector<std::string> RocksEngine::CollectTableSplitKeys(
 std::vector<std::string> RocksEngine::CollectRangeSplitKeys(
     std::string_view start_key, std::string_view end_key,
     size_t max_splits) const {
-  rocksdb::ColumnFamilyHandle* target_cf = DataCfForKey(start_key);
+  rocksdb::ColumnFamilyHandle* target_cf =
+      DataCfForKey(!start_key.empty() ? start_key : end_key);
   if (db_ == nullptr || target_cf == nullptr || max_splits <= 1) {
     return {};
   }

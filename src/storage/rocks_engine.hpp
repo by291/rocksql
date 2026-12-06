@@ -197,11 +197,12 @@ class RocksEngine final : public StorageAccess {
       std::vector<uint64_t>* commit_ts_out = nullptr,
       std::vector<bool>* found_out = nullptr) const;
 
-  // Probes whether `logical_key` received ANY committed `Put` version whose
-  // timestamp falls within the closed interval `[start_ts, end_ts]` using a
-  // bounded single-key UDT iterator (`iter_start_ts` + `timestamp`). Used to
-  // detect post-snapshot insert-then-delete sequences in `GetLatestCommittedRow`
-  // and commit-time conflict validation.
+  // Probes whether `logical_key` received ANY committed write (`Put` or
+  // `Delete`) whose UDT timestamp falls within the closed interval
+  // `[start_ts, end_ts]` using a bounded single-key UDT iterator
+  // (`iter_start_ts` + `timestamp`). Used to detect post-snapshot
+  // insert-then-delete or delete sequences in `GetLatestCommittedRow` and
+  // commit-time conflict validation.
   [[nodiscard]] Result<bool> HasPutInTimestampRange(
       std::string_view logical_key, uint64_t start_ts, uint64_t end_ts) const;
 
