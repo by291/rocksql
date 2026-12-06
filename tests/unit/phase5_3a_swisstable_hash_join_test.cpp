@@ -499,7 +499,13 @@ TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
       chunk.data(12).SetNull(r);
     } else {
       chunk.data(12).SetJsonb(
-          r, (r % 2 == 0) ? R"({"k":1,"v":"x"})" : R"({"v":"x","k":1.0})");
+          r, (r % 2 == 0)
+                 ? Value::ParseFromText(TypeId::JSONB, R"({"k":1,"v":"x"})")
+                       .value()
+                       .GetJsonb()
+                 : Value::ParseFromText(TypeId::JSONB, R"({"v":"x","k":1.0})")
+                       .value()
+                       .GetJsonb());
     }
 
     // 13: ARRAY<INT4>
@@ -613,8 +619,10 @@ TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
     eq_chunk.data(1).SetInterval(0, iv_a);
     eq_chunk.data(1).SetInterval(1, iv_b);
 
-    eq_chunk.data(2).SetJsonb(0, "1");
-    eq_chunk.data(2).SetJsonb(1, "1.0");
+    eq_chunk.data(2).SetJsonb(
+        0, Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb());
+    eq_chunk.data(2).SetJsonb(
+        1, Value::ParseFromText(TypeId::JSONB, "1.0").value().GetJsonb());
     eq_chunk.SetCardinality(2);
 
     uint64_t h[2] = {0, 0};

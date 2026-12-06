@@ -951,7 +951,7 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
       Value::MakeInterval(PgInterval{2, 5, 1234567}),
       Value::MakeUuid(sample_uuid),
       Value::MakeBytea(std::string("\x00\x01\xFE\xFF", 4)),
-      Value::MakeJsonb(R"({"k":"v","n":7})"),
+      Value::ParseFromText(TypeId::JSONB, R"({"k":"v","n":7})").value(),
       Value::MakeArray(int4_arr_type,
                        {Value::MakeInt4(10), Value::Null(TypeId::INT4),
                         Value::MakeInt4(30)}),

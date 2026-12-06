@@ -330,6 +330,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
 
   // 1. Dedicated JSONB operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`,
   //    `?|`, `?&`, `#-`) and `JSONB - TEXT/INT4`.
+  //    All read-only operators inspect Binary JSONB slices directly with zero
+  //    DOM allocation; only mutating operators (`#-`, `-`) decode to `JsonbNode`.
   if (l_tid == TypeId::JSONB &&
       (op == BinaryOp::JSON_GET || op == BinaryOp::JSON_GET_TEXT ||
        op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
@@ -337,32 +339,28 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
        op == BinaryOp::JSON_EXISTS || op == BinaryOp::JSON_EXISTS_ANY ||
        op == BinaryOp::JSON_EXISTS_ALL || op == BinaryOp::JSON_DELETE_PATH ||
        op == BinaryOp::SUB)) {
-    auto lhs_res = jsonb::ParseJsonb(left_vec.GetJsonb(row_idx));
-    if (!lhs_res.ok()) {
-      return lhs_res.status();
-    }
-    const jsonb::JsonbNode& lhs_node = lhs_res.value();
+    const std::string_view lhs_bin = left_vec.GetJsonb(row_idx);
 
     if (op == BinaryOp::JSON_GET || op == BinaryOp::JSON_GET_TEXT) {
-      const jsonb::JsonbNode* target = nullptr;
+      std::optional<std::string_view> target;
       if (r_tid == TypeId::TEXT) {
-        target = jsonb::JsonbGetField(lhs_node, right_vec.GetText(row_idx));
+        target = jsonb::BinaryGetField(lhs_bin, right_vec.GetText(row_idx));
       } else if (r_tid == TypeId::INT4) {
-        target = jsonb::JsonbGetIndex(lhs_node, right_vec.GetInt4(row_idx));
+        target = jsonb::BinaryGetIndex(lhs_bin, right_vec.GetInt4(row_idx));
       } else {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "ExpressionExecutor: unexpected JSONB -> RHS");
       }
 
-      if (target == nullptr) {
+      if (!target.has_value()) {
         out->SetNull(out_idx);
         return Status::Ok();
       }
       if (op == BinaryOp::JSON_GET) {
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(*target));
+        out->SetJsonb(out_idx, *target);
         return Status::Ok();
       }
-      auto txt = jsonb::JsonbNodeToText(*target);
+      auto txt = jsonb::BinaryToText(*target);
       if (!txt.has_value()) {
         out->SetNull(out_idx);
       } else {
@@ -383,16 +381,16 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         out->SetNull(out_idx);
         return Status::Ok();
       }
-      const jsonb::JsonbNode* target = jsonb::JsonbExtractPath(lhs_node, path);
-      if (target == nullptr) {
+      const auto target = jsonb::BinaryExtractPath(lhs_bin, path);
+      if (!target.has_value()) {
         out->SetNull(out_idx);
         return Status::Ok();
       }
       if (op == BinaryOp::JSON_PATH) {
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(*target));
+        out->SetJsonb(out_idx, *target);
         return Status::Ok();
       }
-      auto txt = jsonb::JsonbNodeToText(*target);
+      auto txt = jsonb::BinaryToText(*target);
       if (!txt.has_value()) {
         out->SetNull(out_idx);
       } else {
@@ -402,20 +400,17 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
     }
 
     if (op == BinaryOp::JSON_CONTAINS || op == BinaryOp::JSON_CONTAINED_BY) {
-      auto rhs_res = jsonb::ParseJsonb(right_vec.GetJsonb(row_idx));
-      if (!rhs_res.ok()) {
-        return rhs_res.status();
-      }
+      const std::string_view rhs_bin = right_vec.GetJsonb(row_idx);
       const bool res = (op == BinaryOp::JSON_CONTAINS)
-                           ? jsonb::JsonbContains(lhs_node, rhs_res.value())
-                           : jsonb::JsonbContains(rhs_res.value(), lhs_node);
+                           ? jsonb::BinaryContains(lhs_bin, rhs_bin)
+                           : jsonb::BinaryContains(rhs_bin, lhs_bin);
       out->SetBool(out_idx, res);
       return Status::Ok();
     }
 
     if (op == BinaryOp::JSON_EXISTS) {
       out->SetBool(out_idx,
-                   jsonb::JsonbExists(lhs_node, right_vec.GetText(row_idx)));
+                   jsonb::BinaryExists(lhs_bin, right_vec.GetText(row_idx)));
       return Status::Ok();
     }
 
@@ -430,7 +425,7 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       if (op == BinaryOp::JSON_EXISTS_ANY) {
         bool any = false;
         for (const std::string& k : keys) {
-          if (jsonb::JsonbExists(lhs_node, k)) {
+          if (jsonb::BinaryExists(lhs_bin, k)) {
             any = true;
             break;
           }
@@ -441,7 +436,7 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       // `?&`: every key in array must exist (NULL element never matches).
       bool all = !has_null;
       for (size_t i = 0; all && i < keys.size(); ++i) {
-        if (!jsonb::JsonbExists(lhs_node, keys[i])) {
+        if (!jsonb::BinaryExists(lhs_bin, keys[i])) {
           all = false;
         }
       }
@@ -458,27 +453,36 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
                              "malformed array literal for jsonb path");
       }
       if (has_null) {
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(lhs_node));
+        out->SetJsonb(out_idx, lhs_bin);
         return Status::Ok();
       }
-      jsonb::JsonbNode res = jsonb::JsonbDeletePath(lhs_node, path);
-      out->SetJsonb(out_idx, jsonb::SerializeJsonb(res));
+      auto lhs_res = jsonb::DecodeBinaryToNode(lhs_bin);
+      if (!lhs_res.ok()) {
+        return lhs_res.status();
+      }
+      const jsonb::JsonbNode res = jsonb::JsonbDeletePath(lhs_res.value(), path);
+      out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res));
       return Status::Ok();
     }
 
     if (op == BinaryOp::SUB) {
+      auto lhs_res = jsonb::DecodeBinaryToNode(lhs_bin);
+      if (!lhs_res.ok()) {
+        return lhs_res.status();
+      }
       if (r_tid == TypeId::TEXT) {
-        jsonb::JsonbNode res =
-            jsonb::JsonbDeleteKey(lhs_node, right_vec.GetText(row_idx));
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(res));
+        const jsonb::JsonbNode res =
+            jsonb::JsonbDeleteKey(lhs_res.value(), right_vec.GetText(row_idx));
+        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res));
         return Status::Ok();
       }
       if (r_tid == TypeId::INT4) {
-        auto res = jsonb::JsonbDeleteIndex(lhs_node, right_vec.GetInt4(row_idx));
+        auto res =
+            jsonb::JsonbDeleteIndex(lhs_res.value(), right_vec.GetInt4(row_idx));
         if (!res.ok()) {
           return res.status();
         }
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(res.value()));
+        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(res.value()));
         return Status::Ok();
       }
     }
@@ -823,23 +827,23 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       const std::string_view l_sv = left_vec.GetJsonb(row_idx);
       const std::string_view r_sv = right_vec.GetJsonb(row_idx);
       if (op == BinaryOp::CONCAT) {
-        auto ln = jsonb::ParseJsonb(l_sv);
+        auto ln = jsonb::DecodeBinaryToNode(l_sv);
         if (!ln.ok()) {
           return ln.status();
         }
-        auto rn = jsonb::ParseJsonb(r_sv);
+        auto rn = jsonb::DecodeBinaryToNode(r_sv);
         if (!rn.ok()) {
           return rn.status();
         }
-        jsonb::JsonbNode merged = jsonb::JsonbConcat(ln.value(), rn.value());
-        out->SetJsonb(out_idx, jsonb::SerializeJsonb(merged));
+        const jsonb::JsonbNode merged = jsonb::JsonbConcat(ln.value(), rn.value());
+        out->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(merged));
         return Status::Ok();
       }
       if (!expr_detail::IsComparisonOp(op)) {
         return Status::Error(SqlState::UNDEFINED_FUNCTION,
                              "arithmetic operator invalid for JSONB");
       }
-      const int cmp = jsonb::CompareJsonbText(l_sv, r_sv);
+      const int cmp = jsonb::CompareBinary(l_sv, r_sv);
       out->SetBool(out_idx, expr_detail::ApplyComparison(op, cmp, 0));
       return Status::Ok();
     }
@@ -980,8 +984,8 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
       eq = left_vec.GetBytea(row_idx) == right_vec.GetBytea(row_idx);
       break;
     case TypeId::JSONB:
-      eq = jsonb::CompareJsonbText(left_vec.GetJsonb(row_idx),
-                                   right_vec.GetJsonb(row_idx)) == 0;
+      eq = jsonb::CompareBinary(left_vec.GetJsonb(row_idx),
+                                right_vec.GetJsonb(row_idx)) == 0;
       break;
     case TypeId::ARRAY:
     case TypeId::STRUCT:

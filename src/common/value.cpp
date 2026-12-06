@@ -1719,7 +1719,7 @@ std::string Value::ToPgText(const TimeZoneSpec* tz) const {
       return FormatPgBytea(GetBytea());
 
     case TypeId::JSONB:
-      return GetJsonb();
+      return jsonb::FormatBinaryToText(GetJsonb());
 
     case TypeId::ARRAY:
       return FormatArrayPgText(GetArray(), tz);
@@ -1816,11 +1816,11 @@ Result<Value> Value::ParseFromText(LogicalType type, std::string_view text) {
       return ParseByteaText(text);
 
     case TypeId::JSONB: {
-      auto canon = jsonb::CanonicalizeJsonb(text);
-      if (!canon.ok()) {
-        return canon.status();
+      auto bin = jsonb::ParseTextToBinary(text);
+      if (!bin.ok()) {
+        return bin.status();
       }
-      return Value::MakeJsonb(std::move(canon).value());
+      return Value::MakeJsonb(std::move(bin).value());
     }
 
     case TypeId::ARRAY:
@@ -2060,26 +2060,25 @@ Result<Value> Value::CastTo(LogicalType target) const {
 
     case TypeId::JSONB: {
       // PostgreSQL supports casting scalar JSONB booleans and numbers directly
-      // to `BOOLEAN`, `INT4`, `INT8`, `FLOAT8`, and `NUMERIC`.
-      auto parsed = jsonb::ParseJsonb(GetJsonb());
-      if (!parsed.ok()) {
-        return parsed.status();
-      }
-      const jsonb::JsonbNode& node = parsed.value();
+      // to `BOOLEAN`, `INT4`, `INT8`, `FLOAT8`, and `NUMERIC`. Read scalar
+      // binary payloads directly with zero DOM allocation.
+      const std::string_view bin = GetJsonb();
       if (target.id == TypeId::BOOLEAN) {
-        if (node.kind != jsonb::JsonbKind::BOOL) {
+        const auto b = jsonb::BinaryReadScalarBool(bin);
+        if (!b.has_value()) {
           return Status::Error(SqlState::DATATYPE_MISMATCH,
                                "cannot cast jsonb value to type boolean");
         }
-        return Value::MakeBool(node.bool_val);
+        return Value::MakeBool(*b);
       }
       if (target.IsNumeric()) {
-        if (node.kind != jsonb::JsonbKind::NUMBER) {
+        const auto raw_num = jsonb::BinaryReadScalarNumberRaw(bin);
+        if (!raw_num.has_value()) {
           return Status::Errorf(SqlState::DATATYPE_MISMATCH,
                                 "cannot cast jsonb value to type {}",
                                 target.Name());
         }
-        return ParseFromText(target, node.num_val.raw);
+        return ParseFromText(target, *raw_num);
       }
       break;
     }
@@ -2104,7 +2103,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         if (!node.ok()) {
           return node.status();
         }
-        return Value::MakeJsonb(jsonb::SerializeJsonb(node.value()));
+        return Value::MakeJsonb(jsonb::EncodeNodeToBinary(node.value()));
       }
       break;
     }
@@ -2134,7 +2133,7 @@ Result<Value> Value::CastTo(LogicalType target) const {
         if (!node.ok()) {
           return node.status();
         }
-        return Value::MakeJsonb(jsonb::SerializeJsonb(node.value()));
+        return Value::MakeJsonb(jsonb::EncodeNodeToBinary(node.value()));
       }
       break;
     }

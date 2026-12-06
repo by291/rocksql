@@ -172,12 +172,16 @@ TEST(StatsCostUnitTest,
                     {{Value::MakeUuid(u2), 0.1}},
                     {Value::MakeUuid(u1), Value::MakeUuid(u2),
                      Value::MakeUuid(u3)}},
-        ColumnStats{12, 0.0, 20, Value::MakeJsonb("{\"a\": 1}"),
-                    Value::MakeJsonb("{\"z\": 9}"),
-                    {{Value::MakeJsonb("{\"a\": 1}"), 0.5}},
-                    {Value::MakeJsonb("{\"a\": 1}"),
-                     Value::MakeJsonb("{\"m\": 5}"),
-                     Value::MakeJsonb("{\"z\": 9}")}},
+        ColumnStats{
+            12,
+            0.0,
+            20,
+            Value::ParseFromText(TypeId::JSONB, "{\"a\": 1}").value(),
+            Value::ParseFromText(TypeId::JSONB, "{\"z\": 9}").value(),
+            {{Value::ParseFromText(TypeId::JSONB, "{\"a\": 1}").value(), 0.5}},
+            {Value::ParseFromText(TypeId::JSONB, "{\"a\": 1}").value(),
+             Value::ParseFromText(TypeId::JSONB, "{\"m\": 5}").value(),
+             Value::ParseFromText(TypeId::JSONB, "{\"z\": 9}").value()}},
     };
 
     ASSERT_TRUE(catalog->UpdateTableStats(expected).ok());

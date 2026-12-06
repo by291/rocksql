@@ -39,6 +39,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/jsonb_utils.hpp"
 #include "execution/data_chunk.hpp"
 #include "server/wire/wire_codec.hpp"
 
@@ -597,11 +598,12 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
         }
 
         case TypeId::JSONB: {
-          // Canonical PG JSONB text is stored directly in `StringHeap`, so we
-          // stream it zero-copy without allocating an intermediate `Value`.
-          const std::string_view sv = vec.GetJsonb(r);
-          buf->AppendInt32(static_cast<int32_t>(sv.size()));
-          buf->AppendBytes(sv);
+          // `TypeId::JSONB` stores self-contained Binary JSONB bytes in the
+          // vector's `StringHeap`; format directly to canonical PostgreSQL
+          // text without constructing an intermediate `Value` or DOM.
+          const std::string text = jsonb::FormatBinaryToText(vec.GetJsonb(r));
+          buf->AppendInt32(static_cast<int32_t>(text.size()));
+          buf->AppendBytes(text);
           break;
         }
 

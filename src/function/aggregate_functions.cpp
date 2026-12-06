@@ -2105,7 +2105,7 @@ Status UpdateMinMaxBatch(const AggregateExecSpec& /*spec*/,
 
     case TypeId::JSONB:
       return minmax_primitive.template operator()<std::string_view>(
-          jsonb::CompareJsonbText,
+          jsonb::CompareBinary,
           [](const Value& v) -> std::string_view { return v.GetJsonb(); },
           [](std::string_view sv) {
             return Value::MakeJsonb(std::string(sv));

@@ -544,7 +544,7 @@ int RowLayout::CompareColumn(const uint8_t* lhs, const uint8_t* rhs, size_t col,
     case TypeId::JSONB:
       // Never short-circuit JSONB on raw byte length or prefix because
       // `1` and `1.0` have distinct raw bytes/lengths yet compare equal.
-      cmp = jsonb::CompareJsonbText(GetStringView(lhs, col),
+      cmp = jsonb::CompareBinary(GetStringView(lhs, col),
                                     GetStringView(rhs, col));
       break;
 
@@ -626,7 +626,7 @@ int RowLayout::CompareNonNullCells(const RowLayout& rhs_layout,
                                   rhs_layout.GetStringView(rhs, rhs_col));
 
     case TypeId::JSONB:
-      return jsonb::CompareJsonbText(GetStringView(lhs, lhs_col),
+      return jsonb::CompareBinary(GetStringView(lhs, lhs_col),
                                      rhs_layout.GetStringView(rhs, rhs_col));
 
     case TypeId::ARRAY:
@@ -1070,7 +1070,7 @@ int RowLayout::CompareVectorsToCompactRow(
                                    GetStringView(compact_row, col));
         break;
       case TypeId::JSONB:
-        cmp = jsonb::CompareJsonbText(v.GetJsonb(row_idx),
+        cmp = jsonb::CompareBinary(v.GetJsonb(row_idx),
                                       GetStringView(compact_row, col));
         break;
       case TypeId::ARRAY:
@@ -1179,7 +1179,7 @@ int RowLayout::CompareVectorColumns(const Vector& lhs, size_t lhs_row,
       cmp = CompareUnsignedBytes(lhs.GetBytea(lhs_row), rhs.GetBytea(rhs_row));
       break;
     case TypeId::JSONB:
-      cmp = jsonb::CompareJsonbText(lhs.GetJsonb(lhs_row),
+      cmp = jsonb::CompareBinary(lhs.GetJsonb(lhs_row),
                                     rhs.GetJsonb(rhs_row));
       break;
     case TypeId::ARRAY:
@@ -1846,7 +1846,7 @@ bool RowLayout::EqualCompactRowRangeToVectors(const uint8_t* compact_row,
         break;
       }
       case TypeId::JSONB:
-        if (jsonb::CompareJsonbText(GetStringView(compact_row, c),
+        if (jsonb::CompareBinary(GetStringView(compact_row, c),
                                     vec.GetJsonb(vec_row)) != 0) {
           return false;
         }
@@ -1963,7 +1963,7 @@ bool RowLayout::EqualCompactRowRanges(const uint8_t* lhs, const uint8_t* rhs,
         break;
       }
       case TypeId::JSONB:
-        if (jsonb::CompareJsonbText(GetStringView(lhs, c),
+        if (jsonb::CompareBinary(GetStringView(lhs, c),
                                     GetStringView(rhs, c)) != 0) {
           return false;
         }

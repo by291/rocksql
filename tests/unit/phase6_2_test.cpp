@@ -1047,7 +1047,7 @@ TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
         Value::MakeInterval(iv),
         Value::MakeUuid(u),
         Value::MakeBytea(std::string("\x00\x01\xfe\xff", 4)),
-        Value::MakeJsonb("{\"a\":1}"),
+        Value::ParseFromText(TypeId::JSONB, "{\"a\":1}").value(),
         arr_val,
         Value::Null(LogicalType{TypeId::TEXT}),
         Value::Null(LogicalType{TypeId::INT4}),
@@ -1070,7 +1070,7 @@ TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
     b.AppendInterval(iv);
     b.AppendUuid(u);
     b.AppendRawBytes(std::string_view("\x00\x01\xfe\xff", 4));
-    b.AppendRawBytes("{\"a\":1}");
+    b.AppendRawBytes(row[12].GetJsonb());
     b.AppendCompositeValue(arr_val);
     b.AppendNull();
     b.AppendNull();

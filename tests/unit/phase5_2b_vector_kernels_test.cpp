@@ -431,8 +431,9 @@ TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
         Value::Null(arr_i4)};
     ExpectCastParity(MakeFlatVector(arr_i4, arrays), arrays.size(), arr_i8);
 
-    const std::vector<Value> jsonbs = {Value::MakeJsonb("42"),
-                                       Value::Null(TypeId::JSONB)};
+    const std::vector<Value> jsonbs = {
+        Value::ParseFromText(TypeId::JSONB, "42").value(),
+        Value::Null(TypeId::JSONB)};
     ExpectCastParity(MakeFlatVector(LogicalType{TypeId::JSONB}, jsonbs),
                      jsonbs.size(), LogicalType{TypeId::INT4});
 
@@ -1018,10 +1019,13 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   chunk.data(1).SetNull(2);
   chunk.data(1).SetText(3, "25");
 
-  chunk.data(2).SetJsonb(0, R"({"a":1})");
-  chunk.data(2).SetJsonb(1, R"({"a":2})");
+  chunk.data(2).SetJsonb(
+      0, Value::ParseFromText(TypeId::JSONB, R"({"a":1})").value().GetJsonb());
+  chunk.data(2).SetJsonb(
+      1, Value::ParseFromText(TypeId::JSONB, R"({"a":2})").value().GetJsonb());
   chunk.data(2).SetNull(2);
-  chunk.data(2).SetJsonb(3, R"({"a":3})");
+  chunk.data(2).SetJsonb(
+      3, Value::ParseFromText(TypeId::JSONB, R"({"a":3})").value().GetJsonb());
 
   // ---------------------------------------------------------------------------
   // 1. Non-`CONSTANT` `FLAT` `TypeId::SQL_NULL` feeding Unary, Binary,
@@ -1169,10 +1173,13 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
       EXPECT_TRUE(out_sum.GetValue(2).IsNull());
       EXPECT_EQ(out_sum.GetValue(3), Value::MakeInt4(45));
 
-      EXPECT_EQ(out_json.GetValue(0), Value::MakeJsonb("1"));
-      EXPECT_EQ(out_json.GetValue(1), Value::MakeJsonb("2"));
+      EXPECT_EQ(out_json.GetValue(0),
+                Value::ParseFromText(TypeId::JSONB, "1").value());
+      EXPECT_EQ(out_json.GetValue(1),
+                Value::ParseFromText(TypeId::JSONB, "2").value());
       EXPECT_TRUE(out_json.GetValue(2).IsNull());
-      EXPECT_EQ(out_json.GetValue(3), Value::MakeJsonb("3"));
+      EXPECT_EQ(out_json.GetValue(3),
+                Value::ParseFromText(TypeId::JSONB, "3").value());
 
       EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
       EXPECT_FALSE(chunk.data(1).HasSharedBuffer());
@@ -1330,8 +1337,12 @@ TEST(Phase52bTest,
   chunk.data(5).SetNumeric(4, -500);
   chunk.data(5).SetNumeric(5, 1050);
 
+  const std::string jb_k1 =
+      Value::ParseFromText(TypeId::JSONB, R"({"k":1})").value().GetJsonb();
+  const std::string jb_k2 =
+      Value::ParseFromText(TypeId::JSONB, R"({"k":2})").value().GetJsonb();
   for (size_t i = 0; i < 6; ++i) {
-    chunk.data(6).SetJsonb(i, (i % 2 == 0) ? R"({"k":1})" : R"({"k":2})");
+    chunk.data(6).SetJsonb(i, (i % 2 == 0) ? jb_k1 : jb_k2);
     chunk.data(7).SetDate(i, static_cast<int32_t>(100 + i));
     chunk.data(8).SetTimestamp(i, static_cast<int64_t>(i) * 1000LL);
     PgUuid u{};
@@ -1601,7 +1612,8 @@ TEST(Phase52bTest,
         BinaryOp::JSON_CONTAINS, LogicalType{TypeId::BOOLEAN},
         std::make_unique<BoundColumnRefExpr>(6, LogicalType{TypeId::JSONB},
                                              "jb"),
-        std::make_unique<BoundConstantExpr>(Value::MakeJsonb(R"({"k":1})")));
+        std::make_unique<BoundConstantExpr>(
+            Value::ParseFromText(TypeId::JSONB, R"({"k":1})").value()));
     ExpectSelectParityAndNoPinning(*jb_contains, chunk);
 
     auto or_pred = std::make_unique<BoundBoolExpr>(

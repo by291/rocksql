@@ -124,7 +124,7 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
     }
 
     case TypeId::JSONB:
-      return jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb());
+      return jsonb::CompareBinary(a.GetJsonb(), b.GetJsonb());
 
     case TypeId::ARRAY: {
       const auto& la = a.GetArray();

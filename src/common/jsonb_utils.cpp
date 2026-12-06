@@ -1,33 +1,42 @@
 // =============================================================================
-// common/jsonb_utils.cpp — PostgreSQL-Compatible JSONB Parser, Codec & Ops
+// common/jsonb_utils.cpp — PostgreSQL-Compatible Binary JSONB Codec & Operators
 // =============================================================================
 //
 // Implements:
-//   1. Strict RFC 8259 recursive-descent JSON parser with full UTF-16
-//      surrogate-pair decoding, `\u0000` rejection (`22P05`), depth limit
-//      (`54000`), duplicate-key last-wins, and PG `(len, lex)` key sorting.
-//   2. Exact decimal `JsonbNumber` normalization, total ordering (`1 == 1.0`),
-//      and prefix-free MemComparable encoding (`EncodeJsonbAsc`,
-//      `DecodeJsonbAsc`, `ScanInvertedJsonbPayloadSpan`).
-//   3. Canonical PG `jsonb_out` and `jsonb_pretty` formatters.
-//   4. All PostgreSQL JSONB operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`,
-//      `?`, `?|`, `?&`, `||`, `-`, `#-`) and built-in function helpers.
+//   1. `simdjson` On-Demand RFC 8259 ingestion (`ParseTextToBinary`) with
+//      strict PostgreSQL parity: `\u0000` rejection (`22P05`), nesting depth
+//      cap 256 (`54000`), `raw_json_token()` arbitrary-precision decimals
+//      (`1e500`, `-0.0`), last-key deduplication, and PG `(len, lex)` sorting.
+//   2. Self-contained offset-indexed Binary JSONB encoding, formatting
+//      (`FormatBinaryToText`, `FormatBinaryPretty`), and zero-DOM operators
+//      (`BinaryTypeOf`, `BinaryArrayLength`, `BinaryGetField`,
+//      `BinaryGetIndex`, `BinaryExtractPath`, `BinaryToText`, `BinaryExists`,
+//      `BinaryContains`, `CompareBinary`, `BinaryReadScalarBool`,
+//      `BinaryReadScalarNumberRaw`).
+//   3. Direct Binary JSONB -> MemComparable `KeyCodec` encoding
+//      (`EncodeJsonbAsc`, `DecodeJsonbAsc`, `ScanInvertedJsonbPayloadSpan`).
+//   4. Tree-based mutating operators (`JsonbConcat`, `JsonbDeleteKey`,
+//      `JsonbDeleteIndex`, `JsonbDeletePath`, `JsonbSet`, `JsonbStripNulls`,
+//      `ValueToJsonbNode`).
 // =============================================================================
 
 #include "common/jsonb_utils.hpp"
+
+#include <simdjson.h>
 
 #include <algorithm>
 #include <cassert>
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "common/binary_codec.hpp"
 #include "common/value.hpp"
 
 namespace rocksql::jsonb {
@@ -36,6 +45,10 @@ namespace {
 // Maximum exponent magnitude accepted for exact `int32_t` MemComparable keys.
 constexpr int64_t kMaxAbsJsonbExponent = 1'000'000'000LL;
 
+// Number payload flag bits stored right after `BinaryTag::kNumber`.
+constexpr uint8_t kNumFlagNeg = 0x01;
+constexpr uint8_t kNumFlagRawMatchesSig = 0x02;
+
 // -----------------------------------------------------------------------------
 // Endian & TiDB-Style 8-Byte Chunk Helpers (Matches `storage/key_codec.cpp`)
 // -----------------------------------------------------------------------------
@@ -43,28 +56,19 @@ constexpr int64_t kMaxAbsJsonbExponent = 1'000'000'000LL;
 constexpr uint8_t kChunkGroupSize = 8;
 constexpr uint8_t kChunkMarkerFull = 0xFF;
 
-void AppendBe32(uint32_t v, std::string* out) {
-  out->push_back(static_cast<char>((v >> 24) & 0xFFu));
-  out->push_back(static_cast<char>((v >> 16) & 0xFFu));
-  out->push_back(static_cast<char>((v >> 8) & 0xFFu));
-  out->push_back(static_cast<char>(v & 0xFFu));
-}
-
 bool ReadBe32(std::string_view* cursor, uint32_t* out) noexcept {
   if (cursor->size() < 4) {
     return false;
   }
-  const auto* p = reinterpret_cast<const uint8_t*>(cursor->data());
-  *out = (static_cast<uint32_t>(p[0]) << 24) |
-         (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+
+  *out = binary_codec::DecodeU32Be(cursor->data());
   cursor->remove_prefix(4);
   return true;
 }
 
 void AppendSignFlippedI32Be(int32_t v, std::string* out) {
   const uint32_t u = static_cast<uint32_t>(v) ^ 0x80000000u;
-  AppendBe32(u, out);
+  binary_codec::AppendU32Be(out, u);
 }
 
 bool ReadSignFlippedI32Be(std::string_view* cursor, int32_t* out) noexcept {
@@ -72,6 +76,7 @@ bool ReadSignFlippedI32Be(std::string_view* cursor, int32_t* out) noexcept {
   if (!ReadBe32(cursor, &u)) {
     return false;
   }
+
   *out = static_cast<int32_t>(u ^ 0x80000000u);
   return true;
 }
@@ -83,6 +88,7 @@ void EncodeBytesChunked(std::string_view s, std::string* out) {
     out->push_back(static_cast<char>(kChunkMarkerFull));
     i += kChunkGroupSize;
   }
+
   const size_t rem = s.size() - i;
   const uint8_t pad = static_cast<uint8_t>(kChunkGroupSize - rem);
   if (rem > 0) {
@@ -94,11 +100,13 @@ void EncodeBytesChunked(std::string_view s, std::string* out) {
 
 Result<std::string> DecodeBytesChunked(std::string_view* cursor) {
   std::string out;
+
   while (true) {
     if (cursor->size() < kChunkGroupSize + 1) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Corrupt JSONB chunked key bytes: truncated chunk");
     }
+
     const uint8_t marker = static_cast<uint8_t>((*cursor)[kChunkGroupSize]);
     if (marker == kChunkMarkerFull) {
       out.append(cursor->data(), kChunkGroupSize);
@@ -111,6 +119,7 @@ Result<std::string> DecodeBytesChunked(std::string_view* cursor) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Corrupt JSONB chunked key bytes: invalid marker");
     }
+
     const size_t valid = kChunkGroupSize - pad;
     out.append(cursor->data(), valid);
     cursor->remove_prefix(kChunkGroupSize + 1);
@@ -128,6 +137,7 @@ Status ScanChunkedSpan(std::string_view buf, size_t* off,
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Corrupt DESC JSONB key: truncated chunk");
     }
+
     const uint8_t raw_marker =
         static_cast<uint8_t>(buf[*off + kChunkGroupSize]);
     const uint8_t asc_marker =
@@ -137,6 +147,7 @@ Status ScanChunkedSpan(std::string_view buf, size_t* off,
     if (asc_marker == kChunkMarkerFull) {
       continue;
     }
+
     const uint8_t pad = static_cast<uint8_t>(kChunkMarkerFull - asc_marker);
     if (pad == 0 || pad > kChunkGroupSize) {
       return Status::Error(SqlState::INTERNAL_ERROR,
@@ -147,29 +158,23 @@ Status ScanChunkedSpan(std::string_view buf, size_t* off,
 }
 
 // -----------------------------------------------------------------------------
-// UTF-8 Encoding & String Escaping Helpers
+// ASCII Whitespace, JSON String Escaping & Decimal Formatting Helpers
 // -----------------------------------------------------------------------------
 
-void AppendUtf8Codepoint(uint32_t cp, std::string* out) {
-  if (cp <= 0x7Fu) {
-    out->push_back(static_cast<char>(cp));
-  } else if (cp <= 0x7FFu) {
-    out->push_back(static_cast<char>(0xC0u | ((cp >> 6) & 0x1Fu)));
-    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else if (cp <= 0xFFFFu) {
-    out->push_back(static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu)));
-    out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-  } else {
-    out->push_back(static_cast<char>(0xF0u | ((cp >> 18) & 0x07u)));
-    out->push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
-    out->push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
-    out->push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+constexpr bool IsJsonWs(char ch) noexcept {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+std::string_view TrimTrailingJsonWs(std::string_view sv) noexcept {
+  while (!sv.empty() && IsJsonWs(sv.back())) {
+    sv.remove_suffix(1);
   }
+  return sv;
 }
 
 void AppendEscapedJsonString(std::string_view s, std::string* out) {
   out->push_back('"');
+
   for (unsigned char ch : s) {
     switch (ch) {
       case '"':
@@ -197,7 +202,7 @@ void AppendEscapedJsonString(std::string_view s, std::string* out) {
         if (ch < 0x20u) {
           static constexpr char kHex[] = "0123456789abcdef";
           out->append("\\u00");
-          out->push_back(kHex[(ch >> 4) & 0x0Fu]);
+          out->push_back(kHex[(ch >> 4u) & 0x0Fu]);
           out->push_back(kHex[ch & 0x0Fu]);
         } else {
           out->push_back(static_cast<char>(ch));
@@ -205,6 +210,7 @@ void AppendEscapedJsonString(std::string_view s, std::string* out) {
         break;
     }
   }
+
   out->push_back('"');
 }
 
@@ -221,8 +227,6 @@ std::string FormatDecimalFromNormalized(bool neg, int32_t exp10,
     out.push_back('-');
   }
 
-  // Use plain fixed notation when compact (`-6 <= exp10 <= 20` and reasonable
-  // length), otherwise scientific notation matching JSON/PostgreSQL.
   const int64_t len = static_cast<int64_t>(sig.size());
   if (exp10 >= 0 && exp10 <= 20) {
     if (exp10 + 1 >= len) {
@@ -254,536 +258,836 @@ std::string FormatDecimalFromNormalized(bool neg, int32_t exp10,
   return out;
 }
 
-// -----------------------------------------------------------------------------
-// Strict RFC 8259 Recursive-Descent JSONB Parser
-// -----------------------------------------------------------------------------
-
-class JsonbParser {
- public:
-  explicit JsonbParser(std::string_view input) noexcept : input_(input) {}
-
-  Result<JsonbNode> ParseDocument() {
-    SkipWs();
-    if (pos_ >= input_.size()) {
-      return Status::Error(
-          SqlState::INVALID_TEXT_REPRESENTATION,
-          "invalid input syntax for type jsonb: empty input");
-    }
-
-    auto val = ParseValue(/*depth=*/0);
-    if (!val.ok()) {
-      return val.status();
-    }
-
-    SkipWs();
-    if (pos_ != input_.size()) {
-      return Status::Errorf(
-          SqlState::INVALID_TEXT_REPRESENTATION,
-          "invalid input syntax for type jsonb: unexpected trailing token");
-    }
-
-    return val;
+bool ParseSignedIndex(std::string_view sv, int64_t* out) noexcept {
+  if (sv.empty()) {
+    return false;
   }
 
- private:
-  void SkipWs() noexcept {
-    while (pos_ < input_.size()) {
-      const char ch = input_[pos_];
-      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
-        ++pos_;
-      } else {
-        break;
+  int64_t val = 0;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+    return false;
+  }
+
+  *out = val;
+  return true;
+}
+
+// -----------------------------------------------------------------------------
+// Binary JSONB Primitive Writers & Zero-Allocation Views
+// -----------------------------------------------------------------------------
+
+void AppendBinaryString(std::string_view s, std::string* out) {
+  out->push_back(static_cast<char>(BinaryTag::kString));
+  binary_codec::AppendU32Le(out, static_cast<uint32_t>(s.size()));
+  out->append(s.data(), s.size());
+}
+
+void AppendBinaryNumber(const JsonbNumber& num, std::string* out) {
+  out->push_back(static_cast<char>(BinaryTag::kNumber));
+
+  const bool raw_matches_sig =
+      (!num.neg && !num.sig_digits.empty() && num.raw == num.sig_digits);
+  uint8_t flags = 0;
+  if (num.neg) {
+    flags |= kNumFlagNeg;
+  }
+  if (raw_matches_sig) {
+    flags |= kNumFlagRawMatchesSig;
+  }
+
+  out->push_back(static_cast<char>(flags));
+  binary_codec::AppendU32Le(out, static_cast<uint32_t>(num.exp10));
+  binary_codec::AppendU32Le(out, static_cast<uint32_t>(num.sig_digits.size()));
+  out->append(num.sig_digits);
+
+  if (!raw_matches_sig) {
+    binary_codec::AppendU32Le(out, static_cast<uint32_t>(num.raw.size()));
+    out->append(num.raw);
+  }
+}
+
+void AppendBinaryObjectFromEntries(
+    std::vector<std::pair<std::string, std::string>>&& entries,
+    std::string* out) {
+  // Deduplicate keeping the LAST occurrence per key and sort in PG `(len, lex)`
+  // order so binary search on the resulting flat offset table is exact.
+  if (entries.size() > 1) {
+    std::vector<size_t> order(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+      order[i] = i;
+    }
+
+    std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+      const std::string& ka = entries[ia].first;
+      const std::string& kb = entries[ib].first;
+      if (PgJsonbKeyLess(ka, kb)) {
+        return true;
       }
-    }
-  }
-
-  bool ParseHex4(uint16_t* out) noexcept {
-    if (pos_ + 4 > input_.size()) {
-      return false;
-    }
-    uint16_t val = 0;
-    for (int i = 0; i < 4; ++i) {
-      const char ch = input_[pos_ + i];
-      uint16_t nib = 0;
-      if (ch >= '0' && ch <= '9') {
-        nib = static_cast<uint16_t>(ch - '0');
-      } else if (ch >= 'a' && ch <= 'f') {
-        nib = static_cast<uint16_t>(ch - 'a' + 10);
-      } else if (ch >= 'A' && ch <= 'F') {
-        nib = static_cast<uint16_t>(ch - 'A' + 10);
-      } else {
+      if (PgJsonbKeyLess(kb, ka)) {
         return false;
       }
-      val = static_cast<uint16_t>((val << 4) | nib);
+      // Put later insertion index FIRST so deduplication retains the last value.
+      return ia > ib;
+    });
+
+    std::vector<std::pair<std::string, std::string>> deduped;
+    deduped.reserve(entries.size());
+    for (size_t idx : order) {
+      if (!deduped.empty() && deduped.back().first == entries[idx].first) {
+        continue;
+      }
+      deduped.push_back(std::move(entries[idx]));
     }
-    pos_ += 4;
-    *out = val;
-    return true;
+    entries = std::move(deduped);
   }
 
-  Result<std::string> ParseString() {
-    assert(pos_ < input_.size() && input_[pos_] == '"');
-    ++pos_;  // consume opening '"'
+  const uint32_t count = static_cast<uint32_t>(entries.size());
+  out->push_back(static_cast<char>(BinaryTag::kObject));
+  binary_codec::AppendU32Le(out, count);
 
-    std::string out;
-    while (pos_ < input_.size()) {
-      const unsigned char ch = static_cast<unsigned char>(input_[pos_]);
-      if (ch == '"') {
-        ++pos_;
-        return out;
+  const size_t key_offs_pos = out->size();
+  out->append(static_cast<size_t>(count) * 4u, '\0');
+  const size_t val_offs_pos = out->size();
+  out->append(static_cast<size_t>(count) * 4u, '\0');
+
+  const size_t keys_start = out->size();
+  for (uint32_t i = 0; i < count; ++i) {
+    out->append(entries[i].first);
+    const uint32_t key_end = static_cast<uint32_t>(out->size() - keys_start);
+    binary_codec::EncodeU32Le(key_end,
+                              &(*out)[key_offs_pos + static_cast<size_t>(i) * 4u]);
+  }
+
+  const size_t vals_start = out->size();
+  for (uint32_t i = 0; i < count; ++i) {
+    out->append(entries[i].second);
+    const uint32_t val_end = static_cast<uint32_t>(out->size() - vals_start);
+    binary_codec::EncodeU32Le(val_end,
+                              &(*out)[val_offs_pos + static_cast<size_t>(i) * 4u]);
+  }
+}
+
+struct BinaryNumberView {
+  bool neg = false;
+  int32_t exp10 = 0;
+  std::string_view sig_digits;
+  std::string_view raw;
+};
+
+[[nodiscard]] bool ReadBinaryStringView(std::string_view bin,
+                                        std::string_view* out) noexcept {
+  if (bin.size() < 5u ||
+      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+          BinaryTag::kString) {
+    return false;
+  }
+
+  const uint32_t len = binary_codec::DecodeU32Le(bin.data() + 1);
+  if (5u + static_cast<size_t>(len) != bin.size()) {
+    return false;
+  }
+
+  *out = bin.substr(5u, len);
+  return true;
+}
+
+[[nodiscard]] bool ReadBinaryNumberView(std::string_view bin,
+                                        BinaryNumberView* out) noexcept {
+  // Minimum header: tag(1) + flags(1) + exp10(4) + sig_len(4) = 10 bytes.
+  if (bin.size() < 10u ||
+      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+          BinaryTag::kNumber) {
+    return false;
+  }
+
+  const uint8_t flags = static_cast<uint8_t>(bin[1]);
+  const int32_t exp10 = static_cast<int32_t>(binary_codec::DecodeU32Le(bin.data() + 2));
+  const uint32_t sig_len = binary_codec::DecodeU32Le(bin.data() + 6);
+  if (10u + static_cast<size_t>(sig_len) > bin.size()) {
+    return false;
+  }
+
+  const std::string_view sig = bin.substr(10u, sig_len);
+  std::string_view raw = sig;
+
+  if ((flags & kNumFlagRawMatchesSig) == 0) {
+    const size_t raw_len_pos = 10u + static_cast<size_t>(sig_len);
+    if (raw_len_pos + 4u > bin.size()) {
+      return false;
+    }
+
+    const uint32_t raw_len =
+        binary_codec::DecodeU32Le(bin.data() + raw_len_pos);
+    if (raw_len_pos + 4u + static_cast<size_t>(raw_len) != bin.size()) {
+      return false;
+    }
+
+    raw = bin.substr(raw_len_pos + 4u, raw_len);
+  } else if (10u + static_cast<size_t>(sig_len) != bin.size()) {
+    return false;
+  }
+
+  out->neg = (flags & kNumFlagNeg) != 0;
+  out->exp10 = exp10;
+  out->sig_digits = sig;
+  out->raw = raw;
+  return true;
+}
+
+struct BinaryArrayView {
+  std::string_view bin;
+  uint32_t count = 0;
+  size_t payload_start = 0;
+
+  [[nodiscard]] std::string_view Elem(uint32_t i) const noexcept {
+    const uint32_t start =
+        (i == 0) ? 0u
+                 : binary_codec::DecodeU32Le(bin.data() + 5u +
+                                             static_cast<size_t>(i - 1u) * 4u);
+    const uint32_t end = binary_codec::DecodeU32Le(
+        bin.data() + 5u + static_cast<size_t>(i) * 4u);
+    return bin.substr(payload_start + start, end - start);
+  }
+};
+
+[[nodiscard]] bool ReadBinaryArrayView(std::string_view bin,
+                                       BinaryArrayView* out) noexcept {
+  if (bin.size() < 5u ||
+      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+          BinaryTag::kArray) {
+    return false;
+  }
+
+  const uint32_t count = binary_codec::DecodeU32Le(bin.data() + 1);
+  const size_t payload_start = 5u + static_cast<size_t>(count) * 4u;
+  if (bin.size() < payload_start) {
+    return false;
+  }
+
+  out->bin = bin;
+  out->count = count;
+  out->payload_start = payload_start;
+  return true;
+}
+
+struct BinaryObjectView {
+  std::string_view bin;
+  uint32_t count = 0;
+  size_t val_offs_pos = 0;
+  size_t keys_start = 0;
+  size_t vals_start = 0;
+
+  [[nodiscard]] std::string_view Key(uint32_t i) const noexcept {
+    const uint32_t start =
+        (i == 0) ? 0u
+                 : binary_codec::DecodeU32Le(bin.data() + 5u +
+                                             static_cast<size_t>(i - 1u) * 4u);
+    const uint32_t end = binary_codec::DecodeU32Le(
+        bin.data() + 5u + static_cast<size_t>(i) * 4u);
+    return bin.substr(keys_start + start, end - start);
+  }
+
+  [[nodiscard]] std::string_view Val(uint32_t i) const noexcept {
+    const uint32_t start =
+        (i == 0) ? 0u
+                 : binary_codec::DecodeU32Le(bin.data() + val_offs_pos +
+                                             static_cast<size_t>(i - 1u) * 4u);
+    const uint32_t end = binary_codec::DecodeU32Le(
+        bin.data() + val_offs_pos + static_cast<size_t>(i) * 4u);
+    return bin.substr(vals_start + start, end - start);
+  }
+};
+
+[[nodiscard]] bool ReadBinaryObjectView(std::string_view bin,
+                                        BinaryObjectView* out) noexcept {
+  if (bin.size() < 5u ||
+      static_cast<BinaryTag>(static_cast<uint8_t>(bin[0])) !=
+          BinaryTag::kObject) {
+    return false;
+  }
+
+  const uint32_t count = binary_codec::DecodeU32Le(bin.data() + 1);
+  const size_t val_offs_pos = 5u + static_cast<size_t>(count) * 4u;
+  const size_t keys_start = val_offs_pos + static_cast<size_t>(count) * 4u;
+  if (bin.size() < keys_start) {
+    return false;
+  }
+
+  const size_t total_key_bytes =
+      (count == 0) ? 0u
+                   : static_cast<size_t>(binary_codec::DecodeU32Le(
+                         bin.data() + 5u + static_cast<size_t>(count - 1u) * 4u));
+  const size_t vals_start = keys_start + total_key_bytes;
+  if (bin.size() < vals_start) {
+    return false;
+  }
+
+  out->bin = bin;
+  out->count = count;
+  out->val_offs_pos = val_offs_pos;
+  out->keys_start = keys_start;
+  out->vals_start = vals_start;
+  return true;
+}
+
+int CompareBinaryNumberViews(const BinaryNumberView& a,
+                             const BinaryNumberView& b) noexcept {
+  const bool a_zero = a.sig_digits.empty();
+  const bool b_zero = b.sig_digits.empty();
+  if (a_zero && b_zero) {
+    return 0;
+  }
+  if (a_zero) {
+    return b.neg ? 1 : -1;
+  }
+  if (b_zero) {
+    return a.neg ? -1 : 1;
+  }
+  if (a.neg != b.neg) {
+    return a.neg ? -1 : 1;
+  }
+
+  int mag_cmp = 0;
+  if (a.exp10 != b.exp10) {
+    mag_cmp = (a.exp10 < b.exp10) ? -1 : 1;
+  } else {
+    mag_cmp = (a.sig_digits < b.sig_digits)
+                  ? -1
+                  : ((a.sig_digits > b.sig_digits) ? 1 : 0);
+  }
+
+  return a.neg ? -mag_cmp : mag_cmp;
+}
+
+// -----------------------------------------------------------------------------
+// `simdjson` On-Demand Streaming Ingestion -> Binary JSONB
+// -----------------------------------------------------------------------------
+
+Status MapSimdjsonError(simdjson::error_code ec) {
+  if (ec == simdjson::DEPTH_ERROR) {
+    return Status::Error(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "invalid input syntax for type jsonb: maximum nesting depth exceeded");
+  }
+
+  return Status::Errorf(SqlState::INVALID_TEXT_REPRESENTATION,
+                        "invalid input syntax for type jsonb: {}",
+                        simdjson::error_message(ec));
+}
+
+Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
+                           std::string* out);
+
+Status EncodeOnDemandArray(simdjson::ondemand::array& arr, size_t depth,
+                           std::string* out) {
+  if (depth >= kMaxNestingDepth) {
+    return Status::Error(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "invalid input syntax for type jsonb: maximum nesting depth exceeded");
+  }
+
+  std::string elems_buf;
+  std::vector<uint32_t> elem_ends;
+
+  for (auto elem_res : arr) {
+    simdjson::ondemand::value elem;
+    if (const auto ec = elem_res.get(elem); ec != simdjson::SUCCESS) {
+      return MapSimdjsonError(ec);
+    }
+
+    if (Status st = EncodeOnDemandValue(elem, depth + 1, &elems_buf);
+        !st.ok()) {
+      return st;
+    }
+
+    elem_ends.push_back(static_cast<uint32_t>(elems_buf.size()));
+  }
+
+  const uint32_t count = static_cast<uint32_t>(elem_ends.size());
+  out->push_back(static_cast<char>(BinaryTag::kArray));
+  binary_codec::AppendU32Le(out, count);
+  for (uint32_t end_off : elem_ends) {
+    binary_codec::AppendU32Le(out, end_off);
+  }
+  out->append(elems_buf);
+  return Status::Ok();
+}
+
+Status EncodeOnDemandObject(simdjson::ondemand::object& obj, size_t depth,
+                            std::string* out) {
+  if (depth >= kMaxNestingDepth) {
+    return Status::Error(
+        SqlState::PROGRAM_LIMIT_EXCEEDED,
+        "invalid input syntax for type jsonb: maximum nesting depth exceeded");
+  }
+
+  std::vector<std::pair<std::string, std::string>> entries;
+
+  for (auto field_res : obj) {
+    simdjson::ondemand::field field;
+    if (const auto ec = std::move(field_res).get(field);
+        ec != simdjson::SUCCESS) {
+      return MapSimdjsonError(ec);
+    }
+
+    std::string_view key_sv;
+    if (const auto ec = field.unescaped_key().get(key_sv);
+        ec != simdjson::SUCCESS) {
+      return MapSimdjsonError(ec);
+    }
+
+    if (key_sv.find('\0') != std::string_view::npos) {
+      return Status::Error(
+          SqlState::UNTRANSLATABLE_CHARACTER,
+          "unsupported Unicode escape sequence: \\u0000 cannot be converted "
+          "to text");
+    }
+
+    // Copy the key before descending into `field.value()` because nested
+    // string unescaping advances `simdjson`'s internal string buffer.
+    std::string key(key_sv);
+
+    simdjson::ondemand::value val = field.value();
+
+    std::string val_bin;
+    if (Status st = EncodeOnDemandValue(val, depth + 1, &val_bin); !st.ok()) {
+      return st;
+    }
+
+    entries.emplace_back(std::move(key), std::move(val_bin));
+  }
+
+  AppendBinaryObjectFromEntries(std::move(entries), out);
+  return Status::Ok();
+}
+
+Status EncodeOnDemandValue(simdjson::ondemand::value& val, size_t depth,
+                           std::string* out) {
+  simdjson::ondemand::json_type jtype;
+  if (const auto ec = val.type().get(jtype); ec != simdjson::SUCCESS) {
+    return MapSimdjsonError(ec);
+  }
+
+  switch (jtype) {
+    case simdjson::ondemand::json_type::null: {
+      bool is_null = false;
+      if (const auto ec = val.is_null().get(is_null);
+          ec != simdjson::SUCCESS || !is_null) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: expected null");
       }
-      if (ch == '\0') {
+      out->push_back(static_cast<char>(BinaryTag::kNull));
+      return Status::Ok();
+    }
+
+    case simdjson::ondemand::json_type::boolean: {
+      bool b = false;
+      if (const auto ec = val.get_bool().get(b); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      out->push_back(
+          static_cast<char>(b ? BinaryTag::kBoolTrue : BinaryTag::kBoolFalse));
+      return Status::Ok();
+    }
+
+    case simdjson::ondemand::json_type::string: {
+      std::string_view sv;
+      if (const auto ec = val.get_string().get(sv); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      if (sv.find('\0') != std::string_view::npos) {
         return Status::Error(
             SqlState::UNTRANSLATABLE_CHARACTER,
             "unsupported Unicode escape sequence: \\u0000 cannot be converted "
             "to text");
       }
-      if (ch < 0x20u) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: unescaped control character");
-      }
-      if (ch != '\\') {
-        out.push_back(static_cast<char>(ch));
-        ++pos_;
-        continue;
-      }
-
-      // Escape sequence.
-      ++pos_;
-      if (pos_ >= input_.size()) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: unterminated escape");
-      }
-      const char esc = input_[pos_++];
-      switch (esc) {
-        case '"':
-          out.push_back('"');
-          break;
-        case '\\':
-          out.push_back('\\');
-          break;
-        case '/':
-          out.push_back('/');
-          break;
-        case 'b':
-          out.push_back('\b');
-          break;
-        case 'f':
-          out.push_back('\f');
-          break;
-        case 'n':
-          out.push_back('\n');
-          break;
-        case 'r':
-          out.push_back('\r');
-          break;
-        case 't':
-          out.push_back('\t');
-          break;
-        case 'u': {
-          uint16_t u1 = 0;
-          if (!ParseHex4(&u1)) {
-            return Status::Error(
-                SqlState::INVALID_TEXT_REPRESENTATION,
-                "invalid input syntax for type jsonb: invalid \\uXXXX escape");
-          }
-          if (u1 == 0) {
-            return Status::Error(
-                SqlState::UNTRANSLATABLE_CHARACTER,
-                "unsupported Unicode escape sequence: \\u0000 cannot be "
-                "converted to text");
-          }
-          if (u1 >= 0xDC00u && u1 <= 0xDFFFu) {
-            return Status::Error(
-                SqlState::INVALID_TEXT_REPRESENTATION,
-                "invalid input syntax for type jsonb: unpaired low surrogate");
-          }
-          uint32_t cp = u1;
-          if (u1 >= 0xD800u && u1 <= 0xDBFFu) {
-            // Must be followed by a `\uXXXX` low surrogate in `[0xDC00, 0xDFFF]`.
-            if (pos_ + 2 > input_.size() || input_[pos_] != '\\' ||
-                input_[pos_ + 1] != 'u') {
-              return Status::Error(
-                  SqlState::INVALID_TEXT_REPRESENTATION,
-                  "invalid input syntax for type jsonb: unpaired high "
-                  "surrogate");
-            }
-            pos_ += 2;
-            uint16_t u2 = 0;
-            if (!ParseHex4(&u2) || u2 < 0xDC00u || u2 > 0xDFFFu) {
-              return Status::Error(
-                  SqlState::INVALID_TEXT_REPRESENTATION,
-                  "invalid input syntax for type jsonb: invalid low surrogate");
-            }
-            cp = 0x10000u +
-                 ((static_cast<uint32_t>(u1 - 0xD800u) << 10) |
-                  static_cast<uint32_t>(u2 - 0xDC00u));
-          }
-          AppendUtf8Codepoint(cp, &out);
-          break;
-        }
-        default:
-          return Status::Error(
-              SqlState::INVALID_TEXT_REPRESENTATION,
-              "invalid input syntax for type jsonb: invalid escape sequence");
-      }
+      AppendBinaryString(sv, out);
+      return Status::Ok();
     }
 
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type jsonb: unterminated string literal");
-  }
-
-  Result<JsonbNode> ParseNumber() {
-    const size_t start = pos_;
-    if (pos_ < input_.size() && input_[pos_] == '-') {
-      ++pos_;
-    }
-    if (pos_ >= input_.size()) {
-      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                           "invalid input syntax for type jsonb: bad number");
+    case simdjson::ondemand::json_type::number: {
+      // Use `raw_json_token()` rather than `get_double()` / `get_int64()` so
+      // arbitrary-precision PostgreSQL decimals (e.g. `1e500`, `1.00`, `-0.0`)
+      // never lose precision or overflow IEEE-754 double.
+      const std::string_view tok = TrimTrailingJsonWs(val.raw_json_token());
+      auto num_res = ParseJsonbNumber(tok);
+      if (!num_res.ok()) {
+        return num_res.status();
+      }
+      AppendBinaryNumber(num_res.value(), out);
+      return Status::Ok();
     }
 
-    // RFC 8259 forbids leading zeros like `01`.
-    if (input_[pos_] == '0') {
-      ++pos_;
-      if (pos_ < input_.size() && input_[pos_] >= '0' && input_[pos_] <= '9') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: leading zero in number");
+    case simdjson::ondemand::json_type::array: {
+      simdjson::ondemand::array arr;
+      if (const auto ec = val.get_array().get(arr); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
       }
-    } else if (input_[pos_] >= '1' && input_[pos_] <= '9') {
-      while (pos_ < input_.size() && input_[pos_] >= '0' &&
-             input_[pos_] <= '9') {
-        ++pos_;
-      }
-    } else {
-      return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                           "invalid input syntax for type jsonb: bad number");
+      return EncodeOnDemandArray(arr, depth, out);
     }
 
-    // Optional fractional part.
-    if (pos_ < input_.size() && input_[pos_] == '.') {
-      ++pos_;
-      const size_t fstart = pos_;
-      while (pos_ < input_.size() && input_[pos_] >= '0' &&
-             input_[pos_] <= '9') {
-        ++pos_;
+    case simdjson::ondemand::json_type::object: {
+      simdjson::ondemand::object obj;
+      if (const auto ec = val.get_object().get(obj); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
       }
-      if (pos_ == fstart) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: missing fractional digits");
-      }
+      return EncodeOnDemandObject(obj, depth, out);
     }
 
-    // Optional exponent part.
-    if (pos_ < input_.size() &&
-        (input_[pos_] == 'e' || input_[pos_] == 'E')) {
-      ++pos_;
-      if (pos_ < input_.size() &&
-          (input_[pos_] == '+' || input_[pos_] == '-')) {
-        ++pos_;
-      }
-      const size_t estart = pos_;
-      while (pos_ < input_.size() && input_[pos_] >= '0' &&
-             input_[pos_] <= '9') {
-        ++pos_;
-      }
-      if (pos_ == estart) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: missing exponent digits");
-      }
-    }
-
-    auto num = ParseJsonbNumber(input_.substr(start, pos_ - start));
-    if (!num.ok()) {
-      return num.status();
-    }
-    return JsonbNode::MakeNumber(std::move(num).value());
-  }
-
-  Result<JsonbNode> ParseArray(size_t depth) {
-    if (depth >= kMaxNestingDepth) {
-      return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
-                           "jsonb nesting depth exceeds maximum allowed limit");
-    }
-    ++pos_;  // consume '['
-    SkipWs();
-
-    std::vector<JsonbNode> elems;
-    if (pos_ < input_.size() && input_[pos_] == ']') {
-      ++pos_;
-      return JsonbNode::MakeArray(std::move(elems));
-    }
-
-    while (true) {
-      SkipWs();
-      auto elem = ParseValue(depth + 1);
-      if (!elem.ok()) {
-        return elem.status();
-      }
-      elems.push_back(std::move(elem).value());
-
-      SkipWs();
-      if (pos_ >= input_.size()) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: unterminated array");
-      }
-      if (input_[pos_] == ']') {
-        ++pos_;
-        return JsonbNode::MakeArray(std::move(elems));
-      }
-      if (input_[pos_] != ',') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: expected ',' or ']'");
-      }
-      ++pos_;
-    }
-  }
-
-  Result<JsonbNode> ParseObject(size_t depth) {
-    if (depth >= kMaxNestingDepth) {
-      return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
-                           "jsonb nesting depth exceeds maximum allowed limit");
-    }
-    ++pos_;  // consume '{'
-    SkipWs();
-
-    std::vector<JsonbNode::ObjectEntry> entries;
-    if (pos_ < input_.size() && input_[pos_] == '}') {
-      ++pos_;
-      return JsonbNode::MakeObject(std::move(entries));
-    }
-
-    while (true) {
-      SkipWs();
-      if (pos_ >= input_.size() || input_[pos_] != '"') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: expected object key string");
-      }
-      auto key_res = ParseString();
-      if (!key_res.ok()) {
-        return key_res.status();
-      }
-
-      SkipWs();
-      if (pos_ >= input_.size() || input_[pos_] != ':') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: expected ':' after key");
-      }
-      ++pos_;
-
-      SkipWs();
-      auto val_res = ParseValue(depth + 1);
-      if (!val_res.ok()) {
-        return val_res.status();
-      }
-
-      entries.emplace_back(std::move(key_res).value(),
-                           std::move(val_res).value());
-
-      SkipWs();
-      if (pos_ >= input_.size()) {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: unterminated object");
-      }
-      if (input_[pos_] == '}') {
-        ++pos_;
-        return JsonbNode::MakeObject(std::move(entries));
-      }
-      if (input_[pos_] != ',') {
-        return Status::Error(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "invalid input syntax for type jsonb: expected ',' or '}'");
-      }
-      ++pos_;
-    }
-  }
-
-  Result<JsonbNode> ParseValue(size_t depth) {
-    SkipWs();
-    if (pos_ >= input_.size()) {
+    default:
       return Status::Error(
           SqlState::INVALID_TEXT_REPRESENTATION,
-          "invalid input syntax for type jsonb: unexpected end of input");
-    }
+          "invalid input syntax for type jsonb: unexpected token");
+  }
+}
 
-    const char ch = input_[pos_];
-    if (ch == '"') {
-      auto s = ParseString();
-      if (!s.ok()) {
-        return s.status();
-      }
-      return JsonbNode::MakeString(std::move(s).value());
-    }
-    if (ch == '{') {
-      return ParseObject(depth);
-    }
-    if (ch == '[') {
-      return ParseArray(depth);
-    }
-    if (ch == '-' || (ch >= '0' && ch <= '9')) {
-      return ParseNumber();
-    }
-    if (input_.substr(pos_).starts_with("true")) {
-      pos_ += 4;
-      return JsonbNode::MakeBool(true);
-    }
-    if (input_.substr(pos_).starts_with("false")) {
-      pos_ += 5;
-      return JsonbNode::MakeBool(false);
-    }
-    if (input_.substr(pos_).starts_with("null")) {
-      pos_ += 4;
-      return JsonbNode::MakeNull();
-    }
+// -----------------------------------------------------------------------------
+// Direct Binary JSONB -> PG Text / Pretty / Node / KeyCodec Helpers
+// -----------------------------------------------------------------------------
 
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "invalid input syntax for type jsonb: unexpected token");
+void FormatBinaryToTextRec(std::string_view bin, std::string* out) {
+  if (bin.empty()) {
+    out->append("null");
+    return;
   }
 
-  std::string_view input_;
-  size_t pos_ = 0;
-};
-
-// -----------------------------------------------------------------------------
-// Recursive Serialization, MemComparable Encoding & DESC Span Scanner
-// -----------------------------------------------------------------------------
-
-void SerializeNode(const JsonbNode& node, std::string* out) {
-  switch (node.kind) {
-    case JsonbKind::NULL_VAL:
+  switch (static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]))) {
+    case BinaryTag::kNull:
       out->append("null");
       return;
 
-    case JsonbKind::BOOL:
-      out->append(node.bool_val ? "true" : "false");
+    case BinaryTag::kBoolFalse:
+      out->append("false");
       return;
 
-    case JsonbKind::NUMBER:
-      out->append(node.num_val.raw);
+    case BinaryTag::kBoolTrue:
+      out->append("true");
       return;
 
-    case JsonbKind::STRING:
-      AppendEscapedJsonString(node.str_val, out);
-      return;
-
-    case JsonbKind::ARRAY:
-      out->push_back('[');
-      for (size_t i = 0; i < node.array_elems.size(); ++i) {
-        if (i > 0) {
-          out->append(", ");
-        }
-        SerializeNode(node.array_elems[i], out);
+    case BinaryTag::kString: {
+      std::string_view s;
+      if (ReadBinaryStringView(bin, &s)) {
+        AppendEscapedJsonString(s, out);
       }
-      out->push_back(']');
       return;
+    }
 
-    case JsonbKind::OBJECT:
-      out->push_back('{');
-      for (size_t i = 0; i < node.object_entries.size(); ++i) {
-        if (i > 0) {
-          out->append(", ");
-        }
-        AppendEscapedJsonString(node.object_entries[i].first, out);
-        out->append(": ");
-        SerializeNode(node.object_entries[i].second, out);
+    case BinaryTag::kNumber: {
+      BinaryNumberView nv;
+      if (ReadBinaryNumberView(bin, &nv)) {
+        out->append(nv.raw);
       }
-      out->push_back('}');
       return;
-  }
-}
+    }
 
-void FormatPrettyNode(const JsonbNode& node, int indent, std::string* out) {
-  auto append_indent = [&](int spaces) { out->append(spaces, ' '); };
-
-  switch (node.kind) {
-    case JsonbKind::NULL_VAL:
-    case JsonbKind::BOOL:
-    case JsonbKind::NUMBER:
-    case JsonbKind::STRING:
-      SerializeNode(node, out);
-      return;
-
-    case JsonbKind::ARRAY:
-      if (node.array_elems.empty()) {
+    case BinaryTag::kArray: {
+      BinaryArrayView av;
+      if (!ReadBinaryArrayView(bin, &av)) {
         out->append("[]");
         return;
       }
-      out->append("[\n");
-      for (size_t i = 0; i < node.array_elems.size(); ++i) {
-        append_indent(indent + 4);
-        FormatPrettyNode(node.array_elems[i], indent + 4, out);
-        if (i + 1 < node.array_elems.size()) {
-          out->push_back(',');
+      out->push_back('[');
+      for (uint32_t i = 0; i < av.count; ++i) {
+        if (i > 0) {
+          out->append(", ");
         }
-        out->push_back('\n');
+        FormatBinaryToTextRec(av.Elem(i), out);
       }
-      append_indent(indent);
       out->push_back(']');
       return;
+    }
 
-    case JsonbKind::OBJECT:
-      if (node.object_entries.empty()) {
+    case BinaryTag::kObject: {
+      BinaryObjectView ov;
+      if (!ReadBinaryObjectView(bin, &ov)) {
         out->append("{}");
         return;
       }
-      out->append("{\n");
-      for (size_t i = 0; i < node.object_entries.size(); ++i) {
-        append_indent(indent + 4);
-        AppendEscapedJsonString(node.object_entries[i].first, out);
-        out->append(": ");
-        FormatPrettyNode(node.object_entries[i].second, indent + 4, out);
-        if (i + 1 < node.object_entries.size()) {
-          out->push_back(',');
+      out->push_back('{');
+      for (uint32_t i = 0; i < ov.count; ++i) {
+        if (i > 0) {
+          out->append(", ");
         }
-        out->push_back('\n');
+        AppendEscapedJsonString(ov.Key(i), out);
+        out->append(": ");
+        FormatBinaryToTextRec(ov.Val(i), out);
       }
-      append_indent(indent);
       out->push_back('}');
       return;
+    }
   }
 }
 
-void EncodeNodeAsc(const JsonbNode& node, std::string* out) {
-  out->push_back(static_cast<char>(node.kind));
+void FormatBinaryPrettyRec(std::string_view bin, int indent, std::string* out) {
+  if (bin.empty()) {
+    out->append("null");
+    return;
+  }
 
+  const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
+  if (tag != BinaryTag::kArray && tag != BinaryTag::kObject) {
+    FormatBinaryToTextRec(bin, out);
+    return;
+  }
+
+  if (tag == BinaryTag::kArray) {
+    BinaryArrayView av;
+    if (!ReadBinaryArrayView(bin, &av) || av.count == 0) {
+      out->append("[]");
+      return;
+    }
+
+    out->append("[\n");
+    for (uint32_t i = 0; i < av.count; ++i) {
+      out->append(static_cast<size_t>(indent + 4), ' ');
+      FormatBinaryPrettyRec(av.Elem(i), indent + 4, out);
+      if (i + 1 < av.count) {
+        out->push_back(',');
+      }
+      out->push_back('\n');
+    }
+    out->append(static_cast<size_t>(indent), ' ');
+    out->push_back(']');
+    return;
+  }
+
+  BinaryObjectView ov;
+  if (!ReadBinaryObjectView(bin, &ov) || ov.count == 0) {
+    out->append("{}");
+    return;
+  }
+
+  out->append("{\n");
+  for (uint32_t i = 0; i < ov.count; ++i) {
+    out->append(static_cast<size_t>(indent + 4), ' ');
+    AppendEscapedJsonString(ov.Key(i), out);
+    out->append(": ");
+    FormatBinaryPrettyRec(ov.Val(i), indent + 4, out);
+    if (i + 1 < ov.count) {
+      out->push_back(',');
+    }
+    out->push_back('\n');
+  }
+  out->append(static_cast<size_t>(indent), ' ');
+  out->push_back('}');
+}
+
+void EncodeNodeToBinaryRec(const JsonbNode& node, std::string* out) {
   switch (node.kind) {
     case JsonbKind::NULL_VAL:
+      out->push_back(static_cast<char>(BinaryTag::kNull));
+      return;
+
+    case JsonbKind::BOOL:
+      out->push_back(static_cast<char>(node.bool_val ? BinaryTag::kBoolTrue
+                                                     : BinaryTag::kBoolFalse));
       return;
 
     case JsonbKind::STRING:
-      EncodeBytesChunked(node.str_val, out);
+      AppendBinaryString(node.str_val, out);
       return;
 
-    case JsonbKind::NUMBER: {
-      const JsonbNumber& n = node.num_val;
-      if (n.sig_digits.empty()) {
+    case JsonbKind::NUMBER:
+      AppendBinaryNumber(node.num_val, out);
+      return;
+
+    case JsonbKind::ARRAY: {
+      std::string elems_buf;
+      std::vector<uint32_t> elem_ends;
+      elem_ends.reserve(node.array_elems.size());
+
+      for (const JsonbNode& elem : node.array_elems) {
+        EncodeNodeToBinaryRec(elem, &elems_buf);
+        elem_ends.push_back(static_cast<uint32_t>(elems_buf.size()));
+      }
+
+      out->push_back(static_cast<char>(BinaryTag::kArray));
+      binary_codec::AppendU32Le(out, static_cast<uint32_t>(elem_ends.size()));
+      for (uint32_t end_off : elem_ends) {
+        binary_codec::AppendU32Le(out, end_off);
+      }
+      out->append(elems_buf);
+      return;
+    }
+
+    case JsonbKind::OBJECT: {
+      // `JsonbNode::object_entries` is already deduplicated & PG-sorted.
+      const uint32_t count = static_cast<uint32_t>(node.object_entries.size());
+      out->push_back(static_cast<char>(BinaryTag::kObject));
+      binary_codec::AppendU32Le(out, count);
+
+      const size_t key_offs_pos = out->size();
+      out->append(static_cast<size_t>(count) * 4u, '\0');
+      const size_t val_offs_pos = out->size();
+      out->append(static_cast<size_t>(count) * 4u, '\0');
+
+      const size_t keys_start = out->size();
+      for (uint32_t i = 0; i < count; ++i) {
+        out->append(node.object_entries[i].first);
+        const uint32_t key_end =
+            static_cast<uint32_t>(out->size() - keys_start);
+        binary_codec::EncodeU32Le(
+            key_end, &(*out)[key_offs_pos + static_cast<size_t>(i) * 4u]);
+      }
+
+      const size_t vals_start = out->size();
+      for (uint32_t i = 0; i < count; ++i) {
+        EncodeNodeToBinaryRec(node.object_entries[i].second, out);
+        const uint32_t val_end =
+            static_cast<uint32_t>(out->size() - vals_start);
+        binary_codec::EncodeU32Le(
+            val_end, &(*out)[val_offs_pos + static_cast<size_t>(i) * 4u]);
+      }
+      return;
+    }
+  }
+}
+
+Result<JsonbNode> DecodeBinaryToNodeRec(std::string_view bin, size_t depth) {
+  if (depth > kMaxNestingDepth + 2) {
+    return Status::Error(SqlState::PROGRAM_LIMIT_EXCEEDED,
+                         "Corrupt binary JSONB: excessive nesting depth");
+  }
+  if (bin.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Corrupt binary JSONB: empty payload");
+  }
+
+  switch (static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]))) {
+    case BinaryTag::kNull:
+      if (bin.size() != 1u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid null length");
+      }
+      return JsonbNode::MakeNull();
+
+    case BinaryTag::kBoolFalse:
+      if (bin.size() != 1u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid boolean length");
+      }
+      return JsonbNode::MakeBool(false);
+
+    case BinaryTag::kBoolTrue:
+      if (bin.size() != 1u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid boolean length");
+      }
+      return JsonbNode::MakeBool(true);
+
+    case BinaryTag::kString: {
+      std::string_view s;
+      if (!ReadBinaryStringView(bin, &s)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid string payload");
+      }
+      return JsonbNode::MakeString(std::string(s));
+    }
+
+    case BinaryTag::kNumber: {
+      BinaryNumberView nv;
+      if (!ReadBinaryNumberView(bin, &nv)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid number payload");
+      }
+      JsonbNumber num;
+      num.raw = std::string(nv.raw);
+      num.neg = nv.neg;
+      num.exp10 = nv.exp10;
+      num.sig_digits = std::string(nv.sig_digits);
+      return JsonbNode::MakeNumber(std::move(num));
+    }
+
+    case BinaryTag::kArray: {
+      BinaryArrayView av;
+      if (!ReadBinaryArrayView(bin, &av)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid array header");
+      }
+      std::vector<JsonbNode> elems;
+      elems.reserve(av.count);
+      for (uint32_t i = 0; i < av.count; ++i) {
+        auto child = DecodeBinaryToNodeRec(av.Elem(i), depth + 1);
+        if (!child.ok()) {
+          return child.status();
+        }
+        elems.push_back(std::move(child).value());
+      }
+      return JsonbNode::MakeArray(std::move(elems));
+    }
+
+    case BinaryTag::kObject: {
+      BinaryObjectView ov;
+      if (!ReadBinaryObjectView(bin, &ov)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Corrupt binary JSONB: invalid object header");
+      }
+      std::vector<JsonbNode::ObjectEntry> entries;
+      entries.reserve(ov.count);
+      for (uint32_t i = 0; i < ov.count; ++i) {
+        auto child = DecodeBinaryToNodeRec(ov.Val(i), depth + 1);
+        if (!child.ok()) {
+          return child.status();
+        }
+        entries.emplace_back(std::string(ov.Key(i)), std::move(child).value());
+      }
+      // Entries in binary `kObject` are already deduplicated and PG-sorted.
+      JsonbNode n;
+      n.kind = JsonbKind::OBJECT;
+      n.object_entries = std::move(entries);
+      return n;
+    }
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "Corrupt binary JSONB: unknown tag");
+}
+
+// Encodes a Binary JSONB slice directly into MemComparable ascending bytes
+// with zero DOM allocation.
+void EncodeBinaryAscRec(std::string_view bin, std::string* out) {
+  if (bin.empty()) {
+    out->push_back(static_cast<char>(JsonbKind::NULL_VAL));
+    return;
+  }
+
+  switch (static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]))) {
+    case BinaryTag::kNull:
+      out->push_back(static_cast<char>(JsonbKind::NULL_VAL));
+      return;
+
+    case BinaryTag::kString: {
+      out->push_back(static_cast<char>(JsonbKind::STRING));
+      std::string_view s;
+      if (ReadBinaryStringView(bin, &s)) {
+        EncodeBytesChunked(s, out);
+      } else {
+        EncodeBytesChunked({}, out);
+      }
+      return;
+    }
+
+    case BinaryTag::kNumber: {
+      out->push_back(static_cast<char>(JsonbKind::NUMBER));
+      BinaryNumberView nv;
+      if (!ReadBinaryNumberView(bin, &nv) || nv.sig_digits.empty()) {
         out->push_back(static_cast<char>(0x02));  // Zero
         return;
       }
 
-      if (!n.neg) {
+      if (!nv.neg) {
         out->push_back(static_cast<char>(0x03));  // Positive
-        AppendSignFlippedI32Be(n.exp10, out);
-        EncodeBytesChunked(n.sig_digits, out);
+        AppendSignFlippedI32Be(nv.exp10, out);
+        EncodeBytesChunked(nv.sig_digits, out);
       } else {
         out->push_back(static_cast<char>(0x01));  // Negative
         // Invert both sign-flipped exponent AND chunked mantissa digits so
         // larger magnitudes sort strictly EARLIER (`-10 < -2 < -1.5 < -1.2`).
         std::string tmp;
-        AppendSignFlippedI32Be(n.exp10, &tmp);
-        EncodeBytesChunked(n.sig_digits, &tmp);
+        AppendSignFlippedI32Be(nv.exp10, &tmp);
+        EncodeBytesChunked(nv.sig_digits, &tmp);
         for (char& ch : tmp) {
           ch = static_cast<char>(~static_cast<uint8_t>(ch));
         }
@@ -792,27 +1096,48 @@ void EncodeNodeAsc(const JsonbNode& node, std::string* out) {
       return;
     }
 
-    case JsonbKind::BOOL:
-      out->push_back(static_cast<char>(node.bool_val ? 0x01 : 0x00));
+    case BinaryTag::kBoolFalse:
+      out->push_back(static_cast<char>(JsonbKind::BOOL));
+      out->push_back(static_cast<char>(0x00));
       return;
 
-    case JsonbKind::ARRAY:
-      AppendBe32(static_cast<uint32_t>(node.array_elems.size()), out);
-      for (const JsonbNode& elem : node.array_elems) {
-        EncodeNodeAsc(elem, out);
+    case BinaryTag::kBoolTrue:
+      out->push_back(static_cast<char>(JsonbKind::BOOL));
+      out->push_back(static_cast<char>(0x01));
+      return;
+
+    case BinaryTag::kArray: {
+      out->push_back(static_cast<char>(JsonbKind::ARRAY));
+      BinaryArrayView av;
+      if (!ReadBinaryArrayView(bin, &av)) {
+        binary_codec::AppendU32Be(out, 0u);
+        return;
+      }
+      binary_codec::AppendU32Be(out, av.count);
+      for (uint32_t i = 0; i < av.count; ++i) {
+        EncodeBinaryAscRec(av.Elem(i), out);
       }
       return;
+    }
 
-    case JsonbKind::OBJECT:
-      AppendBe32(static_cast<uint32_t>(node.object_entries.size()), out);
-      for (const auto& [k, v] : node.object_entries) {
+    case BinaryTag::kObject: {
+      out->push_back(static_cast<char>(JsonbKind::OBJECT));
+      BinaryObjectView ov;
+      if (!ReadBinaryObjectView(bin, &ov)) {
+        binary_codec::AppendU32Be(out, 0u);
+        return;
+      }
+      binary_codec::AppendU32Be(out, ov.count);
+      for (uint32_t i = 0; i < ov.count; ++i) {
         // Length-prefixed key matches PostgreSQL `(key.size(), memcmp(key))`
-        // object key ordering directly in MemComparable bytes!
-        AppendBe32(static_cast<uint32_t>(k.size()), out);
+        // object key ordering directly in MemComparable bytes.
+        const std::string_view k = ov.Key(i);
+        binary_codec::AppendU32Be(out, static_cast<uint32_t>(k.size()));
         out->append(k);
-        EncodeNodeAsc(v, out);
+        EncodeBinaryAscRec(ov.Val(i), out);
       }
       return;
+    }
   }
 }
 
@@ -875,12 +1200,11 @@ Result<JsonbNode> DecodeNodeAsc(std::string_view* cursor, size_t depth) {
         return JsonbNode::MakeNumber(std::move(num));
       }
 
-      // Negative number: un-invert exponent (4 bytes) + inverted chunked
-      // mantissa digits in place.
       if (cursor->size() < 4) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Corrupt JSONB key: truncated negative exponent");
       }
+
       std::string uninv;
       uninv.reserve(32);
       for (size_t i = 0; i < 4; ++i) {
@@ -1004,9 +1328,9 @@ Status ScanInvertedNodeSpan(std::string_view buf, size_t* off, size_t depth) {
     const uint8_t b3 =
         static_cast<uint8_t>(~static_cast<uint8_t>(buf[*off + 3]));
     *off += 4;
-    *out = (static_cast<uint32_t>(b0) << 24) |
-           (static_cast<uint32_t>(b1) << 16) |
-           (static_cast<uint32_t>(b2) << 8) | static_cast<uint32_t>(b3);
+    *out = (static_cast<uint32_t>(b0) << 24u) |
+           (static_cast<uint32_t>(b1) << 16u) |
+           (static_cast<uint32_t>(b2) << 8u) | static_cast<uint32_t>(b3);
     return Status::Ok();
   };
 
@@ -1092,48 +1416,69 @@ Status ScanInvertedNodeSpan(std::string_view buf, size_t* off, size_t depth) {
                        "Corrupt DESC JSONB key: unknown kind tag");
 }
 
-// Helper for PostgreSQL `jsonb_contains` distinguishing top-level vs nested
+// Zero-DOM PostgreSQL `jsonb_contains` distinguishing top-level vs nested
 // context (`'[1, "a"]' @> '1'` is true at top level, while `'{"a":[1]}' @>
 // '{"a":1}'` and `'[[1]]' @> '1'` are false).
-bool JsonbContainsImpl(const JsonbNode& lhs, const JsonbNode& rhs,
-                       bool top_level) noexcept {
-  if (lhs.kind == JsonbKind::ARRAY && rhs.kind != JsonbKind::ARRAY) {
-    // PostgreSQL top-level array contains primitive scalar directly; inside
-    // nested containers or for object/array RHS, exact container type must
-    // match.
-    if (!top_level || rhs.kind == JsonbKind::OBJECT) {
+bool BinaryContainsImpl(std::string_view lhs, std::string_view rhs,
+                        bool top_level) noexcept {
+  if (lhs.empty() || rhs.empty()) {
+    return false;
+  }
+
+  const auto ltag = static_cast<BinaryTag>(static_cast<uint8_t>(lhs[0]));
+  const auto rtag = static_cast<BinaryTag>(static_cast<uint8_t>(rhs[0]));
+
+  if (ltag == BinaryTag::kArray && rtag != BinaryTag::kArray) {
+    if (!top_level || rtag == BinaryTag::kObject) {
       return false;
     }
-    for (const JsonbNode& elem : lhs.array_elems) {
-      if (CompareJsonbNodes(elem, rhs) == 0) {
+
+    BinaryArrayView lav;
+    if (!ReadBinaryArrayView(lhs, &lav)) {
+      return false;
+    }
+
+    for (uint32_t i = 0; i < lav.count; ++i) {
+      if (CompareBinary(lav.Elem(i), rhs) == 0) {
         return true;
       }
     }
     return false;
   }
 
-  if (lhs.kind != rhs.kind) {
+  if (ltag != rtag) {
     return false;
   }
 
-  switch (lhs.kind) {
-    case JsonbKind::NULL_VAL:
+  switch (ltag) {
+    case BinaryTag::kNull:
+    case BinaryTag::kBoolFalse:
+    case BinaryTag::kBoolTrue:
       return true;
-    case JsonbKind::BOOL:
-      return lhs.bool_val == rhs.bool_val;
-    case JsonbKind::STRING:
-      return lhs.str_val == rhs.str_val;
-    case JsonbKind::NUMBER:
-      return CompareJsonbNumber(lhs.num_val, rhs.num_val) == 0;
 
-    case JsonbKind::ARRAY:
-      // Every element in `rhs` must be contained by at least one element in
-      // `lhs`. Note: nested arrays match elements recursively with
-      // `top_level = false`!
-      for (const JsonbNode& r_elem : rhs.array_elems) {
+    case BinaryTag::kString:
+      return lhs == rhs;
+
+    case BinaryTag::kNumber: {
+      BinaryNumberView la;
+      BinaryNumberView lb;
+      if (!ReadBinaryNumberView(lhs, &la) || !ReadBinaryNumberView(rhs, &lb)) {
+        return false;
+      }
+      return CompareBinaryNumberViews(la, lb) == 0;
+    }
+
+    case BinaryTag::kArray: {
+      BinaryArrayView lav;
+      BinaryArrayView rav;
+      if (!ReadBinaryArrayView(lhs, &lav) || !ReadBinaryArrayView(rhs, &rav)) {
+        return false;
+      }
+      for (uint32_t ri = 0; ri < rav.count; ++ri) {
+        const std::string_view re = rav.Elem(ri);
         bool matched = false;
-        for (const JsonbNode& l_elem : lhs.array_elems) {
-          if (JsonbContainsImpl(l_elem, r_elem, /*top_level=*/false)) {
+        for (uint32_t li = 0; li < lav.count; ++li) {
+          if (BinaryContainsImpl(lav.Elem(li), re, /*top_level=*/false)) {
             matched = true;
             break;
           }
@@ -1143,35 +1488,33 @@ bool JsonbContainsImpl(const JsonbNode& lhs, const JsonbNode& rhs,
         }
       }
       return true;
+    }
 
-    case JsonbKind::OBJECT:
-      for (const auto& [rk, rv] : rhs.object_entries) {
-        const JsonbNode* lv = JsonbGetField(lhs, rk);
-        if (lv == nullptr ||
-            !JsonbContainsImpl(*lv, rv, /*top_level=*/false)) {
+    case BinaryTag::kObject: {
+      BinaryObjectView lov;
+      BinaryObjectView rov;
+      if (!ReadBinaryObjectView(lhs, &lov) ||
+          !ReadBinaryObjectView(rhs, &rov)) {
+        return false;
+      }
+      for (uint32_t ri = 0; ri < rov.count; ++ri) {
+        auto lv = BinaryGetField(lhs, rov.Key(ri));
+        if (!lv.has_value() ||
+            !BinaryContainsImpl(*lv, rov.Val(ri), /*top_level=*/false)) {
           return false;
         }
       }
       return true;
+    }
   }
 
   return false;
 }
 
-bool ParseSignedIndex(std::string_view sv, int64_t* out) noexcept {
-  if (sv.empty()) {
-    return false;
-  }
-  int64_t val = 0;
-  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
-  if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
-    return false;
-  }
-  *out = val;
-  return true;
-}
+// -----------------------------------------------------------------------------
+// Recursive Tree Mutation Helpers (`JsonbDeletePath`, `JsonbSet`)
+// -----------------------------------------------------------------------------
 
-// Recursive helper for `JsonbDeletePath`.
 JsonbNode DeletePathRecursive(const JsonbNode& cur,
                               const std::vector<std::string>& path,
                               size_t depth) {
@@ -1229,7 +1572,6 @@ JsonbNode DeletePathRecursive(const JsonbNode& cur,
   return cur;
 }
 
-// Recursive helper for `JsonbSet`.
 JsonbNode SetPathRecursive(const JsonbNode& cur,
                            const std::vector<std::string>& path, size_t depth,
                            const JsonbNode& new_val, bool create_if_missing) {
@@ -1345,11 +1687,11 @@ JsonbNode JsonbNode::MakeArray(std::vector<JsonbNode> elems) {
 JsonbNode JsonbNode::MakeObject(std::vector<ObjectEntry> entries) {
   // PostgreSQL JSONB deduplication (last key wins) + PG `(len, lex)` ordering.
   if (entries.size() > 1) {
-    // Keep last occurrence per key by tagging original insertion index.
     std::vector<size_t> order(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
       order[i] = i;
     }
+
     std::sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
       const std::string& ka = entries[ia].first;
       const std::string& kb = entries[ib].first;
@@ -1359,7 +1701,6 @@ JsonbNode JsonbNode::MakeObject(std::vector<ObjectEntry> entries) {
       if (PgJsonbKeyLess(kb, ka)) {
         return false;
       }
-      // Put later insertion index FIRST so dedup retains the last value.
       return ia > ib;
     });
 
@@ -1400,13 +1741,18 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
     ++pos;
   }
 
-  // Split into integer digits, fractional digits, and optional base-10 exponent.
+  // Integer digits (RFC 8259 forbids leading zeros like `01` or `-00`).
   const size_t int_start = pos;
   while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
     ++pos;
   }
   const std::string_view int_part = raw.substr(int_start, pos - int_start);
+  if (int_part.empty() || (int_part.size() > 1 && int_part[0] == '0')) {
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type jsonb: bad number");
+  }
 
+  // Optional fractional digits (RFC 8259 requires at least one digit after `.`).
   std::string_view frac_part;
   if (pos < raw.size() && raw[pos] == '.') {
     ++pos;
@@ -1415,8 +1761,14 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
       ++pos;
     }
     frac_part = raw.substr(frac_start, pos - frac_start);
+    if (frac_part.empty()) {
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "invalid input syntax for type jsonb: missing fractional digits");
+    }
   }
 
+  // Optional base-10 exponent.
   int64_t exp_val = 0;
   if (pos < raw.size() && (raw[pos] == 'e' || raw[pos] == 'E')) {
     ++pos;
@@ -1446,7 +1798,7 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
     pos = raw.size();
   }
 
-  if (pos != raw.size() || int_part.empty()) {
+  if (pos != raw.size()) {
     return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
                          "invalid input syntax for type jsonb: bad number");
   }
@@ -1465,9 +1817,7 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
 
   JsonbNumber out;
   if (first_nz == digits.size()) {
-    // Normalize `0`, `-0`, `-0.0` to positive zero. Preserve fractional display
-    // (e.g. `0.0`) unless negative zero (PostgreSQL displays `-0.0` as `0.0` or
-    // `0`; keeping `"0"` for `-0` avoids `-0` confusion).
+    // Normalize `0`, `-0`, `-0.0` to positive zero (`sig_digits = ""`).
     out.neg = false;
     out.exp10 = 0;
     out.sig_digits.clear();
@@ -1482,8 +1832,8 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
     --last_nz;
   }
 
-  const int64_t shift =
-      static_cast<int64_t>(int_part.size()) - static_cast<int64_t>(first_nz) - 1;
+  const int64_t shift = static_cast<int64_t>(int_part.size()) -
+                        static_cast<int64_t>(first_nz) - 1;
   const int64_t norm_exp = exp_val + shift;
   if (norm_exp > kMaxAbsJsonbExponent || norm_exp < -kMaxAbsJsonbExponent) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
@@ -1498,55 +1848,473 @@ Result<JsonbNumber> ParseJsonbNumber(std::string_view raw) {
 }
 
 int CompareJsonbNumber(const JsonbNumber& a, const JsonbNumber& b) noexcept {
-  const bool a_zero = a.sig_digits.empty();
-  const bool b_zero = b.sig_digits.empty();
-  if (a_zero && b_zero) {
-    return 0;
+  const BinaryNumberView va{a.neg, a.exp10, a.sig_digits, a.raw};
+  const BinaryNumberView vb{b.neg, b.exp10, b.sig_digits, b.raw};
+  return CompareBinaryNumberViews(va, vb);
+}
+
+// -----------------------------------------------------------------------------
+// Ingestion (`simdjson` On-Demand), Binary Encoding & PG Text Formatting
+// -----------------------------------------------------------------------------
+
+Result<std::string> ParseTextToBinary(std::string_view text) {
+  // Fast check for empty / whitespace-only input before touching `simdjson`.
+  size_t first_non_ws = 0;
+  while (first_non_ws < text.size() && IsJsonWs(text[first_non_ws])) {
+    ++first_non_ws;
   }
-  if (a_zero) {
-    return b.neg ? 1 : -1;
-  }
-  if (b_zero) {
-    return a.neg ? -1 : 1;
-  }
-  if (a.neg != b.neg) {
-    return a.neg ? -1 : 1;
+  if (first_non_ws == text.size()) {
+    return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
+                         "invalid input syntax for type jsonb: empty input");
   }
 
-  int mag_cmp = 0;
-  if (a.exp10 != b.exp10) {
-    mag_cmp = (a.exp10 < b.exp10) ? -1 : 1;
-  } else {
-    mag_cmp = (a.sig_digits < b.sig_digits)
-                  ? -1
-                  : ((a.sig_digits > b.sig_digits) ? 1 : 0);
+  // Thread-local reusable `simdjson` parser and padded scratch buffer avoid
+  // per-row allocations on hot OLTP/OLAP ingestion paths.
+  thread_local simdjson::ondemand::parser tls_parser;
+  thread_local std::string tls_padded;
+
+  const size_t total_len = text.size() + simdjson::SIMDJSON_PADDING;
+  tls_padded.resize(total_len);
+  std::memcpy(tls_padded.data(), text.data(), text.size());
+  std::memset(tls_padded.data() + text.size(), '\0',
+              simdjson::SIMDJSON_PADDING);
+
+  const simdjson::padded_string_view padded_view(tls_padded.data(), text.size(),
+                                                 tls_padded.size());
+
+  simdjson::ondemand::document doc;
+  if (const auto ec = tls_parser.iterate(padded_view).get(doc);
+      ec != simdjson::SUCCESS) {
+    return MapSimdjsonError(ec);
   }
-  return a.neg ? -mag_cmp : mag_cmp;
+
+  simdjson::ondemand::json_type root_type;
+  if (const auto ec = doc.type().get(root_type); ec != simdjson::SUCCESS) {
+    return MapSimdjsonError(ec);
+  }
+
+  std::string out;
+  out.reserve(text.size() + 16u);
+
+  switch (root_type) {
+    case simdjson::ondemand::json_type::null: {
+      bool is_null = false;
+      if (const auto ec = doc.is_null().get(is_null);
+          ec != simdjson::SUCCESS || !is_null) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: expected null");
+      }
+      out.push_back(static_cast<char>(BinaryTag::kNull));
+      if (!doc.at_end()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: unexpected trailing token");
+      }
+      return out;
+    }
+
+    case simdjson::ondemand::json_type::boolean: {
+      bool b = false;
+      if (const auto ec = doc.get_bool().get(b); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      out.push_back(
+          static_cast<char>(b ? BinaryTag::kBoolTrue : BinaryTag::kBoolFalse));
+      if (!doc.at_end()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: unexpected trailing token");
+      }
+      return out;
+    }
+
+    case simdjson::ondemand::json_type::string: {
+      std::string_view sv;
+      if (const auto ec = doc.get_string().get(sv); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      if (sv.find('\0') != std::string_view::npos) {
+        return Status::Error(
+            SqlState::UNTRANSLATABLE_CHARACTER,
+            "unsupported Unicode escape sequence: \\u0000 cannot be converted "
+            "to text");
+      }
+      AppendBinaryString(sv, &out);
+      if (!doc.at_end()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: unexpected trailing token");
+      }
+      return out;
+    }
+
+    case simdjson::ondemand::json_type::number: {
+      // `document::raw_json_token()` peeks without advancing `doc` to `at_end()`,
+      // so we explicitly verify that only ASCII whitespace follows the trimmed
+      // numeric token through `text.size()`.
+      std::string_view raw_tok;
+      if (const auto ec = doc.raw_json_token().get(raw_tok);
+          ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+
+      const std::string_view trimmed = TrimTrailingJsonWs(raw_tok);
+      const size_t tok_end_off =
+          static_cast<size_t>(trimmed.data() - tls_padded.data()) +
+          trimmed.size();
+      for (size_t i = tok_end_off; i < text.size(); ++i) {
+        if (!IsJsonWs(tls_padded[i])) {
+          return Status::Error(
+              SqlState::INVALID_TEXT_REPRESENTATION,
+              "invalid input syntax for type jsonb: unexpected trailing token");
+        }
+      }
+
+      auto num_res = ParseJsonbNumber(trimmed);
+      if (!num_res.ok()) {
+        return num_res.status();
+      }
+      AppendBinaryNumber(num_res.value(), &out);
+      return out;
+    }
+
+    case simdjson::ondemand::json_type::array: {
+      simdjson::ondemand::array arr;
+      if (const auto ec = doc.get_array().get(arr); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      if (Status st = EncodeOnDemandArray(arr, /*depth=*/0, &out); !st.ok()) {
+        return st;
+      }
+      if (!doc.at_end()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: unexpected trailing token");
+      }
+      return out;
+    }
+
+    case simdjson::ondemand::json_type::object: {
+      simdjson::ondemand::object obj;
+      if (const auto ec = doc.get_object().get(obj); ec != simdjson::SUCCESS) {
+        return MapSimdjsonError(ec);
+      }
+      if (Status st = EncodeOnDemandObject(obj, /*depth=*/0, &out); !st.ok()) {
+        return st;
+      }
+      if (!doc.at_end()) {
+        return Status::Error(
+            SqlState::INVALID_TEXT_REPRESENTATION,
+            "invalid input syntax for type jsonb: unexpected trailing token");
+      }
+      return out;
+    }
+
+    default:
+      return Status::Error(
+          SqlState::INVALID_TEXT_REPRESENTATION,
+          "invalid input syntax for type jsonb: unexpected token");
+  }
+}
+
+std::string FormatBinaryToText(std::string_view bin) {
+  std::string out;
+  out.reserve(bin.size() + 8u);
+  FormatBinaryToTextRec(bin, &out);
+  return out;
+}
+
+std::string FormatBinaryPretty(std::string_view bin) {
+  std::string out;
+  out.reserve(bin.size() * 2u);
+  FormatBinaryPrettyRec(bin, /*indent=*/0, &out);
+  return out;
+}
+
+std::string EncodeNodeToBinary(const JsonbNode& node) {
+  std::string out;
+  EncodeNodeToBinaryRec(node, &out);
+  return out;
+}
+
+Result<JsonbNode> DecodeBinaryToNode(std::string_view bin) {
+  return DecodeBinaryToNodeRec(bin, /*depth=*/0);
 }
 
 Result<JsonbNode> ParseJsonb(std::string_view text) {
-  JsonbParser parser(text);
-  return parser.ParseDocument();
+  auto bin = ParseTextToBinary(text);
+  if (!bin.ok()) {
+    return bin.status();
+  }
+  return DecodeBinaryToNode(bin.value());
 }
 
 std::string SerializeJsonb(const JsonbNode& node) {
-  std::string out;
-  SerializeNode(node, &out);
-  return out;
+  return FormatBinaryToText(EncodeNodeToBinary(node));
 }
 
-std::string FormatJsonbPretty(const JsonbNode& node) {
-  std::string out;
-  FormatPrettyNode(node, /*indent=*/0, &out);
-  return out;
-}
+// -----------------------------------------------------------------------------
+// Zero-DOM Read-Only Binary JSONB Operators
+// -----------------------------------------------------------------------------
 
-Result<std::string> CanonicalizeJsonb(std::string_view text) {
-  auto node = ParseJsonb(text);
-  if (!node.ok()) {
-    return node.status();
+std::string_view BinaryTypeOf(std::string_view bin) noexcept {
+  if (bin.empty()) {
+    return "null";
   }
-  return SerializeJsonb(node.value());
+
+  switch (static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]))) {
+    case BinaryTag::kNull:
+      return "null";
+    case BinaryTag::kString:
+      return "string";
+    case BinaryTag::kNumber:
+      return "number";
+    case BinaryTag::kBoolFalse:
+    case BinaryTag::kBoolTrue:
+      return "boolean";
+    case BinaryTag::kArray:
+      return "array";
+    case BinaryTag::kObject:
+      return "object";
+  }
+
+  return "null";
+}
+
+Result<int32_t> BinaryArrayLength(std::string_view bin) {
+  BinaryArrayView av;
+  if (!ReadBinaryArrayView(bin, &av)) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "cannot get array length of a non-array");
+  }
+
+  if (av.count > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
+                         "jsonb array length exceeds int32 range");
+  }
+
+  return static_cast<int32_t>(av.count);
+}
+
+std::optional<std::string_view> BinaryGetField(std::string_view bin,
+                                               std::string_view key) noexcept {
+  BinaryObjectView ov;
+  if (!ReadBinaryObjectView(bin, &ov) || ov.count == 0) {
+    return std::nullopt;
+  }
+
+  // Object keys are sorted strictly in PostgreSQL `(len, lex)` order -> O(log N)
+  // zero-allocation binary search directly on the flat offset table.
+  uint32_t lo = 0;
+  uint32_t hi = ov.count;
+  while (lo < hi) {
+    const uint32_t mid = lo + (hi - lo) / 2u;
+    const std::string_view mk = ov.Key(mid);
+    if (PgJsonbKeyLess(mk, key)) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+
+  if (lo < ov.count && ov.Key(lo) == key) {
+    return ov.Val(lo);
+  }
+
+  return std::nullopt;
+}
+
+std::optional<std::string_view> BinaryGetIndex(std::string_view bin,
+                                               int64_t idx) noexcept {
+  BinaryArrayView av;
+  if (!ReadBinaryArrayView(bin, &av)) {
+    return std::nullopt;
+  }
+
+  const int64_t n = static_cast<int64_t>(av.count);
+  if (idx < 0) {
+    idx += n;
+  }
+  if (idx < 0 || idx >= n) {
+    return std::nullopt;
+  }
+
+  return av.Elem(static_cast<uint32_t>(idx));
+}
+
+std::optional<std::string_view> BinaryExtractPath(
+    std::string_view bin, std::span<const std::string> path) noexcept {
+  std::string_view cur = bin;
+
+  for (const std::string& step : path) {
+    if (cur.empty()) {
+      return std::nullopt;
+    }
+
+    const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(cur[0]));
+    std::optional<std::string_view> next;
+    if (tag == BinaryTag::kObject) {
+      next = BinaryGetField(cur, step);
+    } else if (tag == BinaryTag::kArray) {
+      int64_t idx = 0;
+      if (!ParseSignedIndex(step, &idx)) {
+        return std::nullopt;
+      }
+      next = BinaryGetIndex(cur, idx);
+    } else {
+      return std::nullopt;
+    }
+
+    if (!next.has_value()) {
+      return std::nullopt;
+    }
+    cur = *next;
+  }
+
+  return cur;
+}
+
+std::optional<std::string> BinaryToText(std::string_view bin) {
+  if (bin.empty()) {
+    return std::nullopt;
+  }
+
+  const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
+  if (tag == BinaryTag::kNull) {
+    return std::nullopt;
+  }
+
+  if (tag == BinaryTag::kString) {
+    std::string_view s;
+    if (ReadBinaryStringView(bin, &s)) {
+      return std::string(s);
+    }
+  }
+
+  return FormatBinaryToText(bin);
+}
+
+bool BinaryExists(std::string_view bin, std::string_view key) noexcept {
+  if (bin.empty()) {
+    return false;
+  }
+
+  const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
+  if (tag == BinaryTag::kObject) {
+    return BinaryGetField(bin, key).has_value();
+  }
+
+  if (tag == BinaryTag::kArray) {
+    BinaryArrayView av;
+    if (!ReadBinaryArrayView(bin, &av)) {
+      return false;
+    }
+    for (uint32_t i = 0; i < av.count; ++i) {
+      std::string_view s;
+      if (ReadBinaryStringView(av.Elem(i), &s) && s == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (tag == BinaryTag::kString) {
+    std::string_view s;
+    return ReadBinaryStringView(bin, &s) && s == key;
+  }
+
+  return false;
+}
+
+bool BinaryContains(std::string_view lhs, std::string_view rhs) noexcept {
+  return BinaryContainsImpl(lhs, rhs, /*top_level=*/true);
+}
+
+int CompareBinary(std::string_view a, std::string_view b) noexcept {
+  if (a.empty() || b.empty()) {
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+  }
+
+  const uint8_t ta = static_cast<uint8_t>(a[0]);
+  const uint8_t tb = static_cast<uint8_t>(b[0]);
+  // `BinaryTag` values are ordered strictly in PostgreSQL
+  // `compareJsonbContainers` rank (`null < string < number < false < true <
+  // array < object`), so differing tags resolve in 1 byte comparison.
+  if (ta != tb) {
+    return (ta < tb) ? -1 : 1;
+  }
+
+  switch (static_cast<BinaryTag>(ta)) {
+    case BinaryTag::kNull:
+    case BinaryTag::kBoolFalse:
+    case BinaryTag::kBoolTrue:
+      return 0;
+
+    case BinaryTag::kString: {
+      std::string_view sa;
+      std::string_view sb;
+      if (!ReadBinaryStringView(a, &sa) || !ReadBinaryStringView(b, &sb)) {
+        return (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+    }
+
+    case BinaryTag::kNumber: {
+      BinaryNumberView na;
+      BinaryNumberView nb;
+      if (!ReadBinaryNumberView(a, &na) || !ReadBinaryNumberView(b, &nb)) {
+        return (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      return CompareBinaryNumberViews(na, nb);
+    }
+
+    case BinaryTag::kArray: {
+      BinaryArrayView aa;
+      BinaryArrayView ab;
+      if (!ReadBinaryArrayView(a, &aa) || !ReadBinaryArrayView(b, &ab)) {
+        return (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      if (aa.count != ab.count) {
+        return (aa.count < ab.count) ? -1 : 1;
+      }
+      for (uint32_t i = 0; i < aa.count; ++i) {
+        const int cmp = CompareBinary(aa.Elem(i), ab.Elem(i));
+        if (cmp != 0) {
+          return cmp;
+        }
+      }
+      return 0;
+    }
+
+    case BinaryTag::kObject: {
+      BinaryObjectView oa;
+      BinaryObjectView ob;
+      if (!ReadBinaryObjectView(a, &oa) || !ReadBinaryObjectView(b, &ob)) {
+        return (a < b) ? -1 : ((a > b) ? 1 : 0);
+      }
+      if (oa.count != ob.count) {
+        return (oa.count < ob.count) ? -1 : 1;
+      }
+      for (uint32_t i = 0; i < oa.count; ++i) {
+        const std::string_view ka = oa.Key(i);
+        const std::string_view kb = ob.Key(i);
+        if (PgJsonbKeyLess(ka, kb)) {
+          return -1;
+        }
+        if (PgJsonbKeyLess(kb, ka)) {
+          return 1;
+        }
+        const int vcmp = CompareBinary(oa.Val(i), ob.Val(i));
+        if (vcmp != 0) {
+          return vcmp;
+        }
+      }
+      return 0;
+    }
+  }
+
+  return 0;
 }
 
 int CompareJsonbNodes(const JsonbNode& a, const JsonbNode& b) noexcept {
@@ -1605,26 +2373,37 @@ int CompareJsonbNodes(const JsonbNode& a, const JsonbNode& b) noexcept {
   return 0;
 }
 
-int CompareJsonbText(std::string_view canonical_a,
-                     std::string_view canonical_b) {
-  auto na = ParseJsonb(canonical_a);
-  auto nb = ParseJsonb(canonical_b);
-  assert(na.ok() && nb.ok() && "JSONB value must hold valid canonical JSON");
-  if (!na.ok() || !nb.ok()) {
-    return (canonical_a < canonical_b) ? -1
-                                       : ((canonical_a > canonical_b) ? 1 : 0);
+std::optional<bool> BinaryReadScalarBool(std::string_view bin) noexcept {
+  if (bin.size() != 1u) {
+    return std::nullopt;
   }
-  return CompareJsonbNodes(na.value(), nb.value());
+
+  const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
+  if (tag == BinaryTag::kBoolFalse) {
+    return false;
+  }
+  if (tag == BinaryTag::kBoolTrue) {
+    return true;
+  }
+
+  return std::nullopt;
 }
 
-void EncodeJsonbAsc(std::string_view canonical_jsonb, std::string* out) {
-  auto parsed = ParseJsonb(canonical_jsonb);
-  assert(parsed.ok() && "EncodeJsonbAsc requires valid canonical JSONB");
-  if (!parsed.ok()) {
-    EncodeNodeAsc(JsonbNode::MakeNull(), out);
-    return;
+std::optional<std::string_view> BinaryReadScalarNumberRaw(
+    std::string_view bin) noexcept {
+  BinaryNumberView nv;
+  if (!ReadBinaryNumberView(bin, &nv)) {
+    return std::nullopt;
   }
-  EncodeNodeAsc(parsed.value(), out);
+  return nv.raw;
+}
+
+// -----------------------------------------------------------------------------
+// MemComparable `KeyCodec` Encoding, Decoding & Inverted-DESC Span Scanner
+// -----------------------------------------------------------------------------
+
+void EncodeJsonbAsc(std::string_view binary_jsonb, std::string* out) {
+  EncodeBinaryAscRec(binary_jsonb, out);
 }
 
 Result<std::string> DecodeJsonbAsc(std::string_view* cursor) {
@@ -1632,7 +2411,7 @@ Result<std::string> DecodeJsonbAsc(std::string_view* cursor) {
   if (!node.ok()) {
     return node.status();
   }
-  return SerializeJsonb(node.value());
+  return EncodeNodeToBinary(node.value());
 }
 
 Result<size_t> ScanInvertedJsonbPayloadSpan(
@@ -1645,108 +2424,9 @@ Result<size_t> ScanInvertedJsonbPayloadSpan(
   return off;
 }
 
-std::string_view JsonbTypeOf(const JsonbNode& node) noexcept {
-  switch (node.kind) {
-    case JsonbKind::NULL_VAL:
-      return "null";
-    case JsonbKind::STRING:
-      return "string";
-    case JsonbKind::NUMBER:
-      return "number";
-    case JsonbKind::BOOL:
-      return "boolean";
-    case JsonbKind::ARRAY:
-      return "array";
-    case JsonbKind::OBJECT:
-      return "object";
-  }
-  return "null";
-}
-
-std::optional<std::string> JsonbNodeToText(const JsonbNode& node) {
-  if (node.kind == JsonbKind::NULL_VAL) {
-    return std::nullopt;
-  }
-  if (node.kind == JsonbKind::STRING) {
-    return node.str_val;
-  }
-  return SerializeJsonb(node);
-}
-
-const JsonbNode* JsonbGetField(const JsonbNode& node,
-                               std::string_view key) noexcept {
-  if (node.kind != JsonbKind::OBJECT) {
-    return nullptr;
-  }
-  // `object_entries` is sorted in PG `(len, lex)` key order -> binary search.
-  auto it = std::lower_bound(
-      node.object_entries.begin(), node.object_entries.end(), key,
-      [](const JsonbNode::ObjectEntry& e, std::string_view k) {
-        return PgJsonbKeyLess(e.first, k);
-      });
-  if (it != node.object_entries.end() && it->first == key) {
-    return &it->second;
-  }
-  return nullptr;
-}
-
-const JsonbNode* JsonbGetIndex(const JsonbNode& node, int64_t idx) noexcept {
-  if (node.kind != JsonbKind::ARRAY) {
-    return nullptr;
-  }
-  const int64_t n = static_cast<int64_t>(node.array_elems.size());
-  if (idx < 0) {
-    idx += n;
-  }
-  if (idx < 0 || idx >= n) {
-    return nullptr;
-  }
-  return &node.array_elems[static_cast<size_t>(idx)];
-}
-
-const JsonbNode* JsonbExtractPath(
-    const JsonbNode& node, const std::vector<std::string>& path) noexcept {
-  const JsonbNode* cur = &node;
-  for (const std::string& step : path) {
-    if (cur->kind == JsonbKind::OBJECT) {
-      cur = JsonbGetField(*cur, step);
-    } else if (cur->kind == JsonbKind::ARRAY) {
-      int64_t idx = 0;
-      if (!ParseSignedIndex(step, &idx)) {
-        return nullptr;
-      }
-      cur = JsonbGetIndex(*cur, idx);
-    } else {
-      return nullptr;
-    }
-    if (cur == nullptr) {
-      return nullptr;
-    }
-  }
-  return cur;
-}
-
-bool JsonbContains(const JsonbNode& lhs, const JsonbNode& rhs) noexcept {
-  return JsonbContainsImpl(lhs, rhs, /*top_level=*/true);
-}
-
-bool JsonbExists(const JsonbNode& node, std::string_view key) noexcept {
-  if (node.kind == JsonbKind::OBJECT) {
-    return JsonbGetField(node, key) != nullptr;
-  }
-  if (node.kind == JsonbKind::ARRAY) {
-    for (const JsonbNode& elem : node.array_elems) {
-      if (elem.kind == JsonbKind::STRING && elem.str_val == key) {
-        return true;
-      }
-    }
-    return false;
-  }
-  if (node.kind == JsonbKind::STRING) {
-    return node.str_val == key;
-  }
-  return false;
-}
+// -----------------------------------------------------------------------------
+// PostgreSQL JSONB Mutating Operators & Builders
+// -----------------------------------------------------------------------------
 
 JsonbNode JsonbConcat(const JsonbNode& lhs, const JsonbNode& rhs) {
   // 1. Object || Object: shallow merge (RHS overwrites matching keys in LHS).
@@ -1874,6 +2554,7 @@ JsonbNode JsonbStripNulls(const JsonbNode& node) {
     }
     return JsonbNode::MakeObject(std::move(entries));
   }
+
   if (node.kind == JsonbKind::ARRAY) {
     std::vector<JsonbNode> elems;
     elems.reserve(node.array_elems.size());
@@ -1882,6 +2563,7 @@ JsonbNode JsonbStripNulls(const JsonbNode& node) {
     }
     return JsonbNode::MakeArray(std::move(elems));
   }
+
   return node;
 }
 
@@ -1930,7 +2612,7 @@ Result<JsonbNode> ValueToJsonbNode(const Value& val) {
     }
 
     case TypeId::JSONB:
-      return ParseJsonb(val.GetJsonb());
+      return DecodeBinaryToNode(val.GetJsonb());
 
     case TypeId::DATE:
     case TypeId::TIMESTAMP:

@@ -142,12 +142,7 @@ Status EvalJsonbTypeOfRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  auto node_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
-  if (!node_res.ok()) {
-    return node_res.status();
-  }
-
-  dst->SetText(out_idx, jsonb::JsonbTypeOf(node_res.value()));
+  dst->SetText(out_idx, jsonb::BinaryTypeOf(arg_vecs[0].GetJsonb(in_idx)));
   return Status::Ok();
 }
 
@@ -164,24 +159,12 @@ Status EvalJsonbArrayLengthRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  auto node_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
-  if (!node_res.ok()) {
-    return node_res.status();
+  auto len_res = jsonb::BinaryArrayLength(arg_vecs[0].GetJsonb(in_idx));
+  if (!len_res.ok()) {
+    return len_res.status();
   }
 
-  const jsonb::JsonbNode& node = node_res.value();
-  if (node.kind != jsonb::JsonbKind::ARRAY) {
-    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                         "cannot get array length of a non-array");
-  }
-
-  if (node.array_elems.size() >
-      static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-    return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
-                         "jsonb array length exceeds int32 range");
-  }
-
-  dst->SetInt4(out_idx, static_cast<int32_t>(node.array_elems.size()));
+  dst->SetInt4(out_idx, len_res.value());
   return Status::Ok();
 }
 
@@ -198,12 +181,7 @@ Status EvalJsonbPrettyRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  auto node_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
-  if (!node_res.ok()) {
-    return node_res.status();
-  }
-
-  dst->SetText(out_idx, jsonb::FormatJsonbPretty(node_res.value()));
+  dst->SetText(out_idx, jsonb::FormatBinaryPretty(arg_vecs[0].GetJsonb(in_idx)));
   return Status::Ok();
 }
 
@@ -220,13 +198,13 @@ Status EvalJsonbStripNullsRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 
-  auto node_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
+  auto node_res = jsonb::DecodeBinaryToNode(arg_vecs[0].GetJsonb(in_idx));
   if (!node_res.ok()) {
     return node_res.status();
   }
 
   const jsonb::JsonbNode stripped = jsonb::JsonbStripNulls(node_res.value());
-  dst->SetJsonb(out_idx, jsonb::SerializeJsonb(stripped));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(stripped));
   return Status::Ok();
 }
 
@@ -271,7 +249,7 @@ Status EvalToJsonbRow(const BoundScalarFuncExpr& /*sf*/,
     return node_res.status();
   }
 
-  dst->SetJsonb(out_idx, jsonb::SerializeJsonb(node_res.value()));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(node_res.value()));
   return Status::Ok();
 }
 
@@ -317,7 +295,7 @@ Status EvalJsonbBuildArrayRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   const jsonb::JsonbNode arr = jsonb::JsonbNode::MakeArray(std::move(elems));
-  dst->SetJsonb(out_idx, jsonb::SerializeJsonb(arr));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(arr));
   return Status::Ok();
 }
 
@@ -384,7 +362,7 @@ Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   const jsonb::JsonbNode obj = jsonb::JsonbNode::MakeObject(std::move(entries));
-  dst->SetJsonb(out_idx, jsonb::SerializeJsonb(obj));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(obj));
   return Status::Ok();
 }
 
@@ -435,33 +413,28 @@ Status EvalJsonbExtractPathRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
-  auto root_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
-  if (!root_res.ok()) {
-    return root_res.status();
-  }
-
   std::vector<std::string> path;
   path.reserve(arg_vecs.size() - 1);
   for (size_t i = 1; i < arg_vecs.size(); ++i) {
     path.emplace_back(arg_vecs[i].GetText(in_idx));
   }
 
-  const jsonb::JsonbNode* found =
-      jsonb::JsonbExtractPath(root_res.value(), path);
-  if (found == nullptr) {
+  const auto found =
+      jsonb::BinaryExtractPath(arg_vecs[0].GetJsonb(in_idx), path);
+  if (!found.has_value()) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
 
   if constexpr (AsText) {
-    auto text_opt = jsonb::JsonbNodeToText(*found);
+    auto text_opt = jsonb::BinaryToText(*found);
     if (!text_opt.has_value()) {
       dst->SetNull(out_idx);
     } else {
       dst->SetText(out_idx, *text_opt);
     }
   } else {
-    dst->SetJsonb(out_idx, jsonb::SerializeJsonb(*found));
+    dst->SetJsonb(out_idx, *found);
   }
 
   return Status::Ok();
@@ -546,7 +519,7 @@ Status EvalJsonbSetRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
-  auto target_res = jsonb::ParseJsonb(arg_vecs[0].GetJsonb(in_idx));
+  auto target_res = jsonb::DecodeBinaryToNode(arg_vecs[0].GetJsonb(in_idx));
   if (!target_res.ok()) {
     return target_res.status();
   }
@@ -571,7 +544,7 @@ Status EvalJsonbSetRow(const BoundScalarFuncExpr& /*sf*/,
     }
   }
 
-  auto new_val_res = jsonb::ParseJsonb(arg_vecs[2].GetJsonb(in_idx));
+  auto new_val_res = jsonb::DecodeBinaryToNode(arg_vecs[2].GetJsonb(in_idx));
   if (!new_val_res.ok()) {
     return new_val_res.status();
   }
@@ -581,7 +554,7 @@ Status EvalJsonbSetRow(const BoundScalarFuncExpr& /*sf*/,
 
   const jsonb::JsonbNode updated = jsonb::JsonbSet(
       target_res.value(), path, new_val_res.value(), create_if_missing);
-  dst->SetJsonb(out_idx, jsonb::SerializeJsonb(updated));
+  dst->SetJsonb(out_idx, jsonb::EncodeNodeToBinary(updated));
   return Status::Ok();
 }
 

@@ -144,18 +144,23 @@ TEST(CompactAggJoinUnitTest, RowLayoutVectorHelpersAndOffsetTargetedTransfers) {
   vecs.emplace_back(LogicalType{TypeId::JSONB}, 2);
   vecs.emplace_back(LogicalType{TypeId::TEXT}, 2);
 
+  const std::string jb_1 =
+      Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb();
+  const std::string jb_1_0 =
+      Value::ParseFromText(TypeId::JSONB, "1.0").value().GetJsonb();
+
   // Row 0: -0.0, 1 mon, JSONB 1, out-of-line TEXT
   vecs[0].SetInt4(0, 7);
   vecs[1].SetFloat8(0, -0.0);
   vecs[2].SetInterval(0, PgInterval{1, 0, 0});
-  vecs[3].SetJsonb(0, "1");
+  vecs[3].SetJsonb(0, jb_1);
   vecs[4].SetText(0, "long_text_exceeding_12_bytes_abc");
 
   // Row 1: +0.0, 30 days, JSONB 1.0, identical TEXT
   vecs[0].SetInt4(1, 7);
   vecs[1].SetFloat8(1, +0.0);
   vecs[2].SetInterval(1, PgInterval{0, 30, 0});
-  vecs[3].SetJsonb(1, "1.0");
+  vecs[3].SetJsonb(1, jb_1_0);
   vecs[4].SetText(1, "long_text_exceeding_12_bytes_abc");
 
   const uint64_t id0 = col.AppendRowFromVectors(vecs, 0);
@@ -191,9 +196,9 @@ TEST(CompactAggJoinUnitTest, RowLayoutVectorHelpersAndOffsetTargetedTransfers) {
   layout.WriteCompactRowToChunkAt(col.RowPtr(id1), 3, 2, &dst, 1, 2);
   dst.SetCardinality(2);
 
-  EXPECT_EQ(dst.data(2).GetJsonb(0), "1");
+  EXPECT_EQ(dst.data(2).GetJsonb(0), jb_1);
   EXPECT_EQ(dst.data(3).GetText(0), "long_text_exceeding_12_bytes_abc");
-  EXPECT_EQ(dst.data(2).GetJsonb(1), "1.0");
+  EXPECT_EQ(dst.data(2).GetJsonb(1), jb_1_0);
   EXPECT_EQ(dst.data(3).GetText(1), "long_text_exceeding_12_bytes_abc");
 }
 
@@ -334,7 +339,14 @@ TEST(CompactAggJoinUnitTest,
     vecs[9].SetUuid(r, uuid_val);
     vecs[10].SetText(r, "short");
     vecs[11].SetBytea(r, bytea_with_nul);
-    vecs[12].SetJsonb(r, (r == 0) ? "{\"a\":1}" : "{\"a\":1.0}");
+    vecs[12].SetJsonb(
+        r, (r == 0)
+               ? Value::ParseFromText(TypeId::JSONB, "{\"a\":1}")
+                     .value()
+                     .GetJsonb()
+               : Value::ParseFromText(TypeId::JSONB, "{\"a\":1.0}")
+                     .value()
+                     .GetJsonb());
     vecs[13].SetNull(r);
   }
 
@@ -412,7 +424,10 @@ TEST(CompactAggJoinUnitTest,
   EXPECT_EQ(dst.data(9).GetUuid(0), uuid_val);
   EXPECT_EQ(dst.data(10).GetText(0), "short");
   EXPECT_EQ(dst.data(11).GetBytea(0), bytea_with_nul);
-  EXPECT_EQ(dst.data(12).GetJsonb(0), "{\"a\":1}");
+  EXPECT_EQ(dst.data(12).GetJsonb(0),
+            Value::ParseFromText(TypeId::JSONB, "{\"a\":1}")
+                .value()
+                .GetJsonb());
   EXPECT_TRUE(dst.data(13).IsNull(0));
   for (size_t c = 0; c < all_types.size(); ++c) {
     EXPECT_TRUE(dst.data(c).IsNull(1));

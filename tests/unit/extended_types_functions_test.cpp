@@ -110,54 +110,169 @@ TEST(ExtendedTypesFunctionsUnitTest, TimezoneIanaTzifAndDstTransitions) {
 // =============================================================================
 
 TEST(ExtendedTypesFunctionsUnitTest, JsonbStrictParsingAndCanonicalization) {
-  // Duplicate keys keep last value; keys sort by (length, lex).
-  auto canon = jsonb::CanonicalizeJsonb(
+  // Duplicate keys keep last value; keys sort by (length, lex) in both Binary
+  // JSONB and canonical PG text formatting.
+  auto bin_obj = jsonb::ParseTextToBinary(
       R"({"zz": 1, "a": 2, "aa": 3, "a": 4, "b": "hello"})");
-  ASSERT_TRUE(canon.ok()) << canon.status().message();
-  EXPECT_EQ(canon.value(), R"({"a": 4, "b": "hello", "aa": 3, "zz": 1})");
+  ASSERT_TRUE(bin_obj.ok()) << bin_obj.status().message();
+  EXPECT_EQ(jsonb::FormatBinaryToText(bin_obj.value()),
+            R"({"a": 4, "b": "hello", "aa": 3, "zz": 1})");
 
   // UTF-16 surrogate pair decoding (U+1F600 GRINNING FACE).
   auto emoji = jsonb::ParseJsonb(R"("\uD83D\uDE00")");
   ASSERT_TRUE(emoji.ok()) << emoji.status().message();
   EXPECT_EQ(emoji.value().str_val, "\xF0\x9F\x98\x80");
 
-  // Embedded `\u0000` -> SQLSTATE 22P05.
-  auto nul_err = jsonb::ParseJsonb(R"({"k": "a\u0000b"})");
-  EXPECT_FALSE(nul_err.ok());
-  EXPECT_EQ(nul_err.status().sql_state(), SqlState::UNTRANSLATABLE_CHARACTER);
+  // Embedded `\u0000` in string value, object key, and top-level string
+  // must all fail with SQLSTATE 22P05.
+  for (std::string_view bad_nul :
+       {std::string_view(R"({"k": "a\u0000b"})"),
+        std::string_view(R"({"a\u0000b": 1})"),
+        std::string_view(R"("a\u0000b")")}) {
+    auto nul_err = jsonb::ParseTextToBinary(bad_nul);
+    EXPECT_FALSE(nul_err.ok()) << bad_nul;
+    EXPECT_EQ(nul_err.status().sql_state(), SqlState::UNTRANSLATABLE_CHARACTER)
+        << bad_nul;
+  }
 
-  // Depth > 256 -> SQLSTATE 54000.
-  std::string deep(300, '[');
-  deep.append(300, ']');
-  auto depth_err = jsonb::ParseJsonb(deep);
-  EXPECT_FALSE(depth_err.ok());
-  EXPECT_EQ(depth_err.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
+  // Depth > 256 for arrays and objects -> SQLSTATE 54000.
+  std::string deep_arr(300, '[');
+  deep_arr.append(300, ']');
+  auto depth_arr_err = jsonb::ParseTextToBinary(deep_arr);
+  EXPECT_FALSE(depth_arr_err.ok());
+  EXPECT_EQ(depth_arr_err.status().sql_state(),
+            SqlState::PROGRAM_LIMIT_EXCEEDED);
 
-  // Extreme decimal exponents beyond IEEE-754 double range parse cleanly and
-  // compare accurately without `strtod` overflow.
-  auto huge1 = jsonb::ParseJsonb("1e500");
-  auto huge2 = jsonb::ParseJsonb("2e500");
-  auto neg_huge = jsonb::ParseJsonb("-1e500");
-  ASSERT_TRUE(huge1.ok()) << huge1.status().message();
-  ASSERT_TRUE(huge2.ok()) << huge2.status().message();
-  ASSERT_TRUE(neg_huge.ok()) << neg_huge.status().message();
-  EXPECT_LT(jsonb::CompareJsonbNodes(neg_huge.value(), huge1.value()), 0);
-  EXPECT_LT(jsonb::CompareJsonbNodes(huge1.value(), huge2.value()), 0);
+  std::string deep_obj;
+  for (int i = 0; i < 300; ++i) {
+    deep_obj.append(R"({"a":)");
+  }
+  deep_obj.push_back('1');
+  deep_obj.append(300, '}');
+  auto depth_obj_err = jsonb::ParseTextToBinary(deep_obj);
+  EXPECT_FALSE(depth_obj_err.ok());
+  EXPECT_EQ(depth_obj_err.status().sql_state(),
+            SqlState::PROGRAM_LIMIT_EXCEEDED);
 
-  // Exact decimal equivalence: 1 == 1.0 == 1.00 == 1e0, and -0.0 == 0.
-  auto n1 = jsonb::ParseJsonb("1");
-  auto n1_0 = jsonb::ParseJsonb("1.0");
-  auto n1_e0 = jsonb::ParseJsonb("1.00e0");
+  // Trailing garbage, empty input, and invalid RFC 8259 numbers -> 22P02.
+  for (std::string_view invalid :
+       {std::string_view(""), std::string_view("   "),
+        std::string_view("123 456"), std::string_view("123abc"),
+        std::string_view("true false"), std::string_view("null 1"),
+        std::string_view(R"("hi" 2)"), std::string_view("{} []"),
+        std::string_view("01"), std::string_view("-01"),
+        std::string_view("1."), std::string_view(".5"),
+        std::string_view("+1"), std::string_view("1e"),
+        std::string_view("1e+")}) {
+    auto err = jsonb::ParseTextToBinary(invalid);
+    EXPECT_FALSE(err.ok()) << "expected error for: " << invalid;
+    EXPECT_EQ(err.status().sql_state(), SqlState::INVALID_TEXT_REPRESENTATION)
+        << "wrong sqlstate for: " << invalid;
+  }
+
+  // Extreme decimal exponents beyond IEEE-754 double range parse cleanly,
+  // preserve exact display text, and compare accurately without `strtod`.
+  auto huge1 = jsonb::ParseTextToBinary("1e500");
+  auto huge2 = jsonb::ParseTextToBinary("2e500");
+  auto neg_huge = jsonb::ParseTextToBinary("-1e500");
+  auto tiny = jsonb::ParseTextToBinary("1e-500");
+  auto neg_zero = jsonb::ParseTextToBinary("-0.0");
+  auto pos_zero = jsonb::ParseTextToBinary("0");
+  ASSERT_TRUE(huge1.ok() && huge2.ok() && neg_huge.ok() && tiny.ok() &&
+              neg_zero.ok() && pos_zero.ok());
+  EXPECT_EQ(jsonb::FormatBinaryToText(huge1.value()), "1e500");
+  EXPECT_EQ(jsonb::FormatBinaryToText(tiny.value()), "1e-500");
+  EXPECT_LT(jsonb::CompareBinary(neg_huge.value(), pos_zero.value()), 0);
+  EXPECT_EQ(jsonb::CompareBinary(neg_zero.value(), pos_zero.value()), 0);
+  EXPECT_LT(jsonb::CompareBinary(pos_zero.value(), tiny.value()), 0);
+  EXPECT_LT(jsonb::CompareBinary(tiny.value(), huge1.value()), 0);
+  EXPECT_LT(jsonb::CompareBinary(huge1.value(), huge2.value()), 0);
+
+  // Exact decimal equivalence: 1 == 1.0 == 1.00 == 1e0, while display text is
+  // preserved independently in Binary JSONB.
+  auto n1 = jsonb::ParseTextToBinary("1");
+  auto n1_0 = jsonb::ParseTextToBinary("1.0");
+  auto n1_e0 = jsonb::ParseTextToBinary("1.00e0");
   ASSERT_TRUE(n1.ok() && n1_0.ok() && n1_e0.ok());
-  EXPECT_EQ(jsonb::CompareJsonbNodes(n1.value(), n1_0.value()), 0);
-  EXPECT_EQ(jsonb::CompareJsonbNodes(n1.value(), n1_e0.value()), 0);
+  EXPECT_EQ(jsonb::FormatBinaryToText(n1.value()), "1");
+  EXPECT_EQ(jsonb::FormatBinaryToText(n1_0.value()), "1.0");
+  EXPECT_EQ(jsonb::FormatBinaryToText(n1_e0.value()), "1.00e0");
+  EXPECT_EQ(jsonb::CompareBinary(n1.value(), n1_0.value()), 0);
+  EXPECT_EQ(jsonb::CompareBinary(n1.value(), n1_e0.value()), 0);
 
   // Equivalent numbers produce identical MemComparable key bytes!
   std::string k1;
   std::string k1_0;
-  jsonb::EncodeJsonbAsc(jsonb::SerializeJsonb(n1.value()), &k1);
-  jsonb::EncodeJsonbAsc(jsonb::SerializeJsonb(n1_0.value()), &k1_0);
+  jsonb::EncodeJsonbAsc(n1.value(), &k1);
+  jsonb::EncodeJsonbAsc(n1_0.value(), &k1_0);
   EXPECT_EQ(k1, k1_0);
+}
+
+TEST(ExtendedTypesFunctionsUnitTest, JsonbBinaryZeroDomOperatorsAndRoundTrip) {
+  auto doc_res = jsonb::ParseTextToBinary(
+      R"({"z": 1, "aa": [10, {"nested": "ok", "n": 1.00}, null, true], "flag": false})");
+  ASSERT_TRUE(doc_res.ok()) << doc_res.status().message();
+  const std::string& doc = doc_res.value();
+
+  // PG `(length, lex)` key order places `"z"` before `"aa"`.
+  EXPECT_EQ(jsonb::FormatBinaryToText(doc),
+            R"({"z": 1, "aa": [10, {"n": 1.00, "nested": "ok"}, null, true], "flag": false})");
+
+  // Binary <-> DOM round-trip produces bit-for-bit identical bytes.
+  auto decoded = jsonb::DecodeBinaryToNode(doc);
+  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
+  EXPECT_EQ(jsonb::EncodeNodeToBinary(decoded.value()), doc);
+
+  // Zero-DOM `BinaryTypeOf`, `BinaryExists`, `BinaryGetField`, `BinaryGetIndex`.
+  EXPECT_EQ(jsonb::BinaryTypeOf(doc), "object");
+  EXPECT_TRUE(jsonb::BinaryExists(doc, "z"));
+  EXPECT_TRUE(jsonb::BinaryExists(doc, "aa"));
+  EXPECT_FALSE(jsonb::BinaryExists(doc, "missing"));
+
+  auto aa_slice = jsonb::BinaryGetField(doc, "aa");
+  ASSERT_TRUE(aa_slice.has_value());
+  EXPECT_EQ(jsonb::BinaryTypeOf(*aa_slice), "array");
+  auto aa_len = jsonb::BinaryArrayLength(*aa_slice);
+  ASSERT_TRUE(aa_len.ok()) << aa_len.status().message();
+  EXPECT_EQ(aa_len.value(), 4);
+
+  auto last_elem = jsonb::BinaryGetIndex(*aa_slice, -1);
+  ASSERT_TRUE(last_elem.has_value());
+  EXPECT_EQ(jsonb::BinaryTypeOf(*last_elem), "boolean");
+  EXPECT_EQ(jsonb::BinaryReadScalarBool(*last_elem), true);
+  EXPECT_FALSE(jsonb::BinaryGetIndex(*aa_slice, 4).has_value());
+  EXPECT_FALSE(jsonb::BinaryGetIndex(*aa_slice, -5).has_value());
+
+  // Zero-DOM `BinaryExtractPath` & `BinaryToText` (`#>` / `#>>`).
+  const std::vector<std::string> path_nested = {"aa", "1", "nested"};
+  auto nested_slice = jsonb::BinaryExtractPath(doc, path_nested);
+  ASSERT_TRUE(nested_slice.has_value());
+  EXPECT_EQ(jsonb::BinaryToText(*nested_slice), "ok");
+
+  const std::vector<std::string> path_null = {"aa", "-2"};
+  auto null_slice = jsonb::BinaryExtractPath(doc, path_null);
+  ASSERT_TRUE(null_slice.has_value());
+  EXPECT_EQ(jsonb::BinaryTypeOf(*null_slice), "null");
+  EXPECT_FALSE(jsonb::BinaryToText(*null_slice).has_value());
+
+  const std::vector<std::string> path_num = {"aa", "1", "n"};
+  auto num_slice = jsonb::BinaryExtractPath(doc, path_num);
+  ASSERT_TRUE(num_slice.has_value());
+  EXPECT_EQ(jsonb::BinaryReadScalarNumberRaw(*num_slice), "1.00");
+
+  // Zero-DOM `BinaryContains` (`@>`) with numeric `1` vs `1.00` equivalence.
+  auto needle_ok =
+      jsonb::ParseTextToBinary(R"({"aa": [{"n": 1}, true], "z": 1.0})");
+  auto needle_miss = jsonb::ParseTextToBinary(R"({"aa": [{"n": 2}]})");
+  ASSERT_TRUE(needle_ok.ok() && needle_miss.ok());
+  EXPECT_TRUE(jsonb::BinaryContains(doc, needle_ok.value()));
+  EXPECT_FALSE(jsonb::BinaryContains(doc, needle_miss.value()));
+
+  // Zero-DOM `FormatBinaryPretty`.
+  auto small = jsonb::ParseTextToBinary(R"({"a": [1, true]})");
+  ASSERT_TRUE(small.ok());
+  EXPECT_EQ(jsonb::FormatBinaryPretty(small.value()),
+            "{\n    \"a\": [\n        1,\n        true\n    ]\n}");
 }
 
 TEST(ExtendedTypesFunctionsUnitTest, JsonbMemComparableAscAndDescMonotonicity) {

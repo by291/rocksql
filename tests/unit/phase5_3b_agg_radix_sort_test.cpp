@@ -1339,9 +1339,12 @@ TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
       const std::vector<LogicalType> t{LogicalType{TypeId::JSONB}};
       c.Initialize(t, 4);
       c.data(0).SetNull(0);
-      c.data(0).SetJsonb(1, "1");
-      c.data(0).SetJsonb(2, "1.0");
-      c.data(0).SetJsonb(3, "\"abc\"");
+      c.data(0).SetJsonb(
+          1, Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb());
+      c.data(0).SetJsonb(
+          2, Value::ParseFromText(TypeId::JSONB, "1.0").value().GetJsonb());
+      c.data(0).SetJsonb(
+          3, Value::ParseFromText(TypeId::JSONB, "\"abc\"").value().GetJsonb());
       c.SetCardinality(4);
       verify_prefix_monotonicity(t, c, 1);
     }

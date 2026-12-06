@@ -68,7 +68,7 @@ void ExpectPgEquivalentRows(const std::vector<std::vector<Value>>& actual,
               << "row=" << r << " col=" << c;
           break;
         case TypeId::JSONB:
-          EXPECT_EQ(jsonb::CompareJsonbText(a.GetJsonb(), b.GetJsonb()), 0)
+          EXPECT_EQ(jsonb::CompareBinary(a.GetJsonb(), b.GetJsonb()), 0)
               << "row=" << r << " col=" << c;
           break;
         default:

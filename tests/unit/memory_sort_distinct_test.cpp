@@ -110,7 +110,7 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
       Value::MakeInterval(PgInterval{2, 15, 500000}),
       Value::MakeUuid(MakeSampleUuid(0x10)),
       Value::MakeBytea(binary_blob),
-      Value::MakeJsonb("{\"a\": 1, \"b\": \"hi\"}"),
+      Value::ParseFromText(TypeId::JSONB, "{\"a\": 1, \"b\": \"hi\"}").value(),
   };
 
   std::vector<Value> row_nulls;
@@ -174,22 +174,31 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     const std::string large_str(90 * 1024, 'Z');
     std::string nul_bytea("abc\0def\0ghi\xff\0xyz", 16);
 
+    const std::string jb_1 =
+        Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb();
+    const std::string jb_heap =
+        Value::ParseFromText(TypeId::JSONB, "{\"k\": \"val_exceeding_12_bytes\"}")
+            .value()
+            .GetJsonb();
+    const std::string jb_1_0 =
+        Value::ParseFromText(TypeId::JSONB, "1.0").value().GetJsonb();
+
     DataChunk in;
     in.Initialize(types, 4);
     in.data(0).SetInt4(0, 1);
     in.data(1).SetText(0, inline_str);
     in.data(2).SetBytea(0, std::string_view("a\0b", 3));
-    in.data(3).SetJsonb(0, "1");
+    in.data(3).SetJsonb(0, jb_1);
 
     in.data(0).SetInt4(1, 2);
     in.data(1).SetText(1, heap_str);
     in.data(2).SetBytea(1, nul_bytea);
-    in.data(3).SetJsonb(1, "{\"k\": \"val_exceeding_12_bytes\"}");
+    in.data(3).SetJsonb(1, jb_heap);
 
     in.data(0).SetNull(2);
     in.data(1).SetText(2, large_str);
     in.data(2).SetNull(2);
-    in.data(3).SetJsonb(2, "1.0");
+    in.data(3).SetJsonb(2, jb_1_0);
     in.SetCardinality(3);
 
     col.AppendChunk(in);
@@ -207,7 +216,7 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     EXPECT_TRUE(out.data(0).IsNull(0));
     EXPECT_EQ(out.data(1).GetText(0), large_str);
     EXPECT_TRUE(out.data(2).IsNull(0));
-    EXPECT_EQ(out.data(3).GetJsonb(0), "1.0");
+    EXPECT_EQ(out.data(3).GetJsonb(0), jb_1_0);
     EXPECT_EQ(out.data(0).GetInt4(1), 1);
     EXPECT_EQ(out.data(1).GetText(1), inline_str);
     EXPECT_EQ(out.data(2).GetBytea(1), std::string_view("a\0b", 3));
@@ -257,8 +266,12 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     sliced.data(1).SetText(1, "row1_string_value");
     sliced.data(2).SetBytea(0, "b0");
     sliced.data(2).SetBytea(1, "b1");
-    sliced.data(3).SetJsonb(0, "true");
-    sliced.data(3).SetJsonb(1, "false");
+    const std::string jb_true =
+        Value::ParseFromText(TypeId::JSONB, "true").value().GetJsonb();
+    const std::string jb_false =
+        Value::ParseFromText(TypeId::JSONB, "false").value().GetJsonb();
+    sliced.data(3).SetJsonb(0, jb_true);
+    sliced.data(3).SetJsonb(1, jb_false);
     sliced.SetCardinality(2);
     SelectionVector sel{{1}};
     sliced.Slice(sel, 1);
@@ -267,7 +280,7 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     EXPECT_EQ(col2.layout().GetInt4(col2.RowPtr(sliced_id), 0), 77);
     EXPECT_EQ(col2.layout().GetStringView(col2.RowPtr(sliced_id), 1),
               "row1_string_value");
-    EXPECT_EQ(col2.layout().GetStringView(col2.RowPtr(sliced_id), 3), "false");
+    EXPECT_EQ(col2.layout().GetStringView(col2.RowPtr(sliced_id), 3), jb_false);
 
     col.Reset();
     col2.Reset();
@@ -292,22 +305,30 @@ TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparis
   // Row 0: -0.0, 1 month, JSONB 1
   chunk.data(0).SetFloat8(0, -0.0);
   chunk.data(1).SetInterval(0, PgInterval{1, 0, 0});
-  chunk.data(2).SetJsonb(0, "1");
+  chunk.data(2).SetJsonb(
+      0, Value::ParseFromText(TypeId::JSONB, "1").value().GetJsonb());
 
   // Row 1: +0.0, 30 days, JSONB 1.0 (PG-equal to Row 0 across all 3 columns!)
   chunk.data(0).SetFloat8(1, +0.0);
   chunk.data(1).SetInterval(1, PgInterval{0, 30, 0});
-  chunk.data(2).SetJsonb(1, "1.0");
+  chunk.data(2).SetJsonb(
+      1, Value::ParseFromText(TypeId::JSONB, "1.0").value().GetJsonb());
 
   // Row 2: +NaN, NULL, JSONB {"b": 2, "a": 1}
   chunk.data(0).SetFloat8(2, qnan1);
   chunk.data(1).SetNull(2);
-  chunk.data(2).SetJsonb(2, "{\"a\": 1, \"b\": 2}");
+  chunk.data(2).SetJsonb(
+      2, Value::ParseFromText(TypeId::JSONB, "{\"a\": 1, \"b\": 2}")
+             .value()
+             .GetJsonb());
 
   // Row 3: -NaN, NULL, JSONB {"a": 1.0, "b": 2.0} (PG-equal to Row 2!)
   chunk.data(0).SetFloat8(3, qnan2);
   chunk.data(1).SetNull(3);
-  chunk.data(2).SetJsonb(3, "{\"a\": 1.0, \"b\": 2.0}");
+  chunk.data(2).SetJsonb(
+      3, Value::ParseFromText(TypeId::JSONB, "{\"a\": 1.0, \"b\": 2.0}")
+             .value()
+             .GetJsonb());
   chunk.SetCardinality(4);
 
   col.AppendChunk(chunk);

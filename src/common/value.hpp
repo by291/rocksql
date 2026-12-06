@@ -125,8 +125,10 @@ class Value {
     return Value(LogicalType{TypeId::BYTEA}, std::move(bytes));
   }
 
-  [[nodiscard]] static Value MakeJsonb(std::string canonical_json) {
-    return Value(LogicalType{TypeId::JSONB}, std::move(canonical_json));
+  // Constructs a non-null `JSONB` value from pre-encoded self-contained Binary
+  // JSONB bytes (produced by `jsonb::ParseTextToBinary` / `EncodeNodeToBinary`).
+  [[nodiscard]] static Value MakeJsonb(std::string binary_jsonb) {
+    return Value(LogicalType{TypeId::JSONB}, std::move(binary_jsonb));
   }
 
   // Constructs a non-null `ARRAY<T>` value, normalizing untyped `SQL_NULL`
