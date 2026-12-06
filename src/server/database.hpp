@@ -27,6 +27,7 @@
 #include <string_view>
 
 #include "common/config.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -127,6 +128,9 @@ class Database {
   [[nodiscard]] MemoryManager* memory_manager() const noexcept {
     return memory_manager_.get();
   }
+  [[nodiscard]] TempBlockManager* temp_block_manager() const noexcept {
+    return temp_block_manager_.get();
+  }
   [[nodiscard]] ResourceScheduler* resource_scheduler() const noexcept {
     return resource_scheduler_.get();
   }
@@ -146,6 +150,7 @@ class Database {
   Database(DbConfig config, std::string spill_dir,
            std::unique_ptr<RocksEngine> engine,
            std::unique_ptr<MemoryManager> memory_manager,
+           std::unique_ptr<TempBlockManager> temp_block_manager,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog,
@@ -171,6 +176,7 @@ class Database {
   // threads stop before any storage/txn/catalog object destructs.
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<MemoryManager> memory_manager_;
+  std::unique_ptr<TempBlockManager> temp_block_manager_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;

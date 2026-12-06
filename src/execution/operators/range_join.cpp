@@ -326,7 +326,8 @@ Status RangeJoinState::FlushResidentBuildBlock() {
 
   if (!spilled) {
     build_spill_file.Configure(spill_dir, "range_join_build",
-                               SpillCompressionEnabled(exec_ctx));
+                               SpillCompressionForExec(exec_ctx),
+                               TempBlockManagerForExec(exec_ctx));
     spilled = true;
   }
 

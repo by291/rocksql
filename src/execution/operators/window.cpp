@@ -2393,7 +2393,7 @@ Status PhysicalWindowOperator::SpillActivePartition() {
 
   active_spill_file_ = SequentialSpillFile(
       spill_dir_, fmt::format("{}_p{}", spill_prefix_, ++spill_seq_),
-      SpillCompressionEnabled(exec_ctx_));
+      SpillCompressionForExec(exec_ctx_), TempBlockManagerForExec(exec_ctx_));
 
   // Slice ALL accumulated resident rows into byte-and-row-bounded pages so
   // Page 0 never exceeds `active_target_page_bytes_` even if `active_tuples_`

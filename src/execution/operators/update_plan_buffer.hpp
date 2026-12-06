@@ -53,12 +53,13 @@ struct PhysicalUpdate::UpdatePlanBuffer {
     std::vector<detail::EncodedIndexRecord> new_idx;
   };
 
-  UpdatePlanBuffer(const TableCatalogEntry* table, Transaction* txn,
-                   bool modifies_pk,
-                   std::span<const size_t> affected_index_indices,
-                   bool enable_spill_compression = true,
-                   MemoryManager* memory_manager = nullptr,
-                   MemoryClass mem_class = MemoryClass::STANDARD);
+  UpdatePlanBuffer(
+      const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
+      std::span<const size_t> affected_index_indices,
+      SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4,
+      MemoryManager* memory_manager = nullptr,
+      MemoryClass mem_class = MemoryClass::STANDARD,
+      TempBlockManager* temp_block_manager = nullptr);
 
   ~UpdatePlanBuffer() noexcept;
 

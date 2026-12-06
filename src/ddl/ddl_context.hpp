@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/io/temp_block_manager.hpp"
 #include "common/memory_manager.hpp"
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
@@ -55,6 +56,7 @@ struct DdlContext {
   SessionRegistry* session_registry = nullptr;
   SessionSequenceState* seq_state = nullptr;
   MemoryManager* memory_manager = nullptr;
+  TempBlockManager* temp_block_manager = nullptr;
   ParallelExecutor* parallel_executor = nullptr;
   OlapAdmissionGate* olap_gate = nullptr;
 
@@ -62,7 +64,7 @@ struct DdlContext {
   uint64_t lock_timeout_ms = 0;
   const OptimizerConfig* optimizer_config = nullptr;
   bool enable_aqe = true;
-  bool enable_spill_compression = true;
+  SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
 
   uint32_t conn_id = 0;
   bool in_explicit_txn = false;
@@ -101,6 +103,9 @@ struct DdlContext {
   if (effective_ctx.memory_manager == nullptr) {
     effective_ctx.memory_manager = ctx.memory_manager;
   }
+  if (effective_ctx.temp_block_manager == nullptr) {
+    effective_ctx.temp_block_manager = ctx.temp_block_manager;
+  }
   if (effective_ctx.spill_dir.empty() && !ctx.spill_dir.empty()) {
     effective_ctx.spill_dir = std::string(ctx.spill_dir);
   }
@@ -113,7 +118,7 @@ struct DdlContext {
 
   effective_ctx.lock_timeout_ms = ctx.lock_timeout_ms;
   effective_ctx.enable_aqe = ctx.enable_aqe;
-  effective_ctx.enable_spill_compression = ctx.enable_spill_compression;
+  effective_ctx.spill_compression = ctx.spill_compression;
 
   if (ctx.optimizer_config != nullptr) {
     effective_ctx.work_mem_bytes = ctx.optimizer_config->work_mem_bytes;

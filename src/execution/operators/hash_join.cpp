@@ -731,7 +731,7 @@ void HashJoinState::EnsureProbePartitionsInitialized() {
     return;
   }
   probe_partitions.reserve(kNumPartitions);
-  const bool compress = SpillCompressionEnabled(exec_ctx);
+  const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     probe_partitions.emplace_back(
         spill_dir, fmt::format("hj_p_d0_p{}", p), compress);
@@ -1831,7 +1831,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               std::vector<SequentialSpillFile> child_probes;
               child_builds.reserve(kNumPartitions);
               child_probes.reserve(kNumPartitions);
-              const bool compress = SpillCompressionEnabled(exec_ctx);
+              const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
               for (size_t c = 0; c < kNumPartitions; ++c) {
                 child_builds.emplace_back(
                     spill_dir,
@@ -2326,7 +2326,7 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
   state_->build_partitions.clear();
   state_->build_partitions.reserve(HashJoinState::kNumPartitions);
-  const bool compress = SpillCompressionEnabled(exec_ctx_);
+  const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
   for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
     state_->build_partitions.emplace_back(
         state_->spill_dir, fmt::format("hj_b_d0_p{}", p), compress);
@@ -2846,7 +2846,7 @@ Status HashJoinState::CombineBuildStates(
     }
     build_partitions.clear();
     build_partitions.reserve(kNumPartitions);
-    const bool compress = SpillCompressionEnabled(exec_ctx);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
     for (size_t p = 0; p < kNumPartitions; ++p) {
       build_partitions.emplace_back(spill_dir, fmt::format("hj_b_d0_p{}", p),
                                     compress);
@@ -3363,7 +3363,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   // Path A: Spilled Parallel Radix Build & Partition Merge
   // ---------------------------------------------------------------------------
   if (must_spill) {
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
 
     // Phase 1: Every non-spilled input state serializes and partitions its own
     // resident `build_tuples` into local `build_partitions[0..15]`,

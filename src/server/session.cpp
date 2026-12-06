@@ -612,6 +612,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.memory_manager == nullptr && db_ != nullptr) {
     effective_ctx.memory_manager = db_->memory_manager();
   }
+  if (effective_ctx.temp_block_manager == nullptr && db_ != nullptr) {
+    effective_ctx.temp_block_manager = db_->temp_block_manager();
+  }
   if (effective_ctx.spill_dir.empty() && db_ != nullptr &&
       !db_->spill_dir().empty()) {
     effective_ctx.spill_dir = db_->spill_dir();
@@ -634,7 +637,7 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.enable_runtime_filter =
       eff.optimizer.toggles.enable_runtime_filter;
   effective_ctx.enable_aqe = eff.enable_aqe;
-  effective_ctx.enable_spill_compression = eff.enable_spill_compression;
+  effective_ctx.spill_compression = eff.spill_compression;
   effective_ctx.min_parallel_rows = eff.optimizer.cost.min_parallel_rows;
   effective_ctx.enable_hashjoin = eff.optimizer.toggles.enable_hashjoin;
   effective_ctx.enable_seqscan = eff.optimizer.toggles.enable_seqscan;

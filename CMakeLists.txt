@@ -9,6 +9,7 @@ include(CTest)
 
 find_package(RocksDB CONFIG REQUIRED)
 find_package(lz4 CONFIG REQUIRED)
+find_package(zstd CONFIG REQUIRED)
 find_package(simdjson CONFIG REQUIRED)
 find_package(xxHash CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
@@ -49,11 +50,11 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 # =============================================================================
 # Acyclic Lower-Layer Static Libraries (Compiler-Enforced Boundaries)
 # =============================================================================
-#   rocksql_common  (PUBLIC: fmt, spdlog, xxHash; PRIVATE: simdjson, re2)
+#   rocksql_common  (PUBLIC: fmt, spdlog, xxHash; PRIVATE: simdjson, re2, lz4, zstd)
 #        ↓
 #   rocksql_storage (PUBLIC: rocksql_common; PRIVATE: RocksDB::rocksdb)
 #        ↓
-#   rocksql_txn     (PUBLIC: rocksql_storage, unordered_dense; PRIVATE: lz4)
+#   rocksql_txn     (PUBLIC: rocksql_storage, unordered_dense)
 #        ↓
 #   rocksql_catalog (PUBLIC: rocksql_txn; PRIVATE: protobuf::libprotobuf, pb.h)
 #        ↓
@@ -63,6 +64,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 add_library(rocksql_common STATIC
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
+  src/common/io/temp_block_manager.cpp
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
   src/common/memory_manager.cpp
@@ -86,6 +88,8 @@ target_link_libraries(rocksql_common
   PRIVATE
     simdjson::simdjson
     re2::re2
+    lz4::lz4
+    zstd::libzstd
 )
 
 # 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, storage perf.
@@ -122,8 +126,6 @@ target_link_libraries(rocksql_txn
   PUBLIC
     rocksql_storage
     unordered_dense::unordered_dense
-  PRIVATE
-    lz4::lz4
 )
 
 # 4. `rocksql_catalog`: MVCC UDT `cf_meta` Protobuf catalog & virtual pg_catalog.
@@ -405,6 +407,7 @@ if(BUILD_TESTING)
     tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp
     tests/unit/worker_pool_test.cpp
+    tests/unit/temp_block_manager_test.cpp
   )
   target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core asio::asio GTest::gtest_main)
   target_include_directories(rocksql_unit_tests SYSTEM PRIVATE

@@ -91,6 +91,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.session_registry = (db_ != nullptr) ? db_->session_registry() : nullptr;
   ctx.seq_state = &seq_state_;
   ctx.memory_manager = (db_ != nullptr) ? db_->memory_manager() : nullptr;
+  ctx.temp_block_manager =
+      (db_ != nullptr) ? db_->temp_block_manager() : nullptr;
   ctx.parallel_executor =
       (db_ != nullptr) ? db_->parallel_executor() : nullptr;
   ctx.olap_gate = (db_ != nullptr) ? db_->olap_gate() : nullptr;
@@ -99,7 +101,7 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.lock_timeout_ms = eff.lock_timeout_ms;
   ctx.optimizer_config = &eff.optimizer;
   ctx.enable_aqe = eff.enable_aqe;
-  ctx.enable_spill_compression = eff.enable_spill_compression;
+  ctx.spill_compression = eff.spill_compression;
   ctx.conn_id = conn_id_;
   ctx.in_explicit_txn = (active_txn_.get() == txn && txn != nullptr);
   return ctx;

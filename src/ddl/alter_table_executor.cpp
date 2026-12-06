@@ -40,13 +40,9 @@
 
 #include "ddl/alter_table_executor.hpp"
 
-#include <fcntl.h>
 #include <fmt/format.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -58,6 +54,9 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+
+#include "common/binary_codec.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1182,8 +1181,13 @@ Status StreamValidateTableRows(
 class SpillableRowStream {
  public:
   SpillableRowStream(MemoryManager* memory_manager, uint64_t work_mem_bytes,
-                     std::string_view spill_dir) noexcept
-      : tracker_(memory_manager, work_mem_bytes), spill_dir_(spill_dir) {}
+                     std::string_view spill_dir,
+                     SpillCompressionCodec codec = SpillCompressionCodec::LZ4,
+                     TempBlockManager* temp_block_manager = nullptr) noexcept
+      : tracker_(memory_manager, work_mem_bytes),
+        spill_dir_(spill_dir),
+        codec_(codec),
+        temp_block_manager_(temp_block_manager) {}
 
   ~SpillableRowStream() noexcept { Cleanup(); }
 
@@ -1194,7 +1198,7 @@ class SpillableRowStream {
 
   [[nodiscard]] Status Append(std::string pk_key, std::string encoded_row) {
     if (spilled_) {
-      return WriteRecordToFile(pk_key, encoded_row);
+      return WriteRecordToStream(pk_key, encoded_row);
     }
 
     const uint64_t entry_bytes =
@@ -1205,7 +1209,7 @@ class SpillableRowStream {
       if (Status st = SpillToDisk(); !st.ok()) {
         return st;
       }
-      return WriteRecordToFile(pk_key, encoded_row);
+      return WriteRecordToStream(pk_key, encoded_row);
     }
 
     mem_rows_.emplace_back(std::move(pk_key), std::move(encoded_row));
@@ -1219,17 +1223,8 @@ class SpillableRowStream {
       return Status::Ok();
     }
 
-    if (Status st = FlushWriteBuffer(); !st.ok()) {
-      return st;
-    }
-    if (::lseek(fd_, 0, SEEK_SET) < 0) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ALTER TABLE spill seek failed: {}",
-                            std::strerror(errno));
-    }
-    read_buf_.clear();
-    read_pos_ = 0;
-    return Status::Ok();
+    reader_ = stream_.NewReader();
+    return reader_.status();
   }
 
   // Reads the next `(pk_key, encoded_row)` pair; returns `false` at EOF.
@@ -1245,78 +1240,55 @@ class SpillableRowStream {
       return true;
     }
 
-    uint32_t pk_len = 0;
-    auto has_hdr = ReadExactOrEof(&pk_len, sizeof(pk_len));
-    if (!has_hdr.ok()) {
-      return has_hdr.status();
+    if (!reader_.status().ok()) {
+      return reader_.status();
     }
-    if (!has_hdr.value()) {
+    if (!reader_.Valid()) {
       return false;
     }
 
-    out_pk_key->resize(pk_len);
-    if (pk_len > 0) {
-      if (Status st = ReadExact(out_pk_key->data(), pk_len); !st.ok()) {
-        return st;
-      }
+    const std::string_view rec = reader_.Payload();
+    if (rec.size() < 4u) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ALTER TABLE spill record truncated before pk_len");
     }
 
-    uint32_t row_len = 0;
-    if (Status st = ReadExact(&row_len, sizeof(row_len)); !st.ok()) {
-      return st;
+    const uint32_t pk_len =
+        binary_codec::DecodeU32Le(reinterpret_cast<const uint8_t*>(rec.data()));
+    if (static_cast<size_t>(pk_len) > rec.size() - 4u) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "ALTER TABLE spill record truncated inside pk_key");
     }
 
-    out_encoded_row->resize(row_len);
-    if (row_len > 0) {
-      if (Status st = ReadExact(out_encoded_row->data(), row_len); !st.ok()) {
-        return st;
-      }
+    out_pk_key->assign(rec.data() + 4u, pk_len);
+    out_encoded_row->assign(rec.data() + 4u + pk_len,
+                            rec.size() - 4u - pk_len);
+    reader_.Next();
+    if (!reader_.status().ok()) {
+      return reader_.status();
     }
-
     return true;
   }
 
   [[nodiscard]] bool spilled() const noexcept { return spilled_; }
 
  private:
-  static constexpr size_t kIoBufBytes = 64u * 1024u;
-
   Status SpillToDisk() {
-    static std::atomic<uint64_t> next_file_seq{1};
-
-    std::filesystem::path dir =
-        spill_dir_.empty() ? std::filesystem::temp_directory_path()
-                           : std::filesystem::path(spill_dir_);
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ALTER TABLE failed to create spill directory: {}",
-                            ec.message());
-    }
-
-    const uint64_t seq = next_file_seq.fetch_add(1, std::memory_order_relaxed);
-    std::filesystem::path path =
-        dir / fmt::format("alter_pk_rewrite_{}_{}.spill",
-                          static_cast<uint64_t>(::getpid()), seq);
-
-    fd_ = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
-    if (fd_ < 0) {
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
-                            "ALTER TABLE failed to open spill file: {}",
-                            std::strerror(errno));
-    }
-
-    spill_path_ = path.string();
+    std::string dir = spill_dir_.empty()
+                          ? std::filesystem::temp_directory_path().string()
+                          : spill_dir_;
+    stream_.Configure(std::move(dir), "alter_pk_rewrite", codec_,
+                      temp_block_manager_);
     spilled_ = true;
-    write_buf_.reserve(kIoBufBytes);
 
-    uint64_t spilled_bytes = 0;
     for (const auto& [pk, row] : mem_rows_) {
-      if (Status st = WriteRecordToFile(pk, row); !st.ok()) {
+      if (Status st = WriteRecordToStream(pk, row); !st.ok()) {
         return st;
       }
-      spilled_bytes += sizeof(uint32_t) * 2u + pk.size() + row.size();
+    }
+
+    if (Status st = stream_.Flush(); !st.ok()) {
+      return st;
     }
 
     mem_rows_.clear();
@@ -1325,126 +1297,32 @@ class SpillableRowStream {
       tracker_.Release(mem_bytes_);
       mem_bytes_ = 0;
     }
-    tracker_.RecordSpill(spilled_bytes, /*runs=*/1);
+    tracker_.RecordSpill(stream_.TotalDiskBytes(),
+                         stream_.TotalUncompressedBytes());
     return Status::Ok();
   }
 
-  Status WriteRecordToFile(std::string_view pk, std::string_view row) {
-    const uint32_t pk_len = static_cast<uint32_t>(pk.size());
-    const uint32_t row_len = static_cast<uint32_t>(row.size());
-    const size_t total = sizeof(pk_len) + pk.size() + sizeof(row_len) + row.size();
-
-    if (write_buf_.size() + total > kIoBufBytes && !write_buf_.empty()) {
-      if (Status st = FlushWriteBuffer(); !st.ok()) {
-        return st;
-      }
-    }
-
-    const size_t old_sz = write_buf_.size();
-    write_buf_.resize(old_sz + total);
-    char* dst = write_buf_.data() + old_sz;
-    std::memcpy(dst, &pk_len, sizeof(pk_len));
-    dst += sizeof(pk_len);
+  Status WriteRecordToStream(std::string_view pk, std::string_view row) {
+    // Pack `[pk_len: u32 LE][pk_bytes][row_bytes]` into one framed
+    // `TempBlockStream` record so both keys and rows inherit LZ4/Zstd framing.
+    record_scratch_.clear();
+    record_scratch_.resize(4u + pk.size() + row.size());
+    binary_codec::EncodeU32Le(
+        static_cast<uint32_t>(pk.size()),
+        reinterpret_cast<uint8_t*>(record_scratch_.data()));
     if (!pk.empty()) {
-      std::memcpy(dst, pk.data(), pk.size());
-      dst += pk.size();
+      std::memcpy(record_scratch_.data() + 4u, pk.data(), pk.size());
     }
-    std::memcpy(dst, &row_len, sizeof(row_len));
-    dst += sizeof(row_len);
     if (!row.empty()) {
-      std::memcpy(dst, row.data(), row.size());
+      std::memcpy(record_scratch_.data() + 4u + pk.size(), row.data(),
+                  row.size());
     }
-    return Status::Ok();
-  }
-
-  Status FlushWriteBuffer() {
-    if (write_buf_.empty()) {
-      return Status::Ok();
-    }
-
-    size_t written = 0;
-    while (written < write_buf_.size()) {
-      const ssize_t n =
-          ::write(fd_, write_buf_.data() + written, write_buf_.size() - written);
-      if (n < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return Status::Errorf(SqlState::INTERNAL_ERROR,
-                              "ALTER TABLE spill write failed: {}",
-                              std::strerror(errno));
-      }
-      written += static_cast<size_t>(n);
-    }
-    write_buf_.clear();
-    return Status::Ok();
-  }
-
-  Result<bool> FillReadBuffer() {
-    read_buf_.resize(kIoBufBytes);
-    read_pos_ = 0;
-    for (;;) {
-      const ssize_t n = ::read(fd_, read_buf_.data(), read_buf_.size());
-      if (n < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return Status::Errorf(SqlState::INTERNAL_ERROR,
-                              "ALTER TABLE spill read failed: {}",
-                              std::strerror(errno));
-      }
-      read_buf_.resize(static_cast<size_t>(n));
-      return n > 0;
-    }
-  }
-
-  Result<bool> ReadExactOrEof(void* dst, size_t len) {
-    char* out = static_cast<char*>(dst);
-    size_t got = 0;
-    while (got < len) {
-      if (read_pos_ >= read_buf_.size()) {
-        auto more = FillReadBuffer();
-        if (!more.ok()) {
-          return more.status();
-        }
-        if (!more.value()) {
-          if (got == 0) {
-            return false;
-          }
-          return Status::Error(SqlState::INTERNAL_ERROR,
-                               "ALTER TABLE spill file truncated mid-record");
-        }
-      }
-      const size_t avail = read_buf_.size() - read_pos_;
-      const size_t take = std::min(avail, len - got);
-      std::memcpy(out + got, read_buf_.data() + read_pos_, take);
-      read_pos_ += take;
-      got += take;
-    }
-    return true;
-  }
-
-  Status ReadExact(void* dst, size_t len) {
-    auto ok_res = ReadExactOrEof(dst, len);
-    if (!ok_res.ok()) {
-      return ok_res.status();
-    }
-    if (!ok_res.value()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "ALTER TABLE spill file unexpected EOF");
-    }
-    return Status::Ok();
+    return stream_.AppendRecord(record_scratch_);
   }
 
   void Cleanup() noexcept {
-    if (fd_ >= 0) {
-      (void)::close(fd_);
-      fd_ = -1;
-    }
-    if (!spill_path_.empty()) {
-      (void)::unlink(spill_path_.c_str());
-      spill_path_.clear();
-    }
+    reader_ = TempBlockStream::Reader{};
+    stream_.Reset();
     mem_rows_.clear();
     if (mem_bytes_ > 0) {
       tracker_.Release(mem_bytes_);
@@ -1456,17 +1334,17 @@ class SpillableRowStream {
   // while `tracker_` is alive.
   MemoryTracker tracker_;
   std::string spill_dir_;
+  SpillCompressionCodec codec_ = SpillCompressionCodec::LZ4;
+  TempBlockManager* temp_block_manager_ = nullptr;
 
   std::vector<std::pair<std::string, std::string>> mem_rows_;
   uint64_t mem_bytes_ = 0;
   size_t read_idx_ = 0;
 
   bool spilled_ = false;
-  int fd_ = -1;
-  std::string spill_path_;
-  std::string write_buf_;
-  std::string read_buf_;
-  size_t read_pos_ = 0;
+  TempBlockStream stream_;
+  TempBlockStream::Reader reader_;
+  std::string record_scratch_;
 };
 
 // Prepares `new_tbl` and `flags` for a full-table streaming rewrite:
@@ -1649,7 +1527,10 @@ Status StreamRewritePkChangingTable(
       (exec_ctx != nullptr) ? exec_ctx->memory_manager : nullptr,
       (exec_ctx != nullptr) ? exec_ctx->work_mem_bytes : kDefaultWorkMemBytes,
       (exec_ctx != nullptr) ? std::string_view(exec_ctx->spill_dir)
-                            : std::string_view{});
+                            : std::string_view{},
+      (exec_ctx != nullptr) ? exec_ctx->spill_compression
+                            : SpillCompressionCodec::LZ4,
+      (exec_ctx != nullptr) ? exec_ctx->temp_block_manager : nullptr);
 
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {

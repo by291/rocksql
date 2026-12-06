@@ -29,6 +29,7 @@ namespace rocksql {
 Database::Database(
     DbConfig config, std::string spill_dir, std::unique_ptr<RocksEngine> engine,
     std::unique_ptr<MemoryManager> memory_manager,
+    std::unique_ptr<TempBlockManager> temp_block_manager,
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
@@ -37,6 +38,7 @@ Database::Database(
       spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
       memory_manager_(std::move(memory_manager)),
+      temp_block_manager_(std::move(temp_block_manager)),
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
@@ -223,6 +225,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           : 0u;
   auto memory_manager = std::make_unique<MemoryManager>(
       normalized.max_query_memory_bytes, eff_oltp_shield);
+  auto temp_block_manager = std::make_unique<TempBlockManager>(spill_dir);
 
   const GroupCommitConfig group_commit_config{
       .delay_us = normalized.group_commit_delay_us,
@@ -279,7 +282,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   auto db = std::unique_ptr<Database>(new Database(
       normalized, spill_dir, std::move(engine), std::move(memory_manager),
-      std::move(txn_manager), std::move(session_registry), std::move(catalog),
+      std::move(temp_block_manager), std::move(txn_manager),
+      std::move(session_registry), std::move(catalog),
       std::move(resource_scheduler)));
 
   const double elapsed_ms =

@@ -735,12 +735,74 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       "enable_exponential_backoff",
       &OptimizerConfig::enable_exponential_backoff));
 
-  // --- 4. Session Runtime Bools (3) ----------------------------------------
+  // --- 4. Session Runtime Bools & Spill Codec ------------------------------
   d.push_back(MakeSessionBoolGuc("enable_aqe", &SessionGucs::enable_aqe));
   d.push_back(
       MakeSessionBoolGuc("enable_psp_cache", &SessionGucs::enable_psp_cache));
-  d.push_back(MakeSessionBoolGuc("enable_spill_compression",
-                                 &SessionGucs::enable_spill_compression));
+  d.push_back(GucDescriptor{
+      "enable_spill_compression",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        bool enable = (ctx.config->reset_baseline().spill_compression !=
+                       SpillCompressionCodec::NONE);
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParsePgBoolGuc("enable_spill_compression", stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          enable = parsed.value();
+        }
+        auto apply_to = [enable](SessionGucs* target) {
+          if (!enable) {
+            target->spill_compression = SpillCompressionCodec::NONE;
+          } else if (target->spill_compression == SpillCompressionCodec::NONE) {
+            target->spill_compression = SpillCompressionCodec::LZ4;
+          }
+        };
+        if (persist_session) {
+          apply_to(&ctx.config->mutable_session());
+        }
+        if (apply_effective) {
+          apply_to(&ctx.config->mutable_effective());
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return (ctx.config->effective().spill_compression !=
+                SpillCompressionCodec::NONE)
+                   ? "on"
+                   : "off";
+      },
+  });
+  d.push_back(GucDescriptor{
+      "spill_compression",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        SpillCompressionCodec new_codec =
+            ctx.config->reset_baseline().spill_compression;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseSpillCompressionCodec(stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          new_codec = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().spill_compression = new_codec;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().spill_compression = new_codec;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::string(SpillCompressionCodecName(
+            ctx.config->effective().spill_compression));
+      },
+  });
 
   // --- 5. Optimizer Cost Weights (4) ---------------------------------------
   d.push_back(MakeCostParamGuc("seq_page_cost", &CostParameters::seq_page_cost));

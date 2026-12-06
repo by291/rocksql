@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "common/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "txn/txn_types.hpp"
@@ -55,7 +56,7 @@ struct SessionGucs {
   PlanCacheMode plan_cache_mode = PlanCacheMode::AUTO;
   bool enable_aqe = true;
   bool enable_psp_cache = true;
-  bool enable_spill_compression = true;
+  SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
   std::string timezone = "UTC";
   std::shared_ptr<const TimeZoneSpec> timezone_spec = UtcTimeZone();
 
@@ -68,7 +69,7 @@ struct SessionGucs {
            plan_cache_mode == o.plan_cache_mode &&
            enable_aqe == o.enable_aqe &&
            enable_psp_cache == o.enable_psp_cache &&
-           enable_spill_compression == o.enable_spill_compression &&
+           spill_compression == o.spill_compression &&
            timezone == o.timezone;
   }
 };

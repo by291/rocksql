@@ -313,13 +313,14 @@ PhysicalUpdate::PhysicalUpdate(
     }
 
     if (txn_ != nullptr && (modifies_pk_ || modifies_unique_index_)) {
-      const bool compress_spill =
-          (exec_ctx_ == nullptr || exec_ctx_->enable_spill_compression);
+      const SpillCompressionCodec spill_codec =
+          (exec_ctx_ != nullptr) ? exec_ctx_->spill_compression
+                                 : SpillCompressionCodec::LZ4;
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
-          table_.get(), txn_, modifies_pk_, affected_index_indices_,
-          compress_spill,
+          table_.get(), txn_, modifies_pk_, affected_index_indices_, spill_codec,
           (exec_ctx_ != nullptr) ? exec_ctx_->memory_manager : nullptr,
-          ExecMemoryClass(exec_ctx_));
+          ExecMemoryClass(exec_ctx_),
+          (exec_ctx_ != nullptr) ? exec_ctx_->temp_block_manager : nullptr);
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least

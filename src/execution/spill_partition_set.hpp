@@ -34,11 +34,25 @@ namespace rocksql {
 
 struct PhysicalPlanNode;
 
-// Returns true iff spill block LZ4 compression is enabled in `exec_ctx`
-// (defaults to `true` when `exec_ctx == nullptr` in standalone unit tests).
+// Returns the active `SpillCompressionCodec` from `exec_ctx` (defaults to
+// `LZ4` when `exec_ctx == nullptr` in standalone unit tests).
+[[nodiscard]] inline SpillCompressionCodec SpillCompressionForExec(
+    const ExecContext* exec_ctx) noexcept {
+  return (exec_ctx != nullptr) ? exec_ctx->spill_compression
+                               : SpillCompressionCodec::LZ4;
+}
+
+// Returns the active `TempBlockManager*` from `exec_ctx` (or `nullptr` in
+// standalone unit tests).
+[[nodiscard]] inline TempBlockManager* TempBlockManagerForExec(
+    const ExecContext* exec_ctx) noexcept {
+  return (exec_ctx != nullptr) ? exec_ctx->temp_block_manager : nullptr;
+}
+
+// Returns true iff spill block compression is enabled in `exec_ctx`.
 [[nodiscard]] inline bool SpillCompressionEnabled(
     const ExecContext* exec_ctx) noexcept {
-  return exec_ctx == nullptr || exec_ctx->enable_spill_compression;
+  return SpillCompressionForExec(exec_ctx) != SpillCompressionCodec::NONE;
 }
 
 inline constexpr size_t kDefaultSpillPartitions = 16;
@@ -64,7 +78,8 @@ inline void InitSpillPartitionFiles(
     std::vector<SequentialSpillFile>* out, std::string_view spill_dir,
     std::string_view prefix, uint32_t depth = 0,
     size_t num_partitions = kDefaultSpillPartitions,
-    bool enable_compression = true) {
+    SpillCompressionCodec codec = SpillCompressionCodec::LZ4,
+    TempBlockManager* manager = nullptr) {
   for (SequentialSpillFile& part : *out) {
     part.Reset();
   }
@@ -72,9 +87,20 @@ inline void InitSpillPartitionFiles(
   out->reserve(num_partitions);
   for (size_t p = 0; p < num_partitions; ++p) {
     out->emplace_back(std::string(spill_dir),
-                      fmt::format("{}_d{}_p{}", prefix, depth, p),
-                      enable_compression);
+                      fmt::format("{}_d{}_p{}", prefix, depth, p), codec,
+                      manager);
   }
+}
+
+inline void InitSpillPartitionFiles(
+    std::vector<SequentialSpillFile>* out, std::string_view spill_dir,
+    std::string_view prefix, uint32_t depth, size_t num_partitions,
+    bool enable_compression) {
+  InitSpillPartitionFiles(
+      out, spill_dir, prefix, depth, num_partitions,
+      enable_compression ? SpillCompressionCodec::LZ4
+                         : SpillCompressionCodec::NONE,
+      nullptr);
 }
 
 // Flushes every non-empty `SequentialSpillFile` in `files`.

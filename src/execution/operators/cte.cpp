@@ -56,7 +56,8 @@ Status CteMaterializeState::SpillResidentToDisk() {
     return Status::Ok();
   }
 
-  spill_file.Configure(spill_dir, "cte_mat", SpillCompressionEnabled(exec_ctx));
+  spill_file.Configure(spill_dir, "cte_mat", SpillCompressionForExec(exec_ctx),
+                       TempBlockManagerForExec(exec_ctx));
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -736,7 +737,8 @@ Status WorkingTableState::SpillResidentToDisk() {
     return Status::Ok();
   }
 
-  spill_file.Configure(spill_dir, "cte_wt", SpillCompressionEnabled(exec_ctx));
+  spill_file.Configure(spill_dir, "cte_wt", SpillCompressionForExec(exec_ctx),
+                       TempBlockManagerForExec(exec_ctx));
 
   const uint64_t resident_rows =
       (in_mem_tuples != nullptr) ? in_mem_tuples->RowCount() : 0;
@@ -1105,7 +1107,7 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
     return Status::Ok();
   }
 
-  const bool compress = SpillCompressionEnabled(exec_ctx_);
+  const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
   seen_partitions_.resize(kNumPartitions);
   cand_partitions_.resize(kNumPartitions);
   for (size_t p = 0; p < kNumPartitions; ++p) {
@@ -1321,7 +1323,7 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
     const uint32_t next_depth = depth + 1;
     const uint64_t next_seed = RecursiveHashSeed(next_depth);
 
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
     std::vector<SequentialSpillFile> sub_seen(kNumPartitions);
     std::vector<SequentialSpillFile> sub_cand(kNumPartitions);
     for (size_t s = 0; s < kNumPartitions; ++s) {
@@ -1450,7 +1452,7 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
 }
 
 Status RecursiveUnionSource::DedupSpilledIteration() {
-  const bool compress = SpillCompressionEnabled(exec_ctx_);
+  const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     if (cand_partitions_[p].RecordCount() == 0) {
       continue;

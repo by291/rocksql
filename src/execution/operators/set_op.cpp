@@ -301,7 +301,7 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
     // Spilled right branch: stream rows into `right_partitions[p]` ONLY when
     // `left_partitions[p]` is non-empty (empty left partition never emits).
     if (state_->right_partitions.empty()) {
-      const bool compress = SpillCompressionEnabled(state_->exec_ctx);
+      const SpillCompressionCodec compress = SpillCompressionForExec(state_->exec_ctx);
       state_->right_partitions.reserve(SetOpState::kNumPartitions);
       for (size_t p = 0; p < SetOpState::kNumPartitions; ++p) {
         state_->right_partitions.emplace_back(
@@ -352,7 +352,7 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
   };
 
   auto trigger_left_spill = [&]() -> Status {
-    const bool compress = SpillCompressionEnabled(state_->exec_ctx);
+    const SpillCompressionCodec compress = SpillCompressionForExec(state_->exec_ctx);
     state_->left_partitions.clear();
     state_->left_partitions.reserve(SetOpState::kNumPartitions);
     for (size_t p = 0; p < SetOpState::kNumPartitions; ++p) {
@@ -576,7 +576,7 @@ Status SetOpSource::LoadNextPartition() {
     std::vector<SequentialSpillFile> child_right;
 
     auto start_repartition = [&]() -> Status {
-      const bool compress = SpillCompressionEnabled(state_->exec_ctx);
+      const SpillCompressionCodec compress = SpillCompressionForExec(state_->exec_ctx);
       child_left.clear();
       child_right.clear();
       child_left.reserve(SetOpState::kNumPartitions);

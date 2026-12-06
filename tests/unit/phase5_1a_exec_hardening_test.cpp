@@ -183,7 +183,8 @@ TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
     ctx.memory_manager = &mgr;
     ctx.work_mem_bytes = 32u * 1024u;
     ctx.spill_dir = tmp.path();
-    ctx.enable_spill_compression = enable_compression;
+    ctx.spill_compression = enable_compression ? SpillCompressionCodec::LZ4
+                                               : SpillCompressionCodec::NONE;
 
     auto state = std::make_shared<SortState>(&ctx);
     std::vector<BoundOrderByItem> order_by;

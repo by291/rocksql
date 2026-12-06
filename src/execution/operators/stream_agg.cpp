@@ -341,7 +341,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   // argument set exceeds `work_mem`.
   if (!dt->spilled && !spill_dir_.empty() && dt->keys->RowCount() > 0 &&
       tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
     dt->spill_partitions.clear();
     dt->spill_partitions.reserve(StreamAggDistinctTracker::kNumPartitions);
     for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions; ++p) {
@@ -374,7 +374,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
   // Post-append check for wide variable-length distinct payloads (`TEXT`,
   // `BYTEA`, `JSONB`).
   if (!dt->spilled && !spill_dir_.empty() && tracker_.ShouldSpill()) {
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
     dt->spill_partitions.clear();
     dt->spill_partitions.reserve(StreamAggDistinctTracker::kNumPartitions);
     for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions; ++p) {
@@ -490,7 +490,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
 
           if (!resplit_active && can_resplit && dt->keys->RowCount() > 0 &&
               tracker_.ShouldSpill(dt->ht.NextGrowthBytes())) {
-            const bool compress = SpillCompressionEnabled(exec_ctx_);
+            const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
             child_parts.reserve(StreamAggDistinctTracker::kNumPartitions);
             for (size_t p = 0; p < StreamAggDistinctTracker::kNumPartitions;
                  ++p) {

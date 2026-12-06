@@ -124,7 +124,7 @@ Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
   for (size_t p = 0; p < DistinctState::kNumPartitions; ++p) {
     state_->sink_partitions.emplace_back(
         state_->spill_dir, fmt::format("distinct_d0_p{}", p),
-        SpillCompressionEnabled(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), TempBlockManagerForExec(exec_ctx_));
   }
 
   const RowLayout& layout = state_->layout;
@@ -606,7 +606,8 @@ Status LoadSingleDistinctPartition(
           children.emplace_back(
               state->spill_dir,
               fmt::format("distinct_d{}_p{}", part.depth + 1, c),
-              SpillCompressionEnabled(state->exec_ctx));
+              SpillCompressionForExec(state->exec_ctx),
+              TempBlockManagerForExec(state->exec_ctx));
         }
 
         // 1. Spill all already-buffered unique rows from `state->tuples`.

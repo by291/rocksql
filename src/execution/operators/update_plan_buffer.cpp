@@ -100,8 +100,8 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
 PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
     std::span<const size_t> affected_index_indices,
-    bool enable_spill_compression, MemoryManager* memory_manager,
-    MemoryClass mem_class)
+    SpillCompressionCodec spill_compression, MemoryManager* memory_manager,
+    MemoryClass mem_class, TempBlockManager* temp_block_manager)
     : tracker_(memory_manager,
                (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
                mem_class),
@@ -122,7 +122,7 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
 
   const uint64_t tid = txn_->txn_id();
   plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid),
-                         enable_spill_compression);
+                         spill_compression, temp_block_manager);
   vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid));
   target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid));
 }

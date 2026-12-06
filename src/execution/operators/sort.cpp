@@ -342,7 +342,8 @@ void SortState::ReportTelemetry() noexcept {
 SequentialSpillFile& SortState::ActiveSpillFile() {
   if (spill_files.empty()) {
     spill_files.emplace_back(spill_dir, "sort_runs",
-                             SpillCompressionEnabled(exec_ctx));
+                             SpillCompressionForExec(exec_ctx),
+                             TempBlockManagerForExec(exec_ctx));
   }
   return spill_files[0];
 }
@@ -541,7 +542,8 @@ Status SortSink::CompactRunsIfNeeded() {
     // group finishes and all local readers destruct, swapping `spill_file`
     // immediately closes and unlinks the superseded temp file.
     SequentialSpillFile replacement(state_->spill_dir, "sort_compact",
-                                    SpillCompressionEnabled(exec_ctx_));
+                                    SpillCompressionForExec(exec_ctx_),
+                                    TempBlockManagerForExec(exec_ctx_));
     std::vector<SortState::SortRun> next_runs;
     next_runs.reserve((state_->runs.size() + SortState::kMaxMergeFanIn - 1) /
                       SortState::kMaxMergeFanIn);

@@ -198,7 +198,7 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
           state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p),
-          SpillCompressionEnabled(state->exec_ctx));
+          SpillCompressionForExec(state->exec_ctx));
     }
     dt->spilled = true;
   }
@@ -230,7 +230,7 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       dt->spill_partitions.emplace_back(
           state->spill_dir, fmt::format("hashagg_dist_a{}_d0_p{}", agg_idx, p),
-          SpillCompressionEnabled(state->exec_ctx));
+          SpillCompressionForExec(state->exec_ctx));
     }
     dt->spilled = true;
   }
@@ -319,7 +319,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
           child_parts.emplace_back(
               state->spill_dir,
               fmt::format("hashagg_dist_a{}_d{}_p{}", j, part.depth + 1, p),
-              SpillCompressionEnabled(state->exec_ctx));
+              SpillCompressionForExec(state->exec_ctx));
         }
         part_frozen = true;
       };
@@ -666,7 +666,7 @@ void EnsurePartialAggPartitions(HashAggState* state) {
     return;
   }
   state->partial_agg_partitions.reserve(HashAggState::kNumPartitions);
-  const bool compress = SpillCompressionEnabled(state->exec_ctx);
+  const SpillCompressionCodec compress = SpillCompressionForExec(state->exec_ctx);
   for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
     state->partial_agg_partitions.emplace_back(
         state->spill_dir, fmt::format("hashagg_pagg_d0_p{}", p), compress);
@@ -679,7 +679,7 @@ void EnsureGlobalPartialAggFile(HashAggState* state) {
   }
   state->partial_agg_partitions.emplace_back(
       state->spill_dir, "hashagg_pagg_global",
-      SpillCompressionEnabled(state->exec_ctx));
+      SpillCompressionForExec(state->exec_ctx));
 }
 
 // Serializes the single ungrouped global group (`src->groups[0]`) into
@@ -831,7 +831,7 @@ void EnsureSinkPartitions(HashAggState* state) {
     return;
   }
   state->sink_partitions.reserve(HashAggState::kNumPartitions);
-  const bool compress = SpillCompressionEnabled(state->exec_ctx);
+  const SpillCompressionCodec compress = SpillCompressionForExec(state->exec_ctx);
   for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
     state->sink_partitions.emplace_back(
         state->spill_dir, fmt::format("hashagg_d0_p{}", p), compress);
@@ -1529,7 +1529,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   auto init_sink_partitions = [&]() {
     state_->sink_partitions.clear();
     state_->sink_partitions.reserve(HashAggState::kNumPartitions);
-    const bool compress = SpillCompressionEnabled(exec_ctx_);
+    const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       state_->sink_partitions.emplace_back(
           state_->spill_dir, fmt::format("hashagg_d0_p{}", p), compress);
@@ -3205,7 +3205,7 @@ Status LoadSingleHashAggPartition(
     child_partitions.reserve(HashAggState::kNumPartitions);
     child_partial_partitions.clear();
     child_partial_partitions.reserve(HashAggState::kNumPartitions);
-    const bool compress = SpillCompressionEnabled(state->exec_ctx);
+    const SpillCompressionCodec compress = SpillCompressionForExec(state->exec_ctx);
     for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
       child_partitions.emplace_back(
           state->spill_dir, fmt::format("hashagg_d{}_p{}", part.depth + 1, p),

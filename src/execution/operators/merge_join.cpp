@@ -396,7 +396,8 @@ Status MergeJoinSource::LoadRightGroup() {
         // Spill all currently buffered rows in this group to
         // `group_spill_file_` and reclaim `TupleDataCollection` memory!
         group_spill_file_.Configure(spill_dir_, "merge_join_grp",
-                                    SpillCompressionEnabled(exec_ctx_));
+                                    SpillCompressionForExec(exec_ctx_),
+                                    TempBlockManagerForExec(exec_ctx_));
         spill_rec_buf_.reserve(right_layout_.row_width() + 64);
 
         const uint64_t buffered = right_group_tuples_->RowCount();

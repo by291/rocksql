@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
 #include "execution/memory_manager.hpp"
@@ -174,6 +175,7 @@ struct ExecContext {
   // active session `work_mem` byte budget, and temporary spill directory
   // (`<data_dir>/tmp`, empty disables spilling in standalone unit tests).
   MemoryManager* memory_manager = nullptr;
+  TempBlockManager* temp_block_manager = nullptr;
   uint64_t work_mem_bytes = kDefaultWorkMemBytes;
   std::string spill_dir;
 
@@ -193,7 +195,7 @@ struct ExecContext {
   uint32_t max_parallel_workers = 0;
   bool enable_runtime_filter = true;
   bool enable_aqe = true;
-  bool enable_spill_compression = true;
+  SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
   double min_parallel_rows = 4096.0;
   bool enable_hashjoin = true;
   bool enable_seqscan = true;
