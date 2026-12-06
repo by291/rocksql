@@ -46,8 +46,21 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
   COMPILE_OPTIONS "-w"
 )
 
-add_library(rocksql_core STATIC
-  "${CATALOG_PROTO_PB_CC}"
+# =============================================================================
+# Acyclic Lower-Layer Static Libraries (Compiler-Enforced Boundaries)
+# =============================================================================
+#   rocksql_common  (PUBLIC: fmt, spdlog, xxHash; PRIVATE: simdjson, re2)
+#        ↓
+#   rocksql_storage (PUBLIC: rocksql_common; PRIVATE: RocksDB::rocksdb)
+#        ↓
+#   rocksql_txn     (PUBLIC: rocksql_storage, unordered_dense; PRIVATE: lz4)
+#        ↓
+#   rocksql_catalog (PUBLIC: rocksql_txn; PRIVATE: protobuf::libprotobuf, pb.h)
+#        ↓
+#   rocksql_core    (PUBLIC: rocksql_catalog; PRIVATE: libpg-query, CLI11, asio)
+
+# 1. `rocksql_common`: value/type primitives, codecs, logging, memory/activity.
+add_library(rocksql_common STATIC
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
   src/common/jsonb_utils.cpp
@@ -58,11 +71,41 @@ add_library(rocksql_core STATIC
   src/common/timezone.cpp
   src/common/type.cpp
   src/common/value.cpp
+)
+# Expose src/ publicly so all engine modules and tests include headers uniformly
+# as "common/status.hpp", "storage/key_codec.hpp", etc.
+target_include_directories(rocksql_common
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_options(rocksql_common PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_common
+  PUBLIC
+    fmt::fmt
+    spdlog::spdlog
+    xxHash::xxhash
+  PRIVATE
+    simdjson::simdjson
+    re2::re2
+)
+
+# 2. `rocksql_storage`: RocksDB Pimpl isolation, key/row codecs, storage perf.
+add_library(rocksql_storage STATIC
   src/storage/rocks_engine.cpp
   src/storage/storage_access.cpp
   src/storage/storage_perf.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
+)
+target_compile_options(rocksql_storage PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_storage
+  PUBLIC
+    rocksql_common
+  PRIVATE
+    RocksDB::rocksdb
+)
+
+# 3. `rocksql_txn`: MVCC transactions, write buffer, spill store, locks, SSI, GC.
+add_library(rocksql_txn STATIC
   src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
   src/txn/ssi_manager.cpp
@@ -73,6 +116,19 @@ add_library(rocksql_core STATIC
   src/txn/txn_manager.cpp
   src/txn/txn_iterator.cpp
   src/txn/mvcc_gc.cpp
+)
+target_compile_options(rocksql_txn PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_txn
+  PUBLIC
+    rocksql_storage
+    unordered_dense::unordered_dense
+  PRIVATE
+    lz4::lz4
+)
+
+# 4. `rocksql_catalog`: MVCC UDT `cf_meta` Protobuf catalog & virtual pg_catalog.
+add_library(rocksql_catalog STATIC
+  "${CATALOG_PROTO_PB_CC}"
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
   src/catalog/catalog_store.cpp
@@ -84,6 +140,20 @@ add_library(rocksql_core STATIC
   src/catalog/pg_catalog/static_tables.cpp
   src/catalog/pg_catalog/empty_views.cpp
   src/catalog/pg_catalog/pg_formatters.cpp
+)
+target_include_directories(rocksql_catalog
+  SYSTEM PRIVATE "${CATALOG_PROTO_GEN_DIR}"
+)
+target_compile_options(rocksql_catalog PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_catalog
+  PUBLIC
+    rocksql_txn
+  PRIVATE
+    protobuf::libprotobuf
+)
+
+# 5. `rocksql_core`: parser, binder, functions, planner, optimizer, execution, server.
+add_library(rocksql_core STATIC
   src/parser/parse_expr.cpp
   src/parser/parse_ddl.cpp
   src/parser/parse_stmt.cpp
@@ -205,30 +275,12 @@ add_library(rocksql_core STATIC
   src/server/wire/pg_server.cpp
   src/server/wire/worker_pool.cpp
 )
-
-# Expose src/ publicly so all engine modules and tests include headers uniformly
-# as "common/status.hpp", "storage/key_codec.hpp", etc.
-target_include_directories(rocksql_core
-  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_include_directories(rocksql_core
-  SYSTEM PRIVATE "${CATALOG_PROTO_GEN_DIR}"
-)
 target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
-
 target_link_libraries(rocksql_core
   PUBLIC
-    RocksDB::rocksdb
-    xxHash::xxhash
-    unordered_dense::unordered_dense
-    spdlog::spdlog
-    fmt::fmt
+    rocksql_catalog
   PRIVATE
     unofficial::libpg-query::libpg-query
-    protobuf::libprotobuf
-    lz4::lz4
-    simdjson::simdjson
-    re2::re2
     CLI11::CLI11
     asio::asio
 )
@@ -340,6 +392,9 @@ if(BUILD_TESTING)
     tests/unit/worker_pool_test.cpp
   )
   target_link_libraries(rocksql_unit_tests PRIVATE rocksql_core asio::asio GTest::gtest_main)
+  target_include_directories(rocksql_unit_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
   target_compile_options(rocksql_unit_tests PRIVATE -Wall -Wextra -Wpedantic)
 
   gtest_discover_tests(rocksql_unit_tests
@@ -418,6 +473,9 @@ if(BUILD_TESTING)
     tests/integration/phase6_4a_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_core GTest::gtest_main)
+  target_include_directories(rocksql_integration_tests SYSTEM PRIVATE
+    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
+  )
   target_compile_options(rocksql_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
 
   gtest_discover_tests(rocksql_integration_tests

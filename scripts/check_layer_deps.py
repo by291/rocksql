@@ -31,15 +31,24 @@ DOMAIN_MODULES = {
     "server",
 }
 
-# Wave 0 transitive fan-in ceilings across all `src/**/*.cpp` translation units.
-# Tightened further as later waves decouple spill primitives and catalog layers.
+# Wave 1c transitive fan-in ceilings across all `src/**/*.cpp` translation units.
 FAN_IN_CEILINGS_PCT: dict[str, float] = {
     "txn/spill_store.hpp": 35.0,
     "txn/txn.hpp": 20.0,
     "txn/lock_manager.hpp": 20.0,
     "txn/ssi_manager.hpp": 20.0,
 }
-ROCKSDB_FAN_IN_CEILING_PCT = 8.0
+ROCKSDB_FAN_IN_CEILING_PCT = 2.5
+ROCKSDB_CPP_ALLOWLIST = {
+    "storage/rocks_engine.cpp",
+    "storage/storage_perf.cpp",
+}
+ROCKSDB_HPP_ALLOWLIST = {
+    "storage/rocks_engine_test_access.hpp",
+}
+PROTOBUF_CPP_ALLOWLIST = {
+    "catalog/catalog_codec.cpp",
+}
 
 
 def parse_includes(path: pathlib.Path) -> tuple[list[str], list[str]]:
@@ -243,67 +252,104 @@ def main() -> int:
     else:
         print("  [OK]   src/common/ headers have zero upward domain module includes")
 
-    # 2e. `src/execution/` must never include `storage/rocks_engine.hpp` OR any
-    #     `<rocksdb/...>` header (direct or transitive, e.g. via `txn_iterator.hpp`),
-    #     except the single isolated telemetry bridge `execution/perf_profiler.cpp`
-    #     which reads RocksDB's thread-local `PerfContext`/`IOStatsContext`.
-    EXEC_ROCKSDB_ALLOWLIST = {"execution/perf_profiler.cpp"}
+    # 2e. `<rocksdb/...>` is strictly isolated inside `storage/rocks_engine.cpp`,
+    #     `storage/storage_perf.cpp`, and test-only `storage/rocks_engine_test_access.hpp`,
+    #     and `src/` must never include `storage/rocks_engine_test_access.hpp`.
+    #     `src/execution/` must also never include `storage/rocks_engine.hpp`.
+    rocksdb_cpp_leaks = sorted(
+        cpp
+        for cpp in cpp_rels
+        if cpp not in ROCKSDB_CPP_ALLOWLIST
+        and any(inc.startswith("rocksdb/") for inc in memo_sys[cpp])
+    )
+    rocksdb_hpp_leaks = sorted(
+        rel
+        for rel in known_headers
+        if rel not in ROCKSDB_HPP_ALLOWLIST
+        and any(inc.startswith("rocksdb/") for inc in memo_sys[rel])
+    )
+    test_access_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if rel != "storage/rocks_engine.cpp"
+        and "storage/rocks_engine_test_access.hpp" in incs
+    )
     exec_rocks_engine = sorted(
         rel
         for rel, incs in memo_local.items()
         if rel.startswith("execution/") and "storage/rocks_engine.hpp" in incs
     )
-    exec_transitive_rocks = sorted(
+    if rocksdb_cpp_leaks or rocksdb_hpp_leaks or test_access_leaks or exec_rocks_engine:
+        failures.append(
+            f"RocksDB firewall violation: cpp_leaks={rocksdb_cpp_leaks}, "
+            f"hpp_leaks={rocksdb_hpp_leaks}, test_access_leaks={test_access_leaks}, "
+            f"exec_rocks_engine={exec_rocks_engine}"
+        )
+        print(
+            f"  [FAIL] RocksDB firewall violation: "
+            f"{rocksdb_cpp_leaks + rocksdb_hpp_leaks + test_access_leaks + exec_rocks_engine}"
+        )
+    else:
+        print(
+            "  [OK]   <rocksdb/...> is strictly confined to storage/{rocks_engine,storage_perf}.cpp "
+            "(zero leaks across src/ headers, execution/, or rocks_engine_test_access.hpp)"
+        )
+
+    # 2f. Lower-layer acyclic boundaries enforced at header level:
+    #       storage/ -> common/ only
+    #       txn/     -> common/, storage/ only
+    #       catalog/ -> common/, storage/, txn/ only
+    lower_layer_rules = [
+        ("storage", {"common", "storage"}),
+        ("txn", {"common", "storage", "txn"}),
+        ("catalog", {"common", "storage", "txn", "catalog"}),
+    ]
+    for layer, allowed_mods in lower_layer_rules:
+        upward = sorted(
+            f"{rel} -> {inc}"
+            for rel, incs in memo_local.items()
+            if rel.startswith(f"{layer}/")
+            for inc in incs
+            if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in allowed_mods
+        )
+        if upward:
+            failures.append(f"src/{layer}/ has upward includes: {upward}")
+            print(f"  [FAIL] src/{layer}/ upward leaks: {upward}")
+        else:
+            print(f"  [OK]   src/{layer}/ has zero upward module includes")
+
+    # 2g. Protobuf isolation: `.pb.h` and `<google/protobuf/...>` are strictly
+    #     confined to `catalog/catalog_codec.cpp`, and `nlohmann` is deleted
+    #     from both `src/` and `tests/`.
+    proto_leaks = sorted(
         rel
-        for rel, incs in memo_sys.items()
-        if rel.startswith("execution/")
-        and rel not in EXEC_ROCKSDB_ALLOWLIST
-        and any(inc.startswith("rocksdb/") for inc in incs)
+        for rel in direct_local
+        if rel not in PROTOBUF_CPP_ALLOWLIST
+        and (
+            any(inc.endswith(".pb.h") for inc in memo_local[rel])
+            or any(inc.startswith("google/protobuf/") for inc in memo_sys[rel])
+        )
     )
-    if exec_rocks_engine or exec_transitive_rocks:
-        failures.append(
-            f"execution/ leaks RocksEngine or <rocksdb/...>: "
-            f"rocks_engine={exec_rocks_engine}, transitive_rocks={exec_transitive_rocks}"
-        )
-        print(
-            f"  [FAIL] execution/ RocksEngine/RocksDB leaks: "
-            f"{exec_rocks_engine + exec_transitive_rocks}"
-        )
+    if proto_leaks:
+        failures.append(f"Protobuf headers leaked outside catalog_codec.cpp: {proto_leaks}")
+        print(f"  [FAIL] Protobuf header leaks: {proto_leaks}")
     else:
-        print(
-            "  [OK]   src/execution/ has zero storage/rocks_engine.hpp and zero "
-            "transitive <rocksdb/...> includes (except isolated perf_profiler.cpp)"
-        )
+        print("  [OK]   Protobuf headers (.pb.h / google/protobuf) confined to catalog/catalog_codec.cpp")
 
-    # 2f. `src/storage/` must never include `txn/` or `catalog/` (acyclic base).
-    storage_upward = sorted(
-        f"{rel} -> {inc}"
-        for rel, incs in memo_local.items()
-        if rel.startswith("storage/")
-        for inc in incs
-        if module_of(inc) in {"txn", "catalog"}
-    )
-    if storage_upward:
-        failures.append(
-            f"src/storage/ includes txn/ or catalog/: {storage_upward}"
-        )
-        print(f"  [FAIL] src/storage/ upward leaks: {storage_upward}")
+    nlohmann_leaks: list[str] = []
+    tests_root = REPO_ROOT / "tests"
+    scan_roots = [SRC_ROOT] + ([tests_root] if tests_root.exists() else [])
+    for root in scan_roots:
+        for ext in ("*.hpp", "*.cpp"):
+            for path in sorted(root.rglob(ext)):
+                loc_incs, sys_incs = parse_includes(path)
+                if any("nlohmann" in inc for inc in loc_incs + sys_incs):
+                    nlohmann_leaks.append(path.relative_to(REPO_ROOT).as_posix())
+    if nlohmann_leaks:
+        failures.append(f"Removed nlohmann-json still included by: {nlohmann_leaks}")
+        print(f"  [FAIL] nlohmann includes found: {nlohmann_leaks}")
     else:
-        print("  [OK]   src/storage/ has zero txn/ or catalog/ includes")
-
-    # 2g. `src/txn/` must never include `catalog/` (decoupled via TxnCommitParticipant).
-    txn_catalog = sorted(
-        f"{rel} -> {inc}"
-        for rel, incs in memo_local.items()
-        if rel.startswith("txn/")
-        for inc in incs
-        if module_of(inc) == "catalog"
-    )
-    if txn_catalog:
-        failures.append(f"src/txn/ includes catalog/: {txn_catalog}")
-        print(f"  [FAIL] src/txn/ catalog leaks: {txn_catalog}")
-    else:
-        print("  [OK]   src/txn/ has zero catalog/ includes")
+        print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
     # 2h. Removed dead headers must not reappear in includes.
     dead_refs = [
