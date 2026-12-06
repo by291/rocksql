@@ -71,7 +71,8 @@ class PhysicalSeqScan final : public PhysicalSource {
                   const PhysicalPlanNode* plan_node = nullptr,
                   std::unique_ptr<BoundExpr> pushed_filter = nullptr,
                   const PhysicalPlanNode* filter_plan_node = nullptr,
-                  bool preserve_order = false);
+                  bool preserve_order = false,
+                  size_t max_batch_rows = 0);
 
   ~PhysicalSeqScan() override;
 
@@ -103,9 +104,27 @@ class PhysicalSeqScan final : public PhysicalSource {
     return filter_plan_node_;
   }
 
-  // Native parallel source contract (Phase 5.4a).
+  // Adaptive batch sizing (Phase 6.2 H6.4): honor small `LIMIT + OFFSET`
+  // (`<= 16`) strictly when no pushed filter or Runtime Filter probes can turn
+  // the scan into a selective bulk filter pass.
+  [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
+    if (max_batch_rows_ > 0 && max_batch_rows_ <= 16 &&
+        pushed_filter_ == nullptr && rf_probes_.empty()) {
+      return max_batch_rows_;
+    }
+    return kStandardVectorSize;
+  }
+
+  // Native parallel source contract (Phase 5.4a & Phase 6.2 H6.4).
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return !preserve_order_;
+    if (preserve_order_) {
+      return false;
+    }
+    if (max_batch_rows_ > 0 && max_batch_rows_ <= 16 &&
+        pushed_filter_ == nullptr && rf_probes_.empty()) {
+      return false;
+    }
+    return true;
   }
   [[nodiscard]] const PhysicalPlanNode* ParallelPrimaryPlanNode()
       const noexcept override {
@@ -171,6 +190,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   SelectionVector filter_sel_;
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
+  size_t max_batch_rows_ = 0;
 
   std::vector<ActiveRuntimeFilter> active_rfs_;
   bool rf_short_circuited_ = false;
@@ -328,6 +348,21 @@ class PhysicalIndexScan final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
+
+  // Adaptive batch sizing (Phase 6.2 H6.4): small point-lookup sets (`<= 16`
+  // keys) and unfiltered small-`LIMIT` / `Index-Only MIN/MAX` seeks use tight
+  // `DataChunk` capacities instead of 1024-slot buffers.
+  [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
+    size_t cap = kStandardVectorSize;
+    if (spec_.AllPointLookups() && !spec_.ranges.empty() &&
+        spec_.ranges.size() <= 16) {
+      cap = spec_.ranges.size();
+    }
+    if (max_batch_rows_ > 0 && max_batch_rows_ <= 16 && rf_probes_.empty()) {
+      cap = std::min(cap, max_batch_rows_);
+    }
+    return cap;
+  }
 
   // Native parallel source contract (Phase 5.4a & Phase 6.2 H5.1):
   //   - Disabled when `preserve_order_` is true (parent depends on index order)
@@ -589,6 +624,15 @@ class PhysicalValues final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
 
+  // Adaptive batch sizing (Phase 6.2 H6.4): single-row / small `VALUES`
+  // sources (`<= 16` inline rows) allocate only as many slots as needed.
+  [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
+    if (rows_.size() <= 16) {
+      return std::max<size_t>(1, rows_.size());
+    }
+    return kStandardVectorSize;
+  }
+
  private:
   std::vector<LogicalType> output_types_;
   std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows_;
@@ -613,6 +657,7 @@ class PhysicalFilter final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
 
+  [[nodiscard]] bool IsNonExpanding() const noexcept override { return true; }
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override {
@@ -648,6 +693,7 @@ class PhysicalProjection final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
 
+  [[nodiscard]] bool IsNonExpanding() const noexcept override { return true; }
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override {
@@ -695,6 +741,7 @@ class PhysicalLockRows final : public PhysicalOperator {
 
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
+  [[nodiscard]] bool IsNonExpanding() const noexcept override { return true; }
 
  private:
   std::vector<RowLockPlanTarget> targets_;
@@ -727,6 +774,7 @@ class PhysicalLimit final : public PhysicalOperator {
 
   [[nodiscard]] Result<OperatorResult> Execute(const DataChunk& input,
                                                DataChunk* output) override;
+  [[nodiscard]] bool IsNonExpanding() const noexcept override { return true; }
 
  private:
   int64_t remaining_offset_ = 0;

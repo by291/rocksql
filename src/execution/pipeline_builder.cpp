@@ -628,7 +628,8 @@ Status BuildPipelineChain(
       *out_source = std::make_unique<PhysicalSeqScan>(
           scan.table, scan.projected_col_indices, txn, scan.rf_probes, exec_ctx,
           telemetry, &node, /*pushed_filter=*/nullptr,
-          /*filter_plan_node=*/nullptr, scan.preserve_order);
+          /*filter_plan_node=*/nullptr, scan.preserve_order,
+          scan.max_batch_rows);
       record_source_plan(&node);
       return Status::Ok();
     }

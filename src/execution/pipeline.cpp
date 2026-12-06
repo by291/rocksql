@@ -2058,10 +2058,12 @@ Status Pipeline::Execute() {
   }
 
   // Allocate one reusable DataChunk for the source and one per streaming
-  // operator, matching each stage's exact OutputTypes() schema so downstream
-  // type changes (e.g., Filter -> Projection) never corrupt `source_chunk`.
+  // operator, matching each stage's exact OutputTypes() schema and adaptive
+  // batch capacity (`1..16` for single-row OLTP point lookups / small `VALUES`
+  // / small unfiltered `LIMIT`, `1024` for OLAP scans or expanding operators).
+  const size_t batch_cap = ComputeSequentialBatchCapacity();
   DataChunk source_chunk;
-  source_chunk.Initialize(source_->OutputTypes(), kStandardVectorSize);
+  source_chunk.Initialize(source_->OutputTypes(), batch_cap);
 
   std::vector<DataChunk> op_chunks(operators_.size());
   for (size_t i = 0; i < operators_.size(); ++i) {
@@ -2069,7 +2071,7 @@ Status Pipeline::Execute() {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Pipeline::Execute encountered null operator");
     }
-    op_chunks[i].Initialize(operators_[i]->OutputTypes(), kStandardVectorSize);
+    op_chunks[i].Initialize(operators_[i]->OutputTypes(), batch_cap);
   }
 
   size_t drain_start_idx = 0;
@@ -2748,6 +2750,25 @@ struct Pipeline::ParallelGatherState {
   }
 };
 
+size_t Pipeline::ComputeSequentialBatchCapacity() const noexcept {
+  if (source_ == nullptr) {
+    return kStandardVectorSize;
+  }
+
+  const size_t preferred = source_->PreferredBatchCapacity();
+  if (preferred == 0 || preferred >= kStandardVectorSize) {
+    return kStandardVectorSize;
+  }
+
+  for (const auto& op : operators_) {
+    if (op == nullptr || !op->IsNonExpanding()) {
+      return kStandardVectorSize;
+    }
+  }
+
+  return preferred;
+}
+
 bool Pipeline::CanParallelizeStreamingGather() const noexcept {
   if (exec_ctx_ == nullptr || exec_ctx_->parallel_executor == nullptr ||
       exec_ctx_->max_parallel_workers <= 1) {
@@ -3201,8 +3222,8 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
     }
 
     if (gather_ == nullptr) {
-      stream_.source_chunk.Initialize(source_->OutputTypes(),
-                                      kStandardVectorSize);
+      const size_t batch_cap = ComputeSequentialBatchCapacity();
+      stream_.source_chunk.Initialize(source_->OutputTypes(), batch_cap);
       stream_.op_chunks.resize(operators_.size());
       for (size_t i = 0; i < operators_.size(); ++i) {
         if (operators_[i] == nullptr) {
@@ -3212,7 +3233,7 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
               "Pipeline::PullNextChunk encountered null operator");
         }
         stream_.op_chunks[i].Initialize(operators_[i]->OutputTypes(),
-                                        kStandardVectorSize);
+                                        batch_cap);
       }
 
       stream_.op_has_more.assign(operators_.size(), 0);

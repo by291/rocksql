@@ -187,6 +187,10 @@ struct PhysicalSeqScanNode : PhysicalPlanNode {
   // `MergeJoin`, `SortedDistinct`) relies on this scan's native PK ascending
   // order, preventing parallel morsel workers from scrambling row order.
   bool preserve_order = false;
+  // Optional per-batch row cap (`0` = default `kStandardVectorSize`). Stamped
+  // by `PhysicalOptimizer` when a small bounded `LIMIT`/`OFFSET` (`<= 16`)
+  // sits directly over an unfiltered `SeqScan` with no `rf_probes`.
+  size_t max_batch_rows = 0;
 
   PhysicalSeqScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
                       std::vector<uint32_t> col_indices,

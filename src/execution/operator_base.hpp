@@ -147,6 +147,15 @@ class PhysicalSource {
   // bypassing the shared Block Cache.
   virtual void PreferCachedReads() noexcept {}
 
+  // --- Adaptive Batch Sizing (Phase 6.2 H6.4) --------------------------------
+
+  // Returns this source's preferred sequential `DataChunk` capacity (`1..1024`).
+  // OLTP point lookups, small `VALUES`, and unfiltered small-`LIMIT` scans
+  // return `<= 16` so single-row queries avoid allocating 1024-slot vectors.
+  [[nodiscard]] virtual size_t PreferredBatchCapacity() const noexcept {
+    return kStandardVectorSize;
+  }
+
   // --- Native Parallel Source Lifecycle (Phase 5.4a) -------------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
@@ -238,6 +247,12 @@ class PhysicalOperator {
   // (such as `IndexNestedLoopProbeOp`) when a pipeline finishes or stops early
   // (e.g., `LIMIT` or runtime error) before `Transaction::CommitStatement()`.
   virtual void Close() noexcept {}
+
+  // Returns true iff every `Execute(input, output)` call emits at most
+  // `input.size()` rows and never emits multi-row post-EOF drains that could
+  // exceed a small adaptive `DataChunk` capacity. Used by
+  // `Pipeline::ComputeSequentialBatchCapacity()` without RTTI/`dynamic_cast`.
+  [[nodiscard]] virtual bool IsNonExpanding() const noexcept { return false; }
 
   // --- Native Parallel Operator Lifecycle (Phase 5.4a) -----------------------
 

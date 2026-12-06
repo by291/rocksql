@@ -44,8 +44,13 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
     return SourceResult::FINISHED;
   }
 
+  size_t batch_cap = kStandardVectorSize;
+  if (chunk->capacity() > 0) {
+    batch_cap = std::min(batch_cap, chunk->capacity());
+  }
+
   const size_t remaining = rows_.size() - row_cursor_;
-  const size_t batch_size = std::min(remaining, kStandardVectorSize);
+  const size_t batch_size = std::min(remaining, batch_cap);
 
   std::vector<Vector> eval_vecs;
   eval_vecs.reserve(output_types_.size());

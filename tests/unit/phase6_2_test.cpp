@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/data_chunk.hpp"
+#include "execution/expression_executor.hpp"
 #include "common/value.hpp"
 #include "execution/aqe_safety_gates.hpp"
 #include "execution/operator_base.hpp"
@@ -787,6 +789,207 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
     auto st2 = sess->GetPreparedStatementStats("stale_bind");
     ASSERT_TRUE(st2.has_value());
     EXPECT_EQ(st2->parse_bind_reuses, 0u);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// H6.4: Adaptive Small-Capacity DataChunk & Lazy ExpressionState Sizing
+// -----------------------------------------------------------------------------
+TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
+  TempDirGuard dir("h6_adapt_chunk");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE adapt_t (id INT PRIMARY KEY, v INT, pad TEXT)")
+          .ok());
+  for (int i = 1; i <= 50; ++i) {
+    ASSERT_TRUE(
+        sess->Execute("INSERT INTO adapt_t VALUES (" + std::to_string(i) +
+                      ", " + std::to_string(i * 10) + ", 'row_" +
+                      std::to_string(i) + "')")
+            .ok());
+  }
+
+  auto build_phys = [&](const std::string& sql)
+      -> std::unique_ptr<PhysicalPlanNode> {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok());
+    EXPECT_FALSE(parsed.value().empty());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    EXPECT_TRUE(bound.ok());
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok());
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto opt = Optimizer::Optimize(std::move(logical.value()), octx);
+    EXPECT_NE(opt, nullptr);
+    auto phys = PhysicalOptimizer::Optimize(*opt, octx);
+    EXPECT_TRUE(phys.ok());
+    return std::move(phys).value();
+  };
+
+  auto find_seq = [](const PhysicalPlanNode* root) -> const PhysicalSeqScanNode* {
+    const PhysicalSeqScanNode* found = nullptr;
+    std::function<void(const PhysicalPlanNode*)> dfs =
+        [&](const PhysicalPlanNode* n) {
+          if (n == nullptr || found != nullptr) {
+            return;
+          }
+          if (n->kind == PhysicalPlanKind::SEQ_SCAN) {
+            found = static_cast<const PhysicalSeqScanNode*>(n);
+            return;
+          }
+          for (const auto& ch : n->children) {
+            dfs(ch.get());
+          }
+        };
+    dfs(root);
+    return found;
+  };
+
+  // 1. 1-row PK IndexScan streams with adaptive `capacity() == 1` (no 1024
+  //    allocation) and exact result value.
+  {
+    auto plan = build_phys("SELECT v, pad FROM adapt_t WHERE id = 7");
+    ASSERT_NE(plan, nullptr);
+    auto txn = db->txn_manager()->Begin();
+    ExecContext ectx;
+    ectx.catalog = db->catalog();
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
+    ASSERT_TRUE(exec_res.ok());
+    auto exec = std::move(exec_res).value();
+    ASSERT_TRUE(exec->ExecuteDependencies().ok());
+
+    DataChunk out;
+    auto pull = exec->PullNextChunk(&out);
+    ASSERT_TRUE(pull.ok());
+    EXPECT_EQ(pull.value(), SourceResult::HAVE_MORE_OUTPUT);
+    EXPECT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.capacity(), 1u);
+    EXPECT_EQ(out.data(0).GetValue(0).GetInt4(), 70);
+    EXPECT_EQ(out.data(1).GetValue(0).GetText(), "row_7");
+
+    auto eof = exec->PullNextChunk(&out);
+    ASSERT_TRUE(eof.ok());
+    EXPECT_EQ(eof.value(), SourceResult::FINISHED);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+
+  // 2. Single-row `VALUES` (`SELECT 42, 'ok'`) streams with `capacity() == 1`.
+  {
+    auto plan = build_phys("SELECT 42, 'ok'");
+    ASSERT_NE(plan, nullptr);
+    auto txn = db->txn_manager()->Begin();
+    ExecContext ectx;
+    ectx.catalog = db->catalog();
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
+    ASSERT_TRUE(exec_res.ok());
+    auto exec = std::move(exec_res).value();
+    ASSERT_TRUE(exec->ExecuteDependencies().ok());
+
+    DataChunk out;
+    auto pull = exec->PullNextChunk(&out);
+    ASSERT_TRUE(pull.ok());
+    EXPECT_EQ(out.size(), 1u);
+    EXPECT_EQ(out.capacity(), 1u);
+    EXPECT_EQ(out.data(0).GetValue(0).GetInt4(), 42);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+
+  // 3. Unfiltered small `LIMIT 5 OFFSET 2` stamps `max_batch_rows = 7` on
+  //    `PhysicalSeqScanNode` and streams with `capacity() == 7` (`<= 16`).
+  {
+    auto plan = build_phys("SELECT id, v FROM adapt_t LIMIT 5 OFFSET 2");
+    ASSERT_NE(plan, nullptr);
+    const PhysicalSeqScanNode* seq = find_seq(plan.get());
+    ASSERT_NE(seq, nullptr);
+    EXPECT_EQ(seq->max_batch_rows, 7u);
+
+    auto txn = db->txn_manager()->Begin();
+    ExecContext ectx;
+    ectx.catalog = db->catalog();
+    auto exec_res = PipelineBuilder::BuildExecutor(
+        *plan, txn.get(), db->catalog(), /*collect_telemetry=*/false, &ectx);
+    ASSERT_TRUE(exec_res.ok());
+    auto exec = std::move(exec_res).value();
+    ASSERT_TRUE(exec->ExecuteDependencies().ok());
+
+    DataChunk out;
+    auto pull = exec->PullNextChunk(&out);
+    ASSERT_TRUE(pull.ok());
+    EXPECT_EQ(out.size(), 5u);
+    EXPECT_EQ(out.capacity(), 7u);
+    EXPECT_EQ(out.data(0).GetValue(0).GetInt4(), 3);
+    EXPECT_EQ(out.data(0).GetValue(4).GetInt4(), 7);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  }
+
+  // 4. Filtered `LIMIT 5` does NOT stamp `max_batch_rows` onto `SeqScan`,
+  //    keeping full 1024-row batches for selective scans.
+  {
+    auto plan =
+        build_phys("SELECT id, v FROM adapt_t WHERE v > 200 LIMIT 5");
+    ASSERT_NE(plan, nullptr);
+    const PhysicalSeqScanNode* seq = find_seq(plan.get());
+    ASSERT_NE(seq, nullptr);
+    EXPECT_EQ(seq->max_batch_rows, 0u);
+  }
+
+  // 5. Lazy `ExpressionState` buffers grow seamlessly from 1-row OLTP chunks
+  //    to multi-row chunks when reusing the same `ExpressionExecutor`.
+  {
+    auto make_col = []() {
+      return std::make_unique<BoundColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}, "c0");
+    };
+    auto add = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::ADD, LogicalType{TypeId::INT4}, make_col(),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+    auto gt = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::GT, LogicalType{TypeId::BOOLEAN}, std::move(add),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)));
+    auto eq = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, make_col(),
+        std::make_unique<BoundConstantExpr>(Value::MakeInt4(2)));
+    auto or_expr = std::make_unique<BoundBoolExpr>(
+        BoolOp::OR, std::move(gt), std::move(eq));
+
+    ExpressionExecutor exec;
+    exec.AddExpression(*or_expr);
+
+    const std::vector<LogicalType> int4_schema{LogicalType{TypeId::INT4}};
+
+    // First chunk: 1 row (cap = 1).
+    DataChunk small_chunk;
+    small_chunk.Initialize(int4_schema, 1);
+    small_chunk.data(0).SetValue(0, Value::MakeInt4(2));
+    small_chunk.SetCardinality(1);
+    SelectionVector sel;
+    auto sel1 = exec.Select(small_chunk, &sel);
+    ASSERT_TRUE(sel1.ok());
+    EXPECT_EQ(sel1.value(), 1u);
+
+    // Second chunk: 32 rows (cap = 32) on the SAME `ExpressionExecutor`.
+    DataChunk big_chunk;
+    big_chunk.Initialize(int4_schema, 32);
+    for (int i = 0; i < 32; ++i) {
+      big_chunk.data(0).SetValue(static_cast<size_t>(i), Value::MakeInt4(i));
+    }
+    big_chunk.SetCardinality(32);
+    auto sel2 = exec.Select(big_chunk, &sel);
+    ASSERT_TRUE(sel2.ok());
+    // Matches `i == 2` plus `i in [10..31]` (22 rows) = 23 rows.
+    EXPECT_EQ(sel2.value(), 23u);
   }
 }
 

@@ -53,6 +53,59 @@ using planner_detail::ResolvePhysicalExpr;
 using planner_detail::ResolvePhysicalExprList;
 using planner_detail::SlotMap;
 
+// Maximum `limit + offset` threshold for propagating a small per-batch row cap
+// onto an unfiltered leaf `PhysicalSeqScanNode` or `PhysicalIndexScanNode`
+// (Phase 6.2 H6.4). Keeps small-LIMIT OLTP probes on compact `<= 16`-row
+// `DataChunk`s without fragmenting larger OLAP scans.
+constexpr size_t kMaxSmallLimitBatchCap = 16;
+
+// Walks strictly through pass-through `{PROJECTION, LIMIT}` nodes below a
+// bounded `PhysicalLimitNode` and stamps `max_batch_rows` onto an unfiltered
+// leaf `PhysicalSeqScanNode` or `PhysicalIndexScanNode` (with empty
+// `rf_probes`). Stops immediately on any `FILTER`, `LOCK_ROWS`, `SORT`, `JOIN`,
+// `AGG`, etc. so selective operators never starve on tiny batches.
+void PropagateSmallLimitBatchCap(PhysicalPlanNode* node, size_t cap) noexcept {
+  if (cap == 0 || cap > kMaxSmallLimitBatchCap) {
+    return;
+  }
+
+  PhysicalPlanNode* cur = node;
+  while (cur != nullptr) {
+    switch (cur->kind) {
+      case PhysicalPlanKind::PROJECTION:
+      case PhysicalPlanKind::LIMIT:
+        if (cur->children.size() != 1) {
+          return;
+        }
+        cur = cur->children[0].get();
+        break;
+
+      case PhysicalPlanKind::SEQ_SCAN: {
+        auto* scan = static_cast<PhysicalSeqScanNode*>(cur);
+        if (scan->rf_probes.empty()) {
+          scan->max_batch_rows = (scan->max_batch_rows == 0)
+                                     ? cap
+                                     : std::min(scan->max_batch_rows, cap);
+        }
+        return;
+      }
+
+      case PhysicalPlanKind::INDEX_SCAN: {
+        auto* idx = static_cast<PhysicalIndexScanNode*>(cur);
+        if (idx->rf_probes.empty()) {
+          idx->max_batch_rows = (idx->max_batch_rows == 0)
+                                    ? cap
+                                    : std::min(idx->max_batch_rows, cap);
+        }
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+}
+
 // Prices a candidate leaf plan under an enclosing `required_order` and optional
 // constant `enclosing_limit_rows`:
 //   - When `satisfies_order == true`, no parent `Sort`/`TopN` is needed and
@@ -1576,6 +1629,20 @@ Result<LoweredPlan> LowerLogicalNode(
             static_cast<double>(*const_offset) + *enclosing_limit_rows;
       }
 
+      // Compute small bounded `limit + offset` batch cap (`1..16`) for H6.4
+      // adaptive `DataChunk` sizing on unfiltered pass-through leaf scans.
+      size_t small_batch_cap = 0;
+      if (const_limit.has_value() && const_offset.has_value() &&
+          *const_limit >= 0 && *const_offset >= 0 &&
+          *const_limit <= static_cast<int64_t>(kMaxSmallLimitBatchCap) &&
+          *const_offset <=
+              static_cast<int64_t>(kMaxSmallLimitBatchCap) - *const_limit) {
+        const size_t total = static_cast<size_t>(*const_limit + *const_offset);
+        if (total >= 1 && total <= kMaxSmallLimitBatchCap) {
+          small_batch_cap = total;
+        }
+      }
+
       // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
       // parameters and uncorrelated scalar subqueries pass cleanly (and get
       // eagerly pre-planned) while any illegal local `BoundColumnRefExpr`
@@ -1684,6 +1751,10 @@ Result<LoweredPlan> LowerLogicalNode(
             auto lim_node = std::make_unique<PhysicalLimitNode>(
                 std::move(limit_expr), std::move(offset_expr),
                 std::move(lim_child));
+            if (small_batch_cap > 0 && !lim_node->children.empty()) {
+              PropagateSmallLimitBatchCap(lim_node->children[0].get(),
+                                          small_batch_cap);
+            }
             AnnotateNodeCost(lim_node.get(), lctx);
             if (lctx.opt_ctx.logical_props != nullptr &&
                 lctx.opt_ctx.logical_props->Derive(logical).known_empty) {
@@ -1760,6 +1831,9 @@ Result<LoweredPlan> LowerLogicalNode(
       phys = std::make_unique<PhysicalLimitNode>(
           std::move(limit_expr), std::move(offset_expr),
           std::move(child.value().node));
+      if (small_batch_cap > 0 && !phys->children.empty()) {
+        PropagateSmallLimitBatchCap(phys->children[0].get(), small_batch_cap);
+      }
       break;
     }
 

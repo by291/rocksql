@@ -240,6 +240,11 @@ class Pipeline {
                                             LocalTelemetry* local_tel);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
   [[nodiscard]] bool CanParallelizeStreamingGather() const noexcept;
+  // Computes the sequential `DataChunk` capacity (`1..kStandardVectorSize`)
+  // from `source_->PreferredBatchCapacity()` when every operator in
+  // `operators_` is non-expanding (`IsNonExpanding() == true`). Uses virtual
+  // dispatch with zero `dynamic_cast`.
+  [[nodiscard]] size_t ComputeSequentialBatchCapacity() const noexcept;
   [[nodiscard]] std::optional<size_t>
   FindEmptyBuildShortCircuitDrainStart() noexcept;
   // Attempts parallel execution with up to `num_workers` workers. Returns

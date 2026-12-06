@@ -435,7 +435,8 @@ PhysicalSeqScan::PhysicalSeqScan(
     std::vector<RuntimeFilterProbeSpec> rf_probes, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node, std::unique_ptr<BoundExpr> pushed_filter,
-    const PhysicalPlanNode* filter_plan_node, bool preserve_order)
+    const PhysicalPlanNode* filter_plan_node, bool preserve_order,
+    size_t max_batch_rows)
     : table_(std::move(table)),
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
@@ -447,6 +448,7 @@ PhysicalSeqScan::PhysicalSeqScan(
       filter_exec_(exec_ctx),
       filter_plan_node_(filter_plan_node),
       preserve_order_(preserve_order),
+      max_batch_rows_(max_batch_rows),
       read_opts_((plan_node == nullptr ||
                   plan_node->estimated_rows >= kColdScanCacheBypassRows)
                      ? kOlapScanReadOptions
@@ -655,13 +657,25 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
 
     chunk->Reset();
 
+    // Clamp per-batch fetch count to `max_batch_rows_` (when unfiltered) and
+    // `chunk->capacity()` so small-LIMIT / adaptive-chunk pipelines never
+    // exceed allocated vector capacity.
+    size_t batch_cap = kStandardVectorSize;
+    if (max_batch_rows_ > 0 && pushed_filter_ == nullptr &&
+        rf_probes_.empty()) {
+      batch_cap = std::min(batch_cap, max_batch_rows_);
+    }
+    if (chunk->capacity() > 0) {
+      batch_cap = std::min(batch_cap, chunk->capacity());
+    }
+
     if (use_two_stage_) {
-      // Path A: buffer raw live row bytes (`<= kStandardVectorSize`) so Stage 1
+      // Path A: buffer raw live row bytes (`<= batch_cap`) so Stage 1
       // decodes only early RF/filter columns and Stage 2 decodes deferred wide
       // columns strictly for surviving rows.
       raw_batch_.clear();
-      raw_batch_.reserve(kStandardVectorSize);
-      while (raw_batch_.size() < kStandardVectorSize && iter_->Valid()) {
+      raw_batch_.reserve(batch_cap);
+      while (raw_batch_.size() < batch_cap && iter_->Valid()) {
         const std::string_view val = iter_->Value();
         raw_batch_.emplace_back(val.data(), val.size());
         iter_->Next();
@@ -702,7 +716,7 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     // Path B: single-stage direct decode (no deferred late columns, or no RFs
     // and no fused filter). STILL evaluates `pushed_filter_` if non-null!
     size_t row_count = 0;
-    while (row_count < kStandardVectorSize && iter_->Valid()) {
+    while (row_count < batch_cap && iter_->Valid()) {
       if (Status st = DecodeLiveRowToChunk(iter_->Value(), full_schema_types_,
                                            projected_col_indices_, chunk,
                                            row_count);

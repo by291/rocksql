@@ -1210,20 +1210,6 @@ struct ExpressionState {
 
 namespace {
 
-// Leaf expression kinds only write via `Vector::Reference()` or `SetConstant()`
-// and therefore need zero initial flat backing capacity on their `child_vecs`.
-[[nodiscard]] bool IsZeroAllocLeafExpr(const BoundExpr& expr) noexcept {
-  switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-    case BoundExprKind::OUTER_COLUMN_REF:
-      return true;
-    default:
-      return false;
-  }
-}
-
 [[nodiscard]] bool IsRegexBinaryOp(BinaryOp op) noexcept {
   return op == BinaryOp::REGEX_MATCH || op == BinaryOp::REGEX_NOT_MATCH ||
          op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH;
@@ -1243,9 +1229,11 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
       return;
     }
     state->children.push_back(InitExpressionState(*child));
-    const size_t init_cap =
-        IsZeroAllocLeafExpr(*child) ? 0u : kStandardVectorSize;
-    state->child_vecs.emplace_back(child->return_type, init_cap);
+    // Lazy-size intermediate child vectors at capacity `0`: `EvaluateNode()`
+    // calls `out->Reset(count)` / `SetConstant()` / `Reference()` on first
+    // use, so 1-row OLTP expressions allocate 1-slot buffers while 1024-row
+    // OLAP batches grow once to `1024` and reuse cleanly across all chunks.
+    state->child_vecs.emplace_back(child->return_type, 0u);
   };
 
   switch (expr.kind) {
@@ -2878,8 +2866,9 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
   //    `SUBQUERY`, `COLUMN_REF`, `CONSTANT`, `PARAM`, `CAST`, cold `BINARY`)
   // ---------------------------------------------------------------------------
   if (!state->select_pred_vec.has_value()) {
-    state->select_pred_vec.emplace(LogicalType{TypeId::BOOLEAN},
-                                   std::max(count, kStandardVectorSize));
+    state->select_pred_vec.emplace(LogicalType{TypeId::BOOLEAN}, count);
+  } else if (state->select_pred_vec->capacity() < count) {
+    state->select_pred_vec->Reset(count);
   }
 
   // Always release any shared reference held by `select_pred_vec` (e.g. direct
