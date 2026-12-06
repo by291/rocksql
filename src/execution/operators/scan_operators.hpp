@@ -165,6 +165,58 @@ class PhysicalSeqScan final : public PhysicalSource {
     }
   };
 
+  // Reusable contiguous byte arena replacing per-row `std::vector<std::string>`
+  // allocations in sequential Path A and parallel Mode A/B scans (Phase 6.2
+  // H6.5c). Calling `Clear()` preserves heap capacity across batches (`<= 16
+  // MiB`) while keeping copied row payloads 100% safe against `TxnIterator::
+  // Value()` invalidation across `Next()` (including `BACKWARD` and spilled
+  // iterators).
+  struct RawRowSpan {
+    size_t offset = 0;
+    size_t length = 0;
+  };
+
+  struct RawRowArena {
+    static constexpr size_t kMaxRetainedBytes = 16u * 1024u * 1024u;
+
+    std::vector<char> bytes;
+    std::vector<RawRowSpan> spans;
+
+    void Clear() noexcept {
+      if (bytes.capacity() > kMaxRetainedBytes) {
+        std::vector<char>().swap(bytes);
+      } else {
+        bytes.clear();
+      }
+      spans.clear();
+    }
+
+    void Release() noexcept {
+      std::vector<char>().swap(bytes);
+      std::vector<RawRowSpan>().swap(spans);
+    }
+
+    void ReserveRows(size_t max_rows) {
+      if (spans.capacity() < max_rows) {
+        spans.reserve(max_rows);
+      }
+    }
+
+    void Append(std::string_view sv) {
+      const size_t off = bytes.size();
+      bytes.insert(bytes.end(), sv.data(), sv.data() + sv.size());
+      spans.push_back(RawRowSpan{off, sv.size()});
+    }
+
+    [[nodiscard]] size_t size() const noexcept { return spans.size(); }
+    [[nodiscard]] bool empty() const noexcept { return spans.empty(); }
+
+    [[nodiscard]] std::string_view Row(size_t i) const noexcept {
+      const RawRowSpan s = spans[i];
+      return std::string_view(bytes.data() + s.offset, s.length);
+    }
+  };
+
  private:
   void ResolveRuntimeFilters();
   void FlushFusedTelemetry() noexcept;
@@ -200,7 +252,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   std::vector<ProjectedColumnTarget> early_targets_;
   std::vector<ProjectedColumnTarget> late_targets_;
   bool use_two_stage_ = false;
-  std::vector<std::string> raw_batch_;
+  RawRowArena raw_arena_;
 
   // Lock-free local telemetry counters flushed once when `pushed_filter_ !=
   // nullptr`.

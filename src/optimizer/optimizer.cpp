@@ -983,7 +983,7 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
       return nullptr;
     }
 
-    PruneColumnsInPlan(plan.get());
+    PruneColumnsInPlan(plan.get(), ctx.catalog);
     FinalizeCoveringFlags(plan.get());
     return plan;
   }
@@ -1088,7 +1088,7 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   }
 
   // Stage 4: Top-down column pruning & covering-index finalization.
-  PruneColumnsInPlan(plan.get());
+  PruneColumnsInPlan(plan.get(), ctx.catalog);
   FinalizeCoveringFlags(plan.get());
 
   return plan;

@@ -240,19 +240,23 @@ size_t RunRuntimeFilterCascade(
   return cur_count;
 }
 
-// Evaluates Path A (two-stage late materialization) over a non-empty raw batch:
-//   1. Stage 1: decode `early_targets` (validating row headers even when
-//      `early_targets.empty()`).
+// Evaluates Path A (two-stage late materialization) over a non-empty raw arena:
+//   1. Stage 1: when `!early_already_decoded` (parallel Mode B), decode
+//      `early_targets` from `raw_arena` (validating row headers even when
+//      `early_targets.empty()`). Sequential Path A and parallel Mode A decode
+//      `early_targets` inline directly from `iter_->Value()` BEFORE `Next()`
+//      (`early_already_decoded == true`) for zero-copy filter/RF decode.
 //   2. Run `active_rfs` (if any) and unconditionally compact `early_targets`
 //      + record `surviving_raw_idx` BEFORE `pushed_filter` so pure-RF late
 //      materialization keeps early & late columns aligned.
 //   3. Run `pushed_filter` (if non-null), timing strictly into `*filter_ms`,
 //      compacting `early_targets` and composing `surviving_raw_idx`.
-//   4. Stage 2: decode `late_targets` ONLY for surviving rows.
+//   4. Stage 2: decode `late_targets` from `raw_arena` ONLY for surviving rows.
 // Returns `true` iff `chunk` holds >= 1 surviving row (`false` if batch was
 // completely pruned and caller should pull the next batch).
 [[nodiscard]] Result<bool> ExecuteTwoStageBatch(
-    const std::vector<std::string>& raw_batch,
+    const PhysicalSeqScan::RawRowArena& raw_arena,
+    bool early_already_decoded,
     std::span<const LogicalType> full_schema_types,
     std::span<const ProjectedColumnTarget> early_targets,
     std::span<const ProjectedColumnTarget> late_targets,
@@ -261,15 +265,17 @@ size_t RunRuntimeFilterCascade(
     DataChunk* chunk, std::string* rf_jsonb_scratch, uint64_t* rf_filtered_out,
     uint64_t* scan_rows_out, uint64_t* filter_rows_out, double* filter_ms_out,
     bool time_filter) {
-  const size_t row_count = raw_batch.size();
+  const size_t row_count = raw_arena.size();
 
-  // Stage 1: decode early filter/RF columns (or validate row headers when
-  // `early_targets` is empty, e.g. `WHERE 1 = 0`).
-  for (size_t r = 0; r < row_count; ++r) {
-    if (Status st = DecodeLiveRowColumnsToChunk(
-            raw_batch[r], full_schema_types, early_targets, chunk, r);
-        !st.ok()) {
-      return st;
+  // Stage 1: decode early filter/RF columns when not already decoded inline
+  // from `TxnIterator::Value()` prior to `Next()`.
+  if (!early_already_decoded) {
+    for (size_t r = 0; r < row_count; ++r) {
+      if (Status st = DecodeLiveRowColumnsToChunk(
+              raw_arena.Row(r), full_schema_types, early_targets, chunk, r);
+          !st.ok()) {
+        return st;
+      }
     }
   }
   chunk->SetCardinality(row_count);
@@ -353,9 +359,9 @@ size_t RunRuntimeFilterCascade(
 
   // Stage 2: decode deferred late payload columns ONLY for surviving rows.
   for (size_t i = 0; i < final_count; ++i) {
-    if (Status st = DecodeLiveRowColumnsToChunk(raw_batch[final_raw_idx[i]],
-                                                full_schema_types, late_targets,
-                                                chunk, i);
+    if (Status st = DecodeLiveRowColumnsToChunk(
+            raw_arena.Row(final_raw_idx[i]), full_schema_types, late_targets,
+            chunk, i);
         !st.ok()) {
       return st;
     }
@@ -500,8 +506,7 @@ void PhysicalSeqScan::FlushFusedTelemetry() noexcept {
 
 void PhysicalSeqScan::Close() noexcept {
   iter_.reset();
-  raw_batch_.clear();
-  std::vector<std::string>().swap(raw_batch_);
+  raw_arena_.Release();
   FlushFusedTelemetry();
 
   if (telemetry_ != nullptr && plan_node_ != nullptr && perf_accum_.HasAny()) {
@@ -670,21 +675,29 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     }
 
     if (use_two_stage_) {
-      // Path A: buffer raw live row bytes (`<= batch_cap`) so Stage 1
-      // decodes only early RF/filter columns and Stage 2 decodes deferred wide
-      // columns strictly for surviving rows.
-      raw_batch_.clear();
-      raw_batch_.reserve(batch_cap);
-      while (raw_batch_.size() < batch_cap && iter_->Valid()) {
+      // Path A (Phase 6.2 H6.5c): decode `early_targets_` INLINE zero-copy
+      // directly from `iter_->Value()` BEFORE `iter_->Next()` (validating row
+      // headers even when `early_targets_` is empty), and append raw row bytes
+      // into reusable contiguous `raw_arena_` (zero per-row `malloc`/`free`)
+      // for Stage 2 late-column decode of surviving rows only.
+      raw_arena_.Clear();
+      raw_arena_.ReserveRows(batch_cap);
+      while (raw_arena_.size() < batch_cap && iter_->Valid()) {
         const std::string_view val = iter_->Value();
-        raw_batch_.emplace_back(val.data(), val.size());
+        if (Status st = DecodeLiveRowColumnsToChunk(
+                val, full_schema_types_, early_targets_, chunk,
+                raw_arena_.size());
+            !st.ok()) {
+          return st;
+        }
+        raw_arena_.Append(val);
         iter_->Next();
         if (!iter_->status().ok()) {
           return iter_->status();
         }
       }
 
-      if (raw_batch_.empty()) {
+      if (raw_arena_.empty()) {
         iter_.reset();
         return SourceResult::FINISHED;
       }
@@ -692,10 +705,11 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       uint64_t batch_rf_filtered = 0;
       double batch_filter_ms = 0.0;
       auto keep_res = ExecuteTwoStageBatch(
-          raw_batch_, full_schema_types_, early_targets_, late_targets_,
-          active_rfs_, pushed_filter_ != nullptr ? &filter_exec_ : nullptr,
-          &filter_sel_, chunk, &rf_jsonb_scratch_, &batch_rf_filtered,
-          &local_scan_rows_, &local_filter_rows_, &batch_filter_ms, self_time);
+          raw_arena_, /*early_already_decoded=*/true, full_schema_types_,
+          early_targets_, late_targets_, active_rfs_,
+          pushed_filter_ != nullptr ? &filter_exec_ : nullptr, &filter_sel_,
+          chunk, &rf_jsonb_scratch_, &batch_rf_filtered, &local_scan_rows_,
+          &local_filter_rows_, &batch_filter_ms, self_time);
       call_filter_ms += batch_filter_ms;
       local_filter_ms_ += batch_filter_ms;
 
@@ -885,31 +899,35 @@ class SeqScanWorkerSource final : public PhysicalSource {
       chunk->Reset();
 
       // Pull the next batch from Mode A (lock-free range morsels) or Mode B
-      // (mutex-guarded raw value batch).
+      // (mutex-guarded raw value arena).
       if (global_->use_two_stage) {
-        // Path A: populate `raw_batch_` (in Mode B it is already populated
-        // with zero extra copies!).
-        raw_batch_.clear();
+        // Path A: Mode A decodes `early_targets` inline zero-copy directly
+        // from `range_iter_->Value()` BEFORE `Next()` while appending to
+        // `raw_arena_`; Mode B copies raw rows into `raw_arena_` under
+        // `iter_mu` and decodes `early_targets` lock-free outside the mutex.
+        raw_arena_.Clear();
+        bool early_decoded_inline = false;
         if (global_->use_range_morsels) {
-          if (Status st = FillRawBatchFromModeA(); !st.ok()) {
+          if (Status st = FillRawArenaFromModeA(chunk); !st.ok()) {
             ReleaseBuffers();
             return st;
           }
+          early_decoded_inline = true;
         } else {
-          if (Status st = FillRawBatchFromModeB(); !st.ok()) {
+          if (Status st = FillRawArenaFromModeB(); !st.ok()) {
             ReleaseBuffers();
             return st;
           }
         }
 
-        if (raw_batch_.empty()) {
+        if (raw_arena_.empty()) {
           return SourceResult::FINISHED;
         }
 
         double batch_filter_ms = 0.0;
         auto keep_res = ExecuteTwoStageBatch(
-            raw_batch_, global_->full_schema_types, global_->early_targets,
-            global_->late_targets, global_->active_rfs,
+            raw_arena_, early_decoded_inline, global_->full_schema_types,
+            global_->early_targets, global_->late_targets, global_->active_rfs,
             global_->pushed_filter != nullptr ? &filter_exec_ : nullptr,
             &filter_sel_, chunk, &rf_jsonb_scratch_, &local_rf_filtered_,
             &local_scan_rows_, &local_filter_rows_, &batch_filter_ms,
@@ -938,21 +956,21 @@ class SeqScanWorkerSource final : public PhysicalSource {
         }
         row_count = rows_res.value();
       } else {
-        raw_batch_.clear();
-        if (Status st = FillRawBatchFromModeB(); !st.ok()) {
+        raw_arena_.Clear();
+        if (Status st = FillRawArenaFromModeB(); !st.ok()) {
           ReleaseBuffers();
           return st;
         }
-        for (size_t i = 0; i < raw_batch_.size(); ++i) {
+        for (size_t i = 0; i < raw_arena_.size(); ++i) {
           if (Status st = DecodeLiveRowToChunk(
-                  raw_batch_[i], global_->full_schema_types,
+                  raw_arena_.Row(i), global_->full_schema_types,
                   global_->projected_col_indices, chunk, i);
               !st.ok()) {
             ReleaseBuffers();
             return st;
           }
         }
-        row_count = raw_batch_.size();
+        row_count = raw_arena_.size();
       }
 
       if (row_count == 0) {
@@ -989,8 +1007,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
       range_active_ = false;
       global_->range_queue.MarkWorkerInactive(worker_id_);
     }
-    raw_batch_.clear();
-    std::vector<std::string>().swap(raw_batch_);
+    raw_arena_.Release();
   }
 
   [[nodiscard]] Status EnsureModeARangeValid() {
@@ -1029,9 +1046,9 @@ class SeqScanWorkerSource final : public PhysicalSource {
     return Status::Ok();
   }
 
-  [[nodiscard]] Status FillRawBatchFromModeA() {
-    raw_batch_.reserve(kStandardVectorSize);
-    while (raw_batch_.size() < kStandardVectorSize) {
+  [[nodiscard]] Status FillRawArenaFromModeA(DataChunk* chunk) {
+    raw_arena_.ReserveRows(kStandardVectorSize);
+    while (raw_arena_.size() < kStandardVectorSize) {
       if (Status st = EnsureModeARangeValid(); !st.ok()) {
         return st;
       }
@@ -1039,7 +1056,13 @@ class SeqScanWorkerSource final : public PhysicalSource {
         break;
       }
       const std::string_view val = range_iter_->Value();
-      raw_batch_.emplace_back(val.data(), val.size());
+      if (Status st = DecodeLiveRowColumnsToChunk(
+              val, global_->full_schema_types, global_->early_targets, chunk,
+              raw_arena_.size());
+          !st.ok()) {
+        return st;
+      }
+      raw_arena_.Append(val);
       ++rows_in_range_;
       range_iter_->Next();
       if (!range_iter_->status().ok()) {
@@ -1088,7 +1111,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
     return row_count;
   }
 
-  [[nodiscard]] Status FillRawBatchFromModeB() {
+  [[nodiscard]] Status FillRawArenaFromModeB() {
     std::lock_guard<std::mutex> lk(global_->iter_mu);
     if (global_->iter_exhausted || global_->shared_iter == nullptr) {
       return Status::Ok();
@@ -1100,11 +1123,11 @@ class SeqScanWorkerSource final : public PhysicalSource {
       return err;
     }
 
-    raw_batch_.reserve(kStandardVectorSize);
-    while (raw_batch_.size() < kStandardVectorSize &&
+    raw_arena_.ReserveRows(kStandardVectorSize);
+    while (raw_arena_.size() < kStandardVectorSize &&
            global_->shared_iter->Valid()) {
       const std::string_view val = global_->shared_iter->Value();
-      raw_batch_.emplace_back(val.data(), val.size());
+      raw_arena_.Append(val);
       global_->shared_iter->Next();
       if (!global_->shared_iter->status().ok()) {
         Status err = global_->shared_iter->status();
@@ -1131,7 +1154,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
   std::string local_end_;
   uint64_t rows_in_range_ = 0;
   bool range_active_ = false;
-  std::vector<std::string> raw_batch_;
+  PhysicalSeqScan::RawRowArena raw_arena_;
   std::string rf_jsonb_scratch_;
   uint64_t local_rf_filtered_ = 0;
   uint64_t local_scan_rows_ = 0;

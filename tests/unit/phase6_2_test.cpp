@@ -42,6 +42,7 @@
 #include "planner/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
@@ -991,6 +992,324 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
     // Matches `i == 2` plus `i in [10..31]` (22 rows) = 23 rows.
     EXPECT_EQ(sel2.value(), 23u);
   }
+}
+
+// -----------------------------------------------------------------------------
+// H6.5a & H6.5b: Column-Pruned DELETE, RowCodec::LiveRowBuilder Parity &
+//                Low-Boxing Streaming UPDATE
+// -----------------------------------------------------------------------------
+TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
+  // 1. Byte-for-byte parity between `RowCodec::LiveRowBuilder` and
+  //    `RowCodec::EncodeLiveRow` across all scalar + composite types + NULLs.
+  {
+    PgUuid u{};
+    for (size_t i = 0; i < 16; ++i) {
+      u.bytes[i] = static_cast<uint8_t>(i * 11 + 3);
+    }
+    PgInterval iv{14, 5, 123456789LL};
+    const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+    const Value arr_val = Value::MakeArray(
+        arr_type, {Value::MakeInt4(10), Value::Null(LogicalType{TypeId::INT4}),
+                   Value::MakeInt4(30)});
+    const std::vector<Value> row = {
+        Value::MakeBool(true),
+        Value::MakeInt4(-42),
+        Value::MakeInt8(9876543210123LL),
+        Value::MakeFloat8(3.1415926535),
+        Value::MakeText("hello_world_zero_copy"),
+        Value::MakeNumeric(Int128{123456789}, 12, 2),
+        Value::MakeDate(19500),
+        Value::MakeTimestamp(1700000000123456LL),
+        Value::MakeTimestampTz(1700000000654321LL),
+        Value::MakeInterval(iv),
+        Value::MakeUuid(u),
+        Value::MakeBytea(std::string("\x00\x01\xfe\xff", 4)),
+        Value::MakeJsonb("{\"a\":1}"),
+        arr_val,
+        Value::Null(LogicalType{TypeId::TEXT}),
+        Value::Null(LogicalType{TypeId::INT4}),
+    };
+
+    const std::string expected = RowCodec::EncodeLiveRow(/*schema_version=*/7, row);
+
+    std::string built;
+    RowCodec::LiveRowBuilder b;
+    b.Begin(/*schema_version=*/7, static_cast<uint16_t>(row.size()), &built);
+    b.AppendBool(true);
+    b.AppendInt4(-42);
+    b.AppendInt8(9876543210123LL);
+    b.AppendFloat8(3.1415926535);
+    b.AppendRawBytes("hello_world_zero_copy");
+    b.AppendNumeric(Int128{123456789});
+    b.AppendDate(19500);
+    b.AppendTimestamp(1700000000123456LL);
+    b.AppendTimestampTz(1700000000654321LL);
+    b.AppendInterval(iv);
+    b.AppendUuid(u);
+    b.AppendRawBytes(std::string_view("\x00\x01\xfe\xff", 4));
+    b.AppendRawBytes("{\"a\":1}");
+    b.AppendCompositeValue(arr_val);
+    b.AppendNull();
+    b.AppendNull();
+    b.Finish();
+
+    EXPECT_EQ(built, expected);
+  }
+
+  TempDirGuard dir("h6_dml_fast");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // Build a wide 60-column table (`id` + 59 payload columns).
+  std::string create_sql = "CREATE TABLE wide_t (id INT PRIMARY KEY, "
+                           "c1 INT NOT NULL, c2 INT, c3 TEXT";
+  for (int i = 4; i <= 59; ++i) {
+    create_sql += ", c" + std::to_string(i) +
+                  ((i % 2 == 0) ? " INT" : " TEXT");
+  }
+  create_sql += ")";
+  ASSERT_TRUE(sess->Execute(create_sql).ok());
+
+  for (int id = 1; id <= 10; ++id) {
+    std::string ins = "INSERT INTO wide_t VALUES (" + std::to_string(id) + ", " +
+                      std::to_string(id * 10) + ", " + std::to_string(id * 100) +
+                      ", 'txt_" + std::to_string(id) + "'";
+    for (int i = 4; i <= 59; ++i) {
+      if (i % 2 == 0) {
+        ins += ", " + std::to_string(id * 1000 + i);
+      } else {
+        ins += ", 'pad_" + std::to_string(id) + "_" + std::to_string(i) + "'";
+      }
+    }
+    ins += ")";
+    ASSERT_TRUE(sess->Execute(ins).ok());
+  }
+
+  auto build_phys = [&](const std::string& sql)
+      -> std::unique_ptr<PhysicalPlanNode> {
+    auto parsed = Parser::Parse(sql);
+    EXPECT_TRUE(parsed.ok());
+    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    EXPECT_TRUE(bound.ok());
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok());
+    OptimizerContext octx;
+    octx.catalog = db->catalog();
+    auto opt = Optimizer::Optimize(std::move(logical.value()), octx);
+    EXPECT_NE(opt, nullptr);
+    auto phys = PhysicalOptimizer::Optimize(*opt, octx);
+    EXPECT_TRUE(phys.ok());
+    return std::move(phys).value();
+  };
+
+  auto scan_proj_width = [](const PhysicalPlanNode* root) -> size_t {
+    size_t width = 9999;
+    std::function<void(const PhysicalPlanNode*)> dfs =
+        [&](const PhysicalPlanNode* n) {
+          if (n == nullptr) {
+            return;
+          }
+          if (n->kind == PhysicalPlanKind::INDEX_SCAN) {
+            width = static_cast<const PhysicalIndexScanNode*>(n)
+                        ->projected_col_indices.size();
+            return;
+          }
+          if (n->kind == PhysicalPlanKind::SEQ_SCAN) {
+            width = static_cast<const PhysicalSeqScanNode*>(n)
+                        ->projected_col_indices.size();
+            return;
+          }
+          for (const auto& ch : n->children) {
+            dfs(ch.get());
+          }
+        };
+    dfs(root);
+    return width;
+  };
+
+  // 2. Plain single-table `DELETE` on 60-column table prunes scan to ONLY PK
+  //    (1 column instead of 60)!
+  {
+    auto plan = build_phys("DELETE FROM wide_t WHERE id = 1");
+    ASSERT_NE(plan, nullptr);
+    EXPECT_EQ(scan_proj_width(plan.get()), 1u);
+
+    auto del_res = sess->Execute("DELETE FROM wide_t WHERE id = 1");
+    ASSERT_TRUE(del_res.ok()) << del_res.status().message();
+    EXPECT_EQ(del_res.value()[0].rows_affected, 1u);
+
+    auto chk = sess->Execute("SELECT COUNT(*) FROM wide_t WHERE id = 1");
+    ASSERT_TRUE(chk.ok());
+    EXPECT_EQ(chk.value()[0].rows[0][0].GetInt8(), 0);
+  }
+
+  // 3. Low-boxing streaming `UPDATE` (no secondary index yet) preserves all 59
+  //    untouched columns and rejects `NOT NULL` violation with `23502`.
+  {
+    auto upd = sess->Execute(
+        "UPDATE wide_t SET c1 = c1 + 5, c3 = 'updated_2' WHERE id = 2");
+    ASSERT_TRUE(upd.ok()) << upd.status().message();
+    EXPECT_EQ(upd.value()[0].rows_affected, 1u);
+
+    auto chk = sess->Execute(
+        "SELECT c1, c2, c3, c58, c59 FROM wide_t WHERE id = 2");
+    ASSERT_TRUE(chk.ok());
+    ASSERT_EQ(chk.value()[0].rows.size(), 1u);
+    EXPECT_EQ(chk.value()[0].rows[0][0].GetInt4(), 25);
+    EXPECT_EQ(chk.value()[0].rows[0][1].GetInt4(), 200);
+    EXPECT_EQ(chk.value()[0].rows[0][2].GetText(), "updated_2");
+    EXPECT_EQ(chk.value()[0].rows[0][3].GetInt4(), 2058);
+    EXPECT_EQ(chk.value()[0].rows[0][4].GetText(), "pad_2_59");
+
+    auto nn_err = sess->Execute("UPDATE wide_t SET c1 = NULL WHERE id = 2");
+    ASSERT_FALSE(nn_err.ok());
+    EXPECT_EQ(nn_err.status().sql_state(), SqlState::NOT_NULL_VIOLATION);
+  }
+
+  // 4. Add secondary index on `c2`: `DELETE` projects `{id, c2}` (2 columns),
+  //    `UPDATE` updates the secondary index cleanly, and `DELETE ... RETURNING`
+  //    retains requested `RETURNING` columns.
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_wide_c2 ON wide_t (c2)").ok());
+  {
+    auto plan = build_phys("DELETE FROM wide_t WHERE id = 3");
+    ASSERT_NE(plan, nullptr);
+    EXPECT_EQ(scan_proj_width(plan.get()), 2u);
+
+    auto upd = sess->Execute("UPDATE wide_t SET c2 = 9999 WHERE id = 3");
+    ASSERT_TRUE(upd.ok()) << upd.status().message();
+
+    auto idx_chk = sess->Execute("SELECT id FROM wide_t WHERE c2 = 9999");
+    ASSERT_TRUE(idx_chk.ok());
+    ASSERT_EQ(idx_chk.value()[0].rows.size(), 1u);
+    EXPECT_EQ(idx_chk.value()[0].rows[0][0].GetInt4(), 3);
+
+    auto ret_plan =
+        build_phys("DELETE FROM wide_t WHERE id = 3 RETURNING id, c59");
+    ASSERT_NE(ret_plan, nullptr);
+    EXPECT_EQ(scan_proj_width(ret_plan.get()), 3u);
+
+    auto del_ret =
+        sess->Execute("DELETE FROM wide_t WHERE id = 3 RETURNING id, c59");
+    ASSERT_TRUE(del_ret.ok()) << del_ret.status().message();
+    ASSERT_EQ(del_ret.value()[0].rows.size(), 1u);
+    EXPECT_EQ(del_ret.value()[0].rows[0][0].GetInt4(), 3);
+    EXPECT_EQ(del_ret.value()[0].rows[0][1].GetText(), "pad_3_59");
+
+    // Verify secondary index tombstone removed `c2 = 9999`.
+    auto after_del = sess->Execute("SELECT id FROM wide_t WHERE c2 = 9999");
+    ASSERT_TRUE(after_del.ok());
+    EXPECT_TRUE(after_del.value()[0].rows.empty());
+  }
+
+  // 5. Incoming FK enforcement still fires under pruned `DELETE`.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE fk_child (cid INT PRIMARY KEY, "
+                    "pid INT REFERENCES wide_t(id))")
+          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO fk_child VALUES (100, 4)").ok());
+  {
+    auto fk_err = sess->Execute("DELETE FROM wide_t WHERE id = 4");
+    ASSERT_FALSE(fk_err.ok());
+    EXPECT_EQ(fk_err.status().sql_state(), SqlState::FOREIGN_KEY_VIOLATION);
+
+    // Unreferenced row deletes cleanly.
+    auto ok_del = sess->Execute("DELETE FROM wide_t WHERE id = 5");
+    ASSERT_TRUE(ok_del.ok()) << ok_del.status().message();
+    EXPECT_EQ(ok_del.value()[0].rows_affected, 1u);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// H6.5c: PhysicalSeqScan Contiguous Byte Arena & Inline Zero-Copy Late-Mat
+// -----------------------------------------------------------------------------
+TEST(Phase6_2Test, H6SeqScanContiguousArenaLateMaterialization) {
+  TempDirGuard dir("h6_seq_arena");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.parallel_query_threads = 4;
+  cfg.max_parallel_workers_per_gather = 4;
+  cfg.txn_buffer_spill_bytes = 4096;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE wide_scan ("
+                    "  id INT PRIMARY KEY,"
+                    "  k INT NOT NULL,"
+                    "  payload TEXT NOT NULL,"
+                    "  extra TEXT"
+                    ")")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE probe_dim (k INT PRIMARY KEY)").ok());
+
+  // Populate 2,500 rows (> 2 full 1024-row batches) with wide payloads.
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO wide_scan "
+                    "SELECT g, g % 100, repeat('x', 80) || '_' || g::TEXT, "
+                    "       CASE WHEN g % 7 = 0 THEN NULL ELSE 'e_' || g::TEXT END "
+                    "FROM generate_series(1, 2500) g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO probe_dim VALUES (0), (50)").ok());
+
+  const std::string filter_sql =
+      "SELECT COUNT(*), SUM(length(payload)), COUNT(extra) "
+      "FROM wide_scan WHERE k = 0";
+
+  // 1. Sequential Path A (pushed filter + deferred late `payload`/`extra`).
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 1").ok());
+  auto seq_res = sess->Execute(filter_sql);
+  ASSERT_TRUE(seq_res.ok()) << seq_res.status().message();
+  ASSERT_EQ(seq_res.value()[0].rows.size(), 1u);
+  const int64_t expected_cnt = seq_res.value()[0].rows[0][0].GetInt8();
+  const int64_t expected_len_sum = seq_res.value()[0].rows[0][1].GetInt8();
+  const int64_t expected_nonnull_extra =
+      seq_res.value()[0].rows[0][2].GetInt8();
+  EXPECT_EQ(expected_cnt, 25);
+
+  // 2. Parallel Path A (`max_parallel_workers_per_gather = 4`, Mode A / Mode B).
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
+  auto par_res = sess->Execute(filter_sql);
+  ASSERT_TRUE(par_res.ok()) << par_res.status().message();
+  EXPECT_EQ(par_res.value()[0].rows[0][0].GetInt8(), expected_cnt);
+  EXPECT_EQ(par_res.value()[0].rows[0][1].GetInt8(), expected_len_sum);
+  EXPECT_EQ(par_res.value()[0].rows[0][2].GetInt8(), expected_nonnull_extra);
+
+  // 3. Runtime-Filter + deferred late materialization via HashJoin.
+  const std::string rf_sql =
+      "SELECT COUNT(*), SUM(length(w.payload)) "
+      "FROM wide_scan w JOIN probe_dim d ON w.k = d.k";
+  auto rf_res = sess->Execute(rf_sql);
+  ASSERT_TRUE(rf_res.ok()) << rf_res.status().message();
+  EXPECT_EQ(rf_res.value()[0].rows[0][0].GetInt8(), 50);
+
+  // 4. Spilled uncommitted write buffer inside an open transaction: validates
+  //    `raw_arena_` + inline early decode never dangle across spilled
+  //    `TxnIterator::Next()`.
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 1").ok());
+  ASSERT_TRUE(sess->Execute("BEGIN").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO wide_scan "
+                    "SELECT 3000 + g, 0, repeat('y', 120) || '_' || g::TEXT, "
+                    "       'sp_' || g::TEXT "
+                    "FROM generate_series(1, 200) g")
+          .ok());
+  auto spilled_res = sess->Execute(filter_sql);
+  ASSERT_TRUE(spilled_res.ok()) << spilled_res.status().message();
+  EXPECT_EQ(spilled_res.value()[0].rows[0][0].GetInt8(), expected_cnt + 200);
+  ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
 }
 
 }  // namespace

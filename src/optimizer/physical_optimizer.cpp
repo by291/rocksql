@@ -2148,13 +2148,45 @@ Result<LoweredPlan> LowerLogicalNode(
             extra_returning_col_slots.push_back(it->second);
           }
         }
+      } else if (!del.has_from_clause && del.table != nullptr) {
+        // Phase 6.2 H6.5a: single-table `DELETE` may receive a column-pruned
+        // child chunk. Map each table column `c` to its physical slot in
+        // `child`, or `UINT32_MAX` when pruned out by `PruneColumnsInPlan`.
+        const size_t total = del.table->columns.size();
+        target_col_slots.reserve(total);
+        for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
+          const auto it = slots.find(ColumnBinding{del.table_index, c});
+          target_col_slots.push_back(it != slots.end() ? it->second
+                                                       : UINT32_MAX);
+        }
       }
 
+      // Critical EPQ Invariant: `PhysicalDelete`'s `where_predicate_` is ONLY
+      // evaluated by `CheckPostLockRow()` against a fresh FULL-TABLE-WIDTH row
+      // decoded from RocksDB (`[0 .. total - 1]`). Resolve against full table
+      // slots when `!has_from_clause` so pruned `DELETE` scans still re-check
+      // arbitrary `WHERE` columns accurately under `READ COMMITTED` EPQ.
       auto where_pred =
           del.where_predicate ? del.where_predicate->Clone() : nullptr;
-      if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
-          !st.ok()) {
-        return st;
+      if (where_pred != nullptr) {
+        if (!del.has_from_clause && del.table != nullptr) {
+          SlotMap full_table_slots;
+          const size_t total = del.table->columns.size();
+          full_table_slots.reserve(total);
+          for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
+            full_table_slots.emplace(ColumnBinding{del.table_index, c}, c);
+          }
+          if (Status st = ResolvePhysicalExpr(where_pred.get(),
+                                              full_table_slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        } else {
+          if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
+              !st.ok()) {
+            return st;
+          }
+        }
       }
 
       phys = std::make_unique<PhysicalDeleteNode>(

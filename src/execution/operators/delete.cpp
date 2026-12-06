@@ -77,26 +77,68 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     return st;
   }
 
+  constexpr uint32_t kPrunedSlot = UINT32_MAX;
   const size_t total_cols = table_->columns.size();
-  if (!has_from_clause_) {
-    if (chunk.column_count() != total_cols) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalDelete::Consume: expected full table width chunk");
-    }
-  } else {
-    if (target_col_slots_.size() != total_cols) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalDelete::Consume: target_col_slots size mismatch");
-    }
-    for (uint32_t slot : target_col_slots_) {
-      if (slot >= chunk.column_count()) {
+  if (target_col_slots_.size() != total_cols) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalDelete::Consume: target_col_slots size mismatch");
+  }
+
+  for (size_t c = 0; c < total_cols; ++c) {
+    const uint32_t slot = target_col_slots_[c];
+    if (slot == kPrunedSlot) {
+      if (has_from_clause_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "PhysicalDelete::Consume: target_col_slot out of range");
+            "PhysicalDelete::Consume: pruned slot unexpected in DELETE USING");
+      }
+      continue;
+    }
+    if (slot >= chunk.column_count()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalDelete::Consume: target_col_slot out of range");
+    }
+  }
+
+  for (uint32_t pk_idx : table_->pk_col_indices) {
+    if (pk_idx >= total_cols || target_col_slots_[pk_idx] == kPrunedSlot) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalDelete::Consume: missing required primary key column slot");
+    }
+  }
+
+  for (const IndexCatalogEntry& idx : table_->indexes) {
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      if (kc.col_idx >= total_cols ||
+          target_col_slots_[kc.col_idx] == kPrunedSlot) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalDelete::Consume: missing required index column slot");
       }
     }
+  }
+
+  if (has_incoming_fks_ && catalog_ != nullptr) {
+    for (const auto& [child_tbl, fk] :
+         catalog_->ListReferencingForeignKeys(table_->table_id)) {
+      (void)child_tbl;
+      for (uint32_t ref_cid : fk.ref_col_ids) {
+        const auto pidx = table_->FindColumnIndexById(ref_cid);
+        if (pidx.has_value() &&
+            (*pidx >= total_cols || target_col_slots_[*pidx] == kPrunedSlot)) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalDelete::Consume: missing required FK referenced column "
+              "slot");
+        }
+      }
+    }
+  }
+
+  if (has_from_clause_) {
     for (uint32_t slot : extra_returning_col_slots_) {
       if (slot >= chunk.column_count()) {
         return Status::Error(
@@ -118,9 +160,18 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->lock_timeout_ms : 0;
 
+  // Phase 6.2 H6.5a: zero-full-row-boxing fast path when `table_` has no
+  // secondary indexes, no incoming FKs, and no `RETURNING` clause — extract
+  // ONLY the primary key values directly from `target_col_slots_` without
+  // allocating or populating a `total_cols`-wide `std::vector<Value>`.
+  const bool pk_only_fast_path = table_->indexes.empty() &&
+                                 !has_incoming_fks_ &&
+                                 returning_state_ == nullptr;
+
   std::vector<Value> row_vals;
   std::vector<Value> pk_vals;
   std::vector<Value> returning_row;
+  pk_vals.reserve(table_->pk_col_indices.size());
 
   for (size_t r = 0; r < chunk.size(); ++r) {
     if (exec_ctx_ != nullptr) {
@@ -129,14 +180,12 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       }
     }
 
-    row_vals.clear();
-    row_vals.reserve(total_cols);
-    for (size_t c = 0; c < total_cols; ++c) {
-      row_vals.push_back(chunk.data(target_col_slots_[c]).GetValue(r));
+    pk_vals.clear();
+    for (uint32_t pk_idx : table_->pk_col_indices) {
+      pk_vals.push_back(chunk.data(target_col_slots_[pk_idx]).GetValue(r));
     }
-
     const std::string old_pk_key =
-        detail::EncodePkFromRowValues(*table_, row_vals, &pk_vals);
+        KeyCodec::EncodeTableLogicalKey(table_->table_id, pk_vals);
 
     // PostgreSQL `DELETE ... USING` deduplication: when multiple joined `USING`
     // rows match the same target row, delete the target row at most once (on
@@ -173,13 +222,26 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 
     std::optional<uint64_t> epq_conflict_ts;
     if (epq_res.value().action == detail::PostLockCheckAction::REFRESHED) {
-      // Critical EPQ Index Tombstone Invariant:
-      // Replace stale `row_vals` with `fresh_row` so if a concurrent UPDATE
-      // changed an indexed column before our lock was granted, DELETE
-      // tombstones the NEW secondary/unique index keys (and advances per-key
-      // conflict timestamps for both PK and index keys).
       epq_conflict_ts = epq_res.value().commit_ts;
-      row_vals = std::move(epq_res.value().fresh_row);
+      if (!pk_only_fast_path) {
+        // Critical EPQ Index Tombstone Invariant:
+        // Replace stale `row_vals` with `fresh_row` so if a concurrent UPDATE
+        // changed an indexed column before our lock was granted, DELETE
+        // tombstones the NEW secondary/unique index keys (and advances per-key
+        // conflict timestamps for both PK and index keys).
+        row_vals = std::move(epq_res.value().fresh_row);
+      }
+    } else if (!pk_only_fast_path) {
+      row_vals.clear();
+      row_vals.reserve(total_cols);
+      for (size_t c = 0; c < total_cols; ++c) {
+        const uint32_t slot = target_col_slots_[c];
+        if (slot == kPrunedSlot) {
+          row_vals.push_back(Value::Null(table_->columns[c].type));
+        } else {
+          row_vals.push_back(chunk.data(slot).GetValue(r));
+        }
+      }
     }
 
     // Buffer tombstone for the clustered table row PK. Because `TxnIterator`
@@ -195,6 +257,11 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
           !st.ok()) {
         return st;
       }
+    }
+
+    if (pk_only_fast_path) {
+      ++rows_deleted_;
+      continue;
     }
 
     // Buffer tombstones for every attached secondary and unique index entry

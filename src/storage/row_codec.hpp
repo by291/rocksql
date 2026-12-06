@@ -47,6 +47,48 @@ class RowCodec {
   [[nodiscard]] static std::string EncodeLiveRow(uint16_t schema_version,
                                                  std::span<const Value> cols);
 
+  // Streaming zero-boxing live-row encoder producing byte-for-byte identical
+  // output to `EncodeLiveRow` directly into a caller-provided `std::string`
+  // buffer without constructing `Value` objects or coupling `storage/` to
+  // `execution/` (`DataChunk` / `Vector`).
+  //
+  // Usage contract:
+  //   1. Call `Begin(schema_version, col_count, &out)`.
+  //   2. Invoke exactly `col_count` `Append*()` methods in column order
+  //      `0 .. col_count - 1`.
+  //   3. Call `Finish()`.
+  class LiveRowBuilder {
+   public:
+    void Begin(uint16_t schema_version, uint16_t col_count, std::string* out);
+    void AppendNull();
+    void AppendBool(bool v);
+    void AppendInt4(int32_t v);
+    void AppendInt8(int64_t v);
+    void AppendFloat8(double v);
+    void AppendNumeric(Int128 v);
+    void AppendDate(int32_t v);
+    void AppendTimestamp(int64_t v);
+    void AppendTimestampTz(int64_t v);
+    void AppendInterval(const PgInterval& iv);
+    void AppendUuid(const PgUuid& uuid);
+    // Appends raw variable-length bytes (`TEXT`, `BYTEA`, `JSONB`) directly
+    // without allocating or copying into a temporary `Value`.
+    void AppendRawBytes(std::string_view bytes);
+    // Appends a non-NULL composite `ARRAY` or `STRUCT` value via
+    // `EncodeCompositeCell`.
+    void AppendCompositeValue(const Value& val);
+    void Finish() noexcept;
+
+   private:
+    void RecordColumnEndOffset() noexcept;
+
+    std::string* out_ = nullptr;
+    size_t offsets_pos_ = 0;
+    size_t header_size_ = 0;
+    uint16_t col_count_ = 0;
+    uint16_t cur_col_ = 0;
+  };
+
   // True iff `raw_val` begins with `kTombstoneTag` (`0x00`).
   [[nodiscard]] static bool IsTombstone(std::string_view raw_val) noexcept;
 

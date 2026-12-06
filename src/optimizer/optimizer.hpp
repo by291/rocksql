@@ -184,7 +184,8 @@ class Optimizer {
 [[nodiscard]] std::vector<std::shared_ptr<const TableCatalogEntry>>
 CollectBoundStatementTables(const BoundStatement& stmt);
 
-void PruneColumnsInPlan(LogicalPlanNode* root);
+void PruneColumnsInPlan(LogicalPlanNode* root,
+                        const Catalog* catalog = nullptr);
 void FinalizeCoveringFlags(LogicalPlanNode* node);
 
 // -----------------------------------------------------------------------------

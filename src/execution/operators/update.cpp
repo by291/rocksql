@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
@@ -25,31 +26,141 @@
 namespace rocksql {
 namespace {
 
-Status EvaluateAssignmentsOverChunk(
-    const TableCatalogEntry& table,
-    std::span<const BoundUpdateAssignment> assignments, const DataChunk& chunk,
-    const ExecContext* exec_ctx, std::vector<Vector>* out_vecs) {
+// Execution-layer adapter encoding one updated live row directly from columnar
+// `DataChunk` + `assigned_vecs` via storage-decoupled `RowCodec::LiveRowBuilder`
+// without boxing `total_cols` `Value`s or copying unchanged `TEXT`/`BYTEA`/
+// `JSONB` strings. Also validates every `NOT NULL` constraint (`23502`) before
+// the caller buffers any writes.
+//
+// Precondition: `!has_from_clause` so every base-table column `c` resides at
+// direct slot `c` inside `chunk`.
+Status EncodeLiveRowFromChunk(
+    const TableCatalogEntry& table, const DataChunk& chunk,
+    std::span<const Vector> assigned_vecs,
+    std::span<const int32_t> col_to_assign_idx,
+    std::span<const UnifiedVectorFormat> chunk_fmts,
+    std::span<const UnifiedVectorFormat> assign_fmts, size_t row_idx,
+    std::string* out_encoded) {
   const size_t total_cols = table.columns.size();
-  const size_t row_count = chunk.size();
-  out_vecs->clear();
-  out_vecs->reserve(assignments.size());
+  assert(total_cols <= std::numeric_limits<uint16_t>::max());
 
-  for (const BoundUpdateAssignment& assign : assignments) {
-    if (assign.col_idx >= total_cols || assign.value == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalUpdate::Consume: invalid assignment column or expression");
+  RowCodec::LiveRowBuilder builder;
+  builder.Begin(table.schema_version, static_cast<uint16_t>(total_cols),
+                out_encoded);
+
+  for (size_t c = 0; c < total_cols; ++c) {
+    const ColumnDef& col_def = table.columns[c];
+    const int32_t a_idx = col_to_assign_idx[c];
+    const Vector& src_vec = (a_idx >= 0) ? assigned_vecs[static_cast<size_t>(a_idx)]
+                                         : chunk.data(c);
+    const UnifiedVectorFormat& ufmt =
+        (a_idx >= 0) ? assign_fmts[static_cast<size_t>(a_idx)] : chunk_fmts[c];
+    const uint32_t phys_idx = ufmt.get_index(row_idx);
+
+    if (!ufmt.IsValid(phys_idx)) {
+      if (!col_def.nullable) {
+        return Status::Error(
+            SqlState::NOT_NULL_VIOLATION,
+            "null value in column \"" + col_def.name + "\" of relation \"" +
+                table.table_name + "\" violates not-null constraint");
+      }
+      builder.AppendNull();
+      continue;
     }
 
-    const LogicalType target_type = table.columns[assign.col_idx].type;
-    out_vecs->emplace_back(target_type, row_count);
-    if (Status st = ExpressionExecutor::Evaluate(*assign.value, chunk,
-                                                 &out_vecs->back(), exec_ctx);
-        !st.ok()) {
-      return st;
+    switch (col_def.type.id) {
+      case TypeId::BOOLEAN:
+        builder.AppendBool(ufmt.GetData<uint8_t>()[phys_idx] != 0);
+        break;
+      case TypeId::INT4:
+        builder.AppendInt4(ufmt.GetData<int32_t>()[phys_idx]);
+        break;
+      case TypeId::INT8:
+        builder.AppendInt8(ufmt.GetData<int64_t>()[phys_idx]);
+        break;
+      case TypeId::FLOAT8:
+        builder.AppendFloat8(ufmt.GetData<double>()[phys_idx]);
+        break;
+      case TypeId::TEXT:
+      case TypeId::BYTEA:
+      case TypeId::JSONB:
+        builder.AppendRawBytes(ufmt.GetData<std::string_view>()[phys_idx]);
+        break;
+      case TypeId::NUMERIC:
+        builder.AppendNumeric(ufmt.GetData<Int128>()[phys_idx]);
+        break;
+      case TypeId::DATE:
+        builder.AppendDate(ufmt.GetData<int32_t>()[phys_idx]);
+        break;
+      case TypeId::TIMESTAMP:
+        builder.AppendTimestamp(ufmt.GetData<int64_t>()[phys_idx]);
+        break;
+      case TypeId::TIMESTAMPTZ:
+        builder.AppendTimestampTz(ufmt.GetData<int64_t>()[phys_idx]);
+        break;
+      case TypeId::INTERVAL:
+        builder.AppendInterval(ufmt.GetData<PgInterval>()[phys_idx]);
+        break;
+      case TypeId::UUID:
+        builder.AppendUuid(ufmt.GetData<PgUuid>()[phys_idx]);
+        break;
+      case TypeId::ARRAY:
+      case TypeId::STRUCT: {
+        Value comp = src_vec.GetValue(row_idx);
+        builder.AppendCompositeValue(comp);
+        break;
+      }
+      case TypeId::SQL_NULL:
+      case TypeId::INVALID:
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalUpdate: unexpected SQL_NULL/INVALID column type");
     }
   }
+
+  builder.Finish();
   return Status::Ok();
+}
+
+// Encodes one secondary index record strictly from the index's key columns and
+// `pk_vals` without boxing untouched table columns.
+detail::EncodedIndexRecord EncodeIndexRecordFromColumnarRow(
+    const TableCatalogEntry& table, const IndexCatalogEntry& idx,
+    const DataChunk& chunk, std::span<const Vector> assigned_vecs,
+    std::span<const int32_t> col_to_assign_idx, size_t row_idx,
+    bool use_assigned, std::span<const Value> pk_vals) {
+  std::vector<Value> idx_vals;
+  std::vector<bool> is_desc;
+  idx_vals.reserve(idx.key_columns.size());
+  is_desc.reserve(idx.key_columns.size());
+
+  for (const IndexColumnDef& kc : idx.key_columns) {
+    const int32_t a_idx = use_assigned ? col_to_assign_idx[kc.col_idx] : -1;
+    Value val = (a_idx >= 0)
+                    ? assigned_vecs[static_cast<size_t>(a_idx)].GetValue(row_idx)
+                    : chunk.data(kc.col_idx).GetValue(row_idx);
+    if (val.IsNull() && val.Type().id == TypeId::SQL_NULL) {
+      val = Value::Null(table.columns[kc.col_idx].type);
+    }
+    idx_vals.push_back(std::move(val));
+    is_desc.push_back(kc.is_desc);
+  }
+
+  detail::EncodedIndexRecord rec;
+  if (idx.is_unique) {
+    bool has_null = false;
+    rec.key = KeyCodec::EncodeUniqueIndexKey(table.table_id, idx.index_id,
+                                             idx_vals, is_desc, pk_vals,
+                                             &has_null);
+    rec.is_unique_non_null = !has_null;
+    rec.val = KeyCodec::EncodeIndexValue(rec.is_unique_non_null, pk_vals);
+  } else {
+    rec.key = KeyCodec::EncodeNonUniqueIndexKey(table.table_id, idx.index_id,
+                                                idx_vals, is_desc, pk_vals);
+    rec.is_unique_non_null = false;
+    rec.val = KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
+  }
+  return rec;
 }
 
 Status ApplyAssignedValuesAndCheckNotNull(
@@ -98,6 +209,7 @@ PhysicalUpdate::PhysicalUpdate(
     std::vector<BoundCheckConstraint> check_constraints, Catalog* catalog)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
+      assignment_exec_(exec_ctx),
       txn_(txn),
       where_predicate_(std::move(where_predicate)),
       exec_ctx_(exec_ctx),
@@ -155,11 +267,20 @@ PhysicalUpdate::PhysicalUpdate(
     }
 
     std::vector<bool> assigned_col_mask(table_->columns.size(), false);
-    for (const BoundUpdateAssignment& assign : assignments_) {
-      if (assign.col_idx < assigned_col_mask.size()) {
+    col_to_assign_idx_.assign(table_->columns.size(), -1);
+    bool all_assigns_valid = true;
+    for (size_t a = 0; a < assignments_.size(); ++a) {
+      const BoundUpdateAssignment& assign = assignments_[a];
+      if (assign.col_idx < assigned_col_mask.size() &&
+          assign.value != nullptr) {
         assigned_col_mask[assign.col_idx] = true;
+        col_to_assign_idx_[assign.col_idx] = static_cast<int32_t>(a);
+        assignment_exec_.AddExpression(*assign.value);
+      } else {
+        all_assigns_valid = false;
       }
     }
+    assignment_exec_ready_ = all_assigns_valid;
 
     for (uint32_t pk_idx : table_->pk_col_indices) {
       if (pk_idx < assigned_col_mask.size() && assigned_col_mask[pk_idx]) {
@@ -246,21 +367,64 @@ PhysicalUpdate::~PhysicalUpdate() {
   }
 }
 
+Status PhysicalUpdate::EvaluateAssignments(const DataChunk& chunk,
+                                           std::vector<Vector>* out_vecs) {
+  if (!assignment_exec_ready_ ||
+      assignment_exec_.expression_count() != assignments_.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalUpdate::Consume: invalid assignment column or expression");
+  }
+
+  const size_t row_count = chunk.size();
+  out_vecs->clear();
+  out_vecs->reserve(assignments_.size());
+
+  for (size_t a = 0; a < assignments_.size(); ++a) {
+    const LogicalType target_type =
+        table_->columns[assignments_[a].col_idx].type;
+    out_vecs->emplace_back(target_type, row_count);
+    if (Status st = assignment_exec_.EvaluateExpression(a, chunk,
+                                                        &out_vecs->back());
+        !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
 Status PhysicalUpdate::ApplyStreamingUpdateRow(
     std::span<const Value> old_row, std::span<const Value> new_row,
-    std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals) {
+    std::vector<Value>* pk_vals, std::span<const Value> extra_returning_vals,
+    std::string_view cached_old_pk_key) {
   // Fast-path invariant: `!modifies_pk_ && !modifies_unique_index_`, so
   // `old_pk_key == new_pk_key`, no unique index keys change, and every
   // affected non-unique index key includes immutable `pk_vals`, preventing
   // intra-statement collisions. `TxnIterator` reads only `(RocksDB @ read_ts_)
   // MERGE committed_` and never observes `stmt_write_set_`, so streaming
   // directly into `txn_` preserves Halloween immunity with O(1) memory.
-  const std::string old_pk_key =
-      detail::EncodePkFromRowValues(*table_, old_row, pk_vals);
+  std::string encoded_pk_fallback;
+  std::string_view old_pk_key = cached_old_pk_key;
+  if (old_pk_key.empty() || !affected_index_indices_.empty()) {
+    // Populate `pk_vals` when needed by affected indexes (or when caller did
+    // not supply a cached key).
+    if (old_pk_key.empty()) {
+      encoded_pk_fallback =
+          detail::EncodePkFromRowValues(*table_, old_row, pk_vals);
+      old_pk_key = encoded_pk_fallback;
+    } else {
+      pk_vals->clear();
+      for (uint32_t pk_idx : table_->pk_col_indices) {
+        pk_vals->push_back(old_row[pk_idx]);
+      }
+    }
+  }
+
   std::string new_encoded_row =
       RowCodec::EncodeLiveRow(table_->schema_version, new_row);
 
-  if (Status st = txn_->BufferPut(old_pk_key, std::move(new_encoded_row),
+  if (Status st = txn_->BufferPut(std::string(old_pk_key),
+                                  std::move(new_encoded_row),
                                   WriteIntent::UPDATE_OR_DELETE);
       !st.ok()) {
     return st;
@@ -315,11 +479,12 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
 Status PhysicalUpdate::EmitOrBufferRow(
     std::span<const Value> old_row, std::span<const Value> new_row,
     std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
-    std::span<const Value> extra_returning_vals) {
+    std::span<const Value> extra_returning_vals,
+    std::string_view cached_old_pk_key) {
   Status st = Status::Ok();
   if (!modifies_pk_ && !modifies_unique_index_) {
     st = ApplyStreamingUpdateRow(old_row, new_row, old_pk_vals,
-                                 extra_returning_vals);
+                                 extra_returning_vals, cached_old_pk_key);
   } else {
     assert(slow_path_buffer_ != nullptr);
     st = slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
@@ -423,6 +588,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   struct RowEvalPrep {
     bool skipped = false;
     bool epq_refreshed = false;
+    std::string old_pk_key;
     std::vector<Value> fresh_row;
   };
   std::vector<RowEvalPrep> prep(row_count);
@@ -497,11 +663,13 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
           return st;
         }
         prep[r].epq_refreshed = true;
+        prep[r].old_pk_key = old_pk_key;
         prep[r].fresh_row = std::move(epq_res.value().fresh_row);
         any_epq_refreshed = true;
         break;
 
       case detail::PostLockCheckAction::KEEP_ORIGINAL:
+        prep[r].old_pk_key = old_pk_key;
         unrefreshed_rows.push_back(static_cast<uint32_t>(r));
         break;
     }
@@ -530,10 +698,91 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   if (!any_skipped && !any_epq_refreshed) {
     // Uncontended vectorized fast path over the full incoming chunk.
     std::vector<Vector> assigned_vecs;
-    if (Status st = EvaluateAssignmentsOverChunk(
-            *table_, assignments_, chunk, exec_ctx_, &assigned_vecs);
-        !st.ok()) {
+    if (Status st = EvaluateAssignments(chunk, &assigned_vecs); !st.ok()) {
       return st;
+    }
+
+    // Phase 6.2 H6.5b: zero-full-row-boxing streaming fast path strictly
+    // guarded on single-table non-PK, non-UNIQUE-index updates without CHECK
+    // constraints, FK checks, or `RETURNING`. Encodes directly from columnar
+    // `DataChunk` + `assigned_vecs` via `RowCodec::LiveRowBuilder` and reuses
+    // Phase 1's cached `old_pk_key`.
+    const bool can_use_unboxed_fast_path =
+        !has_from_clause_ && !modifies_pk_ && !modifies_unique_index_ &&
+        check_constraints_.empty() && !modifies_outgoing_fk_ &&
+        !has_incoming_fks_ && returning_state_ == nullptr;
+
+    if (can_use_unboxed_fast_path) {
+      std::vector<UnifiedVectorFormat> chunk_fmts(total_cols);
+      for (size_t c = 0; c < total_cols; ++c) {
+        if (col_to_assign_idx_[c] < 0) {
+          chunk.data(c).ToUnifiedFormat(row_count, &chunk_fmts[c]);
+        }
+      }
+      std::vector<UnifiedVectorFormat> assign_fmts(assigned_vecs.size());
+      for (size_t a = 0; a < assigned_vecs.size(); ++a) {
+        assigned_vecs[a].ToUnifiedFormat(row_count, &assign_fmts[a]);
+      }
+
+      for (size_t r = 0; r < row_count; ++r) {
+        std::string new_encoded_row;
+        if (Status st = EncodeLiveRowFromChunk(
+                *table_, chunk, assigned_vecs, col_to_assign_idx_, chunk_fmts,
+                assign_fmts, r, &new_encoded_row);
+            !st.ok()) {
+          return st;
+        }
+
+        if (Status st = txn_->BufferPut(std::move(prep[r].old_pk_key),
+                                        std::move(new_encoded_row),
+                                        WriteIntent::UPDATE_OR_DELETE);
+            !st.ok()) {
+          return st;
+        }
+
+        if (!affected_index_indices_.empty()) {
+          pk_vals.clear();
+          for (uint32_t pk_idx : table_->pk_col_indices) {
+            pk_vals.push_back(chunk.data(pk_idx).GetValue(r));
+          }
+          for (size_t idx_i : affected_index_indices_) {
+            const IndexCatalogEntry& idx = table_->indexes[idx_i];
+            detail::EncodedIndexRecord old_rec =
+                EncodeIndexRecordFromColumnarRow(
+                    *table_, idx, chunk, assigned_vecs, col_to_assign_idx_, r,
+                    /*use_assigned=*/false, pk_vals);
+            detail::EncodedIndexRecord new_rec =
+                EncodeIndexRecordFromColumnarRow(
+                    *table_, idx, chunk, assigned_vecs, col_to_assign_idx_, r,
+                    /*use_assigned=*/true, pk_vals);
+
+            if (old_rec.key != new_rec.key) {
+              if (Status st = txn_->BufferDelete(std::move(old_rec.key));
+                  !st.ok()) {
+                return st;
+              }
+              if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                              std::move(new_rec.val),
+                                              WriteIntent::INSERT);
+                  !st.ok()) {
+                return st;
+              }
+            } else if (old_rec.val != new_rec.val) {
+              if (Status st = txn_->BufferPut(std::move(new_rec.key),
+                                              std::move(new_rec.val),
+                                              WriteIntent::UPDATE_OR_DELETE);
+                  !st.ok()) {
+                return st;
+              }
+            }
+          }
+        }
+
+        ++rows_updated_;
+      }
+
+      err_guard.succeeded = true;
+      return SinkResult::NEED_MORE_INPUT;
     }
 
     for (size_t r = 0; r < row_count; ++r) {
@@ -558,7 +807,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
       extract_extra_returning(r);
       if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
-                                      &new_pk_vals, extra_ret_buf);
+                                      &new_pk_vals, extra_ret_buf,
+                                      prep[r].old_pk_key);
           !st.ok()) {
         return st;
       }
@@ -571,7 +821,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
   // Contended EPQ or `UPDATE ... FROM` deduplicated path: slice surviving
   // non-refreshed rows into one vectorized batch preserving the full incoming
   // chunk width (`chunk.types()`) so joined `FROM` columns stay at their
-  // lowered physical slots for `EvaluateAssignmentsOverChunk`, and evaluate
+  // lowered physical slots for `EvaluateAssignments`, and evaluate
   // `SET` per row on a 1-row `DataChunk` for single-table EPQ refreshed rows.
   std::vector<Vector> fast_assigned_vecs;
   if (!unrefreshed_rows.empty()) {
@@ -583,8 +833,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
                                            unrefreshed_rows.size());
     }
     fast_chunk.SetCardinality(unrefreshed_rows.size());
-    if (Status st = EvaluateAssignmentsOverChunk(
-            *table_, assignments_, fast_chunk, exec_ctx_, &fast_assigned_vecs);
+    if (Status st = EvaluateAssignments(fast_chunk, &fast_assigned_vecs);
         !st.ok()) {
       return st;
     }
@@ -612,8 +861,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     } else {
       old_row_buf = std::move(prep[r].fresh_row);
       detail::PopulateOneRowChunk(full_schema_types_, old_row_buf, &epq_chunk);
-      if (Status st = EvaluateAssignmentsOverChunk(
-              *table_, assignments_, epq_chunk, exec_ctx_, &epq_assigned_vecs);
+      if (Status st = EvaluateAssignments(epq_chunk, &epq_assigned_vecs);
           !st.ok()) {
         return st;
       }
@@ -634,7 +882,8 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
 
     extract_extra_returning(r);
     if (Status st = EmitOrBufferRow(old_row_buf, new_row_buf, &pk_vals,
-                                    &new_pk_vals, extra_ret_buf);
+                                    &new_pk_vals, extra_ret_buf,
+                                    prep[r].old_pk_key);
         !st.ok()) {
       return st;
     }

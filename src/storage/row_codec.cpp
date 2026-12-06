@@ -426,6 +426,112 @@ std::string RowCodec::EncodeLiveRow(uint16_t schema_version,
   return out;
 }
 
+void RowCodec::LiveRowBuilder::Begin(uint16_t schema_version,
+                                     uint16_t col_count, std::string* out) {
+  assert(out != nullptr);
+  out_ = out;
+  col_count_ = col_count;
+  cur_col_ = 0;
+
+  const size_t bitmap_bytes = (static_cast<size_t>(col_count) + 7u) / 8u;
+  offsets_pos_ = kRowHeaderFixedBytes + bitmap_bytes;
+  header_size_ = offsets_pos_ + static_cast<size_t>(col_count) * 4u;
+
+  out_->clear();
+  if (out_->capacity() < header_size_ + static_cast<size_t>(col_count) * 8u) {
+    out_->reserve(header_size_ + static_cast<size_t>(col_count) * 8u);
+  }
+  out_->assign(header_size_, '\0');
+
+  (*out_)[0] = static_cast<char>(kLiveTag);
+  WriteUint16LE(&(*out_)[1], schema_version);
+  WriteUint16LE(&(*out_)[3], col_count);
+}
+
+void RowCodec::LiveRowBuilder::RecordColumnEndOffset() noexcept {
+  assert(out_ != nullptr && cur_col_ < col_count_);
+  const size_t payload_end = out_->size() - header_size_;
+  assert(payload_end <= std::numeric_limits<uint32_t>::max());
+  // Re-index `(*out_)[...]` after payload append so buffer growth never
+  // invalidates a pointer into the offset directory.
+  WriteUint32LE(&(*out_)[offsets_pos_ + static_cast<size_t>(cur_col_) * 4u],
+                static_cast<uint32_t>(payload_end));
+  ++cur_col_;
+}
+
+void RowCodec::LiveRowBuilder::AppendNull() {
+  assert(out_ != nullptr && cur_col_ < col_count_);
+  (*out_)[kRowHeaderFixedBytes + (cur_col_ / 8u)] |=
+      static_cast<char>(1u << (cur_col_ % 8u));
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendBool(bool v) {
+  out_->push_back(v ? '\x01' : '\x00');
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendInt4(int32_t v) {
+  AppendUint32LE(static_cast<uint32_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendInt8(int64_t v) {
+  AppendUint64LE(static_cast<uint64_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendFloat8(double v) {
+  AppendUint64LE(std::bit_cast<uint64_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendNumeric(Int128 v) {
+  AppendUint128LE(static_cast<UInt128>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendDate(int32_t v) {
+  AppendUint32LE(static_cast<uint32_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendTimestamp(int64_t v) {
+  AppendUint64LE(static_cast<uint64_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendTimestampTz(int64_t v) {
+  AppendUint64LE(static_cast<uint64_t>(v), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendInterval(const PgInterval& iv) {
+  AppendUint32LE(static_cast<uint32_t>(iv.months), out_);
+  AppendUint32LE(static_cast<uint32_t>(iv.days), out_);
+  AppendUint64LE(static_cast<uint64_t>(iv.usecs), out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendUuid(const PgUuid& uuid) {
+  out_->append(reinterpret_cast<const char*>(uuid.bytes.data()), 16);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendRawBytes(std::string_view bytes) {
+  out_->append(bytes);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::AppendCompositeValue(const Value& val) {
+  EncodeCompositeCell(val, out_);
+  RecordColumnEndOffset();
+}
+
+void RowCodec::LiveRowBuilder::Finish() noexcept {
+  assert(cur_col_ == col_count_);
+}
+
 bool RowCodec::IsTombstone(std::string_view raw_val) noexcept {
   return !raw_val.empty() && static_cast<uint8_t>(raw_val[0]) == kTombstoneTag;
 }

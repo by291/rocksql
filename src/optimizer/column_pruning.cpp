@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "catalog/catalog.hpp"
 
 namespace rocksql {
 namespace {
@@ -373,6 +374,7 @@ void ShrinkCteScansInConsumer(LogicalPlanNode* node, uint64_t cte_id,
 }
 
 struct ColumnPruner {
+  const Catalog* catalog = nullptr;
   CteNeededColsMap cte_needed;
 
   void PruneSubtree(LogicalPlanNode* node,
@@ -1050,7 +1052,51 @@ struct ColumnPruner {
               ? static_cast<const LogicalUpdate&>(*node).has_from_clause
               : static_cast<const LogicalDelete&>(*node).has_from_clause;
       if (!has_from) {
-        PruneSubtree(node->children[0].get(), {}, /*preserve_all=*/true);
+        if (node->kind == LogicalPlanKind::UPDATE) {
+          PruneSubtree(node->children[0].get(), {}, /*preserve_all=*/true);
+          return;
+        }
+
+        // Phase 6.2 H6.5a: single-table `DELETE` only needs primary key
+        // columns (including hidden `_rowid`), all secondary/unique index key
+        // columns, incoming FK referenced columns, and any columns referenced
+        // by an enclosing `RETURNING` projection (`WHERE` columns are added
+        // automatically by `LogicalFilter`, and `READ COMMITTED` EPQ decodes
+        // the full row fresh from RocksDB in `CheckPostLockRow`).
+        const auto& del = static_cast<const LogicalDelete&>(*node);
+        if (catalog == nullptr || del.table == nullptr ||
+            del.table_index == ColumnBinding::kInvalidTableIndex) {
+          PruneSubtree(del.children[0].get(), {}, /*preserve_all=*/true);
+          return;
+        }
+
+        std::unordered_set<ColumnBinding> child_needed;
+        for (uint32_t pk_col : del.table->pk_col_indices) {
+          child_needed.insert(ColumnBinding{del.table_index, pk_col});
+        }
+        for (const IndexCatalogEntry& idx : del.table->indexes) {
+          for (const IndexColumnDef& kc : idx.key_columns) {
+            child_needed.insert(ColumnBinding{del.table_index, kc.col_idx});
+          }
+        }
+        for (const auto& [child_tbl, fk] :
+             catalog->ListReferencingForeignKeys(del.table->table_id)) {
+          (void)child_tbl;
+          for (uint32_t ref_cid : fk.ref_col_ids) {
+            const auto pidx = del.table->FindColumnIndexById(ref_cid);
+            if (pidx.has_value()) {
+              child_needed.insert(ColumnBinding{del.table_index, *pidx});
+            }
+          }
+        }
+        if (del.has_returning) {
+          for (const ColumnBinding& b : needed_bindings) {
+            child_needed.insert(b);
+          }
+        }
+
+        PruneSubtree(del.children[0].get(), child_needed,
+                     /*preserve_all=*/false);
         return;
       }
 
@@ -1128,14 +1174,14 @@ struct ColumnPruner {
 
 }  // namespace
 
-void PruneColumnsInPlan(LogicalPlanNode* root) {
+void PruneColumnsInPlan(LogicalPlanNode* root, const Catalog* catalog) {
   if (root == nullptr) {
     return;
   }
 
   std::unordered_set<ColumnBinding> root_needed(root->bindings.begin(),
                                                 root->bindings.end());
-  ColumnPruner pruner;
+  ColumnPruner pruner{catalog, {}};
   pruner.PruneSubtree(root, root_needed, /*preserve_all=*/false);
 }
 

@@ -31,6 +31,7 @@
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/expression_executor.hpp"
 #include "execution/operator_base.hpp"
 
 namespace rocksql {
@@ -188,18 +189,29 @@ class PhysicalUpdate final : public PhysicalSink {
  private:
   struct UpdatePlanBuffer;
 
+  [[nodiscard]] Status EvaluateAssignments(const DataChunk& chunk,
+                                           std::vector<Vector>* out_vecs);
   [[nodiscard]] Status ApplyStreamingUpdateRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
       std::vector<Value>* pk_vals,
-      std::span<const Value> extra_returning_vals);
+      std::span<const Value> extra_returning_vals,
+      std::string_view cached_old_pk_key = {});
   [[nodiscard]] Status EmitOrBufferRow(
       std::span<const Value> old_row, std::span<const Value> new_row,
       std::vector<Value>* old_pk_vals, std::vector<Value>* new_pk_vals,
-      std::span<const Value> extra_returning_vals);
+      std::span<const Value> extra_returning_vals,
+      std::string_view cached_old_pk_key = {});
   [[nodiscard]] Status FinalizeSlowPath();
 
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<BoundUpdateAssignment> assignments_;
+  // Persistent stateful executor bound to `assignments_` (MUST be declared
+  // AFTER `assignments_` so its `ExpressionState` tree destructs first).
+  ExpressionExecutor assignment_exec_;
+  bool assignment_exec_ready_ = false;
+  // Maps each table column `c in [0 .. total_cols - 1]` to its winning
+  // assignment index in `assignments_` (or `-1` if untouched).
+  std::vector<int32_t> col_to_assign_idx_;
   Transaction* txn_ = nullptr;
   std::unique_ptr<BoundExpr> where_predicate_;
   const ExecContext* exec_ctx_ = nullptr;
