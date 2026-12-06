@@ -106,7 +106,7 @@ Because on-disk format, internal catalog schema, and internal C++ API breaking c
 - [ ] Delete dead production code: `src/common/shared_gate.hpp` (+ stale refs/tests), blocking `int fd` `PgWire` API (migrate legacy wire tests to `wire_async`), `SpillPartitionSet`, `PipelineBuilder::Build()` + `allow_m3`, unused `UnionSink(state, bool)` ctor, `MvccGc::RunOnce(..., sync_wal)`, `ExecutePlanInTxn(..., prefer_chunks)`
 - [ ] Centralize micro-utilities in `common/`: `scope_exit.hpp`, `binary_codec.hpp`, `hash_utils.hpp` (`TransparentStringHash` + explicit `xxhash` / `XXH3_64bits` wrappers), `sql_ident.hpp` (`ParseQualifiedIdentifier`), unified PG epoch clock helpers; declare `xxhash` and `unordered-dense` in `vcpkg.json`
 - [ ] Offload `Session` teardown / `AbortForTermination` / `OnIdleInTransactionTimeout` and `WorkerPool::ReapExitedThreads()` (`std::thread::join()`) off the Asio `io_thread_`, and add bounded backpressure to `WorkerPool` queues
-- [ ] Propagate `ScopedBlockingWaitHooks` across `ParallelExecutor` worker threads
+- [ ] Document `ParallelExecutor` `BlockingWaitHooks` thread-ownership invariant (`WorkerPool::HandleEnterBlocking` owns `general_running_` exclusively for `WorkerPool` OS threads, so helper threads must not inherit `WorkerPool` hooks; coordinator thread already wraps `RunParallel` wait in `ScopedBlockingWait`)
 
 ### Wave 1: Lower-Engine Breaking Reset — Scheme B (`cf_index` + UDT + Native `MultiGet`), RowCodec v2 & MVCC-Native Catalog (Option B)
 - [ ] **1a — Storage Engine & RowCodec v2 (`cf_data` + `cf_index` + `cf_meta` UDT + `cf_sys`)**:
