@@ -40,6 +40,12 @@ void DataChunk::Reference(const DataChunk& other) {
   capacity_ = other.capacity_;
 }
 
+void DataChunk::DetachSharedBuffers() {
+  for (Vector& col : columns_) {
+    col.DetachSharedBuffer(size_);
+  }
+}
+
 void DataChunk::SetCardinality(size_t n) {
   assert(n <= capacity_);
   size_ = n;

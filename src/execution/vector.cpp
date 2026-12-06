@@ -1077,4 +1077,29 @@ void Vector::DetachForWrite() {
   buffer_ = std::move(cloned);
 }
 
+void Vector::DetachSharedBuffer(size_t nrows) {
+  if (!HasSharedBuffer()) {
+    return;
+  }
+
+  if (vector_type_ == VectorType::CONSTANT) {
+    Vector detached(type_, 1);
+    detached.CopySlotFrom(0, *this, 0);
+    detached.vector_type_ = VectorType::CONSTANT;
+    *this = std::move(detached);
+    return;
+  }
+
+  if (vector_type_ == VectorType::DICTIONARY) {
+    Flatten(nrows);
+    return;
+  }
+
+  Vector detached(type_, std::max<size_t>(nrows, 1));
+  for (size_t r = 0; r < nrows; ++r) {
+    detached.CopySlotFrom(r, *this, r);
+  }
+  *this = std::move(detached);
+}
+
 }  // namespace rocksql

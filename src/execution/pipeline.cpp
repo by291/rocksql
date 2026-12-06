@@ -2604,21 +2604,7 @@ struct Pipeline::ParallelGatherState {
       // `PhysicalProjection` refs) BEFORE crossing the queue boundary so worker
       // and consumer threads never race on `std::shared_ptr::use_count()`.
       if (!slot.ops.empty()) {
-        const size_t nrows = recycled.size();
-        for (size_t c = 0; c < recycled.column_count(); ++c) {
-          Vector& col = recycled.data(c);
-          if (col.HasSharedBuffer()) {
-            if (col.vector_type() != VectorType::FLAT) {
-              col.Flatten(nrows);
-            } else {
-              Vector detached(col.type(), std::max<size_t>(nrows, 1));
-              for (size_t r = 0; r < nrows; ++r) {
-                detached.CopySlotFrom(r, col, r);
-              }
-              col = std::move(detached);
-            }
-          }
-        }
+        recycled.DetachSharedBuffers();
       }
 
       bool hit_high_water = false;

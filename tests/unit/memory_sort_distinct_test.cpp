@@ -534,5 +534,126 @@ TEST(MemorySortDistinctUnitTest, SequentialSpillFileMultiRunNewRangeReader) {
   EXPECT_FALSE(fs::exists(saved_path));
 }
 
+TEST(MemorySortDistinctUnitTest, Xxh3AllFiveRowLayoutHashPathsExactParity) {
+  const LogicalType arr_int4 =
+      LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_t = LogicalType::Struct(
+      {{"a", LogicalType{TypeId::INT4}}, {"b", LogicalType{TypeId::TEXT}}},
+      "hash_pair", 20001);
+
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::BOOLEAN},
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},
+      LogicalType{TypeId::FLOAT8},
+      LogicalType::Numeric(10, 2),
+      LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},
+      LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},
+      LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},
+      LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},
+      arr_int4,
+      struct_t,
+  };
+
+  TupleDataCollection col(types);
+  DataChunk chunk;
+  chunk.Initialize(types, 3);
+
+  PgUuid uuid1{};
+  for (size_t i = 0; i < uuid1.bytes.size(); ++i) {
+    uuid1.bytes[i] = static_cast<uint8_t>(i + 1);
+  }
+
+  // Row 0: all non-null types (-0.0, 1 mon, JSONB 1).
+  chunk.data(0).SetValue(0, Value::MakeBool(true));
+  chunk.data(1).SetValue(0, Value::MakeInt4(-42));
+  chunk.data(2).SetValue(0, Value::MakeInt8(1234567890123LL));
+  chunk.data(3).SetValue(0, Value::MakeFloat8(-0.0));
+  chunk.data(4).SetValue(0, Value::MakeNumeric(12345, 10, 2));
+  chunk.data(5).SetValue(0, Value::MakeDate(100));
+  chunk.data(6).SetValue(0, Value::MakeTimestamp(1000000));
+  chunk.data(7).SetValue(0, Value::MakeTimestampTz(2000000));
+  chunk.data(8).SetValue(0, Value::MakeInterval(PgInterval{1, 0, 0}));
+  chunk.data(9).SetValue(0, Value::MakeUuid(uuid1));
+  chunk.data(10).SetValue(0, Value::MakeText("xxh3_long_text_payload_0123456789"));
+  chunk.data(11).SetValue(0, Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
+  chunk.data(12).SetValue(0, Value::ParseFromText(TypeId::JSONB, "1").value());
+  chunk.data(13).SetValue(
+      0, Value::MakeArray(arr_int4, {Value::MakeInt4(10), Value::Null(),
+                                     Value::MakeInt4(30)}));
+  chunk.data(14).SetValue(
+      0, Value::MakeStruct(struct_t,
+                           {Value::MakeInt4(7), Value::MakeText("hello")}));
+
+  // Row 1: PG-equal to Row 0 (+0.0, 30 days, JSONB 1.0).
+  chunk.data(0).SetValue(1, Value::MakeBool(true));
+  chunk.data(1).SetValue(1, Value::MakeInt4(-42));
+  chunk.data(2).SetValue(1, Value::MakeInt8(1234567890123LL));
+  chunk.data(3).SetValue(1, Value::MakeFloat8(+0.0));
+  chunk.data(4).SetValue(1, Value::MakeNumeric(12345, 10, 2));
+  chunk.data(5).SetValue(1, Value::MakeDate(100));
+  chunk.data(6).SetValue(1, Value::MakeTimestamp(1000000));
+  chunk.data(7).SetValue(1, Value::MakeTimestampTz(2000000));
+  chunk.data(8).SetValue(1, Value::MakeInterval(PgInterval{0, 30, 0}));
+  chunk.data(9).SetValue(1, Value::MakeUuid(uuid1));
+  chunk.data(10).SetValue(1, Value::MakeText("xxh3_long_text_payload_0123456789"));
+  chunk.data(11).SetValue(1, Value::MakeBytea(std::string("\x00\x01\xff\x7f", 4)));
+  chunk.data(12).SetValue(1, Value::ParseFromText(TypeId::JSONB, "1.0").value());
+  chunk.data(13).SetValue(
+      1, Value::MakeArray(arr_int4, {Value::MakeInt4(10), Value::Null(),
+                                     Value::MakeInt4(30)}));
+  chunk.data(14).SetValue(
+      1, Value::MakeStruct(struct_t,
+                           {Value::MakeInt4(7), Value::MakeText("hello")}));
+
+  // Row 2: all NULLs + NaN float.
+  for (size_t c = 0; c < types.size(); ++c) {
+    chunk.data(c).SetNull(2);
+  }
+  chunk.data(3).SetValue(2, Value::MakeFloat8(
+                                std::numeric_limits<double>::quiet_NaN()));
+  chunk.SetCardinality(3);
+
+  col.AppendChunk(chunk);
+
+  std::vector<size_t> all_cols;
+  all_cols.reserve(types.size());
+  for (size_t c = 0; c < types.size(); ++c) {
+    all_cols.push_back(c);
+  }
+
+  std::string scratch;
+  for (uint64_t seed : {uint64_t{0}, uint64_t{0x9e3779b97f4a7c15ULL}}) {
+    uint64_t batch_hashes[3] = {};
+    col.layout().HashVectorTupleBatch(chunk.columns(), 3, seed, batch_hashes,
+                                      &scratch);
+
+    for (size_t r = 0; r < 3; ++r) {
+      const uint64_t h_chunk =
+          col.layout().HashChunkRowRange(chunk, r, 0, types.size(), seed,
+                                         &scratch);
+      const uint64_t h_vec =
+          col.layout().HashVectorTuple(chunk.columns(), r, seed, &scratch);
+      const uint64_t h_compact_range =
+          col.layout().HashCompactRowRange(col.RowPtr(r), 0, types.size(), seed,
+                                           &scratch);
+      const uint64_t h_compact_cols = col.layout().HashCompactRowCols(
+          col.RowPtr(r), all_cols, seed, &scratch);
+
+      EXPECT_EQ(h_chunk, h_vec) << "row=" << r << " seed=" << seed;
+      EXPECT_EQ(h_chunk, batch_hashes[r]) << "row=" << r << " seed=" << seed;
+      EXPECT_EQ(h_chunk, h_compact_range) << "row=" << r << " seed=" << seed;
+      EXPECT_EQ(h_chunk, h_compact_cols) << "row=" << r << " seed=" << seed;
+    }
+
+    EXPECT_EQ(batch_hashes[0], batch_hashes[1]);
+    EXPECT_NE(batch_hashes[0], batch_hashes[2]);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

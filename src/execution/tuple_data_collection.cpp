@@ -11,9 +11,10 @@
 #include <limits>
 #include <utility>
 
+#include "common/composite_codec.hpp"
+#include "common/hash_utils.hpp"
 #include "common/jsonb_utils.hpp"
 #include "execution/tuple_utils.hpp"
-#include "common/composite_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -54,22 +55,30 @@ inline void AppendU32Le(uint32_t value, std::string* out) {
 }
 
 // -----------------------------------------------------------------------------
-// Canonical SplitMix64 Hashing Helpers
+// Canonical SIMD XXH3_64bits Hashing Helpers
 // -----------------------------------------------------------------------------
+//
+// All five `RowLayout` hash paths (`HashChunkRowRange`, `HashVectorTuple`,
+// `HashVectorTupleBatch`, `HashCompactRowRange`, `HashCompactRowCols`) and
+// `MixCompositeValue` funnel through these exact helpers so vector-side and
+// compact-row-side 64-bit hashes remain bit-for-bit identical while providing
+// full 64-bit avalanche for SwissTable salt (`hash >> 57`), spill partitioning
+// (`(hash >> 32) % P`), and `BlockedBloomFilter`.
 
 constexpr uint64_t kHashInitConstant = 0x517cc1b727220a95ULL;
 constexpr uint64_t kNullMixTag = 0x9e3779b97f4a7c15ULL;
 constexpr uint64_t kNonNullMixTag = 0x2545f4914f6cdd1dULL;
 
-[[nodiscard]] constexpr uint64_t SplitMix64(uint64_t x) noexcept {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return x ^ (x >> 31);
+[[nodiscard]] inline uint64_t HashInit(uint64_t seed) noexcept {
+  return HashRawBytes64(&kHashInitConstant, sizeof(kHashInitConstant), seed);
+}
+
+[[nodiscard]] inline uint64_t HashFinalize(uint64_t h, uint64_t seed) noexcept {
+  return HashRawBytes64(&h, sizeof(h), seed);
 }
 
 inline void MixU64(uint64_t* h, uint64_t v) noexcept {
-  *h = SplitMix64(*h ^ v);
+  *h = HashRawBytes64(&v, sizeof(v), *h);
 }
 
 inline void MixNull(uint64_t* h, size_t col_idx) noexcept {
@@ -92,8 +101,9 @@ inline void MixFloat8(uint64_t* h, double val) noexcept {
 
 inline void MixInt128(uint64_t* h, Int128 val) noexcept {
   const UInt128 u = static_cast<UInt128>(val);
-  MixU64(h, static_cast<uint64_t>(u));
-  MixU64(h, static_cast<uint64_t>(u >> 64));
+  const uint64_t words[2] = {static_cast<uint64_t>(u),
+                             static_cast<uint64_t>(u >> 64)};
+  *h = HashRawBytes64(words, sizeof(words), *h);
 }
 
 inline void MixInterval(uint64_t* h, const PgInterval& iv) noexcept {
@@ -103,34 +113,15 @@ inline void MixInterval(uint64_t* h, const PgInterval& iv) noexcept {
 }
 
 inline void MixUuid(uint64_t* h, const PgUuid& uuid) noexcept {
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-  std::memcpy(&lo, uuid.bytes.data(), sizeof(lo));
-  std::memcpy(&hi, uuid.bytes.data() + 8, sizeof(hi));
-  MixU64(h, lo);
-  MixU64(h, hi);
+  *h = HashRawBytes64(uuid.bytes.data(), uuid.bytes.size(), *h);
 }
 
 inline void MixBytes(uint64_t* h, std::string_view sv) noexcept {
   // Mix exact length first so adjacent column boundaries ("a","bc") vs
-  // ("ab","c") can never collide.
+  // ("ab","c") can never collide, then hash payload in one SIMD XXH3 pass.
   MixU64(h, static_cast<uint64_t>(sv.size()));
-
-  const auto* ptr = reinterpret_cast<const uint8_t*>(sv.data());
-  size_t remaining = sv.size();
-
-  while (remaining >= 8) {
-    uint64_t word = 0;
-    std::memcpy(&word, ptr, sizeof(word));
-    MixU64(h, word);
-    ptr += 8;
-    remaining -= 8;
-  }
-
-  if (remaining > 0) {
-    uint64_t tail = 0;
-    std::memcpy(&tail, ptr, remaining);
-    MixU64(h, tail);
+  if (!sv.empty()) {
+    *h = HashRawBytes64(sv.data(), sv.size(), *h);
   }
 }
 
@@ -1322,7 +1313,7 @@ uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
                                       size_t start_col, size_t col_count,
                                       uint64_t seed,
                                       std::string* jsonb_scratch) const {
-  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+  uint64_t h = HashInit(seed);
 
   for (size_t i = 0; i < col_count; ++i) {
     const size_t col = start_col + i;
@@ -1386,14 +1377,14 @@ uint64_t RowLayout::HashChunkRowRange(const DataChunk& chunk, size_t row_idx,
     }
   }
 
-  return SplitMix64(h ^ seed);
+  return HashFinalize(h, seed);
 }
 
 uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
                                     size_t row_idx, uint64_t seed,
                                     std::string* jsonb_scratch) const {
   assert(vecs.size() <= types_.size());
-  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+  uint64_t h = HashInit(seed);
 
   for (size_t i = 0; i < vecs.size(); ++i) {
     const Vector& vec = vecs[i];
@@ -1455,7 +1446,7 @@ uint64_t RowLayout::HashVectorTuple(std::span<const Vector> vecs,
     }
   }
 
-  return SplitMix64(h ^ seed);
+  return HashFinalize(h, seed);
 }
 
 void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
@@ -1471,7 +1462,7 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
 
   // Step 1: Seed every row's rolling hash state identically to
   // `HashVectorTuple` / `HashCompactRowRange`.
-  const uint64_t init_hash = SplitMix64(seed ^ kHashInitConstant);
+  const uint64_t init_hash = HashInit(seed);
   for (size_t r = 0; r < count; ++r) {
     out_hashes[r] = init_hash;
   }
@@ -1599,9 +1590,9 @@ void RowLayout::HashVectorTupleBatch(std::span<const Vector> vecs, size_t count,
     }
   }
 
-  // Step 3: Final SplitMix64 avalanche pass matching `HashVectorTuple`.
+  // Step 3: Final XXH3 avalanche pass matching `HashVectorTuple`.
   for (size_t r = 0; r < count; ++r) {
-    out_hashes[r] = SplitMix64(out_hashes[r] ^ seed);
+    out_hashes[r] = HashFinalize(out_hashes[r], seed);
   }
 }
 
@@ -1613,7 +1604,7 @@ uint64_t RowLayout::HashCompactRow(const uint8_t* row, uint64_t seed,
 uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
                                         size_t col_count, uint64_t seed,
                                         std::string* jsonb_scratch) const {
-  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+  uint64_t h = HashInit(seed);
 
   for (size_t i = 0; i < col_count; ++i) {
     const size_t col = start_col + i;
@@ -1670,14 +1661,14 @@ uint64_t RowLayout::HashCompactRowRange(const uint8_t* row, size_t start_col,
     }
   }
 
-  return SplitMix64(h ^ seed);
+  return HashFinalize(h, seed);
 }
 
 uint64_t RowLayout::HashCompactRowCols(const uint8_t* row,
                                        std::span<const size_t> col_indices,
                                        uint64_t seed,
                                        std::string* jsonb_scratch) const {
-  uint64_t h = SplitMix64(seed ^ kHashInitConstant);
+  uint64_t h = HashInit(seed);
 
   for (size_t i = 0; i < col_indices.size(); ++i) {
     const size_t col = col_indices[i];
@@ -1734,7 +1725,7 @@ uint64_t RowLayout::HashCompactRowCols(const uint8_t* row,
     }
   }
 
-  return SplitMix64(h ^ seed);
+  return HashFinalize(h, seed);
 }
 
 bool RowLayout::EqualCompactRowToChunk(const uint8_t* compact_row,

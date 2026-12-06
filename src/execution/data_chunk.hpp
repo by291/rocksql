@@ -45,6 +45,11 @@ class DataChunk {
   // active row count and capacity.
   void Reference(const DataChunk& other);
 
+  // Detaches every column sharing a `VectorBuffer` (or nested `ARRAY`/`STRUCT`
+  // child buffer) so all columns hold unique ownership (`!HasSharedBuffer()`)
+  // before crossing a thread boundary (e.g. parallel gather queues).
+  void DetachSharedBuffers();
+
   // Sets the active logical row count (`n <= capacity_`).
   void SetCardinality(size_t n);
 

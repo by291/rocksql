@@ -573,3 +573,69 @@ TEST(VectorExecTest, TextVectorResetAndSetConstantCoWSafety) {
     EXPECT_EQ(vec.GetValue(0).GetText(), "reused_const");
   }
 }
+
+TEST(VectorExecTest, DataChunkDetachSharedBuffersAllLayoutsAndNestedComposites) {
+  const LogicalType arr_text = LogicalType::Array(LogicalType{TypeId::TEXT});
+  const LogicalType struct_t = LogicalType::Struct(
+      {{"k", LogicalType{TypeId::INT4}}, {"v", LogicalType{TypeId::TEXT}}},
+      "detach_pair", 20002);
+
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::INT4},  // FLAT
+      LogicalType{TypeId::TEXT},  // CONSTANT non-null
+      LogicalType{TypeId::INT4},  // CONSTANT typed NULL
+      LogicalType{TypeId::TEXT},  // DICTIONARY
+      arr_text,                   // ARRAY<TEXT>
+      struct_t,                   // STRUCT
+  };
+
+  DataChunk src;
+  src.Initialize(types, 4);
+  for (size_t r = 0; r < 4; ++r) {
+    src.data(0).SetValue(r, Value::MakeInt4(static_cast<int32_t>(r * 10)));
+    src.data(3).SetValue(r, Value::MakeText("dict_row_" + std::to_string(r)));
+    src.data(4).SetValue(
+        r, Value::MakeArray(arr_text,
+                            {Value::MakeText("elem_a_" + std::to_string(r)),
+                             Value::MakeText("elem_b_" + std::to_string(r))}));
+    src.data(5).SetValue(
+        r, Value::MakeStruct(
+               struct_t, {Value::MakeInt4(static_cast<int32_t>(r)),
+                          Value::MakeText("sv_" + std::to_string(r))}));
+  }
+  src.data(1).SetConstant(Value::MakeText("const_payload"));
+  // Build a typed CONSTANT NULL (`type = INT4`, `IsNull(0) == true`).
+  src.data(2).SetConstant(Value::MakeInt4(0));
+  src.data(2).SetNull(0);
+  src.SetCardinality(4);
+
+  // Build `dst` referencing all columns of `src`, plus slicing col 3 as DICT.
+  DataChunk dst;
+  dst.Reference(src);
+  SelectionVector rev_sel(std::vector<uint32_t>{3, 2, 1, 0});
+  dst.data(3).Slice(rev_sel, 4);
+
+  for (size_t c = 0; c < types.size(); ++c) {
+    EXPECT_TRUE(dst.data(c).HasSharedBuffer()) << "col=" << c;
+  }
+
+  dst.DetachSharedBuffers();
+
+  for (size_t c = 0; c < types.size(); ++c) {
+    EXPECT_FALSE(dst.data(c).HasSharedBuffer()) << "col=" << c;
+  }
+  // CONSTANT columns must stay CONSTANT and preserve exact type (even NULL!).
+  EXPECT_EQ(dst.data(1).vector_type(), VectorType::CONSTANT);
+  EXPECT_EQ(dst.data(1).GetValue(0).GetText(), "const_payload");
+  EXPECT_EQ(dst.data(2).vector_type(), VectorType::CONSTANT);
+  EXPECT_EQ(dst.data(2).type().id, TypeId::INT4);
+  EXPECT_TRUE(dst.data(2).IsNull(0));
+
+  // Mutating `src` after detach must leave `dst` completely unaffected.
+  src.Reset();
+  EXPECT_EQ(dst.data(0).GetValue(2).GetInt4(), 20);
+  EXPECT_EQ(dst.data(3).GetValue(0).GetText(), "dict_row_3");
+  EXPECT_EQ(dst.data(3).GetValue(3).GetText(), "dict_row_0");
+  EXPECT_EQ(dst.data(4).GetValue(1).GetArray()[1].GetText(), "elem_b_1");
+  EXPECT_EQ(dst.data(5).GetValue(3).GetStruct()[1].GetText(), "sv_3");
+}

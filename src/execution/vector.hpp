@@ -275,6 +275,17 @@ class Vector {
   // Returns true if this vector's buffer or any nested child buffer is shared.
   [[nodiscard]] bool HasSharedBuffer() const noexcept;
 
+  // Ensures unique ownership (`!HasSharedBuffer()`) across `buffer_` and all
+  // nested `StringHeap` / `list_child` (`ARRAY`) / `struct_children` (`STRUCT`)
+  // buffers before handing this vector across a thread boundary:
+  //   - No-op when `!HasSharedBuffer()`.
+  //   - `CONSTANT`: clones into a fresh 1-slot `CONSTANT` buffer (preserving
+  //     exact `type_` even for typed NULLs without expanding to `nrows`).
+  //   - `DICTIONARY`: flattens `[0, nrows)` into a uniquely owned `FLAT` buffer.
+  //   - `FLAT`: clones slots `[0, nrows)` into a fresh uniquely owned `FLAT`
+  //     buffer of capacity `max(nrows, 1)`.
+  void DetachSharedBuffer(size_t nrows);
+
   // Drops `buffer_` strictly when it is currently shared (`HasSharedBuffer()`),
   // leaving privately owned (`use_count == 1`) buffers resident for zero-alloc
   // in-place reuse across chunks. Prevents persistent `ExpressionState` and
