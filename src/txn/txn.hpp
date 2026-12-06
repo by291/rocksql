@@ -46,6 +46,7 @@
 namespace rocksql {
 
 class RocksEngine;
+class StorageAccess;
 class SessionActivity;
 class TxnIterator;
 class TxnManager;
@@ -92,6 +93,7 @@ class Transaction {
   }
   [[nodiscard]] State state() const noexcept { return state_; }
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_; }
+  [[nodiscard]] StorageAccess* storage_access() const noexcept;
 
   // Tracks whether any snapshot-consuming query or DML statement has executed
   // in this transaction (`SET TRANSACTION` rejects characteristic changes once

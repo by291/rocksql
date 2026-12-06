@@ -71,6 +71,8 @@ Transaction::~Transaction() {
   }
 }
 
+StorageAccess* Transaction::storage_access() const noexcept { return engine_; }
+
 Status Transaction::BufferPut(std::string logical_key,
                               std::string encoded_value, WriteIntent intent) {
   // Defense-in-depth: Session enforces SQLSTATE 25006 before planning/executing

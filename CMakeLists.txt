@@ -32,6 +32,7 @@ add_library(rocksql_core STATIC
   src/common/type.cpp
   src/common/value.cpp
   src/storage/rocks_engine.cpp
+  src/storage/storage_access.cpp
   src/storage/key_codec.cpp
   src/storage/row_codec.cpp
   src/txn/commit_watermark_tracker.cpp

@@ -35,6 +35,7 @@
 #include <rocksdb/write_buffer_manager.h>
 
 #include "common/status.hpp"
+#include "storage/storage_access.hpp"
 
 namespace rocksql {
 
@@ -50,13 +51,15 @@ struct RocksEngineOptions {
 };
 
 // Owns the RocksDB instance and its `default`, `cf_meta`, and `cf_data` handles.
+// Implements `StorageAccess` so upper layers (`execution/`, `server/`) interact
+// with storage metadata without depending on `<rocksdb/...>`.
 // Non-copyable and non-movable so callers manage ownership via `unique_ptr`.
-class RocksEngine {
+class RocksEngine final : public StorageAccess {
  public:
   static constexpr const char* kCfMetaName = "cf_meta";
   static constexpr const char* kCfDataName = "cf_data";
 
-  ~RocksEngine();
+  ~RocksEngine() override;
 
   RocksEngine(const RocksEngine&) = delete;
   RocksEngine& operator=(const RocksEngine&) = delete;
@@ -67,6 +70,10 @@ class RocksEngine {
   // `default`, `cf_meta`, and `cf_data` column families.
   [[nodiscard]] static Result<std::unique_ptr<RocksEngine>> Open(
       const std::string& data_dir, const RocksEngineOptions& opts = {});
+
+  [[nodiscard]] StorageFormat format() const noexcept override {
+    return StorageFormat::ROW_ROCKSDB;
+  }
 
   [[nodiscard]] rocksdb::DB* db() const noexcept { return db_.get(); }
 
@@ -86,7 +93,7 @@ class RocksEngine {
   // Returns the filesystem directory passed to `RocksEngine::Open()`.
   // Used by `Database::Open()` and `TxnManager` to place transaction-private
   // temporary spill files under `<data_dir>/tmp` on the same filesystem.
-  [[nodiscard]] const std::string& data_dir() const noexcept {
+  [[nodiscard]] const std::string& data_dir() const noexcept override {
     return data_dir_;
   }
 
@@ -107,7 +114,7 @@ class RocksEngine {
   // Signals that a DDL operation wrote `DeleteRange` tombstones directly into
   // `cf_data` (without advancing `TxnManager::global_ts_`) so background GC
   // wakes on its next tick and compacts away the dropped key ranges.
-  void NotifyDataRangeDeleted() noexcept;
+  void NotifyDataRangeDeleted() noexcept override;
 
   // Runs an exclusive full-range manual compaction over `cf_data`.
   //
@@ -156,7 +163,7 @@ class RocksEngine {
   // Returns an empty vector when the table lives only in MemTable or a single
   // SST (allowing callers to switch cleanly to batched morsel scanning).
   [[nodiscard]] std::vector<std::string> CollectTableSplitKeys(
-      uint32_t table_id, size_t max_splits) const;
+      uint32_t table_id, size_t max_splits) const override;
 
   // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,
   // deduplicated **interior** MVCC logical keys strictly inside
@@ -166,7 +173,7 @@ class RocksEngine {
   // exact split points without clipping bias.
   [[nodiscard]] std::vector<std::string> CollectRangeSplitKeys(
       std::string_view start_key, std::string_view end_key,
-      size_t max_splits) const;
+      size_t max_splits) const override;
 
  private:
   RocksEngine(std::string data_dir,

@@ -41,6 +41,7 @@ class MemoryManager;
 class OlapAdmissionGate;
 class ParallelExecutor;
 class RocksEngine;
+class StorageAccess;
 class Session;
 class TxnManager;
 
@@ -117,6 +118,7 @@ class Database {
   [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeOnce();
 
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
+  [[nodiscard]] StorageAccess* storage_access() const noexcept;
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
   }

@@ -46,7 +46,7 @@
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/rocks_engine.hpp"
+#include "storage/storage_access.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -1265,9 +1265,10 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   // 5. Collect SST split keys and clip strictly inside `(narrowed_start,
   //    narrowed_end)` so Mode A morsels never escape the narrowed RF bounds.
   std::vector<std::string> split_keys;
-  if (txn_->engine() != nullptr && num_workers > 1) {
-    std::vector<std::string> raw_splits = txn_->engine()->CollectTableSplitKeys(
-        table_->table_id, static_cast<size_t>(num_workers) * 4);
+  if (txn_->storage_access() != nullptr && num_workers > 1) {
+    std::vector<std::string> raw_splits =
+        txn_->storage_access()->CollectTableSplitKeys(
+            table_->table_id, static_cast<size_t>(num_workers) * 4);
     split_keys.reserve(raw_splits.size());
     for (std::string& sk : raw_splits) {
       if (sk > narrowed_start && sk < narrowed_end) {

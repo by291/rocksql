@@ -34,7 +34,7 @@
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
-#include "storage/rocks_engine.hpp"
+#include "storage/storage_access.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -2450,15 +2450,16 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   std::vector<KeyRange> initial_ranges;
   bool sst_splits_found = false;
 
-  if (txn_->engine() != nullptr && req.max_workers > 1 &&
+  if (txn_->storage_access() != nullptr && req.max_workers > 1 &&
       coalesced.size() < target_morsels) {
     const size_t splits_per_range =
         std::max<size_t>(2, (target_morsels + coalesced.size() - 1) /
                                 coalesced.size());
     initial_ranges.reserve(coalesced.size() * splits_per_range);
     for (const ScanRange& rng : coalesced) {
-      std::vector<std::string> splits = txn_->engine()->CollectRangeSplitKeys(
-          rng.start_key, rng.end_key, splits_per_range);
+      std::vector<std::string> splits =
+          txn_->storage_access()->CollectRangeSplitKeys(
+              rng.start_key, rng.end_key, splits_per_range);
       if (splits.empty()) {
         initial_ranges.push_back(KeyRange{rng.start_key, rng.end_key});
       } else {

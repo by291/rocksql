@@ -243,7 +243,35 @@ def main() -> int:
     else:
         print("  [OK]   src/common/ headers have zero upward domain module includes")
 
-    # 2e. Removed dead headers must not reappear in includes.
+    # 2e. `src/execution/` must never include `storage/rocks_engine.hpp`, and
+    #     `src/execution/operators/` must have zero direct `<rocksdb/...>` includes.
+    exec_rocks_engine = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if rel.startswith("execution/") and "storage/rocks_engine.hpp" in incs
+    )
+    op_direct_rocks = sorted(
+        rel
+        for rel, incs in direct_sys.items()
+        if rel.startswith("execution/operators/")
+        and any(inc.startswith("rocksdb/") for inc in incs)
+    )
+    if exec_rocks_engine or op_direct_rocks:
+        failures.append(
+            f"execution/ leaks RocksEngine or direct <rocksdb/...>: "
+            f"rocks_engine={exec_rocks_engine}, direct_op_rocks={op_direct_rocks}"
+        )
+        print(
+            f"  [FAIL] execution/ RocksEngine/RocksDB leaks: "
+            f"{exec_rocks_engine + op_direct_rocks}"
+        )
+    else:
+        print(
+            "  [OK]   src/execution/ has zero storage/rocks_engine.hpp includes "
+            "and operators have zero direct <rocksdb/...>"
+        )
+
+    # 2f. Removed dead headers must not reappear in includes.
     dead_refs = [
         rel
         for rel, incs in direct_local.items()

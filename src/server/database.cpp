@@ -54,6 +54,10 @@ Database::Database(
       parallel_executor_(std::move(parallel_executor)),
       olap_gate_(std::move(olap_gate)) {}
 
+StorageAccess* Database::storage_access() const noexcept {
+  return engine_.get();
+}
+
 Database::~Database() {
   // Explicitly stop the intra-query parallel pool and join background workers
   // BEFORE `catalog_`, `session_registry_`, `txn_manager_`, `memory_manager_`,
