@@ -353,7 +353,11 @@ def main() -> int:
         print("  [OK]   zero nlohmann-json includes across src/ and tests/")
 
     # 2h. Removed dead headers must not reappear in includes.
-    dead_headers = {"common/shared_gate.hpp", "server/stats_analyzer.hpp"}
+    dead_headers = {
+        "common/shared_gate.hpp",
+        "server/stats_analyzer.hpp",
+        "server/wire/worker_pool.hpp",
+    }
     dead_refs = [
         f"{rel} -> {inc}"
         for rel, incs in direct_local.items()
@@ -395,6 +399,80 @@ def main() -> int:
         print(f"  [FAIL] src/execution/stats/ leaks: {stats_leaks}")
     else:
         print("  [OK]   src/execution/stats/ has zero transitive server/ or optimizer/ includes")
+
+    # 2j. Wave 2b `server/wire/` isolation:
+    #     Only `src/server/wire/*` and `src/main.cpp` may transitively include
+    #     any `server/wire/*` header. All non-wire `src/server/*` files (and
+    #     every lower layer) must stay 100% protocol-agnostic.
+    wire_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if not rel.startswith("server/wire/") and rel != "main.cpp"
+        for inc in incs
+        if inc.startswith("server/wire/")
+    )
+    if wire_leaks:
+        failures.append(f"server/wire/* leaked outside src/server/wire/ and main.cpp: {wire_leaks}")
+        print(f"  [FAIL] server/wire/ isolation violations: {wire_leaks}")
+    else:
+        print("  [OK]   server/wire/* is strictly confined to src/server/wire/ and src/main.cpp")
+
+    # 2k. Wave 2b `<asio/...>` strict confinement:
+    #     Transitive `<asio/...>` includes are confined strictly to the async
+    #     wire runtime files inside `src/server/wire/` (`pg_wire_async.hpp`,
+    #     `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_server.cpp`) — zero
+    #     leakage into `Session`, `Database`, `ResourceScheduler`, `WorkerPool`,
+    #     `pg_server.hpp`, or `main.cpp`.
+    asio_allowlist = {
+        "server/wire/pg_wire_async.hpp",
+        "server/wire/pg_wire.cpp",
+        "server/wire/pg_connection.hpp",
+        "server/wire/pg_connection.cpp",
+        "server/wire/pg_server.cpp",
+    }
+    asio_leaks = sorted(
+        rel
+        for rel, sys_incs in memo_sys.items()
+        if rel not in asio_allowlist
+        and any(inc == "asio.hpp" or inc.startswith("asio/") for inc in sys_incs)
+    )
+    if asio_leaks:
+        failures.append(f"<asio/...> leaked outside async wire files: {asio_leaks}")
+        print(f"  [FAIL] <asio/...> confinement violations: {asio_leaks}")
+    else:
+        print("  [OK]   <asio/...> is strictly confined to src/server/wire/ async files")
+
+    # 2l. Wave 2b `server/session_internal.hpp` privacy & `olap_admission_gate.hpp`
+    #     decoupling: `session_internal.hpp` must NEVER be included by
+    #     `session.hpp`, any `server/wire/*` file, or any file outside `server/`.
+    session_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "server/session_internal.hpp" in incs
+        and (
+            rel == "server/session.hpp"
+            or rel.startswith("server/wire/")
+            or not rel.startswith("server/")
+        )
+    )
+    olap_gate_leaks = sorted(
+        inc
+        for inc in memo_local.get("execution/olap_admission_gate.hpp", set())
+        if inc.startswith("binder/") or inc.startswith("planner/")
+    )
+    if session_internal_leaks or olap_gate_leaks:
+        failures.append(
+            f"Wave 2b header privacy violation: session_internal_leaks={session_internal_leaks}, "
+            f"olap_gate_leaks={olap_gate_leaks}"
+        )
+        print(
+            f"  [FAIL] Wave 2b privacy violations: {session_internal_leaks + olap_gate_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   server/session_internal.hpp is private to non-wire src/server/ "
+            "and olap_admission_gate.hpp has zero binder/planner includes"
+        )
 
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
     mod_nodes: set[str] = set()
