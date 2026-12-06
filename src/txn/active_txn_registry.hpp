@@ -124,7 +124,7 @@ struct ActiveTxnRegistry {
         oldest = std::min(oldest, s.min_read_ts.load(std::memory_order_seq_cst));
       }
 
-      gc_state->live_safe_gc_ts.store(oldest, std::memory_order_release);
+      gc_state->live_safe_gc_ts.store(oldest, std::memory_order_seq_cst);
 
       if (publish_dirty.load(std::memory_order_seq_cst)) {
         continue;
@@ -139,25 +139,41 @@ struct ActiveTxnRegistry {
     }
   }
 
-  // Fast-path watermark publication gate: bypasses `publish_mu` when
-  // `local_needs_publish == false` and no publisher is currently in flight,
-  // while using the `publish_dirty` handshake whenever a publisher IS active.
-  void MaybePublishWatermark(bool local_needs_publish) noexcept {
+  // Fast-path watermark publication gate: checks `publish_in_flight` (`seq_cst`)
+  // STRICTLY BEFORE loading `live_safe_gc_ts`.
+  //
+  // Why this order is mandatory (Zero Permanently Stuck Watermark Proof):
+  //   - If a publisher IS in flight (`publish_in_flight != 0`), `live_safe_gc_ts`
+  //     may still reflect a pre-publish value while the publisher has already
+  //     scanned an older state. Raising `publish_dirty = true` (`seq_cst`) and
+  //     re-checking `publish_in_flight == 0` guarantees either the in-flight
+  //     publisher loops and re-scans our `seq_cst` state updates or this caller
+  //     publishes after the in-flight publisher exits.
+  //   - If `publish_in_flight == 0` (`seq_cst`), every completed publisher has
+  //     already stored `live_safe_gc_ts` (`seq_cst`) before decrementing
+  //     `publish_in_flight`, and any publisher starting later is guaranteed to
+  //     observe our prior `seq_cst` updates to `latest_global_ts` and
+  //     `shards[i].min_read_ts`. Thus `needs_publish_fn(cur_gc_ts)` evaluates
+  //     against an exact, non-stale watermark while keeping the OLAP-pinned
+  //     fast path lock-free (zero `publish_mu` / `publish_dirty` writes).
+  template <typename NeedsPublishFn>
+  void MaybePublishWatermark(const NeedsPublishFn& needs_publish_fn) noexcept {
     if (!gc_state) {
       return;
     }
-    if (local_needs_publish) {
-      PublishWatermark();
+
+    if (publish_in_flight.load(std::memory_order_seq_cst) != 0) {
+      publish_dirty.store(true, std::memory_order_seq_cst);
+      if (publish_in_flight.load(std::memory_order_seq_cst) == 0 &&
+          publish_dirty.exchange(false, std::memory_order_seq_cst)) {
+        PublishWatermark();
+      }
       return;
     }
 
-    if (publish_in_flight.load(std::memory_order_seq_cst) == 0) {
-      return;
-    }
-
-    publish_dirty.store(true, std::memory_order_seq_cst);
-    if (publish_in_flight.load(std::memory_order_seq_cst) == 0 &&
-        publish_dirty.exchange(false, std::memory_order_seq_cst)) {
+    const uint64_t cur_gc_ts =
+        gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst);
+    if (needs_publish_fn(cur_gc_ts)) {
       PublishWatermark();
     }
   }
@@ -169,12 +185,19 @@ struct ActiveTxnRegistry {
   }
 
   // Registers a brand-new transaction on its shard using the 2-step Dekker
-  // `seq_cst` pre-pin (`A1..A4`) without ever acquiring `publish_mu`.
+  // `seq_cst` pre-pin (`A1..A4`) without acquiring `publish_mu` on the common
+  // path. If Step A2's transient `pre_ts` lowered `s.min_read_ts` below Step
+  // A4's final shard minimum (because a concurrent commit advanced `VisibleTs`
+  // between A1 and A3) or `AdvanceLatestGlobalTs(read_ts)` advanced the global
+  // watermark, runs `MaybePublishWatermark` so a concurrent publisher that
+  // observed the transient pre-pin can never leave `live_safe_gc_ts` wedged.
   template <typename SamplerFn>
   [[nodiscard]] uint64_t RegisterWithSampler(
       uint64_t txn_id, const SamplerFn& sample_visible_ts) {
     Shard& s = shards[ShardIndex(txn_id)];
     uint64_t read_ts = 0;
+    uint64_t pinned_pre = kMaxTs;
+    bool dropped_transient_pin = false;
     {
       std::lock_guard<std::mutex> lock(s.mu);
       const uint64_t prev_min = s.min_read_ts.load(std::memory_order_relaxed);
@@ -182,8 +205,8 @@ struct ActiveTxnRegistry {
       // Dekker A1 -> A2: Pre-pin a conservative lower bound (`<= read_ts`)
       // with `seq_cst` BEFORE sampling the final snapshot timestamp.
       const uint64_t pre_ts = sample_visible_ts();
-      s.min_read_ts.store(std::min(prev_min, pre_ts),
-                          std::memory_order_seq_cst);
+      pinned_pre = std::min(prev_min, pre_ts);
+      s.min_read_ts.store(pinned_pre, std::memory_order_seq_cst);
 
       // Dekker A3: Sample actual snapshot timestamp (`seq_cst`).
       read_ts = sample_visible_ts();
@@ -206,11 +229,22 @@ struct ActiveTxnRegistry {
       }
 
       // Dekker A4: Publish exact shard minimum (`seq_cst`).
-      s.min_read_ts.store(s.read_ts_counts.begin()->first,
-                          std::memory_order_seq_cst);
+      const uint64_t new_shard_min = s.read_ts_counts.begin()->first;
+      s.min_read_ts.store(new_shard_min, std::memory_order_seq_cst);
+      dropped_transient_pin =
+          (pinned_pre < prev_min && pinned_pre < new_shard_min);
     }
 
-    (void)AdvanceLatestGlobalTs(read_ts);
+    const auto [latest_advanced, old_latest] = AdvanceLatestGlobalTs(read_ts);
+    if (dropped_transient_pin || latest_advanced) {
+      MaybePublishWatermark([&](uint64_t cur_gc_ts) noexcept {
+        const bool pin_affected =
+            dropped_transient_pin && (pinned_pre <= cur_gc_ts);
+        const bool latest_affected =
+            latest_advanced && (cur_gc_ts == old_latest);
+        return pin_affected || latest_affected;
+      });
+    }
     return read_ts;
   }
 
@@ -249,14 +283,13 @@ struct ActiveTxnRegistry {
 
     const auto [latest_advanced, old_latest] =
         AdvanceLatestGlobalTs(new_read_ts);
-    const uint64_t cur_gc_ts =
-        gc_state ? gc_state->live_safe_gc_ts.load(std::memory_order_acquire)
-                 : 0;
-    const bool min_affected =
-        (new_shard_min != old_shard_min) &&
-        (old_shard_min <= cur_gc_ts || new_shard_min < cur_gc_ts);
-    const bool latest_affected = latest_advanced && (cur_gc_ts == old_latest);
-    MaybePublishWatermark(min_affected || latest_affected);
+    MaybePublishWatermark([&](uint64_t cur_gc_ts) noexcept {
+      const bool min_affected =
+          (new_shard_min != old_shard_min) &&
+          (old_shard_min <= cur_gc_ts || new_shard_min < cur_gc_ts);
+      const bool latest_affected = latest_advanced && (cur_gc_ts == old_latest);
+      return min_affected || latest_affected;
+    });
   }
 
   void Unregister(uint64_t txn_id) {
@@ -288,12 +321,9 @@ struct ActiveTxnRegistry {
       return;
     }
 
-    const uint64_t cur_gc_ts =
-        gc_state ? gc_state->live_safe_gc_ts.load(std::memory_order_acquire)
-                 : 0;
-    const bool min_affected =
-        (new_shard_min != old_shard_min) && (old_shard_min <= cur_gc_ts);
-    MaybePublishWatermark(min_affected);
+    MaybePublishWatermark([&](uint64_t cur_gc_ts) noexcept {
+      return (new_shard_min != old_shard_min) && (old_shard_min <= cur_gc_ts);
+    });
   }
 
   void OnCommit(uint64_t txn_id, uint64_t commit_ts) {
@@ -321,13 +351,12 @@ struct ActiveTxnRegistry {
       s.min_read_ts.store(new_shard_min, std::memory_order_seq_cst);
     }
 
-    const uint64_t cur_gc_ts =
-        gc_state ? gc_state->live_safe_gc_ts.load(std::memory_order_acquire)
-                 : 0;
-    const bool min_affected =
-        (new_shard_min != old_shard_min) && (old_shard_min <= cur_gc_ts);
-    const bool latest_affected = latest_advanced && (cur_gc_ts == old_latest);
-    MaybePublishWatermark(min_affected || latest_affected);
+    MaybePublishWatermark([&](uint64_t cur_gc_ts) noexcept {
+      const bool min_affected =
+          (new_shard_min != old_shard_min) && (old_shard_min <= cur_gc_ts);
+      const bool latest_affected = latest_advanced && (cur_gc_ts == old_latest);
+      return min_affected || latest_affected;
+    });
   }
 
   void OnExternalCommit(uint64_t commit_ts) {
@@ -336,10 +365,8 @@ struct ActiveTxnRegistry {
       return;
     }
 
-    const uint64_t cur_gc_ts =
-        gc_state ? gc_state->live_safe_gc_ts.load(std::memory_order_acquire)
-                 : 0;
-    MaybePublishWatermark(cur_gc_ts == old_latest);
+    MaybePublishWatermark(
+        [&](uint64_t cur_gc_ts) noexcept { return cur_gc_ts == old_latest; });
   }
 
   [[nodiscard]] size_t ActiveTxnCount() const noexcept {

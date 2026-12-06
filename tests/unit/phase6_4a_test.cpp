@@ -584,20 +584,24 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
         }
 
         // Mix read-write commits, read-only unregisters, and external commits.
+        // Pass the contiguous published `new_vis` returned by
+        // `watermark.Complete()` (preserving the Dekker precondition
+        // `visible_ts_ >= latest_global_ts` even when concurrent spans
+        // complete out of order).
         if (((i + t) % 3) == 0) {
           auto alloc = watermark.AllocateBatch(1);
           ASSERT_TRUE(alloc.ok());
           const uint64_t cts = alloc.value();
-          (void)watermark.Complete(cts, 1);
-          registry.OnCommit(txn_id, cts);
+          const uint64_t new_vis = watermark.Complete(cts, 1);
+          registry.OnCommit(txn_id, new_vis);
         } else {
           registry.Unregister(txn_id);
           if ((i % 11) == 0) {
             auto alloc = watermark.AllocateBatch(1);
             ASSERT_TRUE(alloc.ok());
             const uint64_t ext_cts = alloc.value();
-            (void)watermark.Complete(ext_cts, 1);
-            registry.OnExternalCommit(ext_cts);
+            const uint64_t new_vis = watermark.Complete(ext_cts, 1);
+            registry.OnExternalCommit(new_vis);
           }
         }
       }
@@ -640,6 +644,109 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
   EXPECT_EQ(registry.ActiveTxnCount(), 0u);
   EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
             watermark.VisibleTs());
+}
+
+TEST(Phase6_4aTest,
+     ActiveTxnRegistryTransientPrePinAndPublishHandshakeNeverWedgeWatermark) {
+  auto gc_state = std::make_shared<GcState>();
+  detail::ActiveTxnRegistry registry;
+  CommitWatermarkTracker watermark(10);
+  registry.Initialize(10, gc_state);
+  ASSERT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 10u);
+
+  // 1. Deterministic reproduction of Critical Bug #1:
+  //    T1 samples `pre_ts = 10` (Step A1) and pre-pins shard `s1` to `10`
+  //    (Step A2). Before Step A3 runs, a concurrent commit `11` completes and
+  //    calls `OnExternalCommit(11)` -> `PublishWatermark()` observes T1's
+  //    transient pre-pin `10` and writes `live_safe_gc_ts = 10`. T1 then
+  //    samples `read_ts = 11` (Step A3) and publishes shard min `11` (Step A4).
+  //    `RegisterWithSampler()` MUST detect the dropped transient pre-pin and
+  //    immediately publish `live_safe_gc_ts = 11` (never wedging at `10`!).
+  int sampler_calls = 0;
+  const uint64_t t1_read_ts = registry.RegisterWithSampler(1, [&]() {
+    ++sampler_calls;
+    if (sampler_calls == 1) {
+      return watermark.VisibleTs();  // 10
+    }
+    // Simulate concurrent commit 11 publishing while A2 pre-pin == 10.
+    auto alloc = watermark.AllocateBatch(1);
+    EXPECT_TRUE(alloc.ok());
+    const uint64_t cts = alloc.value();
+    (void)watermark.Complete(cts, 1);
+    registry.OnExternalCommit(cts);
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 10u);
+    return watermark.VisibleTs();  // 11
+  });
+
+  EXPECT_EQ(t1_read_ts, 11u);
+  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 11u);
+
+  // Subsequent Unregister + Commit 12 MUST also keep advancing cleanly.
+  registry.Unregister(1);
+  auto alloc12 = watermark.AllocateBatch(1);
+  ASSERT_TRUE(alloc12.ok());
+  (void)watermark.Complete(alloc12.value(), 1);
+  registry.OnExternalCommit(alloc12.value());
+  EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst), 12u);
+
+  // 2. Repeated burst-to-quiescence stress targeting Critical Bug #2
+  //    (concurrent OLAP Unregister + OLTP OnCommit racing with in-flight
+  //    `PublishWatermark()`): after EVERY SINGLE quiescent burst,
+  //    `live_safe_gc_ts` MUST equal `watermark.VisibleTs()` with ZERO wedges!
+  std::atomic<uint64_t> next_tid{100};
+  for (int burst = 0; burst < 120; ++burst) {
+    const uint64_t olap_tid = next_tid.fetch_add(1);
+    const uint64_t olap_ts = registry.RegisterWithSampler(
+        olap_tid, [&]() { return watermark.VisibleTs(); });
+
+    // Advance watermark by 1 so `olap_ts < latest_global_ts`.
+    auto a1 = watermark.AllocateBatch(1);
+    ASSERT_TRUE(a1.ok());
+    (void)watermark.Complete(a1.value(), 1);
+    registry.OnExternalCommit(a1.value());
+    EXPECT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
+              olap_ts);
+
+    // Register 4 OLTP txns on distinct shards at the newer timestamp.
+    std::array<uint64_t, 4> oltp_tids{};
+    for (size_t k = 0; k < oltp_tids.size(); ++k) {
+      oltp_tids[k] = next_tid.fetch_add(1);
+      (void)registry.RegisterWithSampler(
+          oltp_tids[k], [&]() { return watermark.VisibleTs(); });
+    }
+
+    // Race `Unregister(olap_tid)` simultaneously against 4 `OnCommit()`s!
+    std::atomic<bool> go{false};
+    std::thread t_olap([&]() {
+      while (!go.load(std::memory_order_acquire)) {
+      }
+      registry.Unregister(olap_tid);
+    });
+    std::vector<std::thread> t_oltps;
+    t_oltps.reserve(oltp_tids.size());
+    for (uint64_t tid : oltp_tids) {
+      t_oltps.emplace_back([&, tid]() {
+        while (!go.load(std::memory_order_acquire)) {
+        }
+        auto alloc = watermark.AllocateBatch(1);
+        ASSERT_TRUE(alloc.ok());
+        const uint64_t cts = alloc.value();
+        const uint64_t new_vis = watermark.Complete(cts, 1);
+        registry.OnCommit(tid, new_vis);
+      });
+    }
+
+    go.store(true, std::memory_order_release);
+    t_olap.join();
+    for (auto& th : t_oltps) {
+      th.join();
+    }
+
+    ASSERT_EQ(registry.ActiveTxnCount(), 0u);
+    ASSERT_EQ(gc_state->live_safe_gc_ts.load(std::memory_order_seq_cst),
+              watermark.VisibleTs())
+        << "Watermark wedged on burst " << burst;
+  }
 }
 
 // =============================================================================
