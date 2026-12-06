@@ -88,14 +88,19 @@ struct RocksEngine::Impl {
   }
 
   // Routes a logical key (or keyspace prefix) to its owning UDT Column Family:
-  // `cf_index` iff `key[0] == KeyCodec::kIndexPrefix (0x02)`, else `cf_data`.
-  // (Extended to route `kMetaPrefix (0x03) -> cf_meta` when `cf_meta` flips to
-  // UDT in Wave 1c Task 3.)
+  //   - `KeyCodec::kMetaPrefix  (0x03)` -> `cf_meta`
+  //   - `KeyCodec::kIndexPrefix (0x02)` -> `cf_index`
+  //   - otherwise (`0x01`)              -> `cf_data`
   [[nodiscard]] rocksdb::ColumnFamilyHandle* DataCfForKey(
       std::string_view logical_key) const noexcept {
-    if (!logical_key.empty() &&
-        static_cast<uint8_t>(logical_key[0]) == KeyCodec::kIndexPrefix) {
-      return cf_index;
+    if (!logical_key.empty()) {
+      const uint8_t tag = static_cast<uint8_t>(logical_key[0]);
+      if (tag == KeyCodec::kMetaPrefix) {
+        return cf_meta;
+      }
+      if (tag == KeyCodec::kIndexPrefix) {
+        return cf_index;
+      }
     }
     return cf_data;
   }
@@ -172,21 +177,6 @@ void StorageWriteBatch::DeleteSys(std::string_view key) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr);
   impl_->batch.Delete(impl_->engine->impl_->cf_sys,
-                      rocksdb::Slice(key.data(), key.size()));
-}
-
-void StorageWriteBatch::PutMeta(std::string_view key, std::string_view value) {
-  assert(impl_ != nullptr && impl_->engine != nullptr &&
-         impl_->engine->impl_ != nullptr);
-  impl_->batch.Put(impl_->engine->impl_->cf_meta,
-                   rocksdb::Slice(key.data(), key.size()),
-                   rocksdb::Slice(value.data(), value.size()));
-}
-
-void StorageWriteBatch::DeleteMeta(std::string_view key) {
-  assert(impl_ != nullptr && impl_->engine != nullptr &&
-         impl_->engine->impl_ != nullptr);
-  impl_->batch.Delete(impl_->engine->impl_->cf_meta,
                       rocksdb::Slice(key.data(), key.size()));
 }
 
@@ -620,15 +610,52 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // unlocking parallel subcompactions across large LSM ranges.
   db_options.max_subcompactions = 4;
 
-  // Non-UDT options shared by `default`, `cf_meta` (stays non-UDT until Task 3
-  // atomic UDT catalog switch), and `cf_sys` (system watermarks).
-  rocksdb::ColumnFamilyOptions cf_plain_options;
-  cf_plain_options.compression = rocksdb::kLZ4Compression;
+  // Non-UDT options for the unused `default` RocksDB sentinel CF.
+  rocksdb::ColumnFamilyOptions cf_default_options;
+  cf_default_options.compression = rocksdb::kLZ4Compression;
 
-  rocksdb::BlockBasedTableOptions cf_plain_table_opts;
-  cf_plain_table_opts.block_cache = block_cache;
-  cf_plain_options.table_factory.reset(
-      rocksdb::NewBlockBasedTableFactory(cf_plain_table_opts));
+  rocksdb::BlockBasedTableOptions cf_default_table_opts;
+  cf_default_table_opts.block_cache = block_cache;
+  cf_default_options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(cf_default_table_opts));
+
+  // `cf_sys` (non-UDT runtime watermarks, sequence counters, stats, gc_drop):
+  //   - LZ4 compression + 10-bit Whole-Key Full Bloom Filter for fast point
+  //     reads of `meta:last_commit_ts`, `seq_val:<sid>`, and `stats:<tid>`.
+  rocksdb::ColumnFamilyOptions cf_sys_options;
+  cf_sys_options.compression = rocksdb::kLZ4Compression;
+
+  rocksdb::BlockBasedTableOptions cf_sys_table_opts;
+  cf_sys_table_opts.block_size = kCfIndexBlockSizeBytes;
+  cf_sys_table_opts.filter_policy.reset(
+      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
+  cf_sys_table_opts.whole_key_filtering = true;
+  cf_sys_table_opts.block_cache = block_cache;
+  cf_sys_table_opts.cache_index_and_filter_blocks = true;
+  cf_sys_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
+  cf_sys_options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(cf_sys_table_opts));
+
+  // `cf_meta` (MVCC-versioned catalog definitions, `0x03` prefix):
+  //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
+  //   - 4 KiB data blocks + 10-bit Whole-Key Full Bloom Filter + all-level LZ4.
+  rocksdb::ColumnFamilyOptions cf_meta_options;
+  cf_meta_options.comparator = rocksdb::BytewiseComparatorWithU64Ts();
+  cf_meta_options.persist_user_defined_timestamps = true;
+  cf_meta_options.num_levels = 7;
+  cf_meta_options.compression = rocksdb::kLZ4Compression;
+  cf_meta_options.bottommost_compression = rocksdb::kLZ4Compression;
+
+  rocksdb::BlockBasedTableOptions cf_meta_table_opts;
+  cf_meta_table_opts.block_size = kCfIndexBlockSizeBytes;
+  cf_meta_table_opts.filter_policy.reset(
+      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
+  cf_meta_table_opts.whole_key_filtering = true;
+  cf_meta_table_opts.block_cache = block_cache;
+  cf_meta_table_opts.cache_index_and_filter_blocks = true;
+  cf_meta_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
+  cf_meta_options.table_factory.reset(
+      rocksdb::NewBlockBasedTableFactory(cf_meta_table_opts));
 
   // `cf_data` (table rows, `0x01` prefix):
   //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
@@ -688,11 +715,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
       rocksdb::NewBlockBasedTableFactory(cf_index_table_opts));
 
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
-      {rocksdb::kDefaultColumnFamilyName, cf_plain_options},
-      {kCfMetaName, cf_plain_options},
+      {rocksdb::kDefaultColumnFamilyName, cf_default_options},
+      {kCfMetaName, cf_meta_options},
       {kCfDataName, cf_data_options},
       {kCfIndexName, cf_index_options},
-      {kCfSysName, cf_plain_options},
+      {kCfSysName, cf_sys_options},
   };
 
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
@@ -724,59 +751,77 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   rocksdb::ColumnFamilyHandle* cf_index = handles[3];
   rocksdb::ColumnFamilyHandle* cf_sys = handles[4];
 
-  // Recover MANIFEST-persisted `full_history_ts_low` from both UDT column
-  // families and harmonize them if a prior crash occurred between updating
-  // `cf_data` and `cf_index`.
+  // Recover MANIFEST-persisted `full_history_ts_low` across all three UDT
+  // column families (`cf_data`, `cf_index`, `cf_meta`) and harmonize any
+  // lagging CF if a prior crash occurred mid-advancement.
   std::string data_ts_low_buf;
   std::string index_ts_low_buf;
+  std::string meta_ts_low_buf;
   const rocksdb::Status s_data =
       db->GetFullHistoryTsLow(cf_data, &data_ts_low_buf);
   const rocksdb::Status s_index =
       db->GetFullHistoryTsLow(cf_index, &index_ts_low_buf);
-  if (!s_data.ok() || !s_index.ok()) {
+  const rocksdb::Status s_meta =
+      db->GetFullHistoryTsLow(cf_meta, &meta_ts_low_buf);
+  if (!s_data.ok() || !s_index.ok() || !s_meta.ok()) {
     cleanup_handles();
+    const rocksdb::Status& first_err =
+        !s_data.ok() ? s_data : (!s_index.ok() ? s_index : s_meta);
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "RocksEngine::Open: GetFullHistoryTsLow failed: " +
-            (!s_data.ok() ? s_data.ToString() : s_index.ToString()));
+            first_err.ToString());
   }
 
   auto data_ts_res = DecodeTsLowBuffer(data_ts_low_buf);
   auto index_ts_res = DecodeTsLowBuffer(index_ts_low_buf);
-  if (!data_ts_res.ok() || !index_ts_res.ok()) {
+  auto meta_ts_res = DecodeTsLowBuffer(meta_ts_low_buf);
+  if (!data_ts_res.ok() || !index_ts_res.ok() || !meta_ts_res.ok()) {
     cleanup_handles();
-    return !data_ts_res.ok() ? data_ts_res.status() : index_ts_res.status();
+    if (!data_ts_res.ok()) {
+      return data_ts_res.status();
+    }
+    if (!index_ts_res.ok()) {
+      return index_ts_res.status();
+    }
+    return meta_ts_res.status();
   }
 
   const uint64_t data_ts_low = data_ts_res.value();
   const uint64_t index_ts_low = index_ts_res.value();
-  const uint64_t recovered_ts_low = std::max(data_ts_low, index_ts_low);
+  const uint64_t meta_ts_low = meta_ts_res.value();
+  const uint64_t recovered_ts_low =
+      std::max({data_ts_low, index_ts_low, meta_ts_low});
 
-  if (recovered_ts_low > data_ts_low) {
+  auto harmonize_cf = [&](rocksdb::ColumnFamilyHandle* cf, uint64_t cur_low,
+                          const char* cf_name) -> Status {
+    if (recovered_ts_low <= cur_low) {
+      return Status::Ok();
+    }
     std::string ts_buf;
     rocksdb::EncodeU64Ts(recovered_ts_low, &ts_buf);
-    if (const rocksdb::Status st =
-            db->IncreaseFullHistoryTsLow(cf_data, ts_buf);
+    if (const rocksdb::Status st = db->IncreaseFullHistoryTsLow(cf, ts_buf);
         !st.ok()) {
-      cleanup_handles();
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "RocksEngine::Open: failed to harmonize cf_data ts_low: " +
-              st.ToString());
+          std::string("RocksEngine::Open: failed to harmonize ") + cf_name +
+              " ts_low: " + st.ToString());
     }
+    return Status::Ok();
+  };
+
+  if (Status st = harmonize_cf(cf_data, data_ts_low, kCfDataName); !st.ok()) {
+    cleanup_handles();
+    return st;
   }
-  if (recovered_ts_low > index_ts_low) {
-    std::string ts_buf;
-    rocksdb::EncodeU64Ts(recovered_ts_low, &ts_buf);
-    if (const rocksdb::Status st =
-            db->IncreaseFullHistoryTsLow(cf_index, ts_buf);
-        !st.ok()) {
-      cleanup_handles();
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RocksEngine::Open: failed to harmonize cf_index ts_low: " +
-              st.ToString());
-    }
+  if (Status st = harmonize_cf(cf_index, index_ts_low, kCfIndexName);
+      !st.ok()) {
+    cleanup_handles();
+    return st;
+  }
+  if (Status st = harmonize_cf(cf_meta, meta_ts_low, kCfMetaName); !st.ok()) {
+    cleanup_handles();
+    return st;
   }
 
   auto impl = std::make_unique<Impl>();
@@ -864,6 +909,15 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
             s_index.ToString());
   }
 
+  const rocksdb::Status s_meta =
+      impl_->db->IncreaseFullHistoryTsLow(impl_->cf_meta, ts_buf);
+  if (!s_meta.ok()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::AdvanceFullHistoryTsLow(cf_meta) failed: " +
+            s_meta.ToString());
+  }
+
   last_ts_low_.store(ts_low, std::memory_order_release);
   return Status::Ok();
 }
@@ -913,37 +967,16 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
   if (Status st = compact_cf(impl_->cf_index, kCfIndexName); !st.ok()) {
     return st;
   }
+  if (Status st = compact_cf(impl_->cf_meta, kCfMetaName); !st.ok()) {
+    return st;
+  }
 
   return Status::Ok();
 }
 
 // =============================================================================
-// Plain CF Reads/Writes & Atomic WriteBatch Persistence
+// Plain CF (`cf_sys`) Reads/Writes & Atomic WriteBatch Persistence
 // =============================================================================
-
-Result<std::optional<std::string>> RocksEngine::GetMeta(
-    std::string_view key) const {
-  std::string value;
-  const rocksdb::Status status = impl_->db->Get(
-      rocksdb::ReadOptions(), impl_->cf_meta,
-      rocksdb::Slice(key.data(), key.size()), &value);
-
-  if (status.IsNotFound()) {
-    return std::optional<std::string>{std::nullopt};
-  }
-
-  if (!status.ok()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "RocksDB GetMeta failed: " + status.ToString());
-  }
-
-  return std::optional<std::string>{std::move(value)};
-}
-
-std::unique_ptr<StorageIterator> RocksEngine::NewMetaIterator() const {
-  return std::make_unique<RocksPlainStorageIterator>(
-      impl_->db.get(), impl_->cf_meta, std::string_view{}, std::string_view{});
-}
 
 Result<std::optional<std::string>> RocksEngine::GetSys(
     std::string_view key) const {

@@ -19,6 +19,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -431,7 +432,9 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
     CreateTableRequest bad_req;
     bad_req.table_name = "bad_num";
     bad_req.columns = {{0, "n", LogicalType{TypeId::NUMERIC}, true}};
-    EXPECT_EQ(cat->CreateTable(bad_req).status().sql_state(),
+    EXPECT_EQ(test_helpers::TestCreateTable(cat.get(), eng.get(), bad_req)
+                  .status()
+                  .sql_state(),
               SqlState::SYNTAX_ERROR);
 
     CreateTableRequest req;
@@ -443,7 +446,7 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
         {3, "ts", {TypeId::TIMESTAMP}, true},
     };
     req.pk_column_names = {"id"};
-    auto created = cat->CreateTable(req);
+    auto created = test_helpers::TestCreateTable(cat.get(), eng.get(), req);
     ASSERT_TRUE(created.ok()) << created.status().message();
   }
 
@@ -472,8 +475,8 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
     bad_num.pk_col_indices = {0};
 
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:100",
-                  catalog_detail::SerializeTableProto(bad_num).value());
+    batch.PutUdt(KeyCodec::EncodeMetaTableKey(100), /*ts=*/1,
+                 catalog_detail::SerializeTableProto(bad_num).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

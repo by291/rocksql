@@ -248,6 +248,37 @@ class TxnWriteBuffer {
   // Invisible to committed reads until `CommitStatement()`.
   [[nodiscard]] Status BufferDelete(std::string logical_key);
 
+  // --- Transactional Catalog Metadata (`0x03` Prefix) ----------------------
+
+  // Immediately promotes a `KeyCodec::kMetaPrefix (0x03)` metadata Put or
+  // Delete into `committed_` (recording an undo entry whenever savepoints are
+  // active) without mutating `min_write_conflict_ts_` or disturbing any
+  // in-flight DML statement writes. Precondition: `logical_key[0] == 0x03` and
+  // `active_iterators_ == 0`.
+  [[nodiscard]] Status ApplyMetaPut(std::string logical_key,
+                                    std::string encoded_value);
+  [[nodiscard]] Status ApplyMetaDelete(std::string logical_key);
+
+  // True iff any `0x03` metadata key is currently staged in `committed_` or
+  // `stmt_`.
+  [[nodiscard]] bool HasMetaWrites() const noexcept {
+    return committed_meta_write_count_ > 0 || stmt_has_meta_writes_;
+  }
+
+  // Monotonically incremented whenever any `0x03` metadata key is written,
+  // rolled back, or unwound via savepoint (used by `CatalogStore` to validate
+  // its per-txn RYOW snapshot cache in O(1)).
+  [[nodiscard]] uint64_t MetaMutationEpoch() const noexcept {
+    return meta_mutation_epoch_;
+  }
+
+  // Streams all effective `0x03` metadata mutations (`stmt_` overlaid on
+  // `committed_`, including deletion tombstones) in ascending logical-key order
+  // over `[0x03, 0x04)`. Used by `CatalogStore` so multi-action DDL observes
+  // its own uncommitted catalog mutations even prior to `CommitStatement()`.
+  [[nodiscard]] Status ForEachMetaWriteIncludingStatement(
+      const std::function<bool(std::string_view, const WriteEntry&)>& fn) const;
+
   // Returns true iff `logical_key` has already been buffered in the active
   // statement tier (`stmt_mem_` or `stmt_spill_`).
   [[nodiscard]] Result<bool> HasPendingStatementWrite(
@@ -477,6 +508,9 @@ class TxnWriteBuffer {
 
   size_t spill_count_ = 0;
   bool spill_stores_configured_ = false;
+  bool stmt_has_meta_writes_ = false;
+  uint32_t committed_meta_write_count_ = 0;
+  uint64_t meta_mutation_epoch_ = 0;
 
   // Tracks active `TxnWriteBuffer::Iterator` instances so statement-boundary
   // mutations/spills (`CommitStatement`, `RollbackToSavepoint`, `Clear`,

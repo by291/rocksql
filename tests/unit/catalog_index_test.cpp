@@ -17,10 +17,9 @@
 #include <string>
 #include <vector>
 
-#include <rocksdb/write_batch.h>
-
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
+#include "catalog_test_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -65,7 +64,7 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     treq.columns = {{0, "id", {TypeId::INT4}, false},
                     {1, "email", {TypeId::TEXT}, true}};
     treq.pk_column_names = {"id"};
-    auto tbl = cat->CreateTable(treq).value();
+    auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
     table_id = tbl->table_id;
 
     // Insert 3 rows: two NULL emails (allowed in UNIQUE index!) and one
@@ -89,7 +88,7 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     ireq.table_name = "users";
     ireq.is_unique = true;
     ireq.key_columns = {{1, false}};
-    auto idx = cat->CreateIndex(ireq, &mgr);
+    auto idx = test_helpers::TestCreateIndex(cat.get(), &mgr, ireq);
     ASSERT_TRUE(idx.ok()) << idx.status().message();
     idx_id = idx.value().index_id;
 
@@ -120,7 +119,10 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     ASSERT_TRUE(fetched.ok());
     EXPECT_EQ(fetched.value().index_id, idx_id);
 
-    ASSERT_TRUE(cat->DropIndex("public", "idx_users_email", false, &mgr).ok());
+    ASSERT_TRUE(
+        test_helpers::TestDropIndex(cat.get(), &mgr, "public",
+                                    "idx_users_email", false)
+            .ok());
     EXPECT_TRUE(cat->GetTable("public", "users").value()->indexes.empty());
     EXPECT_EQ(cat->GetIndex("public", "idx_users_email").status().sql_state(),
               SqlState::UNDEFINED_OBJECT);
@@ -151,7 +153,7 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
   treq.columns = {{0, "id", {TypeId::INT4}, false},
                   {1, "code", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  auto tbl = cat->CreateTable(treq).value();
+  auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
   const uint32_t table_id = tbl->table_id;
 
   {
@@ -176,7 +178,7 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
   uniq_req.is_unique = true;
   uniq_req.key_columns = {{1, false}};
 
-  auto fail_res = cat->CreateIndex(uniq_req, &mgr);
+  auto fail_res = test_helpers::TestCreateIndex(cat.get(), &mgr, uniq_req);
   ASSERT_FALSE(fail_res.ok());
   EXPECT_EQ(fail_res.status().sql_state(), SqlState::UNIQUE_VIOLATION);
 
@@ -186,15 +188,14 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
   EXPECT_TRUE(cat->GetTable("public", "accounts").value()->indexes.empty());
   EXPECT_EQ(cat->GetIndex("public", "idx_code_uniq").status().sql_state(),
             SqlState::UNDEFINED_OBJECT);
-  EXPECT_FALSE(eng->GetMeta(Catalog::kNextIndexIdKey).value().has_value());
   EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(table_id, 1)),
             0);
 
   // A subsequent non-unique index on the exact same column succeeds and receives
-  // a monotonic `index_id` (aborted Phase-2 backfills never reuse IDs in-memory
-  // so concurrent DDL cannot collide on `index_id`).
+  // a monotonic `index_id` (aborted backfills never reuse IDs in-memory so
+  // concurrent DDL cannot collide on `index_id`).
   uniq_req.is_unique = false;
-  auto ok_res = cat->CreateIndex(uniq_req, &mgr);
+  auto ok_res = test_helpers::TestCreateIndex(cat.get(), &mgr, uniq_req);
   ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
   const uint32_t committed_iid = ok_res.value().index_id;
   EXPECT_GE(committed_iid, 1u);
@@ -226,7 +227,7 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
   treq.table_name = "scores";
   treq.columns = {{0, "player", {TypeId::TEXT}, false},
                   {1, "score", {TypeId::INT4}, true}};
-  auto tbl = cat->CreateTable(treq).value();
+  auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
   const uint32_t tid = tbl->table_id;
   ASSERT_TRUE(tbl->has_hidden_rowid);
   ASSERT_EQ(tbl->columns.size(), 3u);
@@ -263,7 +264,7 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
     bad_rowid.index_name = "idx_hidden";
     bad_rowid.table_name = "scores";
     bad_rowid.key_columns = {{2, false}};
-    auto r = cat->CreateIndex(bad_rowid, &mgr);
+    auto r = test_helpers::TestCreateIndex(cat.get(), &mgr, bad_rowid);
     EXPECT_FALSE(r.ok());
     EXPECT_EQ(r.status().sql_state(), SqlState::UNDEFINED_COLUMN);
   }
@@ -273,7 +274,7 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
   ireq.index_name = "idx_score_player";
   ireq.table_name = "scores";
   ireq.key_columns = {{1, true}, {0, false}};
-  auto idx = cat->CreateIndex(ireq, &mgr);
+  auto idx = test_helpers::TestCreateIndex(cat.get(), &mgr, ireq);
   ASSERT_TRUE(idx.ok()) << idx.status().message();
   const uint32_t iid = idx.value().index_id;
 
@@ -313,28 +314,29 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   t1.table_name = "t1";
   t1.columns = {{0, "a", {TypeId::INT4}, false}, {1, "b", {TypeId::INT4}, true}};
   t1.pk_column_names = {"a"};
-  ASSERT_TRUE(cat->CreateTable(t1).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, t1).ok());
 
   CreateTableRequest t2;
   t2.table_name = "t2";
   t2.columns = {{0, "a", {TypeId::INT4}, false}};
   t2.pk_column_names = {"a"};
-  ASSERT_TRUE(cat->CreateTable(t2).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, t2).ok());
 
+  ASSERT_TRUE(test_helpers::TestCreateSchema(cat.get(), &mgr, "analytics").ok());
   CreateTableRequest other_schema;
   other_schema.schema_name = "analytics";
   other_schema.table_name = "t1";
   other_schema.columns = {{0, "a", {TypeId::INT4}, false}};
   other_schema.pk_column_names = {"a"};
-  ASSERT_TRUE(cat->CreateTable(other_schema).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, other_schema).ok());
 
-  // Null TxnManager -> INTERNAL_ERROR.
+  // Null Transaction -> INTERNAL_ERROR.
   {
     CreateIndexRequest r;
     r.index_name = "idx_null";
     r.table_name = "t1";
     r.key_columns = {{1, false}};
-    EXPECT_EQ(cat->CreateIndex(r, nullptr).status().sql_state(),
+    EXPECT_EQ(cat->CreateIndexInTxn(r, nullptr).status().sql_state(),
               SqlState::INTERNAL_ERROR);
   }
 
@@ -343,22 +345,25 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
     CreateIndexRequest r;
     r.table_name = "t1";
     r.key_columns = {{1, false}};
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::SYNTAX_ERROR);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::SYNTAX_ERROR);
   }
   {
     CreateIndexRequest r;
     r.index_name = "idx_empty_tbl";
     r.key_columns = {{1, false}};
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::SYNTAX_ERROR);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::SYNTAX_ERROR);
   }
   {
     CreateIndexRequest r;
     r.index_name = "idx_empty_cols";
     r.table_name = "t1";
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::SYNTAX_ERROR);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::SYNTAX_ERROR);
   }
 
   // Missing table -> 42P01.
@@ -367,8 +372,9 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
     r.index_name = "idx_missing_tbl";
     r.table_name = "does_not_exist";
     r.key_columns = {{0, false}};
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::UNDEFINED_TABLE);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::UNDEFINED_TABLE);
   }
 
   // Out-of-bounds col_idx -> 42703.
@@ -377,8 +383,9 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
     r.index_name = "idx_oob";
     r.table_name = "t1";
     r.key_columns = {{9, false}};
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::UNDEFINED_COLUMN);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::UNDEFINED_COLUMN);
   }
 
   // Duplicate col_idx in key_columns -> 42601.
@@ -387,8 +394,9 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
     r.index_name = "idx_dup_col";
     r.table_name = "t1";
     r.key_columns = {{1, false}, {1, true}};
-    EXPECT_EQ(cat->CreateIndex(r, &mgr).status().sql_state(),
-              SqlState::SYNTAX_ERROR);
+    EXPECT_EQ(
+        test_helpers::TestCreateIndex(cat.get(), &mgr, r).status().sql_state(),
+        SqlState::SYNTAX_ERROR);
   }
 
   // Create valid index in public (with empty schema_name normalizing to public).
@@ -397,7 +405,7 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   valid.index_name = "idx_shared_name";
   valid.table_name = "t1";
   valid.key_columns = {{1, false}};
-  auto created = cat->CreateIndex(valid, &mgr);
+  auto created = test_helpers::TestCreateIndex(cat.get(), &mgr, valid);
   ASSERT_TRUE(created.ok()) << created.status().message();
   EXPECT_EQ(created.value().schema_name, "public");
 
@@ -407,15 +415,19 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   conflict_other_tbl.index_name = "idx_shared_name";
   conflict_other_tbl.table_name = "t2";
   conflict_other_tbl.key_columns = {{0, false}};
-  EXPECT_EQ(cat->CreateIndex(conflict_other_tbl, &mgr).status().sql_state(),
+  EXPECT_EQ(test_helpers::TestCreateIndex(cat.get(), &mgr, conflict_other_tbl)
+                .status()
+                .sql_state(),
             SqlState::DUPLICATE_OBJECT);
 
   // IF NOT EXISTS returns existing entry cleanly without mutating storage.
   const uint64_t ts_before = mgr.CurrentTimestamp();
   conflict_other_tbl.if_not_exists = true;
-  auto existing = cat->CreateIndex(conflict_other_tbl, &mgr);
+  auto existing =
+      test_helpers::TestCreateIndex(cat.get(), &mgr, conflict_other_tbl);
   ASSERT_TRUE(existing.ok());
-  EXPECT_EQ(existing.value(), created.value());
+  EXPECT_EQ(existing.value(), cat->GetIndex("public", "idx_shared_name").value());
+  EXPECT_EQ(existing.value().index_id, created.value().index_id);
   EXPECT_EQ(mgr.CurrentTimestamp(), ts_before);
 
   // Same index name in a DIFFERENT schema succeeds cleanly.
@@ -424,14 +436,19 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   other_schema_idx.index_name = "idx_shared_name";
   other_schema_idx.table_name = "t1";
   other_schema_idx.key_columns = {{0, false}};
-  auto other_idx = cat->CreateIndex(other_schema_idx, &mgr);
+  auto other_idx =
+      test_helpers::TestCreateIndex(cat.get(), &mgr, other_schema_idx);
   ASSERT_TRUE(other_idx.ok()) << other_idx.status().message();
   EXPECT_NE(other_idx.value().index_id, created.value().index_id);
 
   // DropIndex respects if_exists and 42704.
-  EXPECT_EQ(cat->DropIndex("public", "missing_idx", false).sql_state(),
+  EXPECT_EQ(test_helpers::TestDropIndex(cat.get(), &mgr, "public",
+                                        "missing_idx", false)
+                .sql_state(),
             SqlState::UNDEFINED_OBJECT);
-  EXPECT_TRUE(cat->DropIndex("public", "missing_idx", true).ok());
+  EXPECT_TRUE(test_helpers::TestDropIndex(cat.get(), &mgr, "public",
+                                          "missing_idx", true)
+                  .ok());
 
   std::filesystem::remove_all(tmp);
 }
@@ -455,14 +472,14 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
                   {1, "a", {TypeId::INT4}, true},
                   {2, "b", {TypeId::TEXT}, true}};
     r1.pk_column_names = {"id"};
-    t1_id = cat->CreateTable(r1).value()->table_id;
+    t1_id = test_helpers::TestCreateTable(cat.get(), &mgr, r1).value()->table_id;
 
     CreateTableRequest r2;
     r2.table_name = "t2";
     r2.columns = {{0, "id", {TypeId::INT4}, false},
                   {1, "a", {TypeId::INT4}, true}};
     r2.pk_column_names = {"id"};
-    t2_id = cat->CreateTable(r2).value()->table_id;
+    t2_id = test_helpers::TestCreateTable(cat.get(), &mgr, r2).value()->table_id;
 
     auto txn = mgr.Begin();
     ASSERT_TRUE(txn
@@ -487,16 +504,19 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
 
-    t1_idx1 = cat->CreateIndex({"public", "idx_t1_a", "t1", false, false, {{1, false}}},
-                               &mgr)
+    t1_idx1 = test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  {"public", "idx_t1_a", "t1", false, false, {{1, false}}})
                   .value()
                   .index_id;
-    t1_idx2 = cat->CreateIndex({"public", "idx_t1_b", "t1", true, false, {{2, false}}},
-                               &mgr)
+    t1_idx2 = test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  {"public", "idx_t1_b", "t1", true, false, {{2, false}}})
                   .value()
                   .index_id;
-    t2_idx = cat->CreateIndex({"public", "idx_t2_a", "t2", false, false, {{1, false}}},
-                              &mgr)
+    t2_idx = test_helpers::TestCreateIndex(
+                 cat.get(), &mgr,
+                 {"public", "idx_t2_a", "t2", false, false, {{1, false}}})
                  .value()
                  .index_id;
 
@@ -504,7 +524,9 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t1_id, t1_idx2)), 1);
     ASSERT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(t2_id, t2_idx)), 1);
 
-    ASSERT_TRUE(cat->DropTable("public", "t1", false, &mgr).ok());
+    ASSERT_TRUE(
+        test_helpers::TestDropTable(cat.get(), &mgr, "public", "t1", false)
+            .ok());
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
     ASSERT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
@@ -532,8 +554,9 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     TxnManager mgr(eng.get(), true);
     auto cat = Catalog::Load(eng.get(), true).value();
 
-    auto reused_name = cat->CreateIndex(
-        {"public", "idx_t1_a", "t2", false, false, {{0, false}}}, &mgr);
+    auto reused_name = test_helpers::TestCreateIndex(
+        cat.get(), &mgr,
+        {"public", "idx_t1_a", "t2", false, false, {{0, false}}});
     ASSERT_TRUE(reused_name.ok()) << reused_name.status().message();
     EXPECT_GT(reused_name.value().index_id, t2_idx);
     EXPECT_GT(reused_name.value().index_id, t1_idx2);
@@ -559,8 +582,8 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
     auto encoded = catalog_detail::SerializeTableProto(tbl).value();
 
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:1", encoded);
-    batch.PutMeta("seq:next_table_id", "2");
+    batch.PutUdt(KeyCodec::EncodeMetaTableKey(1), /*ts=*/1, encoded);
+    batch.PutSys("seq:next_table_id", "2");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     TxnManager mgr(eng.get(), false);
@@ -571,8 +594,9 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
     ASSERT_TRUE(loaded.ok());
     EXPECT_TRUE(loaded.value()->indexes.empty());
 
-    auto idx = cat.value()->CreateIndex(
-        {"public", "idx_no_idx_v", "no_idx", false, false, {{1, false}}}, &mgr);
+    auto idx = test_helpers::TestCreateIndex(
+        cat.value().get(), &mgr,
+        {"public", "idx_no_idx_v", "no_idx", false, false, {{1, false}}});
     ASSERT_TRUE(idx.ok()) << idx.status().message();
     EXPECT_EQ(idx.value().index_id, 1u);
   }
@@ -581,56 +605,13 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:2", "\xff\xff\xff\x01corrupt_proto");
+    batch.PutUdt(KeyCodec::EncodeMetaTableKey(2), /*ts=*/1,
+                 "\xff\xff\xff\x01corrupt_proto");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
-  }
-
-  std::filesystem::remove_all(tmp);
-}
-
-TEST(CatalogIndexTest, CommitExternalBatchAtomicityAndRecovery) {
-  auto tmp = FreshTestDir("rocksql_cat_ext_batch_test");
-  {
-    auto eng = RocksEngine::Open(tmp.string()).value();
-    TxnManager mgr(eng.get(), true);
-    EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
-
-    // Failed callback must NOT advance global_ts_ or touch RocksDB.
-    Status fail = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
-          EXPECT_EQ(commit_ts, 1u);
-          batch->PutMeta("should_not_exist", "val");
-          return Status::Error(SqlState::UNIQUE_VIOLATION, "simulated failure");
-        });
-    EXPECT_FALSE(fail.ok());
-    EXPECT_EQ(fail.sql_state(), SqlState::UNIQUE_VIOLATION);
-    EXPECT_EQ(mgr.CurrentTimestamp(), 0u);
-    EXPECT_FALSE(eng->GetMeta("should_not_exist").value().has_value());
-    EXPECT_FALSE(
-        eng->GetMeta(TxnManager::kLastCommitTsMetaKey).value().has_value());
-
-    // Successful callback writes atomically and advances global_ts_.
-    Status ok = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
-          EXPECT_EQ(commit_ts, 1u);
-          batch->PutMeta("ext_key", "ext_val");
-          return Status::Ok();
-        });
-    ASSERT_TRUE(ok.ok()) << ok.message();
-    EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
-    EXPECT_EQ(eng->GetMeta("ext_key").value(), std::optional<std::string>{"ext_val"});
-  }
-
-  // Reopen TxnManager: recovered global_ts_ must equal 1.
-  {
-    auto eng = RocksEngine::Open(tmp.string()).value();
-    TxnManager mgr(eng.get(), true);
-    ASSERT_TRUE(mgr.init_status().ok());
-    EXPECT_EQ(mgr.CurrentTimestamp(), 1u);
   }
 
   std::filesystem::remove_all(tmp);

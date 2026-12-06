@@ -2126,16 +2126,17 @@ TEST(TxnMvccTest, GroupCommitDelayUsAccumulatesConcurrentWriters) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
+TEST(TxnMvccTest, GroupCommitBarrierInterleavesTransactionalDdlCleanly) {
   auto tmp = std::filesystem::temp_directory_path() /
              "rocksql_txn_gc_barrier_test";
   std::filesystem::remove_all(tmp);
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
+  auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
 
   const std::string k_hold = MakeRowKey(1, 0);
   const std::string k1 = MakeRowKey(1, 1);
-  const std::string k_ext = MakeRowKey(1, 2);
+  const std::string k_ddl_data = MakeRowKey(1, 2);
   const std::string k2 = MakeRowKey(1, 3);
 
   std::mutex hook_mu;
@@ -2164,6 +2165,20 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
   ASSERT_TRUE(dml1->BufferPut(k1, MakeRowValue(10), WriteIntent::INSERT).ok());
   ASSERT_TRUE(dml1->CommitStatement().ok());
 
+  auto ddl_txn = mgr.Begin();
+  {
+    ScopedCatalogTxnView view(ddl_txn.get());
+    CreateTableRequest req;
+    req.table_name = "barrier_tbl";
+    req.columns = {{0, "id", {TypeId::INT4}, false}};
+    req.pk_column_names = {"id"};
+    ASSERT_TRUE(cat->CreateTableInTxn(req, ddl_txn.get()).ok());
+  }
+  ASSERT_TRUE(
+      ddl_txn->BufferPut(k_ddl_data, MakeRowValue(20), WriteIntent::INSERT)
+          .ok());
+  ASSERT_TRUE(ddl_txn->CommitStatement().ok());
+
   auto dml2 = mgr.Begin();
   ASSERT_TRUE(dml2->BufferPut(k2, MakeRowValue(30), WriteIntent::INSERT).ok());
   ASSERT_TRUE(dml2->CommitStatement().ok());
@@ -2177,25 +2192,13 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
   }
 
   Status st1 = Status::Ok();
-  Status st_ext = Status::Ok();
+  Status st_ddl = Status::Ok();
   Status st2 = Status::Ok();
-  std::thread::id ext_caller_tid{};
-  std::thread::id ext_populate_tid{};
-  uint64_t ext_commit_ts = 0;
 
   std::thread th1([&]() { st1 = mgr.Commit(dml1.get()); });
   ASSERT_TRUE(WaitUntilQueueSize(mgr, 1));
 
-  std::thread th_ext([&]() {
-    ext_caller_tid = std::this_thread::get_id();
-    st_ext = mgr.CommitExternalBatch(
-        [&](uint64_t commit_ts, StorageWriteBatch* batch) -> Status {
-          ext_populate_tid = std::this_thread::get_id();
-          ext_commit_ts = commit_ts;
-          batch->PutUdt(k_ext, commit_ts, MakeRowValue(20));
-          return Status::Ok();
-        });
-  });
+  std::thread th_ddl([&]() { st_ddl = mgr.Commit(ddl_txn.get(), cat.get()); });
   ASSERT_TRUE(WaitUntilQueueSize(mgr, 2));
 
   std::thread th2([&]() { st2 = mgr.Commit(dml2.get()); });
@@ -2209,16 +2212,14 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
 
   th_hold.join();
   th1.join();
-  th_ext.join();
+  th_ddl.join();
   th2.join();
 
   ASSERT_TRUE(st_hold.ok());
   ASSERT_TRUE(st1.ok()) << st1.message();
-  ASSERT_TRUE(st_ext.ok()) << st_ext.message();
+  ASSERT_TRUE(st_ddl.ok()) << st_ddl.message();
   ASSERT_TRUE(st2.ok()) << st2.message();
 
-  EXPECT_EQ(ext_populate_tid, ext_caller_tid);
-  EXPECT_EQ(ext_commit_ts, 3u);
   EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 1, 1, 1}));
 
   const CommitPipelineStats stats = mgr.GetCommitPipelineStats();
@@ -2226,11 +2227,12 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesCommitExternalBatchCleanly) {
   EXPECT_EQ(stats.total_batches, 4u);
   EXPECT_EQ(stats.committed_txns, 4u);
   EXPECT_EQ(mgr.CurrentTimestamp(), 4u);
+  EXPECT_TRUE(cat->GetTable("public", "barrier_tbl").ok());
 
   auto reader = mgr.Begin();
   EXPECT_EQ(reader->Get(k_hold).value().value(), MakeRowValue(0));
   EXPECT_EQ(reader->Get(k1).value().value(), MakeRowValue(10));
-  EXPECT_EQ(reader->Get(k_ext).value().value(), MakeRowValue(20));
+  EXPECT_EQ(reader->Get(k_ddl_data).value().value(), MakeRowValue(20));
   EXPECT_EQ(reader->Get(k2).value().value(), MakeRowValue(30));
   mgr.Abort(reader.get());
   std::filesystem::remove_all(tmp);

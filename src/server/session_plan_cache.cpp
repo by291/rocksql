@@ -340,7 +340,7 @@ Result<Session::PreparedExecutionPlan> Session::PreparePlanForExecution(
        stmt.kind == ast::StmtKind::INSERT ||
        stmt.kind == ast::StmtKind::UPDATE ||
        stmt.kind == ast::StmtKind::DELETE) &&
-      !catalog->HasActiveTxnOverlay(txn->txn_id());
+      (txn == nullptr || !txn->HasMetaWrites());
 
   if (!cache_eligible) {
     auto bound_res =

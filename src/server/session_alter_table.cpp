@@ -1039,7 +1039,7 @@ Status CommitRewrittenTableAndIndexes(
     const TableCatalogEntry& old_tbl, TableCatalogEntry new_tbl,
     const std::vector<LiveRowSnapshot>& old_rows,
     const std::vector<std::vector<Value>>& new_rows, Catalog* catalog,
-    Transaction* txn, size_t savepoint_depth) {
+    Transaction* txn) {
   TableOverlayMutationFlags flags;
   flags.row_layout_rewritten = true;
   flags.clear_stats = true;
@@ -1055,8 +1055,7 @@ Status CommitRewrittenTableAndIndexes(
   }
 
   for (IndexCatalogEntry& idx : new_tbl.indexes) {
-    auto new_iid_res =
-        catalog->AllocateIndexIdInTxn(txn->txn_id(), savepoint_depth);
+    auto new_iid_res = catalog->AllocateIndexId();
     if (!new_iid_res.ok()) {
       return new_iid_res.status();
     }
@@ -1163,8 +1162,8 @@ Status CommitRewrittenTableAndIndexes(
   }
 
   if (Status st = catalog->StageTableMutationInTxn(
-          txn->txn_id(), savepoint_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(new_tbl)), flags);
+          txn, std::make_shared<const TableCatalogEntry>(std::move(new_tbl)),
+          flags);
       !st.ok()) {
     return st;
   }
@@ -1179,7 +1178,7 @@ Status CommitRewrittenTableAndIndexes(
 // 1. `ALTER TABLE t RENAME TO new_name`
 Status HandleRenameTable(const TableCatalogEntry& cur,
                          const ast::AlterTableAction& act, Catalog* catalog,
-                         Transaction* txn, size_t sp_depth,
+                         Transaction* txn,
                          std::string* current_table_name) {
   if (act.new_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
@@ -1223,8 +1222,8 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
   }
 
   if (Status st = catalog->StageTableMutationInTxn(
-          txn->txn_id(), sp_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          {});
       !st.ok()) {
     return st;
   }
@@ -1236,7 +1235,7 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
 // 2. `ALTER TABLE t RENAME COLUMN old_col TO new_col`
 Status HandleRenameColumn(const TableCatalogEntry& cur,
                           const ast::AlterTableAction& act, Catalog* catalog,
-                          Transaction* txn, size_t sp_depth) {
+                          Transaction* txn) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName ||
       act.new_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
@@ -1284,15 +1283,13 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
   }
 
   return catalog->StageTableMutationInTxn(
-      txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
 }
 
 // 3. `ALTER TABLE t ALTER COLUMN col SET DEFAULT <expr> | DROP DEFAULT`
 Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
                               const ast::AlterTableAction& act,
-                              Catalog* catalog, Transaction* txn,
-                              size_t sp_depth) {
+                              Catalog* catalog, Transaction* txn) {
   const size_t user_cnt = UserColCount(cur);
   const auto col_idx = cur.FindColumnIndex(act.col_name);
   if (!col_idx.has_value() || *col_idx >= user_cnt) {
@@ -1329,15 +1326,13 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
   }
 
   return catalog->StageTableMutationInTxn(
-      txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
 }
 
 // 4. `ALTER TABLE t ALTER COLUMN col SET NOT NULL | DROP NOT NULL`
 Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
                               const ast::AlterTableAction& act,
-                              Catalog* catalog, Transaction* txn,
-                              size_t sp_depth) {
+                              Catalog* catalog, Transaction* txn) {
   const size_t user_cnt = UserColCount(cur);
   const auto col_idx = cur.FindColumnIndex(act.col_name);
   if (!col_idx.has_value() || *col_idx >= user_cnt) {
@@ -1377,8 +1372,8 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
     flags.newly_set_not_null_col_ids.push_back(
         updated.columns[*col_idx].col_id);
     return catalog->StageTableMutationInTxn(
-        txn->txn_id(), sp_depth,
-        std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+        txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+        flags);
   }
 
   // `DROP NOT NULL`: reject PRIMARY KEY and IDENTITY columns.
@@ -1409,15 +1404,14 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
   TableOverlayMutationFlags flags;
   flags.dropped_not_null_col_ids.push_back(updated.columns[*col_idx].col_id);
   return catalog->StageTableMutationInTxn(
-      txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+      flags);
 }
 
 // 5. `ALTER TABLE t ADD [CONSTRAINT name] CHECK (expr)`
 Status HandleAddCheck(const TableCatalogEntry& cur,
                       const ast::AlterTableAction& act, Catalog* catalog,
-                      Transaction* txn, size_t sp_depth,
-                      const ExecContext* exec_ctx) {
+                      Transaction* txn, const ExecContext* exec_ctx) {
   if (act.check_spec.expr == nullptr) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "CHECK constraint missing expression");
@@ -1482,14 +1476,14 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
       CheckConstraintDef{std::move(cname), act.check_spec.expr_sql, 0u});
 
   return catalog->StageTableMutationInTxn(
-      txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+      flags);
 }
 
 // 6. `ALTER TABLE t ADD [CONSTRAINT name] UNIQUE (cols...)`
 Status HandleAddUnique(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
-                       Transaction* txn, size_t sp_depth) {
+                       Transaction* txn) {
   if (act.unique_spec.columns.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UNIQUE constraint must specify columns");
@@ -1543,7 +1537,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
     return st;
   }
 
-  auto iid_res = catalog->AllocateIndexIdInTxn(txn->txn_id(), sp_depth);
+  auto iid_res = catalog->AllocateIndexId();
   if (!iid_res.ok()) {
     return iid_res.status();
   }
@@ -1557,16 +1551,23 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
     return rows_res.status();
   }
 
-  std::unordered_set<std::string> seen_unique;
+  // Bounded duplicate detection via spillable statement write buffer rather than
+  // an unbounded in-memory `std::unordered_set<std::string>`.
   std::vector<Value> pk_vals;
   for (const LiveRowSnapshot& row : rows_res.value()) {
     (void)detail::EncodePkFromRowValues(cur, row.values, &pk_vals);
     detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
         cur.table_id, new_idx, row.values, pk_vals);
-    if (rec.is_unique_non_null && !seen_unique.insert(rec.key).second) {
-      return Status::Errorf(
-          SqlState::UNIQUE_VIOLATION,
-          "could not create unique index \"{}\": duplicate key value", cname);
+    if (rec.is_unique_non_null) {
+      auto dup_res = txn->HasPendingStatementWrite(rec.key);
+      if (!dup_res.ok()) {
+        return dup_res.status();
+      }
+      if (dup_res.value()) {
+        return Status::Errorf(
+            SqlState::UNIQUE_VIOLATION,
+            "could not create unique index \"{}\": duplicate key value", cname);
+      }
     }
     if (Status st =
             txn->BufferPut(rec.key, std::move(rec.val), WriteIntent::INSERT);
@@ -1581,8 +1582,8 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
   TableOverlayMutationFlags flags;
   flags.newly_created_index_ids.push_back(new_idx.index_id);
   if (Status st = catalog->StageTableMutationInTxn(
-          txn->txn_id(), sp_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          flags);
       !st.ok()) {
     return st;
   }
@@ -1593,8 +1594,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
 // 7. `ALTER TABLE t ADD [CONSTRAINT name] FOREIGN KEY (...) REFERENCES ...`
 Status HandleAddForeignKey(const TableCatalogEntry& cur,
                            const ast::AlterTableAction& act, Catalog* catalog,
-                           Transaction* txn, size_t sp_depth,
-                           const ExecContext* exec_ctx) {
+                           Transaction* txn, const ExecContext* exec_ctx) {
   auto fk_res =
       Binder::ValidateAndBuildAlterForeignKey(cur, act.fk_spec, *catalog);
   if (!fk_res.ok()) {
@@ -1648,14 +1648,14 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
   updated.foreign_keys.push_back(std::move(fk));
 
   return catalog->StageTableMutationInTxn(
-      txn->txn_id(), sp_depth,
-      std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+      txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+      flags);
 }
 
 // 8. `ALTER TABLE t ADD [CONSTRAINT name] PRIMARY KEY (cols...)`
 Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                            const ast::AlterTableAction& act, Catalog* catalog,
-                           Transaction* txn, size_t sp_depth) {
+                           Transaction* txn) {
   if (!cur.has_hidden_rowid && !cur.pk_col_indices.empty()) {
     return Status::Errorf(SqlState::INVALID_TABLE_DEFINITION,
                           "multiple primary keys for table \"{}\" are not "
@@ -1753,7 +1753,7 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
 
   return CommitRewrittenTableAndIndexes(cur, std::move(updated),
                                         old_rows_res.value(), new_rows, catalog,
-                                        txn, sp_depth);
+                                        txn);
 }
 
 // Helper shared by `DROP CONSTRAINT <pk>` and `DROP COLUMN ... CASCADE` on a
@@ -1787,7 +1787,7 @@ Status AuditOrCascadeIncomingFks(
     const TableCatalogEntry& parent,
     const std::function<bool(const ForeignKeyConstraintDef&)>& depends_pred,
     bool cascade, std::string_view dropped_desc, Catalog* catalog,
-    Transaction* txn, size_t sp_depth, TableCatalogEntry* self_updated_out) {
+    Transaction* txn, TableCatalogEntry* self_updated_out) {
   std::unordered_map<uint32_t, std::unordered_set<uint32_t>> fks_to_drop_by_tid;
 
   for (const auto& [child_tbl, fk] :
@@ -1824,8 +1824,8 @@ Status AuditOrCascadeIncomingFks(
                     return fk_ids.contains(f.fk_id);
                   });
     if (Status st = catalog->StageTableMutationInTxn(
-            txn->txn_id(), sp_depth,
-            std::make_shared<const TableCatalogEntry>(std::move(child_upd)), {});
+            txn, std::make_shared<const TableCatalogEntry>(std::move(child_upd)),
+            {});
         !st.ok()) {
       return st;
     }
@@ -1837,7 +1837,7 @@ Status AuditOrCascadeIncomingFks(
 // 9. `ALTER TABLE t DROP CONSTRAINT [IF EXISTS] name [RESTRICT | CASCADE]`
 Status HandleDropConstraint(const TableCatalogEntry& cur,
                             const ast::AlterTableAction& act, Catalog* catalog,
-                            Transaction* txn, size_t sp_depth) {
+                            Transaction* txn) {
   const std::string& target = act.constraint_name;
 
   // (a) CHECK constraint
@@ -1847,8 +1847,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       updated.check_constraints.erase(
           updated.check_constraints.begin() + static_cast<std::ptrdiff_t>(i));
       return catalog->StageTableMutationInTxn(
-          txn->txn_id(), sp_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          {});
     }
   }
 
@@ -1859,8 +1859,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       updated.foreign_keys.erase(
           updated.foreign_keys.begin() + static_cast<std::ptrdiff_t>(i));
       return catalog->StageTableMutationInTxn(
-          txn->txn_id(), sp_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          {});
     }
   }
 
@@ -1882,7 +1882,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
               cur, dep_pred, act.cascade,
               "constraint \"" + target + "\" on table \"" + cur.table_name +
                   "\"",
-              catalog, txn, sp_depth, &updated);
+              catalog, txn, &updated);
           !st.ok()) {
         return st;
       }
@@ -1892,8 +1892,8 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
       TableOverlayMutationFlags flags;
       flags.replaced_or_dropped_index_ids.push_back(dropped_iid);
       return catalog->StageTableMutationInTxn(
-          txn->txn_id(), sp_depth,
-          std::make_shared<const TableCatalogEntry>(std::move(updated)), flags);
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          flags);
     }
   }
 
@@ -1915,7 +1915,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
     if (Status st = AuditOrCascadeIncomingFks(
             cur, dep_pred, act.cascade,
             "constraint \"" + target + "\" on table \"" + cur.table_name + "\"",
-            catalog, txn, sp_depth, &updated);
+            catalog, txn, &updated);
         !st.ok()) {
       return st;
     }
@@ -1938,7 +1938,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 
     return CommitRewrittenTableAndIndexes(cur, std::move(updated),
                                           old_rows_res.value(), new_rows,
-                                          catalog, txn, sp_depth);
+                                          catalog, txn);
   }
 
   if (act.if_exists) {
@@ -1953,8 +1953,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 // 10. `ALTER TABLE t ADD COLUMN [IF NOT EXISTS] <col_spec>`
 Status HandleAddColumn(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
-                       Transaction* txn, size_t sp_depth,
-                       const ExecContext* exec_ctx) {
+                       Transaction* txn, const ExecContext* exec_ctx) {
   const ast::ColumnSpec& spec = act.column_spec;
   if (spec.name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
@@ -2048,8 +2047,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       }
     }
 
-    auto seq_res =
-        catalog->CreateSequenceInTxn(sreq, txn->txn_id(), sp_depth);
+    auto seq_res = catalog->CreateSequenceInTxn(sreq, txn);
     if (!seq_res.ok()) {
       return seq_res.status();
     }
@@ -2301,8 +2299,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // Rewrite rows + rebuild indexes + stage `updated` + `CommitStatement()`.
   const std::string final_col_name = spec.name;
   if (Status st = CommitRewrittenTableAndIndexes(
-          cur, std::move(updated), old_rows_res.value(), new_rows, catalog, txn,
-          sp_depth);
+          cur, std::move(updated), old_rows_res.value(), new_rows, catalog,
+          txn);
       !st.ok()) {
     return st;
   }
@@ -2348,9 +2346,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     own_req.owned_by_schema = cur.schema_name;
     own_req.owned_by_table = cur.table_name;
     own_req.owned_by_col = final_col_name;
-    if (Status st =
-            catalog->AlterSequenceInTxn(own_req, txn->txn_id(), sp_depth);
-        !st.ok()) {
+    if (Status st = catalog->AlterSequenceInTxn(own_req, txn); !st.ok()) {
       return st;
     }
   }
@@ -2361,7 +2357,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
 // 11. `ALTER TABLE t DROP COLUMN [IF EXISTS] col [RESTRICT | CASCADE]`
 Status HandleDropColumn(const TableCatalogEntry& cur,
                         const ast::AlterTableAction& act, Catalog* catalog,
-                        Transaction* txn, size_t sp_depth) {
+                        Transaction* txn) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
                          "cannot drop system column \"_rowid\"");
@@ -2467,7 +2463,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   if (Status st = AuditOrCascadeIncomingFks(
           cur, incoming_dep_pred, act.cascade,
           "column \"" + act.col_name + "\" of table \"" + cur.table_name + "\"",
-          catalog, txn, sp_depth, &updated);
+          catalog, txn, &updated);
       !st.ok()) {
     return st;
   }
@@ -2613,8 +2609,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
             *catalog, direct_dep_views);
     for (const auto& v : ordered_views) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
-                                             /*if_exists=*/false, txn->txn_id(),
-                                             sp_depth);
+                                             /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
@@ -2624,8 +2619,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   for (const SequenceCatalogEntry& seq :
        catalog->ListOwnedSequences(cur.table_id)) {
     if (seq.owned_by_col_id == drop_col_id) {
-      if (Status st = catalog->DropOwnedSequenceInTxn(
-              seq.seq_id, txn->txn_id(), sp_depth);
+      if (Status st = catalog->DropOwnedSequenceInTxn(seq.seq_id, txn);
           !st.ok()) {
         return st;
       }
@@ -2634,14 +2628,13 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
 
   return CommitRewrittenTableAndIndexes(cur, std::move(updated),
                                         old_rows_res.value(), new_rows, catalog,
-                                        txn, sp_depth);
+                                        txn);
 }
 
 // 12. `ALTER TABLE t ALTER COLUMN col [SET DATA] TYPE <new_type> [USING expr]`
 Status HandleAlterColumnType(const TableCatalogEntry& cur,
                              const ast::AlterTableAction& act, Catalog* catalog,
-                             Transaction* txn, size_t sp_depth,
-                             const ExecContext* exec_ctx) {
+                             Transaction* txn, const ExecContext* exec_ctx) {
   if (act.col_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
                          "cannot alter type of system column \"_rowid\"");
@@ -2871,15 +2864,14 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     sreq.schema_name = seq_res.value().schema_name;
     sreq.seq_name = seq_res.value().seq_name;
     sreq.data_type = new_type;
-    if (Status st = catalog->AlterSequenceInTxn(sreq, txn->txn_id(), sp_depth);
-        !st.ok()) {
+    if (Status st = catalog->AlterSequenceInTxn(sreq, txn); !st.ok()) {
       return st;
     }
   }
 
   if (Status st = CommitRewrittenTableAndIndexes(
-          cur, std::move(updated), old_rows_res.value(), new_rows, catalog, txn,
-          sp_depth);
+          cur, std::move(updated), old_rows_res.value(), new_rows, catalog,
+          txn);
       !st.ok()) {
     return st;
   }
@@ -3017,15 +3009,15 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
 
   const uint32_t target_tid = initial_tbl->table_id;
   std::string current_table_name = initial_tbl->table_name;
-  const size_t sp_depth = txn->savepoint_depth();
 
   for (const ast::AlterTableAction& act : stmt.actions) {
     if (Status st = effective_ctx.CheckCancelled(); !st.ok()) {
       return st;
     }
 
-    // Re-fetch the latest staged `TableCatalogEntry` from the overlay before
-    // each action so multi-action `ALTER TABLE` chains observe earlier steps.
+    // Re-fetch the latest staged `TableCatalogEntry` from the txn's RYOW
+    // catalog view before each action so multi-action `ALTER TABLE` chains
+    // observe earlier steps.
     auto cur_res = catalog->GetTableById(target_tid);
     if (!cur_res.ok()) {
       return cur_res.status();
@@ -3035,57 +3027,53 @@ Result<QueryResult> Session::ExecuteAlterTableTxn(
     Status act_st = Status::Ok();
     switch (act.kind) {
       case ast::AlterTableActionKind::RENAME_TABLE:
-        act_st = HandleRenameTable(cur, act, catalog, txn, sp_depth,
-                                   &current_table_name);
+        act_st = HandleRenameTable(cur, act, catalog, txn, &current_table_name);
         break;
 
       case ast::AlterTableActionKind::RENAME_COLUMN:
-        act_st = HandleRenameColumn(cur, act, catalog, txn, sp_depth);
+        act_st = HandleRenameColumn(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::SET_DEFAULT:
       case ast::AlterTableActionKind::DROP_DEFAULT:
-        act_st = HandleSetOrDropDefault(cur, act, catalog, txn, sp_depth);
+        act_st = HandleSetOrDropDefault(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::SET_NOT_NULL:
       case ast::AlterTableActionKind::DROP_NOT_NULL:
-        act_st = HandleSetOrDropNotNull(cur, act, catalog, txn, sp_depth);
+        act_st = HandleSetOrDropNotNull(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::ADD_CHECK:
-        act_st = HandleAddCheck(cur, act, catalog, txn, sp_depth, &effective_ctx);
+        act_st = HandleAddCheck(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_UNIQUE:
-        act_st = HandleAddUnique(cur, act, catalog, txn, sp_depth);
+        act_st = HandleAddUnique(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
-        act_st =
-            HandleAddForeignKey(cur, act, catalog, txn, sp_depth, &effective_ctx);
+        act_st = HandleAddForeignKey(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
-        act_st = HandleAddPrimaryKey(cur, act, catalog, txn, sp_depth);
+        act_st = HandleAddPrimaryKey(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::DROP_CONSTRAINT:
-        act_st = HandleDropConstraint(cur, act, catalog, txn, sp_depth);
+        act_st = HandleDropConstraint(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::ADD_COLUMN:
-        act_st =
-            HandleAddColumn(cur, act, catalog, txn, sp_depth, &effective_ctx);
+        act_st = HandleAddColumn(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::DROP_COLUMN:
-        act_st = HandleDropColumn(cur, act, catalog, txn, sp_depth);
+        act_st = HandleDropColumn(cur, act, catalog, txn);
         break;
 
       case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
-        act_st = HandleAlterColumnType(cur, act, catalog, txn, sp_depth,
-                                       &effective_ctx);
+        act_st = HandleAlterColumnType(cur, act, catalog, txn, &effective_ctx);
         break;
     }
 

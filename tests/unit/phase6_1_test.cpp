@@ -1200,35 +1200,30 @@ TEST(Phase6_1Test, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne)
     ASSERT_TRUE(db->catalog()->GetTableStats(stat_tid).has_value());
     EXPECT_EQ(db->catalog()->GetTableStats(stat_tid)->row_count, 50u);
 
-    // 3. Concurrent `Catalog::CreateIndex(..., if_not_exists=true)` on the same
-    //    table must cleanly return the winning `IndexCatalogEntry` instead of
-    //    `40001 SERIALIZATION_FAILURE`.
+    // 3. Concurrent `CREATE INDEX IF NOT EXISTS` on the same table via two
+    //    sessions must cleanly succeed instead of failing with `40001`.
     ASSERT_TRUE(
         s->Execute("CREATE TABLE ine_t (id INT PRIMARY KEY, v INT)").ok());
     ASSERT_TRUE(
         s->Execute("INSERT INTO ine_t "
                    "SELECT g, g % 100 FROM generate_series(1, 1500) AS g")
             .ok());
-    CreateIndexRequest ine_req;
-    ine_req.schema_name = "public";
-    ine_req.table_name = "ine_t";
-    ine_req.index_name = "idx_ine_v";
-    ine_req.key_columns = {IndexColumnDef{/*col_idx=*/1u, /*is_desc=*/false}};
-    ine_req.if_not_exists = true;
 
-    Result<IndexCatalogEntry> r1 = Status::Ok();
-    Result<IndexCatalogEntry> r2 = Status::Ok();
+    auto s_ine1 = db->CreateSession();
+    auto s_ine2 = db->CreateSession();
+    Result<std::vector<QueryResult>> r1 = Status::Ok();
+    Result<std::vector<QueryResult>> r2 = Status::Ok();
     std::thread t_ine1([&]() {
-      r1 = db->catalog()->CreateIndex(ine_req, db->txn_manager());
+      r1 = s_ine1->Execute("CREATE INDEX IF NOT EXISTS idx_ine_v ON ine_t (v)");
     });
     std::thread t_ine2([&]() {
-      r2 = db->catalog()->CreateIndex(ine_req, db->txn_manager());
+      r2 = s_ine2->Execute("CREATE INDEX IF NOT EXISTS idx_ine_v ON ine_t (v)");
     });
     t_ine1.join();
     t_ine2.join();
     ASSERT_TRUE(r1.ok()) << r1.status().message();
     ASSERT_TRUE(r2.ok()) << r2.status().message();
-    EXPECT_EQ(r1.value().index_id, r2.value().index_id);
+    ASSERT_TRUE(db->catalog()->GetIndex("public", "idx_ine_v").ok());
   }
 
   // Reopen via `Catalog::Load()`: MUST succeed with zero out-of-bounds

@@ -74,31 +74,132 @@ QueryResult FormatExplainQueryResult(const std::string& plan_text) {
   return result;
 }
 
-bool UsesUnifiedTransactionalDdl(ast::StmtKind kind) noexcept {
-  return kind == ast::StmtKind::CREATE_SCHEMA ||
-         kind == ast::StmtKind::DROP_SCHEMA ||
-         kind == ast::StmtKind::ALTER_SCHEMA ||
-         kind == ast::StmtKind::CREATE_TYPE ||
-         kind == ast::StmtKind::DROP_TYPE ||
-         kind == ast::StmtKind::CREATE_VIEW ||
-         kind == ast::StmtKind::DROP_VIEW ||
-         kind == ast::StmtKind::ALTER_VIEW ||
-         kind == ast::StmtKind::DROP_TABLE ||
-         kind == ast::StmtKind::DROP_INDEX ||
-         kind == ast::StmtKind::TRUNCATE ||
-         kind == ast::StmtKind::CREATE_TABLE_AS ||
-         kind == ast::StmtKind::ALTER_TABLE ||
-         kind == ast::StmtKind::CREATE_STATISTICS ||
-         kind == ast::StmtKind::DROP_STATISTICS;
-}
-
 }  // namespace
 
 Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const ast::Statement& stmt, Transaction* txn, const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
+  const auto t0 = std::chrono::steady_clock::now();
   const uint64_t txn_id = txn->txn_id();
-  const size_t sp_depth = txn->savepoint_depth();
+  const bool in_explicit_txn = (active_txn_.get() == txn);
+
+  auto elapsed_ms = [&t0]() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  };
+
+  // ---------------------------------------------------------------------------
+  // `CREATE TABLE [IF NOT EXISTS] [schema.]table_name (...)`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_TABLE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create = static_cast<const BoundCreateTable&>(*bound_res.value());
+    auto tbl_res = catalog->CreateTableInTxn(create.request, txn);
+    if (!tbl_res.ok()) {
+      return tbl_res.status();
+    }
+    spdlog::info(
+        "ddl_create_table conn_id={} txn_id={} in_txn={} schema={} table={} "
+        "cols={} elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, create.request.schema_name,
+        create.request.table_name, create.request.columns.size(), elapsed_ms());
+    return QueryResult{.command_tag = "CREATE TABLE"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx ON tbl (...)`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_INDEX) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create_idx =
+        static_cast<const BoundCreateIndex&>(*bound_res.value());
+    auto idx_res =
+        catalog->CreateIndexInTxn(create_idx.request, txn, activity_.get());
+    if (!idx_res.ok()) {
+      return idx_res.status();
+    }
+    spdlog::info(
+        "ddl_create_index conn_id={} txn_id={} in_txn={} schema={} index={} "
+        "table={} unique={} elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, create_idx.request.schema_name,
+        create_idx.request.index_name, create_idx.request.table_name,
+        create_idx.request.is_unique, elapsed_ms());
+    return QueryResult{.command_tag = "CREATE INDEX"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `CREATE SEQUENCE [IF NOT EXISTS] [schema.]seq_name ...`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_SEQUENCE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create_seq =
+        static_cast<const BoundCreateSequence&>(*bound_res.value());
+    auto seq_res = catalog->CreateSequenceInTxn(create_seq.request, txn);
+    if (!seq_res.ok()) {
+      return seq_res.status();
+    }
+    spdlog::info(
+        "ddl_create_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
+        "elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, create_seq.request.schema_name,
+        create_seq.request.seq_name, elapsed_ms());
+    return QueryResult{.command_tag = "CREATE SEQUENCE"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `ALTER SEQUENCE [IF EXISTS] [schema.]seq_name ...`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& alter_seq =
+        static_cast<const BoundAlterSequence&>(*bound_res.value());
+    if (Status st = catalog->AlterSequenceInTxn(alter_seq.request, txn);
+        !st.ok()) {
+      return st;
+    }
+    spdlog::info(
+        "ddl_alter_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
+        "elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, alter_seq.request.schema_name,
+        alter_seq.request.seq_name, elapsed_ms());
+    return QueryResult{.command_tag = "ALTER SEQUENCE"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP SEQUENCE [IF EXISTS] [schema.]seq_name`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
+    auto bound_res = Binder::Bind(stmt, *catalog);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop_seq =
+        static_cast<const BoundDropSequence&>(*bound_res.value());
+    if (Status st = catalog->DropSequenceInTxn(
+            drop_seq.schema_name, drop_seq.seq_name, drop_seq.if_exists, txn);
+        !st.ok()) {
+      return st;
+    }
+    spdlog::info(
+        "ddl_drop_sequence conn_id={} txn_id={} in_txn={} schema={} seq={} "
+        "if_exists={} elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, drop_seq.schema_name,
+        drop_seq.seq_name, drop_seq.if_exists, elapsed_ms());
+    return QueryResult{.command_tag = "DROP SEQUENCE"};
+  }
 
   // ---------------------------------------------------------------------------
   // `CREATE SCHEMA [IF NOT EXISTS] schema_name`
@@ -109,8 +210,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return bound_res.status();
     }
     const auto& create = static_cast<const BoundCreateSchema&>(*bound_res.value());
-    auto sch_res = catalog->CreateSchemaInTxn(
-        create.schema_name, create.if_not_exists, txn_id, sp_depth);
+    auto sch_res =
+        catalog->CreateSchemaInTxn(create.schema_name, create.if_not_exists, txn);
     if (!sch_res.ok()) {
       return sch_res.status();
     }
@@ -190,8 +291,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
             schemas_to_drop.front());
       }
       for (const std::string& sch : schemas_to_drop) {
-        if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false,
-                                                 txn_id, sp_depth);
+        if (Status st =
+                catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn);
             !st.ok()) {
           return st;
         }
@@ -214,7 +315,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return drop_schema_set.contains(def.schema_name);
       });
       if (Status st = catalog->StageTableMutationInTxn(
-              txn_id, sp_depth,
+              txn,
               std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
           !st.ok()) {
         return st;
@@ -240,8 +341,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
                                                                    seed_views);
     for (const auto& v : views_to_drop) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
-                                             /*if_exists=*/false, txn_id,
-                                             sp_depth);
+                                             /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
@@ -268,7 +368,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return in_tids.contains(f.ref_table_id);
       });
       if (Status st = catalog->StageTableMutationInTxn(
-              txn_id, sp_depth,
+              txn,
               std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
           !st.ok()) {
         return st;
@@ -292,7 +392,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
                           return in_tids.contains(f.ref_table_id);
                         });
           if (Status st = catalog->StageTableMutationInTxn(
-                  txn_id, sp_depth,
+                  txn,
                   std::make_shared<const TableCatalogEntry>(std::move(updated)),
                   {});
               !st.ok()) {
@@ -304,8 +404,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
 
     for (const auto& tbl : in_tables) {
       if (Status st = catalog->DropTableInTxn(tbl->schema_name, tbl->table_name,
-                                              /*if_exists=*/false, txn_id,
-                                              sp_depth);
+                                              /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
@@ -315,8 +414,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       for (const SequenceCatalogEntry& seq :
            catalog->ListSequencesInSchema(sch)) {
         if (Status st = catalog->DropSequenceInTxn(
-                seq.schema_name, seq.seq_name, /*if_exists=*/false, txn_id,
-                sp_depth);
+                seq.schema_name, seq.seq_name, /*if_exists=*/false, txn);
             !st.ok()) {
           return st;
         }
@@ -328,7 +426,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         if (ct == nullptr) continue;
         if (Status st = catalog->DropCompositeTypeInTxn(
                 ct->schema_name, ct->type_name, /*if_exists=*/true,
-                /*cascade=*/true, txn_id, sp_depth);
+                /*cascade=*/true, txn);
             !st.ok()) {
           return st;
         }
@@ -336,8 +434,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     for (const std::string& sch : schemas_to_drop) {
-      if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn_id,
-                                               sp_depth);
+      if (Status st = catalog->DropSchemaInTxn(sch, /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
@@ -355,8 +452,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return bound_res.status();
     }
     const auto& create = static_cast<const BoundCreateType&>(*bound_res.value());
-    auto res = catalog->CreateCompositeTypeInTxn(create.request, txn_id,
-                                                 sp_depth);
+    auto res = catalog->CreateCompositeTypeInTxn(create.request, txn);
     if (!res.ok()) {
       return res.status();
     }
@@ -374,8 +470,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const auto& drop = static_cast<const BoundDropType&>(*bound_res.value());
     for (const auto& t : drop.targets) {
       if (Status st = catalog->DropCompositeTypeInTxn(
-              t.schema_name, t.type_name, drop.if_exists, drop.cascade, txn_id,
-              sp_depth);
+              t.schema_name, t.type_name, drop.if_exists, drop.cascade, txn);
           !st.ok()) {
         return st;
       }
@@ -392,8 +487,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return bound_res.status();
     }
     const auto& alt = static_cast<const BoundAlterSchema&>(*bound_res.value());
-    if (Status st = catalog->RenameSchemaInTxn(alt.old_name, alt.new_name,
-                                               txn_id, sp_depth);
+    if (Status st = catalog->RenameSchemaInTxn(alt.old_name, alt.new_name, txn);
         !st.ok()) {
       return st;
     }
@@ -409,8 +503,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return bound_res.status();
     }
     const auto& create = static_cast<const BoundCreateView&>(*bound_res.value());
-    auto view_res =
-        catalog->CreateViewInTxn(create.request, txn_id, sp_depth);
+    auto view_res = catalog->CreateViewInTxn(create.request, txn);
     if (!view_res.ok()) {
       return view_res.status();
     }
@@ -427,8 +520,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
     const auto& create =
         static_cast<const BoundCreateStatistics&>(*bound_res.value());
-    auto id_res =
-        catalog->CreateExtendedStatInTxn(create.request, txn_id, sp_depth);
+    auto id_res = catalog->CreateExtendedStatInTxn(create.request, txn);
     if (!id_res.ok()) {
       return id_res.status();
     }
@@ -446,8 +538,8 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     const auto& drop =
         static_cast<const BoundDropStatistics&>(*bound_res.value());
     for (const auto& [sch, sname] : drop.targets) {
-      if (Status st = catalog->DropExtendedStatInTxn(
-              sch, sname, drop.if_exists, txn_id, sp_depth);
+      if (Status st =
+              catalog->DropExtendedStatInTxn(sch, sname, drop.if_exists, txn);
           !st.ok()) {
         return st;
       }
@@ -510,8 +602,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         continue;
       }
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
-                                             /*if_exists=*/false, txn_id,
-                                             sp_depth);
+                                             /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
@@ -534,7 +625,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
       return QueryResult{.command_tag = "ALTER VIEW"};
     }
     if (Status st = catalog->RenameViewInTxn(alt.schema_name, alt.view_name,
-                                             alt.new_name, txn_id, sp_depth);
+                                             alt.new_name, txn);
         !st.ok()) {
       return st;
     }
@@ -630,8 +721,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
                                              /*nullable=*/true});
     }
 
-    auto new_tbl_res =
-        catalog->CreateTableInTxn(create_req, txn_id, txn->savepoint_depth());
+    auto new_tbl_res = catalog->CreateTableInTxn(create_req, txn);
     if (!new_tbl_res.ok()) {
       return new_tbl_res.status();
     }
@@ -758,8 +848,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
               *catalog, direct_dep_views);
       for (const auto& v : ordered_views) {
         if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
-                                               /*if_exists=*/false, txn_id,
-                                               sp_depth);
+                                               /*if_exists=*/false, txn);
             !st.ok()) {
           return st;
         }
@@ -778,7 +867,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         return drop_tids.contains(f.ref_table_id);
       });
       if (Status st = catalog->StageTableMutationInTxn(
-              txn_id, txn->savepoint_depth(),
+              txn,
               std::make_shared<const TableCatalogEntry>(std::move(updated)), {});
           !st.ok()) {
         return st;
@@ -804,7 +893,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
                           return drop_tids.contains(f.ref_table_id);
                         });
           if (Status st = catalog->StageTableMutationInTxn(
-                  txn_id, txn->savepoint_depth(),
+                  txn,
                   std::make_shared<const TableCatalogEntry>(std::move(updated)),
                   {});
               !st.ok()) {
@@ -816,13 +905,17 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
 
     for (const auto& tbl : drop_tables) {
       if (Status st = catalog->DropTableInTxn(tbl->schema_name, tbl->table_name,
-                                              /*if_exists=*/false, txn_id,
-                                              txn->savepoint_depth());
+                                              /*if_exists=*/false, txn);
           !st.ok()) {
         return st;
       }
     }
 
+    spdlog::info(
+        "ddl_drop_table conn_id={} txn_id={} in_txn={} targets={} if_exists={} "
+        "elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, drop_tables.size(), drop.if_exists,
+        elapsed_ms());
     return QueryResult{.command_tag = "DROP TABLE"};
   }
 
@@ -864,7 +957,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
                             return fk_ids.contains(f.fk_id);
                           });
             if (Status st = catalog->StageTableMutationInTxn(
-                    txn_id, txn->savepoint_depth(),
+                    txn,
                     std::make_shared<const TableCatalogEntry>(
                         std::move(updated)),
                     {});
@@ -877,11 +970,15 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
     }
 
     if (Status st = catalog->DropIndexInTxn(
-            drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists,
-            txn_id, txn->savepoint_depth());
+            drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists, txn);
         !st.ok()) {
       return st;
     }
+    spdlog::info(
+        "ddl_drop_index conn_id={} txn_id={} in_txn={} schema={} index={} "
+        "if_exists={} elapsed_ms={:.2f}",
+        conn_id_, txn_id, in_explicit_txn, drop_idx.schema_name,
+        drop_idx.index_name, drop_idx.if_exists, elapsed_ms());
     return QueryResult{.command_tag = "DROP INDEX"};
   }
 
@@ -997,9 +1094,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
         }
       }
 
-      if (Status st =
-              catalog->ClearTableStatsInTxn(tid, txn_id, txn->savepoint_depth());
-          !st.ok()) {
+      if (Status st = catalog->ClearTableStatsInTxn(tid, txn); !st.ok()) {
         return st;
       }
 
@@ -1009,9 +1104,7 @@ Result<QueryResult> Session::ExecuteUnifiedDdlBody(
           sreq.schema_name = seq.schema_name;
           sreq.seq_name = seq.seq_name;
           sreq.has_restart = true;
-          if (Status st = catalog->AlterSequenceInTxn(
-                  sreq, txn_id, txn->savepoint_depth());
-              !st.ok()) {
+          if (Status st = catalog->AlterSequenceInTxn(sreq, txn); !st.ok()) {
             return st;
           }
         }
@@ -1029,177 +1122,49 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
                                         const ExecContext* exec_ctx) {
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
-  const auto t0 = std::chrono::steady_clock::now();
-
-  auto elapsed_ms = [&t0]() {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0)
-        .count();
-  };
 
   // Acquire `AccessExclusiveLock` MDL strictly on the target table/index-name
   // resources under a temporary `owner_id` so DDL on disjoint tables executes
-  // concurrently while same-table DML/SELECT/DDL serializes cleanly. Lock
-  // order: `LockManager::State::mu` -> `Catalog::cache_mu_` -> `Active Leader`.
+  // concurrently while same-table DML/SELECT/DDL serializes cleanly.
   const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
   ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
   if (Status mdl_st = AcquireStatementMdl(owner_id, stmt); !mdl_st.ok()) {
     return mdl_st;
   }
 
-  // Unified transactional DDL path: `DROP TABLE` (multi-table + CASCADE),
-  // `DROP INDEX` (CASCADE), `TRUNCATE`, `CREATE TABLE AS`, and `ALTER TABLE`
-  // wrap themselves in one implicit `Transaction` adopting `owner_id` so
-  // standalone and explicit-transaction execution share identical atomic logic.
-  if (UsesUnifiedTransactionalDdl(stmt.kind)) {
-    std::unique_ptr<Transaction> txn = txn_mgr->Begin(
-        IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
-        /*deferrable=*/false, conn_id_, owner_id);
-    if (!txn) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Session::ExecuteDdl failed to begin implicit txn");
-    }
-    owner_guard.Disarm();
-    last_txn_id_ = txn->txn_id();
+  // Every autocommit DDL statement executes through one implicit `Transaction`
+  // adopting `owner_id`, unifying standalone and explicit-transaction DDL on
+  // the exact same MVCC UDT `cf_meta` (`0x03`) + `TxnDdlJournal` commit path.
+  std::unique_ptr<Transaction> txn = txn_mgr->Begin(
+      IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+      /*deferrable=*/false, conn_id_, owner_id);
+  if (!txn) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Session::ExecuteDdl failed to begin implicit txn");
+  }
+  owner_guard.Disarm();
+  last_txn_id_ = txn->txn_id();
 
-    Result<QueryResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
-    {
-      ScopedCatalogTxnView view(txn->txn_id());
-      body_res = ExecuteUnifiedDdlBody(stmt, txn.get(), exec_ctx);
-    }
-    if (!body_res.ok()) {
-      catalog->AbortTxnOverlay(txn->txn_id());
-      txn_mgr->Abort(txn.get());
-      return body_res.status();
-    }
-
-    if (Status stmt_st = txn->CommitStatement(); !stmt_st.ok()) {
-      catalog->AbortTxnOverlay(txn->txn_id());
-      txn_mgr->Abort(txn.get());
-      return stmt_st;
-    }
-    if (Status commit_st = txn_mgr->Commit(txn.get(), catalog);
-        !commit_st.ok()) {
-      catalog->AbortTxnOverlay(txn->txn_id());
-      txn_mgr->Abort(txn.get());
-      return commit_st;
-    }
-
-    return body_res;
+  Result<QueryResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
+  {
+    ScopedCatalogTxnView view(txn.get());
+    body_res = ExecuteUnifiedDdlBody(stmt, txn.get(), exec_ctx);
+  }
+  if (!body_res.ok()) {
+    txn_mgr->Abort(txn.get());
+    return body_res.status();
   }
 
-  auto bound_res = Binder::Bind(stmt, *catalog);
-  if (!bound_res.ok()) {
-    return bound_res.status();
+  if (Status stmt_st = txn->CommitStatement(); !stmt_st.ok()) {
+    txn_mgr->Abort(txn.get());
+    return stmt_st;
+  }
+  if (Status commit_st = txn_mgr->Commit(txn.get(), catalog); !commit_st.ok()) {
+    txn_mgr->Abort(txn.get());
+    return commit_st;
   }
 
-  const BoundStatement& bound = *bound_res.value();
-  switch (bound.kind) {
-    case BoundStmtKind::CREATE_TABLE: {
-      const auto& create = static_cast<const BoundCreateTable&>(bound);
-      auto tbl_res = catalog->CreateTable(create.request);
-      if (!tbl_res.ok()) {
-        return tbl_res.status();
-      }
-      spdlog::info(
-          "ddl_create_table conn_id={} schema={} table={} cols={} "
-          "elapsed_ms={:.2f}",
-          conn_id_, create.request.schema_name, create.request.table_name,
-          create.request.columns.size(), elapsed_ms());
-      return QueryResult{.command_tag = "CREATE TABLE"};
-    }
-
-    case BoundStmtKind::DROP_TABLE: {
-      const auto& drop = static_cast<const BoundDropTable&>(bound);
-      if (Status st = catalog->DropTable(drop.schema_name, drop.table_name,
-                                         drop.if_exists, txn_mgr);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_table conn_id={} schema={} table={} if_exists={} "
-          "elapsed_ms={:.2f}",
-          conn_id_, drop.schema_name, drop.table_name, drop.if_exists,
-          elapsed_ms());
-      return QueryResult{.command_tag = "DROP TABLE"};
-    }
-
-    case BoundStmtKind::CREATE_INDEX: {
-      const auto& create_idx = static_cast<const BoundCreateIndex&>(bound);
-      auto idx_res = catalog->CreateIndex(create_idx.request, txn_mgr);
-      if (!idx_res.ok()) {
-        return idx_res.status();
-      }
-      spdlog::info(
-          "ddl_create_index conn_id={} schema={} index={} table={} unique={} "
-          "elapsed_ms={:.2f}",
-          conn_id_, create_idx.request.schema_name,
-          create_idx.request.index_name, create_idx.request.table_name,
-          create_idx.request.is_unique, elapsed_ms());
-      return QueryResult{.command_tag = "CREATE INDEX"};
-    }
-
-    case BoundStmtKind::DROP_INDEX: {
-      const auto& drop_idx = static_cast<const BoundDropIndex&>(bound);
-      if (Status st = catalog->DropIndex(drop_idx.schema_name,
-                                         drop_idx.index_name,
-                                         drop_idx.if_exists, txn_mgr);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_index conn_id={} schema={} index={} if_exists={} "
-          "elapsed_ms={:.2f}",
-          conn_id_, drop_idx.schema_name, drop_idx.index_name,
-          drop_idx.if_exists, elapsed_ms());
-      return QueryResult{.command_tag = "DROP INDEX"};
-    }
-
-    case BoundStmtKind::CREATE_SEQUENCE: {
-      const auto& create_seq = static_cast<const BoundCreateSequence&>(bound);
-      auto seq_res = catalog->CreateSequence(create_seq.request);
-      if (!seq_res.ok()) {
-        return seq_res.status();
-      }
-      spdlog::info(
-          "ddl_create_sequence conn_id={} schema={} seq={} elapsed_ms={:.2f}",
-          conn_id_, create_seq.request.schema_name, create_seq.request.seq_name,
-          elapsed_ms());
-      return QueryResult{.command_tag = "CREATE SEQUENCE"};
-    }
-
-    case BoundStmtKind::ALTER_SEQUENCE: {
-      const auto& alter_seq = static_cast<const BoundAlterSequence&>(bound);
-      if (Status st = catalog->AlterSequence(alter_seq.request); !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_alter_sequence conn_id={} schema={} seq={} elapsed_ms={:.2f}",
-          conn_id_, alter_seq.request.schema_name, alter_seq.request.seq_name,
-          elapsed_ms());
-      return QueryResult{.command_tag = "ALTER SEQUENCE"};
-    }
-
-    case BoundStmtKind::DROP_SEQUENCE: {
-      const auto& drop_seq = static_cast<const BoundDropSequence&>(bound);
-      if (Status st = catalog->DropSequence(drop_seq.schema_name,
-                                            drop_seq.seq_name,
-                                            drop_seq.if_exists);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_sequence conn_id={} schema={} seq={} if_exists={} "
-          "elapsed_ms={:.2f}",
-          conn_id_, drop_seq.schema_name, drop_seq.seq_name, drop_seq.if_exists,
-          elapsed_ms());
-      return QueryResult{.command_tag = "DROP SEQUENCE"};
-    }
-
-    default:
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Session::ExecuteDdl encountered non-DDL statement");
-  }
+  return body_res;
 }
 
 Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
@@ -1210,178 +1175,31 @@ Result<QueryResult> Session::ExecuteDdlInTxn(const ast::Statement& stmt,
         "Session::ExecuteDdlInTxn called without active transaction");
   }
 
-  Catalog* catalog = db_->catalog();
-  const uint64_t txn_id = active_txn_->txn_id();
-  const size_t sp_depth = active_txn_->savepoint_depth();
-  const auto t0 = std::chrono::steady_clock::now();
+  // Capture an internal statement savepoint so any mid-statement failure
+  // (e.g., CTAS `1/0` after `CreateTableInTxn`, multi-action `ALTER TABLE`
+  // failing on action 2, or duplicate-key `CREATE UNIQUE INDEX`) rolls back
+  // `TxnWriteBuffer` (`0x01`/`0x02`/`0x03`) AND `TxnDdlJournal` to the exact
+  // pre-statement state while keeping user savepoints intact.
+  constexpr std::string_view kInternalSp = "__rocksql_internal_ddl_stmt";
+  active_txn_->Savepoint(std::string(kInternalSp));
 
-  auto elapsed_ms = [&t0]() {
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0)
-        .count();
-  };
-
-  if (UsesUnifiedTransactionalDdl(stmt.kind)) {
-    // Capture an internal statement savepoint so any mid-statement failure
-    // (e.g., CTAS `1/0` after `CreateTableInTxn`, or multi-action `ALTER TABLE`
-    // failing on action 2) rolls back BOTH `TxnCatalogOverlay` and
-    // `TxnWriteBuffer` to the exact pre-statement state while keeping user
-    // savepoints intact.
-    constexpr std::string_view kInternalSp = "__rocksql_internal_ddl_stmt";
-    const size_t internal_sp_idx = active_txn_->savepoint_depth();
-    active_txn_->Savepoint(std::string(kInternalSp));
-    catalog->OnTxnSavepoint(txn_id);
-
-    auto body_res = ExecuteUnifiedDdlBody(stmt, active_txn_.get(), exec_ctx);
-    if (!body_res.ok()) {
-      active_txn_->RollbackStatement();
-      (void)active_txn_->RollbackToSavepoint(kInternalSp);
-      catalog->OnTxnRollbackToSavepoint(txn_id, internal_sp_idx);
-      (void)active_txn_->ReleaseSavepoint(kInternalSp);
-      catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
-      return body_res.status();
-    }
-
-    if (Status stmt_st = active_txn_->CommitStatement(); !stmt_st.ok()) {
-      active_txn_->RollbackStatement();
-      (void)active_txn_->RollbackToSavepoint(kInternalSp);
-      catalog->OnTxnRollbackToSavepoint(txn_id, internal_sp_idx);
-      (void)active_txn_->ReleaseSavepoint(kInternalSp);
-      catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
-      return stmt_st;
-    }
-
+  auto body_res = ExecuteUnifiedDdlBody(stmt, active_txn_.get(), exec_ctx);
+  if (!body_res.ok()) {
+    active_txn_->RollbackStatement();
+    (void)active_txn_->RollbackToSavepoint(kInternalSp);
     (void)active_txn_->ReleaseSavepoint(kInternalSp);
-    catalog->OnTxnReleaseSavepoint(txn_id, internal_sp_idx);
-    return body_res;
+    return body_res.status();
   }
 
-  // Per-object `AccessExclusiveLock` MDL is already held under `txn_id`, and
-  // `Binder::Bind` observes `Catalog`'s per-transaction `txn_overlays_[txn_id]`
-  // transparently via `ScopedCatalogTxnView`.
-  auto bound_res = Binder::Bind(stmt, *catalog);
-  if (!bound_res.ok()) {
-    return bound_res.status();
+  if (Status stmt_st = active_txn_->CommitStatement(); !stmt_st.ok()) {
+    active_txn_->RollbackStatement();
+    (void)active_txn_->RollbackToSavepoint(kInternalSp);
+    (void)active_txn_->ReleaseSavepoint(kInternalSp);
+    return stmt_st;
   }
 
-  const BoundStatement& bound = *bound_res.value();
-  switch (bound.kind) {
-    case BoundStmtKind::CREATE_TABLE: {
-      const auto& create = static_cast<const BoundCreateTable&>(bound);
-      auto tbl_res =
-          catalog->CreateTableInTxn(create.request, txn_id, sp_depth);
-      if (!tbl_res.ok()) {
-        return tbl_res.status();
-      }
-      spdlog::info(
-          "ddl_create_table conn_id={} txn_id={} in_txn=true schema={} "
-          "table={} cols={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, create.request.schema_name,
-          create.request.table_name, create.request.columns.size(),
-          elapsed_ms());
-      return QueryResult{.command_tag = "CREATE TABLE"};
-    }
-
-    case BoundStmtKind::DROP_TABLE: {
-      const auto& drop = static_cast<const BoundDropTable&>(bound);
-      if (Status st = catalog->DropTableInTxn(
-              drop.schema_name, drop.table_name, drop.if_exists, txn_id,
-              sp_depth);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_table conn_id={} txn_id={} in_txn=true schema={} "
-          "table={} if_exists={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, drop.schema_name, drop.table_name, drop.if_exists,
-          elapsed_ms());
-      return QueryResult{.command_tag = "DROP TABLE"};
-    }
-
-    case BoundStmtKind::CREATE_INDEX: {
-      const auto& create_idx = static_cast<const BoundCreateIndex&>(bound);
-      auto idx_res = catalog->CreateIndexInTxn(
-          create_idx.request, active_txn_.get(), sp_depth);
-      if (!idx_res.ok()) {
-        return idx_res.status();
-      }
-      spdlog::info(
-          "ddl_create_index conn_id={} txn_id={} in_txn=true schema={} "
-          "index={} table={} unique={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, create_idx.request.schema_name,
-          create_idx.request.index_name, create_idx.request.table_name,
-          create_idx.request.is_unique, elapsed_ms());
-      return QueryResult{.command_tag = "CREATE INDEX"};
-    }
-
-    case BoundStmtKind::DROP_INDEX: {
-      const auto& drop_idx = static_cast<const BoundDropIndex&>(bound);
-      if (Status st = catalog->DropIndexInTxn(
-              drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists,
-              txn_id, sp_depth);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_index conn_id={} txn_id={} in_txn=true schema={} "
-          "index={} if_exists={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, drop_idx.schema_name, drop_idx.index_name,
-          drop_idx.if_exists, elapsed_ms());
-      return QueryResult{.command_tag = "DROP INDEX"};
-    }
-
-    case BoundStmtKind::CREATE_SEQUENCE: {
-      const auto& create_seq = static_cast<const BoundCreateSequence&>(bound);
-      auto seq_res =
-          catalog->CreateSequenceInTxn(create_seq.request, txn_id, sp_depth);
-      if (!seq_res.ok()) {
-        return seq_res.status();
-      }
-      spdlog::info(
-          "ddl_create_sequence conn_id={} txn_id={} in_txn=true schema={} "
-          "seq={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, create_seq.request.schema_name,
-          create_seq.request.seq_name, elapsed_ms());
-      return QueryResult{.command_tag = "CREATE SEQUENCE"};
-    }
-
-    case BoundStmtKind::ALTER_SEQUENCE: {
-      const auto& alter_seq = static_cast<const BoundAlterSequence&>(bound);
-      if (Status st =
-              catalog->AlterSequenceInTxn(alter_seq.request, txn_id, sp_depth);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_alter_sequence conn_id={} txn_id={} in_txn=true schema={} "
-          "seq={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, alter_seq.request.schema_name,
-          alter_seq.request.seq_name, elapsed_ms());
-      return QueryResult{.command_tag = "ALTER SEQUENCE"};
-    }
-
-    case BoundStmtKind::DROP_SEQUENCE: {
-      const auto& drop_seq = static_cast<const BoundDropSequence&>(bound);
-      if (Status st = catalog->DropSequenceInTxn(drop_seq.schema_name,
-                                                 drop_seq.seq_name,
-                                                 drop_seq.if_exists, txn_id,
-                                                 sp_depth);
-          !st.ok()) {
-        return st;
-      }
-      spdlog::info(
-          "ddl_drop_sequence conn_id={} txn_id={} in_txn=true schema={} "
-          "seq={} if_exists={} elapsed_ms={:.2f}",
-          conn_id_, txn_id, drop_seq.schema_name, drop_seq.seq_name,
-          drop_seq.if_exists, elapsed_ms());
-      return QueryResult{.command_tag = "DROP SEQUENCE"};
-    }
-
-    default:
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Session::ExecuteDdlInTxn encountered non-DDL statement");
-  }
+  (void)active_txn_->ReleaseSavepoint(kInternalSp);
+  return body_res;
 }
 
 Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {

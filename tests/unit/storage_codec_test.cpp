@@ -338,12 +338,14 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
     ASSERT_NE(RocksEngineTestAccess::CfIndex(eng.value().get()), nullptr);
     ASSERT_NE(RocksEngineTestAccess::CfSys(eng.value().get()), nullptr);
 
-    auto missing = eng.value()->GetMeta("nonexistent");
+    const std::string meta_k = KeyCodec::EncodeMetaTableKey(42);
+    std::string meta_v;
+    auto missing = eng.value()->GetAtTimestamp(meta_k, 10, &meta_v);
     ASSERT_TRUE(missing.ok());
-    EXPECT_FALSE(missing.value().has_value());
+    EXPECT_FALSE(missing.value());
 
     StorageWriteBatch batch = eng.value()->NewWriteBatch();
-    batch.PutMeta("k1", "v1");
+    batch.PutUdt(meta_k, /*ts=*/1, "v1");
     batch.PutSys("sys_k", "sys_v");
     batch.PutUdt(lk1, /*ts=*/1, encoded);
     ASSERT_TRUE(eng.value()->WriteBatch(&batch, true).ok());
@@ -351,10 +353,12 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
   {
     auto eng = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng.ok()) << eng.status().message();
-    auto val = eng.value()->GetMeta("k1");
-    ASSERT_TRUE(val.ok());
-    ASSERT_TRUE(val.value().has_value());
-    EXPECT_EQ(*val.value(), "v1");
+    const std::string meta_k = KeyCodec::EncodeMetaTableKey(42);
+    std::string meta_v;
+    auto found = eng.value()->GetAtTimestamp(meta_k, 10, &meta_v);
+    ASSERT_TRUE(found.ok());
+    ASSERT_TRUE(found.value());
+    EXPECT_EQ(meta_v, "v1");
 
     auto sys_val = eng.value()->GetSys("sys_k");
     ASSERT_TRUE(sys_val.ok());
@@ -426,11 +430,19 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   EXPECT_TRUE(index_bbto->whole_key_filtering);
   EXPECT_NE(index_bbto->filter_policy, nullptr);
 
-  // Verify `cf_meta` and `cf_sys` remain non-UDT with low-overhead LZ4 compression.
+  // Verify `cf_meta` is UDT (`timestamp_size == 8`) with 4 KiB blocks, Bloom
+  // filter, and LZ4 compression, while `cf_sys` remains non-UDT (`0`).
   const rocksdb::Options meta_opts =
       db->GetOptions(RocksEngineTestAccess::CfMeta(eng.get()));
   EXPECT_EQ(meta_opts.compression, rocksdb::kLZ4Compression);
-  EXPECT_EQ(meta_opts.comparator->timestamp_size(), 0u);
+  EXPECT_EQ(meta_opts.comparator->timestamp_size(), 8u);
+  const auto* meta_bbto =
+      meta_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+  ASSERT_NE(meta_bbto, nullptr);
+  EXPECT_EQ(meta_bbto->block_size, 4u * 1024u);
+  EXPECT_TRUE(meta_bbto->whole_key_filtering);
+  EXPECT_NE(meta_bbto->filter_policy, nullptr);
+
   const rocksdb::Options sys_opts =
       db->GetOptions(RocksEngineTestAccess::CfSys(eng.get()));
   EXPECT_EQ(sys_opts.compression, rocksdb::kLZ4Compression);

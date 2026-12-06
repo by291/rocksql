@@ -1,75 +1,45 @@
 #pragma once
 
 // =============================================================================
-// txn/txn_commit_participant.hpp — Narrow DDL/Metadata Commit Participant API
+// txn/txn_commit_participant.hpp — Narrow MVCC DDL Commit Participant Interface
 // =============================================================================
 //
 // Inverts the legacy `txn -> catalog` compile-time dependency so `TxnManager`
-// coordinates transactional DDL barrier commits without including any header
-// from `src/catalog/`.
+// coordinates transactional UDT `cf_meta` (`0x03`) barrier commits without
+// including any header from `src/catalog/`.
 //
-// Lock Hierarchy Preserved:
-//   1. `PrepareCommit(txn_id)` runs BEFORE `TxnManager::Commit()` acquires the
-//      Active Leader Role (preserving `Catalog::cache_mu_ -> [Active Leader]`).
-//   2. `StageAndWriteBatch(plan, effective_commit_ts, batch, write_batch_fn)`
-//      runs INSIDE the Active Leader Role so the participant can hold its leaf
-//      persistence mutex (`Catalog::meta_seq_persist_mu_`) across monotonic
-//      sequence HWM staging and `engine_->WriteBatch(...)`.
-//   3. `ApplyCommit(txn_id, plan, effective_commit_ts)` runs strictly AFTER
-//      `ReleaseOrHandoffLeader()` so `Catalog::cache_mu_` is never acquired
-//      while holding the Active Leader Role.
-//   4. `ReleasePreparedBarriers(txn_id)` runs via RAII guard on every exit path
-//      (no-op once `ApplyCommit()` has already published and unfrozen slots).
+// Lock Hierarchy Invariant (100% Acyclic, Zero `pending_ddl_barriers`):
+//   `ValidateStageAndCommitDdl()` executes strictly INSIDE `TxnManager`'s
+//   `[Active Leader Role]`. The participant acquires ONLY pure leaf locks:
+//     - `SequenceManager::mu_ -> slot->mu` (in strictly ascending ID order)
+//       for affected committed sequences and dropped committed `_rowid` tables,
+//       held across `write_and_publish_fn()` (`WriteBatch` + `watermark_->
+//       Complete()`) and in-memory catalog publication so concurrent dynamic
+//       `nextval(col)` calls serialize cleanly without condition-variable
+//       barriers.
+//     - `CatalogStore::snapshot_mu_`, `StatsManager::mu_`,
+//       `DeferredDropQueue::mu_` (pure leaf locks that never acquire
+//       `LockManager`, `TxnManager`, or `[Active Leader Role]`).
 // =============================================================================
 
 #include <cstdint>
 #include <functional>
-#include <memory>
-#include <string_view>
-#include <unordered_set>
+#include <string>
+#include <vector>
 
 #include "common/status.hpp"
 
 namespace rocksql {
 
 class StorageWriteBatch;
+class TxnDdlJournal;
 
-// Opaque prepared commit plan extracted by a `TxnCommitParticipant` prior to
-// entering `TxnManager`'s commit pipeline.
-class TxnCommitPlan {
- public:
-  virtual ~TxnCommitPlan() = default;
-
-  // True iff durable metadata/DDL mutations survive in this transaction.
-  [[nodiscard]] virtual bool HasDdlChanges() const noexcept = 0;
-
-  // True iff the participant requires a monotonic `commit_ts` bump even when
-  // zero `cf_data` writes survive (e.g., deferred drop ranges or table
-  // layout rewrites).
-  [[nodiscard]] virtual bool NeedsTimestampBump() const noexcept = 0;
-
-  // True iff `logical_key` belongs to a table or index dropped (or rolled back
-  // via savepoint) in the same DDL transaction, so `TxnManager::Commit()`
-  // skips conflict checks and `WriteBatch` emission for stale buffered writes.
-  [[nodiscard]] virtual bool IsKeyDropped(
-      std::string_view logical_key) const noexcept = 0;
-
-  // Pre-existing committed `table_id`s dropped by this transaction (passed to
-  // `SsiManager` for table-level rw-conflict detection and to
-  // `TableWriteTsTracker`).
-  [[nodiscard]] virtual const std::unordered_set<uint32_t>&
-  DroppedCommittedTableIds() const noexcept = 0;
-
-  // Surviving `table_id`s that underwent a destructive row-layout rewrite
-  // (`ADD/DROP COLUMN`, `ALTER COLUMN TYPE`, `ADD/DROP PRIMARY KEY`).
-  [[nodiscard]] virtual const std::unordered_set<uint32_t>&
-  RewrittenTableIds() const noexcept = 0;
-
-  // Surviving `table_id`s whose optimizer stats were cleared (`TRUNCATE` or
-  // row-rewriting `ALTER TABLE`) — skipped for `AUTO-ANALYZE` mutation counts
-  // while still recorded in `TableWriteTsTracker`.
-  [[nodiscard]] virtual const std::unordered_set<uint32_t>&
-  ClearedStatsTableIds() const noexcept = 0;
+// Raw transactional `0x03` (`cf_meta`) mutation extracted from a transaction's
+// `TxnWriteBuffer` during `TxnManager::StageAndValidateTxnWrites()`.
+struct StagedMetaWrite {
+  std::string key;
+  bool is_delete = false;
+  std::string value;
 };
 
 // Abstract commit-time participant implemented by `Catalog`.
@@ -77,32 +47,24 @@ class TxnCommitParticipant {
  public:
   virtual ~TxnCommitParticipant() = default;
 
-  // Returns true iff `txn_id` has an active uncommitted DDL overlay.
-  [[nodiscard]] virtual bool HasActiveOverlay(uint64_t txn_id) const = 0;
-
-  // Extracts a prepared commit plan under participant locks strictly BEFORE
-  // `TxnManager` acquires the Active Leader Role.
-  [[nodiscard]] virtual Result<std::unique_ptr<TxnCommitPlan>> PrepareCommit(
-      uint64_t txn_id) = 0;
-
-  // Stages metadata puts/deletes, timestamp-stamped catalog entries, deferred
-  // drop records, and monotonic sequence high-water marks into `batch`
-  // (mutating `plan` for any allocated deferred-drop state) and executes
-  // `write_batch_fn()` while holding any required persistence mutex.
-  [[nodiscard]] virtual Status StageAndWriteBatch(
-      TxnCommitPlan* plan, uint64_t effective_commit_ts,
-      StorageWriteBatch* batch,
-      const std::function<Status()>& write_batch_fn) = 0;
-
-  // Publishes committed metadata into the participant's in-memory cache
-  // strictly AFTER `TxnManager` has released the Active Leader Role.
-  // `plan` may be `nullptr` on the read-only / net-empty overlay fast path.
-  virtual void ApplyCommit(uint64_t txn_id, const TxnCommitPlan* plan,
-                           uint64_t effective_commit_ts) = 0;
-
-  // Releases any per-slot sequence/`_rowid` DDL barriers installed by
-  // `PrepareCommit(txn_id)` if `ApplyCommit()` did not run.
-  virtual void ReleasePreparedBarriers(uint64_t txn_id) = 0;
+  // Validates `meta_writes` and `ddl_journal` against the committed
+  // `CatalogSnapshot`, suppresses ghost tombstones for IDs absent from the
+  // committed snapshot, checks cross-namespace `(schema, name)` uniqueness,
+  // stamps `pending_*_commit_ts_stamp` fields to `effective_commit_ts`, stages
+  // surviving `cf_meta` UDT puts/deletes and `cf_sys` writes (`gc_drop:*`,
+  // `stats:*` deletes, `seq_val:*`, `seq:rowid:*`) into `batch`, invokes
+  // `write_and_publish_fn(has_surviving_ddl_writes)`, and publishes the new
+  // immutable `CatalogSnapshot` + subsystem state on success.
+  //
+  // Sets `*has_surviving_ddl_writes_out` to `true` iff at least one durable
+  // `cf_meta` write or `cf_sys` DDL side effect survived filtering.
+  [[nodiscard]] virtual Status ValidateStageAndCommitDdl(
+      uint64_t txn_id, uint64_t effective_commit_ts,
+      const std::vector<StagedMetaWrite>& meta_writes,
+      const TxnDdlJournal& ddl_journal, StorageWriteBatch* batch,
+      bool* has_surviving_ddl_writes_out,
+      const std::function<Status(bool has_surviving_ddl_writes)>&
+          write_and_publish_fn) = 0;
 };
 
 }  // namespace rocksql

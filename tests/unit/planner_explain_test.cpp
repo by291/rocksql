@@ -20,6 +20,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
@@ -105,13 +106,17 @@ TEST(PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExp
                   {1, "age", {TypeId::INT4}, true},
                   {2, "bio", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
+          .ok());
 
   CreateIndexRequest ireq;
   ireq.index_name = "idx_age";
   ireq.table_name = "users";
   ireq.key_columns = {{1, false}};
-  ASSERT_TRUE(env.catalog->CreateIndex(ireq, env.txn_mgr.get()).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateIndex(env.catalog.get(), env.txn_mgr.get(), ireq)
+          .ok());
 
   // 1. PK point lookup removes redundant Filter
   auto p1 = env.PlanSql("SELECT bio FROM users WHERE id = 42");
@@ -174,22 +179,24 @@ TEST(PlannerExplainTest, RanksCandidatesHandlesCompositePrefixesFlippedBoundsAnd
                   {4, "score", {TypeId::INT4}, true},
                   {5, "note", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"tenant_id", "order_id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
+          .ok());
 
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_email_uniq", "orders", true, false,
-                                 {{2, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_email_uniq", "orders", true, false,
+                   {{2, false}}})
                   .ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_status", "orders", false, false,
-                                 {{3, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_status", "orders", false, false,
+                   {{3, false}}})
                   .ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_status_score_desc", "orders", false,
-                                 false, {{3, false}, {4, true}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_status_score_desc", "orders", false, false,
+                   {{3, false}, {4, true}}})
                   .ok());
 
   // 1. Full PK point lookup beats full unique index point lookup
@@ -292,11 +299,13 @@ TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflic
                   {2, "b", {TypeId::INT4}, true},
                   {3, "note", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_ab", "items", false, false,
-                                 {{1, false}, {2, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_ab", "items", false, false,
+                   {{1, false}, {2, false}}})
                   .ok());
 
   // 1. NULL comparison MUST NEVER use an index bound or be dropped
@@ -373,11 +382,12 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
                   {1, "age", {TypeId::INT4}, true},
                   {2, "bio", {TypeId::TEXT}, true}};
   ureq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(ureq).ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_age", "users", false, false,
-                                 {{1, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), ureq)
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_age", "users", false, false, {{1, false}}})
                   .ok());
 
   // UPDATE with PK point lookup preserves ALL columns and folds SET RHS
@@ -424,11 +434,12 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
   lreq.table_name = "logs";
   lreq.columns = {{0, "tag", {TypeId::TEXT}, true},
                   {1, "msg", {TypeId::TEXT}, true}};
-  ASSERT_TRUE(env.catalog->CreateTable(lreq).ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_tag", "logs", false, false,
-                                 {{0, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), lreq)
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_tag", "logs", false, false, {{0, false}}})
                   .ok());
 
   // Secondary index under UPDATE preserves `_rowid` (col 2) as well as all user cols
@@ -514,18 +525,21 @@ TEST(PlannerExplainTest,
                   {2, "bal", {TypeId::INT4}, true},
                   {3, "bio", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateIndex({"public", "idx_age", "acct", false, false,
-                                 {{1, false}}},
-                                env.txn_mgr.get())
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public", "idx_age", "acct", false, false, {{1, false}}})
                   .ok());
 
   CreateTableRequest lreq;
   lreq.table_name = "logs";
   lreq.columns = {{0, "tag", {TypeId::TEXT}, true},
                   {1, "msg", {TypeId::TEXT}, true}};
-  ASSERT_TRUE(env.catalog->CreateTable(lreq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), lreq)
+          .ok());
 
   // 1. Sort -> LockRows -> Projection -> Limit ordering, PK preservation under
   //    ColumnPruning, single_base_table_epq, epq_filter_predicate, and
@@ -691,7 +705,9 @@ TEST(PlannerExplainTest,
                        {1, "x", {TypeId::INT4}, true},
                        {2, "v", {TypeId::INT4}, true}};
     big_req.pk_column_names = {"id"};
-    ASSERT_TRUE(env.catalog->CreateTable(big_req).ok());
+    ASSERT_TRUE(test_helpers::TestCreateTable(env.catalog.get(),
+                                              env.txn_mgr.get(), big_req)
+                    .ok());
 
     CreateTableRequest small_req;
     small_req.table_name = "small_tbl";
@@ -699,7 +715,9 @@ TEST(PlannerExplainTest,
                          {1, "y", {TypeId::INT4}, true},
                          {2, "w", {TypeId::INT4}, true}};
     small_req.pk_column_names = {"id"};
-    ASSERT_TRUE(env.catalog->CreateTable(small_req).ok());
+    ASSERT_TRUE(test_helpers::TestCreateTable(env.catalog.get(),
+                                              env.txn_mgr.get(), small_req)
+                    .ok());
 
     auto big_entry = env.catalog->GetTable("public", "big_tbl").value();
     auto small_entry = env.catalog->GetTable("public", "small_tbl").value();

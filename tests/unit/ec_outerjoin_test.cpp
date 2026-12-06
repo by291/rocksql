@@ -14,6 +14,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "optimizer/equivalence_class.hpp"
@@ -87,16 +88,18 @@ TEST(EcOuterJoinUnitTest, NullRejectionExact3vlTruthTable) {
   auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
   ASSERT_TRUE(
-      catalog
-          ->CreateTable(CreateTableRequest(
+      test_helpers::TestCreateTable(
+          catalog.get(), engine.get(),
+          CreateTableRequest(
               "public", "a",
               {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
                ColumnDef{1, "x", LogicalType{TypeId::INT4}, true}},
               {"id"}))
           .ok());
   ASSERT_TRUE(
-      catalog
-          ->CreateTable(CreateTableRequest(
+      test_helpers::TestCreateTable(
+          catalog.get(), engine.get(),
+          CreateTableRequest(
               "public", "b",
               {ColumnDef{0, "aid", LogicalType{TypeId::INT4}, false},
                ColumnDef{1, "x", LogicalType{TypeId::INT4}, true},

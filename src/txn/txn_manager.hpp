@@ -137,45 +137,25 @@ class TxnManager {
   // watermark pinned at `min(new_read_ts, write_buffer_.MinWriteConflictTs())`.
   void BeginStatement(Transaction* txn);
 
-  // Commits `txn` (and any active transactional DDL overlay in `participant`
-  // when `participant != nullptr`):
-  //   - Rejects writes or DDL overlays in a `READ_ONLY` transaction with
-  //     SQLSTATE 25006 (`READ_ONLY_SQL_TRANSACTION`) as defense-in-depth.
-  //   - Read-only / net-empty commits (no surviving `cf_data` writes and no
-  //     durable DDL changes) fast-path without entering the commit pipeline,
-  //     advancing `watermark_`, or writing WAL, while still running SSI
-  //     `OnReadOnlyCommit` before clearing any no-op overlay.
-  //   - Batchable DML commits (`!has_overlay && !write_buffer_.Empty()`) enter
-  //     the Leader-Follower Group Commit pipeline, coalescing concurrent
-  //     writers into one atomic WAL `WriteBatch` while isolating per-txn
-  //     `23505` / `40001` conflicts and executing post-commit lock release /
-  //     registry cleanup in parallel after `watermark_->Complete()` and
-  //     `SsiManager::FinalizeCommitBatch()`.
-  //   - Transactional DDL commits (`has_overlay`) extract `TxnCommitPlan`
-  //     via `participant->PrepareCommit()` BEFORE entering the commit pipeline
-  //     (preserving `LockManager` MDL -> `Catalog::cache_mu_` -> `[Active
-  //     Leader Role]`), execute as a solo barrier on the calling thread,
-  //     release leadership BEFORE calling `participant->ApplyCommit()`, and
-  //     release MDL/row locks strictly last.
+  // Commits `txn` (coordinating UDT `cf_meta` (`0x03`) catalog writes and
+  // `TxnDdlJournal` side effects through `participant` when present):
+  //   - Rejects buffered writes or DDL side effects in a `READ_ONLY`
+  //     transaction with SQLSTATE 25006 (`READ_ONLY_SQL_TRANSACTION`).
+  //   - Read-only / net-empty commits fast-path without entering the commit
+  //     pipeline, advancing `watermark_`, or writing WAL, while still running
+  //     SSI `OnReadOnlyCommit`.
+  //   - Pure DML commits (`!has_ddl && !write_buffer_.Empty()`) enter the
+  //     Leader-Follower Group Commit pipeline, coalescing concurrent writers
+  //     into one atomic WAL `WriteBatch`.
+  //   - Transactional DDL commits (`has_ddl = txn->HasMetaWrites() ||
+  //     !txn->ddl_journal().Empty()`) execute as a solo barrier on the calling
+  //     thread, delegating `0x03` validation, commit-ts stamping, `cf_sys`
+  //     staging, and leaf-lock publication to
+  //     `participant->ValidateStageAndCommitDdl()`.
   [[nodiscard]] Status Commit(Transaction* txn,
                               TxnCommitParticipant* participant = nullptr);
 
-  // Atomically commits an externally constructed RocksDB batch (such as DDL
-  // index backfill + catalog metadata updates) as a solo barrier on the calling
-  // thread:
-  //   1. Acquires active leadership as a solo barrier (`is_barrier = true`).
-  //   2. Invokes `populate(commit_ts, &batch)` on the caller's thread; if it
-  //      returns an error, releases leadership cleanly without touching
-  //      RocksDB or advancing `watermark_`.
-  //   3. Allocates `commit_ts` from `watermark_`, appends
-  //      `cf_sys["meta:last_commit_ts"]`, and executes `WriteBatch`.
-  //   4. Calls `watermark_->Complete()` (or `RollbackOrSettle()` on failure),
-  //      releases/hands off leadership, and calls `registry_->OnExternalCommit`.
-  [[nodiscard]] Status CommitExternalBatch(
-      const std::function<Status(uint64_t commit_ts,
-                                 StorageWriteBatch* batch)>& populate);
-
-  // Discards buffered writes and unregisters `txn` as aborted.
+  // Discards buffered writes, DDL journal entries, and unregisters `txn`.
   void Abort(Transaction* txn);
 
   // Returns the latest durably published MVCC timestamp (0 before the first
@@ -252,23 +232,25 @@ class TxnManager {
   [[nodiscard]] Status InvokeBeforeWriteBatchHook(size_t batch_txn_count) const;
   void UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept;
   void CompleteCommittedTransaction(Transaction* txn);
-  [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(
-      Transaction* txn, TxnCommitParticipant* participant, bool has_overlay);
+  [[nodiscard]] Status ExecuteReadOnlyCommitFastPath(Transaction* txn);
 
   // Single-pass commit validator & UDT WriteBatch stager shared by both
   // `ExecuteDmlGroupBatch` and `ExecuteBarrierDdlCommit`. Wraps staged writes
   // in `batch->SetSavePoint()` (rolling back automatically on any `23505` /
   // `40001` / I/O error; caller pops or rolls back the savepoint after SSI
-  // validation).
+  // validation). Intercepts `KeyCodec::kMetaPrefix (0x03)` keys into
+  // `out->meta_writes` without running `read_ts_` FCW validation so
+  // `SnapshotCatalog` semantics remain intact.
   [[nodiscard]] Status StageAndValidateTxnWrites(
       const Transaction& txn, uint64_t candidate_ts, StorageWriteBatch* batch,
-      const InBatchWriteMap* in_batch_writes, const TxnCommitPlan* plan,
+      const InBatchWriteMap* in_batch_writes,
+      const TxnDdlJournal* ddl_journal,
+      const std::unordered_set<uint32_t>* suppress_auto_analyze_tids,
       bool track_ssi, StagedTxnWrites* out) const;
 
   [[nodiscard]] Status ExecuteDmlGroupBatch(CommitRequest* leader_req);
   [[nodiscard]] Status ExecuteBarrierDdlCommit(
-      Transaction* txn, TxnCommitParticipant* participant, bool has_overlay,
-      TxnCommitPlan* plan);
+      Transaction* txn, TxnCommitParticipant* participant);
 
   RocksEngine* engine_ = nullptr;
   bool sync_wal_ = true;

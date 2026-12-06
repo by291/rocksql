@@ -28,6 +28,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/pipeline.hpp"
@@ -79,12 +80,16 @@ class StreamingPipelineTest : public ::testing::Test {
 
       if (bound.value()->kind == BoundStmtKind::CREATE_TABLE) {
         auto& ct = static_cast<const BoundCreateTable&>(*bound.value());
-        ASSERT_TRUE(catalog_->CreateTable(ct.request).ok());
+        ASSERT_TRUE(
+            test_helpers::TestCreateTable(catalog_.get(), txn_mgr_.get(),
+                                          ct.request)
+                .ok());
         continue;
       }
       if (bound.value()->kind == BoundStmtKind::CREATE_INDEX) {
         auto& ci = static_cast<const BoundCreateIndex&>(*bound.value());
-        auto idx_res = catalog_->CreateIndex(ci.request, txn_mgr_.get());
+        auto idx_res = test_helpers::TestCreateIndex(
+            catalog_.get(), txn_mgr_.get(), ci.request);
         ASSERT_TRUE(idx_res.ok()) << idx_res.status().message();
         continue;
       }

@@ -75,9 +75,10 @@ add_library(rocksql_core STATIC
   src/txn/mvcc_gc.cpp
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
-  src/catalog/catalog_schema_view.cpp
-  src/catalog/catalog_sequence.cpp
-  src/catalog/catalog_txn_overlay.cpp
+  src/catalog/catalog_store.cpp
+  src/catalog/deferred_drop_queue.cpp
+  src/catalog/sequence_manager.cpp
+  src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
   src/catalog/pg_catalog/live_tables.cpp
   src/catalog/pg_catalog/static_tables.cpp

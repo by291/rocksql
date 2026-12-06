@@ -45,6 +45,7 @@
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
+#include "txn/txn_ddl_journal.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -155,6 +156,33 @@ class Transaction {
   // rejects `READ_ONLY` mode (25006) and enforces `txn_max_write_bytes`
   // (53400).
   [[nodiscard]] Status BufferDelete(std::string logical_key);
+
+  // --- Transactional Catalog Metadata (`0x03`) & DDL Side-Effect Journal ---
+
+  // Applies a `KeyCodec::kMetaPrefix (0x03)` catalog Put or Delete directly
+  // into `write_buffer_`'s committed tier (with automatic savepoint undo
+  // recording). Rejects `READ_ONLY` transactions with SQLSTATE 25006.
+  [[nodiscard]] Status ApplyMetaPut(std::string logical_key,
+                                    std::string encoded_value);
+  [[nodiscard]] Status ApplyMetaDelete(std::string logical_key);
+
+  [[nodiscard]] bool HasMetaWrites() const noexcept {
+    return write_buffer_.HasMetaWrites();
+  }
+
+  [[nodiscard]] uint64_t MetaMutationEpoch() const noexcept {
+    return write_buffer_.MetaMutationEpoch();
+  }
+
+  [[nodiscard]] Status ForEachMetaWriteIncludingStatement(
+      const std::function<bool(std::string_view, const WriteEntry&)>& fn) const {
+    return write_buffer_.ForEachMetaWriteIncludingStatement(fn);
+  }
+
+  [[nodiscard]] TxnDdlJournal& ddl_journal() noexcept { return ddl_journal_; }
+  [[nodiscard]] const TxnDdlJournal& ddl_journal() const noexcept {
+    return ddl_journal_;
+  }
 
   // Promotes all writes in the statement tier into `write_buffer_`'s committed
   // state and clears the statement tier. Preserves write-intent conflict
@@ -396,6 +424,7 @@ class Transaction {
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;
+  TxnDdlJournal ddl_journal_;
 };
 
 }  // namespace rocksql

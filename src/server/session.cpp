@@ -971,13 +971,6 @@ void Session::AbortAndResetExplicitTxn(std::string_view reason) {
   if (active_txn_) {
     const uint64_t txn_id = active_txn_->txn_id();
 
-    // Discard any uncommitted transactional catalog overlay strictly BEFORE
-    // `TxnManager::Abort()` releases MDL/row locks in `LockManager`, so no
-    // woken waiter can ever observe uncommitted DDL state.
-    if (db_ != nullptr && db_->catalog() != nullptr) {
-      db_->catalog()->AbortTxnOverlay(txn_id);
-    }
-
     if (db_ != nullptr && db_->txn_manager() != nullptr) {
       db_->txn_manager()->Abort(active_txn_.get());
     }
@@ -1099,11 +1092,6 @@ Result<QueryResult> Session::ExecuteRollbackToSavepoint(std::string_view name) {
 
   if (Status st = active_txn_->RollbackToSavepoint(name); !st.ok()) {
     return FailInTxn(std::move(st));
-  }
-
-  if (db_ != nullptr && db_->catalog() != nullptr) {
-    db_->catalog()->OnTxnRollbackToSavepoint(active_txn_->txn_id(),
-                                             *target_idx);
   }
 
   // `savepoint_session_chars_` and `savepoint_gucs_` stay strictly parallel to
@@ -1633,7 +1621,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   TxnManager* txn_mgr = db_->txn_manager();
   // Expose only this transaction's uncommitted DDL overlay to all catalog
   // lookups/allocations during statement execution inside `IN_TXN`.
-  ScopedCatalogTxnView catalog_view(active_txn_ ? active_txn_->txn_id() : 0);
+  ScopedCatalogTxnView catalog_view(active_txn_.get());
 
   // ---------------------------------------------------------------------------
   // Transaction Control in IN_TXN (`'T'`)
@@ -1741,9 +1729,6 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     savepoint_session_chars_.push_back(session_default_txn_chars_);
     savepoint_gucs_.push_back(gucs_);
     active_txn_->Savepoint(sp_stmt.name);
-    if (db_ != nullptr && db_->catalog() != nullptr) {
-      db_->catalog()->OnTxnSavepoint(active_txn_->txn_id());
-    }
     assert(savepoint_session_chars_.size() == active_txn_->savepoint_depth());
     assert(savepoint_gucs_.size() == active_txn_->savepoint_depth());
 
@@ -1771,10 +1756,6 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 
     if (Status st = active_txn_->ReleaseSavepoint(rel_sp.name); !st.ok()) {
       return FailInTxn(std::move(st));
-    }
-
-    if (db_ != nullptr && db_->catalog() != nullptr) {
-      db_->catalog()->OnTxnReleaseSavepoint(active_txn_->txn_id(), *target_idx);
     }
 
     // Truncate `savepoint_session_chars_` and `savepoint_gucs_` without

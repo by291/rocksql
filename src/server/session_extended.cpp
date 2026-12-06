@@ -291,7 +291,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // binding when preparing inside `IN_TXN`.
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
-  ScopedCatalogTxnView catalog_view(active_txn_ ? active_txn_->txn_id() : 0);
+  ScopedCatalogTxnView catalog_view(active_txn_.get());
 
   // `Parse` only validates/binds metadata and `ExecutePortal` re-parses and
   // re-binds on first execution. Therefore `Parse` NEVER acquires `EXCLUSIVE`
@@ -372,7 +372,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
        bound.kind == BoundStmtKind::INSERT ||
        bound.kind == BoundStmtKind::UPDATE ||
        bound.kind == BoundStmtKind::DELETE) &&
-      !catalog->HasActiveTxnOverlay(active_txn_ ? active_txn_->txn_id() : 0);
+      (active_txn_ == nullptr || !active_txn_->HasMetaWrites());
   if (bind_cacheable && entry.plan_cache != nullptr) {
     entry.plan_cache->cached_parse_bind = PlanCacheState::CachedParseBind{
         std::move(bound_res).value(), parse_ddl_epoch,
@@ -844,8 +844,7 @@ Result<PortalExecuteResult> Session::ExecutePortal(
     ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
     ScopedCatalogTxnView catalog_view(
-        (st->is_idle_autocommit || st->txn == nullptr) ? 0
-                                                       : st->txn->txn_id());
+        (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
     PortalExecuteResult out;
     out.columns = st->columns;
@@ -1278,8 +1277,7 @@ Result<WireStreamBatch> Session::FetchPortalWireBatch(
     ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
     ScopedCatalogTxnView catalog_view(
-        (st->is_idle_autocommit || st->txn == nullptr) ? 0
-                                                       : st->txn->txn_id());
+        (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
     // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
     // main batch pulls AND the chunk-boundary lookahead peek) and release it

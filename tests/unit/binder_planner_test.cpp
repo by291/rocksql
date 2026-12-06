@@ -17,6 +17,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
 #include "storage/rocks_engine.hpp"
@@ -56,7 +57,9 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
                  {1, "price", {TypeId::FLOAT8}, true},
                  {2, "note", {TypeId::TEXT}, true}};
   req.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), req)
+          .ok());
 
   // Mixed INT4 + FLOAT8 inserts implicit cast; column 'note' and 'price'
   // should be pruned from Scan.
@@ -156,7 +159,9 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
   req.table_name = "logs";
   req.columns = {{0, "a", {TypeId::INT4}, true},
                  {1, "b", {TypeId::TEXT}, true}};
-  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), req)
+          .ok());
 
   auto stmts =
       Parser::Parse("SELECT *, l.*, l.b AS msg FROM public.logs AS l WHERE l.a > 0")
@@ -219,7 +224,9 @@ TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
                  {3, "b", {TypeId::BOOLEAN}, true},
                  {4, "s", {TypeId::TEXT}, true}};
   req.pk_column_names = {"i4"};
-  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), req)
+          .ok());
 
   // Valid promotions, NULL comparisons, string-literal unknown coercion, casts.
   auto ok_stmts = Parser::Parse(
@@ -279,7 +286,9 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
                  {1, "price", {TypeId::FLOAT8}, true},
                  {2, "note", {TypeId::TEXT}, true}};
   req.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), req)
+          .ok());
 
   // Partial column list in reordered order: (note, id) omits 'price'.
   // Coercion converts '7'::INT8 or INT4->TEXT if needed; omitted 'price' gets
@@ -360,7 +369,9 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
                  {1, "price", {TypeId::FLOAT8}, true},
                  {2, "note", {TypeId::TEXT}, true}};
   req.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(req).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), req)
+          .ok());
 
   // 1. Non-contiguous column pruning & index remapping:
   //    'id' (col 0) is unused; 'price' (col 1) -> 0, 'note' (col 2) -> 1.

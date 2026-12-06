@@ -62,7 +62,7 @@ struct TaskGroup {
   // below in `ScopedBlockingWait` so `WorkerPool` compensates while the
   // coordinator waits on helper morsels.
   const TimeZoneSpec* timezone = nullptr;
-  uint64_t catalog_txn_id = 0;
+  Transaction* catalog_txn = nullptr;
   std::vector<std::string> search_path;
 
   std::atomic<uint32_t> next_worker_id{1};
@@ -235,14 +235,14 @@ bool ParallelExecutor::SubmitAsync(uint64_t fair_key,
   // threads observe identical timezone, transaction catalog view, and
   // `search_path` settings.
   const TimeZoneSpec* tz = CurrentTimeZone();
-  const uint64_t cat_txn_id = ScopedCatalogTxnView::CurrentTxnId();
+  Transaction* cat_txn = ScopedCatalogTxnView::CurrentTxn();
   std::vector<std::string> search_path = ScopedSearchPath::Current();
 
-  auto wrapped = [fn = std::move(task), tz, cat_txn_id,
+  auto wrapped = [fn = std::move(task), tz, cat_txn,
                   sp = std::move(search_path)]() mutable {
     ScopedParallelWorkerGuard guard;
     ScopedTimeZone tz_guard(tz);
-    ScopedCatalogTxnView cat_guard(cat_txn_id);
+    ScopedCatalogTxnView cat_guard(cat_txn);
     ScopedSearchPath sp_guard(sp);
     fn();
   };
@@ -276,7 +276,7 @@ Status ParallelExecutor::RunParallel(
   group->exec_ctx = exec_ctx;
   group->total_workers = requested_workers;
   group->timezone = CurrentTimeZone();
-  group->catalog_txn_id = ScopedCatalogTxnView::CurrentTxnId();
+  group->catalog_txn = ScopedCatalogTxnView::CurrentTxn();
   group->search_path = ScopedSearchPath::Current();
   const uint32_t helper_count = requested_workers - 1;
   group->remaining_tasks = helper_count;
@@ -291,7 +291,7 @@ Status ParallelExecutor::RunParallel(
         EnqueueLocked(fair_key, [group]() {
           ScopedParallelWorkerGuard guard;
           ScopedTimeZone tz_guard(group->timezone);
-          ScopedCatalogTxnView cat_guard(group->catalog_txn_id);
+          ScopedCatalogTxnView cat_guard(group->catalog_txn);
           ScopedSearchPath sp_guard(group->search_path);
           const uint32_t wid =
               group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);

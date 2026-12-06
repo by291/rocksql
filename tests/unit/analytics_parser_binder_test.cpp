@@ -29,6 +29,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
 #include "storage/rocks_engine.hpp"
@@ -66,21 +67,25 @@ TEST(AnalyticsParserBinderTest,
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
-  ASSERT_TRUE(cat->CreateTable({"public",
-                                "dept",
-                                {{0, "id", {TypeId::INT4}, false},
-                                 {1, "name", {TypeId::TEXT}, true}},
-                                {"id"},
-                                false})
-                  .ok());
-  ASSERT_TRUE(cat->CreateTable({"public",
-                                "emp",
-                                {{0, "id", {TypeId::INT4}, false},
-                                 {1, "dept_id", {TypeId::INT4}, true},
-                                 {2, "sal", {TypeId::INT4}, true}},
-                                {"id"},
-                                false})
-                  .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                    {"public",
+                                     "dept",
+                                     {{0, "id", {TypeId::INT4}, false},
+                                      {1, "name", {TypeId::TEXT}, true}},
+                                     {"id"},
+                                     false})
+          .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                    {"public",
+                                     "emp",
+                                     {{0, "id", {TypeId::INT4}, false},
+                                      {1, "dept_id", {TypeId::INT4}, true},
+                                      {2, "sal", {TypeId::INT4}, true}},
+                                     {"id"},
+                                     false})
+          .ok());
 
   auto stmts = Parser::Parse(
       "SELECT DISTINCT d.name AS dept_name, COUNT(*), SUM(e.sal) AS total "
@@ -181,31 +186,34 @@ TEST(AnalyticsParserBinderTest,
 TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   TempCatalogEnv env("rocksql_m3_joins_test");
 
-  ASSERT_TRUE(env.catalog
-                  ->CreateTable({"public",
-                                 "a",
-                                 {{0, "id", {TypeId::INT4}, false},
-                                  {1, "k", {TypeId::INT4}, true},
-                                  {2, "aval", {TypeId::TEXT}, true}},
-                                 {"id"},
-                                 false})
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.engine.get(),
+                  {"public",
+                   "a",
+                   {{0, "id", {TypeId::INT4}, false},
+                    {1, "k", {TypeId::INT4}, true},
+                    {2, "aval", {TypeId::TEXT}, true}},
+                   {"id"},
+                   false})
                   .ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateTable({"public",
-                                 "b",
-                                 {{0, "id", {TypeId::INT8}, false},
-                                  {1, "k", {TypeId::INT4}, true},
-                                  {2, "bval", {TypeId::TEXT}, true}},
-                                 {"id"},
-                                 false})
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.engine.get(),
+                  {"public",
+                   "b",
+                   {{0, "id", {TypeId::INT8}, false},
+                    {1, "k", {TypeId::INT4}, true},
+                    {2, "bval", {TypeId::TEXT}, true}},
+                   {"id"},
+                   false})
                   .ok());
-  ASSERT_TRUE(env.catalog
-                  ->CreateTable({"public",
-                                 "c",
-                                 {{0, "cid", {TypeId::INT4}, false},
-                                  {1, "label", {TypeId::TEXT}, true}},
-                                 {"cid"},
-                                 false})
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.engine.get(),
+                  {"public",
+                   "c",
+                   {{0, "cid", {TypeId::INT4}, false},
+                    {1, "label", {TypeId::TEXT}, true}},
+                   {"cid"},
+                   false})
                   .ok());
 
   // Comma joins fold left-deep as CROSS; USING binds equality with promotions;
@@ -338,13 +346,14 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
 
   // JOIN ... USING coalescing semantics across RIGHT, FULL, chained USING,
   // ORDER BY, and error cases.
-  ASSERT_TRUE(env.catalog
-                  ->CreateTable({"public",
-                                 "d",
-                                 {{0, "id", {TypeId::INT4}, false},
-                                  {1, "dval", {TypeId::TEXT}, true}},
-                                 {"id"},
-                                 false})
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.engine.get(),
+                  {"public",
+                   "d",
+                   {{0, "id", {TypeId::INT4}, false},
+                    {1, "dval", {TypeId::TEXT}, true}},
+                   {"id"},
+                   false})
                   .ok());
 
   // FULL OUTER JOIN USING coalesces unqualified `id` to COALESCE(a.id, b.id),
@@ -425,12 +434,13 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
 TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRejections) {
   TempCatalogEnv env("rocksql_m3_agg_order_limit_test");
 
-  ASSERT_TRUE(env.catalog
-                  ->CreateTable({"public",
-                                 "ledger",
-                                 {{0, "id", {TypeId::INT4}, false},
-                                  {1, "dept", {TypeId::TEXT}, true},
-                                  {2, "cnt", {TypeId::INT8}, true},
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.engine.get(),
+                  {"public",
+                   "ledger",
+                   {{0, "id", {TypeId::INT4}, false},
+                    {1, "dept", {TypeId::TEXT}, true},
+                    {2, "cnt", {TypeId::INT8}, true},
                                   {3, "amt_f", {TypeId::FLOAT8}, true},
                                   {4, "amt_n", LogicalType::Numeric(12, 2), true},
                                   {5, "amt_hi", LogicalType::Numeric(16, 8), true},

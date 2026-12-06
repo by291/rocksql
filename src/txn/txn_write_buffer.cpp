@@ -10,6 +10,7 @@
 #include <cassert>
 #include <utility>
 
+#include "storage/key_codec.hpp"
 #include "txn/txn_write_buffer_codec.hpp"
 
 namespace rocksql {
@@ -19,6 +20,10 @@ using txn_write_buffer_detail::EncodeU64Le;
 using txn_write_buffer_detail::TxnWriteBufferCodec;
 
 namespace {
+
+[[nodiscard]] bool IsMetaLogicalKey(std::string_view key) noexcept {
+  return !key.empty() && static_cast<uint8_t>(key[0]) == KeyCodec::kMetaPrefix;
+}
 
 // -----------------------------------------------------------------------------
 // MVCC Write-Intent Merging
@@ -583,7 +588,11 @@ TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
       savepoints_(std::move(other.savepoints_)),
       spill_count_(std::exchange(other.spill_count_, 0)),
       spill_stores_configured_(
-          std::exchange(other.spill_stores_configured_, false)) {
+          std::exchange(other.spill_stores_configured_, false)),
+      stmt_has_meta_writes_(std::exchange(other.stmt_has_meta_writes_, false)),
+      committed_meta_write_count_(
+          std::exchange(other.committed_meta_write_count_, 0)),
+      meta_mutation_epoch_(std::exchange(other.meta_mutation_epoch_, 0)) {
   assert(other.active_iterators_.load(std::memory_order_relaxed) == 0 &&
          "Cannot move TxnWriteBuffer while TxnIterator is active");
 }
@@ -623,6 +632,10 @@ TxnWriteBuffer& TxnWriteBuffer::operator=(TxnWriteBuffer&& other) noexcept {
   spill_count_ = std::exchange(other.spill_count_, 0);
   spill_stores_configured_ =
       std::exchange(other.spill_stores_configured_, false);
+  stmt_has_meta_writes_ = std::exchange(other.stmt_has_meta_writes_, false);
+  committed_meta_write_count_ =
+      std::exchange(other.committed_meta_write_count_, 0);
+  meta_mutation_epoch_ = std::exchange(other.meta_mutation_epoch_, 0);
   return *this;
 }
 
@@ -996,6 +1009,7 @@ TxnWriteBuffer::FindCommittedInternal(std::string_view logical_key) const {
 Status TxnWriteBuffer::BufferPut(std::string logical_key,
                                  std::string encoded_value,
                                  WriteIntent intent) {
+  const bool is_meta = IsMetaLogicalKey(logical_key);
   WriteEntry incoming{
       /*is_delete=*/false,
       intent,
@@ -1040,11 +1054,16 @@ Status TxnWriteBuffer::BufferPut(std::string logical_key,
     stmt_payload_bytes_ += new_payload;
   }
 
+  if (is_meta) {
+    stmt_has_meta_writes_ = true;
+    ++meta_mutation_epoch_;
+  }
   SyncGlobalMemoryAccounting();
   return MaybeSpillStatement();
 }
 
 Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
+  const bool is_meta = IsMetaLogicalKey(logical_key);
   // Under RocksDB UDT, deletions are persisted via `WriteBatch::Delete(cf, key,
   // ts)` rather than sentinel value bytes, so buffered deletes carry an empty
   // value payload.
@@ -1092,8 +1111,68 @@ Status TxnWriteBuffer::BufferDelete(std::string logical_key) {
     stmt_payload_bytes_ += new_payload;
   }
 
+  if (is_meta) {
+    stmt_has_meta_writes_ = true;
+    ++meta_mutation_epoch_;
+  }
   SyncGlobalMemoryAccounting();
   return MaybeSpillStatement();
+}
+
+Status TxnWriteBuffer::ApplyMetaPut(std::string logical_key,
+                                    std::string encoded_value) {
+  assert(IsMetaLogicalKey(logical_key) &&
+         "ApplyMetaPut requires a KeyCodec::kMetaPrefix (0x03) key");
+  assert(active_iterators_.load(std::memory_order_relaxed) == 0 &&
+         "ApplyMetaPut called while TxnIterator is active");
+
+  WriteEntry incoming{
+      /*is_delete=*/false,
+      WriteIntent::UPDATE_OR_DELETE,
+      std::move(encoded_value),
+  };
+  return PromoteStatementEntry(logical_key, std::move(incoming),
+                               /*override_ts=*/std::nullopt,
+                               min_write_conflict_ts_,
+                               IsolationLevel::REPEATABLE_READ,
+                               min_write_conflict_ts_);
+}
+
+Status TxnWriteBuffer::ApplyMetaDelete(std::string logical_key) {
+  assert(IsMetaLogicalKey(logical_key) &&
+         "ApplyMetaDelete requires a KeyCodec::kMetaPrefix (0x03) key");
+  assert(active_iterators_.load(std::memory_order_relaxed) == 0 &&
+         "ApplyMetaDelete called while TxnIterator is active");
+
+  WriteEntry tombstone{
+      /*is_delete=*/true,
+      WriteIntent::UPDATE_OR_DELETE,
+      std::string{},
+  };
+  return PromoteStatementEntry(logical_key, std::move(tombstone),
+                               /*override_ts=*/std::nullopt,
+                               min_write_conflict_ts_,
+                               IsolationLevel::REPEATABLE_READ,
+                               min_write_conflict_ts_);
+}
+
+Status TxnWriteBuffer::ForEachMetaWriteIncludingStatement(
+    const std::function<bool(std::string_view, const WriteEntry&)>& fn) const {
+  if (!fn || !HasMetaWrites()) {
+    return Status::Ok();
+  }
+
+  const std::string meta_start = KeyCodec::EncodeMetaPrefix();
+  const std::string meta_end = KeyCodec::EncodeMetaPrefixUpperBound();
+  IncludingStatementIterator it =
+      NewIncludingStatementIterator(meta_start, meta_end);
+  while (it.Valid()) {
+    if (!fn(it.Key(), it.Entry())) {
+      break;
+    }
+    it.Next();
+  }
+  return it.status();
 }
 
 Result<bool> TxnWriteBuffer::HasPendingStatementWrite(
@@ -1209,6 +1288,12 @@ Status TxnWriteBuffer::PromoteStatementEntry(
   committed_bytes_ = (committed_bytes_ - prior_est_bytes) + next_est_bytes;
   if (!had_live) {
     ++live_committed_count_;
+    if (IsMetaLogicalKey(key)) {
+      ++committed_meta_write_count_;
+    }
+  }
+  if (IsMetaLogicalKey(key)) {
+    ++meta_mutation_epoch_;
   }
 
   SyncGlobalMemoryAccounting();
@@ -1325,6 +1410,10 @@ void TxnWriteBuffer::RollbackStatement() noexcept {
   stmt_override_mem_bytes_ = 0;
   stmt_override_spill_.Reset();
   stmt_payload_bytes_ = 0;
+  if (stmt_has_meta_writes_) {
+    stmt_has_meta_writes_ = false;
+    ++meta_mutation_epoch_;
+  }
   SyncGlobalMemoryAccounting();
 }
 
@@ -1418,6 +1507,12 @@ Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
       assert(live_committed_count_ > 0 &&
              "live_committed_count_ underflow during savepoint rollback");
       --live_committed_count_;
+      if (IsMetaLogicalKey(rec.key)) {
+        assert(committed_meta_write_count_ > 0 &&
+               "committed_meta_write_count_ underflow during savepoint "
+               "rollback");
+        --committed_meta_write_count_;
+      }
       if (!committed_spill_.HasRuns()) {
         if (mem_it != committed_mem_.end()) {
           const size_t old_mem_bytes =
@@ -1450,6 +1545,9 @@ Status TxnWriteBuffer::UnwindUndoTo(size_t target_undo_pos) {
       }
     }
 
+    if (IsMetaLogicalKey(rec.key)) {
+      ++meta_mutation_epoch_;
+    }
     min_write_conflict_ts_ = rec.prev_min_write_conflict_ts;
   }
 
@@ -1923,6 +2021,9 @@ void TxnWriteBuffer::Clear() noexcept {
   undo_spill_.Reset();
   savepoints_.clear();
   spill_count_ = 0;
+  stmt_has_meta_writes_ = false;
+  committed_meta_write_count_ = 0;
+  ++meta_mutation_epoch_;
   SyncGlobalMemoryAccounting();
   assert(committed_mem_.empty() && committed_bytes_ == 0 &&
          "committed_bytes_ must be zero after Clear()");

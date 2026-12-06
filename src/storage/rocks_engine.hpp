@@ -17,10 +17,13 @@
 //   - `cf_index` (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned secondary
 //                & unique index entries (`0x02` prefix), 4 KiB data blocks,
 //                14-bit Whole-Key Full Bloom Filter, all-level LZ4.
-//   - `cf_sys`   (non-UDT, LZ4): Non-transactional runtime watermarks
-//                (`meta:last_commit_ts`, sequence counters, stats, gc_drop).
-//   - `cf_meta`  (non-UDT in Tasks 1–2, UDT in Task 3, LZ4): Persistent catalog
-//                schemas (`table`, `schema`, `view`, `type`, `seq_def`).
+//   - `cf_sys`   (non-UDT, LZ4, 10-bit Bloom): Non-transactional runtime
+//                watermarks (`meta:last_commit_ts`, sequence counters, stats,
+//                deferred drops, bootstrap sentinel).
+//   - `cf_meta`  (UDT `BytewiseComparatorWithU64Ts`, 4 KiB blocks, 10-bit
+//                Whole-Key Full Bloom, LZ4): MVCC-versioned persistent catalog
+//                definitions (`0x03` prefix: tables, schemas, views, types,
+//                sequence definitions).
 //
 // Lifecycle Invariant (RocksDB Requirement):
 //   Every `rocksdb::ColumnFamilyHandle*` returned by `rocksdb::DB::Open` MUST
@@ -91,11 +94,6 @@ class StorageWriteBatch {
   // Buffers a non-UDT Put/Delete into `cf_sys`.
   void PutSys(std::string_view key, std::string_view value);
   void DeleteSys(std::string_view key);
-
-  // Transitional non-UDT `cf_meta` helpers (removed when `cf_meta` flips to
-  // UDT in Wave 1c Task 3).
-  void PutMeta(std::string_view key, std::string_view value);
-  void DeleteMeta(std::string_view key);
 
   // Savepoint stack matching RocksDB `WriteBatch` semantics for single-pass
   // conflict isolation during Group Commit staging.
@@ -190,14 +188,6 @@ class RocksEngine final : public StorageAccess {
   // abortable via `canceled` (returning `SqlState::QUERY_CANCELED`).
   [[nodiscard]] Status CompactData(std::atomic<bool>* canceled = nullptr);
 
-  // Point-reads a metadata entry from `cf_meta` (`std::nullopt` on NotFound).
-  [[nodiscard]] Result<std::optional<std::string>> GetMeta(
-      std::string_view key) const;
-
-  // Transitional non-UDT full iterator over `cf_meta` (removed in Task 3 when
-  // `cf_meta` flips to UDT and uses `NewStorageIterator`).
-  [[nodiscard]] std::unique_ptr<StorageIterator> NewMetaIterator() const;
-
   // Point-reads, writes, deletes, or prefix-scans non-UDT `cf_sys` entries.
   [[nodiscard]] Result<std::optional<std::string>> GetSys(
       std::string_view key) const;
@@ -211,7 +201,7 @@ class RocksEngine final : public StorageAccess {
   // enabled and configurable fsync durability (`sync_wal`).
   [[nodiscard]] Status WriteBatch(StorageWriteBatch* batch, bool sync_wal);
 
-  // --- Native RocksDB UDT Read & Scan APIs (`cf_data` / `cf_index`) --------
+  // --- Native RocksDB UDT Read & Scan APIs (`cf_data` / `cf_index` / `cf_meta`) ---
 
   // Point-reads `logical_key` at MVCC snapshot `read_ts` directly via
   // `DB::Get` (zero iterator allocation, probing Whole-Key Full Bloom Filters).

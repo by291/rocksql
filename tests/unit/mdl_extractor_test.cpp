@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_types.hpp"
 #include "parser/parser.hpp"
 #include "server/mdl_extractor.hpp"
@@ -106,8 +107,14 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
   auto tmp = FreshTestDir("rocksql_mdl_cte_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "t1")).ok());
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "t2")).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                    MakeSimpleTableReq("public", "t1"))
+          .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                    MakeSimpleTableReq("public", "t2"))
+          .ok());
 
   // CTE named `t1` shadows real table `public.t1` -> zero MDL locks.
   {
@@ -175,16 +182,26 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
   auto cat = Catalog::Load(eng.get(), false).value();
   TxnManager txn_mgr(eng.get(), false);
 
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "b_tbl")).ok());
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "a_tbl")).ok());
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("s1", "c_tbl")).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
+                                    MakeSimpleTableReq("public", "b_tbl"))
+          .ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
+                                    MakeSimpleTableReq("public", "a_tbl"))
+          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateSchema(cat.get(), &txn_mgr, "s1").ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), &txn_mgr,
+                                    MakeSimpleTableReq("s1", "c_tbl"))
+          .ok());
 
   CreateIndexRequest idx_req;
   idx_req.schema_name = "public";
   idx_req.index_name = "idx_b";
   idx_req.table_name = "b_tbl";
   idx_req.key_columns = {IndexColumnDef{0, false}};
-  ASSERT_TRUE(cat->CreateIndex(idx_req, &txn_mgr).ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &txn_mgr, idx_req).ok());
 
   // INSERT / UPDATE / DELETE including nested subqueries: target tables take
   // `ROW_EXCLUSIVE`, while read-only subquery/FROM/USING sources take
@@ -384,7 +401,10 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
 
   // A user table in `"public"` named `pg_class` shadows unqualified `pg_class`
   // so MDL IS extracted, while `pg_catalog.pg_class` stays bypassed.
-  ASSERT_TRUE(cat->CreateTable(MakeSimpleTableReq("public", "pg_class")).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                    MakeSimpleTableReq("public", "pg_class"))
+          .ok());
   {
     auto sel_shadow = ParseOne("SELECT * FROM pg_class");
     std::vector<MdlLockTarget> exp_shadow = {
@@ -449,7 +469,7 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
   treq.pk_column_names = {"id"};
   treq.auto_sequences = {
       CreateTableAutoSeqSpec{0, /*is_identity=*/true, CreateSequenceRequest{}}};
-  ASSERT_TRUE(cat->CreateTable(treq).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(), treq).ok());
 
   // 1. `CREATE SEQUENCE ... OWNED BY orders.id` -> `TABLE` before `SEQUENCE`.
   auto cs = ParseOne("CREATE SEQUENCE s1 OWNED BY orders.id");
@@ -636,8 +656,11 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
 
-    ASSERT_TRUE(cat->CreateTable(CreateTableRequest{
-                        "public", "t", {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}},
+    ASSERT_TRUE(test_helpers::TestCreateTable(
+                    cat.get(), eng.get(),
+                    CreateTableRequest{
+                        "public", "t",
+                        {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}},
                         {"id"}})
                     .ok());
 

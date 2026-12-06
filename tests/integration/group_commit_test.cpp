@@ -220,16 +220,18 @@ TEST(GroupCommitIntegrationTest,
     ASSERT_TRUE(errors.empty()) << errors[0];
     EXPECT_EQ(committed_count.load(), kTotalTxns);
 
+    // Account for the initial transactional `CREATE TABLE gc_items` DDL commit
+    // (`+1`) alongside the `kTotalTxns` DML commits.
     const CommitPipelineStats stats =
         db->txn_manager()->GetCommitPipelineStats();
-    EXPECT_EQ(stats.committed_txns, static_cast<uint64_t>(kTotalTxns));
+    EXPECT_EQ(stats.committed_txns, static_cast<uint64_t>(kTotalTxns) + 1u);
     EXPECT_GT(stats.coalesced_batches, 0u);
     EXPECT_LT(stats.total_batches, stats.committed_txns);
     EXPECT_GE(stats.max_batch_size, 2u);
     EXPECT_EQ(stats.failed_batches, 0u);
 
     ts_before_close = db->txn_manager()->CurrentTimestamp();
-    EXPECT_EQ(ts_before_close, static_cast<uint64_t>(kTotalTxns));
+    EXPECT_EQ(ts_before_close, static_cast<uint64_t>(kTotalTxns) + 1u);
 
     QueryResult rows_qr = MustExecOne(
         admin.get(),

@@ -16,6 +16,7 @@
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -369,18 +370,20 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
 
-    t1_id = cat->CreateTable({"public",
-                              "b_tbl",
-                              {{0, "id", {TypeId::INT4}, false}},
-                              {"id"},
-                              false})
+    t1_id = test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                          {"public",
+                                           "b_tbl",
+                                           {{0, "id", {TypeId::INT4}, false}},
+                                           {"id"},
+                                           false})
                 .value()
                 ->table_id;
-    t2_id = cat->CreateTable({"public",
-                              "a_tbl",
-                              {{0, "id", {TypeId::INT4}, false}},
-                              {"id"},
-                              false})
+    t2_id = test_helpers::TestCreateTable(cat.get(), eng.get(),
+                                          {"public",
+                                           "a_tbl",
+                                           {{0, "id", {TypeId::INT4}, false}},
+                                           {"id"},
+                                           false})
                 .value()
                 ->table_id;
 
@@ -410,12 +413,14 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     s2.column_stats = {{0, 0.0, 3, Value::MakeInt4(10), Value::MakeInt4(30)}};
     ASSERT_TRUE(cat->UpdateTableStats(s2).ok());
 
-    ASSERT_TRUE(eng->GetMeta("stats:" + std::to_string(t1_id)).value().has_value());
+    ASSERT_TRUE(eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
 
-    // DropTable atomically deletes stats:<t1_id> from cf_meta and cache.
-    ASSERT_TRUE(cat->DropTable("public", "b_tbl", false).ok());
+    // DropTable atomically deletes stats:<t1_id> from cf_sys and cache.
+    ASSERT_TRUE(
+        test_helpers::TestDropTable(cat.get(), eng.get(), "public", "b_tbl", false)
+            .ok());
     EXPECT_FALSE(cat->GetTableStats(t1_id).has_value());
-    EXPECT_FALSE(eng->GetMeta("stats:" + std::to_string(t1_id)).value().has_value());
+    EXPECT_FALSE(eng->GetSys("stats:" + std::to_string(t1_id)).value().has_value());
     EXPECT_TRUE(cat->GetTableStats(t2_id).has_value());
 
     // Orphaned stats key for a non-existent table_id is safely ignored on Load.
@@ -423,8 +428,8 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     orphan.table_id = 99999;
     orphan.row_count = 1;
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("stats:99999",
-                  catalog_detail::SerializeTableStatsProto(orphan).value());
+    batch.PutSys("stats:99999",
+                 catalog_detail::SerializeTableStatsProto(orphan).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -441,7 +446,7 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     // `Catalog::Load` logs a warning and skips the corrupt stats entry cleanly
     // so the database still opens and `ANALYZE` can rebuild stats.
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("stats:" + std::to_string(t2_id), "\xff\xff\xff\x01corrupt!");
+    batch.PutSys("stats:" + std::to_string(t2_id), "\xff\xff\xff\x01corrupt!");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -468,8 +473,8 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     mismatched.column_stats.push_back(std::move(bad_col));
 
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("stats:" + std::to_string(t2_id),
-                  catalog_detail::SerializeTableStatsProto(mismatched).value());
+    batch.PutSys("stats:" + std::to_string(t2_id),
+                 catalog_detail::SerializeTableStatsProto(mismatched).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

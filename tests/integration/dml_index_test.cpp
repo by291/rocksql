@@ -24,6 +24,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "../unit/catalog_test_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "planner/planner.hpp"
@@ -68,14 +69,16 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
                   {1, "score", {TypeId::INT4}, true},
                   {2, "code", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(cat->CreateTable(treq).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_score_desc", "items", false, false, {{1, true}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_score_desc", "items", false, false, {{1, true}}})
           .ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_code_uniq", "items", true, false, {{2, false}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_code_uniq", "items", true, false, {{2, false}}})
           .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
@@ -178,16 +181,18 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
                   {5, "u2", {TypeId::TEXT}, true},
                   {6, "note", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"tenant", "seq"};
-  ASSERT_TRUE(cat->CreateTable(treq).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_grp_score_desc", "events", false, false,
-                        {{2, false}, {3, true}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_grp_score_desc", "events", false, false,
+           {{2, false}, {3, true}}})
           .ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_u1_u2", "events", true, false,
-                        {{4, false}, {5, false}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_u1_u2", "events", true, false,
+           {{4, false}, {5, false}}})
           .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
@@ -332,10 +337,11 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
                   {1, "rank", {TypeId::INT4}, true},
                   {2, "name", {TypeId::TEXT}, false}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(cat->CreateTable(treq).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_rank_uniq", "users", true, false, {{1, false}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_rank_uniq", "users", true, false, {{1, false}}})
           .ok());
 
   // Hidden-_rowid table with secondary index.
@@ -343,10 +349,11 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   lreq.table_name = "logs";
   lreq.columns = {{0, "tag", {TypeId::TEXT}, true},
                   {1, "msg", {TypeId::TEXT}, true}};
-  ASSERT_TRUE(cat->CreateTable(lreq).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, lreq).ok());
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_tag", "logs", false, false, {{0, false}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_tag", "logs", false, false, {{0, false}}})
           .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
@@ -518,11 +525,12 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
                   {1, "tag", {TypeId::TEXT}, true},
                   {2, "payload", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
-  auto tbl = cat->CreateTable(treq).value();
+  auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
   ASSERT_TRUE(
-      cat->CreateIndex({"public", "idx_tag_desc_uniq", "cov_items", true, false,
-                        {{1, true}}},
-                       &mgr)
+      test_helpers::TestCreateIndex(
+          cat.get(), &mgr,
+          {"public", "idx_tag_desc_uniq", "cov_items", true, false,
+           {{1, true}}})
           .ok());
 
   auto exec_in_txn = [&](Transaction* txn, const char* sql)

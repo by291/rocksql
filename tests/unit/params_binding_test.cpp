@@ -28,6 +28,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -69,16 +70,18 @@ struct TestDbEnv {
   }
 };
 
-void CreateStandardTables(Catalog* cat) {
-  ASSERT_TRUE(cat->CreateTable({"public",
-                                "items",
-                                {{0, "id", {TypeId::INT4}, false},
-                                 {1, "big_id", {TypeId::INT8}, true},
-                                 {2, "name", {TypeId::TEXT}, true},
-                                 {3, "price", LogicalType::Numeric(10, 2), true},
-                                 {4, "active", {TypeId::BOOLEAN}, true}},
-                                {"id"},
-                                false})
+void CreateStandardTables(TestDbEnv& env) {
+  ASSERT_TRUE(test_helpers::TestCreateTable(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  {"public",
+                   "items",
+                   {{0, "id", {TypeId::INT4}, false},
+                    {1, "big_id", {TypeId::INT8}, true},
+                    {2, "name", {TypeId::TEXT}, true},
+                    {3, "price", LogicalType::Numeric(10, 2), true},
+                    {4, "active", {TypeId::BOOLEAN}, true}},
+                   {"id"},
+                   false})
                   .ok());
 }
 
@@ -242,7 +245,7 @@ TEST(ParamsBindingTest, ParserParsesParamRefAndTypeAliases) {
 
 TEST(ParamsBindingTest, BinderInferenceAndValidation) {
   TestDbEnv env("rocksql_m4_params_binder_test");
-  CreateStandardTables(env.catalog.get());
+  CreateStandardTables(env);
 
   // 1. Inference from WHERE comparison + SELECT expression.
   {
@@ -435,7 +438,7 @@ TEST(ParamsBindingTest, BinderInferenceAndValidation) {
 
 TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
   TestDbEnv env("rocksql_m4_params_opt_test");
-  CreateStandardTables(env.catalog.get());
+  CreateStandardTables(env);
 
   auto stmts = Parser::Parse(
       "SELECT $1 + 1, name FROM items WHERE id = $1 AND 1 = 1");
@@ -485,7 +488,7 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
 
 TEST(ParamsBindingTest, ExecutesParameterizedSelectInsertUpdateDeleteAndErrors) {
   TestDbEnv env("rocksql_m4_params_exec_test");
-  CreateStandardTables(env.catalog.get());
+  CreateStandardTables(env);
 
   // 1. Parameterized INSERT (including NULL price).
   {

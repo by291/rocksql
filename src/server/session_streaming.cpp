@@ -187,7 +187,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
                            "Session missing active transaction");
     }
 
-    ScopedCatalogTxnView catalog_view(active_txn_->txn_id());
+    ScopedCatalogTxnView catalog_view(active_txn_.get());
 
     if (Status mat_st = MaterializeSuspendedInTxnPortals(); !mat_st.ok()) {
       return mat_st;
@@ -222,7 +222,7 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     txn = active_txn_.get();
   }
 
-  ScopedCatalogTxnView catalog_view(is_idle ? 0 : txn->txn_id());
+  ScopedCatalogTxnView catalog_view(is_idle ? nullptr : txn);
 
   auto fail_setup = [&](Status err) -> Status {
     if (is_idle) {
@@ -379,9 +379,8 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (state->is_idle_autocommit || state->txn == nullptr)
-          ? 0
-          : state->txn->txn_id());
+      (state->is_idle_autocommit || state->txn == nullptr) ? nullptr
+                                                           : state->txn);
 
   uint64_t dml_affected = 0;
   if (state->executor != nullptr) {
@@ -516,7 +515,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
+      (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
   // accounted in a local `MemoryTracker` (`work_mem = 0`) so:
@@ -990,7 +989,7 @@ Result<WireStreamBatch> Session::FetchNextSimpleWireBatch() {
   ScopedSearchPath search_path_guard(gucs_.effective.search_path);
   ScopedTimeZone tz_guard(gucs_.effective.timezone_spec);
   ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit || st->txn == nullptr) ? 0 : st->txn->txn_id());
+      (st->is_idle_autocommit || st->txn == nullptr) ? nullptr : st->txn);
 
   auto elapsed_ms = [&stmt_started_at]() {
     return std::chrono::duration<double, std::milli>(

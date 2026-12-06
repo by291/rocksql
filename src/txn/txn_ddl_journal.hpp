@@ -1,0 +1,368 @@
+#pragma once
+
+// =============================================================================
+// txn/txn_ddl_journal.hpp — Lightweight Transactional DDL Side-Effect Journal
+// =============================================================================
+//
+// Replaces the legacy 28-map `TxnCatalogOverlay` and `CatalogCommitPlan` with
+// an append-only, zero-catalog-dependency journal owned directly by
+// `Transaction`.
+//
+// While all transactional catalog definitions (`table`, `schema`, `view`,
+// `type`, `seq_def`) live natively as `0x03`-prefixed MVCC entries inside
+// `TxnWriteBuffer` (inheriting its savepoints, undo log, and spilling), four
+// non-`cf_meta` DDL side effects still require transactional coordination
+// across savepoints and atomic commit:
+//   1. `deferred_drops`: `cf_data` / `cf_index` key ranges belonging to dropped
+//      pre-existing objects, persisted to `cf_sys["gc_drop:<id>"]` at COMMIT
+//      with `drop_ts = effective_commit_ts` so older snapshots remain readable.
+//   2. `dropped_data_prefixes`: table/index IDs dropped within this transaction
+//      (both same-txn created and pre-existing committed tables that had
+//      earlier DML writes in this txn) so `TxnManager` filters orphaned
+//      `0x01`/`0x02` buffered rows before WAL staging.
+//   3. `table_write_effects`: `TRUNCATE` / destructive `ALTER TABLE` rewrite
+//      flags driving `TableWriteTsTracker`, `cf_sys["stats:<tid>"]` deletion,
+//      and `AUTO-ANALYZE` suppression.
+//   4. `staged_seq_runtimes`: coalesced per-savepoint sequence runtime states
+//      for uncommitted sequences created or `ALTER SEQUENCE [RESTART]`ed inside
+//      this transaction.
+//
+// Additionally, `staged_rowid_next` tracks monotonic `_rowid` counters for
+// uncommitted keyless tables created in this transaction. Matching PostgreSQL
+// sequence durability semantics, `_rowid` advances are NOT rewound across
+// `ROLLBACK TO SAVEPOINT`; instead, `CatalogStore` flushes `cf_sys["seq:rowid:
+// <tid>"]` on COMMIT strictly for `table_id`s that survived in `cf_meta`.
+//
+// Layer Boundary Invariant:
+//   `src/txn/` has ZERO dependencies on `src/catalog/`. All journal entries are
+//   plain POD/value types using numeric object IDs and binary key ranges.
+// =============================================================================
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "storage/key_codec.hpp"
+
+namespace rocksql {
+
+class TxnDdlJournal {
+ public:
+  // Deferred `cf_data` / `cf_index` key ranges to persist into
+  // `cf_sys["gc_drop:<id>"]` at transaction commit.
+  struct DeferredDropOp {
+    std::vector<std::pair<std::string, std::string>> ranges;
+    uint32_t dropped_committed_table_id = 0;
+  };
+
+  // Prefix filter marking a table (`is_index == false`) or single secondary
+  // index (`is_index == true`) whose buffered `0x01`/`0x02` writes in this
+  // transaction must be skipped at commit.
+  struct DroppedDataPrefix {
+    uint32_t table_id = 0;
+    uint32_t index_id = 0;
+    bool is_index = false;
+  };
+
+  // Per-table write/stats side effect staged by `TRUNCATE`, `DROP TABLE`, or
+  // row-rewriting `ALTER TABLE`.
+  struct TableWriteEffect {
+    uint32_t table_id = 0;
+    bool clear_stats = false;
+    bool mark_rewritten = false;
+  };
+
+  // Staged runtime state for an uncommitted sequence created in this
+  // transaction or an existing sequence altered in this transaction.
+  struct StagedSeqRuntime {
+    uint32_t seq_id = 0;
+    int64_t last_val = 0;
+    bool is_called = false;
+    bool is_reset = false;
+    bool altered_committed_without_restart = false;
+  };
+
+  TxnDdlJournal() = default;
+
+  // Returns true iff no rollbackable DDL side effects and no staged `_rowid`
+  // counters are recorded.
+  [[nodiscard]] bool Empty() const noexcept {
+    return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
+           table_write_effects_.empty() && staged_seq_runtimes_.empty() &&
+           staged_rowid_next_.empty();
+  }
+
+  // --- Recording Mutators --------------------------------------------------
+
+  void RecordDeferredDrop(
+      std::vector<std::pair<std::string, std::string>> ranges,
+      uint32_t dropped_committed_table_id = 0) {
+    if (ranges.empty() && dropped_committed_table_id == 0) {
+      return;
+    }
+    deferred_drops_.push_back(
+        DeferredDropOp{std::move(ranges), dropped_committed_table_id});
+  }
+
+  void RecordDroppedTableDataPrefix(uint32_t table_id) {
+    if (table_id == 0) {
+      return;
+    }
+    const size_t floor = savepoints_.empty()
+                             ? 0
+                             : savepoints_.back().dropped_prefixes_len;
+    for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
+      const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
+      if (!cur.is_index && cur.table_id == table_id) {
+        return;
+      }
+    }
+    dropped_data_prefixes_.push_back(
+        DroppedDataPrefix{table_id, /*index_id=*/0, /*is_index=*/false});
+  }
+
+  void RecordDroppedIndexDataPrefix(uint32_t table_id, uint32_t index_id) {
+    if (table_id == 0 || index_id == 0) {
+      return;
+    }
+    const size_t floor = savepoints_.empty()
+                             ? 0
+                             : savepoints_.back().dropped_prefixes_len;
+    for (size_t i = dropped_data_prefixes_.size(); i > floor; --i) {
+      const DroppedDataPrefix& cur = dropped_data_prefixes_[i - 1];
+      if (cur.is_index && cur.table_id == table_id &&
+          cur.index_id == index_id) {
+        return;
+      }
+    }
+    dropped_data_prefixes_.push_back(
+        DroppedDataPrefix{table_id, index_id, /*is_index=*/true});
+  }
+
+  void RecordTableWriteEffect(uint32_t table_id, bool clear_stats,
+                              bool mark_rewritten) {
+    if (table_id == 0 || (!clear_stats && !mark_rewritten)) {
+      return;
+    }
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().table_effects_len;
+    for (size_t i = table_write_effects_.size(); i > floor; --i) {
+      TableWriteEffect& cur = table_write_effects_[i - 1];
+      if (cur.table_id == table_id) {
+        cur.clear_stats = cur.clear_stats || clear_stats;
+        cur.mark_rewritten = cur.mark_rewritten || mark_rewritten;
+        return;
+      }
+    }
+    table_write_effects_.push_back(
+        TableWriteEffect{table_id, clear_stats, mark_rewritten});
+  }
+
+  // Records or updates staged sequence runtime state for `seq_id`, coalescing
+  // in-place above the active savepoint watermark so repeated `nextval()` calls
+  // on an uncommitted sequence consume O(1) memory while remaining fully
+  // rollbackable across `SAVEPOINT` / `ROLLBACK TO SAVEPOINT`.
+  void RecordSeqRuntime(uint32_t seq_id, int64_t last_val, bool is_called,
+                        bool is_reset,
+                        bool altered_committed_without_restart = false) {
+    if (seq_id == 0) {
+      return;
+    }
+    const size_t floor =
+        savepoints_.empty() ? 0 : savepoints_.back().seq_runtimes_len;
+    for (size_t i = staged_seq_runtimes_.size(); i > floor; --i) {
+      StagedSeqRuntime& cur = staged_seq_runtimes_[i - 1];
+      if (cur.seq_id == seq_id) {
+        cur.last_val = last_val;
+        cur.is_called = is_called;
+        cur.is_reset = cur.is_reset || is_reset;
+        cur.altered_committed_without_restart =
+            cur.altered_committed_without_restart ||
+            altered_committed_without_restart;
+        return;
+      }
+    }
+    staged_seq_runtimes_.push_back(StagedSeqRuntime{
+        seq_id,
+        last_val,
+        is_called,
+        is_reset,
+        altered_committed_without_restart,
+    });
+  }
+
+  // Allocates and advances the staged monotonic `_rowid` counter for an
+  // uncommitted keyless table created in this transaction. Not rewound by
+  // `ROLLBACK TO SAVEPOINT`; filtered to surviving `table_id`s on COMMIT.
+  [[nodiscard]] int64_t AllocateStagedRowId(uint32_t table_id) {
+    for (auto& [tid, next_val] : staged_rowid_next_) {
+      if (tid == table_id) {
+        const int64_t allocated = next_val;
+        ++next_val;
+        return allocated;
+      }
+    }
+    staged_rowid_next_.emplace_back(table_id, 2);
+    return 1;
+  }
+
+  // --- Inspection Helpers --------------------------------------------------
+
+  [[nodiscard]] bool IsKeyDropped(
+      std::string_view logical_key) const noexcept {
+    if (dropped_data_prefixes_.empty() || logical_key.size() < 5) {
+      return false;
+    }
+
+    const uint8_t tag = static_cast<uint8_t>(logical_key[0]);
+    if (tag != KeyCodec::kTablePrefix && tag != KeyCodec::kIndexPrefix) {
+      return false;
+    }
+
+    const uint32_t tid =
+        (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[1])) << 24) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[2])) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[3])) << 8) |
+        static_cast<uint32_t>(static_cast<uint8_t>(logical_key[4]));
+
+    if (tag == KeyCodec::kTablePrefix) {
+      for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
+        if (!p.is_index && p.table_id == tid) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // `0x02` secondary index key: `[0x02][tid 4B BE][iid 4B BE]...`
+    const bool has_iid = (logical_key.size() >= 9);
+    const uint32_t iid =
+        has_iid
+            ? ((static_cast<uint32_t>(static_cast<uint8_t>(logical_key[5]))
+                << 24) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[6]))
+                << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[7]))
+                << 8) |
+               static_cast<uint32_t>(static_cast<uint8_t>(logical_key[8])))
+            : 0u;
+
+    for (const DroppedDataPrefix& p : dropped_data_prefixes_) {
+      if (!p.is_index && p.table_id == tid) {
+        return true;
+      }
+      if (has_iid && p.is_index && p.table_id == tid && p.index_id == iid) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool HasClearedStatsForTable(uint32_t table_id) const noexcept {
+    for (const TableWriteEffect& eff : table_write_effects_) {
+      if (eff.table_id == table_id && eff.clear_stats) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] std::optional<StagedSeqRuntime> FindLatestSeqRuntime(
+      uint32_t seq_id) const noexcept {
+    for (auto it = staged_seq_runtimes_.rbegin();
+         it != staged_seq_runtimes_.rend(); ++it) {
+      if (it->seq_id == seq_id) {
+        return *it;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] const std::vector<DeferredDropOp>& deferred_drops()
+      const noexcept {
+    return deferred_drops_;
+  }
+
+  [[nodiscard]] const std::vector<DroppedDataPrefix>& dropped_data_prefixes()
+      const noexcept {
+    return dropped_data_prefixes_;
+  }
+
+  [[nodiscard]] const std::vector<TableWriteEffect>& table_write_effects()
+      const noexcept {
+    return table_write_effects_;
+  }
+
+  [[nodiscard]] const std::vector<StagedSeqRuntime>& staged_seq_runtimes()
+      const noexcept {
+    return staged_seq_runtimes_;
+  }
+
+  [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
+  staged_rowid_next() const noexcept {
+    return staged_rowid_next_;
+  }
+
+  // --- Savepoint Synchronization (Called Automatically by Transaction) -----
+
+  void PushSavepoint() {
+    savepoints_.push_back(Watermark{
+        deferred_drops_.size(),
+        dropped_data_prefixes_.size(),
+        table_write_effects_.size(),
+        staged_seq_runtimes_.size(),
+    });
+  }
+
+  void RollbackToSavepoint(size_t sp_idx) noexcept {
+    if (sp_idx >= savepoints_.size()) {
+      return;
+    }
+    const Watermark wm = savepoints_[sp_idx];
+    deferred_drops_.resize(wm.deferred_drops_len);
+    dropped_data_prefixes_.resize(wm.dropped_prefixes_len);
+    table_write_effects_.resize(wm.table_effects_len);
+    staged_seq_runtimes_.resize(wm.seq_runtimes_len);
+    // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
+    // inner savepoints created after it.
+    savepoints_.resize(sp_idx + 1);
+  }
+
+  void ReleaseSavepoint(size_t sp_idx) noexcept {
+    if (sp_idx >= savepoints_.size()) {
+      return;
+    }
+    savepoints_.resize(sp_idx);
+  }
+
+  void Clear() noexcept {
+    deferred_drops_.clear();
+    dropped_data_prefixes_.clear();
+    table_write_effects_.clear();
+    staged_seq_runtimes_.clear();
+    staged_rowid_next_.clear();
+    savepoints_.clear();
+  }
+
+ private:
+  struct Watermark {
+    size_t deferred_drops_len = 0;
+    size_t dropped_prefixes_len = 0;
+    size_t table_effects_len = 0;
+    size_t seq_runtimes_len = 0;
+  };
+
+  std::vector<DeferredDropOp> deferred_drops_;
+  std::vector<DroppedDataPrefix> dropped_data_prefixes_;
+  std::vector<TableWriteEffect> table_write_effects_;
+  std::vector<StagedSeqRuntime> staged_seq_runtimes_;
+  std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
+  std::vector<Watermark> savepoints_;
+};
+
+}  // namespace rocksql

@@ -20,6 +20,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -480,7 +481,7 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
       {3, "price", LogicalType::Numeric(10, 2), true},
   };
   req.pk_column_names = {"unused"};
-  ASSERT_TRUE(cat->CreateTable(req).ok());
+  ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(), req).ok());
 
   // 1. Constant folding of expressions, leaving overflow unfolded for runtime.
   {

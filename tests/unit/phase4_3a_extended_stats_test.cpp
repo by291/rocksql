@@ -108,7 +108,7 @@ TEST(Phase43aExtendedStatsTest,
     {
       auto txn = db->txn_manager()->Begin();
       ASSERT_NE(txn, nullptr);
-      ScopedCatalogTxnView view(txn->txn_id());
+      ScopedCatalogTxnView view(txn.get());
 
       CreateExtendedStatRequest req1;
       req1.schema_name = "public";
@@ -117,20 +117,19 @@ TEST(Phase43aExtendedStatsTest,
       req1.col_ids = {tbl->columns[1].col_id, tbl->columns[2].col_id};
       req1.kinds = kExtStatAll;
 
-      auto id1 = db->catalog()->CreateExtendedStatInTxn(req1, txn->txn_id(), 0);
+      auto id1 = db->catalog()->CreateExtendedStatInTxn(req1, txn.get());
       ASSERT_TRUE(id1.ok()) << id1.status().message();
       stat1_id = id1.value();
       EXPECT_GT(stat1_id, 0u);
 
       // Duplicate without IF NOT EXISTS fails with 42710.
-      auto dup = db->catalog()->CreateExtendedStatInTxn(req1, txn->txn_id(), 0);
+      auto dup = db->catalog()->CreateExtendedStatInTxn(req1, txn.get());
       ASSERT_FALSE(dup.ok());
       EXPECT_EQ(dup.status().sql_state(), SqlState::DUPLICATE_OBJECT);
 
       // Duplicate with IF NOT EXISTS succeeds as no-op returning existing ID.
       req1.if_not_exists = true;
-      auto dup_ok =
-          db->catalog()->CreateExtendedStatInTxn(req1, txn->txn_id(), 0);
+      auto dup_ok = db->catalog()->CreateExtendedStatInTxn(req1, txn.get());
       ASSERT_TRUE(dup_ok.ok());
       EXPECT_EQ(dup_ok.value(), stat1_id);
 
@@ -142,7 +141,7 @@ TEST(Phase43aExtendedStatsTest,
       req2.col_ids = {tbl->columns[2].col_id, tbl->columns[3].col_id};
       req2.kinds = kExtStatNdistinct | kExtStatDependencies;
 
-      auto id2 = db->catalog()->CreateExtendedStatInTxn(req2, txn->txn_id(), 0);
+      auto id2 = db->catalog()->CreateExtendedStatInTxn(req2, txn.get());
       ASSERT_TRUE(id2.ok()) << id2.status().message();
       stat2_id = id2.value();
       EXPECT_GT(stat2_id, stat1_id);
@@ -231,26 +230,22 @@ TEST(Phase43aExtendedStatsTest,
     {
       auto txn = db->txn_manager()->Begin();
       ASSERT_NE(txn, nullptr);
-      ScopedCatalogTxnView view(txn->txn_id());
+      ScopedCatalogTxnView view(txn.get());
 
       txn->Savepoint("sp1");
-      db->catalog()->OnTxnSavepoint(txn->txn_id());
 
       ASSERT_TRUE(db->catalog()
                       ->DropExtendedStatInTxn("public", "st_prov_country",
-                                              /*if_exists=*/false,
-                                              txn->txn_id(), 1)
+                                              /*if_exists=*/false, txn.get())
                       .ok());
       EXPECT_FALSE(
           db->catalog()->GetExtendedStat("public", "st_prov_country").ok());
 
       // RYOW `ClearTableStatsInTxn` hides stale TableStats immediately.
-      ASSERT_TRUE(
-          db->catalog()->ClearTableStatsInTxn(table_id, txn->txn_id(), 1).ok());
+      ASSERT_TRUE(db->catalog()->ClearTableStatsInTxn(table_id, txn.get()).ok());
       EXPECT_FALSE(db->catalog()->GetTableStats(table_id).has_value());
 
       // Roll back to sp1: both the dropped stat and TableStats return intact!
-      db->catalog()->OnTxnRollbackToSavepoint(txn->txn_id(), 0);
       ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
       EXPECT_TRUE(
           db->catalog()->GetExtendedStat("public", "st_prov_country").ok());
@@ -264,8 +259,7 @@ TEST(Phase43aExtendedStatsTest,
       const uint64_t ver_before = db->catalog()->GetTableStatsVersion(table_id);
       ASSERT_TRUE(db->catalog()
                       ->DropExtendedStatInTxn("public", "st_prov_country",
-                                              /*if_exists=*/false,
-                                              txn->txn_id(), 0)
+                                              /*if_exists=*/false, txn.get())
                       .ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
 
@@ -311,14 +305,14 @@ TEST(Phase43aExtendedStatsTest,
     auto tbl = db->catalog()->GetTable("public", "loc").value();
     auto txn = db->txn_manager()->Begin();
     ASSERT_NE(txn, nullptr);
-    ScopedCatalogTxnView view(txn->txn_id());
+    ScopedCatalogTxnView view(txn.get());
     CreateExtendedStatRequest req3;
     req3.schema_name = "public";
     req3.stat_name = "st_after_reopen";
     req3.table_id = table_id;
     req3.col_ids = {tbl->columns[1].col_id, tbl->columns[3].col_id};
     req3.kinds = kExtStatMcv;
-    auto id3 = db->catalog()->CreateExtendedStatInTxn(req3, txn->txn_id(), 0);
+    auto id3 = db->catalog()->CreateExtendedStatInTxn(req3, txn.get());
     ASSERT_TRUE(id3.ok());
     EXPECT_GT(id3.value(), stat2_id);
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());

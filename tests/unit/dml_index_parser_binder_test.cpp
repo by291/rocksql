@@ -27,6 +27,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -65,7 +66,9 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
   treq.columns = {{0, "id", {TypeId::INT4}, false},
                   {1, "score", {TypeId::FLOAT8}, true}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
 
   auto stmts = Parser::Parse(
       "BEGIN ISOLATION LEVEL READ COMMITTED;"
@@ -157,7 +160,9 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   treq.table_name = "t";
   treq.columns = {{0, "id", {TypeId::INT4}, false}};
   treq.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
 
   auto ok_stmts = Parser::Parse(
       "BEGIN;"
@@ -482,7 +487,9 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   treq.columns = {{0, "a", {TypeId::INT4}, true},
                   {1, "b", {TypeId::TEXT}, true},
                   {2, "flag", {TypeId::BOOLEAN}, true}};
-  ASSERT_TRUE(env.catalog->CreateTable(treq).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
+          .ok());
 
   // Multi-column index + IF NOT EXISTS + schema-qualified DROP INDEX
   auto ddl = Parser::Parse(
@@ -768,20 +775,26 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
   r1.columns = {{0, "id", {TypeId::INT4}, false},
                 {1, "v", {TypeId::INT4}, true}};
   r1.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(r1).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), r1)
+          .ok());
 
   CreateTableRequest r2;
   r2.table_name = "t2";
   r2.columns = {{0, "id", {TypeId::INT4}, false},
                 {1, "v", {TypeId::INT4}, true}};
   r2.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(r2).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), r2)
+          .ok());
 
   CreateTableRequest r3;
   r3.table_name = "t3";
   r3.columns = {{0, "id", {TypeId::INT4}, false}};
   r3.pk_column_names = {"id"};
-  ASSERT_TRUE(env.catalog->CreateTable(r3).ok());
+  ASSERT_TRUE(
+      test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), r3)
+          .ok());
 
   auto bind_sql = [&](const char* sql) {
     auto stmts = Parser::Parse(sql);

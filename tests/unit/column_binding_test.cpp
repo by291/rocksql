@@ -27,6 +27,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/data_chunk.hpp"
@@ -60,28 +61,31 @@ struct ColumnBindingTestEnv {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
-    EXPECT_TRUE(catalog
-                    ->CreateTable({"public",
-                                   "t",
-                                   {{0, "id", {TypeId::INT4}, false},
-                                    {1, "val", {TypeId::TEXT}, true}},
-                                   {"id"},
-                                   false})
+    EXPECT_TRUE(test_helpers::TestCreateTable(
+                    catalog.get(), engine.get(),
+                    {"public",
+                     "t",
+                     {{0, "id", {TypeId::INT4}, false},
+                      {1, "val", {TypeId::TEXT}, true}},
+                     {"id"},
+                     false})
                     .ok());
-    EXPECT_TRUE(catalog
-                    ->CreateTable({"public",
-                                   "u",
-                                   {{0, "id", {TypeId::INT4}, false},
-                                    {1, "v", {TypeId::INT4}, true}},
-                                   {"id"},
-                                   false})
+    EXPECT_TRUE(test_helpers::TestCreateTable(
+                    catalog.get(), engine.get(),
+                    {"public",
+                     "u",
+                     {{0, "id", {TypeId::INT4}, false},
+                      {1, "v", {TypeId::INT4}, true}},
+                     {"id"},
+                     false})
                     .ok());
-    EXPECT_TRUE(catalog
-                    ->CreateTable({"public",
-                                   "keyless_t",
-                                   {{0, "val", {TypeId::INT4}, true}},
-                                   {},
-                                   false})
+    EXPECT_TRUE(test_helpers::TestCreateTable(
+                    catalog.get(), engine.get(),
+                    {"public",
+                     "keyless_t",
+                     {{0, "val", {TypeId::INT4}, true}},
+                     {},
+                     false})
                     .ok());
   }
 

@@ -114,41 +114,38 @@ TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
   // Reserved `pg_*` schema creation is rejected with `42939`.
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn->txn_id());
-    auto bad_pg = catalog_->CreateSchemaInTxn("pg_temp", false, txn->txn_id(), 0);
+    ScopedCatalogTxnView view(txn.get());
+    auto bad_pg = catalog_->CreateSchemaInTxn("pg_temp", false, txn.get());
     ASSERT_FALSE(bad_pg.ok());
     EXPECT_EQ(bad_pg.status().sql_state(), SqlState::RESERVED_NAME);
 
-    auto app_res = catalog_->CreateSchemaInTxn("app", false, txn->txn_id(), 0);
+    auto app_res = catalog_->CreateSchemaInTxn("app", false, txn.get());
     ASSERT_TRUE(app_res.ok()) << app_res.status().message();
     EXPECT_EQ(app_res.value().schema_id, 2u);
     EXPECT_EQ(catalog_->GetSchemaOid("app"), PgSchemaOid(2u));
 
     // Duplicate fails with `42P06`, `IF NOT EXISTS` succeeds idempotently.
     EXPECT_EQ(
-        catalog_->CreateSchemaInTxn("app", false, txn->txn_id(), 0)
+        catalog_->CreateSchemaInTxn("app", false, txn.get())
             .status()
             .sql_state(),
         SqlState::DUPLICATE_SCHEMA);
-    EXPECT_TRUE(catalog_->CreateSchemaInTxn("app", true, txn->txn_id(), 0).ok());
+    EXPECT_TRUE(catalog_->CreateSchemaInTxn("app", true, txn.get()).ok());
 
     // Savepoint rollback unwinds uncommitted schema creation.
     txn->Savepoint("sp1");
-    catalog_->OnTxnSavepoint(txn->txn_id());
     ASSERT_TRUE(
-        catalog_->CreateSchemaInTxn("ephemeral", false, txn->txn_id(), 1).ok());
+        catalog_->CreateSchemaInTxn("ephemeral", false, txn.get()).ok());
     EXPECT_TRUE(catalog_->SchemaExists("ephemeral"));
 
     auto sp_st = txn->RollbackToSavepoint("sp1");
     ASSERT_TRUE(sp_st.ok());
-    catalog_->OnTxnRollbackToSavepoint(txn->txn_id(), /*sp_idx=*/0);
     EXPECT_FALSE(catalog_->SchemaExists("ephemeral"));
     EXPECT_TRUE(catalog_->SchemaExists("app"));
 
     // Explicit `DROP SCHEMA public` must persist across RocksDB reopen without
     // resurrecting `public`.
-    ASSERT_TRUE(
-        catalog_->DropSchemaInTxn("public", false, txn->txn_id(), 1).ok());
+    ASSERT_TRUE(catalog_->DropSchemaInTxn("public", false, txn.get()).ok());
     EXPECT_FALSE(catalog_->SchemaExists("public"));
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
@@ -166,9 +163,8 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
   auto txn = txn_mgr_->Begin();
   uint32_t tid = 0;
   {
-    ScopedCatalogTxnView view(txn->txn_id());
-    ASSERT_TRUE(
-        catalog_->CreateSchemaInTxn("s1", false, txn->txn_id(), 0).ok());
+    ScopedCatalogTxnView view(txn.get());
+    ASSERT_TRUE(catalog_->CreateSchemaInTxn("s1", false, txn.get()).ok());
 
     CreateTableRequest treq;
     treq.schema_name = "s1";
@@ -182,7 +178,7 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
     treq.auto_sequences = {
         CreateTableAutoSeqSpec{0, /*is_identity=*/false, CreateSequenceRequest{}}};
 
-    auto tbl_res = catalog_->CreateTableInTxn(treq, txn->txn_id(), 0);
+    auto tbl_res = catalog_->CreateTableInTxn(treq, txn.get());
     ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
     tid = tbl_res.value()->table_id;
     ASSERT_TRUE(tbl_res.value()->columns[0].default_expr_sql.has_value());
@@ -190,8 +186,7 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
               "nextval('s1.items_id_seq')");
 
     // Cannot drop non-empty schema under `RESTRICT`.
-    EXPECT_EQ(catalog_->DropSchemaInTxn("s1", false, txn->txn_id(), 0)
-                  .sql_state(),
+    EXPECT_EQ(catalog_->DropSchemaInTxn("s1", false, txn.get()).sql_state(),
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
@@ -200,9 +195,8 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
   // and `SERIAL` default moved atomically.
   auto txn2 = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn2->txn_id());
-    ASSERT_TRUE(
-        catalog_->RenameSchemaInTxn("s1", "s2", txn2->txn_id(), 0).ok());
+    ScopedCatalogTxnView view(txn2.get());
+    ASSERT_TRUE(catalog_->RenameSchemaInTxn("s1", "s2", txn2.get()).ok());
     EXPECT_FALSE(catalog_->SchemaExists("s1"));
     EXPECT_TRUE(catalog_->SchemaExists("s2"));
     EXPECT_FALSE(catalog_->GetTable("s1", "items").ok());
@@ -232,7 +226,7 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
   uint32_t base_tid = 0;
   uint32_t v1_id = 0;
   {
-    ScopedCatalogTxnView view(txn->txn_id());
+    ScopedCatalogTxnView view(txn.get());
     CreateTableRequest treq;
     treq.schema_name = "public";
     treq.table_name = "t";
@@ -241,7 +235,7 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
         ColumnDef{1, "val", LogicalType{TypeId::TEXT}, true},
     };
     treq.pk_column_names = {"id"};
-    auto tres = catalog_->CreateTableInTxn(treq, txn->txn_id(), 0);
+    auto tres = catalog_->CreateTableInTxn(treq, txn.get());
     ASSERT_TRUE(tres.ok());
     base_tid = tres.value()->table_id;
 
@@ -251,14 +245,14 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     dup_req.view_name = "t";
     dup_req.query_sql = "SELECT id FROM public.t";
     dup_req.columns = {ViewColumnDef{"id", LogicalType{TypeId::INT4}}};
-    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn.get())
                   .status()
                   .sql_state(),
               SqlState::DUPLICATE_TABLE);
 
     // `CREATE OR REPLACE VIEW t` against a base table returns `42809`.
     dup_req.or_replace = true;
-    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateViewInTxn(dup_req, txn.get())
                   .status()
                   .sql_state(),
               SqlState::WRONG_OBJECT_TYPE);
@@ -272,14 +266,14 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     v1_req.created_search_path = {"$user", "public"};
     v1_req.dep_table_ids = {base_tid};
     v1_req.dep_table_cols = {{base_tid, 0}};
-    auto v1_res = catalog_->CreateViewInTxn(v1_req, txn->txn_id(), 0);
+    auto v1_res = catalog_->CreateViewInTxn(v1_req, txn.get());
     ASSERT_TRUE(v1_res.ok()) << v1_res.status().message();
     v1_id = v1_res.value()->view_id;
 
     // Table cannot collide with existing view `v1`.
     CreateTableRequest dup_tbl = treq;
     dup_tbl.table_name = "v1";
-    EXPECT_EQ(catalog_->CreateTableInTxn(dup_tbl, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateTableInTxn(dup_tbl, txn.get())
                   .status()
                   .sql_state(),
               SqlState::DUPLICATE_TABLE);
@@ -290,7 +284,7 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     v1_rep.query_sql = "SELECT id, val FROM public.t";
     v1_rep.columns.push_back(ViewColumnDef{"val", LogicalType{TypeId::TEXT}});
     v1_rep.dep_table_cols.emplace_back(base_tid, 1);
-    auto rep_res = catalog_->CreateViewInTxn(v1_rep, txn->txn_id(), 0);
+    auto rep_res = catalog_->CreateViewInTxn(v1_rep, txn.get());
     ASSERT_TRUE(rep_res.ok()) << rep_res.status().message();
     EXPECT_EQ(rep_res.value()->view_id, v1_id);
     EXPECT_EQ(rep_res.value()->columns.size(), 2u);
@@ -298,14 +292,14 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     // Dropping a column or changing column type/name fails with `42P16`.
     CreateViewRequest bad_drop = v1_req;
     bad_drop.or_replace = true;
-    EXPECT_EQ(catalog_->CreateViewInTxn(bad_drop, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateViewInTxn(bad_drop, txn.get())
                   .status()
                   .sql_state(),
               SqlState::INVALID_TABLE_DEFINITION);
 
     CreateViewRequest bad_type = v1_rep;
     bad_type.columns[0].type = LogicalType{TypeId::INT8};
-    EXPECT_EQ(catalog_->CreateViewInTxn(bad_type, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateViewInTxn(bad_type, txn.get())
                   .status()
                   .sql_state(),
               SqlState::INVALID_TABLE_DEFINITION);
@@ -318,14 +312,14 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     v2_req.columns = {ViewColumnDef{"id", LogicalType{TypeId::INT4}}};
     v2_req.created_search_path = {"$user", "public"};
     v2_req.dep_view_ids = {v1_id};
-    auto v2_res = catalog_->CreateViewInTxn(v2_req, txn->txn_id(), 0);
+    auto v2_res = catalog_->CreateViewInTxn(v2_req, txn.get());
     ASSERT_TRUE(v2_res.ok()) << v2_res.status().message();
     const uint32_t v2_id = v2_res.value()->view_id;
 
     // Cyclic replacement `v1 -> v2` rejected with `42P16`.
     CreateViewRequest cyc_req = v1_rep;
     cyc_req.dep_view_ids = {v2_id};
-    EXPECT_EQ(catalog_->CreateViewInTxn(cyc_req, txn->txn_id(), 0)
+    EXPECT_EQ(catalog_->CreateViewInTxn(cyc_req, txn.get())
                   .status()
                   .sql_state(),
               SqlState::INVALID_TABLE_DEFINITION);
@@ -333,27 +327,24 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     // Dependency checks block `DropTableInTxn(t)`, `DropViewInTxn(v1)`, and
     // `RenameViewInTxn(v1)`.
     EXPECT_EQ(
-        catalog_->DropTableInTxn("public", "t", false, txn->txn_id(), 0)
-            .sql_state(),
+        catalog_->DropTableInTxn("public", "t", false, txn.get()).sql_state(),
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
     EXPECT_EQ(
-        catalog_->DropViewInTxn("public", "v1", false, txn->txn_id(), 0)
-            .sql_state(),
+        catalog_->DropViewInTxn("public", "v1", false, txn.get()).sql_state(),
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
     EXPECT_EQ(
-        catalog_->RenameViewInTxn("public", "v1", "v1_new", txn->txn_id(), 0)
+        catalog_->RenameViewInTxn("public", "v1", "v1_new", txn.get())
             .sql_state(),
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
     // `DROP VIEW t` returns `42809` even with `IF EXISTS`.
     EXPECT_EQ(
-        catalog_->DropViewInTxn("public", "t", true, txn->txn_id(), 0)
-            .sql_state(),
+        catalog_->DropViewInTxn("public", "t", true, txn.get()).sql_state(),
         SqlState::WRONG_OBJECT_TYPE);
 
     // Renaming leaf view `v2` -> `v2_renamed` succeeds.
     ASSERT_TRUE(
-        catalog_->RenameViewInTxn("public", "v2", "v2_renamed", txn->txn_id(), 0)
+        catalog_->RenameViewInTxn("public", "v2", "v2_renamed", txn.get())
             .ok());
     EXPECT_EQ(catalog_->ListDependentViewsOfView(v1_id).size(), 1u);
     EXPECT_EQ(catalog_->ListDependentViewsOfTable(base_tid).size(), 1u);
@@ -373,25 +364,25 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
 TEST_F(SchemaViewOverlayTest, ScopedSearchPathResolutionAndShadowing) {
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn->txn_id());
-    ASSERT_TRUE(catalog_->CreateSchemaInTxn("s1", false, txn->txn_id(), 0).ok());
-    ASSERT_TRUE(catalog_->CreateSchemaInTxn("s2", false, txn->txn_id(), 0).ok());
+    ScopedCatalogTxnView view(txn.get());
+    ASSERT_TRUE(catalog_->CreateSchemaInTxn("s1", false, txn.get()).ok());
+    ASSERT_TRUE(catalog_->CreateSchemaInTxn("s2", false, txn.get()).ok());
 
     CreateTableRequest r1;
     r1.schema_name = "s1";
     r1.table_name = "shared";
     r1.columns = {ColumnDef{0, "x", LogicalType{TypeId::INT4}, false}};
     r1.pk_column_names = {"x"};
-    ASSERT_TRUE(catalog_->CreateTableInTxn(r1, txn->txn_id(), 0).ok());
+    ASSERT_TRUE(catalog_->CreateTableInTxn(r1, txn.get()).ok());
 
     CreateTableRequest r2 = r1;
     r2.schema_name = "s2";
-    ASSERT_TRUE(catalog_->CreateTableInTxn(r2, txn->txn_id(), 0).ok());
+    ASSERT_TRUE(catalog_->CreateTableInTxn(r2, txn.get()).ok());
 
     CreateTableRequest shadow_pg = r1;
     shadow_pg.schema_name = "public";
     shadow_pg.table_name = "pg_tablespace";
-    ASSERT_TRUE(catalog_->CreateTableInTxn(shadow_pg, txn->txn_id(), 0).ok());
+    ASSERT_TRUE(catalog_->CreateTableInTxn(shadow_pg, txn.get()).ok());
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
 

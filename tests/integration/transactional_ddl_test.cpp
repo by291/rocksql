@@ -158,7 +158,8 @@ std::map<std::string, std::string> SnapshotColumnFamily(
   rocksdb::Slice max_ts_slice;
   rocksdb::ReadOptions ro;
   if (cf == RocksEngineTestAccess::CfData(eng) ||
-      cf == RocksEngineTestAccess::CfIndex(eng)) {
+      cf == RocksEngineTestAccess::CfIndex(eng) ||
+      cf == RocksEngineTestAccess::CfMeta(eng)) {
     rocksdb::EncodeU64Ts(std::numeric_limits<uint64_t>::max(), &max_ts_buf);
     max_ts_slice = rocksdb::Slice(max_ts_buf);
     ro.timestamp = &max_ts_slice;
@@ -642,7 +643,7 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(
         s->Execute("CREATE TABLE ephemeral (id INT PRIMARY KEY)").ok());
     {
-      ScopedCatalogTxnView view(s->active_txn_id());
+      ScopedCatalogTxnView view(s->active_txn());
       ephem_tid =
           db->catalog()->GetTable("public", "ephemeral").value()->table_id;
     }
@@ -661,32 +662,35 @@ TEST(TransactionalDdlTest,
     EXPECT_EQ(CountDataKeysInPrefix(db->engine(),
                                     KeyCodec::EncodeTablePrefix(victim_tid)),
               0);
+    std::string raw_meta_val;
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("table:" + std::to_string(ephem_tid))
-                     .value()
-                     .has_value());
+                     ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(ephem_tid),
+                                      std::numeric_limits<uint64_t>::max(),
+                                      &raw_meta_val)
+                     .value());
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("table:" + std::to_string(victim_tid))
-                     .value()
-                     .has_value());
+                     ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(victim_tid),
+                                      std::numeric_limits<uint64_t>::max(),
+                                      &raw_meta_val)
+                     .value());
 
     // 4. Keyless `_rowid` staging inside `BEGIN`:
     //    - Rolled-back keyless table `kl_gone` writes ZERO `seq:rowid:<tid>`
     //      even after `COMMIT`.
     //    - Surviving keyless table `keyless` stages strictly monotonic
     //      `_rowid`s across `SAVEPOINT`/`ROLLBACK TO` (`1, 2, [3 rolled back],
-    //      4`) without touching `cf_meta` until `COMMIT`.
+    //      4`) without touching `cf_sys` until `COMMIT`.
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_kl_gone").ok());
     ASSERT_TRUE(s->Execute("CREATE TABLE kl_gone (a INT NOT NULL)").ok());
     {
-      ScopedCatalogTxnView view(s->active_txn_id());
+      ScopedCatalogTxnView view(s->active_txn());
       kl_gone_tid =
           db->catalog()->GetTable("public", "kl_gone").value()->table_id;
     }
     ASSERT_TRUE(s->Execute("INSERT INTO kl_gone VALUES (1)").ok());
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("seq:rowid:" + std::to_string(kl_gone_tid))
+                     ->GetSys("seq:rowid:" + std::to_string(kl_gone_tid))
                      .value()
                      .has_value());
     ASSERT_TRUE(s->Execute("ROLLBACK TO sp_kl_gone").ok());
@@ -694,7 +698,7 @@ TEST(TransactionalDdlTest,
 
     ASSERT_TRUE(s->Execute("CREATE TABLE keyless (a INT NOT NULL)").ok());
     {
-      ScopedCatalogTxnView view(s->active_txn_id());
+      ScopedCatalogTxnView view(s->active_txn());
       keyless_tid =
           db->catalog()->GetTable("public", "keyless").value()->table_id;
     }
@@ -704,19 +708,19 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("ROLLBACK TO sp_kl").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (40)").ok());
 
-    // Zero `seq:rowid:<keyless_tid>` in `cf_meta` before `COMMIT`.
+    // Zero `seq:rowid:<keyless_tid>` in `cf_sys` before `COMMIT`.
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("seq:rowid:" + std::to_string(keyless_tid))
+                     ->GetSys("seq:rowid:" + std::to_string(keyless_tid))
                      .value()
                      .has_value());
     ASSERT_TRUE(s->Execute("COMMIT").ok());
 
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("seq:rowid:" + std::to_string(kl_gone_tid))
+                     ->GetSys("seq:rowid:" + std::to_string(kl_gone_tid))
                      .value()
                      .has_value());
     EXPECT_EQ(db->engine()
-                  ->GetMeta("seq:rowid:" + std::to_string(keyless_tid))
+                  ->GetSys("seq:rowid:" + std::to_string(keyless_tid))
                   .value()
                   .value(),
               "64");
@@ -1467,7 +1471,7 @@ TEST(TransactionalDdlTest,
           s1->Execute("CREATE TABLE doomed_t (id INT PRIMARY KEY)").ok());
       uint32_t doomed_tid = 0;
       {
-        ScopedCatalogTxnView view(s1->active_txn_id());
+        ScopedCatalogTxnView view(s1->active_txn());
         doomed_tid =
             db->catalog()->GetTable("public", "doomed_t").value()->table_id;
       }
@@ -1477,10 +1481,12 @@ TEST(TransactionalDdlTest,
       EXPECT_EQ(doomed_commit.status().sql_state(),
                 SqlState::SERIALIZATION_FAILURE);
       EXPECT_EQ(s1->TransactionStatusChar(), 'I');
+      std::string raw_meta_val;
       EXPECT_FALSE(db->engine()
-                       ->GetMeta("table:" + std::to_string(doomed_tid))
-                       .value()
-                       .has_value());
+                       ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(doomed_tid),
+                                        std::numeric_limits<uint64_t>::max(),
+                                        &raw_meta_val)
+                       .value());
     }
 
     // 9. Spec 4.5 edge cases:

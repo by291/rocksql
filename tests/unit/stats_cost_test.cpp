@@ -19,6 +19,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
@@ -113,7 +114,8 @@ TEST(StatsCostUnitTest,
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
     CreateTableRequest req("public", "all_types_stats", cols, {"c_i4"});
-    auto tbl = catalog->CreateTable(req).value();
+    auto tbl = test_helpers::TestCreateTable(catalog.get(), engine.get(), req)
+                   .value();
     tid = tbl->table_id;
 
     expected.table_id = tid;
@@ -211,7 +213,7 @@ TEST(StatsCostUnitTest,
 
     auto put_meta = [&](const std::string& val) {
       StorageWriteBatch wb = engine->NewWriteBatch();
-      wb.PutMeta(key, val);
+      wb.PutSys(key, val);
       ASSERT_TRUE(engine->WriteBatch(&wb, /*sync_wal=*/false).ok());
     };
 

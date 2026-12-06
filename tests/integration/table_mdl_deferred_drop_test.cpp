@@ -207,17 +207,12 @@ int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
 }
 
 int CountMetaKeysWithPrefix(const RocksEngine* eng, std::string_view prefix) {
-  std::unique_ptr<rocksdb::Iterator> it(
-      RocksEngineTestAccess::Db(eng)->NewIterator(
-          rocksdb::ReadOptions(), RocksEngineTestAccess::CfMeta(eng)));
+  auto it = eng->NewSysPrefixIterator(prefix);
   int count = 0;
-  for (it->Seek(rocksdb::Slice(prefix.data(), prefix.size()));
-       it->Valid() &&
-       std::string_view(it->key().data(), it->key().size()).starts_with(prefix);
-       it->Next()) {
+  for (it->Seek(prefix); it->Valid(); it->Next()) {
     ++count;
   }
-  EXPECT_TRUE(it->status().ok()) << it->status().ToString();
+  EXPECT_TRUE(it->status().ok()) << it->status().message();
   return count;
 }
 
@@ -421,7 +416,7 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s1->Execute("INSERT INTO tx_a VALUES (1, 100)").ok());
     ASSERT_TRUE(s1->Execute("CREATE UNIQUE INDEX idx_tx_a_k ON tx_a(k)").ok());
     {
-      ScopedCatalogTxnView view(s1->active_txn_id());
+      ScopedCatalogTxnView view(s1->active_txn());
       tx_a_tid = db->catalog()->GetTable("public", "tx_a").value()->table_id;
       idx_a_iid =
           db->catalog()->GetIndex("public", "idx_tx_a_k").value().index_id;
@@ -438,7 +433,7 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s2->Execute("INSERT INTO tx_b VALUES (1, 200)").ok());
     ASSERT_TRUE(s2->Execute("CREATE UNIQUE INDEX idx_tx_b_k ON tx_b(k)").ok());
     {
-      ScopedCatalogTxnView view(s2->active_txn_id());
+      ScopedCatalogTxnView view(s2->active_txn());
       tx_b_tid = db->catalog()->GetTable("public", "tx_b").value()->table_id;
       idx_b_iid =
           db->catalog()->GetIndex("public", "idx_tx_b_k").value().index_id;
@@ -500,19 +495,22 @@ TEST(TableMdlDeferredDropTest,
                         "SELECT COUNT(*) FROM pg_catalog.pg_class "
                         "WHERE relname IN ('tx_a', 'tx_b')"),
         0);
+    std::string raw_meta_val;
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("table:" + std::to_string(tx_a_tid))
-                     .value()
-                     .has_value());
+                     ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(tx_a_tid),
+                                      std::numeric_limits<uint64_t>::max(),
+                                      &raw_meta_val)
+                     .value());
     EXPECT_FALSE(db->engine()
-                     ->GetMeta("table:" + std::to_string(tx_b_tid))
-                     .value()
-                     .has_value());
+                     ->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(tx_b_tid),
+                                      std::numeric_limits<uint64_t>::max(),
+                                      &raw_meta_val)
+                     .value());
 
     // Out-of-order commit: commit `s2` (`tx_b`, higher IDs) STRICTLY BEFORE
-    // `s1` (`tx_a`, lower IDs). `seq:next_table_id` and `seq:next_index_id`
-    // must advance to `tx_b_tid + 1` / `idx_b_iid + 1` and NEVER regress when
-    // `s1` commits afterward.
+    // `s1` (`tx_a`, lower IDs). `cf_sys` 64-chunk ID HWM (`seq:next_table_id`
+    // and `seq:next_index_id`) must stay `>= tx_b_tid + 1` / `>= idx_b_iid + 1`
+    // and NEVER regress when `s1` commits afterward.
     ASSERT_TRUE(s2->Execute("COMMIT").ok());
     EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT id FROM tx_b WHERE k = 200"),
               1);
@@ -523,12 +521,12 @@ TEST(TableMdlDeferredDropTest,
             obs.get(),
             "SELECT COUNT(*) FROM pg_catalog.pg_class WHERE relname = 'tx_a'"),
         0);
-    EXPECT_EQ(
-        db->engine()->GetMeta(Catalog::kNextTableIdKey).value().value(),
-        std::to_string(tx_b_tid + 1));
-    EXPECT_EQ(
-        db->engine()->GetMeta(Catalog::kNextIndexIdKey).value().value(),
-        std::to_string(idx_b_iid + 1));
+    const uint64_t tid_hwm_after_s2 = std::stoull(
+        db->engine()->GetSys(Catalog::kNextTableIdKey).value().value());
+    const uint64_t iid_hwm_after_s2 = std::stoull(
+        db->engine()->GetSys(Catalog::kNextIndexIdKey).value().value());
+    EXPECT_GE(tid_hwm_after_s2, tx_b_tid + 1);
+    EXPECT_GE(iid_hwm_after_s2, idx_b_iid + 1);
 
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
     EXPECT_EQ(QueryInt4Scalar(obs.get(), "SELECT id FROM tx_a WHERE k = 100"),
@@ -537,12 +535,12 @@ TEST(TableMdlDeferredDropTest,
               1);
 
     // Crucial monotonic high-water-mark check after out-of-order commit:
-    EXPECT_EQ(
-        db->engine()->GetMeta(Catalog::kNextTableIdKey).value().value(),
-        std::to_string(tx_b_tid + 1));
-    EXPECT_EQ(
-        db->engine()->GetMeta(Catalog::kNextIndexIdKey).value().value(),
-        std::to_string(idx_b_iid + 1));
+    EXPECT_EQ(std::stoull(
+                  db->engine()->GetSys(Catalog::kNextTableIdKey).value().value()),
+              tid_hwm_after_s2);
+    EXPECT_EQ(std::stoull(
+                  db->engine()->GetSys(Catalog::kNextIndexIdKey).value().value()),
+              iid_hwm_after_s2);
   }
 
   // Reopen Database from disk and confirm both tables, both unique indexes,

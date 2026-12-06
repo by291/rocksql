@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
@@ -179,14 +180,16 @@ TEST_F(CatalogFkOverlayTest,
       ColumnDef{1, "code", LogicalType{TypeId::TEXT}, true},
   };
   parent_req.pk_column_names = {"id"};
-  auto parent_res = catalog_->CreateTable(parent_req);
+  auto parent_res =
+      test_helpers::TestCreateTable(catalog_.get(), txn_mgr_.get(), parent_req);
   ASSERT_TRUE(parent_res.ok()) << parent_res.status().message();
   const auto parent_tbl = parent_res.value();
 
   // Add a unique index on parents(code).
   CreateIndexRequest uq_req{"public", "parents_code_key", "parents", true,
                             false, {IndexColumnDef{1, false}}};
-  auto uq_res = catalog_->CreateIndex(uq_req, txn_mgr_.get());
+  auto uq_res =
+      test_helpers::TestCreateIndex(catalog_.get(), txn_mgr_.get(), uq_req);
   ASSERT_TRUE(uq_res.ok()) << uq_res.status().message();
 
   // Verify HasCoveringUniqueKey on PK and UNIQUE index (order-insensitive).
@@ -198,15 +201,13 @@ TEST_F(CatalogFkOverlayTest,
   // Stage a table rename + row_layout_rewritten + index replacement inside a
   // transaction with savepoints, verifying rollback and commit stamping.
   auto txn = txn_mgr_->Begin();
-  const uint64_t tid = txn->txn_id();
   {
-    ScopedCatalogTxnView view(tid);
+    ScopedCatalogTxnView view(txn.get());
 
     // Savepoint 0 before rename.
     txn->Savepoint("sp1");
-    catalog_->OnTxnSavepoint(tid);
 
-    auto new_iid_res = catalog_->AllocateIndexIdInTxn(tid, txn->savepoint_depth());
+    auto new_iid_res = catalog_->AllocateIndexId();
     ASSERT_TRUE(new_iid_res.ok()) << new_iid_res.status().message();
 
     TableCatalogEntry mutated = *refreshed_parent;
@@ -224,7 +225,7 @@ TEST_F(CatalogFkOverlayTest,
 
     ASSERT_TRUE(catalog_
                     ->StageTableMutationInTxn(
-                        tid, txn->savepoint_depth(),
+                        txn.get(),
                         std::make_shared<const TableCatalogEntry>(mutated), flags)
                     .ok());
 
@@ -237,21 +238,19 @@ TEST_F(CatalogFkOverlayTest,
 
     // Roll back savepoint: original table name & index ID must be restored.
     ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
-    catalog_->OnTxnRollbackToSavepoint(tid, 0);
     EXPECT_TRUE(catalog_->GetTable("public", "parents").ok());
     EXPECT_FALSE(catalog_->GetTable("public", "parents_renamed").ok());
     EXPECT_EQ(catalog_->GetTable("public", "parents").value()->indexes[0].index_id,
               uq_res.value().index_id);
 
     // Re-apply mutation and commit!
-    auto new_iid2_res =
-        catalog_->AllocateIndexIdInTxn(tid, txn->savepoint_depth());
+    auto new_iid2_res = catalog_->AllocateIndexId();
     ASSERT_TRUE(new_iid2_res.ok());
     mutated.indexes[0].index_id = new_iid2_res.value();
     flags.newly_created_index_ids = {new_iid2_res.value()};
     ASSERT_TRUE(catalog_
                     ->StageTableMutationInTxn(
-                        tid, txn->savepoint_depth(),
+                        txn.get(),
                         std::make_shared<const TableCatalogEntry>(mutated), flags)
                     .ok());
   }
@@ -285,7 +284,9 @@ TEST_F(CatalogFkOverlayTest,
   parent_req.table_name = "p";
   parent_req.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
   parent_req.pk_column_names = {"id"};
-  auto p_tbl = catalog_->CreateTable(parent_req).value();
+  auto p_tbl =
+      test_helpers::TestCreateTable(catalog_.get(), txn_mgr_.get(), parent_req)
+          .value();
 
   CreateTableRequest child_req;
   child_req.table_name = "c";
@@ -294,12 +295,14 @@ TEST_F(CatalogFkOverlayTest,
       ColumnDef{1, "pid", LogicalType{TypeId::INT4}, true},
   };
   child_req.pk_column_names = {"id"};
-  auto c_tbl = catalog_->CreateTable(child_req).value();
+  auto c_tbl =
+      test_helpers::TestCreateTable(catalog_.get(), txn_mgr_.get(), child_req)
+          .value();
 
   // Stage an FK on child referencing parent and verify ListReferencingForeignKeys.
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn->txn_id());
+    ScopedCatalogTxnView view(txn.get());
     TableCatalogEntry updated_c = *c_tbl;
     updated_c.foreign_keys.push_back(ForeignKeyConstraintDef{
         updated_c.next_fk_id++,
@@ -313,8 +316,8 @@ TEST_F(CatalogFkOverlayTest,
     ASSERT_TRUE(
         catalog_
             ->StageTableMutationInTxn(
-                txn->txn_id(), txn->savepoint_depth(),
-                std::make_shared<const TableCatalogEntry>(updated_c), {})
+                txn.get(), std::make_shared<const TableCatalogEntry>(updated_c),
+                {})
             .ok());
 
     auto refs = catalog_->ListReferencingForeignKeys(p_tbl->table_id);

@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "storage/key_codec.hpp"
@@ -1230,20 +1231,23 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
       req.table_name = "should_not_persist";
       req.columns = {{0, "id", {TypeId::INT4}, false}};
       req.pk_column_names = {"id"};
-      doomed_tid =
-          cat->CreateTableInTxn(req, t_ddl->txn_id(), 0).value()->table_id;
+      {
+        ScopedCatalogTxnView view(t_ddl.get());
+        doomed_tid = cat->CreateTableInTxn(req, t_ddl.get()).value()->table_id;
+      }
 
       Status cst = mgr.Commit(t_ddl.get(), cat.get());
       EXPECT_FALSE(cst.ok());
       EXPECT_EQ(cst.sql_state(), SqlState::SERIALIZATION_FAILURE);
 
       // Zero cf_meta residue!
-      EXPECT_FALSE(eng->GetMeta("table:" + std::to_string(doomed_tid))
-                       .value()
-                       .has_value());
-      EXPECT_FALSE(eng->GetMeta(Catalog::kNextTableIdKey).value().has_value());
+      std::string raw_meta;
+      EXPECT_FALSE(eng->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(doomed_tid),
+                                       std::numeric_limits<uint64_t>::max(),
+                                       &raw_meta)
+                       .value());
+      EXPECT_FALSE(cat->GetTable("public", "should_not_persist").ok());
 
-      cat->AbortTxnOverlay(t_ddl->txn_id());
       mgr.Abort(t_ddl.get());
     }
 
@@ -1254,7 +1258,10 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     target_req.table_name = "target_tbl";
     target_req.columns = {{0, "id", {TypeId::INT4}, false}};
     target_req.pk_column_names = {"id"};
-    const uint32_t target_tid = cat->CreateTable(target_req).value()->table_id;
+    const uint32_t target_tid =
+        test_helpers::TestCreateTable(cat.get(), &mgr, target_req)
+            .value()
+            ->table_id;
     const std::string k_target = MakeRowKey(target_tid, 1);
 
     auto t_drop = mgr.Begin(IsolationLevel::SERIALIZABLE);
@@ -1270,24 +1277,27 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     ASSERT_TRUE(mgr.Commit(t_w.get()).ok());
 
     {
-      ASSERT_TRUE(
-          cat->DropTableInTxn("public", "target_tbl", false, t_drop->txn_id(),
-                              0)
-              .ok());
+      {
+        ScopedCatalogTxnView view(t_drop.get());
+        ASSERT_TRUE(
+            cat->DropTableInTxn("public", "target_tbl", false, t_drop.get())
+                .ok());
+      }
       Status drop_cst = mgr.Commit(t_drop.get(), cat.get());
       EXPECT_FALSE(drop_cst.ok());
       EXPECT_EQ(drop_cst.sql_state(), SqlState::SERIALIZATION_FAILURE);
 
-      cat->AbortTxnOverlay(t_drop->txn_id());
       mgr.Abort(t_drop.get());
     }
 
     mgr.Abort(t_r.get());
 
     // Table metadata must still exist intact on disk and in Catalog.
-    EXPECT_TRUE(eng->GetMeta("table:" + std::to_string(target_tid))
-                    .value()
-                    .has_value());
+    std::string raw_target;
+    EXPECT_TRUE(eng->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(target_tid),
+                                    std::numeric_limits<uint64_t>::max(),
+                                    &raw_target)
+                    .value());
     EXPECT_TRUE(cat->GetTable("public", "target_tbl").ok());
 
     std::filesystem::remove_all(tmp);

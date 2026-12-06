@@ -100,6 +100,32 @@ Status Transaction::BufferDelete(std::string logical_key) {
   return write_buffer_.BufferDelete(std::move(logical_key));
 }
 
+Status Transaction::ApplyMetaPut(std::string logical_key,
+                                 std::string encoded_value) {
+  assert(!is_read_only() &&
+         "Transaction::ApplyMetaPut called on READ_ONLY txn");
+  if (is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute DDL metadata mutation in a read-only transaction");
+  }
+
+  return write_buffer_.ApplyMetaPut(std::move(logical_key),
+                                    std::move(encoded_value));
+}
+
+Status Transaction::ApplyMetaDelete(std::string logical_key) {
+  assert(!is_read_only() &&
+         "Transaction::ApplyMetaDelete called on READ_ONLY txn");
+  if (is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot execute DDL metadata deletion in a read-only transaction");
+  }
+
+  return write_buffer_.ApplyMetaDelete(std::move(logical_key));
+}
+
 Status Transaction::CommitStatement() {
   if (Status st = write_buffer_.CommitStatement(read_ts_, isolation_level_);
       !st.ok()) {
@@ -127,6 +153,7 @@ Result<bool> Transaction::HasPendingStatementWrite(
 
 void Transaction::Savepoint(std::string name) {
   write_buffer_.Savepoint(std::move(name));
+  ddl_journal_.PushSavepoint();
   if (lock_manager_) {
     lock_manager_->Savepoint(txn_id_);
   }
@@ -137,6 +164,9 @@ Status Transaction::RollbackToSavepoint(std::string_view name) {
   Status st = write_buffer_.RollbackToSavepoint(name);
   if (!st.ok()) {
     return st;
+  }
+  if (sp_idx.has_value()) {
+    ddl_journal_.RollbackToSavepoint(*sp_idx);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
@@ -152,6 +182,9 @@ Status Transaction::ReleaseSavepoint(std::string_view name) {
   Status st = write_buffer_.ReleaseSavepoint(name);
   if (!st.ok()) {
     return st;
+  }
+  if (sp_idx.has_value()) {
+    ddl_journal_.ReleaseSavepoint(*sp_idx);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->ReleaseSavepoint(txn_id_, *sp_idx);

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog_test_helpers.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -76,7 +77,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   CreateSequenceRequest bad_inc;
   bad_inc.seq_name = "bad_inc";
   bad_inc.increment = 0;
-  auto r_bad_inc = env.catalog->CreateSequence(bad_inc);
+  auto r_bad_inc = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), bad_inc);
   EXPECT_FALSE(r_bad_inc.ok());
   EXPECT_EQ(r_bad_inc.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
@@ -84,7 +86,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   bad_bounds.seq_name = "bad_bounds";
   bad_bounds.min_value = 10;
   bad_bounds.max_value = 5;
-  auto r_bad_bounds = env.catalog->CreateSequence(bad_bounds);
+  auto r_bad_bounds = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), bad_bounds);
   EXPECT_FALSE(r_bad_bounds.ok());
   EXPECT_EQ(r_bad_bounds.status().sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
@@ -94,7 +97,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   bad_int4.data_type = LogicalType{TypeId::INT4};
   bad_int4.max_value =
       static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
-  auto r_bad_int4 = env.catalog->CreateSequence(bad_int4);
+  auto r_bad_int4 = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), bad_int4);
   EXPECT_FALSE(r_bad_int4.ok());
   EXPECT_EQ(r_bad_int4.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
@@ -108,7 +112,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   max_req.max_value = std::numeric_limits<int64_t>::max();
   max_req.start_value = std::numeric_limits<int64_t>::max() - 3;
   max_req.cycle = false;
-  auto s_max = env.catalog->CreateSequence(max_req);
+  auto s_max = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), max_req);
   ASSERT_TRUE(s_max.ok()) << s_max.status().message();
 
   auto v1 = env.catalog->NextVal(s_max.value().seq_id);
@@ -129,7 +134,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   min_req.max_value = std::numeric_limits<int64_t>::min() + 10;
   min_req.start_value = std::numeric_limits<int64_t>::min() + 2;
   min_req.cycle = true;
-  auto s_min = env.catalog->CreateSequence(min_req);
+  auto s_min = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), min_req);
   ASSERT_TRUE(s_min.ok()) << s_min.status().message();
 
   EXPECT_EQ(env.catalog->NextVal(s_min.value().seq_id).value(),
@@ -140,7 +146,8 @@ TEST(CatalogSequenceTest, SequenceCrudBoundsOverflowCycleAndRestart) {
   // 3. `SetVal(..., false)` vs `SetVal(..., true)` and restart durability.
   CreateSequenceRequest std_req;
   std_req.seq_name = "s_persist";
-  auto s_per = env.catalog->CreateSequence(std_req);
+  auto s_per = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), std_req);
   ASSERT_TRUE(s_per.ok());
   const uint32_t per_id = s_per.value().seq_id;
 
@@ -169,7 +176,8 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   CreateSequenceRequest sreq;
   sreq.seq_name = "s_tx";
   sreq.max_value = 100;
-  auto s_res = env.catalog->CreateSequence(sreq);
+  auto s_res = test_helpers::TestCreateSequence(
+      env.catalog.get(), env.txn_mgr.get(), sreq);
   ASSERT_TRUE(s_res.ok());
   const uint32_t sid = s_res.value().seq_id;
   EXPECT_EQ(env.catalog->NextVal(sid).value(), 1);
@@ -178,15 +186,14 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   //    followed by `ROLLBACK` must roll back BOTH `MAXVALUE` and `RESTART`!
   {
     auto txn = env.txn_mgr->Begin();
-    ScopedCatalogTxnView view(txn->txn_id());
+    ScopedCatalogTxnView view(txn.get());
 
     AlterSequenceRequest areq;
     areq.seq_name = "s_tx";
     areq.max_value = 1000;
     areq.has_restart = true;
     areq.restart_value = 500;
-    ASSERT_TRUE(
-        env.catalog->AlterSequenceInTxn(areq, txn->txn_id(), 0).ok());
+    ASSERT_TRUE(env.catalog->AlterSequenceInTxn(areq, txn.get()).ok());
 
     // Inside Tx1, NextVal observes the staged RESTART + MAXVALUE.
     EXPECT_EQ(env.catalog->NextVal(sid).value(), 500);
@@ -195,12 +202,10 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
     AlterSequenceRequest bad_tighten;
     bad_tighten.seq_name = "s_tx";
     bad_tighten.max_value = 50;
-    auto tight_st =
-        env.catalog->AlterSequenceInTxn(bad_tighten, txn->txn_id(), 0);
+    auto tight_st = env.catalog->AlterSequenceInTxn(bad_tighten, txn.get());
     EXPECT_FALSE(tight_st.ok());
     EXPECT_EQ(tight_st.sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
-    env.catalog->AbortTxnOverlay(txn->txn_id());
     env.txn_mgr->Abort(txn.get());
   }
 
@@ -234,7 +239,8 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
                              CreateSequenceRequest{}},
   };
 
-  auto tbl_res = env.catalog->CreateTable(treq);
+  auto tbl_res = test_helpers::TestCreateTable(
+      env.catalog.get(), env.txn_mgr.get(), treq);
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   const auto& tbl = *tbl_res.value();
 
@@ -252,18 +258,19 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
 
   // 4. `2BP01` dependency guards on `DropIndex`, `DropSequence`, and
   //    `AlterSequence OWNED BY` on an identity sequence.
-  Status drop_uq_st =
-      env.catalog->DropIndex("public", "orders_code_key", false, env.txn_mgr.get());
+  Status drop_uq_st = test_helpers::TestDropIndex(
+      env.catalog.get(), env.txn_mgr.get(), "public", "orders_code_key", false);
   EXPECT_FALSE(drop_uq_st.ok());
   EXPECT_EQ(drop_uq_st.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
-  Status drop_id_seq =
-      env.catalog->DropSequence("public", "orders_id_seq", false);
+  Status drop_id_seq = test_helpers::TestDropSequence(
+      env.catalog.get(), env.txn_mgr.get(), "public", "orders_id_seq", false);
   EXPECT_FALSE(drop_id_seq.ok());
   EXPECT_EQ(drop_id_seq.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
-  Status drop_ser_seq =
-      env.catalog->DropSequence("public", "orders_seq_no_seq", false);
+  Status drop_ser_seq = test_helpers::TestDropSequence(
+      env.catalog.get(), env.txn_mgr.get(), "public", "orders_seq_no_seq",
+      false);
   EXPECT_FALSE(drop_ser_seq.ok());
   EXPECT_EQ(drop_ser_seq.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
@@ -271,7 +278,8 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   bad_own.seq_name = "orders_id_seq";
   bad_own.has_owned_by = true;
   bad_own.owned_by_none = true;
-  Status own_st = env.catalog->AlterSequence(bad_own);
+  Status own_st = test_helpers::TestAlterSequence(
+      env.catalog.get(), env.txn_mgr.get(), bad_own);
   EXPECT_FALSE(own_st.ok());
   EXPECT_EQ(own_st.sql_state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
@@ -290,8 +298,9 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
             2u);
 
   // 6. `DropTable` cascades owned sequences cleanly.
-  ASSERT_TRUE(
-      env.catalog->DropTable("public", "orders", false, env.txn_mgr.get()).ok());
+  ASSERT_TRUE(test_helpers::TestDropTable(env.catalog.get(), env.txn_mgr.get(),
+                                          "public", "orders", false)
+                  .ok());
   EXPECT_FALSE(env.catalog->GetSequence("public", "orders_id_seq").ok());
   EXPECT_FALSE(env.catalog->GetSequence("public", "orders_seq_no_seq").ok());
 }
