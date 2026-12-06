@@ -39,7 +39,7 @@ FAN_IN_CEILINGS_PCT: dict[str, float] = {
     "txn/lock_manager.hpp": 20.0,
     "txn/ssi_manager.hpp": 20.0,
 }
-ROCKSDB_FAN_IN_CEILING_PCT = 18.0
+ROCKSDB_FAN_IN_CEILING_PCT = 8.0
 
 
 def parse_includes(path: pathlib.Path) -> tuple[list[str], list[str]]:
@@ -243,35 +243,69 @@ def main() -> int:
     else:
         print("  [OK]   src/common/ headers have zero upward domain module includes")
 
-    # 2e. `src/execution/` must never include `storage/rocks_engine.hpp`, and
-    #     `src/execution/operators/` must have zero direct `<rocksdb/...>` includes.
+    # 2e. `src/execution/` must never include `storage/rocks_engine.hpp` OR any
+    #     `<rocksdb/...>` header (direct or transitive, e.g. via `txn_iterator.hpp`),
+    #     except the single isolated telemetry bridge `execution/perf_profiler.cpp`
+    #     which reads RocksDB's thread-local `PerfContext`/`IOStatsContext`.
+    EXEC_ROCKSDB_ALLOWLIST = {"execution/perf_profiler.cpp"}
     exec_rocks_engine = sorted(
         rel
         for rel, incs in memo_local.items()
         if rel.startswith("execution/") and "storage/rocks_engine.hpp" in incs
     )
-    op_direct_rocks = sorted(
+    exec_transitive_rocks = sorted(
         rel
-        for rel, incs in direct_sys.items()
-        if rel.startswith("execution/operators/")
+        for rel, incs in memo_sys.items()
+        if rel.startswith("execution/")
+        and rel not in EXEC_ROCKSDB_ALLOWLIST
         and any(inc.startswith("rocksdb/") for inc in incs)
     )
-    if exec_rocks_engine or op_direct_rocks:
+    if exec_rocks_engine or exec_transitive_rocks:
         failures.append(
-            f"execution/ leaks RocksEngine or direct <rocksdb/...>: "
-            f"rocks_engine={exec_rocks_engine}, direct_op_rocks={op_direct_rocks}"
+            f"execution/ leaks RocksEngine or <rocksdb/...>: "
+            f"rocks_engine={exec_rocks_engine}, transitive_rocks={exec_transitive_rocks}"
         )
         print(
             f"  [FAIL] execution/ RocksEngine/RocksDB leaks: "
-            f"{exec_rocks_engine + op_direct_rocks}"
+            f"{exec_rocks_engine + exec_transitive_rocks}"
         )
     else:
         print(
-            "  [OK]   src/execution/ has zero storage/rocks_engine.hpp includes "
-            "and operators have zero direct <rocksdb/...>"
+            "  [OK]   src/execution/ has zero storage/rocks_engine.hpp and zero "
+            "transitive <rocksdb/...> includes (except isolated perf_profiler.cpp)"
         )
 
-    # 2f. Removed dead headers must not reappear in includes.
+    # 2f. `src/storage/` must never include `txn/` or `catalog/` (acyclic base).
+    storage_upward = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("storage/")
+        for inc in incs
+        if module_of(inc) in {"txn", "catalog"}
+    )
+    if storage_upward:
+        failures.append(
+            f"src/storage/ includes txn/ or catalog/: {storage_upward}"
+        )
+        print(f"  [FAIL] src/storage/ upward leaks: {storage_upward}")
+    else:
+        print("  [OK]   src/storage/ has zero txn/ or catalog/ includes")
+
+    # 2g. `src/txn/` must never include `catalog/` (decoupled via TxnCommitParticipant).
+    txn_catalog = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("txn/")
+        for inc in incs
+        if module_of(inc) == "catalog"
+    )
+    if txn_catalog:
+        failures.append(f"src/txn/ includes catalog/: {txn_catalog}")
+        print(f"  [FAIL] src/txn/ catalog leaks: {txn_catalog}")
+    else:
+        print("  [OK]   src/txn/ has zero catalog/ includes")
+
+    # 2h. Removed dead headers must not reappear in includes.
     dead_refs = [
         rel
         for rel, incs in direct_local.items()
