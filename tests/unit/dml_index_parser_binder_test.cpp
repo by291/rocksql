@@ -83,13 +83,13 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
   ASSERT_TRUE(stmts.ok()) << stmts.status().message();
   ASSERT_EQ(stmts.value().size(), 9u);
 
-  auto b_begin = Binder::Bind(*stmts.value()[0], *env.catalog);
+  auto b_begin = Binder::Bind(*stmts.value()[0], env.catalog->View());
   ASSERT_TRUE(b_begin.ok()) << b_begin.status().message();
   ASSERT_EQ(b_begin.value()->kind, BoundStmtKind::BEGIN);
   EXPECT_EQ(static_cast<BoundBegin*>(b_begin.value().get())->isolation_level,
             IsolationLevel::READ_COMMITTED);
 
-  auto b_idx = Binder::Bind(*stmts.value()[1], *env.catalog);
+  auto b_idx = Binder::Bind(*stmts.value()[1], env.catalog->View());
   ASSERT_TRUE(b_idx.ok()) << b_idx.status().message();
   ASSERT_EQ(b_idx.value()->kind, BoundStmtKind::CREATE_INDEX);
   auto* ci = static_cast<BoundCreateIndex*>(b_idx.value().get());
@@ -102,7 +102,7 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
   EXPECT_EQ(ci->request.key_columns[0].col_idx, 1u);
   EXPECT_TRUE(ci->request.key_columns[0].is_desc);
 
-  auto b_drop = Binder::Bind(*stmts.value()[2], *env.catalog);
+  auto b_drop = Binder::Bind(*stmts.value()[2], env.catalog->View());
   ASSERT_TRUE(b_drop.ok()) << b_drop.status().message();
   ASSERT_EQ(b_drop.value()->kind, BoundStmtKind::DROP_INDEX);
   auto* di = static_cast<BoundDropIndex*>(b_drop.value().get());
@@ -110,7 +110,7 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
   EXPECT_EQ(di->index_name, "idx_s");
   EXPECT_TRUE(di->if_exists);
 
-  auto b_upd = Binder::Bind(*stmts.value()[3], *env.catalog);
+  auto b_upd = Binder::Bind(*stmts.value()[3], env.catalog->View());
   ASSERT_TRUE(b_upd.ok()) << b_upd.status().message();
   ASSERT_EQ(b_upd.value()->kind, BoundStmtKind::UPDATE);
   auto* bu = static_cast<BoundUpdate*>(b_upd.value().get());
@@ -120,35 +120,35 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
   ASSERT_TRUE(bu->where_expr != nullptr);
   EXPECT_EQ(bu->where_expr->return_type, LogicalType{TypeId::BOOLEAN});
 
-  auto b_del = Binder::Bind(*stmts.value()[4], *env.catalog);
+  auto b_del = Binder::Bind(*stmts.value()[4], env.catalog->View());
   ASSERT_TRUE(b_del.ok()) << b_del.status().message();
   ASSERT_EQ(b_del.value()->kind, BoundStmtKind::DELETE);
   auto* bd = static_cast<BoundDelete*>(b_del.value().get());
   ASSERT_TRUE(bd->where_expr != nullptr);
   EXPECT_EQ(bd->where_expr->return_type, LogicalType{TypeId::BOOLEAN});
 
-  auto b_exp = Binder::Bind(*stmts.value()[5], *env.catalog);
+  auto b_exp = Binder::Bind(*stmts.value()[5], env.catalog->View());
   ASSERT_TRUE(b_exp.ok()) << b_exp.status().message();
   ASSERT_EQ(b_exp.value()->kind, BoundStmtKind::EXPLAIN);
   auto* be = static_cast<BoundExplain*>(b_exp.value().get());
   ASSERT_TRUE(be->inner != nullptr);
   EXPECT_EQ(be->inner->kind, BoundStmtKind::SELECT);
 
-  auto b_vac = Binder::Bind(*stmts.value()[6], *env.catalog);
+  auto b_vac = Binder::Bind(*stmts.value()[6], env.catalog->View());
   ASSERT_TRUE(b_vac.ok()) << b_vac.status().message();
   EXPECT_EQ(b_vac.value()->kind, BoundStmtKind::VACUUM);
 
-  auto b_com = Binder::Bind(*stmts.value()[7], *env.catalog);
+  auto b_com = Binder::Bind(*stmts.value()[7], env.catalog->View());
   ASSERT_TRUE(b_com.ok()) << b_com.status().message();
   EXPECT_EQ(b_com.value()->kind, BoundStmtKind::COMMIT);
 
-  auto b_rb = Binder::Bind(*stmts.value()[8], *env.catalog);
+  auto b_rb = Binder::Bind(*stmts.value()[8], env.catalog->View());
   ASSERT_TRUE(b_rb.ok()) << b_rb.status().message();
   EXPECT_EQ(b_rb.value()->kind, BoundStmtKind::ROLLBACK);
 
   // Duplicate target column in UPDATE SET rejected with 42601
   auto bad_upd = Parser::Parse("UPDATE t SET score = 1, score = 2").value();
-  auto bad_upd_res = Binder::Bind(*bad_upd[0], *env.catalog);
+  auto bad_upd_res = Binder::Bind(*bad_upd[0], env.catalog->View());
   EXPECT_FALSE(bad_upd_res.ok());
   EXPECT_EQ(bad_upd_res.status().sql_state(), SqlState::SYNTAX_ERROR);
 }
@@ -178,28 +178,28 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   ASSERT_EQ(ok_stmts.value().size(), 9u);
 
   {
-    auto b0 = Binder::Bind(*ok_stmts.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*ok_stmts.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     ASSERT_EQ(b0.value()->kind, BoundStmtKind::BEGIN);
     auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
     EXPECT_EQ(bb0->isolation_level, std::nullopt);
     EXPECT_EQ(bb0->access_mode, std::nullopt);
 
-    auto b1 = Binder::Bind(*ok_stmts.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*ok_stmts.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     ASSERT_EQ(b1.value()->kind, BoundStmtKind::BEGIN);
     auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
     EXPECT_EQ(bb1->isolation_level, std::nullopt);
     EXPECT_EQ(bb1->access_mode, std::nullopt);
 
-    auto b2 = Binder::Bind(*ok_stmts.value()[2], *env.catalog);
+    auto b2 = Binder::Bind(*ok_stmts.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     ASSERT_EQ(b2.value()->kind, BoundStmtKind::BEGIN);
     auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
     EXPECT_EQ(bb2->isolation_level, IsolationLevel::REPEATABLE_READ);
     EXPECT_EQ(bb2->access_mode, AccessMode::READ_WRITE);
 
-    auto b3 = Binder::Bind(*ok_stmts.value()[3], *env.catalog);
+    auto b3 = Binder::Bind(*ok_stmts.value()[3], env.catalog->View());
     ASSERT_TRUE(b3.ok()) << b3.status().message();
     ASSERT_EQ(b3.value()->kind, BoundStmtKind::BEGIN);
     auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
@@ -207,18 +207,18 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
     EXPECT_EQ(bb3->access_mode, std::nullopt);
     EXPECT_EQ(bb3->deferrable, false);
 
-    auto b4 = Binder::Bind(*ok_stmts.value()[4], *env.catalog);
+    auto b4 = Binder::Bind(*ok_stmts.value()[4], env.catalog->View());
     ASSERT_TRUE(b4.ok()) << b4.status().message();
     ASSERT_EQ(b4.value()->kind, BoundStmtKind::COMMIT);
     EXPECT_FALSE(static_cast<BoundCommit*>(b4.value().get())->chain);
 
-    auto b5 = Binder::Bind(*ok_stmts.value()[5], *env.catalog);
+    auto b5 = Binder::Bind(*ok_stmts.value()[5], env.catalog->View());
     ASSERT_TRUE(b5.ok()) << b5.status().message();
     ASSERT_EQ(b5.value()->kind, BoundStmtKind::ROLLBACK);
     EXPECT_FALSE(static_cast<BoundRollback*>(b5.value().get())->chain);
   }
   for (size_t i = 6; i < 9; ++i) {
-    auto b = Binder::Bind(*ok_stmts.value()[i], *env.catalog);
+    auto b = Binder::Bind(*ok_stmts.value()[i], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     EXPECT_EQ(b.value()->kind, BoundStmtKind::EXPLAIN);
   }
@@ -255,21 +255,21 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 4u);
 
-    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*p.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     ASSERT_EQ(b0.value()->kind, BoundStmtKind::BEGIN);
     auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
     EXPECT_EQ(bb0->isolation_level, std::nullopt);
     EXPECT_EQ(bb0->access_mode, AccessMode::READ_ONLY);
 
-    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*p.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     ASSERT_EQ(b1.value()->kind, BoundStmtKind::BEGIN);
     auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
     EXPECT_EQ(bb1->isolation_level, std::nullopt);
     EXPECT_EQ(bb1->access_mode, AccessMode::READ_WRITE);
 
-    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    auto b2 = Binder::Bind(*p.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     ASSERT_EQ(b2.value()->kind, BoundStmtKind::BEGIN);
     auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
@@ -277,7 +277,7 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     EXPECT_EQ(bb2->access_mode, AccessMode::READ_ONLY);
     EXPECT_EQ(bb2->deferrable, false);
 
-    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    auto b3 = Binder::Bind(*p.value()[3], env.catalog->View());
     ASSERT_TRUE(b3.ok()) << b3.status().message();
     ASSERT_EQ(b3.value()->kind, BoundStmtKind::BEGIN);
     auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
@@ -295,22 +295,22 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 4u);
 
-    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*p.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     ASSERT_EQ(b0.value()->kind, BoundStmtKind::COMMIT);
     EXPECT_TRUE(static_cast<BoundCommit*>(b0.value().get())->chain);
 
-    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*p.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     ASSERT_EQ(b1.value()->kind, BoundStmtKind::COMMIT);
     EXPECT_FALSE(static_cast<BoundCommit*>(b1.value().get())->chain);
 
-    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    auto b2 = Binder::Bind(*p.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     ASSERT_EQ(b2.value()->kind, BoundStmtKind::ROLLBACK);
     EXPECT_TRUE(static_cast<BoundRollback*>(b2.value().get())->chain);
 
-    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    auto b3 = Binder::Bind(*p.value()[3], env.catalog->View());
     ASSERT_TRUE(b3.ok()) << b3.status().message();
     ASSERT_EQ(b3.value()->kind, BoundStmtKind::ROLLBACK);
     EXPECT_TRUE(static_cast<BoundRollback*>(b3.value().get())->chain);
@@ -329,19 +329,19 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 7u);
 
-    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*p.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     ASSERT_EQ(b0.value()->kind, BoundStmtKind::SAVEPOINT);
     EXPECT_EQ(static_cast<BoundSavepoint*>(b0.value().get())->name, "sp1");
 
-    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*p.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     ASSERT_EQ(b1.value()->kind, BoundStmtKind::SAVEPOINT);
     EXPECT_EQ(static_cast<BoundSavepoint*>(b1.value().get())->name,
               "MixedCase");
 
     for (size_t i = 2; i < 5; ++i) {
-      auto b = Binder::Bind(*p.value()[i], *env.catalog);
+      auto b = Binder::Bind(*p.value()[i], env.catalog->View());
       ASSERT_TRUE(b.ok()) << b.status().message();
       ASSERT_EQ(b.value()->kind, BoundStmtKind::ROLLBACK_TO_SAVEPOINT);
       EXPECT_EQ(static_cast<BoundRollbackToSavepoint*>(b.value().get())->name,
@@ -349,7 +349,7 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     }
 
     for (size_t i = 5; i < 7; ++i) {
-      auto b = Binder::Bind(*p.value()[i], *env.catalog);
+      auto b = Binder::Bind(*p.value()[i], env.catalog->View());
       ASSERT_TRUE(b.ok()) << b.status().message();
       ASSERT_EQ(b.value()->kind, BoundStmtKind::RELEASE_SAVEPOINT);
       EXPECT_EQ(static_cast<BoundReleaseSavepoint*>(b.value().get())->name,
@@ -367,21 +367,21 @@ TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 3u);
 
-    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*p.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     ASSERT_EQ(b0.value()->kind, BoundStmtKind::SET_TRANSACTION);
     auto* bs0 = static_cast<BoundSetTransaction*>(b0.value().get());
     EXPECT_EQ(bs0->isolation_level, std::nullopt);
     EXPECT_EQ(bs0->access_mode, AccessMode::READ_ONLY);
 
-    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*p.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     ASSERT_EQ(b1.value()->kind, BoundStmtKind::SET_TRANSACTION);
     auto* bs1 = static_cast<BoundSetTransaction*>(b1.value().get());
     EXPECT_EQ(bs1->isolation_level, IsolationLevel::READ_COMMITTED);
     EXPECT_EQ(bs1->access_mode, AccessMode::READ_WRITE);
 
-    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    auto b2 = Binder::Bind(*p.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     ASSERT_EQ(b2.value()->kind, BoundStmtKind::SET_SESSION_CHARACTERISTICS);
     auto* bsc =
@@ -496,7 +496,7 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
       "CREATE INDEX IF NOT EXISTS idx_ab ON public.items (a ASC, b DESC);"
       "DROP INDEX public.idx_ab;");
   ASSERT_TRUE(ddl.ok()) << ddl.status().message();
-  auto b_ci = Binder::Bind(*ddl.value()[0], *env.catalog);
+  auto b_ci = Binder::Bind(*ddl.value()[0], env.catalog->View());
   ASSERT_TRUE(b_ci.ok()) << b_ci.status().message();
   auto* ci = static_cast<BoundCreateIndex*>(b_ci.value().get());
   EXPECT_TRUE(ci->request.if_not_exists);
@@ -507,7 +507,7 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   EXPECT_EQ(ci->request.key_columns[1].col_idx, 1u);
   EXPECT_TRUE(ci->request.key_columns[1].is_desc);
 
-  auto b_di = Binder::Bind(*ddl.value()[1], *env.catalog);
+  auto b_di = Binder::Bind(*ddl.value()[1], env.catalog->View());
   ASSERT_TRUE(b_di.ok()) << b_di.status().message();
   auto* di = static_cast<BoundDropIndex*>(b_di.value().get());
   EXPECT_EQ(di->schema_name, "public");
@@ -541,22 +541,22 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   // Index semantic errors
   {
     auto p = Parser::Parse("CREATE INDEX idx_bad ON ghost (a)").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_TABLE);
   }
   {
     auto p = Parser::Parse("CREATE INDEX idx_bad ON items (missing)").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_COLUMN);
   }
   {
     auto p = Parser::Parse("CREATE INDEX idx_bad ON items (_rowid)").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_COLUMN);
   }
   {
     auto p = Parser::Parse("CREATE INDEX idx_bad ON items (a, a DESC)").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::SYNTAX_ERROR);
   }
 
@@ -566,7 +566,7 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
         "UPDATE items AS i SET a = '12', b = NULL, flag = 't' "
         "WHERE i.a BETWEEN 1 AND 10")
         .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* u = static_cast<BoundUpdate*>(b.value().get());
     ASSERT_EQ(u->assignments.size(), 3u);
@@ -577,33 +577,33 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
   }
   {
     auto p = Parser::Parse("UPDATE items SET _rowid = 5").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_COLUMN);
   }
   {
     auto p = Parser::Parse("UPDATE items SET missing = 5").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_COLUMN);
   }
   {
     auto p = Parser::Parse("UPDATE items AS i SET a = 1 WHERE items.a = 1")
                  .value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_TABLE);
   }
   {
     auto p = Parser::Parse("UPDATE items SET a = TRUE").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_FUNCTION);
   }
   {
     auto p = Parser::Parse("UPDATE items SET a = 1 WHERE a").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_FUNCTION);
   }
   {
     auto p = Parser::Parse("DELETE FROM items WHERE a").value();
-    EXPECT_EQ(Binder::Bind(*p[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*p[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_FUNCTION);
   }
 
@@ -658,7 +658,7 @@ TEST(DmlIndexParserBinderTest, IndexUpdateDeleteValidationAndBetweenInDesugaring
     EXPECT_EQ(static_cast<ast::BinaryOpExpr*>(nin->args[1].get())->op,
               ast::BinaryOp::NEQ);
 
-    auto bound = Binder::Bind(*p[0], *env.catalog);
+    auto bound = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto* bsel = static_cast<BoundSelect*>(bound.value().get());
     for (const auto& item : bsel->select_list) {
@@ -799,7 +799,7 @@ TEST(DmlIndexParserBinderTest, BindsForUpdateShareOuterJoinRulesAndReadOnlySessi
   auto bind_sql = [&](const char* sql) {
     auto stmts = Parser::Parse(sql);
     EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
-    return Binder::Bind(*stmts.value()[0], *env.catalog);
+    return Binder::Bind(*stmts.value()[0], env.catalog->View());
   };
 
   // 1. Base table & multi-table JOIN binding + duplicate clause merging.
@@ -951,50 +951,50 @@ TEST(DmlIndexParserBinderTest, SerializableDeferrableParsingBindingAndSessionGuc
     ASSERT_TRUE(p.ok()) << p.status().message();
     ASSERT_EQ(p.value().size(), 8u);
 
-    auto b0 = Binder::Bind(*p.value()[0], *env.catalog);
+    auto b0 = Binder::Bind(*p.value()[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     auto* bb0 = static_cast<BoundBegin*>(b0.value().get());
     EXPECT_EQ(bb0->isolation_level, IsolationLevel::SERIALIZABLE);
     EXPECT_EQ(bb0->access_mode, std::nullopt);
     EXPECT_EQ(bb0->deferrable, std::nullopt);
 
-    auto b1 = Binder::Bind(*p.value()[1], *env.catalog);
+    auto b1 = Binder::Bind(*p.value()[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     auto* bb1 = static_cast<BoundBegin*>(b1.value().get());
     EXPECT_EQ(bb1->isolation_level, std::nullopt);
     EXPECT_EQ(bb1->access_mode, std::nullopt);
     EXPECT_EQ(bb1->deferrable, true);
 
-    auto b2 = Binder::Bind(*p.value()[2], *env.catalog);
+    auto b2 = Binder::Bind(*p.value()[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     auto* bb2 = static_cast<BoundBegin*>(b2.value().get());
     EXPECT_EQ(bb2->deferrable, false);
 
-    auto b3 = Binder::Bind(*p.value()[3], *env.catalog);
+    auto b3 = Binder::Bind(*p.value()[3], env.catalog->View());
     ASSERT_TRUE(b3.ok()) << b3.status().message();
     auto* bb3 = static_cast<BoundBegin*>(b3.value().get());
     EXPECT_EQ(bb3->isolation_level, IsolationLevel::SERIALIZABLE);
     EXPECT_EQ(bb3->access_mode, AccessMode::READ_ONLY);
     EXPECT_EQ(bb3->deferrable, true);
 
-    auto b4 = Binder::Bind(*p.value()[4], *env.catalog);
+    auto b4 = Binder::Bind(*p.value()[4], env.catalog->View());
     ASSERT_TRUE(b4.ok()) << b4.status().message();
     auto* bst4 = static_cast<BoundSetTransaction*>(b4.value().get());
     EXPECT_EQ(bst4->isolation_level, IsolationLevel::SERIALIZABLE);
     EXPECT_EQ(bst4->access_mode, std::nullopt);
     EXPECT_EQ(bst4->deferrable, std::nullopt);
 
-    auto b5 = Binder::Bind(*p.value()[5], *env.catalog);
+    auto b5 = Binder::Bind(*p.value()[5], env.catalog->View());
     ASSERT_TRUE(b5.ok()) << b5.status().message();
     auto* bst5 = static_cast<BoundSetTransaction*>(b5.value().get());
     EXPECT_EQ(bst5->deferrable, true);
 
-    auto b6 = Binder::Bind(*p.value()[6], *env.catalog);
+    auto b6 = Binder::Bind(*p.value()[6], env.catalog->View());
     ASSERT_TRUE(b6.ok()) << b6.status().message();
     auto* bst6 = static_cast<BoundSetTransaction*>(b6.value().get());
     EXPECT_EQ(bst6->deferrable, false);
 
-    auto b7 = Binder::Bind(*p.value()[7], *env.catalog);
+    auto b7 = Binder::Bind(*p.value()[7], env.catalog->View());
     ASSERT_TRUE(b7.ok()) << b7.status().message();
     auto* bssc =
         static_cast<BoundSetSessionCharacteristics*>(b7.value().get());

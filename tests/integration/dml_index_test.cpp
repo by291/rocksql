@@ -84,7 +84,7 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
     if (!stmts.ok()) return stmts.status();
-    auto bound = Binder::Bind(*stmts.value()[0], *cat);
+    auto bound = Binder::Bind(*stmts.value()[0], cat->View());
     if (!bound.ok()) return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
@@ -113,7 +113,7 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
 
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
-    auto bound = Binder::Bind(*stmts[0], *cat).value();
+    auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log =
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
@@ -198,7 +198,7 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
     if (!stmts.ok()) return stmts.status();
-    auto bound = Binder::Bind(*stmts.value()[0], *cat);
+    auto bound = Binder::Bind(*stmts.value()[0], cat->View());
     if (!bound.ok()) return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
@@ -227,7 +227,7 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
 
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
-    auto bound = Binder::Bind(*stmts[0], *cat).value();
+    auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log =
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
@@ -359,7 +359,7 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
     if (!stmts.ok()) return stmts.status();
-    auto bound = Binder::Bind(*stmts.value()[0], *cat);
+    auto bound = Binder::Bind(*stmts.value()[0], cat->View());
     if (!bound.ok()) return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());
@@ -388,7 +388,7 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
 
   auto run_select = [&](const char* sql) -> std::vector<std::vector<Value>> {
     auto stmts = Parser::Parse(sql).value();
-    auto bound = Binder::Bind(*stmts[0], *cat).value();
+    auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log =
         Planner::OptimizeLogicalPlan(Planner::CreateLogicalPlan(*bound).value());
     auto phys = Planner::CreatePhysicalPlan(*log).value();
@@ -537,7 +537,7 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
       -> Result<std::vector<std::vector<Value>>> {
     auto stmts = Parser::Parse(sql);
     if (!stmts.ok()) return stmts.status();
-    auto bound = Binder::Bind(*stmts.value()[0], *cat);
+    auto bound = Binder::Bind(*stmts.value()[0], cat->View());
     if (!bound.ok()) return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
         Planner::CreateLogicalPlan(*bound.value()).value());

@@ -8,7 +8,7 @@
 // `CREATE/DROP INDEX`, `CREATE/ALTER/DROP SCHEMA`, `CREATE/ALTER/DROP VIEW`,
 // `CREATE/DROP TYPE`, `CREATE/ALTER/DROP SEQUENCE`, `CREATE/DROP STATISTICS`,
 // `CREATE TABLE AS`, `TRUNCATE`, and `ALTER TABLE`) inside a caller-managed
-// `Transaction` with MDL locks and `ScopedCatalogTxnView` already active.
+// `Transaction` with MDL locks and `DdlContext::catalog_view()` active.
 // =============================================================================
 
 #include "common/status.hpp"

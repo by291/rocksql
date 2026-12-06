@@ -117,11 +117,11 @@ bool AggListHasDistinct(
 
 // Fetches persisted `TableStats` for `table` when `catalog` is non-null.
 std::optional<TableStats> LookupTableStats(const TableCatalogEntry* table,
-                                           const Catalog* catalog) {
-  if (table == nullptr || catalog == nullptr) {
+                                           const CatalogView& catalog) {
+  if (table == nullptr || !catalog) {
     return std::nullopt;
   }
-  return catalog->GetTableStats(table->table_id);
+  return catalog.GetTableStats(table->table_id);
 }
 
 std::optional<int64_t> ExtractConstLimitValue(const BoundExpr* expr) noexcept {
@@ -288,9 +288,9 @@ double CostModel::EstimateAndConjunctsSelectivity(
 }
 
 double CostModel::EstimateSeqScanRows(const TableCatalogEntry& table,
-                                      const Catalog* catalog) {
-  if (catalog != nullptr) {
-    if (auto stats = catalog->GetTableStats(table.table_id); stats.has_value()) {
+                                      const CatalogView& catalog) {
+  if (catalog) {
+    if (auto stats = catalog.GetTableStats(table.table_id); stats.has_value()) {
       return static_cast<double>(stats->row_count);
     }
   }
@@ -405,15 +405,15 @@ double CostModel::EstimateMultiIndexScanCost(
 
 double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
                                                const IndexScanSpec& spec,
-                                               const Catalog* catalog,
+                                               const CatalogView& catalog,
                                                SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
   }
 
   std::optional<TableStats> tbl_stats;
-  if (catalog != nullptr) {
-    tbl_stats = catalog->GetTableStats(table.table_id);
+  if (catalog) {
+    tbl_stats = catalog.GetTableStats(table.table_id);
   }
   const double base_rows =
       (tbl_stats.has_value() && tbl_stats->row_count > 0)
@@ -443,7 +443,7 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
 
 double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
                                            const IndexScanSpec& spec,
-                                           const Catalog* catalog,
+                                           const CatalogView& catalog,
                                            SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
@@ -451,7 +451,8 @@ double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
 
   const double base_rows = EstimateSeqScanRows(table, catalog);
   const bool has_stats =
-      (catalog != nullptr && catalog->GetTableStats(table.table_id).has_value());
+      (static_cast<bool>(catalog) &&
+       catalog.GetTableStats(table.table_id).has_value());
 
   double sel = 0.0;
   if (has_stats) {
@@ -520,7 +521,7 @@ CostEstimate CostModel::EstimateJoinStep(
 }
 
 CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
-                                            const Catalog* catalog) {
+                                            const CatalogView& catalog) {
   OptimizerContext default_ctx;
   default_ctx.catalog = catalog;
   return EstimateLogicalPlan(node, default_ctx);
@@ -541,7 +542,7 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     return EstimateLogicalPlan(node, cached_ctx);
   }
 
-  const Catalog* catalog = ctx.catalog;
+  const CatalogView& catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;
   LogicalPropertyDeriver& deriver = *ctx.logical_props;
 
@@ -1093,7 +1094,7 @@ LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
 }
 
 LogicalColumnStatMap CostModel::ResolveLogicalColumnStatMap(
-    const LogicalPlanNode& node, const Catalog* catalog) {
+    const LogicalPlanNode& node, const CatalogView& catalog) {
   OptimizerContext default_ctx;
   default_ctx.catalog = catalog;
   return ResolveLogicalColumnStatMap(node, default_ctx);

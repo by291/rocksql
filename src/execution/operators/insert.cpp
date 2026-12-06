@@ -132,7 +132,10 @@ PhysicalInsert::PhysicalInsert(
     if (on_conflict_.has_value() &&
         on_conflict_->action == ast::OnConflictAction::DO_UPDATE) {
       has_incoming_fks_ =
-          !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
+          !catalog_
+               ->ListReferencingForeignKeys(table_->table_id,
+                                            CatalogReadContext{txn_})
+               .empty();
     }
     if (!table_->foreign_keys.empty() || has_incoming_fks_) {
       fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
@@ -917,7 +920,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
     std::vector<Value> full_row_values = excluded_user_row;
     if (table_->has_hidden_rowid) {
-      auto rowid_res = catalog_->AllocateRowId(table_->table_id);
+      auto rowid_res = catalog_->AllocateRowId(table_->table_id, txn_);
       if (!rowid_res.ok()) {
         return rowid_res.status();
       }
@@ -1088,7 +1091,7 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     // 2. Allocate persistent monotonic hidden `_rowid` when the table has no
     // user-defined PRIMARY KEY so every table maps uniformly to PK storage.
     if (table_->has_hidden_rowid) {
-      auto rowid_res = catalog_->AllocateRowId(table_->table_id);
+      auto rowid_res = catalog_->AllocateRowId(table_->table_id, txn_);
       if (!rowid_res.ok()) {
         return rowid_res.status();
       }

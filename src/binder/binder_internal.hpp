@@ -226,7 +226,7 @@ struct BindContext {
   ParamBindState* params = nullptr;
   const BindContext* parent = nullptr;
   const CteScope* cte_scope = nullptr;
-  const Catalog* catalog = nullptr;
+  CatalogView catalog;
   // Non-owning pointer to the enclosing bind pass's `ViewExpandState`
   // (for recursive view depth/cycle tracking and `CREATE VIEW` dependency
   // collection), threaded explicitly instead of via `thread_local`.
@@ -278,7 +278,7 @@ struct ViewExpandState {
 
 // Rejects DML and DDL mutations targeting `pg_catalog.*` (or unqualified
 // virtual system tables not shadowed by a user table in `public`).
-[[nodiscard]] Status RejectVirtualCatalogWrite(const Catalog& catalog,
+[[nodiscard]] Status RejectVirtualCatalogWrite(const CatalogView& catalog,
                                                std::string_view schema,
                                                std::string_view table_name,
                                                std::string_view action);
@@ -401,7 +401,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 //   - `forbidden_lateral_ctx`: preceding `LEFT` sibling relations across a
 //     `RIGHT` / `FULL` join boundary that MUST fail with `42P01` if referenced.
 [[nodiscard]] Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
-    const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
+    const ast::TableExpr& node, const CatalogView& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
     const BindContext* forbidden_lateral_ctx = nullptr,
@@ -412,7 +412,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // illegal recursive references with `42P19`).
 [[nodiscard]] Status BuildLocalCteScope(
     const std::vector<ast::CteDef>& ctes, bool with_recursive,
-    const Catalog& catalog, ParamBindState* params,
+    const CatalogView& catalog, ParamBindState* params,
     const CteScope* outer_cte_scope, const BindContext* parent_ctx,
     CteScope* out_scope, std::vector<std::unique_ptr<BoundCteDef>>* out_ctes,
     ViewExpandState* view_state = nullptr);
@@ -423,7 +423,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 // `INSERT ... SELECT` / `VALUES ... LIMIT` / `UNION`) for untyped `$n`
 // parameters and `SQL_NULL` branches before defaulting to `TEXT`.
 [[nodiscard]] Result<std::unique_ptr<BoundSelect>> BindSelectNode(
-    const ast::SelectStmt& stmt, const Catalog& catalog,
+    const ast::SelectStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, const CteScope* outer_cte_scope,
     const BindContext* parent_ctx,
     std::span<const LogicalType> fallback_col_types = {},
@@ -431,7 +431,7 @@ void PropagateParamType(BoundExpr* expr, LogicalType target,
 
 // Top-level entry point for binding a standalone `ast::SelectStmt`.
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindSelect(
-    const ast::SelectStmt& stmt, const Catalog& catalog,
+    const ast::SelectStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state = nullptr);
 
 // Infers PostgreSQL's default output column name for a `SELECT` or `RETURNING`
@@ -455,41 +455,41 @@ void CollectViewSelectDeps(
 [[nodiscard]] std::string NormalizeSchemaName(std::string_view schema);
 [[nodiscard]] std::vector<BoundRelationColumn> MakeBaseTableColumns(
     const TableCatalogEntry& table);
-[[nodiscard]] Status RejectVirtualCatalogWrite(const Catalog& catalog,
+[[nodiscard]] Status RejectVirtualCatalogWrite(const CatalogView& catalog,
                                                std::string_view schema,
                                                std::string_view table_name,
                                                std::string_view action);
 [[nodiscard]] bool ExprContainsSubquery(const BoundExpr& expr) noexcept;
 [[nodiscard]] bool ExprContainsParam(const BoundExpr& expr) noexcept;
 [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>>
-ResolveDmlTargetTable(const Catalog& catalog, std::string_view schema,
+ResolveDmlTargetTable(const CatalogView& catalog, std::string_view schema,
                       std::string_view table_name, std::string_view action);
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
-    const ColumnDef& col, const Catalog& catalog);
+    const ColumnDef& col, const CatalogView& catalog);
 [[nodiscard]] Result<std::vector<BoundCheckConstraint>>
 BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
-                          const Catalog& catalog);
+                          const CatalogView& catalog);
 
 // -----------------------------------------------------------------------------
 // DDL Statement Binders (`src/binder/bind_ddl.cpp`)
 // -----------------------------------------------------------------------------
 
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateTable(
-    const ast::CreateTableStmt& stmt, const Catalog& catalog);
+    const ast::CreateTableStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropTable(
-    const ast::DropTableStmt& stmt, const Catalog& catalog);
+    const ast::DropTableStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindTruncate(
-    const ast::TruncateStmt& stmt, const Catalog& catalog);
+    const ast::TruncateStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
-    const ast::CreateSequenceStmt& stmt, const Catalog& catalog);
+    const ast::CreateSequenceStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
-    const ast::AlterSequenceStmt& stmt, const Catalog& catalog);
+    const ast::AlterSequenceStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropSequence(
-    const ast::DropSequenceStmt& stmt, const Catalog& catalog);
+    const ast::DropSequenceStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
-    const ast::CreateIndexStmt& stmt, const Catalog& catalog);
+    const ast::CreateIndexStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropIndex(
-    const ast::DropIndexStmt& stmt, const Catalog& catalog);
+    const ast::DropIndexStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateSchema(
     const ast::CreateSchemaStmt& stmt);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropSchema(
@@ -497,32 +497,32 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterSchema(
     const ast::AlterSchemaStmt& stmt);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateView(
-    const ast::CreateViewStmt& stmt, const Catalog& catalog);
+    const ast::CreateViewStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropView(
-    const ast::DropViewStmt& stmt, const Catalog& catalog);
+    const ast::DropViewStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
-    const ast::CreateStatisticsStmt& stmt, const Catalog& catalog);
+    const ast::CreateStatisticsStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
-    const ast::DropStatisticsStmt& stmt, const Catalog& catalog);
+    const ast::DropStatisticsStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterView(
-    const ast::AlterViewStmt& stmt, const Catalog& catalog);
+    const ast::AlterViewStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateType(
-    const ast::CreateTypeStmt& stmt, const Catalog& catalog);
+    const ast::CreateTypeStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropType(
-    const ast::DropTypeStmt& stmt, const Catalog& catalog);
+    const ast::DropTypeStmt& stmt, const CatalogView& catalog);
 
 // -----------------------------------------------------------------------------
 // DML Statement Binders (`src/binder/bind_dml.cpp`)
 // -----------------------------------------------------------------------------
 
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindInsert(
-    const ast::InsertStmt& stmt, const Catalog& catalog,
+    const ast::InsertStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state = nullptr);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindUpdate(
-    const ast::UpdateStmt& stmt, const Catalog& catalog,
+    const ast::UpdateStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state = nullptr);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDelete(
-    const ast::DeleteStmt& stmt, const Catalog& catalog,
+    const ast::DeleteStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state = nullptr);
 
 }  // namespace rocksql::binder_detail

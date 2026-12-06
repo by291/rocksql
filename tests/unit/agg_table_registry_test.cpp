@@ -668,7 +668,7 @@ TEST(AggTableRegistryTest,
       Parser::Parse("SELECT * FROM unknown_tvf(1, 2) AS t(a, b)");
   ASSERT_TRUE(parsed_unknown.ok()) << parsed_unknown.status().message();
   auto bound_unknown =
-      Binder::Bind(*parsed_unknown.value()[0], *env.db->catalog());
+      Binder::Bind(*parsed_unknown.value()[0], env.db->catalog()->View());
   EXPECT_FALSE(bound_unknown.ok());
   EXPECT_EQ(bound_unknown.status().sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
@@ -679,7 +679,7 @@ TEST(AggTableRegistryTest,
       Parser::Parse("SELECT * FROM generate_series(1, 3) AS g(a, b)");
   ASSERT_TRUE(parsed_excess.ok()) << parsed_excess.status().message();
   auto bound_excess =
-      Binder::Bind(*parsed_excess.value()[0], *env.db->catalog());
+      Binder::Bind(*parsed_excess.value()[0], env.db->catalog()->View());
   EXPECT_FALSE(bound_excess.ok());
   EXPECT_EQ(bound_excess.status().sql_state(), SqlState::SYNTAX_ERROR);
 
@@ -872,10 +872,10 @@ TEST(AggTableRegistryTest,
   auto log_res = Planner::CreateLogicalPlan(*bound_sel);
   ASSERT_TRUE(log_res.ok()) << log_res.status().message();
   auto opt_plan = Planner::OptimizeLogicalPlan(std::move(log_res.value()),
-                                               env.db->catalog());
+                                               env.db->catalog()->View());
   ASSERT_NE(opt_plan, nullptr);
   auto phys_res =
-      Planner::CreatePhysicalPlan(*opt_plan, env.db->catalog());
+      Planner::CreatePhysicalPlan(*opt_plan, env.db->catalog()->View());
   ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
 
   const std::string plan_text = Planner::FormatExplain(*phys_res.value());
@@ -996,7 +996,7 @@ TEST(AggTableRegistryTest,
   ASSERT_TRUE(parsed_num.ok()) << parsed_num.status().message();
   std::vector<LogicalType> num_param_types;
   auto bound_num = Binder::BindWithParams(
-      *parsed_num.value()[0], *env.db->catalog(), {}, &num_param_types);
+      *parsed_num.value()[0], env.db->catalog()->View(), {}, &num_param_types);
   ASSERT_TRUE(bound_num.ok()) << bound_num.status().message();
   ASSERT_EQ(num_param_types.size(), 1u);
   EXPECT_EQ(num_param_types[0].id, TypeId::INT4);
@@ -1008,7 +1008,7 @@ TEST(AggTableRegistryTest,
   ASSERT_TRUE(parsed_bool.ok()) << parsed_bool.status().message();
   std::vector<LogicalType> bool_param_types;
   auto bound_bool = Binder::BindWithParams(
-      *parsed_bool.value()[0], *env.db->catalog(), {}, &bool_param_types);
+      *parsed_bool.value()[0], env.db->catalog()->View(), {}, &bool_param_types);
   ASSERT_TRUE(bound_bool.ok()) << bound_bool.status().message();
   ASSERT_EQ(bool_param_types.size(), 1u);
   EXPECT_EQ(bool_param_types[0].id, TypeId::BOOLEAN);

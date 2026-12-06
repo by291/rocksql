@@ -77,7 +77,7 @@ struct EquiJoinPairSpec {
 // referential-integrity matching, then per-pair MCV/NDV estimation.
 [[nodiscard]] double EstimateEquiJoinPairsSelectivity(
     const std::vector<EquiJoinPairSpec>& pairs, double left_rows,
-    double right_rows, const Catalog* catalog = nullptr,
+    double right_rows, const CatalogView& catalog = {},
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 [[nodiscard]] CostEstimate EstimateJoinStepPhysical(
@@ -99,7 +99,7 @@ struct EquiJoinPairSpec {
 [[nodiscard]] std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
-    const Catalog* catalog);
+    const CatalogView& catalog);
 
 void ApplyIndexSpecPinnedConstants(
     const TableCatalogEntry& table, const IndexScanSpec& spec,

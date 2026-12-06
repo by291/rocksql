@@ -86,13 +86,13 @@ std::vector<std::vector<std::string>> RunWithConstraintRewritesToggle(
     OptimizerStats* out_stats = nullptr) {
   auto ast_res = Parser::Parse(sql);
   EXPECT_TRUE(ast_res.ok()) << ast_res.status().message();
-  auto bound_res = Binder::Bind(*ast_res.value()[0], *db.catalog());
+  auto bound_res = Binder::Bind(*ast_res.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound_res.ok()) << bound_res.status().message();
   auto log_res = Planner::CreateLogicalPlan(*bound_res.value());
   EXPECT_TRUE(log_res.ok()) << log_res.status().message();
 
   OptimizerContext ctx;
-  ctx.catalog = db.catalog();
+  ctx.catalog = db.catalog()->View();
   ctx.config.enable_constraint_rewrites = enable_rewrites;
   ctx.stats = out_stats;
 

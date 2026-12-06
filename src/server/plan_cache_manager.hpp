@@ -129,7 +129,7 @@ class PlanCacheManager {
   // Builds an `OptimizerContext` for `catalog` and `snapshot_read_ts` using
   // the session's active `SessionConfig::effective()` parameters.
   [[nodiscard]] static OptimizerContext BuildOptimizerContext(
-      const Catalog* catalog, const SessionConfig& config,
+      const CatalogView& catalog, const SessionConfig& config,
       uint64_t snapshot_read_ts) noexcept;
 
   // Compiles or reuses a physical execution plan for `stmt` inside `txn`,

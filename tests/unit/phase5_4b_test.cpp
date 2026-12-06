@@ -1950,14 +1950,14 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
     ASSERT_NE(txn, nullptr);
     auto parsed = Parser::Parse(star_sql);
     ASSERT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(logical.ok());
     auto opt = Planner::OptimizeLogicalPlan(
-        std::move(logical).value(), db->catalog(), txn->read_ts());
+        std::move(logical).value(), db->catalog()->View(), txn->read_ts());
     auto phys =
-        Planner::CreatePhysicalPlan(*opt, db->catalog(), txn->read_ts());
+        Planner::CreatePhysicalPlan(*opt, db->catalog()->View(), txn->read_ts());
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
@@ -2045,14 +2045,14 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
     ASSERT_NE(txn, nullptr);
     auto parsed = Parser::Parse(cte_sql);
     ASSERT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(logical.ok());
     auto opt = Planner::OptimizeLogicalPlan(
-        std::move(logical).value(), db->catalog(), txn->read_ts());
+        std::move(logical).value(), db->catalog()->View(), txn->read_ts());
     auto phys =
-        Planner::CreatePhysicalPlan(*opt, db->catalog(), txn->read_ts());
+        Planner::CreatePhysicalPlan(*opt, db->catalog()->View(), txn->read_ts());
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;

@@ -32,7 +32,7 @@ namespace rocksql {
 // -----------------------------------------------------------------------------
 
 std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
-                             const Catalog* catalog) {
+                             const CatalogView& catalog) {
   switch (type_oid) {
     case 16:
       return "boolean";
@@ -104,10 +104,10 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
     case 2287:
       return "record[]";
     default:
-      if (catalog != nullptr && type_oid >= Catalog::kFirstUserTypeId &&
+      if (catalog && type_oid >= Catalog::kFirstUserTypeId &&
           type_oid <= std::numeric_limits<uint32_t>::max()) {
-        auto res = catalog->GetCompositeTypeByOid(
-            static_cast<uint32_t>(type_oid));
+        auto res =
+            catalog.GetCompositeTypeByOid(static_cast<uint32_t>(type_oid));
         if (res.ok() && res.value() != nullptr) {
           return res.value()->type_name;
         }
@@ -117,7 +117,7 @@ std::string FormatPgTypeName(int64_t type_oid, int32_t typmod,
 }
 
 std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
-                                             const Catalog* catalog) {
+                                             const CatalogView& catalog) {
   std::string lower;
   lower.reserve(raw_name.size());
   for (char ch : raw_name) {
@@ -175,14 +175,14 @@ std::optional<int64_t> LookupPgTypeOidByName(std::string_view raw_name,
   if (lower == "jsonb") return finish(3802, 3807);
   if (lower == "record") return finish(2249, 2287);
 
-  if (catalog != nullptr) {
+  if (catalog) {
     std::string_view sch;
     std::string_view tname = lower;
     if (const size_t dot = lower.find('.'); dot != std::string::npos) {
       sch = std::string_view(lower).substr(0, dot);
       tname = std::string_view(lower).substr(dot + 1);
     }
-    auto ct = catalog->ResolveCompositeType(sch, tname);
+    auto ct = catalog.ResolveCompositeType(sch, tname);
     if (ct.ok() && ct.value() != nullptr) {
       return is_array ? int64_t{2287}
                       : static_cast<int64_t>(ct.value()->type_id);
@@ -231,7 +231,7 @@ std::string QuotePgIdentIfNeeded(std::string_view ident) {
 
 }  // namespace
 
-std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
+std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
                                             int64_t indexrelid, int32_t colno) {
   if (colno < 0) {
     return std::nullopt;
@@ -311,7 +311,7 @@ std::optional<std::string> FormatPgIndexDef(const Catalog& catalog,
   return std::nullopt;
 }
 
-std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
+std::optional<std::string> FormatPgConstraintDef(const CatalogView& catalog,
                                                  int64_t con_oid) {
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
@@ -426,7 +426,7 @@ std::optional<std::string> FormatPgConstraintDef(const Catalog& catalog,
   return std::nullopt;
 }
 
-std::optional<std::string> FormatPgViewDef(const Catalog& catalog,
+std::optional<std::string> FormatPgViewDef(const CatalogView& catalog,
                                            int64_t view_oid) {
   const auto vid_opt = DecodePgViewOid(view_oid);
   if (!vid_opt.has_value()) {
@@ -443,7 +443,7 @@ std::optional<std::string> FormatPgViewDef(const Catalog& catalog,
   return sql;
 }
 
-bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
+bool IsPgRelationVisible(const CatalogView& catalog, int64_t rel_oid) {
   std::string target_schema;
   std::string target_name;
   bool is_index = false;
@@ -534,7 +534,7 @@ bool IsPgRelationVisible(const Catalog& catalog, int64_t rel_oid) {
   return false;
 }
 
-bool IsPgRelationPublishable(const Catalog& catalog, int64_t rel_oid) {
+bool IsPgRelationPublishable(const CatalogView& catalog, int64_t rel_oid) {
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl != nullptr && PgTableOid(tbl->table_id) == rel_oid) {
       return tbl->schema_name != "pg_catalog";

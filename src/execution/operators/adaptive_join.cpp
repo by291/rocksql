@@ -151,7 +151,7 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
         std::optional<TableStats> inner_stats;
         if (exec_ctx_ != nullptr && exec_ctx_->services.catalog != nullptr) {
           inner_stats =
-              exec_ctx_->services.catalog->GetTableStats(inner_table_->table_id);
+              exec_ctx_->CatalogView().GetTableStats(inner_table_->table_id);
         }
         const double inner_rows =
             inner_stats.has_value()

@@ -71,7 +71,7 @@ struct PspStatementProfile {
 // deterministic `PspStatementProfile`. Non-sensitive queries return
 // `is_sensitive == false` with empty `specs`.
 [[nodiscard]] PspStatementProfile AnalyzePspSensitivity(
-    const BoundStatement& stmt, const Catalog& catalog,
+    const BoundStatement& stmt, const CatalogView& catalog,
     uint64_t snapshot_read_ts);
 
 // Classifies `bound_params` against `profile` into a packed 2-bit-per-spec
@@ -79,6 +79,6 @@ struct PspStatementProfile {
 // `CostModel::EstimateColumnRangeSelectivity`.
 [[nodiscard]] uint32_t ClassifyPspBucket(
     const PspStatementProfile& profile, const std::vector<Value>& bound_params,
-    const Catalog& catalog);
+    const CatalogView& catalog);
 
 }  // namespace rocksql

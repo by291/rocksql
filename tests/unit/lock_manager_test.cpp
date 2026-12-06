@@ -1696,7 +1696,7 @@ TEST(LockManagerTest,
     std::vector<uint32_t> full_proj(pg_locks->columns.size());
     std::iota(full_proj.begin(), full_proj.end(), 0u);
 
-    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj);
     ASSERT_EQ(rows.size(), 5u);
 
     // txn 10: TUPLE

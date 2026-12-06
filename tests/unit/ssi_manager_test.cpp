@@ -1232,7 +1232,6 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
       req.columns = {{0, "id", {TypeId::INT4}, false}};
       req.pk_column_names = {"id"};
       {
-        ScopedCatalogTxnView view(t_ddl.get());
         doomed_tid = cat->CreateTableInTxn(req, t_ddl.get()).value()->table_id;
       }
 
@@ -1277,12 +1276,9 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
     ASSERT_TRUE(mgr.Commit(t_w.get()).ok());
 
     {
-      {
-        ScopedCatalogTxnView view(t_drop.get());
-        ASSERT_TRUE(
-            cat->DropTableInTxn("public", "target_tbl", false, t_drop.get())
-                .ok());
-      }
+      ASSERT_TRUE(
+          cat->DropTableInTxn("public", "target_tbl", false, t_drop.get())
+              .ok());
       Status drop_cst = mgr.Commit(t_drop.get(), cat.get());
       EXPECT_FALSE(drop_cst.ok());
       EXPECT_EQ(drop_cst.sql_state(), SqlState::SERIALIZATION_FAILURE);

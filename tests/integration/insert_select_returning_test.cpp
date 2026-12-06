@@ -255,7 +255,7 @@ TEST(InsertSelectReturningTest,
       "INSERT INTO items SELECT id + 10, a FROM s");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   const std::vector<MdlLockTarget> targets =
-      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog()->View());
   std::unordered_set<std::string> locked_tables;
   for (const MdlLockTarget& t : targets) {
     if (t.kind == LockResourceKind::RELATION) {
@@ -342,7 +342,7 @@ TEST(InsertSelectReturningTest, ReturningBindPlanExplainAndValidation) {
       "UPDATE items SET v = 2 RETURNING id, (SELECT COUNT(*) FROM other)");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   const std::vector<MdlLockTarget> targets =
-      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog()->View());
   std::unordered_set<std::string> locked_tables;
   for (const MdlLockTarget& t : targets) {
     if (t.kind == LockResourceKind::RELATION) {

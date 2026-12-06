@@ -51,7 +51,7 @@ namespace {
 Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
                                         const DdlContext& ctx) {
   OptimizerContext opt_ctx;
-  opt_ctx.catalog = ctx.catalog;
+  opt_ctx.catalog = ctx.catalog_view();
   opt_ctx.snapshot_read_ts = ctx.txn->read_ts();
   if (ctx.optimizer_config != nullptr) {
     opt_ctx.config = *ctx.optimizer_config;
@@ -106,6 +106,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
   Catalog* catalog = ctx.catalog;
   Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
   const auto t0 = std::chrono::steady_clock::now();
   const uint64_t txn_id = txn->txn_id();
 
@@ -119,7 +120,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE TABLE [IF NOT EXISTS] [schema.]table_name (...)`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_TABLE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -141,7 +142,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx ON tbl (...)`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_INDEX) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -167,7 +168,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE SEQUENCE [IF NOT EXISTS] [schema.]seq_name ...`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_SEQUENCE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -191,7 +192,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `ALTER SEQUENCE [IF EXISTS] [schema.]seq_name ...`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::ALTER_SEQUENCE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -214,7 +215,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP SEQUENCE [IF EXISTS] [schema.]seq_name`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_SEQUENCE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -238,7 +239,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE SCHEMA [IF NOT EXISTS] schema_name`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_SCHEMA) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -255,7 +256,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_SCHEMA) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -264,7 +265,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::string> schemas_to_drop;
     std::unordered_set<std::string> drop_schema_set;
     for (const std::string& sch : drop.schema_names) {
-      if (!catalog->GetSchema(sch).ok()) {
+      if (!cat_view.GetSchema(sch).ok()) {
         if (drop.if_exists) {
           continue;
         }
@@ -289,25 +290,25 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::unordered_set<uint32_t> ext_stat_tids;
 
     for (const std::string& sch : schemas_to_drop) {
-      for (const auto& tbl : catalog->ListTablesInSchema(sch)) {
+      for (const auto& tbl : cat_view.ListTablesInSchema(sch)) {
         if (in_tids.insert(tbl->table_id).second) {
           in_tables.push_back(tbl);
         }
       }
-      for (const auto& view : catalog->ListViewsInSchema(sch)) {
+      for (const auto& view : cat_view.ListViewsInSchema(sch)) {
         seed_views.push_back(view);
       }
       for (const SequenceCatalogEntry& seq :
-           catalog->ListSequencesInSchema(sch)) {
+           cat_view.ListSequencesInSchema(sch)) {
         in_seqs.push_back(seq);
       }
-      for (const auto& ct : catalog->ListCompositeTypesInSchema(sch)) {
+      for (const auto& ct : cat_view.ListCompositeTypesInSchema(sch)) {
         if (ct != nullptr) {
           in_types.push_back(ct);
         }
       }
       for (const auto& ext_tbl :
-           catalog->ListTablesWithExtendedStatsInSchema(sch)) {
+           cat_view.ListTablesWithExtendedStatsInSchema(sch)) {
         if (ext_tbl != nullptr &&
             ext_stat_tids.insert(ext_tbl->table_id).second) {
           ext_stat_tables.push_back(ext_tbl);
@@ -339,7 +340,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       if (in_tids.contains(ext_tbl->table_id)) {
         continue;
       }
-      auto cur_r = catalog->GetTableById(ext_tbl->table_id);
+      auto cur_r = cat_view.GetTableById(ext_tbl->table_id);
       if (!cur_r.ok() || cur_r.value() == nullptr) {
         continue;
       }
@@ -365,13 +366,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     //   5. Drop the schemas themselves.
     for (const auto& tbl : in_tables) {
       for (const auto& dep_view :
-           catalog->ListDependentViewsOfTable(tbl->table_id)) {
+           cat_view.ListDependentViewsOfTable(tbl->table_id)) {
         seed_views.push_back(dep_view);
       }
     }
 
     const auto views_to_drop =
-        catalog->CollectTransitiveDependentViewsReverseTopo(seed_views);
+        cat_view.CollectTransitiveDependentViewsReverseTopo(seed_views);
     for (const auto& v : views_to_drop) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                              /*if_exists=*/false, txn);
@@ -383,7 +384,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::unordered_set<uint32_t> external_children_to_strip;
     for (const auto& tbl : in_tables) {
       for (const auto& [child_tbl, fk] :
-           catalog->ListReferencingForeignKeys(tbl->table_id)) {
+           cat_view.ListReferencingForeignKeys(tbl->table_id)) {
         (void)fk;
         if (!in_tids.contains(child_tbl->table_id)) {
           external_children_to_strip.insert(child_tbl->table_id);
@@ -392,7 +393,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
 
     for (uint32_t child_tid : external_children_to_strip) {
-      auto c_res = catalog->GetTableById(child_tid);
+      auto c_res = cat_view.GetTableById(child_tid);
       if (!c_res.ok()) {
         continue;
       }
@@ -445,7 +446,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     for (const std::string& sch : schemas_to_drop) {
       for (const SequenceCatalogEntry& seq :
-           catalog->ListSequencesInSchema(sch)) {
+           cat_view.ListSequencesInSchema(sch)) {
         if (Status st = catalog->DropSequenceInTxn(
                 seq.schema_name, seq.seq_name, /*if_exists=*/false, txn);
             !st.ok()) {
@@ -455,7 +456,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
 
     for (const std::string& sch : schemas_to_drop) {
-      for (const auto& ct : catalog->ListCompositeTypesInSchema(sch)) {
+      for (const auto& ct : cat_view.ListCompositeTypesInSchema(sch)) {
         if (ct == nullptr) {
           continue;
         }
@@ -482,7 +483,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE TYPE [schema.]name AS (f1 T1, ...)`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_TYPE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -498,7 +499,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP TYPE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_TYPE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -517,7 +518,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `ALTER SCHEMA old_name RENAME TO new_name`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::ALTER_SCHEMA) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -533,7 +534,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE [OR REPLACE] VIEW [schema.]view_name [(cols...)] AS <SelectStmt>`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_VIEW) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -549,7 +550,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `CREATE STATISTICS [IF NOT EXISTS] [[schema.]name] [(kinds)] ON ...`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::CREATE_STATISTICS) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -566,7 +567,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_STATISTICS) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -586,7 +587,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_VIEW) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -595,7 +596,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::shared_ptr<const ViewCatalogEntry>> drop_views;
     std::unordered_set<uint32_t> drop_vids;
     for (const auto& [sch, vname] : drop.targets) {
-      auto v_res = catalog->GetView(sch, vname);
+      auto v_res = cat_view.GetView(sch, vname);
       if (!v_res.ok()) {
         if (drop.if_exists &&
             v_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
@@ -616,7 +617,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // depends on any target view.
     if (!drop.cascade) {
       for (const auto& v : drop_views) {
-        for (const auto& dep : catalog->ListDependentViewsOfView(v->view_id)) {
+        for (const auto& dep : cat_view.ListDependentViewsOfView(v->view_id)) {
           if (!drop_vids.contains(dep->view_id)) {
             return Status::Errorf(
                 SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -630,7 +631,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // Reverse topological order handles both `CASCADE` (including external
     // transitive dependents) and multi-view `DROP VIEW v1, v2`.
     const auto ordered_drops =
-        catalog->CollectTransitiveDependentViewsReverseTopo(drop_views);
+        cat_view.CollectTransitiveDependentViewsReverseTopo(drop_views);
     for (const auto& v : ordered_drops) {
       if (!drop.cascade && !drop_vids.contains(v->view_id)) {
         continue;
@@ -649,13 +650,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::ALTER_VIEW) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
     const auto& alt = static_cast<const BoundAlterView&>(*bound_res.value());
     if (alt.if_exists &&
-        !catalog->GetView(alt.schema_name, alt.view_name).ok()) {
+        !cat_view.GetView(alt.schema_name, alt.view_name).ok()) {
       return DdlResult{.command_tag = "ALTER VIEW"};
     }
     if (Status st = catalog->RenameViewInTxn(alt.schema_name, alt.view_name,
@@ -688,7 +689,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
           "cannot create table in system catalog schema \"pg_catalog\"");
     }
 
-    auto schema_res = catalog->ResolveCreationSchema(ctas.schema_name);
+    auto schema_res = cat_view.ResolveCreationSchema(ctas.schema_name);
     if (!schema_res.ok()) {
       return schema_res.status();
     }
@@ -696,7 +697,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     // PostgreSQL semantics: `CREATE TABLE IF NOT EXISTS` skips BOTH table
     // creation AND query execution when the relation already exists.
-    if (catalog->RelationNameExists(schema, ctas.table_name)) {
+    if (cat_view.RelationNameExists(schema, ctas.table_name)) {
       if (ctas.if_not_exists) {
         return DdlResult{.command_tag = "SELECT 0"};
       }
@@ -708,7 +709,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "CREATE TABLE AS missing query");
     }
-    auto bound_query_res = Binder::Bind(*ctas.query, *catalog);
+    auto bound_query_res = Binder::Bind(*ctas.query, cat_view);
     if (!bound_query_res.ok()) {
       return bound_query_res.status();
     }
@@ -790,7 +791,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_TABLE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -799,7 +800,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::shared_ptr<const TableCatalogEntry>> drop_tables;
     std::unordered_set<uint32_t> drop_tids;
     for (const auto& [sch, tbl_name] : drop.targets) {
-      auto t_res = catalog->GetTable(sch, tbl_name);
+      auto t_res = cat_view.GetTable(sch, tbl_name);
       if (!t_res.ok()) {
         if (drop.if_exists &&
             t_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
@@ -817,7 +818,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::shared_ptr<const ViewCatalogEntry>> direct_dep_views;
     for (const auto& tbl : drop_tables) {
       for (const auto& dep_view :
-           catalog->ListDependentViewsOfTable(tbl->table_id)) {
+           cat_view.ListDependentViewsOfTable(tbl->table_id)) {
         if (!drop.cascade) {
           return Status::Errorf(
               SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -834,7 +835,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::unordered_set<uint32_t> surviving_children_to_strip;
     for (const auto& tbl : drop_tables) {
       for (const auto& [child_tbl, fk] :
-           catalog->ListReferencingForeignKeys(tbl->table_id)) {
+           cat_view.ListReferencingForeignKeys(tbl->table_id)) {
         if (drop_tids.contains(child_tbl->table_id)) {
           continue;
         }
@@ -853,7 +854,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // topological order before stripping FKs and dropping base tables.
     if (!direct_dep_views.empty()) {
       const auto ordered_views =
-          catalog->CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
+          cat_view.CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
       for (const auto& v : ordered_views) {
         if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                                /*if_exists=*/false, txn);
@@ -866,7 +867,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     // Under `CASCADE`, remove referencing FKs from surviving child tables first
     // (PostgreSQL drops the FK constraint on child, NOT the child table itself).
     for (uint32_t child_tid : surviving_children_to_strip) {
-      auto c_res = catalog->GetTableById(child_tid);
+      auto c_res = cat_view.GetTableById(child_tid);
       if (!c_res.ok()) {
         continue;
       }
@@ -931,7 +932,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `DROP INDEX [IF EXISTS] idx [RESTRICT | CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::DROP_INDEX) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -940,24 +941,24 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
 
     if (drop_idx.cascade) {
       if (auto idx_res =
-              catalog->GetIndex(drop_idx.schema_name, drop_idx.index_name);
+              cat_view.GetIndex(drop_idx.schema_name, drop_idx.index_name);
           idx_res.ok() && !idx_res.value().is_constraint &&
           idx_res.value().is_unique) {
         const IndexCatalogEntry& idx = idx_res.value();
-        auto owner_res = catalog->GetTableById(idx.table_id);
+        auto owner_res = cat_view.GetTableById(idx.table_id);
         if (owner_res.ok()) {
           const TableCatalogEntry& owner = *owner_res.value();
           std::unordered_map<uint32_t, std::unordered_set<uint32_t>>
               fks_to_drop_by_child;
           for (const auto& [child_tbl, fk] :
-               catalog->ListReferencingForeignKeys(owner.table_id)) {
+               cat_view.ListReferencingForeignKeys(owner.table_id)) {
             if (!Catalog::HasCoveringUniqueKey(owner, fk.ref_col_ids,
                                                /*excluded_index_id=*/idx.index_id)) {
               fks_to_drop_by_child[child_tbl->table_id].insert(fk.fk_id);
             }
           }
           for (const auto& [child_tid, fk_ids] : fks_to_drop_by_child) {
-            auto c_res = catalog->GetTableById(child_tid);
+            auto c_res = cat_view.GetTableById(child_tid);
             if (!c_res.ok()) {
               continue;
             }
@@ -997,7 +998,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   // `TRUNCATE [TABLE] t1 [, t2 ...] [RESTART|CONTINUE IDENTITY] [RESTRICT|CASCADE]`
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::TRUNCATE) {
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -1006,7 +1007,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<uint32_t> target_order;
     std::unordered_set<uint32_t> target_set;
     for (const auto& [sch, tbl_name] : trunc.targets) {
-      auto t_res = catalog->GetTable(sch, tbl_name);
+      auto t_res = cat_view.GetTable(sch, tbl_name);
       if (!t_res.ok()) {
         return t_res.status();
       }
@@ -1019,13 +1020,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     for (size_t qi = 0; qi < target_order.size(); ++qi) {
       const uint32_t parent_tid = target_order[qi];
       for (const auto& [child_tbl, fk] :
-           catalog->ListReferencingForeignKeys(parent_tid)) {
+           cat_view.ListReferencingForeignKeys(parent_tid)) {
         (void)fk;
         if (target_set.contains(child_tbl->table_id)) {
           continue;
         }
         if (!trunc.cascade) {
-          auto p_res = catalog->GetTableById(parent_tid);
+          auto p_res = cat_view.GetTableById(parent_tid);
           const std::string pname =
               p_res.ok() ? p_res.value()->table_name : std::string{};
           return Status::Errorf(
@@ -1064,7 +1065,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         }
       }
 
-      auto tbl_res = catalog->GetTableById(tid);
+      auto tbl_res = cat_view.GetTableById(tid);
       if (!tbl_res.ok()) {
         return tbl_res.status();
       }
@@ -1135,7 +1136,7 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
 
       if (trunc.restart_identity) {
-        for (const SequenceCatalogEntry& seq : catalog->ListOwnedSequences(tid)) {
+        for (const SequenceCatalogEntry& seq : cat_view.ListOwnedSequences(tid)) {
           AlterSequenceRequest sreq;
           sreq.schema_name = seq.schema_name;
           sreq.seq_name = seq.seq_name;

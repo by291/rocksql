@@ -76,9 +76,8 @@ class ParallelExecutor {
   [[nodiscard]] uint64_t NextFairKey() noexcept;
 
   // Enqueues a single non-blocking task under `fair_key` onto the DRR
-  // fair-share scheduler ring, capturing the caller's `ScopedCatalogTxnView`
-  // txn pointer and `search_path` for propagation onto the executing worker
-  // thread.
+  // fair-share scheduler ring. Session context (`TimeZone`, `search_path`,
+  // `Transaction*`) travels explicitly on `ExecContext` with zero TLS capture.
   //
   // Deadlock-Freedom Contract:
   //   The task executes inside `ScopedParallelWorkerGuard`

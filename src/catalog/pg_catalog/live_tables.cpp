@@ -44,10 +44,10 @@ namespace {
 
 // Shared cardinality estimate for live catalog-proportional relations
 // (`pg_class`, `pg_attribute`, `pg_index`).
-double EstimateLiveCatalogRows(const Catalog* catalog) noexcept {
+double EstimateLiveCatalogRows(const CatalogView& catalog) noexcept {
   const size_t rel_count =
-      (catalog != nullptr)
-          ? (catalog->ListTables().size() + catalog->ListViews().size())
+      (static_cast<bool>(catalog))
+          ? (catalog.ListTables().size() + catalog.ListViews().size())
           : 4u;
   return std::max(1.0, static_cast<double>(rel_count * 4u));
 }
@@ -55,7 +55,7 @@ double EstimateLiveCatalogRows(const Catalog* catalog) noexcept {
 // Resolves a schema name to its live PostgreSQL `pg_namespace.oid` (`11` for
 // `pg_catalog`, `2200` for `public`, `300'000'000 + schema_id` for user
 // schemas, falling back to `kPublicNsOid` if absent).
-int64_t ResolveNamespaceOid(const Catalog& catalog,
+int64_t ResolveNamespaceOid(const CatalogView& catalog,
                             std::string_view schema_name) {
   if (const auto oid = catalog.GetSchemaOid(schema_name); oid.has_value()) {
     return *oid;
@@ -74,15 +74,15 @@ const VirtualColumnDef kPgNamespaceCols[] = {
     {"nspowner", LogicalType{TypeId::INT8}},
 };
 
-double EstimatePgNamespaceRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr) {
+double EstimatePgNamespaceRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
     return 2.0;
   }
-  return 1.0 + static_cast<double>(catalog->ListSchemas().size());
+  return 1.0 + static_cast<double>(catalog.ListSchemas().size());
 }
 
 std::vector<std::vector<Value>> MaterializePgNamespace(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
 
   // Always emit built-in `pg_catalog` (OID 11).
@@ -91,7 +91,7 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
                                      Value::MakeInt8(kDefaultOwnerOid)};
   rows.push_back(ProjectVirtualRow(pg_cat, projected_col_indices));
 
-  if (catalog == nullptr) {
+  if (!catalog) {
     const std::vector<Value> pub = {Value::MakeInt8(kPublicNsOid),
                                     Value::MakeText("public"),
                                     Value::MakeInt8(kDefaultOwnerOid)};
@@ -99,7 +99,7 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
     return rows;
   }
 
-  for (const SchemaCatalogEntry& sch : catalog->ListSchemas()) {
+  for (const SchemaCatalogEntry& sch : catalog.ListSchemas()) {
     const std::vector<Value> row = {
         Value::MakeInt8(PgSchemaOid(sch.schema_id)),
         Value::MakeText(sch.schema_name),
@@ -183,16 +183,16 @@ constexpr PgTypeSeed kBuiltinPgTypes[] = {
     {2287, "_record", -1, false, "p", "P", false, 2249, 0, 0},
 };
 
-double EstimatePgTypeRows(const Catalog* catalog) noexcept {
+double EstimatePgTypeRows(const CatalogView& catalog) noexcept {
   const size_t base = std::size(kBuiltinPgTypes);
-  if (catalog == nullptr) {
+  if (!catalog) {
     return static_cast<double>(base);
   }
-  return static_cast<double>(base + catalog->ListCompositeTypes().size());
+  return static_cast<double>(base + catalog.ListCompositeTypes().size());
 }
 
 std::vector<std::vector<Value>> MaterializePgType(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   rows.reserve(std::size(kBuiltinPgTypes));
 
@@ -217,12 +217,12 @@ std::vector<std::vector<Value>> MaterializePgType(
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }
 
-  if (catalog != nullptr) {
-    for (const auto& entry : catalog->ListCompositeTypes()) {
+  if (static_cast<bool>(catalog)) {
+    for (const auto& entry : catalog.ListCompositeTypes()) {
       if (entry == nullptr) {
         continue;
       }
-      const int64_t ns_oid = ResolveNamespaceOid(*catalog, entry->schema_name);
+      const int64_t ns_oid = ResolveNamespaceOid(catalog, entry->schema_name);
       const std::vector<Value> full_row = {
           Value::MakeInt8(static_cast<int64_t>(entry->type_id)),
           Value::MakeText(entry->type_name),
@@ -328,25 +328,25 @@ std::vector<Value> MakePgClassRow(int64_t oid, const std::string& relname,
 }
 
 std::vector<std::vector<Value>> MaterializePgClass(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
       continue;
     }
 
-    const int64_t ns_oid = ResolveNamespaceOid(*catalog, tbl->schema_name);
+    const int64_t ns_oid = ResolveNamespaceOid(catalog, tbl->schema_name);
     const bool has_pk = HasExplicitPrimaryKey(*tbl);
     const bool has_index = has_pk || !tbl->indexes.empty();
     const int32_t natts = static_cast<int32_t>(VirtualUserColumnCount(*tbl));
     const int32_t nchecks = static_cast<int32_t>(tbl->check_constraints.size());
 
     double reltuples = 0.0;
-    if (const auto stats = catalog->GetTableStats(tbl->table_id);
+    if (const auto stats = catalog.GetTableStats(tbl->table_id);
         stats.has_value()) {
       reltuples = static_cast<double>(stats->row_count);
     }
@@ -378,8 +378,8 @@ std::vector<std::vector<Value>> MaterializePgClass(
 
   // Emit every sequence (`relkind = 'S'`) with its deterministic
   // `PgSequenceOid(seq_id)`.
-  for (const SequenceCatalogEntry& seq : catalog->ListSequences()) {
-    const int64_t ns_oid = ResolveNamespaceOid(*catalog, seq.schema_name);
+  for (const SequenceCatalogEntry& seq : catalog.ListSequences()) {
+    const int64_t ns_oid = ResolveNamespaceOid(catalog, seq.schema_name);
     const std::vector<Value> seq_row = MakePgClassRow(
         PgSequenceOid(seq.seq_id), seq.seq_name, ns_oid, 0, false, "S", 3, 0,
         1.0, "n");
@@ -387,11 +387,11 @@ std::vector<std::vector<Value>> MaterializePgClass(
   }
 
   // Emit every read-only view (`relkind = 'v'`) with `PgViewOid(view_id)`.
-  for (const auto& view : catalog->ListViews()) {
+  for (const auto& view : catalog.ListViews()) {
     if (view == nullptr) {
       continue;
     }
-    const int64_t ns_oid = ResolveNamespaceOid(*catalog, view->schema_name);
+    const int64_t ns_oid = ResolveNamespaceOid(catalog, view->schema_name);
     const std::vector<Value> view_row = MakePgClassRow(
         PgViewOid(view->view_id), view->view_name, ns_oid, /*relam=*/0,
         /*relhasindex=*/false, "v", static_cast<int32_t>(view->columns.size()),
@@ -525,13 +525,13 @@ int32_t ComputeArrayDims(const LogicalType& type) noexcept {
 }
 
 std::vector<std::vector<Value>> MaterializePgAttribute(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
       continue;
     }
@@ -580,7 +580,7 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
   }
 
   // Emit output columns for every view (`attrelid = PgViewOid(view_id)`).
-  for (const auto& view : catalog->ListViews()) {
+  for (const auto& view : catalog.ListViews()) {
     if (view == nullptr) {
       continue;
     }
@@ -649,13 +649,13 @@ const VirtualColumnDef kPgIndexCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgIndex(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
       continue;
     }
@@ -759,25 +759,25 @@ const VirtualColumnDef kPgStatActivityCols[] = {
     {"query", LogicalType{TypeId::TEXT}},
 };
 
-double EstimatePgStatActivityRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr || catalog->session_registry() == nullptr) {
+double EstimatePgStatActivityRows(const CatalogView& catalog) noexcept {
+  if (!catalog || catalog.session_registry() == nullptr) {
     return 1.0;
   }
   return std::max(1.0,
-                  static_cast<double>(catalog->session_registry()->Count()));
+                  static_cast<double>(catalog.session_registry()->Count()));
 }
 
 std::vector<std::vector<Value>> MaterializePgStatActivity(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr || catalog->session_registry() == nullptr) {
+  if (!catalog || catalog.session_registry() == nullptr) {
     return rows;
   }
 
   // `SessionRegistry::Snapshot()` copies each `SessionActivity` outside
   // `SessionRegistry::mu_` and returns rows deterministically sorted by `pid`.
   const std::vector<SessionActivitySnapshot> snapshots =
-      catalog->session_registry()->Snapshot();
+      catalog.session_registry()->Snapshot();
   rows.reserve(snapshots.size());
 
   for (const SessionActivitySnapshot& snap : snapshots) {
@@ -824,38 +824,38 @@ const VirtualColumnDef kPgLocksCols[] = {
     {"waitstart", LogicalType{TypeId::TIMESTAMP}},
 };
 
-double EstimatePgLocksRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr) {
+double EstimatePgLocksRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
     return 1.0;
   }
 
   size_t total = 0;
-  if (catalog->lock_manager() != nullptr) {
-    total += catalog->lock_manager()->Snapshot().size();
+  if (catalog.lock_manager() != nullptr) {
+    total += catalog.lock_manager()->Snapshot().size();
   }
-  if (catalog->ssi_manager() != nullptr) {
-    total += catalog->ssi_manager()->Snapshot().size();
+  if (catalog.ssi_manager() != nullptr) {
+    total += catalog.ssi_manager()->Snapshot().size();
   }
   return std::max(1.0, static_cast<double>(total));
 }
 
 std::vector<std::vector<Value>> MaterializePgLocks(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
   // Capture `LockManager` and `SsiManager` snapshots independently so neither
   // manager's internal mutex is ever nested with the other or with `Catalog`.
   std::vector<LockSnapshotEntry> lock_snapshots;
-  if (catalog->lock_manager() != nullptr) {
-    lock_snapshots = catalog->lock_manager()->Snapshot();
+  if (catalog.lock_manager() != nullptr) {
+    lock_snapshots = catalog.lock_manager()->Snapshot();
   }
 
   std::vector<SsiLockSnapshotEntry> ssi_snapshots;
-  if (catalog->ssi_manager() != nullptr) {
-    ssi_snapshots = catalog->ssi_manager()->Snapshot();
+  if (catalog.ssi_manager() != nullptr) {
+    ssi_snapshots = catalog.ssi_manager()->Snapshot();
   }
 
   rows.reserve(lock_snapshots.size() + ssi_snapshots.size());
@@ -966,13 +966,13 @@ const VirtualColumnDef kPgAttrdefCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgAttrdef(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
       continue;
     }
@@ -1132,19 +1132,19 @@ std::vector<Value> MakePgConstraintRow(
 }
 
 std::vector<std::vector<Value>> MaterializePgConstraint(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr) {
       continue;
     }
 
     const int64_t rel_oid = PgTableOid(tbl->table_id);
-    const int64_t ns_oid = ResolveNamespaceOid(*catalog, tbl->schema_name);
+    const int64_t ns_oid = ResolveNamespaceOid(catalog, tbl->schema_name);
 
     // 1. Primary key constraint (`contype = 'p'`).
     if (HasExplicitPrimaryKey(*tbl)) {
@@ -1194,7 +1194,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
 
       int64_t conindid = 0;
       std::optional<std::string> confkey;
-      auto parent_res = catalog->GetTableById(fk.ref_table_id);
+      auto parent_res = catalog.GetTableById(fk.ref_table_id);
       if (parent_res.ok() && parent_res.value() != nullptr) {
         const TableCatalogEntry& parent = *parent_res.value();
         conindid = ResolveParentConstraintIndexOid(parent, fk);
@@ -1232,21 +1232,21 @@ const VirtualColumnDef kPgViewsCols[] = {
     {"definition", LogicalType{TypeId::TEXT}},
 };
 
-double EstimatePgViewsRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr) {
+double EstimatePgViewsRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
     return 1.0;
   }
-  return std::max(1.0, static_cast<double>(catalog->ListViews().size()));
+  return std::max(1.0, static_cast<double>(catalog.ListViews().size()));
 }
 
 std::vector<std::vector<Value>> MaterializePgViews(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& view : catalog->ListViews()) {
+  for (const auto& view : catalog.ListViews()) {
     if (view == nullptr) {
       continue;
     }
@@ -1295,12 +1295,12 @@ const VirtualColumnDef kPgStatsExtCols[] = {
     {"most_common_base_freqs", LogicalType{TypeId::TEXT}},
 };
 
-double EstimatePgStatisticExtRows(const Catalog* catalog) noexcept {
-  if (catalog == nullptr) {
+double EstimatePgStatisticExtRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
     return 1.0;
   }
   return std::max(1.0,
-                  static_cast<double>(catalog->ListExtendedStats().size()));
+                  static_cast<double>(catalog.ListExtendedStats().size()));
 }
 
 std::string FormatExtStatKindCodes(uint8_t kinds) {
@@ -1356,13 +1356,13 @@ std::string FormatFloat6(double v) {
 }
 
 std::vector<std::vector<Value>> MaterializePgStatisticExt(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr || tbl->extended_stats.empty()) {
       continue;
     }
@@ -1388,7 +1388,7 @@ std::vector<std::vector<Value>> MaterializePgStatisticExt(
           Value::MakeInt8(PgStatisticExtOid(def.stat_id)),
           Value::MakeInt8(PgTableOid(tbl->table_id)),
           Value::MakeText(def.stat_name),
-          Value::MakeInt8(ResolveNamespaceOid(*catalog, def.schema_name)),
+          Value::MakeInt8(ResolveNamespaceOid(catalog, def.schema_name)),
           Value::MakeInt8(kDefaultOwnerOid),
           Value::MakeInt4(-1),
           Value::MakeText(FormatExtStatKindCodes(def.kinds)),
@@ -1402,17 +1402,17 @@ std::vector<std::vector<Value>> MaterializePgStatisticExt(
 }
 
 std::vector<std::vector<Value>> MaterializePgStatsExt(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices) {
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
-  if (catalog == nullptr) {
+  if (!catalog) {
     return rows;
   }
 
-  for (const auto& tbl : catalog->ListTables()) {
+  for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr || tbl->extended_stats.empty()) {
       continue;
     }
-    const auto tbl_stats = catalog->GetTableStats(tbl->table_id);
+    const auto tbl_stats = catalog.GetTableStats(tbl->table_id);
 
     for (const ExtendedStatDef& def : tbl->extended_stats) {
       std::vector<std::pair<uint32_t, std::string>> cols;

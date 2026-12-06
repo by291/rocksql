@@ -338,7 +338,8 @@ class PhysicalVirtualScan final : public PhysicalSource {
  public:
   PhysicalVirtualScan(const VirtualTable* table,
                       std::vector<uint32_t> projected_col_indices,
-                      const Catalog* catalog);
+                      const Catalog* catalog,
+                      const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -352,6 +353,7 @@ class PhysicalVirtualScan final : public PhysicalSource {
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> output_types_;
   const Catalog* catalog_ = nullptr;
+  const ExecContext* exec_ctx_ = nullptr;
   std::vector<std::vector<Value>> rows_;
   size_t row_cursor_ = 0;
   bool materialized_ = false;

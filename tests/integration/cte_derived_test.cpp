@@ -425,7 +425,7 @@ TEST(CteDerivedTest, JoinsPushdownSafetyOptimizerExplainAndParams) {
     ASSERT_TRUE(stmts.ok()) << stmts.status().message();
 
     std::vector<LogicalType> param_types;
-    auto bound = Binder::BindWithParams(*stmts.value()[0], *db->catalog(), {},
+    auto bound = Binder::BindWithParams(*stmts.value()[0], db->catalog()->View(), {},
                                         &param_types);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     ASSERT_EQ(param_types.size(), 2u);

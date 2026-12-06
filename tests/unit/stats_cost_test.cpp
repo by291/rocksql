@@ -513,7 +513,7 @@ TEST(StatsCostUnitTest,
       std::make_unique<BoundConstantExpr>(Value::MakeInt8(10)), nullptr,
       std::move(seq_get));
   const CostEstimate lim_seq_est =
-      CostModel::EstimateLogicalPlan(*lim_over_seq, nullptr);
+      CostModel::EstimateLogicalPlan(*lim_over_seq, CatalogView{});
   // Default 1000-row streaming `SeqScan` with `LIMIT 10` pays only ~1% of scan.
   EXPECT_NEAR(lim_seq_est.rows, 10.0, 1e-6);
   EXPECT_LT(lim_seq_est.cost, 50.0);
@@ -531,12 +531,12 @@ TEST(StatsCostUnitTest,
   auto sort_node =
       std::make_unique<LogicalSort>(std::move(keys), std::move(seq_get2));
   const CostEstimate sort_est =
-      CostModel::EstimateLogicalPlan(*sort_node, nullptr);
+      CostModel::EstimateLogicalPlan(*sort_node, CatalogView{});
   auto lim_over_sort = std::make_unique<LogicalLimit>(
       std::make_unique<BoundConstantExpr>(Value::MakeInt8(10)), nullptr,
       std::move(sort_node));
   const CostEstimate lim_sort_est =
-      CostModel::EstimateLogicalPlan(*lim_over_sort, nullptr);
+      CostModel::EstimateLogicalPlan(*lim_over_sort, CatalogView{});
   EXPECT_NEAR(lim_sort_est.startup_cost, lim_sort_est.cost, 1e-6);
   EXPECT_LT(lim_sort_est.cost, sort_est.cost);
   EXPECT_GT(lim_sort_est.cost, lim_seq_est.cost * 10.0);

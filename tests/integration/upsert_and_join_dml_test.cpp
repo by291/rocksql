@@ -216,7 +216,7 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
       "  SET v = EXCLUDED.v + (SELECT COUNT(*) FROM bonus)");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   const std::vector<MdlLockTarget> targets =
-      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog()->View());
   std::unordered_set<std::string> locked_tables;
   for (const MdlLockTarget& t : targets) {
     if (t.kind == LockResourceKind::RELATION) {
@@ -540,7 +540,7 @@ TEST(UpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
       "UPDATE big_t SET v = c.v FROM c WHERE big_t.id = c.id");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
   const std::vector<MdlLockTarget> targets =
-      ExtractMdlTargets(*parsed.value()[0], env.db->catalog());
+      ExtractMdlTargets(*parsed.value()[0], env.db->catalog()->View());
   std::unordered_set<std::string> locked_tables;
   for (const MdlLockTarget& t : targets) {
     if (t.kind == LockResourceKind::RELATION) {

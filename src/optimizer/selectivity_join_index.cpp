@@ -101,7 +101,8 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
     }
 
     if (!equi_pairs.empty()) {
-      const Catalog* catalog = (join_ctx != nullptr) ? join_ctx->catalog : nullptr;
+      const CatalogView catalog =
+          (join_ctx != nullptr) ? join_ctx->catalog : CatalogView{};
       const uint64_t snapshot_ts =
           (join_ctx != nullptr) ? join_ctx->snapshot_read_ts
                                 : std::numeric_limits<uint64_t>::max();
@@ -359,10 +360,10 @@ double EstimateEquiJoinPairSelectivity(const ColumnStatSource* l_src,
 std::vector<ColumnStatSource> BuildScanColumnSources(
     const TableCatalogEntry& table,
     const std::vector<uint32_t>& projected_col_indices,
-    const Catalog* catalog) {
+    const CatalogView& catalog) {
   std::optional<TableStats> tbl_stats;
-  if (catalog != nullptr) {
-    tbl_stats = catalog->GetTableStats(table.table_id);
+  if (catalog) {
+    tbl_stats = catalog.GetTableStats(table.table_id);
     if (tbl_stats.has_value()) {
       FilterExtendedStatsForTable(table, &(*tbl_stats));
     }
@@ -510,7 +511,7 @@ CostEstimate EstimateJoinStepLogical(
 
 double EstimateEquiJoinPairsSelectivity(
     const std::vector<EquiJoinPairSpec>& pairs, double left_rows,
-    double right_rows, const Catalog* catalog, uint64_t snapshot_read_ts) {
+    double right_rows, const CatalogView& catalog, uint64_t snapshot_read_ts) {
   if (pairs.empty()) {
     return 1.0;
   }
@@ -544,15 +545,15 @@ double EstimateEquiJoinPairsSelectivity(
   // ---------------------------------------------------------------------------
   // Stage 2: MVCC-safe single & composite FK-PK referential-integrity matching.
   // ---------------------------------------------------------------------------
-  if (catalog != nullptr) {
-    // Memoize `Catalog::GetTableById` per call so multi-column FKs look up
+  if (catalog) {
+    // Memoize `CatalogView::GetTableById` per call so multi-column FKs look up
     // each child table at most once.
     std::unordered_map<uint32_t, std::shared_ptr<const TableCatalogEntry>>
         table_cache;
     auto get_table = [&](uint32_t tid) -> const TableCatalogEntry* {
       auto [it, inserted] = table_cache.try_emplace(tid, nullptr);
       if (inserted) {
-        if (auto res = catalog->GetTableById(tid); res.ok()) {
+        if (auto res = catalog.GetTableById(tid); res.ok()) {
           it->second = std::move(res).value();
         }
       }
@@ -693,7 +694,7 @@ double EstimateEquiJoinPairsSelectivity(
           // if absent on the `ColumnStatSource`.
           std::optional<TableStats> fallback_parent_stats;
           if (parent_tbl_stats == nullptr) {
-            fallback_parent_stats = catalog->GetTableStats(gkey.parent_tid);
+            fallback_parent_stats = catalog.GetTableStats(gkey.parent_tid);
             if (fallback_parent_stats.has_value()) {
               parent_tbl_stats = &(*fallback_parent_stats);
             }

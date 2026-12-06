@@ -63,7 +63,7 @@ std::unique_ptr<BoundStatement> BindSql(
     return nullptr;
   }
   std::vector<LogicalType> resolved;
-  auto bound = Binder::BindWithParams(*stmts.value()[0], *db.catalog(),
+  auto bound = Binder::BindWithParams(*stmts.value()[0], db.catalog()->View(),
                                       param_types, &resolved);
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   return bound.ok() ? std::move(bound).value() : nullptr;
@@ -150,19 +150,19 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
     ASSERT_TRUE(prof.is_sensitive);
     ASSERT_EQ(prof.specs.size(), 1u);
     EXPECT_EQ(prof.specs[0].kind, PspSpecKind::SINGLE);
     EXPECT_EQ(prof.specs[0].param_idx, 1u);
 
     const uint32_t b_hot =
-        ClassifyPspBucket(prof, {Value::MakeText("ACTIVE")}, *db->catalog());
+        ClassifyPspBucket(prof, {Value::MakeText("ACTIVE")}, db->catalog()->View());
     const uint32_t b_rare =
-        ClassifyPspBucket(prof, {Value::MakeText("RARE_1")}, *db->catalog());
+        ClassifyPspBucket(prof, {Value::MakeText("RARE_1")}, db->catalog()->View());
     const uint32_t b_null =
         ClassifyPspBucket(prof, {Value::Null(LogicalType{TypeId::TEXT})},
-                          *db->catalog());
+                          db->catalog()->View());
     EXPECT_EQ(b_hot, static_cast<uint32_t>(PspSelectivityBucket::HIGH));
     EXPECT_EQ(b_rare, static_cast<uint32_t>(PspSelectivityBucket::LOW));
     EXPECT_EQ(b_null, static_cast<uint32_t>(PspSelectivityBucket::NULL_VAL));
@@ -174,7 +174,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
                          {LogicalType{TypeId::INT4}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
     EXPECT_FALSE(prof.is_sensitive);
     EXPECT_TRUE(prof.specs.empty());
   }
@@ -187,7 +187,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(single, nullptr);
     EXPECT_FALSE(
-        AnalyzePspSensitivity(*single, *db->catalog(), latest_ts).is_sensitive);
+        AnalyzePspSensitivity(*single, db->catalog()->View(), latest_ts).is_sensitive);
 
     auto joined = BindSql(
         *db,
@@ -196,7 +196,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         {LogicalType{TypeId::TEXT}});
     ASSERT_NE(joined, nullptr);
     EXPECT_TRUE(
-        AnalyzePspSensitivity(*joined, *db->catalog(), latest_ts).is_sensitive);
+        AnalyzePspSensitivity(*joined, db->catalog()->View(), latest_ts).is_sensitive);
   }
 
   // 4. Paired range (`ts >= $1 AND ts <= $2`): single `RANGE_PAIR` spec with
@@ -207,7 +207,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
         {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
     ASSERT_TRUE(prof.is_sensitive);
     ASSERT_EQ(prof.specs.size(), 1u);
     EXPECT_EQ(prof.specs[0].kind, PspSpecKind::RANGE_PAIR);
@@ -216,24 +216,24 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
 
     EXPECT_EQ(
         ClassifyPspBucket(prof, {Value::MakeInt8(10), Value::MakeInt8(12)},
-                          *db->catalog()),
+                          db->catalog()->View()),
         static_cast<uint32_t>(PspSelectivityBucket::LOW));
     EXPECT_EQ(
         ClassifyPspBucket(prof, {Value::MakeInt8(10), Value::MakeInt8(90)},
-                          *db->catalog()),
+                          db->catalog()->View()),
         static_cast<uint32_t>(PspSelectivityBucket::MEDIUM));
     EXPECT_EQ(
         ClassifyPspBucket(prof, {Value::MakeInt8(1), Value::MakeInt8(900)},
-                          *db->catalog()),
+                          db->catalog()->View()),
         static_cast<uint32_t>(PspSelectivityBucket::HIGH));
     EXPECT_EQ(
         ClassifyPspBucket(prof, {Value::MakeInt8(500), Value::MakeInt8(100)},
-                          *db->catalog()),
+                          db->catalog()->View()),
         static_cast<uint32_t>(PspSelectivityBucket::LOW));
     EXPECT_EQ(
         ClassifyPspBucket(
             prof, {Value::Null(LogicalType{TypeId::INT8}), Value::MakeInt8(50)},
-            *db->catalog()),
+            db->catalog()->View()),
         static_cast<uint32_t>(PspSelectivityBucket::NULL_VAL));
   }
 
@@ -244,11 +244,11 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
                          {LogicalType{TypeId::INT4}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile prof =
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts);
     ASSERT_TRUE(prof.is_sensitive);
-    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(999)}, *db->catalog()),
+    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(999)}, db->catalog()->View()),
               static_cast<uint32_t>(PspSelectivityBucket::LOW));
-    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(10)}, *db->catalog()),
+    EXPECT_EQ(ClassifyPspBucket(prof, {Value::MakeInt4(10)}, db->catalog()->View()),
               static_cast<uint32_t>(PspSelectivityBucket::HIGH));
   }
 
@@ -267,7 +267,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
     auto bound = BindSql(*db, sql, {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr) << sql;
     EXPECT_TRUE(
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts).is_sensitive)
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive)
         << sql;
   }
 
@@ -277,7 +277,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
     EXPECT_FALSE(
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts).is_sensitive);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive);
   }
 
   // 8. MVCC snapshot gating: an older snapshot before `idx_orders_status`
@@ -287,7 +287,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
     const PspStatementProfile old_prof =
-        AnalyzePspSensitivity(*bound, *db->catalog(), /*snapshot_read_ts=*/0);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), /*snapshot_read_ts=*/0);
     EXPECT_FALSE(old_prof.is_sensitive);
   }
 
@@ -299,7 +299,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
                          {LogicalType{TypeId::TEXT}});
     ASSERT_NE(bound, nullptr);
     EXPECT_FALSE(
-        AnalyzePspSensitivity(*bound, *db->catalog(), latest_ts).is_sensitive);
+        AnalyzePspSensitivity(*bound, db->catalog()->View(), latest_ts).is_sensitive);
   }
 }
 
@@ -332,7 +332,7 @@ TEST(Phase45bPspCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
                          {LogicalType{TypeId::TEXT}});
     EXPECT_NE(bound, nullptr);
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.snapshot_read_ts = std::numeric_limits<uint64_t>::max();
     ctx.psp_sample_params = &sample;
     auto logical_res = Planner::CreateLogicalPlan(*bound);

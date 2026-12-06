@@ -58,7 +58,10 @@ PhysicalDelete::PhysicalDelete(
 
     if (txn_ != nullptr && catalog_ != nullptr) {
       has_incoming_fks_ =
-          !catalog_->ListReferencingForeignKeys(table_->table_id).empty();
+          !catalog_
+               ->ListReferencingForeignKeys(table_->table_id,
+                                            CatalogReadContext{txn_})
+               .empty();
       if (has_incoming_fks_) {
         fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
                                                     fk_cascade_exprs_);
@@ -127,7 +130,8 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 
   if (has_incoming_fks_ && catalog_ != nullptr) {
     for (const auto& [child_tbl, fk] :
-         catalog_->ListReferencingForeignKeys(table_->table_id)) {
+         catalog_->ListReferencingForeignKeys(table_->table_id,
+                                              CatalogReadContext{txn_})) {
       (void)child_tbl;
       for (uint32_t ref_cid : fk.ref_col_ids) {
         const auto pidx = table_->FindColumnIndexById(ref_cid);

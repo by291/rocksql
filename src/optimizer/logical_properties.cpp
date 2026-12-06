@@ -638,7 +638,7 @@ void AppendCompositeJoinKeys(const std::vector<UniqueKey>& left_keys,
 // single-scan multi-column MCV / dependency / backoff statistics.
 LogicalColumnStatMap BuildBaseScanStatMap(
     uint64_t table_index, const TableCatalogEntry& table,
-    const std::vector<uint32_t>& projected_col_indices, const Catalog* catalog,
+    const std::vector<uint32_t>& projected_col_indices, const CatalogView& catalog,
     const IndexScanSpec* spec = nullptr) {
   LogicalColumnStatMap out;
   auto sources = BuildScanColumnSources(table, projected_col_indices, catalog);
@@ -1025,7 +1025,7 @@ LogicalProperties RemapLogicalPropertiesByPosition(
 // =============================================================================
 
 LogicalPropertyDeriver::LogicalPropertyDeriver(
-    const Catalog* catalog, uint64_t snapshot_read_ts,
+    const CatalogView& catalog, uint64_t snapshot_read_ts,
     const CteLogicalPropertiesMap* outer_ctes, SelectivityConfig sel_cfg)
     : catalog_(catalog),
       snapshot_read_ts_(snapshot_read_ts),

@@ -92,7 +92,7 @@ std::string QuoteIdentIfNeeded(std::string_view ident) {
 // sequence name or `INT8` `::regclass` OID) against `Catalog`.
 Result<SequenceCatalogEntry> ResolveSequenceArg(const Vector& arg_vec,
                                                 size_t in_idx,
-                                                const Catalog& catalog) {
+                                                const CatalogView& catalog) {
   if (arg_vec.type().id == TypeId::INT8) {
     const int64_t oid = arg_vec.GetInt8(in_idx);
     auto seq_id_opt = DecodePgSequenceOid(oid);
@@ -278,13 +278,13 @@ Status EvalNextValRow(const BoundScalarFuncExpr& /*sf*/,
         "cannot execute nextval() in a read-only transaction");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());
   if (!seq_res.ok()) {
     return seq_res.status();
   }
 
   const uint32_t seq_id = seq_res.value().seq_id;
-  auto val_res = ctx->services.catalog->NextVal(seq_id);
+  auto val_res = ctx->services.catalog->NextVal(seq_id, ctx->config.txn);
   if (!val_res.ok()) {
     return val_res.status();
   }
@@ -312,7 +312,7 @@ Status EvalCurrValRow(const BoundScalarFuncExpr& /*sf*/,
                          "currval() requires ExecContext::catalog");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());
   if (!seq_res.ok()) {
     return seq_res.status();
   }
@@ -351,7 +351,7 @@ Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
         "cannot execute setval() in a read-only transaction");
   }
 
-  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, *ctx->services.catalog);
+  auto seq_res = ResolveSequenceArg(arg_vecs[0], in_idx, ctx->CatalogView());
   if (!seq_res.ok()) {
     return seq_res.status();
   }
@@ -361,7 +361,8 @@ Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
   const bool is_called =
       (arg_vecs.size() == 3) ? arg_vecs[2].GetBool(in_idx) : true;
 
-  Status st = ctx->services.catalog->SetVal(seq_id, val, is_called);
+  Status st =
+      ctx->services.catalog->SetVal(seq_id, val, is_called, ctx->config.txn);
   if (!st.ok()) {
     return st;
   }
@@ -413,7 +414,8 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
                           arg_vecs[0].GetText(in_idx));
   }
 
-  auto tbl_res = ctx->services.catalog->ResolveTable(schema, table_name);
+  const CatalogView cat_view = ctx->CatalogView();
+  auto tbl_res = cat_view.ResolveTable(schema, table_name);
   if (!tbl_res.ok()) {
     return tbl_res.status();
   }
@@ -434,7 +436,7 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
   const uint32_t target_col_id = table.columns[*col_idx_opt].col_id;
 
   for (const SequenceCatalogEntry& seq :
-       ctx->services.catalog->ListOwnedSequences(table.table_id)) {
+       cat_view.ListOwnedSequences(table.table_id)) {
     if (seq.owned_by_col_id == target_col_id) {
       std::string qualified = QuoteIdentIfNeeded(seq.schema_name) + "." +
                               QuoteIdentIfNeeded(seq.seq_name);

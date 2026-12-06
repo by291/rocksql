@@ -202,7 +202,7 @@ Status BindReturningClause(const std::vector<ast::TargetEntry>& returning_ast,
 Result<BoundOnConflict> BindOnConflictClause(
     const ast::OnConflictClause& oc, const TableCatalogEntry& table,
     std::string_view target_alias, uint64_t target_table_index,
-    const Catalog& catalog, ParamBindState* params,
+    const CatalogView& catalog, ParamBindState* params,
     const binder_detail::CteScope* cte_scope,
     binder_detail::ViewExpandState* view_state) {
   const uint32_t user_col_count = UserColumnCount(table);
@@ -330,7 +330,7 @@ Result<BoundOnConflict> BindOnConflictClause(
   conflict_ctx.allow_aggregates = false;
   conflict_ctx.params = params;
   conflict_ctx.cte_scope = cte_scope;
-  conflict_ctx.catalog = &catalog;
+  conflict_ctx.catalog = catalog;
   conflict_ctx.view_expand_state = view_state;
 
   if (Status st = AddRelationBinding(
@@ -410,7 +410,7 @@ Result<BoundOnConflict> BindOnConflictClause(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindInsert(
-    const ast::InsertStmt& stmt, const Catalog& catalog,
+    const ast::InsertStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   auto table_res = ResolveDmlTargetTable(catalog, stmt.schema_name,
                                          stmt.table_name, "insert into");
@@ -582,7 +582,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     BindContext empty_ctx{};
     empty_ctx.params = params;
     empty_ctx.cte_scope = cte_scope_ptr;
-    empty_ctx.catalog = &catalog;
+    empty_ctx.catalog = catalog;
     empty_ctx.view_expand_state = view_state;
 
     for (const auto& ast_row : stmt.values_rows) {
@@ -700,7 +700,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     BindContext ret_ctx;
     ret_ctx.params = params;
     ret_ctx.cte_scope = cte_scope_ptr;
-    ret_ctx.catalog = &catalog;
+    ret_ctx.catalog = catalog;
     ret_ctx.view_expand_state = view_state;
     Status ret_ctx_st = AddRelationBinding(
         &ret_ctx, TableBinding{table->schema_name, table->table_name,
@@ -729,7 +729,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
 //   - Coerces each RHS expression to the target column's `LogicalType` using
 //     `CoerceForAssignment`.
 Result<std::unique_ptr<BoundStatement>> BindUpdate(
-    const ast::UpdateStmt& stmt, const Catalog& catalog,
+    const ast::UpdateStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   if (stmt.assignments.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
@@ -767,7 +767,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   BindContext ctx;
   ctx.params = params;
   ctx.cte_scope = cte_scope_ptr;
-  ctx.catalog = &catalog;
+  ctx.catalog = catalog;
   ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
@@ -885,7 +885,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 
 // Binds `DELETE FROM [schema.]table [AS alias] [WHERE ...] [RETURNING ...]`.
 Result<std::unique_ptr<BoundStatement>> BindDelete(
-    const ast::DeleteStmt& stmt, const Catalog& catalog,
+    const ast::DeleteStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   auto table_res = ResolveDmlTargetTable(
       catalog, stmt.target.schema_name, stmt.target.table_name, "delete from");
@@ -917,7 +917,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
   BindContext ctx;
   ctx.params = params;
   ctx.cte_scope = cte_scope_ptr;
-  ctx.catalog = &catalog;
+  ctx.catalog = catalog;
   ctx.view_expand_state = view_state;
   Status ctx_st = AddRelationBinding(
       &ctx, TableBinding{table->schema_name, table->table_name,
@@ -988,7 +988,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
 }  // namespace binder_detail
 
 Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
-    const TableCatalogEntry& target_table, const Catalog& catalog,
+    const TableCatalogEntry& target_table, const CatalogView& catalog,
     bool root_triggers_delete, bool root_triggers_update) {
   auto expr_map = std::make_shared<FkCascadeExprMap>();
   ankerl::unordered_dense::set<uint32_t> bound_checks_for_table;

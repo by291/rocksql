@@ -135,7 +135,8 @@ bool TryExtractStaticSeqLiteral(const ast::Expr* arg, std::string* schema_out,
 // `Binder`'s lexical CTE shadowing and virtual `pg_catalog` resolution rules.
 class MdlCollector {
  public:
-  explicit MdlCollector(const Catalog* catalog) noexcept : catalog_(catalog) {}
+  explicit MdlCollector(const CatalogView& catalog) noexcept
+      : catalog_(catalog) {}
 
   void WalkStatement(const ast::Statement& stmt) {
     switch (stmt.kind) {
@@ -230,13 +231,13 @@ class MdlCollector {
             continue;
           }
           std::string stat_schema = ref.schema_name;
-          if (catalog_ != nullptr) {
+          if (static_cast<bool>(catalog_)) {
             if (auto resolved =
-                    catalog_->ResolveExtendedStat(stat_schema, ref.table_name);
+                    catalog_.ResolveExtendedStat(stat_schema, ref.table_name);
                 resolved.ok()) {
               stat_schema = resolved.value().def.schema_name;
               if (auto tbl_res =
-                      catalog_->GetTableById(resolved.value().table_id);
+                      catalog_.GetTableById(resolved.value().table_id);
                   tbl_res.ok() && tbl_res.value() != nullptr) {
                 AddSchemaTarget(tbl_res.value()->schema_name,
                                 RowLockMode::ACCESS_SHARE);
@@ -472,14 +473,14 @@ class MdlCollector {
                     tbl, RowLockMode::EXCLUSIVE,
                     /*check_virtual_unqualified=*/false);
 
-          if (catalog_ != nullptr && sch != "pg_catalog" && !tbl.empty()) {
+          if (static_cast<bool>(catalog_) && sch != "pg_catalog" && !tbl.empty()) {
             const std::string_view norm_schema =
                 sch.empty() ? std::string_view{Catalog::kDefaultSchema}
                             : std::string_view{sch};
-            if (auto tbl_res = catalog_->GetTable(norm_schema, tbl);
+            if (auto tbl_res = catalog_.GetTable(norm_schema, tbl);
                 tbl_res.ok()) {
               for (const SequenceCatalogEntry& seq :
-                   catalog_->ListOwnedSequences(tbl_res.value()->table_id)) {
+                   catalog_.ListOwnedSequences(tbl_res.value()->table_id)) {
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::SEQUENCE,
                           seq.schema_name, seq.seq_name, RowLockMode::EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
@@ -527,12 +528,12 @@ class MdlCollector {
         // owning table's `RELATION` MDL target as well so
         // `CanonicalizeMdlTargets` orders `(TABLE, schema, table)` strictly
         // before `(INDEX, schema, index)`, matching `CREATE INDEX` order.
-        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+        if (static_cast<bool>(catalog_) && s.schema_name != "pg_catalog" &&
             !s.index_name.empty()) {
-          if (auto idx_res = catalog_->GetIndex(s.schema_name, s.index_name);
+          if (auto idx_res = catalog_.GetIndex(s.schema_name, s.index_name);
               idx_res.ok()) {
             if (auto tbl_res =
-                    catalog_->GetTableById(idx_res.value().table_id);
+                    catalog_.GetTableById(idx_res.value().table_id);
                 tbl_res.ok()) {
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         tbl_res.value()->schema_name,
@@ -578,15 +579,15 @@ class MdlCollector {
                     /*check_virtual_unqualified=*/false);
         }
 
-        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+        if (static_cast<bool>(catalog_) && s.schema_name != "pg_catalog" &&
             !s.seq_name.empty()) {
           const std::string_view norm_schema =
               s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
                                     : std::string_view{s.schema_name};
-          if (auto seq_res = catalog_->GetSequence(norm_schema, s.seq_name);
+          if (auto seq_res = catalog_.GetSequence(norm_schema, s.seq_name);
               seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
             if (auto tbl_res =
-                    catalog_->GetTableById(seq_res.value().owned_by_table_id);
+                    catalog_.GetTableById(seq_res.value().owned_by_table_id);
                 tbl_res.ok()) {
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         tbl_res.value()->schema_name,
@@ -604,15 +605,15 @@ class MdlCollector {
                   s.schema_name, s.seq_name, RowLockMode::EXCLUSIVE,
                   /*check_virtual_unqualified=*/false);
 
-        if (catalog_ != nullptr && s.schema_name != "pg_catalog" &&
+        if (static_cast<bool>(catalog_) && s.schema_name != "pg_catalog" &&
             !s.seq_name.empty()) {
           const std::string_view norm_schema =
               s.schema_name.empty() ? std::string_view{Catalog::kDefaultSchema}
                                     : std::string_view{s.schema_name};
-          if (auto seq_res = catalog_->GetSequence(norm_schema, s.seq_name);
+          if (auto seq_res = catalog_.GetSequence(norm_schema, s.seq_name);
               seq_res.ok() && seq_res.value().owned_by_table_id != 0) {
             if (auto tbl_res =
-                    catalog_->GetTableById(seq_res.value().owned_by_table_id);
+                    catalog_.GetTableById(seq_res.value().owned_by_table_id);
                 tbl_res.ok()) {
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         tbl_res.value()->schema_name,
@@ -810,8 +811,8 @@ class MdlCollector {
     if (!raw_schema.empty()) {
       return std::string(raw_schema);
     }
-    if (catalog_ != nullptr) {
-      if (auto res = catalog_->ResolveCreationSchema(""); res.ok()) {
+    if (static_cast<bool>(catalog_)) {
+      if (auto res = catalog_.ResolveCreationSchema(""); res.ok()) {
         return res.value();
       }
     }
@@ -823,12 +824,12 @@ class MdlCollector {
     if (!raw_schema.empty()) {
       return std::string(raw_schema);
     }
-    if (catalog_ != nullptr && !name.empty()) {
-      if (auto rel_res = catalog_->ResolveRelation("", name);
+    if (static_cast<bool>(catalog_) && !name.empty()) {
+      if (auto rel_res = catalog_.ResolveRelation("", name);
           rel_res.ok() && rel_res.value().kind != ResolvedRelationKind::NONE) {
         return rel_res.value().schema_name;
       }
-      if (auto create_res = catalog_->ResolveCreationSchema("");
+      if (auto create_res = catalog_.ResolveCreationSchema("");
           create_res.ok()) {
         return create_res.value();
       }
@@ -841,12 +842,12 @@ class MdlCollector {
     if (!raw_schema.empty()) {
       return std::string(raw_schema);
     }
-    if (catalog_ != nullptr && !name.empty()) {
-      if (auto t_res = catalog_->ResolveCompositeType("", name);
+    if (static_cast<bool>(catalog_) && !name.empty()) {
+      if (auto t_res = catalog_.ResolveCompositeType("", name);
           t_res.ok() && t_res.value() != nullptr) {
         return t_res.value()->schema_name;
       }
-      if (auto create_res = catalog_->ResolveCreationSchema("");
+      if (auto create_res = catalog_.ResolveCreationSchema("");
           create_res.ok()) {
         return create_res.value();
       }
@@ -862,8 +863,8 @@ class MdlCollector {
     if (t.id == TypeId::STRUCT) {
       const auto* si = t.GetStructInfo();
       if (si == nullptr) return;
-      if (si->type_oid != 0 && catalog_ != nullptr) {
-        auto res = catalog_->GetCompositeTypeByOid(si->type_oid);
+      if (si->type_oid != 0 && static_cast<bool>(catalog_)) {
+        auto res = catalog_.GetCompositeTypeByOid(si->type_oid);
         if (res.ok() && res.value() != nullptr) {
           AddSchemaTarget(res.value()->schema_name, RowLockMode::SHARE);
           AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE,
@@ -886,8 +887,8 @@ class MdlCollector {
     AddSchemaTarget(sch, RowLockMode::SHARE);
     AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::TYPE, sch,
               tref.type_name, mode, /*check_virtual_unqualified=*/false);
-    if (catalog_ != nullptr) {
-      auto t_res = catalog_->ResolveCompositeType(tref.schema_name,
+    if (static_cast<bool>(catalog_)) {
+      auto t_res = catalog_.ResolveCompositeType(tref.schema_name,
                                                   tref.type_name);
       if (t_res.ok() && t_res.value() != nullptr) {
         for (const StructField& f : t_res.value()->fields) {
@@ -919,21 +920,22 @@ class MdlCollector {
       return;
     }
 
-    // Resolve unqualified names through the active `ScopedSearchPath` when a
+    // Resolve unqualified names through `catalog_`'s explicit `search_path`
+    // when a
     // `Catalog` is available, respecting both explicit `pg_catalog` ordering
     // and implicit `pg_catalog` virtual-table bypass.
     std::string norm_schema;
     if (!raw_schema.empty()) {
       norm_schema = std::string(raw_schema);
-    } else if (catalog_ != nullptr) {
+    } else if (static_cast<bool>(catalog_)) {
       if (domain == MdlObjectDomain::INDEX) {
-        if (auto idx_res = catalog_->ResolveIndex("", name); idx_res.ok()) {
+        if (auto idx_res = catalog_.ResolveIndex("", name); idx_res.ok()) {
           norm_schema = idx_res.value().schema_name;
         } else {
           norm_schema = ResolveCreationSchema("");
         }
       } else {
-        auto rel_res = catalog_->ResolveRelation("", name);
+        auto rel_res = catalog_.ResolveRelation("", name);
         if (rel_res.ok()) {
           const ResolvedRelation& rel = rel_res.value();
           if (check_virtual_unqualified && domain == MdlObjectDomain::TABLE &&
@@ -1231,7 +1233,7 @@ class MdlCollector {
     }
   }
 
-  const Catalog* catalog_ = nullptr;
+  CatalogView catalog_;
   std::vector<MdlLockTarget> targets_;
 };
 
@@ -1294,7 +1296,7 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets) {
 }
 
 std::vector<MdlLockTarget> ExtractMdlTargets(const ast::Statement& stmt,
-                                             const Catalog* catalog) {
+                                             const CatalogView& catalog) {
   MdlCollector collector(catalog);
   collector.WalkStatement(stmt);
   return collector.Finish();

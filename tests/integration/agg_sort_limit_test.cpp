@@ -67,12 +67,12 @@ Result<ExecutedQuery> RunSqlViaExecutor(Database* db, const char* sql,
     return Status::Error(SqlState::INTERNAL_ERROR, "expected one statement");
   }
 
-  auto bound = Binder::Bind(*stmts.value()[0], *db->catalog());
+  auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
   if (!bound.ok()) return bound.status();
 
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog());
-  auto phys = Planner::CreatePhysicalPlan(*log, db->catalog());
+      Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog()->View());
+  auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View());
   if (!phys.ok()) return phys.status();
 
   auto txn = db->txn_manager()->Begin();
@@ -205,10 +205,10 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
 
   auto run_query = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
-    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
+        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
+    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)
@@ -567,10 +567,10 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
   // Verify DML via BuildExecutor records rows_affected() & telemetry accurately.
   {
     auto stmts = Parser::Parse("INSERT INTO a VALUES (1), (2), (3)").value();
-    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog());
-    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()).value();
+        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
+    auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)

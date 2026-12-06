@@ -186,7 +186,6 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
   //    followed by `ROLLBACK` must roll back BOTH `MAXVALUE` and `RESTART`!
   {
     auto txn = env.txn_mgr->Begin();
-    ScopedCatalogTxnView view(txn.get());
 
     AlterSequenceRequest areq;
     areq.seq_name = "s_tx";
@@ -196,7 +195,7 @@ TEST(CatalogSequenceTest, TransactionalOverlayAlterRestartAndTableOwnership) {
     ASSERT_TRUE(env.catalog->AlterSequenceInTxn(areq, txn.get()).ok());
 
     // Inside Tx1, NextVal observes the staged RESTART + MAXVALUE.
-    EXPECT_EQ(env.catalog->NextVal(sid).value(), 500);
+    EXPECT_EQ(env.catalog->NextVal(sid, txn.get()).value(), 500);
 
     // Tightening max_value below cur_val without RESTART must fail `22023`.
     AlterSequenceRequest bad_tighten;

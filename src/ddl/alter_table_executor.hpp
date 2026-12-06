@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Implements all 14 `AlterTableActionKind` operations inside a single active
-// `Transaction` + `ScopedCatalogTxnView`:
+// `Transaction` + `DdlContext::catalog_view()`:
 //   - O(1) metadata-only `ADD COLUMN` (NULL, constant, or STABLE default) and
 //     `DROP COLUMN` (non-PK) backed by persisted `TableCatalogEntry::schema_history`
 //     and `RowCodec` v2 schema-evolution decoding.

@@ -1098,7 +1098,7 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
 }
 
 std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
     uint64_t snapshot_read_ts) {
   OptimizerContext ctx;
   ctx.catalog = catalog;

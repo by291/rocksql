@@ -101,7 +101,7 @@ struct ColumnBindingTestEnv {
     if (!parsed.ok()) {
       return parsed.status();
     }
-    return Binder::Bind(*parsed.value()[0], *catalog);
+    return Binder::Bind(*parsed.value()[0], catalog->View());
   }
 };
 
@@ -577,7 +577,7 @@ TEST(ColumnBindingTest, CostModelLogicalBindingSelectivity) {
   const auto& filter =
       static_cast<const LogicalFilter&>(*plan_res.value()->children[0]);
   const auto stat_map = CostModel::ResolveLogicalColumnStatMap(
-      *filter.children[0], env.catalog.get());
+      *filter.children[0], env.catalog->View());
 
   // `u.v` has ndv = 10 -> equality selectivity should be 1 / 10 = 0.1.
   const double sel =
@@ -605,7 +605,7 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnUnresolvedBinding) {
   auto filter =
       std::make_unique<LogicalFilter>(std::move(dangling_pred), std::move(get));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog.get());
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog->View());
   EXPECT_FALSE(phys_res.ok());
   EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
@@ -628,7 +628,7 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnDuplicateOutputBinding) {
   auto filter =
       std::make_unique<LogicalFilter>(std::move(pred), std::move(vals));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog.get());
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog->View());
   EXPECT_FALSE(phys_res.ok());
   EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
@@ -656,10 +656,10 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
 
   for (const auto& [sql, expected_rows] : queries) {
     auto stmts = Parser::Parse(sql).value();
-    auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+    auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     auto optimized =
-        Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+        Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
 
     AssertLogicalPlanBindingsInvariant(*optimized);
 
@@ -684,7 +684,7 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     EXPECT_TRUE(found_empty_values) << sql;
     EXPECT_FALSE(found_get) << sql;
 
-    auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+    auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
     ASSERT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
 
     auto exec_res = s->Execute(sql);
@@ -806,14 +806,14 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
       "ORDER BY big.id";
 
   auto stmts = Parser::Parse(kSql).value();
-  auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+  auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
   auto logical = Planner::CreateLogicalPlan(*bound).value();
   auto optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
 
   AssertLogicalPlanBindingsInvariant(*optimized);
 
-  auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+  auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
   ASSERT_TRUE(phys.ok()) << phys.status().message();
 
   // Verify join reordering actually placed `big` above `(small JOIN med)` and
@@ -901,10 +901,10 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
       "SELECT val FROM keyless_t WHERE val > 1 ORDER BY val LIMIT 1 FOR UPDATE";
 
   auto stmts = Parser::Parse(kSql).value();
-  auto bound = Binder::Bind(*stmts[0], *db->catalog()).value();
+  auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
   auto logical = Planner::CreateLogicalPlan(*bound).value();
   auto optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog());
+      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
 
   AssertLogicalPlanBindingsInvariant(*optimized);
 
@@ -936,7 +936,7 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   // `_rowid(2)`.
   EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1, 2}));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*optimized, db->catalog());
+  auto phys_res = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
   ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
 
   const PhysicalLockRowsNode* phys_lock = nullptr;
@@ -1196,10 +1196,10 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
     AssertLogicalPlanSlotsUnset(*logical_res.value());
 
     auto opt_plan = Planner::OptimizeLogicalPlan(std::move(logical_res.value()),
-                                                 env.catalog.get());
+                                                 env.catalog->View());
     AssertLogicalPlanSlotsUnset(*opt_plan);
 
-    auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, env.catalog.get());
+    auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, env.catalog->View());
     ASSERT_TRUE(phys_res.ok()) << sql << ": " << phys_res.status().message();
     AssertPhysicalPlanSlotsResolved(*phys_res.value());
   }

@@ -1352,16 +1352,13 @@ TEST(AlterTruncateCtasFkTest,
     auto txn = env.db->txn_manager()->Begin(IsolationLevel::READ_COMMITTED,
                                             AccessMode::READ_WRITE, false, 0);
     ASSERT_NE(txn, nullptr);
-    {
-      ScopedCatalogTxnView view(txn.get());
-      ASSERT_TRUE(env.db->catalog()
-                      ->StageTableMutationInTxn(
-                          txn.get(),
-                          std::make_shared<const TableCatalogEntry>(
-                              std::move(bumped)),
-                          {})
-                      .ok());
-    }
+    ASSERT_TRUE(env.db->catalog()
+                    ->StageTableMutationInTxn(
+                        txn.get(),
+                        std::make_shared<const TableCatalogEntry>(
+                            std::move(bumped)),
+                        {})
+                    .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(env.db->txn_manager()->Commit(txn.get(), env.db->catalog()).ok());
   }
@@ -1412,11 +1409,8 @@ TEST(AlterTruncateCtasFkTest,
     ctx.memory_manager = env.db->memory_manager();
     ctx.spill_dir = env.db->spill_dir();
 
-    Result<ddl::DdlResult> res = Status::Error(SqlState::INTERNAL_ERROR, "");
-    {
-      ScopedCatalogTxnView view(txn.get());
-      res = ddl::ExecuteDdlStatement(*parsed.value()[0], ctx);
-    }
+    Result<ddl::DdlResult> res =
+        ddl::ExecuteDdlStatement(*parsed.value()[0], ctx);
     env.db->txn_manager()->Abort(txn.get());
     act.EndStatementExecution();
     return res.ok() ? Status::Ok() : res.status();

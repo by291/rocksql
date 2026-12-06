@@ -70,7 +70,7 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
     return nullptr;
   }
 
-  auto bound_res = Binder::Bind(*ast_res.value()[0], *db.catalog());
+  auto bound_res = Binder::Bind(*ast_res.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound_res.ok()) << "Bind failed: " << sql
                               << " -> " << bound_res.status().message();
   if (!bound_res.ok()) {
@@ -162,13 +162,13 @@ TEST(Phase42bConstraintRewritesTest,
     auto plan = BuildLogicalSql(*db, "SELECT id, x FROM t");
     ASSERT_NE(plan, nullptr);
 
-    LogicalPropertyDeriver old_deriver(db->catalog(), expected_nn_ts - 1);
+    LogicalPropertyDeriver old_deriver(db->catalog()->View(), expected_nn_ts - 1);
     const LogicalProperties& old_props = old_deriver.Derive(*plan);
     ASSERT_EQ(plan->bindings.size(), 2u);
     EXPECT_TRUE(old_props.IsNonNull(plan->bindings[0]));   // PK `id`
     EXPECT_FALSE(old_props.IsNonNull(plan->bindings[1]));  // `x` hidden
 
-    LogicalPropertyDeriver cur_deriver(db->catalog(),
+    LogicalPropertyDeriver cur_deriver(db->catalog()->View(),
                                        std::numeric_limits<uint64_t>::max());
     const LogicalProperties& cur_props = cur_deriver.Derive(*plan);
     EXPECT_TRUE(cur_props.IsNonNull(plan->bindings[0]));
@@ -390,7 +390,7 @@ TEST(Phase42bConstraintRewritesTest,
          "INSERT INTO users VALUES (1, 'a@x'), (2, NULL), (3, NULL)");
 
   OptimizerContext ctx;
-  ctx.catalog = db->catalog();
+  ctx.catalog = db->catalog()->View();
   ctx.config.enable_constraint_rewrites = true;
 
   // 1. `SELECT DISTINCT` over PK -> `LogicalDistinct` eliminated.
@@ -613,7 +613,7 @@ TEST(Phase42bConstraintRewritesTest,
   ExecOk(*sess, "INSERT INTO fp_c VALUES (1, -0.0)");
 
   OptimizerContext ctx;
-  ctx.catalog = db->catalog();
+  ctx.catalog = db->catalog()->View();
   ctx.config.enable_constraint_rewrites = true;
 
   // --- Rewrite 1: Redundant `LEFT` & `RIGHT JOIN` positive cases -------------
@@ -950,7 +950,7 @@ TEST(Phase42bConstraintRewritesTest,
   ExecOk(*sess, "INSERT INTO t_pair_chk VALUES (1, 1, 10)");
 
   OptimizerContext ctx;
-  ctx.catalog = db->catalog();
+  ctx.catalog = db->catalog()->View();
   ctx.config.enable_constraint_rewrites = true;
 
   auto expect_folded_empty = [&](const std::string& sql) {
@@ -1113,11 +1113,11 @@ TEST(Phase42bConstraintRewritesTest,
         r_nopk, std::vector<uint32_t>{0},
         std::vector<ColumnSchema>{{"id", LogicalType(TypeId::INT4)}}, 1u);
 
-    LogicalPropertyDeriver old_deriver(db->catalog(), ts_before_ddl);
+    LogicalPropertyDeriver old_deriver(db->catalog()->View(), ts_before_ddl);
     const LogicalProperties& old_props = old_deriver.Derive(*get_old);
     EXPECT_TRUE(old_props.unique_keys.empty());
 
-    LogicalPropertyDeriver new_deriver(db->catalog(), ts_after_ddl);
+    LogicalPropertyDeriver new_deriver(db->catalog()->View(), ts_after_ddl);
     const LogicalProperties& new_props = new_deriver.Derive(*get_old);
     ASSERT_EQ(new_props.unique_keys.size(), 1u);
     EXPECT_FALSE(new_props.unique_keys[0].nulls_distinct);
@@ -1128,11 +1128,11 @@ TEST(Phase42bConstraintRewritesTest,
   //    `Catalog::CheckTableSnapshotCompatible` `40001` at execution time),
   //    while it DOES eliminate both under `ts_after_ddl`.
   OptimizerContext old_ctx;
-  old_ctx.catalog = db->catalog();
+  old_ctx.catalog = db->catalog()->View();
   old_ctx.snapshot_read_ts = ts_before_ddl;
 
   OptimizerContext new_ctx;
-  new_ctx.catalog = db->catalog();
+  new_ctx.catalog = db->catalog()->View();
   new_ctx.snapshot_read_ts = ts_after_ddl;
 
   {

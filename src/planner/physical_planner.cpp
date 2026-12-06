@@ -416,7 +416,7 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 }
 
 std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    std::unique_ptr<LogicalPlanNode> plan, CatalogView catalog,
     uint64_t snapshot_read_ts) {
   OptimizerContext ctx;
   ctx.catalog = catalog;
@@ -431,7 +431,7 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
 }
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
-    const LogicalPlanNode& logical, const Catalog* catalog,
+    const LogicalPlanNode& logical, CatalogView catalog,
     uint64_t snapshot_read_ts) {
   OptimizerContext ctx;
   ctx.catalog = catalog;

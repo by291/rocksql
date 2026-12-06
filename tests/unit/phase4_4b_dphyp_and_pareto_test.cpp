@@ -348,14 +348,14 @@ class Phase44bDb {
   OptResult OptimizeSql(std::string_view sql, const OptimizerConfig& cfg) {
     auto parsed = Parser::Parse(std::string(sql));
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *db_->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db_->catalog()->View());
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto planned = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(planned.ok()) << planned.status().message();
 
     OptimizerStats stats;
     OptimizerContext ctx;
-    ctx.catalog = db_->catalog();
+    ctx.catalog = db_->catalog()->View();
     ctx.config = cfg;
     ctx.stats = &stats;
 

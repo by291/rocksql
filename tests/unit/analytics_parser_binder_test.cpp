@@ -100,7 +100,7 @@ TEST(AnalyticsParserBinderTest,
   ASSERT_TRUE(stmts.ok()) << stmts.status().message();
   ASSERT_EQ(stmts.value().size(), 3u);
 
-  auto b_sel = Binder::Bind(*stmts.value()[0], *cat);
+  auto b_sel = Binder::Bind(*stmts.value()[0], cat->View());
   ASSERT_TRUE(b_sel.ok()) << b_sel.status().message();
   auto* sel = static_cast<BoundSelect*>(b_sel.value().get());
   EXPECT_TRUE(sel->is_distinct);
@@ -158,22 +158,22 @@ TEST(AnalyticsParserBinderTest,
   auto amb =
       Parser::Parse("SELECT id FROM dept JOIN emp ON dept.id = emp.dept_id")
           .value();
-  EXPECT_EQ(Binder::Bind(*amb[0], *cat).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*amb[0], cat->View()).status().sql_state(),
             SqlState::AMBIGUOUS_COLUMN);
 
   // Ungrouped column in SELECT with aggregate -> 42803
   auto grp_err = Parser::Parse("SELECT dept_id, COUNT(*) FROM emp").value();
-  EXPECT_EQ(Binder::Bind(*grp_err[0], *cat).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*grp_err[0], cat->View()).status().sql_state(),
             SqlState::GROUPING_ERROR);
 
-  auto b_an = Binder::Bind(*stmts.value()[1], *cat);
+  auto b_an = Binder::Bind(*stmts.value()[1], cat->View());
   ASSERT_TRUE(b_an.ok()) << b_an.status().message();
   ASSERT_EQ(b_an.value()->kind, BoundStmtKind::ANALYZE);
   auto* ba = static_cast<const BoundAnalyze*>(b_an.value().get());
   ASSERT_TRUE(ba->table.has_value());
   EXPECT_EQ((*ba->table)->table_name, "emp");
 
-  auto b_ea = Binder::Bind(*stmts.value()[2], *cat);
+  auto b_ea = Binder::Bind(*stmts.value()[2], cat->View());
   ASSERT_TRUE(b_ea.ok()) << b_ea.status().message();
   ASSERT_EQ(b_ea.value()->kind, BoundStmtKind::EXPLAIN);
   EXPECT_TRUE(static_cast<BoundExplain*>(b_ea.value().get())->analyze);
@@ -223,7 +223,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
         "SELECT *, b.*, c.label "
         "FROM a JOIN b USING (id, k) RIGHT JOIN c ON b.k = c.cid")
                  .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
 
@@ -297,7 +297,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
         "SELECT a1.id, a2.aval, c.label "
         "FROM a a1, a a2 FULL OUTER JOIN c ON a2.k = c.cid")
                  .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
     auto* top_j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
@@ -314,7 +314,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   };
   for (const char* sql : dup_tbls) {
     auto p = Parser::Parse(sql).value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok()) << sql;
     EXPECT_EQ(b.status().sql_state(), SqlState::DUPLICATE_ALIAS) << sql;
   }
@@ -323,7 +323,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   {
     auto p =
         Parser::Parse("SELECT * FROM a, b JOIN c ON a.id = c.cid").value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok());
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_TABLE);
   }
@@ -331,7 +331,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   // Join ON must be BOOLEAN -> 42883
   {
     auto p = Parser::Parse("SELECT * FROM a JOIN c ON a.id").value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok());
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
   }
@@ -339,7 +339,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   // USING missing column in one side -> 42703
   {
     auto p = Parser::Parse("SELECT * FROM a JOIN c USING (id)").value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok());
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_COLUMN);
   }
@@ -363,7 +363,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
     auto p = Parser::Parse(
         "SELECT id, a.id, b.id FROM a FULL OUTER JOIN b USING (id) ORDER BY id")
                  .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
     const auto* j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
@@ -390,7 +390,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   {
     auto p = Parser::Parse(
         "SELECT id, aval, bval FROM a RIGHT JOIN b USING (id)").value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
     const auto* j = static_cast<const BoundJoinRef*>(sel->from_ref.get());
@@ -409,7 +409,7 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
         "SELECT id, aval, bval, dval "
         "FROM a LEFT JOIN b USING (id) LEFT JOIN d USING (id)")
                  .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
     ASSERT_EQ(sel->select_list.size(), 4u);
@@ -420,13 +420,13 @@ TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {
   // on left side of USING -> 42702.
   {
     auto dup = Parser::Parse("SELECT * FROM a JOIN b USING (id, id)").value();
-    EXPECT_EQ(Binder::Bind(*dup[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*dup[0], env.catalog->View()).status().sql_state(),
               SqlState::SYNTAX_ERROR);
 
     auto amb_using =
         Parser::Parse("SELECT * FROM a JOIN b ON a.id = b.id JOIN d USING (id)")
             .value();
-    EXPECT_EQ(Binder::Bind(*amb_using[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*amb_using[0], env.catalog->View()).status().sql_state(),
               SqlState::AMBIGUOUS_COLUMN);
   }
 }
@@ -463,7 +463,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
         "ORDER BY id_plus DESC, dept ASC NULLS FIRST, SUM(amt_f) "
         "LIMIT 2 + 3 OFFSET NULL")
                  .value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b.ok()) << b.status().message();
     auto* sel = static_cast<const BoundSelect*>(b.value().get());
 
@@ -513,7 +513,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
                  .value();
     ASSERT_EQ(p.size(), 3u);
 
-    auto b0 = Binder::Bind(*p[0], *env.catalog);
+    auto b0 = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(b0.ok()) << b0.status().message();
     auto* sel0 = static_cast<const BoundSelect*>(b0.value().get());
     EXPECT_EQ(sel0->group_by.size(), 1u);
@@ -524,7 +524,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
         static_cast<const BoundConstantExpr&>(*sel0->offset).value.GetInt8(),
         0);
 
-    auto b1 = Binder::Bind(*p[1], *env.catalog);
+    auto b1 = Binder::Bind(*p[1], env.catalog->View());
     ASSERT_TRUE(b1.ok()) << b1.status().message();
     auto* sel1 = static_cast<const BoundSelect*>(b1.value().get());
     EXPECT_EQ(sel1->group_by.size(), 1u);
@@ -533,7 +533,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
     EXPECT_EQ(
         static_cast<const BoundConstantExpr&>(*sel1->limit).value.GetInt8(), 0);
 
-    auto b2 = Binder::Bind(*p[2], *env.catalog);
+    auto b2 = Binder::Bind(*p[2], env.catalog->View());
     ASSERT_TRUE(b2.ok()) << b2.status().message();
     auto* sel2 = static_cast<const BoundSelect*>(b2.value().get());
     EXPECT_EQ(sel2->aggregates.size(), 2u);
@@ -543,13 +543,13 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
   {
     auto p = Parser::Parse("ANALYZE; EXPLAIN (ANALYZE false) SELECT 1;").value();
     ASSERT_EQ(p.size(), 2u);
-    auto ba = Binder::Bind(*p[0], *env.catalog);
+    auto ba = Binder::Bind(*p[0], env.catalog->View());
     ASSERT_TRUE(ba.ok()) << ba.status().message();
     ASSERT_EQ(ba.value()->kind, BoundStmtKind::ANALYZE);
     EXPECT_FALSE(
         static_cast<const BoundAnalyze*>(ba.value().get())->table.has_value());
 
-    auto be = Binder::Bind(*p[1], *env.catalog);
+    auto be = Binder::Bind(*p[1], env.catalog->View());
     ASSERT_TRUE(be.ok()) << be.status().message();
     ASSERT_EQ(be.value()->kind, BoundStmtKind::EXPLAIN);
     EXPECT_FALSE(static_cast<const BoundExplain*>(be.value().get())->analyze);
@@ -570,7 +570,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
   };
   for (const char* sql : grouping_errors) {
     auto p = Parser::Parse(sql).value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok()) << sql;
     EXPECT_EQ(b.status().sql_state(), SqlState::GROUPING_ERROR)
         << sql << " -> " << b.status().message();
@@ -588,7 +588,7 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
   };
   for (const char* sql : agg_type_errors) {
     auto p = Parser::Parse(sql).value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok()) << sql;
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_FUNCTION)
         << sql << " -> " << b.status().message();
@@ -597,36 +597,36 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
   // ORDER BY / LIMIT / OFFSET validation errors
   {
     auto neg_lim = Parser::Parse("SELECT id FROM ledger LIMIT -1").value();
-    EXPECT_EQ(Binder::Bind(*neg_lim[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*neg_lim[0], env.catalog->View()).status().sql_state(),
               SqlState::NUMERIC_OUT_OF_RANGE);
 
     auto neg_off = Parser::Parse("SELECT id FROM ledger OFFSET -5").value();
-    EXPECT_EQ(Binder::Bind(*neg_off[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*neg_off[0], env.catalog->View()).status().sql_state(),
               SqlState::NUMERIC_OUT_OF_RANGE);
 
     auto nonconst_lim =
         Parser::Parse("SELECT id FROM ledger LIMIT id").value();
     EXPECT_EQ(
-        Binder::Bind(*nonconst_lim[0], *env.catalog).status().sql_state(),
+        Binder::Bind(*nonconst_lim[0], env.catalog->View()).status().sql_state(),
         SqlState::FEATURE_NOT_SUPPORTED);
 
     auto badtype_lim =
         Parser::Parse("SELECT id FROM ledger LIMIT 'five'").value();
-    EXPECT_EQ(Binder::Bind(*badtype_lim[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*badtype_lim[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_FUNCTION);
 
     auto bad_ord = Parser::Parse("SELECT id FROM ledger ORDER BY 2").value();
-    EXPECT_EQ(Binder::Bind(*bad_ord[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*bad_ord[0], env.catalog->View()).status().sql_state(),
               SqlState::SYNTAX_ERROR);
 
     auto amb_alias =
         Parser::Parse("SELECT id AS x, cnt AS x FROM ledger ORDER BY x")
             .value();
-    EXPECT_EQ(Binder::Bind(*amb_alias[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*amb_alias[0], env.catalog->View()).status().sql_state(),
               SqlState::AMBIGUOUS_COLUMN);
 
     auto missing_an = Parser::Parse("ANALYZE missing_tbl").value();
-    EXPECT_EQ(Binder::Bind(*missing_an[0], *env.catalog).status().sql_state(),
+    EXPECT_EQ(Binder::Bind(*missing_an[0], env.catalog->View()).status().sql_state(),
               SqlState::UNDEFINED_TABLE);
   }
 
@@ -659,12 +659,12 @@ TEST(AnalyticsParserBinderTest, AggregatesGroupingRulesOrderByLimitAnalyzeAndRej
         "SELECT id FROM ledger ORDER BY id;"
         "ANALYZE ledger;")
                  .value();
-    auto b0 = Binder::Bind(*p[0], *env.catalog).value();
+    auto b0 = Binder::Bind(*p[0], env.catalog->View()).value();
     auto l0 = Planner::CreateLogicalPlan(*b0);
     EXPECT_TRUE(l0.ok()) << l0.status().message();
     EXPECT_EQ(l0.value()->kind, LogicalPlanKind::SORT);
 
-    auto b1 = Binder::Bind(*p[1], *env.catalog).value();
+    auto b1 = Binder::Bind(*p[1], env.catalog->View()).value();
     auto l1 = Planner::CreateLogicalPlan(*b1);
     EXPECT_FALSE(l1.ok());
     EXPECT_EQ(l1.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);

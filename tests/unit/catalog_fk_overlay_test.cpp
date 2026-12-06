@@ -202,7 +202,7 @@ TEST_F(CatalogFkOverlayTest,
   // transaction with savepoints, verifying rollback and commit stamping.
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn.get());
+    const CatalogView view = catalog_->View(txn.get());
 
     // Savepoint 0 before rename.
     txn->Savepoint("sp1");
@@ -230,17 +230,17 @@ TEST_F(CatalogFkOverlayTest,
                     .ok());
 
     // Inside txn view: old name is gone, new name is visible, PK name preserved.
-    EXPECT_FALSE(catalog_->GetTable("public", "parents").ok());
-    auto renamed_res = catalog_->GetTable("public", "parents_renamed");
+    EXPECT_FALSE(view.GetTable("public", "parents").ok());
+    auto renamed_res = view.GetTable("public", "parents_renamed");
     ASSERT_TRUE(renamed_res.ok());
     EXPECT_EQ(renamed_res.value()->EffectivePkName(), "parents_pkey");
     EXPECT_EQ(renamed_res.value()->min_compatible_read_ts, 0u);
 
     // Roll back savepoint: original table name & index ID must be restored.
     ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
-    EXPECT_TRUE(catalog_->GetTable("public", "parents").ok());
-    EXPECT_FALSE(catalog_->GetTable("public", "parents_renamed").ok());
-    EXPECT_EQ(catalog_->GetTable("public", "parents").value()->indexes[0].index_id,
+    EXPECT_TRUE(view.GetTable("public", "parents").ok());
+    EXPECT_FALSE(view.GetTable("public", "parents_renamed").ok());
+    EXPECT_EQ(view.GetTable("public", "parents").value()->indexes[0].index_id,
               uq_res.value().index_id);
 
     // Re-apply mutation and commit!
@@ -302,7 +302,7 @@ TEST_F(CatalogFkOverlayTest,
   // Stage an FK on child referencing parent and verify ListReferencingForeignKeys.
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn.get());
+    const CatalogView view = catalog_->View(txn.get());
     TableCatalogEntry updated_c = *c_tbl;
     updated_c.foreign_keys.push_back(ForeignKeyConstraintDef{
         updated_c.next_fk_id++,
@@ -320,7 +320,7 @@ TEST_F(CatalogFkOverlayTest,
                 {})
             .ok());
 
-    auto refs = catalog_->ListReferencingForeignKeys(p_tbl->table_id);
+    auto refs = view.ListReferencingForeignKeys(p_tbl->table_id);
     ASSERT_EQ(refs.size(), 1u);
     EXPECT_EQ(refs[0].first->table_id, c_tbl->table_id);
     EXPECT_EQ(refs[0].second.name, "c_pid_fkey");

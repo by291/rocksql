@@ -496,7 +496,7 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
         "  99.99::NUMERIC(4,2) + 0.01::NUMERIC(4,2), "
         "  ABS((-2147483648)::INT4)")
         .value();
-    auto bound = Binder::Bind(*parsed[0], *cat).value();
+    auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();
@@ -537,7 +537,7 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
         "SELECT CASE WHEN val > 0 THEN LOWER(COALESCE(tag, 'x')) ELSE 'y' END "
         "FROM items WHERE tag ILIKE 'k%'")
         .value();
-    auto bound = Binder::Bind(*parsed[0], *cat).value();
+    auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();

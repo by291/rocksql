@@ -108,7 +108,7 @@ TEST(Phase43aExtendedStatsTest,
     {
       auto txn = db->txn_manager()->Begin();
       ASSERT_NE(txn, nullptr);
-      ScopedCatalogTxnView view(txn.get());
+      const CatalogView view = db->catalog()->View(txn.get());
 
       CreateExtendedStatRequest req1;
       req1.schema_name = "public";
@@ -147,7 +147,7 @@ TEST(Phase43aExtendedStatsTest,
       EXPECT_GT(stat2_id, stat1_id);
 
       // RYOW lookup inside creating txn succeeds.
-      auto got = db->catalog()->GetExtendedStat("public", "st_city_prov");
+      auto got = view.GetExtendedStat("public", "st_city_prov");
       ASSERT_TRUE(got.ok());
       EXPECT_EQ(got.value().table_id, table_id);
       EXPECT_EQ(got.value().def.stat_id, stat1_id);
@@ -230,7 +230,7 @@ TEST(Phase43aExtendedStatsTest,
     {
       auto txn = db->txn_manager()->Begin();
       ASSERT_NE(txn, nullptr);
-      ScopedCatalogTxnView view(txn.get());
+      const CatalogView view = db->catalog()->View(txn.get());
 
       txn->Savepoint("sp1");
 
@@ -238,18 +238,16 @@ TEST(Phase43aExtendedStatsTest,
                       ->DropExtendedStatInTxn("public", "st_prov_country",
                                               /*if_exists=*/false, txn.get())
                       .ok());
-      EXPECT_FALSE(
-          db->catalog()->GetExtendedStat("public", "st_prov_country").ok());
+      EXPECT_FALSE(view.GetExtendedStat("public", "st_prov_country").ok());
 
       // RYOW `ClearTableStatsInTxn` hides stale TableStats immediately.
       ASSERT_TRUE(db->catalog()->ClearTableStatsInTxn(table_id, txn.get()).ok());
-      EXPECT_FALSE(db->catalog()->GetTableStats(table_id).has_value());
+      EXPECT_FALSE(view.GetTableStats(table_id).has_value());
 
       // Roll back to sp1: both the dropped stat and TableStats return intact!
       ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
-      EXPECT_TRUE(
-          db->catalog()->GetExtendedStat("public", "st_prov_country").ok());
-      auto restored_stats = db->catalog()->GetTableStats(table_id);
+      EXPECT_TRUE(view.GetExtendedStat("public", "st_prov_country").ok());
+      auto restored_stats = view.GetTableStats(table_id);
       ASSERT_TRUE(restored_stats.has_value());
       EXPECT_EQ(restored_stats->extended_stats.size(), 2u);
 
@@ -305,7 +303,6 @@ TEST(Phase43aExtendedStatsTest,
     auto tbl = db->catalog()->GetTable("public", "loc").value();
     auto txn = db->txn_manager()->Begin();
     ASSERT_NE(txn, nullptr);
-    ScopedCatalogTxnView view(txn.get());
     CreateExtendedStatRequest req3;
     req3.schema_name = "public";
     req3.stat_name = "st_after_reopen";
@@ -807,7 +804,7 @@ TEST(Phase43aExtendedStatsTest,
     all_cols.push_back(i);
   }
   auto srcs = optimizer_detail::BuildScanColumnSources(*tbl, all_cols,
-                                                       db->catalog());
+                                                       db->catalog()->View());
   for (auto& s : srcs) {
     s.scan_instance_id = 1;
   }
@@ -1057,7 +1054,7 @@ TEST(Phase43aExtendedStatsTest,
   auto build_logical = [&](const std::string& sql) {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto plan = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(plan.ok()) << plan.status().message();
@@ -1089,7 +1086,7 @@ TEST(Phase43aExtendedStatsTest,
     const std::string q =
         "SELECT city, province, COUNT(*) FROM geo GROUP BY city, province";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_on(db->catalog(),
+    LogicalPropertyDeriver d_on(db->catalog()->View(),
                                 std::numeric_limits<uint64_t>::max(), nullptr,
                                 SelectivityConfig{true, true});
     EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 20.0, 2.0);
@@ -1105,7 +1102,7 @@ TEST(Phase43aExtendedStatsTest,
         "SELECT city, province, category, COUNT(*) FROM geo "
         "GROUP BY city, province, category";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_on(db->catalog(),
+    LogicalPropertyDeriver d_on(db->catalog()->View(),
                                 std::numeric_limits<uint64_t>::max(), nullptr,
                                 SelectivityConfig{true, true});
     EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 100.0, 5.0);
@@ -1122,7 +1119,7 @@ TEST(Phase43aExtendedStatsTest,
         "SELECT city, province, COUNT(*) FROM geo "
         "WHERE score < 10 GROUP BY city, province";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_on(db->catalog(),
+    LogicalPropertyDeriver d_on(db->catalog()->View(),
                                 std::numeric_limits<uint64_t>::max(), nullptr,
                                 SelectivityConfig{true, true});
     const double log_rows = d_on.Derive(*lp).estimated_rows;
@@ -1142,7 +1139,7 @@ TEST(Phase43aExtendedStatsTest,
   {
     const std::string q = "SELECT DISTINCT city, province FROM geo";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_on(db->catalog(),
+    LogicalPropertyDeriver d_on(db->catalog()->View(),
                                 std::numeric_limits<uint64_t>::max(), nullptr,
                                 SelectivityConfig{true, true});
     EXPECT_NEAR(d_on.Derive(*lp).estimated_rows, 20.0, 2.0);
@@ -1164,7 +1161,7 @@ TEST(Phase43aExtendedStatsTest,
         "FROM geo g1 JOIN geo g2 ON g1.id = g2.id "
         "GROUP BY g1.city, g2.province";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_on(db->catalog(),
+    LogicalPropertyDeriver d_on(db->catalog()->View(),
                                 std::numeric_limits<uint64_t>::max(), nullptr,
                                 SelectivityConfig{true, true});
     // Independent `ndv(g1.city) * ndv(g2.province) = 20 * 10 = 200` (not 20).
@@ -1265,7 +1262,7 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
 
     auto tbl = db->catalog()->GetTable("public", "split_t").value();
     auto srcs = optimizer_detail::BuildScanColumnSources(
-        *tbl, {0, 1, 2, 3}, db->catalog());
+        *tbl, {0, 1, 2, 3}, db->catalog()->View());
     for (auto& s : srcs) {
       s.scan_instance_id = 1;
     }
@@ -1339,12 +1336,12 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
 
     auto parsed = Parser::Parse(q);
     ASSERT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
     auto lp = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(lp.ok());
 
-    LogicalPropertyDeriver deriver(db->catalog(),
+    LogicalPropertyDeriver deriver(db->catalog()->View(),
                                    std::numeric_limits<uint64_t>::max(),
                                    nullptr, SelectivityConfig{true, true});
     const double log_rows = deriver.Derive(*lp.value()).estimated_rows;
@@ -1354,7 +1351,7 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
     // r.prov = 'Shanghai'` stays inside `PhysicalHashJoinNode::residual_condition`
     // on a `LEFT JOIN` (verifying pre-null-padding `cond_srcs` evaluation!).
     OptimizerContext hj_ctx;
-    hj_ctx.catalog = db->catalog();
+    hj_ctx.catalog = db->catalog()->View();
     auto raw_phys = Planner::CreatePhysicalPlan(*lp.value(), hj_ctx);
     ASSERT_TRUE(raw_phys.ok());
     EXPECT_NEAR(raw_phys.value()->estimated_rows, 4000.0, 200.0);
@@ -1384,12 +1381,12 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
         "GROUP BY ROLLUP(city, prov)";
     auto parsed = Parser::Parse(q_rollup);
     ASSERT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
     auto lp = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(lp.ok());
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto phys = Planner::CreatePhysicalPlan(*lp.value(), ctx);
     ASSERT_TRUE(phys.ok());
     auto agg_srcs = CostModel::ResolvePhysicalColumnSources(*phys.value(), ctx);
@@ -1411,7 +1408,7 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
         ") SELECT * FROM r";
     auto p_rec = Parser::Parse(q_rec);
     ASSERT_TRUE(p_rec.ok());
-    auto b_rec = Binder::Bind(*p_rec.value()[0], *db->catalog());
+    auto b_rec = Binder::Bind(*p_rec.value()[0], db->catalog()->View());
     ASSERT_TRUE(b_rec.ok());
     auto l_rec = Planner::CreateLogicalPlan(*b_rec.value());
     ASSERT_TRUE(l_rec.ok());
@@ -1419,7 +1416,7 @@ TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
     // Compare logical vs physical row estimate on the recursive term's filter:
     // both must treat `r.city` and `r.prov` with `scan_instance_id == 0`
     // (independent `0.4 * 0.4`, NOT base-table MCV `0.4`).
-    LogicalPropertyDeriver d_rec(db->catalog(),
+    LogicalPropertyDeriver d_rec(db->catalog()->View(),
                                  std::numeric_limits<uint64_t>::max(), nullptr,
                                  SelectivityConfig{true, true});
     const LogicalPlanNode* rec_node = l_rec.value().get();

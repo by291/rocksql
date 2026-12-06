@@ -63,8 +63,8 @@ Status EvalCurrentSchemaRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   const std::vector<std::string> path =
-      ctx->services.catalog->ResolveEffectiveSearchPath(
-          /*include_implicit_pg_catalog=*/false);
+      ctx->CatalogView().ResolveEffectiveSearchPath(
+          /*prepend_implicit_pg_catalog=*/false);
   if (path.empty()) {
     dst->SetNull(out_idx);
   } else {
@@ -109,7 +109,7 @@ Status EvalCurrentSchemasRow(const BoundScalarFuncExpr& /*sf*/,
 
   const bool include_implicit = arg_vecs[0].GetBool(in_idx);
   const std::vector<std::string> path =
-      ctx->services.catalog->ResolveEffectiveSearchPath(include_implicit);
+      ctx->CatalogView().ResolveEffectiveSearchPath(include_implicit);
 
   std::string out = "{";
   for (size_t i = 0; i < path.size(); ++i) {
@@ -158,7 +158,8 @@ Status EvalPgTableIsVisibleRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   dst->SetBool(out_idx,
-               IsPgRelationVisible(*ctx->services.catalog, arg_vecs[0].GetInt8(in_idx)));
+               IsPgRelationVisible(ctx->CatalogView(),
+                                   arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }
 
@@ -205,7 +206,8 @@ Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
   const int64_t type_oid = arg_vecs[0].GetInt8(in_idx);
   const int32_t typmod =
       arg_vecs[1].IsNull(in_idx) ? -1 : arg_vecs[1].GetInt4(in_idx);
-  const Catalog* catalog = (ctx != nullptr) ? ctx->services.catalog : nullptr;
+  const CatalogView catalog =
+      (ctx != nullptr) ? ctx->CatalogView() : CatalogView{};
   dst->SetText(out_idx, FormatPgTypeName(type_oid, typmod, catalog));
   return Status::Ok();
 }
@@ -326,7 +328,7 @@ Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
   const int32_t colno =
       (arg_vecs.size() >= 2) ? arg_vecs[1].GetInt4(in_idx) : 0;
   const std::optional<std::string> def =
-      FormatPgIndexDef(*ctx->services.catalog, idx_oid, colno);
+      FormatPgIndexDef(ctx->CatalogView(), idx_oid, colno);
   if (!def.has_value()) {
     dst->SetNull(out_idx);
   } else {
@@ -386,7 +388,7 @@ Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
 
   const int64_t con_oid = arg_vecs[0].GetInt8(in_idx);
   const std::optional<std::string> def =
-      FormatPgConstraintDef(*ctx->services.catalog, con_oid);
+      FormatPgConstraintDef(ctx->CatalogView(), con_oid);
   if (!def.has_value()) {
     dst->SetNull(out_idx);
   } else {
@@ -529,7 +531,8 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
       name = parse_ident(trimmed);
     }
 
-    auto rel_res = ctx->services.catalog->ResolveRelation(schema, name);
+    const CatalogView cat_view = ctx->CatalogView();
+    auto rel_res = cat_view.ResolveRelation(schema, name);
     if (!rel_res.ok()) {
       return rel_res.status();
     }
@@ -539,9 +542,9 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
                             "relation \"{}\" is not a view or does not exist",
                             raw);
     }
-    def = FormatPgViewDef(*ctx->services.catalog, PgViewOid(rel_res.value().view->view_id));
+    def = FormatPgViewDef(cat_view, PgViewOid(rel_res.value().view->view_id));
   } else {
-    def = FormatPgViewDef(*ctx->services.catalog, arg_vecs[0].GetInt8(in_idx));
+    def = FormatPgViewDef(ctx->CatalogView(), arg_vecs[0].GetInt8(in_idx));
   }
 
   if (!def.has_value()) {
@@ -591,7 +594,7 @@ Status EvalPgRelationIsPublishableRow(const BoundScalarFuncExpr& /*sf*/,
   }
 
   dst->SetBool(out_idx,
-               detail::IsPgRelationPublishable(*ctx->services.catalog,
+               detail::IsPgRelationPublishable(ctx->CatalogView(),
                                                arg_vecs[0].GetInt8(in_idx)));
   return Status::Ok();
 }

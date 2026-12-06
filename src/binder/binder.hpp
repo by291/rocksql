@@ -39,7 +39,7 @@ class Binder {
   //   - `0A000` (`FEATURE_NOT_SUPPORTED`): unsupported cast, EXPLAIN target, or
   //     non-constant LIMIT/OFFSET
   [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> Bind(
-      const ast::Statement& stmt, const Catalog& catalog);
+      const ast::Statement& stmt, const CatalogView& catalog);
 
   // Binds `stmt` with positional parameter type resolution (`$1..$n`).
   //   - `param_type_hints` provides 0-indexed caller hints (`SQL_NULL` means
@@ -51,7 +51,7 @@ class Binder {
   //   - Populates `*out_param_types` (when non-null) with the final resolved
   //     `LogicalType` per parameter slot.
   [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> BindWithParams(
-      const ast::Statement& stmt, const Catalog& catalog,
+      const ast::Statement& stmt, const CatalogView& catalog,
       const std::vector<LogicalType>& param_type_hints,
       std::vector<LogicalType>* out_param_types);
 
@@ -59,7 +59,7 @@ class Binder {
   // composite type via `Catalog::ResolveCompositeType`), enforcing
   // `LogicalType::kMaxNestingDepth`.
   [[nodiscard]] static Result<LogicalType> ResolveTypeRef(
-      const ast::TypeRef& ref, const Catalog& catalog);
+      const ast::TypeRef& ref, const CatalogView& catalog);
 
   // Validates an unbound `ast::ForeignKeySpec` against an existing child table
   // `child_table` (used by `ALTER TABLE ADD FOREIGN KEY`) and returns a ready-
@@ -68,13 +68,13 @@ class Binder {
   [[nodiscard]] static Result<ForeignKeyConstraintDef>
   ValidateAndBuildAlterForeignKey(const TableCatalogEntry& child_table,
                                   const ast::ForeignKeySpec& spec,
-                                  const Catalog& catalog);
+                                  const CatalogView& catalog);
 
   // Binds a column `DEFAULT <expr>` for `ALTER TABLE ADD COLUMN` / `SET
   // DEFAULT` / `ALTER COLUMN TYPE`, rejecting column refs, aggregates,
   // subqueries, and parameters, and coercing to `target_type`.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
-      const ast::Expr& expr, LogicalType target_type, const Catalog& catalog);
+      const ast::Expr& expr, LogicalType target_type, const CatalogView& catalog);
 
   // Extracts static sequence references (`nextval('s')`, `currval('s')`,
   // `setval('s', ...)`, including `'s'::regclass`) from a column `DEFAULT`
@@ -82,14 +82,14 @@ class Binder {
   // directly on `ColumnDef::default_seq_refs` so runtime DML MDL acquisition
   // never needs to re-parse SQL text.
   [[nodiscard]] static std::vector<DefaultSequenceRef>
-  ExtractDefaultSequenceRefs(const ast::Expr& expr, const Catalog& catalog);
+  ExtractDefaultSequenceRefs(const ast::Expr& expr, const CatalogView& catalog);
 
   // Binds a `CHECK (<expr>)` against `table`'s user columns with physical
   // `slot_idx = 0..user_cols-1` already resolved for direct `ExpressionExecutor`
   // evaluation on 1-row `DataChunk`s.
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindTableCheckExpr(
       const TableCatalogEntry& table, const ast::Expr& expr,
-      const Catalog& catalog);
+      const CatalogView& catalog);
 
   // Binds the per-row conversion expression for `ALTER TABLE ALTER COLUMN TYPE
   // <new_type> [USING <expr>]` against `table`'s old user columns with
@@ -98,7 +98,7 @@ class Binder {
   BindAlterColumnUsingExpr(const TableCatalogEntry& table,
                            uint32_t target_col_idx, LogicalType new_type,
                            const ast::Expr* using_expr,
-                           const Catalog& catalog);
+                           const CatalogView& catalog);
 
   // Walks the transitive referencing-FK graph reachable from `target_table`
   // under the requested root mutation kind (`DELETE` and/or `UPDATE`),
@@ -107,7 +107,7 @@ class Binder {
   // Returns `nullptr` when no cascading child updates exist.
   [[nodiscard]] static Result<std::shared_ptr<const FkCascadeExprMap>>
   BindFkCascadeExprs(const TableCatalogEntry& target_table,
-                     const Catalog& catalog, bool root_triggers_delete,
+                     const CatalogView& catalog, bool root_triggers_delete,
                      bool root_triggers_update);
 };
 

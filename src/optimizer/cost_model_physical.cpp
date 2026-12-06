@@ -134,7 +134,7 @@ double EstimatePhysicalOutputWidth(const PhysicalPlanNode& node,
 }
 
 std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
-    const PhysicalPlanNode& node, const Catalog* catalog,
+    const PhysicalPlanNode& node, const CatalogView& catalog,
     const PhysicalCteStatsMap* cte_stats, uint64_t* next_scan_id) {
   switch (node.kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
@@ -551,7 +551,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
 }
 
 std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesRoot(
-    const PhysicalPlanNode& node, const Catalog* catalog,
+    const PhysicalPlanNode& node, const CatalogView& catalog,
     const PhysicalCteStatsMap* cte_stats) {
   uint64_t next_scan_id = 0;
   return ResolvePhysicalColumnSourcesImpl(node, catalog, cte_stats,
@@ -564,7 +564,7 @@ using namespace cost_detail;
 using namespace optimizer_detail;
 
 CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
-                                             const Catalog* catalog) {
+                                             const CatalogView& catalog) {
   OptimizerContext default_ctx;
   default_ctx.catalog = catalog;
   return EstimatePhysicalNode(node, default_ctx);
@@ -572,7 +572,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
 CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                              const OptimizerContext& ctx) {
-  const Catalog* catalog = ctx.catalog;
+  const CatalogView& catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;
   const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
 

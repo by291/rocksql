@@ -238,7 +238,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     const std::set<uint32_t>& parent_needed_inner_cols,
     const OptimizerContext& ctx,
     std::optional<double> override_out_rows = std::nullopt) {
-  const Catalog* catalog = ctx.catalog;
+  const CatalogView& catalog = ctx.catalog;
   const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
   const CostParameters& cost_params = ctx.config.cost;
   if (inner.table == nullptr) {
@@ -427,7 +427,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
 
     const bool has_residual = !inner_res_list.empty() || !join_res_list.empty();
     const std::optional<TableStats> inner_tbl_stats =
-        (catalog != nullptr) ? catalog->GetTableStats(inner.table->table_id)
+        catalog ? catalog.GetTableStats(inner.table->table_id)
                              : std::nullopt;
     const double inner_table_width =
         CostModel::EstimateTableRowWidthBytes(*inner.table, inner_tbl_stats);

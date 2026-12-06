@@ -570,14 +570,14 @@ TEST(Phase6_2Test, H6OptimizerOltpFastPathAndSafetyGuards) {
   auto run_opt = [&](std::string_view sql) -> OptimizerStats {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << logical.status().message();
 
     OptimizerStats stats;
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
     auto opt = Optimizer::Optimize(std::move(logical).value(), ctx);
     EXPECT_NE(opt, nullptr);
@@ -671,12 +671,12 @@ TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
     auto build_exec = [&](std::string_view sql) {
       auto parsed = Parser::Parse(sql);
       EXPECT_TRUE(parsed.ok());
-      auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+      auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
       EXPECT_TRUE(bound.ok());
       auto logical = Planner::CreateLogicalPlan(*bound.value());
       EXPECT_TRUE(logical.ok());
       OptimizerContext octx;
-      octx.catalog = db->catalog();
+      octx.catalog = db->catalog()->View();
       auto opt = Optimizer::Optimize(std::move(logical).value(), octx);
       auto phys = PhysicalOptimizer::Optimize(*opt, octx);
       EXPECT_TRUE(phys.ok());
@@ -855,12 +855,12 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok());
     EXPECT_FALSE(parsed.value().empty());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok());
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto opt = Optimizer::Optimize(std::move(logical.value()), octx);
     EXPECT_NE(opt, nullptr);
     auto phys = PhysicalOptimizer::Optimize(*opt, octx);
@@ -1127,12 +1127,12 @@ TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
       -> std::unique_ptr<PhysicalPlanNode> {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok());
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto opt = Optimizer::Optimize(std::move(logical.value()), octx);
     EXPECT_NE(opt, nullptr);
     auto phys = PhysicalOptimizer::Optimize(*opt, octx);

@@ -45,7 +45,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeSql(
     Database& db, std::string_view sql, const OptimizerContext& ctx) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
@@ -160,7 +160,7 @@ TEST(OptimizerContextRewriteLoopTest,
   // 1. Default stats: secondary IndexScan beats SeqScan (42 < 200).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     const std::string plan = ExplainSqlWithCtx(*db, q_sec, ctx);
     EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
   }
@@ -169,7 +169,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    SeqScan (10 * 50.0 + 2.0 = 502 > 200).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.cost.random_page_cost = 50.0;
     const std::string plan = ExplainSqlWithCtx(*db, q_sec, ctx);
     EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
@@ -181,20 +181,20 @@ TEST(OptimizerContextRewriteLoopTest,
   const std::string q_wide = "SELECT id, payload FROM items WHERE grp >= 1";
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
     EXPECT_NE(plan.find("SeqScan"), std::string::npos) << plan;
   }
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.cost.seq_page_cost = 20.0;
     const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
     EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
   }
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_seqscan = false;
     const std::string plan = ExplainSqlWithCtx(*db, q_wide, ctx);
     EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
@@ -204,7 +204,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    to `SeqScan` (I5 regression).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_seqscan = false;
     const std::string plan =
         ExplainSqlWithCtx(*db, "SELECT id, payload FROM items ORDER BY id", ctx);
@@ -216,7 +216,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    (`WHERE id = 1`), both with stats and on an un-analyzed table (RBO).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_indexscan = false;
     const std::string plan =
         ExplainSqlWithCtx(*db, "SELECT id, payload FROM items WHERE id = 1", ctx);
@@ -228,7 +228,7 @@ TEST(OptimizerContextRewriteLoopTest,
   ExecOk(*sess, "INSERT INTO unanalyzed VALUES (1, 10), (2, 20)");
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_indexscan = false;
     const std::string plan =
         ExplainSqlWithCtx(*db, "SELECT * FROM unanalyzed WHERE id = 1", ctx);
@@ -268,7 +268,7 @@ TEST(OptimizerContextRewriteLoopTest,
   // 1. Default: HashJoin (400 x 400 non-covering idx_b_k favors HashJoin).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
     EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
   }
@@ -276,7 +276,7 @@ TEST(OptimizerContextRewriteLoopTest,
   // 2. `enable_hashjoin = false, enable_inlj = false` -> MergeJoin wins.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     ctx.config.toggles.enable_inlj = false;
     const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
@@ -288,7 +288,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    enable_inlj = false` -> NestedLoopJoin wins (never disabled MergeJoin!).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     ctx.config.toggles.enable_mergejoin = false;
     ctx.config.toggles.enable_inlj = false;
@@ -302,7 +302,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    (with `enable_inlj = true`) -> INLJ beats NLJ on 400 x 400!
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     ctx.config.toggles.enable_mergejoin = false;
     const std::string plan = ExplainSqlWithCtx(*db, q_join, ctx);
@@ -312,7 +312,7 @@ TEST(OptimizerContextRewriteLoopTest,
   // 5. All join toggles disabled simultaneously -> query still plans cleanly.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     ctx.config.toggles.enable_mergejoin = false;
     ctx.config.toggles.enable_nestloop = false;
@@ -325,7 +325,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    equi-join (`a.id = b.id ORDER BY a.id`).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_mergejoin = false;
     ctx.config.toggles.enable_inlj = false;
     const std::string plan = ExplainSqlWithCtx(
@@ -339,7 +339,7 @@ TEST(OptimizerContextRewriteLoopTest,
   //    `merge_eligible == false`) cleanly falls back to `NestedLoopJoin`.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     const std::string plan = ExplainSqlWithCtx(
         *db, "SELECT id FROM a WHERE k NOT IN (SELECT k FROM b)", ctx);
@@ -385,7 +385,7 @@ TEST(OptimizerContextRewriteLoopTest,
     // because EC derived `sub.v3 = 5` after `outer_join_simplification` ran.
     OptimizerStats stats_1{};
     OptimizerContext ctx_1;
-    ctx_1.catalog = db->catalog();
+    ctx_1.catalog = db->catalog()->View();
     ctx_1.config.max_rewrite_iterations = 1;
     ctx_1.stats = &stats_1;
     auto opt_1 = OptimizeSql(*db, sql, ctx_1);
@@ -397,7 +397,7 @@ TEST(OptimizerContextRewriteLoopTest,
     // downgrades LEFT -> INNER and converges cleanly!
     OptimizerStats stats_n{};
     OptimizerContext ctx_n;
-    ctx_n.catalog = db->catalog();
+    ctx_n.catalog = db->catalog()->View();
     ctx_n.stats = &stats_n;
     auto opt_n = OptimizeSql(*db, sql, ctx_n);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt_n.get(), JoinType::LEFT));
@@ -417,7 +417,7 @@ TEST(OptimizerContextRewriteLoopTest,
         "WHERE t3.k = 5";
     OptimizerStats stats{};
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::LEFT));
@@ -476,7 +476,7 @@ TEST(OptimizerContextRewriteLoopTest,
   for (const std::string& sql : queries) {
     OptimizerStats stats_2{};
     OptimizerContext ctx_2;
-    ctx_2.catalog = db->catalog();
+    ctx_2.catalog = db->catalog()->View();
     ctx_2.config.max_rewrite_iterations = 4;
     ctx_2.stats = &stats_2;
     auto opt_default = OptimizeSql(*db, sql, ctx_2);
@@ -488,7 +488,7 @@ TEST(OptimizerContextRewriteLoopTest,
     // count (zero predicate accumulation across rounds).
     OptimizerStats stats_8{};
     OptimizerContext ctx_8;
-    ctx_8.catalog = db->catalog();
+    ctx_8.catalog = db->catalog()->View();
     ctx_8.config.max_rewrite_iterations = 8;
     ctx_8.stats = &stats_8;
     auto opt_8 = OptimizeSql(*db, sql, ctx_8);
@@ -537,7 +537,7 @@ TEST(ReviewFindingsRegressionSuite,
                       {"pad", LogicalType{TypeId::TEXT}}});
 
     OptimizerContext ctx_on;
-    ctx_on.catalog = db->catalog();
+    ctx_on.catalog = db->catalog()->View();
     OptimizerContext ctx_off = ctx_on;
     ctx_off.config.toggles.enable_seqscan = false;
 
@@ -557,7 +557,7 @@ TEST(ReviewFindingsRegressionSuite,
   //    than `HashJoin(SeqScan, SeqScan)`.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_seqscan = false;
     ctx.config.toggles.enable_inlj = false;
     const std::string plan = ExplainSqlWithCtx(
@@ -572,7 +572,7 @@ TEST(ReviewFindingsRegressionSuite,
   //    PK `IndexScan`s for `MergeJoin` rather than reusing PK-ordered `SeqScan`.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_seqscan = false;
     ctx.config.toggles.enable_inlj = false;
     const std::string plan = ExplainSqlWithCtx(

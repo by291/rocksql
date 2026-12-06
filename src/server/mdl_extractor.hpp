@@ -21,11 +21,10 @@
 #include <string>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "txn/lock_mode.hpp"
 
 namespace rocksql {
-
-class Catalog;
 
 namespace ast {
 struct Statement;
@@ -98,6 +97,6 @@ void CanonicalizeMdlTargets(std::vector<MdlLockTarget>* targets);
 //   - `information_schema` is intentionally NOT skipped because `Binder`
 //     permits ordinary persistent user tables in `information_schema`.
 [[nodiscard]] std::vector<MdlLockTarget> ExtractMdlTargets(
-    const ast::Statement& stmt, const Catalog* catalog = nullptr);
+    const ast::Statement& stmt, const CatalogView& catalog = {});
 
 }  // namespace rocksql

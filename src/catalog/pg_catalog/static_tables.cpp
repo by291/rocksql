@@ -28,7 +28,7 @@ namespace rocksql::pg_catalog_detail {
 namespace {
 
 template <int N>
-double EstimateFixedRows(const Catalog* /*catalog*/) noexcept {
+double EstimateFixedRows(const CatalogView& /*catalog*/) noexcept {
   return static_cast<double>(N);
 }
 
@@ -45,7 +45,7 @@ const VirtualColumnDef kPgAmCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgAm(
-    const Catalog* /*catalog*/,
+    const CatalogView& /*catalog*/,
     std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   const std::vector<Value> r0 = {Value::MakeInt8(kHeapAmOid),
@@ -78,7 +78,7 @@ const VirtualColumnDef kPgCollationCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgCollation(
-    const Catalog* /*catalog*/,
+    const CatalogView& /*catalog*/,
     std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   const std::vector<Value> r0 = {
@@ -114,7 +114,7 @@ const VirtualColumnDef kPgRolesCols[] = {
 };
 
 std::vector<std::vector<Value>> MaterializePgRoles(
-    const Catalog* /*catalog*/,
+    const CatalogView& /*catalog*/,
     std::span<const uint32_t> projected_col_indices) {
   std::vector<std::vector<Value>> rows;
   const std::vector<Value> r0 = {

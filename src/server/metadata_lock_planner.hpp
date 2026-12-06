@@ -43,6 +43,10 @@ struct MdlExecContext {
   SessionActivity* activity = nullptr;
   uint32_t session_pid = 0;
   uint64_t lock_timeout_ms = 0;
+  // Explicit viewer context `(Catalog*, Transaction*, search_path)` used for
+  // all catalog lookups during MDL closure extraction (empty defaults to
+  // committed metadata + `CatalogReadContext::DefaultSearchPath()`).
+  CatalogView catalog_view;
 };
 
 // RAII guard owning a pre-allocated or temporary `LockManager` owner ID.
@@ -90,7 +94,7 @@ class MetadataLockPlanner {
   // closure computed by `compute_targets`.
   [[nodiscard]] Status AcquireClosureMdl(
       uint64_t owner_id,
-      const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
+      const std::function<std::vector<MdlLockTarget>(const CatalogView&)>&
           compute_targets,
       std::string_view op_name, const MdlExecContext& ctx,
       std::vector<MdlLockTarget>* out_locked = nullptr) const;

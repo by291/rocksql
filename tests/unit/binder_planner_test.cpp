@@ -66,7 +66,7 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   auto stmts =
       Parser::Parse("SELECT id + 1.5 AS adjusted FROM items WHERE id = 1 + 2")
           .value();
-  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  auto bound = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
   ASSERT_EQ(bound.value()->kind, BoundStmtKind::SELECT);
 
@@ -114,7 +114,7 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
         Parser::Parse(
             "SELECT id + 1.5 AS adjusted FROM items WHERE price = 1.0 + 2.0")
             .value();
-    auto seq_bound = Binder::Bind(*seq_stmts[0], *env.catalog);
+    auto seq_bound = Binder::Bind(*seq_stmts[0], env.catalog->View());
     ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
     auto seq_logical = Planner::CreateLogicalPlan(*seq_bound.value()).value();
     seq_logical = Planner::OptimizeLogicalPlan(std::move(seq_logical));
@@ -146,7 +146,7 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
 
   // Unknown column returns 42703.
   auto bad = Parser::Parse("SELECT nope FROM items").value();
-  auto bad_bind = Binder::Bind(*bad[0], *env.catalog);
+  auto bad_bind = Binder::Bind(*bad[0], env.catalog->View());
   EXPECT_FALSE(bad_bind.ok());
   EXPECT_EQ(bad_bind.status().sql_state(), SqlState::UNDEFINED_COLUMN);
 }
@@ -166,7 +166,7 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
   auto stmts =
       Parser::Parse("SELECT *, l.*, l.b AS msg FROM public.logs AS l WHERE l.a > 0")
           .value();
-  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  auto bound = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
   auto* sel = static_cast<const BoundSelect*>(bound.value().get());
 
@@ -181,7 +181,7 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
 
   // Hidden _rowid is not user-addressable.
   auto hidden_ref = Parser::Parse("SELECT _rowid FROM logs").value();
-  auto hidden_bind = Binder::Bind(*hidden_ref[0], *env.catalog);
+  auto hidden_bind = Binder::Bind(*hidden_ref[0], env.catalog->View());
   EXPECT_FALSE(hidden_bind.ok());
   EXPECT_EQ(hidden_bind.status().sql_state(), SqlState::UNDEFINED_COLUMN);
 
@@ -193,7 +193,7 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
   };
   for (const char* sql : bad_alias_queries) {
     auto p = Parser::Parse(sql).value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok()) << sql;
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_TABLE) << sql;
   }
@@ -201,15 +201,15 @@ TEST(BinderPlannerTest, StarExpansionExcludesHiddenRowIdAndResolvesAliases) {
   // SELECT * without FROM -> 42601; column ref without FROM -> 42703;
   // missing FROM table -> 42P01.
   auto star_no_from = Parser::Parse("SELECT *").value();
-  EXPECT_EQ(Binder::Bind(*star_no_from[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*star_no_from[0], env.catalog->View()).status().sql_state(),
             SqlState::SYNTAX_ERROR);
 
   auto col_no_from = Parser::Parse("SELECT x").value();
-  EXPECT_EQ(Binder::Bind(*col_no_from[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*col_no_from[0], env.catalog->View()).status().sql_state(),
             SqlState::UNDEFINED_COLUMN);
 
   auto missing_tbl = Parser::Parse("SELECT 1 FROM ghost").value();
-  EXPECT_EQ(Binder::Bind(*missing_tbl[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*missing_tbl[0], env.catalog->View()).status().sql_state(),
             SqlState::UNDEFINED_TABLE);
 }
 
@@ -234,7 +234,7 @@ TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
       "       i4 IS NULL, f8::INT4, s::INT8 "
       "FROM t WHERE NULL AND (i4 = 1 OR NOT b)")
       .value();
-  auto ok_bound = Binder::Bind(*ok_stmts[0], *env.catalog);
+  auto ok_bound = Binder::Bind(*ok_stmts[0], env.catalog->View());
   ASSERT_TRUE(ok_bound.ok()) << ok_bound.status().message();
   auto* sel = static_cast<const BoundSelect*>(ok_bound.value().get());
   ASSERT_EQ(sel->select_list.size(), 8u);
@@ -265,14 +265,14 @@ TEST(BinderPlannerTest, TypeCoercionAndSemanticErrors) {
   };
   for (const char* sql : type_err_queries) {
     auto p = Parser::Parse(sql).value();
-    auto b = Binder::Bind(*p[0], *env.catalog);
+    auto b = Binder::Bind(*p[0], env.catalog->View());
     EXPECT_FALSE(b.ok()) << sql;
     EXPECT_EQ(b.status().sql_state(), SqlState::UNDEFINED_FUNCTION) << sql;
   }
 
   // Unsupported explicit cast (FLOAT8 -> BOOLEAN) -> 0A000.
   auto bad_cast = Parser::Parse("SELECT f8::BOOLEAN FROM t").value();
-  auto bad_cast_res = Binder::Bind(*bad_cast[0], *env.catalog);
+  auto bad_cast_res = Binder::Bind(*bad_cast[0], env.catalog->View());
   EXPECT_FALSE(bad_cast_res.ok());
   EXPECT_EQ(bad_cast_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 }
@@ -296,7 +296,7 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
   auto stmts =
       Parser::Parse("INSERT INTO items (note, id) VALUES ('alpha', 1 + 2), (42, 4)")
           .value();
-  auto bound = Binder::Bind(*stmts[0], *env.catalog);
+  auto bound = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
   ASSERT_EQ(bound.value()->kind, BoundStmtKind::INSERT);
 
@@ -333,30 +333,30 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
 
   // Error cases for INSERT.
   auto bad_count = Parser::Parse("INSERT INTO items VALUES (1, 2.0)").value();
-  EXPECT_EQ(Binder::Bind(*bad_count[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*bad_count[0], env.catalog->View()).status().sql_state(),
             SqlState::SYNTAX_ERROR);
 
   auto bad_count2 =
       Parser::Parse("INSERT INTO items (id) VALUES (1, 2)").value();
-  EXPECT_EQ(Binder::Bind(*bad_count2[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*bad_count2[0], env.catalog->View()).status().sql_state(),
             SqlState::SYNTAX_ERROR);
 
   auto dup_col =
       Parser::Parse("INSERT INTO items (id, id) VALUES (1, 2)").value();
-  EXPECT_EQ(Binder::Bind(*dup_col[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*dup_col[0], env.catalog->View()).status().sql_state(),
             SqlState::SYNTAX_ERROR);
 
   auto bad_col = Parser::Parse("INSERT INTO items (nope) VALUES (1)").value();
-  EXPECT_EQ(Binder::Bind(*bad_col[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*bad_col[0], env.catalog->View()).status().sql_state(),
             SqlState::UNDEFINED_COLUMN);
 
   auto col_in_vals =
       Parser::Parse("INSERT INTO items VALUES (id, 1.0, 'a')").value();
-  EXPECT_EQ(Binder::Bind(*col_in_vals[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*col_in_vals[0], env.catalog->View()).status().sql_state(),
             SqlState::UNDEFINED_COLUMN);
 
   auto bad_tbl = Parser::Parse("INSERT INTO ghost VALUES (1)").value();
-  EXPECT_EQ(Binder::Bind(*bad_tbl[0], *env.catalog).status().sql_state(),
+  EXPECT_EQ(Binder::Bind(*bad_tbl[0], env.catalog->View()).status().sql_state(),
             SqlState::UNDEFINED_TABLE);
 }
 
@@ -378,7 +378,7 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
   {
     auto stmts =
         Parser::Parse("SELECT note FROM items WHERE price > 10.0").value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();
@@ -414,7 +414,7 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
   // 2. Zero-column pruning: SELECT 1 FROM items -> projected_col_indices empty.
   {
     auto stmts = Parser::Parse("SELECT 1 + 2 FROM items").value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();
@@ -434,7 +434,7 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     auto stmts =
         Parser::Parse("SELECT 10 + 20 AS thirty WHERE NOT FALSE AND TRUE")
             .value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();
@@ -469,7 +469,7 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
         "       -((-9223372036854775808)::INT8), 'not_an_int'::INT4, 999999999999::INT4, "
         "       1 / NULL, -(-2147483648)")
         .value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     auto physical = Planner::CreatePhysicalPlan(*logical).value();
@@ -496,7 +496,7 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
   // 5. Duplicate column projection & OptimizeLogicalPlan idempotency.
   {
     auto stmts = Parser::Parse("SELECT note, note FROM items").value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
@@ -524,7 +524,7 @@ TEST(BinderPlannerTest, CreateAndDropTableBinding) {
       "DROP TABLE IF EXISTS users;")
       .value();
 
-  auto b_create = Binder::Bind(*stmts[0], *env.catalog);
+  auto b_create = Binder::Bind(*stmts[0], env.catalog->View());
   ASSERT_TRUE(b_create.ok()) << b_create.status().message();
   ASSERT_EQ(b_create.value()->kind, BoundStmtKind::CREATE_TABLE);
   auto* ct = static_cast<const BoundCreateTable*>(b_create.value().get());
@@ -534,7 +534,7 @@ TEST(BinderPlannerTest, CreateAndDropTableBinding) {
   EXPECT_EQ(ct->request.pk_column_names, (std::vector<std::string>{"id"}));
   EXPECT_FALSE(ct->request.columns[0].nullable);
 
-  auto b_drop = Binder::Bind(*stmts[1], *env.catalog);
+  auto b_drop = Binder::Bind(*stmts[1], env.catalog->View());
   ASSERT_TRUE(b_drop.ok()) << b_drop.status().message();
   ASSERT_EQ(b_drop.value()->kind, BoundStmtKind::DROP_TABLE);
   auto* dt = static_cast<const BoundDropTable*>(b_drop.value().get());
@@ -545,7 +545,7 @@ TEST(BinderPlannerTest, CreateAndDropTableBinding) {
   // Unknown PK column in CREATE TABLE -> 42703.
   auto bad_pk =
       Parser::Parse("CREATE TABLE bad (id INT, PRIMARY KEY (missing))").value();
-  auto b_bad_pk = Binder::Bind(*bad_pk[0], *env.catalog);
+  auto b_bad_pk = Binder::Bind(*bad_pk[0], env.catalog->View());
   EXPECT_FALSE(b_bad_pk.ok());
   EXPECT_EQ(b_bad_pk.status().sql_state(), SqlState::UNDEFINED_COLUMN);
 }

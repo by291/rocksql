@@ -69,7 +69,7 @@ using LogicalColumnStatMap = std::unordered_map<ColumnBinding, ColumnStatSource>
 // estimation, width-aware build-side orientation, `work_mem` spill cliffs, and
 // parallel DOP/`Combine` cost modeling across both logical and physical plans.
 struct JoinCostContext {
-  const Catalog* catalog = nullptr;
+  CatalogView catalog;
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
   uint64_t work_mem_bytes = kDefaultWorkMemBytes;
   uint32_t max_parallel_workers = 1;
@@ -128,7 +128,7 @@ class CostModel {
   // Trailing width/LSM/parallel parameters default to narrow sequential
   // baseline values so existing 2/4-arg callers stay bit-identical.
   [[nodiscard]] static double EstimateSeqScanRows(const TableCatalogEntry& table,
-                                                  const Catalog* catalog);
+                                                  const CatalogView& catalog);
   [[nodiscard]] static double EstimateSeqScanCost(
       double table_rows,
       const CostParameters& params = kDefaultCostParameters,
@@ -157,7 +157,7 @@ class CostModel {
   // scaling for TEXT prefix ranges).
   [[nodiscard]] static double EstimateIndexSpecSelectivity(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      const Catalog* catalog, SelectivityConfig sel_cfg = {});
+      const CatalogView& catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
   // out_rows * join_output_row_cost`) given outer cardinality/cost, per-probe
@@ -174,14 +174,14 @@ class CostModel {
   // Estimates per-probe inner row count for an INLJ lookup spec on `table`.
   [[nodiscard]] static double EstimateInljPerProbeRows(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
-      const Catalog* catalog, SelectivityConfig sel_cfg = {});
+      const CatalogView& catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).
   [[nodiscard]] static CostEstimate EstimateLogicalPlan(
       const LogicalPlanNode& node, const OptimizerContext& ctx);
   [[nodiscard]] static CostEstimate EstimateLogicalPlan(
-      const LogicalPlanNode& node, const Catalog* catalog);
+      const LogicalPlanNode& node, const CatalogView& catalog);
 
   // Estimates join output cardinality and step cost given already-estimated
   // left/right inputs and column stat sources for `left || right`.
@@ -212,7 +212,7 @@ class CostModel {
   [[nodiscard]] static LogicalColumnStatMap ResolveLogicalColumnStatMap(
       const LogicalPlanNode& node, const OptimizerContext& ctx);
   [[nodiscard]] static LogicalColumnStatMap ResolveLogicalColumnStatMap(
-      const LogicalPlanNode& node, const Catalog* catalog);
+      const LogicalPlanNode& node, const CatalogView& catalog);
 
   // Resolves positional physical column statistics for `node`, propagating
   // producer statistics across `PhysicalCteAnchorNode` / `PhysicalCteScanNode`
@@ -260,7 +260,7 @@ class CostModel {
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
       const PhysicalPlanNode& node, const OptimizerContext& ctx);
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
-      const PhysicalPlanNode& node, const Catalog* catalog);
+      const PhysicalPlanNode& node, const CatalogView& catalog);
 
   // Extracts a non-negative compile-time constant integer from a `LIMIT` or
   // `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions

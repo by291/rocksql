@@ -96,7 +96,7 @@ class Optimizer {
 
   // Legacy convenience overload forwarding to `Optimize(plan, OptimizerContext)`.
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
-      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+      std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Rewrites eligible top-level `LogicalFilter` subquery conjuncts into
@@ -149,13 +149,13 @@ class Optimizer {
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
     uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 // Stage 3 post-index rewrite upgrading remaining large homogeneous constant
@@ -185,7 +185,7 @@ class Optimizer {
 CollectBoundStatementTables(const BoundStatement& stmt);
 
 void PruneColumnsInPlan(LogicalPlanNode* root,
-                        const Catalog* catalog = nullptr);
+                        const CatalogView& catalog = {});
 void FinalizeCoveringFlags(LogicalPlanNode* node);
 
 // -----------------------------------------------------------------------------
@@ -208,7 +208,7 @@ struct OrderedIndexCandidate {
 [[nodiscard]] std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
-    std::optional<bool> unique_nulls_first, const Catalog* catalog,
+    std::optional<bool> unique_nulls_first, const CatalogView& catalog,
     const CostParameters& cost_params = kDefaultCostParameters,
     SelectivityConfig sel_cfg = {});
 

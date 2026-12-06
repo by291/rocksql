@@ -657,7 +657,7 @@ Status BuildPipelineChain(
       mark_serial();
       *out_source = std::make_unique<PhysicalVirtualScan>(
           scan.virtual_table, scan.projected_col_indices,
-          exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr);
+          exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr, exec_ctx);
       record_source_plan(&node);
       return Status::Ok();
     }

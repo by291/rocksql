@@ -642,11 +642,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(
         s->Execute("CREATE TABLE ephemeral (id INT PRIMARY KEY)").ok());
-    {
-      ScopedCatalogTxnView view(s->active_txn());
-      ephem_tid =
-          db->catalog()->GetTable("public", "ephemeral").value()->table_id;
-    }
+    ephem_tid = db->catalog()
+                    ->View(s->active_txn())
+                    .GetTable("public", "ephemeral")
+                    .value()
+                    ->table_id;
     ASSERT_TRUE(s->Execute("INSERT INTO ephemeral VALUES (1), (2)").ok());
     ASSERT_TRUE(s->Execute("DROP TABLE ephemeral").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO victim VALUES (99)").ok());
@@ -683,11 +683,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("BEGIN").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_kl_gone").ok());
     ASSERT_TRUE(s->Execute("CREATE TABLE kl_gone (a INT NOT NULL)").ok());
-    {
-      ScopedCatalogTxnView view(s->active_txn());
-      kl_gone_tid =
-          db->catalog()->GetTable("public", "kl_gone").value()->table_id;
-    }
+    kl_gone_tid = db->catalog()
+                      ->View(s->active_txn())
+                      .GetTable("public", "kl_gone")
+                      .value()
+                      ->table_id;
     ASSERT_TRUE(s->Execute("INSERT INTO kl_gone VALUES (1)").ok());
     EXPECT_FALSE(db->engine()
                      ->GetSys("seq:rowid:" + std::to_string(kl_gone_tid))
@@ -697,11 +697,11 @@ TEST(TransactionalDdlTest,
     ASSERT_TRUE(s->Execute("RELEASE sp_kl_gone").ok());
 
     ASSERT_TRUE(s->Execute("CREATE TABLE keyless (a INT NOT NULL)").ok());
-    {
-      ScopedCatalogTxnView view(s->active_txn());
-      keyless_tid =
-          db->catalog()->GetTable("public", "keyless").value()->table_id;
-    }
+    keyless_tid = db->catalog()
+                      ->View(s->active_txn())
+                      .GetTable("public", "keyless")
+                      .value()
+                      ->table_id;
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (10), (20)").ok());
     ASSERT_TRUE(s->Execute("SAVEPOINT sp_kl").ok());
     ASSERT_TRUE(s->Execute("INSERT INTO keyless VALUES (30)").ok());
@@ -1469,12 +1469,11 @@ TEST(TransactionalDdlTest,
       // `COMMIT` -> must fail `40001` BEFORE touching `cf_meta`.
       ASSERT_TRUE(
           s1->Execute("CREATE TABLE doomed_t (id INT PRIMARY KEY)").ok());
-      uint32_t doomed_tid = 0;
-      {
-        ScopedCatalogTxnView view(s1->active_txn());
-        doomed_tid =
-            db->catalog()->GetTable("public", "doomed_t").value()->table_id;
-      }
+      const uint32_t doomed_tid = db->catalog()
+                                      ->View(s1->active_txn())
+                                      .GetTable("public", "doomed_t")
+                                      .value()
+                                      ->table_id;
 
       auto doomed_commit = s1->Execute("COMMIT");
       EXPECT_FALSE(doomed_commit.ok());

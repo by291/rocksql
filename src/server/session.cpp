@@ -585,8 +585,13 @@ Session::Session(Database* db, SessionInitInfo init)
   }
 }
 
+CatalogView Session::MakeCatalogView(Transaction* txn) const noexcept {
+  return CatalogView(db_ != nullptr ? db_->catalog() : nullptr, txn,
+                     config_.effective().search_path);
+}
+
 OptimizerContext Session::BuildOptimizerContext(
-    const Catalog* catalog, uint64_t snapshot_read_ts) const noexcept {
+    const CatalogView& catalog, uint64_t snapshot_read_ts) const noexcept {
   return PlanCacheManager::BuildOptimizerContext(catalog, config_,
                                                  snapshot_read_ts);
 }
@@ -682,11 +687,15 @@ std::string FormatPlanCommandTag(const PhysicalPlanNode* root,
 
 }  // namespace session_detail
 
-MdlExecContext Session::BuildMdlExecContext() const noexcept {
+MdlExecContext Session::BuildMdlExecContext(
+    Transaction* viewer_txn) const noexcept {
+  Transaction* effective_txn =
+      (viewer_txn != nullptr) ? viewer_txn : active_txn_.get();
   return MdlExecContext{
       .activity = activity_.get(),
       .session_pid = conn_id_,
       .lock_timeout_ms = config_.effective().lock_timeout_ms,
+      .catalog_view = MakeCatalogView(effective_txn),
   };
 }
 
@@ -716,7 +725,7 @@ Result<PreparedExecutionPlan> Session::PreparePlanForExecution(
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   return PlanCacheManager::PreparePlan(db_->catalog(), mdl_planner_,
-                                       BuildMdlExecContext(), config_, stmt,
+                                       BuildMdlExecContext(txn), config_, stmt,
                                        txn, param_type_hints, exec_ctx,
                                        plan_cache);
 }
@@ -1401,10 +1410,6 @@ Result<QueryResult> Session::ExecuteStatement(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
-  // Activate this session's effective `search_path` for MDL extraction,
-  // binding, planning, execution, and `pg_catalog` introspection functions.
-  ScopedSearchPath search_path_guard(config_.effective().search_path);
-
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_state_) {
       case TxnState::FAILED_TXN:
@@ -1707,9 +1712,6 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
   TxnManager* txn_mgr = db_->txn_manager();
-  // Expose only this transaction's uncommitted DDL overlay to all catalog
-  // lookups/allocations during statement execution inside `IN_TXN`.
-  ScopedCatalogTxnView catalog_view(active_txn_.get());
 
   // ---------------------------------------------------------------------------
   // Transaction Control in IN_TXN (`'T'`)

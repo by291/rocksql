@@ -503,8 +503,11 @@ class Session {
     void ReleaseMaterializedPayload() noexcept;
   };
 
+  [[nodiscard]] CatalogView MakeCatalogView(
+      Transaction* txn = nullptr) const noexcept;
+
   [[nodiscard]] OptimizerContext BuildOptimizerContext(
-      const Catalog* catalog, uint64_t snapshot_read_ts) const noexcept;
+      const CatalogView& catalog, uint64_t snapshot_read_ts) const noexcept;
 
   [[nodiscard]] static bool IsTxnEndStatement(
       const ast::Statement& stmt) noexcept;
@@ -518,7 +521,8 @@ class Session {
   [[nodiscard]] Status HandleParseError(Status err);
   [[nodiscard]] bool NeedsSafeSnapshot(const Transaction* txn) const noexcept;
   [[nodiscard]] Status EnsureSafeSnapshot(Transaction* txn);
-  [[nodiscard]] MdlExecContext BuildMdlExecContext() const noexcept;
+  [[nodiscard]] MdlExecContext BuildMdlExecContext(
+      Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] Status AcquireMdlTargets(
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets);
   [[nodiscard]] Status AcquireStatementMdl(

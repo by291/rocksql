@@ -41,7 +41,7 @@ namespace rocksql::cost_detail {
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept;
 
 [[nodiscard]] std::optional<TableStats> LookupTableStats(
-    const TableCatalogEntry* table, const Catalog* catalog);
+    const TableCatalogEntry* table, const CatalogView& catalog);
 
 [[nodiscard]] double EstimateLimitRows(double child_rows,
                                        const BoundExpr* limit_expr,

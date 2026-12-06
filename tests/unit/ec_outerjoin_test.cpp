@@ -47,7 +47,7 @@ BoundWhereContext BindWhereOverLeftJoin(const Catalog& catalog,
       "SELECT a.id FROM a LEFT JOIN b ON a.id = b.aid WHERE " + where_sql;
   auto stmts = Parser::Parse(sql);
   EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
-  auto bound = Binder::Bind(*stmts.value()[0], catalog);
+  auto bound = Binder::Bind(*stmts.value()[0], catalog.View());
   EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();

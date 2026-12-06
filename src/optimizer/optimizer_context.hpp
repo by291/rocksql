@@ -31,11 +31,11 @@
 #include <limits>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/config.hpp"
 
 namespace rocksql {
 
-class Catalog;
 class LogicalPropertyDeriver;
 class Value;
 struct CteLogicalPropertiesMap;
@@ -182,7 +182,7 @@ struct OptimizerStats {
 // Authoritative context passed to optimizer passes, `CostModel`, and physical
 // lowering (`Planner::CreatePhysicalPlan`).
 struct OptimizerContext {
-  const Catalog* catalog = nullptr;
+  CatalogView catalog;
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
   OptimizerConfig config;
   OptimizerStats* stats = nullptr;  // Optional non-owning observer.

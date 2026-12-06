@@ -284,7 +284,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
   auto build_logical = [&](const std::string& sql) {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto lp = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(lp.ok()) << lp.status().message();
@@ -313,7 +313,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
     const std::string q =
         "SELECT c.id, p.tag FROM c JOIN p ON c.a = p.a AND c.b = p.b";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d(db->catalog());
+    LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_NEAR(d.Derive(*lp).estimated_rows, 10000.0, 200.0);
 
     // Physical HashJoin
@@ -337,7 +337,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
         "SELECT c.id, p.tag FROM c JOIN p ON c.a = p.a AND c.b = p.b "
         "WHERE p.tag = 1";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d(db->catalog());
+    LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_NEAR(d.Derive(*lp).estimated_rows, 1000.0, 100.0);
     EXPECT_NEAR(explain_join_rows(q, "HashJoin"), 1000.0, 100.0);
   }
@@ -348,7 +348,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
         "SELECT c_null.id, p.tag FROM c_null JOIN p "
         "ON c_null.a = p.a AND c_null.b = p.b";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d(db->catalog());
+    LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_NEAR(d.Derive(*lp).estimated_rows, 8000.0, 200.0);
     EXPECT_NEAR(explain_join_rows(q, "HashJoin"), 8000.0, 200.0);
   }
@@ -359,7 +359,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
     const std::string q =
         "SELECT e.id, m.id FROM emp e JOIN emp m ON e.mgr_id = m.id";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d(db->catalog());
+    LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_NEAR(d.Derive(*lp).estimated_rows, 999.0, 20.0);
   }
 
@@ -371,10 +371,10 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
         "SELECT lc.id, p.tag FROM late_c lc JOIN p "
         "ON lc.a = p.a AND lc.b = p.b";
     auto lp = build_logical(q);
-    LogicalPropertyDeriver d_old(db->catalog(), fk_commit_ts - 1);
+    LogicalPropertyDeriver d_old(db->catalog()->View(), fk_commit_ts - 1);
     EXPECT_NEAR(d_old.Derive(*lp).estimated_rows, 500.0, 100.0);
 
-    LogicalPropertyDeriver d_new(db->catalog(), fk_commit_ts);
+    LogicalPropertyDeriver d_new(db->catalog()->View(), fk_commit_ts);
     EXPECT_NEAR(d_new.Derive(*lp).estimated_rows, 10000.0, 200.0);
   }
 
@@ -387,17 +387,17 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
         "ON c.a = p.a AND c.b = p.b WHERE c.a = 1 AND p.a = 2";
     auto lp_c = build_logical(q_contra);
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     // Test raw LogicalFilter-pushed plan via LogicalPropertyDeriver directly.
     auto opt = Optimizer::Optimize(std::move(lp_c), ctx);
-    LogicalPropertyDeriver d(db->catalog());
+    LogicalPropertyDeriver d(db->catalog()->View());
     EXPECT_DOUBLE_EQ(d.Derive(*opt).estimated_rows, 0.0);
 
     const std::string q_ndf =
         "SELECT c_null.id, p.tag FROM c_null JOIN p "
         "ON c_null.a IS NOT DISTINCT FROM p.a AND c_null.b IS NOT DISTINCT FROM p.b";
     auto lp_n = build_logical(q_ndf);
-    LogicalPropertyDeriver dn(db->catalog());
+    LogicalPropertyDeriver dn(db->catalog()->View());
     // Must NOT jump to 8,000 via FK-PK (independent ~500).
     EXPECT_LT(dn.Derive(*lp_n).estimated_rows, 1500.0);
   }
@@ -697,12 +697,12 @@ TEST(Phase43bCostAndFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
   // polluted by `parallel_setup_cost = 1000.0`).
   auto parsed = Parser::Parse("SELECT id FROM par_t LIMIT 10");
   ASSERT_TRUE(parsed.ok());
-  auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
   ASSERT_TRUE(bound.ok());
   auto lp = Planner::CreateLogicalPlan(*bound.value());
   ASSERT_TRUE(lp.ok());
   OptimizerContext octx;
-  octx.catalog = db->catalog();
+  octx.catalog = db->catalog()->View();
   octx.config.max_parallel_workers = 4;
   auto phys = Planner::CreatePhysicalPlan(*lp.value(), octx);
   ASSERT_TRUE(phys.ok());
@@ -723,14 +723,14 @@ TEST(Phase43bCostAndFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
                              std::unique_ptr<PhysicalPlanNode>* out_phys) {
     auto parsed = Parser::Parse(sql);
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto lp = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(lp.ok()) << lp.status().message();
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto opt = Planner::OptimizeLogicalPlan(std::move(lp).value(), octx);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     if (out_lp != nullptr) {
       *out_lp = deriver.Derive(*opt);
     }
@@ -901,7 +901,7 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
                           bool optimize = true) {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     EXPECT_TRUE(bound.ok());
     auto lp = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(lp.ok());
@@ -915,11 +915,11 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    report `LogicalSubtreeHasParallelSource == false`.
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     octx.config.max_parallel_workers = 4;
     auto lp = plan_logical(
         "SELECT a.id, b.id FROM rh_a a JOIN rh_b b ON a.k < b.k", octx);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     (void)deriver.Derive(*lp);
     octx.logical_props = &deriver;
     EXPECT_FALSE(CostModel::LogicalSubtreeHasParallelSource(*lp, &octx));
@@ -931,7 +931,7 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
     const std::string vol_agg =
         "SELECT COUNT(*) FILTER (WHERE random() < 0.5) FROM rh_a";
     OptimizerContext ctx_seq;
-    ctx_seq.catalog = db->catalog();
+    ctx_seq.catalog = db->catalog()->View();
     ctx_seq.config.max_parallel_workers = 1;
     OptimizerContext ctx_par = ctx_seq;
     ctx_par.config.max_parallel_workers = 4;
@@ -966,7 +966,7 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    falls back to `EstimateSortCost`.
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto lp_lim = plan_logical(
         "SELECT payload FROM rh_a ORDER BY k LIMIT 10", octx);
     auto lp_sort = plan_logical("SELECT payload FROM rh_a ORDER BY k", octx);
@@ -988,13 +988,13 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    consumer (`children[1]`), matching `PipelineBuilder`.
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     octx.config.max_parallel_workers = 4;
     auto lp_cte = plan_logical(
         "WITH c AS MATERIALIZED (SELECT id, k FROM rh_a) "
         "SELECT id, k FROM c",
         octx);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     (void)deriver.Derive(*lp_cte);
     octx.logical_props = &deriver;
     EXPECT_TRUE(CostModel::LogicalSubtreeHasParallelSource(*lp_cte, &octx));
@@ -1006,10 +1006,10 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    canonically (`ndv == 1`, NOT unique).
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto lp = plan_logical(
         "SELECT x FROM unnest(ARRAY['NaN'::float8, 'NaN'::float8]) AS x", octx);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties props = deriver.Derive(*lp);
     EXPECT_NEAR(props.estimated_rows, 2.0, 1e-6);
     EXPECT_TRUE(props.unique_keys.empty());
@@ -1041,10 +1041,10 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    wrappers before constant folding) marks `known_empty = true`.
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto raw_lp = plan_logical(
         "SELECT g FROM generate_series(1, NULL) AS g", octx, /*optimize=*/false);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties props = deriver.Derive(*raw_lp);
     EXPECT_TRUE(props.known_empty);
     EXPECT_DOUBLE_EQ(props.estimated_rows, 0.0);
@@ -1054,12 +1054,12 @@ TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
   //    does NOT square FK-PK selectivity.
   {
     OptimizerContext octx;
-    octx.catalog = db->catalog();
+    octx.catalog = db->catalog()->View();
     auto raw_lp = plan_logical(
         "SELECT b.id, a.payload FROM rh_b b JOIN rh_a a "
         "ON b.k = a.id AND b.k = a.id",
         octx, /*optimize=*/false);
-    LogicalPropertyDeriver deriver(db->catalog());
+    LogicalPropertyDeriver deriver(db->catalog()->View());
     const LogicalProperties props = deriver.Derive(*raw_lp);
     EXPECT_NEAR(props.estimated_rows, 10000.0, 1.0);
   }

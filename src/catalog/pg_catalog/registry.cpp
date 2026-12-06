@@ -114,7 +114,7 @@ const VirtualTable* LookupVirtualCatalogTable(std::string_view name) noexcept {
 }
 
 double EstimateVirtualTableRows(const VirtualTable* table,
-                                const Catalog* catalog) noexcept {
+                                const CatalogView& catalog) noexcept {
   if (table == nullptr || table->estimate_rows == nullptr) {
     return 0.0;
   }
@@ -122,7 +122,7 @@ double EstimateVirtualTableRows(const VirtualTable* table,
 }
 
 std::vector<std::vector<Value>> MaterializeVirtualTableRows(
-    const VirtualTable* table, const Catalog* catalog,
+    const VirtualTable* table, const CatalogView& catalog,
     std::span<const uint32_t> projected_col_indices) {
   if (table == nullptr || table->materialize == nullptr) {
     return {};

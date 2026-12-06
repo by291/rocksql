@@ -189,7 +189,7 @@ BuildSubqueryOutputColumns(const BoundSelect& sub,
 Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
     const ast::SelectStmt& query, const std::vector<std::string>& col_aliases,
     std::string alias, std::string_view err_label, bool is_cte,
-    const Catalog& catalog, ParamBindState* params, const CteScope* scope,
+    const CatalogView& catalog, ParamBindState* params, const CteScope* scope,
     const BindContext* parent_ctx, BindContext* out_ctx,
     ViewExpandState* view_state) {
   auto sub_res = BindSelectNode(query, catalog, params, scope, parent_ctx,
@@ -232,7 +232,7 @@ Result<std::unique_ptr<BoundSubqueryTableRef>> BindSubqueryRelation(
 //     and emits `BoundCteScanRef` with a fresh `table_index`.
 Result<std::unique_ptr<BoundTableRef>> BindCteReference(
     const CteBindingEntry& entry, const std::string& raw_table_name,
-    const std::string& raw_alias, const Catalog& catalog,
+    const std::string& raw_alias, const CatalogView& catalog,
     ParamBindState* params, const BindContext* parent_ctx,
     BindContext* out_ctx, ViewExpandState* view_state) {
   std::string eff_alias = !raw_alias.empty() ? raw_alias : raw_table_name;
@@ -311,18 +311,19 @@ Result<std::unique_ptr<BoundTableRef>> BindCteReference(
       cte_def.col_types, table_index);
 }
 
-// Resolves a FROM relation reference via `Catalog::ResolveRelation` (honoring
-// `ScopedSearchPath` and explicit `pg_catalog` ordering):
+// Resolves a FROM relation reference via `CatalogView::ResolveRelation`
+// (honoring `catalog`'s explicit `search_path` and `pg_catalog` ordering):
 //   - Base table -> `BoundBaseTableRef`
 //   - Read-only `VIEW` -> inline expansion into `BoundSubqueryTableRef` under
-//     `ScopedSearchPath(view->created_search_path)` with isolated CTE, parent,
+//     `catalog.WithSearchPath(view->created_search_path)` with isolated CTE,
+//     parent,
 //     and parameter scopes (`cte_scope = nullptr`, `parent_ctx = nullptr`,
 //     `params = nullptr`), registering `TableBinding{schema, view_name, alias}`
 //     so unaliased `SELECT s.v.*` and `SELECT s.v.col` work cleanly.
 //   - Virtual `pg_catalog` relation -> `BoundVirtualTableRef`
 //   - Sequence -> rejected with `42809 WRONG_OBJECT_TYPE`
 Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
-    const ast::TableRef& tr, const Catalog& catalog, BindContext* out_ctx,
+    const ast::TableRef& tr, const CatalogView& catalog, BindContext* out_ctx,
     std::shared_ptr<const TableCatalogEntry>* out_base_tbl,
     ViewExpandState* view_state) {
   const uint64_t table_index = AllocateTableIndex();
@@ -443,9 +444,10 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
 
     std::unique_ptr<BoundSelect> bound_sub;
     {
-      ScopedSearchPath view_sp(view->created_search_path);
+      const CatalogView view_catalog =
+          catalog.WithSearchPath(view->created_search_path);
       ScopedViewRecursionGuard rec_guard(vs, view->view_id);
-      auto sub_res = BindSelectNode(inner_sel, catalog, /*params=*/nullptr,
+      auto sub_res = BindSelectNode(inner_sel, view_catalog, /*params=*/nullptr,
                                     /*cte_scope=*/nullptr,
                                     /*parent_ctx=*/nullptr,
                                     /*fallback_col_types=*/{}, vs);
@@ -606,7 +608,7 @@ void AppendLateralScopeBindings(const BindContext& src, BindContext* dst) {
 }
 
 Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
-    const ast::TableFuncExpr& tf, const Catalog& catalog, ParamBindState* params,
+    const ast::TableFuncExpr& tf, const CatalogView& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx, const BindContext* lateral_ctx = nullptr,
     const BindContext* forbidden_lateral_ctx = nullptr,
@@ -647,7 +649,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
   arg_ctx.params = params;
   arg_ctx.parent = has_lateral_scope ? lateral_ctx : parent_ctx;
   arg_ctx.cte_scope = cte_scope;
-  arg_ctx.catalog = &catalog;
+  arg_ctx.catalog = catalog;
   arg_ctx.view_expand_state = view_state;
 
   auto bind_res = fn->bind(*fn, tf, arg_ctx);
@@ -661,7 +663,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
       probe_ctx.params = params;
       probe_ctx.parent = parent_ctx;
       probe_ctx.cte_scope = cte_scope;
-      probe_ctx.catalog = &catalog;
+      probe_ctx.catalog = catalog;
       probe_ctx.view_expand_state = view_state;
       if (has_lateral_scope) {
         AppendLateralScopeBindings(*lateral_ctx, &probe_ctx);
@@ -673,7 +675,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableFuncExpr(
       probe_arg_ctx.parent = &probe_ctx;
       probe_arg_ctx.view_expand_state = view_state;
       probe_arg_ctx.cte_scope = cte_scope;
-      probe_arg_ctx.catalog = &catalog;
+      probe_arg_ctx.catalog = catalog;
       if (fn->bind(*fn, tf, probe_arg_ctx).ok()) {
         return MakeForbiddenLateralJoinError();
       }
@@ -844,7 +846,7 @@ Result<std::unique_ptr<BoundExpr>> BindJoinUsingClause(
 }
 
 Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
-    const ast::JoinTableExpr& join, const Catalog& catalog,
+    const ast::JoinTableExpr& join, const CatalogView& catalog,
     ParamBindState* params, const CteScope* cte_scope,
     const BindContext* parent_ctx, BindContext* out_ctx,
     const BindContext* lateral_ctx = nullptr,
@@ -880,7 +882,7 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   left_ctx.params = params;
   left_ctx.parent = parent_ctx;
   left_ctx.cte_scope = left_cte_ptr;
-  left_ctx.catalog = &catalog;
+  left_ctx.catalog = catalog;
   left_ctx.view_expand_state = view_state;
   auto left_res = BindTableExpr(*join.left, catalog, params, left_cte_ptr,
                                 parent_ctx, &left_ctx, lateral_ctx,
@@ -901,14 +903,14 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   rhs_lateral_ctx.params = params;
   rhs_lateral_ctx.parent = parent_ctx;
   rhs_lateral_ctx.cte_scope = right_cte_ptr;
-  rhs_lateral_ctx.catalog = &catalog;
+  rhs_lateral_ctx.catalog = catalog;
   rhs_lateral_ctx.view_expand_state = view_state;
 
   BindContext rhs_forbidden_ctx;
   rhs_forbidden_ctx.params = params;
   rhs_forbidden_ctx.parent = parent_ctx;
   rhs_forbidden_ctx.cte_scope = right_cte_ptr;
-  rhs_forbidden_ctx.catalog = &catalog;
+  rhs_forbidden_ctx.catalog = catalog;
   rhs_forbidden_ctx.view_expand_state = view_state;
 
   if (lateral_ctx != nullptr) {
@@ -933,7 +935,7 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   right_ctx.params = params;
   right_ctx.parent = parent_ctx;
   right_ctx.cte_scope = right_cte_ptr;
-  right_ctx.catalog = &catalog;
+  right_ctx.catalog = catalog;
   right_ctx.view_expand_state = view_state;
   auto right_res = BindTableExpr(*join.right, catalog, params, right_cte_ptr,
                                  parent_ctx, &right_ctx, rhs_lat_ptr,
@@ -950,7 +952,7 @@ Result<std::unique_ptr<BoundTableRef>> BindJoinTableExpr(
   join_ctx.params = params;
   join_ctx.parent = parent_ctx;
   join_ctx.cte_scope = cte_scope;
-  join_ctx.catalog = &catalog;
+  join_ctx.catalog = catalog;
   join_ctx.view_expand_state = view_state;
   for (const TableBinding& b : left_ctx.tables) {
     Status st = AddTableBinding(&join_ctx, b);
@@ -1619,7 +1621,7 @@ size_t CountWorkTableRefs(const BoundTableRef* ref, uint64_t cte_id) noexcept {
 // UNION [ALL] recursive)`), enforcing PostgreSQL `42P19` structural rules and
 // `42804` anchor-driven type compatibility.
 Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
-    const ast::CteDef& cte, const Catalog& catalog, ParamBindState* params,
+    const ast::CteDef& cte, const CatalogView& catalog, ParamBindState* params,
     const std::shared_ptr<CteScope>& cte_visible_scope,
     const BindContext* parent_ctx, uint32_t def_depth,
     ViewExpandState* view_state) {
@@ -1867,7 +1869,7 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
     outer_ctx.params = params;
     outer_ctx.parent = parent_ctx;
     outer_ctx.cte_scope = &anchor_scope;
-    outer_ctx.catalog = &catalog;
+    outer_ctx.catalog = catalog;
 
     if (Status st = BindSetOrderAndLimit(q, outer_ctx, &shell); !st.ok()) {
       return st;
@@ -1908,7 +1910,7 @@ uint32_t SubqueryNestingDepth(const BindContext* parent_ctx) noexcept {
 }
 
 Status BuildLocalCteScope(const std::vector<ast::CteDef>& ctes,
-                          bool with_recursive, const Catalog& catalog,
+                          bool with_recursive, const CatalogView& catalog,
                           ParamBindState* params,
                           const CteScope* outer_cte_scope,
                           const BindContext* parent_ctx, CteScope* out_scope,
@@ -2199,7 +2201,7 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
 }
 
 Result<std::unique_ptr<BoundSelect>> BindUnionSelect(
-    const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
+    const ast::SelectStmt& stmt, const CatalogView& catalog, ParamBindState* params,
     const CteScope* local_cte_scope, const BindContext* parent_ctx,
     const BindContext& ctx, std::unique_ptr<BoundSelect> bound,
     std::span<const LogicalType> fallback_col_types,
@@ -2370,7 +2372,7 @@ Result<std::unique_ptr<BoundSelect>> BindValuesSelect(
   return bound;
 }
 
-Status BindSelectFromClause(const ast::SelectStmt& stmt, const Catalog& catalog,
+Status BindSelectFromClause(const ast::SelectStmt& stmt, const CatalogView& catalog,
                             ParamBindState* params,
                             const CteScope& local_cte_scope,
                             const BindContext* parent_ctx, BindContext* ctx,
@@ -3173,14 +3175,14 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
 // -----------------------------------------------------------------------------
 
 Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
-    const ast::TableExpr& node, const Catalog& catalog, ParamBindState* params,
+    const ast::TableExpr& node, const CatalogView& catalog, ParamBindState* params,
     const CteScope* cte_scope, const BindContext* parent_ctx,
     BindContext* out_ctx, const BindContext* lateral_ctx,
     const BindContext* forbidden_lateral_ctx, ViewExpandState* view_state) {
   out_ctx->params = params;
   out_ctx->parent = parent_ctx;
   out_ctx->cte_scope = cte_scope;
-  out_ctx->catalog = &catalog;
+  out_ctx->catalog = catalog;
   out_ctx->view_expand_state = view_state;
 
   if (node.kind == ast::TableExprKind::TABLE_REF) {
@@ -3238,7 +3240,7 @@ Result<std::unique_ptr<BoundTableRef>> BindTableExpr(
         probe_ctx.params = params;
         probe_ctx.parent = parent_ctx;
         probe_ctx.cte_scope = sub_cte_ptr;
-        probe_ctx.catalog = &catalog;
+        probe_ctx.catalog = catalog;
         probe_ctx.view_expand_state = view_state;
         if (use_lateral_scope) {
           AppendLateralScopeBindings(*lateral_ctx, &probe_ctx);
@@ -3381,7 +3383,7 @@ Result<std::unordered_map<std::string, ResolvedWindowSpec>> ResolveNamedWindows(
 }
 
 Result<std::unique_ptr<BoundSelect>> BindSelectNode(
-    const ast::SelectStmt& stmt, const Catalog& catalog, ParamBindState* params,
+    const ast::SelectStmt& stmt, const CatalogView& catalog, ParamBindState* params,
     const CteScope* outer_cte_scope, const BindContext* parent_ctx,
     std::span<const LogicalType> fallback_col_types,
     ViewExpandState* view_state) {
@@ -3401,7 +3403,7 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   ctx.params = params;
   ctx.parent = parent_ctx;
   ctx.cte_scope = &local_cte_scope;
-  ctx.catalog = &catalog;
+  ctx.catalog = catalog;
   ctx.view_expand_state = view_state;
 
   if (stmt.set_op != ast::SetOpKind::NONE) {
@@ -3533,7 +3535,7 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindSelect(
-    const ast::SelectStmt& stmt, const Catalog& catalog,
+    const ast::SelectStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, ViewExpandState* view_state) {
   auto res = BindSelectNode(stmt, catalog, params, /*outer_cte_scope=*/nullptr,
                             /*parent_ctx=*/nullptr, /*fallback_col_types=*/{},

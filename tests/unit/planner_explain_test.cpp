@@ -76,7 +76,7 @@ struct TempPlanEnv {
   std::unique_ptr<PhysicalPlanNode> PlanSql(const char* sql) const {
     auto stmts = Parser::Parse(sql);
     EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
-    auto bound = Binder::Bind(*stmts.value()[0], *catalog);
+    auto bound = Binder::Bind(*stmts.value()[0], catalog->View());
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
@@ -501,7 +501,7 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
     auto stmts =
         Parser::Parse("SELECT id FROM users WHERE age = 20 AND bio = 'hi'")
             .value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
     logical = Planner::OptimizeLogicalPlan(std::move(logical));
@@ -731,12 +731,12 @@ TEST(PlannerExplainTest,
                      "FROM big_tbl JOIN small_tbl ON big_tbl.id = small_tbl.id "
                      "FOR UPDATE OF big_tbl FOR SHARE OF small_tbl")
                      .value();
-    auto bound = Binder::Bind(*stmts[0], *env.catalog).value();
+    auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     logical =
-        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog.get());
+        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog->View());
     auto phys =
-        Planner::CreatePhysicalPlan(*logical, env.catalog.get()).value();
+        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);

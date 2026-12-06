@@ -146,7 +146,7 @@ Status GuardPostSnapshotWrites(const Catalog& catalog, uint32_t table_id,
 
 // Returns true iff `(schema, name)` is already taken by any visible table,
 // index, sequence, or explicit PK (`EffectivePkName()`) in `catalog`.
-bool RelationNameExists(const Catalog& catalog, std::string_view schema,
+bool RelationNameExists(const CatalogView& catalog, std::string_view schema,
                         std::string_view name) {
   return catalog.RelationNameExists(schema, name);
 }
@@ -180,7 +180,7 @@ std::unordered_set<std::string> CollectTableConstraintNames(
 // name starting at `base` and trying `base + "1"`, `base + "2"`, ...
 std::string PickAutoName(const std::unordered_set<std::string>& used_names,
                          const std::string& base, bool check_relation_ns,
-                         const Catalog& catalog, std::string_view schema) {
+                         const CatalogView& catalog, std::string_view schema) {
   auto taken = [&](const std::string& cand) {
     if (used_names.contains(cand)) {
       return true;
@@ -716,7 +716,7 @@ Result<Value> EvalSingleRowExpr(const BoundExpr& expr,
 // Parses and binds all persisted `CHECK` constraints on `tbl` against its
 // current user columns.
 Result<std::vector<std::unique_ptr<BoundExpr>>> BindAllTableChecks(
-    const TableCatalogEntry& tbl, const Catalog& catalog) {
+    const TableCatalogEntry& tbl, const CatalogView& catalog) {
   std::vector<std::unique_ptr<BoundExpr>> bound;
   bound.reserve(tbl.check_constraints.size());
 
@@ -1687,7 +1687,9 @@ Status StreamRewritePkChangingTable(
 // 1. `ALTER TABLE t RENAME TO new_name`
 Status HandleRenameTable(const TableCatalogEntry& cur,
                          const ast::AlterTableAction& act, Catalog* catalog,
-                         Transaction* txn, std::string* current_table_name) {
+                         Transaction* txn, const ExecContext* exec_ctx,
+                         std::string* current_table_name) {
+  const CatalogView cat_view = exec_ctx->CatalogView();
   if (act.new_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "new table name cannot be empty");
@@ -1695,14 +1697,14 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
   if (act.new_name == cur.table_name) {
     return Status::Ok();
   }
-  if (auto dep_views = catalog->ListDependentViewsOfTable(cur.table_id);
+  if (auto dep_views = cat_view.ListDependentViewsOfTable(cur.table_id);
       !dep_views.empty()) {
     return Status::Errorf(
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
         "cannot rename table \"{}\" because view \"{}\" depends on it",
         cur.table_name, dep_views.front()->view_name);
   }
-  if (RelationNameExists(*catalog, cur.schema_name, act.new_name)) {
+  if (RelationNameExists(cat_view, cur.schema_name, act.new_name)) {
     return Status::Errorf(SqlState::DUPLICATE_TABLE,
                           "relation \"{}\" already exists", act.new_name);
   }
@@ -1743,7 +1745,8 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
 // 2. `ALTER TABLE t RENAME COLUMN old_col TO new_col`
 Status HandleRenameColumn(const TableCatalogEntry& cur,
                           const ast::AlterTableAction& act, Catalog* catalog,
-                          Transaction* txn) {
+                          Transaction* txn, const ExecContext* exec_ctx) {
+  const CatalogView cat_view = exec_ctx->CatalogView();
   if (act.col_name == Catalog::kHiddenRowIdColumnName ||
       act.new_name == Catalog::kHiddenRowIdColumnName) {
     return Status::Error(SqlState::INVALID_TABLE_DEFINITION,
@@ -1760,7 +1763,7 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
   if (act.new_name == act.col_name) {
     return Status::Ok();
   }
-  if (auto dep_views = catalog->ListDependentViewsOfTableColumn(
+  if (auto dep_views = cat_view.ListDependentViewsOfTableColumn(
           cur.table_id, cur.columns[*old_idx].col_id);
       !dep_views.empty()) {
     return Status::Errorf(
@@ -1799,7 +1802,9 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
 // O(1) `ADD COLUMN` rows permanently immune to later `SET/DROP DEFAULT`.
 Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
                               const ast::AlterTableAction& act,
-                              Catalog* catalog, Transaction* txn) {
+                              Catalog* catalog, Transaction* txn,
+                              const ExecContext* exec_ctx) {
+  const CatalogView cat_view = exec_ctx->CatalogView();
   const size_t user_cnt = UserColCount(cur);
   const auto col_idx = cur.FindColumnIndex(act.col_name);
   if (!col_idx.has_value() || *col_idx >= user_cnt) {
@@ -1823,13 +1828,13 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
                            "SET DEFAULT requires an expression");
     }
     auto bound_res =
-        Binder::BindColumnDefaultExpr(*act.default_expr, col.type, *catalog);
+        Binder::BindColumnDefaultExpr(*act.default_expr, col.type, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
     col.default_expr_sql = act.default_expr_sql;
     col.default_seq_refs =
-        Binder::ExtractDefaultSequenceRefs(*act.default_expr, *catalog);
+        Binder::ExtractDefaultSequenceRefs(*act.default_expr, cat_view);
   } else {
     col.default_expr_sql.reset();
     col.default_seq_refs.clear();
@@ -1929,6 +1934,7 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
                          "CHECK constraint missing expression");
   }
 
+  const CatalogView cat_view = exec_ctx->CatalogView();
   const auto used = CollectTableConstraintNames(cur);
   std::string cname = act.check_spec.name;
   if (!cname.empty()) {
@@ -1940,12 +1946,12 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
     }
   } else {
     cname = PickAutoName(used, cur.table_name + "_check",
-                         /*check_relation_ns=*/false, *catalog,
+                         /*check_relation_ns=*/false, cat_view,
                          cur.schema_name);
   }
 
   auto bound_chk_res =
-      Binder::BindTableCheckExpr(cur, *act.check_spec.expr, *catalog);
+      Binder::BindTableCheckExpr(cur, *act.check_spec.expr, cat_view);
   if (!bound_chk_res.ok()) {
     return bound_chk_res.status();
   }
@@ -2022,6 +2028,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
   }
 
   const auto used = CollectTableConstraintNames(cur);
+  const CatalogView cat_view = exec_ctx->CatalogView();
   std::string cname = act.unique_spec.name;
   if (!cname.empty()) {
     if (used.contains(cname)) {
@@ -2030,7 +2037,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
                             "exists",
                             cname, cur.table_name);
     }
-    if (RelationNameExists(*catalog, cur.schema_name, cname)) {
+    if (RelationNameExists(cat_view, cur.schema_name, cname)) {
       return Status::Errorf(SqlState::DUPLICATE_TABLE,
                             "relation \"{}\" already exists", cname);
     }
@@ -2040,7 +2047,7 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
       base += "_" + cn;
     }
     base += "_key";
-    cname = PickAutoName(used, base, /*check_relation_ns=*/true, *catalog,
+    cname = PickAutoName(used, base, /*check_relation_ns=*/true, cat_view,
                          cur.schema_name);
   }
 
@@ -2137,8 +2144,9 @@ Status HandleAddUnique(const TableCatalogEntry& cur,
 Status HandleAddForeignKey(const TableCatalogEntry& cur,
                            const ast::AlterTableAction& act, Catalog* catalog,
                            Transaction* txn, const ExecContext* exec_ctx) {
+  const CatalogView cat_view = exec_ctx->CatalogView();
   auto fk_res =
-      Binder::ValidateAndBuildAlterForeignKey(cur, act.fk_spec, *catalog);
+      Binder::ValidateAndBuildAlterForeignKey(cur, act.fk_spec, cat_view);
   if (!fk_res.ok()) {
     return fk_res.status();
   }
@@ -2160,7 +2168,7 @@ Status HandleAddForeignKey(const TableCatalogEntry& cur,
   const TableCatalogEntry* parent_ptr = &cur;
   std::shared_ptr<const TableCatalogEntry> parent_holder;
   if (fk.ref_table_id != cur.table_id) {
-    auto p_res = catalog->GetTableById(fk.ref_table_id);
+    auto p_res = cat_view.GetTableById(fk.ref_table_id);
     if (!p_res.ok()) {
       return p_res.status();
     }
@@ -2227,6 +2235,7 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
 
   const auto used = CollectTableConstraintNames(cur);
   std::string pk_name = act.constraint_name;
+  const CatalogView cat_view = exec_ctx->CatalogView();
   if (!pk_name.empty()) {
     if (used.contains(pk_name)) {
       return Status::Errorf(SqlState::DUPLICATE_OBJECT,
@@ -2234,13 +2243,13 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                             "exists",
                             pk_name, cur.table_name);
     }
-    if (RelationNameExists(*catalog, cur.schema_name, pk_name)) {
+    if (RelationNameExists(cat_view, cur.schema_name, pk_name)) {
       return Status::Errorf(SqlState::DUPLICATE_TABLE,
                             "relation \"{}\" already exists", pk_name);
     }
   } else {
     pk_name = PickAutoName(used, cur.table_name + "_pkey",
-                           /*check_relation_ns=*/true, *catalog,
+                           /*check_relation_ns=*/true, cat_view,
                            cur.schema_name);
   }
 
@@ -2299,10 +2308,11 @@ Status AuditOrCascadeIncomingFks(
     const std::function<bool(const ForeignKeyConstraintDef&)>& depends_pred,
     bool cascade, std::string_view dropped_desc, Catalog* catalog,
     Transaction* txn, TableCatalogEntry* self_updated_out) {
+  const CatalogView cat_view = catalog->View(txn);
   std::unordered_map<uint32_t, std::unordered_set<uint32_t>> fks_to_drop_by_tid;
 
   for (const auto& [child_tbl, fk] :
-       catalog->ListReferencingForeignKeys(parent.table_id)) {
+       cat_view.ListReferencingForeignKeys(parent.table_id)) {
     if (!depends_pred(fk)) {
       continue;
     }
@@ -2325,7 +2335,7 @@ Status AuditOrCascadeIncomingFks(
       continue;
     }
 
-    auto child_res = catalog->GetTableById(child_tid);
+    auto child_res = cat_view.GetTableById(child_tid);
     if (!child_res.ok()) {
       return child_res.status();
     }
@@ -2435,7 +2445,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 
     auto transform = [&](std::span<const Value> old_row)
         -> Result<std::vector<Value>> {
-      auto rid_res = catalog->AllocateRowId(tid);
+      auto rid_res = catalog->AllocateRowId(tid, txn);
       if (!rid_res.ok()) {
         return rid_res.status();
       }
@@ -2488,7 +2498,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                           cur.table_name);
   }
 
-  auto resolved_type_res = Binder::ResolveTypeRef(spec.type_ref, *catalog);
+  const CatalogView cat_view = exec_ctx->CatalogView();
+  auto resolved_type_res = Binder::ResolveTypeRef(spec.type_ref, cat_view);
   if (!resolved_type_res.ok()) {
     return resolved_type_res.status();
   }
@@ -2509,12 +2520,12 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   }
 
   // Guard referenced parent tables for inline `REFERENCES` under RR/SER,
-  // honoring `ScopedSearchPath` via `Catalog::ResolveTable`.
+  // honoring `cat_view`'s explicit `search_path` via `CatalogView::ResolveTable`.
   for (const ast::ForeignKeySpec& fk_spec : spec.foreign_keys) {
     if (fk_spec.ref_schema == "pg_catalog") {
       continue;
     }
-    auto p_res = catalog->ResolveTable(fk_spec.ref_schema, fk_spec.ref_table);
+    auto p_res = cat_view.ResolveTable(fk_spec.ref_schema, fk_spec.ref_table);
     if (p_res.ok() && p_res.value()->table_id != cur.table_id) {
       if (Status st = GuardPostSnapshotWrites(*catalog, p_res.value()->table_id,
                                               *txn, "ADD COLUMN REFERENCES");
@@ -2535,7 +2546,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     sreq.data_type = col_type;
     sreq.seq_name = PickAutoName(
         {}, cur.table_name + "_" + spec.name + "_seq",
-        /*check_relation_ns=*/true, *catalog, cur.schema_name);
+        /*check_relation_ns=*/true, cat_view, cur.schema_name);
 
     if (spec.identity != IdentityKind::NONE &&
         spec.identity_options.has_value()) {
@@ -2568,7 +2579,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         return expr_res.status();
       }
       auto bind_res =
-          Binder::BindColumnDefaultExpr(*expr_res.value(), col_type, *catalog);
+          Binder::BindColumnDefaultExpr(*expr_res.value(), col_type, cat_view);
       if (!bind_res.ok()) {
         return bind_res.status();
       }
@@ -2576,7 +2587,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     }
   } else if (spec.default_expr != nullptr) {
     auto bind_res =
-        Binder::BindColumnDefaultExpr(*spec.default_expr, col_type, *catalog);
+        Binder::BindColumnDefaultExpr(*spec.default_expr, col_type, cat_view);
     if (!bind_res.ok()) {
       return bind_res.status();
     }
@@ -2605,7 +2616,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       }};
     } else if (spec.default_expr != nullptr) {
       new_col.default_seq_refs =
-          Binder::ExtractDefaultSequenceRefs(*spec.default_expr, *catalog);
+          Binder::ExtractDefaultSequenceRefs(*spec.default_expr, cat_view);
     }
   }
 
@@ -2636,13 +2647,13 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                               "exists",
                               pk_name, cur.table_name);
       }
-      if (RelationNameExists(*catalog, cur.schema_name, pk_name)) {
+      if (RelationNameExists(cat_view, cur.schema_name, pk_name)) {
         return Status::Errorf(SqlState::DUPLICATE_TABLE,
                               "relation \"{}\" already exists", pk_name);
       }
     } else {
       pk_name = PickAutoName(used_names, cur.table_name + "_pkey",
-                             /*check_relation_ns=*/true, *catalog,
+                             /*check_relation_ns=*/true, cat_view,
                              cur.schema_name);
     }
     used_names.insert(pk_name);
@@ -2659,13 +2670,13 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                               "exists",
                               uname, cur.table_name);
       }
-      if (RelationNameExists(*catalog, cur.schema_name, uname)) {
+      if (RelationNameExists(cat_view, cur.schema_name, uname)) {
         return Status::Errorf(SqlState::DUPLICATE_TABLE,
                               "relation \"{}\" already exists", uname);
       }
     } else {
       uname = PickAutoName(used_names, cur.table_name + "_" + spec.name + "_key",
-                           /*check_relation_ns=*/true, *catalog,
+                           /*check_relation_ns=*/true, cat_view,
                            cur.schema_name);
     }
     used_names.insert(uname);
@@ -2691,12 +2702,12 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     } else {
       cname = PickAutoName(used_names,
                            cur.table_name + "_" + spec.name + "_check",
-                           /*check_relation_ns=*/false, *catalog,
+                           /*check_relation_ns=*/false, cat_view,
                            cur.schema_name);
     }
     used_names.insert(cname);
 
-    auto bound_c = Binder::BindTableCheckExpr(updated, *chk.expr, *catalog);
+    auto bound_c = Binder::BindTableCheckExpr(updated, *chk.expr, cat_view);
     if (!bound_c.ok()) {
       return bound_c.status();
     }
@@ -2710,7 +2721,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   std::vector<ForeignKeyConstraintDef> new_fks;
   for (const ast::ForeignKeySpec& fk_spec : spec.foreign_keys) {
     auto fk_res =
-        Binder::ValidateAndBuildAlterForeignKey(updated, fk_spec, *catalog);
+        Binder::ValidateAndBuildAlterForeignKey(updated, fk_spec, cat_view);
     if (!fk_res.ok()) {
       return fk_res.status();
     }
@@ -2960,7 +2971,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         return hr.status();
       }
       if (hr.value()) {
-        auto refreshed_res = catalog->GetTableById(cur.table_id);
+        auto refreshed_res = cat_view.GetTableById(cur.table_id);
         if (!refreshed_res.ok()) {
           return refreshed_res.status();
         }
@@ -2977,7 +2988,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
           const TableCatalogEntry* parent_ptr = &child_now;
           std::shared_ptr<const TableCatalogEntry> parent_holder;
           if (fk.ref_table_id != child_now.table_id) {
-            auto p_res = catalog->GetTableById(fk.ref_table_id);
+            auto p_res = cat_view.GetTableById(fk.ref_table_id);
             if (!p_res.ok()) {
               return p_res.status();
             }
@@ -3007,7 +3018,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       -> Result<std::vector<Value>> {
     Value fill_val = Value::Null(col_type);
     if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
-      auto nv_res = catalog->NextVal(created_seq->seq_id);
+      auto nv_res = catalog->NextVal(created_seq->seq_id, txn);
       if (!nv_res.ok()) {
         return nv_res.status();
       }
@@ -3077,7 +3088,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // Stream-validate inline `REFERENCES` FKs against the freshly committed
   // rows & indexes (supporting self-referencing FKs cleanly).
   if (!new_fks.empty()) {
-    auto refreshed_res = catalog->GetTableById(cur.table_id);
+    auto refreshed_res = cat_view.GetTableById(cur.table_id);
     if (!refreshed_res.ok()) {
       return refreshed_res.status();
     }
@@ -3087,7 +3098,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       const TableCatalogEntry* parent_ptr = &child_now;
       std::shared_ptr<const TableCatalogEntry> parent_holder;
       if (fk.ref_table_id != child_now.table_id) {
-        auto p_res = catalog->GetTableById(fk.ref_table_id);
+        auto p_res = cat_view.GetTableById(fk.ref_table_id);
         if (!p_res.ok()) {
           return p_res.status();
         }
@@ -3161,8 +3172,9 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   const uint32_t drop_idx = *drop_idx_opt;
   const uint32_t drop_col_id = cur.columns[drop_idx].col_id;
 
+  const CatalogView cat_view = exec_ctx->CatalogView();
   const auto direct_dep_views =
-      catalog->ListDependentViewsOfTableColumn(cur.table_id, drop_col_id);
+      cat_view.ListDependentViewsOfTableColumn(cur.table_id, drop_col_id);
   if (!direct_dep_views.empty() && !act.cascade) {
     return Status::Errorf(
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -3329,7 +3341,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // attached to `(cur.table_id, drop_col_id)`.
   if (!direct_dep_views.empty()) {
     const auto ordered_views =
-        catalog->CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
+        cat_view.CollectTransitiveDependentViewsReverseTopo(direct_dep_views);
     for (const auto& v : ordered_views) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                              /*if_exists=*/false, txn);
@@ -3340,7 +3352,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   }
 
   for (const SequenceCatalogEntry& seq :
-       catalog->ListOwnedSequences(cur.table_id)) {
+       cat_view.ListOwnedSequences(cur.table_id)) {
     if (seq.owned_by_col_id == drop_col_id) {
       if (Status st = catalog->DropOwnedSequenceInTxn(seq.seq_id, txn);
           !st.ok()) {
@@ -3392,7 +3404,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
 
     auto transform = [&](std::span<const Value> old_row)
         -> Result<std::vector<Value>> {
-      auto rid_res = catalog->AllocateRowId(tid);
+      auto rid_res = catalog->AllocateRowId(tid, txn);
       if (!rid_res.ok()) {
         return rid_res.status();
       }
@@ -3454,8 +3466,9 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   const ColumnDef& old_col = cur.columns[col_idx];
   const uint32_t col_id = old_col.col_id;
 
+  const CatalogView cat_view = exec_ctx->CatalogView();
   if (auto dep_views =
-          catalog->ListDependentViewsOfTableColumn(cur.table_id, col_id);
+          cat_view.ListDependentViewsOfTableColumn(cur.table_id, col_id);
       !dep_views.empty()) {
     return Status::Errorf(
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -3465,7 +3478,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   }
 
   auto resolved_new_type_res =
-      Binder::ResolveTypeRef(act.new_type_ref, *catalog);
+      Binder::ResolveTypeRef(act.new_type_ref, cat_view);
   if (!resolved_new_type_res.ok()) {
     return resolved_new_type_res.status();
   }
@@ -3497,7 +3510,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
                           ? new_type
                           : cur.columns[*pidx].type;
       } else {
-        auto p_res = catalog->GetTableById(fk.ref_table_id);
+        auto p_res = cat_view.GetTableById(fk.ref_table_id);
         if (!p_res.ok()) {
           return p_res.status();
         }
@@ -3518,7 +3531,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       std::pair<std::shared_ptr<const TableCatalogEntry>, ForeignKeyConstraintDef>>
       incoming_fks_touching_col;
   for (const auto& [child_tbl, fk] :
-       catalog->ListReferencingForeignKeys(cur.table_id)) {
+       cat_view.ListReferencingForeignKeys(cur.table_id)) {
     for (size_t i = 0; i < fk.ref_col_ids.size(); ++i) {
       if (fk.ref_col_ids[i] != col_id) {
         continue;
@@ -3541,7 +3554,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   }
 
   auto conv_expr_res = Binder::BindAlterColumnUsingExpr(
-      cur, col_idx, new_type, act.using_expr.get(), *catalog);
+      cur, col_idx, new_type, act.using_expr.get(), cat_view);
   if (!conv_expr_res.ok()) {
     return conv_expr_res.status();
   }
@@ -3555,7 +3568,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       return def_ast.status();
     }
     auto def_bind =
-        Binder::BindColumnDefaultExpr(*def_ast.value(), new_type, *catalog);
+        Binder::BindColumnDefaultExpr(*def_ast.value(), new_type, cat_view);
     if (!def_bind.ok()) {
       return Status::Errorf(
           SqlState::DATATYPE_MISMATCH,
@@ -3564,7 +3577,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     }
   }
 
-  auto bound_checks_res = BindAllTableChecks(updated, *catalog);
+  auto bound_checks_res = BindAllTableChecks(updated, cat_view);
   if (!bound_checks_res.ok()) {
     return bound_checks_res.status();
   }
@@ -3601,7 +3614,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   // Sync owned identity sequence data type (`INT4 <-> INT8`) if applicable.
   if (old_col.identity != IdentityKind::NONE && old_col.identity_seq_id != 0 &&
       old_col.type != new_type) {
-    auto seq_res = catalog->GetSequenceById(old_col.identity_seq_id);
+    auto seq_res = cat_view.GetSequenceById(old_col.identity_seq_id);
     if (!seq_res.ok()) {
       return seq_res.status();
     }
@@ -3676,7 +3689,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 
   // Stream-revalidate outgoing FKs referencing `col_id` and incoming child FKs
   // referencing `col_id` against the freshly committed table & indexes.
-  auto refreshed_res = catalog->GetTableById(cur.table_id);
+  auto refreshed_res = cat_view.GetTableById(cur.table_id);
   if (!refreshed_res.ok()) {
     return refreshed_res.status();
   }
@@ -3690,7 +3703,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     const TableCatalogEntry* parent_ptr = &tbl_now;
     std::shared_ptr<const TableCatalogEntry> parent_holder;
     if (fk.ref_table_id != tbl_now.table_id) {
-      auto p_res = catalog->GetTableById(fk.ref_table_id);
+      auto p_res = cat_view.GetTableById(fk.ref_table_id);
       if (!p_res.ok()) {
         return p_res.status();
       }
@@ -3722,7 +3735,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
       continue;
     }
 
-    auto child_now_res = catalog->GetTableById(child_tbl_old->table_id);
+    auto child_now_res = cat_view.GetTableById(child_tbl_old->table_id);
     if (!child_now_res.ok()) {
       return child_now_res.status();
     }
@@ -3759,6 +3772,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
   Catalog* catalog = ctx.catalog;
   Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
 
   if (stmt.schema_name == "pg_catalog") {
     return Status::Error(
@@ -3766,7 +3780,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         "cannot alter system catalog relation in schema \"pg_catalog\"");
   }
 
-  auto rel_res = catalog->ResolveRelation(stmt.schema_name, stmt.table_name);
+  auto rel_res = cat_view.ResolveRelation(stmt.schema_name, stmt.table_name);
   if (!rel_res.ok()) {
     if (stmt.if_exists &&
         rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
@@ -3815,7 +3829,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     // Re-fetch the latest staged `TableCatalogEntry` from the txn's RYOW
     // catalog view before each action so multi-action `ALTER TABLE` chains
     // observe earlier steps.
-    auto cur_res = catalog->GetTableById(target_tid);
+    auto cur_res = cat_view.GetTableById(target_tid);
     if (!cur_res.ok()) {
       return cur_res.status();
     }
@@ -3824,16 +3838,17 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     Status act_st = Status::Ok();
     switch (act.kind) {
       case ast::AlterTableActionKind::RENAME_TABLE:
-        act_st = HandleRenameTable(cur, act, catalog, txn, &current_table_name);
+        act_st = HandleRenameTable(cur, act, catalog, txn, &effective_ctx,
+                                   &current_table_name);
         break;
 
       case ast::AlterTableActionKind::RENAME_COLUMN:
-        act_st = HandleRenameColumn(cur, act, catalog, txn);
+        act_st = HandleRenameColumn(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::SET_DEFAULT:
       case ast::AlterTableActionKind::DROP_DEFAULT:
-        act_st = HandleSetOrDropDefault(cur, act, catalog, txn);
+        act_st = HandleSetOrDropDefault(cur, act, catalog, txn, &effective_ctx);
         break;
 
       case ast::AlterTableActionKind::SET_NOT_NULL:

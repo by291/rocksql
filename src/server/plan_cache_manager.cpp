@@ -320,7 +320,7 @@ PlanCacheState::PlanCacheState() = default;
 PlanCacheState::~PlanCacheState() = default;
 
 OptimizerContext PlanCacheManager::BuildOptimizerContext(
-    const Catalog* catalog, const SessionConfig& config,
+    const CatalogView& catalog, const SessionConfig& config,
     uint64_t snapshot_read_ts) noexcept {
   OptimizerContext ctx;
   ctx.catalog = catalog;
@@ -335,6 +335,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
     const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+  const CatalogView cat_view =
+      catalog->View(txn, config.effective().search_path);
+
   auto make_prepared = [](std::shared_ptr<const PhysicalPlanNode> plan,
                           BoundStmtKind kind) {
     return PreparedExecutionPlan{std::move(plan), kind};
@@ -355,8 +358,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   if (!cache_eligible) {
     auto bound_res =
         (param_type_hints != nullptr)
-            ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-            : Binder::Bind(stmt, *catalog);
+            ? Binder::BindWithParams(stmt, cat_view, *param_type_hints, nullptr)
+            : Binder::Bind(stmt, cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -383,7 +386,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(catalog, config, txn->read_ts()));
+        *bound, BuildOptimizerContext(cat_view, config, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -520,9 +523,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     if (bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
                                        nullptr)
-              : Binder::Bind(stmt, *catalog);
+              : Binder::Bind(stmt, cat_view);
       if (!bound_res.ok()) {
         return bound_res.status();
       }
@@ -551,7 +554,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
 
     auto physical_res = session_detail::BuildPhysicalPlan(
-        *bound, BuildOptimizerContext(catalog, config, txn->read_ts()));
+        *bound, BuildOptimizerContext(cat_view, config, txn->read_ts()));
     if (!physical_res.ok()) {
       return physical_res.status();
     }
@@ -575,9 +578,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     if (bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
                                        nullptr)
-              : Binder::Bind(stmt, *catalog);
+              : Binder::Bind(stmt, cat_view);
       if (!bound_res.ok()) {
         return bound_res.status();
       }
@@ -597,7 +600,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
     OptimizerContext opt_ctx =
-        BuildOptimizerContext(catalog, config, txn->read_ts());
+        BuildOptimizerContext(cat_view, config, txn->read_ts());
     opt_ctx.psp_sample_params = psp_sample_params;
     auto physical_res = session_detail::BuildPhysicalPlan(*bound, opt_ctx);
     if (!physical_res.ok()) {
@@ -723,9 +726,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       if (first_bound == nullptr) {
         auto bound_res =
             (param_type_hints != nullptr)
-                ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+                ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
                                          nullptr)
-                : Binder::Bind(stmt, *catalog);
+                : Binder::Bind(stmt, cat_view);
         if (!bound_res.ok()) {
           return bound_res.status();
         }
@@ -736,7 +739,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       const bool any_hidden =
           AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
       local_profile =
-          AnalyzePspSensitivity(*first_bound, *catalog, txn->read_ts());
+          AnalyzePspSensitivity(*first_bound, cat_view, txn->read_ts());
       if (!any_hidden) {
         plan_cache->psp_profile_computed = true;
         plan_cache->psp_profile = local_profile;
@@ -755,7 +758,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
 
     if (active_profile != nullptr && active_profile->is_sensitive) {
       const uint32_t bucket_key =
-          ClassifyPspBucket(*active_profile, *exec_ctx->config.params, *catalog);
+          ClassifyPspBucket(*active_profile, *exec_ctx->config.params,
+                            cat_view);
       auto& variants = plan_cache->psp_variants;
       auto hit_it = std::find_if(
           variants.begin(), variants.end(),
@@ -819,9 +823,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     if (first_bound == nullptr) {
       auto bound_res =
           (param_type_hints != nullptr)
-              ? Binder::BindWithParams(stmt, *catalog, *param_type_hints,
+              ? Binder::BindWithParams(stmt, cat_view, *param_type_hints,
                                        nullptr)
-              : Binder::Bind(stmt, *catalog);
+              : Binder::Bind(stmt, cat_view);
       if (!bound_res.ok()) {
         return bound_res.status();
       }

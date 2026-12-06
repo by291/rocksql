@@ -48,7 +48,7 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
                                                  std::string_view sql) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
@@ -474,7 +474,7 @@ TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   //    (`explicit_materialized == true`, zero pushdown into producer).
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(
         *db,
         "WITH c AS MATERIALIZED (SELECT id, v FROM t1) "
@@ -498,7 +498,7 @@ TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   //    (c) Volatile producer (`nextval`) is NEVER penetrated.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     // Keep auto-materialized CTE anchors intact to verify Stage 2 predicate
     // pushdown into `LogicalCteAnchor` (prior to Phase 4.5a CBO inlining).
     ctx.config.toggles.enable_cost_based_cte = false;
@@ -669,7 +669,7 @@ TEST(Phase42aRewritesTest,
   {
     OptimizerStats stats;
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
 
     auto opt = OptimizeSql(
@@ -701,7 +701,7 @@ TEST(Phase42aRewritesTest,
   // 3. Cross-table range contradiction in `INNER JOIN` folds to empty `Values`.
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(
         *db,
         "SELECT a.id, b.id FROM t1 a JOIN t2 b ON a.k = b.k "
@@ -720,7 +720,7 @@ TEST(Phase42aRewritesTest,
   //      and preserves all rows of `t1`!
   {
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
 
     auto opt_left = OptimizeSql(
         *db,
@@ -756,7 +756,7 @@ TEST(Phase42aRewritesTest,
   {
     OptimizerStats stats;
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
     // Keep auto-materialized CTE anchor intact to verify Stage 2 pushdown
     // idempotency (prior to Phase 4.5a CBO inlining of 1-ref anchors).
@@ -851,7 +851,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     const std::string sql =
         "SELECT id FROM t WHERE u IN (" + make_int_list(1, 100) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
     EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::VALUES), nullptr);
@@ -867,7 +867,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     const std::string sql =
         "SELECT id FROM t WHERE id IN (" + make_int_list(1, 100) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
     EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::INDEX_SCAN), nullptr);
@@ -879,7 +879,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     const std::string sql =
         "SELECT COUNT(*) FROM t WHERE id IN (" + make_int_list(1, 1200) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
 
@@ -897,7 +897,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
       dups += "1";
     }
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, "SELECT id FROM t WHERE u IN (" + dups + ")",
                            ctx);
     EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
@@ -908,7 +908,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     const std::string sql =
         "SELECT id FROM t WHERE u IN (" + make_int_list(1, 100) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.config.toggles.enable_hashjoin = false;
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
@@ -921,7 +921,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
         "SELECT COUNT(*) FROM t WHERE u IN (" +
         make_int_list(1, 80, /*add_null=*/true) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_TRUE(has_join_type(opt.get(), JoinType::SEMI));
 
@@ -936,7 +936,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     const std::string sql =
         "SELECT COUNT(*) FROM t WHERE u NOT IN (" + make_int_list(1, 80) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_TRUE(has_join_type(opt.get(), JoinType::ANTI));
 
@@ -955,7 +955,7 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
         "SELECT id FROM t WHERE u NOT IN (" +
         make_int_list(1, 80, /*add_null=*/true) + ")";
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     const auto* vals = static_cast<const LogicalValues*>(
         FindFirstNode(opt.get(), LogicalPlanKind::VALUES));
@@ -1127,7 +1127,7 @@ TEST(ReviewFindingsRegressionSuite,
   {
     OptimizerStats stats;
     OptimizerContext ctx;
-    ctx.catalog = db->catalog();
+    ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
 
     auto opt = OptimizeSql(

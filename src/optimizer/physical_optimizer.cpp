@@ -1316,8 +1316,8 @@ Result<LoweredPlan> LowerLogicalNode(
         const bool is_pk_point_get = !inner_phys->spec.index.has_value() &&
                                      inner_phys->spec.AllPointLookups();
         const std::optional<TableStats> inner_tbl_stats =
-            (lctx.opt_ctx.catalog != nullptr)
-                ? lctx.opt_ctx.catalog->GetTableStats(
+            lctx.opt_ctx.catalog
+                ? lctx.opt_ctx.catalog.GetTableStats(
                       inner_phys->table->table_id)
                 : std::nullopt;
         const double inner_table_width = CostModel::EstimateTableRowWidthBytes(

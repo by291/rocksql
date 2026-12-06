@@ -417,7 +417,7 @@ TEST(ReverseScanUnitTest,
     full_spec.ranges.push_back(IndexScanRange{});
     EXPECT_TRUE(full_spec.IsFullIndexScan());
     EXPECT_DOUBLE_EQ(
-        CostModel::EstimateIndexSpecSelectivity(*tbl, full_spec, db->catalog()),
+        CostModel::EstimateIndexSpecSelectivity(*tbl, full_spec, db->catalog()->View()),
         1.0);
   }
 

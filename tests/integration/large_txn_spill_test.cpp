@@ -233,7 +233,7 @@ Status RunDmlSqlOnTxn(Database* db, Transaction* txn, std::string_view sql) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RunDmlSqlOnTxn expected exactly 1 statement");
   }
-  auto bound = Binder::Bind(*stmts.value()[0], *db->catalog());
+  auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
   if (!bound.ok()) {
     return bound.status();
   }
@@ -241,9 +241,9 @@ Status RunDmlSqlOnTxn(Database* db, Transaction* txn, std::string_view sql) {
   if (!log.ok()) {
     return log.status();
   }
-  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog(),
+  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog()->View(),
                                           txn->read_ts());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog());
+  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
   if (!phys.ok()) {
     return phys.status();
   }
@@ -274,7 +274,7 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
                    : stmts.status();
     return out;
   }
-  auto bound = Binder::Bind(*stmts.value()[0], *db->catalog());
+  auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
   if (!bound.ok()) {
     out.consume_status = bound.status();
     return out;
@@ -284,9 +284,9 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
     out.consume_status = log.status();
     return out;
   }
-  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog(),
+  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), db->catalog()->View(),
                                           txn->read_ts());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog());
+  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
   if (!phys.ok()) {
     out.consume_status = phys.status();
     return out;
@@ -457,11 +457,11 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     // (`121..240`), and self-inserted (`1001..1240`) rows before commit.
     auto cnt_pipe_res = [&]() -> Result<size_t> {
       auto stmts = Parser::Parse("SELECT COUNT(*) FROM t");
-      auto bound = Binder::Bind(*stmts.value()[0], *db->catalog());
+      auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
       auto log = Planner::OptimizeLogicalPlan(
-          Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog(),
+          Planner::CreateLogicalPlan(*bound.value()).value(), db->catalog()->View(),
           txn->read_ts());
-      auto phys = Planner::CreatePhysicalPlan(*log.get(), db->catalog());
+      auto phys = Planner::CreatePhysicalPlan(*log.get(), db->catalog()->View());
       auto exec =
           PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), db->catalog());
       if (!exec.ok()) {

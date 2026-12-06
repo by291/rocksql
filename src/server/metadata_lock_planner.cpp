@@ -64,7 +64,7 @@ void AppendSchemaShareMdlForObjects(std::vector<MdlLockTarget>* targets) {
 // `ViewCatalogEntry` into its transitive `dep_view_ids` and `dep_table_ids`
 // (`SHARE` on `TABLE` + `SHARE` on each schema) so view expansion never races
 // with concurrent `DROP`/`ALTER` on underlying views or base tables.
-void ExpandViewReadClosure(const Catalog& cat,
+void ExpandViewReadClosure(const CatalogView& cat,
                            std::vector<MdlLockTarget>* targets) {
   std::unordered_set<uint32_t> visited_vids;
   std::vector<uint32_t> view_queue;
@@ -122,7 +122,7 @@ void ExpandViewReadClosure(const Catalog& cat,
 // `ListDependentViewsOfView`) for `root_tids` and `root_vids`, appending
 // `TABLE` targets with `dep_mode` (`EXCLUSIVE` for `CASCADE`, `SHARE` for
 // `RESTRICT`).
-void ExpandDependentViewsClosure(const Catalog& cat,
+void ExpandDependentViewsClosure(const CatalogView& cat,
                                  const std::vector<uint32_t>& root_tids,
                                  const std::vector<uint32_t>& root_vids,
                                  RowLockMode dep_mode,
@@ -178,7 +178,7 @@ void ExpandDependentViewsClosure(const Catalog& cat,
 // Resolves an optional schema qualifier for a table/view/sequence relation
 // lookup (`explicit_schema` if non-empty, else `ResolveRelation` on active
 // `search_path`, else `ResolveCreationSchema`, else `"public"`).
-std::string ResolveRelationLookupSchema(const Catalog& cat,
+std::string ResolveRelationLookupSchema(const CatalogView& cat,
                                         std::string_view explicit_schema,
                                         std::string_view rel_name) {
   if (!explicit_schema.empty()) {
@@ -197,7 +197,7 @@ std::string ResolveRelationLookupSchema(const Catalog& cat,
 
 // Appends `EXCLUSIVE` MDL targets for every owned sequence and extended stat
 // attached to committed table `table` (`DROP TABLE`).
-void AppendTableOwnedResourcesMdl(const Catalog& cat,
+void AppendTableOwnedResourcesMdl(const CatalogView& cat,
                                   const TableCatalogEntry& table,
                                   std::vector<MdlLockTarget>* targets) {
   for (const SequenceCatalogEntry& seq : cat.ListOwnedSequences(table.table_id)) {
@@ -245,6 +245,8 @@ Status MetadataLockPlanner::AcquireMdlTargets(
   const uint32_t session_pid =
       (ctx.activity != nullptr) ? ctx.activity->pid() : ctx.session_pid;
 
+  const CatalogView cat_view =
+      ctx.catalog_view ? ctx.catalog_view : catalog_->View();
   for (const MdlLockTarget& target : targets) {
     const std::string_view schema_sv =
         target.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
@@ -255,13 +257,13 @@ Status MetadataLockPlanner::AcquireMdlTargets(
     if (target.domain == MdlObjectDomain::SCHEMA) {
       mdl_key = LockManager::EncodeSchemaMdlKey(schema_sv);
     } else if (target.domain == MdlObjectDomain::TABLE) {
-      if (auto tbl_res = catalog_->GetTable(schema_sv, target.name);
+      if (auto tbl_res = cat_view.GetTable(schema_sv, target.name);
           tbl_res.ok()) {
         table_id = tbl_res.value()->table_id;
       }
       mdl_key = LockManager::EncodeTableMdlKey(schema_sv, target.name);
     } else if (target.domain == MdlObjectDomain::INDEX) {
-      if (auto idx_res = catalog_->GetIndex(schema_sv, target.name);
+      if (auto idx_res = cat_view.GetIndex(schema_sv, target.name);
           idx_res.ok()) {
         table_id = idx_res.value().table_id;
       }
@@ -288,7 +290,7 @@ Status MetadataLockPlanner::AcquireMdlTargets(
 
 Status MetadataLockPlanner::AcquireClosureMdl(
     uint64_t owner_id,
-    const std::function<std::vector<MdlLockTarget>(const Catalog&)>&
+    const std::function<std::vector<MdlLockTarget>(const CatalogView&)>&
         compute_targets,
     std::string_view op_name, const MdlExecContext& ctx,
     std::vector<MdlLockTarget>* out_locked) const {
@@ -299,9 +301,12 @@ Status MetadataLockPlanner::AcquireClosureMdl(
         "LockManager");
   }
 
+  const CatalogView cat_view =
+      ctx.catalog_view ? ctx.catalog_view : catalog_->View();
+
   constexpr int kMaxClosureRetries = 8;
   for (int attempt = 0; attempt <= kMaxClosureRetries; ++attempt) {
-    std::vector<MdlLockTarget> targets = compute_targets(*catalog_);
+    std::vector<MdlLockTarget> targets = compute_targets(cat_view);
     CanonicalizeMdlTargets(&targets);
 
     const size_t undo_mark = lock_manager_->CaptureUndoMark(owner_id);
@@ -310,7 +315,7 @@ Status MetadataLockPlanner::AcquireClosureMdl(
       return acq_st;
     }
 
-    std::vector<MdlLockTarget> verify = compute_targets(*catalog_);
+    std::vector<MdlLockTarget> verify = compute_targets(cat_view);
     CanonicalizeMdlTargets(&verify);
     if (verify == targets) {
       if (out_locked != nullptr) {
@@ -339,7 +344,7 @@ Status MetadataLockPlanner::AcquireDropIndexMdl(
 
   return AcquireClosureMdl(
       owner_id,
-      [&](const Catalog& cat) {
+      [&](const CatalogView& cat) {
         std::vector<MdlLockTarget> targets;
         std::string resolved_schema = stmt.schema_name;
         if (resolved_schema.empty()) {
@@ -405,7 +410,7 @@ Status MetadataLockPlanner::AcquireDropTableMdl(
 
   return AcquireClosureMdl(
       owner_id,
-      [&](const Catalog& cat) {
+      [&](const CatalogView& cat) {
         std::vector<MdlLockTarget> targets;
         std::vector<uint32_t> root_tids;
         for (const ast::TableRef& ref : refs) {
@@ -486,7 +491,7 @@ Status MetadataLockPlanner::AcquireSequenceMdl(
 
   return AcquireClosureMdl(
       owner_id,
-      [&](const Catalog& cat) {
+      [&](const CatalogView& cat) {
         std::string norm_schema = raw_schema;
         if (norm_schema.empty()) {
           if (auto rel_r = cat.ResolveRelation("", seq_name);
@@ -545,7 +550,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
   // `dep_mode` MDL targets for all dependent composite types (transitively) and
   // all dependent views (transitively via `ExpandDependentViewsClosure`).
   auto expand_dependent_types_and_views =
-      [&](const Catalog& cat, std::unordered_set<uint32_t> target_type_ids,
+      [&](const CatalogView& cat, std::unordered_set<uint32_t> target_type_ids,
           RowLockMode dep_mode, std::vector<MdlLockTarget>* targets) {
         if (target_type_ids.empty()) {
           return;
@@ -651,7 +656,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             std::vector<uint32_t> root_tids;
             std::vector<uint32_t> root_vids;
@@ -760,7 +765,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       const auto& s = static_cast<const ast::AlterSchemaStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             if (!s.old_name.empty() && s.old_name != Catalog::kPgCatalogSchema) {
               targets.push_back(MdlLockTarget{
@@ -872,7 +877,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             std::unordered_set<uint32_t> target_type_ids;
             for (const ast::TableRef& ref : s.targets) {
@@ -912,7 +917,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             std::vector<uint32_t> root_vids;
             for (const ast::TableRef& ref : s.targets) {
@@ -956,8 +961,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       const auto& s = static_cast<const ast::AlterViewStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
-            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, &cat);
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
             std::string resolved_schema = s.schema_name;
             if (resolved_schema.empty()) {
               if (auto rel_r = cat.ResolveRelation("", s.view_name);
@@ -988,7 +993,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       const auto& s = static_cast<const ast::CreateStatisticsStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             std::string tbl_schema = s.table_schema;
             if (tbl_schema.empty()) {
@@ -1054,7 +1059,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       const auto& s = static_cast<const ast::DropStatisticsStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             for (const ast::TableRef& ref : s.targets) {
               if (ref.schema_name == Catalog::kPgCatalogSchema ||
@@ -1110,7 +1115,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       const auto& s = static_cast<const ast::TruncateStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
+          [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets;
             std::unordered_set<uint32_t> visited_tids;
             std::vector<uint32_t> queue;
@@ -1213,8 +1218,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       // schema `SHARE` locks remain atomic against concurrent `DROP/ALTER SCHEMA`.
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
-            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, &cat);
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
             std::string norm_schema = s.schema_name;
             if (norm_schema.empty()) {
               if (auto rel_r = cat.ResolveRelation("", s.table_name);
@@ -1300,8 +1305,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
       if (!target_table.empty() && target_schema != "pg_catalog") {
         return AcquireClosureMdl(
             owner_id,
-            [&](const Catalog& cat) {
-              std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, &cat);
+            [&](const CatalogView& cat) {
+              std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
               ExpandViewReadClosure(cat, &targets);
 
               std::string norm_schema = target_schema;
@@ -1375,7 +1380,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
 
     // `SELECT`, `EXPLAIN`, `CREATE TABLE AS`, `CREATE VIEW`, `CREATE TABLE`,
     // `CREATE INDEX`, `CREATE SEQUENCE`, and `ANALYZE` resolve unqualified
-    // names via `ScopedSearchPath` (and queries/views may also expand nested
+    // names via explicit `search_path` (and queries/views may also expand nested
     // views); route all of them through `AcquireClosureMdl` so concurrent
     // `DROP/ALTER SCHEMA` or `DROP/ALTER VIEW` cannot shift target resolution
     // between peek and lock grant.
@@ -1390,8 +1395,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
         stmt.kind == ast::StmtKind::ANALYZE) {
       return AcquireClosureMdl(
           owner_id,
-          [&](const Catalog& cat) {
-            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, &cat);
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
             ExpandViewReadClosure(cat, &targets);
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
@@ -1400,8 +1405,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
     }
   }
 
-  std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, catalog_);
-  ExpandViewReadClosure(*catalog_, &targets);
+  const CatalogView cat_view =
+      ctx.catalog_view ? ctx.catalog_view : catalog_->View();
+  std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat_view);
+  ExpandViewReadClosure(cat_view, &targets);
   AppendSchemaShareMdlForObjects(&targets);
   CanonicalizeMdlTargets(&targets);
   if (force_share) {
@@ -1442,12 +1449,13 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
     return Status::Ok();
   }
 
-  Catalog* catalog = catalog_;
+  const CatalogView cat_view =
+      ctx.catalog_view ? ctx.catalog_view : catalog_->View();
   std::vector<MdlLockTarget> seq_targets;
 
   auto collect_col_sequences = [&](const ColumnDef& col) {
     if (col.identity != IdentityKind::NONE && col.identity_seq_id != 0) {
-      if (auto seq_res = catalog->GetSequenceById(col.identity_seq_id);
+      if (auto seq_res = cat_view.GetSequenceById(col.identity_seq_id);
           seq_res.ok()) {
         seq_targets.push_back(MdlLockTarget{
             LockResourceKind::OBJECT,
@@ -1463,7 +1471,7 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
       // `seq_id` so renamed sequences still acquire the correct `SHARE` MDL.
       for (const DefaultSequenceRef& ref : col.default_seq_refs) {
         if (ref.seq_id != 0) {
-          if (auto seq_res = catalog->GetSequenceById(ref.seq_id);
+          if (auto seq_res = cat_view.GetSequenceById(ref.seq_id);
               seq_res.ok()) {
             seq_targets.push_back(MdlLockTarget{
                 LockResourceKind::OBJECT,
@@ -1479,7 +1487,7 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
           std::string resolved_schema = ref.schema_name;
           std::string resolved_name = ref.seq_name;
           if (resolved_schema.empty()) {
-            if (auto seq_res = catalog->ResolveSequence("", ref.seq_name);
+            if (auto seq_res = cat_view.ResolveSequence("", ref.seq_name);
                 seq_res.ok()) {
               resolved_schema = seq_res.value().schema_name;
               resolved_name = seq_res.value().seq_name;
@@ -1526,7 +1534,7 @@ Status MetadataLockPlanner::AcquirePostBindDmlSequenceMdl(
     for (size_t qi = 0; qi < queue.size(); ++qi) {
       const auto [parent_tid, by_del] = queue[qi];
       for (const auto& [child_tbl, fk] :
-           catalog->ListReferencingForeignKeys(parent_tid)) {
+           cat_view.ListReferencingForeignKeys(parent_tid)) {
         const ForeignKeyAction act = by_del ? fk.on_delete : fk.on_update;
         if (act == ForeignKeyAction::SET_DEFAULT) {
           for (uint32_t cid : fk.col_ids) {

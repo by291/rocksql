@@ -374,7 +374,7 @@ void ShrinkCteScansInConsumer(LogicalPlanNode* node, uint64_t cte_id,
 }
 
 struct ColumnPruner {
-  const Catalog* catalog = nullptr;
+  CatalogView catalog;
   CteNeededColsMap cte_needed;
 
   void PruneSubtree(LogicalPlanNode* node,
@@ -1064,7 +1064,7 @@ struct ColumnPruner {
         // automatically by `LogicalFilter`, and `READ COMMITTED` EPQ decodes
         // the full row fresh from RocksDB in `CheckPostLockRow`).
         const auto& del = static_cast<const LogicalDelete&>(*node);
-        if (catalog == nullptr || del.table == nullptr ||
+        if (!catalog || del.table == nullptr ||
             del.table_index == ColumnBinding::kInvalidTableIndex) {
           PruneSubtree(del.children[0].get(), {}, /*preserve_all=*/true);
           return;
@@ -1080,7 +1080,7 @@ struct ColumnPruner {
           }
         }
         for (const auto& [child_tbl, fk] :
-             catalog->ListReferencingForeignKeys(del.table->table_id)) {
+             catalog.ListReferencingForeignKeys(del.table->table_id)) {
           (void)child_tbl;
           for (uint32_t ref_cid : fk.ref_col_ids) {
             const auto pidx = del.table->FindColumnIndexById(ref_cid);
@@ -1174,7 +1174,7 @@ struct ColumnPruner {
 
 }  // namespace
 
-void PruneColumnsInPlan(LogicalPlanNode* root, const Catalog* catalog) {
+void PruneColumnsInPlan(LogicalPlanNode* root, const CatalogView& catalog) {
   if (root == nullptr) {
     return;
   }

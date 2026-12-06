@@ -114,7 +114,7 @@ TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
   // Reserved `pg_*` schema creation is rejected with `42939`.
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn.get());
+    const CatalogView view = catalog_->View(txn.get());
     auto bad_pg = catalog_->CreateSchemaInTxn("pg_temp", false, txn.get());
     ASSERT_FALSE(bad_pg.ok());
     EXPECT_EQ(bad_pg.status().sql_state(), SqlState::RESERVED_NAME);
@@ -122,7 +122,7 @@ TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
     auto app_res = catalog_->CreateSchemaInTxn("app", false, txn.get());
     ASSERT_TRUE(app_res.ok()) << app_res.status().message();
     EXPECT_EQ(app_res.value().schema_id, 2u);
-    EXPECT_EQ(catalog_->GetSchemaOid("app"), PgSchemaOid(2u));
+    EXPECT_EQ(view.GetSchemaOid("app"), PgSchemaOid(2u));
 
     // Duplicate fails with `42P06`, `IF NOT EXISTS` succeeds idempotently.
     EXPECT_EQ(
@@ -136,17 +136,17 @@ TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {
     txn->Savepoint("sp1");
     ASSERT_TRUE(
         catalog_->CreateSchemaInTxn("ephemeral", false, txn.get()).ok());
-    EXPECT_TRUE(catalog_->SchemaExists("ephemeral"));
+    EXPECT_TRUE(view.SchemaExists("ephemeral"));
 
     auto sp_st = txn->RollbackToSavepoint("sp1");
     ASSERT_TRUE(sp_st.ok());
-    EXPECT_FALSE(catalog_->SchemaExists("ephemeral"));
-    EXPECT_TRUE(catalog_->SchemaExists("app"));
+    EXPECT_FALSE(view.SchemaExists("ephemeral"));
+    EXPECT_TRUE(view.SchemaExists("app"));
 
     // Explicit `DROP SCHEMA public` must persist across RocksDB reopen without
     // resurrecting `public`.
     ASSERT_TRUE(catalog_->DropSchemaInTxn("public", false, txn.get()).ok());
-    EXPECT_FALSE(catalog_->SchemaExists("public"));
+    EXPECT_FALSE(view.SchemaExists("public"));
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
 
@@ -163,7 +163,6 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
   auto txn = txn_mgr_->Begin();
   uint32_t tid = 0;
   {
-    ScopedCatalogTxnView view(txn.get());
     ASSERT_TRUE(catalog_->CreateSchemaInTxn("s1", false, txn.get()).ok());
 
     CreateTableRequest treq;
@@ -195,18 +194,18 @@ TEST_F(SchemaViewOverlayTest, RenameSchemaRewritesObjectsAndSerialDefault) {
   // and `SERIAL` default moved atomically.
   auto txn2 = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn2.get());
+    const CatalogView view = catalog_->View(txn2.get());
     ASSERT_TRUE(catalog_->RenameSchemaInTxn("s1", "s2", txn2.get()).ok());
-    EXPECT_FALSE(catalog_->SchemaExists("s1"));
-    EXPECT_TRUE(catalog_->SchemaExists("s2"));
-    EXPECT_FALSE(catalog_->GetTable("s1", "items").ok());
-    auto moved_tbl = catalog_->GetTable("s2", "items");
+    EXPECT_FALSE(view.SchemaExists("s1"));
+    EXPECT_TRUE(view.SchemaExists("s2"));
+    EXPECT_FALSE(view.GetTable("s1", "items").ok());
+    auto moved_tbl = view.GetTable("s2", "items");
     ASSERT_TRUE(moved_tbl.ok()) << moved_tbl.status().message();
     EXPECT_EQ(moved_tbl.value()->table_id, tid);
     EXPECT_EQ(*moved_tbl.value()->columns[0].default_expr_sql,
               "nextval('s2.items_id_seq')");
-    EXPECT_TRUE(catalog_->GetIndex("s2", "items_name_key").ok());
-    EXPECT_TRUE(catalog_->GetSequence("s2", "items_id_seq").ok());
+    EXPECT_TRUE(view.GetIndex("s2", "items_name_key").ok());
+    EXPECT_TRUE(view.GetSequence("s2", "items_id_seq").ok());
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn2.get(), catalog_.get()).ok());
 
@@ -226,7 +225,7 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
   uint32_t base_tid = 0;
   uint32_t v1_id = 0;
   {
-    ScopedCatalogTxnView view(txn.get());
+    const CatalogView view = catalog_->View(txn.get());
     CreateTableRequest treq;
     treq.schema_name = "public";
     treq.table_name = "t";
@@ -346,9 +345,9 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
     ASSERT_TRUE(
         catalog_->RenameViewInTxn("public", "v2", "v2_renamed", txn.get())
             .ok());
-    EXPECT_EQ(catalog_->ListDependentViewsOfView(v1_id).size(), 1u);
-    EXPECT_EQ(catalog_->ListDependentViewsOfTable(base_tid).size(), 1u);
-    EXPECT_EQ(catalog_->ListDependentViewsOfTableColumn(base_tid, 1).size(), 1u);
+    EXPECT_EQ(view.ListDependentViewsOfView(v1_id).size(), 1u);
+    EXPECT_EQ(view.ListDependentViewsOfTable(base_tid).size(), 1u);
+    EXPECT_EQ(view.ListDependentViewsOfTableColumn(base_tid, 1).size(), 1u);
   }
   ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
 
@@ -361,10 +360,9 @@ TEST_F(SchemaViewOverlayTest, ViewLifecycleReplaceDependenciesAndNamespace) {
   EXPECT_FALSE(catalog_->GetView("public", "v2").ok());
 }
 
-TEST_F(SchemaViewOverlayTest, ScopedSearchPathResolutionAndShadowing) {
+TEST_F(SchemaViewOverlayTest, CatalogViewSearchPathResolutionAndShadowing) {
   auto txn = txn_mgr_->Begin();
   {
-    ScopedCatalogTxnView view(txn.get());
     ASSERT_TRUE(catalog_->CreateSchemaInTxn("s1", false, txn.get()).ok());
     ASSERT_TRUE(catalog_->CreateSchemaInTxn("s2", false, txn.get()).ok());
 
@@ -404,31 +402,33 @@ TEST_F(SchemaViewOverlayTest, ScopedSearchPathResolutionAndShadowing) {
   // Explicit `pg_catalog` earlier on `search_path` takes precedence over user
   // schemas.
   {
-    ScopedSearchPath sp({"pg_catalog", "public"});
-    auto rel = catalog_->ResolveRelation("", "pg_tablespace");
+    const std::vector<std::string> sp = {"pg_catalog", "public"};
+    const CatalogView view = catalog_->View(nullptr, sp);
+    auto rel = view.ResolveRelation("", "pg_tablespace");
     ASSERT_TRUE(rel.ok());
     EXPECT_EQ(rel.value().kind, ResolvedRelationKind::VIRTUAL_PG_CATALOG);
     EXPECT_EQ(rel.value().schema_name, "pg_catalog");
     // Creation skips `pg_catalog` and picks `public`.
-    auto create_sch = catalog_->ResolveCreationSchema("");
+    auto create_sch = view.ResolveCreationSchema("");
     ASSERT_TRUE(create_sch.ok());
     EXPECT_EQ(create_sch.value(), "public");
   }
 
   // Multi-schema precedence `s2, s1` resolves `shared` to `s2.shared`.
   {
-    ScopedSearchPath sp({"nonexistent", "s2", "s1"});
-    auto create_sch = catalog_->ResolveCreationSchema("");
+    const std::vector<std::string> sp = {"nonexistent", "s2", "s1"};
+    const CatalogView view = catalog_->View(nullptr, sp);
+    auto create_sch = view.ResolveCreationSchema("");
     ASSERT_TRUE(create_sch.ok());
     EXPECT_EQ(create_sch.value(), "s2");
 
-    auto rel = catalog_->ResolveRelation("", "shared");
+    auto rel = view.ResolveRelation("", "shared");
     ASSERT_TRUE(rel.ok());
     EXPECT_EQ(rel.value().kind, ResolvedRelationKind::TABLE);
     EXPECT_EQ(rel.value().schema_name, "s2");
 
     // Explicit missing schema returns `3F000`.
-    EXPECT_EQ(catalog_->ResolveRelation("missing_sch", "shared")
+    EXPECT_EQ(view.ResolveRelation("missing_sch", "shared")
                   .status()
                   .sql_state(),
               SqlState::INVALID_SCHEMA_NAME);
@@ -436,8 +436,19 @@ TEST_F(SchemaViewOverlayTest, ScopedSearchPathResolutionAndShadowing) {
 
   // Empty/non-existent search path rejects creation with `3F000`.
   {
-    ScopedSearchPath sp({"missing_a", "missing_b"});
-    EXPECT_EQ(catalog_->ResolveCreationSchema("").status().sql_state(),
+    const std::vector<std::string> sp = {"missing_a", "missing_b"};
+    const CatalogView view = catalog_->View(nullptr, sp);
+    EXPECT_EQ(view.ResolveCreationSchema("").status().sql_state(),
+              SqlState::INVALID_SCHEMA_NAME);
+  }
+
+  // Explicitly empty search path (`SET search_path = ''`) must NOT fall back
+  // to the default `{"$user", "public"}` path.
+  {
+    const std::vector<std::string> empty_sp;
+    const CatalogView view = catalog_->View(nullptr, empty_sp);
+    EXPECT_TRUE(view.ResolveEffectiveSearchPath(false).empty());
+    EXPECT_EQ(view.ResolveCreationSchema("").status().sql_state(),
               SqlState::INVALID_SCHEMA_NAME);
   }
 }

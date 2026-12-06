@@ -156,7 +156,7 @@ struct CteLogicalPropertiesMap {
 class LogicalPropertyDeriver {
  public:
   explicit LogicalPropertyDeriver(
-      const Catalog* catalog,
+      const CatalogView& catalog,
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max(),
       const CteLogicalPropertiesMap* outer_ctes = nullptr,
       SelectivityConfig sel_cfg = {});
@@ -175,7 +175,7 @@ class LogicalPropertyDeriver {
  private:
   [[nodiscard]] LogicalProperties ComputeNode(const LogicalPlanNode& node);
 
-  const Catalog* catalog_ = nullptr;
+  CatalogView catalog_;
   uint64_t snapshot_read_ts_ = std::numeric_limits<uint64_t>::max();
   CteLogicalPropertiesMap active_ctes_;
   SelectivityConfig sel_cfg_{};

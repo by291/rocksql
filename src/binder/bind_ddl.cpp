@@ -41,7 +41,7 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
 
 
 Result<std::unique_ptr<BoundStatement>> BindCreateTable(
-    const ast::CreateTableStmt& stmt, const Catalog& catalog) {
+    const ast::CreateTableStmt& stmt, const CatalogView& catalog) {
   if (stmt.table_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
@@ -52,7 +52,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
   }
 
   CreateTableRequest req;
-  // Resolve target creation schema via `ScopedSearchPath` (validating explicit
+  // Resolve target creation schema via `catalog`'s explicit `search_path`
+  // (validating explicit
   // schema existence `3F000` and rejecting `pg_catalog` with `0A000`).
   auto sch_res = catalog.ResolveCreationSchema(stmt.schema_name);
   if (!sch_res.ok()) {
@@ -113,7 +114,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     if (spec.default_expr != nullptr) {
       BindContext default_ctx;
       default_ctx.allow_aggregates = false;
-      default_ctx.catalog = &catalog;
+      default_ctx.catalog = catalog;
 
       auto bound_def = BindExpr(*spec.default_expr, default_ctx, col_type);
       if (!bound_def.ok()) {
@@ -273,7 +274,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
   BindContext check_ctx;
   check_ctx.allow_aggregates = false;
-  check_ctx.catalog = &catalog;
+  check_ctx.catalog = catalog;
   if (Status st = AddRelationBinding(
           &check_ctx, TableBinding{req.schema_name, req.table_name, "",
                                    std::move(temp_cols), AllocateTableIndex()});
@@ -582,7 +583,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
 
 Result<std::unique_ptr<BoundStatement>> BindDropTable(
-    const ast::DropTableStmt& stmt, const Catalog& catalog) {
+    const ast::DropTableStmt& stmt, const CatalogView& catalog) {
   std::vector<ast::TableRef> refs = stmt.targets;
   if (refs.empty() && !stmt.table_name.empty()) {
     refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
@@ -634,7 +635,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindTruncate(
-    const ast::TruncateStmt& stmt, const Catalog& catalog) {
+    const ast::TruncateStmt& stmt, const CatalogView& catalog) {
   if (stmt.targets.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "TRUNCATE requires at least one table");
@@ -708,7 +709,7 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
-    const ast::CreateSequenceStmt& stmt, const Catalog& catalog) {
+    const ast::CreateSequenceStmt& stmt, const CatalogView& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
@@ -732,7 +733,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateSequence(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
-    const ast::AlterSequenceStmt& stmt, const Catalog& catalog) {
+    const ast::AlterSequenceStmt& stmt, const CatalogView& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
@@ -802,7 +803,7 @@ Result<std::unique_ptr<BoundStatement>> BindAlterSequence(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropSequence(
-    const ast::DropSequenceStmt& stmt, const Catalog& catalog) {
+    const ast::DropSequenceStmt& stmt, const CatalogView& catalog) {
   if (stmt.seq_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "sequence name cannot be empty");
@@ -847,7 +848,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropSequence(
 //     rejecting unknown columns and hidden `_rowid` (`42703`).
 //   - Rejects duplicate column names within a single index definition (`42601`).
 Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
-    const ast::CreateIndexStmt& stmt, const Catalog& catalog) {
+    const ast::CreateIndexStmt& stmt, const CatalogView& catalog) {
   if (stmt.index_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
   }
@@ -905,7 +906,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropIndex(
-    const ast::DropIndexStmt& stmt, const Catalog& catalog) {
+    const ast::DropIndexStmt& stmt, const CatalogView& catalog) {
   if (stmt.index_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "index name cannot be empty");
   }
@@ -1002,7 +1003,7 @@ Result<std::unique_ptr<BoundStatement>> BindAlterSchema(
 //   - Extracts sorted, deduplicated direct `dep_table_ids`, `dep_view_ids`, and
 //     exact column-level `dep_table_cols`.
 Result<std::unique_ptr<BoundStatement>> BindCreateView(
-    const ast::CreateViewStmt& stmt, const Catalog& catalog) {
+    const ast::CreateViewStmt& stmt, const CatalogView& catalog) {
   if (stmt.view_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
   }
@@ -1101,7 +1102,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
   req.query_sql = stmt.query_sql;
   req.dep_type_ids = std::move(dep_type_ids);
   req.columns = std::move(columns);
-  req.created_search_path = ScopedSearchPath::Current();
+  req.created_search_path.assign(catalog.search_path().begin(),
+                                 catalog.search_path().end());
   req.dep_table_ids = std::move(view_state.direct_dep_table_ids);
   req.dep_view_ids = std::move(view_state.direct_dep_view_ids);
   req.dep_table_cols = std::move(dep_cols);
@@ -1111,7 +1113,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
 
 // Binds `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`.
 Result<std::unique_ptr<BoundStatement>> BindDropView(
-    const ast::DropViewStmt& stmt, const Catalog& catalog) {
+    const ast::DropViewStmt& stmt, const CatalogView& catalog) {
   if (stmt.targets.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
   }
@@ -1162,7 +1164,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropView(
 // Binds `CREATE STATISTICS [IF NOT EXISTS] [[schema.]stat_name] [(kinds)] ON
 // col1, col2 [, ...] FROM [schema.]table_name`.
 Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
-    const ast::CreateStatisticsStmt& stmt, const Catalog& catalog) {
+    const ast::CreateStatisticsStmt& stmt, const CatalogView& catalog) {
   // 1. Validate statistics kind list (default: all three kinds when omitted).
   uint8_t kinds = kExtStatNone;
   if (stmt.stat_types.empty()) {
@@ -1295,7 +1297,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateStatistics(
 
 // Binds `DROP STATISTICS [IF EXISTS] [schema.]s1 [, s2 ...] [RESTRICT|CASCADE]`.
 Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
-    const ast::DropStatisticsStmt& stmt, const Catalog& catalog) {
+    const ast::DropStatisticsStmt& stmt, const CatalogView& catalog) {
   std::vector<std::pair<std::string, std::string>> targets;
   targets.reserve(stmt.targets.size());
 
@@ -1332,7 +1334,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropStatistics(
 
 // Binds `ALTER VIEW [IF EXISTS] [schema.]view_name RENAME TO new_name`.
 Result<std::unique_ptr<BoundStatement>> BindAlterView(
-    const ast::AlterViewStmt& stmt, const Catalog& catalog) {
+    const ast::AlterViewStmt& stmt, const CatalogView& catalog) {
   if (stmt.view_name.empty() || stmt.new_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "view name cannot be empty");
   }
@@ -1372,7 +1374,7 @@ Result<std::unique_ptr<BoundStatement>> BindAlterView(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindCreateType(
-    const ast::CreateTypeStmt& stmt, const Catalog& catalog) {
+    const ast::CreateTypeStmt& stmt, const CatalogView& catalog) {
   if (stmt.type_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "type name cannot be empty");
   }
@@ -1416,7 +1418,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateType(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindDropType(
-    const ast::DropTypeStmt& stmt, const Catalog& catalog) {
+    const ast::DropTypeStmt& stmt, const CatalogView& catalog) {
   std::vector<BoundDropType::Target> targets;
   targets.reserve(stmt.targets.size());
   for (const ast::TableRef& ref : stmt.targets) {
@@ -1449,7 +1451,7 @@ using namespace binder_detail;
 
 Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
     const TableCatalogEntry& child_table, const ast::ForeignKeySpec& spec,
-    const Catalog& catalog) {
+    const CatalogView& catalog) {
   if (spec.columns.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "FOREIGN KEY constraint must specify columns");
@@ -1630,10 +1632,10 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
-    const ast::Expr& expr, LogicalType target_type, const Catalog& catalog) {
+    const ast::Expr& expr, LogicalType target_type, const CatalogView& catalog) {
   BindContext empty_ctx;
   empty_ctx.allow_aggregates = false;
-  empty_ctx.catalog = &catalog;
+  empty_ctx.catalog = catalog;
 
   auto bound_res = BindExpr(expr, empty_ctx, target_type);
   if (!bound_res.ok()) {
@@ -1757,7 +1759,7 @@ bool TryExtractDefaultStaticSeqLiteral(const ast::Expr* arg,
   return ParseDefaultSeqLiteralName(lit.value.GetText(), schema_out, name_out);
 }
 
-void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const Catalog& catalog,
+void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const CatalogView& catalog,
                                std::vector<DefaultSequenceRef>* out) {
   if (expr == nullptr) {
     return;
@@ -1880,7 +1882,7 @@ void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const Catalog& catalog,
 }  // namespace
 
 std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
-    const ast::Expr& expr, const Catalog& catalog) {
+    const ast::Expr& expr, const CatalogView& catalog) {
   std::vector<DefaultSequenceRef> refs;
   WalkDefaultExprForSeqRefs(&expr, catalog, &refs);
   return refs;
@@ -1888,7 +1890,7 @@ std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
     const TableCatalogEntry& table, const ast::Expr& expr,
-    const Catalog& catalog) {
+    const CatalogView& catalog) {
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
           ? static_cast<uint32_t>(table.columns.size() - 1)
@@ -1903,7 +1905,7 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
 
   BindContext ctx;
   ctx.allow_aggregates = false;
-  ctx.catalog = &catalog;
+  ctx.catalog = catalog;
   if (Status st = AddRelationBinding(
           &ctx, TableBinding{table.schema_name, table.table_name, "",
                              std::move(cols), AllocateTableIndex()});
@@ -1955,7 +1957,7 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(
 Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
     const TableCatalogEntry& table, uint32_t target_col_idx,
     LogicalType new_type, const ast::Expr* using_expr,
-    const Catalog& catalog) {
+    const CatalogView& catalog) {
   const uint32_t user_cols =
       (table.has_hidden_rowid && !table.columns.empty())
           ? static_cast<uint32_t>(table.columns.size() - 1)
@@ -1975,7 +1977,7 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindAlterColumnUsingExpr(
     }
     BindContext ctx;
     ctx.allow_aggregates = false;
-    ctx.catalog = &catalog;
+    ctx.catalog = catalog;
     if (Status st = AddRelationBinding(
             &ctx, TableBinding{table.schema_name, table.table_name, "",
                                std::move(cols), AllocateTableIndex()});

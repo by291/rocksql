@@ -75,7 +75,7 @@ class StreamingPipelineTest : public ::testing::Test {
     auto parsed = Parser::Parse(sql);
     ASSERT_TRUE(parsed.ok()) << sql << ": " << parsed.status().message();
     for (const auto& stmt : parsed.value()) {
-      auto bound = Binder::Bind(*stmt, *catalog_);
+      auto bound = Binder::Bind(*stmt, catalog_->View());
       ASSERT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
 
       if (bound.value()->kind == BoundStmtKind::CREATE_TABLE) {
@@ -99,9 +99,9 @@ class StreamingPipelineTest : public ::testing::Test {
       auto logical = Planner::CreateLogicalPlan(*bound.value());
       ASSERT_TRUE(logical.ok()) << logical.status().message();
       auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                              catalog_.get(), txn->read_ts());
+                                              catalog_->View(), txn->read_ts());
       auto phys =
-          Planner::CreatePhysicalPlan(*opt, catalog_.get(), txn->read_ts());
+          Planner::CreatePhysicalPlan(*opt, catalog_->View(), txn->read_ts());
       ASSERT_TRUE(phys.ok()) << phys.status().message();
       auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
                                                  catalog_.get());
@@ -125,14 +125,14 @@ class StreamingPipelineTest : public ::testing::Test {
 
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-    auto bound = Binder::Bind(*parsed.value()[0], *catalog_);
+    auto bound = Binder::Bind(*parsed.value()[0], catalog_->View());
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << logical.status().message();
     auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                            catalog_.get(), out.txn->read_ts());
+                                            catalog_->View(), out.txn->read_ts());
     auto phys =
-        Planner::CreatePhysicalPlan(*opt, catalog_.get(), out.txn->read_ts());
+        Planner::CreatePhysicalPlan(*opt, catalog_->View(), out.txn->read_ts());
     EXPECT_TRUE(phys.ok()) << phys.status().message();
     out.plan = std::move(phys).value();
 

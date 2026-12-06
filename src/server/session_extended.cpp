@@ -6,8 +6,9 @@
 // (keeping Simple Query execution and txn state transitions in `session.cpp`,
 // GUCs in `guc_registry.cpp` / `session_config.hpp`, and DDL/`ANALYZE`/`EXPLAIN`
 // in `session_utility.cpp`):
-//   - `Parse`: parses SQL, rejects multi-command strings (`42601`), installs
-//     `ScopedCatalogTxnView` when `IN_TXN`, acquires transient `SHARE` MDL
+//   - `Parse`: parses SQL, rejects multi-command strings (`42601`), builds an
+//     explicit `CatalogView` bound to `active_txn_` when `IN_TXN`, acquires
+//     transient `SHARE` MDL
 //     (never `EXCLUSIVE` at prepare time, and never leaking locks across
 //     `Parse` return), binds with parameter type OID hints
 //     (`Binder::BindWithParams`), and records prepared statement metadata.
@@ -55,11 +56,10 @@
 namespace rocksql {
 namespace {
 
-LogicalType ResolvePgParamOid(const Catalog* catalog, uint32_t oid) {
+LogicalType ResolvePgParamOid(const CatalogView& catalog, uint32_t oid) {
   LogicalType t = LogicalType::FromPgOid(oid);
-  if (t.id == TypeId::INVALID && catalog != nullptr &&
-      oid >= Catalog::kFirstUserTypeId) {
-    auto res = catalog->GetCompositeTypeByOid(oid);
+  if (t.id == TypeId::INVALID && catalog && oid >= Catalog::kFirstUserTypeId) {
+    auto res = catalog.GetCompositeTypeByOid(oid);
     if (res.ok() && res.value() != nullptr) {
       return res.value()->ToLogicalType();
     }
@@ -106,7 +106,6 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   // Arm statement timeout & `pg_stat_activity` state around `Parse` so
   // transient `SHARE` MDL acquisition wakes promptly on timeout/cancel/terminate.
   ScopedStatementActivity stmt_guard(this, sql);
-  ScopedSearchPath search_path_guard(config_.effective().search_path);
 
   auto parsed_res = Parser::Parse(sql);
   if (!parsed_res.ok()) {
@@ -152,10 +151,11 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
         "prepared statement \"{}\" already exists", stmt_name)));
   }
 
+  const CatalogView parse_cat_view = MakeCatalogView(active_txn_.get());
   std::vector<LogicalType> param_hints;
   param_hints.reserve(param_oids.size());
   for (size_t i = 0; i < param_oids.size(); ++i) {
-    const LogicalType t = ResolvePgParamOid(db_->catalog(), param_oids[i]);
+    const LogicalType t = ResolvePgParamOid(parse_cat_view, param_oids[i]);
     if (t.id == TypeId::INVALID) {
       return fail(FailInTxn(Status::Errorf(
           SqlState::FEATURE_NOT_SUPPORTED,
@@ -220,11 +220,8 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
     return Status::Ok();
   }
 
-  // Expose `active_txn_`'s catalog overlay BEFORE extracting/acquiring MDL and
-  // binding when preparing inside `IN_TXN`.
   Catalog* catalog = db_->catalog();
   TxnManager* txn_mgr = db_->txn_manager();
-  ScopedCatalogTxnView catalog_view(active_txn_.get());
 
   // `Parse` only validates/binds metadata and `ExecutePortal` re-parses and
   // re-binds on first execution. Therefore `Parse` NEVER acquires `EXCLUSIVE`
@@ -264,7 +261,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
 
   const uint64_t parse_ddl_epoch = catalog->ddl_epoch();
   std::vector<LogicalType> resolved_params;
-  auto bound_res = Binder::BindWithParams(*entry.parsed_ast, *catalog,
+  auto bound_res = Binder::BindWithParams(*entry.parsed_ast, parse_cat_view,
                                           param_hints, &resolved_params);
   if (!bound_res.ok()) {
     return fail(FailInTxn(bound_res.status()));
@@ -862,11 +859,6 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
     if (out_columns != nullptr) {
       *out_columns = st->columns;
     }
-
-    ScopedSearchPath search_path_guard(config_.effective().search_path);
-    ScopedCatalogTxnView catalog_view(
-        (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr
-                                                           : st->txn());
 
     auto fail_portal_stream = [&](Status err) -> Status {
       std::unique_ptr<StreamingQueryState> owned_st = std::move(portal.stream);

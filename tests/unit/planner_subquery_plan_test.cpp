@@ -79,13 +79,13 @@ std::unique_ptr<PhysicalPlanNode> BuildPhysPlan(Database& db,
                                                 std::string_view sql) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
   auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          db.catalog());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db.catalog());
+                                          db.catalog()->View());
+  auto phys = Planner::CreatePhysicalPlan(*opt, db.catalog()->View());
   EXPECT_TRUE(phys.ok()) << phys.status().message();
   return std::move(phys).value();
 }
@@ -318,7 +318,7 @@ TEST(PlannerSubqueryPlanTest,
 
   auto parsed = Parser::Parse("SELECT (SELECT COUNT(*) FROM t)");
   ASSERT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], env.db->catalog()->View());
   ASSERT_TRUE(bound.ok()) << bound.status().message();
 
   const auto& sel = static_cast<const BoundSelect&>(*bound.value());
@@ -667,13 +667,13 @@ TEST(PlannerSubqueryPlanTest,
   auto parsed =
       Parser::Parse("SELECT id FROM t WHERE 1 NOT IN (SELECT id FROM u)");
   ASSERT_TRUE(parsed.ok());
-  auto bound = Binder::Bind(*parsed.value()[0], *env.db->catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], env.db->catalog()->View());
   ASSERT_TRUE(bound.ok());
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   ASSERT_TRUE(logical.ok());
   auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          env.db->catalog());
-  auto phys_live = Planner::CreatePhysicalPlan(*opt, env.db->catalog());
+                                          env.db->catalog()->View());
+  auto phys_live = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View());
   ASSERT_TRUE(phys_live.ok());
   std::vector<const BoundSubqueryExpr*> live_subs;
   CollectPlanSubqueries(*phys_live.value(), &live_subs);

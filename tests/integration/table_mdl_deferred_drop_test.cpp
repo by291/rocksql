@@ -416,10 +416,9 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s1->Execute("INSERT INTO tx_a VALUES (1, 100)").ok());
     ASSERT_TRUE(s1->Execute("CREATE UNIQUE INDEX idx_tx_a_k ON tx_a(k)").ok());
     {
-      ScopedCatalogTxnView view(s1->active_txn());
-      tx_a_tid = db->catalog()->GetTable("public", "tx_a").value()->table_id;
-      idx_a_iid =
-          db->catalog()->GetIndex("public", "idx_tx_a_k").value().index_id;
+      const CatalogView view = db->catalog()->View(s1->active_txn());
+      tx_a_tid = view.GetTable("public", "tx_a").value()->table_id;
+      idx_a_iid = view.GetIndex("public", "idx_tx_a_k").value().index_id;
     }
 
     // Concurrently, BEFORE `s1` commits, `s2` opens `BEGIN` and stages `tx_b`
@@ -433,10 +432,9 @@ TEST(TableMdlDeferredDropTest,
     ASSERT_TRUE(s2->Execute("INSERT INTO tx_b VALUES (1, 200)").ok());
     ASSERT_TRUE(s2->Execute("CREATE UNIQUE INDEX idx_tx_b_k ON tx_b(k)").ok());
     {
-      ScopedCatalogTxnView view(s2->active_txn());
-      tx_b_tid = db->catalog()->GetTable("public", "tx_b").value()->table_id;
-      idx_b_iid =
-          db->catalog()->GetIndex("public", "idx_tx_b_k").value().index_id;
+      const CatalogView view = db->catalog()->View(s2->active_txn());
+      tx_b_tid = view.GetTable("public", "tx_b").value()->table_id;
+      idx_b_iid = view.GetIndex("public", "idx_tx_b_k").value().index_id;
     }
 
     EXPECT_GT(tx_b_tid, tx_a_tid);

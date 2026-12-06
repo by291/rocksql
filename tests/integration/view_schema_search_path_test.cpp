@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -590,6 +591,190 @@ TEST_F(ViewSchemaSearchPathTest, EdgeCasesAndRegressions) {
   ExpectError(*sess, "DROP TABLE pg_class", SqlState::WRONG_OBJECT_TYPE);
   ExpectError(*sess, "DROP TABLE IF EXISTS pg_class",
               SqlState::WRONG_OBJECT_TYPE);
+}
+
+TEST_F(ViewSchemaSearchPathTest, ConcurrentZeroTlsContextIsolation) {
+  auto setup = MakeSession();
+
+  // Seed two schemas with identically named tables (`items`) and a view in
+  // `public` bound against `s_east` via `created_search_path`.
+  ExecOk(*setup, "CREATE SCHEMA s_east");
+  ExecOk(*setup, "CREATE SCHEMA s_west");
+  ExecOk(*setup,
+         "CREATE TABLE s_east.items (id INT PRIMARY KEY, label TEXT NOT NULL)");
+  ExecOk(*setup,
+         "CREATE TABLE s_west.items (id INT PRIMARY KEY, label TEXT NOT NULL)");
+
+  ExecOk(*setup, "BEGIN");
+  for (int i = 1; i <= 200; ++i) {
+    ExecOk(*setup, "INSERT INTO s_east.items VALUES (" + std::to_string(i) +
+                       ", 'east')");
+    ExecOk(*setup, "INSERT INTO s_west.items VALUES (" + std::to_string(i) +
+                       ", 'west')");
+  }
+  ExecOk(*setup, "COMMIT");
+
+  ExecOk(*setup, "SET search_path = s_east, public");
+  ExecOk(*setup,
+         "CREATE VIEW public.v_east AS "
+         "SELECT COUNT(*) AS cnt, MIN(label) AS lbl FROM items");
+  ExecOk(*setup, "RESET search_path");
+
+  // Launch 4 concurrent sessions sharing the same `Database`, interleaving
+  // distinct `TimeZone`s, distinct `search_path`s (including explicit empty
+  // `SET search_path = ''`), view expansion, parallel scans, `pg_catalog`
+  // virtual scans, and uncommitted transactional DDL RYOW.
+  constexpr int kIterations = 20;
+  std::atomic<bool> failed{false};
+
+  auto check = [&](bool cond, const std::string& msg) {
+    if (!cond) {
+      failed.store(true, std::memory_order_relaxed);
+      ADD_FAILURE() << msg;
+    }
+  };
+
+  // Worker 0: `Asia/Shanghai` (+08), `search_path = s_east, public`, parallel
+  // scans enabled.
+  std::thread t_east([&]() {
+    auto s = MakeSession();
+    ExecOk(*s, "SET TimeZone = 'Asia/Shanghai'");
+    ExecOk(*s, "SET search_path = s_east, public");
+    ExecOk(*s, "SET max_parallel_workers_per_gather = 2");
+    ExecOk(*s, "SET parallel_setup_cost = 0");
+    ExecOk(*s, "SET parallel_tuple_cost = 0");
+
+    for (int i = 0; i < kIterations && !failed.load(); ++i) {
+      auto r_tz = ExecOk(
+          *s,
+          "SELECT label, "
+          "EXTRACT(HOUR FROM '2026-06-15 00:00:00+00'::timestamptz)::INT "
+          "FROM items WHERE id = 1");
+      check(r_tz.rows.size() == 1u && r_tz.rows[0][0].GetText() == "east" &&
+                r_tz.rows[0][1].GetInt4() == 8,
+            "east session observed wrong schema or timezone");
+
+      auto r_agg = ExecOk(*s, "SELECT COUNT(*), MIN(label) FROM items");
+      check(r_agg.rows.size() == 1u && r_agg.rows[0][0].GetInt8() == 200 &&
+                r_agg.rows[0][1].GetText() == "east",
+            "east parallel scan returned unexpected result");
+
+      auto r_vis = ExecOk(
+          *s,
+          "SELECT pg_table_is_visible('s_east.items'::regclass), "
+          "pg_table_is_visible('s_west.items'::regclass)");
+      check(r_vis.rows.size() == 1u && r_vis.rows[0][0].GetBool() &&
+                !r_vis.rows[0][1].GetBool(),
+            "east pg_table_is_visible mismatch");
+
+      auto r_cat = ExecOk(
+          *s,
+          "SELECT COUNT(*) FROM pg_catalog.pg_class "
+          "WHERE relname = 'ryow_tmp'");
+      check(r_cat.rows.size() == 1u && r_cat.rows[0][0].GetInt8() == 0,
+            "east session observed uncommitted ryow_tmp");
+    }
+  });
+
+  // Worker 1: `America/New_York` (EDT -04 in June), `search_path = s_west`,
+  // expanding `public.v_east` (which must keep resolving `s_east.items`).
+  std::thread t_west([&]() {
+    auto s = MakeSession();
+    ExecOk(*s, "SET TimeZone = 'America/New_York'");
+    ExecOk(*s, "SET search_path = s_west, public");
+
+    for (int i = 0; i < kIterations && !failed.load(); ++i) {
+      auto r_tz = ExecOk(
+          *s,
+          "SELECT label, "
+          "EXTRACT(HOUR FROM '2026-06-15 00:00:00+00'::timestamptz)::INT "
+          "FROM items WHERE id = 1");
+      check(r_tz.rows.size() == 1u && r_tz.rows[0][0].GetText() == "west" &&
+                r_tz.rows[0][1].GetInt4() == 20,
+            "west session observed wrong schema or timezone");
+
+      auto r_view = ExecOk(*s, "SELECT cnt, lbl FROM public.v_east");
+      check(r_view.rows.size() == 1u && r_view.rows[0][0].GetInt8() == 200 &&
+                r_view.rows[0][1].GetText() == "east",
+            "view expansion did not preserve created_search_path");
+
+      auto r_cur = ExecOk(*s, "SELECT current_schema()");
+      check(r_cur.rows.size() == 1u && r_cur.rows[0][0].GetText() == "s_west",
+            "west current_schema mismatch");
+    }
+  });
+
+  // Worker 2: explicit empty `search_path = ''` + `UTC` (must never fall back
+  // to `public` while still allowing qualified view expansion).
+  std::thread t_empty([&]() {
+    auto s = MakeSession();
+    ExecOk(*s, "SET TimeZone = 'UTC'");
+    ExecOk(*s, "SET search_path = ''");
+
+    for (int i = 0; i < kIterations && !failed.load(); ++i) {
+      auto r_cur = ExecOk(*s, "SELECT current_schema()");
+      check(r_cur.rows.size() == 1u && r_cur.rows[0][0].IsNull(),
+            "empty search_path leaked non-null current_schema");
+
+      auto r_tz = ExecOk(
+          *s,
+          "SELECT EXTRACT(HOUR FROM '2026-06-15 00:00:00+00'::timestamptz)"
+          "::INT");
+      check(r_tz.rows.size() == 1u && r_tz.rows[0][0].GetInt4() == 0,
+            "UTC session observed wrong timezone");
+
+      auto bad_create = s->Execute("CREATE TABLE orphan_empty_sp (id INT)");
+      check(!bad_create.ok() &&
+                bad_create.status().sql_state() ==
+                    SqlState::INVALID_SCHEMA_NAME,
+            "empty search_path unexpectedly permitted unqualified CREATE TABLE");
+
+      auto r_view = ExecOk(*s, "SELECT cnt, lbl FROM public.v_east");
+      check(r_view.rows.size() == 1u && r_view.rows[0][0].GetInt8() == 200 &&
+                r_view.rows[0][1].GetText() == "east",
+            "qualified view expansion failed under empty caller search_path");
+    }
+  });
+
+  // Worker 3: transactional DDL RYOW + virtual `pg_class` scan + rollback.
+  std::thread t_ryow([&]() {
+    auto s = MakeSession();
+    ExecOk(*s, "SET TimeZone = 'UTC'");
+
+    for (int i = 0; i < kIterations && !failed.load(); ++i) {
+      ExecOk(*s, "BEGIN");
+      ExecOk(*s, "CREATE TABLE ryow_tmp (id INT PRIMARY KEY, v INT)");
+      ExecOk(*s, "INSERT INTO ryow_tmp VALUES (1, 99)");
+
+      auto r_val = ExecOk(*s, "SELECT v FROM ryow_tmp");
+      check(r_val.rows.size() == 1u && r_val.rows[0][0].GetInt4() == 99,
+            "ryow session failed to read uncommitted table");
+
+      auto r_cat = ExecOk(
+          *s,
+          "SELECT relname FROM pg_catalog.pg_class "
+          "WHERE relname = 'ryow_tmp'");
+      check(r_cat.rows.size() == 1u &&
+                r_cat.rows[0][0].GetText() == "ryow_tmp",
+            "ryow session did not see uncommitted table in pg_class");
+
+      ExecOk(*s, "ROLLBACK");
+
+      auto r_gone = ExecOk(
+          *s,
+          "SELECT COUNT(*) FROM pg_catalog.pg_class "
+          "WHERE relname = 'ryow_tmp'");
+      check(r_gone.rows.size() == 1u && r_gone.rows[0][0].GetInt8() == 0,
+            "ryow_tmp leaked after ROLLBACK");
+    }
+  });
+
+  t_east.join();
+  t_west.join();
+  t_empty.join();
+  t_ryow.join();
+
+  EXPECT_FALSE(failed.load());
 }
 
 }  // namespace

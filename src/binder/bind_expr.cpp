@@ -47,7 +47,7 @@ namespace {
 //   - Optional `schema.` prefix + relation name (table, secondary index, or
 //     `<tbl>_pkey`) resolves against `Catalog`.
 Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
-                                       const Catalog* catalog) {
+                                       const CatalogView& catalog) {
   std::string_view trimmed = raw;
   while (!trimmed.empty() &&
          (trimmed.front() == ' ' || trimmed.front() == '\t')) {
@@ -63,7 +63,7 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
     return numeric_res.value().GetInt8();
   }
 
-  if (catalog == nullptr) {
+  if (!catalog) {
     return Status::Error(SqlState::UNDEFINED_TABLE,
                          "relation \"" + std::string(raw) + "\" does not exist");
   }
@@ -77,8 +77,8 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
   }
 
   // Resolve tables, views, sequences, secondary indexes, and explicit PK
-  // names honoring `ScopedSearchPath` when `schema` is empty.
-  if (auto rel_res = catalog->ResolveRelation(schema, rel); rel_res.ok()) {
+  // names honoring `catalog`'s explicit `search_path` when `schema` is empty.
+  if (auto rel_res = catalog.ResolveRelation(schema, rel); rel_res.ok()) {
     const ResolvedRelation& resolved = rel_res.value();
     if (resolved.kind == ResolvedRelationKind::TABLE &&
         resolved.table != nullptr) {
@@ -96,7 +96,7 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
     return rel_res.status();
   }
 
-  if (auto idx = catalog->ResolveIndex(schema, rel); idx.ok()) {
+  if (auto idx = catalog.ResolveIndex(schema, rel); idx.ok()) {
     return PgIndexOid(idx.value().index_id);
   }
 
@@ -106,10 +106,10 @@ Result<int64_t> ResolveRegclassLiteral(std::string_view raw,
   if (!schema.empty()) {
     pk_schemas.push_back(schema);
   } else {
-    pk_schemas = catalog->ResolveEffectiveSearchPath(
+    pk_schemas = catalog.ResolveEffectiveSearchPath(
         /*prepend_implicit_pg_catalog=*/false);
   }
-  const auto all_tables = catalog->ListTables();
+  const auto all_tables = catalog.ListTables();
   for (const std::string& sch : pk_schemas) {
     if (sch == Catalog::kPgCatalogSchema) {
       continue;
@@ -1380,12 +1380,12 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
 
   LogicalType target_type = tc.target_type;
   if (!tc.type_ref.IsResolved()) {
-    if (ctx.catalog == nullptr) {
+    if (!ctx.catalog) {
       return Status::Errorf(SqlState::UNDEFINED_OBJECT,
                             "type \"{}\" does not exist",
                             tc.type_ref.type_name);
     }
-    auto resolved = Binder::ResolveTypeRef(tc.type_ref, *ctx.catalog);
+    auto resolved = Binder::ResolveTypeRef(tc.type_ref, ctx.catalog);
     if (!resolved.ok()) {
       return resolved.status();
     }
@@ -1552,7 +1552,7 @@ Result<std::unique_ptr<BoundExpr>> BindCoalesceExpr(
 
 Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
     const ast::SubqueryExpr& sub_ast, const BindContext& ctx) {
-  if (ctx.catalog == nullptr || sub_ast.subquery == nullptr) {
+  if (!ctx.catalog || sub_ast.subquery == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Binder: SubqueryExpr missing catalog or subquery");
   }
@@ -1567,7 +1567,7 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
     sub_cte_scope_ptr = &sub_cte_scope;
   }
 
-  auto sub_res = BindSelectNode(*sub_ast.subquery, *ctx.catalog, ctx.params,
+  auto sub_res = BindSelectNode(*sub_ast.subquery, ctx.catalog, ctx.params,
                                 sub_cte_scope_ptr, &ctx,
                                 /*fallback_col_types=*/{},
                                 ctx.view_expand_state);

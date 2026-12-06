@@ -14,7 +14,6 @@
 #include <utility>
 #include <vector>
 
-#include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/timezone.hpp"
 #include "execution/exec_context.hpp"
@@ -65,11 +64,9 @@ struct TaskGroup {
   // `ScopedBlockingWait` so `WorkerPool` compensates while the coordinator
   // waits on helper morsels.
   //
-  // Session `TimeZone` travels explicitly on `ExecContext::config.timezone`
-  // (no TLS capture needed). `catalog_txn` and `search_path` remain until
-  // `CatalogView` replaces `ScopedCatalogTxnView` / `ScopedSearchPath`.
-  Transaction* catalog_txn = nullptr;
-  std::vector<std::string> search_path;
+  // Session context (`TimeZone`, `search_path`, `Transaction*`) travels
+  // explicitly on `ExecContext` / `CatalogView` — zero session TLS is captured
+  // or installed on worker threads.
 
   std::atomic<uint32_t> next_worker_id{1};
   std::atomic<bool> failed{false};
@@ -237,17 +234,8 @@ bool ParallelExecutor::SubmitAsync(uint64_t fair_key,
     return false;
   }
 
-  // Capture coordinator thread-local catalog context at submission time
-  // (removed in Task 5 once `CatalogView` replaces catalog TLS; timezone is
-  // already propagated explicitly via `ExecContext::config.timezone`).
-  Transaction* cat_txn = ScopedCatalogTxnView::CurrentTxn();
-  std::vector<std::string> search_path = ScopedSearchPath::Current();
-
-  auto wrapped = [fn = std::move(task), cat_txn,
-                  sp = std::move(search_path)]() mutable {
+  auto wrapped = [fn = std::move(task)]() mutable {
     ScopedParallelWorkerGuard guard;
-    ScopedCatalogTxnView cat_guard(cat_txn);
-    ScopedSearchPath sp_guard(sp);
     fn();
   };
 
@@ -279,8 +267,6 @@ Status ParallelExecutor::RunParallel(
   group->worker_fn = &worker_fn;
   group->exec_ctx = exec_ctx;
   group->total_workers = requested_workers;
-  group->catalog_txn = ScopedCatalogTxnView::CurrentTxn();
-  group->search_path = ScopedSearchPath::Current();
   const uint32_t helper_count = requested_workers - 1;
   group->remaining_tasks = helper_count;
 
@@ -293,8 +279,6 @@ Status ParallelExecutor::RunParallel(
       for (uint32_t i = 0; i < helper_count; ++i) {
         EnqueueLocked(fair_key, [group]() {
           ScopedParallelWorkerGuard guard;
-          ScopedCatalogTxnView cat_guard(group->catalog_txn);
-          ScopedSearchPath sp_guard(group->search_path);
           const uint32_t wid =
               group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);
           if (wid < group->total_workers) {

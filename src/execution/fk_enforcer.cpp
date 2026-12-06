@@ -1002,7 +1002,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         new_row[cidx] = Value::Null(col.type);
       } else if (action == ForeignKeyAction::SET_DEFAULT) {
         if (col.identity != IdentityKind::NONE && col.identity_seq_id != 0) {
-          auto nv = catalog_->NextVal(col.identity_seq_id);
+          auto nv = catalog_->NextVal(col.identity_seq_id, txn_);
           if (!nv.ok()) {
             return nv.status();
           }
@@ -1308,7 +1308,8 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
       continue;
     }
 
-    auto parent_res = catalog_->GetTableById(fk.ref_table_id);
+    auto parent_res = catalog_->GetTableById(fk.ref_table_id,
+                                             CatalogReadContext{txn_});
     if (!parent_res.ok()) {
       return parent_res.status();
     }
@@ -1515,7 +1516,8 @@ Status FkEnforcer::FinalizeAndVerify() {
     std::vector<FkWaveItem> wave_items;
 
     for (const auto& [parent_tid, evs] : events_by_parent) {
-      const auto referencing = catalog_->ListReferencingForeignKeys(parent_tid);
+      const auto referencing = catalog_->ListReferencingForeignKeys(
+          parent_tid, CatalogReadContext{txn_});
       if (referencing.empty()) {
         continue;
       }

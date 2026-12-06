@@ -187,11 +187,6 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
   Transaction* const active_txn = session->active_txn_.get();
 
-  // Expose `active_txn`'s uncommitted transactional DDL overlay so MDL
-  // extraction (`ExpandViewReadClosure`, FK targets, unqualified schema
-  // resolution) observes uncommitted tables, views, and schemas.
-  ScopedCatalogTxnView catalog_view(active_txn);
-
   if (opts.check_read_only) {
     if (Status ro_st =
             Session::CheckReadOnlyReject(stmt, active_txn->access_mode());

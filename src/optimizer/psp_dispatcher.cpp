@@ -136,11 +136,11 @@ void CollectScopeBaseTables(const BoundTableRef* ref, ScopeContext* scope) {
   }
 }
 
-void AnalyzeBoundSelect(const BoundSelect& sel, const Catalog& catalog,
+void AnalyzeBoundSelect(const BoundSelect& sel, const CatalogView& catalog,
                         uint64_t snapshot_read_ts,
                         std::vector<RawCandidate>* out_candidates);
 
-void ScanExprForNestedSubqueries(const BoundExpr* expr, const Catalog& catalog,
+void ScanExprForNestedSubqueries(const BoundExpr* expr, const CatalogView& catalog,
                                  uint64_t snapshot_read_ts,
                                  std::vector<RawCandidate>* out_candidates) {
   if (expr == nullptr) {
@@ -159,7 +159,7 @@ void ScanExprForNestedSubqueries(const BoundExpr* expr, const Catalog& catalog,
 
 void ExtractCandidatesFromPredicate(const BoundExpr* expr,
                                     const ScopeContext& scope,
-                                    const Catalog& catalog,
+                                    const CatalogView& catalog,
                                     uint64_t snapshot_read_ts,
                                     std::vector<RawCandidate>* out_candidates) {
   if (expr == nullptr) {
@@ -271,7 +271,7 @@ void ExtractCandidatesFromPredicate(const BoundExpr* expr,
 }
 
 void AnalyzeTableRefTree(const BoundTableRef* ref, const ScopeContext& scope,
-                         const Catalog& catalog, uint64_t snapshot_read_ts,
+                         const CatalogView& catalog, uint64_t snapshot_read_ts,
                          std::vector<RawCandidate>* out_candidates) {
   if (ref == nullptr) {
     return;
@@ -312,7 +312,7 @@ void AnalyzeTableRefTree(const BoundTableRef* ref, const ScopeContext& scope,
 }
 
 void AnalyzeCteDefs(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
-                    const Catalog& catalog, uint64_t snapshot_read_ts,
+                    const CatalogView& catalog, uint64_t snapshot_read_ts,
                     std::vector<RawCandidate>* out_candidates) {
   for (const auto& cte : ctes) {
     if (cte == nullptr) {
@@ -333,7 +333,7 @@ void AnalyzeCteDefs(const std::vector<std::unique_ptr<BoundCteDef>>& ctes,
   }
 }
 
-void AnalyzeBoundSelect(const BoundSelect& sel, const Catalog& catalog,
+void AnalyzeBoundSelect(const BoundSelect& sel, const CatalogView& catalog,
                         uint64_t snapshot_read_ts,
                         std::vector<RawCandidate>* out_candidates) {
   AnalyzeCteDefs(sel.ctes, catalog, snapshot_read_ts, out_candidates);
@@ -400,7 +400,7 @@ std::optional<Value> ReadAndCastParam(const std::vector<Value>& bound_params,
 }  // namespace
 
 PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
-                                          const Catalog& catalog,
+                                          const CatalogView& catalog,
                                           uint64_t snapshot_read_ts) {
   PspStatementProfile profile;
   std::vector<RawCandidate> raw;
@@ -556,7 +556,7 @@ PspStatementProfile AnalyzePspSensitivity(const BoundStatement& stmt,
 
 uint32_t ClassifyPspBucket(const PspStatementProfile& profile,
                            const std::vector<Value>& bound_params,
-                           const Catalog& catalog) {
+                           const CatalogView& catalog) {
   uint32_t key = 0;
   const size_t n =
       std::min(profile.specs.size(), PspStatementProfile::kMaxTrackedParams);

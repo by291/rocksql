@@ -344,7 +344,8 @@ PhysicalUpdate::PhysicalUpdate(
 
     if (catalog_ != nullptr) {
       for (const auto& [child_tbl, fk] :
-           catalog_->ListReferencingForeignKeys(table_->table_id)) {
+           catalog_->ListReferencingForeignKeys(table_->table_id,
+                                                CatalogReadContext{txn_})) {
         (void)child_tbl;
         for (uint32_t ref_cid : fk.ref_col_ids) {
           const auto pidx = table_->FindColumnIndexById(ref_cid);

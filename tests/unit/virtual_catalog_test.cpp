@@ -84,7 +84,7 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
     // verify full-projection rows match `columns.size()` and every column type.
     std::vector<uint32_t> full_proj(table->columns.size());
     std::iota(full_proj.begin(), full_proj.end(), 0u);
-    auto rows = MaterializeVirtualTableRows(table.get(), nullptr, full_proj);
+    auto rows = MaterializeVirtualTableRows(table.get(), CatalogView{}, full_proj);
     for (const auto& row : rows) {
       ASSERT_EQ(row.size(), table->columns.size()) << table->name;
       for (size_t c = 0; c < row.size(); ++c) {
@@ -133,48 +133,48 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
   // Exact row estimates preserved for static, live, and empty virtual tables.
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_namespace"),
-                               nullptr),
+                               CatalogView{}),
       2.0);
   EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"), nullptr),
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"), CatalogView{}),
       2.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
-                               nullptr),
+                               CatalogView{}),
       1.0);
   EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_type"), nullptr),
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_type"), CatalogView{}),
       31.0);
   EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_roles"), nullptr),
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_roles"), CatalogView{}),
       1.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_attrdef"),
-                               nullptr),
+                               CatalogView{}),
       16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_constraint"),
-                               nullptr),
+                               CatalogView{}),
       16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_inherits"),
-                               nullptr),
+                               CatalogView{}),
       0.0);
   EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_class"), nullptr),
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_class"), CatalogView{}),
       16.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_stat_activity"),
-                               nullptr),
+                               CatalogView{}),
       1.0);
   EXPECT_DOUBLE_EQ(
-      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_locks"), nullptr),
+      EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_locks"), CatalogView{}),
       1.0);
 
   // Unknown lookup & nullptr table safety.
   EXPECT_EQ(LookupVirtualCatalogTable("pg_nonexistent"), nullptr);
-  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(nullptr, nullptr), 0.0);
-  EXPECT_TRUE(MaterializeVirtualTableRows(nullptr, nullptr, {}).empty());
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(nullptr, CatalogView{}), 0.0);
+  EXPECT_TRUE(MaterializeVirtualTableRows(nullptr, CatalogView{}, {}).empty());
 }
 
 namespace {
@@ -223,11 +223,11 @@ TEST(VirtualCatalogTest, PgLocksSchemaEstimateAndLiveMaterialization) {
   LockManager lm;
   cat->SetLockManager(&lm);
 
-  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 1.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat->View()), 1.0);
   std::vector<uint32_t> full_proj(pg_locks->columns.size());
   std::iota(full_proj.begin(), full_proj.end(), 0u);
   EXPECT_TRUE(
-      MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj).empty());
+      MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj).empty());
 
   // Acquire one EXCLUSIVE lock (with pid=101) and one SHARE lock (pid=0 ->
   // SQL NULL), then queue a blocked EXCLUSIVE waiter on a background thread.
@@ -253,9 +253,9 @@ TEST(VirtualCatalogTest, PgLocksSchemaEstimateAndLiveMaterialization) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   ASSERT_EQ(lm.Snapshot().size(), 3u);
-  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 3.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat->View()), 3.0);
 
-  auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+  auto rows = MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj);
   ASSERT_EQ(rows.size(), 3u);
 
   // Snapshot is deterministically ordered by (txn_id, table_id, !granted).
@@ -290,14 +290,14 @@ TEST(VirtualCatalogTest, PgLocksSchemaEstimateAndLiveMaterialization) {
   // Verify column projection pruning (subset and 0-column COUNT(*) projection).
   const uint32_t subset_cols[] = {0u, 5u, 6u};
   auto subset_rows =
-      MaterializeVirtualTableRows(pg_locks, cat.get(), subset_cols);
+      MaterializeVirtualTableRows(pg_locks, cat->View(), subset_cols);
   ASSERT_EQ(subset_rows.size(), 3u);
   ASSERT_EQ(subset_rows[2].size(), 3u);
   EXPECT_EQ(subset_rows[2][0].GetText(), "tuple");
   EXPECT_EQ(subset_rows[2][1].GetText(), "ExclusiveLock");
   EXPECT_FALSE(subset_rows[2][2].GetBool());
 
-  auto empty_proj_rows = MaterializeVirtualTableRows(pg_locks, cat.get(), {});
+  auto empty_proj_rows = MaterializeVirtualTableRows(pg_locks, cat->View(), {});
   ASSERT_EQ(empty_proj_rows.size(), 3u);
   EXPECT_TRUE(empty_proj_rows[0].empty());
 

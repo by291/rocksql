@@ -1124,7 +1124,8 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
   }
 
   if (Status st = catalog.UpdateTableStats(stats_res.value(), observed_mods,
-                                           opts.force_bump_version);
+                                           opts.force_bump_version,
+                                           opts.caller_txn);
       !st.ok()) {
     return st;
   }

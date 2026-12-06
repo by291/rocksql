@@ -140,6 +140,11 @@ struct AnalyzeRunOptions {
   // background `AUTO-ANALYZE` bumps only on material distribution drift.
   bool force_bump_version = true;
 
+  // Optional caller transaction (non-null only during manual `ANALYZE` inside
+  // an explicit `BEGIN` block) so `Catalog::UpdateTableStats` rejects
+  // uncommitted transactional DDL changes cleanly with `0A000`.
+  Transaction* caller_txn = nullptr;
+
   // Optional out-parameter receiving the short-lived Phase 1 snapshot `txn_id`
   // (used by `Session::ExecuteAnalyze` for `last_txn_id_` telemetry).
   uint64_t* out_txn_id = nullptr;

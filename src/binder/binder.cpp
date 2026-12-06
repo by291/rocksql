@@ -97,7 +97,7 @@ std::vector<BoundRelationColumn> MakeBaseTableColumns(
   return cols;
 }
 
-Status RejectVirtualCatalogWrite(const Catalog& catalog,
+Status RejectVirtualCatalogWrite(const CatalogView& catalog,
                                  std::string_view schema,
                                  std::string_view table_name,
                                  std::string_view action) {
@@ -213,7 +213,7 @@ bool ExprContainsParam(const BoundExpr& expr) noexcept {
 //     coerce to `col.type`.
 //   - Columns with neither yield typed SQL `NULL`.
 Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
-    const ColumnDef& col, const Catalog& catalog) {
+    const ColumnDef& col, const CatalogView& catalog) {
   if (col.identity != IdentityKind::NONE) {
     const ScalarFunction* nextval_fn =
         FunctionRegistry::Instance().LookupScalar("nextval");
@@ -241,7 +241,7 @@ Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
 
     BindContext empty_ctx;
     empty_ctx.allow_aggregates = false;
-    empty_ctx.catalog = &catalog;
+    empty_ctx.catalog = catalog;
 
     auto bound_res = BindExpr(*parsed_res.value(), empty_ctx, col.type);
     if (!bound_res.ok()) {
@@ -261,7 +261,7 @@ Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
 // `table_index`.
 Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
     const TableCatalogEntry& table, uint64_t table_index,
-    const Catalog& catalog) {
+    const CatalogView& catalog) {
   std::vector<BoundCheckConstraint> out;
   if (table.check_constraints.empty()) {
     return out;
@@ -269,7 +269,7 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 
   BindContext chk_ctx;
   chk_ctx.allow_aggregates = false;
-  chk_ctx.catalog = &catalog;
+  chk_ctx.catalog = catalog;
   if (Status st = AddRelationBinding(
           &chk_ctx, TableBinding{table.schema_name, table.table_name, "",
                                  MakeBaseTableColumns(table), table_index});
@@ -318,7 +318,7 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 //   - Sequence -> `42809 WRONG_OBJECT_TYPE`
 //   - Missing -> `42P01 UNDEFINED_TABLE` (or `3F000` if explicit schema absent)
 Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
-    const Catalog& catalog, std::string_view schema,
+    const CatalogView& catalog, std::string_view schema,
     std::string_view table_name, std::string_view action) {
   if (Status st = RejectVirtualCatalogWrite(catalog, schema, table_name, action);
       !st.ok()) {
@@ -368,7 +368,7 @@ namespace {
 using namespace binder_detail;
 
 Result<std::unique_ptr<BoundStatement>> BindAnalyze(
-    const ast::AnalyzeStmt& stmt, const Catalog& catalog) {
+    const ast::AnalyzeStmt& stmt, const CatalogView& catalog) {
   if (!stmt.table.has_value()) {
     return std::make_unique<BoundAnalyze>();
   }
@@ -656,13 +656,13 @@ void CollectViewSelectDepsImpl(
 
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
-    const ast::Statement& stmt, const Catalog& catalog, ParamBindState* params,
+    const ast::Statement& stmt, const CatalogView& catalog, ParamBindState* params,
     binder_detail::ViewExpandState* view_state);
 
 // Binds `EXPLAIN [ANALYZE] <inner>` and verifies `inner` is one of `SELECT`,
 // `INSERT`, `UPDATE`, or `DELETE`.
 Result<std::unique_ptr<BoundStatement>> BindExplain(
-    const ast::ExplainStmt& stmt, const Catalog& catalog,
+    const ast::ExplainStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   if (stmt.inner == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -687,7 +687,7 @@ Result<std::unique_ptr<BoundStatement>> BindExplain(
 }
 
 Result<std::unique_ptr<BoundStatement>> BindStatement(
-    const ast::Statement& stmt, const Catalog& catalog,
+    const ast::Statement& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   switch (stmt.kind) {
     case ast::StmtKind::CREATE_TABLE:
@@ -874,7 +874,7 @@ void CollectViewSelectDeps(
 // -----------------------------------------------------------------------------
 
 Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
-                                           const Catalog& catalog) {
+                                           const CatalogView& catalog) {
   if (ref.IsResolved()) {
     if (ref.resolved->NestingDepth() > LogicalType::kMaxNestingDepth) {
       return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -912,7 +912,7 @@ Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
 }
 
 Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
-                                                     const Catalog& catalog) {
+                                                     const CatalogView& catalog) {
   std::vector<LogicalType> inferred_params;
   auto res = BindWithParams(stmt, catalog, {}, &inferred_params);
   if (!res.ok()) {
@@ -926,7 +926,7 @@ Result<std::unique_ptr<BoundStatement>> Binder::Bind(const ast::Statement& stmt,
 }
 
 Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
-    const ast::Statement& stmt, const Catalog& catalog,
+    const ast::Statement& stmt, const CatalogView& catalog,
     const std::vector<LogicalType>& param_type_hints,
     std::vector<LogicalType>* out_param_types) {
   ParamBindState state;

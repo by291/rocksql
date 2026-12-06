@@ -34,7 +34,7 @@ class Planner {
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
       std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> OptimizeLogicalPlan(
-      std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog = nullptr,
+      std::unique_ptr<LogicalPlanNode> plan, CatalogView catalog = {},
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Lowers an optimized `LogicalPlanNode` tree into `PhysicalPlanNode` under
@@ -47,7 +47,7 @@ class Planner {
                      const OptimizerContext& ctx);
   [[nodiscard]] static Result<std::unique_ptr<PhysicalPlanNode>>
   CreatePhysicalPlan(
-      const LogicalPlanNode& logical, const Catalog* catalog = nullptr,
+      const LogicalPlanNode& logical, CatalogView catalog = {},
       uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
   // Formats an optimized `PhysicalPlanNode` tree as a human-readable indented

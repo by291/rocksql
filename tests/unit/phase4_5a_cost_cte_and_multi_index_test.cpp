@@ -99,13 +99,13 @@ std::unique_ptr<LogicalPlanNode> OptimizeSqlWithCteStats(
     bool enable_cost_based_cte = true) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
 
   OptimizerContext ctx;
-  ctx.catalog = db.catalog();
+  ctx.catalog = db.catalog()->View();
   ctx.stats = stats;
   ctx.config.toggles.enable_cost_based_cte = enable_cost_based_cte;
   return Planner::OptimizeLogicalPlan(std::move(logical).value(), ctx);
@@ -296,7 +296,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
     auto parsed =
         Parser::Parse("SELECT id, v FROM t WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.id = t.id)");
     ASSERT_TRUE(parsed.ok());
-    auto bound = Binder::Bind(*parsed.value()[0], *db->catalog());
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(logical.ok());

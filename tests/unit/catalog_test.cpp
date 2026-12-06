@@ -574,11 +574,11 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
 
     EXPECT_TRUE(txn->HasMetaWrites());
     {
-      ScopedCatalogTxnView view(txn.get());
-      EXPECT_TRUE(cat->GetTable("public", "ephemeral").ok());
-      EXPECT_TRUE(cat->GetTableById(aborted_tid).ok());
-      ASSERT_EQ(cat->ListTables().size(), 1u);
-      EXPECT_FALSE(cat->GetTableStats(aborted_tid).has_value());
+      const CatalogView view = cat->View(txn.get());
+      EXPECT_TRUE(view.GetTable("public", "ephemeral").ok());
+      EXPECT_TRUE(view.GetTableById(aborted_tid).ok());
+      ASSERT_EQ(view.ListTables().size(), 1u);
+      EXPECT_FALSE(view.GetTableStats(aborted_tid).has_value());
     }
 
     // Zero cf_meta persistence before COMMIT.
@@ -636,10 +636,10 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
     // RYOW view exposes the index immediately before COMMIT while cf_meta stays
     // untouched.
     {
-      ScopedCatalogTxnView view(txn2.get());
-      EXPECT_EQ(cat->GetIndex("public", "idx_accounts_val").value().index_id,
+      const CatalogView view = cat->View(txn2.get());
+      EXPECT_EQ(view.GetIndex("public", "idx_accounts_val").value().index_id,
                 committed_iid);
-      EXPECT_EQ(cat->GetTable("public", "accounts").value()->indexes.size(),
+      EXPECT_EQ(view.GetTable("public", "accounts").value()->indexes.size(),
                 1u);
     }
     EXPECT_FALSE(eng->GetAtTimestamp(KeyCodec::EncodeMetaTableKey(committed_tid),
@@ -727,13 +727,13 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
     keyless_req.table_name = "logs";
     keyless_req.columns = {{0, "msg", {TypeId::TEXT}, true}};
     {
-      ScopedCatalogTxnView view(txn.get());
+      const CatalogView view = cat->View(txn.get());
       auto logs = cat->CreateTableInTxn(keyless_req, txn.get());
       ASSERT_TRUE(logs.ok());
       const uint32_t logs_tid = logs.value()->table_id;
 
-      EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 1);
-      EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 2);
+      EXPECT_EQ(cat->AllocateRowId(logs_tid, txn.get()).value(), 1);
+      EXPECT_EQ(cat->AllocateRowId(logs_tid, txn.get()).value(), 2);
       EXPECT_FALSE(eng->GetSys("seq:rowid:" + std::to_string(logs_tid))
                        .value()
                        .has_value());
@@ -741,7 +741,7 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
       // Inner savepoint after creating `logs` and staging 2 `_rowid`s.
       txn->Savepoint("sp1");
 
-      EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 3);
+      EXPECT_EQ(cat->AllocateRowId(logs_tid, txn.get()).value(), 3);
       CreateTableRequest temp_req;
       temp_req.table_name = "inner_tmp";
       temp_req.columns = {{0, "x", {TypeId::INT4}, true}};
@@ -752,16 +752,16 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
       // Roll back to sp1: `inner_tmp` disappears, `logs` remains, and `_rowid`
       // strictly continues at 4 (monotonic, never reusing 3).
       ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
-      EXPECT_FALSE(cat->GetTable("public", "inner_tmp").ok());
-      EXPECT_TRUE(cat->GetTable("public", "logs").ok());
-      EXPECT_EQ(cat->AllocateRowId(logs_tid).value(), 4);
+      EXPECT_FALSE(view.GetTable("public", "inner_tmp").ok());
+      EXPECT_TRUE(view.GetTable("public", "logs").ok());
+      EXPECT_EQ(cat->AllocateRowId(logs_tid, txn.get()).value(), 4);
 
       // Same-name DROP + CREATE for both table and index.
       ASSERT_TRUE(
           cat->DropTableInTxn("public", "recycle", false, txn.get()).ok());
-      EXPECT_EQ(cat->GetTable("public", "recycle").status().sql_state(),
+      EXPECT_EQ(view.GetTable("public", "recycle").status().sql_state(),
                 SqlState::UNDEFINED_TABLE);
-      EXPECT_EQ(cat->GetIndex("public", "idx_recycle").status().sql_state(),
+      EXPECT_EQ(view.GetIndex("public", "idx_recycle").status().sql_state(),
                 SqlState::UNDEFINED_OBJECT);
 
       auto recreated = cat->CreateTableInTxn(seed_req, txn.get());
@@ -779,10 +779,10 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
       // Rollback to sp0 removes everything cleanly, then create one final
       // surviving keyless table + same-name recreate to commit.
       ASSERT_TRUE(txn->RollbackToSavepoint("sp0").ok());
-      EXPECT_FALSE(cat->GetTable("public", "logs").ok());
-      EXPECT_EQ(cat->GetTable("public", "recycle").value()->table_id,
+      EXPECT_FALSE(view.GetTable("public", "logs").ok());
+      EXPECT_EQ(view.GetTable("public", "recycle").value()->table_id,
                 old_tbl_id);
-      EXPECT_EQ(cat->GetIndex("public", "idx_recycle").value().index_id,
+      EXPECT_EQ(view.GetIndex("public", "idx_recycle").value().index_id,
                 old_idx_id);
 
       ASSERT_TRUE(txn->ReleaseSavepoint("sp0").ok());
@@ -792,8 +792,10 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
       ASSERT_TRUE(final_logs.ok());
       committed_keyless_tid = final_logs.value()->table_id;
       EXPECT_GT(committed_keyless_tid, new_tbl_id);
-      EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 1);
-      EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid).value(), 2);
+      EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid, txn.get()).value(),
+                1);
+      EXPECT_EQ(cat->AllocateRowId(committed_keyless_tid, txn.get()).value(),
+                2);
       EXPECT_FALSE(
           eng->GetSys("seq:rowid:" + std::to_string(committed_keyless_tid))
               .value()
@@ -917,11 +919,11 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
     auto rc_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
     mgr.BeginStatement(rc_txn.get());
     {
-      ScopedCatalogTxnView view(rc_txn.get());
+      const CatalogView view = cat->View(rc_txn.get());
       auto uniq_fail = cat->CreateIndexInTxn(ireq, rc_txn.get());
       EXPECT_FALSE(uniq_fail.ok());
       EXPECT_EQ(uniq_fail.status().sql_state(), SqlState::UNIQUE_VIOLATION);
-      EXPECT_FALSE(cat->GetIndex("public", "idx_items_code").ok());
+      EXPECT_FALSE(view.GetIndex("public", "idx_items_code").ok());
     }
 
     ireq.is_unique = false;
@@ -1137,41 +1139,39 @@ TEST(CatalogTest,
     iid2 = idx2.value().index_id;
     EXPECT_EQ(iid2, 2u);
 
-    // Viewer 0 sees neither uncommitted table nor uncommitted index.
-    EXPECT_EQ(ScopedCatalogTxnView::CurrentTxnId(), 0u);
-    EXPECT_FALSE(cat->GetTable("public", "t1").ok());
-    EXPECT_FALSE(cat->GetTable("public", "t2").ok());
-    EXPECT_FALSE(cat->GetIndex("public", "idx_t1_v").ok());
-    EXPECT_FALSE(cat->GetIndex("public", "idx_t2_v").ok());
-    EXPECT_TRUE(cat->ListTables().empty());
+    // Default committed viewer sees neither uncommitted table nor index.
+    const CatalogView committed_view = cat->View();
+    EXPECT_EQ(committed_view.txn(), nullptr);
+    EXPECT_FALSE(committed_view.GetTable("public", "t1").ok());
+    EXPECT_FALSE(committed_view.GetTable("public", "t2").ok());
+    EXPECT_FALSE(committed_view.GetIndex("public", "idx_t1_v").ok());
+    EXPECT_FALSE(committed_view.GetIndex("public", "idx_t2_v").ok());
+    EXPECT_TRUE(committed_view.ListTables().empty());
 
-    // ScopedCatalogTxnView(T1) sees ONLY t1/idx_t1_v and NOT t2/idx_t2_v.
-    {
-      ScopedCatalogTxnView view1(t1.get());
-      EXPECT_TRUE(cat->GetTable("public", "t1").ok());
-      EXPECT_FALSE(cat->GetTable("public", "t2").ok());
-      EXPECT_TRUE(cat->GetIndex("public", "idx_t1_v").ok());
-      EXPECT_FALSE(cat->GetIndex("public", "idx_t2_v").ok());
-      auto list1 = cat->ListTables();
-      ASSERT_EQ(list1.size(), 1u);
-      EXPECT_EQ(list1[0]->table_name, "t1");
+    // Explicit `CatalogView(t1)` and `CatalogView(t2)` can coexist on the same
+    // thread without TLS state or mutual interference.
+    const CatalogView view1 = cat->View(t1.get());
+    const CatalogView view2 = cat->View(t2.get());
 
-      // Nested ScopedCatalogTxnView(T2) sees ONLY t2/idx_t2_v and restores T1.
-      {
-        ScopedCatalogTxnView view2(t2.get());
-        EXPECT_FALSE(cat->GetTable("public", "t1").ok());
-        EXPECT_TRUE(cat->GetTable("public", "t2").ok());
-        EXPECT_FALSE(cat->GetIndex("public", "idx_t1_v").ok());
-        EXPECT_TRUE(cat->GetIndex("public", "idx_t2_v").ok());
-        auto list2 = cat->ListTables();
-        ASSERT_EQ(list2.size(), 1u);
-        EXPECT_EQ(list2[0]->table_name, "t2");
-      }
+    EXPECT_TRUE(view1.GetTable("public", "t1").ok());
+    EXPECT_FALSE(view1.GetTable("public", "t2").ok());
+    EXPECT_TRUE(view1.GetIndex("public", "idx_t1_v").ok());
+    EXPECT_FALSE(view1.GetIndex("public", "idx_t2_v").ok());
+    auto list1 = view1.ListTables();
+    ASSERT_EQ(list1.size(), 1u);
+    EXPECT_EQ(list1[0]->table_name, "t1");
 
-      EXPECT_TRUE(cat->GetTable("public", "t1").ok());
-      EXPECT_FALSE(cat->GetTable("public", "t2").ok());
-    }
-    EXPECT_EQ(ScopedCatalogTxnView::CurrentTxnId(), 0u);
+    EXPECT_FALSE(view2.GetTable("public", "t1").ok());
+    EXPECT_TRUE(view2.GetTable("public", "t2").ok());
+    EXPECT_FALSE(view2.GetIndex("public", "idx_t1_v").ok());
+    EXPECT_TRUE(view2.GetIndex("public", "idx_t2_v").ok());
+    auto list2 = view2.ListTables();
+    ASSERT_EQ(list2.size(), 1u);
+    EXPECT_EQ(list2[0]->table_name, "t2");
+
+    // Re-checking `view1` confirms zero cross-view contamination.
+    EXPECT_TRUE(view1.GetTable("public", "t1").ok());
+    EXPECT_FALSE(view1.GetTable("public", "t2").ok());
 
     // Commit T2 BEFORE T1 (out of ID allocation order).
     ASSERT_TRUE(mgr.Commit(t2.get(), cat.get()).ok());
@@ -1324,11 +1324,11 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
     auto plan_for_snapshot = [&](uint64_t snapshot_read_ts) -> std::string {
       auto parsed =
           Parser::Parse("SELECT id FROM items WHERE v = 42").value();
-      auto bound = Binder::Bind(*parsed[0], *cat).value();
+      auto bound = Binder::Bind(*parsed[0], cat->View()).value();
       auto logical = Planner::CreateLogicalPlan(*bound).value();
       auto opt =
-          Optimizer::Optimize(std::move(logical), cat.get(), snapshot_read_ts);
-      auto phys = Planner::CreatePhysicalPlan(*opt, cat.get()).value();
+          Optimizer::Optimize(std::move(logical), cat->View(), snapshot_read_ts);
+      auto phys = Planner::CreatePhysicalPlan(*opt, cat->View()).value();
       return Planner::FormatExplain(*phys);
     };
 
@@ -1623,7 +1623,7 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     //    outer changes.
     auto txn = mgr.Begin();
     {
-      ScopedCatalogTxnView view(txn.get());
+      const CatalogView view = cat->View(txn.get());
       txn->Savepoint("sp_outer");
 
       ASSERT_TRUE(
@@ -1637,18 +1637,18 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
       sreq.seq_name = "ephemeral_seq";
       ASSERT_TRUE(cat->CreateSequenceInTxn(sreq, txn.get()).ok());
 
-      EXPECT_FALSE(cat->GetTable("public", "t_keep").ok());
-      EXPECT_FALSE(cat->GetTableStats(keep_tid).has_value());
-      EXPECT_TRUE(cat->GetSequence("public", "ephemeral_seq").ok());
+      EXPECT_FALSE(view.GetTable("public", "t_keep").ok());
+      EXPECT_FALSE(view.GetTableStats(keep_tid).has_value());
+      EXPECT_TRUE(view.GetSequence("public", "ephemeral_seq").ok());
 
       // Roll back inner savepoint: `t_keep` + its stats return, `ephemeral_seq`
       // vanishes, and `survive_sch` stays staged!
       ASSERT_TRUE(txn->RollbackToSavepoint("sp_inner").ok());
-      EXPECT_TRUE(cat->GetTable("public", "t_keep").ok());
-      ASSERT_TRUE(cat->GetTableStats(keep_tid).has_value());
-      EXPECT_EQ(cat->GetTableStats(keep_tid)->row_count, 42u);
-      EXPECT_FALSE(cat->GetSequence("public", "ephemeral_seq").ok());
-      EXPECT_TRUE(cat->SchemaExists("survive_sch"));
+      EXPECT_TRUE(view.GetTable("public", "t_keep").ok());
+      ASSERT_TRUE(view.GetTableStats(keep_tid).has_value());
+      EXPECT_EQ(view.GetTableStats(keep_tid)->row_count, 42u);
+      EXPECT_FALSE(view.GetSequence("public", "ephemeral_seq").ok());
+      EXPECT_TRUE(view.SchemaExists("survive_sch"));
 
       ASSERT_TRUE(txn->ReleaseSavepoint("sp_outer").ok());
     }
@@ -1733,7 +1733,6 @@ TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
   // 1. Spilled UNIQUE backfill must detect duplicate at row #115 (`23505`).
   {
     auto txn = mgr.Begin();
-    ScopedCatalogTxnView view(txn.get());
     CreateIndexRequest ireq{"public", "idx_big_u_k", "big_u", true, false,
                             {{1, false}}};
     auto res = cat->CreateIndexInTxn(ireq, txn.get());
@@ -1772,7 +1771,6 @@ TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
     activity.RequestCancel();
 
     auto txn = mgr.Begin();
-    ScopedCatalogTxnView view(txn.get());
     CreateIndexRequest ireq{"public", "idx_cancel", "cancel_t", false, false,
                             {{1, false}}};
     auto res = cat->CreateIndexInTxn(ireq, txn.get(), &activity);
@@ -1798,7 +1796,6 @@ TEST(CatalogTest, SequenceManager64ChunkRolloverSurvivesAbortAndRestart) {
     // cross the 64-chunk boundary (`[1..64] -> [65..128]`).
     for (int i = 0; i < 70; ++i) {
       auto txn = mgr.Begin();
-      ScopedCatalogTxnView view(txn.get());
       CreateTableRequest req;
       req.table_name = "chunk_t_" + std::to_string(i);
       req.columns = {{0, "id", {TypeId::INT4}, false}};
@@ -1897,7 +1894,6 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
     };
 
     auto txn = mgr.Begin();
-    ScopedCatalogTxnView view(txn.get());
     TableOverlayMutationFlags flags;
     flags.row_layout_rewritten = true;
     ASSERT_TRUE(

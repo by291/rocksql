@@ -1266,9 +1266,9 @@ TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
     ASSERT_TRUE(it->status().ok());
   }
 
-  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 3.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat->View()), 3.0);
   {
-    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj);
     ASSERT_EQ(rows.size(), 3u);
 
     // Row 0: pessimistic ExclusiveLock from LockManager.
@@ -1309,9 +1309,9 @@ TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   ASSERT_TRUE(t1->CommitStatement().ok());
   ASSERT_TRUE(mgr.Commit(t1.get()).ok());
 
-  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat.get()), 2.0);
+  EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(pg_locks, cat->View()), 2.0);
   {
-    auto rows = MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj);
+    auto rows = MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj);
     ASSERT_EQ(rows.size(), 2u);
 
     EXPECT_EQ(rows[0][0].GetText(), "tuple");
@@ -1332,7 +1332,7 @@ TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   // Abort t2 -> retained SIReadLocks prune immediately and pg_locks is empty.
   mgr.Abort(t2.get());
   EXPECT_TRUE(
-      MaterializeVirtualTableRows(pg_locks, cat.get(), full_proj).empty());
+      MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj).empty());
   EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
 
   std::filesystem::remove_all(tmp);
@@ -2167,7 +2167,6 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesTransactionalDdlCleanly) {
 
   auto ddl_txn = mgr.Begin();
   {
-    ScopedCatalogTxnView view(ddl_txn.get());
     CreateTableRequest req;
     req.table_name = "barrier_tbl";
     req.columns = {{0, "id", {TypeId::INT4}, false}};

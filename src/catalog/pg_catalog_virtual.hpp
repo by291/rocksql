@@ -35,14 +35,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 
 namespace rocksql {
-
-class Catalog;
 
 // -----------------------------------------------------------------------------
 // PostgreSQL-Compatible OID Constants & Packing Helpers
@@ -179,12 +178,12 @@ struct VirtualColumnDef {
 };
 
 // Estimates cardinality of a virtual table scan for cost-based join ordering.
-using VirtualRowEstimateFn = double (*)(const Catalog* catalog) noexcept;
+using VirtualRowEstimateFn = double (*)(const CatalogView& catalog) noexcept;
 
 // Materializes live or static rows for a virtual relation, projecting only the
 // column indices listed in `projected_col_indices`.
 using VirtualMaterializeFn = std::vector<std::vector<Value>> (*)(
-    const Catalog* catalog, std::span<const uint32_t> projected_col_indices);
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices);
 
 // Immutable descriptor pairing a virtual `pg_catalog` relation's canonical
 // name, static column schema span, row-count estimator, and row synthesizer.
@@ -247,13 +246,13 @@ class VirtualCatalogRegistry {
 
 // Estimates row count for `table` using `catalog` (returns `0.0` for `nullptr`
 // or empty compatibility views whose `estimate_rows == nullptr`).
-[[nodiscard]] double EstimateVirtualTableRows(const VirtualTable* table,
-                                              const Catalog* catalog) noexcept;
+[[nodiscard]] double EstimateVirtualTableRows(
+    const VirtualTable* table, const CatalogView& catalog) noexcept;
 
 // Materializes rows for `table` using `catalog`, retaining only columns in
 // `projected_col_indices` (supports 0-column pruning for `SELECT COUNT(*)`).
 [[nodiscard]] std::vector<std::vector<Value>> MaterializeVirtualTableRows(
-    const VirtualTable* table, const Catalog* catalog,
+    const VirtualTable* table, const CatalogView& catalog,
     std::span<const uint32_t> projected_col_indices);
 
 // Projects a full synthesized virtual table row down to `projected_col_indices`.
@@ -268,37 +267,37 @@ class VirtualCatalogRegistry {
 // Formats PostgreSQL's `format_type(type_oid, typmod)` string representation
 // (consulting `catalog` for user-defined composite OIDs when provided).
 [[nodiscard]] std::string FormatPgTypeName(
-    int64_t type_oid, int32_t typmod, const Catalog* catalog = nullptr);
+    int64_t type_oid, int32_t typmod, const CatalogView& catalog = {});
 
 // Maps PostgreSQL type name strings (with optional `pg_catalog.` prefix or
 // `[]` array suffix) into `pg_type.oid` values for `'name'::regtype` casts.
 [[nodiscard]] std::optional<int64_t> LookupPgTypeOidByName(
-    std::string_view raw_name, const Catalog* catalog = nullptr);
+    std::string_view raw_name, const CatalogView& catalog = {});
 
 // Reconstructs a PostgreSQL index DDL definition (when `colno == 0`) or single
 // key column expression (when `colno > 0`) for `pg_get_indexdef(oid, col, ...)`.
 [[nodiscard]] std::optional<std::string> FormatPgIndexDef(
-    const Catalog& catalog, int64_t indexrelid, int32_t colno);
+    const CatalogView& catalog, int64_t indexrelid, int32_t colno);
 
 // Reconstructs a PostgreSQL constraint definition (`PRIMARY KEY (...)`,
 // `UNIQUE (...)`, or `CHECK (...)`) for `pg_get_constraintdef(con_oid [, ...])`.
 [[nodiscard]] std::optional<std::string> FormatPgConstraintDef(
-    const Catalog& catalog, int64_t con_oid);
+    const CatalogView& catalog, int64_t con_oid);
 
 // Returns the persisted canonical SELECT query definition for a view OID
 // (`PgViewOid(view_id)`), or `std::nullopt` if `view_oid` does not name a view.
 [[nodiscard]] std::optional<std::string> FormatPgViewDef(
-    const Catalog& catalog, int64_t view_oid);
+    const CatalogView& catalog, int64_t view_oid);
 
-// Evaluates PostgreSQL `pg_table_is_visible(oid)` against the active
-// `ScopedSearchPath`: returns true iff `rel_oid` names an existing table, view,
+// Evaluates PostgreSQL `pg_table_is_visible(oid)` against `catalog`'s explicit
+// `search_path`: returns true iff `rel_oid` names an existing table, view,
 // sequence, or index whose schema appears in the effective search path without
 // being shadowed by a same-named relation in an earlier search-path schema.
-[[nodiscard]] bool IsPgRelationVisible(const Catalog& catalog,
+[[nodiscard]] bool IsPgRelationVisible(const CatalogView& catalog,
                                        int64_t rel_oid);
 
 // Returns true when `rel_oid` corresponds to a publishable user table.
-[[nodiscard]] bool IsPgRelationPublishable(const Catalog& catalog,
+[[nodiscard]] bool IsPgRelationPublishable(const CatalogView& catalog,
                                            int64_t rel_oid);
 
 namespace detail {

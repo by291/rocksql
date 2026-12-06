@@ -126,12 +126,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
   }
   TxnStatementScope scope = std::move(scope_res).value();
 
-  Result<ddl::DdlResult> body_res = Status::Error(SqlState::INTERNAL_ERROR, "");
-  {
-    ScopedCatalogTxnView view(scope.txn());
-    body_res =
-        ddl::ExecuteDdlStatement(stmt, BuildDdlContext(scope.txn(), exec_ctx));
-  }
+  Result<ddl::DdlResult> body_res =
+      ddl::ExecuteDdlStatement(stmt, BuildDdlContext(scope.txn(), exec_ctx));
   if (!body_res.ok()) {
     return scope.Fail(body_res.status());
   }
@@ -207,6 +203,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     opts.exec_ctx = &analyze_ctx;
     opts.session_pid = conn_id_;
     opts.force_bump_version = true;
+    opts.caller_txn = active_txn_.get();
     opts.out_txn_id = &last_txn_id_;
 
     auto stats_res = RunTableAnalyzePass(*catalog, *txn_mgr, *table, opts);
@@ -219,10 +216,12 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     return Status::Ok();
   };
 
+  const CatalogView analyze_cat_view = MakeCatalogView(active_txn_.get());
+
   if (analyze_stmt.table.has_value()) {
     // Named `ANALYZE [schema.]tbl`: caller (`ExecuteInIdleState`) already
     // holds `SCHEMA(ACCESS_SHARE)` + `TABLE(SHARE_UPDATE_EXCLUSIVE)`.
-    auto bound_res = Binder::Bind(stmt, *catalog);
+    auto bound_res = Binder::Bind(stmt, analyze_cat_view);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -241,7 +240,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
     // at a time with per-table dynamic `SCHEMA(ACCESS_SHARE)` +
     // `TABLE(SHARE_UPDATE_EXCLUSIVE)` MDL and per-table short MVCC snapshots.
     std::vector<std::shared_ptr<const TableCatalogEntry>> candidates =
-        catalog->ListTables();
+        analyze_cat_view.ListTables();
     std::sort(candidates.begin(), candidates.end(),
               [](const std::shared_ptr<const TableCatalogEntry>& a,
                  const std::shared_ptr<const TableCatalogEntry>& b) {
@@ -278,7 +277,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
           return st;
         }
 
-        auto peek_res = catalog->GetTableById(tid);
+        auto peek_res = analyze_cat_view.GetTableById(tid);
         if (!peek_res.ok() || !peek_res.value()) {
           break;
         }
@@ -316,7 +315,7 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
 
         // Re-verify live table existence and `(schema_name, table_name)` AFTER
         // acquiring MDL to defend against concurrent `DROP TABLE` / `RENAME`.
-        auto verified_res = catalog->GetTableById(tid);
+        auto verified_res = analyze_cat_view.GetTableById(tid);
         if (!verified_res.ok() || !verified_res.value()) {
           break;
         }
@@ -485,10 +484,12 @@ Result<QueryResult> Session::ExecuteExplain(
             : active_txn->read_ts();
   }
 
+  const CatalogView explain_cat_view = MakeCatalogView(active_txn);
   auto bound_res =
       (param_type_hints != nullptr)
-          ? Binder::BindWithParams(stmt, *catalog, *param_type_hints, nullptr)
-          : Binder::Bind(stmt, *catalog);
+          ? Binder::BindWithParams(stmt, explain_cat_view, *param_type_hints,
+                                   nullptr)
+          : Binder::Bind(stmt, explain_cat_view);
   if (!bound_res.ok()) {
     rollback_transient_explain_mdl();
     if (owned_txn) {
@@ -516,7 +517,8 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   const SessionGucs& eff = config_.effective();
-  OptimizerContext opt_ctx = BuildOptimizerContext(catalog, snapshot_read_ts);
+  OptimizerContext opt_ctx =
+      BuildOptimizerContext(explain_cat_view, snapshot_read_ts);
   if (eff.plan_cache_mode == PlanCacheMode::FORCE_CUSTOM_PLAN &&
       exec_ctx != nullptr && exec_ctx->config.params != nullptr &&
       !exec_ctx->config.params->empty()) {
@@ -533,7 +535,8 @@ Result<QueryResult> Session::ExecuteExplain(
              eff.enable_psp_cache && exec_ctx != nullptr &&
              exec_ctx->config.params != nullptr && !exec_ctx->config.params->empty()) {
     const PspStatementProfile psp_prof =
-        AnalyzePspSensitivity(*explain.inner, *catalog, snapshot_read_ts);
+        AnalyzePspSensitivity(*explain.inner, explain_cat_view,
+                              snapshot_read_ts);
     if (psp_prof.is_sensitive) {
       opt_ctx.psp_sample_params = exec_ctx->config.params;
     }

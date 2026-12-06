@@ -642,7 +642,7 @@ void FinalizeCandidateEval(
     const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
     const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
     uint32_t max_parallel_workers = 1) {
   const bool all_points = eval->spec.AllPointLookups();
@@ -714,7 +714,7 @@ std::optional<IndexCandidateEval> EvaluateSingleRangeCandidate(
     const std::vector<std::optional<ExtractedPredicate>>& extracted,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
     const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
     uint32_t max_parallel_workers = 1) {
   const bool unique_candidate = !index.has_value() || index->is_unique;
@@ -762,7 +762,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
     const std::vector<std::vector<const BoundExpr*>>& branch_combos,
     const LogicalGet& get,
     const std::set<uint32_t>& parent_needed_table_cols,
-    const std::optional<TableStats>& tbl_stats, const Catalog* catalog,
+    const std::optional<TableStats>& tbl_stats, const CatalogView& catalog,
     const CostParameters& cost_params, SelectivityConfig sel_cfg = {},
     uint32_t max_parallel_workers = 1) {
   if (branch_combos.empty()) {
@@ -974,7 +974,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   if (!ctx.config.toggles.enable_indexscan) {
     return filter_owner;
   }
-  const Catalog* catalog = ctx.catalog;
+  const CatalogView& catalog = ctx.catalog;
   const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
   const CostParameters& cost_params = ctx.config.cost;
 
@@ -1021,8 +1021,8 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   std::optional<TableStats> tbl_stats;
-  if (catalog != nullptr) {
-    tbl_stats = catalog->GetTableStats(get.table->table_id);
+  if (catalog) {
+    tbl_stats = catalog.GetTableStats(get.table->table_id);
   }
   const bool has_stats = tbl_stats.has_value();
 
@@ -2135,7 +2135,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
 }
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const Catalog* catalog,
+    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
     uint64_t snapshot_read_ts) {
   OptimizerContext ctx;
   ctx.catalog = catalog;
@@ -2146,7 +2146,7 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
 std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     const LogicalGet& get, const BoundExpr* filter_predicate,
     const std::optional<IndexCatalogEntry>& index, ScanDirection scan_direction,
-    std::optional<bool> unique_nulls_first, const Catalog* catalog,
+    std::optional<bool> unique_nulls_first, const CatalogView& catalog,
     const CostParameters& cost_params, SelectivityConfig sel_cfg) {
   if (get.table == nullptr) {
     return std::nullopt;
@@ -2204,8 +2204,8 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     }
 
     std::optional<TableStats> tbl_stats;
-    if (catalog != nullptr) {
-      tbl_stats = catalog->GetTableStats(get.table->table_id);
+    if (catalog) {
+      tbl_stats = catalog.GetTableStats(get.table->table_id);
     }
     const bool has_stats = tbl_stats.has_value();
 

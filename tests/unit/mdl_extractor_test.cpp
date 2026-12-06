@@ -119,7 +119,7 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
   // CTE named `t1` shadows real table `public.t1` -> zero MDL locks.
   {
     auto stmt = ParseOne("WITH t1 AS (SELECT 1 AS id) SELECT * FROM t1");
-    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat.get()).empty());
+    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat->View()).empty());
   }
 
   // CTE referencing base table `t1` -> extracts `public.t1` ONLY, not `cte`.
@@ -128,7 +128,7 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
         "WITH cte AS (SELECT id FROM t1), "
         "cte2 AS (SELECT id FROM cte JOIN t2 ON true) "
         "SELECT * FROM cte2");
-    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    auto targets = ExtractMdlTargets(*stmt, cat->View());
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
         {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
@@ -140,7 +140,7 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
   // enters CTE scope -> extracts `public.t1`.
   {
     auto stmt = ParseOne("WITH t1 AS (SELECT id FROM t1) SELECT * FROM t1");
-    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    auto targets = ExtractMdlTargets(*stmt, cat->View());
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
     };
@@ -150,7 +150,7 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
   // Explicit `public.t1` bypasses CTE shadowing.
   {
     auto stmt = ParseOne("WITH t1 AS (SELECT 1 AS id) SELECT * FROM public.t1");
-    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    auto targets = ExtractMdlTargets(*stmt, cat->View());
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
     };
@@ -165,7 +165,7 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
         "  WITH inner_c AS (SELECT id FROM t2) "
         "  SELECT outer_c.id FROM outer_c JOIN inner_c ON true"
         ") sub");
-    auto targets = ExtractMdlTargets(*stmt, cat.get());
+    auto targets = ExtractMdlTargets(*stmt, cat->View());
     std::vector<MdlLockTarget> expected = {
         {LockResourceKind::RELATION, "public", "t1", RowLockMode::SHARE},
         {LockResourceKind::RELATION, "public", "t2", RowLockMode::SHARE},
@@ -265,11 +265,11 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
         {LockResourceKind::RELATION, "s1", "c_tbl",
          RowLockMode::SHARE_UPDATE_EXCLUSIVE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*named, cat.get()), exp_named);
+    EXPECT_EQ(ExtractMdlTargets(*named, cat->View()), exp_named);
 
     auto bare = ParseOne("ANALYZE");
-    EXPECT_TRUE(ExtractMdlTargets(*bare, nullptr).empty());
-    EXPECT_TRUE(ExtractMdlTargets(*bare, cat.get()).empty());
+    EXPECT_TRUE(ExtractMdlTargets(*bare, CatalogView{}).empty());
+    EXPECT_TRUE(ExtractMdlTargets(*bare, cat->View()).empty());
   }
 
   // CREATE/DROP TABLE|INDEX.
@@ -300,7 +300,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
         {LockResourceKind::OBJECT, "public", "idx_b",
          RowLockMode::ACCESS_EXCLUSIVE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*ci, cat.get()), exp_ci);
+    EXPECT_EQ(ExtractMdlTargets(*ci, cat->View()), exp_ci);
 
     // DROP INDEX without catalog -> OBJECT only; with catalog -> RELATION
     // (`ACCESS_EXCLUSIVE`) + OBJECT (`ACCESS_EXCLUSIVE`).
@@ -315,15 +315,15 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
         {LockResourceKind::OBJECT, "public", "idx_b",
          RowLockMode::ACCESS_EXCLUSIVE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*di, nullptr), exp_di_no_cat);
-    EXPECT_EQ(ExtractMdlTargets(*di, cat.get()), exp_di_with_cat);
+    EXPECT_EQ(ExtractMdlTargets(*di, CatalogView{}), exp_di_no_cat);
+    EXPECT_EQ(ExtractMdlTargets(*di, cat->View()), exp_di_with_cat);
 
     auto di_missing = ParseOne("DROP INDEX IF EXISTS no_such_idx");
     std::vector<MdlLockTarget> exp_di_missing = {
         {LockResourceKind::OBJECT, "public", "no_such_idx",
          RowLockMode::EXCLUSIVE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*di_missing, cat.get()), exp_di_missing);
+    EXPECT_EQ(ExtractMdlTargets(*di_missing, cat->View()), exp_di_missing);
   }
 
   // Transaction control, GUC, and VACUUM emit zero MDL locks.
@@ -342,7 +342,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
   };
   for (const char* sql : zero_lock_sqls) {
     auto stmt = ParseOne(sql);
-    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat.get()).empty()) << sql;
+    EXPECT_TRUE(ExtractMdlTargets(*stmt, cat->View()).empty()) << sql;
   }
 
   std::filesystem::remove_all(tmp);
@@ -355,29 +355,31 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
 
   // Unshadowed virtual pg_catalog tables and explicit pg_catalog.* are skipped.
   EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), nullptr).empty());
-  EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), cat.get())
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), CatalogView{})
           .empty());
   EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_stat_activity"), cat.get())
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_locks"), cat->View())
           .empty());
   EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_class"), cat.get())
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_stat_activity"),
+                        cat->View())
+          .empty());
+  EXPECT_TRUE(
+      ExtractMdlTargets(*ParseOne("SELECT * FROM pg_class"), cat->View())
           .empty());
   EXPECT_TRUE(
       ExtractMdlTargets(*ParseOne("SELECT * FROM pg_catalog.pg_class"),
-                        cat.get())
+                        cat->View())
           .empty());
   EXPECT_TRUE(
       ExtractMdlTargets(*ParseOne("CREATE TABLE pg_catalog.x (id INT)"),
-                        cat.get())
+                        cat->View())
           .empty());
   EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("DROP TABLE pg_catalog.x"), cat.get())
+      ExtractMdlTargets(*ParseOne("DROP TABLE pg_catalog.x"), cat->View())
           .empty());
   EXPECT_TRUE(
-      ExtractMdlTargets(*ParseOne("DROP INDEX pg_catalog.ix"), cat.get())
+      ExtractMdlTargets(*ParseOne("DROP INDEX pg_catalog.ix"), cat->View())
           .empty());
 
   // `information_schema` MUST NOT be skipped because `Binder` permits ordinary
@@ -388,7 +390,7 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
         {LockResourceKind::RELATION, "information_schema", "tables",
          RowLockMode::SHARE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*sel_info, cat.get()), exp_sel_info);
+    EXPECT_EQ(ExtractMdlTargets(*sel_info, cat->View()), exp_sel_info);
 
     auto ddl_info =
         ParseOne("CREATE TABLE information_schema.custom_t (id INT)");
@@ -396,7 +398,7 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
         {LockResourceKind::RELATION, "information_schema", "custom_t",
          RowLockMode::EXCLUSIVE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*ddl_info, cat.get()), exp_ddl_info);
+    EXPECT_EQ(ExtractMdlTargets(*ddl_info, cat->View()), exp_ddl_info);
   }
 
   // A user table in `"public"` named `pg_class` shadows unqualified `pg_class`
@@ -410,10 +412,10 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
     std::vector<MdlLockTarget> exp_shadow = {
         {LockResourceKind::RELATION, "public", "pg_class", RowLockMode::SHARE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*sel_shadow, cat.get()), exp_shadow);
+    EXPECT_EQ(ExtractMdlTargets(*sel_shadow, cat->View()), exp_shadow);
 
     auto sel_explicit = ParseOne("SELECT * FROM pg_catalog.pg_class");
-    EXPECT_TRUE(ExtractMdlTargets(*sel_explicit, cat.get()).empty());
+    EXPECT_TRUE(ExtractMdlTargets(*sel_explicit, cat->View()).empty());
   }
 
   std::filesystem::remove_all(tmp);
@@ -473,7 +475,7 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
 
   // 1. `CREATE SEQUENCE ... OWNED BY orders.id` -> `TABLE` before `SEQUENCE`.
   auto cs = ParseOne("CREATE SEQUENCE s1 OWNED BY orders.id");
-  auto cs_targets = ExtractMdlTargets(*cs, cat.get());
+  auto cs_targets = ExtractMdlTargets(*cs, cat->View());
   ASSERT_EQ(cs_targets.size(), 2u);
   EXPECT_EQ(cs_targets[0].domain, MdlObjectDomain::TABLE);
   EXPECT_EQ(cs_targets[0].name, "orders");
@@ -485,7 +487,7 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
   // 2. `DROP TABLE orders` with catalog -> `TABLE orders` BEFORE owned
   //    `SEQUENCE orders_id_seq` (both `EXCLUSIVE`).
   auto dt = ParseOne("DROP TABLE orders");
-  auto dt_targets = ExtractMdlTargets(*dt, cat.get());
+  auto dt_targets = ExtractMdlTargets(*dt, cat->View());
   ASSERT_EQ(dt_targets.size(), 2u);
   EXPECT_EQ(dt_targets[0].domain, MdlObjectDomain::TABLE);
   EXPECT_EQ(dt_targets[0].name, "orders");
@@ -496,7 +498,7 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
 
   // 3. `SELECT nextval('orders_id_seq')` -> `SHARE` sequence MDL.
   auto nv = ParseOne("SELECT nextval('orders_id_seq')");
-  auto nv_targets = ExtractMdlTargets(*nv, cat.get());
+  auto nv_targets = ExtractMdlTargets(*nv, cat->View());
   ASSERT_EQ(nv_targets.size(), 1u);
   EXPECT_EQ(nv_targets[0].domain, MdlObjectDomain::SEQUENCE);
   EXPECT_EQ(nv_targets[0].name, "orders_id_seq");
@@ -649,8 +651,9 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
   }
 
   // 4. Unqualified `ALTER TABLE t RENAME TO t2` and `ADD CONSTRAINT
-  //    uq UNIQUE (id)` resolve `t` via `ScopedSearchPath` and lock `t2` / `uq`
-  //    in `t`'s actual schema (`public`), NOT in the first creation schema `s1`.
+  //    uq UNIQUE (id)` resolve `t` via explicit `CatalogView` search_path and
+  //    lock `t2` / `uq` in `t`'s actual schema (`public`), NOT in the first
+  //    creation schema `s1`.
   {
     auto tmp = FreshTestDir("rocksql_mdl_p22c_alter_schema_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
@@ -664,7 +667,8 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
                         {"id"}})
                     .ok());
 
-    ScopedSearchPath sp({"s1", "public"});
+    const std::vector<std::string> sp = {"s1", "public"};
+    const CatalogView cat_view = cat->View(nullptr, sp);
     auto ren = ParseOne("ALTER TABLE t RENAME TO t2");
     std::vector<MdlLockTarget> exp_ren = {
         {LockResourceKind::RELATION, "public", "t", RowLockMode::EXCLUSIVE,
@@ -672,7 +676,7 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
         {LockResourceKind::RELATION, "public", "t2", RowLockMode::EXCLUSIVE,
          MdlObjectDomain::TABLE},
     };
-    EXPECT_EQ(ExtractMdlTargets(*ren, cat.get()), exp_ren);
+    EXPECT_EQ(ExtractMdlTargets(*ren, cat_view), exp_ren);
 
     auto uq = ParseOne("ALTER TABLE t ADD CONSTRAINT uq_t_id UNIQUE (id)");
     std::vector<MdlLockTarget> exp_uq = {
@@ -681,7 +685,7 @@ TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
         {LockResourceKind::OBJECT, "public", "uq_t_id", RowLockMode::EXCLUSIVE,
          MdlObjectDomain::INDEX},
     };
-    EXPECT_EQ(ExtractMdlTargets(*uq, cat.get()), exp_uq);
+    EXPECT_EQ(ExtractMdlTargets(*uq, cat_view), exp_uq);
 
     cat.reset();
     eng.reset();

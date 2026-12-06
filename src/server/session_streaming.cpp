@@ -83,8 +83,6 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
   }
 
   Catalog* catalog = db_->catalog();
-  const SessionGucs& eff = config_.effective();
-  ScopedSearchPath search_path_guard(eff.search_path);
 
   const bool is_idle = (txn_state_ == TxnState::IDLE);
 
@@ -100,7 +98,6 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "Session missing active transaction");
     }
-    ScopedCatalogTxnView pre_mat_view(active_txn_.get());
     if (Status mat_st = MaterializeSuspendedInTxnPortals(); !mat_st.ok()) {
       return mat_st;
     }
@@ -117,8 +114,6 @@ Session::OpenStreamingQuery(const ast::Statement& stmt, std::string_view sql,
     return scope_res.status();
   }
   TxnStatementScope scope = std::move(scope_res).value();
-
-  ScopedCatalogTxnView catalog_view(is_idle ? nullptr : scope.txn());
 
   ExecContext temp_ctx = BuildExecContext();
   temp_ctx.config.params = bound_params;
@@ -223,11 +218,6 @@ Result<std::string> Session::FinishStreamingState(StreamingQueryState* state) {
     return std::string{};
   }
 
-  ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedCatalogTxnView catalog_view(
-      (state->is_idle_autocommit() || state->txn() == nullptr) ? nullptr
-                                                               : state->txn());
-
   uint64_t dml_affected = 0;
   if (state->executor != nullptr) {
     dml_affected = state->executor->rows_affected();
@@ -305,9 +295,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   // valid for the duration of teardown and we never dereference a freed Portal.
   std::unique_ptr<StreamingQueryState> stream = std::move(it->second.stream);
   StreamingQueryState* st = stream.get();
-  ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
   // accounted in a local `MemoryTracker` (`work_mem = 0`) so:
@@ -905,10 +892,6 @@ Result<StreamBatchStatus> Session::FetchNextSimpleBatch(ResultBatchSink& sink) {
   // even when `AbortForTermination()` destroys `simple_stream_`.
   const std::string sql = sq.sql;
   const auto stmt_started_at = sq.stmt_started_at;
-
-  ScopedSearchPath search_path_guard(config_.effective().search_path);
-  ScopedCatalogTxnView catalog_view(
-      (st->is_idle_autocommit() || st->txn() == nullptr) ? nullptr : st->txn());
 
   auto elapsed_ms = [&stmt_started_at]() {
     return std::chrono::duration<double, std::milli>(

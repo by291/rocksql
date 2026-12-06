@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 
+#include "catalog/catalog.hpp"
 #include "common/io/temp_block_manager.hpp"
 #include "common/memory_manager.hpp"
 #include "common/session_activity.hpp"
@@ -70,6 +71,15 @@ struct DdlContext {
 
   uint32_t conn_id = 0;
   bool in_explicit_txn = false;
+
+  // Returns an explicit zero-TLS `CatalogView` bound to `catalog`, `txn`, and
+  // `search_path` (preserving an explicitly empty `SET search_path = ''`).
+  [[nodiscard]] CatalogView catalog_view() const noexcept {
+    const std::span<const std::string> sp =
+        (search_path != nullptr) ? std::span<const std::string>(*search_path)
+                                 : CatalogReadContext::DefaultSearchPath();
+    return CatalogView(catalog, txn, sp);
+  }
 };
 
 // Builds an `ExecContext` layered with `DdlContext`'s session/memory/spill

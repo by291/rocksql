@@ -12,10 +12,11 @@ namespace rocksql {
 
 PhysicalVirtualScan::PhysicalVirtualScan(
     const VirtualTable* table, std::vector<uint32_t> projected_col_indices,
-    const Catalog* catalog)
+    const Catalog* catalog, const ExecContext* exec_ctx)
     : virtual_table_(table),
       projected_col_indices_(std::move(projected_col_indices)),
-      catalog_(catalog) {
+      catalog_(catalog),
+      exec_ctx_(exec_ctx) {
   output_types_.reserve(projected_col_indices_.size());
   for (uint32_t col_idx : projected_col_indices_) {
     if (virtual_table_ != nullptr && col_idx < virtual_table_->columns.size()) {
@@ -53,7 +54,11 @@ Result<SourceResult> PhysicalVirtualScan::GetData(DataChunk* chunk) {
   // Lazily snapshot live catalog state once on first pull so all output chunks
   // observe a consistent point-in-time view of `Catalog`.
   if (!materialized_) {
-    rows_ = MaterializeVirtualTableRows(virtual_table_, catalog_,
+    const CatalogView cat_view =
+        (exec_ctx_ != nullptr && exec_ctx_->services.catalog != nullptr)
+            ? exec_ctx_->CatalogView()
+            : CatalogView(catalog_);
+    rows_ = MaterializeVirtualTableRows(virtual_table_, cat_view,
                                         projected_col_indices_);
     materialized_ = true;
   }

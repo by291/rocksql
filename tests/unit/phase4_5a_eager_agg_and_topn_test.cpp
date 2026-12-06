@@ -109,13 +109,13 @@ std::unique_ptr<LogicalPlanNode> OptimizeSqlWithStats(
     bool enable_eager_agg = true) {
   auto parsed = Parser::Parse(sql);
   EXPECT_TRUE(parsed.ok()) << parsed.status().message();
-  auto bound = Binder::Bind(*parsed.value()[0], *db.catalog());
+  auto bound = Binder::Bind(*parsed.value()[0], db.catalog()->View());
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
 
   OptimizerContext ctx;
-  ctx.catalog = db.catalog();
+  ctx.catalog = db.catalog()->View();
   ctx.stats = stats;
   ctx.config.toggles.enable_eager_aggregation = enable_eager_agg;
   return Planner::OptimizeLogicalPlan(std::move(logical).value(), ctx);

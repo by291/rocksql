@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/config.hpp"
 #include "common/io/temp_block_manager.hpp"
 #include "common/session_activity.hpp"
@@ -250,6 +251,17 @@ struct ExecContext {
   [[nodiscard]] const TimeZoneSpec* TimeZone() const noexcept {
     return (config.timezone != nullptr) ? config.timezone.get()
                                         : UtcTimeZone().get();
+  }
+
+  // Returns an explicit zero-TLS `CatalogView` bound to `services.catalog`,
+  // `config.txn`, and `config.search_path` (preserving an explicitly empty
+  // `SET search_path = ''` vector distinct from omitted/null `search_path`).
+  [[nodiscard]] rocksql::CatalogView CatalogView() const noexcept {
+    const std::span<const std::string> sp =
+        (config.search_path != nullptr)
+            ? std::span<const std::string>(*config.search_path)
+            : CatalogReadContext::DefaultSearchPath();
+    return rocksql::CatalogView(services.catalog, config.txn, sp);
   }
 
   // Returns `MemoryClass::OLTP_SHIELDED` or `MemoryClass::STANDARD`.

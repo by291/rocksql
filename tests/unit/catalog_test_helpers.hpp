@@ -31,8 +31,8 @@
 namespace rocksql::test_helpers {
 
 // Executes `fn(Transaction*)` inside a `READ_COMMITTED` `READ_WRITE`
-// transaction with `ScopedCatalogTxnView(txn.get())`, committing via
-// `TxnManager::Commit(txn.get(), catalog)` (or aborting on any failure).
+// transaction, committing via `TxnManager::Commit(txn.get(), catalog)` (or
+// aborting on any failure).
 template <typename Fn>
 auto RunDdlTxn(Catalog* catalog, TxnManager* txn_mgr, Fn&& fn)
     -> decltype(fn(static_cast<Transaction*>(nullptr))) {
@@ -50,10 +50,7 @@ auto RunDdlTxn(Catalog* catalog, TxnManager* txn_mgr, Fn&& fn)
                          "test_helpers::RunDdlTxn failed to begin transaction");
   }
 
-  Ret res = [&]() {
-    ScopedCatalogTxnView view(txn.get());
-    return fn(txn.get());
-  }();
+  Ret res = fn(txn.get());
 
   if (!res.ok()) {
     txn_mgr->Abort(txn.get());
