@@ -1321,8 +1321,11 @@ Status HandleSetOrDropDefault(const TableCatalogEntry& cur,
       return bound_res.status();
     }
     col.default_expr_sql = act.default_expr_sql;
+    col.default_seq_refs =
+        Binder::ExtractDefaultSequenceRefs(*act.default_expr, *catalog);
   } else {
     col.default_expr_sql.reset();
+    col.default_seq_refs.clear();
   }
 
   return catalog->StageTableMutationInTxn(
@@ -2089,6 +2092,16 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     new_col.identity_seq_id = created_seq->seq_id;
   } else if (!effective_default_sql.empty()) {
     new_col.default_expr_sql = effective_default_sql;
+    if (spec.is_serial && created_seq.has_value()) {
+      new_col.default_seq_refs = {DefaultSequenceRef{
+          created_seq->seq_id,
+          created_seq->schema_name,
+          created_seq->seq_name,
+      }};
+    } else if (spec.default_expr != nullptr) {
+      new_col.default_seq_refs =
+          Binder::ExtractDefaultSequenceRefs(*spec.default_expr, *catalog);
+    }
   }
 
   if (updated.has_hidden_rowid) {

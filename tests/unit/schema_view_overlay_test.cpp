@@ -64,22 +64,22 @@ class SchemaViewOverlayTest : public ::testing::Test {
   std::unique_ptr<TxnManager> txn_mgr_;
 };
 
-TEST_F(SchemaViewOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
+TEST_F(SchemaViewOverlayTest, SqlStatesAndProtoCodecRoundTrip) {
   EXPECT_EQ(SqlStateCode(SqlState::INVALID_SCHEMA_NAME), "3F000");
   EXPECT_EQ(SqlStateCode(SqlState::DUPLICATE_SCHEMA), "42P06");
   EXPECT_EQ(SqlStateCode(SqlState::WRONG_OBJECT_TYPE), "42809");
   EXPECT_EQ(SqlStateCode(SqlState::RESERVED_NAME), "42939");
 
   SchemaCatalogEntry sch{3, "analytics"};
-  auto sch_json = catalog_detail::SerializeSchemaJson(sch);
-  ASSERT_TRUE(sch_json.ok()) << sch_json.status().message();
-  auto sch_dec = catalog_detail::DeserializeSchemaJson(sch_json.value(), 3);
+  auto sch_proto = catalog_detail::SerializeSchemaProto(sch);
+  ASSERT_TRUE(sch_proto.ok()) << sch_proto.status().message();
+  auto sch_dec = catalog_detail::DeserializeSchemaProto(sch_proto.value(), 3);
   ASSERT_TRUE(sch_dec.ok()) << sch_dec.status().message();
   EXPECT_EQ(sch_dec.value(), sch);
 
   // Mismatched expected schema_id must fail cleanly.
   EXPECT_FALSE(
-      catalog_detail::DeserializeSchemaJson(sch_json.value(), 4).ok());
+      catalog_detail::DeserializeSchemaProto(sch_proto.value(), 4).ok());
 
   ViewCatalogEntry view;
   view.view_id = 5;
@@ -95,13 +95,13 @@ TEST_F(SchemaViewOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   view.dep_view_ids = {3};
   view.dep_table_cols = {{1, 0}, {1, 2}};
 
-  auto view_json = catalog_detail::SerializeViewJson(view);
-  ASSERT_TRUE(view_json.ok()) << view_json.status().message();
-  auto view_dec = catalog_detail::DeserializeViewJson(view_json.value(), 5);
+  auto view_proto = catalog_detail::SerializeViewProto(view);
+  ASSERT_TRUE(view_proto.ok()) << view_proto.status().message();
+  auto view_dec = catalog_detail::DeserializeViewProto(view_proto.value(), 5);
   ASSERT_TRUE(view_dec.ok()) << view_dec.status().message();
   EXPECT_EQ(view_dec.value(), view);
 
-  EXPECT_FALSE(catalog_detail::DeserializeViewJson(view_json.value(), 6).ok());
+  EXPECT_FALSE(catalog_detail::DeserializeViewProto(view_proto.value(), 6).ok());
 }
 
 TEST_F(SchemaViewOverlayTest, SchemaLifecycleDropPublicAndReopen) {

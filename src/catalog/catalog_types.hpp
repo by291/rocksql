@@ -38,6 +38,20 @@
 
 namespace rocksql {
 
+// Pre-extracted static sequence reference from a column `DEFAULT` expression
+// (e.g., `nextval('my_seq')`, `currval('s')`, or `SERIAL` synthesized default).
+// Persisted on `ColumnDef` so DML MDL acquisition resolves sequences directly
+// by `seq_id` (tracking `ALTER SCHEMA RENAME` automatically) with fallback to
+// `(schema_name, seq_name)` if a non-owned sequence was dropped and recreated,
+// eliminating runtime `Parser::Parse` from `Session::AcquireDmlSequenceMdl`.
+struct DefaultSequenceRef {
+  uint32_t seq_id = 0;
+  std::string schema_name;
+  std::string seq_name;
+
+  bool operator==(const DefaultSequenceRef&) const = default;
+};
+
 // Describes a single column in a table's ordered column list.
 struct ColumnDef {
   uint32_t col_id = 0;
@@ -58,16 +72,26 @@ struct ColumnDef {
   // Commit timestamp at which `ALTER TABLE ... ALTER COLUMN SET NOT NULL`
   // made this column non-nullable. `0` for `CREATE TABLE` columns (visible to
   // all snapshots) or while staged uncommitted inside the altering txn's
-  // overlay (RYOW). Older snapshots (`snapshot_read_ts < not_null_commit_ts`)
+  // write buffer (RYOW). Older snapshots (`snapshot_read_ts < not_null_commit_ts`)
   // MUST treat this column as nullable for optimizer constraint reasoning.
   uint64_t not_null_commit_ts = 0;
+
+  // Transient in-buffer flag instructing `TxnManager` / `CatalogStore` to stamp
+  // `not_null_commit_ts = effective_commit_ts` at `COMMIT` (cleared before
+  // persisting to disk). Lives inside the `0x03` payload so `SAVEPOINT`
+  // rollbacks automatically unwind pending stamps with zero extra undo state.
+  bool pending_not_null_commit_ts_stamp = false;
+
+  // Pre-extracted static sequence references from `default_expr_sql`.
+  std::vector<DefaultSequenceRef> default_seq_refs;
 
   ColumnDef() = default;
   ColumnDef(uint32_t id, std::string col_name, LogicalType col_type,
             bool is_nullable = true,
             std::optional<std::string> default_sql = std::nullopt,
             IdentityKind id_kind = IdentityKind::NONE, uint32_t id_seq_id = 0,
-            uint64_t nn_commit_ts = 0)
+            uint64_t nn_commit_ts = 0,
+            std::vector<DefaultSequenceRef> def_seq_refs = {})
       : col_id(id),
         name(std::move(col_name)),
         type(col_type),
@@ -75,7 +99,8 @@ struct ColumnDef {
         default_expr_sql(std::move(default_sql)),
         identity(id_kind),
         identity_seq_id(id_seq_id),
-        not_null_commit_ts(nn_commit_ts) {}
+        not_null_commit_ts(nn_commit_ts),
+        default_seq_refs(std::move(def_seq_refs)) {}
 
   bool operator==(const ColumnDef&) const = default;
 };
@@ -92,6 +117,7 @@ struct CheckConstraintDef {
   // Older snapshots (`snapshot_read_ts < created_commit_ts`) MUST ignore this
   // constraint for optimizer contradiction pruning.
   uint64_t created_commit_ts = 0;
+  bool pending_commit_ts_stamp = false;
 
   bool operator==(const CheckConstraintDef&) const = default;
 };
@@ -118,6 +144,7 @@ struct ForeignKeyConstraintDef {
   // Older snapshots (`snapshot_read_ts < created_commit_ts`) MUST ignore this
   // FK for optimizer join elimination.
   uint64_t created_commit_ts = 0;
+  bool pending_commit_ts_stamp = false;
 
   bool operator==(const ForeignKeyConstraintDef&) const = default;
 };
@@ -192,6 +219,7 @@ struct IndexCatalogEntry {
   // `DROP INDEX` is rejected with `2BP01`). Standalone `CREATE UNIQUE INDEX`
   // keeps this `false`.
   bool is_constraint = false;
+  bool pending_commit_ts_stamp = false;
 
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
@@ -365,6 +393,7 @@ struct TableCatalogEntry {
   // Any older snapshot (`txn.read_ts() < min_compatible_read_ts`) fails cleanly
   // with `40001 SERIALIZATION_FAILURE` instead of decoding mismatched row bytes.
   uint64_t min_compatible_read_ts = 0;
+  bool pending_min_compatible_read_ts_stamp = false;
 
   // Explicit or frozen primary key constraint/index name. Empty means legacy
   // default `table_name + "_pkey"` (frozen on `ALTER TABLE ... RENAME TO` so

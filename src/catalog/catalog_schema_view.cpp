@@ -862,7 +862,7 @@ Result<SchemaCatalogEntry> Catalog::CreateSchemaInTxn(
 
   const uint32_t assigned_id = next_schema_id_;
   SchemaCatalogEntry entry{assigned_id, std::string(schema_name)};
-  if (auto check_json = catalog_detail::SerializeSchemaJson(entry);
+  if (auto check_json = catalog_detail::SerializeSchemaProto(entry);
       !check_json.ok()) {
     return check_json.status();
   }
@@ -1504,7 +1504,7 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::CreateViewInTxn(
   DeduplicateAndSort(entry.dep_table_cols);
   DeduplicateAndSort(entry.dep_type_ids);
 
-  if (auto check_json = catalog_detail::SerializeViewJson(entry);
+  if (auto check_json = catalog_detail::SerializeViewProto(entry);
       !check_json.ok()) {
     return check_json.status();
   }
@@ -1637,7 +1637,7 @@ Status Catalog::RenameViewInTxn(std::string_view schema,
 
   ViewCatalogEntry renamed = *target;
   renamed.view_name = std::string(new_name);
-  if (auto check_json = catalog_detail::SerializeViewJson(renamed);
+  if (auto check_json = catalog_detail::SerializeViewProto(renamed);
       !check_json.ok()) {
     return check_json.status();
   }
@@ -2153,7 +2153,7 @@ Catalog::CreateCompositeTypeInTxn(const CreateCompositeTypeRequest& req,
   entry.type_name = req.type_name;
   entry.fields = req.fields;
 
-  if (auto check_json = catalog_detail::SerializeCompositeTypeJson(entry);
+  if (auto check_json = catalog_detail::SerializeCompositeTypeProto(entry);
       !check_json.ok()) {
     return check_json.status();
   }

@@ -136,6 +136,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         return coerced_def.status();
       }
       col_def.default_expr_sql = spec.default_expr_sql;
+      col_def.default_seq_refs =
+          Binder::ExtractDefaultSequenceRefs(*spec.default_expr, catalog);
     }
 
     req.columns.push_back(std::move(col_def));
@@ -1647,6 +1649,240 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindColumnDefaultExpr(
   }
 
   return CoerceForAssignment(std::move(bound_res.value()), expr, target_type);
+}
+
+namespace {
+
+// Parses a static `[schema.]sequence_name` literal from `nextval('...')`,
+// `currval('...')`, or `setval('...', ...)` (mirroring `mdl_extractor.cpp`
+// identifier trimming, unquoting, and ASCII lowercasing for unquoted segments).
+bool ParseDefaultSeqLiteralName(std::string_view raw, std::string* schema_out,
+                                std::string* name_out) {
+  auto trim = [](std::string_view sv) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
+                           sv.front() == '\n' || sv.front() == '\r')) {
+      sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
+                           sv.back() == '\n' || sv.back() == '\r')) {
+      sv.remove_suffix(1);
+    }
+    return sv;
+  };
+
+  auto unquote = [](std::string_view seg) -> std::string {
+    if (seg.size() >= 2 && seg.front() == '"' && seg.back() == '"') {
+      seg.remove_prefix(1);
+      seg.remove_suffix(1);
+      std::string out;
+      out.reserve(seg.size());
+      for (size_t i = 0; i < seg.size(); ++i) {
+        if (seg[i] == '"' && i + 1 < seg.size() && seg[i + 1] == '"') {
+          out.push_back('"');
+          ++i;
+        } else {
+          out.push_back(seg[i]);
+        }
+      }
+      return out;
+    }
+    std::string out(seg);
+    for (char& ch : out) {
+      if (ch >= 'A' && ch <= 'Z') {
+        ch = static_cast<char>(ch - 'A' + 'a');
+      }
+    }
+    return out;
+  };
+
+  raw = trim(raw);
+  if (raw.empty()) {
+    return false;
+  }
+
+  bool in_quotes = false;
+  size_t dot_pos = std::string_view::npos;
+  for (size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] == '"') {
+      if (in_quotes && i + 1 < raw.size() && raw[i + 1] == '"') {
+        ++i;
+      } else {
+        in_quotes = !in_quotes;
+      }
+    } else if (raw[i] == '.' && !in_quotes) {
+      if (dot_pos != std::string_view::npos) {
+        return false;
+      }
+      dot_pos = i;
+    }
+  }
+
+  if (dot_pos == std::string_view::npos) {
+    schema_out->clear();
+    *name_out = unquote(raw);
+  } else {
+    *schema_out = unquote(trim(raw.substr(0, dot_pos)));
+    *name_out = unquote(trim(raw.substr(dot_pos + 1)));
+  }
+  return !name_out->empty();
+}
+
+// Extracts a static sequence string literal from `'seq'` or `'seq'::regclass`.
+bool TryExtractDefaultStaticSeqLiteral(const ast::Expr* arg,
+                                       std::string* schema_out,
+                                       std::string* name_out) {
+  if (arg == nullptr) {
+    return false;
+  }
+
+  const ast::Expr* inner = arg;
+  if (inner->kind == ast::ExprKind::TYPE_CAST) {
+    const auto& tc = static_cast<const ast::TypeCastExpr&>(*inner);
+    if (!tc.is_regclass) {
+      return false;
+    }
+    inner = tc.arg.get();
+    if (inner == nullptr) {
+      return false;
+    }
+  }
+
+  if (inner->kind != ast::ExprKind::LITERAL) {
+    return false;
+  }
+  const auto& lit = static_cast<const ast::LiteralExpr&>(*inner);
+  if (lit.value.Type().id != TypeId::TEXT || lit.value.IsNull()) {
+    return false;
+  }
+  return ParseDefaultSeqLiteralName(lit.value.GetText(), schema_out, name_out);
+}
+
+void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const Catalog& catalog,
+                               std::vector<DefaultSequenceRef>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+
+  switch (expr->kind) {
+    case ast::ExprKind::LITERAL:
+    case ast::ExprKind::PARAM:
+    case ast::ExprKind::COLUMN_REF:
+    case ast::ExprKind::STAR:
+    case ast::ExprKind::DEFAULT_VALUE:
+    case ast::ExprKind::SUBQUERY:
+      return;
+
+    case ast::ExprKind::UNARY_OP: {
+      const auto& u = static_cast<const ast::UnaryOpExpr&>(*expr);
+      WalkDefaultExprForSeqRefs(u.arg.get(), catalog, out);
+      return;
+    }
+
+    case ast::ExprKind::BINARY_OP: {
+      const auto& b = static_cast<const ast::BinaryOpExpr&>(*expr);
+      WalkDefaultExprForSeqRefs(b.left.get(), catalog, out);
+      WalkDefaultExprForSeqRefs(b.right.get(), catalog, out);
+      return;
+    }
+
+    case ast::ExprKind::BOOL_OP: {
+      const auto& b = static_cast<const ast::BoolOpExpr&>(*expr);
+      for (const auto& arg : b.args) {
+        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
+      }
+      return;
+    }
+
+    case ast::ExprKind::NULL_TEST: {
+      const auto& n = static_cast<const ast::NullTestExpr&>(*expr);
+      WalkDefaultExprForSeqRefs(n.arg.get(), catalog, out);
+      return;
+    }
+
+    case ast::ExprKind::TYPE_CAST: {
+      const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
+      WalkDefaultExprForSeqRefs(tc.arg.get(), catalog, out);
+      return;
+    }
+
+    case ast::ExprKind::CASE: {
+      const auto& c = static_cast<const ast::CaseExpr&>(*expr);
+      WalkDefaultExprForSeqRefs(c.arg.get(), catalog, out);
+      for (const auto& w : c.whens) {
+        WalkDefaultExprForSeqRefs(w.cond.get(), catalog, out);
+        WalkDefaultExprForSeqRefs(w.result.get(), catalog, out);
+      }
+      WalkDefaultExprForSeqRefs(c.else_expr.get(), catalog, out);
+      return;
+    }
+
+    case ast::ExprKind::COALESCE: {
+      const auto& c = static_cast<const ast::CoalesceExpr&>(*expr);
+      for (const auto& arg : c.args) {
+        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
+      }
+      return;
+    }
+
+    case ast::ExprKind::GROUPING_FUNC: {
+      const auto& g = static_cast<const ast::GroupingFuncExpr&>(*expr);
+      for (const auto& arg : g.args) {
+        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
+      }
+      return;
+    }
+
+    case ast::ExprKind::FUNC_CALL: {
+      const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
+      if (!f.args.empty() &&
+          (f.func_name == "nextval" || f.func_name == "currval" ||
+           f.func_name == "setval")) {
+        std::string seq_schema;
+        std::string seq_name;
+        if (TryExtractDefaultStaticSeqLiteral(f.args[0].get(), &seq_schema,
+                                              &seq_name)) {
+          DefaultSequenceRef ref;
+          if (auto resolved = catalog.ResolveSequence(seq_schema, seq_name);
+              resolved.ok()) {
+            ref.seq_id = resolved.value().seq_id;
+            ref.schema_name = resolved.value().schema_name;
+            ref.seq_name = resolved.value().seq_name;
+          } else {
+            ref.seq_id = 0;
+            ref.schema_name = seq_schema.empty()
+                                  ? std::string(Catalog::kDefaultSchema)
+                                  : std::move(seq_schema);
+            ref.seq_name = std::move(seq_name);
+          }
+
+          const bool duplicate = std::any_of(
+              out->begin(), out->end(), [&](const DefaultSequenceRef& existing) {
+                return existing.seq_id == ref.seq_id &&
+                       existing.schema_name == ref.schema_name &&
+                       existing.seq_name == ref.seq_name;
+              });
+          if (!duplicate) {
+            out->push_back(std::move(ref));
+          }
+        }
+      }
+
+      for (const auto& arg : f.args) {
+        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
+      }
+      WalkDefaultExprForSeqRefs(f.agg_filter.get(), catalog, out);
+      return;
+    }
+  }
+}
+
+}  // namespace
+
+std::vector<DefaultSequenceRef> Binder::ExtractDefaultSequenceRefs(
+    const ast::Expr& expr, const Catalog& catalog) {
+  std::vector<DefaultSequenceRef> refs;
+  WalkDefaultExprForSeqRefs(&expr, catalog, &refs);
+  return refs;
 }
 
 Result<std::unique_ptr<BoundExpr>> Binder::BindTableCheckExpr(

@@ -76,6 +76,14 @@ class Binder {
   [[nodiscard]] static Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExpr(
       const ast::Expr& expr, LogicalType target_type, const Catalog& catalog);
 
+  // Extracts static sequence references (`nextval('s')`, `currval('s')`,
+  // `setval('s', ...)`, including `'s'::regclass`) from a column `DEFAULT`
+  // expression AST and resolves each against `catalog` when present. Stored
+  // directly on `ColumnDef::default_seq_refs` so runtime DML MDL acquisition
+  // never needs to re-parse SQL text.
+  [[nodiscard]] static std::vector<DefaultSequenceRef>
+  ExtractDefaultSequenceRefs(const ast::Expr& expr, const Catalog& catalog);
+
   // Binds a `CHECK (<expr>)` against `table`'s user columns with physical
   // `slot_idx = 0..user_cols-1` already resolved for direct `ExpressionExecutor`
   // evaluation on 1-row `DataChunk`s.

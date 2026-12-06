@@ -1466,16 +1466,33 @@ Status Session::AcquirePostBindDmlSequenceMdl(
             MdlObjectDomain::SEQUENCE,
         });
       }
-    } else if (col.default_expr_sql.has_value()) {
-      auto parsed = Parser::Parse("SELECT " + *col.default_expr_sql);
-      if (parsed.ok() && !parsed.value().empty() &&
-          parsed.value()[0] != nullptr) {
-        for (MdlLockTarget& t :
-             ExtractMdlTargets(*parsed.value()[0], catalog)) {
-          if (t.domain == MdlObjectDomain::SEQUENCE) {
-            t.mode = RowLockMode::SHARE;
-            seq_targets.push_back(std::move(t));
+    } else if (!col.default_seq_refs.empty()) {
+      // Structured `default_seq_refs` populated at DDL bind time eliminate any
+      // runtime SQL re-parsing on the DML hot path. Prefer resolving by stable
+      // `seq_id` so renamed sequences still acquire the correct `SHARE` MDL.
+      for (const DefaultSequenceRef& ref : col.default_seq_refs) {
+        if (ref.seq_id != 0) {
+          if (auto seq_res = catalog->GetSequenceById(ref.seq_id);
+              seq_res.ok()) {
+            seq_targets.push_back(MdlLockTarget{
+                LockResourceKind::OBJECT,
+                seq_res.value().schema_name,
+                seq_res.value().seq_name,
+                RowLockMode::SHARE,
+                MdlObjectDomain::SEQUENCE,
+            });
+            continue;
           }
+        }
+        if (!ref.seq_name.empty()) {
+          seq_targets.push_back(MdlLockTarget{
+              LockResourceKind::OBJECT,
+              ref.schema_name.empty() ? std::string(Catalog::kDefaultSchema)
+                                      : ref.schema_name,
+              ref.seq_name,
+              RowLockMode::SHARE,
+              MdlObjectDomain::SEQUENCE,
+          });
         }
       }
     }

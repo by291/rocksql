@@ -20,6 +20,7 @@
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
@@ -541,18 +542,24 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogIndexTest, BackwardCompatibleM1TableJsonWithoutIndexesField) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_m1_compat_test");
+TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
+  auto tmp = FreshTestDir("rocksql_cat_idx_proto_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
+    TableCatalogEntry tbl;
+    tbl.table_id = 1;
+    tbl.schema_name = "public";
+    tbl.table_name = "no_idx";
+    tbl.schema_version = 1;
+    tbl.columns = {
+        ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+        ColumnDef{1, "v", LogicalType{TypeId::INT4}, true},
+    };
+    tbl.pk_col_indices = {0};
+    auto encoded = catalog_detail::SerializeTableProto(tbl).value();
+
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta(
-        "table:1",
-        R"({"table_id":1,"schema_name":"public","table_name":"legacy",)"
-        R"("schema_version":1,"has_hidden_rowid":false,)"
-        R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-        R"("type":"INT4","nullable":false},{"col_id":1,"name":"v",)"
-        R"("type":"INT4","nullable":true}]})");
+    batch.PutMeta("table:1", encoded);
     batch.PutMeta("seq:next_table_id", "2");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
@@ -560,26 +567,21 @@ TEST(CatalogIndexTest, BackwardCompatibleM1TableJsonWithoutIndexesField) {
     auto cat = Catalog::Load(eng.get(), false);
     ASSERT_TRUE(cat.ok()) << cat.status().message();
 
-    auto tbl = cat.value()->GetTable("public", "legacy");
-    ASSERT_TRUE(tbl.ok());
-    EXPECT_TRUE(tbl.value()->indexes.empty());
+    auto loaded = cat.value()->GetTable("public", "no_idx");
+    ASSERT_TRUE(loaded.ok());
+    EXPECT_TRUE(loaded.value()->indexes.empty());
 
     auto idx = cat.value()->CreateIndex(
-        {"public", "idx_legacy_v", "legacy", false, false, {{1, false}}}, &mgr);
+        {"public", "idx_no_idx_v", "no_idx", false, false, {{1, false}}}, &mgr);
     ASSERT_TRUE(idx.ok()) << idx.status().message();
     EXPECT_EQ(idx.value().index_id, 1u);
   }
 
-  // Invalid non-array "indexes" field must fail with INTERNAL_ERROR.
+  // Corrupt binary Protobuf table payload must fail with INTERNAL_ERROR.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta(
-        "table:2",
-        R"({"table_id":2,"schema_name":"public","table_name":"bad",)"
-        R"("schema_version":1,"has_hidden_rowid":false,)"
-        R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-        R"("type":"INT4","nullable":false}],"indexes":"corrupt"})");
+    batch.PutMeta("table:2", "\xff\xff\xff\x01corrupt_proto");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

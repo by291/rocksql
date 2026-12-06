@@ -16,6 +16,7 @@
 #include <rocksdb/write_batch.h>
 
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
@@ -418,9 +419,12 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     EXPECT_TRUE(cat->GetTableStats(t2_id).has_value());
 
     // Orphaned stats key for a non-existent table_id is safely ignored on Load.
+    TableStats orphan;
+    orphan.table_id = 99999;
+    orphan.row_count = 1;
     StorageWriteBatch batch = eng->NewWriteBatch();
     batch.PutMeta("stats:99999",
-                  R"({"table_id":99999,"row_count":1,"column_stats":[]})");
+                  catalog_detail::SerializeTableStatsProto(orphan).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -433,11 +437,11 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     ASSERT_TRUE(cat.value()->GetTableStats(t2_id).has_value());
     EXPECT_EQ(cat.value()->GetTableStats(t2_id)->row_count, 3u);
 
-    // Corrupt JSON under stats:<t2_id> must NOT brick startup: `Catalog::Load`
-    // logs a warning and skips the corrupt stats entry cleanly so the database
-    // still opens and `ANALYZE` can rebuild stats.
+    // Corrupt Protobuf bytes under stats:<t2_id> must NOT brick startup:
+    // `Catalog::Load` logs a warning and skips the corrupt stats entry cleanly
+    // so the database still opens and `ANALYZE` can rebuild stats.
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("stats:" + std::to_string(t2_id), "{corrupt json!!!");
+    batch.PutMeta("stats:" + std::to_string(t2_id), "\xff\xff\xff\x01corrupt!");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
   }
 
@@ -448,14 +452,24 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     EXPECT_FALSE(cat.value()->GetTableStats(t2_id).has_value());
   }
 
-  // Unparseable min_val text is likewise warned and skipped cleanly on Load.
+  // Type-mismatched binary StatValuePb (e.g. TEXT min_val for an INT4 column)
+  // is likewise warned and skipped cleanly on Load.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
+    TableStats mismatched;
+    mismatched.table_id = t2_id;
+    mismatched.row_count = 3;
+    ColumnStats bad_col;
+    bad_col.col_id = 0;
+    bad_col.null_frac = 0.0;
+    bad_col.ndv = 3;
+    bad_col.min_val = Value::MakeText("not_an_int");
+    bad_col.max_val = Value::MakeInt4(30);
+    mismatched.column_stats.push_back(std::move(bad_col));
+
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta(
-        "stats:" + std::to_string(t2_id),
-        R"({"table_id":)" + std::to_string(t2_id) +
-            R"(,"row_count":3,"column_stats":[{"col_id":0,"null_frac":0.0,"ndv":3,"min_val":"not_an_int","max_val":"30"}]})");
+    batch.PutMeta("stats:" + std::to_string(t2_id),
+                  catalog_detail::SerializeTableStatsProto(mismatched).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

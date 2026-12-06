@@ -14,14 +14,40 @@ find_package(xxHash CONFIG REQUIRED)
 find_package(unordered_dense CONFIG REQUIRED)
 find_package(re2 CONFIG REQUIRED)
 find_package(unofficial-libpg-query CONFIG REQUIRED)
-find_package(nlohmann_json CONFIG REQUIRED)
+find_package(protobuf CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(fmt CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
 find_package(asio CONFIG REQUIRED)
 find_package(GTest CONFIG REQUIRED)
 
+# Generate Protobuf binary catalog bindings into build-tree directory so
+# `protobuf::libprotobuf` and generated `.pb.h` headers remain strictly
+# `PRIVATE` to `catalog_codec.cpp`.
+set(CATALOG_PROTO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/catalog/proto/catalog.proto")
+set(CATALOG_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${CATALOG_PROTO_GEN_DIR}/catalog/proto")
+set(CATALOG_PROTO_PB_CC "${CATALOG_PROTO_GEN_DIR}/catalog/proto/catalog.pb.cc")
+set(CATALOG_PROTO_PB_H "${CATALOG_PROTO_GEN_DIR}/catalog/proto/catalog.pb.h")
+
+add_custom_command(
+  OUTPUT "${CATALOG_PROTO_PB_CC}" "${CATALOG_PROTO_PB_H}"
+  COMMAND $<TARGET_FILE:protobuf::protoc>
+          "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/src"
+          "--cpp_out=${CATALOG_PROTO_GEN_DIR}"
+          "${CATALOG_PROTO_FILE}"
+  DEPENDS "${CATALOG_PROTO_FILE}" protobuf::protoc
+  COMMENT "Generating Protobuf C++ bindings for catalog.proto"
+  VERBATIM
+)
+
+# Silence third-party generated code warnings under `-Wall -Wextra -Wpedantic`.
+set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
+  COMPILE_OPTIONS "-w"
+)
+
 add_library(rocksql_core STATIC
+  "${CATALOG_PROTO_PB_CC}"
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
   src/common/jsonb_utils.cpp
@@ -181,7 +207,12 @@ add_library(rocksql_core STATIC
 
 # Expose src/ publicly so all engine modules and tests include headers uniformly
 # as "common/status.hpp", "storage/key_codec.hpp", etc.
-target_include_directories(rocksql_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(rocksql_core
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_include_directories(rocksql_core
+  SYSTEM PRIVATE "${CATALOG_PROTO_GEN_DIR}"
+)
 target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 
 target_link_libraries(rocksql_core
@@ -193,7 +224,7 @@ target_link_libraries(rocksql_core
     fmt::fmt
   PRIVATE
     unofficial::libpg-query::libpg-query
-    nlohmann_json::nlohmann_json
+    protobuf::libprotobuf
     lz4::lz4
     simdjson::simdjson
     re2::re2

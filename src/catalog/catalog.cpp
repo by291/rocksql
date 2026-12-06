@@ -314,7 +314,7 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
     }
 
     const uint32_t col_idx = static_cast<uint32_t>(i);
-    entry.columns.push_back(ColumnDef{
+    ColumnDef col_def{
         col_idx,
         src.name,
         src.type,
@@ -322,7 +322,9 @@ Status BuildValidatedTableEntry(const CreateTableRequest& req,
         src.default_expr_sql,
         src.identity,
         src.identity_seq_id,
-    });
+    };
+    col_def.default_seq_refs = src.default_seq_refs;
+    entry.columns.push_back(std::move(col_def));
 
     const auto [it, inserted] =
         col_index_by_name.emplace(entry.columns.back().name, col_idx);
@@ -451,7 +453,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const uint32_t table_id = static_cast<uint32_t>(parsed_id);
     const std::string_view val = meta_iter->Value();
-    auto parsed_entry = catalog_detail::DeserializeTableJson(val, table_id);
+    auto parsed_entry = catalog_detail::DeserializeTableProto(val, table_id);
     if (!parsed_entry.ok()) {
       return parsed_entry.status();
     }
@@ -674,7 +676,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const std::string_view val = meta_iter->Value();
     auto parsed_stats =
-        catalog_detail::DeserializeTableStatsJson(val, *tbl_it->second);
+        catalog_detail::DeserializeTableStatsProto(val, *tbl_it->second);
     if (!parsed_stats.ok()) {
       // Zero startup bricking: corrupt or schema-drifted persisted optimizer
       // stats are non-authoritative metadata; warn and skip cleanly so
@@ -722,7 +724,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const std::string_view val = meta_iter->Value();
     auto parsed_drop =
-        catalog_detail::DeserializeDeferredDropJson(val, parsed_drop_id);
+        catalog_detail::DeserializeDeferredDropProto(val, parsed_drop_id);
     if (!parsed_drop.ok()) {
       return parsed_drop.status();
     }
@@ -772,7 +774,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const uint32_t sid = static_cast<uint32_t>(parsed_sid);
     auto parsed_seq =
-        catalog_detail::DeserializeSequenceJson(meta_iter->Value(), sid);
+        catalog_detail::DeserializeSequenceProto(meta_iter->Value(), sid);
     if (!parsed_seq.ok()) {
       return parsed_seq.status();
     }
@@ -854,7 +856,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     }
 
     auto parsed_val =
-        catalog_detail::DeserializeSequenceValueJson(meta_iter->Value());
+        catalog_detail::DeserializeSequenceValueProto(meta_iter->Value());
     if (!parsed_val.ok()) {
       return parsed_val.status();
     }
@@ -906,7 +908,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const uint32_t sch_id = static_cast<uint32_t>(parsed_sch_id);
     auto parsed_schema =
-        catalog_detail::DeserializeSchemaJson(meta_iter->Value(), sch_id);
+        catalog_detail::DeserializeSchemaProto(meta_iter->Value(), sch_id);
     if (!parsed_schema.ok()) {
       return parsed_schema.status();
     }
@@ -996,7 +998,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
     // initialization in `PrepareTxnOverlayCommit`.
     StorageWriteBatch init_batch = engine->NewWriteBatch();
     for (const auto& [sid, entry] : catalog->schemas_by_id_) {
-      auto json_res = catalog_detail::SerializeSchemaJson(entry);
+      auto json_res = catalog_detail::SerializeSchemaProto(entry);
       if (!json_res.ok()) {
         return json_res.status();
       }
@@ -1041,7 +1043,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const uint32_t vid = static_cast<uint32_t>(parsed_vid);
     auto parsed_view =
-        catalog_detail::DeserializeViewJson(meta_iter->Value(), vid);
+        catalog_detail::DeserializeViewProto(meta_iter->Value(), vid);
     if (!parsed_view.ok()) {
       return parsed_view.status();
     }
@@ -1109,7 +1111,7 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
 
     const uint32_t tid = static_cast<uint32_t>(parsed_tid);
     auto parsed_type =
-        catalog_detail::DeserializeCompositeTypeJson(meta_iter->Value(), tid);
+        catalog_detail::DeserializeCompositeTypeProto(meta_iter->Value(), tid);
     if (!parsed_type.ok()) {
       return parsed_type.status();
     }
@@ -1219,7 +1221,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
     return st;
   }
 
-  auto serialized = catalog_detail::SerializeTableJson(new_entry);
+  auto serialized = catalog_detail::SerializeTableProto(new_entry);
   if (!serialized.ok()) {
     return serialized.status();
   }
@@ -1227,11 +1229,11 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTable(
   std::vector<std::pair<std::string, std::string>> seq_meta_puts;
   seq_meta_puts.reserve(extra_sequences.size() * 2);
   for (const SequenceCatalogEntry& seq : extra_sequences) {
-    auto def_json = catalog_detail::SerializeSequenceJson(seq);
+    auto def_json = catalog_detail::SerializeSequenceProto(seq);
     if (!def_json.ok()) {
       return def_json.status();
     }
-    auto val_json = catalog_detail::SerializeSequenceValueJson(
+    auto val_json = catalog_detail::SerializeSequenceValueProto(
         seq.start_value, /*is_called=*/false);
     if (!val_json.ok()) {
       return val_json.status();
@@ -1314,7 +1316,7 @@ Status Catalog::PersistDeferredDropBatchLocked(
                             StorageWriteBatch* batch) -> Status {
     const uint64_t drop_id = AllocateDeferredDropId();
     DeferredDropEntry drop_entry{drop_id, drop_ts, delete_ranges};
-    auto json_res = catalog_detail::SerializeDeferredDropJson(drop_entry);
+    auto json_res = catalog_detail::SerializeDeferredDropProto(drop_entry);
     if (!json_res.ok()) {
       return json_res.status();
     }
@@ -1621,7 +1623,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
 
     updated_table = old_table;
     updated_table.indexes.push_back(new_index);
-    if (auto pre_check = catalog_detail::SerializeTableJson(updated_table);
+    if (auto pre_check = catalog_detail::SerializeTableProto(updated_table);
         !pre_check.ok()) {
       return pre_check.status();
     }
@@ -1731,7 +1733,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndex(const CreateIndexRequest& req,
         TableCatalogEntry stamped_table = updated_table;
         stamped_table.indexes.back().created_commit_ts = commit_ts;
         auto serialized_json =
-            catalog_detail::SerializeTableJson(stamped_table);
+            catalog_detail::SerializeTableProto(stamped_table);
         if (!serialized_json.ok()) {
           return serialized_json.status();
         }
@@ -1854,7 +1856,7 @@ Status Catalog::DropIndex(std::string_view schema, std::string_view index_name,
           "Catalog::DropIndex failed to locate index entry on owning table");
     }
 
-    auto serialized = catalog_detail::SerializeTableJson(updated_table);
+    auto serialized = catalog_detail::SerializeTableProto(updated_table);
     if (!serialized.ok()) {
       return serialized.status();
     }
@@ -2120,7 +2122,7 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
     return st;
   }
 
-  auto serialized = catalog_detail::SerializeTableStatsJson(normalized);
+  auto serialized = catalog_detail::SerializeTableStatsProto(normalized);
   if (!serialized.ok()) {
     return serialized.status();
   }
@@ -2182,7 +2184,7 @@ Status Catalog::UpdateTableStats(const TableStats& stats,
       (void)engine_->WriteBatch(&cleanup, /*sync_wal=*/false);
     } else if (repair_repersist.has_value()) {
       if (auto re_json =
-              catalog_detail::SerializeTableStatsJson(*repair_repersist);
+              catalog_detail::SerializeTableStatsProto(*repair_repersist);
           re_json.ok()) {
         StorageWriteBatch repair = engine_->NewWriteBatch();
         repair.PutMeta(catalog_detail::StatsMetaKey(tid), re_json.value());

@@ -19,6 +19,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -457,32 +458,22 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
     EXPECT_EQ(tbl.value()->columns[3].type, LogicalType{TypeId::TIMESTAMP});
   }
 
-  // Backward compatibility: JSON without precision/scale still loads cleanly
+  // Corrupt Protobuf metadata (invalid NUMERIC precision=0) must return
+  // INTERNAL_ERROR on Catalog::Load.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
-    StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:99",
-                  R"({"table_id":99,"schema_name":"public","table_name":"m1_old",)"
-                  R"("schema_version":1,"has_hidden_rowid":false,)"
-                  R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"id",)"
-                  R"("type":"INT4","nullable":false}]})");
-    ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
+    TableCatalogEntry bad_num;
+    bad_num.table_id = 100;
+    bad_num.schema_name = "public";
+    bad_num.table_name = "bad_num";
+    bad_num.schema_version = 1;
+    bad_num.columns = {
+        ColumnDef{0, "n", LogicalType{TypeId::NUMERIC, 0, 0}, false}};
+    bad_num.pk_col_indices = {0};
 
-    auto cat = Catalog::Load(eng.get(), false);
-    ASSERT_TRUE(cat.ok()) << cat.status().message();
-    EXPECT_EQ(cat.value()->GetTable("public", "m1_old").value()->columns[0].type,
-              LogicalType{TypeId::INT4});
-  }
-
-  // Corrupt NUMERIC metadata (missing precision/scale) must return INTERNAL_ERROR
-  {
-    auto eng = RocksEngine::Open(tmp.string()).value();
     StorageWriteBatch batch = eng->NewWriteBatch();
     batch.PutMeta("table:100",
-                  R"({"table_id":100,"schema_name":"public","table_name":"bad_num",)"
-                  R"("schema_version":1,"has_hidden_rowid":false,)"
-                  R"("pk_col_indices":[0],"columns":[{"col_id":0,"name":"n",)"
-                  R"("type":"NUMERIC","nullable":false}]})");
+                  catalog_detail::SerializeTableProto(bad_num).value());
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);

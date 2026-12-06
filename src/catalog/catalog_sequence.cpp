@@ -638,6 +638,7 @@ Status Catalog::PrepareCreateTableExtrasLocked(
     if (spec.is_identity) {
       col.identity_seq_id = seq_entry.seq_id;
       col.default_expr_sql.reset();
+      col.default_seq_refs.clear();
     } else {
       // `SERIAL` / `BIGSERIAL` / `SMALLSERIAL`: synthesize canonical
       // `nextval('<quoted_schema>.<quoted_seq>')` default with proper SQL
@@ -649,6 +650,11 @@ Status Catalog::PrepareCreateTableExtrasLocked(
       col.default_expr_sql =
           "nextval('" + catalog_detail::EscapeSqlSingleQuotes(qualified_seq) +
           "')";
+      col.default_seq_refs = {DefaultSequenceRef{
+          seq_entry.seq_id,
+          seq_entry.schema_name,
+          seq_entry.seq_name,
+      }};
     }
 
     out_sequences->push_back(std::move(seq_entry));
@@ -826,11 +832,11 @@ Result<SequenceCatalogEntry> Catalog::CreateSequence(
   const uint32_t assigned_id = next_seq_id_;
   new_entry.seq_id = assigned_id;
 
-  auto def_json = catalog_detail::SerializeSequenceJson(new_entry);
+  auto def_json = catalog_detail::SerializeSequenceProto(new_entry);
   if (!def_json.ok()) {
     return def_json.status();
   }
-  auto val_json = catalog_detail::SerializeSequenceValueJson(
+  auto val_json = catalog_detail::SerializeSequenceValueProto(
       new_entry.start_value, /*is_called=*/false);
   if (!val_json.ok()) {
     return val_json.status();
@@ -963,7 +969,7 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
     return st;
   }
 
-  auto def_json = catalog_detail::SerializeSequenceJson(validated);
+  auto def_json = catalog_detail::SerializeSequenceProto(validated);
   if (!def_json.ok()) {
     return def_json.status();
   }
@@ -981,7 +987,7 @@ Status Catalog::AlterSequence(const AlterSequenceRequest& req) {
 
   if (flush_val) {
     auto val_json =
-        catalog_detail::SerializeSequenceValueJson(new_val, new_is_called);
+        catalog_detail::SerializeSequenceValueProto(new_val, new_is_called);
     if (!val_json.ok()) {
       return val_json.status();
     }
@@ -1161,7 +1167,7 @@ Result<SequenceCatalogEntry> Catalog::CreateSequenceInTxn(
 
   const uint32_t assigned_id = next_seq_id_;
   new_entry.seq_id = assigned_id;
-  if (auto check_json = catalog_detail::SerializeSequenceJson(new_entry);
+  if (auto check_json = catalog_detail::SerializeSequenceProto(new_entry);
       !check_json.ok()) {
     return check_json.status();
   }
@@ -1291,7 +1297,7 @@ Status Catalog::AlterSequenceInTxn(const AlterSequenceRequest& req,
     return st;
   }
 
-  if (auto check_json = catalog_detail::SerializeSequenceJson(validated);
+  if (auto check_json = catalog_detail::SerializeSequenceProto(validated);
       !check_json.ok()) {
     return check_json.status();
   }
@@ -1553,7 +1559,7 @@ Result<int64_t> Catalog::NextVal(uint32_t seq_id) {
   if (needs_flush) {
     const int64_t new_hwm = ComputeSequenceChunkHwm(entry, next_val);
     auto val_json =
-        catalog_detail::SerializeSequenceValueJson(new_hwm, /*is_called=*/true);
+        catalog_detail::SerializeSequenceValueProto(new_hwm, /*is_called=*/true);
     if (!val_json.ok()) {
       return val_json.status();
     }
@@ -1650,7 +1656,7 @@ Status Catalog::SetVal(uint32_t seq_id, int64_t val, bool is_called) {
         entry.seq_name, entry.min_value, entry.max_value);
   }
 
-  auto val_json = catalog_detail::SerializeSequenceValueJson(val, is_called);
+  auto val_json = catalog_detail::SerializeSequenceValueProto(val, is_called);
   if (!val_json.ok()) {
     return val_json.status();
   }

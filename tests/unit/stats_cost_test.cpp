@@ -19,6 +19,7 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -202,8 +203,8 @@ TEST(StatsCostUnitTest,
     }
   }
 
-  // Verify backward-compatible loading of legacy JSON without `mcv` or
-  // `histogram_bounds`, AND strict rejection of corrupted MCV/histogram arrays.
+  // Verify Protobuf loading with empty `mcv` / `histogram_bounds`, AND strict
+  // warn-and-skip handling of corrupted MCV/histogram arrays on `Catalog::Load`.
   {
     auto engine = RocksEngine::Open(dir.string()).value();
     const std::string key = "stats:" + std::to_string(tid);
@@ -214,39 +215,44 @@ TEST(StatsCostUnitTest,
       ASSERT_TRUE(engine->WriteBatch(&wb, /*sync_wal=*/false).ok());
     };
 
-    // Legacy v1 JSON payload (only col_id, null_frac, ndv, min_val, max_val).
-    const std::string legacy_json =
-        "{\"table_id\":" + std::to_string(tid) +
-        ",\"row_count\":50,\"column_stats\":[{\"col_id\":1,\"null_frac\":0.0,"
-        "\"ndv\":50,\"min_val\":\"1\",\"max_val\":\"50\"}]}";
-    put_meta(legacy_json);
+    // Minimal Protobuf stats payload (only col_id, null_frac, ndv, min, max).
+    TableStats minimal_stats;
+    minimal_stats.table_id = tid;
+    minimal_stats.row_count = 50;
+    minimal_stats.column_stats = {ColumnStats{1, 0.0, 50, Value::MakeInt4(1),
+                                              Value::MakeInt4(50)}};
+    put_meta(catalog_detail::SerializeTableStatsProto(minimal_stats).value());
 
     auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(catalog.ok()) << catalog.status().message();
-    auto legacy = catalog.value()->GetTableStats(tid);
-    ASSERT_TRUE(legacy.has_value());
-    ASSERT_EQ(legacy->column_stats.size(), 1u);
-    EXPECT_TRUE(legacy->column_stats[0].mcv.empty());
-    EXPECT_TRUE(legacy->column_stats[0].histogram_bounds.empty());
+    auto loaded_min = catalog.value()->GetTableStats(tid);
+    ASSERT_TRUE(loaded_min.has_value());
+    ASSERT_EQ(loaded_min->column_stats.size(), 1u);
+    EXPECT_TRUE(loaded_min->column_stats[0].mcv.empty());
+    EXPECT_TRUE(loaded_min->column_stats[0].histogram_bounds.empty());
 
     // Malformed histogram (1 boundary) and duplicate MCV MUST NOT brick
     // `Catalog::Load` (warn-and-skip), while `UpdateTableStats` strictly
     // rejects malformed payloads and normalizes descending MCV order.
-    const std::string bad_hist_json =
-        "{\"table_id\":" + std::to_string(tid) +
-        ",\"row_count\":50,\"column_stats\":[{\"col_id\":1,\"null_frac\":0.0,"
-        "\"ndv\":50,\"histogram_bounds\":[\"10\"]}]}";
-    put_meta(bad_hist_json);
+    TableStats bad_hist;
+    bad_hist.table_id = tid;
+    bad_hist.row_count = 50;
+    bad_hist.column_stats = {
+        ColumnStats{1, 0.0, 50, std::nullopt, std::nullopt, {},
+                    {Value::MakeInt4(10)}}};
+    put_meta(catalog_detail::SerializeTableStatsProto(bad_hist).value());
     auto skipped_hist = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(skipped_hist.ok()) << skipped_hist.status().message();
     EXPECT_FALSE(skipped_hist.value()->GetTableStats(tid).has_value());
 
-    const std::string bad_mcv_json =
-        "{\"table_id\":" + std::to_string(tid) +
-        ",\"row_count\":50,\"column_stats\":[{\"col_id\":1,\"null_frac\":0.0,"
-        "\"ndv\":50,\"mcv\":[{\"v\":\"5\",\"f\":0.4},"
-        "{\"v\":\"5\",\"f\":0.2}]}]}";
-    put_meta(bad_mcv_json);
+    TableStats bad_mcv;
+    bad_mcv.table_id = tid;
+    bad_mcv.row_count = 50;
+    bad_mcv.column_stats = {
+        ColumnStats{1, 0.0, 50, std::nullopt, std::nullopt,
+                    {{Value::MakeInt4(5), 0.4}, {Value::MakeInt4(5), 0.2}},
+                    {}}};
+    put_meta(catalog_detail::SerializeTableStatsProto(bad_mcv).value());
     auto skipped_mcv = Catalog::Load(engine.get(), /*sync_wal=*/false);
     ASSERT_TRUE(skipped_mcv.ok()) << skipped_mcv.status().message();
     EXPECT_FALSE(skipped_mcv.value()->GetTableStats(tid).has_value());

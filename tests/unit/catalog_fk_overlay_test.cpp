@@ -117,65 +117,57 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   EXPECT_EQ(*entry.FindColumnIndexById(4), 2u);
   EXPECT_FALSE(entry.FindColumnIndexById(99).has_value());
 
-  auto json_res = catalog_detail::SerializeTableJson(entry);
-  ASSERT_TRUE(json_res.ok()) << json_res.status().message();
+  auto proto_res = catalog_detail::SerializeTableProto(entry);
+  ASSERT_TRUE(proto_res.ok()) << proto_res.status().message();
 
-  auto parsed_res =
-      catalog_detail::DeserializeTableJson(json_res.value(), /*expected_table_id=*/7);
+  auto parsed_res = catalog_detail::DeserializeTableProto(
+      proto_res.value(), /*expected_table_id=*/7);
   ASSERT_TRUE(parsed_res.ok()) << parsed_res.status().message();
   EXPECT_EQ(parsed_res.value(), entry);
 
-  // Backward compatibility: legacy JSON omitting new fields loads cleanly.
-  const std::string legacy_json = R"({
-    "table_id": 9,
-    "schema_name": "public",
-    "table_name": "legacy_t",
-    "schema_version": 1,
-    "has_hidden_rowid": false,
-    "pk_col_indices": [0],
-    "columns": [
-      {"col_id": 0, "name": "id", "type": "INT4", "nullable": false},
-      {"col_id": 1, "name": "val", "type": "TEXT", "nullable": true}
-    ],
-    "indexes": []
-  })";
-  auto legacy_res =
-      catalog_detail::DeserializeTableJson(legacy_json, /*expected_table_id=*/9);
-  ASSERT_TRUE(legacy_res.ok()) << legacy_res.status().message();
-  EXPECT_EQ(legacy_res.value().next_col_id, 2u);
-  EXPECT_EQ(legacy_res.value().next_fk_id, 1u);
-  EXPECT_EQ(legacy_res.value().min_compatible_read_ts, 0u);
-  EXPECT_TRUE(legacy_res.value().pk_constraint_name.empty());
-  EXPECT_EQ(legacy_res.value().EffectivePkName(), "legacy_t_pkey");
-  EXPECT_TRUE(legacy_res.value().foreign_keys.empty());
+  // Defaulted optional Protobuf fields (omitted `next_col_id`, `next_fk_id`,
+  // `pk_constraint_name`, `foreign_keys`) normalize cleanly on decode.
+  TableCatalogEntry minimal;
+  minimal.table_id = 9;
+  minimal.schema_name = "public";
+  minimal.table_name = "minimal_t";
+  minimal.schema_version = 1;
+  minimal.columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "val", LogicalType{TypeId::TEXT}, true},
+  };
+  minimal.pk_col_indices = {0};
+  auto min_proto = catalog_detail::SerializeTableProto(minimal);
+  ASSERT_TRUE(min_proto.ok()) << min_proto.status().message();
+  auto min_dec = catalog_detail::DeserializeTableProto(min_proto.value(),
+                                                       /*expected_table_id=*/9);
+  ASSERT_TRUE(min_dec.ok()) << min_dec.status().message();
+  EXPECT_EQ(min_dec.value().next_col_id, 2u);
+  EXPECT_EQ(min_dec.value().next_fk_id, 1u);
+  EXPECT_EQ(min_dec.value().min_compatible_read_ts, 0u);
+  EXPECT_TRUE(min_dec.value().pk_constraint_name.empty());
+  EXPECT_EQ(min_dec.value().EffectivePkName(), "minimal_t_pkey");
+  EXPECT_TRUE(min_dec.value().foreign_keys.empty());
 
-  // Malformed FK referencing a non-existent local col_id must be rejected.
-  const std::string bad_fk_json = R"({
-    "table_id": 10,
-    "schema_name": "public",
-    "table_name": "bad_fk_t",
-    "schema_version": 1,
-    "has_hidden_rowid": false,
-    "pk_col_indices": [0],
-    "columns": [
-      {"col_id": 0, "name": "id", "type": "INT4", "nullable": false}
-    ],
-    "indexes": [],
-    "foreign_keys": [
-      {
-        "fk_id": 1,
-        "name": "bad_fk",
-        "col_ids": [99],
-        "ref_table_id": 1,
-        "ref_col_ids": [0],
-        "on_delete": "a",
-        "on_update": "a"
-      }
-    ]
-  })";
-  auto bad_res =
-      catalog_detail::DeserializeTableJson(bad_fk_json, /*expected_table_id=*/10);
-  EXPECT_FALSE(bad_res.ok());
+  // Malformed FK referencing a non-existent local col_id must be rejected at
+  // serialization/validation time, and corrupt binary Protobuf payloads must
+  // be rejected on decode.
+  TableCatalogEntry bad_fk_entry = minimal;
+  bad_fk_entry.table_id = 10;
+  bad_fk_entry.table_name = "bad_fk_t";
+  bad_fk_entry.foreign_keys = {
+      ForeignKeyConstraintDef{1, "bad_fk", {99}, 1, {0},
+                              ForeignKeyAction::NO_ACTION,
+                              ForeignKeyAction::NO_ACTION},
+  };
+  auto bad_fk_proto = catalog_detail::SerializeTableProto(bad_fk_entry);
+  if (bad_fk_proto.ok()) {
+    auto bad_res = catalog_detail::DeserializeTableProto(
+        bad_fk_proto.value(), /*expected_table_id=*/10);
+    EXPECT_FALSE(bad_res.ok());
+  }
+  EXPECT_FALSE(
+      catalog_detail::DeserializeTableProto("\xff\xff\xff\x01", 10).ok());
 }
 
 TEST_F(CatalogFkOverlayTest,

@@ -1,38 +1,31 @@
 #pragma once
 
 // =============================================================================
-// catalog/catalog_codec.hpp — Private `cf_meta` JSON Serialization & Validation
+// catalog/catalog_codec.hpp — Protobuf Binary Catalog Serialization & Validation
 // =============================================================================
 //
-// Internal codec helpers used by `Catalog` to persist and validate table/index
-// schemas (`cf_meta["table:<table_id>"]`) and optimizer column statistics
-// (`cf_meta["stats:<table_id>"]`).
+// Internal codec helpers used by `Catalog` to serialize, deserialize, and
+// structurally validate persistent catalog metadata (`cf_meta`) and runtime
+// catalog state (`cf_sys`: binary `TableStats`, raw-bytes `DeferredDropEntry`,
+// and `SequenceValueState`).
 //
-// Invariants:
-//   - All `nlohmann::json` exceptions are caught internally and converted to
-//     `Status::Error(SqlState::INTERNAL_ERROR, ...)`; raw exceptions never
-//     escape this module.
-//   - Backward-compatible with Milestone 1/2 payloads (optional `"indexes"` and
-//     optional `NUMERIC` `"precision"`/`"scale"` fields).
+// Layer Boundary Invariant:
+//   All generated Protobuf headers (`catalog/proto/catalog.pb.h`) and
+//   `protobuf::libprotobuf` types remain strictly `PRIVATE` inside
+//   `src/catalog/catalog_codec.cpp`.
 // =============================================================================
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
-#include "common/type.hpp"
 
 namespace rocksql::catalog_detail {
-
-// Returns the persistent catalog string token for scalar `TypeId`.
-[[nodiscard]] std::string_view TypeToCatalogString(TypeId id) noexcept;
-
-// Parses a persisted catalog type token into `LogicalType`.
-[[nodiscard]] Result<LogicalType> TypeFromCatalogString(std::string_view s);
 
 // Returns true iff `col_idx` refers to the synthesized hidden `_rowid` column.
 [[nodiscard]] inline bool IsHiddenRowIdColumn(const TableCatalogEntry& table,
@@ -41,15 +34,15 @@ namespace rocksql::catalog_detail {
          table.columns[col_idx].name == Catalog::kHiddenRowIdColumnName;
 }
 
-// Serializes `entry` (including attached `indexes`) to compact JSON for
-// `cf_meta["table:<table_id>"]`.
-[[nodiscard]] Result<std::string> SerializeTableJson(
+// Serializes `entry` (including attached `indexes`, `check_constraints`,
+// `foreign_keys`, `extended_stats`, and `default_seq_refs`) to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeTableProto(
     const TableCatalogEntry& entry);
 
-// Parses and validates a `TableCatalogEntry` JSON document loaded from
-// `cf_meta`, verifying `table_id == expected_table_id`.
-[[nodiscard]] Result<TableCatalogEntry> DeserializeTableJson(
-    std::string_view raw_json, uint32_t expected_table_id);
+// Parses and validates a Protobuf `TableCatalogEntry`, verifying
+// `table_id == expected_table_id` and all internal column/index/FK invariants.
+[[nodiscard]] Result<TableCatalogEntry> DeserializeTableProto(
+    std::string_view raw_bytes, uint32_t expected_table_id);
 
 // Validates `stats` against `table`'s column definitions and normalizes any
 // SQL-NULL `Value` wrappers inside `min_val`/`max_val` to `std::nullopt`.
@@ -57,70 +50,67 @@ namespace rocksql::catalog_detail {
     const TableStats& stats, const TableCatalogEntry& table,
     TableStats* out_normalized);
 
-// Serializes `stats` to compact JSON for `cf_meta["stats:<table_id>"]`.
-[[nodiscard]] Result<std::string> SerializeTableStatsJson(
+// Serializes `stats` to timezone-independent binary Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeTableStatsProto(
     const TableStats& stats);
 
-// Parses and validates a `TableStats` JSON payload loaded from `cf_meta` after
-// `table` (including column `LogicalType`s) has already been loaded.
-[[nodiscard]] Result<TableStats> DeserializeTableStatsJson(
-    std::string_view raw_json, const TableCatalogEntry& table);
+// Parses and validates a binary Protobuf `TableStats` payload after `table`
+// (including parameterized `NUMERIC` / `ARRAY` / `STRUCT` types) is loaded.
+[[nodiscard]] Result<TableStats> DeserializeTableStatsProto(
+    std::string_view raw_bytes, const TableCatalogEntry& table);
 
-// Serializes `entry` to compact JSON for `cf_meta["gc_drop:<20-digit-id>"]`,
-// hex-encoding binary `cf_data` `[start, end)` key ranges cleanly.
-[[nodiscard]] Result<std::string> SerializeDeferredDropJson(
+// Serializes `entry` to Protobuf bytes with raw binary `[start, end)` ranges.
+[[nodiscard]] Result<std::string> SerializeDeferredDropProto(
     const DeferredDropEntry& entry);
 
-// Parses and validates a `DeferredDropEntry` JSON payload loaded from
-// `cf_meta`, verifying `drop_id == *expected_drop_id` when provided.
-[[nodiscard]] Result<DeferredDropEntry> DeserializeDeferredDropJson(
-    std::string_view raw_json,
+// Parses and validates a Protobuf `DeferredDropEntry`, verifying
+// `drop_id == *expected_drop_id` when provided.
+[[nodiscard]] Result<DeferredDropEntry> DeserializeDeferredDropProto(
+    std::string_view raw_bytes,
     std::optional<uint64_t> expected_drop_id = std::nullopt);
 
-// Serializes `entry` to compact JSON for `cf_meta["seq_def:<seq_id>"]`.
-[[nodiscard]] Result<std::string> SerializeSequenceJson(
+// Serializes `entry` to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeSequenceProto(
     const SequenceCatalogEntry& entry);
 
-// Parses and validates a `SequenceCatalogEntry` JSON document loaded from
-// `cf_meta`, verifying `seq_id == expected_seq_id`.
-[[nodiscard]] Result<SequenceCatalogEntry> DeserializeSequenceJson(
-    std::string_view raw_json, uint32_t expected_seq_id);
+// Parses and validates a Protobuf `SequenceCatalogEntry`, verifying
+// `seq_id == expected_seq_id`.
+[[nodiscard]] Result<SequenceCatalogEntry> DeserializeSequenceProto(
+    std::string_view raw_bytes, uint32_t expected_seq_id);
 
-// Serializes persisted runtime sequence state (`last_val`, `is_called`) to
-// compact JSON for `cf_meta["seq_val:<seq_id>"]`.
-[[nodiscard]] Result<std::string> SerializeSequenceValueJson(int64_t last_val,
-                                                             bool is_called);
+// Serializes runtime sequence state (`last_val`, `is_called`) to Protobuf.
+[[nodiscard]] Result<std::string> SerializeSequenceValueProto(int64_t last_val,
+                                                              bool is_called);
 
-// Parses a persisted runtime sequence state JSON document from
-// `cf_meta["seq_val:<seq_id>"]`.
-[[nodiscard]] Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
-    std::string_view raw_json);
+// Parses a Protobuf runtime sequence state payload.
+[[nodiscard]] Result<std::pair<int64_t, bool>> DeserializeSequenceValueProto(
+    std::string_view raw_bytes);
 
-// Serializes `entry` to compact JSON for `cf_meta["schema:<schema_id>"]`.
-[[nodiscard]] Result<std::string> SerializeSchemaJson(
+// Serializes `entry` to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeSchemaProto(
     const SchemaCatalogEntry& entry);
 
-// Parses and validates a `SchemaCatalogEntry` JSON document loaded from
-// `cf_meta`, verifying `schema_id == expected_schema_id`.
-[[nodiscard]] Result<SchemaCatalogEntry> DeserializeSchemaJson(
-    std::string_view raw_json, uint32_t expected_schema_id);
+// Parses and validates a Protobuf `SchemaCatalogEntry`, verifying
+// `schema_id == expected_schema_id`.
+[[nodiscard]] Result<SchemaCatalogEntry> DeserializeSchemaProto(
+    std::string_view raw_bytes, uint32_t expected_schema_id);
 
-// Serializes `entry` to compact JSON for `cf_meta["view:<view_id>"]`.
-[[nodiscard]] Result<std::string> SerializeViewJson(
+// Serializes `entry` to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeViewProto(
     const ViewCatalogEntry& entry);
 
-// Parses and validates a `ViewCatalogEntry` JSON document loaded from
-// `cf_meta`, verifying `view_id == expected_view_id`.
-[[nodiscard]] Result<ViewCatalogEntry> DeserializeViewJson(
-    std::string_view raw_json, uint32_t expected_view_id);
+// Parses and validates a Protobuf `ViewCatalogEntry`, verifying
+// `view_id == expected_view_id`.
+[[nodiscard]] Result<ViewCatalogEntry> DeserializeViewProto(
+    std::string_view raw_bytes, uint32_t expected_view_id);
 
-// Serializes `entry` to compact JSON for `cf_meta["type:<type_id>"]`.
-[[nodiscard]] Result<std::string> SerializeCompositeTypeJson(
+// Serializes `entry` to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeCompositeTypeProto(
     const CompositeTypeEntry& entry);
 
-// Parses and validates a `CompositeTypeEntry` JSON document loaded from
-// `cf_meta`, verifying `type_id == expected_type_id`.
-[[nodiscard]] Result<CompositeTypeEntry> DeserializeCompositeTypeJson(
-    std::string_view raw_json, uint32_t expected_type_id);
+// Parses and validates a Protobuf `CompositeTypeEntry`, verifying
+// `type_id == expected_type_id`.
+[[nodiscard]] Result<CompositeTypeEntry> DeserializeCompositeTypeProto(
+    std::string_view raw_bytes, uint32_t expected_type_id);
 
 }  // namespace rocksql::catalog_detail

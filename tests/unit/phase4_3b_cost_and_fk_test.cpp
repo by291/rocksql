@@ -146,16 +146,28 @@ TEST(Phase43bCostAndFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
     EXPECT_LE(idx_w, 64.0);
     EXPECT_GT(tbl_w, idx_w * 20.0);
 
-    // Legacy JSON backward compatibility (omitting `"avg_width"` -> `0`) and
-    // corrupt negative `avg_width` rejection (`INTERNAL_ERROR`).
-    const std::string legacy_json =
-        R"({"table_id":)" + std::to_string(wide_tid) +
-        R"(,"row_count":40,"column_stats":[{"col_id":0,"null_frac":0.0,"ndv":40,"min_val":"1","max_val":"40"}]})";
-    auto parsed_legacy =
-        catalog_detail::DeserializeTableStatsJson(legacy_json, *tbl);
-    ASSERT_TRUE(parsed_legacy.ok()) << parsed_legacy.status().message();
-    ASSERT_EQ(parsed_legacy.value().column_stats.size(), 1u);
-    EXPECT_EQ(parsed_legacy.value().column_stats[0].avg_width, 0);
+    // Protobuf round-trip with `avg_width == 0` default and strict rejection
+    // of corrupt negative `avg_width` (`INTERNAL_ERROR`).
+    TableStats zero_width_stats;
+    zero_width_stats.table_id = wide_tid;
+    zero_width_stats.row_count = 40;
+    ColumnStats cs;
+    cs.col_id = 0;
+    cs.null_frac = 0.0;
+    cs.ndv = 40;
+    cs.min_val = Value::MakeInt4(1);
+    cs.max_val = Value::MakeInt4(40);
+    cs.avg_width = 0;
+    zero_width_stats.column_stats.push_back(std::move(cs));
+
+    auto encoded_zero =
+        catalog_detail::SerializeTableStatsProto(zero_width_stats);
+    ASSERT_TRUE(encoded_zero.ok()) << encoded_zero.status().message();
+    auto parsed_zero =
+        catalog_detail::DeserializeTableStatsProto(encoded_zero.value(), *tbl);
+    ASSERT_TRUE(parsed_zero.ok()) << parsed_zero.status().message();
+    ASSERT_EQ(parsed_zero.value().column_stats.size(), 1u);
+    EXPECT_EQ(parsed_zero.value().column_stats[0].avg_width, 0);
 
     TableStats bad_stats = *st;
     bad_stats.column_stats[0].avg_width = -5;

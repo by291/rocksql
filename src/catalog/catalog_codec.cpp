@@ -1,167 +1,226 @@
 // =============================================================================
-// catalog/catalog_codec.cpp — `cf_meta` JSON Serialization & Validation Codec
+// catalog/catalog_codec.cpp — Protobuf Binary Catalog Serialization & Validation
 // =============================================================================
 //
-// Implements JSON encoding, decoding, and structural validation for RockSQL's
-// persistent `cf_meta` records (`TableCatalogEntry` and `TableStats`), keeping
-// `nlohmann::json` isolated from `catalog.cpp` and all downstream modules.
+// Encodes, decodes, and structurally validates all persistent catalog records
+// using generated Protobuf bindings (`catalog/proto/catalog.pb.h`), keeping
+// `protobuf::libprotobuf` strictly `PRIVATE` inside this translation unit.
+//
+// Binary `TableStats` Value Encoding:
+//   - `BOOLEAN`                   -> `StatValuePb::bool_val`
+//   - `INT4`, `DATE`              -> `StatValuePb::int32_val` (raw int32 / days)
+//   - `INT8`, `TIMESTAMP`,
+//     `TIMESTAMPTZ`               -> `StatValuePb::int64_val` (raw int64 / usecs)
+//   - `FLOAT8`                    -> `StatValuePb::double_val`
+//   - `TEXT`, `BYTEA`, `JSONB`,
+//     `UUID`, `NUMERIC`,
+//     `INTERVAL`, `ARRAY`,
+//     `STRUCT`                    -> `StatValuePb::bytes_val` encoded via
+//                                    `common/composite_codec` (`AppendCellPayload`
+//                                    / `DecodeCellPayload`), 100% timezone-
+//                                    independent and NUL/UTF-8 safe.
 // =============================================================================
 
 #include "catalog/catalog_codec.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
-#include <nlohmann/json.hpp>
-
+#include "catalog/proto/catalog.pb.h"
+#include "common/composite_codec.hpp"
+#include "common/type.hpp"
 #include "common/value.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql::catalog_detail {
 namespace {
 
-// Reads a non-negative integer field from JSON object `obj` and verifies it
-// fits within `[min_val, max_val]`.
-template <typename UIntT>
-Result<UIntT> ReadJsonUintField(const nlohmann::json& obj, const char* field,
-                                UIntT min_val, UIntT max_val) {
-  const auto it = obj.find(field);
-  if (it == obj.end() ||
-      (!it->is_number_unsigned() &&
-       !(it->is_number_integer() && it->get<int64_t>() >= 0))) {
+namespace pb = ::rocksql::catalog::pb;
+
+// Parses a Protobuf message strictly from `raw_bytes`, rejecting truncated or
+// malformed wire bytes without throwing exceptions.
+template <typename MsgT>
+Status ParseProtoStrict(std::string_view raw_bytes, const char* kind_name,
+                        MsgT* out) {
+  if (raw_bytes.size() >
+      static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         std::string("Catalog: oversized Protobuf payload for ") +
+                             kind_name);
+  }
+
+  if (!out->ParseFromArray(raw_bytes.data(),
+                           static_cast<int>(raw_bytes.size()))) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        std::string("Catalog: missing or non-integer field '") + field + "'");
+        std::string("Catalog: corrupt Protobuf payload for ") + kind_name);
   }
-  const uint64_t raw = it->get<uint64_t>();
-  if (raw < static_cast<uint64_t>(min_val) ||
-      raw > static_cast<uint64_t>(max_val)) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: out-of-range integer field '") + field + "'");
-  }
-  return static_cast<UIntT>(raw);
+
+  return Status::Ok();
 }
 
-// Parses and validates one persisted `IndexCatalogEntry` JSON object.
-Result<IndexCatalogEntry> DeserializeIndexJson(const nlohmann::json& idx_json,
-                                               const TableCatalogEntry& table) {
-  if (!idx_json.is_object() ||
-      !idx_json.contains("schema_name") || !idx_json["schema_name"].is_string() ||
-      !idx_json.contains("index_name") || !idx_json["index_name"].is_string() ||
-      !idx_json.contains("is_unique") || !idx_json["is_unique"].is_boolean() ||
-      !idx_json.contains("key_columns") || !idx_json["key_columns"].is_array()) {
+template <typename MsgT>
+Result<std::string> SerializeProtoStrict(const MsgT& msg,
+                                         const char* kind_name) {
+  std::string out;
+  if (!msg.SerializeToString(&out)) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: malformed index definition in JSON table metadata");
+        std::string("Catalog: Protobuf serialization failed for ") + kind_name);
   }
-
-  auto index_id = ReadJsonUintField<uint32_t>(
-      idx_json, "index_id", 1u, std::numeric_limits<uint32_t>::max());
-  if (!index_id.ok()) {
-    return index_id.status();
-  }
-
-  auto idx_table_id = ReadJsonUintField<uint32_t>(
-      idx_json, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-  if (!idx_table_id.ok()) {
-    return idx_table_id.status();
-  }
-  if (idx_table_id.value() != table.table_id) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: index table_id mismatch in JSON table metadata");
-  }
-
-  IndexCatalogEntry idx;
-  idx.index_id = index_id.value();
-  idx.table_id = idx_table_id.value();
-  idx.schema_name = idx_json["schema_name"].get<std::string>();
-  idx.index_name = idx_json["index_name"].get<std::string>();
-  idx.is_unique = idx_json["is_unique"].get<bool>();
-
-  if (idx.schema_name != table.schema_name || idx.index_name.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: persisted index has invalid schema or empty index_name");
-  }
-
-  const auto& key_cols_json = idx_json["key_columns"];
-  if (key_cols_json.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: persisted index has empty key_columns");
-  }
-
-  idx.key_columns.reserve(key_cols_json.size());
-  std::unordered_set<uint32_t> seen_cols;
-  for (const auto& kc_json : key_cols_json) {
-    if (!kc_json.is_object() ||
-        !kc_json.contains("is_desc") || !kc_json["is_desc"].is_boolean()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed key_column in persisted index metadata");
-    }
-
-    auto col_idx = ReadJsonUintField<uint32_t>(
-        kc_json, "col_idx", 0u,
-        static_cast<uint32_t>(table.columns.size() - 1));
-    if (!col_idx.ok()) {
-      return col_idx.status();
-    }
-    if (IsHiddenRowIdColumn(table, col_idx.value())) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted index references hidden _rowid column");
-    }
-    if (!seen_cols.insert(col_idx.value()).second) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted index contains duplicate column index");
-    }
-
-    idx.key_columns.push_back(IndexColumnDef{
-        col_idx.value(),
-        kc_json["is_desc"].get<bool>(),
-    });
-  }
-
-  // Backward-compatible optional `created_commit_ts` (absent in pre-Phase-3.3
-  // metadata, defaulting to `0` so older indexes remain visible to all snaps).
-  if (idx_json.contains("created_commit_ts")) {
-    auto created_ts = ReadJsonUintField<uint64_t>(
-        idx_json, "created_commit_ts", 0u,
-        std::numeric_limits<uint64_t>::max());
-    if (!created_ts.ok()) {
-      return created_ts.status();
-    }
-    idx.created_commit_ts = created_ts.value();
-  }
-
-  // Backward-compatible optional `is_constraint` (defaults to `false` for
-  // pre-Phase-2.2a standalone indexes).
-  if (const auto ic_it = idx_json.find("is_constraint");
-      ic_it != idx_json.end()) {
-    if (!ic_it->is_boolean()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed 'is_constraint' field in persisted index JSON");
-    }
-    idx.is_constraint = ic_it->get<bool>();
-  }
-
-  return idx;
+  return out;
 }
 
-// Finds the column definition matching `col_id` inside `table.columns`, or
-// returns `nullptr` if no such column exists.
+// =============================================================================
+// LogicalType Protobuf Conversion & Structural Validation
+// =============================================================================
+
+bool IsValidPersistedTypeId(uint32_t raw_id) noexcept {
+  switch (static_cast<TypeId>(raw_id)) {
+    case TypeId::BOOLEAN:
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TEXT:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      return true;
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
+      return false;
+  }
+  return false;
+}
+
+void WriteLogicalTypePb(const LogicalType& type, pb::LogicalTypePb* out) {
+  out->set_type_id(static_cast<uint32_t>(type.id));
+
+  if (type.id == TypeId::NUMERIC) {
+    out->set_precision(type.precision);
+    out->set_scale(type.scale);
+  } else if (type.id == TypeId::ARRAY) {
+    WriteLogicalTypePb(type.ArrayElemType(), out->mutable_elem_type());
+  } else if (type.id == TypeId::STRUCT) {
+    const StructTypeInfo* si = type.GetStructInfo();
+    if (si != nullptr) {
+      if (!si->type_name.empty()) {
+        out->set_struct_type_name(si->type_name);
+      }
+      if (si->type_oid != 0) {
+        out->set_struct_type_oid(si->type_oid);
+      }
+      for (const StructField& f : si->fields) {
+        pb::StructFieldPb* f_pb = out->add_struct_fields();
+        f_pb->set_name(f.name);
+        WriteLogicalTypePb(f.type, f_pb->mutable_type());
+      }
+    }
+  }
+}
+
+Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
+                                      uint8_t depth = 0) {
+  if (depth > LogicalType::kMaxNestingDepth) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: persisted type exceeds max nesting depth");
+  }
+
+  if (!IsValidPersistedTypeId(in.type_id())) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported or corrupt persisted TypeId " +
+            std::to_string(in.type_id()));
+  }
+
+  const TypeId id = static_cast<TypeId>(in.type_id());
+  if (id == TypeId::NUMERIC) {
+    if (in.precision() > 255u || in.scale() > 255u) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: NUMERIC precision/scale out of uint8_t range");
+    }
+    const uint8_t precision = static_cast<uint8_t>(in.precision());
+    const uint8_t scale = static_cast<uint8_t>(in.scale());
+    if (!LogicalType::IsValidNumericSpec(precision, scale)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid NUMERIC precision/scale in persisted metadata");
+    }
+    return LogicalType::Numeric(precision, scale);
+  }
+
+  if (id == TypeId::ARRAY) {
+    if (!in.has_elem_type()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: ARRAY type missing elem_type in persisted metadata");
+    }
+    auto elem = ReadLogicalTypePb(in.elem_type(),
+                                  static_cast<uint8_t>(depth + 1));
+    if (!elem.ok()) {
+      return elem.status();
+    }
+    return LogicalType::Array(std::move(elem).value());
+  }
+
+  if (id == TypeId::STRUCT) {
+    if (in.struct_fields_size() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: STRUCT type has empty fields in persisted metadata");
+    }
+    std::vector<StructField> fields;
+    fields.reserve(static_cast<size_t>(in.struct_fields_size()));
+    std::unordered_set<std::string> seen_names;
+    seen_names.reserve(static_cast<size_t>(in.struct_fields_size()));
+
+    for (const pb::StructFieldPb& f_pb : in.struct_fields()) {
+      if (f_pb.name().empty() || !f_pb.has_type()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: malformed STRUCT field in persisted metadata");
+      }
+      if (!seen_names.insert(f_pb.name()).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: duplicate STRUCT field name '" + f_pb.name() + "'");
+      }
+      auto f_type =
+          ReadLogicalTypePb(f_pb.type(), static_cast<uint8_t>(depth + 1));
+      if (!f_type.ok()) {
+        return f_type.status();
+      }
+      fields.push_back(StructField{f_pb.name(), std::move(f_type).value()});
+    }
+
+    return LogicalType::Struct(std::move(fields), in.struct_type_name(),
+                               in.struct_type_oid());
+  }
+
+  return LogicalType{id};
+}
+
+// =============================================================================
+// Binary StatValuePb Conversion & Validation
+// =============================================================================
+
 const ColumnDef* FindColumnById(const TableCatalogEntry& table,
                                 uint32_t col_id) noexcept {
   for (const ColumnDef& col : table.columns) {
@@ -172,100 +231,6 @@ const ColumnDef* FindColumnById(const TableCatalogEntry& table,
   return nullptr;
 }
 
-// Validates and normalizes one optional stat boundary (`min_val` / `max_val`)
-// against `col.type`. SQL-NULL `Value` wrappers normalize to `std::nullopt`.
-// Returns true iff `s` is strictly valid UTF-8 and contains no embedded NUL
-// byte (required so `nlohmann::json::dump()` never throws `type_error.316`).
-bool IsJsonSafeUtf8(std::string_view s) noexcept {
-  size_t i = 0;
-  const size_t n = s.size();
-  while (i < n) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c == 0x00) {
-      return false;
-    }
-    if (c <= 0x7F) {
-      ++i;
-      continue;
-    }
-
-    size_t extra = 0;
-    uint32_t cp = 0;
-    if ((c & 0xE0) == 0xC0) {
-      extra = 1;
-      cp = c & 0x1F;
-    } else if ((c & 0xF0) == 0xE0) {
-      extra = 2;
-      cp = c & 0x0F;
-    } else if ((c & 0xF8) == 0xF0) {
-      extra = 3;
-      cp = c & 0x07;
-    } else {
-      return false;
-    }
-
-    if (i + extra >= n) {
-      return false;
-    }
-    for (size_t k = 1; k <= extra; ++k) {
-      const unsigned char cont = static_cast<unsigned char>(s[i + k]);
-      if ((cont & 0xC0) != 0x80) {
-        return false;
-      }
-      cp = (cp << 6) | (cont & 0x3F);
-    }
-
-    // Reject overlong encodings, UTF-16 surrogates, and code points > U+10FFFF.
-    if ((extra == 1 && cp < 0x80) || (extra == 2 && cp < 0x800) ||
-        (extra == 3 && cp < 0x10000) || (cp >= 0xD800 && cp <= 0xDFFF) ||
-        cp > 0x10FFFF) {
-      return false;
-    }
-    i += extra + 1;
-  }
-  return true;
-}
-
-std::string EncodeHexLower(std::string_view bytes) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(bytes.size() * 2);
-  for (unsigned char b : bytes) {
-    out.push_back(kHex[b >> 4]);
-    out.push_back(kHex[b & 0x0F]);
-  }
-  return out;
-}
-
-Result<std::string> DecodeHexBytes(std::string_view hex) {
-  if ((hex.size() & 1U) != 0U) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog: odd-length hex string in persisted stats");
-  }
-
-  auto nibble = [](char ch) -> int {
-    if (ch >= '0' && ch <= '9') return ch - '0';
-    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
-    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
-    return -1;
-  };
-
-  std::string out;
-  out.reserve(hex.size() / 2);
-  for (size_t i = 0; i < hex.size(); i += 2) {
-    const int hi = nibble(hex[i]);
-    const int lo = nibble(hex[i + 1]);
-    if (hi < 0 || lo < 0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: invalid hex character in persisted stats");
-    }
-    out.push_back(static_cast<char>((hi << 4) | lo));
-  }
-  return out;
-}
-
-// Validates that a non-NULL stat value matches `col.type` (including exact
-// `(precision, scale)` for `NUMERIC`).
 Status ValidateStatNonNullValueType(const ColumnDef& col,
                                     std::string_view field_name,
                                     const Value& val) {
@@ -297,1037 +262,581 @@ Status ValidateStatBoundaryValue(const ColumnDef& col,
   return ValidateStatNonNullValueType(col, field_name, **val);
 }
 
-// Serializes a non-NULL stat `Value` to JSON. Valid UTF-8 `TEXT`, standard
-// ISO `DATE`/`TIMESTAMP`/`TIMESTAMPTZ`, and all other types use
-// `Value::ToPgText()` (100% compatible with legacy JSON); non-UTF-8/NUL `TEXT`
-// uses `{"hex": "..."}`, extended `DATE` outside `0001-01-01..9999-12-31` uses
-// `{"days": <int32>}`, and extended `TIMESTAMP`/`TIMESTAMPTZ` outside the
-// timezone-safe `0002-01-01..9998-12-31` window use `{"usecs": <int64>}` so
-// every valid runtime value round-trips without throwing or failing parse.
-nlohmann::json SerializeStatNonNullValue(const Value& val) {
-  if (val.Type().id == TypeId::TEXT) {
-    const std::string_view tv = val.GetText();
-    if (!IsJsonSafeUtf8(tv)) {
-      return nlohmann::json{{"hex", EncodeHexLower(tv)}};
-    }
-  } else if (val.Type().id == TypeId::DATE) {
-    // Days since 2000-01-01 corresponding to `0001-01-01` .. `9999-12-31`.
-    constexpr int32_t kMinIsoDateDays = -730119;
-    constexpr int32_t kMaxIsoDateDays = 2921939;
-    const int32_t days = val.GetDate();
-    if (days < kMinIsoDateDays || days > kMaxIsoDateDays) {
-      return nlohmann::json{{"days", days}};
-    }
-  } else if (val.Type().id == TypeId::TIMESTAMP ||
-             val.Type().id == TypeId::TIMESTAMPTZ) {
-    // Microseconds since 2000-01-01 00:00:00 corresponding to `0002-01-01` ..
-    // `9998-12-31` (leaving a 1-year margin inside `0001..9999` so no valid
-    // timezone offset can shift a formatted TIMESTAMPTZ out of 4-digit years).
-    constexpr int64_t kUsecsPerDay = 86400LL * 1000000LL;
-    constexpr int64_t kMinSafeIsoUsecs = -729754LL * kUsecsPerDay;
-    constexpr int64_t kMaxSafeIsoUsecs = 2921574LL * kUsecsPerDay;
-    const int64_t usecs = (val.Type().id == TypeId::TIMESTAMP)
-                              ? val.GetTimestamp()
-                              : val.GetTimestampTz();
-    if (usecs < kMinSafeIsoUsecs || usecs > kMaxSafeIsoUsecs) {
-      return nlohmann::json{{"usecs", usecs}};
-    }
-  }
-  return val.ToPgText();
-}
-
-nlohmann::json SerializeStatOptionalValue(const std::optional<Value>& val) {
-  if (!val.has_value() || val->IsNull()) {
-    return nullptr;
-  }
-  return SerializeStatNonNullValue(*val);
-}
-
-// Re-parses a persisted non-NULL stat JSON element (string, `{"hex": ...}`,
-// `{"days": ...}`, or `{"usecs": ...}`) using `col.type`.
-Result<Value> DeserializeStatNonNullValue(const nlohmann::json& elem,
-                                          std::string_view field,
-                                          const ColumnDef& col) {
-  if (elem.is_object() && col.type.id == TypeId::TEXT) {
-    const auto hex_it = elem.find("hex");
-    if (hex_it == elem.end() || !hex_it->is_string() || elem.size() != 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed hex TEXT stat object in '" + std::string(field) +
-              "' for column '" + col.name + "'");
-    }
-    auto decoded = DecodeHexBytes(hex_it->get<std::string>());
-    if (!decoded.ok()) {
-      return decoded.status();
-    }
-    return Value::MakeText(std::move(decoded).value());
+void WriteStatValuePb(const Value& val, pb::StatValuePb* out) {
+  if (val.IsNull()) {
+    out->set_is_null(true);
+    return;
   }
 
-  if (elem.is_object() && col.type.id == TypeId::DATE) {
-    const auto days_it = elem.find("days");
-    if (days_it == elem.end() || !days_it->is_number_integer() ||
-        elem.size() != 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed DATE stat object in '" + std::string(field) +
-              "' for column '" + col.name + "'");
-    }
-    const int64_t raw_days = days_it->get<int64_t>();
-    if (raw_days < std::numeric_limits<int32_t>::min() ||
-        raw_days > std::numeric_limits<int32_t>::max()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: out-of-range DATE days in '" + std::string(field) +
-              "' for column '" + col.name + "'");
-    }
-    return Value::MakeDate(static_cast<int32_t>(raw_days));
-  }
-
-  if (elem.is_object() && (col.type.id == TypeId::TIMESTAMP ||
-                           col.type.id == TypeId::TIMESTAMPTZ)) {
-    const auto usecs_it = elem.find("usecs");
-    if (usecs_it == elem.end() || !usecs_it->is_number_integer() ||
-        elem.size() != 1) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: malformed TIMESTAMP stat object in '" +
-              std::string(field) + "' for column '" + col.name + "'");
-    }
-    const int64_t raw_usecs = usecs_it->get<int64_t>();
-    return (col.type.id == TypeId::TIMESTAMP)
-               ? Value::MakeTimestamp(raw_usecs)
-               : Value::MakeTimestampTz(raw_usecs);
-  }
-
-  if (!elem.is_string()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: persisted stat value in '" + std::string(field) +
-            "' must be string or hex object");
-  }
-
-  auto parsed = Value::ParseFromText(col.type, elem.get<std::string>());
-  if (!parsed.ok()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: corrupt stat value in '" + std::string(field) +
-            "' for column '" + col.name + "': " + parsed.status().message());
-  }
-  return std::move(parsed).value();
-}
-
-// Re-parses a persisted `min_val` / `max_val` JSON field using `col.type`
-// (preserving parameterized `NUMERIC(precision, scale)` metadata).
-Result<std::optional<Value>> DeserializeStatOptionalValue(
-    const nlohmann::json& obj, const char* field, const ColumnDef& col) {
-  const auto it = obj.find(field);
-  if (it == obj.end() || it->is_null()) {
-    return std::optional<Value>{std::nullopt};
-  }
-
-  auto parsed = DeserializeStatNonNullValue(*it, field, col);
-  if (!parsed.ok()) {
-    return parsed.status();
-  }
-  return std::optional<Value>{std::move(parsed).value()};
-}
-
-}  // namespace
-
-// -----------------------------------------------------------------------------
-// Type Token Conversion
-// -----------------------------------------------------------------------------
-
-std::string_view TypeToCatalogString(TypeId id) noexcept {
-  switch (id) {
+  out->set_is_null(false);
+  switch (val.Type().id) {
     case TypeId::BOOLEAN:
-      return "BOOLEAN";
+      out->set_bool_val(val.GetBool());
+      return;
     case TypeId::INT4:
-      return "INT4";
-    case TypeId::INT8:
-      return "INT8";
-    case TypeId::FLOAT8:
-      return "FLOAT8";
-    case TypeId::TEXT:
-      return "TEXT";
-    case TypeId::NUMERIC:
-      return "NUMERIC";
+      out->set_int32_val(val.GetInt4());
+      return;
     case TypeId::DATE:
-      return "DATE";
+      out->set_int32_val(val.GetDate());
+      return;
+    case TypeId::INT8:
+      out->set_int64_val(val.GetInt8());
+      return;
     case TypeId::TIMESTAMP:
-      return "TIMESTAMP";
+      out->set_int64_val(val.GetTimestamp());
+      return;
     case TypeId::TIMESTAMPTZ:
-      return "TIMESTAMPTZ";
-    case TypeId::INTERVAL:
-      return "INTERVAL";
-    case TypeId::UUID:
-      return "UUID";
+      out->set_int64_val(val.GetTimestampTz());
+      return;
+    case TypeId::FLOAT8:
+      out->set_double_val(val.GetFloat8());
+      return;
+    case TypeId::TEXT:
     case TypeId::BYTEA:
-      return "BYTEA";
     case TypeId::JSONB:
-      return "JSONB";
+    case TypeId::UUID:
+    case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
     case TypeId::ARRAY:
-      return "ARRAY";
-    case TypeId::STRUCT:
-      return "STRUCT";
+    case TypeId::STRUCT: {
+      std::string raw;
+      AppendCellPayload(val, &raw);
+      out->set_bytes_val(std::move(raw));
+      return;
+    }
     case TypeId::INVALID:
     case TypeId::SQL_NULL:
-      return "INVALID";
-  }
-  return "INVALID";
-}
-
-Result<LogicalType> TypeFromCatalogString(std::string_view s) {
-  if (s == "BOOLEAN") {
-    return LogicalType{TypeId::BOOLEAN};
-  }
-  if (s == "INT4") {
-    return LogicalType{TypeId::INT4};
-  }
-  if (s == "INT8") {
-    return LogicalType{TypeId::INT8};
-  }
-  if (s == "FLOAT8") {
-    return LogicalType{TypeId::FLOAT8};
-  }
-  if (s == "TEXT") {
-    return LogicalType{TypeId::TEXT};
-  }
-  if (s == "NUMERIC") {
-    return LogicalType{TypeId::NUMERIC};
-  }
-  if (s == "DATE") {
-    return LogicalType{TypeId::DATE};
-  }
-  if (s == "TIMESTAMP") {
-    return LogicalType{TypeId::TIMESTAMP};
-  }
-  if (s == "TIMESTAMPTZ") {
-    return LogicalType{TypeId::TIMESTAMPTZ};
-  }
-  if (s == "INTERVAL") {
-    return LogicalType{TypeId::INTERVAL};
-  }
-  if (s == "UUID") {
-    return LogicalType{TypeId::UUID};
-  }
-  if (s == "BYTEA") {
-    return LogicalType{TypeId::BYTEA};
-  }
-  if (s == "JSONB") {
-    return LogicalType{TypeId::JSONB};
-  }
-  if (s == "ARRAY") {
-    return LogicalType{TypeId::ARRAY};
-  }
-  if (s == "STRUCT") {
-    return LogicalType{TypeId::STRUCT};
-  }
-  return Status::Error(
-      SqlState::INTERNAL_ERROR,
-      "Catalog: unsupported or corrupt column type '" + std::string(s) + "'");
-}
-
-namespace {
-
-// Recursively serializes `type` into a JSON object while remaining 100%
-// backward-compatible with pre-Phase-3.4b flat scalar column objects.
-void WriteLogicalTypeJsonFields(const LogicalType& type, nlohmann::json* obj) {
-  (*obj)["type"] = TypeToCatalogString(type.id);
-  if (type.id == TypeId::NUMERIC) {
-    (*obj)["precision"] = type.precision;
-    (*obj)["scale"] = type.scale;
-  } else if (type.id == TypeId::ARRAY) {
-    nlohmann::json elem_obj = nlohmann::json::object();
-    WriteLogicalTypeJsonFields(type.ArrayElemType(), &elem_obj);
-    (*obj)["elem_type"] = std::move(elem_obj);
-  } else if (type.id == TypeId::STRUCT) {
-    const StructTypeInfo* si = type.GetStructInfo();
-    if (si != nullptr) {
-      if (!si->type_name.empty()) {
-        (*obj)["type_name"] = si->type_name;
-      }
-      if (si->type_oid != 0) {
-        (*obj)["type_oid"] = si->type_oid;
-      }
-      nlohmann::json fields_arr = nlohmann::json::array();
-      for (const StructField& f : si->fields) {
-        nlohmann::json f_obj = {{"name", f.name}};
-        WriteLogicalTypeJsonFields(f.type, &f_obj);
-        fields_arr.push_back(std::move(f_obj));
-      }
-      (*obj)["fields"] = std::move(fields_arr);
-    }
+      out->set_is_null(true);
+      return;
   }
 }
 
-Result<LogicalType> ReadLogicalTypeJsonFields(const nlohmann::json& obj,
-                                              uint8_t depth = 0) {
-  if (depth > LogicalType::kMaxNestingDepth) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog: persisted type exceeds max nesting depth");
-  }
-  if (!obj.is_object() || !obj.contains("type") || !obj["type"].is_string()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog: malformed type object in JSON metadata");
-  }
-  auto base_res = TypeFromCatalogString(obj["type"].get<std::string>());
-  if (!base_res.ok()) {
-    return base_res.status();
-  }
-  LogicalType resolved = base_res.value();
-
-  if (resolved.id == TypeId::NUMERIC) {
-    if (!obj.contains("precision") || !obj.contains("scale")) {
+Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
+                              std::string_view field_name, bool allow_null) {
+  if (in.is_null()) {
+    if (!allow_null) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "Catalog: NUMERIC type missing precision/scale in JSON metadata");
+          "Catalog: unexpected NULL StatValuePb in '" +
+              std::string(field_name) + "' for column '" + col.name + "'");
     }
-    auto p_res = ReadJsonUintField<uint8_t>(obj, "precision", 0u, 255u);
-    if (!p_res.ok()) {
-      return p_res.status();
-    }
-    auto s_res = ReadJsonUintField<uint8_t>(obj, "scale", 0u, 255u);
-    if (!s_res.ok()) {
-      return s_res.status();
-    }
-    const uint8_t precision = p_res.value();
-    const uint8_t scale = s_res.value();
-    if (!LogicalType::IsValidNumericSpec(precision, scale)) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: invalid NUMERIC precision/scale in JSON metadata");
-    }
-    resolved.precision = precision;
-    resolved.scale = scale;
-    return resolved;
+    return Value::Null(col.type);
   }
 
-  if (resolved.id == TypeId::ARRAY) {
-    if (!obj.contains("elem_type") || !obj["elem_type"].is_object()) {
+  switch (col.type.id) {
+    case TypeId::BOOLEAN:
+      if (in.data_case() != pb::StatValuePb::kBoolVal) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected bool_val in '" + std::string(field_name) + "'");
+      }
+      return Value::MakeBool(in.bool_val());
+
+    case TypeId::INT4:
+      if (in.data_case() != pb::StatValuePb::kInt32Val) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected int32_val in '" + std::string(field_name) + "'");
+      }
+      return Value::MakeInt4(in.int32_val());
+
+    case TypeId::DATE:
+      if (in.data_case() != pb::StatValuePb::kInt32Val) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected int32_val (DATE) in '" +
+                std::string(field_name) + "'");
+      }
+      return Value::MakeDate(in.int32_val());
+
+    case TypeId::INT8:
+      if (in.data_case() != pb::StatValuePb::kInt64Val) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected int64_val in '" + std::string(field_name) + "'");
+      }
+      return Value::MakeInt8(in.int64_val());
+
+    case TypeId::TIMESTAMP:
+      if (in.data_case() != pb::StatValuePb::kInt64Val) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected int64_val (TIMESTAMP) in '" +
+                std::string(field_name) + "'");
+      }
+      return Value::MakeTimestamp(in.int64_val());
+
+    case TypeId::TIMESTAMPTZ:
+      if (in.data_case() != pb::StatValuePb::kInt64Val) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected int64_val (TIMESTAMPTZ) in '" +
+                std::string(field_name) + "'");
+      }
+      return Value::MakeTimestampTz(in.int64_val());
+
+    case TypeId::FLOAT8:
+      if (in.data_case() != pb::StatValuePb::kDoubleVal) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected double_val in '" + std::string(field_name) +
+                "'");
+      }
+      return Value::MakeFloat8(in.double_val());
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+    case TypeId::JSONB:
+    case TypeId::UUID:
+    case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
+    case TypeId::ARRAY:
+    case TypeId::STRUCT: {
+      if (in.data_case() != pb::StatValuePb::kBytesVal) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: expected bytes_val in '" + std::string(field_name) + "'");
+      }
+      return DecodeCellPayload(col.type, in.bytes_val());
+    }
+
+    case TypeId::INVALID:
+    case TypeId::SQL_NULL:
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: ARRAY type missing elem_type in JSON");
-    }
-    auto elem = ReadLogicalTypeJsonFields(obj["elem_type"],
-                                          static_cast<uint8_t>(depth + 1));
-    if (!elem.ok()) {
-      return elem.status();
-    }
-    return LogicalType::Array(std::move(elem).value());
+                           "Catalog: invalid column type in TableStats");
   }
 
-  if (resolved.id == TypeId::STRUCT) {
-    if (!obj.contains("fields") || !obj["fields"].is_array()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: STRUCT type missing fields in JSON");
-    }
-    std::string type_name;
-    if (obj.contains("type_name") && obj["type_name"].is_string()) {
-      type_name = obj["type_name"].get<std::string>();
-    }
-    uint32_t type_oid = 0;
-    if (obj.contains("type_oid")) {
-      auto oid_res = ReadJsonUintField<uint32_t>(
-          obj, "type_oid", 0u, std::numeric_limits<uint32_t>::max());
-      if (!oid_res.ok()) {
-        return oid_res.status();
-      }
-      type_oid = oid_res.value();
-    }
-
-    std::vector<StructField> fields;
-    fields.reserve(obj["fields"].size());
-    for (const auto& f_json : obj["fields"]) {
-      if (!f_json.is_object() || !f_json.contains("name") ||
-          !f_json["name"].is_string()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Catalog: malformed STRUCT field in JSON");
-      }
-      auto f_type =
-          ReadLogicalTypeJsonFields(f_json, static_cast<uint8_t>(depth + 1));
-      if (!f_type.ok()) {
-        return f_type.status();
-      }
-      fields.push_back(StructField{f_json["name"].get<std::string>(),
-                                   std::move(f_type).value()});
-    }
-    return LogicalType::Struct(std::move(fields), std::move(type_name),
-                               type_oid);
-  }
-
-  return resolved;
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "Catalog: unhandled column type in TableStats");
 }
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
-// Table Schema JSON Serialization & Deserialization
-// -----------------------------------------------------------------------------
+// =============================================================================
+// TableCatalogEntry Protobuf Serialization & Validation
+// =============================================================================
 
-Result<std::string> SerializeTableJson(const TableCatalogEntry& entry) {
-  try {
-    nlohmann::json cols = nlohmann::json::array();
-    for (const ColumnDef& col : entry.columns) {
-      nlohmann::json col_obj = {
-          {"col_id", col.col_id},
-          {"name", col.name},
-          {"nullable", col.nullable},
-      };
-      WriteLogicalTypeJsonFields(col.type, &col_obj);
-      if (col.default_expr_sql.has_value()) {
-        col_obj["default_expr_sql"] = *col.default_expr_sql;
-      }
-      if (col.identity != IdentityKind::NONE) {
-        col_obj["identity"] =
-            (col.identity == IdentityKind::ALWAYS) ? "a" : "d";
-        col_obj["identity_seq_id"] = col.identity_seq_id;
-      }
-      if (col.not_null_commit_ts > 0) {
-        col_obj["not_null_commit_ts"] = col.not_null_commit_ts;
-      }
-      cols.push_back(std::move(col_obj));
-    }
-
-    nlohmann::json indexes = nlohmann::json::array();
-    for (const IndexCatalogEntry& idx : entry.indexes) {
-      nlohmann::json key_cols = nlohmann::json::array();
-      for (const IndexColumnDef& kc : idx.key_columns) {
-        key_cols.push_back({
-            {"col_idx", kc.col_idx},
-            {"is_desc", kc.is_desc},
-        });
-      }
-      nlohmann::json idx_obj = {
-          {"index_id", idx.index_id},
-          {"table_id", idx.table_id},
-          {"schema_name", idx.schema_name},
-          {"index_name", idx.index_name},
-          {"is_unique", idx.is_unique},
-          {"key_columns", std::move(key_cols)},
-          {"created_commit_ts", idx.created_commit_ts},
-      };
-      if (idx.is_constraint) {
-        idx_obj["is_constraint"] = true;
-      }
-      indexes.push_back(std::move(idx_obj));
-    }
-
-    nlohmann::json checks = nlohmann::json::array();
-    for (const CheckConstraintDef& chk : entry.check_constraints) {
-      nlohmann::json chk_obj = {
-          {"name", chk.name},
-          {"expr_sql", chk.expr_sql},
-      };
-      if (chk.created_commit_ts > 0) {
-        chk_obj["created_commit_ts"] = chk.created_commit_ts;
-      }
-      checks.push_back(std::move(chk_obj));
-    }
-
-    nlohmann::json fks = nlohmann::json::array();
-    for (const ForeignKeyConstraintDef& fk : entry.foreign_keys) {
-      nlohmann::json fk_obj = {
-          {"fk_id", fk.fk_id},
-          {"name", fk.name},
-          {"col_ids", fk.col_ids},
-          {"ref_table_id", fk.ref_table_id},
-          {"ref_col_ids", fk.ref_col_ids},
-          {"on_delete", ForeignKeyActionCode(fk.on_delete)},
-          {"on_update", ForeignKeyActionCode(fk.on_update)},
-      };
-      if (fk.created_commit_ts > 0) {
-        fk_obj["created_commit_ts"] = fk.created_commit_ts;
-      }
-      fks.push_back(std::move(fk_obj));
-    }
-
-    nlohmann::json doc = {
-        {"table_id", entry.table_id},
-        {"schema_name", entry.schema_name},
-        {"table_name", entry.table_name},
-        {"schema_version", entry.schema_version},
-        {"has_hidden_rowid", entry.has_hidden_rowid},
-        {"pk_col_indices", entry.pk_col_indices},
-        {"columns", std::move(cols)},
-        {"indexes", std::move(indexes)},
-    };
-    if (entry.next_col_id > 0) {
-      doc["next_col_id"] = entry.next_col_id;
-    }
-    if (entry.next_fk_id > 1) {
-      doc["next_fk_id"] = entry.next_fk_id;
-    }
-    if (entry.min_compatible_read_ts > 0) {
-      doc["min_compatible_read_ts"] = entry.min_compatible_read_ts;
-    }
-    if (!entry.pk_constraint_name.empty()) {
-      doc["pk_constraint_name"] = entry.pk_constraint_name;
-    }
-    if (!checks.empty()) {
-      doc["check_constraints"] = std::move(checks);
-    }
-    if (!fks.empty()) {
-      doc["foreign_keys"] = std::move(fks);
-    }
-
-    if (!entry.extended_stats.empty()) {
-      nlohmann::json ext_stats = nlohmann::json::array();
-      for (const ExtendedStatDef& st : entry.extended_stats) {
-        ext_stats.push_back({
-            {"stat_id", st.stat_id},
-            {"schema", st.schema_name},
-            {"name", st.stat_name},
-            {"col_ids", st.col_ids},
-            {"kinds", st.kinds},
-        });
-      }
-      doc["extended_stats"] = std::move(ext_stats);
-    }
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: JSON serialization failed: ") + e.what());
+Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
+  pb::TableCatalogEntryPb doc;
+  doc.set_table_id(entry.table_id);
+  doc.set_schema_name(entry.schema_name);
+  doc.set_table_name(entry.table_name);
+  doc.set_schema_version(entry.schema_version);
+  doc.set_next_col_id(entry.next_col_id);
+  doc.set_next_fk_id(entry.next_fk_id);
+  doc.set_min_compatible_read_ts(entry.min_compatible_read_ts);
+  doc.set_pending_min_compatible_read_ts_stamp(
+      entry.pending_min_compatible_read_ts_stamp);
+  if (!entry.pk_constraint_name.empty()) {
+    doc.set_pk_constraint_name(entry.pk_constraint_name);
   }
+  doc.set_has_hidden_rowid(entry.has_hidden_rowid);
+
+  for (const ColumnDef& col : entry.columns) {
+    pb::ColumnDefPb* c_pb = doc.add_columns();
+    c_pb->set_col_id(col.col_id);
+    c_pb->set_name(col.name);
+    WriteLogicalTypePb(col.type, c_pb->mutable_type());
+    c_pb->set_nullable(col.nullable);
+    if (col.default_expr_sql.has_value()) {
+      c_pb->set_has_default(true);
+      c_pb->set_default_expr_sql(*col.default_expr_sql);
+    }
+    c_pb->set_identity(static_cast<uint32_t>(col.identity));
+    c_pb->set_identity_seq_id(col.identity_seq_id);
+    c_pb->set_not_null_commit_ts(col.not_null_commit_ts);
+    c_pb->set_pending_not_null_commit_ts_stamp(
+        col.pending_not_null_commit_ts_stamp);
+    for (const DefaultSequenceRef& ref : col.default_seq_refs) {
+      pb::DefaultSequenceRefPb* r_pb = c_pb->add_default_seq_refs();
+      r_pb->set_seq_id(ref.seq_id);
+      r_pb->set_schema_name(ref.schema_name);
+      r_pb->set_seq_name(ref.seq_name);
+    }
+  }
+
+  for (uint32_t pk_idx : entry.pk_col_indices) {
+    doc.add_pk_col_indices(pk_idx);
+  }
+
+  for (const IndexCatalogEntry& idx : entry.indexes) {
+    pb::IndexCatalogEntryPb* i_pb = doc.add_indexes();
+    i_pb->set_index_id(idx.index_id);
+    i_pb->set_table_id(idx.table_id);
+    i_pb->set_schema_name(idx.schema_name);
+    i_pb->set_index_name(idx.index_name);
+    i_pb->set_is_unique(idx.is_unique);
+    i_pb->set_created_commit_ts(idx.created_commit_ts);
+    i_pb->set_is_constraint(idx.is_constraint);
+    i_pb->set_pending_commit_ts_stamp(idx.pending_commit_ts_stamp);
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      pb::IndexColumnDefPb* kc_pb = i_pb->add_key_columns();
+      kc_pb->set_col_idx(kc.col_idx);
+      kc_pb->set_is_desc(kc.is_desc);
+    }
+  }
+
+  for (const CheckConstraintDef& chk : entry.check_constraints) {
+    pb::CheckConstraintDefPb* ch_pb = doc.add_check_constraints();
+    ch_pb->set_name(chk.name);
+    ch_pb->set_expr_sql(chk.expr_sql);
+    ch_pb->set_created_commit_ts(chk.created_commit_ts);
+    ch_pb->set_pending_commit_ts_stamp(chk.pending_commit_ts_stamp);
+  }
+
+  for (const ForeignKeyConstraintDef& fk : entry.foreign_keys) {
+    pb::ForeignKeyConstraintDefPb* fk_pb = doc.add_foreign_keys();
+    fk_pb->set_fk_id(fk.fk_id);
+    fk_pb->set_name(fk.name);
+    for (uint32_t cid : fk.col_ids) {
+      fk_pb->add_col_ids(cid);
+    }
+    fk_pb->set_ref_table_id(fk.ref_table_id);
+    for (uint32_t rcid : fk.ref_col_ids) {
+      fk_pb->add_ref_col_ids(rcid);
+    }
+    fk_pb->set_on_delete(static_cast<uint32_t>(fk.on_delete));
+    fk_pb->set_on_update(static_cast<uint32_t>(fk.on_update));
+    fk_pb->set_created_commit_ts(fk.created_commit_ts);
+    fk_pb->set_pending_commit_ts_stamp(fk.pending_commit_ts_stamp);
+  }
+
+  for (const ExtendedStatDef& ext : entry.extended_stats) {
+    pb::ExtendedStatDefPb* e_pb = doc.add_extended_stats();
+    e_pb->set_stat_id(ext.stat_id);
+    e_pb->set_schema_name(ext.schema_name);
+    e_pb->set_stat_name(ext.stat_name);
+    for (uint32_t cid : ext.col_ids) {
+      e_pb->add_col_ids(cid);
+    }
+    e_pb->set_kinds(ext.kinds);
+  }
+
+  return SerializeProtoStrict(doc, "TableCatalogEntry");
 }
 
-Result<TableCatalogEntry> DeserializeTableJson(std::string_view raw_json,
-                                               uint32_t expected_table_id) {
-  try {
-    // Use `allow_exceptions = false` so syntax errors return `discarded()`
-    // rather than throwing parse_error.
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON table metadata for table_id " +
-              std::to_string(expected_table_id));
-    }
-
-    auto tid = ReadJsonUintField<uint32_t>(
-        doc, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!tid.ok()) {
-      return tid.status();
-    }
-    if (tid.value() != expected_table_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: table_id mismatch between cf_meta key and JSON payload");
-    }
-
-    if (!doc.contains("schema_name") || !doc["schema_name"].is_string() ||
-        !doc.contains("table_name") || !doc["table_name"].is_string() ||
-        !doc.contains("has_hidden_rowid") ||
-        !doc["has_hidden_rowid"].is_boolean() ||
-        !doc.contains("columns") || !doc["columns"].is_array() ||
-        !doc.contains("pk_col_indices") || !doc["pk_col_indices"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed fields in JSON table metadata");
-    }
-
-    auto schema_ver = ReadJsonUintField<uint16_t>(
-        doc, "schema_version", 1u, std::numeric_limits<uint16_t>::max());
-    if (!schema_ver.ok()) {
-      return schema_ver.status();
-    }
-
-    TableCatalogEntry entry;
-    entry.table_id = tid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    entry.table_name = doc["table_name"].get<std::string>();
-    entry.schema_version = schema_ver.value();
-    entry.has_hidden_rowid = doc["has_hidden_rowid"].get<bool>();
-
-    if (entry.schema_name.empty() || entry.table_name.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted table has empty schema or table name");
-    }
-
-    const auto& cols_json = doc["columns"];
-    if (cols_json.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: persisted table has zero columns");
-    }
-
-    entry.columns.reserve(cols_json.size());
-    std::unordered_set<std::string_view> seen_cols;
-    for (const auto& col_json : cols_json) {
-      if (!col_json.is_object() ||
-          !col_json.contains("name") || !col_json["name"].is_string() ||
-          !col_json.contains("type") || !col_json["type"].is_string() ||
-          !col_json.contains("nullable") || !col_json["nullable"].is_boolean()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed column definition in JSON table metadata");
-      }
-
-      auto col_id = ReadJsonUintField<uint32_t>(
-          col_json, "col_id", 0u, std::numeric_limits<uint32_t>::max());
-      if (!col_id.ok()) {
-        return col_id.status();
-      }
-
-      auto col_type = ReadLogicalTypeJsonFields(col_json);
-      if (!col_type.ok()) {
-        return col_type.status();
-      }
-
-      ColumnDef col{
-          col_id.value(),
-          col_json["name"].get<std::string>(),
-          std::move(col_type).value(),
-          col_json["nullable"].get<bool>(),
-      };
-      if (col.name.empty()) {
-        return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Catalog: persisted column has empty name");
-      }
-
-      // Backward-compatible optional `default_expr_sql`, `identity`, and
-      // `identity_seq_id` fields (absent in pre-Phase-2.2a table metadata).
-      if (const auto def_it = col_json.find("default_expr_sql");
-          def_it != col_json.end() && !def_it->is_null()) {
-        if (!def_it->is_string() || def_it->get<std::string>().empty()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed or empty 'default_expr_sql' in JSON column "
-              "metadata");
-        }
-        col.default_expr_sql = def_it->get<std::string>();
-      }
-      if (const auto id_it = col_json.find("identity");
-          id_it != col_json.end() && !id_it->is_null()) {
-        if (!id_it->is_string()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed 'identity' field in JSON column metadata");
-        }
-        const std::string id_str = id_it->get<std::string>();
-        if (id_str == "a") {
-          col.identity = IdentityKind::ALWAYS;
-        } else if (id_str == "d") {
-          col.identity = IdentityKind::BY_DEFAULT;
-        } else if (!id_str.empty()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid 'identity' marker '" + id_str + "'");
-        }
-      }
-      if (col.identity != IdentityKind::NONE) {
-        auto iseq = ReadJsonUintField<uint32_t>(
-            col_json, "identity_seq_id", 1u,
-            std::numeric_limits<uint32_t>::max());
-        if (!iseq.ok()) {
-          return iseq.status();
-        }
-        col.identity_seq_id = iseq.value();
-      }
-      if (col_json.contains("not_null_commit_ts")) {
-        auto nn_ts = ReadJsonUintField<uint64_t>(
-            col_json, "not_null_commit_ts", 0u,
-            std::numeric_limits<uint64_t>::max());
-        if (!nn_ts.ok()) {
-          return nn_ts.status();
-        }
-        col.not_null_commit_ts = nn_ts.value();
-      }
-
-      entry.columns.push_back(std::move(col));
-      if (!seen_cols.insert(entry.columns.back().name).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted table contains duplicate column name");
-      }
-    }
-
-    const auto& pk_json = doc["pk_col_indices"];
-    if (pk_json.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted table has empty pk_col_indices");
-    }
-
-    entry.pk_col_indices.reserve(pk_json.size());
-    std::unordered_set<uint32_t> seen_pk_idx;
-    for (const auto& idx_json : pk_json) {
-      if (!idx_json.is_number_unsigned() &&
-          !(idx_json.is_number_integer() && idx_json.get<int64_t>() >= 0)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: invalid pk_col_indices element in JSON table metadata");
-      }
-      const uint64_t raw_idx = idx_json.get<uint64_t>();
-      if (raw_idx >= entry.columns.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: out-of-bounds pk_col_indices element in JSON metadata");
-      }
-      const uint32_t idx = static_cast<uint32_t>(raw_idx);
-      if (!seen_pk_idx.insert(idx).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: duplicate index in persisted pk_col_indices");
-      }
-      entry.pk_col_indices.push_back(idx);
-    }
-
-    // Legacy table JSONs omit `"indexes"` completely; treat missing `"indexes"` as
-    // an empty index list while rejecting a present non-array `"indexes"`.
-    if (const auto indexes_it = doc.find("indexes"); indexes_it != doc.end()) {
-      if (!indexes_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'indexes' field in JSON table metadata");
-      }
-
-      entry.indexes.reserve(indexes_it->size());
-      for (const auto& idx_json : *indexes_it) {
-        auto parsed_idx = DeserializeIndexJson(idx_json, entry);
-        if (!parsed_idx.ok()) {
-          return parsed_idx.status();
-        }
-        entry.indexes.push_back(std::move(parsed_idx).value());
-      }
-    }
-
-    // Backward-compatible optional `"check_constraints"` array (absent in
-    // pre-Phase-2.2a metadata).
-    if (const auto checks_it = doc.find("check_constraints");
-        checks_it != doc.end()) {
-      if (!checks_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'check_constraints' field in JSON table "
-            "metadata");
-      }
-
-      entry.check_constraints.reserve(checks_it->size());
-      for (const auto& chk_json : *checks_it) {
-        if (!chk_json.is_object() ||
-            !chk_json.contains("name") || !chk_json["name"].is_string() ||
-            !chk_json.contains("expr_sql") ||
-            !chk_json["expr_sql"].is_string()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed check constraint entry in JSON table "
-              "metadata");
-        }
-        CheckConstraintDef chk{
-            chk_json["name"].get<std::string>(),
-            chk_json["expr_sql"].get<std::string>(),
-            0u,
-        };
-        if (chk_json.contains("created_commit_ts")) {
-          auto chk_ts = ReadJsonUintField<uint64_t>(
-              chk_json, "created_commit_ts", 0u,
-              std::numeric_limits<uint64_t>::max());
-          if (!chk_ts.ok()) {
-            return chk_ts.status();
-          }
-          chk.created_commit_ts = chk_ts.value();
-        }
-        if (chk.name.empty() || chk.expr_sql.empty()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: persisted check constraint has empty name or expr_sql");
-        }
-        entry.check_constraints.push_back(std::move(chk));
-      }
-    }
-
-    // Compute default monotonic `next_col_id` past every existing column ID
-    // (handling legacy JSONs without `"next_col_id"` cleanly).
-    uint32_t min_next_col_id = 0;
-    for (const ColumnDef& col : entry.columns) {
-      if (col.col_id < std::numeric_limits<uint32_t>::max()) {
-        min_next_col_id = std::max(min_next_col_id, col.col_id + 1);
-      }
-    }
-    entry.next_col_id = min_next_col_id;
-    if (const auto ncid_it = doc.find("next_col_id"); ncid_it != doc.end()) {
-      auto parsed = ReadJsonUintField<uint32_t>(
-          doc, "next_col_id", 0u, std::numeric_limits<uint32_t>::max());
-      if (!parsed.ok()) {
-        return parsed.status();
-      }
-      entry.next_col_id = std::max(entry.next_col_id, parsed.value());
-    }
-
-    // Backward-compatible optional `"min_compatible_read_ts"` (defaults to 0).
-    if (const auto mrs_it = doc.find("min_compatible_read_ts");
-        mrs_it != doc.end()) {
-      auto parsed = ReadJsonUintField<uint64_t>(
-          doc, "min_compatible_read_ts", 0u,
-          std::numeric_limits<uint64_t>::max());
-      if (!parsed.ok()) {
-        return parsed.status();
-      }
-      entry.min_compatible_read_ts = parsed.value();
-    }
-
-    // Backward-compatible optional `"pk_constraint_name"` (empty = default
-    // `table_name + "_pkey"`).
-    if (const auto pkn_it = doc.find("pk_constraint_name");
-        pkn_it != doc.end() && !pkn_it->is_null()) {
-      if (!pkn_it->is_string()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'pk_constraint_name' in JSON table metadata");
-      }
-      entry.pk_constraint_name = pkn_it->get<std::string>();
-    }
-
-    // Backward-compatible optional `"foreign_keys"` array (absent in pre-2.2b
-    // table metadata).
-    uint32_t min_next_fk_id = 1;
-    if (const auto fks_it = doc.find("foreign_keys"); fks_it != doc.end()) {
-      if (!fks_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'foreign_keys' field in JSON table metadata");
-      }
-
-      const uint32_t user_col_count =
-          (entry.has_hidden_rowid && !entry.columns.empty())
-              ? static_cast<uint32_t>(entry.columns.size() - 1)
-              : static_cast<uint32_t>(entry.columns.size());
-
-      entry.foreign_keys.reserve(fks_it->size());
-      std::unordered_set<uint32_t> seen_fk_ids;
-      for (const auto& fk_json : *fks_it) {
-        if (!fk_json.is_object() ||
-            !fk_json.contains("name") || !fk_json["name"].is_string() ||
-            !fk_json.contains("col_ids") || !fk_json["col_ids"].is_array() ||
-            !fk_json.contains("ref_col_ids") ||
-            !fk_json["ref_col_ids"].is_array() ||
-            !fk_json.contains("on_delete") ||
-            !fk_json["on_delete"].is_string() ||
-            !fk_json.contains("on_update") ||
-            !fk_json["on_update"].is_string()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed foreign key entry in JSON table metadata");
-        }
-
-        auto fk_id_res = ReadJsonUintField<uint32_t>(
-            fk_json, "fk_id", 1u, std::numeric_limits<uint32_t>::max());
-        if (!fk_id_res.ok()) {
-          return fk_id_res.status();
-        }
-        auto ref_tid_res = ReadJsonUintField<uint32_t>(
-            fk_json, "ref_table_id", 1u, std::numeric_limits<uint32_t>::max());
-        if (!ref_tid_res.ok()) {
-          return ref_tid_res.status();
-        }
-
-        const auto on_del =
-            ForeignKeyActionFromCode(fk_json["on_delete"].get<std::string>());
-        const auto on_upd =
-            ForeignKeyActionFromCode(fk_json["on_update"].get<std::string>());
-        if (!on_del.has_value() || !on_upd.has_value()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid foreign key action code in JSON metadata");
-        }
-
-        ForeignKeyConstraintDef fk;
-        fk.fk_id = fk_id_res.value();
-        fk.name = fk_json["name"].get<std::string>();
-        fk.ref_table_id = ref_tid_res.value();
-        fk.on_delete = *on_del;
-        fk.on_update = *on_upd;
-        if (fk.name.empty() || !seen_fk_ids.insert(fk.fk_id).second) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: empty or duplicate foreign key metadata in JSON");
-        }
-
-        const auto& col_ids_json = fk_json["col_ids"];
-        const auto& ref_col_ids_json = fk_json["ref_col_ids"];
-        if (col_ids_json.empty() ||
-            col_ids_json.size() != ref_col_ids_json.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: foreign key column list empty or arity mismatch");
-        }
-
-        fk.col_ids.reserve(col_ids_json.size());
-        fk.ref_col_ids.reserve(ref_col_ids_json.size());
-        for (size_t i = 0; i < col_ids_json.size(); ++i) {
-          const auto& c_el = col_ids_json[i];
-          const auto& r_el = ref_col_ids_json[i];
-          if ((!c_el.is_number_unsigned() &&
-               !(c_el.is_number_integer() && c_el.get<int64_t>() >= 0)) ||
-              (!r_el.is_number_unsigned() &&
-               !(r_el.is_number_integer() && r_el.get<int64_t>() >= 0))) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: malformed foreign key col_id element in JSON");
-          }
-          const uint64_t cid64 = c_el.get<uint64_t>();
-          const uint64_t rcid64 = r_el.get<uint64_t>();
-          if (cid64 > std::numeric_limits<uint32_t>::max() ||
-              rcid64 > std::numeric_limits<uint32_t>::max()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: foreign key col_id out of range in JSON");
-          }
-          const uint32_t cid = static_cast<uint32_t>(cid64);
-          const auto local_idx = entry.FindColumnIndexById(cid);
-          if (!local_idx.has_value() || *local_idx >= user_col_count) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: foreign key references missing or hidden col_id " +
-                    std::to_string(cid));
-          }
-          fk.col_ids.push_back(cid);
-          fk.ref_col_ids.push_back(static_cast<uint32_t>(rcid64));
-        }
-
-        if (fk_json.contains("created_commit_ts")) {
-          auto fk_ts = ReadJsonUintField<uint64_t>(
-              fk_json, "created_commit_ts", 0u,
-              std::numeric_limits<uint64_t>::max());
-          if (!fk_ts.ok()) {
-            return fk_ts.status();
-          }
-          fk.created_commit_ts = fk_ts.value();
-        }
-
-        if (fk.fk_id < std::numeric_limits<uint32_t>::max()) {
-          min_next_fk_id = std::max(min_next_fk_id, fk.fk_id + 1);
-        }
-        entry.foreign_keys.push_back(std::move(fk));
-      }
-    }
-
-    entry.next_fk_id = min_next_fk_id;
-    if (const auto nfk_it = doc.find("next_fk_id"); nfk_it != doc.end()) {
-      auto parsed = ReadJsonUintField<uint32_t>(
-          doc, "next_fk_id", 1u, std::numeric_limits<uint32_t>::max());
-      if (!parsed.ok()) {
-        return parsed.status();
-      }
-      entry.next_fk_id = std::max(entry.next_fk_id, parsed.value());
-    }
-
-    // Backward-compatible optional `"extended_stats"` array (absent in
-    // pre-Phase-4.3a table metadata).
-    if (const auto ext_it = doc.find("extended_stats"); ext_it != doc.end()) {
-      if (!ext_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed 'extended_stats' field in JSON table metadata");
-      }
-
-      entry.extended_stats.reserve(ext_it->size());
-      std::unordered_set<uint32_t> seen_stat_ids;
-      for (const auto& st_json : *ext_it) {
-        if (!st_json.is_object()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed extended_stats element in table JSON");
-        }
-
-        auto sid = ReadJsonUintField<uint32_t>(
-            st_json, "stat_id", 1u, std::numeric_limits<uint32_t>::max());
-        if (!sid.ok()) {
-          return sid.status();
-        }
-        if (!seen_stat_ids.insert(sid.value()).second) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: duplicate stat_id in table JSON extended_stats");
-        }
-
-        if (!st_json.contains("schema") || !st_json["schema"].is_string() ||
-            !st_json.contains("name") || !st_json["name"].is_string()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: missing schema/name in table JSON extended_stats");
-        }
-
-        ExtendedStatDef def;
-        def.stat_id = sid.value();
-        def.schema_name = st_json["schema"].get<std::string>();
-        def.stat_name = st_json["name"].get<std::string>();
-        if (def.schema_name.empty() || def.stat_name.empty()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: empty schema/name in table JSON extended_stats");
-        }
-
-        auto kinds = ReadJsonUintField<uint8_t>(st_json, "kinds", 1u,
-                                                kExtStatAll);
-        if (!kinds.ok() || (kinds.value() & ~kExtStatAll) != 0) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid kinds bitmask in table JSON extended_stats");
-        }
-        def.kinds = kinds.value();
-
-        if (!st_json.contains("col_ids") || !st_json["col_ids"].is_array()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed col_ids in table JSON extended_stats");
-        }
-        const auto& cids = st_json["col_ids"];
-        if (cids.size() < 2 || cids.size() > kMaxExtendedStatColumns) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: invalid col_ids count in table JSON extended_stats");
-        }
-        def.col_ids.reserve(cids.size());
-        for (size_t i = 0; i < cids.size(); ++i) {
-          if (!cids[i].is_number_unsigned()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: non-integer col_id in table JSON extended_stats");
-          }
-          const uint64_t raw_cid = cids[i].get<uint64_t>();
-          if (raw_cid > std::numeric_limits<uint32_t>::max()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: out-of-range col_id in table JSON extended_stats");
-          }
-          const uint32_t cid = static_cast<uint32_t>(raw_cid);
-          if (i > 0 && cid <= def.col_ids.back()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: col_ids must be strictly sorted in extended_stats");
-          }
-          if (!entry.FindColumnIndexById(cid).has_value()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: extended_stats references unknown col_id");
-          }
-          def.col_ids.push_back(cid);
-        }
-
-        entry.extended_stats.push_back(std::move(def));
-      }
-    }
-
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
+Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
+                                                uint32_t expected_table_id) {
+  if (raw_bytes.empty()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        std::string("Catalog: JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing table JSON: ") +
-            e.what());
+        "Catalog: empty Protobuf payload for table_id " +
+            std::to_string(expected_table_id));
   }
+
+  pb::TableCatalogEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "TableCatalogEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.table_id() == 0 || doc.table_id() != expected_table_id) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table_id mismatch in Protobuf table metadata");
+  }
+  if (doc.schema_name().empty() || doc.table_name().empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: empty schema_name or table_name in Protobuf table metadata");
+  }
+  if (doc.schema_version() == 0 ||
+      doc.schema_version() > std::numeric_limits<uint16_t>::max()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: invalid schema_version in Protobuf table metadata");
+  }
+  if (doc.columns_size() == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table metadata has zero columns");
+  }
+
+  TableCatalogEntry entry;
+  entry.table_id = doc.table_id();
+  entry.schema_name = doc.schema_name();
+  entry.table_name = doc.table_name();
+  entry.schema_version = static_cast<uint16_t>(doc.schema_version());
+  entry.min_compatible_read_ts = doc.min_compatible_read_ts();
+  entry.pending_min_compatible_read_ts_stamp =
+      doc.pending_min_compatible_read_ts_stamp();
+  entry.pk_constraint_name = doc.pk_constraint_name();
+  entry.has_hidden_rowid = doc.has_hidden_rowid();
+
+  entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
+  std::unordered_set<uint32_t> seen_col_ids;
+  std::unordered_set<std::string> seen_col_names;
+  uint32_t max_col_id = 0;
+
+  for (const pb::ColumnDefPb& c_pb : doc.columns()) {
+    if (c_pb.name().empty() || !c_pb.has_type()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed column definition in Protobuf table metadata");
+    }
+    if (!seen_col_ids.insert(c_pb.col_id()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate col_id in Protobuf table metadata");
+    }
+    if (!seen_col_names.insert(c_pb.name()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate column name '" + c_pb.name() + "'");
+    }
+    if (c_pb.identity() > static_cast<uint32_t>(IdentityKind::BY_DEFAULT)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid identity kind in Protobuf column metadata");
+    }
+
+    auto col_type = ReadLogicalTypePb(c_pb.type());
+    if (!col_type.ok()) {
+      return col_type.status();
+    }
+
+    ColumnDef col;
+    col.col_id = c_pb.col_id();
+    col.name = c_pb.name();
+    col.type = std::move(col_type).value();
+    col.nullable = c_pb.nullable();
+    if (c_pb.has_default()) {
+      if (c_pb.default_expr_sql().empty()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: empty default_expr_sql when has_default is set");
+      }
+      col.default_expr_sql = c_pb.default_expr_sql();
+    }
+    col.identity = static_cast<IdentityKind>(c_pb.identity());
+    col.identity_seq_id = c_pb.identity_seq_id();
+    col.not_null_commit_ts = c_pb.not_null_commit_ts();
+    col.pending_not_null_commit_ts_stamp =
+        c_pb.pending_not_null_commit_ts_stamp();
+
+    if (col.identity != IdentityKind::NONE) {
+      if (col.default_expr_sql.has_value() || col.identity_seq_id == 0) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid identity column metadata in Protobuf");
+      }
+    }
+
+    col.default_seq_refs.reserve(
+        static_cast<size_t>(c_pb.default_seq_refs_size()));
+    for (const pb::DefaultSequenceRefPb& r_pb : c_pb.default_seq_refs()) {
+      if (r_pb.seq_id() == 0 && r_pb.seq_name().empty()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: empty DefaultSequenceRef in Protobuf column metadata");
+      }
+      col.default_seq_refs.push_back(DefaultSequenceRef{
+          r_pb.seq_id(),
+          r_pb.schema_name(),
+          r_pb.seq_name(),
+      });
+    }
+
+    max_col_id = std::max(max_col_id, col.col_id);
+    entry.columns.push_back(std::move(col));
+  }
+
+  const uint32_t min_next_col_id =
+      (max_col_id == std::numeric_limits<uint32_t>::max()) ? max_col_id
+                                                           : (max_col_id + 1u);
+  entry.next_col_id = std::max(doc.next_col_id(), min_next_col_id);
+
+  // Validate primary-key column indices.
+  if (doc.pk_col_indices_size() == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table metadata has empty pk_col_indices");
+  }
+  entry.pk_col_indices.reserve(static_cast<size_t>(doc.pk_col_indices_size()));
+  std::unordered_set<uint32_t> seen_pk_idx;
+  for (uint32_t pk_idx : doc.pk_col_indices()) {
+    if (pk_idx >= entry.columns.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: pk_col_index out of bounds in Protobuf table metadata");
+    }
+    if (!seen_pk_idx.insert(pk_idx).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate pk_col_index in Protobuf table metadata");
+    }
+    entry.pk_col_indices.push_back(pk_idx);
+  }
+
+  if (entry.has_hidden_rowid) {
+    if (entry.pk_col_indices.size() != 1u ||
+        entry.columns[entry.pk_col_indices[0]].name !=
+            Catalog::kHiddenRowIdColumnName ||
+        entry.columns[entry.pk_col_indices[0]].type.id != TypeId::INT8 ||
+        entry.columns[entry.pk_col_indices[0]].nullable) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: inconsistent hidden _rowid column in Protobuf table");
+    }
+  }
+
+  // Validate attached secondary/unique indexes.
+  entry.indexes.reserve(static_cast<size_t>(doc.indexes_size()));
+  for (const pb::IndexCatalogEntryPb& i_pb : doc.indexes()) {
+    if (i_pb.index_id() == 0 || i_pb.table_id() != entry.table_id ||
+        i_pb.schema_name() != entry.schema_name || i_pb.index_name().empty() ||
+        i_pb.key_columns_size() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed index definition in Protobuf table metadata");
+    }
+
+    IndexCatalogEntry idx;
+    idx.index_id = i_pb.index_id();
+    idx.table_id = i_pb.table_id();
+    idx.schema_name = i_pb.schema_name();
+    idx.index_name = i_pb.index_name();
+    idx.is_unique = i_pb.is_unique();
+    idx.created_commit_ts = i_pb.created_commit_ts();
+    idx.is_constraint = i_pb.is_constraint();
+    idx.pending_commit_ts_stamp = i_pb.pending_commit_ts_stamp();
+
+    idx.key_columns.reserve(static_cast<size_t>(i_pb.key_columns_size()));
+    std::unordered_set<uint32_t> seen_cols;
+    for (const pb::IndexColumnDefPb& kc_pb : i_pb.key_columns()) {
+      if (kc_pb.col_idx() >= entry.columns.size() ||
+          IsHiddenRowIdColumn(entry, kc_pb.col_idx()) ||
+          !seen_cols.insert(kc_pb.col_idx()).second) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: invalid key_column in Protobuf index metadata");
+      }
+      idx.key_columns.push_back(IndexColumnDef{kc_pb.col_idx(), kc_pb.is_desc()});
+    }
+    entry.indexes.push_back(std::move(idx));
+  }
+
+  // Validate CHECK constraints.
+  entry.check_constraints.reserve(
+      static_cast<size_t>(doc.check_constraints_size()));
+  std::unordered_set<std::string> seen_check_names;
+  for (const pb::CheckConstraintDefPb& ch_pb : doc.check_constraints()) {
+    if (ch_pb.name().empty() || ch_pb.expr_sql().empty() ||
+        !seen_check_names.insert(ch_pb.name()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed CHECK constraint in Protobuf table metadata");
+    }
+    CheckConstraintDef chk;
+    chk.name = ch_pb.name();
+    chk.expr_sql = ch_pb.expr_sql();
+    chk.created_commit_ts = ch_pb.created_commit_ts();
+    chk.pending_commit_ts_stamp = ch_pb.pending_commit_ts_stamp();
+    entry.check_constraints.push_back(std::move(chk));
+  }
+
+  // Validate FOREIGN KEY constraints.
+  entry.foreign_keys.reserve(static_cast<size_t>(doc.foreign_keys_size()));
+  std::unordered_set<uint32_t> seen_fk_ids;
+  std::unordered_set<std::string> seen_fk_names;
+  uint32_t max_fk_id = 0;
+
+  for (const pb::ForeignKeyConstraintDefPb& fk_pb : doc.foreign_keys()) {
+    if (fk_pb.fk_id() == 0 || fk_pb.name().empty() ||
+        fk_pb.ref_table_id() == 0 || fk_pb.col_ids_size() == 0 ||
+        fk_pb.col_ids_size() != fk_pb.ref_col_ids_size() ||
+        fk_pb.on_delete() > static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT) ||
+        fk_pb.on_update() > static_cast<uint32_t>(ForeignKeyAction::SET_DEFAULT)) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed FOREIGN KEY constraint in Protobuf table metadata");
+    }
+    if (!seen_fk_ids.insert(fk_pb.fk_id()).second ||
+        !seen_fk_names.insert(fk_pb.name()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate FOREIGN KEY id or name in Protobuf table");
+    }
+
+    ForeignKeyConstraintDef fk;
+    fk.fk_id = fk_pb.fk_id();
+    fk.name = fk_pb.name();
+    fk.ref_table_id = fk_pb.ref_table_id();
+    fk.on_delete = static_cast<ForeignKeyAction>(fk_pb.on_delete());
+    fk.on_update = static_cast<ForeignKeyAction>(fk_pb.on_update());
+    fk.created_commit_ts = fk_pb.created_commit_ts();
+    fk.pending_commit_ts_stamp = fk_pb.pending_commit_ts_stamp();
+
+    fk.col_ids.reserve(static_cast<size_t>(fk_pb.col_ids_size()));
+    for (uint32_t cid : fk_pb.col_ids()) {
+      const auto cidx = entry.FindColumnIndexById(cid);
+      if (!cidx.has_value() || IsHiddenRowIdColumn(entry, *cidx)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: FOREIGN KEY references unknown or hidden col_id");
+      }
+      fk.col_ids.push_back(cid);
+    }
+
+    fk.ref_col_ids.reserve(static_cast<size_t>(fk_pb.ref_col_ids_size()));
+    for (uint32_t rcid : fk_pb.ref_col_ids()) {
+      fk.ref_col_ids.push_back(rcid);
+    }
+
+    max_fk_id = std::max(max_fk_id, fk.fk_id);
+    entry.foreign_keys.push_back(std::move(fk));
+  }
+
+  const uint32_t min_next_fk_id =
+      (max_fk_id == std::numeric_limits<uint32_t>::max()) ? max_fk_id
+                                                          : (max_fk_id + 1u);
+  entry.next_fk_id = std::max({uint32_t{1}, doc.next_fk_id(), min_next_fk_id});
+
+  // Validate multi-column extended statistics definitions.
+  entry.extended_stats.reserve(static_cast<size_t>(doc.extended_stats_size()));
+  std::unordered_set<uint32_t> seen_stat_ids;
+  for (const pb::ExtendedStatDefPb& e_pb : doc.extended_stats()) {
+    if (e_pb.stat_id() == 0 || !seen_stat_ids.insert(e_pb.stat_id()).second ||
+        e_pb.schema_name().empty() || e_pb.stat_name().empty() ||
+        e_pb.kinds() == 0 || (e_pb.kinds() & ~uint32_t{kExtStatAll}) != 0 ||
+        static_cast<size_t>(e_pb.col_ids_size()) < 2 ||
+        static_cast<size_t>(e_pb.col_ids_size()) > kMaxExtendedStatColumns) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed extended_stats in Protobuf table metadata");
+    }
+
+    ExtendedStatDef def;
+    def.stat_id = e_pb.stat_id();
+    def.schema_name = e_pb.schema_name();
+    def.stat_name = e_pb.stat_name();
+    def.kinds = static_cast<uint8_t>(e_pb.kinds());
+    def.col_ids.reserve(static_cast<size_t>(e_pb.col_ids_size()));
+
+    for (int i = 0; i < e_pb.col_ids_size(); ++i) {
+      const uint32_t cid = e_pb.col_ids(i);
+      if (i > 0 && cid <= def.col_ids.back()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: col_ids must be strictly sorted in extended_stats");
+      }
+      if (!entry.FindColumnIndexById(cid).has_value()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: extended_stats references unknown col_id");
+      }
+      def.col_ids.push_back(cid);
+    }
+
+    entry.extended_stats.push_back(std::move(def));
+  }
+
+  return entry;
 }
 
-// -----------------------------------------------------------------------------
-// Optimizer TableStats Validation & JSON Serialization
-// -----------------------------------------------------------------------------
+// =============================================================================
+// Optimizer TableStats Validation & Binary Protobuf Serialization
+// =============================================================================
 
 Status ValidateAndNormalizeTableStats(const TableStats& stats,
                                       const TableCatalogEntry& table,
@@ -1357,14 +866,12 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     }
     if (!std::isfinite(cs.null_frac) || cs.null_frac < 0.0 ||
         cs.null_frac > 1.0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: invalid null_frac in ColumnStats");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: invalid null_frac in ColumnStats");
     }
     if (cs.avg_width < 0 || cs.avg_width > kMaxColumnAvgWidthBytes) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: out-of-range avg_width in ColumnStats");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: out-of-range avg_width in ColumnStats");
     }
 
     ColumnStats clean_cs = cs;
@@ -1379,8 +886,6 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
       return st;
     }
 
-    // Validate MCV entries: bounded size, type/scale match, finite (0, 1]
-    // frequencies, canonical uniqueness, and total mass <= (1 - null_frac).
     if (clean_cs.mcv.size() > kMaxMcvEntries) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1434,8 +939,6 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
               col->name + "'");
     }
 
-    // Enforce canonical `(freq DESC, canonical_key ASC)` ordering so
-    // `CostModel` can rely on `cs.mcv.back().freq` as the minimum MCV freq.
     std::sort(keyed_mcv.begin(), keyed_mcv.end(),
               [](const auto& a, const auto& b) {
                 if (a.first.freq != b.first.freq) {
@@ -1446,20 +949,17 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     clean_cs.mcv.clear();
     clean_cs.mcv.reserve(keyed_mcv.size());
     for (auto& [entry, key] : keyed_mcv) {
+      (void)key;
       clean_cs.mcv.push_back(std::move(entry));
     }
 
     if (mcv_freq_sum > non_null_budget && mcv_freq_sum > 0.0) {
-      // Absorb tiny floating-point rounding overshoot cleanly so downstream
-      // selectivity formulas always see `sum(mcv.freq) <= 1.0 - null_frac`.
       const double scale = non_null_budget / mcv_freq_sum;
       for (McvEntry& entry : clean_cs.mcv) {
         entry.freq *= scale;
       }
     }
 
-    // Validate equi-depth histogram bounds: empty or [2, kMaxHistogramBuckets+1]
-    // non-NULL values monotonically non-decreasing in canonical PG sort order.
     if (!clean_cs.histogram_bounds.empty()) {
       if (clean_cs.histogram_bounds.size() < 2 ||
           clean_cs.histogram_bounds.size() > kMaxHistogramBuckets + 1) {
@@ -1493,10 +993,6 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
   }
 
   // Validate and normalize optional multi-column `extended_stats` payloads.
-  // Orphan `stat_id` entries (from a committed `DROP STATISTICS` whose pure
-  // in-memory prune skipped disk I/O) or entries whose `col_ids` no longer
-  // match the live `ExtendedStatDef` are silently discarded rather than
-  // failing `Catalog::Load()`.
   std::unordered_map<uint32_t, const ExtendedStatDef*> live_ext_defs;
   live_ext_defs.reserve(table.extended_stats.size());
   for (const ExtendedStatDef& def : table.extended_stats) {
@@ -1511,9 +1007,8 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
       continue;
     }
     if (!seen_ext_stat_ids.insert(ext.stat_id).second) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: duplicate extended stat_id in TableStats");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: duplicate extended stat_id in TableStats");
     }
 
     const ExtendedStatDef& def = *def_it->second;
@@ -1524,7 +1019,6 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
     clean_ext.stat_id = ext.stat_id;
     clean_ext.col_ids = def.col_ids;
 
-    // 1. Validate `ndistinct` entries (subset of `def.col_ids`, `|S| >= 2`).
     for (const NdistinctEntry& nd : ext.ndistinct) {
       if (nd.col_ids.size() < 2 || nd.col_ids.size() > def.col_ids.size()) {
         return Status::Error(
@@ -1546,8 +1040,6 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
       clean_ext.ndistinct.push_back(std::move(clean_nd));
     }
 
-    // 2. Validate `dependencies` entries (`1 <= |det| <= kMaxDependencyDeterminantCols`,
-    //    `dep` outside `det`, `degree` finite in `[0.0, 1.0]`).
     if (ext.dependencies.size() > kMaxDependencyEntries) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1578,19 +1070,15 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
       clean_ext.dependencies.push_back(dep);
     }
 
-    // 3. Validate `mcv` tuples (aligned 1-to-1 with `def.col_ids`, allowing
-    //    SQL NULLs, finite frequencies in `(0.0, 1.0]`, sum(freq) <= 1.0).
     if (ext.mcv.size() > kMaxMultiColMcvEntries) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: extended MCV entry count exceeds limit");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: extended MCV entry count exceeds limit");
     }
     double mcv_sum = 0.0;
     for (const MultiColMcvEntry& m : ext.mcv) {
       if (m.values.size() != def.col_ids.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: extended MCV tuple arity mismatch");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: extended MCV tuple arity mismatch");
       }
       if (!std::isfinite(m.freq) || m.freq <= 0.0 || m.freq > 1.0 ||
           !std::isfinite(m.base_freq) || m.base_freq < 0.0 ||
@@ -1605,9 +1093,8 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
         }
         const ColumnDef* col = FindColumnById(table, def.col_ids[i]);
         if (col == nullptr) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: extended MCV references unknown col_id");
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Catalog: extended MCV references unknown col_id");
         }
         if (Status st = ValidateStatNonNullValueType(*col, "extended_mcv",
                                                      m.values[i]);
@@ -1632,1190 +1119,562 @@ Status ValidateAndNormalizeTableStats(const TableStats& stats,
   return Status::Ok();
 }
 
-Result<std::string> SerializeTableStatsJson(const TableStats& stats) {
-  try {
-    nlohmann::json cols_json = nlohmann::json::array();
-    for (const ColumnStats& cs : stats.column_stats) {
-      nlohmann::json col_obj = {
-          {"col_id", cs.col_id},
-          {"null_frac", cs.null_frac},
-          {"ndv", cs.ndv},
-          {"min_val", SerializeStatOptionalValue(cs.min_val)},
-          {"max_val", SerializeStatOptionalValue(cs.max_val)},
-      };
+Result<std::string> SerializeTableStatsProto(const TableStats& stats) {
+  pb::TableStatsPb doc;
+  doc.set_table_id(stats.table_id);
+  doc.set_row_count(stats.row_count);
 
-      if (!cs.mcv.empty()) {
-        nlohmann::json mcv_arr = nlohmann::json::array();
-        for (const McvEntry& entry : cs.mcv) {
-          mcv_arr.push_back({
-              {"v", SerializeStatNonNullValue(entry.value)},
-              {"f", entry.freq},
-          });
-        }
-        col_obj["mcv"] = std::move(mcv_arr);
-      }
-
-      if (!cs.histogram_bounds.empty()) {
-        nlohmann::json hist_arr = nlohmann::json::array();
-        for (const Value& bound : cs.histogram_bounds) {
-          hist_arr.push_back(SerializeStatNonNullValue(bound));
-        }
-        col_obj["histogram_bounds"] = std::move(hist_arr);
-      }
-
-      if (cs.avg_width > 0) {
-        col_obj["avg_width"] = cs.avg_width;
-      }
-
-      cols_json.push_back(std::move(col_obj));
+  for (const ColumnStats& cs : stats.column_stats) {
+    pb::ColumnStatsPb* cs_pb = doc.add_column_stats();
+    cs_pb->set_col_id(cs.col_id);
+    cs_pb->set_null_frac(cs.null_frac);
+    cs_pb->set_ndv(cs.ndv);
+    if (cs.min_val.has_value() && !cs.min_val->IsNull()) {
+      WriteStatValuePb(*cs.min_val, cs_pb->mutable_min_val());
     }
-
-    nlohmann::json doc = {
-        {"table_id", stats.table_id},
-        {"row_count", stats.row_count},
-        {"column_stats", std::move(cols_json)},
-    };
-
-    if (!stats.extended_stats.empty()) {
-      nlohmann::json ext_arr = nlohmann::json::array();
-      for (const ExtendedStatData& ext : stats.extended_stats) {
-        nlohmann::json ext_obj = {
-            {"stat_id", ext.stat_id},
-            {"col_ids", ext.col_ids},
-        };
-
-        if (!ext.ndistinct.empty()) {
-          nlohmann::json nd_arr = nlohmann::json::array();
-          for (const NdistinctEntry& nd : ext.ndistinct) {
-            nd_arr.push_back({{"cols", nd.col_ids}, {"ndv", nd.ndv}});
-          }
-          ext_obj["ndistinct"] = std::move(nd_arr);
-        }
-
-        if (!ext.dependencies.empty()) {
-          nlohmann::json dep_arr = nlohmann::json::array();
-          for (const DependencyEntry& dep : ext.dependencies) {
-            dep_arr.push_back({
-                {"det", dep.det_col_ids},
-                {"dep", dep.dep_col_id},
-                {"deg", dep.degree},
-            });
-          }
-          ext_obj["dependencies"] = std::move(dep_arr);
-        }
-
-        if (!ext.mcv.empty()) {
-          nlohmann::json mcv_arr = nlohmann::json::array();
-          for (const MultiColMcvEntry& m : ext.mcv) {
-            nlohmann::json vals_arr = nlohmann::json::array();
-            for (const Value& v : m.values) {
-              if (v.IsNull()) {
-                vals_arr.push_back(nullptr);
-              } else {
-                vals_arr.push_back(SerializeStatNonNullValue(v));
-              }
-            }
-            mcv_arr.push_back({
-                {"vals", std::move(vals_arr)},
-                {"freq", m.freq},
-                {"base_freq", m.base_freq},
-            });
-          }
-          ext_obj["mcv"] = std::move(mcv_arr);
-        }
-
-        ext_arr.push_back(std::move(ext_obj));
-      }
-      doc["extended_stats"] = std::move(ext_arr);
+    if (cs.max_val.has_value() && !cs.max_val->IsNull()) {
+      WriteStatValuePb(*cs.max_val, cs_pb->mutable_max_val());
     }
-
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: stats JSON serialization failed: ") + e.what());
+    for (const McvEntry& m : cs.mcv) {
+      pb::McvEntryPb* m_pb = cs_pb->add_mcv();
+      WriteStatValuePb(m.value, m_pb->mutable_value());
+      m_pb->set_freq(m.freq);
+    }
+    for (const Value& b : cs.histogram_bounds) {
+      WriteStatValuePb(b, cs_pb->add_histogram_bounds());
+    }
+    cs_pb->set_avg_width(cs.avg_width);
   }
+
+  for (const ExtendedStatData& ext : stats.extended_stats) {
+    pb::ExtendedStatDataPb* e_pb = doc.add_extended_stats();
+    e_pb->set_stat_id(ext.stat_id);
+    for (uint32_t cid : ext.col_ids) {
+      e_pb->add_col_ids(cid);
+    }
+    for (const NdistinctEntry& nd : ext.ndistinct) {
+      pb::NdistinctEntryPb* nd_pb = e_pb->add_ndistinct();
+      for (uint32_t cid : nd.col_ids) {
+        nd_pb->add_col_ids(cid);
+      }
+      nd_pb->set_ndv(nd.ndv);
+    }
+    for (const DependencyEntry& dep : ext.dependencies) {
+      pb::DependencyEntryPb* dep_pb = e_pb->add_dependencies();
+      for (uint32_t cid : dep.det_col_ids) {
+        dep_pb->add_det_col_ids(cid);
+      }
+      dep_pb->set_dep_col_id(dep.dep_col_id);
+      dep_pb->set_degree(dep.degree);
+    }
+    for (const MultiColMcvEntry& m : ext.mcv) {
+      pb::MultiColMcvEntryPb* m_pb = e_pb->add_mcv();
+      for (const Value& v : m.values) {
+        WriteStatValuePb(v, m_pb->add_values());
+      }
+      m_pb->set_freq(m.freq);
+      m_pb->set_base_freq(m.base_freq);
+    }
+  }
+
+  return SerializeProtoStrict(doc, "TableStats");
 }
 
-Result<TableStats> DeserializeTableStatsJson(std::string_view raw_json,
-                                             const TableCatalogEntry& table) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON stats metadata for table_id " +
-              std::to_string(table.table_id));
-    }
-
-    auto tid = ReadJsonUintField<uint32_t>(
-        doc, "table_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!tid.ok()) {
-      return tid.status();
-    }
-    if (tid.value() != table.table_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: stats table_id mismatch between cf_meta key and JSON payload");
-    }
-
-    auto row_count = ReadJsonUintField<uint64_t>(
-        doc, "row_count", 0u, std::numeric_limits<uint64_t>::max());
-    if (!row_count.ok()) {
-      return row_count.status();
-    }
-
-    if (!doc.contains("column_stats") || !doc["column_stats"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed 'column_stats' in JSON stats metadata");
-    }
-
-    TableStats stats;
-    stats.table_id = tid.value();
-    stats.row_count = row_count.value();
-
-    const auto& cols_json = doc["column_stats"];
-    stats.column_stats.reserve(cols_json.size());
-    std::unordered_set<uint32_t> seen_col_ids;
-
-    for (const auto& cs_json : cols_json) {
-      if (!cs_json.is_object()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed column_stats element in JSON stats metadata");
-      }
-
-      auto col_id = ReadJsonUintField<uint32_t>(
-          cs_json, "col_id", 0u, std::numeric_limits<uint32_t>::max());
-      if (!col_id.ok()) {
-        return col_id.status();
-      }
-      if (!seen_col_ids.insert(col_id.value()).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: duplicate col_id in persisted TableStats");
-      }
-
-      const ColumnDef* col = FindColumnById(table, col_id.value());
-      if (col == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted stats reference unknown col_id " +
-                std::to_string(col_id.value()));
-      }
-
-      if (!cs_json.contains("null_frac") ||
-          !cs_json["null_frac"].is_number()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: missing or non-numeric 'null_frac' in persisted stats");
-      }
-      const double null_frac = cs_json["null_frac"].get<double>();
-      if (!std::isfinite(null_frac) || null_frac < 0.0 || null_frac > 1.0) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: out-of-range 'null_frac' in persisted stats");
-      }
-
-      auto ndv = ReadJsonUintField<uint64_t>(
-          cs_json, "ndv", 0u, std::numeric_limits<uint64_t>::max());
-      if (!ndv.ok()) {
-        return ndv.status();
-      }
-
-      auto min_val = DeserializeStatOptionalValue(cs_json, "min_val", *col);
-      if (!min_val.ok()) {
-        return min_val.status();
-      }
-
-      auto max_val = DeserializeStatOptionalValue(cs_json, "max_val", *col);
-      if (!max_val.ok()) {
-        return max_val.status();
-      }
-
-      // Optional `mcv` array (absent or null in pre-Phase-3.2a persisted stats).
-      std::vector<McvEntry> mcv;
-      if (const auto mcv_it = cs_json.find("mcv");
-          mcv_it != cs_json.end() && !mcv_it->is_null()) {
-        if (!mcv_it->is_array()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: persisted 'mcv' field must be an array");
-        }
-        mcv.reserve(mcv_it->size());
-        for (const auto& elem : *mcv_it) {
-          if (!elem.is_object() || !elem.contains("v") || !elem.contains("f") ||
-              !elem["f"].is_number()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: malformed element in persisted 'mcv' array");
-          }
-          auto parsed_v = DeserializeStatNonNullValue(elem["v"], "mcv", *col);
-          if (!parsed_v.ok()) {
-            return parsed_v.status();
-          }
-          mcv.push_back(
-              McvEntry{std::move(parsed_v).value(), elem["f"].get<double>()});
-        }
-      }
-
-      // Optional `histogram_bounds` array (absent or null in legacy stats).
-      std::vector<Value> histogram_bounds;
-      if (const auto hist_it = cs_json.find("histogram_bounds");
-          hist_it != cs_json.end() && !hist_it->is_null()) {
-        if (!hist_it->is_array()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: persisted 'histogram_bounds' field must be an array");
-        }
-        histogram_bounds.reserve(hist_it->size());
-        for (const auto& elem : *hist_it) {
-          auto parsed_b =
-              DeserializeStatNonNullValue(elem, "histogram_bounds", *col);
-          if (!parsed_b.ok()) {
-            return parsed_b.status();
-          }
-          histogram_bounds.push_back(std::move(parsed_b).value());
-        }
-      }
-
-      // Optional `avg_width` (absent or null in pre-Phase-4.3b persisted stats).
-      int32_t avg_width = 0;
-      if (const auto w_it = cs_json.find("avg_width");
-          w_it != cs_json.end() && !w_it->is_null()) {
-        if (!w_it->is_number_integer()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: persisted 'avg_width' field must be an integer");
-        }
-        const int64_t raw_w = w_it->get<int64_t>();
-        if (raw_w < 0 || raw_w > static_cast<int64_t>(kMaxColumnAvgWidthBytes)) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: out-of-range 'avg_width' in persisted stats");
-        }
-        avg_width = static_cast<int32_t>(raw_w);
-      }
-
-      stats.column_stats.push_back(ColumnStats{
-          col_id.value(),
-          null_frac,
-          ndv.value(),
-          std::move(min_val).value(),
-          std::move(max_val).value(),
-          std::move(mcv),
-          std::move(histogram_bounds),
-          avg_width,
-      });
-    }
-
-    // Optional `"extended_stats"` array (absent in pre-Phase-4.3a stats).
-    if (const auto ext_it = doc.find("extended_stats");
-        ext_it != doc.end() && !ext_it->is_null()) {
-      if (!ext_it->is_array()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted 'extended_stats' field must be an array");
-      }
-
-      std::unordered_map<uint32_t, const ExtendedStatDef*> live_defs;
-      for (const ExtendedStatDef& def : table.extended_stats) {
-        live_defs.emplace(def.stat_id, &def);
-      }
-
-      stats.extended_stats.reserve(ext_it->size());
-      for (const auto& ext_json : *ext_it) {
-        if (!ext_json.is_object()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed extended_stats element in persisted stats");
-        }
-
-        auto sid = ReadJsonUintField<uint32_t>(
-            ext_json, "stat_id", 1u, std::numeric_limits<uint32_t>::max());
-        if (!sid.ok()) {
-          return sid.status();
-        }
-
-        // Lazily skip orphan `stat_id` entries dropped prior to restart.
-        const auto def_it = live_defs.find(sid.value());
-        if (def_it == live_defs.end()) {
-          continue;
-        }
-        const ExtendedStatDef& def = *def_it->second;
-
-        if (!ext_json.contains("col_ids") || !ext_json["col_ids"].is_array()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Catalog: malformed col_ids in persisted extended_stats");
-        }
-        std::vector<uint32_t> ext_cids;
-        ext_cids.reserve(ext_json["col_ids"].size());
-        for (const auto& cid_j : ext_json["col_ids"]) {
-          if (!cid_j.is_number_unsigned()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: non-integer col_id in persisted extended_stats");
-          }
-          const uint64_t raw = cid_j.get<uint64_t>();
-          if (raw > std::numeric_limits<uint32_t>::max()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: out-of-range col_id in persisted extended_stats");
-          }
-          ext_cids.push_back(static_cast<uint32_t>(raw));
-        }
-        if (ext_cids != def.col_ids) {
-          continue;
-        }
-
-        ExtendedStatData ext_data;
-        ext_data.stat_id = sid.value();
-        ext_data.col_ids = std::move(ext_cids);
-
-        if (const auto nd_it = ext_json.find("ndistinct");
-            nd_it != ext_json.end() && !nd_it->is_null()) {
-          if (!nd_it->is_array()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: malformed ndistinct array in persisted stats");
-          }
-          ext_data.ndistinct.reserve(nd_it->size());
-          for (const auto& nd_j : *nd_it) {
-            if (!nd_j.is_object() || !nd_j.contains("cols") ||
-                !nd_j["cols"].is_array()) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "Catalog: malformed ndistinct element in persisted stats");
-            }
-            auto ndv = ReadJsonUintField<uint64_t>(
-                nd_j, "ndv", 0u, std::numeric_limits<uint64_t>::max());
-            if (!ndv.ok()) {
-              return ndv.status();
-            }
-            std::vector<uint32_t> cols;
-            cols.reserve(nd_j["cols"].size());
-            for (const auto& cj : nd_j["cols"]) {
-              if (!cj.is_number_unsigned() ||
-                  cj.get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
-                return Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Catalog: invalid col_id in persisted ndistinct");
-              }
-              cols.push_back(static_cast<uint32_t>(cj.get<uint64_t>()));
-            }
-            ext_data.ndistinct.push_back(
-                NdistinctEntry{std::move(cols), ndv.value()});
-          }
-        }
-
-        if (const auto dep_it = ext_json.find("dependencies");
-            dep_it != ext_json.end() && !dep_it->is_null()) {
-          if (!dep_it->is_array()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: malformed dependencies array in persisted stats");
-          }
-          ext_data.dependencies.reserve(dep_it->size());
-          for (const auto& dep_j : *dep_it) {
-            if (!dep_j.is_object() || !dep_j.contains("det") ||
-                !dep_j["det"].is_array() || !dep_j.contains("deg") ||
-                !dep_j["deg"].is_number()) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "Catalog: malformed dependency element in persisted stats");
-            }
-            auto dep_cid = ReadJsonUintField<uint32_t>(
-                dep_j, "dep", 0u, std::numeric_limits<uint32_t>::max());
-            if (!dep_cid.ok()) {
-              return dep_cid.status();
-            }
-            std::vector<uint32_t> det;
-            det.reserve(dep_j["det"].size());
-            for (const auto& dj : dep_j["det"]) {
-              if (!dj.is_number_unsigned() ||
-                  dj.get<uint64_t>() > std::numeric_limits<uint32_t>::max()) {
-                return Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Catalog: invalid det col_id in persisted dependency");
-              }
-              det.push_back(static_cast<uint32_t>(dj.get<uint64_t>()));
-            }
-            ext_data.dependencies.push_back(DependencyEntry{
-                std::move(det), dep_cid.value(), dep_j["deg"].get<double>()});
-          }
-        }
-
-        if (const auto mcv_it = ext_json.find("mcv");
-            mcv_it != ext_json.end() && !mcv_it->is_null()) {
-          if (!mcv_it->is_array()) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "Catalog: malformed extended mcv array in persisted stats");
-          }
-          ext_data.mcv.reserve(mcv_it->size());
-          for (const auto& m_j : *mcv_it) {
-            if (!m_j.is_object() || !m_j.contains("vals") ||
-                !m_j["vals"].is_array() || !m_j.contains("freq") ||
-                !m_j["freq"].is_number() || !m_j.contains("base_freq") ||
-                !m_j["base_freq"].is_number()) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "Catalog: malformed extended mcv element in persisted stats");
-            }
-            const auto& vals_j = m_j["vals"];
-            if (vals_j.size() != ext_data.col_ids.size()) {
-              return Status::Error(
-                  SqlState::INTERNAL_ERROR,
-                  "Catalog: extended mcv tuple size mismatch in persisted stats");
-            }
-            std::vector<Value> tuple_vals;
-            tuple_vals.reserve(vals_j.size());
-            for (size_t i = 0; i < vals_j.size(); ++i) {
-              const ColumnDef* col = FindColumnById(table, ext_data.col_ids[i]);
-              if (col == nullptr) {
-                return Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Catalog: extended mcv col_id missing from table");
-              }
-              if (vals_j[i].is_null()) {
-                tuple_vals.push_back(Value::Null(col->type));
-              } else {
-                auto pv =
-                    DeserializeStatNonNullValue(vals_j[i], "extended_mcv", *col);
-                if (!pv.ok()) {
-                  return pv.status();
-                }
-                tuple_vals.push_back(std::move(pv).value());
-              }
-            }
-            ext_data.mcv.push_back(MultiColMcvEntry{
-                std::move(tuple_vals),
-                m_j["freq"].get<double>(),
-                m_j["base_freq"].get<double>(),
-            });
-          }
-        }
-
-        stats.extended_stats.push_back(std::move(ext_data));
-      }
-    }
-
-    TableStats validated;
-    if (Status st = ValidateAndNormalizeTableStats(stats, table, &validated);
-        !st.ok()) {
-      return st;
-    }
-    return validated;
-  } catch (const nlohmann::json::exception& e) {
+Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
+                                              const TableCatalogEntry& table) {
+  if (raw_bytes.empty()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        std::string("Catalog: stats JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing stats JSON: ") +
-            e.what());
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Deferred Physical Drop JSON Serialization & Deserialization
-// -----------------------------------------------------------------------------
-
-namespace {
-
-std::string HexEncodeBytes(std::string_view raw) {
-  static constexpr char kHexDigits[] = "0123456789abcdef";
-  std::string out;
-  out.resize(raw.size() * 2);
-  for (size_t i = 0; i < raw.size(); ++i) {
-    const auto byte = static_cast<unsigned char>(raw[i]);
-    out[i * 2] = kHexDigits[(byte >> 4) & 0x0F];
-    out[i * 2 + 1] = kHexDigits[byte & 0x0F];
-  }
-  return out;
-}
-
-Result<std::string> HexDecodeBytes(std::string_view hex,
-                                   std::string_view field_name) {
-  if ((hex.size() % 2) != 0) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: deferred drop hex field '" + std::string(field_name) +
-            "' has odd length");
+        "Catalog: empty Protobuf stats payload for table_id " +
+            std::to_string(table.table_id));
   }
 
-  auto decode_nibble = [](char ch) -> int {
-    if (ch >= '0' && ch <= '9') {
-      return ch - '0';
-    }
-    if (ch >= 'a' && ch <= 'f') {
-      return 10 + (ch - 'a');
-    }
-    if (ch >= 'A' && ch <= 'F') {
-      return 10 + (ch - 'A');
-    }
-    return -1;
-  };
-
-  std::string out;
-  out.resize(hex.size() / 2);
-  for (size_t i = 0; i < out.size(); ++i) {
-    const int hi = decode_nibble(hex[i * 2]);
-    const int lo = decode_nibble(hex[i * 2 + 1]);
-    if (hi < 0 || lo < 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: deferred drop hex field '" + std::string(field_name) +
-              "' contains non-hex character");
-    }
-    out[i] = static_cast<char>((hi << 4) | lo);
+  pb::TableStatsPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "TableStats", &doc); !st.ok()) {
+    return st;
   }
-  return out;
-}
 
-}  // namespace
-
-Result<std::string> SerializeDeferredDropJson(const DeferredDropEntry& entry) {
-  if (entry.drop_id == 0) {
+  if (doc.table_id() == 0 || doc.table_id() != table.table_id) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog: deferred drop entry requires drop_id >= 1");
+                         "Catalog: table_id mismatch in Protobuf TableStats");
   }
 
-  try {
-    nlohmann::json ranges = nlohmann::json::array();
-    for (const auto& [start_bytes, end_bytes] : entry.data_delete_ranges) {
-      ranges.push_back({
-          {"start_hex", HexEncodeBytes(start_bytes)},
-          {"end_hex", HexEncodeBytes(end_bytes)},
-      });
-    }
+  TableStats raw_stats;
+  raw_stats.table_id = doc.table_id();
+  raw_stats.row_count = doc.row_count();
+  raw_stats.column_stats.reserve(static_cast<size_t>(doc.column_stats_size()));
 
-    nlohmann::json doc = {
-        {"drop_id", entry.drop_id},
-        {"drop_ts", entry.drop_ts},
-        {"ranges", std::move(ranges)},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: deferred drop JSON serialization failed: ") +
-            e.what());
-  }
-}
-
-Result<DeferredDropEntry> DeserializeDeferredDropJson(
-    std::string_view raw_json, std::optional<uint64_t> expected_drop_id) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: corrupt JSON deferred drop metadata");
-    }
-
-    auto drop_id = ReadJsonUintField<uint64_t>(
-        doc, "drop_id", 1u, std::numeric_limits<uint64_t>::max());
-    if (!drop_id.ok()) {
-      return drop_id.status();
-    }
-    if (expected_drop_id.has_value() && drop_id.value() != *expected_drop_id) {
+  for (const pb::ColumnStatsPb& cs_pb : doc.column_stats()) {
+    const ColumnDef* col = FindColumnById(table, cs_pb.col_id());
+    if (col == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "Catalog: deferred drop_id mismatch between cf_meta key and JSON");
+          "Catalog: Protobuf stats reference unknown col_id " +
+              std::to_string(cs_pb.col_id()));
     }
 
-    auto drop_ts = ReadJsonUintField<uint64_t>(
-        doc, "drop_ts", 0u, std::numeric_limits<uint64_t>::max());
-    if (!drop_ts.ok()) {
-      return drop_ts.status();
-    }
+    ColumnStats cs;
+    cs.col_id = cs_pb.col_id();
+    cs.null_frac = cs_pb.null_frac();
+    cs.ndv = cs_pb.ndv();
+    cs.avg_width = cs_pb.avg_width();
 
-    if (!doc.contains("ranges") || !doc["ranges"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed 'ranges' in deferred drop JSON");
-    }
-
-    DeferredDropEntry entry;
-    entry.drop_id = drop_id.value();
-    entry.drop_ts = drop_ts.value();
-
-    const auto& ranges_json = doc["ranges"];
-    entry.data_delete_ranges.reserve(ranges_json.size());
-    for (const auto& range_json : ranges_json) {
-      if (!range_json.is_object() ||
-          !range_json.contains("start_hex") ||
-          !range_json["start_hex"].is_string() ||
-          !range_json.contains("end_hex") ||
-          !range_json["end_hex"].is_string()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed range entry in deferred drop JSON");
+    if (cs_pb.has_min_val()) {
+      auto v = ReadStatValuePb(cs_pb.min_val(), *col, "min_val",
+                               /*allow_null=*/false);
+      if (!v.ok()) {
+        return v.status();
       }
-
-      auto start_bytes =
-          HexDecodeBytes(range_json["start_hex"].get<std::string>(), "start_hex");
-      if (!start_bytes.ok()) {
-        return start_bytes.status();
+      cs.min_val = std::move(v).value();
+    }
+    if (cs_pb.has_max_val()) {
+      auto v = ReadStatValuePb(cs_pb.max_val(), *col, "max_val",
+                               /*allow_null=*/false);
+      if (!v.ok()) {
+        return v.status();
       }
-      auto end_bytes =
-          HexDecodeBytes(range_json["end_hex"].get<std::string>(), "end_hex");
-      if (!end_bytes.ok()) {
-        return end_bytes.status();
-      }
-      entry.data_delete_ranges.emplace_back(std::move(start_bytes).value(),
-                                            std::move(end_bytes).value());
+      cs.max_val = std::move(v).value();
     }
 
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: deferred drop JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing deferred drop JSON: ") +
-            e.what());
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Sequence Definition & Runtime Value JSON Serialization
-// -----------------------------------------------------------------------------
-
-Result<std::string> SerializeSequenceJson(const SequenceCatalogEntry& entry) {
-  try {
-    nlohmann::json doc = {
-        {"seq_id", entry.seq_id},
-        {"schema_name", entry.schema_name},
-        {"seq_name", entry.seq_name},
-        {"data_type", TypeToCatalogString(entry.data_type.id)},
-        {"increment", entry.increment},
-        {"min_value", entry.min_value},
-        {"max_value", entry.max_value},
-        {"start_value", entry.start_value},
-        {"cache_size", entry.cache_size},
-        {"cycle", entry.cycle},
-        {"owned_by_table_id", entry.owned_by_table_id},
-        {"owned_by_col_id", entry.owned_by_col_id},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: sequence JSON serialization failed: ") +
-            e.what());
-  }
-}
-
-Result<SequenceCatalogEntry> DeserializeSequenceJson(std::string_view raw_json,
-                                                     uint32_t expected_seq_id) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON sequence metadata for seq_id " +
-              std::to_string(expected_seq_id));
-    }
-
-    auto sid = ReadJsonUintField<uint32_t>(
-        doc, "seq_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!sid.ok()) {
-      return sid.status();
-    }
-    if (sid.value() != expected_seq_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: seq_id mismatch between cf_meta key and JSON payload");
-    }
-
-    if (!doc.contains("schema_name") || !doc["schema_name"].is_string() ||
-        !doc.contains("seq_name") || !doc["seq_name"].is_string() ||
-        !doc.contains("data_type") || !doc["data_type"].is_string() ||
-        !doc.contains("increment") || !doc["increment"].is_number_integer() ||
-        !doc.contains("min_value") || !doc["min_value"].is_number_integer() ||
-        !doc.contains("max_value") || !doc["max_value"].is_number_integer() ||
-        !doc.contains("start_value") ||
-        !doc["start_value"].is_number_integer() ||
-        !doc.contains("cache_size") ||
-        !doc["cache_size"].is_number_integer() ||
-        !doc.contains("cycle") || !doc["cycle"].is_boolean()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: missing or malformed fields in JSON sequence metadata");
-    }
-
-    auto dt = TypeFromCatalogString(doc["data_type"].get<std::string>());
-    if (!dt.ok() ||
-        (dt.value().id != TypeId::INT4 && dt.value().id != TypeId::INT8)) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted sequence has unsupported data_type");
-    }
-
-    auto owned_tid = ReadJsonUintField<uint32_t>(
-        doc, "owned_by_table_id", 0u, std::numeric_limits<uint32_t>::max());
-    if (!owned_tid.ok()) {
-      return owned_tid.status();
-    }
-    auto owned_cid = ReadJsonUintField<uint32_t>(
-        doc, "owned_by_col_id", 0u, std::numeric_limits<uint32_t>::max());
-    if (!owned_cid.ok()) {
-      return owned_cid.status();
-    }
-
-    SequenceCatalogEntry entry;
-    entry.seq_id = sid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    entry.seq_name = doc["seq_name"].get<std::string>();
-    entry.data_type = dt.value();
-    entry.increment = doc["increment"].get<int64_t>();
-    entry.min_value = doc["min_value"].get<int64_t>();
-    entry.max_value = doc["max_value"].get<int64_t>();
-    entry.start_value = doc["start_value"].get<int64_t>();
-    entry.cache_size = doc["cache_size"].get<int64_t>();
-    entry.cycle = doc["cycle"].get<bool>();
-    entry.owned_by_table_id = owned_tid.value();
-    entry.owned_by_col_id = owned_cid.value();
-
-    if (entry.schema_name.empty() || entry.seq_name.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted sequence has empty schema or seq_name");
-    }
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: sequence JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing sequence JSON: ") +
-            e.what());
-  }
-}
-
-Result<std::string> SerializeSequenceValueJson(int64_t last_val,
-                                               bool is_called) {
-  try {
-    nlohmann::json doc = {
-        {"last_val", last_val},
-        {"is_called", is_called},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: sequence value JSON serialization failed: ") +
-            e.what());
-  }
-}
-
-Result<std::pair<int64_t, bool>> DeserializeSequenceValueJson(
-    std::string_view raw_json) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object() ||
-        !doc.contains("last_val") || !doc["last_val"].is_number_integer() ||
-        !doc.contains("is_called") || !doc["is_called"].is_boolean()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON sequence value metadata");
-    }
-    return std::make_pair(doc["last_val"].get<int64_t>(),
-                          doc["is_called"].get<bool>());
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: sequence value JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing sequence value JSON: ") +
-            e.what());
-  }
-}
-
-// -----------------------------------------------------------------------------
-// Schema & View Metadata JSON Serialization
-// -----------------------------------------------------------------------------
-
-Result<std::string> SerializeSchemaJson(const SchemaCatalogEntry& entry) {
-  if (entry.schema_id == 0 || entry.schema_name.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: schema entry requires non-zero schema_id and non-empty name");
-  }
-
-  try {
-    nlohmann::json doc = {
-        {"schema_id", entry.schema_id},
-        {"schema_name", entry.schema_name},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: schema JSON serialization failed: ") + e.what());
-  }
-}
-
-Result<SchemaCatalogEntry> DeserializeSchemaJson(std::string_view raw_json,
-                                                 uint32_t expected_schema_id) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object() ||
-        !doc.contains("schema_name") || !doc["schema_name"].is_string()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON schema metadata for schema_id " +
-              std::to_string(expected_schema_id));
-    }
-
-    auto sid = ReadJsonUintField<uint32_t>(
-        doc, "schema_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!sid.ok()) {
-      return sid.status();
-    }
-    if (sid.value() != expected_schema_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: schema_id mismatch between cf_meta key and JSON payload");
-    }
-
-    SchemaCatalogEntry entry;
-    entry.schema_id = sid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    if (entry.schema_name.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: persisted schema has empty schema_name");
-    }
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: schema JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing schema JSON: ") +
-            e.what());
-  }
-}
-
-Result<std::string> SerializeViewJson(const ViewCatalogEntry& entry) {
-  if (entry.view_id == 0 || entry.schema_name.empty() ||
-      entry.view_name.empty() || entry.query_sql.empty() ||
-      entry.columns.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: view entry requires valid view_id, names, query_sql, and "
-        "columns");
-  }
-
-  try {
-    nlohmann::json cols = nlohmann::json::array();
-    for (const ViewColumnDef& col : entry.columns) {
-      nlohmann::json col_obj = {
-          {"name", col.name},
-      };
-      WriteLogicalTypeJsonFields(col.type, &col_obj);
-      cols.push_back(std::move(col_obj));
-    }
-
-    nlohmann::json dep_cols = nlohmann::json::array();
-    for (const auto& [tid, cid] : entry.dep_table_cols) {
-      dep_cols.push_back(nlohmann::json::array({tid, cid}));
-    }
-
-    nlohmann::json doc = {
-        {"view_id", entry.view_id},
-        {"schema_name", entry.schema_name},
-        {"view_name", entry.view_name},
-        {"query_sql", entry.query_sql},
-        {"columns", std::move(cols)},
-        {"created_search_path", entry.created_search_path},
-        {"dep_table_ids", entry.dep_table_ids},
-        {"dep_view_ids", entry.dep_view_ids},
-        {"dep_table_cols", std::move(dep_cols)},
-        {"dep_type_ids", entry.dep_type_ids},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: view JSON serialization failed: ") + e.what());
-  }
-}
-
-Result<ViewCatalogEntry> DeserializeViewJson(std::string_view raw_json,
-                                             uint32_t expected_view_id) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object() ||
-        !doc.contains("schema_name") || !doc["schema_name"].is_string() ||
-        !doc.contains("view_name") || !doc["view_name"].is_string() ||
-        !doc.contains("query_sql") || !doc["query_sql"].is_string() ||
-        !doc.contains("columns") || !doc["columns"].is_array() ||
-        !doc.contains("created_search_path") ||
-        !doc["created_search_path"].is_array() ||
-        !doc.contains("dep_table_ids") || !doc["dep_table_ids"].is_array() ||
-        !doc.contains("dep_view_ids") || !doc["dep_view_ids"].is_array() ||
-        !doc.contains("dep_table_cols") || !doc["dep_table_cols"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt or malformed JSON view metadata for view_id " +
-              std::to_string(expected_view_id));
-    }
-
-    auto vid = ReadJsonUintField<uint32_t>(
-        doc, "view_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!vid.ok()) {
-      return vid.status();
-    }
-    if (vid.value() != expected_view_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: view_id mismatch between cf_meta key and JSON payload");
-    }
-
-    ViewCatalogEntry entry;
-    entry.view_id = vid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    entry.view_name = doc["view_name"].get<std::string>();
-    entry.query_sql = doc["query_sql"].get<std::string>();
-    if (entry.schema_name.empty() || entry.view_name.empty() ||
-        entry.query_sql.empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted view has empty schema, view_name, or query_sql");
-    }
-
-    const auto& cols_json = doc["columns"];
-    if (cols_json.empty()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: persisted view has zero columns");
-    }
-    entry.columns.reserve(cols_json.size());
-    std::unordered_set<std::string_view> seen_cols;
-    for (const auto& col_json : cols_json) {
-      if (!col_json.is_object() || !col_json.contains("name") ||
-          !col_json["name"].is_string() || !col_json.contains("type") ||
-          !col_json["type"].is_string()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed column definition in JSON view metadata");
-      }
-
-      auto col_type = ReadLogicalTypeJsonFields(col_json);
-      if (!col_type.ok()) {
-        return col_type.status();
-      }
-
-      ViewColumnDef col{col_json["name"].get<std::string>(),
-                        std::move(col_type).value()};
-      if (col.name.empty()) {
+    cs.mcv.reserve(static_cast<size_t>(cs_pb.mcv_size()));
+    for (const pb::McvEntryPb& m_pb : cs_pb.mcv()) {
+      if (!m_pb.has_value()) {
         return Status::Error(SqlState::INTERNAL_ERROR,
-                             "Catalog: persisted view column has empty name");
+                             "Catalog: missing value in Protobuf MCV entry");
       }
-      entry.columns.push_back(std::move(col));
-      if (!seen_cols.insert(entry.columns.back().name).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: persisted view contains duplicate column name");
+      auto v = ReadStatValuePb(m_pb.value(), *col, "mcv", /*allow_null=*/false);
+      if (!v.ok()) {
+        return v.status();
       }
+      cs.mcv.push_back(McvEntry{std::move(v).value(), m_pb.freq()});
     }
 
-    for (const auto& sp_el : doc["created_search_path"]) {
-      if (!sp_el.is_string()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed created_search_path entry in view JSON");
+    cs.histogram_bounds.reserve(
+        static_cast<size_t>(cs_pb.histogram_bounds_size()));
+    for (const pb::StatValuePb& b_pb : cs_pb.histogram_bounds()) {
+      auto v = ReadStatValuePb(b_pb, *col, "histogram_bounds",
+                               /*allow_null=*/false);
+      if (!v.ok()) {
+        return v.status();
       }
-      entry.created_search_path.push_back(sp_el.get<std::string>());
+      cs.histogram_bounds.push_back(std::move(v).value());
     }
 
-    auto read_uint32_elem = [](const nlohmann::json& el,
-                               const char* field) -> Result<uint32_t> {
-      if (!el.is_number_unsigned() &&
-          !(el.is_number_integer() && el.get<int64_t>() >= 0)) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            std::string("Catalog: malformed integer in view field '") + field +
-                "'");
-      }
-      const uint64_t raw = el.get<uint64_t>();
-      if (raw > std::numeric_limits<uint32_t>::max()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            std::string("Catalog: out-of-range integer in view field '") +
-                field + "'");
-      }
-      return static_cast<uint32_t>(raw);
-    };
-
-    for (const auto& el : doc["dep_table_ids"]) {
-      auto v = read_uint32_elem(el, "dep_table_ids");
-      if (!v.ok()) return v.status();
-      entry.dep_table_ids.push_back(v.value());
-    }
-    for (const auto& el : doc["dep_view_ids"]) {
-      auto v = read_uint32_elem(el, "dep_view_ids");
-      if (!v.ok()) return v.status();
-      entry.dep_view_ids.push_back(v.value());
-    }
-    for (const auto& el : doc["dep_table_cols"]) {
-      if (!el.is_array() || el.size() != 2) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed dep_table_cols pair in view JSON");
-      }
-      auto tid = read_uint32_elem(el[0], "dep_table_cols[0]");
-      if (!tid.ok()) return tid.status();
-      auto cid = read_uint32_elem(el[1], "dep_table_cols[1]");
-      if (!cid.ok()) return cid.status();
-      entry.dep_table_cols.emplace_back(tid.value(), cid.value());
-    }
-    if (doc.contains("dep_type_ids") && doc["dep_type_ids"].is_array()) {
-      for (const auto& el : doc["dep_type_ids"]) {
-        auto tid = read_uint32_elem(el, "dep_type_ids");
-        if (!tid.ok()) return tid.status();
-        entry.dep_type_ids.push_back(tid.value());
-      }
-    }
-
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: view JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing view JSON: ") +
-            e.what());
+    raw_stats.column_stats.push_back(std::move(cs));
   }
+
+  raw_stats.extended_stats.reserve(
+      static_cast<size_t>(doc.extended_stats_size()));
+  for (const pb::ExtendedStatDataPb& e_pb : doc.extended_stats()) {
+    ExtendedStatData ext;
+    ext.stat_id = e_pb.stat_id();
+    ext.col_ids.assign(e_pb.col_ids().begin(), e_pb.col_ids().end());
+
+    ext.ndistinct.reserve(static_cast<size_t>(e_pb.ndistinct_size()));
+    for (const pb::NdistinctEntryPb& nd_pb : e_pb.ndistinct()) {
+      NdistinctEntry nd;
+      nd.col_ids.assign(nd_pb.col_ids().begin(), nd_pb.col_ids().end());
+      nd.ndv = nd_pb.ndv();
+      ext.ndistinct.push_back(std::move(nd));
+    }
+
+    ext.dependencies.reserve(static_cast<size_t>(e_pb.dependencies_size()));
+    for (const pb::DependencyEntryPb& dep_pb : e_pb.dependencies()) {
+      DependencyEntry dep;
+      dep.det_col_ids.assign(dep_pb.det_col_ids().begin(),
+                             dep_pb.det_col_ids().end());
+      dep.dep_col_id = dep_pb.dep_col_id();
+      dep.degree = dep_pb.degree();
+      ext.dependencies.push_back(std::move(dep));
+    }
+
+    ext.mcv.reserve(static_cast<size_t>(e_pb.mcv_size()));
+    for (const pb::MultiColMcvEntryPb& m_pb : e_pb.mcv()) {
+      if (static_cast<size_t>(m_pb.values_size()) != ext.col_ids.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: extended MCV tuple arity mismatch in Protobuf");
+      }
+      MultiColMcvEntry m;
+      m.freq = m_pb.freq();
+      m.base_freq = m_pb.base_freq();
+      m.values.reserve(ext.col_ids.size());
+
+      bool orphan_col = false;
+      for (size_t i = 0; i < ext.col_ids.size(); ++i) {
+        const ColumnDef* col = FindColumnById(table, ext.col_ids[i]);
+        if (col == nullptr) {
+          orphan_col = true;
+          break;
+        }
+        auto v = ReadStatValuePb(m_pb.values(static_cast<int>(i)), *col,
+                                 "extended_mcv", /*allow_null=*/true);
+        if (!v.ok()) {
+          return v.status();
+        }
+        m.values.push_back(std::move(v).value());
+      }
+      if (orphan_col) {
+        ext.mcv.clear();
+        break;
+      }
+      ext.mcv.push_back(std::move(m));
+    }
+
+    raw_stats.extended_stats.push_back(std::move(ext));
+  }
+
+  TableStats normalized;
+  if (Status st = ValidateAndNormalizeTableStats(raw_stats, table, &normalized);
+      !st.ok()) {
+    return st;
+  }
+  return normalized;
 }
 
-Result<std::string> SerializeCompositeTypeJson(
+// =============================================================================
+// DeferredDropEntry Protobuf Serialization (Raw Bytes Ranges, Zero Hex)
+// =============================================================================
+
+Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
+  if (entry.drop_id == 0 || entry.data_delete_ranges.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: invalid DeferredDropEntry for Protobuf serialization");
+  }
+
+  pb::DeferredDropEntryPb doc;
+  doc.set_drop_id(entry.drop_id);
+  doc.set_drop_ts(entry.drop_ts);
+
+  for (const auto& [start, end] : entry.data_delete_ranges) {
+    if (start.empty() || end.empty() || start >= end) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid [start, end) range in DeferredDropEntry");
+    }
+    pb::KeyRangePb* r_pb = doc.add_ranges();
+    r_pb->set_start(start);
+    r_pb->set_end(end);
+  }
+
+  return SerializeProtoStrict(doc, "DeferredDropEntry");
+}
+
+Result<DeferredDropEntry> DeserializeDeferredDropProto(
+    std::string_view raw_bytes, std::optional<uint64_t> expected_drop_id) {
+  if (raw_bytes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf DeferredDropEntry payload");
+  }
+
+  pb::DeferredDropEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "DeferredDropEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.drop_id() == 0 ||
+      (expected_drop_id.has_value() && doc.drop_id() != *expected_drop_id)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: drop_id mismatch in Protobuf DeferredDropEntry");
+  }
+  if (doc.ranges_size() == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: empty ranges in Protobuf DeferredDropEntry");
+  }
+
+  DeferredDropEntry entry;
+  entry.drop_id = doc.drop_id();
+  entry.drop_ts = doc.drop_ts();
+  entry.data_delete_ranges.reserve(static_cast<size_t>(doc.ranges_size()));
+
+  for (const pb::KeyRangePb& r_pb : doc.ranges()) {
+    if (r_pb.start().empty() || r_pb.end().empty() ||
+        r_pb.start() >= r_pb.end()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid [start, end) range in Protobuf DeferredDropEntry");
+    }
+    entry.data_delete_ranges.emplace_back(r_pb.start(), r_pb.end());
+  }
+
+  return entry;
+}
+
+// =============================================================================
+// SequenceCatalogEntry & SequenceValueState Protobuf Serialization
+// =============================================================================
+
+Result<std::string> SerializeSequenceProto(const SequenceCatalogEntry& entry) {
+  pb::SequenceCatalogEntryPb doc;
+  doc.set_seq_id(entry.seq_id);
+  doc.set_schema_name(entry.schema_name);
+  doc.set_seq_name(entry.seq_name);
+  doc.set_data_type_id(static_cast<uint32_t>(entry.data_type.id));
+  doc.set_increment(entry.increment);
+  doc.set_min_value(entry.min_value);
+  doc.set_max_value(entry.max_value);
+  doc.set_start_value(entry.start_value);
+  doc.set_cache_size(entry.cache_size);
+  doc.set_cycle(entry.cycle);
+  doc.set_owned_by_table_id(entry.owned_by_table_id);
+  doc.set_owned_by_col_id(entry.owned_by_col_id);
+  return SerializeProtoStrict(doc, "SequenceCatalogEntry");
+}
+
+Result<SequenceCatalogEntry> DeserializeSequenceProto(
+    std::string_view raw_bytes, uint32_t expected_seq_id) {
+  if (raw_bytes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf SequenceCatalogEntry");
+  }
+
+  pb::SequenceCatalogEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "SequenceCatalogEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.seq_id() == 0 || doc.seq_id() != expected_seq_id ||
+      doc.schema_name().empty() || doc.seq_name().empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: malformed header in Protobuf SequenceCatalogEntry");
+  }
+
+  const TypeId dt = static_cast<TypeId>(doc.data_type_id());
+  if (dt != TypeId::INT4 && dt != TypeId::INT8) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported sequence data_type in Protobuf");
+  }
+
+  SequenceCatalogEntry entry;
+  entry.seq_id = doc.seq_id();
+  entry.schema_name = doc.schema_name();
+  entry.seq_name = doc.seq_name();
+  entry.data_type = LogicalType{dt};
+  entry.increment = doc.increment();
+  entry.min_value = doc.min_value();
+  entry.max_value = doc.max_value();
+  entry.start_value = doc.start_value();
+  entry.cache_size = doc.cache_size();
+  entry.cycle = doc.cycle();
+  entry.owned_by_table_id = doc.owned_by_table_id();
+  entry.owned_by_col_id = doc.owned_by_col_id();
+
+  if (entry.increment == 0 || entry.min_value > entry.max_value ||
+      entry.start_value < entry.min_value ||
+      entry.start_value > entry.max_value || entry.cache_size < 1) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: invalid bounds/increment in Protobuf SequenceCatalogEntry");
+  }
+
+  return entry;
+}
+
+Result<std::string> SerializeSequenceValueProto(int64_t last_val,
+                                                bool is_called) {
+  pb::SequenceValueStatePb doc;
+  doc.set_last_val(last_val);
+  doc.set_is_called(is_called);
+  return SerializeProtoStrict(doc, "SequenceValueState");
+}
+
+Result<std::pair<int64_t, bool>> DeserializeSequenceValueProto(
+    std::string_view raw_bytes) {
+  pb::SequenceValueStatePb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "SequenceValueState", &doc);
+      !st.ok()) {
+    return st;
+  }
+  return std::pair<int64_t, bool>{doc.last_val(), doc.is_called()};
+}
+
+// =============================================================================
+// Schema, View & CompositeType Protobuf Serialization
+// =============================================================================
+
+Result<std::string> SerializeSchemaProto(const SchemaCatalogEntry& entry) {
+  pb::SchemaCatalogEntryPb doc;
+  doc.set_schema_id(entry.schema_id);
+  doc.set_schema_name(entry.schema_name);
+  return SerializeProtoStrict(doc, "SchemaCatalogEntry");
+}
+
+Result<SchemaCatalogEntry> DeserializeSchemaProto(std::string_view raw_bytes,
+                                                  uint32_t expected_schema_id) {
+  if (raw_bytes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf SchemaCatalogEntry");
+  }
+
+  pb::SchemaCatalogEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "SchemaCatalogEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.schema_id() == 0 || doc.schema_id() != expected_schema_id ||
+      doc.schema_name().empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: malformed Protobuf SchemaCatalogEntry");
+  }
+
+  return SchemaCatalogEntry{doc.schema_id(), doc.schema_name()};
+}
+
+Result<std::string> SerializeViewProto(const ViewCatalogEntry& entry) {
+  pb::ViewCatalogEntryPb doc;
+  doc.set_view_id(entry.view_id);
+  doc.set_schema_name(entry.schema_name);
+  doc.set_view_name(entry.view_name);
+  doc.set_query_sql(entry.query_sql);
+
+  for (const ViewColumnDef& col : entry.columns) {
+    pb::ViewColumnDefPb* c_pb = doc.add_columns();
+    c_pb->set_name(col.name);
+    WriteLogicalTypePb(col.type, c_pb->mutable_type());
+  }
+  for (const std::string& sp : entry.created_search_path) {
+    doc.add_created_search_path(sp);
+  }
+  for (uint32_t tid : entry.dep_table_ids) {
+    doc.add_dep_table_ids(tid);
+  }
+  for (uint32_t vid : entry.dep_view_ids) {
+    doc.add_dep_view_ids(vid);
+  }
+  for (const auto& [tid, cid] : entry.dep_table_cols) {
+    pb::TableColDepPb* tc_pb = doc.add_dep_table_cols();
+    tc_pb->set_table_id(tid);
+    tc_pb->set_col_id(cid);
+  }
+  for (uint32_t typid : entry.dep_type_ids) {
+    doc.add_dep_type_ids(typid);
+  }
+
+  return SerializeProtoStrict(doc, "ViewCatalogEntry");
+}
+
+Result<ViewCatalogEntry> DeserializeViewProto(std::string_view raw_bytes,
+                                              uint32_t expected_view_id) {
+  if (raw_bytes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf ViewCatalogEntry");
+  }
+
+  pb::ViewCatalogEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "ViewCatalogEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.view_id() == 0 || doc.view_id() != expected_view_id ||
+      doc.schema_name().empty() || doc.view_name().empty() ||
+      doc.query_sql().empty() || doc.columns_size() == 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: malformed Protobuf ViewCatalogEntry");
+  }
+
+  ViewCatalogEntry entry;
+  entry.view_id = doc.view_id();
+  entry.schema_name = doc.schema_name();
+  entry.view_name = doc.view_name();
+  entry.query_sql = doc.query_sql();
+
+  entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
+  for (const pb::ViewColumnDefPb& c_pb : doc.columns()) {
+    if (c_pb.name().empty() || !c_pb.has_type()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Catalog: malformed column in Protobuf View");
+    }
+    auto ct = ReadLogicalTypePb(c_pb.type());
+    if (!ct.ok()) {
+      return ct.status();
+    }
+    entry.columns.push_back(ViewColumnDef{c_pb.name(), std::move(ct).value()});
+  }
+
+  entry.created_search_path.assign(doc.created_search_path().begin(),
+                                   doc.created_search_path().end());
+  entry.dep_table_ids.assign(doc.dep_table_ids().begin(),
+                             doc.dep_table_ids().end());
+  entry.dep_view_ids.assign(doc.dep_view_ids().begin(),
+                            doc.dep_view_ids().end());
+  entry.dep_table_cols.reserve(static_cast<size_t>(doc.dep_table_cols_size()));
+  for (const pb::TableColDepPb& tc_pb : doc.dep_table_cols()) {
+    entry.dep_table_cols.emplace_back(tc_pb.table_id(), tc_pb.col_id());
+  }
+  entry.dep_type_ids.assign(doc.dep_type_ids().begin(),
+                            doc.dep_type_ids().end());
+
+  return entry;
+}
+
+Result<std::string> SerializeCompositeTypeProto(
     const CompositeTypeEntry& entry) {
-  if (entry.type_id == 0 || entry.schema_name.empty() ||
-      entry.type_name.empty() || entry.fields.empty()) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: composite type requires valid type_id, names, and fields");
+  pb::CompositeTypeEntryPb doc;
+  doc.set_type_id(entry.type_id);
+  doc.set_schema_name(entry.schema_name);
+  doc.set_type_name(entry.type_name);
+
+  for (const StructField& f : entry.fields) {
+    pb::StructFieldPb* f_pb = doc.add_fields();
+    f_pb->set_name(f.name);
+    WriteLogicalTypePb(f.type, f_pb->mutable_type());
   }
-  try {
-    nlohmann::json fields_arr = nlohmann::json::array();
-    for (const StructField& f : entry.fields) {
-      nlohmann::json f_obj = {{"name", f.name}};
-      WriteLogicalTypeJsonFields(f.type, &f_obj);
-      fields_arr.push_back(std::move(f_obj));
-    }
-    nlohmann::json doc = {
-        {"type_id", entry.type_id},
-        {"schema_name", entry.schema_name},
-        {"type_name", entry.type_name},
-        {"fields", std::move(fields_arr)},
-    };
-    return doc.dump();
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: composite type JSON serialization failed: ") +
-            e.what());
-  }
+
+  return SerializeProtoStrict(doc, "CompositeTypeEntry");
 }
 
-Result<CompositeTypeEntry> DeserializeCompositeTypeJson(
-    std::string_view raw_json, uint32_t expected_type_id) {
-  try {
-    const nlohmann::json doc =
-        nlohmann::json::parse(raw_json.begin(), raw_json.end(),
-                              /*cb=*/nullptr, /*allow_exceptions=*/false);
-    if (doc.is_discarded() || !doc.is_object() ||
-        !doc.contains("schema_name") || !doc["schema_name"].is_string() ||
-        !doc.contains("type_name") || !doc["type_name"].is_string() ||
-        !doc.contains("fields") || !doc["fields"].is_array()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: corrupt JSON composite type metadata for type_id " +
-              std::to_string(expected_type_id));
-    }
-
-    auto tid = ReadJsonUintField<uint32_t>(
-        doc, "type_id", 1u, std::numeric_limits<uint32_t>::max());
-    if (!tid.ok()) {
-      return tid.status();
-    }
-    if (tid.value() != expected_type_id) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: type_id mismatch between cf_meta key and JSON payload");
-    }
-
-    CompositeTypeEntry entry;
-    entry.type_id = tid.value();
-    entry.schema_name = doc["schema_name"].get<std::string>();
-    entry.type_name = doc["type_name"].get<std::string>();
-    if (entry.schema_name.empty() || entry.type_name.empty() ||
-        doc["fields"].empty()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: persisted composite type has empty name or zero fields");
-    }
-
-    entry.fields.reserve(doc["fields"].size());
-    std::unordered_set<std::string> seen_fields;
-    for (const auto& f_json : doc["fields"]) {
-      if (!f_json.is_object() || !f_json.contains("name") ||
-          !f_json["name"].is_string()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: malformed field in JSON composite type metadata");
-      }
-      auto f_type = ReadLogicalTypeJsonFields(f_json);
-      if (!f_type.ok()) {
-        return f_type.status();
-      }
-      std::string fname = f_json["name"].get<std::string>();
-      if (fname.empty() || !seen_fields.insert(fname).second) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: empty or duplicate field in persisted composite type");
-      }
-      entry.fields.push_back(
-          StructField{std::move(fname), std::move(f_type).value()});
-    }
-    return entry;
-  } catch (const nlohmann::json::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: composite type JSON parse failure: ") + e.what());
-  } catch (const std::exception& e) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        std::string("Catalog: unexpected error parsing composite type JSON: ") +
-            e.what());
+Result<CompositeTypeEntry> DeserializeCompositeTypeProto(
+    std::string_view raw_bytes, uint32_t expected_type_id) {
+  if (raw_bytes.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: empty Protobuf CompositeTypeEntry");
   }
+
+  pb::CompositeTypeEntryPb doc;
+  if (Status st = ParseProtoStrict(raw_bytes, "CompositeTypeEntry", &doc);
+      !st.ok()) {
+    return st;
+  }
+
+  if (doc.type_id() < Catalog::kFirstUserTypeId ||
+      doc.type_id() != expected_type_id || doc.schema_name().empty() ||
+      doc.type_name().empty() || doc.fields_size() == 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: malformed Protobuf CompositeTypeEntry");
+  }
+
+  CompositeTypeEntry entry;
+  entry.type_id = doc.type_id();
+  entry.schema_name = doc.schema_name();
+  entry.type_name = doc.type_name();
+  entry.fields.reserve(static_cast<size_t>(doc.fields_size()));
+
+  std::unordered_set<std::string> seen_names;
+  for (const pb::StructFieldPb& f_pb : doc.fields()) {
+    if (f_pb.name().empty() || !f_pb.has_type() ||
+        !seen_names.insert(f_pb.name()).second) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: malformed field in Protobuf CompositeTypeEntry");
+    }
+    auto ft = ReadLogicalTypePb(f_pb.type());
+    if (!ft.ok()) {
+      return ft.status();
+    }
+    entry.fields.push_back(StructField{f_pb.name(), std::move(ft).value()});
+  }
+
+  return entry;
 }
 
 }  // namespace rocksql::catalog_detail

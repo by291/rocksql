@@ -467,10 +467,12 @@ TEST(CatalogTest, ConcurrentTableMdlAndRowIdAllocation) {
 TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
   auto tmp = FreshTestDir("rocksql_catalog_corrupt_test");
 
+  // Truncated/corrupt Protobuf wire bytes must return INTERNAL_ERROR without
+  // throwing.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:1", "{not valid json!!!");
+    batch.PutMeta("table:1", "\xff\xff\xff\x01\x02");
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
@@ -478,11 +480,21 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
-  // Valid JSON syntax but wrong schema/field types must also return INTERNAL_ERROR.
+  // Structurally valid Protobuf bytes with wrong table_id (mismatch against
+  // key) must also return INTERNAL_ERROR.
   {
+    TableCatalogEntry wrong_id;
+    wrong_id.table_id = 99;
+    wrong_id.schema_name = "public";
+    wrong_id.table_name = "mismatch";
+    wrong_id.schema_version = 1;
+    wrong_id.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
+    wrong_id.pk_col_indices = {0};
+    auto encoded = catalog_detail::SerializeTableProto(wrong_id).value();
+
     auto eng = RocksEngine::Open(tmp.string()).value();
     StorageWriteBatch batch = eng->NewWriteBatch();
-    batch.PutMeta("table:1", R"({"table_id":"bad_type","schema_name":123})");
+    batch.PutMeta("table:1", encoded);
     ASSERT_TRUE(eng->WriteBatch(&batch, false).ok());
 
     auto cat = Catalog::Load(eng.get(), false);
@@ -1195,24 +1207,53 @@ TEST(CatalogTest,
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogTest, IndexCreatedCommitTsJsonRoundTripAndOptimizerVisibility) {
+TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
   auto tmp = FreshTestDir("rocksql_catalog_created_commit_ts_test");
   uint64_t stamped_ts = 0;
 
-  // 1. Legacy JSON without "created_commit_ts" defaults cleanly to 0.
+  // 1. Default `created_commit_ts == 0` round-trips cleanly via Protobuf, along
+  //    with recursive `ARRAY<STRUCT<...>>` column types and `default_seq_refs`.
   {
-    const std::string legacy_json =
-        R"({"table_id":7,"schema_name":"public","table_name":"legacy_t",)"
-        R"("schema_version":1,"has_hidden_rowid":false,"pk_col_indices":[0],)"
-        R"("columns":[{"col_id":0,"name":"id","type":"INT4","nullable":false},)"
-        R"({"col_id":1,"name":"v","type":"INT4","nullable":true}],)"
-        R"("indexes":[{"index_id":4,"table_id":7,"schema_name":"public",)"
-        R"("index_name":"idx_legacy","is_unique":false,)"
-        R"("key_columns":[{"col_idx":1,"is_desc":false}]}]})";
-    auto parsed = catalog_detail::DeserializeTableJson(legacy_json, 7);
+    auto inner_struct = LogicalType::Struct(
+        {StructField{"k", LogicalType{TypeId::INT4}},
+         StructField{"vals",
+                     LogicalType::Array(LogicalType::Numeric(10, 2))}},
+        "pair_t", 101);
+    TableCatalogEntry tbl;
+    tbl.table_id = 7;
+    tbl.schema_name = "public";
+    tbl.table_name = "proto_t";
+    tbl.schema_version = 1;
+    tbl.columns = {
+        ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+        ColumnDef{1, "v", LogicalType{TypeId::INT4}, true},
+        ColumnDef{2, "nested", LogicalType::Array(inner_struct), true},
+    };
+    tbl.columns[0].default_expr_sql = "nextval('public.proto_id_seq')";
+    tbl.columns[0].default_seq_refs = {
+        DefaultSequenceRef{42, "public", "proto_id_seq"}};
+    tbl.pk_col_indices = {0};
+    IndexCatalogEntry idx;
+    idx.index_id = 4;
+    idx.table_id = 7;
+    idx.schema_name = "public";
+    idx.index_name = "idx_proto";
+    idx.is_unique = false;
+    idx.key_columns = {IndexColumnDef{1, false}};
+    idx.created_commit_ts = 0;
+    tbl.indexes.push_back(idx);
+
+    auto encoded = catalog_detail::SerializeTableProto(tbl);
+    ASSERT_TRUE(encoded.ok()) << encoded.status().message();
+    auto parsed = catalog_detail::DeserializeTableProto(encoded.value(), 7);
     ASSERT_TRUE(parsed.ok()) << parsed.status().message();
     ASSERT_EQ(parsed.value().indexes.size(), 1u);
     EXPECT_EQ(parsed.value().indexes[0].created_commit_ts, 0u);
+    EXPECT_EQ(parsed.value().columns[2].type, LogicalType::Array(inner_struct));
+    ASSERT_EQ(parsed.value().columns[0].default_seq_refs.size(), 1u);
+    EXPECT_EQ(parsed.value().columns[0].default_seq_refs[0].seq_id, 42u);
+    EXPECT_EQ(parsed.value().columns[0].default_seq_refs[0].seq_name,
+              "proto_id_seq");
   }
 
   // 2. CreateIndex stamps created_commit_ts == commit_ts, persists across
@@ -1386,4 +1427,125 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
   }
 
   std::filesystem::remove_all(tmp);
+}
+
+TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
+  // 1. `DeferredDropEntry` preserves arbitrary non-UTF-8 binary key range bytes.
+  DeferredDropEntry drop;
+  drop.drop_id = 77;
+  drop.drop_ts = 12345;
+  drop.data_delete_ranges = {
+      {std::string("\x01\x00\x00\x00\x07\xff\x80", 7),
+       std::string("\x01\x00\x00\x00\x08\x00\xfe", 7)},
+      {std::string("\x02\x00\x00\x00\x07\x00\x00\x00\x01", 9),
+       std::string("\x02\x00\x00\x00\x07\x00\x00\x00\x02", 9)},
+  };
+  auto drop_pb = catalog_detail::SerializeDeferredDropProto(drop);
+  ASSERT_TRUE(drop_pb.ok()) << drop_pb.status().message();
+  auto drop_dec =
+      catalog_detail::DeserializeDeferredDropProto(drop_pb.value(), 77);
+  ASSERT_TRUE(drop_dec.ok()) << drop_dec.status().message();
+  EXPECT_EQ(drop_dec.value(), drop);
+  EXPECT_FALSE(
+      catalog_detail::DeserializeDeferredDropProto(drop_pb.value(), 78).ok());
+
+  // 2. Binary `TableStats` round-trip preserves `TIMESTAMPTZ`, `BYTEA`,
+  //    `NUMERIC`, and `ARRAY` values without text formatting or TZ drift.
+  TableCatalogEntry tbl;
+  tbl.table_id = 12;
+  tbl.schema_name = "public";
+  tbl.table_name = "binary_stats_t";
+  tbl.schema_version = 1;
+  tbl.columns = {
+      ColumnDef{0, "ts", LogicalType{TypeId::TIMESTAMPTZ}, false},
+      ColumnDef{1, "raw", LogicalType{TypeId::BYTEA}, true},
+      ColumnDef{2, "num", LogicalType::Numeric(12, 3), true},
+      ColumnDef{3, "arr", LogicalType::Array(LogicalType{TypeId::INT4}), true},
+  };
+  tbl.pk_col_indices = {0};
+
+  TableStats stats;
+  stats.table_id = 12;
+  stats.row_count = 100;
+  stats.column_stats = {
+      ColumnStats{0, 0.0, 100, Value::MakeTimestampTz(1'700'000'000'123'456LL),
+                  Value::MakeTimestampTz(1'700'000'999'654'321LL), {}, {}, 8},
+      ColumnStats{1, 0.1, 50,
+                  Value::MakeBytea(std::string("\x00\xfe\x80\xff", 4)),
+                  Value::MakeBytea(std::string("\xff\x01", 2)), {}, {}, 6},
+      ColumnStats{2, 0.0, 20,
+                  Value::ParseFromText(LogicalType::Numeric(12, 3), "-12.345")
+                      .value(),
+                  Value::ParseFromText(LogicalType::Numeric(12, 3), "98765.432")
+                      .value(),
+                  {}, {}, 16},
+      ColumnStats{
+          3, 0.2, 10,
+          Value::MakeArray(LogicalType::Array(LogicalType{TypeId::INT4}),
+                           {Value::MakeInt4(1), Value::Null(TypeId::INT4),
+                            Value::MakeInt4(3)}),
+          Value::MakeArray(LogicalType::Array(LogicalType{TypeId::INT4}),
+                           {Value::MakeInt4(9)}),
+          {}, {}, 24},
+  };
+
+  auto stats_pb = catalog_detail::SerializeTableStatsProto(stats);
+  ASSERT_TRUE(stats_pb.ok()) << stats_pb.status().message();
+  auto stats_dec =
+      catalog_detail::DeserializeTableStatsProto(stats_pb.value(), tbl);
+  ASSERT_TRUE(stats_dec.ok()) << stats_dec.status().message();
+  EXPECT_EQ(stats_dec.value().row_count, 100u);
+  ASSERT_EQ(stats_dec.value().column_stats.size(), 4u);
+  for (size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(stats_dec.value().column_stats[i], stats.column_stats[i])
+        << "column_stats mismatch at index " << i;
+  }
+
+  // 3. `SequenceCatalogEntry`, `SequenceValueState`, and `CompositeTypeEntry`
+  //    round-trips + ID mismatch rejection.
+  SequenceCatalogEntry seq;
+  seq.seq_id = 9;
+  seq.schema_name = "public";
+  seq.seq_name = "order_seq";
+  seq.data_type = LogicalType{TypeId::INT8};
+  seq.increment = 5;
+  seq.min_value = 1;
+  seq.max_value = 100000;
+  seq.start_value = 10;
+  seq.cache_size = 32;
+  seq.cycle = true;
+  seq.owned_by_table_id = 12;
+  seq.owned_by_col_id = 0;
+  auto seq_pb = catalog_detail::SerializeSequenceProto(seq);
+  ASSERT_TRUE(seq_pb.ok()) << seq_pb.status().message();
+  auto seq_dec = catalog_detail::DeserializeSequenceProto(seq_pb.value(), 9);
+  ASSERT_TRUE(seq_dec.ok()) << seq_dec.status().message();
+  EXPECT_EQ(seq_dec.value(), seq);
+  EXPECT_FALSE(
+      catalog_detail::DeserializeSequenceProto(seq_pb.value(), 10).ok());
+
+  auto sv_pb = catalog_detail::SerializeSequenceValueProto(-42, true);
+  ASSERT_TRUE(sv_pb.ok()) << sv_pb.status().message();
+  auto sv_dec = catalog_detail::DeserializeSequenceValueProto(sv_pb.value());
+  ASSERT_TRUE(sv_dec.ok()) << sv_dec.status().message();
+  EXPECT_EQ(sv_dec.value().first, -42);
+  EXPECT_TRUE(sv_dec.value().second);
+
+  CompositeTypeEntry ctype;
+  ctype.type_id = Catalog::kFirstUserTypeId;
+  ctype.schema_name = "public";
+  ctype.type_name = "addr_t";
+  ctype.fields = {
+      StructField{"city", LogicalType{TypeId::TEXT}},
+      StructField{"zip", LogicalType{TypeId::INT4}},
+  };
+  auto ct_pb = catalog_detail::SerializeCompositeTypeProto(ctype);
+  ASSERT_TRUE(ct_pb.ok()) << ct_pb.status().message();
+  auto ct_dec = catalog_detail::DeserializeCompositeTypeProto(
+      ct_pb.value(), Catalog::kFirstUserTypeId);
+  ASSERT_TRUE(ct_dec.ok()) << ct_dec.status().message();
+  EXPECT_EQ(ct_dec.value(), ctype);
+  EXPECT_FALSE(catalog_detail::DeserializeCompositeTypeProto(
+                   ct_pb.value(), Catalog::kFirstUserTypeId + 1)
+                   .ok());
 }

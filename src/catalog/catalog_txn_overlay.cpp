@@ -134,7 +134,7 @@ Result<std::string> Catalog::BuildTableMetaJsonForCommit(
     stamped.min_compatible_read_ts = commit_ts;
   }
 
-  return catalog_detail::SerializeTableJson(stamped);
+  return catalog_detail::SerializeTableProto(stamped);
 }
 
 uint64_t Catalog::AllocateDeferredDropId() noexcept {
@@ -454,12 +454,12 @@ Result<std::shared_ptr<const TableCatalogEntry>> Catalog::CreateTableInTxn(
 
   // Validate JSON serialization eagerly before advancing global monotonic IDs
   // or publishing into `ov->state`.
-  auto serialized = catalog_detail::SerializeTableJson(new_entry);
+  auto serialized = catalog_detail::SerializeTableProto(new_entry);
   if (!serialized.ok()) {
     return serialized.status();
   }
   for (const SequenceCatalogEntry& seq : extra_sequences) {
-    if (auto seq_json = catalog_detail::SerializeSequenceJson(seq);
+    if (auto seq_json = catalog_detail::SerializeSequenceProto(seq);
         !seq_json.ok()) {
       return seq_json.status();
     }
@@ -773,7 +773,7 @@ Result<IndexCatalogEntry> Catalog::CreateIndexInTxn(
         /*created_commit_ts=*/0,
     };
     updated_table.indexes.push_back(new_index);
-    if (auto serialized = catalog_detail::SerializeTableJson(updated_table);
+    if (auto serialized = catalog_detail::SerializeTableProto(updated_table);
         !serialized.ok()) {
       return serialized.status();
     }
@@ -931,7 +931,7 @@ Status Catalog::DropIndexInTxn(std::string_view schema,
         "Catalog::DropIndexInTxn failed to locate index entry on owning table");
   }
 
-  auto serialized = catalog_detail::SerializeTableJson(updated_table);
+  auto serialized = catalog_detail::SerializeTableProto(updated_table);
   if (!serialized.ok()) {
     return serialized.status();
   }
@@ -1386,7 +1386,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
       if (has_created_index || has_stamped_constraints || is_rewritten) {
         plan.tables_to_stamp.push_back(entry_ptr);
       } else {
-        auto serialized = catalog_detail::SerializeTableJson(*entry_ptr);
+        auto serialized = catalog_detail::SerializeTableProto(*entry_ptr);
         if (!serialized.ok()) {
           return serialized.status();
         }
@@ -1494,7 +1494,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
         existing_slot = slot_ptr;
       }
 
-      auto def_json = catalog_detail::SerializeSequenceJson(seq_entry);
+      auto def_json = catalog_detail::SerializeSequenceProto(seq_entry);
       if (!def_json.ok()) {
         return def_json.status();
       }
@@ -1503,7 +1503,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
 
       if (const auto rt_it = st.staged_seq_runtime.find(sid);
           rt_it != st.staged_seq_runtime.end()) {
-        auto val_json = catalog_detail::SerializeSequenceValueJson(
+        auto val_json = catalog_detail::SerializeSequenceValueProto(
             rt_it->second.cur_val, rt_it->second.is_called);
         if (!val_json.ok()) {
           return val_json.status();
@@ -1532,7 +1532,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
             (prev_seq_it->second.increment > 0) != (seq_entry.increment > 0);
         if (dir_flipped || live_rt.persisted_hwm < seq_entry.min_value ||
             live_rt.persisted_hwm > seq_entry.max_value) {
-          auto val_json = catalog_detail::SerializeSequenceValueJson(
+          auto val_json = catalog_detail::SerializeSequenceValueProto(
               live_rt.cur_val, live_rt.is_called);
           if (!val_json.ok()) {
             return val_json.status();
@@ -1595,7 +1595,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
       }
     }
 
-    auto sch_json = catalog_detail::SerializeSchemaJson(sch_entry);
+    auto sch_json = catalog_detail::SerializeSchemaProto(sch_entry);
     if (!sch_json.ok()) {
       return sch_json.status();
     }
@@ -1625,7 +1625,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
       std::sort(seeded_ids.begin(), seeded_ids.end());
       for (uint32_t sid : seeded_ids) {
         auto sch_json =
-            catalog_detail::SerializeSchemaJson(schemas_by_id_.at(sid));
+            catalog_detail::SerializeSchemaProto(schemas_by_id_.at(sid));
         if (!sch_json.ok()) {
           return sch_json.status();
         }
@@ -1672,7 +1672,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
       }
     }
 
-    auto view_json = catalog_detail::SerializeViewJson(*vptr);
+    auto view_json = catalog_detail::SerializeViewProto(*vptr);
     if (!view_json.ok()) {
       return view_json.status();
     }
@@ -1731,7 +1731,7 @@ Result<CatalogCommitPlan> Catalog::PrepareTxnOverlayCommit(uint64_t txn_id) {
       }
     }
 
-    auto type_json = catalog_detail::SerializeCompositeTypeJson(*tptr);
+    auto type_json = catalog_detail::SerializeCompositeTypeProto(*tptr);
     if (!type_json.ok()) {
       return type_json.status();
     }
@@ -2478,7 +2478,7 @@ Status Catalog::StageTableMutationInTxn(
 
   // Validate JSON serialization eagerly before mutating overlay maps so
   // malformed entries never leave partial overlay state.
-  if (auto json_res = catalog_detail::SerializeTableJson(*updated);
+  if (auto json_res = catalog_detail::SerializeTableProto(*updated);
       !json_res.ok()) {
     return json_res.status();
   }
@@ -2804,7 +2804,7 @@ Status Catalog::StageAndWriteBatch(
     const uint64_t drop_id = AllocateDeferredDropId();
     DeferredDropEntry drop_entry{drop_id, effective_commit_ts,
                                  plan.deferred_drop_ranges};
-    auto drop_json = catalog_detail::SerializeDeferredDropJson(drop_entry);
+    auto drop_json = catalog_detail::SerializeDeferredDropProto(drop_entry);
     if (!drop_json.ok()) {
       return drop_json.status();
     }
