@@ -5,16 +5,17 @@
 // =============================================================================
 //
 // Carries execution-scoped runtime state down through `PipelineBuilder`,
-// physical operators, and `ExpressionExecutor`:
-//   - Positional query parameters `$1..$n` (`params`)
-//   - Active statement `Transaction*` and `Catalog*` snapshot for subqueries
-//   - Correlated enclosing-query row stack (`outer_rows`)
-//   - Shared per-statement uncorrelated subquery result cache
-//     (`subquery_cache`)
+// physical operators, and `ExpressionExecutor`, split into three explicit
+// sub-structs:
+//   - `EngineServices`: database-lifetime services (`catalog`, `memory_manager`,
+//     `temp_block_manager`, `parallel_executor`, `olap_gate`)
+//   - `QueryConfig`: per-statement immutable configuration (`params`, `txn`,
+//     `timezone`, `search_path`, `work_mem`, spill codec, parallel/AQE knobs)
+//   - `QueryState`: mutable statement-execution state (`activity`,
+//     `subquery_cache`, `cte_states`, `outer_rows`, telemetry accumulators)
 //
-// `ExecContext` intentionally remains an aggregate with `params` first so
-// parameterized unit tests and simple callers can brace-initialize `{&params}`
-// or pass `nullptr` with zero allocation overhead.
+// Parameterized unit tests and simple callers can construct a minimal context
+// with `ExecContext::WithParams(&params)` or pass `nullptr`.
 // =============================================================================
 
 #include <cstdint>

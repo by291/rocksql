@@ -1870,6 +1870,7 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
     outer_ctx.parent = parent_ctx;
     outer_ctx.cte_scope = &anchor_scope;
     outer_ctx.catalog = catalog;
+    outer_ctx.view_expand_state = view_state;
 
     if (Status st = BindSetOrderAndLimit(q, outer_ctx, &shell); !st.ok()) {
       return st;

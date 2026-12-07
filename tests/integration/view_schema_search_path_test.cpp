@@ -591,6 +591,24 @@ TEST_F(ViewSchemaSearchPathTest, EdgeCasesAndRegressions) {
   ExpectError(*sess, "DROP TABLE pg_class", SqlState::WRONG_OBJECT_TYPE);
   ExpectError(*sess, "DROP TABLE IF EXISTS pg_class",
               SqlState::WRONG_OBJECT_TYPE);
+
+  // Recursive CTE `LIMIT` / `OFFSET` subqueries inside a `CREATE VIEW` must
+  // propagate `view_expand_state` so view dependencies on referenced tables
+  // are recorded and enforced on `DROP TABLE`.
+  ExecOk(*sess, "CREATE TABLE rcte_dep_tbl (id INT PRIMARY KEY)");
+  ExecOk(*sess, "INSERT INTO rcte_dep_tbl VALUES (2)");
+  ExecOk(*sess,
+         "CREATE VIEW rcte_dep_v AS "
+         "WITH RECURSIVE r(n) AS ("
+         "  SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 "
+         "  ORDER BY n LIMIT (SELECT MAX(id) FROM rcte_dep_tbl)"
+         ") SELECT n FROM r");
+  EXPECT_EQ(ExecOk(*sess, "SELECT COUNT(*) FROM rcte_dep_v").rows[0][0].GetInt8(),
+            2);
+  ExpectError(*sess, "DROP TABLE rcte_dep_tbl",
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  ExecOk(*sess, "DROP VIEW rcte_dep_v");
+  ExecOk(*sess, "DROP TABLE rcte_dep_tbl");
 }
 
 TEST_F(ViewSchemaSearchPathTest, ConcurrentZeroTlsContextIsolation) {

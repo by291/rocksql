@@ -547,9 +547,6 @@ Status TempBlockManager::SpillBufferToDisk(const uint8_t* raw_data,
 
   const uint64_t disk_bytes =
       static_cast<uint64_t>(TempBlockStream::kFrameHeaderBytes + stored_len);
-  total_spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
-  total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
-                                     std::memory_order_relaxed);
 
   *out_path = std::move(path);
   *out_stored_flag = stored_flag;
@@ -570,7 +567,7 @@ Result<bool> TempBlockManager::EvictOldestUnpinnedForTracker(
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& [id, entry] : blocks_) {
       if (id == exclude_id || entry->tracker != tracker || !entry->resident ||
-          entry->pin_count > 0) {
+          entry->pin_count > 0 || entry->tracked_bytes == 0) {
         continue;
       }
       if (entry->lru_tick < oldest_tick) {
@@ -632,6 +629,9 @@ Result<TempBlockId> TempBlockManager::CreateBlock(
       return st;
     }
 
+    total_spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
+    total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
+                                       std::memory_order_relaxed);
     if (tracker != nullptr) {
       tracker->RecordSpill(disk_bytes, static_cast<uint64_t>(raw_len));
     }
@@ -746,16 +746,29 @@ Result<PinnedBlockGuard> TempBlockManager::PinBlock(TempBlockId id) {
         const uint32_t hdr_raw_len = binary_codec::DecodeU32Le(hdr + 1);
         const uint32_t stored_len = binary_codec::DecodeU32Le(hdr + 5);
 
+        const bool valid_flags = (flags == TempBlockStream::kFrameFlagRaw ||
+                                  flags == TempBlockStream::kFrameFlagLz4 ||
+                                  flags == TempBlockStream::kFrameFlagZstd);
+        const bool valid_stored_len =
+            (flags == TempBlockStream::kFrameFlagRaw)
+                ? (static_cast<size_t>(stored_len) == raw_len)
+                : (stored_len > 0 && static_cast<size_t>(stored_len) < raw_len);
+
         if (static_cast<size_t>(hdr_raw_len) != raw_len) {
           load_st = Status::Errorf(
               SqlState::INTERNAL_ERROR,
               "TempBlockManager block {} header raw_len {} != expected {}", id,
               hdr_raw_len, raw_len);
-        } else if (stored_len > TempBlockStream::kMaxFrameRawBytes) {
+        } else if (!valid_flags) {
           load_st = Status::Errorf(
               SqlState::INTERNAL_ERROR,
-              "TempBlockManager block {} invalid stored_len {}", id,
-              stored_len);
+              "TempBlockManager block {} unknown compression flag {}", id,
+              flags);
+        } else if (!valid_stored_len) {
+          load_st = Status::Errorf(
+              SqlState::INTERNAL_ERROR,
+              "TempBlockManager block {} invalid stored_len {} for raw_len {}",
+              id, stored_len, raw_len);
         } else {
           std::vector<uint8_t> stored_buf(stored_len);
           load_st = PreadAll(fd, stored_buf.data(), stored_len, sizeof(hdr));
@@ -778,31 +791,62 @@ Result<PinnedBlockGuard> TempBlockManager::PinBlock(TempBlockId id) {
     return load_st;
   }
 
-  std::lock_guard<std::mutex> lk(mu_);
-  auto it = blocks_.find(id);
-  if (it == blocks_.end()) {
-    if (bound_tracker != nullptr && reserved_bytes > 0) {
-      bound_tracker->Release(reserved_bytes);
+  const uint8_t* pinned_ptr = nullptr;
+  size_t pinned_len = 0;
+  bool block_vanished = false;
+  uint64_t redundant_reserved_bytes = 0;
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = blocks_.find(id);
+    if (it == blocks_.end()) {
+      block_vanished = true;
+      redundant_reserved_bytes = reserved_bytes;
+    } else {
+      BlockEntry& entry = *it->second;
+
+      // Another thread may have concurrently finished reloading this block
+      // while we performed disk I/O outside `mu_`. Never overwrite an already-
+      // resident buffer (which could invalidate another thread's live
+      // `PinnedBlockGuard::data()` pointer or double-count stats); instead pin
+      // the existing resident buffer and release our speculative reservation.
+      if (entry.resident) {
+        if (entry.pin_count == 0) {
+          ++pinned_blocks_;
+        }
+        ++entry.pin_count;
+        entry.lru_tick = ++lru_clock_;
+        pinned_ptr = entry.raw_data.data();
+        pinned_len = entry.raw_data.size();
+        redundant_reserved_bytes = reserved_bytes;
+      } else {
+        entry.raw_data = std::move(loaded);
+        entry.tracked_bytes = reserved_bytes;
+        entry.resident = true;
+        if (entry.pin_count == 0) {
+          ++pinned_blocks_;
+        }
+        ++entry.pin_count;
+        entry.lru_tick = ++lru_clock_;
+        ++resident_blocks_;
+        resident_bytes_ += static_cast<uint64_t>(raw_len);
+        ++reload_count_;
+        pinned_ptr = entry.raw_data.data();
+        pinned_len = entry.raw_data.size();
+      }
     }
+  }
+
+  if (bound_tracker != nullptr && redundant_reserved_bytes > 0) {
+    bound_tracker->Release(redundant_reserved_bytes);
+  }
+
+  if (block_vanished) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "TempBlockManager::PinBlock block {} vanished", id);
   }
 
-  BlockEntry& entry = *it->second;
-  entry.raw_data = std::move(loaded);
-  entry.tracked_bytes = reserved_bytes;
-  entry.resident = true;
-  if (entry.pin_count == 0) {
-    ++pinned_blocks_;
-  }
-  ++entry.pin_count;
-  entry.lru_tick = ++lru_clock_;
-  ++resident_blocks_;
-  resident_bytes_ += static_cast<uint64_t>(raw_len);
-  ++reload_count_;
-
-  return PinnedBlockGuard(this, id, entry.raw_data.data(),
-                          entry.raw_data.size());
+  return PinnedBlockGuard(this, id, pinned_ptr, pinned_len);
 }
 
 Status TempBlockManager::EvictBlock(TempBlockId id) {
@@ -812,7 +856,6 @@ Status TempBlockManager::EvictBlock(TempBlockId id) {
   std::vector<uint8_t> bytes_to_spill;
   SpillCompressionCodec codec = SpillCompressionCodec::LZ4;
   MemoryTracker* bound_tracker = nullptr;
-  uint64_t tracked_bytes = 0;
   size_t raw_len = 0;
   bool needs_disk_write = false;
 
@@ -837,7 +880,6 @@ Status TempBlockManager::EvictBlock(TempBlockId id) {
     }
 
     bound_tracker = entry.tracker;
-    tracked_bytes = entry.tracked_bytes;
     raw_len = entry.raw_len;
     codec = entry.codec;
     needs_disk_write = entry.disk_path.empty();
@@ -860,47 +902,62 @@ Status TempBlockManager::EvictBlock(TempBlockId id) {
     }
   }
 
+  bool committed_new_disk_write = false;
+  uint64_t bytes_to_release = 0;
+  std::string discard_disk_path;
+
   {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = blocks_.find(id);
     if (it == blocks_.end()) {
-      if (!new_disk_path.empty()) {
-        ::unlink(new_disk_path.c_str());
+      discard_disk_path = std::move(new_disk_path);
+    } else {
+      BlockEntry& entry = *it->second;
+      if (entry.pin_count > 0 || !entry.resident) {
+        discard_disk_path = std::move(new_disk_path);
+      } else {
+        // Only adopt `new_disk_path` if no concurrent eviction already
+        // persisted a backing file for this immutable block; otherwise unlink
+        // our duplicate file outside `mu_` so zero orphan `.spill` files leak.
+        if (needs_disk_write) {
+          if (entry.disk_path.empty()) {
+            entry.disk_path = std::move(new_disk_path);
+            entry.stored_flag = stored_flag;
+            entry.disk_bytes = disk_bytes;
+            committed_new_disk_write = true;
+          } else {
+            discard_disk_path = std::move(new_disk_path);
+          }
+        }
+
+        bytes_to_release = entry.tracked_bytes;
+        entry.resident = false;
+        entry.tracked_bytes = 0;
+        entry.raw_data.clear();
+        entry.raw_data.shrink_to_fit();
+
+        --resident_blocks_;
+        resident_bytes_ -= static_cast<uint64_t>(raw_len);
+        ++eviction_count_;
       }
-      return Status::Ok();
     }
-
-    BlockEntry& entry = *it->second;
-    if (entry.pin_count > 0 || !entry.resident) {
-      if (!new_disk_path.empty()) {
-        ::unlink(new_disk_path.c_str());
-      }
-      return Status::Ok();
-    }
-
-    if (needs_disk_write) {
-      entry.disk_path = std::move(new_disk_path);
-      entry.stored_flag = stored_flag;
-      entry.disk_bytes = disk_bytes;
-    }
-
-    entry.resident = false;
-    entry.tracked_bytes = 0;
-    entry.raw_data.clear();
-    entry.raw_data.shrink_to_fit();
-
-    --resident_blocks_;
-    resident_bytes_ -= static_cast<uint64_t>(raw_len);
-    ++eviction_count_;
   }
 
-  if (bound_tracker != nullptr) {
-    if (needs_disk_write) {
+  if (!discard_disk_path.empty()) {
+    ::unlink(discard_disk_path.c_str());
+  }
+
+  if (committed_new_disk_write) {
+    total_spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
+    total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
+                                       std::memory_order_relaxed);
+    if (bound_tracker != nullptr) {
       bound_tracker->RecordSpill(disk_bytes, static_cast<uint64_t>(raw_len));
     }
-    if (tracked_bytes > 0) {
-      bound_tracker->Release(tracked_bytes);
-    }
+  }
+
+  if (bound_tracker != nullptr && bytes_to_release > 0) {
+    bound_tracker->Release(bytes_to_release);
   }
 
   return Status::Ok();
@@ -1381,6 +1438,16 @@ bool TempBlockStream::Reader::LoadNextFrame() {
       return false;
     }
   } else {
+    if (stored_len == 0 || stored_len >= raw_len) {
+      status_ = Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "corrupted compressed spill frame: invalid stored_len {} for "
+          "raw_len {}",
+          stored_len, raw_len);
+      valid_ = false;
+      return false;
+    }
+
     compressed_buf_.resize(stored_len);
     if (Status body_st = PreadExact(compressed_buf_.data(), stored_len);
         !body_st.ok()) {

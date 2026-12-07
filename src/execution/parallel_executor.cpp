@@ -45,22 +45,12 @@ struct TaskGroup {
   const ExecContext* exec_ctx = nullptr;
   uint32_t total_workers = 0;
 
-  // Coordinator thread-local execution context propagated to helper threads
-  // so timezone-sensitive functions/casts, `search_path` lookups, and
-  // uncommitted per-transaction catalog overlays behave identically across all
-  // morsels. Safe because `RunParallel()` waits for all helpers via `done_cv`
-  // before returning to the coordinator's RAII scope guards.
-  //
   // IMPORTANT (BlockingWaitHooks Invariant): `WorkerPool`'s thread-local
   // `BlockingWaitHooks` are intentionally NOT propagated to `ParallelExecutor`
-  // helper threads. `WorkerPool::HandleEnterBlocking` decrements
-  // `general_running_` (with `assert(general_running_ > 0)`) exclusively for
-  // OS threads owned by `WorkerPool`; invoking it from a `ParallelExecutor`
-  // Note: `ScopedBlockingWait` is NOT propagated into worker tasks — the
-  // worker pool threads are separate from `PgServer::WorkerPool`, so pushing
-  // `ScopedBlockingWait` onto a `ParallelExecutor` helper thread would corrupt
-  // `WorkerPool`'s active/blocked thread counts. Instead, the coordinator
-  // thread already brackets its `done_cv.wait(...)` below in
+  // helper threads. `ParallelExecutor` threads are separate from
+  // `PgServer::WorkerPool`, so pushing `ScopedBlockingWait` onto a helper
+  // thread would corrupt `WorkerPool`'s active/blocked thread counts. Instead,
+  // the coordinator thread brackets its `done_cv.wait(...)` below in
   // `ScopedBlockingWait` so `WorkerPool` compensates while the coordinator
   // waits on helper morsels.
   //

@@ -527,9 +527,20 @@ def main() -> int:
         for lineno, raw_line in enumerate(code.splitlines(), 1):
             line = re.sub(r"//.*", "", raw_line)
             if forbidden_tls_re.search(line):
-                forbidden_tls_hits.append(f"{rel}:{lineno}")
+                forbidden_tls_hits.append(f"src/{rel}:{lineno}")
             if thread_local_re.search(line) and rel not in tls_allowlist:
                 unexpected_tls_files.add(rel)
+
+    if tests_root.exists():
+        for ext in ("*.hpp", "*.cpp"):
+            for path in sorted(tests_root.rglob(ext)):
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                text = path.read_text(encoding="utf-8", errors="replace")
+                code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+                for lineno, raw_line in enumerate(code.splitlines(), 1):
+                    line = re.sub(r"//.*", "", raw_line)
+                    if forbidden_tls_re.search(line):
+                        forbidden_tls_hits.append(f"{rel}:{lineno}")
 
     if forbidden_tls_hits or unexpected_tls_files:
         failures.append(

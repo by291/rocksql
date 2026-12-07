@@ -5,10 +5,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <barrier>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/io/temp_block_manager.hpp"
@@ -301,6 +304,113 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
   EXPECT_EQ(cnt.value()[0].rows[0][0].ToPgText(), "500");
   EXPECT_EQ(cnt.value()[0].rows[0][1].ToPgText(), "1");
   EXPECT_EQ(cnt.value()[0].rows[0][2].ToPgText(), "500");
+}
+
+TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
+  TempDirGuard dir("rocksql_tbm_conc_pin_evict");
+  TempBlockManager mgr(dir.path().string());
+
+  constexpr size_t kBlockSize = 64 * 1024;
+  std::vector<uint8_t> payload(kBlockSize);
+  for (size_t i = 0; i < kBlockSize; ++i) {
+    payload[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+  }
+
+  // Shared untracked block reloaded simultaneously by 4 threads across 25
+  // eviction rounds: verifies zero UAF on live `PinnedBlockGuard::data()`,
+  // exact `resident_blocks`/`resident_bytes` accounting, and zero leaked
+  // `.spill` files when `EvictBlock` races concurrently.
+  auto id_res = mgr.CreateBlock(payload, /*tracker=*/nullptr,
+                                SpillCompressionCodec::LZ4);
+  ASSERT_TRUE(id_res.ok()) << id_res.status().message();
+  const TempBlockId bid = id_res.value();
+
+  // Also register a 0-byte tracked block to verify `EvictOldestUnpinnedForTracker`
+  // skips zero-byte entries rather than writing useless 9-byte files.
+  MemoryManager mem_mgr(/*global_limit=*/256 * 1024);
+  MemoryTracker zero_tracker(&mem_mgr, /*query_limit=*/64 * 1024);
+  auto zero_id_res =
+      mgr.CreateBlock({}, &zero_tracker, SpillCompressionCodec::LZ4);
+  ASSERT_TRUE(zero_id_res.ok());
+  const TempBlockId zero_bid = zero_id_res.value();
+
+  constexpr int kThreads = 4;
+  constexpr int kRounds = 25;
+  for (int round = 0; round < kRounds; ++round) {
+    ASSERT_TRUE(mgr.EvictBlock(bid).ok());
+
+    std::barrier start_gate(kThreads);
+    std::atomic<bool> mismatch{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+
+    for (int t = 0; t < kThreads; ++t) {
+      workers.emplace_back([&]() {
+        start_gate.arrive_and_wait();
+        auto guard_res = mgr.PinBlock(bid);
+        if (!guard_res.ok()) {
+          mismatch.store(true, std::memory_order_relaxed);
+          return;
+        }
+        auto guard = std::move(guard_res).value();
+        if (guard.data().size() != payload.size() ||
+            std::memcmp(guard.data().data(), payload.data(), payload.size()) !=
+                0) {
+          mismatch.store(true, std::memory_order_relaxed);
+        }
+      });
+    }
+
+    for (auto& w : workers) {
+      w.join();
+    }
+    ASSERT_FALSE(mismatch.load());
+
+    const TempBlockStats st = mgr.GetStats();
+    EXPECT_EQ(st.pinned_blocks, 0u);
+    EXPECT_EQ(st.resident_blocks, 2u);
+    EXPECT_EQ(st.resident_bytes, static_cast<uint64_t>(kBlockSize));
+  }
+
+  // Concurrent `EvictBlock` race on a fresh resident block must never leak
+  // duplicate `.spill` files on disk.
+  auto race_id_res = mgr.CreateBlock(payload, /*tracker=*/nullptr,
+                                     SpillCompressionCodec::ZSTD);
+  ASSERT_TRUE(race_id_res.ok());
+  const TempBlockId race_bid = race_id_res.value();
+  {
+    std::barrier evict_gate(kThreads);
+    std::vector<std::thread> evictors;
+    evictors.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+      evictors.emplace_back([&]() {
+        evict_gate.arrive_and_wait();
+        (void)mgr.EvictBlock(race_bid);
+      });
+    }
+    for (auto& w : evictors) {
+      w.join();
+    }
+  }
+
+  mgr.DestroyBlock(race_bid);
+  mgr.DestroyBlock(bid);
+  mgr.DestroyBlock(zero_bid);
+
+  const TempBlockStats final_st = mgr.GetStats();
+  EXPECT_EQ(final_st.active_blocks, 0u);
+  EXPECT_EQ(final_st.resident_blocks, 0u);
+  EXPECT_EQ(final_st.resident_bytes, 0u);
+  EXPECT_EQ(final_st.pinned_blocks, 0u);
+  EXPECT_EQ(zero_tracker.used_bytes(), 0u);
+
+  // Confirm zero orphaned `.spill` files remain in the spill directory.
+  size_t remaining_files = 0;
+  for (const auto& entry : fs::directory_iterator(dir.path())) {
+    (void)entry;
+    ++remaining_files;
+  }
+  EXPECT_EQ(remaining_files, 0u);
 }
 
 }  // namespace
