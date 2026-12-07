@@ -233,6 +233,10 @@ add_library(rocksql_core STATIC
   src/execution/parallel_executor.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp
+  src/execution/pipeline_driver.cpp
+  src/execution/telemetry.cpp
+  src/execution/parallel_gather.cpp
+  src/execution/dag_scheduler.cpp
   src/execution/aqe_safety_gates.cpp
   src/execution/pipeline_builder.cpp
   src/execution/range_split_utils.cpp

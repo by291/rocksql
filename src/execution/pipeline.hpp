@@ -48,6 +48,7 @@ class Catalog;
 class PhysicalDelete;
 class PhysicalInsert;
 class PhysicalUpdate;
+class PipelineDriver;
 class Transaction;
 struct DmlReturningState;
 struct HashJoinState;
@@ -205,43 +206,17 @@ class Pipeline {
   }
 
  private:
-  // Lock-free stage-local telemetry accumulator populated across all batches
-  // of a sequential `Execute()`, streaming `PullNextChunk()`, or parallel
-  // coordinator drain pass and flushed ONCE via `FlushLocalTelemetry()`.
-  struct LocalTelemetry {
-    uint64_t src_rows = 0;
-    double src_ms = 0.0;
-    bool src_touched = false;
-    std::vector<uint64_t> op_rows;
-    std::vector<double> op_ms;
-    std::vector<uint8_t> op_touched;
-    double sink_ms = 0.0;
-    bool sink_touched = false;
-    bool flushed = false;
-  };
-
-  // Persistent per-stage cursor state enabling `PullNextChunk()` to pause and
-  // resume cleanly across arbitrary chains of `Filter`, `Projection`, `Limit`,
-  // and `HAVE_MORE_OUTPUT` fan-out operators (`HashJoinProbe`, `INLJ`).
+  // Persistent per-stage streaming handle wrapping `PipelineDriver` so
+  // `PullNextChunk()` can pause and resume cleanly across arbitrary operator
+  // chains and hand off from `ParallelGatherState` into coordinator drain.
   struct StreamState {
     bool initialized = false;
     bool closed = false;
-    bool source_exhausted = false;
     bool finished = false;
-    size_t drain_op_idx = 0;
-    DataChunk source_chunk;
-    std::vector<DataChunk> op_chunks;
-    std::vector<uint8_t> op_has_more;
-    std::vector<uint8_t> op_finished;
-    LocalTelemetry local_tel;
+    bool source_short_circuited = false;
+    std::unique_ptr<PipelineDriver> driver;
   };
 
-  void FlushLocalTelemetry(LocalTelemetry* local) noexcept;
-  [[nodiscard]] Status PushThroughOperators(size_t op_idx,
-                                            const DataChunk& input,
-                                            std::vector<DataChunk>* op_chunks,
-                                            size_t* finished_cutoff,
-                                            LocalTelemetry* local_tel);
   [[nodiscard]] bool CanParallelizePipeline() const noexcept;
   [[nodiscard]] bool CanParallelizeStreamingGather() const noexcept;
   // Computes the sequential `DataChunk` capacity (`1..kStandardVectorSize`)
@@ -258,6 +233,9 @@ class Pipeline {
   [[nodiscard]] Result<bool> ExecuteParallel(uint32_t num_workers);
 
   struct ParallelGatherState;
+  struct ParallelGatherDeleter {
+    void operator()(ParallelGatherState* p) const noexcept;
+  };
   struct MovePreparedTag {};
   Pipeline(Pipeline&& other, MovePreparedTag) noexcept;
   [[nodiscard]] static Pipeline&& PrepareForMove(Pipeline&& other) noexcept;
@@ -284,7 +262,7 @@ class Pipeline {
   bool execute_called_ = false;
   uint32_t worker_budget_override_ = 0;
   StreamState stream_;
-  std::unique_ptr<ParallelGatherState> gather_;
+  std::unique_ptr<ParallelGatherState, ParallelGatherDeleter> gather_;
 };
 
 // Executes a topologically ordered multi-pipeline DAG for queries and DML.

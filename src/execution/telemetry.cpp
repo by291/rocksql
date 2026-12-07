@@ -1,0 +1,197 @@
+// =============================================================================
+// execution/telemetry.cpp — Per-Node EXPLAIN ANALYZE Telemetry Table & Flush
+// =============================================================================
+//
+// Implements `detail::PipelineTelemetryTable` (insertion-ordered per-plan-node
+// runtime statistics) and `detail::FlushLocalTelemetry()` (lock-free stage-
+// local batch accumulator commit).
+// =============================================================================
+
+#include "execution/pipeline.hpp"
+#include "execution/pipeline_driver.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <mutex>
+#include <vector>
+
+namespace rocksql::detail {
+
+size_t PipelineTelemetryTable::RegisterLocked(const PhysicalPlanNode* node) {
+  assert(node != nullptr);
+  auto [it, inserted] = index_by_node.emplace(node, records.size());
+  if (inserted) {
+    OperatorTelemetry tel;
+    tel.plan_node = node;
+    records.push_back(tel);
+  }
+  return it->second;
+}
+
+size_t PipelineTelemetryTable::Register(const PhysicalPlanNode* node) {
+  std::lock_guard<std::mutex> lk(mu);
+  return RegisterLocked(node);
+}
+
+void PipelineTelemetryTable::IncrementLoops(const PhysicalPlanNode* node,
+                                            uint64_t delta) {
+  if (node == nullptr || delta == 0) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].loops += delta;
+}
+
+void PipelineTelemetryTable::AddStats(const PhysicalPlanNode* node,
+                                      uint64_t rows, double elapsed_ms) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].actual_rows += rows;
+  records[idx].elapsed_ms += elapsed_ms;
+}
+
+void PipelineTelemetryTable::AddStatsBatch(std::span<const StatDelta> deltas) {
+  if (deltas.empty()) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  for (const StatDelta& d : deltas) {
+    if (d.node == nullptr) {
+      continue;
+    }
+    const size_t idx = RegisterLocked(d.node);
+    records[idx].actual_rows += d.rows;
+    records[idx].elapsed_ms += d.elapsed_ms;
+  }
+}
+
+void PipelineTelemetryTable::RecordMemoryStats(
+    const PhysicalPlanNode* node, uint64_t peak_memory_bytes,
+    uint64_t spilled_bytes_delta, uint32_t spill_runs_delta,
+    uint64_t spilled_uncompressed_bytes_delta) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].peak_memory_bytes =
+      std::max(records[idx].peak_memory_bytes, peak_memory_bytes);
+  records[idx].spilled_bytes += spilled_bytes_delta;
+  records[idx].spilled_uncompressed_bytes +=
+      (spilled_uncompressed_bytes_delta > 0) ? spilled_uncompressed_bytes_delta
+                                             : spilled_bytes_delta;
+  records[idx].spill_runs += spill_runs_delta;
+}
+
+void PipelineTelemetryTable::RecordWorkersUsed(const PhysicalPlanNode* node,
+                                               uint32_t workers) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].workers_used = std::max(records[idx].workers_used, workers);
+}
+
+void PipelineTelemetryTable::AddRfFilteredRows(const PhysicalPlanNode* node,
+                                               uint64_t rows) {
+  if (node == nullptr || rows == 0) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].rf_filtered_rows += rows;
+}
+
+void PipelineTelemetryTable::RecordAqeAction(const PhysicalPlanNode* node,
+                                             uint8_t aqe_flag) {
+  if (node == nullptr || aqe_flag == 0) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].aqe_flags |= aqe_flag;
+}
+
+void PipelineTelemetryTable::AddProfileStats(
+    const PhysicalPlanNode* node, double io_wait_ms, double lock_wait_ms,
+    uint64_t multiget_calls, uint64_t multiget_keys, uint64_t block_cache_hits,
+    uint64_t block_cache_misses, uint64_t storage_bytes_read) {
+  if (node == nullptr) {
+    return;
+  }
+  if (io_wait_ms <= 0.0 && lock_wait_ms <= 0.0 && multiget_calls == 0 &&
+      multiget_keys == 0 && block_cache_hits == 0 && block_cache_misses == 0 &&
+      storage_bytes_read == 0) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].io_wait_ms += io_wait_ms;
+  records[idx].lock_wait_ms += lock_wait_ms;
+  records[idx].multiget_calls += multiget_calls;
+  records[idx].multiget_keys += multiget_keys;
+  records[idx].block_cache_hits += block_cache_hits;
+  records[idx].block_cache_misses += block_cache_misses;
+  records[idx].storage_bytes_read += storage_bytes_read;
+}
+
+void FlushLocalTelemetry(PipelineTelemetryTable* telemetry,
+                         const PhysicalPlanNode* source_plan,
+                         std::span<const PhysicalPlanNode* const> op_plans,
+                         const PhysicalPlanNode* sink_plan,
+                         LocalTelemetry* local,
+                         bool record_touched_flags) noexcept {
+  if (local == nullptr || local->flushed) {
+    return;
+  }
+  local->flushed = true;
+
+  if (telemetry == nullptr) {
+    return;
+  }
+
+  std::vector<PipelineTelemetryTable::StatDelta> deltas;
+  deltas.reserve(2 + local->op_rows.size());
+
+  if (source_plan != nullptr &&
+      ((record_touched_flags && local->src_touched) || local->src_rows > 0 ||
+       local->src_ms > 0.0)) {
+    deltas.push_back({source_plan, local->src_rows, local->src_ms});
+  }
+
+  for (size_t i = 0; i < local->op_rows.size(); ++i) {
+    const PhysicalPlanNode* op_node =
+        (i < op_plans.size()) ? op_plans[i] : nullptr;
+    const bool touched = record_touched_flags &&
+                         i < local->op_touched.size() &&
+                         local->op_touched[i] != 0;
+    if (op_node != nullptr &&
+        (touched || local->op_rows[i] > 0 || local->op_ms[i] > 0.0)) {
+      deltas.push_back({op_node, local->op_rows[i], local->op_ms[i]});
+    }
+  }
+
+  if (sink_plan != nullptr &&
+      ((record_touched_flags && local->sink_touched) || local->sink_ms > 0.0)) {
+    deltas.push_back({sink_plan, /*rows=*/0, local->sink_ms});
+  }
+
+  if (!deltas.empty()) {
+    telemetry->AddStatsBatch(deltas);
+  }
+}
+
+}  // namespace rocksql::detail

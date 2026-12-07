@@ -28,6 +28,7 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "execution/pipeline_driver.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
 #include "execution/data_chunk.hpp"
@@ -402,6 +403,201 @@ TEST(ParallelSinkBaseTest, TagCheckedWorkerDowncastAndMismatchRejection) {
   auto par_res = qr_sink.CombineAndFinalizeParallel(&mismatched, 2u);
   ASSERT_FALSE(par_res.ok());
   EXPECT_EQ(par_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+}
+
+TEST(PipelineDriverTest, EarlyFinishDownstreamFanoutDrainAndSinkStop) {
+  const std::vector<LogicalType> kIntTypes = {LogicalType{TypeId::INT4}};
+
+  // Emits 3 single-row batches `[10]`, `[20]`, `[30]`.
+  class CountingSource final : public PhysicalSource {
+   public:
+    explicit CountingSource(std::vector<LogicalType> types)
+        : types_(std::move(types)) {}
+
+    Result<SourceResult> GetData(DataChunk* out_chunk) override {
+      if (emitted_ >= 3) {
+        return SourceResult::FINISHED;
+      }
+      ++emitted_;
+      out_chunk->data(0).SetValue(0, Value::MakeInt4(emitted_ * 10));
+      out_chunk->SetCardinality(1);
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+
+    const std::vector<LogicalType>& OutputTypes() const noexcept override {
+      return types_;
+    }
+
+    int emitted_ = 0;
+
+   private:
+    std::vector<LogicalType> types_;
+  };
+
+  // Finishes immediately on the very first input row (`FINISHED` with 1 row)
+  // and fails the test if `Drain()` is ever invoked after `FINISHED`.
+  class EarlyFinishOp final : public PhysicalOperator {
+   public:
+    explicit EarlyFinishOp(std::vector<LogicalType> types)
+        : types_(std::move(types)) {}
+
+    Result<OperatorResult> Execute(const DataChunk& in,
+                                   DataChunk* out) override {
+      out->data(0).SetValue(0, in.data(0).GetValue(0));
+      out->SetCardinality(1);
+      return OperatorResult::FINISHED;
+    }
+
+    Result<OperatorResult> Drain(DataChunk*) override {
+      ++drain_calls_;
+      return OperatorResult::FINISHED;
+    }
+
+    const std::vector<LogicalType>& OutputTypes() const noexcept override {
+      return types_;
+    }
+
+    int drain_calls_ = 0;
+
+   private:
+    std::vector<LogicalType> types_;
+  };
+
+  // Fans out every input row `v` into 2 separate chunks (`v + 1`, `v + 2`) via
+  // `HAVE_MORE_OUTPUT`, then emits one post-EOF `Drain()` sentinel `999`.
+  class FanoutAndDrainOp final : public PhysicalOperator {
+   public:
+    explicit FanoutAndDrainOp(std::vector<LogicalType> types)
+        : types_(std::move(types)) {}
+
+    Result<OperatorResult> Execute(const DataChunk& in,
+                                   DataChunk* out) override {
+      const int32_t base = in.data(0).GetValue(0).GetInt4();
+      if (phase_ == 0) {
+        phase_ = 1;
+        out->data(0).SetValue(0, Value::MakeInt4(base + 1));
+        out->SetCardinality(1);
+        return OperatorResult::HAVE_MORE_OUTPUT;
+      }
+      phase_ = 0;
+      out->data(0).SetValue(0, Value::MakeInt4(base + 2));
+      out->SetCardinality(1);
+      return OperatorResult::NEED_MORE_INPUT;
+    }
+
+    Result<OperatorResult> Drain(DataChunk* out) override {
+      if (drained_) {
+        return OperatorResult::FINISHED;
+      }
+      drained_ = true;
+      out->data(0).SetValue(0, Value::MakeInt4(999));
+      out->SetCardinality(1);
+      return OperatorResult::FINISHED;
+    }
+
+    const std::vector<LogicalType>& OutputTypes() const noexcept override {
+      return types_;
+    }
+
+    bool drained_ = false;
+
+   private:
+    std::vector<LogicalType> types_;
+    int phase_ = 0;
+  };
+
+  // 1. Upstream `OperatorResult::FINISHED` stops pulling from source and skips
+  //    upstream `Drain()`, while completing downstream `HAVE_MORE_OUTPUT`
+  //    fan-out AND downstream `Drain()`.
+  {
+    CountingSource src(kIntTypes);
+    EarlyFinishOp op0(kIntTypes);
+    FanoutAndDrainOp op1(kIntTypes);
+    std::vector<PhysicalOperator*> ops = {&op0, &op1};
+
+    PipelineDriverConfig cfg;
+    cfg.source = &src;
+    cfg.ops = ops;
+    cfg.drain_policy = DriverDrainPolicy::ALL_OPERATORS;
+    PipelineDriver driver(cfg);
+
+    std::vector<int32_t> got;
+    DataChunk chunk;
+    while (true) {
+      auto res = driver.NextChunk(&chunk);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      if (res.value() == SourceResult::FINISHED) {
+        break;
+      }
+      ASSERT_EQ(chunk.size(), 1u);
+      got.push_back(chunk.data(0).GetValue(0).GetInt4());
+    }
+    driver.Close(/*close_operators=*/true);
+
+    EXPECT_EQ(src.emitted_, 1);
+    EXPECT_EQ(op0.drain_calls_, 0);
+    EXPECT_TRUE(op1.drained_);
+    ASSERT_EQ(got.size(), 3u);
+    EXPECT_EQ(got[0], 11);
+    EXPECT_EQ(got[1], 12);
+    EXPECT_EQ(got[2], 999);
+  }
+
+  // 2. `SinkResult::FINISHED` stops `RunToSink()` immediately without draining
+  //    upstream operators.
+  {
+    class StopAfterOneSink final : public PhysicalSink {
+     public:
+      Result<SinkResult> Consume(const DataChunk& chunk) override {
+        values_.push_back(chunk.data(0).GetValue(0).GetInt4());
+        return SinkResult::FINISHED;
+      }
+      Status Finalize() override { return Status::Ok(); }
+      std::vector<int32_t> values_;
+    };
+
+    CountingSource src(kIntTypes);
+    FanoutAndDrainOp op0(kIntTypes);
+    std::vector<PhysicalOperator*> ops = {&op0};
+    StopAfterOneSink sink;
+
+    PipelineDriverConfig cfg;
+    cfg.source = &src;
+    cfg.ops = ops;
+    PipelineDriver driver(cfg);
+
+    ASSERT_TRUE(driver.RunToSink(&sink, nullptr).ok());
+    driver.Close(/*close_operators=*/true);
+
+    EXPECT_EQ(src.emitted_, 1);
+    EXPECT_FALSE(op0.drained_);
+    ASSERT_EQ(sink.values_.size(), 1u);
+    EXPECT_EQ(sink.values_[0], 11);
+  }
+
+  // 3. `DrainOpSourceAdapter` + `NextChunkSwap` streams drained batches cleanly.
+  {
+    FanoutAndDrainOp drain_op(kIntTypes);
+    DrainOpSourceAdapter adapter(&drain_op);
+
+    PipelineDriverConfig cfg;
+    cfg.source = &adapter;
+    PipelineDriver driver(cfg);
+
+    DataChunk recycled;
+    recycled.Initialize(kIntTypes, kStandardVectorSize);
+    auto r1 = driver.NextChunkSwap(&recycled);
+    ASSERT_TRUE(r1.ok());
+    EXPECT_EQ(r1.value(), SourceResult::HAVE_MORE_OUTPUT);
+    ASSERT_EQ(recycled.size(), 1u);
+    EXPECT_EQ(recycled.data(0).GetValue(0).GetInt4(), 999);
+
+    recycled.Reset();
+    auto r2 = driver.NextChunkSwap(&recycled);
+    ASSERT_TRUE(r2.ok());
+    EXPECT_EQ(r2.value(), SourceResult::FINISHED);
+    driver.Close(/*close_operators=*/true);
+  }
 }
 
 }  // namespace
