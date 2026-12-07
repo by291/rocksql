@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "common/config.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

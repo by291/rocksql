@@ -33,7 +33,8 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/chunk_utils.hpp"
+#include "runtime/data_chunk.hpp"
 
 namespace rocksql {
 
@@ -65,32 +66,12 @@ void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
 // Row & `DataChunk` Materialization / Transfer Helpers
 // -----------------------------------------------------------------------------
 
-// Extracts one row from `chunk` at `row_idx`, normalizing untyped `SQL_NULL`
-// slots to `schema_types[col]`.
-[[nodiscard]] std::vector<Value> ExtractChunkRow(
-    const DataChunk& chunk, size_t row_idx,
-    std::span<const LogicalType> schema_types);
-
 // Streams up to `kStandardVectorSize` rows starting at `*cursor` from `rows`
 // into `chunk`, advancing `*cursor` and returning `HAVE_MORE_OUTPUT` or
 // `FINISHED`.
 [[nodiscard]] Result<SourceResult> EmitMaterializedRows(
     const std::vector<std::vector<Value>>& rows, size_t col_count,
     size_t* cursor, DataChunk* chunk);
-
-// Writes `row[0 .. row.size() - 1]` into `dst` at logical row `dst_row`,
-// starting at column `dst_col_offset`.
-void WriteRowValuesToChunk(std::span<const Value> row, DataChunk* dst,
-                           size_t dst_row, size_t dst_col_offset);
-
-// Copies all columns of `src` at logical row `src_row` into `dst` at logical
-// row `dst_row`, starting at column `dst_col_offset`.
-void CopyChunkRowToChunk(const DataChunk& src, size_t src_row, DataChunk* dst,
-                         size_t dst_row, size_t dst_col_offset);
-
-// Marks `[dst_col_offset .. dst_col_offset + col_count - 1]` NULL at `dst_row`.
-void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
-                      size_t col_count);
 
 // Pumps `probe_op->Execute(input, ...)` across all `HAVE_MORE_OUTPUT` rounds,
 // appending non-empty chunks into `*out_chunks`.
@@ -134,12 +115,6 @@ struct ProjectedColumnTarget {
     std::span<const ProjectedColumnTarget> targets,
     DataChunk* dst,
     size_t dst_row);
-
-// Pops the next chunk at `*cursor` from `chunks` into `dst` via zero-copy
-// vector references, releasing the drained chunk and returning `true` if a
-// chunk was produced.
-[[nodiscard]] bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks,
-                                          size_t* cursor, DataChunk* dst);
 
 // Computes a deterministic owned-memory byte estimate for `chunk` across all
 // columns: fixed slot buffers, validity masks, variable-length `TEXT`/`BYTEA`/

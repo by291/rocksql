@@ -33,9 +33,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql {
 

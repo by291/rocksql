@@ -25,12 +25,12 @@
 #include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql {
 namespace {

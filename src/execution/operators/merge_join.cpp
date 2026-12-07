@@ -43,67 +43,6 @@ namespace {
 
 constexpr size_t kCancelCheckStride = 4096;
 
-// Copies one logical cell from `src[src_row]` to `dst[dst_row]` without
-// `Value` boxing across all 13 scalar types.
-void CopyVectorCell(const Vector& src, size_t src_row, Vector* dst,
-                    size_t dst_row) {
-  const TypeId tid = src.type().id;
-  if (tid == TypeId::SQL_NULL || src.IsNull(src_row)) {
-    dst->SetNull(dst_row);
-    return;
-  }
-
-  switch (tid) {
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      dst->SetNull(dst_row);
-      return;
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      dst->CopySlotFrom(dst_row, src, src_row);
-      return;
-    case TypeId::BOOLEAN:
-      dst->SetBool(dst_row, src.GetBool(src_row));
-      return;
-    case TypeId::INT4:
-      dst->SetInt4(dst_row, src.GetInt4(src_row));
-      return;
-    case TypeId::INT8:
-      dst->SetInt8(dst_row, src.GetInt8(src_row));
-      return;
-    case TypeId::FLOAT8:
-      dst->SetFloat8(dst_row, src.GetFloat8(src_row));
-      return;
-    case TypeId::TEXT:
-      dst->SetText(dst_row, src.GetText(src_row));
-      return;
-    case TypeId::NUMERIC:
-      dst->SetNumeric(dst_row, src.GetNumeric(src_row));
-      return;
-    case TypeId::DATE:
-      dst->SetDate(dst_row, src.GetDate(src_row));
-      return;
-    case TypeId::TIMESTAMP:
-      dst->SetTimestamp(dst_row, src.GetTimestamp(src_row));
-      return;
-    case TypeId::TIMESTAMPTZ:
-      dst->SetTimestampTz(dst_row, src.GetTimestampTz(src_row));
-      return;
-    case TypeId::INTERVAL:
-      dst->SetInterval(dst_row, src.GetInterval(src_row));
-      return;
-    case TypeId::UUID:
-      dst->SetUuid(dst_row, src.GetUuid(src_row));
-      return;
-    case TypeId::BYTEA:
-      dst->SetBytea(dst_row, src.GetBytea(src_row));
-      return;
-    case TypeId::JSONB:
-      dst->SetJsonb(dst_row, src.GetJsonb(src_row));
-      return;
-  }
-}
-
 // Estimates incremental resident bytes for appending one right row into
 // `right_group_tuples_` (used for proactive `ShouldSpill()` checks).
 uint64_t EstimateRightRowBytes(const RowLayout& layout, const DataChunk& chunk,
@@ -475,8 +414,8 @@ Result<bool> MergeJoinSource::EvaluateResidual(const uint8_t* right_row_ptr) {
 
   eval_chunk_.Reset();
   for (size_t c = 0; c < left_types_.size(); ++c) {
-    CopyVectorCell(left_cursor_.data_chunk.data(c), left_cursor_.row_idx,
-                   &eval_chunk_.data(c), 0);
+    eval_chunk_.data(c).CopySlotFrom(0, left_cursor_.data_chunk.data(c),
+                                     left_cursor_.row_idx);
   }
   right_layout_.WriteCompactRowToChunkAt(right_row_ptr, 0, right_types_.size(),
                                          &eval_chunk_, 0, left_types_.size());
@@ -496,8 +435,8 @@ Result<bool> MergeJoinSource::EvaluateResidual(const uint8_t* right_row_ptr) {
 
 void MergeJoinSource::WriteLeftCells(DataChunk* out, size_t out_row) const {
   for (size_t c = 0; c < left_types_.size(); ++c) {
-    CopyVectorCell(left_cursor_.data_chunk.data(c), left_cursor_.row_idx,
-                   &out->data(c), out_row);
+    out->data(c).CopySlotFrom(out_row, left_cursor_.data_chunk.data(c),
+                              left_cursor_.row_idx);
   }
 }
 
@@ -505,8 +444,8 @@ void MergeJoinSource::WriteRightCursorCells(DataChunk* out,
                                             size_t out_row) const {
   const size_t offset = left_types_.size();
   for (size_t c = 0; c < right_types_.size(); ++c) {
-    CopyVectorCell(right_cursor_.data_chunk.data(c), right_cursor_.row_idx,
-                   &out->data(offset + c), out_row);
+    out->data(offset + c).CopySlotFrom(out_row, right_cursor_.data_chunk.data(c),
+                                       right_cursor_.row_idx);
   }
 }
 

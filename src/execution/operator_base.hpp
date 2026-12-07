@@ -37,9 +37,9 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
-#include "execution/memory_manager.hpp"
-#include "execution/validity_mask.hpp"
+#include "runtime/data_chunk.hpp"
+#include "common/memory_manager.hpp"
+#include "runtime/validity_mask.hpp"
 
 namespace rocksql {
 

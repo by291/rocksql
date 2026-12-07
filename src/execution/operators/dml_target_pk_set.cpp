@@ -11,7 +11,7 @@
 
 #include "common/config.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/hash_utils.hpp"
 #include "txn/spill_store.hpp"
 #include "txn/txn.hpp"

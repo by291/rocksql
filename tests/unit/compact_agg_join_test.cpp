@@ -22,10 +22,10 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
-#include "execution/tuple_data_collection.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 namespace {

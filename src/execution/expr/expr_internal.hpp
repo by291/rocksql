@@ -30,9 +30,9 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql::expr_detail {
 

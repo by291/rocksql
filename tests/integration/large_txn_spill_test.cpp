@@ -62,7 +62,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/operator.hpp"
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"

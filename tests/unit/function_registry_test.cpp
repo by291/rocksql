@@ -18,9 +18,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
 #include "parser/parser.hpp"

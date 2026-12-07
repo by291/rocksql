@@ -32,10 +32,10 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/memory_manager.hpp"
-#include "execution/tuple_data_collection.hpp"
+#include "common/memory_manager.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "function/aggregate_function.hpp"
 
 namespace rocksql::window_detail {

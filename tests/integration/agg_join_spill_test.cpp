@@ -32,7 +32,7 @@
 
 #include "common/config.hpp"
 #include "common/jsonb_utils.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

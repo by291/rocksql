@@ -34,10 +34,10 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql {
 namespace {

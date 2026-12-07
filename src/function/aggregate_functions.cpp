@@ -45,7 +45,7 @@
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
 #include "execution/tuple_utils.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 #include "function/aggregate_function.hpp"
 #include "common/composite_codec.hpp"
 

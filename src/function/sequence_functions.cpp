@@ -41,7 +41,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 #include "function/function_helpers.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"

@@ -29,7 +29,7 @@
 #include "binder/bound_expr.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
 #include "execution/pipeline.hpp"

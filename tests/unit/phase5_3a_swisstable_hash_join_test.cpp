@@ -29,11 +29,11 @@
 #include "binder/bound_expr.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
-#include "execution/hash_table.hpp"
-#include "execution/memory_manager.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/operators/join_operators.hpp"
-#include "execution/tuple_data_collection.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 namespace {

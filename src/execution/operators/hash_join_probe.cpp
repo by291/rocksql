@@ -28,7 +28,6 @@
 namespace rocksql {
 
 using hash_join_detail::CandChunkRefGuard;
-using hash_join_detail::CopyVectorSpanRowToChunk;
 using hash_join_detail::EnsureLocalResidualExecutor;
 using hash_join_detail::EvaluateKeyExpressions;
 using hash_join_detail::HashSeedForDepth;

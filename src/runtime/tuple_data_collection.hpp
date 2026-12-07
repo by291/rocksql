@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/tuple_data_collection.hpp — Compact Row Layout & Block Tuple Store
+// runtime/tuple_data_collection.hpp — Compact Row Layout & Block Tuple Store
 // =============================================================================
 //
 // Cache-friendly, block-allocated row storage replacing `std::vector<Value>`
@@ -47,10 +47,10 @@
 #include <string_view>
 #include <vector>
 
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "execution/data_chunk.hpp"
-#include "execution/memory_manager.hpp"
+#include "runtime/data_chunk.hpp"
 
 namespace rocksql {
 

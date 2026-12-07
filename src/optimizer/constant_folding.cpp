@@ -30,10 +30,10 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "common/jsonb_utils.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql {
 

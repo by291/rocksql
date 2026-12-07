@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/data_chunk.hpp — Horizontal Batch of Columnar Vectors
+// runtime/data_chunk.hpp — Horizontal Batch of Columnar Vectors
 // =============================================================================
 //
 // `DataChunk` represents a horizontal slice of up to `capacity_` (typically
@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "common/type.hpp"
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 namespace rocksql {
 

@@ -67,22 +67,6 @@ void EncodeVectorTupleKey(std::span<const Vector> cols, size_t row_idx,
 // Row & `DataChunk` Materialization / Transfer Helpers
 // -----------------------------------------------------------------------------
 
-std::vector<Value> ExtractChunkRow(const DataChunk& chunk, size_t row_idx,
-                                   std::span<const LogicalType> schema_types) {
-  const size_t col_count = chunk.column_count();
-  std::vector<Value> row;
-  row.reserve(col_count);
-  for (size_t c = 0; c < col_count; ++c) {
-    Value v = chunk.data(c).GetValue(row_idx);
-    if (v.IsNull() && v.Type().id == TypeId::SQL_NULL &&
-        c < schema_types.size()) {
-      v = Value::Null(schema_types[c]);
-    }
-    row.push_back(std::move(v));
-  }
-  return row;
-}
-
 Result<SourceResult> EmitMaterializedRows(
     const std::vector<std::vector<Value>>& rows, size_t col_count,
     size_t* cursor, DataChunk* chunk) {
@@ -114,41 +98,6 @@ Result<SourceResult> EmitMaterializedRows(
   *cursor += batch;
   chunk->SetCardinality(batch);
   return SourceResult::HAVE_MORE_OUTPUT;
-}
-
-void WriteRowValuesToChunk(std::span<const Value> row, DataChunk* dst,
-                           size_t dst_row, size_t dst_col_offset) {
-  assert(dst != nullptr);
-  const size_t col_count = row.size();
-  for (size_t c = 0; c < col_count; ++c) {
-    if (row[c].IsNull()) {
-      dst->data(dst_col_offset + c).SetNull(dst_row);
-    } else {
-      dst->data(dst_col_offset + c).SetValue(dst_row, row[c]);
-    }
-  }
-}
-
-void CopyChunkRowToChunk(const DataChunk& src, size_t src_row, DataChunk* dst,
-                         size_t dst_row, size_t dst_col_offset) {
-  assert(dst != nullptr);
-  const size_t col_count = src.column_count();
-  for (size_t c = 0; c < col_count; ++c) {
-    const Vector& src_col = src.data(c);
-    if (src_col.IsNull(src_row)) {
-      dst->data(dst_col_offset + c).SetNull(dst_row);
-    } else {
-      dst->data(dst_col_offset + c).SetValue(dst_row, src_col.GetValue(src_row));
-    }
-  }
-}
-
-void NullPadChunkCols(DataChunk* dst, size_t dst_row, size_t dst_col_offset,
-                      size_t col_count) {
-  assert(dst != nullptr);
-  for (size_t c = 0; c < col_count; ++c) {
-    dst->data(dst_col_offset + c).SetNull(dst_row);
-  }
 }
 
 Status CollectProbeOperatorChunks(PhysicalOperator* probe_op,
@@ -429,22 +378,6 @@ Status DecodeLiveRowColumnsToChunk(
         dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
         return Status::Ok();
       });
-}
-
-bool DrainBufferedDataChunk(std::vector<DataChunk>* chunks, size_t* cursor,
-                            DataChunk* dst) {
-  assert(chunks != nullptr && cursor != nullptr && dst != nullptr);
-  if (*cursor >= chunks->size()) {
-    return false;
-  }
-
-  DataChunk& src = (*chunks)[(*cursor)++];
-  for (size_t c = 0; c < dst->column_count(); ++c) {
-    dst->data(c).Reference(src.data(c));
-  }
-  dst->SetCardinality(src.size());
-  src = DataChunk{};
-  return true;
 }
 
 namespace {

@@ -23,7 +23,7 @@
 
 #include "common/config.hpp"
 #include "common/value.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/runtime_filter.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

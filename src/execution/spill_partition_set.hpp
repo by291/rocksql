@@ -29,7 +29,7 @@
 #include "common/io/temp_block_manager.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/spill_telemetry.hpp"
 
 namespace rocksql {

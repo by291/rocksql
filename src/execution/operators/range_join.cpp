@@ -75,78 +75,6 @@ void WriteNullColumns(DataChunk* dst, size_t dst_col_offset, size_t col_count,
   }
 }
 
-// Copies one logical cell from `src[src_row]` into `dst[dst_row]` without
-// `Value` boxing across all scalar and composite types.
-void CopyVectorCell(const Vector& src, size_t src_row, Vector* dst,
-                    size_t dst_row) {
-  const TypeId tid = src.type().id;
-  if (tid == TypeId::SQL_NULL || src.IsNull(src_row)) {
-    dst->SetNull(dst_row);
-    return;
-  }
-
-  switch (tid) {
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      dst->SetNull(dst_row);
-      return;
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      dst->CopySlotFrom(dst_row, src, src_row);
-      return;
-    case TypeId::BOOLEAN:
-      dst->SetBool(dst_row, src.GetBool(src_row));
-      return;
-    case TypeId::INT4:
-      dst->SetInt4(dst_row, src.GetInt4(src_row));
-      return;
-    case TypeId::INT8:
-      dst->SetInt8(dst_row, src.GetInt8(src_row));
-      return;
-    case TypeId::FLOAT8:
-      dst->SetFloat8(dst_row, src.GetFloat8(src_row));
-      return;
-    case TypeId::TEXT:
-      dst->SetText(dst_row, src.GetText(src_row));
-      return;
-    case TypeId::NUMERIC:
-      dst->SetNumeric(dst_row, src.GetNumeric(src_row));
-      return;
-    case TypeId::DATE:
-      dst->SetDate(dst_row, src.GetDate(src_row));
-      return;
-    case TypeId::TIMESTAMP:
-      dst->SetTimestamp(dst_row, src.GetTimestamp(src_row));
-      return;
-    case TypeId::TIMESTAMPTZ:
-      dst->SetTimestampTz(dst_row, src.GetTimestampTz(src_row));
-      return;
-    case TypeId::INTERVAL:
-      dst->SetInterval(dst_row, src.GetInterval(src_row));
-      return;
-    case TypeId::UUID:
-      dst->SetUuid(dst_row, src.GetUuid(src_row));
-      return;
-    case TypeId::BYTEA:
-      dst->SetBytea(dst_row, src.GetBytea(src_row));
-      return;
-    case TypeId::JSONB:
-      dst->SetJsonb(dst_row, src.GetJsonb(src_row));
-      return;
-  }
-}
-
-// Copies `col_count` cells from `src` at `src_row` into `dst` starting at
-// `dst_col_offset` at `dst_row`.
-void CopyChunkRowAt(const DataChunk& src, size_t src_row, DataChunk* dst,
-                    size_t dst_col_offset, size_t dst_row) {
-  const size_t n = src.column_count();
-  for (size_t c = 0; c < n; ++c) {
-    CopyVectorCell(src.data(c), src_row, &dst->data(dst_col_offset + c),
-                   dst_row);
-  }
-}
-
 // Bitset helpers for persistent per-block `spilled_build_matched`.
 inline void SetBit(std::vector<uint8_t>& bits, uint64_t idx) noexcept {
   bits[static_cast<size_t>(idx >> 3)] |=
@@ -1172,10 +1100,10 @@ Result<bool> RangeJoinProbeOp::EvaluateResidualForVectorProbe(
     state_->build_row_layout.WriteCompactRowToChunkAt(
         build_row_ptr, state_->payload_offset, state_->build_types.size(),
         &eval_chunk_, 0, 0);
-    CopyChunkRowAt(probe_chunk, probe_row, &eval_chunk_,
-                   state_->build_types.size(), 0);
+    CopyChunkRowToChunk(probe_chunk, probe_row, &eval_chunk_, 0,
+                        state_->build_types.size());
   } else {
-    CopyChunkRowAt(probe_chunk, probe_row, &eval_chunk_, 0, 0);
+    CopyChunkRowToChunk(probe_chunk, probe_row, &eval_chunk_, 0, 0);
     state_->build_row_layout.WriteCompactRowToChunkAt(
         build_row_ptr, state_->payload_offset, state_->build_types.size(),
         &eval_chunk_, 0, state_->probe_types.size());
@@ -1244,17 +1172,17 @@ void RangeJoinProbeOp::EmitMatchedVectorRow(const DataChunk& probe_chunk,
                                             DataChunk* output,
                                             size_t out_row) const {
   if (state_->join_type == JoinType::SEMI) {
-    CopyChunkRowAt(probe_chunk, probe_row, output, 0, out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row, 0);
     return;
   }
   if (state_->output_build_first) {
     state_->build_row_layout.WriteCompactRowToChunkAt(
         build_row_ptr, state_->payload_offset, state_->build_types.size(),
         output, out_row, 0);
-    CopyChunkRowAt(probe_chunk, probe_row, output, state_->build_types.size(),
-                   out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row,
+                        state_->build_types.size());
   } else {
-    CopyChunkRowAt(probe_chunk, probe_row, output, 0, out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row, 0);
     state_->build_row_layout.WriteCompactRowToChunkAt(
         build_row_ptr, state_->payload_offset, state_->build_types.size(),
         output, out_row, state_->probe_types.size());
@@ -1265,15 +1193,15 @@ void RangeJoinProbeOp::EmitUnmatchedVectorProbeRow(
     const DataChunk& probe_chunk, size_t probe_row, DataChunk* output,
     size_t out_row) const {
   if (state_->join_type == JoinType::ANTI) {
-    CopyChunkRowAt(probe_chunk, probe_row, output, 0, out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row, 0);
     return;
   }
   if (state_->output_build_first) {
     WriteNullColumns(output, 0, state_->build_types.size(), out_row);
-    CopyChunkRowAt(probe_chunk, probe_row, output, state_->build_types.size(),
-                   out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row,
+                        state_->build_types.size());
   } else {
-    CopyChunkRowAt(probe_chunk, probe_row, output, 0, out_row);
+    CopyChunkRowToChunk(probe_chunk, probe_row, output, out_row, 0);
     WriteNullColumns(output, state_->probe_types.size(),
                      state_->build_types.size(), out_row);
   }

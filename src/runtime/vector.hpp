@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// execution/vector.hpp — Columnar Vector, SelectionVector & StringHeap Arena
+// runtime/vector.hpp — Columnar Vector, SelectionVector & StringHeap Arena
 // =============================================================================
 //
 // Represents a single typed column batch across three physical layouts:
@@ -42,7 +42,8 @@
 
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "execution/validity_mask.hpp"
+#include "runtime/type_traits.hpp"
+#include "runtime/validity_mask.hpp"
 
 namespace rocksql {
 

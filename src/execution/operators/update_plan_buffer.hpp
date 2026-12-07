@@ -29,7 +29,7 @@
 
 #include "common/status.hpp"
 #include "common/value.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/operators/dml_operators.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "txn/spill_store.hpp"

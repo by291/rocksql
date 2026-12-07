@@ -16,10 +16,12 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "execution/data_chunk.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/memory_manager.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "runtime/chunk_utils.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/type_traits.hpp"
 
 using namespace rocksql;
 
@@ -708,4 +710,102 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
     EXPECT_EQ(total_rows, 400u);
     EXPECT_EQ(ample_mgr.CurrentBytes(), 0u);
   }
+}
+
+TEST(VectorExecTest, TypeTraitsVisitAndCopySlotFrom) {
+  // Compile-time verification that `TypeTraits` faithfully distinguishes
+  // physical `VectorStorageType` vs boxed `ValueType` across scalar, varlen,
+  // composite, and sentinel types.
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::BOOLEAN>::VectorStorageType, uint8_t>);
+  static_assert(std::is_same_v<TypeTraits<TypeId::BOOLEAN>::ValueType, bool>);
+  static_assert(TypeTraits<TypeId::BOOLEAN>::kIsFixedWidth);
+  static_assert(TypeTraits<TypeId::BOOLEAN>::kFixedByteSize == 1);
+
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::INT4>::VectorStorageType, int32_t>);
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::INT8>::VectorStorageType, int64_t>);
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::FLOAT8>::VectorStorageType, double>);
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::NUMERIC>::VectorStorageType, Int128>);
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::TEXT>::VectorStorageType,
+                     std::string_view>);
+  static_assert(
+      std::is_same_v<TypeTraits<TypeId::TEXT>::ValueType, std::string>);
+  static_assert(TypeTraits<TypeId::TEXT>::kIsVarLenBytes);
+  static_assert(!TypeTraits<TypeId::TEXT>::kIsFixedWidth);
+  static_assert(TypeTraits<TypeId::ARRAY>::kIsComposite);
+  static_assert(TypeTraits<TypeId::STRUCT>::kIsComposite);
+  static_assert(TypeTraits<TypeId::SQL_NULL>::kIsNullOrInvalid);
+  static_assert(TypeTraits<TypeId::INVALID>::kIsNullOrInvalid);
+
+  // Verify `VisitType` and `VisitFixedType` across all 17 `TypeId`s.
+  constexpr TypeId kAllTypes[] = {
+      TypeId::BOOLEAN,   TypeId::INT4,        TypeId::INT8,
+      TypeId::FLOAT8,    TypeId::TEXT,        TypeId::NUMERIC,
+      TypeId::DATE,      TypeId::TIMESTAMP,   TypeId::TIMESTAMPTZ,
+      TypeId::INTERVAL,  TypeId::UUID,        TypeId::BYTEA,
+      TypeId::JSONB,     TypeId::ARRAY,       TypeId::STRUCT,
+      TypeId::SQL_NULL,  TypeId::INVALID,
+  };
+  size_t fixed_count = 0;
+  for (TypeId tid : kAllTypes) {
+    const TypeId visited =
+        VisitType(tid, []<TypeId T>(TypeTag<T>) noexcept { return T; });
+    EXPECT_EQ(visited, tid);
+
+    TypeId fixed_visited = TypeId::INVALID;
+    const bool is_fixed = VisitFixedType(
+        tid, [&fixed_visited]<TypeId T>(TypeTag<T>) noexcept {
+          fixed_visited = T;
+        });
+    if (is_fixed) {
+      EXPECT_EQ(fixed_visited, tid);
+      ++fixed_count;
+    }
+  }
+  EXPECT_EQ(fixed_count, 10u);
+
+  // Verify unboxed `CopyChunkRowToChunk` & `Vector::CopySlotFrom` across
+  // scalar, varlen, composite, and `SQL_NULL -> typed` slots.
+  const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_type = LogicalType::Struct(
+      {StructField{"a", LogicalType{TypeId::INT4}},
+       StructField{"b", LogicalType{TypeId::TEXT}}});
+  const std::vector<LogicalType> schema = {
+      LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::INT8},
+      LogicalType::Numeric(10, 2),  LogicalType{TypeId::TEXT},
+      arr_type,                     struct_type,
+  };
+
+  DataChunk src;
+  src.Initialize(schema, 2);
+  src.data(0).SetBool(0, true);
+  src.data(1).SetInt8(0, -42);
+  src.data(2).SetNumeric(0, Int128{12345});
+  src.data(3).SetText(0, "hello-runtime");
+  src.data(4).SetArray(0, {Value::MakeInt4(7), Value::Null(TypeId::INT4)});
+  src.data(5).SetStruct(0, {Value::MakeInt4(99), Value::MakeText("struct-ok")});
+  src.SetCardinality(1);
+
+  DataChunk dst;
+  dst.Initialize(schema, 2);
+  CopyChunkRowToChunk(src, 0, &dst, 1, 0);
+  dst.SetCardinality(2);
+
+  EXPECT_TRUE(dst.data(0).GetBool(1));
+  EXPECT_EQ(dst.data(1).GetInt8(1), -42);
+  EXPECT_EQ(dst.data(2).GetNumeric(1), Int128{12345});
+  EXPECT_EQ(dst.data(3).GetText(1), "hello-runtime");
+  EXPECT_EQ(dst.data(4).GetValue(1).ToPgText(), "{7,NULL}");
+  EXPECT_EQ(dst.data(5).GetValue(1).ToPgText(), "(99,struct-ok)");
+
+  // Copying from an untyped `SQL_NULL` vector into a typed destination sets
+  // NULL cleanly without tripping type assertions.
+  Vector null_vec(Value::Null(TypeId::SQL_NULL));
+  dst.data(1).CopySlotFrom(1, null_vec, 0);
+  EXPECT_TRUE(dst.data(1).IsNull(1));
 }

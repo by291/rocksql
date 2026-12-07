@@ -42,7 +42,6 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
-#include "execution/tuple_utils.hpp"
 #include "function/function_registry.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"

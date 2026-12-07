@@ -169,7 +169,21 @@ target_link_libraries(rocksql_catalog
     protobuf::libprotobuf
 )
 
-# 5. `rocksql_core`: parser, binder, functions, planner, optimizer, execution, server.
+# 5. `rocksql_runtime`: Columnar vector, DataChunk, SwissTable, RowLayout &
+#    TupleDataCollection runtime primitives (strictly acyclic over common).
+add_library(rocksql_runtime STATIC
+  src/runtime/chunk_utils.cpp
+  src/runtime/data_chunk.cpp
+  src/runtime/tuple_data_collection.cpp
+  src/runtime/vector.cpp
+)
+target_compile_options(rocksql_runtime PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_runtime
+  PUBLIC
+    rocksql_common
+)
+
+# 6. `rocksql_core`: parser, binder, functions, planner, optimizer, execution, server.
 add_library(rocksql_core STATIC
   src/parser/parse_expr.cpp
   src/parser/parse_ddl.cpp
@@ -226,8 +240,6 @@ add_library(rocksql_core STATIC
   src/optimizer/param_substitution.cpp
   src/optimizer/correl_analysis.cpp
   src/optimizer/subquery_decorrelate.cpp
-  src/execution/vector.cpp
-  src/execution/data_chunk.cpp
   src/execution/expression_executor.cpp
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
@@ -249,7 +261,6 @@ add_library(rocksql_core STATIC
   src/execution/pipeline_builder_setops_dml.cpp
   src/execution/range_split_utils.cpp
   src/execution/runtime_filter.cpp
-  src/execution/tuple_data_collection.cpp
   src/execution/tuple_utils.cpp
   src/execution/operators/seq_scan.cpp
   src/execution/operators/virtual_scan.cpp
@@ -314,6 +325,7 @@ target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_core
   PUBLIC
     rocksql_catalog
+    rocksql_runtime
   PRIVATE
     unofficial::libpg-query::libpg-query
     CLI11::CLI11

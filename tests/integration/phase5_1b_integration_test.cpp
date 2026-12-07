@@ -33,7 +33,7 @@
 
 #include <rocksdb/options.h>
 
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"

@@ -25,7 +25,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "execution/data_chunk.hpp"
+#include "runtime/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
 #include "common/value.hpp"
 #include "execution/aqe_safety_gates.hpp"

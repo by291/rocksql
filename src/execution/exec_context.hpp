@@ -33,7 +33,7 @@
 #include "common/session_activity.hpp"
 #include "common/timezone.hpp"
 #include "common/value.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 
 namespace rocksql {
 

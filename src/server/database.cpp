@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"

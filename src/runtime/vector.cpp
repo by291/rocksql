@@ -1,8 +1,8 @@
 // =============================================================================
-// execution/vector.cpp — Columnar Vector, StringHeap & Slice Implementation
+// runtime/vector.cpp — Columnar Vector, StringHeap & Slice Implementation
 // =============================================================================
 
-#include "execution/vector.hpp"
+#include "runtime/vector.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,36 +13,14 @@ namespace rocksql {
 namespace {
 
 VectorBuffer::PayloadStorage MakeStorage(LogicalType type, size_t capacity) {
-  switch (type.id) {
-    case TypeId::BOOLEAN:
-      return std::vector<uint8_t>(capacity, 0);
-    case TypeId::INT4:
-    case TypeId::DATE:
-      return std::vector<int32_t>(capacity, 0);
-    case TypeId::INT8:
-    case TypeId::TIMESTAMP:
-    case TypeId::TIMESTAMPTZ:
-      return std::vector<int64_t>(capacity, 0);
-    case TypeId::FLOAT8:
-      return std::vector<double>(capacity, 0.0);
-    case TypeId::TEXT:
-    case TypeId::BYTEA:
-    case TypeId::JSONB:
-      return std::vector<std::string_view>(capacity);
-    case TypeId::NUMERIC:
-      return std::vector<Int128>(capacity, 0);
-    case TypeId::INTERVAL:
-      return std::vector<PgInterval>(capacity);
-    case TypeId::UUID:
-      return std::vector<PgUuid>(capacity);
-    case TypeId::ARRAY:
-      return std::vector<ListEntry>(capacity);
-    case TypeId::STRUCT:
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
+  return VisitType(type.id, [capacity]<TypeId T>(TypeTag<T>) -> VectorBuffer::PayloadStorage {
+    using StorageT = typename TypeTraits<T>::VectorStorageType;
+    if constexpr (std::is_void_v<StorageT>) {
       return std::monostate{};
-  }
-  return std::monostate{};
+    } else {
+      return std::vector<StorageT>(capacity);
+    }
+  });
 }
 
 }  // namespace
@@ -481,54 +459,13 @@ Value Vector::GetValue(size_t idx) const {
   }
 
   const size_t phys = PhysicalIndex(idx);
-  switch (type_.id) {
-    case TypeId::BOOLEAN:
-      return Value::MakeBool(
-          std::get<std::vector<uint8_t>>(buffer_->data)[phys] != 0);
-    case TypeId::INT4:
-      return Value::MakeInt4(
-          std::get<std::vector<int32_t>>(buffer_->data)[phys]);
-    case TypeId::INT8:
-      return Value::MakeInt8(
-          std::get<std::vector<int64_t>>(buffer_->data)[phys]);
-    case TypeId::FLOAT8:
-      return Value::MakeFloat8(
-          std::get<std::vector<double>>(buffer_->data)[phys]);
-    case TypeId::TEXT: {
-      const std::string_view sv =
-          std::get<std::vector<std::string_view>>(buffer_->data)[phys];
-      return Value::MakeText(std::string(sv));
-    }
-    case TypeId::NUMERIC:
-      return Value::MakeNumeric(
-          std::get<std::vector<Int128>>(buffer_->data)[phys], type_.precision,
-          type_.scale);
-    case TypeId::DATE:
-      return Value::MakeDate(
-          std::get<std::vector<int32_t>>(buffer_->data)[phys]);
-    case TypeId::TIMESTAMP:
-      return Value::MakeTimestamp(
-          std::get<std::vector<int64_t>>(buffer_->data)[phys]);
-    case TypeId::TIMESTAMPTZ:
-      return Value::MakeTimestampTz(
-          std::get<std::vector<int64_t>>(buffer_->data)[phys]);
-    case TypeId::INTERVAL:
-      return Value::MakeInterval(
-          std::get<std::vector<PgInterval>>(buffer_->data)[phys]);
-    case TypeId::UUID:
-      return Value::MakeUuid(
-          std::get<std::vector<PgUuid>>(buffer_->data)[phys]);
-    case TypeId::BYTEA: {
-      const std::string_view sv =
-          std::get<std::vector<std::string_view>>(buffer_->data)[phys];
-      return Value::MakeBytea(std::string(sv));
-    }
-    case TypeId::JSONB: {
-      const std::string_view sv =
-          std::get<std::vector<std::string_view>>(buffer_->data)[phys];
-      return Value::MakeJsonb(std::string(sv));
-    }
-    case TypeId::ARRAY: {
+  return VisitType(type_.id, [&]<TypeId T>(TypeTag<T>) -> Value {
+    using Traits = TypeTraits<T>;
+    if constexpr (Traits::kIsFixedWidth || Traits::kIsVarLenBytes) {
+      using StorageT = typename Traits::VectorStorageType;
+      return Traits::MakeValue(
+          type_, std::get<std::vector<StorageT>>(buffer_->data)[phys]);
+    } else if constexpr (T == TypeId::ARRAY) {
       const ListEntry le = std::get<std::vector<ListEntry>>(buffer_->data)[phys];
       std::vector<Value> elems;
       elems.reserve(le.length);
@@ -536,8 +473,7 @@ Value Vector::GetValue(size_t idx) const {
         elems.push_back(buffer_->list_child->GetValue(le.offset + k));
       }
       return Value::MakeArray(type_, std::move(elems));
-    }
-    case TypeId::STRUCT: {
+    } else if constexpr (T == TypeId::STRUCT) {
       const size_t nfields = buffer_->struct_children.size();
       std::vector<Value> fields;
       fields.reserve(nfields);
@@ -545,12 +481,10 @@ Value Vector::GetValue(size_t idx) const {
         fields.push_back(buffer_->struct_children[f]->GetValue(phys));
       }
       return Value::MakeStruct(type_, std::move(fields));
-    }
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
+    } else {
       return Value::Null(type_);
-  }
-  return Value::Null(type_);
+    }
+  });
 }
 
 void Vector::SetValue(size_t idx, const Value& v) {
@@ -567,57 +501,26 @@ void Vector::SetValue(size_t idx, const Value& v) {
   assert(v.Type().id == type_.id && "Vector::SetValue type mismatch");
   assert((type_.id != TypeId::NUMERIC || v.Type().scale == type_.scale) &&
          "Vector::SetValue NUMERIC scale mismatch");
-  switch (type_.id) {
-    case TypeId::BOOLEAN:
-      SetBool(phys, v.GetBool());
-      break;
-    case TypeId::INT4:
-      SetInt4(phys, v.GetInt4());
-      break;
-    case TypeId::INT8:
-      SetInt8(phys, v.GetInt8());
-      break;
-    case TypeId::FLOAT8:
-      SetFloat8(phys, v.GetFloat8());
-      break;
-    case TypeId::TEXT:
-      SetText(phys, v.GetText());
-      break;
-    case TypeId::NUMERIC:
-      SetNumeric(phys, v.GetNumeric());
-      break;
-    case TypeId::DATE:
-      SetDate(phys, v.GetDate());
-      break;
-    case TypeId::TIMESTAMP:
-      SetTimestamp(phys, v.GetTimestamp());
-      break;
-    case TypeId::TIMESTAMPTZ:
-      SetTimestampTz(phys, v.GetTimestampTz());
-      break;
-    case TypeId::INTERVAL:
-      SetInterval(phys, v.GetInterval());
-      break;
-    case TypeId::UUID:
-      SetUuid(phys, v.GetUuid());
-      break;
-    case TypeId::BYTEA:
-      SetBytea(phys, v.GetBytea());
-      break;
-    case TypeId::JSONB:
-      SetJsonb(phys, v.GetJsonb());
-      break;
-    case TypeId::ARRAY:
+
+  VisitType(type_.id, [&]<TypeId T>(TypeTag<T>) {
+    using Traits = TypeTraits<T>;
+    if constexpr (Traits::kIsFixedWidth) {
+      using StorageT = typename Traits::VectorStorageType;
+      std::get<std::vector<StorageT>>(buffer_->data)[phys] =
+          Traits::ReadFromValue(v);
+      buffer_->validity.SetValid(phys);
+    } else if constexpr (Traits::kIsVarLenBytes) {
+      std::get<std::vector<std::string_view>>(buffer_->data)[phys] =
+          buffer_->string_heap.AddString(Traits::ReadFromValue(v));
+      buffer_->validity.SetValid(phys);
+    } else if constexpr (T == TypeId::ARRAY) {
       SetArray(phys, v.GetArray());
-      break;
-    case TypeId::STRUCT:
+    } else if constexpr (T == TypeId::STRUCT) {
       SetStruct(phys, v.GetStruct());
-      break;
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
+    } else {
       buffer_->validity.SetInvalid(phys);
-      break;
-  }
+    }
+  });
 }
 
 bool Vector::GetBool(size_t idx) const noexcept {
@@ -863,87 +766,71 @@ void Vector::SetStruct(size_t idx, const std::vector<Value>& fields) {
 
 void Vector::CopySlotFrom(size_t dst_idx, const Vector& src, size_t src_idx) {
   assert(vector_type_ != VectorType::DICTIONARY);
+
+  // Check NULL first so untyped `SQL_NULL` source vectors cleanly NULL-fill
+  // any typed destination vector without tripping the type equality assertion.
   if (src.IsNull(src_idx)) {
     SetNull(dst_idx);
     return;
   }
 
+  assert(src.type().id == type_.id && "Vector::CopySlotFrom type mismatch");
+  assert((type_.id != TypeId::NUMERIC || src.type().scale == type_.scale) &&
+         "Vector::CopySlotFrom NUMERIC scale mismatch");
+
   DetachForWrite();
   const size_t dst_phys = PhysicalIndex(dst_idx);
   const size_t src_phys = src.PhysicalIndex(src_idx);
 
-  switch (type_.id) {
-    case TypeId::BOOLEAN:
-      SetBool(dst_phys, src.GetBool(src_idx));
-      break;
-    case TypeId::INT4:
-      SetInt4(dst_phys, src.GetInt4(src_idx));
-      break;
-    case TypeId::INT8:
-      SetInt8(dst_phys, src.GetInt8(src_idx));
-      break;
-    case TypeId::FLOAT8:
-      SetFloat8(dst_phys, src.GetFloat8(src_idx));
-      break;
-    case TypeId::TEXT:
-      SetText(dst_phys, src.GetText(src_idx));
-      break;
-    case TypeId::NUMERIC:
-      SetNumeric(dst_phys, src.GetNumeric(src_idx));
-      break;
-    case TypeId::DATE:
-      SetDate(dst_phys, src.GetDate(src_idx));
-      break;
-    case TypeId::TIMESTAMP:
-      SetTimestamp(dst_phys, src.GetTimestamp(src_idx));
-      break;
-    case TypeId::TIMESTAMPTZ:
-      SetTimestampTz(dst_phys, src.GetTimestampTz(src_idx));
-      break;
-    case TypeId::INTERVAL:
-      SetInterval(dst_phys, src.GetInterval(src_idx));
-      break;
-    case TypeId::UUID:
-      SetUuid(dst_phys, src.GetUuid(src_idx));
-      break;
-    case TypeId::BYTEA:
-      SetBytea(dst_phys, src.GetBytea(src_idx));
-      break;
-    case TypeId::JSONB:
-      SetJsonb(dst_phys, src.GetJsonb(src_idx));
-      break;
-    case TypeId::ARRAY: {
-      const ListEntry le = src.GetListEntry(src_idx);
-      const size_t offset = buffer_->list_child_size;
-      buffer_->EnsureListChildCapacity(offset + le.length);
-      const Vector& src_child = src.ListChild();
-      for (uint32_t k = 0; k < le.length; ++k) {
-        buffer_->list_child->CopySlotFrom(offset + k, src_child,
-                                          le.offset + k);
-      }
-      buffer_->list_child_size = offset + le.length;
-      std::get<std::vector<ListEntry>>(buffer_->data)[dst_phys] = ListEntry{
-          static_cast<uint32_t>(offset),
-          le.length,
-      };
-      buffer_->validity.SetValid(dst_phys);
-      break;
-    }
-    case TypeId::STRUCT: {
-      const size_t nfields = buffer_->struct_children.size();
-      assert(nfields == src.StructChildren().size());
-      for (size_t f = 0; f < nfields; ++f) {
-        buffer_->struct_children[f]->CopySlotFrom(dst_phys, src.StructChild(f),
-                                                  src_phys);
-      }
-      buffer_->validity.SetValid(dst_phys);
-      break;
-    }
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      buffer_->validity.SetInvalid(dst_phys);
-      break;
+  // Fast path: direct typed copy for all 10 fixed-width scalar types after a
+  // single `DetachForWrite()`, avoiding redundant per-type setter overhead.
+  if (VisitFixedType(type_.id, [&]<TypeId T>(TypeTag<T>) {
+        using StorageT = typename TypeTraits<T>::VectorStorageType;
+        std::get<std::vector<StorageT>>(buffer_->data)[dst_phys] =
+            std::get<std::vector<StorageT>>(src.buffer_->data)[src_phys];
+        buffer_->validity.SetValid(dst_phys);
+      })) {
+    return;
   }
+
+  if (type_.IsVarLenBytes()) {
+    const std::string_view sv =
+        std::get<std::vector<std::string_view>>(src.buffer_->data)[src_phys];
+    std::get<std::vector<std::string_view>>(buffer_->data)[dst_phys] =
+        buffer_->string_heap.AddString(sv);
+    buffer_->validity.SetValid(dst_phys);
+    return;
+  }
+
+  if (type_.id == TypeId::ARRAY) {
+    const ListEntry le = src.GetListEntry(src_idx);
+    const size_t offset = buffer_->list_child_size;
+    buffer_->EnsureListChildCapacity(offset + le.length);
+    const Vector& src_child = src.ListChild();
+    for (uint32_t k = 0; k < le.length; ++k) {
+      buffer_->list_child->CopySlotFrom(offset + k, src_child, le.offset + k);
+    }
+    buffer_->list_child_size = offset + le.length;
+    std::get<std::vector<ListEntry>>(buffer_->data)[dst_phys] = ListEntry{
+        static_cast<uint32_t>(offset),
+        le.length,
+    };
+    buffer_->validity.SetValid(dst_phys);
+    return;
+  }
+
+  if (type_.id == TypeId::STRUCT) {
+    const size_t nfields = buffer_->struct_children.size();
+    assert(nfields == src.StructChildren().size());
+    for (size_t f = 0; f < nfields; ++f) {
+      buffer_->struct_children[f]->CopySlotFrom(dst_phys, src.StructChild(f),
+                                                src_phys);
+    }
+    buffer_->validity.SetValid(dst_phys);
+    return;
+  }
+
+  buffer_->validity.SetInvalid(dst_phys);
 }
 
 void Vector::ProjectStructField(const Vector& struct_vec, size_t field_idx,
@@ -998,55 +885,42 @@ void Vector::DetachForWrite() {
   // `Reference`, or projected struct field) so mutations stay isolated.
   const size_t cap = buffer_->capacity;
   auto cloned = std::make_shared<VectorBuffer>(type_, cap);
-  for (size_t i = 0; i < cap; ++i) {
-    if (!buffer_->validity.RowIsValid(i)) {
-      cloned->validity.SetInvalid(i);
-      continue;
-    }
-    switch (type_.id) {
-      case TypeId::BOOLEAN:
-        std::get<std::vector<uint8_t>>(cloned->data)[i] =
-            std::get<std::vector<uint8_t>>(buffer_->data)[i];
-        break;
-      case TypeId::INT4:
-      case TypeId::DATE:
-        std::get<std::vector<int32_t>>(cloned->data)[i] =
-            std::get<std::vector<int32_t>>(buffer_->data)[i];
-        break;
-      case TypeId::INT8:
-      case TypeId::TIMESTAMP:
-      case TypeId::TIMESTAMPTZ:
-        std::get<std::vector<int64_t>>(cloned->data)[i] =
-            std::get<std::vector<int64_t>>(buffer_->data)[i];
-        break;
-      case TypeId::FLOAT8:
-        std::get<std::vector<double>>(cloned->data)[i] =
-            std::get<std::vector<double>>(buffer_->data)[i];
-        break;
-      case TypeId::NUMERIC:
-        std::get<std::vector<Int128>>(cloned->data)[i] =
-            std::get<std::vector<Int128>>(buffer_->data)[i];
-        break;
-      case TypeId::INTERVAL:
-        std::get<std::vector<PgInterval>>(cloned->data)[i] =
-            std::get<std::vector<PgInterval>>(buffer_->data)[i];
-        break;
-      case TypeId::UUID:
-        std::get<std::vector<PgUuid>>(cloned->data)[i] =
-            std::get<std::vector<PgUuid>>(buffer_->data)[i];
-        break;
-      case TypeId::TEXT:
-      case TypeId::BYTEA:
-      case TypeId::JSONB: {
-        const std::string_view sv =
-            std::get<std::vector<std::string_view>>(buffer_->data)[i];
-        std::get<std::vector<std::string_view>>(cloned->data)[i] =
-            cloned->string_heap.AddString(sv);
-        break;
+
+  // Hoist type dispatch outside the slot loop so fixed-width clones compile to
+  // tight contiguous loops without per-row variant checks.
+  VisitType(type_.id, [&]<TypeId T>(TypeTag<T>) {
+    using Traits = TypeTraits<T>;
+    if constexpr (Traits::kIsFixedWidth) {
+      using StorageT = typename Traits::VectorStorageType;
+      const auto& src_vec = std::get<std::vector<StorageT>>(buffer_->data);
+      auto& dst_vec = std::get<std::vector<StorageT>>(cloned->data);
+      for (size_t i = 0; i < cap; ++i) {
+        if (!buffer_->validity.RowIsValid(i)) {
+          cloned->validity.SetInvalid(i);
+        } else {
+          dst_vec[i] = src_vec[i];
+        }
       }
-      case TypeId::ARRAY: {
-        const ListEntry src_le =
-            std::get<std::vector<ListEntry>>(buffer_->data)[i];
+    } else if constexpr (Traits::kIsVarLenBytes) {
+      const auto& src_vec =
+          std::get<std::vector<std::string_view>>(buffer_->data);
+      auto& dst_vec = std::get<std::vector<std::string_view>>(cloned->data);
+      for (size_t i = 0; i < cap; ++i) {
+        if (!buffer_->validity.RowIsValid(i)) {
+          cloned->validity.SetInvalid(i);
+        } else {
+          dst_vec[i] = cloned->string_heap.AddString(src_vec[i]);
+        }
+      }
+    } else if constexpr (T == TypeId::ARRAY) {
+      const auto& src_entries = std::get<std::vector<ListEntry>>(buffer_->data);
+      auto& dst_entries = std::get<std::vector<ListEntry>>(cloned->data);
+      for (size_t i = 0; i < cap; ++i) {
+        if (!buffer_->validity.RowIsValid(i)) {
+          cloned->validity.SetInvalid(i);
+          continue;
+        }
+        const ListEntry src_le = src_entries[i];
         const size_t new_off = cloned->list_child_size;
         cloned->EnsureListChildCapacity(new_off + src_le.length);
         for (uint32_t k = 0; k < src_le.length; ++k) {
@@ -1054,26 +928,30 @@ void Vector::DetachForWrite() {
                                            src_le.offset + k);
         }
         cloned->list_child_size = new_off + src_le.length;
-        std::get<std::vector<ListEntry>>(cloned->data)[i] = ListEntry{
+        dst_entries[i] = ListEntry{
             static_cast<uint32_t>(new_off),
             src_le.length,
         };
-        break;
       }
-      case TypeId::STRUCT: {
-        const size_t nfields = cloned->struct_children.size();
+    } else if constexpr (T == TypeId::STRUCT) {
+      const size_t nfields = cloned->struct_children.size();
+      for (size_t i = 0; i < cap; ++i) {
+        if (!buffer_->validity.RowIsValid(i)) {
+          cloned->validity.SetInvalid(i);
+          continue;
+        }
         for (size_t f = 0; f < nfields; ++f) {
           cloned->struct_children[f]->CopySlotFrom(
               i, *buffer_->struct_children[f], i);
         }
-        break;
       }
-      case TypeId::SQL_NULL:
-      case TypeId::INVALID:
+    } else {
+      for (size_t i = 0; i < cap; ++i) {
         cloned->validity.SetInvalid(i);
-        break;
+      }
     }
-  }
+  });
+
   buffer_ = std::move(cloned);
 }
 

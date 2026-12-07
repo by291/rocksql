@@ -27,7 +27,7 @@
 #include "common/config.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/memory_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"

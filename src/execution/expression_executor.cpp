@@ -1003,67 +1003,6 @@ Status EvalDistinctRow(bool want_distinct, const Vector& left_vec,
   return Status::Ok();
 }
 
-// Copies a single logical slot `src[src_idx]` into `dst[dst_idx]`, deep-copying
-// `TEXT` bytes into `dst`'s own `StringHeap` so temporary branch vectors can be
-// freed safely right after scattering.
-void CopyVectorElement(const Vector& src, size_t src_idx, Vector* dst,
-                       size_t dst_idx) {
-  if (src.IsNull(src_idx)) {
-    dst->SetNull(dst_idx);
-    return;
-  }
-
-  switch (dst->type().id) {
-    case TypeId::BOOLEAN:
-      dst->SetBool(dst_idx, src.GetBool(src_idx));
-      return;
-    case TypeId::INT4:
-      dst->SetInt4(dst_idx, src.GetInt4(src_idx));
-      return;
-    case TypeId::INT8:
-      dst->SetInt8(dst_idx, src.GetInt8(src_idx));
-      return;
-    case TypeId::FLOAT8:
-      dst->SetFloat8(dst_idx, src.GetFloat8(src_idx));
-      return;
-    case TypeId::TEXT:
-      dst->SetText(dst_idx, src.GetText(src_idx));
-      return;
-    case TypeId::NUMERIC:
-      dst->SetNumeric(dst_idx, src.GetNumeric(src_idx));
-      return;
-    case TypeId::DATE:
-      dst->SetDate(dst_idx, src.GetDate(src_idx));
-      return;
-    case TypeId::TIMESTAMP:
-      dst->SetTimestamp(dst_idx, src.GetTimestamp(src_idx));
-      return;
-    case TypeId::TIMESTAMPTZ:
-      dst->SetTimestampTz(dst_idx, src.GetTimestampTz(src_idx));
-      return;
-    case TypeId::INTERVAL:
-      dst->SetInterval(dst_idx, src.GetInterval(src_idx));
-      return;
-    case TypeId::UUID:
-      dst->SetUuid(dst_idx, src.GetUuid(src_idx));
-      return;
-    case TypeId::BYTEA:
-      dst->SetBytea(dst_idx, src.GetBytea(src_idx));
-      return;
-    case TypeId::JSONB:
-      dst->SetJsonb(dst_idx, src.GetJsonb(src_idx));
-      return;
-    case TypeId::ARRAY:
-    case TypeId::STRUCT:
-      dst->CopySlotFrom(dst_idx, src, src_idx);
-      return;
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      dst->SetNull(dst_idx);
-      return;
-  }
-}
-
 Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
                     size_t in_idx, Vector* dst, size_t out_idx) {
   if (arg_vec.IsNull(in_idx)) {
@@ -2039,7 +1978,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
           return st;
         }
         for (size_t k = 0; k < count; ++k) {
-          CopyVectorElement(res_vec, k, out, k);
+          out->CopySlotFrom(k, res_vec, k);
         }
       } else {
         state->match_sel.indices = state->matched_orig;
@@ -2052,7 +1991,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
           return st;
         }
         for (size_t k = 0; k < state->matched_orig.size(); ++k) {
-          CopyVectorElement(res_vec, k, out, state->matched_orig[k]);
+          out->CopySlotFrom(state->matched_orig[k], res_vec, k);
         }
         state->match_chunk.Clear();
       }
@@ -2103,7 +2042,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
   for (size_t j = 0; j < rem_count; ++j) {
     const uint32_t orig_i = using_selection ? state->active_sel.get_index(j)
                                             : static_cast<uint32_t>(j);
-    CopyVectorElement(else_vec, j, out, orig_i);
+    out->CopySlotFrom(orig_i, else_vec, j);
   }
   return Status::Ok();
 }
@@ -2154,7 +2093,7 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, ExpressionState* state,
       if (arg_vec.IsNull(j)) {
         state->next_active.push_back(orig_i);
       } else {
-        CopyVectorElement(arg_vec, j, out, orig_i);
+        out->CopySlotFrom(orig_i, arg_vec, j);
       }
     }
 
