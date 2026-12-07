@@ -25,6 +25,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
+#include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 
 namespace rocksql {
@@ -1761,122 +1762,50 @@ bool TryExtractDefaultStaticSeqLiteral(const ast::Expr* arg,
 
 void WalkDefaultExprForSeqRefs(const ast::Expr* expr, const CatalogView& catalog,
                                std::vector<DefaultSequenceRef>* out) {
-  if (expr == nullptr) {
+  if (expr == nullptr || expr->kind == ast::ExprKind::SUBQUERY) {
     return;
   }
 
-  switch (expr->kind) {
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::COLUMN_REF:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::DEFAULT_VALUE:
-    case ast::ExprKind::SUBQUERY:
-      return;
+  if (expr->kind == ast::ExprKind::FUNC_CALL) {
+    const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
+    if (!f.args.empty() &&
+        (f.func_name == "nextval" || f.func_name == "currval" ||
+         f.func_name == "setval")) {
+      std::string seq_schema;
+      std::string seq_name;
+      if (TryExtractDefaultStaticSeqLiteral(f.args[0].get(), &seq_schema,
+                                            &seq_name)) {
+        DefaultSequenceRef ref;
+        if (auto resolved = catalog.ResolveSequence(seq_schema, seq_name);
+            resolved.ok()) {
+          ref.seq_id = resolved.value().seq_id;
+          ref.schema_name = resolved.value().schema_name;
+          ref.seq_name = resolved.value().seq_name;
+        } else {
+          ref.seq_id = 0;
+          // Leave `schema_name` empty when unqualified and unresolved at DDL
+          // bind time so runtime MDL extraction resolves through the active
+          // `search_path` instead of hardcoding `"public"`.
+          ref.schema_name = std::move(seq_schema);
+          ref.seq_name = std::move(seq_name);
+        }
 
-    case ast::ExprKind::UNARY_OP: {
-      const auto& u = static_cast<const ast::UnaryOpExpr&>(*expr);
-      WalkDefaultExprForSeqRefs(u.arg.get(), catalog, out);
-      return;
-    }
-
-    case ast::ExprKind::BINARY_OP: {
-      const auto& b = static_cast<const ast::BinaryOpExpr&>(*expr);
-      WalkDefaultExprForSeqRefs(b.left.get(), catalog, out);
-      WalkDefaultExprForSeqRefs(b.right.get(), catalog, out);
-      return;
-    }
-
-    case ast::ExprKind::BOOL_OP: {
-      const auto& b = static_cast<const ast::BoolOpExpr&>(*expr);
-      for (const auto& arg : b.args) {
-        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
-      }
-      return;
-    }
-
-    case ast::ExprKind::NULL_TEST: {
-      const auto& n = static_cast<const ast::NullTestExpr&>(*expr);
-      WalkDefaultExprForSeqRefs(n.arg.get(), catalog, out);
-      return;
-    }
-
-    case ast::ExprKind::TYPE_CAST: {
-      const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
-      WalkDefaultExprForSeqRefs(tc.arg.get(), catalog, out);
-      return;
-    }
-
-    case ast::ExprKind::CASE: {
-      const auto& c = static_cast<const ast::CaseExpr&>(*expr);
-      WalkDefaultExprForSeqRefs(c.arg.get(), catalog, out);
-      for (const auto& w : c.whens) {
-        WalkDefaultExprForSeqRefs(w.cond.get(), catalog, out);
-        WalkDefaultExprForSeqRefs(w.result.get(), catalog, out);
-      }
-      WalkDefaultExprForSeqRefs(c.else_expr.get(), catalog, out);
-      return;
-    }
-
-    case ast::ExprKind::COALESCE: {
-      const auto& c = static_cast<const ast::CoalesceExpr&>(*expr);
-      for (const auto& arg : c.args) {
-        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
-      }
-      return;
-    }
-
-    case ast::ExprKind::GROUPING_FUNC: {
-      const auto& g = static_cast<const ast::GroupingFuncExpr&>(*expr);
-      for (const auto& arg : g.args) {
-        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
-      }
-      return;
-    }
-
-    case ast::ExprKind::FUNC_CALL: {
-      const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
-      if (!f.args.empty() &&
-          (f.func_name == "nextval" || f.func_name == "currval" ||
-           f.func_name == "setval")) {
-        std::string seq_schema;
-        std::string seq_name;
-        if (TryExtractDefaultStaticSeqLiteral(f.args[0].get(), &seq_schema,
-                                              &seq_name)) {
-          DefaultSequenceRef ref;
-          if (auto resolved = catalog.ResolveSequence(seq_schema, seq_name);
-              resolved.ok()) {
-            ref.seq_id = resolved.value().seq_id;
-            ref.schema_name = resolved.value().schema_name;
-            ref.seq_name = resolved.value().seq_name;
-          } else {
-            ref.seq_id = 0;
-            // Leave `schema_name` empty when unqualified and unresolved at DDL
-            // bind time so runtime MDL extraction resolves through the active
-            // `search_path` instead of hardcoding `"public"`.
-            ref.schema_name = std::move(seq_schema);
-            ref.seq_name = std::move(seq_name);
-          }
-
-          const bool duplicate = std::any_of(
-              out->begin(), out->end(), [&](const DefaultSequenceRef& existing) {
-                return existing.seq_id == ref.seq_id &&
-                       existing.schema_name == ref.schema_name &&
-                       existing.seq_name == ref.seq_name;
-              });
-          if (!duplicate) {
-            out->push_back(std::move(ref));
-          }
+        const bool duplicate = std::any_of(
+            out->begin(), out->end(), [&](const DefaultSequenceRef& existing) {
+              return existing.seq_id == ref.seq_id &&
+                     existing.schema_name == ref.schema_name &&
+                     existing.seq_name == ref.seq_name;
+            });
+        if (!duplicate) {
+          out->push_back(std::move(ref));
         }
       }
-
-      for (const auto& arg : f.args) {
-        WalkDefaultExprForSeqRefs(arg.get(), catalog, out);
-      }
-      WalkDefaultExprForSeqRefs(f.agg_filter.get(), catalog, out);
-      return;
     }
   }
+
+  ast::ForEachChildExpr(*expr, [&](const ast::Expr* child) {
+    WalkDefaultExprForSeqRefs(child, catalog, out);
+  });
 }
 
 }  // namespace

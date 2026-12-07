@@ -901,11 +901,12 @@ Result<std::unique_ptr<BoundExpr>> BindNumericBinaryOp(
       TranslateBinaryOp(op), common, std::move(lhs), std::move(rhs));
 }
 
-// Returns non-null `ast::FuncCallExpr*` iff `e` is a syntactic `__row_expr`.
+// Returns non-null `ast::FuncCallExpr*` iff `e` is a parser-synthesized
+// `__row_expr`.
 const ast::FuncCallExpr* AsSyntacticRowExpr(const ast::Expr* e) noexcept {
   if (e != nullptr && e->kind == ast::ExprKind::FUNC_CALL) {
     const auto& fc = static_cast<const ast::FuncCallExpr&>(*e);
-    if (fc.func_name == "__row_expr") {
+    if (fc.is_internal_op && fc.func_name == "__row_expr") {
       return &fc;
     }
   }
@@ -1009,9 +1010,11 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
   }
 
   auto is_subscript_call = [](const ast::Expr* e) {
-    return e != nullptr && e->kind == ast::ExprKind::FUNC_CALL &&
-           static_cast<const ast::FuncCallExpr&>(*e).func_name ==
-               "__array_subscript";
+    if (e == nullptr || e->kind != ast::ExprKind::FUNC_CALL) {
+      return false;
+    }
+    const auto& fc = static_cast<const ast::FuncCallExpr&>(*e);
+    return fc.is_internal_op && fc.func_name == "__array_subscript";
   };
 
   std::unique_ptr<BoundExpr> lhs;
@@ -1394,6 +1397,7 @@ Result<std::unique_ptr<BoundExpr>> BindTypeCastExpr(
 
   const bool is_composite_ctor =
       (tc.arg->kind == ast::ExprKind::FUNC_CALL &&
+       static_cast<const ast::FuncCallExpr&>(*tc.arg).is_internal_op &&
        (static_cast<const ast::FuncCallExpr&>(*tc.arg).func_name ==
             "__make_array" ||
         static_cast<const ast::FuncCallExpr&>(*tc.arg).func_name ==
@@ -1592,6 +1596,8 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   if (bound_sub->select_list.size() != 1) {
     if (sub_ast.test_expr != nullptr &&
         sub_ast.test_expr->kind == ast::ExprKind::FUNC_CALL &&
+        static_cast<const ast::FuncCallExpr&>(*sub_ast.test_expr)
+            .is_internal_op &&
         static_cast<const ast::FuncCallExpr&>(*sub_ast.test_expr).func_name ==
             "__row_expr") {
       return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
@@ -2203,7 +2209,7 @@ Result<bool> TryExpandStarTarget(
 
   if (target.expr->kind == ast::ExprKind::FUNC_CALL) {
     const auto& fc = static_cast<const ast::FuncCallExpr&>(*target.expr);
-    if (fc.func_name == "__struct_star") {
+    if (fc.is_internal_op && fc.func_name == "__struct_star") {
       if (fc.args.size() != 1 || fc.args[0] == nullptr) {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "Binder: malformed __struct_star target");

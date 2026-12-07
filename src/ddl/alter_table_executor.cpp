@@ -78,6 +78,7 @@
 #include "runtime/vector.hpp"
 #include "function/scalar_function.hpp"
 #include "parser/ast.hpp"
+#include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -258,146 +259,41 @@ void SyncColumnRefFieldsFromParts(ast::ColumnRefExpr* ref) {
 // `tbl.col.field` / `sch.tbl.col.field`).
 bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
                           std::string_view col_name) {
-  switch (expr.kind) {
-    case ast::ExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const ast::ColumnRefExpr&>(expr);
-      if (ref.parts.size() == 1) {
-        return ref.parts[0] == col_name;
-      }
-      if (ref.parts.size() == 2) {
-        // Either `table.col` or composite `col.field`.
-        return (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
-               (ref.parts[0] == col_name);
-      }
-      if (ref.parts.size() == 3) {
-        // `schema.table.col`, `table.col.field`, or `col.f1.f2`.
-        return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
-               (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
-               (ref.parts[0] == col_name);
-      }
-      if (ref.parts.size() == 4) {
-        // `schema.table.col.field`, `table.col.f1.f2`, or `col.f1.f2.f3`.
-        return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
-               (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
-               (ref.parts[0] == col_name);
-      }
-      if (ref.column_name != col_name) {
-        return false;
-      }
-      return ref.table_name.empty() || ref.table_name == table_name;
-    }
-
-    case ast::ExprKind::UNARY_OP: {
-      const auto& u = static_cast<const ast::UnaryOpExpr&>(expr);
-      return u.arg && ExprReferencesColumn(*u.arg, table_name, col_name);
-    }
-
-    case ast::ExprKind::BINARY_OP: {
-      const auto& b = static_cast<const ast::BinaryOpExpr&>(expr);
-      return (b.left && ExprReferencesColumn(*b.left, table_name, col_name)) ||
-             (b.right && ExprReferencesColumn(*b.right, table_name, col_name));
-    }
-
-    case ast::ExprKind::BOOL_OP: {
-      const auto& b = static_cast<const ast::BoolOpExpr&>(expr);
-      for (const auto& a : b.args) {
-        if (a && ExprReferencesColumn(*a, table_name, col_name)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    case ast::ExprKind::NULL_TEST: {
-      const auto& n = static_cast<const ast::NullTestExpr&>(expr);
-      return n.arg && ExprReferencesColumn(*n.arg, table_name, col_name);
-    }
-
-    case ast::ExprKind::TYPE_CAST: {
-      const auto& c = static_cast<const ast::TypeCastExpr&>(expr);
-      return c.arg && ExprReferencesColumn(*c.arg, table_name, col_name);
-    }
-
-    case ast::ExprKind::CASE: {
-      const auto& c = static_cast<const ast::CaseExpr&>(expr);
-      if (c.arg && ExprReferencesColumn(*c.arg, table_name, col_name)) {
-        return true;
-      }
-      for (const ast::CaseWhen& w : c.whens) {
-        if ((w.cond && ExprReferencesColumn(*w.cond, table_name, col_name)) ||
-            (w.result &&
-             ExprReferencesColumn(*w.result, table_name, col_name))) {
-          return true;
-        }
-      }
-      return c.else_expr &&
-             ExprReferencesColumn(*c.else_expr, table_name, col_name);
-    }
-
-    case ast::ExprKind::COALESCE: {
-      const auto& c = static_cast<const ast::CoalesceExpr&>(expr);
-      for (const auto& a : c.args) {
-        if (a && ExprReferencesColumn(*a, table_name, col_name)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    case ast::ExprKind::FUNC_CALL: {
-      const auto& f = static_cast<const ast::FuncCallExpr&>(expr);
-      for (const auto& a : f.args) {
-        if (a && ExprReferencesColumn(*a, table_name, col_name)) {
-          return true;
-        }
-      }
-      if (f.agg_filter &&
-          ExprReferencesColumn(*f.agg_filter, table_name, col_name)) {
-        return true;
-      }
-      if (f.over != nullptr) {
-        for (const auto& p : f.over->partition_by) {
-          if (p && ExprReferencesColumn(*p, table_name, col_name)) return true;
-        }
-        for (const auto& ob : f.over->order_by) {
-          if (ob.expr && ExprReferencesColumn(*ob.expr, table_name, col_name)) {
-            return true;
-          }
-        }
-        if (f.over->frame.has_value()) {
-          if (f.over->frame->start.offset &&
-              ExprReferencesColumn(*f.over->frame->start.offset, table_name,
-                                   col_name)) {
-            return true;
-          }
-          if (f.over->frame->end.offset &&
-              ExprReferencesColumn(*f.over->frame->end.offset, table_name,
-                                   col_name)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    }
-
-    case ast::ExprKind::GROUPING_FUNC: {
-      const auto& g = static_cast<const ast::GroupingFuncExpr&>(expr);
-      for (const auto& a : g.args) {
-        if (a && ExprReferencesColumn(*a, table_name, col_name)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::SUBQUERY:
-    case ast::ExprKind::DEFAULT_VALUE:
-      return false;
+  if (expr.kind == ast::ExprKind::SUBQUERY) {
+    return false;
   }
-  return false;
+
+  if (expr.kind == ast::ExprKind::COLUMN_REF) {
+    const auto& ref = static_cast<const ast::ColumnRefExpr&>(expr);
+    if (ref.parts.size() == 1) {
+      return ref.parts[0] == col_name;
+    }
+    if (ref.parts.size() == 2) {
+      // Either `table.col` or composite `col.field`.
+      return (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
+             (ref.parts[0] == col_name);
+    }
+    if (ref.parts.size() == 3 || ref.parts.size() == 4) {
+      // `schema.table.col[.field]`, `table.col.f1[.f2]`, or `col.f1.f2[.f3]`.
+      return (ref.parts[1] == table_name && ref.parts[2] == col_name) ||
+             (ref.parts[0] == table_name && ref.parts[1] == col_name) ||
+             (ref.parts[0] == col_name);
+    }
+    if (ref.column_name != col_name) {
+      return false;
+    }
+    return ref.table_name.empty() || ref.table_name == table_name;
+  }
+
+  bool found = false;
+  ast::ForEachChildExpr(expr, [&](const ast::Expr* child) -> bool {
+    if (ExprReferencesColumn(*child, table_name, col_name)) {
+      found = true;
+      return false;
+    }
+    return true;
+  });
+  return found;
 }
 
 // Rewrites every reference to `old_col` inside `expr` in place to `new_col`
@@ -405,148 +301,52 @@ bool ExprReferencesColumn(const ast::Expr& expr, std::string_view table_name,
 // valid and parseable).
 void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
                         std::string_view old_col, std::string_view new_col) {
-  if (expr == nullptr) {
+  if (expr == nullptr || expr->kind == ast::ExprKind::SUBQUERY) {
     return;
   }
 
-  switch (expr->kind) {
-    case ast::ExprKind::COLUMN_REF: {
-      auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
-      if (!ref.parts.empty()) {
-        bool changed = false;
-        if (ref.parts.size() == 1 && ref.parts[0] == old_col) {
+  if (expr->kind == ast::ExprKind::COLUMN_REF) {
+    auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
+    if (!ref.parts.empty()) {
+      bool changed = false;
+      if (ref.parts.size() == 1 && ref.parts[0] == old_col) {
+        ref.parts[0] = std::string(new_col);
+        changed = true;
+      } else if (ref.parts.size() == 2) {
+        if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
+          ref.parts[1] = std::string(new_col);
+          changed = true;
+        } else if (ref.parts[0] == old_col) {
           ref.parts[0] = std::string(new_col);
           changed = true;
-        } else if (ref.parts.size() == 2) {
-          if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
-            ref.parts[1] = std::string(new_col);
-            changed = true;
-          } else if (ref.parts[0] == old_col) {
-            ref.parts[0] = std::string(new_col);
-            changed = true;
-          }
-        } else if (ref.parts.size() == 3) {
-          if (ref.parts[1] == table_name && ref.parts[2] == old_col) {
-            ref.parts[2] = std::string(new_col);
-            changed = true;
-          } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
-            ref.parts[1] = std::string(new_col);
-            changed = true;
-          } else if (ref.parts[0] == old_col) {
-            ref.parts[0] = std::string(new_col);
-            changed = true;
-          }
-        } else if (ref.parts.size() == 4) {
-          if (ref.parts[1] == table_name && ref.parts[2] == old_col) {
-            ref.parts[2] = std::string(new_col);
-            changed = true;
-          } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
-            ref.parts[1] = std::string(new_col);
-            changed = true;
-          } else if (ref.parts[0] == old_col) {
-            ref.parts[0] = std::string(new_col);
-            changed = true;
-          }
         }
-        if (changed) {
-          SyncColumnRefFieldsFromParts(&ref);
-        }
-        return;
-      }
-      if (ref.column_name == old_col &&
-          (ref.table_name.empty() || ref.table_name == table_name)) {
-        ref.column_name = std::string(new_col);
-      }
-      return;
-    }
-
-    case ast::ExprKind::UNARY_OP:
-      RenameColumnInExpr(static_cast<ast::UnaryOpExpr&>(*expr).arg.get(),
-                         table_name, old_col, new_col);
-      return;
-
-    case ast::ExprKind::BINARY_OP: {
-      auto& b = static_cast<ast::BinaryOpExpr&>(*expr);
-      RenameColumnInExpr(b.left.get(), table_name, old_col, new_col);
-      RenameColumnInExpr(b.right.get(), table_name, old_col, new_col);
-      return;
-    }
-
-    case ast::ExprKind::BOOL_OP: {
-      auto& b = static_cast<ast::BoolOpExpr&>(*expr);
-      for (auto& a : b.args) {
-        RenameColumnInExpr(a.get(), table_name, old_col, new_col);
-      }
-      return;
-    }
-
-    case ast::ExprKind::NULL_TEST:
-      RenameColumnInExpr(static_cast<ast::NullTestExpr&>(*expr).arg.get(),
-                         table_name, old_col, new_col);
-      return;
-
-    case ast::ExprKind::TYPE_CAST:
-      RenameColumnInExpr(static_cast<ast::TypeCastExpr&>(*expr).arg.get(),
-                         table_name, old_col, new_col);
-      return;
-
-    case ast::ExprKind::CASE: {
-      auto& c = static_cast<ast::CaseExpr&>(*expr);
-      RenameColumnInExpr(c.arg.get(), table_name, old_col, new_col);
-      for (ast::CaseWhen& w : c.whens) {
-        RenameColumnInExpr(w.cond.get(), table_name, old_col, new_col);
-        RenameColumnInExpr(w.result.get(), table_name, old_col, new_col);
-      }
-      RenameColumnInExpr(c.else_expr.get(), table_name, old_col, new_col);
-      return;
-    }
-
-    case ast::ExprKind::COALESCE: {
-      auto& c = static_cast<ast::CoalesceExpr&>(*expr);
-      for (auto& a : c.args) {
-        RenameColumnInExpr(a.get(), table_name, old_col, new_col);
-      }
-      return;
-    }
-
-    case ast::ExprKind::FUNC_CALL: {
-      auto& f = static_cast<ast::FuncCallExpr&>(*expr);
-      for (auto& a : f.args) {
-        RenameColumnInExpr(a.get(), table_name, old_col, new_col);
-      }
-      RenameColumnInExpr(f.agg_filter.get(), table_name, old_col, new_col);
-      if (f.over != nullptr) {
-        for (auto& p : f.over->partition_by) {
-          RenameColumnInExpr(p.get(), table_name, old_col, new_col);
-        }
-        for (auto& ob : f.over->order_by) {
-          RenameColumnInExpr(ob.expr.get(), table_name, old_col, new_col);
-        }
-        if (f.over->frame.has_value()) {
-          RenameColumnInExpr(f.over->frame->start.offset.get(), table_name,
-                             old_col, new_col);
-          RenameColumnInExpr(f.over->frame->end.offset.get(), table_name,
-                             old_col, new_col);
+      } else if (ref.parts.size() == 3 || ref.parts.size() == 4) {
+        if (ref.parts[1] == table_name && ref.parts[2] == old_col) {
+          ref.parts[2] = std::string(new_col);
+          changed = true;
+        } else if (ref.parts[0] == table_name && ref.parts[1] == old_col) {
+          ref.parts[1] = std::string(new_col);
+          changed = true;
+        } else if (ref.parts[0] == old_col) {
+          ref.parts[0] = std::string(new_col);
+          changed = true;
         }
       }
-      return;
-    }
-
-    case ast::ExprKind::GROUPING_FUNC: {
-      auto& g = static_cast<ast::GroupingFuncExpr&>(*expr);
-      for (auto& a : g.args) {
-        RenameColumnInExpr(a.get(), table_name, old_col, new_col);
+      if (changed) {
+        SyncColumnRefFieldsFromParts(&ref);
       }
       return;
     }
-
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::SUBQUERY:
-    case ast::ExprKind::DEFAULT_VALUE:
-      return;
+    if (ref.column_name == old_col &&
+        (ref.table_name.empty() || ref.table_name == table_name)) {
+      ref.column_name = std::string(new_col);
+    }
+    return;
   }
+
+  ast::ForEachChildExpr(*expr, [&](ast::Expr* child) {
+    RenameColumnInExpr(child, table_name, old_col, new_col);
+  });
 }
 
 // Rewrites table-qualified column references (`old_tbl.col` or
@@ -554,134 +354,41 @@ void RenameColumnInExpr(ast::Expr* expr, std::string_view table_name,
 // via `ALTER TABLE old_tbl RENAME TO new_tbl`.
 void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
                        std::string_view old_tbl, std::string_view new_tbl) {
-  if (expr == nullptr) {
+  if (expr == nullptr || expr->kind == ast::ExprKind::SUBQUERY) {
     return;
   }
 
-  switch (expr->kind) {
-    case ast::ExprKind::COLUMN_REF: {
-      auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
-      if (!ref.parts.empty()) {
-        bool changed = false;
-        if (ref.parts.size() == 2 && ref.parts[0] == old_tbl) {
+  if (expr->kind == ast::ExprKind::COLUMN_REF) {
+    auto& ref = static_cast<ast::ColumnRefExpr&>(*expr);
+    if (!ref.parts.empty()) {
+      bool changed = false;
+      if (ref.parts.size() == 2 && ref.parts[0] == old_tbl) {
+        ref.parts[0] = std::string(new_tbl);
+        changed = true;
+      } else if (ref.parts.size() == 3 || ref.parts.size() == 4) {
+        if (ref.parts[0] == schema_name && ref.parts[1] == old_tbl) {
+          ref.parts[1] = std::string(new_tbl);
+          changed = true;
+        } else if (ref.parts[0] == old_tbl) {
           ref.parts[0] = std::string(new_tbl);
           changed = true;
-        } else if (ref.parts.size() == 3) {
-          if (ref.parts[0] == schema_name && ref.parts[1] == old_tbl) {
-            ref.parts[1] = std::string(new_tbl);
-            changed = true;
-          } else if (ref.parts[0] == old_tbl) {
-            ref.parts[0] = std::string(new_tbl);
-            changed = true;
-          }
-        } else if (ref.parts.size() == 4) {
-          if (ref.parts[0] == schema_name && ref.parts[1] == old_tbl) {
-            ref.parts[1] = std::string(new_tbl);
-            changed = true;
-          } else if (ref.parts[0] == old_tbl) {
-            ref.parts[0] = std::string(new_tbl);
-            changed = true;
-          }
-        }
-        if (changed) {
-          SyncColumnRefFieldsFromParts(&ref);
-        }
-        return;
-      }
-      if (ref.table_name == old_tbl &&
-          (ref.schema_name.empty() || ref.schema_name == schema_name)) {
-        ref.table_name = std::string(new_tbl);
-      }
-      return;
-    }
-
-    case ast::ExprKind::UNARY_OP:
-      RenameTableInExpr(static_cast<ast::UnaryOpExpr&>(*expr).arg.get(),
-                        schema_name, old_tbl, new_tbl);
-      return;
-
-    case ast::ExprKind::BINARY_OP: {
-      auto& b = static_cast<ast::BinaryOpExpr&>(*expr);
-      RenameTableInExpr(b.left.get(), schema_name, old_tbl, new_tbl);
-      RenameTableInExpr(b.right.get(), schema_name, old_tbl, new_tbl);
-      return;
-    }
-
-    case ast::ExprKind::BOOL_OP: {
-      auto& b = static_cast<ast::BoolOpExpr&>(*expr);
-      for (auto& a : b.args) {
-        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
-      }
-      return;
-    }
-
-    case ast::ExprKind::NULL_TEST:
-      RenameTableInExpr(static_cast<ast::NullTestExpr&>(*expr).arg.get(),
-                        schema_name, old_tbl, new_tbl);
-      return;
-
-    case ast::ExprKind::TYPE_CAST:
-      RenameTableInExpr(static_cast<ast::TypeCastExpr&>(*expr).arg.get(),
-                        schema_name, old_tbl, new_tbl);
-      return;
-
-    case ast::ExprKind::CASE: {
-      auto& c = static_cast<ast::CaseExpr&>(*expr);
-      RenameTableInExpr(c.arg.get(), schema_name, old_tbl, new_tbl);
-      for (ast::CaseWhen& w : c.whens) {
-        RenameTableInExpr(w.cond.get(), schema_name, old_tbl, new_tbl);
-        RenameTableInExpr(w.result.get(), schema_name, old_tbl, new_tbl);
-      }
-      RenameTableInExpr(c.else_expr.get(), schema_name, old_tbl, new_tbl);
-      return;
-    }
-
-    case ast::ExprKind::COALESCE: {
-      auto& c = static_cast<ast::CoalesceExpr&>(*expr);
-      for (auto& a : c.args) {
-        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
-      }
-      return;
-    }
-
-    case ast::ExprKind::FUNC_CALL: {
-      auto& f = static_cast<ast::FuncCallExpr&>(*expr);
-      for (auto& a : f.args) {
-        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
-      }
-      RenameTableInExpr(f.agg_filter.get(), schema_name, old_tbl, new_tbl);
-      if (f.over != nullptr) {
-        for (auto& p : f.over->partition_by) {
-          RenameTableInExpr(p.get(), schema_name, old_tbl, new_tbl);
-        }
-        for (auto& ob : f.over->order_by) {
-          RenameTableInExpr(ob.expr.get(), schema_name, old_tbl, new_tbl);
-        }
-        if (f.over->frame.has_value()) {
-          RenameTableInExpr(f.over->frame->start.offset.get(), schema_name,
-                            old_tbl, new_tbl);
-          RenameTableInExpr(f.over->frame->end.offset.get(), schema_name,
-                            old_tbl, new_tbl);
         }
       }
-      return;
-    }
-
-    case ast::ExprKind::GROUPING_FUNC: {
-      auto& g = static_cast<ast::GroupingFuncExpr&>(*expr);
-      for (auto& a : g.args) {
-        RenameTableInExpr(a.get(), schema_name, old_tbl, new_tbl);
+      if (changed) {
+        SyncColumnRefFieldsFromParts(&ref);
       }
       return;
     }
-
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::SUBQUERY:
-    case ast::ExprKind::DEFAULT_VALUE:
-      return;
+    if (ref.table_name == old_tbl &&
+        (ref.schema_name.empty() || ref.schema_name == schema_name)) {
+      ref.table_name = std::string(new_tbl);
+    }
+    return;
   }
+
+  ast::ForEachChildExpr(*expr, [&](ast::Expr* child) {
+    RenameTableInExpr(child, schema_name, old_tbl, new_tbl);
+  });
 }
 
 // =============================================================================

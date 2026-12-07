@@ -17,6 +17,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "parser/ast.hpp"
+#include "parser/ast_visitor.hpp"
 
 namespace rocksql {
 namespace {
@@ -1121,71 +1122,12 @@ class MdlCollector {
   }
 
   void WalkExpr(const ast::Expr* expr, const CteNameSet& active_ctes) {
-    if (expr == nullptr) {
-      return;
-    }
-
-    switch (expr->kind) {
-      case ast::ExprKind::LITERAL:
-      case ast::ExprKind::PARAM:
-      case ast::ExprKind::COLUMN_REF:
-      case ast::ExprKind::STAR:
-      case ast::ExprKind::DEFAULT_VALUE:
-        return;
-
-      case ast::ExprKind::UNARY_OP:
-        WalkExpr(static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(),
-                 active_ctes);
-        return;
-
-      case ast::ExprKind::BINARY_OP: {
-        const auto& b = static_cast<const ast::BinaryOpExpr&>(*expr);
-        WalkExpr(b.left.get(), active_ctes);
-        WalkExpr(b.right.get(), active_ctes);
-        return;
-      }
-
-      case ast::ExprKind::BOOL_OP: {
-        const auto& b = static_cast<const ast::BoolOpExpr&>(*expr);
-        for (const auto& arg : b.args) {
-          WalkExpr(arg.get(), active_ctes);
-        }
-        return;
-      }
-
-      case ast::ExprKind::NULL_TEST:
-        WalkExpr(static_cast<const ast::NullTestExpr&>(*expr).arg.get(),
-                 active_ctes);
-        return;
-
-      case ast::ExprKind::TYPE_CAST: {
-        const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
+    ast::WalkExprPreOrder(expr, [&](const ast::Expr& node) {
+      if (node.kind == ast::ExprKind::TYPE_CAST) {
+        const auto& tc = static_cast<const ast::TypeCastExpr&>(node);
         AddTypeRefTarget(tc.type_ref, RowLockMode::SHARE);
-        WalkExpr(tc.arg.get(), active_ctes);
-        return;
-      }
-
-      case ast::ExprKind::CASE: {
-        const auto& c = static_cast<const ast::CaseExpr&>(*expr);
-        WalkExpr(c.arg.get(), active_ctes);
-        for (const ast::CaseWhen& w : c.whens) {
-          WalkExpr(w.cond.get(), active_ctes);
-          WalkExpr(w.result.get(), active_ctes);
-        }
-        WalkExpr(c.else_expr.get(), active_ctes);
-        return;
-      }
-
-      case ast::ExprKind::COALESCE: {
-        const auto& c = static_cast<const ast::CoalesceExpr&>(*expr);
-        for (const auto& arg : c.args) {
-          WalkExpr(arg.get(), active_ctes);
-        }
-        return;
-      }
-
-      case ast::ExprKind::FUNC_CALL: {
-        const auto& f = static_cast<const ast::FuncCallExpr&>(*expr);
+      } else if (node.kind == ast::ExprKind::FUNC_CALL) {
+        const auto& f = static_cast<const ast::FuncCallExpr&>(node);
 
         // Extract static sequence names from `nextval('s')`, `currval('s')`,
         // `setval('s', ...)` (including `'s'::regclass`) so queries and DML
@@ -1203,34 +1145,13 @@ class MdlCollector {
                       /*check_virtual_unqualified=*/false);
           }
         }
-
-        for (const auto& arg : f.args) {
-          WalkExpr(arg.get(), active_ctes);
-        }
-        WalkExpr(f.agg_filter.get(), active_ctes);
-        if (f.over != nullptr) {
-          WalkWindowDef(*f.over, active_ctes);
-        }
-        return;
-      }
-
-      case ast::ExprKind::GROUPING_FUNC: {
-        const auto& g = static_cast<const ast::GroupingFuncExpr&>(*expr);
-        for (const auto& arg : g.args) {
-          WalkExpr(arg.get(), active_ctes);
-        }
-        return;
-      }
-
-      case ast::ExprKind::SUBQUERY: {
-        const auto& s = static_cast<const ast::SubqueryExpr&>(*expr);
-        WalkExpr(s.test_expr.get(), active_ctes);
+      } else if (node.kind == ast::ExprKind::SUBQUERY) {
+        const auto& s = static_cast<const ast::SubqueryExpr&>(node);
         if (s.subquery != nullptr) {
           WalkSelect(*s.subquery, active_ctes);
         }
-        return;
       }
-    }
+    });
   }
 
   CatalogView catalog_;

@@ -411,12 +411,18 @@ struct FuncCallExpr : Expr {
   bool agg_distinct = false;
   std::unique_ptr<Expr> agg_filter;
   std::unique_ptr<WindowDef> over;
+  // True strictly when synthesized by Parser from SQL syntax (`ARRAY[...]`,
+  // `ROW(...)`, `arr[i]`, `arr[lo:hi]`, `(s).f`, `(s).*`, `x op ANY/ALL arr`).
+  // User-written SQL function calls always leave this `false`, preventing user
+  // SQL from invoking internal `__*` helpers or triggering internal AST passes.
+  bool is_internal_op = false;
 
   FuncCallExpr(std::string name, std::vector<std::unique_ptr<Expr>> arguments,
                bool is_agg_star = false, bool is_agg_distinct = false,
                std::unique_ptr<Expr> filter = nullptr,
                std::unique_ptr<WindowDef> window_over = nullptr,
-               std::vector<std::string> named_args = {});
+               std::vector<std::string> named_args = {},
+               bool internal_op = false);
   ~FuncCallExpr() override;
 };
 
@@ -975,7 +981,8 @@ inline FuncCallExpr::FuncCallExpr(std::string name,
                                   bool is_agg_star, bool is_agg_distinct,
                                   std::unique_ptr<Expr> filter,
                                   std::unique_ptr<WindowDef> window_over,
-                                  std::vector<std::string> named_args)
+                                  std::vector<std::string> named_args,
+                                  bool internal_op)
     : Expr(ExprKind::FUNC_CALL),
       func_name(std::move(name)),
       args(std::move(arguments)),
@@ -983,7 +990,8 @@ inline FuncCallExpr::FuncCallExpr(std::string name,
       agg_star(is_agg_star),
       agg_distinct(is_agg_distinct),
       agg_filter(std::move(filter)),
-      over(std::move(window_over)) {}
+      over(std::move(window_over)),
+      is_internal_op(internal_op) {}
 
 inline FuncCallExpr::~FuncCallExpr() = default;
 

@@ -45,6 +45,7 @@
 #include "function/function_registry.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
+#include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/planner.hpp"
@@ -160,78 +161,14 @@ bool IsLockFreeSelectNode(const ast::SelectStmt& sel,
 
 bool IsLockFreeExpr(const ast::Expr* expr,
                     const std::unordered_set<std::string_view>& ctes) {
-  if (expr == nullptr) {
-    return true;
-  }
-
-  switch (expr->kind) {
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::COLUMN_REF:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::DEFAULT_VALUE:
-      return true;
-
-    case ast::ExprKind::UNARY_OP:
-      return IsLockFreeExpr(
-          static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(), ctes);
-
-    case ast::ExprKind::BINARY_OP: {
-      const auto& bin = static_cast<const ast::BinaryOpExpr&>(*expr);
-      return IsLockFreeExpr(bin.left.get(), ctes) &&
-             IsLockFreeExpr(bin.right.get(), ctes);
-    }
-
-    case ast::ExprKind::BOOL_OP: {
-      const auto& bo = static_cast<const ast::BoolOpExpr&>(*expr);
-      for (const auto& arg : bo.args) {
-        if (!IsLockFreeExpr(arg.get(), ctes)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case ast::ExprKind::NULL_TEST:
-      return IsLockFreeExpr(
-          static_cast<const ast::NullTestExpr&>(*expr).arg.get(), ctes);
-
-    case ast::ExprKind::TYPE_CAST: {
-      const auto& tc = static_cast<const ast::TypeCastExpr&>(*expr);
+  return ast::WalkExprPreOrder(expr, [&](const ast::Expr& node) -> bool {
+    if (node.kind == ast::ExprKind::TYPE_CAST) {
       // `'t'::regclass` resolves user tables via `Catalog::GetTable`.
-      if (tc.is_regclass) {
-        return false;
-      }
-      return IsLockFreeExpr(tc.arg.get(), ctes);
+      return !static_cast<const ast::TypeCastExpr&>(node).is_regclass;
     }
 
-    case ast::ExprKind::CASE: {
-      const auto& cs = static_cast<const ast::CaseExpr&>(*expr);
-      if (!IsLockFreeExpr(cs.arg.get(), ctes) ||
-          !IsLockFreeExpr(cs.else_expr.get(), ctes)) {
-        return false;
-      }
-      for (const auto& w : cs.whens) {
-        if (!IsLockFreeExpr(w.cond.get(), ctes) ||
-            !IsLockFreeExpr(w.result.get(), ctes)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case ast::ExprKind::COALESCE: {
-      const auto& co = static_cast<const ast::CoalesceExpr&>(*expr);
-      for (const auto& arg : co.args) {
-        if (!IsLockFreeExpr(arg.get(), ctes)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case ast::ExprKind::FUNC_CALL: {
-      const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
+    if (node.kind == ast::ExprKind::FUNC_CALL) {
+      const auto& fc = static_cast<const ast::FuncCallExpr&>(node);
       // Sequence manipulation functions read/mutate persistent Catalog sequence
       // state and require MDL / read-only transaction enforcement, so they
       // must never take the lock-free admin fast path.
@@ -249,49 +186,17 @@ bool IsLockFreeExpr(const ast::Expr* expr,
           fn->volatility == FunctionVolatility::CATALOG_DEPENDENT) {
         return false;
       }
-      for (const auto& arg : fc.args) {
-        if (!IsLockFreeExpr(arg.get(), ctes)) {
-          return false;
-        }
-      }
-      if (!IsLockFreeExpr(fc.agg_filter.get(), ctes)) {
-        return false;
-      }
-      if (fc.over != nullptr) {
-        for (const auto& p : fc.over->partition_by) {
-          if (!IsLockFreeExpr(p.get(), ctes)) return false;
-        }
-        for (const auto& ob : fc.over->order_by) {
-          if (!IsLockFreeExpr(ob.expr.get(), ctes)) return false;
-        }
-        if (fc.over->frame.has_value()) {
-          if (!IsLockFreeExpr(fc.over->frame->start.offset.get(), ctes) ||
-              !IsLockFreeExpr(fc.over->frame->end.offset.get(), ctes)) {
-            return false;
-          }
-        }
-      }
       return true;
     }
 
-    case ast::ExprKind::GROUPING_FUNC: {
-      const auto& gf = static_cast<const ast::GroupingFuncExpr&>(*expr);
-      for (const auto& arg : gf.args) {
-        if (!IsLockFreeExpr(arg.get(), ctes)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case ast::ExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const ast::SubqueryExpr&>(*expr);
-      return IsLockFreeExpr(sub.test_expr.get(), ctes) &&
-             sub.subquery != nullptr &&
+    if (node.kind == ast::ExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const ast::SubqueryExpr&>(node);
+      return sub.subquery != nullptr &&
              IsLockFreeSelectNode(*sub.subquery, ctes);
     }
-  }
-  return false;
+
+    return true;
+  });
 }
 
 bool IsLockFreeTableRef(const ast::TableRef& tr,

@@ -35,11 +35,20 @@
 #include <utility>
 #include <vector>
 
-#include "function/function_registry.hpp"
-#include "function/window_function.hpp"
-
 namespace rocksql::parser_detail {
 namespace {
+
+// Synthesizes a parser-internal operator `FuncCallExpr` (`is_internal_op =
+// true`) for SQL syntax forms (`ARRAY[...]`, `ROW(...)`, `arr[i]`,
+// `arr[lo:hi]`, `(s).field`, `(s).*`, `x op ANY/ALL arr`). User-typed SQL
+// function calls never set `is_internal_op`.
+std::unique_ptr<ast::FuncCallExpr> MakeInternalFuncCall(
+    std::string name, std::vector<std::unique_ptr<ast::Expr>> args) {
+  return std::make_unique<ast::FuncCallExpr>(
+      std::move(name), std::move(args), /*is_agg_star=*/false,
+      /*is_agg_distinct=*/false, /*filter=*/nullptr, /*window_over=*/nullptr,
+      std::vector<std::string>{}, /*internal_op=*/true);
+}
 
 // -----------------------------------------------------------------------------
 // Numeric Literal & Type Modifier Helpers
@@ -537,7 +546,7 @@ Result<std::unique_ptr<ast::Expr>> ParseQuantifiedArrayAExpr(
   args.push_back(std::move(rhs.value()));
 
   const char* fn = is_all ? "__array_op_all" : "__array_op_any";
-  return std::make_unique<ast::FuncCallExpr>(fn, std::move(args));
+  return MakeInternalFuncCall(fn, std::move(args));
 }
 
 // Maps PostgreSQL binary operator symbols (`+`, `<>`, `||`, `~`, etc.) to
@@ -891,26 +900,6 @@ Result<std::unique_ptr<ast::Expr>> ParseNullIfExpr(
   return std::make_unique<ast::FuncCallExpr>("nullif", std::move(args));
 }
 
-// Returns true iff `func_name` is the special syntactic form (`nullif`), a
-// registered aggregate function, or a non-internal built-in scalar function in
-// `FunctionRegistry` (zero duplicated allowlists in Parser).
-bool IsSupportedSqlFuncName(std::string_view func_name) noexcept {
-  if (func_name == "nullif") {
-    return true;
-  }
-
-  const FunctionRegistry& registry = FunctionRegistry::Instance();
-  if (registry.LookupAggregate(func_name) != nullptr) {
-    return true;
-  }
-  if (LookupDedicatedWindowFunc(func_name).has_value()) {
-    return true;
-  }
-
-  const ScalarFunction* fn = registry.LookupScalar(func_name);
-  return fn != nullptr && !fn->is_internal;
-}
-
 // PostgreSQL `parsenodes.h` `FRAMEOPTION_*` bitmask constants emitted by
 // `libpg_query` inside `PgQuery__WindowDef::frame_options`.
 constexpr int32_t kPgFrameOptionNonDefault = 0x00001;
@@ -1102,10 +1091,10 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
                                    qname.value().schema, qname.value().name));
   }
 
+  // Function name existence and internal-op access checks are owned strictly
+  // by `Binder` so `rocksql_parser` stays purely syntactic with zero dependency
+  // on `FunctionRegistry`.
   const std::string func_name = ToLowerAscii(qname.value().name);
-  if (!IsSupportedSqlFuncName(func_name)) {
-    return Unsupported(fmt::format("function '{}'", func_name));
-  }
 
   // `COUNT(DISTINCT *)` is invalid SQL syntax in PostgreSQL (`42601`).
   if (fc.agg_star && fc.agg_distinct) {
@@ -1418,7 +1407,7 @@ Result<std::unique_ptr<ast::Expr>> ParseAArrayExpr(
     args.push_back(std::move(e_res).value());
   }
 
-  return std::make_unique<ast::FuncCallExpr>("__make_array", std::move(args));
+  return MakeInternalFuncCall("__make_array", std::move(args));
 }
 
 // Translates PostgreSQL `ROW(e1, e2, ...)` / `(e1, e2, ...)` (`RowExpr`) into
@@ -1434,7 +1423,7 @@ Result<std::unique_ptr<ast::Expr>> ParseRowExpr(const PgQuery__RowExpr& row) {
     if (!a_res.ok()) return a_res.status();
     args.push_back(std::move(a_res).value());
   }
-  return std::make_unique<ast::FuncCallExpr>("__row_expr", std::move(args));
+  return MakeInternalFuncCall("__row_expr", std::move(args));
 }
 
 // Converts indirection chains (`arr[i]`, `arr[l:u]`, `(s).field`, `(s).*`, and
@@ -1487,8 +1476,7 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
         args.push_back(std::move(cur));
         args.push_back(std::move(lo));
         args.push_back(std::move(hi));
-        cur = std::make_unique<ast::FuncCallExpr>("__array_slice",
-                                                  std::move(args));
+        cur = MakeInternalFuncCall("__array_slice", std::move(args));
         continue;
       }
 
@@ -1503,8 +1491,7 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
       args.reserve(2);
       args.push_back(std::move(cur));
       args.push_back(std::move(idx_expr.value()));
-      cur = std::make_unique<ast::FuncCallExpr>("__array_subscript",
-                                                std::move(args));
+      cur = MakeInternalFuncCall("__array_subscript", std::move(args));
       continue;
     }
 
@@ -1516,8 +1503,7 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
       args.push_back(std::move(cur));
       args.push_back(
           std::make_unique<ast::LiteralExpr>(Value::MakeText(field_name)));
-      cur = std::make_unique<ast::FuncCallExpr>("__struct_field_by_name",
-                                                std::move(args));
+      cur = MakeInternalFuncCall("__struct_field_by_name", std::move(args));
       continue;
     }
 
@@ -1528,8 +1514,7 @@ Result<std::unique_ptr<ast::Expr>> ParseIndirection(
       }
       std::vector<std::unique_ptr<ast::Expr>> args;
       args.push_back(std::move(cur));
-      cur = std::make_unique<ast::FuncCallExpr>("__struct_star",
-                                                std::move(args));
+      cur = MakeInternalFuncCall("__struct_star", std::move(args));
       continue;
     }
 
@@ -2018,7 +2003,7 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
           e.agg_filter ? CloneExpr(*e.agg_filter) : nullptr,
           e.over ? std::make_unique<ast::WindowDef>(CloneWindowDef(*e.over))
                  : nullptr,
-          e.arg_names);
+          e.arg_names, e.is_internal_op);
     }
     case ast::ExprKind::GROUPING_FUNC: {
       const auto& e = static_cast<const ast::GroupingFuncExpr&>(expr);

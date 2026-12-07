@@ -31,6 +31,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/function_registry.hpp"
+#include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
 
 namespace rocksql::binder_detail {
@@ -1358,105 +1359,14 @@ void CollectAstUnqualifiedRefsInSelect(
 void CollectAstUnqualifiedRefsInExpr(
     const ast::Expr* expr, const std::unordered_set<std::string>& shadowed,
     std::unordered_set<std::string>* out_refs) {
-  if (expr == nullptr) {
-    return;
-  }
-
-  switch (expr->kind) {
-    case ast::ExprKind::LITERAL:
-    case ast::ExprKind::PARAM:
-    case ast::ExprKind::COLUMN_REF:
-    case ast::ExprKind::STAR:
-    case ast::ExprKind::DEFAULT_VALUE:
-      return;
-
-    case ast::ExprKind::UNARY_OP:
-      CollectAstUnqualifiedRefsInExpr(
-          static_cast<const ast::UnaryOpExpr&>(*expr).arg.get(), shadowed,
-          out_refs);
-      return;
-
-    case ast::ExprKind::BINARY_OP: {
-      const auto& bin = static_cast<const ast::BinaryOpExpr&>(*expr);
-      CollectAstUnqualifiedRefsInExpr(bin.left.get(), shadowed, out_refs);
-      CollectAstUnqualifiedRefsInExpr(bin.right.get(), shadowed, out_refs);
-      return;
-    }
-
-    case ast::ExprKind::BOOL_OP:
-      for (const auto& a : static_cast<const ast::BoolOpExpr&>(*expr).args) {
-        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
-      }
-      return;
-
-    case ast::ExprKind::NULL_TEST:
-      CollectAstUnqualifiedRefsInExpr(
-          static_cast<const ast::NullTestExpr&>(*expr).arg.get(), shadowed,
-          out_refs);
-      return;
-
-    case ast::ExprKind::TYPE_CAST:
-      CollectAstUnqualifiedRefsInExpr(
-          static_cast<const ast::TypeCastExpr&>(*expr).arg.get(), shadowed,
-          out_refs);
-      return;
-
-    case ast::ExprKind::CASE: {
-      const auto& cs = static_cast<const ast::CaseExpr&>(*expr);
-      CollectAstUnqualifiedRefsInExpr(cs.arg.get(), shadowed, out_refs);
-      for (const ast::CaseWhen& w : cs.whens) {
-        CollectAstUnqualifiedRefsInExpr(w.cond.get(), shadowed, out_refs);
-        CollectAstUnqualifiedRefsInExpr(w.result.get(), shadowed, out_refs);
-      }
-      CollectAstUnqualifiedRefsInExpr(cs.else_expr.get(), shadowed, out_refs);
-      return;
-    }
-
-    case ast::ExprKind::COALESCE:
-      for (const auto& a : static_cast<const ast::CoalesceExpr&>(*expr).args) {
-        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
-      }
-      return;
-
-    case ast::ExprKind::FUNC_CALL: {
-      const auto& fc = static_cast<const ast::FuncCallExpr&>(*expr);
-      for (const auto& a : fc.args) {
-        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
-      }
-      CollectAstUnqualifiedRefsInExpr(fc.agg_filter.get(), shadowed, out_refs);
-      if (fc.over != nullptr) {
-        for (const auto& p : fc.over->partition_by) {
-          CollectAstUnqualifiedRefsInExpr(p.get(), shadowed, out_refs);
-        }
-        for (const ast::OrderByItem& ob : fc.over->order_by) {
-          CollectAstUnqualifiedRefsInExpr(ob.expr.get(), shadowed, out_refs);
-        }
-        if (fc.over->frame.has_value()) {
-          CollectAstUnqualifiedRefsInExpr(fc.over->frame->start.offset.get(),
-                                          shadowed, out_refs);
-          CollectAstUnqualifiedRefsInExpr(fc.over->frame->end.offset.get(),
-                                          shadowed, out_refs);
-        }
-      }
-      return;
-    }
-
-    case ast::ExprKind::GROUPING_FUNC:
-      for (const auto& a :
-           static_cast<const ast::GroupingFuncExpr&>(*expr).args) {
-        CollectAstUnqualifiedRefsInExpr(a.get(), shadowed, out_refs);
-      }
-      return;
-
-    case ast::ExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const ast::SubqueryExpr&>(*expr);
-      CollectAstUnqualifiedRefsInExpr(sub.test_expr.get(), shadowed, out_refs);
+  ast::WalkExprPreOrder(expr, [&](const ast::Expr& node) {
+    if (node.kind == ast::ExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const ast::SubqueryExpr&>(node);
       if (sub.subquery != nullptr) {
         CollectAstUnqualifiedRefsInSelect(*sub.subquery, shadowed, out_refs);
       }
-      return;
     }
-  }
+  });
 }
 
 void CollectAstUnqualifiedRefsInTableExpr(

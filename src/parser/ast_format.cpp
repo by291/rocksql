@@ -484,12 +484,13 @@ std::string FormatExpr(const Expr& expr) {
     case ExprKind::FUNC_CALL: {
       const auto& e = static_cast<const FuncCallExpr&>(expr);
 
-      // Deparse internal array-operator helpers back into standard PostgreSQL
-      // SQL syntax so `CHECK`/`DEFAULT` expressions round-trip cleanly through
-      // `Parser::ParseExpr` and `pg_get_constraintdef` never leaks internal
-      // `__array_*` helper names.
-      if (e.func_name == "__array_subscript" && e.args.size() == 2 &&
-          e.args[0] != nullptr && e.args[1] != nullptr) {
+      // Deparse parser-synthesized internal array/struct helpers back into
+      // standard PostgreSQL SQL syntax so `CHECK`/`DEFAULT` expressions
+      // round-trip cleanly through `Parser::ParseExpr` and `pg_get_constraintdef`
+      // never leaks internal `__*` helper names (never rewriting user-typed
+      // calls where `e.is_internal_op == false`).
+      if (e.is_internal_op && e.func_name == "__array_subscript" &&
+          e.args.size() == 2 && e.args[0] != nullptr && e.args[1] != nullptr) {
         const std::string base = FormatExpr(*e.args[0]);
         const std::string idx = FormatExpr(*e.args[1]);
         if (e.args[0]->kind == ExprKind::COLUMN_REF) {
@@ -498,8 +499,8 @@ std::string FormatExpr(const Expr& expr) {
         return "(" + base + ")[" + idx + "]";
       }
 
-      if (e.func_name == "__array_slice" && e.args.size() == 3 &&
-          e.args[0] != nullptr) {
+      if (e.is_internal_op && e.func_name == "__array_slice" &&
+          e.args.size() == 3 && e.args[0] != nullptr) {
         const std::string base = FormatExpr(*e.args[0]);
         const bool lo_omitted =
             (e.args[1] == nullptr) ||
@@ -517,8 +518,8 @@ std::string FormatExpr(const Expr& expr) {
         return "(" + base + ")[" + lo + ":" + hi + "]";
       }
 
-      if (e.func_name == "__struct_field_by_name" && e.args.size() == 2 &&
-          e.args[0] != nullptr && e.args[1] != nullptr &&
+      if (e.is_internal_op && e.func_name == "__struct_field_by_name" &&
+          e.args.size() == 2 && e.args[0] != nullptr && e.args[1] != nullptr &&
           e.args[1]->kind == ExprKind::LITERAL) {
         const auto& fld = static_cast<const LiteralExpr&>(*e.args[1]);
         if (!fld.value.IsNull() && fld.value.Type().id == TypeId::TEXT) {
@@ -527,12 +528,13 @@ std::string FormatExpr(const Expr& expr) {
         }
       }
 
-      if (e.func_name == "__struct_star" && e.args.size() == 1 &&
-          e.args[0] != nullptr) {
+      if (e.is_internal_op && e.func_name == "__struct_star" &&
+          e.args.size() == 1 && e.args[0] != nullptr) {
         return "(" + FormatExpr(*e.args[0]) + ").*";
       }
 
-      if (e.func_name == "__make_array" || e.func_name == "__make_pg_array") {
+      if (e.is_internal_op &&
+          (e.func_name == "__make_array" || e.func_name == "__make_pg_array")) {
         std::string out = "ARRAY[";
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i > 0) {
@@ -547,7 +549,8 @@ std::string FormatExpr(const Expr& expr) {
         return out;
       }
 
-      if (e.func_name == "__row_expr" || e.func_name == "__make_struct") {
+      if (e.is_internal_op &&
+          (e.func_name == "__row_expr" || e.func_name == "__make_struct")) {
         std::string out = "ROW(";
         for (size_t i = 0; i < e.args.size(); ++i) {
           if (i > 0) {
@@ -562,7 +565,8 @@ std::string FormatExpr(const Expr& expr) {
         return out;
       }
 
-      if ((e.func_name == "__array_op_any" ||
+      if (e.is_internal_op &&
+          (e.func_name == "__array_op_any" ||
            e.func_name == "__array_op_all") &&
           e.args.size() == 3 && e.args[0] != nullptr && e.args[1] != nullptr &&
           e.args[2] != nullptr && e.args[0]->kind == ExprKind::LITERAL) {

@@ -169,7 +169,23 @@ target_link_libraries(rocksql_catalog
     protobuf::libprotobuf
 )
 
-# 5. `rocksql_runtime`: Columnar vector, DataChunk, SwissTable, RowLayout &
+# 5. `rocksql_parser`: Pure syntactic PostgreSQL SQL parser (`libpg-query`
+#    Pimpl isolation) and unbound AST / formatter / visitor utilities.
+add_library(rocksql_parser STATIC
+  src/parser/ast_format.cpp
+  src/parser/parse_ddl.cpp
+  src/parser/parse_expr.cpp
+  src/parser/parse_stmt.cpp
+)
+target_compile_options(rocksql_parser PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_parser
+  PUBLIC
+    rocksql_common
+  PRIVATE
+    unofficial::libpg-query::libpg-query
+)
+
+# 6. `rocksql_runtime`: Columnar vector, DataChunk, SwissTable, RowLayout &
 #    TupleDataCollection runtime primitives (strictly acyclic over common).
 add_library(rocksql_runtime STATIC
   src/runtime/chunk_utils.cpp
@@ -183,12 +199,8 @@ target_link_libraries(rocksql_runtime
     rocksql_common
 )
 
-# 6. `rocksql_core`: parser, binder, functions, planner, optimizer, execution, server.
+# 7. `rocksql_core`: binder, functions, planner, optimizer, execution, server.
 add_library(rocksql_core STATIC
-  src/parser/parse_expr.cpp
-  src/parser/parse_ddl.cpp
-  src/parser/parse_stmt.cpp
-  src/parser/ast_format.cpp
   src/binder/binder.cpp
   src/binder/bind_ddl.cpp
   src/binder/bind_dml.cpp
@@ -325,9 +337,9 @@ target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_core
   PUBLIC
     rocksql_catalog
+    rocksql_parser
     rocksql_runtime
   PRIVATE
-    unofficial::libpg-query::libpg-query
     CLI11::CLI11
     asio::asio
 )

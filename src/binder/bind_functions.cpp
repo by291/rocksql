@@ -697,6 +697,14 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(const ast::FuncCallExpr& fc,
   // Tier 3: Built-in scalar functions from `FunctionRegistry`.
   if (const ScalarFunction* fn = registry.LookupScalar(fc.func_name);
       fn != nullptr) {
+    // Internal operator helpers (`__array_subscript`, `__make_array`, etc.)
+    // are reachable strictly when synthesized by Parser (`is_internal_op ==
+    // true`); reject direct user-written SQL calls as undefined functions.
+    if (fn->is_internal && !fc.is_internal_op) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "function " + fc.func_name + "() does not exist");
+    }
     if (fn->bind == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

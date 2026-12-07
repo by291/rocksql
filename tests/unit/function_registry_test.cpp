@@ -10,20 +10,25 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <memory>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
-#include "runtime/data_chunk.hpp"
+#include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/vector.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "parser/ast.hpp"
 #include "parser/parser.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/vector.hpp"
+#include "storage/rocks_engine.hpp"
 
 using namespace rocksql;
 
@@ -269,11 +274,22 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
   EXPECT_EQ(reg.LookupScalar("beta"), nullptr);
 }
 
-TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
+TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
-  // Internal array & struct operator helpers must be marked internal and
-  // rejected by SQL parsing with FEATURE_NOT_SUPPORTED.
+  auto tmp = std::filesystem::temp_directory_path() /
+             "rocksql_fn_reg_binder_internal_ops_test";
+  std::filesystem::remove_all(tmp);
+  auto eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto cat_res = Catalog::Load(eng_res.value().get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  CatalogView catalog(cat_res.value().get());
+
+  // Parser is purely syntactic (`is_internal_op == false` for user-written SQL
+  // function calls); Binder MUST reject every internal operator helper (both
+  // registered internal functions AND pre-BindFuncCall intercept names like
+  // `__struct_star` and `__row_expr` comparisons) with `42883 UNDEFINED_FUNCTION`.
   for (std::string_view internal_name :
        {"__array_subscript", "__array_slice", "__array_op_any",
         "__array_op_all", "__make_array", "__row_expr", "__make_struct",
@@ -284,9 +300,43 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
 
     auto parse_res =
         Parser::Parse("SELECT " + std::string(internal_name) + "(1)");
-    EXPECT_FALSE(parse_res.ok()) << internal_name;
-    EXPECT_EQ(parse_res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+    ASSERT_TRUE(parse_res.ok()) << internal_name;
+    ASSERT_EQ(parse_res.value().size(), 1u) << internal_name;
+
+    // `FormatExpr` must NOT deparse user-written `__*` calls (`is_internal_op
+    // == false`) into internal SQL syntax (`ARRAY[...]`, `ROW(...)`, etc.).
+    const auto& sel =
+        static_cast<const ast::SelectStmt&>(*parse_res.value()[0]);
+    ASSERT_EQ(sel.targets.size(), 1u);
+    ASSERT_EQ(sel.targets[0].expr->kind, ast::ExprKind::FUNC_CALL);
+    const auto& fc =
+        static_cast<const ast::FuncCallExpr&>(*sel.targets[0].expr);
+    EXPECT_FALSE(fc.is_internal_op) << internal_name;
+    EXPECT_EQ(ast::FormatExpr(fc), std::string(internal_name) + "(1)")
         << internal_name;
+
+    auto bind_res = Binder::Bind(*parse_res.value()[0], catalog);
+    EXPECT_FALSE(bind_res.ok()) << internal_name;
+    EXPECT_EQ(bind_res.status().sql_state(), SqlState::UNDEFINED_FUNCTION)
+        << internal_name;
+  }
+
+  // Explicitly verify pre-`BindFuncCall` intercept guards (`__struct_star`,
+  // `__row_expr` comparison, `__array_subscript` comparison, `__make_array`
+  // cast) cannot be triggered by user-written SQL.
+  for (const char* spoofed_sql : {
+           "SELECT __struct_star(1)",
+           "SELECT __row_expr(1) = __row_expr(1)",
+           "SELECT __array_subscript(1, 1) = 1",
+           "SELECT __make_array(1)::INT4[]",
+       }) {
+    auto parse_res = Parser::Parse(spoofed_sql);
+    ASSERT_TRUE(parse_res.ok()) << spoofed_sql;
+    ASSERT_EQ(parse_res.value().size(), 1u) << spoofed_sql;
+    auto bind_res = Binder::Bind(*parse_res.value()[0], catalog);
+    EXPECT_FALSE(bind_res.ok()) << spoofed_sql;
+    EXPECT_EQ(bind_res.status().sql_state(), SqlState::UNDEFINED_FUNCTION)
+        << spoofed_sql << " -> " << bind_res.status().message();
   }
 
   // Every user-facing registered scalar function (and alias) must be marked
@@ -328,8 +378,15 @@ TEST(FunctionRegistryTest, ParserConsultsFunctionRegistryAndBlocksInternalOps) {
   }
   EXPECT_EQ(user_facing_count, 111u);
 
-  // Unknown functions still fail parse cleanly with FEATURE_NOT_SUPPORTED.
+  // Unknown functions parse syntactically and fail bind cleanly with 42883.
   auto unknown = Parser::Parse("SELECT stddev(1)");
-  EXPECT_FALSE(unknown.ok());
-  EXPECT_EQ(unknown.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+  ASSERT_TRUE(unknown.ok());
+  ASSERT_EQ(unknown.value().size(), 1u);
+  auto unknown_bind = Binder::Bind(*unknown.value()[0], catalog);
+  EXPECT_FALSE(unknown_bind.ok());
+  EXPECT_EQ(unknown_bind.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  cat_res.value().reset();
+  eng_res.value().reset();
+  std::filesystem::remove_all(tmp);
 }

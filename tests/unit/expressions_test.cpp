@@ -160,7 +160,6 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
       "CREATE TABLE bad (ip INET)",
       "CREATE TABLE bad (net CIDR)",
       "SELECT 'a'::INET",
-      "SELECT STDDEV(1)",
       "SELECT ABS(1 ORDER BY 1)",
   };
   for (const char* sql : unsup) {
@@ -168,6 +167,22 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
     EXPECT_FALSE(r.ok()) << sql;
     EXPECT_EQ(r.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
         << sql << " -> " << r.status().message();
+  }
+
+  // Unknown function names are validated in Binder (not Parser) -> 42883
+  {
+    auto tmp = FreshTestDir("rocksql_m3_unknown_fn_bind");
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
+    auto parsed = Parser::Parse("SELECT STDDEV(1)");
+    ASSERT_TRUE(parsed.ok());
+    ASSERT_EQ(parsed.value().size(), 1u);
+    auto bound = Binder::Bind(*parsed.value()[0], CatalogView(cat.get()));
+    EXPECT_FALSE(bound.ok());
+    EXPECT_EQ(bound.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+    cat.reset();
+    eng.reset();
+    std::filesystem::remove_all(tmp);
   }
 
   // Invalid NUMERIC precision/scale -> 22003
