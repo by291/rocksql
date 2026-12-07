@@ -270,7 +270,7 @@ Status DistinctSink::Finalize() {
   // Flush all non-empty spilled partitions onto `pending_partitions` so
   // `DistinctSource` deduplicates them one partition at a time.
   for (size_t p = 0; p < state_->sink_partitions.size(); ++p) {
-    SequentialSpillFile& part = state_->sink_partitions[p];
+    TempBlockStream& part = state_->sink_partitions[p];
     if (part.RecordCount() == 0) {
       part.Reset();
       continue;
@@ -356,7 +356,7 @@ Status DistinctSink::CombineTypedWorkers(
       for (size_t p = 0; p < local->sink_partitions.size() &&
                          p < state_->sink_partitions.size();
            ++p) {
-        SequentialSpillFile& src_part = local->sink_partitions[p];
+        TempBlockStream& src_part = local->sink_partitions[p];
         if (src_part.RecordCount() == 0) {
           src_part.Reset();
           continue;
@@ -364,7 +364,7 @@ Status DistinctSink::CombineTypedWorkers(
         if (Status st = src_part.Flush(); !st.ok()) {
           return st;
         }
-        SequentialSpillFile::Reader reader = src_part.NewReader();
+        TempBlockStream::Reader reader = src_part.NewReader();
         while (reader.Valid()) {
           if (Status st =
                   state_->sink_partitions[p].AppendRecord(reader.Payload());
@@ -376,7 +376,7 @@ Status DistinctSink::CombineTypedWorkers(
         if (!reader.status().ok()) {
           return reader.status();
         }
-        reader = SequentialSpillFile::Reader{};
+        reader = TempBlockStream::Reader{};
         src_part.Reset();
       }
       return Status::Ok();
@@ -549,7 +549,7 @@ Status LoadSingleDistinctPartition(
   bool split_triggered = false;
 
   {
-    SequentialSpillFile::Reader reader = part.file.NewReader();
+    TempBlockStream::Reader reader = part.file.NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -592,7 +592,7 @@ Status LoadSingleDistinctPartition(
       if (state->tuples->RowCount() > 1 &&
           part.depth < DistinctState::kMaxPartitionDepth &&
           state->tracker.ShouldSpill(growth_bytes)) {
-        std::vector<SequentialSpillFile> children;
+        std::vector<TempBlockStream> children;
         children.reserve(DistinctState::kNumPartitions);
         for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
           children.emplace_back(
@@ -664,7 +664,7 @@ Status LoadSingleDistinctPartition(
         state->ht.Reset();
         state->tuples->Reset();
 
-        for (SequentialSpillFile& child : children) {
+        for (TempBlockStream& child : children) {
           if (child.RecordCount() == 0) {
             child.Reset();
             continue;

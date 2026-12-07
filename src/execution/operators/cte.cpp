@@ -5,13 +5,13 @@
 // Implements the physical operators backing shared materialized CTE DAGs:
 //   - `CteMaterializeState`: owns a memory-tracked `TupleDataCollection` and,
 //     once `work_mem` is exceeded, transitions cleanly to a disk-backed
-//     `SequentialSpillFile` while dropping resident RAM.
+//     `TempBlockStream` while dropping resident RAM.
 //   - `CteMaterializeSink`: producer tail for `PhysicalCteAnchorNode::children[0]`
 //     buffering chunks and flushing the spill file on `Finalize()`.
 //   - `CteScanSource`: consumer leaf for `PhysicalCteScanNode` lazily resolving
 //     `ExecContext::cte_registry[cte_id]` on first `GetData()` so concurrent
 //     readers (self-joins, multi-ref joins, nested expression subqueries) each
-//     open an independent positional-`pread()` `SequentialSpillFile::Reader`
+//     open an independent positional-`pread()` `TempBlockStream::Reader`
 //     strictly after `CteMaterializeSink::Finalize()`.
 // =============================================================================
 
@@ -268,7 +268,7 @@ Status CteMaterializeSink::CombineTypedWorkers(
         if (Status st = w->state_->spill_file.Flush(); !st.ok()) {
           return st;
         }
-        SequentialSpillFile::Reader reader = w->state_->spill_file.NewReader();
+        TempBlockStream::Reader reader = w->state_->spill_file.NewReader();
         if (!reader.status().ok()) {
           return reader.status();
         }
@@ -1102,13 +1102,14 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
   }
 
   const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
+  TempBlockManager* tbm = TempBlockManagerForExec(exec_ctx_);
   seen_partitions_.resize(kNumPartitions);
   cand_partitions_.resize(kNumPartitions);
   for (size_t p = 0; p < kNumPartitions; ++p) {
-    seen_partitions_[p].Configure(spill_dir_,
-                                  "rec_seen_" + std::to_string(p), compress);
-    cand_partitions_[p].Configure(spill_dir_,
-                                  "rec_cand_" + std::to_string(p), compress);
+    seen_partitions_[p].Configure(
+        spill_dir_, "rec_seen_" + std::to_string(p), compress, tbm);
+    cand_partitions_[p].Configure(
+        spill_dir_, "rec_cand_" + std::to_string(p), compress, tbm);
   }
 
   const uint64_t seen_rows =
@@ -1134,7 +1135,7 @@ Status RecursiveUnionSource::SpillSeenSetToDisk() {
     }
   }
 
-  for (SequentialSpillFile& sf : seen_partitions_) {
+  for (TempBlockStream& sf : seen_partitions_) {
     if (sf.RecordCount() > 0) {
       if (Status st = sf.Flush(); !st.ok()) {
         return st;
@@ -1256,8 +1257,8 @@ Status RecursiveUnionSource::ProcessChunkUnionDistinct(
 }
 
 Status RecursiveUnionSource::DedupPartitionRecursive(
-    SequentialSpillFile* seen_file, SequentialSpillFile* cand_file,
-    SequentialSpillFile* root_seen_append, uint32_t depth) {
+    TempBlockStream* seen_file, TempBlockStream* cand_file,
+    TempBlockStream* root_seen_append, uint32_t depth) {
   if (cand_file->RecordCount() == 0) {
     return Status::Ok();
   }
@@ -1318,19 +1319,20 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
     const uint64_t next_seed = RecursiveHashSeed(next_depth);
 
     const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
-    std::vector<SequentialSpillFile> sub_seen(kNumPartitions);
-    std::vector<SequentialSpillFile> sub_cand(kNumPartitions);
+    TempBlockManager* tbm = TempBlockManagerForExec(exec_ctx_);
+    std::vector<TempBlockStream> sub_seen(kNumPartitions);
+    std::vector<TempBlockStream> sub_cand(kNumPartitions);
     for (size_t s = 0; s < kNumPartitions; ++s) {
       sub_seen[s].Configure(
           spill_dir_,
           "rec_subseen_d" + std::to_string(next_depth) + "_" +
               std::to_string(s),
-          compress);
+          compress, tbm);
       sub_cand[s].Configure(
           spill_dir_,
           "rec_subcand_d" + std::to_string(next_depth) + "_" +
               std::to_string(s),
-          compress);
+          compress, tbm);
     }
 
     RowLayout::RowBuffer row_buf;
@@ -1447,6 +1449,7 @@ Status RecursiveUnionSource::DedupPartitionRecursive(
 
 Status RecursiveUnionSource::DedupSpilledIteration() {
   const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
+  TempBlockManager* tbm = TempBlockManagerForExec(exec_ctx_);
   for (size_t p = 0; p < kNumPartitions; ++p) {
     if (cand_partitions_[p].RecordCount() == 0) {
       continue;
@@ -1466,7 +1469,7 @@ Status RecursiveUnionSource::DedupSpilledIteration() {
     // records in `seen_partitions_[p]`.
     cand_partitions_[p].Reset();
     cand_partitions_[p].Configure(spill_dir_, "rec_cand_" + std::to_string(p),
-                                  compress);
+                                  compress, tbm);
 
     if (seen_partitions_[p].RecordCount() > 0) {
       if (Status st = seen_partitions_[p].Flush(); !st.ok()) {
@@ -1731,11 +1734,11 @@ void RecursiveUnionSource::Close() noexcept {
     in_mem_seen_->Reset();
     in_mem_seen_.reset();
   }
-  for (SequentialSpillFile& sf : seen_partitions_) {
+  for (TempBlockStream& sf : seen_partitions_) {
     sf.Reset();
   }
   seen_partitions_.clear();
-  for (SequentialSpillFile& cf : cand_partitions_) {
+  for (TempBlockStream& cf : cand_partitions_) {
     cf.Reset();
   }
   cand_partitions_.clear();

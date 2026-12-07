@@ -13,7 +13,7 @@
 //   - Handles composite NULL keys safely by testing `CurrentKeyHasNull()`
 //     before comparing keys (NULL-containing keys can never match any row).
 //   - Buffers duplicate right-side key groups in a `TupleDataCollection`
-//     bounded by `MemoryTracker`, spilling seamlessly to `SequentialSpillFile`
+//     bounded by `MemoryTracker`, spilling seamlessly to `TempBlockStream`
 //     when `work_mem` is exceeded and unlinking temp files as soon as the group
 //     completes or `Close()` runs.
 //   - Loops state transitions inside `GetData()` until at least one output row

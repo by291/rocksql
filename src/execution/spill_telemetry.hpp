@@ -5,9 +5,9 @@
 // =============================================================================
 //
 // Decouples `TempBlockManager` / spill codec accessors and idempotent
-// `ReportSpillTelemetry()` from legacy `txn/spill_store.hpp` so operators
-// migrated onto `TempBlockManager` (`PhysicalWindowOperator`, etc.) carry zero
-// transitive dependency on `SequentialSpillFile`.
+// `ReportSpillTelemetry()` from `txn/spill_store.hpp` so execution operators
+// backed by `TempBlockManager` / `TempBlockStream` carry zero transitive
+// dependency on transaction-layer spill primitives.
 // =============================================================================
 
 #include <cstdint>

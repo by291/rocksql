@@ -12,7 +12,7 @@
 //     `DataChunk`s with zero `Value` boxing.
 //   - External spill path: whenever resident memory exceeds `work_mem` (or
 //     `MemoryManager::max_query_memory_bytes`), sorts and flushes an immutable
-//     run into a single `SequentialSpillFile` (1 OS fd across arbitrary run
+//     run into a single `TempBlockStream` (1 OS fd across arbitrary run
 //     counts). When more than `kMaxMergeFanIn` (`32`) runs accumulate,
 //     `Finalize()` compacts ALL runs in contiguous groups of up to 32 into a
 //     replacement file before opening the final streaming K-way min-heap.
@@ -77,10 +77,10 @@ struct MergeHeapGreater {
   }
 };
 
-// Opens a bounded `SequentialSpillFile::Reader` for `run` and preloads its
+// Opens a bounded `TempBlockStream::Reader` for `run` and preloads its
 // first record into `cursor->current`. Returns `false` if the run is empty.
 [[nodiscard]] Result<bool> InitMergeCursor(
-    SequentialSpillFile* spill_file, const SortState::SortRun& run,
+    TempBlockStream* spill_file, const SortState::SortRun& run,
     const RowLayout& layout, SortState::MergeCursor* cursor) {
   cursor->run_id = run.run_id;
   cursor->seq_in_run = 0;
@@ -339,7 +339,7 @@ void SortState::ReportTelemetry() noexcept {
                        &reported_spilled_uncompressed_bytes);
 }
 
-SequentialSpillFile& SortState::ActiveSpillFile() {
+TempBlockStream& SortState::ActiveSpillFile() {
   if (spill_files.empty()) {
     spill_files.emplace_back(spill_dir, "sort_runs",
                              SpillCompressionForExec(exec_ctx),
@@ -387,7 +387,7 @@ void SortState::Cleanup() noexcept {
   // closing and unlinking `spill_files`.
   merge_heap.clear();
   merge_cursors.clear();
-  for (SequentialSpillFile& sf : spill_files) {
+  for (TempBlockStream& sf : spill_files) {
     sf.Reset();
   }
   spill_files.clear();
@@ -483,7 +483,7 @@ Status SortSink::FlushInMemoryRun() {
     }
   }
 
-  SequentialSpillFile& sf = state_->ActiveSpillFile();
+  TempBlockStream& sf = state_->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
@@ -541,7 +541,7 @@ Status SortSink::CompactRunsIfNeeded() {
     // `kMaxMergeFanIn` (`32`) into a single fresh replacement file. Once every
     // group finishes and all local readers destruct, swapping `spill_file`
     // immediately closes and unlinks the superseded temp file.
-    SequentialSpillFile replacement(state_->spill_dir, "sort_compact",
+    TempBlockStream replacement(state_->spill_dir, "sort_compact",
                                     SpillCompressionForExec(exec_ctx_),
                                     TempBlockManagerForExec(exec_ctx_));
     std::vector<SortState::SortRun> next_runs;
@@ -635,7 +635,7 @@ Status SortSink::CompactRunsIfNeeded() {
 
     // All `group_cursors` have exited scope cleanly; safe to replace & unlink
     // all superseded spill files.
-    for (SequentialSpillFile& sf : state_->spill_files) {
+    for (TempBlockStream& sf : state_->spill_files) {
       sf.Reset();
     }
     state_->spill_files.clear();
@@ -870,7 +870,7 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
     }
 
     const size_t file_offset = state_->spill_files.size();
-    for (SequentialSpillFile& sf : w->state_->spill_files) {
+    for (TempBlockStream& sf : w->state_->spill_files) {
       state_->spill_files.push_back(std::move(sf));
     }
     w->state_->spill_files.clear();
@@ -1107,7 +1107,7 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
     for (SortSink* w : workers) {
       if (!w->state_->runs.empty()) {
         const size_t file_offset = state_->spill_files.size();
-        for (SequentialSpillFile& sf : w->state_->spill_files) {
+        for (TempBlockStream& sf : w->state_->spill_files) {
           state_->spill_files.push_back(std::move(sf));
         }
         w->state_->spill_files.clear();

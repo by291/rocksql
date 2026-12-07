@@ -385,7 +385,7 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
   const FallbackRun0Less comp{&state_->layout, state_->combined_specs};
   std::stable_sort(all_entries.begin(), all_entries.end(), comp);
 
-  SequentialSpillFile& sf = dst_sort->ActiveSpillFile();
+  TempBlockStream& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;

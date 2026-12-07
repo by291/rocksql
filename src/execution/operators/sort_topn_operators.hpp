@@ -30,7 +30,7 @@
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -47,7 +47,7 @@ struct PipelineTelemetryTable;
 //   `tracker` is declared FIRST so child collections (`in_mem_tuples`) release
 //   their tracked bytes before `tracker` destructs. `spill_files` is declared
 //   BEFORE `merge_cursors` so `~SortState()` / `Cleanup()` destroys open
-//   `SequentialSpillFile::Reader`s before closing and unlinking `spill_files`.
+//   `TempBlockStream::Reader`s before closing and unlinking `spill_files`.
 struct SortState {
   static constexpr size_t kMaxMergeFanIn = 32;
   static constexpr uint32_t kChunkIdShift = 48;
@@ -84,7 +84,7 @@ struct SortState {
   };
 
   struct MergeCursor {
-    SequentialSpillFile::Reader reader;
+    TempBlockStream::Reader reader;
     RowLayout::RowBuffer current;
     uint32_t run_id = 0;
     uint64_t seq_in_run = 0;
@@ -107,7 +107,7 @@ struct SortState {
   void Cleanup() noexcept;
 
   // Returns the primary writable spill file (lazily creating slot 0).
-  [[nodiscard]] SequentialSpillFile& ActiveSpillFile();
+  [[nodiscard]] TempBlockStream& ActiveSpillFile();
   [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
     if (!finalized) {
       return std::nullopt;
@@ -134,7 +134,7 @@ struct SortState {
 
   // Declared STRICTLY BEFORE `merge_cursors` so all open readers destruct
   // before any spill file closes/unlinks.
-  std::vector<SequentialSpillFile> spill_files;
+  std::vector<TempBlockStream> spill_files;
   std::vector<SortRun> runs;
   uint32_t next_run_id = 0;
 
@@ -151,7 +151,7 @@ struct SortState {
 
 // Blocking sort sink evaluating `order_by` key expressions, buffering compact
 // `[keys..., payload...]` rows into `TupleDataCollection`, spilling sorted runs
-// into a single `SequentialSpillFile` when `work_mem` is exceeded, and running
+// into a single `TempBlockStream` when `work_mem` is exceeded, and running
 // multi-pass K-way merge compaction in `Finalize()`.
 class SortSink final : public ParallelSinkBase<SortSink, SinkKind::SORT> {
  public:

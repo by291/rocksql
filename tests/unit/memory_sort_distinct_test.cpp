@@ -17,7 +17,7 @@
 //      `NextGrowthBytes()`, and zero-leak `MemoryTracker` teardown.
 //   4. `MemoryManager`: concurrent multi-thread atomic reserve/release, peak
 //      watermarks, and `max_query_memory_bytes` enforcement.
-//   5. `SequentialSpillFile::NewRangeReader`: multi-run single-fd append,
+//   5. `TempBlockStream::NewRangeReader`: multi-run single-fd append,
 //      concurrent independent range reads, empty ranges, and invalid ranges.
 // =============================================================================
 
@@ -42,7 +42,7 @@
 #include "catalog/catalog_types.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -469,9 +469,9 @@ TEST(MemorySortDistinctUnitTest, MemoryManagerConcurrentReserveReleaseAndLimit) 
   EXPECT_GE(mgr.PeakBytes(), 4096U);
 }
 
-TEST(MemorySortDistinctUnitTest, SequentialSpillFileMultiRunNewRangeReader) {
+TEST(MemorySortDistinctUnitTest, TempBlockStreamMultiRunNewRangeReader) {
   ScopedSpillTempDir dir("range_reader");
-  SequentialSpillFile file(dir.path(), "runs");
+  TempBlockStream file(dir.path(), "runs");
 
   // Append 3 logical runs into a single file descriptor.
   struct RunRange {
@@ -496,7 +496,7 @@ TEST(MemorySortDistinctUnitTest, SequentialSpillFileMultiRunNewRangeReader) {
   }
 
   // Open all 3 range readers simultaneously and interleave reads.
-  std::vector<SequentialSpillFile::Reader> readers;
+  std::vector<TempBlockStream::Reader> readers;
   for (const auto& r : ranges) {
     readers.push_back(file.NewRangeReader(r.start, r.end));
     ASSERT_TRUE(readers.back().status().ok());

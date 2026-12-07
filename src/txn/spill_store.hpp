@@ -22,19 +22,15 @@
 //   4. `UndoSpillLog`: chunked LIFO spill log for savepoint undo records using
 //      positional `pwrite()`/`pread()` + `ftruncate()` on `PopChunk()` so
 //      partial rollbacks reclaim disk space immediately.
-//   5. `SequentialSpillFile`: buffered append-only record stream with
-//      multi-pass positional `pread()` `Reader` used by `PhysicalUpdate`'s
-//      PK/UNIQUE-shifting slow path.
 //
 // Concurrency & Lifecycle Invariants:
-//   - Zero mutexes: `SortedSpillStore` and `SequentialSpillFile` are owned by a
-//     single transaction or operator. All read paths (`FindNewest`, `Contains`,
-//     `RunCursor`, `SequentialSpillFile::Reader`) use positional `pread()` with
-//     caller-local read-ahead buffers and never mutate the shared kernel fd
-//     seek offset, making concurrent readers on immutable runs race-free.
+//   - Zero mutexes: `SortedSpillStore` and `UndoSpillLog` are owned by a single
+//     transaction or operator. All read paths (`FindNewest`, `Contains`,
+//     `RunCursor`) use positional `pread()` with caller-local read-ahead
+//     buffers and never mutate the shared kernel fd seek offset, making
+//     concurrent readers on immutable runs race-free.
 //   - Lazy file creation: no `.spill` file or parent directory is created until
-//     the first actual spill write (`AppendSortedRun`, `PushChunk`, or
-//     `AppendRecord`).
+//     the first actual spill write (`AppendSortedRun` or `PushChunk`).
 //   - Move-only RAII ownership: move construction/assignment cleanly transfers
 //     `fd_` and `file_path_` and clears the moved-from object so neither
 //     double-close nor premature `unlink()` can occur. `Reset()` and
@@ -396,14 +392,5 @@ class UndoSpillLog {
   size_t total_record_count_ = 0;
   std::vector<ChunkMeta> chunks_;
 };
-
-// =============================================================================
-// SequentialSpillFile — Type Alias to Unified `TempBlockStream`
-// =============================================================================
-//
-// Backed directly by `common/io/temp_block_manager.hpp`'s `TempBlockStream` so
-// all execution operators and `SpillPartitionSet` share the single LZ4/Zstd
-// framed spill implementation with zero duplicated block-framing code.
-using SequentialSpillFile = TempBlockStream;
 
 }  // namespace rocksql

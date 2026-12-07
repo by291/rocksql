@@ -35,7 +35,7 @@
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "function/aggregate_function.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -69,7 +69,7 @@ struct StreamAggDistinctTracker {
     if (keys != nullptr) {
       keys->Reset();
     }
-    for (SequentialSpillFile& part : spill_partitions) {
+    for (TempBlockStream& part : spill_partitions) {
       part.Reset();
     }
     spill_partitions.clear();
@@ -79,7 +79,7 @@ struct StreamAggDistinctTracker {
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> keys;
   LinearProbingHashTable ht;
-  std::vector<SequentialSpillFile> spill_partitions;
+  std::vector<TempBlockStream> spill_partitions;
   bool spilled = false;
 };
 

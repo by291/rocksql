@@ -262,7 +262,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
     // Flush all non-empty top-level distinct spill files onto a local worklist.
     std::vector<HashAggState::PendingPartition> worklist;
-    for (SequentialSpillFile& part : dt->spill_partitions) {
+    for (TempBlockStream& part : dt->spill_partitions) {
       if (part.RecordCount() == 0) {
         part.Reset();
         continue;
@@ -273,7 +273,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       state->tracker.RecordSpill(part.TotalDiskBytes(), 1,
                                  part.TotalUncompressedBytes());
       worklist.push_back(HashAggState::PendingPartition{
-          std::move(part), SequentialSpillFile{}, /*depth=*/0});
+          std::move(part), TempBlockStream{}, /*depth=*/0});
     }
     dt->spill_partitions.clear();
 
@@ -310,7 +310,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
       const uint64_t seed = HashSeedForDepth(part.depth + 1);
       bool part_frozen = false;
-      std::vector<SequentialSpillFile> child_parts;
+      std::vector<TempBlockStream> child_parts;
 
       auto freeze_distinct_part = [&]() {
         child_parts.clear();
@@ -325,7 +325,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       };
 
       {
-        SequentialSpillFile::Reader reader = part.file.NewReader();
+        TempBlockStream::Reader reader = part.file.NewReader();
         if (!reader.status().ok()) {
           return reader.status();
         }
@@ -420,7 +420,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       part.file.Reset();
 
       if (part_frozen) {
-        for (SequentialSpillFile& child : child_parts) {
+        for (TempBlockStream& child : child_parts) {
           if (child.RecordCount() == 0) {
             child.Reset();
             continue;
@@ -431,7 +431,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
           state->tracker.RecordSpill(child.TotalDiskBytes(), 1,
                                      child.TotalUncompressedBytes());
           worklist.push_back(HashAggState::PendingPartition{
-              std::move(child), SequentialSpillFile{}, part.depth + 1});
+              std::move(child), TempBlockStream{}, part.depth + 1});
         }
       }
     }
@@ -714,7 +714,7 @@ Status SpillUngroupedGlobalToPartial(HashAggState* src, HashAggState* dst,
 // Replays all spilled global partial aggregate records from `file` into
 // `state->groups[0]` via `deserialize` + `combine`, then unlinks `file`.
 Status ReplayUngroupedPartialFile(HashAggState* state,
-                                  SequentialSpillFile* file) {
+                                  TempBlockStream* file) {
   if (file == nullptr || file->RecordCount() == 0) {
     if (file != nullptr) {
       file->Reset();
@@ -754,7 +754,7 @@ Status ReplayUngroupedPartialFile(HashAggState* state,
   }
 
   {
-    SequentialSpillFile::Reader reader = file->NewReader();
+    TempBlockStream::Reader reader = file->NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -839,7 +839,7 @@ void EnsureSinkPartitions(HashAggState* state) {
 }
 
 // Streams all records from `src` into `dst`, then unlinks `src` immediately.
-Status CopySpillFileRecords(SequentialSpillFile* src, SequentialSpillFile* dst,
+Status CopySpillFileRecords(TempBlockStream* src, TempBlockStream* dst,
                             const ExecContext* exec_ctx) {
   if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
     if (src != nullptr) {
@@ -851,7 +851,7 @@ Status CopySpillFileRecords(SequentialSpillFile* src, SequentialSpillFile* dst,
     return st;
   }
   {
-    SequentialSpillFile::Reader reader = src->NewReader();
+    TempBlockStream::Reader reader = src->NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -1121,12 +1121,12 @@ void HashAggState::Cleanup() noexcept {
   }
   partitioned_results.clear();
 
-  for (SequentialSpillFile& part : sink_partitions) {
+  for (TempBlockStream& part : sink_partitions) {
     part.Reset();
   }
   sink_partitions.clear();
 
-  for (SequentialSpillFile& part : partial_agg_partitions) {
+  for (TempBlockStream& part : partial_agg_partitions) {
     part.Reset();
   }
   partial_agg_partitions.clear();
@@ -2086,7 +2086,7 @@ Status HashAggSink::Finalize() {
           (p < state_->partial_agg_partitions.size() &&
            state_->partial_agg_partitions[p].RecordCount() > 0);
 
-      SequentialSpillFile raw_file;
+      TempBlockStream raw_file;
       if (p < state_->sink_partitions.size()) {
         if (has_raw) {
           if (Status st = state_->sink_partitions[p].Flush(); !st.ok()) {
@@ -2102,7 +2102,7 @@ Status HashAggSink::Finalize() {
         }
       }
 
-      SequentialSpillFile partial_file;
+      TempBlockStream partial_file;
       if (p < state_->partial_agg_partitions.size()) {
         if (has_partial) {
           if (Status st = state_->partial_agg_partitions[p].Flush(); !st.ok()) {
@@ -3068,7 +3068,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           // Flush any depth-1 overflow partial partitions for `HashAggSource`.
           if (ps->spilled) {
             for (size_t sp = 0; sp < ps->partial_agg_partitions.size(); ++sp) {
-              SequentialSpillFile& pf = ps->partial_agg_partitions[sp];
+              TempBlockStream& pf = ps->partial_agg_partitions[sp];
               if (pf.RecordCount() == 0) {
                 pf.Reset();
                 continue;
@@ -3081,7 +3081,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
               part_spill_uncomp[p] += pf.TotalUncompressedBytes();
               ++part_spill_runs[p];
               part_pending[p].push_back(HashAggState::PendingPartition{
-                  SequentialSpillFile{}, std::move(pf), /*depth=*/1});
+                  TempBlockStream{}, std::move(pf), /*depth=*/1});
             }
             ps->partial_agg_partitions.clear();
           }
@@ -3194,8 +3194,8 @@ Status LoadSingleHashAggPartition(
 
   const uint64_t seed = HashSeedForDepth(part.depth + 1);
   bool part_frozen = false;
-  std::vector<SequentialSpillFile> child_partitions;
-  std::vector<SequentialSpillFile> child_partial_partitions;
+  std::vector<TempBlockStream> child_partitions;
+  std::vector<TempBlockStream> child_partial_partitions;
 
   auto freeze_partition = [&]() {
     child_partitions.clear();
@@ -3235,7 +3235,7 @@ Status LoadSingleHashAggPartition(
 
     RowLayout::RowBuffer key_buf;
     {
-      SequentialSpillFile::Reader p_reader = part.partial_agg_file.NewReader();
+      TempBlockStream::Reader p_reader = part.partial_agg_file.NewReader();
       if (!p_reader.status().ok()) {
         return p_reader.status();
       }
@@ -3389,7 +3389,7 @@ Status LoadSingleHashAggPartition(
   // Phase B: Replay spilled raw tuples (`part.file`) into the SAME
   // `state->group_ht` / `state->groups`.
   if (part.file.RecordCount() > 0) {
-    SequentialSpillFile::Reader reader = part.file.NewReader();
+    TempBlockStream::Reader reader = part.file.NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -3684,7 +3684,7 @@ Status LoadSingleHashAggPartition(
       const bool has_raw = (child_partitions[c].RecordCount() > 0);
       const bool has_partial = (child_partial_partitions[c].RecordCount() > 0);
 
-      SequentialSpillFile raw_child;
+      TempBlockStream raw_child;
       if (has_raw) {
         if (Status st = child_partitions[c].Flush(); !st.ok()) {
           return st;
@@ -3696,7 +3696,7 @@ Status LoadSingleHashAggPartition(
         child_partitions[c].Reset();
       }
 
-      SequentialSpillFile partial_child;
+      TempBlockStream partial_child;
       if (has_partial) {
         if (Status st = child_partial_partitions[c].Flush(); !st.ok()) {
           return st;

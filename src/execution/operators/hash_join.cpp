@@ -690,22 +690,22 @@ void HashJoinState::ReportTelemetry() noexcept {
 }
 
 void HashJoinState::Cleanup() noexcept {
-  // Always destroy all open `SequentialSpillFile::Reader`s strictly BEFORE
-  // resetting/unlinking any backing `SequentialSpillFile`s.
-  active_build_reader = SequentialSpillFile::Reader{};
-  active_probe_reader = SequentialSpillFile::Reader{};
-  null_key_build_reader = SequentialSpillFile::Reader{};
+  // Always destroy all open `TempBlockStream::Reader`s strictly BEFORE
+  // resetting/unlinking any backing `TempBlockStream`s.
+  active_build_reader = TempBlockStream::Reader{};
+  active_probe_reader = TempBlockStream::Reader{};
+  null_key_build_reader = TempBlockStream::Reader{};
 
   active_build_file.Reset();
   active_probe_file.Reset();
   null_key_build_file.Reset();
 
-  for (SequentialSpillFile& part : build_partitions) {
+  for (TempBlockStream& part : build_partitions) {
     part.Reset();
   }
   build_partitions.clear();
 
-  for (SequentialSpillFile& part : probe_partitions) {
+  for (TempBlockStream& part : probe_partitions) {
     part.Reset();
   }
   probe_partitions.clear();
@@ -755,8 +755,8 @@ Status HashJoinState::PrepareSpilledPairs() {
 
   const size_t part_count = build_partitions.size();
   for (size_t p = 0; p < part_count; ++p) {
-    SequentialSpillFile& bf = build_partitions[p];
-    SequentialSpillFile pf;
+    TempBlockStream& bf = build_partitions[p];
+    TempBlockStream pf;
     if (p < probe_partitions.size()) {
       pf = std::move(probe_partitions[p]);
     }
@@ -1757,8 +1757,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         break;
 
       case SpillPhase::LOAD_NEXT_PAIR: {
-        active_build_reader = SequentialSpillFile::Reader{};
-        active_probe_reader = SequentialSpillFile::Reader{};
+        active_build_reader = TempBlockStream::Reader{};
+        active_probe_reader = TempBlockStream::Reader{};
         active_build_file.Reset();
         active_probe_file.Reset();
         ReleaseInMemoryBuild();
@@ -1829,7 +1829,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         // `work_mem` is exceeded (`depth < kMaxPartitionDepth`).
         bool split_triggered = false;
         {
-          SequentialSpillFile::Reader b_reader = active_build_file.NewReader();
+          TempBlockStream::Reader b_reader = active_build_file.NewReader();
           if (!b_reader.status().ok()) {
             Status err = b_reader.status();
             Cleanup();
@@ -1850,8 +1850,8 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
             if (build_ht.Size() > 1 &&
                 active_pair_depth < kMaxPartitionDepth &&
                 tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
-              std::vector<SequentialSpillFile> child_builds;
-              std::vector<SequentialSpillFile> child_probes;
+              std::vector<TempBlockStream> child_builds;
+              std::vector<TempBlockStream> child_probes;
               child_builds.reserve(kNumPartitions);
               child_probes.reserve(kNumPartitions);
               const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
@@ -1927,7 +1927,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               // 3. Re-partition the entire matching `active_probe_file` with
               //    the exact same `active_pair_seed`.
               {
-                SequentialSpillFile::Reader p_reader =
+                TempBlockStream::Reader p_reader =
                     active_probe_file.NewReader();
                 if (!p_reader.status().ok()) {
                   Status err = p_reader.status();
@@ -2088,7 +2088,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           return SourceResult::HAVE_MORE_OUTPUT;
         }
 
-        active_build_reader = SequentialSpillFile::Reader{};
+        active_build_reader = TempBlockStream::Reader{};
         active_build_file.Reset();
         spill_phase = SpillPhase::LOAD_NEXT_PAIR;
         break;
@@ -2152,7 +2152,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           return SourceResult::HAVE_MORE_OUTPUT;
         }
 
-        active_probe_reader = SequentialSpillFile::Reader{};
+        active_probe_reader = TempBlockStream::Reader{};
         active_probe_file.Reset();
         spill_phase = SpillPhase::LOAD_NEXT_PAIR;
         break;
@@ -2181,7 +2181,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           }
 
           if (p_rows == 0) {
-            active_probe_reader = SequentialSpillFile::Reader{};
+            active_probe_reader = TempBlockStream::Reader{};
             active_probe_file.Reset();
 
             // Release hash index immediately; retain `build_tuples` +
@@ -2301,7 +2301,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           return SourceResult::HAVE_MORE_OUTPUT;
         }
 
-        null_key_build_reader = SequentialSpillFile::Reader{};
+        null_key_build_reader = TempBlockStream::Reader{};
         null_key_build_file.Reset();
         Cleanup();
         return SourceResult::FINISHED;
@@ -2670,7 +2670,7 @@ Status HashJoinBuildSink::Finalize() {
   }
 
   if (state_->spilled) {
-    for (SequentialSpillFile& part : state_->build_partitions) {
+    for (TempBlockStream& part : state_->build_partitions) {
       if (part.RecordCount() > 0) {
         if (Status st = part.Flush(); !st.ok()) {
           state_->Cleanup();
@@ -2941,7 +2941,7 @@ Status HashJoinState::CombineBuildStates(
       for (size_t p = 0; p < local->build_partitions.size() &&
                          p < build_partitions.size();
            ++p) {
-        SequentialSpillFile& src_part = local->build_partitions[p];
+        TempBlockStream& src_part = local->build_partitions[p];
         if (src_part.RecordCount() == 0) {
           src_part.Reset();
           continue;
@@ -2949,7 +2949,7 @@ Status HashJoinState::CombineBuildStates(
         if (Status st = src_part.Flush(); !st.ok()) {
           return st;
         }
-        SequentialSpillFile::Reader reader = src_part.NewReader();
+        TempBlockStream::Reader reader = src_part.NewReader();
         while (reader.Valid()) {
           if (Status st = build_partitions[p].AppendRecord(reader.Payload());
               !st.ok()) {
@@ -2960,7 +2960,7 @@ Status HashJoinState::CombineBuildStates(
         if (!reader.status().ok()) {
           return reader.status();
         }
-        reader = SequentialSpillFile::Reader{};
+        reader = TempBlockStream::Reader{};
         src_part.Reset();
       }
 
@@ -2968,7 +2968,7 @@ Status HashJoinState::CombineBuildStates(
         if (Status st = local->null_key_build_file.Flush(); !st.ok()) {
           return st;
         }
-        SequentialSpillFile::Reader reader =
+        TempBlockStream::Reader reader =
             local->null_key_build_file.NewReader();
         while (reader.Valid()) {
           if (Status st = null_key_build_file.AppendRecord(reader.Payload());
@@ -2980,7 +2980,7 @@ Status HashJoinState::CombineBuildStates(
         if (!reader.status().ok()) {
           return reader.status();
         }
-        reader = SequentialSpillFile::Reader{};
+        reader = TempBlockStream::Reader{};
         local->null_key_build_file.Reset();
       }
 
@@ -3188,8 +3188,8 @@ namespace {
 
 // Copies every binary record from `src` into `dst` (flushing `src` first if
 // needed and respecting cooperative cancellation).
-Status CopyJoinSpillFileRecords(SequentialSpillFile* src,
-                                SequentialSpillFile* dst,
+Status CopyJoinSpillFileRecords(TempBlockStream* src,
+                                TempBlockStream* dst,
                                 const ExecContext* exec_ctx) {
   if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
     return Status::Ok();
@@ -3197,7 +3197,7 @@ Status CopyJoinSpillFileRecords(SequentialSpillFile* src,
   if (Status st = src->Flush(); !st.ok()) {
     return st;
   }
-  SequentialSpillFile::Reader reader = src->NewReader();
+  TempBlockStream::Reader reader = src->NewReader();
   if (!reader.status().ok()) {
     return reader.status();
   }
@@ -4429,7 +4429,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
           return OperatorResult::HAVE_MORE_OUTPUT;
         }
 
-        null_key_reader_ = SequentialSpillFile::Reader{};
+        null_key_reader_ = TempBlockStream::Reader{};
         streaming_null_keys_ = false;
         Close();
         return OperatorResult::FINISHED;
@@ -4501,7 +4501,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
   void Close() noexcept override {
     // Always destroy `null_key_reader_` strictly before parent `Cleanup()`
     // unlinks `parent_->null_key_build_file`.
-    null_key_reader_ = SequentialSpillFile::Reader{};
+    null_key_reader_ = TempBlockStream::Reader{};
     streaming_null_keys_ = false;
     if (local_state_ != nullptr) {
       local_state_->Cleanup();
@@ -4511,7 +4511,7 @@ class SpilledHashJoinDrainWorkerOp final : public PhysicalOperator {
  private:
   std::shared_ptr<HashJoinState> parent_;
   std::shared_ptr<HashJoinState> local_state_;
-  SequentialSpillFile::Reader null_key_reader_;
+  TempBlockStream::Reader null_key_reader_;
   bool streaming_null_keys_ = false;
 };
 

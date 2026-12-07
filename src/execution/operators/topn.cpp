@@ -294,7 +294,7 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
       &src_topn->layout, src_topn->order_specs, &src_topn->slots};
   std::sort(live_heap.begin(), live_heap.end(), asc_comp);
 
-  SequentialSpillFile& sf = dst_sort->ActiveSpillFile();
+  TempBlockStream& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;

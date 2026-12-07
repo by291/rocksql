@@ -33,7 +33,7 @@
 #include "parser/ast_enums.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "execution/operators/window_operator.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -54,8 +54,8 @@ struct SetOpState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SequentialSpillFile left_file;
-    SequentialSpillFile right_file;
+    TempBlockStream left_file;
+    TempBlockStream right_file;
     uint32_t depth = 0;
   };
 
@@ -96,8 +96,8 @@ struct SetOpState {
   std::vector<int64_t> right_counts;
   uint64_t tracked_count_vec_bytes = 0;
 
-  std::vector<SequentialSpillFile> left_partitions;
-  std::vector<SequentialSpillFile> right_partitions;
+  std::vector<TempBlockStream> left_partitions;
+  std::vector<TempBlockStream> right_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t in_mem_actual_rows = 0;

@@ -41,7 +41,7 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -108,8 +108,8 @@ struct HashJoinProbeLocalState {
 //
 // Member Destruction Order Invariant:
 //   `tracker` is declared FIRST so all collections/HTs/aux vectors release
-//   bytes before `tracker` destructs; all `SequentialSpillFile` members are
-//   declared BEFORE `SequentialSpillFile::Reader` members, and `Cleanup()`
+//   bytes before `tracker` destructs; all `TempBlockStream` members are
+//   declared BEFORE `TempBlockStream::Reader` members, and `Cleanup()`
 //   resets readers strictly before closing/unlinking spill files.
 struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
@@ -195,8 +195,8 @@ struct HashJoinState {
   };
 
   struct PendingPair {
-    SequentialSpillFile build_file;
-    SequentialSpillFile probe_file;
+    TempBlockStream build_file;
+    TempBlockStream probe_file;
     uint32_t depth = 0;
   };
 
@@ -425,9 +425,9 @@ struct HashJoinState {
   bool use_partitioned_build = false;
 
   // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
-  std::vector<SequentialSpillFile> build_partitions;
-  std::vector<SequentialSpillFile> probe_partitions;
-  SequentialSpillFile null_key_build_file;
+  std::vector<TempBlockStream> build_partitions;
+  std::vector<TempBlockStream> probe_partitions;
+  TempBlockStream null_key_build_file;
   std::vector<PendingPair> pending_pairs;
 
   enum class SpillPhase : uint8_t {
@@ -442,15 +442,15 @@ struct HashJoinState {
   };
 
   SpillPhase spill_phase = SpillPhase::UNINITIALIZED;
-  SequentialSpillFile active_build_file;
-  SequentialSpillFile active_probe_file;
+  TempBlockStream active_build_file;
+  TempBlockStream active_probe_file;
   uint32_t active_pair_depth = 0;
   uint64_t active_pair_seed = 0;
   uint64_t active_unmatched_build_cursor = 0;
 
-  SequentialSpillFile::Reader active_build_reader;
-  SequentialSpillFile::Reader active_probe_reader;
-  SequentialSpillFile::Reader null_key_build_reader;
+  TempBlockStream::Reader active_build_reader;
+  TempBlockStream::Reader active_probe_reader;
+  TempBlockStream::Reader null_key_build_reader;
 
   HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
@@ -1070,8 +1070,8 @@ class MergeJoinSource final : public PhysicalSource {
   RowLayout::RowBuffer spill_right_row_buf_;
 
   // `group_spill_file_` declared BEFORE `group_spill_reader_`!
-  SequentialSpillFile group_spill_file_;
-  std::optional<SequentialSpillFile::Reader> group_spill_reader_;
+  TempBlockStream group_spill_file_;
+  std::optional<TempBlockStream::Reader> group_spill_reader_;
   std::unique_ptr<TupleDataCollection> right_group_tuples_;
   std::vector<uint8_t> right_matched_flags_;
   uint64_t matched_flags_tracked_bytes_ = 0;
@@ -1197,7 +1197,7 @@ struct RangeJoinState {
   uint64_t tracked_matched_bytes = 0;
 
   // Out-of-core block-spill state (`spilled == true`).
-  SequentialSpillFile build_spill_file;
+  TempBlockStream build_spill_file;
   std::vector<BuildBlockDesc> build_blocks;
   std::vector<std::vector<uint8_t>> spilled_build_matched;
   uint64_t tracked_spilled_matched_bytes = 0;

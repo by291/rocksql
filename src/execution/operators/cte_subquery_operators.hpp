@@ -35,7 +35,7 @@
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
 #include "planner/logical_plan.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -83,7 +83,7 @@ struct CteMaterializeState {
 
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
-  SequentialSpillFile spill_file;
+  TempBlockStream spill_file;
   bool spilled = false;
   uint64_t total_rows = 0;
 
@@ -134,7 +134,7 @@ struct CteScanGlobalState final : public GlobalSourceState {
   std::atomic<uint64_t> next_row{0};
 
   std::mutex reader_mu;
-  std::optional<SequentialSpillFile::Reader> spill_reader;
+  std::optional<TempBlockStream::Reader> spill_reader;
   bool reader_exhausted = false;
 };
 
@@ -175,7 +175,7 @@ class CteScanSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
 
   std::shared_ptr<CteMaterializeState> state_;
-  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  std::optional<TempBlockStream::Reader> spill_reader_;
   uint64_t cursor_ = 0;
   bool initialized_ = false;
   bool closed_ = false;
@@ -213,7 +213,7 @@ struct WorkingTableState {
 
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
-  SequentialSpillFile spill_file;
+  TempBlockStream spill_file;
   std::string serialize_buf;
   bool spilled = false;
   uint64_t total_rows = 0;
@@ -244,7 +244,7 @@ class WorkTableScanSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
 
   std::shared_ptr<WorkingTableState> state_;
-  std::optional<SequentialSpillFile::Reader> spill_reader_;
+  std::optional<TempBlockStream::Reader> spill_reader_;
   uint64_t cursor_ = 0;
   bool initialized_ = false;
   bool closed_ = false;
@@ -292,8 +292,8 @@ class RecursiveUnionSource final : public PhysicalSource {
   [[nodiscard]] Status FinishIterationAndAdvance();
   [[nodiscard]] Status DedupSpilledIteration();
   [[nodiscard]] Status DedupPartitionRecursive(
-      SequentialSpillFile* seen_file, SequentialSpillFile* cand_file,
-      SequentialSpillFile* root_seen_append, uint32_t depth);
+      TempBlockStream* seen_file, TempBlockStream* cand_file,
+      TempBlockStream* root_seen_append, uint32_t depth);
   void ReportTelemetry() noexcept;
 
   MemoryTracker tracker_;
@@ -321,11 +321,11 @@ class RecursiveUnionSource final : public PhysicalSource {
 
   bool seen_spilled_ = false;
   uint64_t spill_emit_start_row_ = 0;
-  std::vector<SequentialSpillFile> seen_partitions_;
-  std::vector<SequentialSpillFile> cand_partitions_;
+  std::vector<TempBlockStream> seen_partitions_;
+  std::vector<TempBlockStream> cand_partitions_;
 
   uint64_t emit_cursor_ = 0;
-  std::optional<SequentialSpillFile::Reader> emit_spill_reader_;
+  std::optional<TempBlockStream::Reader> emit_spill_reader_;
 
   DataChunk scratch_chunk_;
   std::string jsonb_scratch_;

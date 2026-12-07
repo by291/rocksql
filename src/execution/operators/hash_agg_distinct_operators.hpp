@@ -26,7 +26,7 @@
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/tuple_data_collection.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -49,7 +49,7 @@ struct DistinctState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SequentialSpillFile file;
+    TempBlockStream file;
     uint32_t depth = 0;
   };
 
@@ -81,7 +81,7 @@ struct DistinctState {
   std::unique_ptr<TupleDataCollection> tuples;
   LinearProbingHashTable ht;
 
-  std::vector<SequentialSpillFile> sink_partitions;
+  std::vector<TempBlockStream> sink_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;
@@ -266,8 +266,8 @@ struct HashAggState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    SequentialSpillFile file;
-    SequentialSpillFile partial_agg_file;
+    TempBlockStream file;
+    TempBlockStream partial_agg_file;
     uint32_t depth = 0;
   };
 
@@ -291,7 +291,7 @@ struct HashAggState {
       if (keys != nullptr) {
         keys->Reset();
       }
-      for (SequentialSpillFile& part : spill_partitions) {
+      for (TempBlockStream& part : spill_partitions) {
         part.Reset();
       }
       spill_partitions.clear();
@@ -301,7 +301,7 @@ struct HashAggState {
     RowLayout layout;
     std::unique_ptr<TupleDataCollection> keys;
     LinearProbingHashTable ht;
-    std::vector<SequentialSpillFile> spill_partitions;
+    std::vector<TempBlockStream> spill_partitions;
     bool spilled = false;
   };
 
@@ -391,8 +391,8 @@ struct HashAggState {
   // (Phase 5.4b): holds zero-copy finalized per-partition result collections
   // bound directly to `tracker` without single-threaded global re-hashing.
   std::vector<std::unique_ptr<TupleDataCollection>> partitioned_results;
-  std::vector<SequentialSpillFile> sink_partitions;
-  std::vector<SequentialSpillFile> partial_agg_partitions;
+  std::vector<TempBlockStream> sink_partitions;
+  std::vector<TempBlockStream> partial_agg_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;

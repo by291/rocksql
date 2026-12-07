@@ -18,7 +18,7 @@
 //
 //   2. Out-of-Core Block-Spill Fallback (`spilled == true`):
 //      When the build side exceeds `work_mem / 4`, flushes bounded frame-aligned
-//      build blocks (`<= eff_wm / 4`) into `SequentialSpillFile`. During probe,
+//      build blocks (`<= eff_wm / 4`) into `TempBlockStream`. During probe,
 //      buffers probe batches up to `<= eff_wm / 4` and streams each build block
 //      through its resident sorted index / Max-Hi tree, tracking per-probe
 //      matches across all blocks (`RIGHT`/`FULL`/`SEMI`/`ANTI`) and persisting
@@ -371,7 +371,7 @@ Status RangeJoinState::LoadSpilledBuildBlock(size_t block_idx) {
   build_tuples->Reset();
 
   const BuildBlockDesc& desc = build_blocks[block_idx];
-  SequentialSpillFile::Reader reader =
+  TempBlockStream::Reader reader =
       build_spill_file.NewRangeReader(desc.start_offset, desc.end_offset);
 
   uint64_t loaded = 0;
@@ -582,7 +582,7 @@ Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
   for (size_t r = 0; r < row_count; ++r) {
     (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
 
-    // Flush bounded build blocks to `SequentialSpillFile` when resident data
+    // Flush bounded build blocks to `TempBlockStream` when resident data
     // exceeds either the per-block budget or the cooperative global arbitration
     // budget (`tracker.ShouldSpill()`).
     const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
@@ -1762,7 +1762,7 @@ Result<OperatorResult> RangeJoinProbeOp::Drain(DataChunk* output) {
       state_->ClearIndex();
       state_->build_tuples->Reset();
       const auto& desc = state_->build_blocks[spill_drain_block_idx_];
-      SequentialSpillFile::Reader reader =
+      TempBlockStream::Reader reader =
           state_->build_spill_file.NewRangeReader(desc.start_offset,
                                                   desc.end_offset);
       while (reader.Valid()) {

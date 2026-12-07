@@ -21,7 +21,7 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {

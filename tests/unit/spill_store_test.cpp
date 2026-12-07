@@ -444,12 +444,12 @@ TEST(SpillStoreTest, UndoSpillLogChunkLifoAndFtruncate) {
   EXPECT_FALSE(fs::exists(path));
 }
 
-TEST(SpillStoreTest, SequentialSpillFileAppendAndMultiPassRead) {
+TEST(SpillStoreTest, TempBlockStreamAppendAndMultiPassRead) {
   ScopedTempDir tmp("seq_file");
   std::string saved_path;
 
   {
-    SequentialSpillFile seq(tmp.path().string(), "upd_7_plans");
+    TempBlockStream seq(tmp.path().string(), "upd_7_plans");
     EXPECT_EQ(seq.RecordCount(), 0u);
     EXPECT_EQ(seq.TotalDiskBytes(), 0u);
 
@@ -554,7 +554,7 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   }
   EXPECT_FALSE(fs::exists(sorted_path));
 
-  // 2. UndoSpillLog and SequentialSpillFile move construction/assignment also
+  // 2. UndoSpillLog and TempBlockStream move construction/assignment also
   //    transfer fd & path ownership cleanly without premature unlink.
   std::string undo_path;
   {
@@ -580,14 +580,14 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
 
   std::string seq_path;
   {
-    SequentialSpillFile s1(tmp.path().string(), "move_seq");
+    TempBlockStream s1(tmp.path().string(), "move_seq");
     ASSERT_TRUE(s1.AppendRecord("rec_1").ok());
     seq_path = s1.file_path();
     ASSERT_TRUE(fs::exists(seq_path));
 
-    SequentialSpillFile s2(std::move(s1));
+    TempBlockStream s2(std::move(s1));
     EXPECT_TRUE(s1.file_path().empty());
-    SequentialSpillFile s3;
+    TempBlockStream s3;
     s3 = std::move(s2);
     EXPECT_TRUE(s2.file_path().empty());
     auto reader = s3.NewReader();
@@ -848,7 +848,7 @@ TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
 }
 
 // =============================================================================
-// Phase 5.1a — Framed LZ4 Block Compression in SequentialSpillFile
+// Phase 5.1a — Framed LZ4 Block Compression in TempBlockStream
 // =============================================================================
 
 namespace {
@@ -866,9 +866,9 @@ std::string MakeIncompressiblePayload(size_t len, uint32_t seed) {
 
 }  // namespace
 
-TEST(SpillStoreTest, SequentialSpillFileLz4CompressionSavesDiskBytes) {
+TEST(SpillStoreTest, TempBlockStreamLz4CompressionSavesDiskBytes) {
   ScopedTempDir tmp("seq_lz4_compress");
-  SequentialSpillFile seq(tmp.path().string(), "lz4_rep",
+  TempBlockStream seq(tmp.path().string(), "lz4_rep",
                           /*enable_compression=*/true);
   EXPECT_TRUE(seq.compression_enabled());
 
@@ -900,9 +900,9 @@ TEST(SpillStoreTest, SequentialSpillFileLz4CompressionSavesDiskBytes) {
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, SequentialSpillFileIncompressibleFallbackToRaw) {
+TEST(SpillStoreTest, TempBlockStreamIncompressibleFallbackToRaw) {
   ScopedTempDir tmp("seq_lz4_incomp");
-  SequentialSpillFile seq(tmp.path().string(), "lz4_rand",
+  TempBlockStream seq(tmp.path().string(), "lz4_rand",
                           /*enable_compression=*/true);
 
   // Fill slightly more than two 64 KiB frames with high-entropy bytes so every
@@ -931,9 +931,9 @@ TEST(SpillStoreTest, SequentialSpillFileIncompressibleFallbackToRaw) {
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, SequentialSpillFileCompressionDisabledMode) {
+TEST(SpillStoreTest, TempBlockStreamCompressionDisabledMode) {
   ScopedTempDir tmp("seq_lz4_disabled");
-  SequentialSpillFile seq;
+  TempBlockStream seq;
   seq.Configure(tmp.path().string(), "lz4_off", /*enable_compression=*/false);
   EXPECT_FALSE(seq.compression_enabled());
 
@@ -963,9 +963,9 @@ TEST(SpillStoreTest, SequentialSpillFileCompressionDisabledMode) {
 }
 
 TEST(SpillStoreTest,
-     SequentialSpillFileOversizedCompressedAndIncompressibleRecords) {
+     TempBlockStreamOversizedCompressedAndIncompressibleRecords) {
   ScopedTempDir tmp("seq_lz4_oversized");
-  SequentialSpillFile seq(tmp.path().string(), "lz4_big",
+  TempBlockStream seq(tmp.path().string(), "lz4_big",
                           /*enable_compression=*/true);
 
   std::vector<std::string> expected;
@@ -998,9 +998,9 @@ TEST(SpillStoreTest,
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, SequentialSpillFileCompressedMultiRunRangeReader) {
+TEST(SpillStoreTest, TempBlockStreamCompressedMultiRunRangeReader) {
   ScopedTempDir tmp("seq_lz4_multirun");
-  SequentialSpillFile seq(tmp.path().string(), "sort_runs",
+  TempBlockStream seq(tmp.path().string(), "sort_runs",
                           /*enable_compression=*/true);
 
   struct RunRange {
@@ -1031,7 +1031,7 @@ TEST(SpillStoreTest, SequentialSpillFileCompressedMultiRunRangeReader) {
 
   // Open all 3 range readers concurrently (interleaving `Next()` calls just
   // like K-way merge sort) and verify exact isolation per run.
-  std::vector<SequentialSpillFile::Reader> readers;
+  std::vector<TempBlockStream::Reader> readers;
   std::vector<size_t> cursors(runs.size(), 0);
   for (const RunRange& run : runs) {
     readers.push_back(seq.NewRangeReader(run.start, run.end));
@@ -1060,13 +1060,13 @@ TEST(SpillStoreTest, SequentialSpillFileCompressedMultiRunRangeReader) {
   }
 }
 
-TEST(SpillStoreTest, SequentialSpillFileCorruptFrameRejectedBeforeAllocation) {
+TEST(SpillStoreTest, TempBlockStreamCorruptFrameRejectedBeforeAllocation) {
   ScopedTempDir tmp("seq_lz4_corrupt");
 
   // Helper that writes a valid compressed file, patches bytes at `offset`,
   // and verifies `NewReader()` cleanly latches `INTERNAL_ERROR`.
   auto expect_corrupt_error = [&](const std::function<void(std::string*)>& mut) {
-    SequentialSpillFile seq(tmp.path().string(), "corrupt",
+    TempBlockStream seq(tmp.path().string(), "corrupt",
                             /*enable_compression=*/true);
     for (int i = 0; i < 200; ++i) {
       ASSERT_TRUE(seq.AppendRecord(std::string(128, 'A')).ok());
@@ -1080,7 +1080,7 @@ TEST(SpillStoreTest, SequentialSpillFileCorruptFrameRejectedBeforeAllocation) {
       raw_file.assign(std::istreambuf_iterator<char>(in),
                       std::istreambuf_iterator<char>());
     }
-    ASSERT_GT(raw_file.size(), SequentialSpillFile::kFrameHeaderBytes + 4u);
+    ASSERT_GT(raw_file.size(), TempBlockStream::kFrameHeaderBytes + 4u);
 
     mut(&raw_file);
     {
@@ -1115,26 +1115,26 @@ TEST(SpillStoreTest, SequentialSpillFileCorruptFrameRejectedBeforeAllocation) {
 
   // (c) Valid header + corrupted LZ4 compressed payload bytes.
   expect_corrupt_error([](std::string* bytes) {
-    for (size_t i = SequentialSpillFile::kFrameHeaderBytes;
+    for (size_t i = TempBlockStream::kFrameHeaderBytes;
          i < bytes->size(); ++i) {
       (*bytes)[i] = static_cast<char>(~static_cast<uint8_t>((*bytes)[i]));
     }
   });
 }
 
-TEST(SpillStoreTest, SequentialSpillFileRejectsPayloadAboveMaxFrameMinus4) {
+TEST(SpillStoreTest, TempBlockStreamRejectsPayloadAboveMaxFrameMinus4) {
   ScopedTempDir tmp("seq_lz4_limit");
-  SequentialSpillFile seq(tmp.path().string(), "limit",
+  TempBlockStream seq(tmp.path().string(), "limit",
                           /*enable_compression=*/true);
 
   // Verify the frame raw-byte cap and construct a non-owning `string_view`
   // whose length exceeds `kMaxFrameRawBytes - 4` without allocating 256 MiB
   // (`AppendRecord` must reject on length before dereferencing data).
-  static_assert(SequentialSpillFile::kMaxFrameRawBytes ==
+  static_assert(TempBlockStream::kMaxFrameRawBytes ==
                 256ULL * 1024ULL * 1024ULL);
   const char dummy = 'x';
   const std::string_view oversized_view(
-      &dummy, SequentialSpillFile::kMaxFrameRawBytes - 3u);
+      &dummy, TempBlockStream::kMaxFrameRawBytes - 3u);
 
   const Status st = seq.AppendRecord(oversized_view);
   EXPECT_FALSE(st.ok());

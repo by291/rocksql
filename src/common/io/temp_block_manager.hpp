@@ -37,8 +37,10 @@
 //        - Automatic raw fallback when compressed output >= `raw_len`.
 //        - Exact frame-aligned `CurrentWriteOffset()` + positional-`pread()`
 //          `NewReader()` and `NewRangeReader(start_offset, end_offset)`.
-//        - Backs both `SequentialSpillFile` (all 13 spillable execution
-//          operators) and `AlterTableExecutor`'s `SpillableRowStream`.
+//        - Backs all spillable execution operators (`HashJoin`, `HashAgg`,
+//          `Sort`, `Distinct`, `SetOp`, `StreamAgg`, `Cte`, `RangeJoin`,
+//          `Union`, `DmlReturning`) and `AlterTableExecutor`'s
+//          `SpillableRowStream`.
 //
 //   4. `CleanupStaleSpillFiles(spill_dir)`:
 //        - Removes orphaned `*.spill` files left by a prior crash on startup.

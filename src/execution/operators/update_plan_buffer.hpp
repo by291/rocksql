@@ -83,7 +83,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   template <typename Fn>
   [[nodiscard]] Status ForEachPlan(Fn&& fn) {
     if (plans_spill_.RecordCount() > 0) {
-      SequentialSpillFile::Reader reader = plans_spill_.NewReader();
+      TempBlockStream::Reader reader = plans_spill_.NewReader();
       RowMutationPlan decoded;
       while (reader.Valid()) {
         if (Status dec_st = DecodePlan(reader.Payload(), &decoded);
@@ -155,7 +155,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
 
   std::vector<RowMutationPlan> plans_mem_;
   size_t plans_mem_bytes_ = 0;
-  SequentialSpillFile plans_spill_;
+  TempBlockStream plans_spill_;
 
   std::set<std::string, std::less<>> vacated_mem_;
   size_t vacated_mem_bytes_ = 0;
