@@ -1323,5 +1323,78 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
+TEST(Phase51bTest, IndexScanRangeScanCancellationCleansUpIterator) {
+  ScopedTestTempDir tmp("index_scan_range_cancel");
+  auto eng_res = RocksEngine::Open(tmp.path());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+  TxnManager txn_mgr(engine.get());
+
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 62;
+  tbl->schema_name = "public";
+  tbl->table_name = "cancel_idx_tbl";
+  tbl->columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
+      ColumnDef(1, "val", LogicalType{TypeId::INT4}, true),
+  };
+  tbl->pk_col_indices = {0};
+  tbl->has_hidden_rowid = false;
+
+  {
+    auto wtxn = txn_mgr.Begin();
+    for (int32_t id = 1; id <= 64; ++id) {
+      const std::vector<Value> pk{Value::MakeInt4(id)};
+      const std::vector<Value> row{Value::MakeInt4(id), Value::MakeInt4(id * 2)};
+      ASSERT_TRUE(
+          wtxn->BufferPut(KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk),
+                          RowCodec::EncodeLiveRow(1, row), WriteIntent::INSERT)
+              .ok());
+    }
+    ASSERT_TRUE(wtxn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(wtxn.get()).ok());
+  }
+
+  auto rtxn = txn_mgr.Begin();
+  SessionActivity activity(/*pid=*/1);
+  activity.BeginStatementExecution(/*statement_timeout_ms=*/0);
+  ExecContext ctx;
+  ctx.services.activity = &activity;
+
+  // PK range scan `id >= 1 AND id <= 64` with `max_batch_rows = 8`:
+  // First batch succeeds (8 rows); after requesting cancel, the next
+  // `GetData()` MUST return `QUERY_CANCELED` and release its iterator cleanly
+  // so `Close()` / transaction teardown succeed without hanging.
+  IndexScanSpec spec;
+  spec.is_covering = false;
+  spec.scan_direction = ScanDirection::FORWARD;
+  IndexScanRange rng;
+  rng.is_point_lookup = false;
+  rng.range_low = IndexKeyBound{
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)), true};
+  rng.range_high = IndexKeyBound{
+      std::make_unique<BoundConstantExpr>(Value::MakeInt4(64)), true};
+  spec.ranges.push_back(std::move(rng));
+
+  PhysicalIndexScan scan(tbl, std::move(spec), {0, 1}, rtxn.get(), &ctx, {},
+                         nullptr, nullptr, /*max_batch_rows=*/8);
+  DataChunk chunk;
+  chunk.Initialize(scan.OutputTypes(), 8);
+
+  auto first = scan.GetData(&chunk);
+  ASSERT_TRUE(first.ok()) << first.status().message();
+  EXPECT_EQ(first.value(), SourceResult::HAVE_MORE_OUTPUT);
+  EXPECT_EQ(chunk.size(), 8u);
+
+  activity.RequestCancel();
+  auto cancelled = scan.GetData(&chunk);
+  ASSERT_FALSE(cancelled.ok());
+  EXPECT_EQ(cancelled.status().sql_state(), SqlState::QUERY_CANCELED);
+
+  scan.Close();
+  activity.EndStatementExecution();
+  ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
+}
+
 }  // namespace
 }  // namespace rocksql

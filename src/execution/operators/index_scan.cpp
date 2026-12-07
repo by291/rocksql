@@ -173,6 +173,460 @@ bool UpperBoundLess(const std::string& a, const std::string& b) noexcept {
   return a < b;
 }
 
+// Shared profile & RF telemetry flush used by both `PhysicalIndexScan::Close()`
+// and `IndexScanWorkerSource::Close()`.
+void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
+                           const PhysicalPlanNode* plan_node,
+                           RocksPerfAccum* perf_accum,
+                           uint64_t* local_rf_filtered_rows = nullptr) noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    if (local_rf_filtered_rows != nullptr) {
+      *local_rf_filtered_rows = 0;
+    }
+    if (perf_accum != nullptr) {
+      perf_accum->Reset();
+    }
+    return;
+  }
+
+  if (local_rf_filtered_rows != nullptr && *local_rf_filtered_rows > 0) {
+    telemetry->AddRfFilteredRows(plan_node, *local_rf_filtered_rows);
+    *local_rf_filtered_rows = 0;
+  }
+
+  if (perf_accum != nullptr && perf_accum->HasAny()) {
+    telemetry->AddProfileStats(
+        plan_node, perf_accum->io_wait_ms, /*lock_wait_ms=*/0.0,
+        perf_accum->multiget_calls, perf_accum->multiget_keys,
+        perf_accum->block_cache_hits, perf_accum->block_cache_misses,
+        perf_accum->storage_bytes_read);
+    perf_accum->Reset();
+  }
+}
+
+// Non-owning immutable decode descriptor shared across `ExecuteMultiKeyPointBatch`
+// and `ExecuteRangeScanBatch` for both serial `PhysicalIndexScan` and parallel
+// `IndexScanWorkerSource`.
+struct IndexDecodeContext {
+  const TableCatalogEntry* table = nullptr;
+  const IndexCatalogEntry* index = nullptr;  // nullptr for clustered PK scans
+  bool is_covering = false;
+  std::span<const uint32_t> projected_col_indices;
+  std::span<const LogicalType> full_schema_types;
+  std::span<const LogicalType> pk_types;
+  std::span<const LogicalType> idx_types;
+  const std::vector<bool>* idx_is_desc = nullptr;
+  std::span<const PhysicalIndexScan::CoveringSlot> covering_slots;
+  const Transaction* txn = nullptr;
+};
+
+// Encodes `resolved` point lookups into sorted, deduplicated RocksDB logical
+// keys (`out_keys`), reversing order when `reverse_for_backward` is true.
+[[nodiscard]] Status BuildSortedPointKeys(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const std::vector<bool>& idx_is_desc,
+    std::span<const PhysicalIndexScan::ResolvedRange> resolved,
+    bool reverse_for_backward, std::vector<std::string>* out_keys) {
+  out_keys->clear();
+  out_keys->reserve(resolved.size());
+
+  for (const PhysicalIndexScan::ResolvedRange& rng : resolved) {
+    bool has_null = false;
+    for (const Value& eq_val : rng.eq_prefix) {
+      if (eq_val.IsNull()) {
+        has_null = true;
+        break;
+      }
+    }
+    if (has_null) {
+      continue;
+    }
+
+    if (!spec.index.has_value()) {
+      if (rng.eq_prefix.size() != table.pk_col_indices.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalIndexScan: PK point lookup arity mismatch");
+      }
+      out_keys->push_back(
+          KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix));
+    } else {
+      const IndexCatalogEntry& idx = *spec.index;
+      if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalIndexScan: secondary point lookup requires full unique "
+            "key");
+      }
+      out_keys->push_back(KeyCodec::EncodeIndexSearchPrefix(
+          table.table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
+          idx_is_desc));
+    }
+  }
+
+  if (out_keys->size() > 1) {
+    std::sort(out_keys->begin(), out_keys->end());
+    out_keys->erase(std::unique(out_keys->begin(), out_keys->end()),
+                    out_keys->end());
+    if (reverse_for_backward) {
+      std::reverse(out_keys->begin(), out_keys->end());
+    }
+  }
+  return Status::Ok();
+}
+
+// Unified multi-key point-lookup `MultiGet` + decode kernel shared across:
+//   1. `PhysicalIndexScan::BatchPointLookup` (BKA INLJ — sets
+//      `out_key_to_output_row` to map each unique key to its decoded row slot),
+//   2. `PhysicalIndexScan::GetDataPointLookup` (serial `slice_len > 1`),
+//   3. `IndexScanWorkerSource::GetDataPointSlice` (parallel `POINT_MULTI_GET`).
+//
+// Appends surviving rows into `chunk` starting at `*io_row_count` and advances
+// `*io_row_count` accordingly (supporting multi-slice accumulation in one chunk).
+[[nodiscard]] Status ExecuteMultiKeyPointBatch(
+    const IndexDecodeContext& ctx, std::span<const std::string_view> key_views,
+    DataChunk* chunk, size_t* io_row_count,
+    std::vector<std::string>* batch_pk_keys, RocksPerfAccum* perf_accum,
+    std::vector<uint32_t>* out_key_to_output_row = nullptr) {
+  if (out_key_to_output_row != nullptr) {
+    out_key_to_output_row->assign(key_views.size(),
+                                  PhysicalIndexScan::kNoMatch);
+  }
+  if (key_views.empty()) {
+    return Status::Ok();
+  }
+
+  if (perf_accum != nullptr) {
+    perf_accum->RecordMultiGet(key_views.size());
+  }
+  auto lookup_res = ctx.txn->MultiGet(key_views);
+  if (!lookup_res.ok()) {
+    return lookup_res.status();
+  }
+  const auto& lookup_vals = lookup_res.value();
+
+  // 1. Primary Key lookup: decode each live base-table row directly.
+  if (ctx.index == nullptr) {
+    for (size_t i = 0; i < key_views.size(); ++i) {
+      if (!lookup_vals[i].has_value()) {
+        continue;
+      }
+      if (Status st = DecodeLiveRowToChunk(
+              *lookup_vals[i], *ctx.table, ctx.full_schema_types,
+              ctx.projected_col_indices, chunk, *io_row_count);
+          !st.ok()) {
+        return st;
+      }
+      if (out_key_to_output_row != nullptr) {
+        (*out_key_to_output_row)[i] = static_cast<uint32_t>(*io_row_count);
+      }
+      ++(*io_row_count);
+    }
+    return Status::Ok();
+  }
+
+  // 2. Covering unique secondary index: decode straight from `(key, value)`
+  //    without touching base-table rows.
+  if (ctx.is_covering) {
+    for (size_t i = 0; i < key_views.size(); ++i) {
+      if (!lookup_vals[i].has_value()) {
+        continue;
+      }
+
+      if (!ctx.projected_col_indices.empty()) {
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            key_views[i], *lookup_vals[i], /*is_unique=*/true, ctx.idx_types,
+            *ctx.idx_is_desc, ctx.pk_types);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+
+        const auto& idx_vals = decoded_idx.value().idx_vals;
+        const auto& pk_vals = decoded_idx.value().pk_vals;
+        for (size_t c = 0; c < ctx.covering_slots.size(); ++c) {
+          const PhysicalIndexScan::CoveringSlot slot = ctx.covering_slots[c];
+          const Value& val =
+              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
+          chunk->data(c).SetValue(*io_row_count, val);
+        }
+      }
+
+      if (out_key_to_output_row != nullptr) {
+        (*out_key_to_output_row)[i] = static_cast<uint32_t>(*io_row_count);
+      }
+      ++(*io_row_count);
+    }
+    return Status::Ok();
+  }
+
+  // 3. Non-covering unique secondary index: decode all surviving PKs in exact
+  //    input key order and issue ONE batched `Transaction::MultiGet` for base
+  //    table rows.
+  batch_pk_keys->clear();
+  batch_pk_keys->reserve(key_views.size());
+  std::vector<uint32_t> hit_key_indices;
+  if (out_key_to_output_row != nullptr) {
+    hit_key_indices.reserve(key_views.size());
+  }
+
+  for (size_t i = 0; i < key_views.size(); ++i) {
+    if (!lookup_vals[i].has_value()) {
+      continue;
+    }
+
+    auto decoded_idx = KeyCodec::DecodeIndexEntry(
+        key_views[i], *lookup_vals[i], /*is_unique=*/true, ctx.idx_types,
+        *ctx.idx_is_desc, ctx.pk_types);
+    if (!decoded_idx.ok()) {
+      return decoded_idx.status();
+    }
+
+    batch_pk_keys->push_back(KeyCodec::EncodeTableLogicalKey(
+        ctx.table->table_id, decoded_idx.value().pk_vals));
+    if (out_key_to_output_row != nullptr) {
+      hit_key_indices.push_back(static_cast<uint32_t>(i));
+    }
+  }
+
+  if (batch_pk_keys->empty()) {
+    return Status::Ok();
+  }
+
+  std::vector<std::string_view> pk_views;
+  pk_views.reserve(batch_pk_keys->size());
+  for (const std::string& pk : *batch_pk_keys) {
+    pk_views.emplace_back(pk);
+  }
+
+  if (perf_accum != nullptr) {
+    perf_accum->RecordMultiGet(pk_views.size());
+  }
+  auto base_res = ctx.txn->MultiGet(pk_views);
+  if (!base_res.ok()) {
+    return base_res.status();
+  }
+  const auto& base_rows = base_res.value();
+
+  for (size_t i = 0; i < base_rows.size(); ++i) {
+    if (!base_rows[i].has_value()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalIndexScan: secondary index entry references missing table "
+          "row");
+    }
+
+    if (Status st = DecodeLiveRowToChunk(
+            *base_rows[i], *ctx.table, ctx.full_schema_types,
+            ctx.projected_col_indices, chunk, *io_row_count);
+        !st.ok()) {
+      return st;
+    }
+    if (out_key_to_output_row != nullptr) {
+      (*out_key_to_output_row)[hit_key_indices[i]] =
+          static_cast<uint32_t>(*io_row_count);
+    }
+    ++(*io_row_count);
+  }
+  return Status::Ok();
+}
+
+// Unified range-scan decode + Runtime Filter retry kernel shared across serial
+// `PhysicalIndexScan::GetDataRangeScan` and parallel
+// `IndexScanWorkerSource::GetDataRangeMorsel`.
+//
+// Invariants:
+//   - Runs the `while (true)` RF retry loop internally so 100%-filtered chunks
+//     never leak out as empty `HAVE_MORE_OUTPUT`.
+//   - Checks cooperative cancellation before each batch and periodically during
+//     long scans, invoking `on_cancelled()` to deterministically tear down
+//     active iterators / `DynamicRangeQueue` slots before returning
+//     `QUERY_CANCELED`.
+//   - Invokes `on_batch_keys_collected()` strictly BEFORE the non-covering base
+//     table `MultiGet` so parallel `MaybeSplitActive` overlaps work stealing
+//     with base-row I/O.
+template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
+          typename OnBatchKeysCollectedFn, typename OnCancelledFn>
+[[nodiscard]] Result<SourceResult> ExecuteRangeScanBatch(
+    const IndexDecodeContext& ctx, size_t batch_cap,
+    std::span<const ActiveRuntimeFilter> active_rfs,
+    const ExecContext* exec_ctx, DataChunk* chunk,
+    std::vector<std::string>* batch_pk_keys, std::string* rf_jsonb_scratch,
+    RocksPerfAccum* perf_accum, uint64_t* out_rf_filtered_rows,
+    EnsureValidIterFn&& ensure_valid_iter, OnRowAdvancedFn&& on_row_advanced,
+    OnBatchKeysCollectedFn&& on_batch_keys_collected,
+    OnCancelledFn&& on_cancelled) {
+  constexpr size_t kRangeCancelStride = 256;
+
+  while (true) {
+    if (exec_ctx != nullptr) {
+      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        on_cancelled();
+        return st;
+      }
+    }
+
+    chunk->Reset();
+
+    auto first_it_res = ensure_valid_iter();
+    if (!first_it_res.ok()) {
+      return first_it_res.status();
+    }
+    TxnIterator* it = first_it_res.value();
+    if (it == nullptr) {
+      return SourceResult::FINISHED;
+    }
+
+    if (ctx.index != nullptr && !ctx.is_covering) {
+      // Non-covering secondary index range scan: collect up to `batch_cap` PKs
+      // across ranges in exact index order, invoke `on_batch_keys_collected()`
+      // (parallel split hook) BEFORE base-table I/O, then fetch base rows via
+      // ONE batched `Transaction::MultiGet`.
+      batch_pk_keys->clear();
+      batch_pk_keys->reserve(batch_cap);
+
+      while (batch_pk_keys->size() < batch_cap) {
+        if ((batch_pk_keys->size() % kRangeCancelStride) == 0 &&
+            batch_pk_keys->size() > 0 && exec_ctx != nullptr) {
+          if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            on_cancelled();
+            return st;
+          }
+        }
+
+        auto it_res = ensure_valid_iter();
+        if (!it_res.ok()) {
+          return it_res.status();
+        }
+        it = it_res.value();
+        if (it == nullptr) {
+          break;
+        }
+
+        auto decoded_idx = KeyCodec::DecodeIndexEntry(
+            it->LogicalKey(), it->Value(), ctx.index->is_unique, ctx.idx_types,
+            *ctx.idx_is_desc, ctx.pk_types);
+        if (!decoded_idx.ok()) {
+          return decoded_idx.status();
+        }
+
+        batch_pk_keys->push_back(KeyCodec::EncodeTableLogicalKey(
+            ctx.table->table_id, decoded_idx.value().pk_vals));
+        on_row_advanced();
+
+        it->Next();
+        if (!it->status().ok()) {
+          return it->status();
+        }
+      }
+
+      on_batch_keys_collected();
+
+      if (batch_pk_keys->empty()) {
+        return SourceResult::FINISHED;
+      }
+
+      std::vector<std::string_view> pk_views;
+      pk_views.reserve(batch_pk_keys->size());
+      for (const std::string& pk : *batch_pk_keys) {
+        pk_views.emplace_back(pk);
+      }
+
+      if (perf_accum != nullptr) {
+        perf_accum->RecordMultiGet(pk_views.size());
+      }
+      auto base_res = ctx.txn->MultiGet(pk_views);
+      if (!base_res.ok()) {
+        return base_res.status();
+      }
+      const auto& base_rows = base_res.value();
+
+      for (size_t r = 0; r < base_rows.size(); ++r) {
+        if (!base_rows[r].has_value()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalIndexScan: secondary index entry references missing "
+              "table row");
+        }
+        if (Status st = DecodeLiveRowToChunk(
+                *base_rows[r], *ctx.table, ctx.full_schema_types,
+                ctx.projected_col_indices, chunk, r);
+            !st.ok()) {
+          return st;
+        }
+      }
+      chunk->SetCardinality(base_rows.size());
+    } else {
+      // Primary Key and covering secondary index range scans decode directly
+      // from `TxnIterator` with zero extra base-table lookups.
+      size_t row_count = 0;
+      while (row_count < batch_cap) {
+        if ((row_count % kRangeCancelStride) == 0 && row_count > 0 &&
+            exec_ctx != nullptr) {
+          if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            on_cancelled();
+            return st;
+          }
+        }
+
+        auto it_res = ensure_valid_iter();
+        if (!it_res.ok()) {
+          return it_res.status();
+        }
+        it = it_res.value();
+        if (it == nullptr) {
+          break;
+        }
+
+        if (ctx.index == nullptr) {
+          if (Status st = DecodeLiveRowToChunk(
+                  it->Value(), *ctx.table, ctx.full_schema_types,
+                  ctx.projected_col_indices, chunk, row_count);
+              !st.ok()) {
+            return st;
+          }
+          ++row_count;
+        } else if (ctx.projected_col_indices.empty()) {
+          ++row_count;
+        } else {
+          auto decoded_idx = KeyCodec::DecodeIndexEntry(
+              it->LogicalKey(), it->Value(), ctx.index->is_unique,
+              ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types);
+          if (!decoded_idx.ok()) {
+            return decoded_idx.status();
+          }
+          const auto& idx_vals = decoded_idx.value().idx_vals;
+          const auto& pk_vals = decoded_idx.value().pk_vals;
+          for (size_t c = 0; c < ctx.covering_slots.size(); ++c) {
+            const PhysicalIndexScan::CoveringSlot slot = ctx.covering_slots[c];
+            const Value& val =
+                slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
+            chunk->data(c).SetValue(row_count, val);
+          }
+          ++row_count;
+        }
+        on_row_advanced();
+
+        it->Next();
+        if (!it->status().ok()) {
+          return it->status();
+        }
+      }
+
+      on_batch_keys_collected();
+
+      if (row_count == 0) {
+        return SourceResult::FINISHED;
+      }
+      chunk->SetCardinality(row_count);
+    }
+
+    if (scan_detail::ApplyRuntimeFiltersToChunk(
+            active_rfs, chunk, rf_jsonb_scratch, out_rf_filtered_rows)) {
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+  }
+}
+
 }  // namespace
 
 PhysicalIndexScan::PhysicalIndexScan(
@@ -268,15 +722,7 @@ void PhysicalIndexScan::Close() noexcept {
   iter_.reset();
   batch_pk_keys_.clear();
   std::vector<std::string>().swap(batch_pk_keys_);
-
-  if (telemetry_ != nullptr && plan_node_ != nullptr && perf_accum_.HasAny()) {
-    telemetry_->AddProfileStats(
-        plan_node_, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
-        perf_accum_.multiget_calls, perf_accum_.multiget_keys,
-        perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
-        perf_accum_.storage_bytes_read);
-    perf_accum_.Reset();
-  }
+  FlushIndexScanProfile(telemetry_, plan_node_, &perf_accum_);
 }
 
 bool PhysicalIndexScan::IsSinglePointLookupSpec() const noexcept {
@@ -426,126 +872,35 @@ Status PhysicalIndexScan::BatchPointLookup(
   ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
 
   // 3. Issue a single sorted/deduplicated `Transaction::MultiGet` batch for all
-  //    distinct probe keys (preserving SSI SIRead locks and RYOW visibility).
+  //    distinct probe keys via the unified multi-key decode kernel (preserving
+  //    SSI SIRead locks, RYOW visibility, and exact `unique_to_inner` mapping).
   std::vector<std::string_view> unique_views;
   unique_views.reserve(unique_keys.size());
   for (const std::string& k : unique_keys) {
     unique_views.emplace_back(k);
   }
 
-  if (telemetry_ != nullptr) {
-    perf_accum_.RecordMultiGet(unique_views.size());
-  }
-  auto lookup_res = txn_->MultiGet(unique_views);
-  if (!lookup_res.ok()) {
-    return lookup_res.status();
-  }
-  const auto& lookup_vals = lookup_res.value();
+  const IndexDecodeContext decode_ctx{
+      table_.get(),
+      spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,
+      projected_col_indices_,
+      full_schema_types_,
+      pk_types_,
+      idx_types_,
+      &idx_is_desc_,
+      covering_slots_,
+      txn_,
+  };
 
-  std::vector<uint32_t> unique_to_inner(unique_keys.size(), kNoMatch);
+  std::vector<uint32_t> unique_to_inner;
   size_t inner_row_count = 0;
-
-  if (!spec_.index.has_value()) {
-    // Primary Key lookup: decode each live base-table row directly.
-    for (size_t u = 0; u < unique_keys.size(); ++u) {
-      if (!lookup_vals[u].has_value()) {
-        continue;
-      }
-      if (Status st = DecodeLiveRowToChunk(
-              *lookup_vals[u], *table_, full_schema_types_,
-              projected_col_indices_, out_inner_chunk, inner_row_count);
-          !st.ok()) {
-        return st;
-      }
-      unique_to_inner[u] = static_cast<uint32_t>(inner_row_count++);
-    }
-  } else if (spec_.is_covering) {
-    // Covering unique secondary index: decode projected columns straight from
-    // `(index_key, index_val)` without touching base-table rows.
-    for (size_t u = 0; u < unique_keys.size(); ++u) {
-      if (!lookup_vals[u].has_value()) {
-        continue;
-      }
-
-      if (!projected_col_indices_.empty()) {
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            unique_keys[u], *lookup_vals[u], /*is_unique=*/true, idx_types_,
-            idx_is_desc_, pk_types_);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-
-        const auto& idx_vals = decoded_idx.value().idx_vals;
-        const auto& pk_vals = decoded_idx.value().pk_vals;
-        for (size_t c = 0; c < covering_slots_.size(); ++c) {
-          const CoveringSlot slot = covering_slots_[c];
-          const Value& val =
-              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-          out_inner_chunk->data(c).SetValue(inner_row_count, val);
-        }
-      }
-
-      unique_to_inner[u] = static_cast<uint32_t>(inner_row_count++);
-    }
-  } else {
-    // Non-covering unique secondary index: decode embedded PKs for all index
-    // hits and issue ONE batched `Transaction::MultiGet` for the base rows.
-    std::vector<uint32_t> hit_unique_indices;
-    hit_unique_indices.reserve(unique_keys.size());
-    batch_pk_keys_.clear();
-    batch_pk_keys_.reserve(unique_keys.size());
-
-    for (size_t u = 0; u < unique_keys.size(); ++u) {
-      if (!lookup_vals[u].has_value()) {
-        continue;
-      }
-
-      auto decoded_idx = KeyCodec::DecodeIndexEntry(
-          unique_keys[u], *lookup_vals[u], /*is_unique=*/true, idx_types_,
-          idx_is_desc_, pk_types_);
-      if (!decoded_idx.ok()) {
-        return decoded_idx.status();
-      }
-
-      batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
-          table_->table_id, decoded_idx.value().pk_vals));
-      hit_unique_indices.push_back(static_cast<uint32_t>(u));
-    }
-
-    if (!batch_pk_keys_.empty()) {
-      std::vector<std::string_view> pk_views;
-      pk_views.reserve(batch_pk_keys_.size());
-      for (const std::string& pk : batch_pk_keys_) {
-        pk_views.emplace_back(pk);
-      }
-
-      if (telemetry_ != nullptr) {
-        perf_accum_.RecordMultiGet(pk_views.size());
-      }
-      auto base_res = txn_->MultiGet(pk_views);
-      if (!base_res.ok()) {
-        return base_res.status();
-      }
-      const auto& base_vals = base_res.value();
-
-      for (size_t i = 0; i < hit_unique_indices.size(); ++i) {
-        if (!base_vals[i].has_value()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "PhysicalIndexScan: secondary index entry references missing "
-              "table row");
-        }
-
-        if (Status st = DecodeLiveRowToChunk(
-                *base_vals[i], *table_, full_schema_types_,
-                projected_col_indices_, out_inner_chunk, inner_row_count);
-            !st.ok()) {
-          return st;
-        }
-        unique_to_inner[hit_unique_indices[i]] =
-            static_cast<uint32_t>(inner_row_count++);
-      }
-    }
+  if (Status st = ExecuteMultiKeyPointBatch(
+          decode_ctx, unique_views, out_inner_chunk, &inner_row_count,
+          &batch_pk_keys_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
+          &unique_to_inner);
+      !st.ok()) {
+    return st;
   }
 
   out_inner_chunk->SetCardinality(inner_row_count);
@@ -710,42 +1065,11 @@ void ApplyRuntimeFiltersToRangesShared(
     std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
     std::vector<PhysicalIndexScan::ActiveRuntimeFilter>* active_rfs,
     std::string* jsonb_scratch) {
-  active_rfs->clear();
-  if (rf_probes.empty() || exec_ctx == nullptr ||
-      !exec_ctx->config.enable_runtime_filter ||
-      exec_ctx->state.runtime_filters == nullptr) {
+  if (scan_detail::ResolveActiveRuntimeFilters(
+          rf_probes, output_col_count, exec_ctx, active_rfs)) {
+    // Empty or all-NULL build side: short-circuit with 0 RocksDB seeks!
+    resolved_ranges->clear();
     return;
-  }
-
-  for (const RuntimeFilterProbeSpec& rspec : rf_probes) {
-    if (rspec.IsComposite()) {
-      bool valid = true;
-      for (uint32_t pcol : rspec.probe_col_indices) {
-        if (pcol >= output_col_count) {
-          valid = false;
-          break;
-        }
-      }
-      if (!valid) {
-        continue;
-      }
-    } else if (rspec.probe_col_idx >= output_col_count) {
-      continue;
-    }
-
-    auto state = exec_ctx->state.runtime_filters->Find(rspec.filter_id);
-    if (state == nullptr || !state->published) {
-      continue;
-    }
-    if (state->IsAlwaysFalse()) {
-      // Empty or all-NULL build side: short-circuit with 0 RocksDB seeks!
-      resolved_ranges->clear();
-      active_rfs->clear();
-      return;
-    }
-    active_rfs->push_back(PhysicalIndexScan::ActiveRuntimeFilter{
-        std::move(state), rspec.probe_col_idx, rspec.table_col_idx,
-        rspec.probe_col_indices, rspec.table_col_indices});
   }
 
   if (active_rfs->empty() || resolved_ranges->empty()) {
@@ -929,47 +1253,13 @@ void PhysicalIndexScan::ApplyRuntimeFiltersToResolvedRanges() {
 }
 
 bool PhysicalIndexScan::FilterOutputChunkByRuntimeFilters(DataChunk* chunk) {
-  if (active_rfs_.empty() || chunk->size() == 0) {
-    return chunk->size() > 0;
-  }
-
-  const size_t row_count = chunk->size();
-  SelectionVector sel_a;
-  SelectionVector sel_b;
-  const SelectionVector* cur_sel = nullptr;
-  size_t cur_count = row_count;
-  bool use_b = false;
-
-  for (const ActiveRuntimeFilter& rf : active_rfs_) {
-    SelectionVector* dst = use_b ? &sel_b : &sel_a;
-    if (rf.IsComposite()) {
-      cur_count = rf.state->FilterChunkComposite(
-          *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
-          &rf_jsonb_scratch_);
-    } else {
-      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                        cur_count, dst, &rf_jsonb_scratch_);
-    }
-    cur_sel = dst;
-    use_b = !use_b;
-    if (cur_count == 0) {
-      break;
-    }
-  }
-
-  const uint64_t filtered_out = static_cast<uint64_t>(row_count - cur_count);
+  uint64_t filtered_out = 0;
+  const bool keep = scan_detail::ApplyRuntimeFiltersToChunk(
+      active_rfs_, chunk, &rf_jsonb_scratch_, &filtered_out);
   if (filtered_out > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, filtered_out);
   }
-
-  if (cur_count == 0) {
-    chunk->Reset();
-    return false;
-  }
-  if (cur_count < row_count && cur_sel != nullptr) {
-    chunk->Slice(*cur_sel, cur_count);
-  }
-  return true;
+  return keep;
 }
 
 Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
@@ -1032,69 +1322,16 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
       }
     }
   }
-  while (true) {
-    chunk->Reset();
-    auto res = GetDataRangeScan(chunk);
-    if (!res.ok() || res.value() == SourceResult::FINISHED) {
-      return res;
-    }
-    if (FilterOutputChunkByRuntimeFilters(chunk)) {
-      return SourceResult::HAVE_MORE_OUTPUT;
-    }
-  }
+  return GetDataRangeScan(chunk);
 }
 
 Status PhysicalIndexScan::InitPointLookups() {
-  point_keys_.clear();
-  point_keys_.reserve(resolved_ranges_.size());
-
-  for (const ResolvedRange& rng : resolved_ranges_) {
-    bool has_null = false;
-    for (const Value& eq_val : rng.eq_prefix) {
-      if (eq_val.IsNull()) {
-        has_null = true;
-        break;
-      }
-    }
-    if (has_null) {
-      continue;
-    }
-
-    if (!spec_.index.has_value()) {
-      if (rng.eq_prefix.size() != table_->pk_col_indices.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalIndexScan: PK point lookup arity mismatch");
-      }
-      point_keys_.push_back(
-          KeyCodec::EncodeTableLogicalKey(table_->table_id, rng.eq_prefix));
-    } else {
-      const IndexCatalogEntry& idx = *spec_.index;
-      if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalIndexScan: secondary point lookup requires full unique "
-            "key");
-      }
-      point_keys_.push_back(KeyCodec::EncodeIndexSearchPrefix(
-          table_->table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
-          idx_is_desc_));
-    }
+  if (Status st = BuildSortedPointKeys(
+          *table_, spec_, idx_is_desc_, resolved_ranges_,
+          spec_.scan_direction == ScanDirection::BACKWARD, &point_keys_);
+      !st.ok()) {
+    return st;
   }
-
-  // Sort and deduplicate encoded keys so duplicate `IN ($1, $2)` / `OR` point
-  // lookups never emit duplicate rows or issue redundant `txn_->Get()` calls.
-  // Reverse the sorted unique keys when `scan_direction == BACKWARD` so point
-  // multi-lookups honor descending `OrderSpec`s identically to range scans.
-  if (point_keys_.size() > 1) {
-    std::sort(point_keys_.begin(), point_keys_.end());
-    point_keys_.erase(std::unique(point_keys_.begin(), point_keys_.end()),
-                      point_keys_.end());
-    if (spec_.scan_direction == ScanDirection::BACKWARD) {
-      std::reverse(point_keys_.begin(), point_keys_.end());
-    }
-  }
-
   point_cursor_ = 0;
   return Status::Ok();
 }
@@ -1223,129 +1460,23 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
       key_views.emplace_back(point_keys_[slice_start + i]);
     }
 
-    // Primary Key point lookups: single batched `MultiGet` directly on `cf_data`.
-    if (!spec_.index.has_value()) {
-      if (telemetry_ != nullptr) {
-        perf_accum_.RecordMultiGet(key_views.size());
-      }
-      auto rows_res = txn_->MultiGet(key_views);
-      if (!rows_res.ok()) {
-        return rows_res.status();
-      }
-      const auto& rows = rows_res.value();
-
-      for (size_t i = 0; i < slice_len; ++i) {
-        if (!rows[i].has_value()) {
-          continue;
-        }
-        if (Status st = DecodeLiveRowToChunk(
-                *rows[i], *table_, full_schema_types_, projected_col_indices_,
-                chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
-        ++row_count;
-      }
-      continue;
-    }
-
-    // Unique secondary index point lookups under `[0x02][tid][iid][0x01]`.
-    if (telemetry_ != nullptr) {
-      perf_accum_.RecordMultiGet(key_views.size());
-    }
-    auto idx_res = txn_->MultiGet(key_views);
-    if (!idx_res.ok()) {
-      return idx_res.status();
-    }
-    const auto& idx_entries = idx_res.value();
-
-    if (spec_.is_covering) {
-      for (size_t i = 0; i < slice_len; ++i) {
-        if (!idx_entries[i].has_value()) {
-          continue;
-        }
-
-        // Covering fast path with zero projected columns (`SEMI`/`ANTI`
-        // existence probe or `COUNT(*)`): index entry existence suffices.
-        if (projected_col_indices_.empty()) {
-          ++row_count;
-          continue;
-        }
-
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            key_views[i], *idx_entries[i], /*is_unique=*/true, idx_types_,
-            idx_is_desc_, pk_types_);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-
-        const auto& idx_vals = decoded_idx.value().idx_vals;
-        const auto& pk_vals = decoded_idx.value().pk_vals;
-        for (size_t c = 0; c < covering_slots_.size(); ++c) {
-          const CoveringSlot slot = covering_slots_[c];
-          const Value& val =
-              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-          chunk->data(c).SetValue(row_count, val);
-        }
-        ++row_count;
-      }
-      continue;
-    }
-
-    // Non-covering unique secondary index: decode all surviving PKs in exact
-    // `point_keys_` order and issue ONE batched `MultiGet` for base rows.
-    batch_pk_keys_.clear();
-    batch_pk_keys_.reserve(slice_len);
-    for (size_t i = 0; i < slice_len; ++i) {
-      if (!idx_entries[i].has_value()) {
-        continue;
-      }
-
-      auto decoded_idx = KeyCodec::DecodeIndexEntry(
-          key_views[i], *idx_entries[i], /*is_unique=*/true, idx_types_,
-          idx_is_desc_, pk_types_);
-      if (!decoded_idx.ok()) {
-        return decoded_idx.status();
-      }
-
-      batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
-          table_->table_id, decoded_idx.value().pk_vals));
-    }
-
-    if (batch_pk_keys_.empty()) {
-      continue;
-    }
-
-    std::vector<std::string_view> pk_views;
-    pk_views.reserve(batch_pk_keys_.size());
-    for (const std::string& pk : batch_pk_keys_) {
-      pk_views.emplace_back(pk);
-    }
-
-    if (telemetry_ != nullptr) {
-      perf_accum_.RecordMultiGet(pk_views.size());
-    }
-    auto base_res = txn_->MultiGet(pk_views);
-    if (!base_res.ok()) {
-      return base_res.status();
-    }
-    const auto& base_rows = base_res.value();
-
-    for (size_t i = 0; i < base_rows.size(); ++i) {
-      if (!base_rows[i].has_value()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalIndexScan: secondary index entry references missing table "
-            "row");
-      }
-
-      if (Status st = DecodeLiveRowToChunk(
-              *base_rows[i], *table_, full_schema_types_,
-              projected_col_indices_, chunk, row_count);
-          !st.ok()) {
-        return st;
-      }
-      ++row_count;
+    const IndexDecodeContext decode_ctx{
+        table_.get(),
+        spec_.index.has_value() ? &(*spec_.index) : nullptr,
+        spec_.is_covering,
+        projected_col_indices_,
+        full_schema_types_,
+        pk_types_,
+        idx_types_,
+        &idx_is_desc_,
+        covering_slots_,
+        txn_,
+    };
+    if (Status st = ExecuteMultiKeyPointBatch(
+            decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
+            telemetry_ != nullptr ? &perf_accum_ : nullptr);
+        !st.ok()) {
+      return st;
     }
   }
 
@@ -1606,130 +1737,41 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
 
-  // Non-covering secondary index range scans: collect up to `batch_cap` PKs
-  // across coalesced ranges in exact index (`ASC`/`DESC`) order and fetch all
-  // base-table rows via ONE sorted `Transaction::MultiGet` call.
-  if (spec_.index.has_value() && !spec_.is_covering) {
-    batch_pk_keys_.clear();
-    batch_pk_keys_.reserve(batch_cap);
+  const IndexDecodeContext decode_ctx{
+      table_.get(),
+      spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,
+      projected_col_indices_,
+      full_schema_types_,
+      pk_types_,
+      idx_types_,
+      &idx_is_desc_,
+      covering_slots_,
+      txn_,
+  };
 
-    while (batch_pk_keys_.size() < batch_cap && iter_ != nullptr &&
-           iter_->Valid()) {
-      auto decoded_idx = KeyCodec::DecodeIndexEntry(
-          iter_->LogicalKey(), iter_->Value(), spec_.index->is_unique,
-          idx_types_, idx_is_desc_, pk_types_);
-      if (!decoded_idx.ok()) {
-        return decoded_idx.status();
-      }
-
-      batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
-          table_->table_id, decoded_idx.value().pk_vals));
-
-      iter_->Next();
-      if (!iter_->status().ok()) {
-        return iter_->status();
-      }
-      if (!iter_->Valid()) {
-        if (Status st = AdvanceToNextValidRange(); !st.ok()) {
-          return st;
-        }
-      }
-    }
-
-    if (batch_pk_keys_.empty()) {
-      return SourceResult::FINISHED;
-    }
-
-    std::vector<std::string_view> pk_views;
-    pk_views.reserve(batch_pk_keys_.size());
-    for (const std::string& pk : batch_pk_keys_) {
-      pk_views.emplace_back(pk);
-    }
-
-    if (telemetry_ != nullptr) {
-      perf_accum_.RecordMultiGet(pk_views.size());
-    }
-    auto base_res = txn_->MultiGet(pk_views);
-    if (!base_res.ok()) {
-      return base_res.status();
-    }
-    const auto& base_rows = base_res.value();
-
-    for (size_t r = 0; r < base_rows.size(); ++r) {
-      if (!base_rows[r].has_value()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalIndexScan: secondary index entry references missing table "
-            "row");
-      }
-
-      if (Status st = DecodeLiveRowToChunk(
-              *base_rows[r], *table_, full_schema_types_,
-              projected_col_indices_, chunk, r);
-          !st.ok()) {
-        return st;
-      }
-    }
-
-    chunk->SetCardinality(base_rows.size());
-    return SourceResult::HAVE_MORE_OUTPUT;
-  }
-
-  // Primary Key range scans and covering secondary index range scans stream
-  // directly from `iter_` without extra base-table lookups.
-  size_t row_count = 0;
-  while (row_count < batch_cap && iter_ != nullptr && iter_->Valid()) {
-    if (!spec_.index.has_value()) {
-      // Primary Key range scan: rows live directly at `iter_->Value()`.
-      if (Status st = DecodeLiveRowToChunk(
-              iter_->Value(), *table_, full_schema_types_,
-              projected_col_indices_, chunk, row_count);
-          !st.ok()) {
-        return st;
-      }
-      ++row_count;
-    } else if (projected_col_indices_.empty()) {
-      // Zero-column covering secondary scan (`SEMI`/`ANTI` existence check or
-      // `COUNT(*)`): no index decoding or base-table `Get()` required.
-      ++row_count;
-    } else {
-      // Covering secondary/unique index range scan: extract all projected
-      // columns straight from `(idx_vals, pk_vals)`.
-      auto decoded_idx = KeyCodec::DecodeIndexEntry(
-          iter_->LogicalKey(), iter_->Value(), spec_.index->is_unique,
-          idx_types_, idx_is_desc_, pk_types_);
-      if (!decoded_idx.ok()) {
-        return decoded_idx.status();
-      }
-
-      const auto& idx_vals = decoded_idx.value().idx_vals;
-      const auto& pk_vals = decoded_idx.value().pk_vals;
-      for (size_t c = 0; c < covering_slots_.size(); ++c) {
-        const CoveringSlot slot = covering_slots_[c];
-        const Value& val =
-            slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-        chunk->data(c).SetValue(row_count, val);
-      }
-      ++row_count;
-    }
-
-    iter_->Next();
-    if (!iter_->status().ok()) {
-      return iter_->status();
-    }
-    if (!iter_->Valid()) {
+  uint64_t batch_rf_filtered = 0;
+  auto ensure_valid_iter = [&]() -> Result<TxnIterator*> {
+    if (iter_ == nullptr || !iter_->Valid()) {
       if (Status st = AdvanceToNextValidRange(); !st.ok()) {
         return st;
       }
     }
-  }
+    return (iter_ != nullptr && iter_->Valid()) ? iter_.get() : nullptr;
+  };
+  auto noop_hook = []() noexcept {};
+  auto on_cancelled = [&]() noexcept { iter_.reset(); };
 
-  if (row_count == 0) {
-    return SourceResult::FINISHED;
-  }
+  auto res = ExecuteRangeScanBatch(
+      decode_ctx, batch_cap, active_rfs_, exec_ctx_, chunk, &batch_pk_keys_,
+      &rf_jsonb_scratch_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
+      &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook,
+      on_cancelled);
 
-  chunk->SetCardinality(row_count);
-  return SourceResult::HAVE_MORE_OUTPUT;
+  if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
+    telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);
+  }
+  return res;
 }
 
 // =============================================================================
@@ -1825,31 +1867,12 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
   void Close() noexcept override {
-    iter_.reset();
-    if (range_active_ && global_ != nullptr &&
-        global_->mode == IndexScanGlobalState::Mode::RANGE_MORSELS) {
-      range_active_ = false;
-      global_->range_queue.MarkWorkerInactive(worker_id_);
-    }
+    ReleaseRangeSlot();
     batch_pk_keys_.clear();
     std::vector<std::string>().swap(batch_pk_keys_);
-    if (!rf_tel_flushed_) {
-      rf_tel_flushed_ = true;
-      if (local_rf_filtered_rows_ > 0 && global_ != nullptr &&
-          global_->telemetry != nullptr && global_->plan_node != nullptr) {
-        global_->telemetry->AddRfFilteredRows(global_->plan_node,
-                                              local_rf_filtered_rows_);
-      }
-    }
-
-    if (global_ != nullptr && global_->telemetry != nullptr &&
-        global_->plan_node != nullptr && perf_accum_.HasAny()) {
-      global_->telemetry->AddProfileStats(
-          global_->plan_node, perf_accum_.io_wait_ms, /*lock_wait_ms=*/0.0,
-          perf_accum_.multiget_calls, perf_accum_.multiget_keys,
-          perf_accum_.block_cache_hits, perf_accum_.block_cache_misses,
-          perf_accum_.storage_bytes_read);
-      perf_accum_.Reset();
+    if (global_ != nullptr) {
+      FlushIndexScanProfile(global_->telemetry, global_->plan_node,
+                            &perf_accum_, &local_rf_filtered_rows_);
     }
   }
 
@@ -1870,67 +1893,44 @@ class IndexScanWorkerSource final : public PhysicalSource {
         if (!res.ok() || res.value() == SourceResult::FINISHED) {
           return res;
         }
-        if (FilterChunkByRfs(chunk)) {
+        if (scan_detail::ApplyRuntimeFiltersToChunk(
+                global_->active_rfs, chunk, &rf_jsonb_scratch_,
+                &local_rf_filtered_rows_)) {
           return SourceResult::HAVE_MORE_OUTPUT;
         }
       }
     }
 
-    while (true) {
-      chunk->Reset();
-      auto res = GetDataRangeMorsel(chunk);
-      if (!res.ok() || res.value() == SourceResult::FINISHED) {
-        return res;
-      }
-      if (FilterChunkByRfs(chunk)) {
-        return SourceResult::HAVE_MORE_OUTPUT;
-      }
-    }
+    return GetDataRangeMorsel(chunk);
   }
 
  private:
-  [[nodiscard]] bool FilterChunkByRfs(DataChunk* chunk) {
-    if (global_->active_rfs.empty() || chunk->size() == 0) {
-      return chunk->size() > 0;
-    }
+  [[nodiscard]] IndexDecodeContext MakeDecodeContext() const noexcept {
+    return IndexDecodeContext{
+        global_->table.get(),
+        global_->index.has_value() ? &(*global_->index) : nullptr,
+        global_->is_covering,
+        global_->projected_col_indices,
+        global_->full_schema_types,
+        global_->pk_types,
+        global_->idx_types,
+        &global_->idx_is_desc,
+        global_->covering_slots,
+        global_->txn,
+    };
+  }
 
-    const size_t row_count = chunk->size();
-    SelectionVector sel_a;
-    SelectionVector sel_b;
-    const SelectionVector* cur_sel = nullptr;
-    size_t cur_count = row_count;
-    bool use_b = false;
-
-    for (const auto& rf : global_->active_rfs) {
-      SelectionVector* dst = use_b ? &sel_b : &sel_a;
-      if (rf.IsComposite()) {
-        cur_count = rf.state->FilterChunkComposite(
-            *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
-            &rf_jsonb_scratch_);
-      } else {
-        cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                          cur_count, dst, &rf_jsonb_scratch_);
-      }
-      cur_sel = dst;
-      use_b = !use_b;
-      if (cur_count == 0) {
-        break;
-      }
+  void ReleaseRangeSlot() noexcept {
+    iter_.reset();
+    if (range_active_ && global_ != nullptr &&
+        global_->mode == IndexScanGlobalState::Mode::RANGE_MORSELS) {
+      range_active_ = false;
+      global_->range_queue.MarkWorkerInactive(worker_id_);
     }
-
-    local_rf_filtered_rows_ += static_cast<uint64_t>(row_count - cur_count);
-
-    if (cur_count == 0) {
-      chunk->Reset();
-      return false;
-    }
-    if (cur_count < row_count && cur_sel != nullptr) {
-      chunk->Slice(*cur_sel, cur_count);
-    }
-    return true;
   }
 
   [[nodiscard]] Result<SourceResult> GetDataPointSlice(DataChunk* chunk) {
+    const IndexDecodeContext decode_ctx = MakeDecodeContext();
     size_t row_count = 0;
 
     while (row_count < kStandardVectorSize) {
@@ -1962,118 +1962,11 @@ class IndexScanWorkerSource final : public PhysicalSource {
         key_views.emplace_back(global_->point_keys[slice_start + i]);
       }
 
-      if (!global_->index.has_value()) {
-        if (global_->telemetry != nullptr) {
-          perf_accum_.RecordMultiGet(key_views.size());
-        }
-        auto rows_res = global_->txn->MultiGet(key_views);
-        if (!rows_res.ok()) {
-          return rows_res.status();
-        }
-        const auto& rows = rows_res.value();
-        for (size_t i = 0; i < slice_len; ++i) {
-          if (!rows[i].has_value()) {
-            continue;
-          }
-          if (Status st = DecodeLiveRowToChunk(
-                  *rows[i], *global_->table, global_->full_schema_types,
-                  global_->projected_col_indices, chunk, row_count);
-              !st.ok()) {
-            return st;
-          }
-          ++row_count;
-        }
-        continue;
-      }
-
-      if (global_->telemetry != nullptr) {
-        perf_accum_.RecordMultiGet(key_views.size());
-      }
-      auto idx_res = global_->txn->MultiGet(key_views);
-      if (!idx_res.ok()) {
-        return idx_res.status();
-      }
-      const auto& idx_entries = idx_res.value();
-
-      if (global_->is_covering) {
-        for (size_t i = 0; i < slice_len; ++i) {
-          if (!idx_entries[i].has_value()) {
-            continue;
-          }
-          if (global_->projected_col_indices.empty()) {
-            ++row_count;
-            continue;
-          }
-
-          auto decoded_idx = KeyCodec::DecodeIndexEntry(
-              key_views[i], *idx_entries[i], /*is_unique=*/true,
-              global_->idx_types, global_->idx_is_desc, global_->pk_types);
-          if (!decoded_idx.ok()) {
-            return decoded_idx.status();
-          }
-
-          const auto& idx_vals = decoded_idx.value().idx_vals;
-          const auto& pk_vals = decoded_idx.value().pk_vals;
-          for (size_t c = 0; c < global_->covering_slots.size(); ++c) {
-            const auto slot = global_->covering_slots[c];
-            const Value& val =
-                slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-            chunk->data(c).SetValue(row_count, val);
-          }
-          ++row_count;
-        }
-        continue;
-      }
-
-      batch_pk_keys_.clear();
-      batch_pk_keys_.reserve(slice_len);
-      for (size_t i = 0; i < slice_len; ++i) {
-        if (!idx_entries[i].has_value()) {
-          continue;
-        }
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            key_views[i], *idx_entries[i], /*is_unique=*/true,
-            global_->idx_types, global_->idx_is_desc, global_->pk_types);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-        batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
-            global_->table->table_id, decoded_idx.value().pk_vals));
-      }
-
-      if (batch_pk_keys_.empty()) {
-        continue;
-      }
-
-      std::vector<std::string_view> pk_views;
-      pk_views.reserve(batch_pk_keys_.size());
-      for (const std::string& pk : batch_pk_keys_) {
-        pk_views.emplace_back(pk);
-      }
-
-      if (global_->telemetry != nullptr) {
-        perf_accum_.RecordMultiGet(pk_views.size());
-      }
-      auto base_res = global_->txn->MultiGet(pk_views);
-      if (!base_res.ok()) {
-        return base_res.status();
-      }
-      const auto& base_rows = base_res.value();
-
-      for (size_t i = 0; i < base_rows.size(); ++i) {
-        if (!base_rows[i].has_value()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "PhysicalIndexScan: secondary index entry references missing "
-              "table row");
-        }
-        if (Status st = DecodeLiveRowToChunk(
-                *base_rows[i], *global_->table, global_->full_schema_types,
-                global_->projected_col_indices, chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
-        ++row_count;
+      if (Status st = ExecuteMultiKeyPointBatch(
+              decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
+              global_->telemetry != nullptr ? &perf_accum_ : nullptr);
+          !st.ok()) {
+        return st;
       }
     }
 
@@ -2096,11 +1989,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Status ClaimNextValidRange() {
-    iter_.reset();
-    if (range_active_) {
-      range_active_ = false;
-      global_->range_queue.MarkWorkerInactive(worker_id_);
-    }
+    ReleaseRangeSlot();
 
     while (true) {
       KeyRange rng;
@@ -2115,161 +2004,56 @@ class IndexScanWorkerSource final : public PhysicalSource {
       iter_ = global_->txn->ScanRangeNoSsi(rng.start_key, rng.end_key,
                                            global_->scan_direction);
       if (!iter_) {
+        ReleaseRangeSlot();
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "IndexScanWorkerSource failed to open MVCC range iterator");
       }
       if (!iter_->status().ok()) {
-        return iter_->status();
+        Status err = iter_->status();
+        ReleaseRangeSlot();
+        return err;
       }
       if (ActiveIterInBounds()) {
         return Status::Ok();
       }
-      iter_.reset();
-      range_active_ = false;
-      global_->range_queue.MarkWorkerInactive(worker_id_);
+      ReleaseRangeSlot();
     }
   }
 
   [[nodiscard]] Result<SourceResult> GetDataRangeMorsel(DataChunk* chunk) {
-    if (!ActiveIterInBounds()) {
-      if (Status st = ClaimNextValidRange(); !st.ok()) {
-        return st;
-      }
-    }
-    if (!ActiveIterInBounds()) {
-      return SourceResult::FINISHED;
-    }
+    const IndexDecodeContext decode_ctx = MakeDecodeContext();
 
-    // Non-covering secondary index morsels batch PK fetches per chunk via
-    // thread-safe `Transaction::MultiGet`.
-    if (global_->index.has_value() && !global_->is_covering) {
-      batch_pk_keys_.clear();
-      batch_pk_keys_.reserve(kStandardVectorSize);
-
-      while (batch_pk_keys_.size() < kStandardVectorSize &&
-             ActiveIterInBounds()) {
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            iter_->LogicalKey(), iter_->Value(), global_->index->is_unique,
-            global_->idx_types, global_->idx_is_desc, global_->pk_types);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-        batch_pk_keys_.push_back(KeyCodec::EncodeTableLogicalKey(
-            global_->table->table_id, decoded_idx.value().pk_vals));
-        ++rows_in_range_;
-
-        iter_->Next();
-        if (!iter_->status().ok()) {
-          return iter_->status();
-        }
-        if (!ActiveIterInBounds()) {
-          if (Status st = ClaimNextValidRange(); !st.ok()) {
-            return st;
-          }
+    auto ensure_valid_iter = [&]() -> Result<TxnIterator*> {
+      if (!ActiveIterInBounds()) {
+        if (Status st = ClaimNextValidRange(); !st.ok()) {
+          return st;
         }
       }
+      return ActiveIterInBounds() ? iter_.get() : nullptr;
+    };
 
+    auto on_row_advanced = [&]() noexcept { ++rows_in_range_; };
+
+    // Invoked after collecting keys and BEFORE non-covering base-table
+    // `MultiGet`, preserving work-stealing overlap with I/O.
+    auto on_batch_keys_collected = [&]() {
       if (range_active_ &&
           global_->scan_direction == ScanDirection::FORWARD &&
           ActiveIterInBounds()) {
         global_->range_queue.MaybeSplitActive(
             worker_id_, iter_->LogicalKey(), &local_end_, rows_in_range_);
       }
+    };
 
-      if (batch_pk_keys_.empty()) {
-        return SourceResult::FINISHED;
-      }
+    auto on_cancelled = [&]() noexcept { ReleaseRangeSlot(); };
 
-      std::vector<std::string_view> pk_views;
-      pk_views.reserve(batch_pk_keys_.size());
-      for (const std::string& pk : batch_pk_keys_) {
-        pk_views.emplace_back(pk);
-      }
-
-      if (global_->telemetry != nullptr) {
-        perf_accum_.RecordMultiGet(pk_views.size());
-      }
-      auto base_res = global_->txn->MultiGet(pk_views);
-      if (!base_res.ok()) {
-        return base_res.status();
-      }
-      const auto& base_rows = base_res.value();
-
-      for (size_t r = 0; r < base_rows.size(); ++r) {
-        if (!base_rows[r].has_value()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "PhysicalIndexScan: secondary index entry references missing "
-              "table row");
-        }
-        if (Status st = DecodeLiveRowToChunk(
-                *base_rows[r], *global_->table, global_->full_schema_types,
-                global_->projected_col_indices, chunk, r);
-            !st.ok()) {
-          return st;
-        }
-      }
-
-      chunk->SetCardinality(base_rows.size());
-      return SourceResult::HAVE_MORE_OUTPUT;
-    }
-
-    // Primary Key and covering secondary index morsels decode directly from
-    // `iter_` with zero base-table lookups.
-    size_t row_count = 0;
-    while (row_count < kStandardVectorSize && ActiveIterInBounds()) {
-      if (!global_->index.has_value()) {
-        if (Status st = DecodeLiveRowToChunk(
-                iter_->Value(), *global_->table, global_->full_schema_types,
-                global_->projected_col_indices, chunk, row_count);
-            !st.ok()) {
-          return st;
-        }
-        ++row_count;
-      } else if (global_->projected_col_indices.empty()) {
-        ++row_count;
-      } else {
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            iter_->LogicalKey(), iter_->Value(), global_->index->is_unique,
-            global_->idx_types, global_->idx_is_desc, global_->pk_types);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-        const auto& idx_vals = decoded_idx.value().idx_vals;
-        const auto& pk_vals = decoded_idx.value().pk_vals;
-        for (size_t c = 0; c < global_->covering_slots.size(); ++c) {
-          const auto slot = global_->covering_slots[c];
-          const Value& val =
-              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-          chunk->data(c).SetValue(row_count, val);
-        }
-        ++row_count;
-      }
-      ++rows_in_range_;
-
-      iter_->Next();
-      if (!iter_->status().ok()) {
-        return iter_->status();
-      }
-      if (!ActiveIterInBounds()) {
-        if (Status st = ClaimNextValidRange(); !st.ok()) {
-          return st;
-        }
-      }
-    }
-
-    if (range_active_ && global_->scan_direction == ScanDirection::FORWARD &&
-        ActiveIterInBounds()) {
-      global_->range_queue.MaybeSplitActive(
-          worker_id_, iter_->LogicalKey(), &local_end_, rows_in_range_);
-    }
-
-    if (row_count == 0) {
-      return SourceResult::FINISHED;
-    }
-    chunk->SetCardinality(row_count);
-    return SourceResult::HAVE_MORE_OUTPUT;
+    return ExecuteRangeScanBatch(
+        decode_ctx, kStandardVectorSize, global_->active_rfs, global_->exec_ctx,
+        chunk, &batch_pk_keys_, &rf_jsonb_scratch_,
+        global_->telemetry != nullptr ? &perf_accum_ : nullptr,
+        &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
+        on_batch_keys_collected, on_cancelled);
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
@@ -2283,7 +2067,6 @@ class IndexScanWorkerSource final : public PhysicalSource {
   size_t cur_point_end_ = 0;
   std::string rf_jsonb_scratch_;
   uint64_t local_rf_filtered_rows_ = 0;
-  bool rf_tel_flushed_ = false;
   RocksPerfAccum perf_accum_;
 };
 
@@ -2360,46 +2143,11 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   // Guardrail G1 keeps single-key and small `IN` (< 256 keys) strictly
   // sequential (`effective_workers_cap = 1`, zero SSI work performed here).
   if (all_points) {
-    global->point_keys.reserve(resolved.size());
-    for (const ResolvedRange& rng : resolved) {
-      bool has_null = false;
-      for (const Value& eq_val : rng.eq_prefix) {
-        if (eq_val.IsNull()) {
-          has_null = true;
-          break;
-        }
-      }
-      if (has_null) {
-        continue;
-      }
-
-      if (!spec_.index.has_value()) {
-        if (rng.eq_prefix.size() != table_->pk_col_indices.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "PhysicalIndexScan: PK point lookup arity mismatch");
-        }
-        global->point_keys.push_back(
-            KeyCodec::EncodeTableLogicalKey(table_->table_id, rng.eq_prefix));
-      } else {
-        const IndexCatalogEntry& idx = *spec_.index;
-        if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "PhysicalIndexScan: secondary point lookup requires full unique "
-              "key");
-        }
-        global->point_keys.push_back(KeyCodec::EncodeIndexSearchPrefix(
-            table_->table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
-            idx_is_desc_));
-      }
-    }
-
-    if (global->point_keys.size() > 1) {
-      std::sort(global->point_keys.begin(), global->point_keys.end());
-      global->point_keys.erase(
-          std::unique(global->point_keys.begin(), global->point_keys.end()),
-          global->point_keys.end());
+    if (Status st = BuildSortedPointKeys(*table_, spec_, idx_is_desc_, resolved,
+                                         /*reverse_for_backward=*/false,
+                                         &global->point_keys);
+        !st.ok()) {
+      return st;
     }
 
     if (global->point_keys.empty()) {
