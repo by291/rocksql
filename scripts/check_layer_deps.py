@@ -847,9 +847,14 @@ def main() -> int:
     )
     pg_query_leaks = sorted(
         rel
-        for rel, sys_incs in memo_sys.items()
+        for rel in direct_local
         if not rel.startswith("parser/")
-        and any(inc == "pg_query.h" or inc.endswith("/pg_query.h") for inc in sys_incs)
+        and any(
+            inc in {"pg_query.h", "pg_query.pb-c.h"}
+            or inc.endswith("/pg_query.h")
+            or inc.endswith("/pg_query.pb-c.h")
+            for inc in (memo_sys.get(rel, set()) | memo_local.get(rel, set()))
+        )
     )
     binder_forbidden = {"planner", "optimizer", "execution", "ddl", "server"}
     binder_leaks = sorted(

@@ -428,30 +428,64 @@ TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
   ASSERT_TRUE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
   EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
 
-  // 2. Multi-threaded bootstrap + lookup stress (TSan barrier coverage).
+  // 2. Cold concurrent split-attachment on an isolated registry verifies under
+  //    TSan that attaching `.bind` (Thread A) and attaching `.eval` (Thread B)
+  //    on disjoint fields of the same frozen metadata descriptor is race-free.
+  {
+    FunctionRegistry cold_reg;
+    ASSERT_TRUE(cold_reg
+                    .TryRegisterScalarMetadata(ScalarFunction{
+                        .name = "cold_fn",
+                        .explain_name = "COLD_FN",
+                        .aliases = {},
+                        .min_args = 1,
+                        .max_args = 1,
+                    })
+                    .ok());
+    std::thread binder_th([&]() {
+      EXPECT_TRUE(cold_reg.TryAttachScalarBinder("cold_fn", abs_fn->bind).ok());
+      cold_reg.VerifyAllBindersAttached();
+      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, abs_fn->bind);
+    });
+    std::thread kernel_th([&]() {
+      EXPECT_TRUE(cold_reg.TryAttachScalarKernel("cold_fn", abs_fn->eval).ok());
+      cold_reg.VerifyAllKernelsAttached();
+      EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->eval, abs_fn->eval);
+    });
+    binder_th.join();
+    kernel_th.join();
+    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->bind, abs_fn->bind);
+    EXPECT_EQ(cold_reg.LookupScalar("cold_fn")->eval, abs_fn->eval);
+  }
+
+  // 3. Multi-threaded process-wide bootstrap + disjoint-half lookup stress
+  //    (each thread synchronizes on its own `once_flag` and reads only its
+  //    corresponding half + immutable metadata).
   std::vector<std::thread> threads;
   threads.reserve(8);
   for (int t = 0; t < 8; ++t) {
     threads.emplace_back([t]() {
       for (int i = 0; i < 64; ++i) {
+        const auto& reg = FunctionRegistry::Instance();
         if ((t & 1) == 0) {
           binder::EnsureBuiltinFunctionBindersRegistered();
+          EXPECT_NE(reg.LookupScalar("abs")->bind, nullptr);
+          EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
+          EXPECT_NE(reg.LookupTable("generate_series")->bind, nullptr);
         } else {
           execution::EnsureBuiltinFunctionKernelsRegistered();
+          EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);
+          EXPECT_NE(reg.LookupAggregate("sum")->init, nullptr);
+          EXPECT_NE(reg.LookupTable("generate_series")->scan, nullptr);
         }
-        const auto& reg = FunctionRegistry::Instance();
-        EXPECT_NE(reg.LookupScalar("abs")->bind, nullptr);
-        EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);
-        EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
-        EXPECT_NE(reg.LookupAggregate("sum")->init, nullptr);
-        EXPECT_NE(reg.LookupTable("generate_series")->bind, nullptr);
-        EXPECT_NE(reg.LookupTable("generate_series")->scan, nullptr);
       }
     });
   }
   for (auto& th : threads) {
     th.join();
   }
+  EXPECT_NE(builtins.LookupScalar("abs")->bind, nullptr);
+  EXPECT_NE(builtins.LookupScalar("abs")->eval, nullptr);
 }
 
 TEST(FunctionRegistryTest, ConstantFoldingDegradesGracefullyWithoutConstEvalFn) {

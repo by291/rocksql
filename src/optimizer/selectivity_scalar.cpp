@@ -1013,11 +1013,29 @@ std::optional<Value> ResolveConstantOrSampleParam(
       if (sample_params == nullptr) {
         return std::nullopt;
       }
-      const uint32_t idx = static_cast<const BoundParamExpr&>(*expr).param_idx;
+      const auto& param = static_cast<const BoundParamExpr&>(*expr);
+      const uint32_t idx = param.param_idx;
       if (idx < 1 || idx > sample_params->size()) {
         return std::nullopt;
       }
-      return (*sample_params)[idx - 1];
+      const Value& val = (*sample_params)[idx - 1];
+      if (val.IsNull()) {
+        return Value::Null(param.return_type);
+      }
+      if (val.Type() != param.return_type) {
+        // Mirror `EvalParam`: rescale `NUMERIC(p, s)` parameters to the bound
+        // target typmod and reject any other mismatched sample parameter type.
+        if (val.Type().id == TypeId::NUMERIC &&
+            param.return_type.id == TypeId::NUMERIC) {
+          auto rescaled = val.CastTo(param.return_type, /*tz=*/nullptr);
+          if (!rescaled.ok()) {
+            return std::nullopt;
+          }
+          return std::move(rescaled).value();
+        }
+        return std::nullopt;
+      }
+      return val;
     }
 
     case BoundExprKind::CAST: {
@@ -1042,7 +1060,21 @@ std::optional<Value> ResolveConstantOrSampleParam(
       if (inner->IsNull()) {
         return Value::Null(unary.return_type);
       }
+      if (inner->Type().id != unary.return_type.id) {
+        return std::nullopt;
+      }
       if (unary.op == UnaryOp::PLUS) {
+        if (!unary.return_type.IsNumeric() &&
+            unary.return_type.id != TypeId::INTERVAL) {
+          return std::nullopt;
+        }
+        if (inner->Type() != unary.return_type) {
+          auto rescaled = inner->CastTo(unary.return_type, /*tz=*/nullptr);
+          if (!rescaled.ok()) {
+            return std::nullopt;
+          }
+          return std::move(rescaled).value();
+        }
         return inner;
       }
 
@@ -1070,7 +1102,15 @@ std::optional<Value> ResolveConstantOrSampleParam(
             return std::nullopt;
           }
           const LogicalType t = inner->Type();
-          return Value::MakeNumeric(-v, t.precision, t.scale);
+          Value neg = Value::MakeNumeric(-v, t.precision, t.scale);
+          if (t != unary.return_type) {
+            auto rescaled = neg.CastTo(unary.return_type, /*tz=*/nullptr);
+            if (!rescaled.ok()) {
+              return std::nullopt;
+            }
+            return std::move(rescaled).value();
+          }
+          return neg;
         }
         case TypeId::INTERVAL: {
           const PgInterval iv = inner->GetInterval();
@@ -1079,7 +1119,8 @@ std::optional<Value> ResolveConstantOrSampleParam(
               iv.usecs == std::numeric_limits<int64_t>::min()) {
             return std::nullopt;
           }
-          return Value::MakeInterval(PgInterval{-iv.months, -iv.days, -iv.usecs});
+          return Value::MakeInterval(
+              PgInterval{-iv.months, -iv.days, -iv.usecs});
         }
         default:
           return std::nullopt;
