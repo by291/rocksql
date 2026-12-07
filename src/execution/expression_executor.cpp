@@ -2256,7 +2256,8 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
         all_const = false;
       }
 
-      return sf.func->eval(sf, state->child_vecs, all_const, count, out, ctx);
+      return sf.func->eval(sf.return_type, state->child_vecs, all_const, count,
+                           out, ctx);
     }
 
     case BoundExprKind::AGGREGATE:

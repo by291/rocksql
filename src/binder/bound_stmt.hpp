@@ -762,16 +762,10 @@ struct BoundUpdateAssignment {
   std::unique_ptr<BoundExpr> value;
 };
 
-// Bound table `CHECK` constraint evaluated against the proposed/updated row's
-// Resolved uniqueness arbiter for `INSERT ... ON CONFLICT`.
-enum class OnConflictArbiterKind : uint8_t {
-  ANY_UNIQUE = 0,    // `ON CONFLICT DO NOTHING` with no explicit arbiter
-  PRIMARY_KEY = 1,   // Matched target table's explicit PRIMARY KEY
-  UNIQUE_INDEX = 2,  // Matched target table's unique index (`arbiter_index_id`)
-};
-
-// Bound `ON CONFLICT` clause carried by `BoundInsert`, `LogicalInsert`, and
-// `PhysicalInsertNode`.
+// Bound `ON CONFLICT` clause carried by `BoundInsert` and `LogicalInsert`
+// (lowered into `PhysicalOnConflict` at the physical planning boundary;
+// `OnConflictAction` and `OnConflictArbiterKind` live in
+// `common/expr_enums.hpp`).
 //
 // For `DO_UPDATE`, expressions in `assignments` and `where_expr` reference
 // existing target columns under `BoundInsert::table_index` and proposed

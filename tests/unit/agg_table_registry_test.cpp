@@ -59,7 +59,7 @@ Result<std::unique_ptr<BoundExpr>> DummyScalarBind(
   return std::make_unique<BoundConstantExpr>(Value::MakeInt4(0));
 }
 
-Status DummyScalarEval(const BoundScalarFuncExpr& /*sf*/,
+Status DummyScalarEval(LogicalType /*return_type*/,
                        const std::vector<Vector>& /*arg_vecs*/,
                        bool /*all_const*/, size_t /*count*/, Vector* /*out*/,
                        const ExecContext* /*ctx*/) {

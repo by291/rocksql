@@ -35,7 +35,6 @@ struct BindContext;
 }  // namespace binder_detail
 
 struct BoundExpr;
-struct BoundScalarFuncExpr;
 struct ExecContext;
 struct ScalarFunction;
 class Vector;
@@ -81,11 +80,13 @@ using ScalarFuncBindFn = Result<std::unique_ptr<BoundExpr>> (*)(
     const ScalarFunction& self, const ast::FuncCallExpr& fc,
     const binder_detail::BindContext& ctx, LogicalType expected_type);
 
-// Evaluates a bound scalar function across `count` rows whose argument
-// expressions have already been evaluated into `arg_vecs`.
+// Evaluates a scalar function across `count` rows whose argument expressions
+// have already been evaluated into `arg_vecs`.
+// Passing `return_type` directly decouples all scalar kernels from both
+// `BoundExpr` and `PhysicalExpr`.
 // When `all_const` is true, each argument vector is `VectorType::CONSTANT` and
 // the evaluator should emit a single `VectorType::CONSTANT` result when valid.
-using ScalarFuncEvalFn = Status (*)(const BoundScalarFuncExpr& sf,
+using ScalarFuncEvalFn = Status (*)(LogicalType return_type,
                                     const std::vector<Vector>& arg_vecs,
                                     bool all_const, size_t count, Vector* out,
                                     const ExecContext* ctx);

@@ -35,21 +35,9 @@
 
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
+#include "common/expr_enums.hpp"
 
 namespace rocksql {
-
-// -----------------------------------------------------------------------------
-// Traversal Control Flow
-// -----------------------------------------------------------------------------
-
-// Explicit flow-control action returned by pre-order visitors and transformers.
-// Callbacks may also return `void` (equivalent to `CONTINUE`) or `bool`
-// (where `true` means `CONTINUE` and `false` means `STOP` / short-circuit).
-enum class VisitControl {
-  CONTINUE,       // Descend into children and continue visiting siblings.
-  SKIP_CHILDREN,  // Prune children of the current node; continue siblings.
-  STOP,           // Abort the entire traversal immediately.
-};
 
 namespace detail {
 

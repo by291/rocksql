@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/expr_enums.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "function/aggregate_function.hpp"
@@ -96,73 +97,7 @@ enum class BoundExprKind {
   SUBQUERY
 };
 
-// Supported expression subquery forms (`EXISTS`, `IN`, `op ANY`, `op ALL`,
-// scalar `(SELECT ...)`, and `ARRAY(SELECT ...)`).
-enum class SubqueryKind {
-  EXISTS,
-  IN_SUBQUERY,
-  SCALAR,
-  ARRAY,
-  ANY_SUBQUERY,
-  ALL_SUBQUERY
-};
-
 struct BoundSelect;
-
-// Bound unary arithmetic operators.
-enum class UnaryOp {
-  PLUS,
-  MINUS
-};
-
-// Bound binary arithmetic, string, pattern, and comparison operators.
-// Note: SQL `<=` and `>=` are normalized to `LTE` and `GTE` for downstream
-// execution operators.
-enum class BinaryOp {
-  ADD,
-  SUB,
-  MUL,
-  DIV,
-  MOD,
-  EQ,
-  NEQ,
-  LT,
-  LTE,
-  GT,
-  GTE,
-  CONCAT,
-  LIKE,
-  ILIKE,
-  REGEX_MATCH,
-  REGEX_NOT_MATCH,
-  REGEX_IMATCH,
-  REGEX_NOT_IMATCH,
-  IS_DISTINCT_FROM,
-  IS_NOT_DISTINCT_FROM,
-  JSON_GET,
-  JSON_GET_TEXT,
-  JSON_PATH,
-  JSON_PATH_TEXT,
-  JSON_CONTAINS,
-  JSON_CONTAINED_BY,
-  JSON_EXISTS,
-  JSON_EXISTS_ANY,
-  JSON_EXISTS_ALL,
-  JSON_DELETE_PATH
-};
-
-// Bound SQL three-valued boolean connectives.
-enum class BoolOp {
-  AND,
-  OR,
-  NOT
-};
-
-// Bound SQL null-testing predicates (always return non-NULL BOOLEAN).
-enum class NullTestOp {
-  IS_NULL,
-  IS_NOT_NULL
-};
 
 // Base class for all typed, resolved expression trees.
 // Every node records its resolved `return_type` so Planner and

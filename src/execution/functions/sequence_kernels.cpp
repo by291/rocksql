@@ -11,7 +11,6 @@
 #include <string_view>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/sql_ident.hpp"
@@ -92,13 +91,13 @@ Result<SequenceCatalogEntry> ResolveSequenceArg(const Vector& arg_vec,
 // (never collapsing `all_const` chunks) so `VOLATILE` sequence calls execute
 // strictly once per input row.
 template <auto RowFn>
-Status RunVolatileSequenceLoop(const BoundScalarFuncExpr& sf,
+Status RunVolatileSequenceLoop(LogicalType return_type,
                                const std::vector<Vector>& arg_vecs,
                                bool /*all_const*/, size_t count, Vector* out,
                                const ExecContext* ctx) {
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
-    Status st = RowFn(sf, arg_vecs, i, out, i, ctx);
+    Status st = RowFn(return_type, arg_vecs, i, out, i, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -106,7 +105,7 @@ Status RunVolatileSequenceLoop(const BoundScalarFuncExpr& sf,
   return Status::Ok();
 }
 
-Status EvalNextValRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalNextValRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -145,7 +144,7 @@ Status EvalNextValRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalCurrValRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalCurrValRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -178,7 +177,7 @@ Status EvalCurrValRow(const BoundScalarFuncExpr& /*sf*/,
       seq.seq_name);
 }
 
-Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSetValRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
@@ -222,7 +221,7 @@ Status EvalSetValRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalLastValRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLastValRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& /*arg_vecs*/,
                       size_t /*in_idx*/, Vector* dst, size_t out_idx,
                       const ExecContext* ctx) {
@@ -236,7 +235,7 @@ Status EvalLastValRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetSerialSequenceRow(LogicalType /*return_type*/,
                                   const std::vector<Vector>& arg_vecs,
                                   size_t in_idx, Vector* dst, size_t out_idx,
                                   const ExecContext* ctx) {

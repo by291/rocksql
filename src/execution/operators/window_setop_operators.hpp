@@ -29,8 +29,8 @@
 #include "execution/expression_executor.hpp"
 #include "runtime/hash_table.hpp"
 #include "common/memory_manager.hpp"
+#include "common/expr_enums.hpp"
 #include "execution/operator_base.hpp"
-#include "parser/ast_enums.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "execution/operators/window_operator.hpp"
 #include "common/io/temp_block_manager.hpp"
@@ -59,7 +59,7 @@ struct SetOpState {
     uint32_t depth = 0;
   };
 
-  SetOpState(ast::SetOpKind set_op, std::vector<LogicalType> out_types,
+  SetOpState(SetOpKind set_op, std::vector<LogicalType> out_types,
              const ExecContext* ctx = nullptr,
              detail::PipelineTelemetryTable* tel = nullptr,
              const PhysicalPlanNode* node = nullptr);
@@ -85,7 +85,7 @@ struct SetOpState {
   const ExecContext* exec_ctx = nullptr;
   std::string spill_dir;
 
-  ast::SetOpKind op = ast::SetOpKind::INTERSECT;
+  SetOpKind op = SetOpKind::INTERSECT;
   std::vector<LogicalType> output_types;
   RowLayout row_layout;
   RowLayout spill_layout;

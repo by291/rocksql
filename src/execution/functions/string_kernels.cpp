@@ -49,7 +49,7 @@ std::vector<size_t> BuildUtf8Offsets(std::string_view sv) {
   return offsets;
 }
 template <bool ToLower>
-Status EvalTextCaseFoldRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalTextCaseFoldRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const ExecContext* /*ctx*/) {
@@ -71,7 +71,7 @@ Status EvalTextCaseFoldRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalInitcapRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalInitcapRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -103,7 +103,7 @@ Status EvalInitcapRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 2. LENGTH(text | bytea), CHAR_LENGTH(text), OCTET_LENGTH(text | bytea)
 // -----------------------------------------------------------------------------
-Status EvalLengthRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLengthRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
@@ -142,7 +142,7 @@ Status EvalLengthRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalOctetLengthRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalOctetLengthRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const ExecContext* /*ctx*/) {
@@ -202,7 +202,7 @@ Status ComputePgSliceBounds(int64_t total_units, int32_t start1, bool has_len,
 }
 
 template <bool IsSubstringSql>
-Status EvalSubstrRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSubstrRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -285,7 +285,7 @@ bool ContainsUtf8Char(const std::vector<std::string_view>& char_set,
 }
 
 template <bool TrimLeft, bool TrimRight>
-Status EvalTrimRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalTrimRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -339,7 +339,7 @@ Status EvalTrimRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 5. REPLACE(str, from, to) & SPLIT_PART(str, delim, field)
 // -----------------------------------------------------------------------------
-Status EvalReplaceRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalReplaceRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -379,7 +379,7 @@ Status EvalReplaceRow(const BoundScalarFuncExpr& /*sf*/,
   dst->SetText(out_idx, out);
   return Status::Ok();
 }
-Status EvalSplitPartRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSplitPartRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -433,7 +433,7 @@ Status EvalSplitPartRow(const BoundScalarFuncExpr& /*sf*/,
 // 6. LEFT(str, n), RIGHT(str, n), LPAD / RPAD, REPEAT, REVERSE
 // -----------------------------------------------------------------------------
 template <bool FromLeft>
-Status EvalLeftRightRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLeftRightRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -462,7 +462,7 @@ Status EvalLeftRightRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 template <bool PadLeft>
-Status EvalPadRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPadRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -537,7 +537,7 @@ Status EvalPadRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalRepeatRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalRepeatRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -567,7 +567,7 @@ Status EvalRepeatRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalReverseRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalReverseRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -591,7 +591,7 @@ Status EvalReverseRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 7. STRPOS(str, sub) & POSITION(sub IN str -> position(str, sub))
 // -----------------------------------------------------------------------------
-Status EvalStrposRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalStrposRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -630,7 +630,7 @@ Status EvalStrposRow(const BoundScalarFuncExpr& /*sf*/,
 // 8. CONCAT(...) & CONCAT_WS(sep, ...)
 // -----------------------------------------------------------------------------
 template <bool WithSeparator>
-Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalConcatRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
   std::string_view sep;
@@ -668,12 +668,12 @@ Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 9. REGEXP_REPLACE(str, pattern, replacement [, flags])
 // -----------------------------------------------------------------------------
-Status EvalSubstringVec(const BoundScalarFuncExpr& sf,
+Status EvalSubstringVec(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, bool all_const,
                         size_t count, Vector* out, const ExecContext* ctx) {
   if (!(arg_vecs.size() == 2 && arg_vecs[1].type().id == TypeId::TEXT)) {
-    return RunScalarRowLoop<&EvalSubstrRow<true>>(sf, arg_vecs, all_const,
-                                                  count, out, ctx);
+    return RunScalarRowLoop<&EvalSubstrRow<true>>(return_type, arg_vecs,
+                                                  all_const, count, out, ctx);
   }
 
   if (count == 0) {
@@ -769,7 +769,7 @@ Status ParseRegexpReplaceFlags(std::string_view flags, bool* out_global,
 // Batch evaluator for `regexp_replace(src, pat, repl [, flags])` backed by
 // Google `RE2`, compiling `CONSTANT` `(pat, flags)` lazily on the first
 // all-non-NULL row so NULL rows never trigger premature `2201B` / `22023`.
-Status EvalRegexpReplaceVec(const BoundScalarFuncExpr& /*sf*/,
+Status EvalRegexpReplaceVec(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, bool all_const,
                             size_t count, Vector* out,
                             const ExecContext* /*ctx*/) {
@@ -867,7 +867,7 @@ Status EvalRegexpReplaceVec(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 10. BYTEA Functions: GET_BYTE, SET_BYTE, ENCODE, DECODE
 // -----------------------------------------------------------------------------
-Status EvalGetByteRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalGetByteRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -887,7 +887,7 @@ Status EvalGetByteRow(const BoundScalarFuncExpr& /*sf*/,
                static_cast<int32_t>(static_cast<unsigned char>(bytes[off])));
   return Status::Ok();
 }
-Status EvalSetByteRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSetByteRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -1137,7 +1137,7 @@ std::string NormalizeFormatName(std::string_view fmt) {
   }
   return out;
 }
-Status EvalEncodeRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalEncodeRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -1160,7 +1160,7 @@ Status EvalEncodeRow(const BoundScalarFuncExpr& /*sf*/,
   }
   return Status::Ok();
 }
-Status EvalDecodeRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalDecodeRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -1209,7 +1209,7 @@ void FillCryptoRandomBytes(uint8_t* dst, size_t len) {
 #endif
 }
 
-Status EvalGenRandomUuidRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalGenRandomUuidRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const ExecContext* /*ctx*/) {

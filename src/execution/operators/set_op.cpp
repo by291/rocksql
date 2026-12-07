@@ -48,28 +48,25 @@ constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
   return SpillPartitionOfHash(hash, SetOpState::kNumPartitions);
 }
 
-[[nodiscard]] constexpr bool IsSetOpAll(ast::SetOpKind op) noexcept {
-  return op == ast::SetOpKind::INTERSECT_ALL ||
-         op == ast::SetOpKind::EXCEPT_ALL;
+[[nodiscard]] constexpr bool IsSetOpAll(SetOpKind op) noexcept {
+  return op == SetOpKind::INTERSECT_ALL || op == SetOpKind::EXCEPT_ALL;
 }
 
-[[nodiscard]] constexpr bool IsSetOpIntersect(ast::SetOpKind op) noexcept {
-  return op == ast::SetOpKind::INTERSECT ||
-         op == ast::SetOpKind::INTERSECT_ALL;
+[[nodiscard]] constexpr bool IsSetOpIntersect(SetOpKind op) noexcept {
+  return op == SetOpKind::INTERSECT || op == SetOpKind::INTERSECT_ALL;
 }
 
 // Computes how many copies of entry `id` survive for the configured `SetOpKind`.
-[[nodiscard]] inline int64_t ComputeEmitCopies(ast::SetOpKind op,
-                                               int64_t left_cnt,
+[[nodiscard]] inline int64_t ComputeEmitCopies(SetOpKind op, int64_t left_cnt,
                                                int64_t right_cnt) noexcept {
   switch (op) {
-    case ast::SetOpKind::INTERSECT:
+    case SetOpKind::INTERSECT:
       return (left_cnt > 0 && right_cnt > 0) ? 1 : 0;
-    case ast::SetOpKind::INTERSECT_ALL:
+    case SetOpKind::INTERSECT_ALL:
       return std::min(left_cnt, right_cnt);
-    case ast::SetOpKind::EXCEPT:
+    case SetOpKind::EXCEPT:
       return (left_cnt > 0 && right_cnt == 0) ? 1 : 0;
-    case ast::SetOpKind::EXCEPT_ALL:
+    case SetOpKind::EXCEPT_ALL:
       return std::max<int64_t>(0, left_cnt - right_cnt);
     default:
       return 0;
@@ -159,7 +156,7 @@ Status SpillResidentLeftToPartitions(
 // SetOpState
 // =============================================================================
 
-SetOpState::SetOpState(ast::SetOpKind set_op,
+SetOpState::SetOpState(SetOpKind set_op,
                        std::vector<LogicalType> out_types,
                        const ExecContext* ctx,
                        detail::PipelineTelemetryTable* tel,

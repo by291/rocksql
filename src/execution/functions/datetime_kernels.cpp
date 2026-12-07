@@ -186,7 +186,7 @@ int64_t ReadStmtStartUsecs(const ExecContext* ctx) noexcept {
   return ReadTxnStartUsecs(ctx);
 }
 
-Status EvalNowRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalNowRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* ctx) {
   int64_t utc_usecs = ReadTxnStartUsecs(ctx);
@@ -206,7 +206,7 @@ Status EvalNowRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalStatementTimestampRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalStatementTimestampRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& /*arg_vecs*/,
                                  size_t /*in_idx*/, Vector* dst, size_t out_idx,
                                  const ExecContext* ctx) {
@@ -214,7 +214,7 @@ Status EvalStatementTimestampRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalClockTimestampRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalClockTimestampRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& /*arg_vecs*/,
                              size_t /*in_idx*/, Vector* dst, size_t out_idx,
                              const ExecContext* /*ctx*/) {
@@ -222,7 +222,7 @@ Status EvalClockTimestampRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalCurrentDateRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalCurrentDateRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& /*arg_vecs*/,
                           size_t /*in_idx*/, Vector* dst, size_t out_idx,
                           const ExecContext* ctx) {
@@ -237,7 +237,7 @@ Status EvalCurrentDateRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalLocalTimestampRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLocalTimestampRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const ExecContext* ctx) {
@@ -266,7 +266,7 @@ Status EvalLocalTimestampRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 2. timezone(zone text, ts timestamp | timestamptz) (`AT TIME ZONE`)
 // -----------------------------------------------------------------------------
-Status EvalTimezoneRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalTimezoneRow(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const ExecContext* /*ctx*/) {
@@ -465,7 +465,7 @@ Result<double> ExtractFromDateOrTimestamp(std::string_view field,
                         "timestamp units \"{}\" not recognized", field);
 }
 
-Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalExtractRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -671,7 +671,7 @@ Result<PgInterval> TruncateInterval(std::string_view field,
                         "interval units \"{}\" not supported", field);
 }
 
-Status EvalDateTruncRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalDateTruncRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* ctx) {
@@ -798,7 +798,7 @@ PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
   return out;
 }
 
-Status EvalAgeRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalAgeRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* ctx) {
   for (const Vector& vec : arg_vecs) {
@@ -848,7 +848,7 @@ Status EvalAgeRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 6. make_date / make_timestamp / make_timestamptz / make_interval
 // -----------------------------------------------------------------------------
-Status EvalMakeDateRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalMakeDateRow(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const ExecContext* /*ctx*/) {
@@ -933,7 +933,7 @@ Result<int64_t> BuildLocalTimestampFromParts(int32_t year, int32_t month,
 }
 
 template <bool WithTz>
-Status EvalMakeTimestampRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalMakeTimestampRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* ctx) {
@@ -973,7 +973,7 @@ Status EvalMakeTimestampRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 }
-Status EvalMakeIntervalRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalMakeIntervalRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const ExecContext* /*ctx*/) {
@@ -1386,7 +1386,7 @@ std::string FormatIntervalToChar(std::string_view pattern,
   return out;
 }
 
-Status EvalToCharRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalToCharRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {

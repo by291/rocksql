@@ -314,9 +314,9 @@ struct PhysicalUnionNode : PhysicalPlanNode {
 // Spillable hash-based binary set operation (`INTERSECT`, `INTERSECT ALL`,
 // `EXCEPT`, `EXCEPT ALL`) over `children[0]` (left) and `children[1]` (right).
 struct PhysicalSetOpNode : PhysicalPlanNode {
-  ast::SetOpKind op = ast::SetOpKind::INTERSECT;
+  SetOpKind op = SetOpKind::INTERSECT;
 
-  PhysicalSetOpNode(ast::SetOpKind set_op, std::vector<ColumnSchema> out_schema,
+  PhysicalSetOpNode(SetOpKind set_op, std::vector<ColumnSchema> out_schema,
                     std::unique_ptr<PhysicalPlanNode> left,
                     std::unique_ptr<PhysicalPlanNode> right)
       : PhysicalPlanNode(PhysicalPlanKind::SET_OP, std::move(out_schema)),

@@ -9,7 +9,7 @@
 
 namespace rocksql::function_detail {
 
-Status EvalAlwaysNullRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalAlwaysNullRow(LogicalType /*return_type*/,
                          const std::vector<Vector>& /*arg_vecs*/,
                          size_t /*in_idx*/, Vector* dst, size_t out_idx,
                          const ExecContext* /*ctx*/) {

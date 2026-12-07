@@ -150,7 +150,7 @@ Result<Int128> AdjustNumericDecimal(Int128 raw, uint8_t in_s, int32_t target_s,
 }
 
 // Extracts an integer constant value from a bound expression if it is a simple
-Status EvalAbsRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalAbsRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   const Vector& arg_vec = arg_vecs[0];
@@ -220,7 +220,7 @@ Status EvalAbsRow(const BoundScalarFuncExpr& /*sf*/,
 // 2. ROUND(x [, s]), TRUNC(x [, s]), CEIL(x) / CEILING(x), FLOOR(x)
 // -----------------------------------------------------------------------------
 template <DecimalRoundMode Mode>
-Status EvalRoundingRow(const BoundScalarFuncExpr& sf,
+Status EvalRoundingRow(LogicalType return_type,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const ExecContext* /*ctx*/) {
@@ -262,7 +262,7 @@ Status EvalRoundingRow(const BoundScalarFuncExpr& sf,
   }
   if (in_type.id == TypeId::NUMERIC) {
     const LogicalType norm_in = NormalizeNumeric(in_type);
-    const LogicalType norm_out = NormalizeNumeric(sf.return_type);
+    const LogicalType norm_out = NormalizeNumeric(return_type);
     const int32_t target_s =
         (arg_vecs.size() >= 2) ? arg_vecs[1].GetInt4(in_idx) : 0;
     auto res = AdjustNumericDecimal(arg_vecs[0].GetNumeric(in_idx),
@@ -282,7 +282,7 @@ Status EvalRoundingRow(const BoundScalarFuncExpr& sf,
 // -----------------------------------------------------------------------------
 // 3. SIGN(x)
 // -----------------------------------------------------------------------------
-Status EvalSignRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSignRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -312,7 +312,7 @@ Status EvalSignRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 4. MOD(y, x) (`INT4`, `INT8`, `NUMERIC`; `22012` on zero)
 // -----------------------------------------------------------------------------
-Status EvalModRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalModRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -372,7 +372,7 @@ Status EvalModRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 5. POWER / POW, SQRT, EXP, LN, LOG10, LOG(x) / LOG(base, x)
 // -----------------------------------------------------------------------------
-Status EvalPowerRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPowerRow(LogicalType /*return_type*/,
                     const std::vector<Vector>& arg_vecs, size_t in_idx,
                     Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
@@ -404,7 +404,7 @@ Status EvalPowerRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalSqrtRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalSqrtRow(LogicalType /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -422,7 +422,7 @@ Status EvalSqrtRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalExpRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalExpRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -441,7 +441,7 @@ Status EvalExpRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalLnRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLnRow(LogicalType /*return_type*/,
                  const std::vector<Vector>& arg_vecs, size_t in_idx,
                  Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -463,7 +463,7 @@ Status EvalLnRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalLogRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalLogRow(LogicalType /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   for (const Vector& v : arg_vecs) {
@@ -511,7 +511,7 @@ Status EvalLogRow(const BoundScalarFuncExpr& /*sf*/,
 // 6. GREATEST(a1, ...) & LEAST(a1, ...) (NULL-Ignoring Total Order)
 // -----------------------------------------------------------------------------
 template <bool IsGreatest>
-Status EvalGreatestOrLeastRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalGreatestOrLeastRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const ExecContext* /*ctx*/) {
@@ -542,7 +542,7 @@ Status EvalGreatestOrLeastRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 7. RANDOM() -> FLOAT8 in [0.0, 1.0) (`VOLATILE`)
 // -----------------------------------------------------------------------------
-Status EvalRandomRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalRandomRow(LogicalType /*return_type*/,
                      const std::vector<Vector>& /*arg_vecs*/, size_t /*in_idx*/,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
   thread_local std::mt19937_64 rng(std::random_device{}());

@@ -1,61 +1,25 @@
 #pragma once
 
 // =============================================================================
-// parser/ast_enums.hpp — Lightweight SQL Query Clause Enums
+// parser/ast_enums.hpp — Lightweight SQL Query Clause Enum Aliases
 // =============================================================================
 //
-// Leaf parser header defining set-operation (`SetOpKind`) and window-frame
-// clause (`WindowFrameMode`, `WindowFrameBoundKind`, `WindowFrameExclude`)
-// enums so `function`, `optimizer`, and `execution` headers never need to
-// include the full 1,389-line `parser/ast.hpp` AST hierarchy.
+// Re-exports shared clause enums from `common/expr_enums.hpp` into the
+// `rocksql::ast` namespace so parser/AST callers referencing `ast::SetOpKind`
+// and `ast::OnConflictAction` continue compiling without pulling in the full
+// `parser/ast.hpp` hierarchy.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers.
+//   Depends ONLY on `common/expr_enums.hpp`.
 // =============================================================================
 
-namespace rocksql {
+#include "common/expr_enums.hpp"
 
-// Discriminator for `SELECT` set operations (`UNION`, `INTERSECT`, `EXCEPT`).
-enum class SetOpKind {
-  NONE,
-  UNION,
-  UNION_ALL,
-  INTERSECT,
-  INTERSECT_ALL,
-  EXCEPT,
-  EXCEPT_ALL,
-};
+namespace rocksql::ast {
 
-// Window frame unit (`ROWS`, `RANGE`, `GROUPS`).
-enum class WindowFrameMode {
-  RANGE,
-  ROWS,
-  GROUPS,
-};
-
-// Window frame boundary kind.
-enum class WindowFrameBoundKind {
-  UNBOUNDED_PRECEDING,
-  OFFSET_PRECEDING,
-  CURRENT_ROW,
-  OFFSET_FOLLOWING,
-  UNBOUNDED_FOLLOWING,
-};
-
-// Window frame exclusion clause (`EXCLUDE NO OTHERS / CURRENT ROW / GROUP / TIES`).
-enum class WindowFrameExclude {
-  NO_OTHERS,
-  CURRENT_ROW,
-  GROUP,
-  TIES,
-};
-
-namespace ast {
-
-// Preserved namespace alias so AST and downstream callers referencing
-// `ast::SetOpKind` compile cleanly without pulling in `parser/ast.hpp`.
+// Preserved namespace aliases so parser/AST and binder callers referencing
+// `ast::SetOpKind` or `ast::OnConflictAction` compile cleanly.
 using SetOpKind = rocksql::SetOpKind;
+using OnConflictAction = rocksql::OnConflictAction;
 
-}  // namespace ast
-
-}  // namespace rocksql
+}  // namespace rocksql::ast

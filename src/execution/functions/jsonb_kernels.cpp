@@ -50,7 +50,7 @@ Status ParseStrictJsonbPathArray(std::string_view raw_arr,
   return Status::Ok();
 }
 
-Status EvalJsonbTypeOfRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbTypeOfRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const ExecContext* /*ctx*/) {
@@ -63,7 +63,7 @@ Status EvalJsonbTypeOfRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbArrayLengthRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbArrayLengthRow(LogicalType /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const ExecContext* /*ctx*/) {
@@ -81,7 +81,7 @@ Status EvalJsonbArrayLengthRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbPrettyRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbPrettyRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const ExecContext* /*ctx*/) {
@@ -94,7 +94,7 @@ Status EvalJsonbPrettyRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbStripNullsRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbStripNullsRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const ExecContext* /*ctx*/) {
@@ -113,7 +113,7 @@ Status EvalJsonbStripNullsRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalToJsonbRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalToJsonbRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* ctx) {
   // PostgreSQL `to_jsonb` is STRICT: SQL NULL input produces SQL NULL output,
@@ -134,7 +134,7 @@ Status EvalToJsonbRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbBuildArrayRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbBuildArrayRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const ExecContext* ctx) {
@@ -160,7 +160,7 @@ Status EvalJsonbBuildArrayRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbBuildObjectRow(LogicalType /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const ExecContext* ctx) {
@@ -203,7 +203,7 @@ Status EvalJsonbBuildObjectRow(const BoundScalarFuncExpr& /*sf*/,
 }
 
 template <bool AsText>
-Status EvalJsonbExtractPathRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbExtractPathRow(LogicalType /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const ExecContext* /*ctx*/) {
@@ -241,7 +241,7 @@ Status EvalJsonbExtractPathRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalJsonbSetRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalJsonbSetRow(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const ExecContext* /*ctx*/) {

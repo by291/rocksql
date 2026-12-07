@@ -1279,16 +1279,10 @@ struct UpdateAssignment {
   std::unique_ptr<Expr> value;
 };
 
-// Action performed when an `INSERT ... ON CONFLICT` arbiter detects a
-// uniqueness violation.
-enum class OnConflictAction : uint8_t {
-  NONE = 0,
-  DO_NOTHING = 1,
-  DO_UPDATE = 2,
-};
-
 // Unbound `ON CONFLICT [ (arbiter_columns...) | ON CONSTRAINT constraint_name ]
 //  DO { NOTHING | UPDATE SET assignments... [WHERE where_clause] }` clause.
+// (`OnConflictAction` is imported via `parser/ast_enums.hpp` from
+// `common/expr_enums.hpp`.)
 struct OnConflictClause {
   OnConflictAction action = OnConflictAction::NONE;
   std::vector<std::string> arbiter_columns;

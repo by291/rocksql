@@ -470,7 +470,7 @@ PhysicalInsert::PhysicalInsert(
       pk_types_.push_back(table_->columns[pk_idx].type);
     }
 
-    if (on_conflict_->action == ast::OnConflictAction::DO_UPDATE) {
+    if (on_conflict_->action == OnConflictAction::DO_UPDATE) {
       const size_t total = table_->columns.size();
       const size_t user_cols =
           (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
@@ -488,7 +488,7 @@ PhysicalInsert::PhysicalInsert(
   // (`ON CONFLICT DO UPDATE` + incoming FKs referencing this table).
   if (table_ != nullptr && txn_ != nullptr && catalog_ != nullptr) {
     if (on_conflict_.has_value() &&
-        on_conflict_->action == ast::OnConflictAction::DO_UPDATE) {
+        on_conflict_->action == OnConflictAction::DO_UPDATE) {
       has_incoming_fks_ =
           !catalog_
                ->ListReferencingForeignKeys(table_->table_id,
@@ -728,7 +728,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
         const Transaction::LatestCommittedRow& latest = latest_res.value();
         if (latest.exists && latest.commit_ts > txn_->read_ts()) {
-          if (on_conflict_->action == ast::OnConflictAction::DO_NOTHING) {
+          if (on_conflict_->action == OnConflictAction::DO_NOTHING) {
             // PostgreSQL `REPEATABLE READ` / `SERIALIZABLE` semantics:
             // `ON CONFLICT DO NOTHING` skips any live conflicting tuple
             // (including one concurrently inserted or updated after our
@@ -771,7 +771,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     // Branch A: Arbiter Conflict Detected (`DO NOTHING` or `DO UPDATE`)
     // -------------------------------------------------------------------------
     if (conflict_found) {
-      if (on_conflict_->action == ast::OnConflictAction::DO_NOTHING) {
+      if (on_conflict_->action == OnConflictAction::DO_NOTHING) {
         if (!intra_stmt_conflict && !hit_arbiter->is_pk) {
           // A unique secondary index conflict may point to a row currently
           // locked by an uncommitted `DELETE` or `UPDATE` (which holds `PK`

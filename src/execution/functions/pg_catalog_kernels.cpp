@@ -39,13 +39,13 @@ constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
 // side-effectful functions like `pg_sleep` and `pg_cancel_backend` fire once
 // per input row.
 template <auto RowFn>
-Status RunVolatileRowLoop(const BoundScalarFuncExpr& sf,
+Status RunVolatileRowLoop(LogicalType return_type,
                           const std::vector<Vector>& arg_vecs,
                           bool /*all_const*/, size_t count, Vector* out,
                           const ExecContext* ctx) {
   out->Reset(count);
   for (size_t i = 0; i < count; ++i) {
-    Status st = RowFn(sf, arg_vecs, i, out, i, ctx);
+    Status st = RowFn(return_type, arg_vecs, i, out, i, ctx);
     if (!st.ok()) {
       return st;
     }
@@ -53,7 +53,7 @@ Status RunVolatileRowLoop(const BoundScalarFuncExpr& sf,
   return Status::Ok();
 }
 
-Status EvalCurrentSchemaRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalCurrentSchemaRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& /*arg_vecs*/,
                             size_t /*in_idx*/, Vector* dst, size_t out_idx,
                             const ExecContext* ctx) {
@@ -75,7 +75,7 @@ Status EvalCurrentSchemaRow(const BoundScalarFuncExpr& /*sf*/,
 
 // Emits a native `ARRAY<TEXT>` (`_text`, PG OID `1009`) containing the active
 // effective `search_path` schemas.
-Status EvalCurrentSchemasRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalCurrentSchemasRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const ExecContext* ctx) {
@@ -104,7 +104,7 @@ Status EvalCurrentSchemasRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetUserByIdRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetUserByIdRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* /*ctx*/) {
@@ -117,7 +117,7 @@ Status EvalPgGetUserByIdRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgTableIsVisibleRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgTableIsVisibleRow(LogicalType /*return_type*/,
                                const std::vector<Vector>& arg_vecs,
                                size_t in_idx, Vector* dst, size_t out_idx,
                                const ExecContext* ctx) {
@@ -136,7 +136,7 @@ Status EvalPgTableIsVisibleRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalFormatTypeRow(LogicalType /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
@@ -153,7 +153,7 @@ Status EvalFormatTypeRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetExprRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetExprRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -170,7 +170,7 @@ Status EvalPgGetExprRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetIndexDefRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* ctx) {
@@ -199,7 +199,7 @@ Status EvalPgGetIndexDefRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetConstraintDefRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const ExecContext* ctx) {
@@ -226,7 +226,7 @@ Status EvalPgGetConstraintDefRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgGetViewDefRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const ExecContext* ctx) {
@@ -340,7 +340,7 @@ Status EvalPgGetViewDefRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgPartitionAncestorsRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgPartitionAncestorsRow(LogicalType /*return_type*/,
                                    const std::vector<Vector>& arg_vecs,
                                    size_t in_idx, Vector* dst, size_t out_idx,
                                    const ExecContext* /*ctx*/) {
@@ -355,7 +355,7 @@ Status EvalPgPartitionAncestorsRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgRelationIsPublishableRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgRelationIsPublishableRow(LogicalType /*return_type*/,
                                       const std::vector<Vector>& arg_vecs,
                                       size_t in_idx, Vector* dst,
                                       size_t out_idx, const ExecContext* ctx) {
@@ -376,7 +376,7 @@ Status EvalPgRelationIsPublishableRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgBackendPidRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgBackendPidRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& /*arg_vecs*/,
                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
                            const ExecContext* ctx) {
@@ -388,7 +388,7 @@ Status EvalPgBackendPidRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgCancelBackendRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgCancelBackendRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const ExecContext* ctx) {
@@ -408,7 +408,7 @@ Status EvalPgCancelBackendRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgTerminateBackendRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgTerminateBackendRow(LogicalType /*return_type*/,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const ExecContext* ctx) {
@@ -428,7 +428,7 @@ Status EvalPgTerminateBackendRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalPgSleepRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalPgSleepRow(LogicalType /*return_type*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {

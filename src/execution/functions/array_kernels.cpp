@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/expr_enums.hpp"
 #include "common/text_utils.hpp"
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
@@ -233,7 +234,7 @@ void FlattenArrayToString(const Value& arr_val, std::string_view delim,
 // -----------------------------------------------------------------------------
 // 1. Internal Constructor: __make_array(e1, e2, ...) -> ARRAY<T>
 // -----------------------------------------------------------------------------
-Status EvalMakeArray(const BoundScalarFuncExpr& sf,
+Status EvalMakeArray(LogicalType return_type,
                      const std::vector<Vector>& arg_vecs, bool all_const,
                      size_t count, Vector* out, const ExecContext* /*ctx*/) {
   const size_t n_elems = arg_vecs.size();
@@ -243,7 +244,7 @@ Status EvalMakeArray(const BoundScalarFuncExpr& sf,
     for (size_t k = 0; k < n_elems; ++k) {
       elems.push_back(arg_vecs[k].GetValue(0));
     }
-    out->SetConstant(Value::MakeArray(sf.return_type, std::move(elems)));
+    out->SetConstant(Value::MakeArray(return_type, std::move(elems)));
     return Status::Ok();
   }
 
@@ -264,7 +265,7 @@ Status EvalMakeArray(const BoundScalarFuncExpr& sf,
 // 2. Internal Constructors: __row_expr / __make_struct & Public struct_pack
 // -----------------------------------------------------------------------------
 
-Status EvalMakeStruct(const BoundScalarFuncExpr& sf,
+Status EvalMakeStruct(LogicalType return_type,
                       const std::vector<Vector>& arg_vecs, bool all_const,
                       size_t count, Vector* out, const ExecContext* /*ctx*/) {
   const size_t n_fields = arg_vecs.size();
@@ -274,7 +275,7 @@ Status EvalMakeStruct(const BoundScalarFuncExpr& sf,
     for (size_t f = 0; f < n_fields; ++f) {
       fields.push_back(arg_vecs[f].GetValue(0));
     }
-    out->SetConstant(Value::MakeStruct(sf.return_type, std::move(fields)));
+    out->SetConstant(Value::MakeStruct(return_type, std::move(fields)));
     return Status::Ok();
   }
 
@@ -290,7 +291,7 @@ Status EvalMakeStruct(const BoundScalarFuncExpr& sf,
   }
   return Status::Ok();
 }
-Status EvalStructField(const BoundScalarFuncExpr& /*sf*/,
+Status EvalStructField(LogicalType /*return_type*/,
                        const std::vector<Vector>& arg_vecs, bool all_const,
                        size_t count, Vector* out, const ExecContext* /*ctx*/) {
   if (arg_vecs.size() != 2 || arg_vecs[1].IsNull(0)) {
@@ -322,7 +323,7 @@ Status EvalStructField(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 4. __array_subscript(arr, idx) & __array_slice(arr, lo, hi)
 // -----------------------------------------------------------------------------
-Status EvalArraySubscriptRow(const BoundScalarFuncExpr& sf,
+Status EvalArraySubscriptRow(LogicalType return_type,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const ExecContext* ctx) {
@@ -367,21 +368,21 @@ Status EvalArraySubscriptRow(const BoundScalarFuncExpr& sf,
       braced ? (static_cast<int64_t>(idx) - 1) : static_cast<int64_t>(idx);
   if (zero_based < 0 || static_cast<uint64_t>(zero_based) >= elems.size() ||
       !elems[static_cast<size_t>(zero_based)].has_value() ||
-      sf.return_type.id == TypeId::SQL_NULL) {
+      return_type.id == TypeId::SQL_NULL) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
 
   const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
   auto parsed_res = Value::ParseFromText(
-      sf.return_type, *elems[static_cast<size_t>(zero_based)], tz);
+      return_type, *elems[static_cast<size_t>(zero_based)], tz);
   if (!parsed_res.ok()) {
     return parsed_res.status();
   }
   dst->SetValue(out_idx, std::move(parsed_res).value());
   return Status::Ok();
 }
-Status EvalArraySliceRow(const BoundScalarFuncExpr& sf,
+Status EvalArraySliceRow(LogicalType return_type,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
                          const ExecContext* /*ctx*/) {
@@ -411,7 +412,7 @@ Status EvalArraySliceRow(const BoundScalarFuncExpr& sf,
     }
   }
 
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(sliced)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(sliced)));
   return Status::Ok();
 }
 
@@ -419,7 +420,7 @@ Status EvalArraySliceRow(const BoundScalarFuncExpr& sf,
 // 5. __array_op_any / __array_op_all(op_sym, lhs, arr) -> BOOLEAN
 // -----------------------------------------------------------------------------
 template <bool IsAll>
-Status EvalArrayQuantifiedRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayQuantifiedRow(LogicalType /*return_type*/,
                               const std::vector<Vector>& arg_vecs,
                               size_t in_idx, Vector* dst, size_t out_idx,
                               const ExecContext* ctx) {
@@ -533,7 +534,7 @@ Status EvalArrayQuantifiedRow(const BoundScalarFuncExpr& /*sf*/,
 //    cardinality, array_ndims, array_dims
 // -----------------------------------------------------------------------------
 template <bool ReturnLower>
-Status EvalArrayDimLengthRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayDimLengthRow(LogicalType /*return_type*/,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const ExecContext* /*ctx*/) {
@@ -567,7 +568,7 @@ Status EvalArrayDimLengthRow(const BoundScalarFuncExpr& /*sf*/,
   }
   return Status::Ok();
 }
-Status EvalCardinalityRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalCardinalityRow(LogicalType /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const ExecContext* /*ctx*/) {
@@ -584,7 +585,7 @@ Status EvalCardinalityRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalArrayNdimsRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayNdimsRow(LogicalType /*return_type*/,
                          const std::vector<Vector>& arg_vecs, size_t in_idx,
                          Vector* dst, size_t out_idx,
                          const ExecContext* /*ctx*/) {
@@ -609,7 +610,7 @@ Status EvalArrayNdimsRow(const BoundScalarFuncExpr& /*sf*/,
   return Status::Ok();
 }
 
-Status EvalArrayDimsRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayDimsRow(LogicalType /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -640,7 +641,7 @@ Status EvalArrayDimsRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 7. String Conversion: array_to_string & string_to_array
 // -----------------------------------------------------------------------------
-Status EvalArrayToStringRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayToStringRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* ctx) {
@@ -690,7 +691,7 @@ Status EvalArrayToStringRow(const BoundScalarFuncExpr& /*sf*/,
   dst->SetText(out_idx, joined);
   return Status::Ok();
 }
-Status EvalStringToArrayRow(const BoundScalarFuncExpr& sf,
+Status EvalStringToArrayRow(LogicalType return_type,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* /*ctx*/) {
@@ -716,7 +717,7 @@ Status EvalStringToArrayRow(const BoundScalarFuncExpr& sf,
   };
 
   if (str.empty()) {
-    dst->SetValue(out_idx, Value::MakeArray(sf.return_type, {}));
+    dst->SetValue(out_idx, Value::MakeArray(return_type, {}));
     return Status::Ok();
   }
 
@@ -755,7 +756,7 @@ Status EvalStringToArrayRow(const BoundScalarFuncExpr& sf,
     }
   }
 
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(elems)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(elems)));
   return Status::Ok();
 }
 
@@ -764,7 +765,7 @@ Status EvalStringToArrayRow(const BoundScalarFuncExpr& sf,
 //    array_remove, array_replace, array_fill, trim_array
 // -----------------------------------------------------------------------------
 template <bool IsPrepend>
-Status EvalArrayAppendPrependRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayAppendPrependRow(LogicalType return_type,
                                  const std::vector<Vector>& arg_vecs,
                                  size_t in_idx, Vector* dst, size_t out_idx,
                                  const ExecContext* /*ctx*/) {
@@ -775,7 +776,7 @@ Status EvalArrayAppendPrependRow(const BoundScalarFuncExpr& sf,
   if (arg_vecs[arr_idx].IsNull(in_idx)) {
     std::vector<Value> single;
     single.push_back(elem_val);
-    dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(single)));
+    dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(single)));
     return Status::Ok();
   }
 
@@ -791,10 +792,10 @@ Status EvalArrayAppendPrependRow(const BoundScalarFuncExpr& sf,
     out_elems.push_back(elem_val);
   }
   dst->SetValue(out_idx,
-                Value::MakeArray(sf.return_type, std::move(out_elems)));
+                Value::MakeArray(return_type, std::move(out_elems)));
   return Status::Ok();
 }
-Status EvalArrayCatRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayCatRow(LogicalType return_type,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
                        const ExecContext* /*ctx*/) {
@@ -819,7 +820,7 @@ Status EvalArrayCatRow(const BoundScalarFuncExpr& sf,
   elems.reserve(av.GetArray().size() + bv.GetArray().size());
   elems.insert(elems.end(), av.GetArray().begin(), av.GetArray().end());
   elems.insert(elems.end(), bv.GetArray().begin(), bv.GetArray().end());
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(elems)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(elems)));
   return Status::Ok();
 }
 
@@ -827,7 +828,7 @@ Status EvalArrayCatRow(const BoundScalarFuncExpr& sf,
 // 9. Search & Edit: array_position, array_positions, array_remove,
 //    array_replace, array_fill, trim_array
 // -----------------------------------------------------------------------------
-Status EvalArrayPositionRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArrayPositionRow(LogicalType /*return_type*/,
                             const std::vector<Vector>& arg_vecs, size_t in_idx,
                             Vector* dst, size_t out_idx,
                             const ExecContext* /*ctx*/) {
@@ -856,7 +857,7 @@ Status EvalArrayPositionRow(const BoundScalarFuncExpr& /*sf*/,
   dst->SetNull(out_idx);
   return Status::Ok();
 }
-Status EvalArrayPositionsRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayPositionsRow(LogicalType return_type,
                              const std::vector<Vector>& arg_vecs, size_t in_idx,
                              Vector* dst, size_t out_idx,
                              const ExecContext* /*ctx*/) {
@@ -875,10 +876,10 @@ Status EvalArrayPositionsRow(const BoundScalarFuncExpr& sf,
       positions.push_back(Value::MakeInt4(static_cast<int32_t>(i + 1)));
     }
   }
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(positions)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(positions)));
   return Status::Ok();
 }
-Status EvalArrayRemoveRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayRemoveRow(LogicalType return_type,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
                           const ExecContext* /*ctx*/) {
@@ -895,10 +896,10 @@ Status EvalArrayRemoveRow(const BoundScalarFuncExpr& sf,
       kept.push_back(e);
     }
   }
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(kept)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(kept)));
   return Status::Ok();
 }
-Status EvalArrayReplaceRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayReplaceRow(LogicalType return_type,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const ExecContext* /*ctx*/) {
@@ -916,10 +917,10 @@ Status EvalArrayReplaceRow(const BoundScalarFuncExpr& sf,
     out_elems.push_back(ValuesNotDistinct(e, from_val) ? to_val : e);
   }
   dst->SetValue(out_idx,
-                Value::MakeArray(sf.return_type, std::move(out_elems)));
+                Value::MakeArray(return_type, std::move(out_elems)));
   return Status::Ok();
 }
-Status EvalArrayFillRow(const BoundScalarFuncExpr& sf,
+Status EvalArrayFillRow(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -931,7 +932,7 @@ Status EvalArrayFillRow(const BoundScalarFuncExpr& sf,
   const Value dims_val = arg_vecs[1].GetValue(in_idx);
   const auto& dims = dims_val.GetArray();
   if (dims.empty()) {
-    dst->SetValue(out_idx, Value::MakeArray(sf.return_type, {}));
+    dst->SetValue(out_idx, Value::MakeArray(return_type, {}));
     return Status::Ok();
   }
   if (dims.size() > 1) {
@@ -957,10 +958,10 @@ Status EvalArrayFillRow(const BoundScalarFuncExpr& sf,
   const Value elem = arg_vecs[0].GetValue(in_idx);
   std::vector<Value> out_elems(static_cast<size_t>(len), elem);
   dst->SetValue(out_idx,
-                Value::MakeArray(sf.return_type, std::move(out_elems)));
+                Value::MakeArray(return_type, std::move(out_elems)));
   return Status::Ok();
 }
-Status EvalTrimArrayRow(const BoundScalarFuncExpr& sf,
+Status EvalTrimArrayRow(LogicalType return_type,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const ExecContext* /*ctx*/) {
@@ -981,7 +982,7 @@ Status EvalTrimArrayRow(const BoundScalarFuncExpr& sf,
 
   const size_t keep = src.size() - static_cast<size_t>(n);
   std::vector<Value> trimmed(src.begin(), src.begin() + static_cast<ptrdiff_t>(keep));
-  dst->SetValue(out_idx, Value::MakeArray(sf.return_type, std::move(trimmed)));
+  dst->SetValue(out_idx, Value::MakeArray(return_type, std::move(trimmed)));
   return Status::Ok();
 }
 
@@ -992,7 +993,7 @@ Status EvalTrimArrayRow(const BoundScalarFuncExpr& sf,
 enum class ArraySetPredKind { CONTAINS, CONTAINED_BY, OVERLAP };
 
 template <ArraySetPredKind Kind>
-Status EvalArraySetPredRow(const BoundScalarFuncExpr& /*sf*/,
+Status EvalArraySetPredRow(LogicalType /*return_type*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
                            const ExecContext* /*ctx*/) {

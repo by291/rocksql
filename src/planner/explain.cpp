@@ -1400,13 +1400,13 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::SET_OP: {
       const auto& s = static_cast<const PhysicalSetOpNode&>(node);
       switch (s.op) {
-        case ast::SetOpKind::INTERSECT:
+        case SetOpKind::INTERSECT:
           return "HashSetOp [INTERSECT]";
-        case ast::SetOpKind::INTERSECT_ALL:
+        case SetOpKind::INTERSECT_ALL:
           return "HashSetOp [INTERSECT ALL]";
-        case ast::SetOpKind::EXCEPT:
+        case SetOpKind::EXCEPT:
           return "HashSetOp [EXCEPT]";
-        case ast::SetOpKind::EXCEPT_ALL:
+        case SetOpKind::EXCEPT_ALL:
           return "HashSetOp [EXCEPT ALL]";
         default:
           return "HashSetOp";
@@ -1541,7 +1541,7 @@ std::string FormatNodeLine(
       std::vector<std::string> meta;
       if (ins.on_conflict.has_value()) {
         const std::string_view action_str =
-            (ins.on_conflict->action == ast::OnConflictAction::DO_UPDATE)
+            (ins.on_conflict->action == OnConflictAction::DO_UPDATE)
                 ? std::string_view("DO UPDATE")
                 : std::string_view("DO NOTHING");
         meta.push_back(fmt::format("on_conflict={}", action_str));
