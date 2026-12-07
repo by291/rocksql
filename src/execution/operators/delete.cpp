@@ -306,8 +306,11 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
 
     if (returning_state_ != nullptr) {
       if (extra_returning_col_slots_.empty()) {
-        returning_state_->AppendRow(
-            std::span<const Value>(row_vals.data(), user_col_count_));
+        if (Status st = returning_state_->AppendRow(
+                std::span<const Value>(row_vals.data(), user_col_count_));
+            !st.ok()) {
+          return st;
+        }
       } else {
         returning_row.clear();
         returning_row.reserve(user_col_count_ +
@@ -318,7 +321,9 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
         for (uint32_t slot : extra_returning_col_slots_) {
           returning_row.push_back(chunk.data(slot).GetValue(r));
         }
-        returning_state_->AppendRow(returning_row);
+        if (Status st = returning_state_->AppendRow(returning_row); !st.ok()) {
+          return st;
+        }
       }
     }
 
@@ -335,7 +340,9 @@ Status PhysicalDelete::Finalize() {
     }
   }
   if (returning_state_ != nullptr) {
-    returning_state_->MarkFinalized(rows_deleted_);
+    if (Status st = returning_state_->MarkFinalized(rows_deleted_); !st.ok()) {
+      return st;
+    }
   }
   return Status::Ok();
 }

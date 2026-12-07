@@ -1,21 +1,69 @@
 // =============================================================================
 // execution/operators/union_table_func.cpp — UNION & Table-Function Operators
 // =============================================================================
+//
+// Implements:
+//   - `PhysicalTableFuncSource`: Generic `TableFunction` driver.
+//   - `UnionState` / `UnionSink` / `UnionSource`: Memory-tracked, spillable
+//     `UNION ALL` materialization pipeline breaker backed by compact columnar
+//     `TupleDataCollection`s and framed `TempBlockStream` (`LZ4`/`Zstd`).
+//     - Each DAG branch `bi` writes lock-free into its own `branches[bi]`
+//       buffer sharing a single `SpillableStageGroup`.
+//     - Parallel workers combine deterministically in `worker_id` order
+//       (`0 .. W-1`), seamlessly spilling if any worker or combined bytes
+//       exceed `work_mem`.
+//     - `UnionSource` emits rows in exact deterministic branch order
+//       (`0 .. B-1`) via vectorized `GatherColumns` (in-memory) or
+//       `TempBlockStream::Reader` (spilled), with lock-free parallel range
+//       slicing whenever all branches stay resident.
+// =============================================================================
 
 #include "execution/operators/scan_operators.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
+
+namespace {
+
+constexpr size_t kUnionCancelCheckStride = 1024;
+
+// Gathers `[start_row .. start_row + count)` from `tuples` into `dst` starting
+// at `dst_row_offset` without resetting `dst`.
+void GatherContiguousRows(const TupleDataCollection& tuples, uint64_t start_row,
+                          size_t count, size_t ncols, DataChunk* dst,
+                          size_t dst_row_offset) {
+  std::array<uint64_t, kStandardVectorSize> row_ids;
+  size_t remaining = count;
+  uint64_t cur_src = start_row;
+  size_t cur_dst = dst_row_offset;
+
+  while (remaining > 0) {
+    const size_t step = std::min(remaining, row_ids.size());
+    for (size_t i = 0; i < step; ++i) {
+      row_ids[i] = cur_src + static_cast<uint64_t>(i);
+    }
+    tuples.GatherColumns(std::span<const uint64_t>(row_ids.data(), step), 0,
+                         ncols, dst, cur_dst, 0);
+    cur_src += static_cast<uint64_t>(step);
+    cur_dst += step;
+    remaining -= step;
+  }
+}
+
+}  // namespace
 
 // -----------------------------------------------------------------------------
 // PhysicalTableFuncSource (Generic TableFunction Driver)
@@ -110,6 +158,246 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 }
 
 // -----------------------------------------------------------------------------
+// UnionState
+// -----------------------------------------------------------------------------
+
+UnionState::BranchBuffer::BranchBuffer(
+    std::vector<LogicalType> types, const ExecContext* ctx,
+    std::shared_ptr<SpillableStageGroup> group)
+    : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
+              ctx != nullptr ? ctx->config.work_mem_bytes : 0,
+              ExecMemoryClass(ctx)),
+      layout(std::move(types)) {
+  if (group != nullptr) {
+    tracker.AttachStageGroup(std::move(group));
+  }
+}
+
+UnionState::BranchBuffer::~BranchBuffer() noexcept { Cleanup(); }
+
+void UnionState::BranchBuffer::Cleanup() noexcept {
+  in_mem_tuples.reset();
+  spill_file.Reset();
+  ser_buf.clear();
+}
+
+UnionState::UnionState(std::vector<LogicalType> types, const ExecContext* ctx,
+                       detail::PipelineTelemetryTable* tel,
+                       const PhysicalPlanNode* node)
+    : output_types(std::move(types)),
+      exec_ctx(ctx),
+      telemetry(tel),
+      plan_node(node) {
+  if (ctx != nullptr && ctx->services.memory_manager != nullptr) {
+    stage_group =
+        std::make_shared<SpillableStageGroup>(ctx->services.memory_manager);
+  }
+}
+
+UnionState::~UnionState() noexcept { Cleanup(); }
+
+void UnionState::InitBranches(uint32_t num_branches) {
+  total_branches = (num_branches > 0) ? num_branches : 1u;
+  use_branch_slots = true;
+  branches.clear();
+  branches.reserve(total_branches);
+  for (uint32_t i = 0; i < total_branches; ++i) {
+    branches.push_back(
+        std::make_unique<BranchBuffer>(output_types, exec_ctx, stage_group));
+  }
+  completed_branches.store(0, std::memory_order_relaxed);
+  finalized.store(false, std::memory_order_relaxed);
+}
+
+UnionState::BranchBuffer* UnionState::EnsureLegacyBranch() {
+  if (legacy_branch == nullptr) {
+    legacy_branch =
+        std::make_unique<BranchBuffer>(output_types, exec_ctx, stage_group);
+  }
+  return legacy_branch.get();
+}
+
+bool UnionState::CanSpill() const noexcept {
+  if (exec_ctx == nullptr) {
+    return false;
+  }
+  return exec_ctx->services.temp_block_manager != nullptr ||
+         !exec_ctx->config.spill_dir.empty();
+}
+
+Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
+  if (buf == nullptr || buf->spilled) {
+    return Status::Ok();
+  }
+
+  std::string dir;
+  SpillCompressionCodec codec = SpillCompressionCodec::LZ4;
+  TempBlockManager* tbm = nullptr;
+  if (exec_ctx != nullptr) {
+    tbm = exec_ctx->services.temp_block_manager;
+    dir = (tbm != nullptr) ? tbm->spill_dir() : exec_ctx->config.spill_dir;
+    codec = exec_ctx->config.spill_compression;
+  }
+
+  if (dir.empty()) {
+    return Status::Error(
+        SqlState::OUT_OF_MEMORY,
+        "UNION spill requested without configured spill directory");
+  }
+
+  buf->spill_file.Configure(std::move(dir), "union", codec, tbm);
+
+  if (buf->in_mem_tuples != nullptr) {
+    const uint64_t n = buf->in_mem_tuples->RowCount();
+    for (uint64_t r = 0; r < n; ++r) {
+      if ((r % kUnionCancelCheckStride) == 0 && exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          buf->Cleanup();
+          return st;
+        }
+      }
+      if (Status st = buf->layout.SerializeRow(buf->in_mem_tuples->RowPtr(r),
+                                               &buf->ser_buf);
+          !st.ok()) {
+        buf->Cleanup();
+        return st;
+      }
+      if (Status st = buf->spill_file.AppendRecord(buf->ser_buf); !st.ok()) {
+        buf->Cleanup();
+        return st;
+      }
+    }
+    buf->in_mem_tuples.reset();
+  }
+
+  buf->spilled = true;
+  return Status::Ok();
+}
+
+Status UnionState::AppendChunkToBranch(BranchBuffer* buf,
+                                       const DataChunk& chunk) {
+  if (buf == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "UnionState::AppendChunkToBranch null branch buffer");
+  }
+
+  const size_t row_count = chunk.size();
+  if (row_count == 0) {
+    return Status::Ok();
+  }
+
+  if (buf->spilled) {
+    for (size_t r = 0; r < row_count; ++r) {
+      if (Status st = buf->layout.SerializeChunkRow(chunk, r, &buf->ser_buf);
+          !st.ok()) {
+        buf->Cleanup();
+        return st;
+      }
+      if (Status st = buf->spill_file.AppendRecord(buf->ser_buf); !st.ok()) {
+        buf->Cleanup();
+        return st;
+      }
+    }
+    buf->row_count += static_cast<uint64_t>(row_count);
+    return Status::Ok();
+  }
+
+  // When spill storage is unavailable (e.g. minimal unit test without
+  // `spill_dir`), enforce global `max_query_memory_bytes` before appending so
+  // unbounded `UNION ALL` still fails cleanly with `53200 OUT_OF_MEMORY`.
+  if (!CanSpill() && exec_ctx != nullptr &&
+      exec_ctx->services.memory_manager != nullptr) {
+    const uint64_t est = EstimateChunkSlicePayloadBytes(chunk, 0, row_count);
+    if (est > 0) {
+      if (!buf->tracker.TryReserveNonSpillable(est)) {
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "UNION materialization buffer exceeded max_query_memory_bytes");
+      }
+      buf->tracker.Release(est);
+    }
+  }
+
+  if (buf->in_mem_tuples == nullptr) {
+    buf->in_mem_tuples =
+        std::make_unique<TupleDataCollection>(buf->layout, &buf->tracker);
+  }
+
+  buf->in_mem_tuples->AppendChunk(chunk);
+  buf->row_count += static_cast<uint64_t>(row_count);
+
+  if (CanSpill() && buf->tracker.ShouldSpill()) {
+    if (Status st = SpillBranchToDisk(buf); !st.ok()) {
+      return st;
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status UnionState::FinalizeBranch(BranchBuffer* buf) {
+  if (buf == nullptr) {
+    return Status::Ok();
+  }
+
+  if (buf->spilled) {
+    if (Status st = buf->spill_file.Flush(); !st.ok()) {
+      buf->Cleanup();
+      return st;
+    }
+    if (buf->spill_file.TotalDiskBytes() > 0) {
+      buf->tracker.RecordSpill(buf->spill_file.TotalDiskBytes(),
+                               /*spill_runs=*/1,
+                               buf->spill_file.TotalUncompressedBytes());
+    }
+  }
+
+  ReportBranchTelemetry(buf);
+  return Status::Ok();
+}
+
+void UnionState::ReportBranchTelemetry(BranchBuffer* buf) noexcept {
+  if (buf == nullptr || telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(tel_mu);
+  const uint64_t peak = buf->tracker.peak_bytes();
+  const uint64_t spilled_disk = buf->tracker.spilled_bytes();
+  const uint64_t spilled_raw = buf->tracker.spilled_uncompressed_bytes();
+  const uint32_t spill_runs = buf->tracker.spill_count();
+
+  if (peak > 0 || spilled_disk > 0 || spill_runs > 0) {
+    telemetry->RecordMemoryStats(plan_node, peak, spilled_disk, spill_runs,
+                                 spilled_raw);
+  }
+}
+
+void UnionState::Cleanup() noexcept {
+  if (legacy_branch != nullptr) {
+    legacy_branch->Cleanup();
+  }
+  for (auto& br : branches) {
+    if (br != nullptr) {
+      br->Cleanup();
+    }
+  }
+  closed = true;
+}
+
+bool UnionState::AnyBranchSpilled() const noexcept {
+  if (!use_branch_slots) {
+    return legacy_branch != nullptr && legacy_branch->spilled;
+  }
+  for (const auto& br : branches) {
+    if (br != nullptr && br->spilled) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// -----------------------------------------------------------------------------
 // UnionSink & UnionSource
 // -----------------------------------------------------------------------------
 
@@ -125,6 +413,23 @@ UnionSink::UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
       total_branches_(total_branches),
       use_branch_slot_(true) {}
 
+Result<UnionState::BranchBuffer*> UnionSink::TargetBranch() {
+  if (state_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "UnionSink called with null UnionState");
+  }
+  if (use_branch_slot_) {
+    if (branch_idx_ >= state_->branches.size() ||
+        state_->branches[branch_idx_] == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "UnionSink: branch_idx out of bounds for UnionState");
+    }
+    return state_->branches[branch_idx_].get();
+  }
+  return state_->EnsureLegacyBranch();
+}
+
 Result<SinkResult> UnionSink::Consume(const DataChunk& chunk) {
   if (state_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -134,36 +439,33 @@ Result<SinkResult> UnionSink::Consume(const DataChunk& chunk) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "UnionSink::Consume: chunk column count mismatch");
   }
-
-  const size_t row_count = chunk.size();
-  if (row_count == 0) {
+  if (chunk.size() == 0) {
     return SinkResult::NEED_MORE_INPUT;
   }
 
-  std::vector<std::vector<Value>>* target = nullptr;
-  if (use_branch_slot_) {
-    if (branch_idx_ >= state_->branch_rows.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "UnionSink::Consume: branch_idx out of bounds for UnionState");
-    }
-    target = &state_->branch_rows[branch_idx_];
-  } else {
-    target = &state_->rows;
+  auto target_res = TargetBranch();
+  if (!target_res.ok()) {
+    return target_res.status();
   }
 
-  target->reserve(target->size() + row_count);
-  for (size_t r = 0; r < row_count; ++r) {
-    target->push_back(ExtractChunkRow(chunk, r, state_->output_types));
+  if (Status st = state_->AppendChunkToBranch(target_res.value(), chunk);
+      !st.ok()) {
+    return st;
   }
+
   return SinkResult::NEED_MORE_INPUT;
 }
 
 Status UnionSink::Finalize() {
-  if (state_ == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "UnionSink::Finalize called with null state");
+  auto target_res = TargetBranch();
+  if (!target_res.ok()) {
+    return target_res.status();
   }
+
+  if (Status st = state_->FinalizeBranch(target_res.value()); !st.ok()) {
+    return st;
+  }
+
   if (use_branch_slot_) {
     const uint32_t done =
         state_->completed_branches.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -175,13 +477,18 @@ Status UnionSink::Finalize() {
   } else if (mark_finalized_) {
     state_->finalized.store(true, std::memory_order_release);
   }
+
   return Status::Ok();
 }
 
 std::unique_ptr<PhysicalSink> UnionSink::CreateWorkerSink() const {
-  auto local = std::make_shared<UnionState>();
+  std::shared_ptr<UnionState> local;
   if (state_ != nullptr) {
-    local->output_types = state_->output_types;
+    local = std::make_shared<UnionState>(state_->output_types, state_->exec_ctx,
+                                         /*tel=*/nullptr, /*node=*/nullptr);
+    local->stage_group = state_->stage_group;
+  } else {
+    local = std::make_shared<UnionState>();
   }
   return std::make_unique<UnionSink>(std::move(local),
                                      /*mark_finalized=*/false);
@@ -192,38 +499,203 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
     return Status::Ok();
   }
 
-  std::vector<std::vector<Value>>* target = nullptr;
-  if (use_branch_slot_) {
-    if (branch_idx_ >= state_->branch_rows.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "UnionSink::CombineTypedWorkers: branch_idx out of bounds");
+  auto target_res = TargetBranch();
+  if (!target_res.ok()) {
+    return target_res.status();
+  }
+  UnionState::BranchBuffer* target = target_res.value();
+
+  auto cleanup_workers = [&]() noexcept {
+    for (UnionSink* w : worker_sinks) {
+      if (w->state_ != nullptr) {
+        w->state_->Cleanup();
+      }
     }
-    target = &state_->branch_rows[branch_idx_];
-  } else {
-    target = &state_->rows;
+  };
+
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      cleanup_workers();
+      target->Cleanup();
+      return st;
+    }
   }
 
-  // Append worker buffers in deterministic `worker_id` order (`0 .. W-1`),
-  // preserving `SupportsOrderedParallelCombine() == true` and lock-free
-  // per-branch isolation when multiple DAG `UNION` branches run concurrently.
-  size_t total_extra = 0;
-  for (const UnionSink* w : worker_sinks) {
-    if (w->state_ != nullptr) {
-      total_extra += w->state_->rows.size();
-    }
-  }
-
-  target->reserve(target->size() + total_extra);
+  bool any_spilled = target->spilled;
   for (UnionSink* w : worker_sinks) {
-    if (w->state_ == nullptr) {
+    if (w->state_ != nullptr && w->state_->legacy_branch != nullptr) {
+      if (w->state_->legacy_branch->spilled) {
+        any_spilled = true;
+      }
+      if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+          w->state_->legacy_branch->tracker.peak_bytes() > 0) {
+        std::lock_guard<std::mutex> lk(state_->tel_mu);
+        state_->telemetry->RecordMemoryStats(
+            state_->plan_node, w->state_->legacy_branch->tracker.peak_bytes(),
+            0, 0);
+      }
+    }
+  }
+
+  // Helper streaming one worker's compact rows (in-memory or spilled) into
+  // `target->spill_file` and releasing the worker immediately after.
+  auto absorb_into_spill = [&](UnionState::BranchBuffer* src) -> Status {
+    if (src == nullptr || src->row_count == 0) {
+      return Status::Ok();
+    }
+
+    if (!target->spilled) {
+      if (Status st = state_->SpillBranchToDisk(target); !st.ok()) {
+        return st;
+      }
+    }
+
+    if (src->spilled) {
+      if (src->spill_file.RecordCount() > 0) {
+        if (Status st = src->spill_file.Flush(); !st.ok()) {
+          return st;
+        }
+        TempBlockStream::Reader reader = src->spill_file.NewReader();
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+        size_t seen = 0;
+        while (reader.Valid()) {
+          if ((seen % kUnionCancelCheckStride) == 0 &&
+              state_->exec_ctx != nullptr) {
+            if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+              return st;
+            }
+          }
+          if (Status st = target->spill_file.AppendRecord(reader.Payload());
+              !st.ok()) {
+            return st;
+          }
+          ++target->row_count;
+          ++seen;
+          reader.Next();
+        }
+        if (!reader.status().ok()) {
+          return reader.status();
+        }
+      }
+    } else if (src->in_mem_tuples != nullptr) {
+      const uint64_t lcount = src->in_mem_tuples->RowCount();
+      for (uint64_t r = 0; r < lcount; ++r) {
+        if ((r % kUnionCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
+          if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
+        if (Status st = target->layout.SerializeRow(
+                src->in_mem_tuples->RowPtr(r), &target->ser_buf);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = target->spill_file.AppendRecord(target->ser_buf);
+            !st.ok()) {
+          return st;
+        }
+        ++target->row_count;
+      }
+    }
+
+    src->Cleanup();
+    return Status::Ok();
+  };
+
+  if (any_spilled) {
+    if (!target->spilled) {
+      if (Status st = state_->SpillBranchToDisk(target); !st.ok()) {
+        cleanup_workers();
+        target->Cleanup();
+        return st;
+      }
+    }
+    for (UnionSink* w : worker_sinks) {
+      UnionState::BranchBuffer* src =
+          (w->state_ != nullptr) ? w->state_->legacy_branch.get() : nullptr;
+      if (Status st = absorb_into_spill(src); !st.ok()) {
+        cleanup_workers();
+        target->Cleanup();
+        return st;
+      }
+    }
+    return Status::Ok();
+  }
+
+  // All workers stayed in-memory: merge compact rows in deterministic
+  // `worker_id` order (`0 .. W-1`), transitioning seamlessly to spill if the
+  // combined branch exceeds `work_mem`.
+  for (UnionSink* w : worker_sinks) {
+    UnionState::BranchBuffer* src =
+        (w->state_ != nullptr) ? w->state_->legacy_branch.get() : nullptr;
+    if (src == nullptr || src->row_count == 0) {
       continue;
     }
-    for (auto& row : w->state_->rows) {
-      target->push_back(std::move(row));
+
+    if (target->spilled) {
+      if (Status st = absorb_into_spill(src); !st.ok()) {
+        cleanup_workers();
+        target->Cleanup();
+        return st;
+      }
+      continue;
     }
-    w->state_->rows.clear();
+
+    if (src->in_mem_tuples != nullptr) {
+      if (target->in_mem_tuples == nullptr) {
+        target->in_mem_tuples = std::make_unique<TupleDataCollection>(
+            target->layout, &target->tracker);
+      }
+      const uint64_t lcount = src->in_mem_tuples->RowCount();
+      const uint64_t stage_wm = target->tracker.StageWorkMemBytes();
+
+      for (uint64_t r = 0; r < lcount; ++r) {
+        if ((r % kUnionCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
+          if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+            cleanup_workers();
+            target->Cleanup();
+            return st;
+          }
+        }
+
+        if (target->spilled) {
+          if (Status st = target->layout.SerializeRow(
+                  src->in_mem_tuples->RowPtr(r), &target->ser_buf);
+              !st.ok()) {
+            cleanup_workers();
+            target->Cleanup();
+            return st;
+          }
+          if (Status st = target->spill_file.AppendRecord(target->ser_buf);
+              !st.ok()) {
+            cleanup_workers();
+            target->Cleanup();
+            return st;
+          }
+          ++target->row_count;
+          continue;
+        }
+
+        (void)target->in_mem_tuples->AppendCompactRow(
+            src->in_mem_tuples->RowPtr(r));
+        ++target->row_count;
+
+        if (state_->CanSpill() && stage_wm > 0 &&
+            target->tracker.used_bytes() > stage_wm) {
+          if (Status st = state_->SpillBranchToDisk(target); !st.ok()) {
+            cleanup_workers();
+            target->Cleanup();
+            return st;
+          }
+        }
+      }
+    }
+
+    src->Cleanup();
   }
+
   return Status::Ok();
 }
 
@@ -231,46 +703,114 @@ UnionSource::UnionSource(std::shared_ptr<UnionState> state,
                          std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
 
-Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
-  if (state_ == nullptr || !state_->finalized.load(std::memory_order_acquire)) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "UnionSource::GetData called with unfinalized state");
+UnionSource::~UnionSource() noexcept { Close(); }
+
+void UnionSource::Close() noexcept {
+  spill_reader_.reset();
+  if (state_ != nullptr) {
+    state_->Cleanup();
   }
-  if (!state_->use_branch_slots) {
-    return EmitMaterializedRows(state_->rows, output_types_.size(), &cursor_,
-                                chunk);
+}
+
+Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
+  if (chunk == nullptr || state_ == nullptr ||
+      !state_->finalized.load(std::memory_order_acquire)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "UnionSource::GetData called with null chunk or unfinalized state");
   }
 
-  // Emit rows across per-branch buffers in exact deterministic branch order
-  // `0 .. branch_rows.size() - 1`, packing across branch boundaries up to
-  // `kStandardVectorSize` rows per chunk.
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      Close();
+      return st;
+    }
+  }
+
   chunk->Reset();
   const size_t ncols = output_types_.size();
+  const size_t num_branches =
+      state_->use_branch_slots ? state_->branches.size() : size_t{1};
   size_t out_idx = 0;
 
-  while (branch_cursor_ < state_->branch_rows.size() &&
-         out_idx < kStandardVectorSize) {
-    const auto& cur_branch = state_->branch_rows[branch_cursor_];
-    if (cursor_ >= cur_branch.size()) {
+  while (branch_cursor_ < num_branches && out_idx < kStandardVectorSize) {
+    UnionState::BranchBuffer* cur =
+        state_->use_branch_slots ? state_->branches[branch_cursor_].get()
+                                 : state_->legacy_branch.get();
+
+    if (cur == nullptr || cur->row_count == 0) {
+      spill_reader_.reset();
       ++branch_cursor_;
       cursor_ = 0;
       continue;
     }
-    const size_t take =
-        std::min(kStandardVectorSize - out_idx, cur_branch.size() - cursor_);
-    for (size_t i = 0; i < take; ++i) {
-      const auto& row = cur_branch[cursor_ + i];
-      for (size_t c = 0; c < ncols; ++c) {
-        chunk->data(c).SetValue(out_idx + i, row[c]);
+
+    if (!cur->spilled) {
+      if (cur->in_mem_tuples == nullptr ||
+          cursor_ >= cur->in_mem_tuples->RowCount()) {
+        ++branch_cursor_;
+        cursor_ = 0;
+        continue;
+      }
+
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(kStandardVectorSize - out_idx,
+                             cur->in_mem_tuples->RowCount() - cursor_));
+      GatherContiguousRows(*cur->in_mem_tuples, cursor_, take, ncols, chunk,
+                           out_idx);
+      out_idx += take;
+      cursor_ += static_cast<uint64_t>(take);
+
+      if (cursor_ >= cur->in_mem_tuples->RowCount()) {
+        // Release each drained branch's memory promptly once fully emitted.
+        cur->Cleanup();
+        ++branch_cursor_;
+        cursor_ = 0;
+      }
+      continue;
+    }
+
+    // Spilled branch path: stream deserialized records from `TempBlockStream`.
+    if (!spill_reader_.has_value()) {
+      spill_reader_.emplace(cur->spill_file.NewReader());
+      if (!spill_reader_->status().ok()) {
+        Status err = spill_reader_->status();
+        Close();
+        return err;
       }
     }
-    out_idx += take;
-    cursor_ += take;
+
+    while (out_idx < kStandardVectorSize && spill_reader_->Valid()) {
+      if (Status st = cur->layout.DeserializeRowToChunk(
+              spill_reader_->Payload(), 0, ncols, chunk, out_idx);
+          !st.ok()) {
+        Close();
+        return st;
+      }
+      ++out_idx;
+      ++cursor_;
+      spill_reader_->Next();
+    }
+
+    if (!spill_reader_->status().ok()) {
+      Status err = spill_reader_->status();
+      Close();
+      return err;
+    }
+
+    if (!spill_reader_->Valid()) {
+      spill_reader_.reset();
+      cur->Cleanup();
+      ++branch_cursor_;
+      cursor_ = 0;
+    }
   }
 
   if (out_idx == 0) {
+    Close();
     return SourceResult::FINISHED;
   }
+
   chunk->SetCardinality(out_idx);
   return SourceResult::HAVE_MORE_OUTPUT;
 }
@@ -288,16 +828,18 @@ struct UnionGlobalState final : public GlobalSourceState {
       return 1;
     }
     return static_cast<uint32_t>(
-        std::min<uint64_t>(requested, static_cast<uint64_t>(total_rows)));
+        std::min<uint64_t>(requested, total_rows));
   }
 
   std::shared_ptr<UnionState> state;
   std::vector<LogicalType> output_types;
+
   // Prefix sums of per-branch sizes when `state->use_branch_slots == true`.
-  // `branch_offsets.size() == branch_rows.size() + 1`, with `branch_offsets.back() == total_rows`.
-  std::vector<size_t> branch_offsets;
-  size_t total_rows = 0;
-  std::atomic<size_t> next_row{0};
+  // `branch_offsets.size() == branches.size() + 1`, with
+  // `branch_offsets.back() == total_rows`.
+  std::vector<uint64_t> branch_offsets;
+  uint64_t total_rows = 0;
+  std::atomic<uint64_t> next_row{0};
 };
 
 class UnionWorkerSource final : public PhysicalSource {
@@ -316,56 +858,54 @@ class UnionWorkerSource final : public PhysicalSource {
                            "UnionWorkerSource::GetData null argument");
     }
 
-    const size_t total = global_->total_rows;
-    const size_t start =
-        global_->next_row.fetch_add(kStandardVectorSize,
-                                    std::memory_order_relaxed);
+    const uint64_t total = global_->total_rows;
+    const uint64_t start = global_->next_row.fetch_add(
+        kStandardVectorSize, std::memory_order_relaxed);
     if (start >= total) {
       chunk->Reset();
       return SourceResult::FINISHED;
     }
 
-    const size_t end = std::min(start + kStandardVectorSize, total);
-    const size_t count = end - start;
+    const uint64_t end =
+        std::min<uint64_t>(start + kStandardVectorSize, total);
+    const size_t count = static_cast<size_t>(end - start);
     const size_t ncols = global_->output_types.size();
 
     chunk->Reset();
     if (!global_->state->use_branch_slots) {
-      for (size_t i = 0; i < count; ++i) {
-        const auto& row = global_->state->rows[start + i];
-        for (size_t c = 0; c < ncols; ++c) {
-          chunk->data(c).SetValue(i, row[c]);
-        }
-      }
+      const auto& tuples = *global_->state->legacy_branch->in_mem_tuples;
+      GatherContiguousRows(tuples, start, count, ncols, chunk, 0);
     } else {
-      // Locate starting branch via prefix offsets and copy linearly across
+      // Locate starting branch via prefix offsets and gather linearly across
       // branch boundaries in deterministic `0 .. B-1` order.
       const auto& offsets = global_->branch_offsets;
       size_t bi = static_cast<size_t>(
           std::upper_bound(offsets.begin(), offsets.end(), start) -
           offsets.begin() - 1);
-      size_t local_pos = start - offsets[bi];
+      uint64_t local_pos = start - offsets[bi];
       size_t copied = 0;
 
-      while (copied < count && bi < global_->state->branch_rows.size()) {
-        const auto& cur_branch = global_->state->branch_rows[bi];
-        if (local_pos >= cur_branch.size()) {
+      while (copied < count && bi < global_->state->branches.size()) {
+        const UnionState::BranchBuffer* br =
+            global_->state->branches[bi].get();
+        const uint64_t bcount =
+            (br != nullptr && br->in_mem_tuples != nullptr)
+                ? br->in_mem_tuples->RowCount()
+                : 0;
+        if (local_pos >= bcount) {
           ++bi;
           local_pos = 0;
           continue;
         }
-        const size_t take =
-            std::min(count - copied, cur_branch.size() - local_pos);
-        for (size_t i = 0; i < take; ++i) {
-          const auto& row = cur_branch[local_pos + i];
-          for (size_t c = 0; c < ncols; ++c) {
-            chunk->data(c).SetValue(copied + i, row[c]);
-          }
-        }
+        const size_t take = static_cast<size_t>(
+            std::min<uint64_t>(count - copied, bcount - local_pos));
+        GatherContiguousRows(*br->in_mem_tuples, local_pos, take, ncols, chunk,
+                             copied);
         copied += take;
-        local_pos += take;
+        local_pos += static_cast<uint64_t>(take);
       }
     }
+
     chunk->SetCardinality(count);
     return SourceResult::HAVE_MORE_OUTPUT;
   }
@@ -383,21 +923,26 @@ Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
         SqlState::INTERNAL_ERROR,
         "UnionSource::CreateGlobalSourceState called with unfinalized state");
   }
+
   auto gs = std::make_shared<UnionGlobalState>();
   gs->state = state_;
   gs->output_types = output_types_;
+
   if (state_->use_branch_slots) {
-    gs->branch_offsets.reserve(state_->branch_rows.size() + 1);
-    size_t acc = 0;
+    gs->branch_offsets.reserve(state_->branches.size() + 1);
+    uint64_t acc = 0;
     gs->branch_offsets.push_back(0);
-    for (const auto& br : state_->branch_rows) {
-      acc += br.size();
+    for (const auto& br : state_->branches) {
+      acc += (br != nullptr) ? br->row_count : 0;
       gs->branch_offsets.push_back(acc);
     }
     gs->total_rows = acc;
   } else {
-    gs->total_rows = state_->rows.size();
+    gs->total_rows = (state_->legacy_branch != nullptr)
+                         ? state_->legacy_branch->row_count
+                         : 0;
   }
+
   return gs;
 }
 

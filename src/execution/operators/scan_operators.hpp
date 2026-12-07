@@ -27,12 +27,14 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/tuple_data_collection.hpp"
 #include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/perf_profiler.hpp"
@@ -887,44 +889,96 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   std::unique_ptr<TableFuncState> state_;
 };
 
-// Shared materialization buffer owned jointly by upstream `UnionSink`s and
-// the downstream `UnionSource` for `PhysicalUnionNode`.
+// Shared memory-tracked and spillable materialization buffer owned jointly by
+// upstream `UnionSink`s and the downstream `UnionSource` for `PhysicalUnionNode`.
 //
 // Supports two modes:
 //   - Lock-free per-branch slots (`InitBranches(num_branches)`): each branch
-//     `bi` writes exclusively into `branch_rows[bi]` so independent DAG
+//     `bi` writes exclusively into `branches[bi]` (compact `TupleDataCollection`
+//     + `TempBlockStream` spill when `work_mem` is exceeded) so independent DAG
 //     `UNION` branches run concurrently with zero mutex contention while
 //     preserving exact deterministic branch order `0 .. total_branches - 1`.
-//   - Legacy sequential buffer (`rows`): preserved for single-slot callers
-//     constructing `UnionSink(state, bool mark_finalized)`.
+//   - Legacy single-slot buffer (`legacy_branch`): preserved for direct unit
+//     tests constructing `UnionSink(state, bool mark_finalized)`.
 struct UnionState {
+  // Independent memory-tracked + spillable buffer for one UNION branch (or the
+  // legacy single-slot buffer). Pointer-stable via `std::unique_ptr` because
+  // `MemoryTracker` is non-movable.
+  struct BranchBuffer {
+    // Declared FIRST so C++ reverse member destruction frees `in_mem_tuples`
+    // and `spill_file` strictly before `~MemoryTracker()`.
+    MemoryTracker tracker;
+    RowLayout layout;
+    std::unique_ptr<TupleDataCollection> in_mem_tuples;
+    TempBlockStream spill_file;
+    std::string ser_buf;
+    bool spilled = false;
+    uint64_t row_count = 0;
+
+    BranchBuffer(std::vector<LogicalType> types, const ExecContext* ctx,
+                 std::shared_ptr<SpillableStageGroup> group);
+    ~BranchBuffer() noexcept;
+
+    BranchBuffer(const BranchBuffer&) = delete;
+    BranchBuffer& operator=(const BranchBuffer&) = delete;
+
+    void Cleanup() noexcept;
+  };
+
   std::vector<LogicalType> output_types;
-  std::vector<std::vector<Value>> rows;
-  std::vector<std::vector<std::vector<Value>>> branch_rows;
+  const ExecContext* exec_ctx = nullptr;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+  std::shared_ptr<SpillableStageGroup> stage_group;
+
+  std::unique_ptr<BranchBuffer> legacy_branch;
+  std::vector<std::unique_ptr<BranchBuffer>> branches;
+
   std::atomic<uint32_t> completed_branches{0};
   uint32_t total_branches = 0;
   bool use_branch_slots = false;
   std::atomic<bool> finalized{false};
+  bool closed = false;
 
-  void InitBranches(uint32_t num_branches) {
-    total_branches = (num_branches > 0) ? num_branches : 1u;
-    use_branch_slots = true;
-    branch_rows.clear();
-    branch_rows.resize(total_branches);
-    completed_branches.store(0, std::memory_order_relaxed);
-    finalized.store(false, std::memory_order_relaxed);
-  }
+  // Serializes per-branch telemetry reporting when concurrent DAG branches
+  // finalize simultaneously.
+  mutable std::mutex tel_mu;
+
+  explicit UnionState(std::vector<LogicalType> types = {},
+                      const ExecContext* ctx = nullptr,
+                      detail::PipelineTelemetryTable* tel = nullptr,
+                      const PhysicalPlanNode* node = nullptr);
+  ~UnionState() noexcept;
+
+  UnionState(const UnionState&) = delete;
+  UnionState& operator=(const UnionState&) = delete;
+
+  void InitBranches(uint32_t num_branches);
+
+  [[nodiscard]] BranchBuffer* EnsureLegacyBranch();
+  [[nodiscard]] bool CanSpill() const noexcept;
+  [[nodiscard]] Status AppendChunkToBranch(BranchBuffer* buf,
+                                           const DataChunk& chunk);
+  [[nodiscard]] Status SpillBranchToDisk(BranchBuffer* buf);
+  [[nodiscard]] Status FinalizeBranch(BranchBuffer* buf);
+  void ReportBranchTelemetry(BranchBuffer* buf) noexcept;
+  void Cleanup() noexcept;
+
+  [[nodiscard]] bool AnyBranchSpilled() const noexcept;
 
   [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
     if (!finalized.load(std::memory_order_acquire)) {
       return std::nullopt;
     }
     if (!use_branch_slots) {
-      return static_cast<uint64_t>(rows.size());
+      return (legacy_branch != nullptr) ? legacy_branch->row_count
+                                        : uint64_t{0};
     }
     uint64_t total = 0;
-    for (const auto& br : branch_rows) {
-      total += static_cast<uint64_t>(br.size());
+    for (const auto& br : branches) {
+      if (br != nullptr) {
+        total += br->row_count;
+      }
     }
     return total;
   }
@@ -932,7 +986,7 @@ struct UnionState {
 
 // Pipeline sink appending one `UNION` branch's tuples into `UnionState`.
 // Per-branch DAG construction passes `(state, branch_idx, total_branches)` so
-// each branch writes lock-free into its own `branch_rows[branch_idx]` slot and
+// each branch writes lock-free into its own `branches[branch_idx]` slot and
 // atomically flips `finalized = true` once all `total_branches` complete.
 class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
  public:
@@ -943,7 +997,7 @@ class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  // Native parallel sink contract: appends worker buffers in deterministic
+  // Native parallel sink contract: merges worker buffers in deterministic
   // `worker_id` order (`SupportsOrderedParallelCombine == true`).
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
 
@@ -952,6 +1006,8 @@ class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
       std::span<UnionSink*> worker_sinks) override;
 
  private:
+  [[nodiscard]] Result<UnionState::BranchBuffer*> TargetBranch();
+
   std::shared_ptr<UnionState> state_;
   uint32_t branch_idx_ = 0;
   uint32_t total_branches_ = 0;
@@ -959,11 +1015,14 @@ class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
   bool use_branch_slot_ = false;
 };
 
-// Streaming source emitting concatenated rows from `UnionState`.
+// Streaming source emitting concatenated rows from `UnionState` (either
+// gathered directly from in-memory `TupleDataCollection`s or streamed from
+// `TempBlockStream::Reader`s in deterministic branch order `0 .. B-1`).
 class UnionSource final : public PhysicalSource {
  public:
   UnionSource(std::shared_ptr<UnionState> state,
               std::vector<LogicalType> output_types);
+  ~UnionSource() noexcept override;
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -971,10 +1030,15 @@ class UnionSource final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
-  // Native parallel source contract (Phase 5.4a).
+  // Native parallel source contract: in-memory branches use lock-free prefix-
+  // offset range gathering; spilled branches read sequentially to avoid
+  // compressed-frame lock contention while keeping RAM bounded.
   [[nodiscard]] bool SupportsParallel() const noexcept override {
-    return state_ != nullptr && state_->finalized.load(std::memory_order_acquire);
+    return state_ != nullptr &&
+           state_->finalized.load(std::memory_order_acquire) &&
+           !state_->closed && !state_->AnyBranchSpilled();
   }
   [[nodiscard]] std::optional<uint64_t> ActualMaterializedRows()
       const noexcept override {
@@ -990,7 +1054,8 @@ class UnionSource final : public PhysicalSource {
   std::shared_ptr<UnionState> state_;
   std::vector<LogicalType> output_types_;
   size_t branch_cursor_ = 0;
-  size_t cursor_ = 0;
+  uint64_t cursor_ = 0;
+  std::optional<TempBlockStream::Reader> spill_reader_;
 };
 
 }  // namespace rocksql

@@ -718,8 +718,8 @@ Status BuildPipelineChain(
       }
 
       std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
-      auto state = std::make_shared<UnionState>();
-      state->output_types = out_types;
+      auto state =
+          std::make_shared<UnionState>(out_types, exec_ctx, telemetry, &node);
       state->InitBranches(static_cast<uint32_t>(node.children.size()));
 
       // Materialize each branch lock-free into its own `branch_rows[branch]`
@@ -2187,8 +2187,8 @@ Status BuildPipelineChain(
         return st;
       }
 
-      auto ret_state = std::make_shared<DmlReturningState>();
-      ret_state->output_types = ExtractSchemaTypes(node.schema);
+      auto ret_state = std::make_shared<DmlReturningState>(
+          ExtractSchemaTypes(node.schema), exec_ctx, telemetry, &node);
 
       std::unique_ptr<PhysicalSink> dml_sink;
       if (node.kind == PhysicalPlanKind::INSERT) {

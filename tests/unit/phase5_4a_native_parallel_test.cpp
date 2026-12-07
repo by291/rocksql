@@ -1117,7 +1117,7 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
                 std::make_unique<UnionSink>(ustate, /*mark_finalized=*/true));
     u2.SetExecContext(&ctx);
     ASSERT_TRUE(u2.Execute().ok());
-    EXPECT_EQ(ustate->rows.size(), 8192u);
+    EXPECT_EQ(ustate->ActualOutputRows().value_or(0u), 8192u);
 
     detail::PipelineTelemetryTable tel;
     PhysicalSeqScanNode dummy_node(nullptr, {}, {});

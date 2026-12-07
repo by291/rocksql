@@ -17,6 +17,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -25,15 +26,243 @@
 namespace rocksql {
 
 // =============================================================================
-// DmlReturningState & DmlReturningSource (`R4` Columnar DML Output Streaming)
+// DmlReturningState & DmlReturningSource (Tracked & Spillable RETURNING Buffer)
 // =============================================================================
 
-void DmlReturningState::AppendRow(std::span<const Value> user_row) {
+DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
+                                     const ExecContext* ctx,
+                                     detail::PipelineTelemetryTable* tel,
+                                     const PhysicalPlanNode* node)
+    : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
+              ctx != nullptr ? ctx->config.work_mem_bytes : 0,
+              ExecMemoryClass(ctx)),
+      output_types(std::move(types)),
+      layout(output_types),
+      exec_ctx(ctx),
+      telemetry(tel),
+      plan_node(node) {}
+
+DmlReturningState::~DmlReturningState() noexcept { Cleanup(); }
+
+bool DmlReturningState::CanSpill() const noexcept {
+  if (exec_ctx == nullptr) {
+    return false;
+  }
+  return exec_ctx->services.temp_block_manager != nullptr ||
+         !exec_ctx->config.spill_dir.empty();
+}
+
+void DmlReturningState::ReportTelemetry() noexcept {
+  if (telemetry == nullptr || plan_node == nullptr) {
+    return;
+  }
+
+  const uint64_t cur_spilled = tracker.spilled_bytes();
+  const uint64_t cur_uncomp = tracker.spilled_uncompressed_bytes();
+  const uint32_t cur_runs = tracker.spill_count();
+
+  const uint64_t delta_spilled = (cur_spilled > reported_spilled_bytes)
+                                     ? (cur_spilled - reported_spilled_bytes)
+                                     : 0;
+  const uint64_t delta_uncomp =
+      (cur_uncomp > reported_spilled_uncompressed_bytes)
+          ? (cur_uncomp - reported_spilled_uncompressed_bytes)
+          : 0;
+  const uint32_t delta_runs = (cur_runs > reported_spill_runs)
+                                  ? (cur_runs - reported_spill_runs)
+                                  : 0;
+
+  if (tracker.peak_bytes() > 0 || delta_spilled > 0 || delta_runs > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), delta_spilled,
+                                 delta_runs, delta_uncomp);
+  }
+
+  reported_spilled_bytes = cur_spilled;
+  reported_spilled_uncompressed_bytes = cur_uncomp;
+  reported_spill_runs = cur_runs;
+}
+
+void DmlReturningState::Cleanup() noexcept {
+  ReportTelemetry();
+
+  chunks.clear();
+  spill_staging_chunk.Clear();
+  spill_file.Reset();
+  ser_buf.clear();
+
+  if (total_tracked_chunk_bytes > 0) {
+    tracker.Release(total_tracked_chunk_bytes);
+    total_tracked_chunk_bytes = 0;
+  }
+  last_chunk_tracked_bytes = 0;
+  closed = true;
+}
+
+Status DmlReturningState::ReconcileActiveChunkMemory() {
+  if (chunks.empty()) {
+    return Status::Ok();
+  }
+
+  const uint64_t new_bytes = EstimateChunkMemoryBytes(chunks.back());
+  if (new_bytes > last_chunk_tracked_bytes) {
+    const uint64_t delta = new_bytes - last_chunk_tracked_bytes;
+    if (!CanSpill()) {
+      if (!tracker.TryReserveNonSpillable(delta)) {
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "DML RETURNING buffer exceeded max_query_memory_bytes");
+      }
+    } else {
+      tracker.Reserve(delta);
+    }
+    total_tracked_chunk_bytes += delta;
+    last_chunk_tracked_bytes = new_bytes;
+  } else if (new_bytes < last_chunk_tracked_bytes) {
+    const uint64_t delta = last_chunk_tracked_bytes - new_bytes;
+    tracker.Release(delta);
+    total_tracked_chunk_bytes -= delta;
+    last_chunk_tracked_bytes = new_bytes;
+  }
+
+  return Status::Ok();
+}
+
+Status DmlReturningState::SpillResidentToDisk() {
+  if (spilled) {
+    return Status::Ok();
+  }
+
+  std::string dir;
+  SpillCompressionCodec codec = SpillCompressionCodec::LZ4;
+  TempBlockManager* tbm = nullptr;
+  if (exec_ctx != nullptr) {
+    tbm = exec_ctx->services.temp_block_manager;
+    dir = (tbm != nullptr) ? tbm->spill_dir() : exec_ctx->config.spill_dir;
+    codec = exec_ctx->config.spill_compression;
+  }
+
+  if (dir.empty()) {
+    return Status::Error(
+        SqlState::OUT_OF_MEMORY,
+        "DML RETURNING spill requested without configured spill directory");
+  }
+
+  spill_file.Configure(std::move(dir), "dml_ret", codec, tbm);
+
+  // Serialize every resident chunk in strict FIFO order to `TempBlockStream`.
+  for (const DataChunk& c : chunks) {
+    const size_t n = c.size();
+    for (size_t r = 0; r < n; ++r) {
+      if ((r % 1024) == 0 && exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          Cleanup();
+          return st;
+        }
+      }
+      if (Status st = layout.SerializeChunkRow(c, r, &ser_buf); !st.ok()) {
+        Cleanup();
+        return st;
+      }
+      if (Status st = spill_file.AppendRecord(ser_buf); !st.ok()) {
+        Cleanup();
+        return st;
+      }
+    }
+  }
+
+  chunks.clear();
+  if (total_tracked_chunk_bytes > 0) {
+    tracker.Release(total_tracked_chunk_bytes);
+    total_tracked_chunk_bytes = 0;
+  }
+  last_chunk_tracked_bytes = 0;
+
+  spill_staging_chunk.Initialize(output_types, kStandardVectorSize);
+  spilled = true;
+  return Status::Ok();
+}
+
+Status DmlReturningState::FlushStagingChunkToSpill() {
+  const size_t n = spill_staging_chunk.size();
+  if (n == 0) {
+    return Status::Ok();
+  }
+
+  for (size_t r = 0; r < n; ++r) {
+    if (Status st = layout.SerializeChunkRow(spill_staging_chunk, r, &ser_buf);
+        !st.ok()) {
+      Cleanup();
+      return st;
+    }
+    if (Status st = spill_file.AppendRecord(ser_buf); !st.ok()) {
+      Cleanup();
+      return st;
+    }
+  }
+
+  spill_staging_chunk.Reset();
+  return Status::Ok();
+}
+
+Status DmlReturningState::AppendRow(std::span<const Value> user_row) {
   assert(user_row.size() == output_types.size());
 
+  // Spilled path: buffer into a single reusable `spill_staging_chunk` and
+  // flush to `TempBlockStream` every `kStandardVectorSize` rows.
+  if (spilled) {
+    if (spill_staging_chunk.size() >= kStandardVectorSize) {
+      if (Status st = FlushStagingChunkToSpill(); !st.ok()) {
+        return st;
+      }
+    }
+
+    const size_t row_idx = spill_staging_chunk.size();
+    for (size_t c = 0; c < output_types.size(); ++c) {
+      spill_staging_chunk.data(c).SetValue(row_idx, user_row[c]);
+    }
+    spill_staging_chunk.SetCardinality(row_idx + 1);
+    ++rows_affected;
+    return Status::Ok();
+  }
+
+  // In-memory fast path: allocate a fresh `DataChunk` whenever the tail fills,
+  // reconciling tracked bytes and spilling cleanly if `work_mem` is crossed.
   if (chunks.empty() || chunks.back().size() >= kStandardVectorSize) {
+    if (!chunks.empty()) {
+      if (Status st = ReconcileActiveChunkMemory(); !st.ok()) {
+        return st;
+      }
+      if (tracker.ShouldSpill() && CanSpill()) {
+        if (Status st = SpillResidentToDisk(); !st.ok()) {
+          return st;
+        }
+        return AppendRow(user_row);
+      }
+    }
+
     DataChunk next;
     next.Initialize(output_types, kStandardVectorSize);
+    const uint64_t init_bytes = EstimateChunkMemoryBytes(next);
+
+    if (CanSpill()) {
+      if (!tracker.TryReserve(init_bytes)) {
+        if (Status st = SpillResidentToDisk(); !st.ok()) {
+          return st;
+        }
+        return AppendRow(user_row);
+      }
+      total_tracked_chunk_bytes += init_bytes;
+      last_chunk_tracked_bytes = init_bytes;
+    } else {
+      if (!tracker.TryReserveNonSpillable(init_bytes)) {
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "DML RETURNING buffer exceeded max_query_memory_bytes");
+      }
+      total_tracked_chunk_bytes += init_bytes;
+      last_chunk_tracked_bytes = init_bytes;
+    }
+
     chunks.push_back(std::move(next));
   }
 
@@ -44,12 +273,62 @@ void DmlReturningState::AppendRow(std::span<const Value> user_row) {
   }
   cur.SetCardinality(row_idx + 1);
   ++rows_affected;
+
+  // Reconcile variable-length payload growth periodically (every 64 rows) so
+  // wide TEXT/BYTEA/JSONB returning rows trigger spill promptly without paying
+  // per-row chunk scan overhead on narrow OLTP rows.
+  if (((row_idx + 1) & 63u) == 0u) {
+    if (Status st = ReconcileActiveChunkMemory(); !st.ok()) {
+      return st;
+    }
+    if (tracker.ShouldSpill() && CanSpill()) {
+      if (Status st = SpillResidentToDisk(); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  return Status::Ok();
+}
+
+Status DmlReturningState::MarkFinalized(uint64_t total_rows) {
+  if (spilled) {
+    if (Status st = FlushStagingChunkToSpill(); !st.ok()) {
+      return st;
+    }
+    if (Status st = spill_file.Flush(); !st.ok()) {
+      Cleanup();
+      return st;
+    }
+    if (spill_file.TotalDiskBytes() > 0) {
+      tracker.RecordSpill(spill_file.TotalDiskBytes(), /*spill_runs=*/1,
+                          spill_file.TotalUncompressedBytes());
+    }
+  } else if (!chunks.empty()) {
+    if (Status st = ReconcileActiveChunkMemory(); !st.ok()) {
+      return st;
+    }
+  }
+
+  ReportTelemetry();
+  rows_affected = total_rows;
+  finalized = true;
+  return Status::Ok();
 }
 
 DmlReturningSource::DmlReturningSource(std::shared_ptr<DmlReturningState> state)
     : state_(std::move(state)),
       output_types_(state_ != nullptr ? state_->output_types
                                       : std::vector<LogicalType>{}) {}
+
+DmlReturningSource::~DmlReturningSource() noexcept { Close(); }
+
+void DmlReturningSource::Close() noexcept {
+  spill_reader_.reset();
+  if (state_ != nullptr) {
+    state_->Cleanup();
+  }
+}
 
 Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
   if (chunk == nullptr || state_ == nullptr) {
@@ -68,11 +347,61 @@ Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
         "DmlReturningSource::GetData: chunk column count mismatch");
   }
 
-  chunk->Reset();
-  if (DrainBufferedDataChunk(&state_->chunks, &chunk_cursor_, chunk)) {
-    return SourceResult::HAVE_MORE_OUTPUT;
+  if (state_->exec_ctx != nullptr) {
+    if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+      Close();
+      return st;
+    }
   }
-  return SourceResult::FINISHED;
+
+  chunk->Reset();
+
+  if (!state_->spilled) {
+    if (DrainBufferedDataChunk(&state_->chunks, &chunk_cursor_, chunk)) {
+      return SourceResult::HAVE_MORE_OUTPUT;
+    }
+    Close();
+    return SourceResult::FINISHED;
+  }
+
+  // Spilled FIFO path: stream up to `kStandardVectorSize` deserialized rows
+  // per batch directly from `TempBlockStream::Reader`.
+  if (!spill_reader_.has_value()) {
+    spill_reader_.emplace(state_->spill_file.NewReader());
+    if (!spill_reader_->status().ok()) {
+      Status err = spill_reader_->status();
+      Close();
+      return err;
+    }
+  }
+
+  const size_t ncols = output_types_.size();
+  size_t out_row = 0;
+
+  while (out_row < kStandardVectorSize && spill_reader_->Valid()) {
+    if (Status st = state_->layout.DeserializeRowToChunk(
+            spill_reader_->Payload(), 0, ncols, chunk, out_row);
+        !st.ok()) {
+      Close();
+      return st;
+    }
+    ++out_row;
+    spill_reader_->Next();
+  }
+
+  if (!spill_reader_->status().ok()) {
+    Status err = spill_reader_->status();
+    Close();
+    return err;
+  }
+
+  if (out_row == 0) {
+    Close();
+    return SourceResult::FINISHED;
+  }
+
+  chunk->SetCardinality(out_row);
+  return SourceResult::HAVE_MORE_OUTPUT;
 }
 
 // =============================================================================
@@ -857,8 +1186,12 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       }
 
       if (returning_state_ != nullptr) {
-        returning_state_->AppendRow(
-            std::span<const Value>(updated_full_row.data(), user_col_count));
+        if (Status st = returning_state_->AppendRow(
+                std::span<const Value>(updated_full_row.data(),
+                                       user_col_count));
+            !st.ok()) {
+          return st;
+        }
       }
 
       ++rows_inserted_;
@@ -996,8 +1329,11 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     }
 
     if (returning_state_ != nullptr) {
-      returning_state_->AppendRow(
-          std::span<const Value>(full_row_values.data(), user_col_count));
+      if (Status st = returning_state_->AppendRow(
+              std::span<const Value>(full_row_values.data(), user_col_count));
+          !st.ok()) {
+        return st;
+      }
     }
 
     ++rows_inserted_;
@@ -1223,8 +1559,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     }
 
     if (returning_state_ != nullptr) {
-      returning_state_->AppendRow(
-          std::span<const Value>(full_row_values.data(), user_col_count));
+      if (Status st = returning_state_->AppendRow(
+              std::span<const Value>(full_row_values.data(), user_col_count));
+          !st.ok()) {
+        return st;
+      }
     }
 
     ++rows_inserted_;
@@ -1240,7 +1579,9 @@ Status PhysicalInsert::Finalize() {
     }
   }
   if (returning_state_ != nullptr) {
-    returning_state_->MarkFinalized(rows_inserted_);
+    if (Status st = returning_state_->MarkFinalized(rows_inserted_); !st.ok()) {
+      return st;
+    }
   }
   return Status::Ok();
 }

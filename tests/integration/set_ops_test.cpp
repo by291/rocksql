@@ -254,5 +254,56 @@ TEST_F(SetOpsTest, HighMultiplicityAndTightWorkMemSpillWithCleanup) {
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 }
 
+TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
+  auto sess_ptr = db_->CreateSession();
+  Session& sess = *sess_ptr;
+
+  ExecOne(sess, "CREATE TABLE ua1 (id INT PRIMARY KEY, pad TEXT NOT NULL);");
+  ExecOne(sess, "CREATE TABLE ua2 (id INT PRIMARY KEY, pad TEXT NOT NULL);");
+  ExecOne(sess,
+          "INSERT INTO ua1 SELECT g, repeat('branch_one_payload_', 8) "
+          "FROM generate_series(1, 1500) AS g;");
+  ExecOne(sess,
+          "INSERT INTO ua2 SELECT 10000 + g, repeat('branch_two_payload_', 8) "
+          "FROM generate_series(1, 1500) AS g;");
+
+  ExecOne(sess, "SET work_mem = '64kB';");
+
+  // 1. Spilled multi-branch `UNION ALL` under both `lz4` and `zstd` preserves
+  //    exact row count, branch order, and leaves zero `.spill` files / 0 RAM.
+  for (const char* codec : {"lz4", "zstd"}) {
+    ExecOne(sess, std::string("SET spill_compression = '") + codec + "';");
+    const std::string union_sql =
+        "SELECT id, pad FROM ua1 UNION ALL SELECT id, pad FROM ua2";
+    const std::string plan = ExplainText(sess, union_sql, /*analyze=*/true);
+    EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
+
+    QueryResult r = ExecOne(sess, union_sql + ";");
+    ASSERT_EQ(r.rows.size(), 3000u);
+    // Branch 0 (`ua1`: ids 1..1500) precedes Branch 1 (`ua2`: ids 10001..11500).
+    for (size_t i = 0; i < 1500; ++i) {
+      EXPECT_LE(r.rows[i][0].GetInt4(), 1500);
+    }
+    for (size_t i = 1500; i < 3000; ++i) {
+      EXPECT_GE(r.rows[i][0].GetInt4(), 10001);
+    }
+    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  }
+
+  // 2. Parallel workers + early `LIMIT 10` over spilled `UNION ALL` cleans up
+  //    every branch `.spill` file immediately.
+  ExecOne(sess, "SET max_parallel_workers_per_gather = 4;");
+  ExecOne(sess, "SET parallel_setup_cost = 0;");
+  ExecOne(sess, "SET parallel_tuple_cost = 0;");
+  QueryResult r_lim = ExecOne(
+      sess,
+      "SELECT id FROM (SELECT id, pad FROM ua1 UNION ALL "
+      "                SELECT id, pad FROM ua2) u LIMIT 10;");
+  ASSERT_EQ(r_lim.rows.size(), 10u);
+  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

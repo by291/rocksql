@@ -26,13 +26,16 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
+#include "common/io/temp_block_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "execution/tuple_data_collection.hpp"
 
 namespace rocksql {
 
@@ -40,40 +43,96 @@ class Catalog;
 class FkEnforcer;
 class DmlTargetPkSet;
 class Transaction;
+struct PhysicalPlanNode;
 
-// Shared columnar buffer connecting a DML sink (`PhysicalInsert`,
+namespace detail {
+struct PipelineTelemetryTable;
+}  // namespace detail
+
+// Shared columnar & spillable buffer connecting a DML sink (`PhysicalInsert`,
 // `PhysicalUpdate`, `PhysicalDelete`) to `DmlReturningSource` across a
-// pipeline break when a `RETURNING` clause is present (`R4` DML output
-// streaming).
+// pipeline break when a `RETURNING` clause is present.
 //
 // Zero-overhead invariant: when no `RETURNING` clause is present, DML sinks
 // receive `nullptr` and never allocate or touch `DmlReturningState`.
+//
+// Memory-bounded invariant: small/medium OLTP DMLs stay in memory inside
+// `chunks` tracked by `tracker` (zero serialization overhead). Once `tracker`
+// crosses `work_mem`, resident chunks are flushed in FIFO order into
+// `spill_file` (`TempBlockStream` with `LZ4`/`Zstd`) and subsequent rows
+// stream via `spill_staging_chunk` so arbitrarily large `INSERT/UPDATE/DELETE
+// ... RETURNING` statements never OOM.
 struct DmlReturningState {
+  // Declared FIRST so C++ reverse member destruction releases `chunks`,
+  // `spill_staging_chunk`, and `spill_file` strictly before `~MemoryTracker()`.
+  MemoryTracker tracker;
   std::vector<LogicalType> output_types;
+  RowLayout layout;
+  const ExecContext* exec_ctx = nullptr;
+  detail::PipelineTelemetryTable* telemetry = nullptr;
+  const PhysicalPlanNode* plan_node = nullptr;
+
+  // In-memory FIFO chunks used while `!spilled`.
   std::vector<DataChunk> chunks;
+  uint64_t last_chunk_tracked_bytes = 0;
+  uint64_t total_tracked_chunk_bytes = 0;
+
+  // Spill state used once `spilled == true` (`TempBlockStream`).
+  DataChunk spill_staging_chunk;
+  TempBlockStream spill_file;
+  std::string ser_buf;
+  bool spilled = false;
+
   uint64_t rows_affected = 0;
   bool finalized = false;
+  bool closed = false;
+  uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
+  uint32_t reported_spill_runs = 0;
+
+  explicit DmlReturningState(
+      std::vector<LogicalType> types = {}, const ExecContext* ctx = nullptr,
+      detail::PipelineTelemetryTable* tel = nullptr,
+      const PhysicalPlanNode* node = nullptr);
+  ~DmlReturningState() noexcept;
+
+  DmlReturningState(const DmlReturningState&) = delete;
+  DmlReturningState& operator=(const DmlReturningState&) = delete;
 
   // Appends one affected user-visible row (`user_row.size() ==
-  // output_types.size()`) into the active columnar `DataChunk`, opening a new
-  // `kStandardVectorSize`-row chunk whenever the current one fills.
-  void AppendRow(std::span<const Value> user_row);
+  // output_types.size()`), spilling to `TempBlockStream` when `work_mem` is
+  // exceeded (or returning `53200 OUT_OF_MEMORY` when non-spillable global RAM
+  // is exhausted).
+  [[nodiscard]] Status AppendRow(std::span<const Value> user_row);
 
-  // Marks the producing DML sink completed with its authoritative row count.
-  void MarkFinalized(uint64_t total_rows) noexcept {
-    rows_affected = total_rows;
-    finalized = true;
-  }
+  // Flushes any buffered spill staging rows, seals `spill_file`, records
+  // telemetry, and marks the producing DML sink finalized.
+  [[nodiscard]] Status MarkFinalized(uint64_t total_rows);
+
+  // Reports peak memory & spill deltas idempotently to `telemetry`.
+  void ReportTelemetry() noexcept;
+
+  // Releases resident chunks and unlinks any active `.spill` file immediately.
+  // Safe and idempotent on error, cancellation, early `LIMIT`, or teardown.
+  void Cleanup() noexcept;
+
+ private:
+  [[nodiscard]] bool CanSpill() const noexcept;
+  [[nodiscard]] Status ReconcileActiveChunkMemory();
+  [[nodiscard]] Status SpillResidentToDisk();
+  [[nodiscard]] Status FlushStagingChunkToSpill();
 };
 
-// Downstream pipeline source draining columnar `DataChunk`s emitted by a
-// DML sink into an enclosing `PhysicalProjection(returning_exprs)` via
-// zero-copy vector references (`DrainBufferedDataChunk`).
+// Downstream pipeline source draining columnar `DataChunk`s (in-memory or
+// spilled FIFO `TempBlockStream`) emitted by a DML sink into an enclosing
+// `PhysicalProjection(returning_exprs)`.
 class DmlReturningSource final : public PhysicalSource {
  public:
   explicit DmlReturningSource(std::shared_ptr<DmlReturningState> state);
+  ~DmlReturningSource() noexcept override;
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -84,6 +143,7 @@ class DmlReturningSource final : public PhysicalSource {
   std::shared_ptr<DmlReturningState> state_;
   std::vector<LogicalType> output_types_;
   size_t chunk_cursor_ = 0;
+  std::optional<TempBlockStream::Reader> spill_reader_;
 };
 
 // Pipeline sink validating `NOT NULL` (`23502`) and primary/unique key

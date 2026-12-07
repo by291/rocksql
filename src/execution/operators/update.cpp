@@ -467,7 +467,11 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
 
   if (returning_state_ != nullptr) {
     if (extra_returning_vals.empty()) {
-      returning_state_->AppendRow(new_row.subspan(0, user_col_count_));
+      if (Status st = returning_state_->AppendRow(
+              new_row.subspan(0, user_col_count_));
+          !st.ok()) {
+        return st;
+      }
     } else {
       std::vector<Value> ret_row;
       ret_row.reserve(user_col_count_ + extra_returning_vals.size());
@@ -476,7 +480,9 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
           new_row.begin() + static_cast<std::ptrdiff_t>(user_col_count_));
       ret_row.insert(ret_row.end(), extra_returning_vals.begin(),
                      extra_returning_vals.end());
-      returning_state_->AppendRow(ret_row);
+      if (Status st = returning_state_->AppendRow(ret_row); !st.ok()) {
+        return st;
+      }
     }
   }
 
@@ -925,7 +931,10 @@ Status PhysicalUpdate::Finalize() {
       }
     }
     if (returning_state_ != nullptr) {
-      returning_state_->MarkFinalized(rows_updated_);
+      if (Status st = returning_state_->MarkFinalized(rows_updated_);
+          !st.ok()) {
+        return st;
+      }
     }
     return Status::Ok();
   }
@@ -941,7 +950,9 @@ Status PhysicalUpdate::Finalize() {
   }
 
   if (returning_state_ != nullptr) {
-    returning_state_->MarkFinalized(rows_updated_);
+    if (Status st = returning_state_->MarkFinalized(rows_updated_); !st.ok()) {
+      return st;
+    }
   }
   return Status::Ok();
 }
@@ -1221,7 +1232,10 @@ Status PhysicalUpdate::FinalizeSlowPath() {
         }
 
         if (returning_state_ != nullptr) {
-          returning_state_->AppendRow(decoded_user_row);
+          if (Status st = returning_state_->AppendRow(decoded_user_row);
+              !st.ok()) {
+            return st;
+          }
         }
 
         return Status::Ok();
