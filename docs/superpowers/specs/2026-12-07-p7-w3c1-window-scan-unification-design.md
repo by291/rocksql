@@ -1,7 +1,7 @@
 # Phase 7 Wave 3c-1 Design Spec: Unified Paged `Window` Evaluator over `TempBlockManager` & Serial/Parallel `SeqScan`/`IndexScan` Kernel Unification
 
 - **Date**: 2026-12-07
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R4-ops` (Collapse 5,100-LOC 3-engine `window.cpp` into 1 unified paged evaluator over `TempBlockManager`; unify serial & parallel scan kernels in `seq_scan.cpp` and `index_scan.cpp`), `R11-window` (Eliminate private `WindowPageCache`, `PinnedPageGuard`, `StreamingAggSlot`, and legacy `SequentialSpillFile` from `window*.cpp`; fix `TempBlockManager::RecordSpill` argument bug)
 - **Predecessor**: [Wave 3b](2026-12-07-p7-w3b-pipeline-driver-zero-rtti-oom-closure-design.md) (`Completed`, `d6542ca`)
@@ -330,3 +330,26 @@ Add permanent Wave 3c-1 invariant **2s** to `scripts/check_layer_deps.py`:
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - `ctest --preset asan-ubsan` on window, scan, index_scan, multi_index_scan, inlj, temp_block_manager, spill, and Phase 5/6 suites (0 errors).
    - `ctest --preset tsan` on parallel window, parallel seq/index scan, runtime filter, DAG, and Phase 5/6 suites (0 data races).
+
+---
+
+## 6. Verification Summary
+
+All implementation, adversarial whole-branch review, and fresh verification gates passed after final code commit `55fe7b5`:
+
+- **Commits**:
+  - `24c19a8` — `fix(io): pass explicit run count to TempBlockManager RecordSpill and extract spill_telemetry.hpp`
+  - `69c7e9f` — `refactor(execution): unify window operator into single paged evaluator over TempBlockManager`
+  - `cece3bf` — `refactor(execution): unify SeqScan serial/parallel batch kernel and shared scan RuntimeFilter helpers`
+  - `2d5ca52` — `fix(execution): scope SeqScan lazy ScanRange inside perf and timing guards`
+  - `4a6e246` — `refactor(execution): unify IndexScan point-lookup and range-scan decode kernels`
+  - `0752b5a` — `chore(scripts): enforce window TempBlockManager isolation and internal header privacy`
+  - `55fe7b5` — `refactor(execution): drop unused window page field and clamp worker scan batch caps`
+- **Net Footprint**: 17 files changed, `+4,653 / -6,001` LOC (net `-1,348` LOC including `+252` lines of new regression tests and `+42` lines of compile-firewall Rule `2s`; `window.cpp` collapsed from `5,100` -> `1,791` LOC with `window_frame.cpp` `1,517` LOC, private `window_internal.hpp` `421` LOC, and public `window_operator.hpp` `236` LOC; `index_scan.cpp` `2,527` -> `2,280` LOC; `multi_index_scan.cpp` `661` -> `600` LOC).
+- **Compile-Firewall Gate**: `python3 scripts/check_layer_deps.py` **PASS** (155 headers, 171 TUs, rules `2a`–`2s` including new Rule `2s`: `window_internal.hpp` private to `window*.cpp` and zero transitive `txn/spill_store.hpp` in `window_operator.hpp` / `window*.cpp`).
+- **Build & Warnings**: `0` compiler warnings under `-Wall -Wextra -Wpedantic` across `default`, `asan-ubsan`, and `tsan`.
+- **Fresh Test Gates (post-`55fe7b5`)**:
+  - `default` non-E2E: **883/883 PASS** (593 unit + 270 integration + 20 SLT).
+  - `default` E2E: **1/1 `e2e_pytest` PASS**.
+  - `asan-ubsan`: **138/138 PASS** (100 unit + 38 integration, 0 errors, 0 leaks).
+  - `tsan`: **128/128 PASS** (91 unit + 37 integration, 0 data races).
