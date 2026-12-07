@@ -267,7 +267,9 @@ add_library(rocksql_core STATIC
   src/execution/operators/distinct.cpp
   src/execution/operators/hash_agg.cpp
   src/execution/operators/stream_agg.cpp
-  src/execution/operators/hash_join.cpp
+  src/execution/operators/hash_join_build.cpp
+  src/execution/operators/hash_join_probe.cpp
+  src/execution/operators/hash_join_spill.cpp
   src/execution/operators/merge_join.cpp
   src/execution/operators/range_join.cpp
   src/execution/operators/asof_join.cpp
