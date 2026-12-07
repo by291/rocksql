@@ -653,15 +653,19 @@ Status HashJoinState::CombineBuildStates(
     return Status::Ok();
   }
 
+  auto cleanup_all = [&]() noexcept {
+    for (auto& rem : *local_states) {
+      if (rem) {
+        rem->Cleanup();
+      }
+    }
+    Cleanup();
+  };
+
   // Always check cancellation before starting the combine phase.
   if (exec_ctx != nullptr) {
     if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-      for (auto& l : *local_states) {
-        if (l) {
-          l->Cleanup();
-        }
-      }
-      Cleanup();
+      cleanup_all();
       return st;
     }
   }
@@ -855,12 +859,7 @@ Status HashJoinState::CombineBuildStates(
       Status st = spill_local_into_global(local.get());
       local->Cleanup();
       if (!st.ok()) {
-        for (auto& rem : *local_states) {
-          if (rem) {
-            rem->Cleanup();
-          }
-        }
-        Cleanup();
+        cleanup_all();
         return st;
       }
     }
@@ -878,12 +877,7 @@ Status HashJoinState::CombineBuildStates(
       Status st = spill_local_into_global(local.get());
       local->Cleanup();
       if (!st.ok()) {
-        for (auto& rem : *local_states) {
-          if (rem) {
-            rem->Cleanup();
-          }
-        }
-        Cleanup();
+        cleanup_all();
         return st;
       }
       continue;
@@ -894,12 +888,7 @@ Status HashJoinState::CombineBuildStates(
       for (uint64_t row_id = 0; row_id < lcount; ++row_id) {
         if ((row_id % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
           if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-            for (auto& rem : *local_states) {
-              if (rem) {
-                rem->Cleanup();
-              }
-            }
-            Cleanup();
+            cleanup_all();
             return st;
           }
         }
@@ -911,14 +900,14 @@ Status HashJoinState::CombineBuildStates(
         if (spilled) {
           if (Status st = build_layout.SerializeRow(src_ptr, &spill_buf);
               !st.ok()) {
-            Cleanup();
+            cleanup_all();
             return st;
           }
           if (has_null) {
             if (build_outer) {
               if (Status st = null_key_build_file.AppendRecord(spill_buf);
                   !st.ok()) {
-                Cleanup();
+                cleanup_all();
                 return st;
               }
             }
@@ -936,7 +925,7 @@ Status HashJoinState::CombineBuildStates(
             if (Status st = build_partitions[PartitionOfHash(h)].AppendRecord(
                     spill_buf);
                 !st.ok()) {
-              Cleanup();
+              cleanup_all();
               return st;
             }
           }
@@ -946,12 +935,7 @@ Status HashJoinState::CombineBuildStates(
         if (!spill_dir.empty() && build_tuples->RowCount() > 0 &&
             tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
           if (Status st = ensure_global_spill_ready(); !st.ok()) {
-            for (auto& rem : *local_states) {
-              if (rem) {
-                rem->Cleanup();
-              }
-            }
-            Cleanup();
+            cleanup_all();
             return st;
           }
           // Re-process this `row_id` via the spilled branch above.

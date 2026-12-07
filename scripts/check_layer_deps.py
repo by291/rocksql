@@ -704,38 +704,46 @@ def main() -> int:
     #     - Direct `#include "txn/spill_store.hpp"` inside `src/execution/` is
     #       confined strictly to `{"execution/operators/dml_target_pk_set.cpp",
     #       "execution/operators/update_plan_buffer.hpp"}`.
+    hj_owner_re = re.compile(r"execution/operators/hash_join[^/]*\.cpp")
+    ha_owner_re = re.compile(r"execution/operators/hash_agg[^/]*\.cpp")
     hj_internal_leaks = sorted(
         rel
         for rel, incs in memo_local.items()
         if "execution/operators/hash_join_internal.hpp" in incs
-        and not (
-            rel.startswith("execution/operators/hash_join")
-            and rel.endswith(".cpp")
-        )
+        and not hj_owner_re.fullmatch(rel)
     )
     ha_internal_leaks = sorted(
         rel
         for rel, incs in memo_local.items()
         if "execution/operators/hash_agg_internal.hpp" in incs
-        and not (
-            rel.startswith("execution/operators/hash_agg")
-            and rel.endswith(".cpp")
-        )
+        and not ha_owner_re.fullmatch(rel)
     )
 
-    seq_spill_re = re.compile(r"\bSequentialSpillFile\b")
-    seq_spill_hits: list[str] = []
     tests_root = REPO_ROOT / "tests"
-    scan_paths = list(all_files)
+    test_paths: list[pathlib.Path] = []
     if tests_root.exists():
-        scan_paths.extend(sorted(tests_root.rglob("*.hpp")))
-        scan_paths.extend(sorted(tests_root.rglob("*.cpp")))
+        test_paths.extend(sorted(tests_root.rglob("*.hpp")))
+        test_paths.extend(sorted(tests_root.rglob("*.cpp")))
+
+    for path in test_paths:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        local_incs, _ = parse_includes(path)
+        if "execution/operators/hash_join_internal.hpp" in local_incs:
+            hj_internal_leaks.append(rel)
+        if "execution/operators/hash_agg_internal.hpp" in local_incs:
+            ha_internal_leaks.append(rel)
+    hj_internal_leaks.sort()
+    ha_internal_leaks.sort()
+
+    seq_spill_re = re.compile(r"SequentialSpillFile")
+    comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+    seq_spill_hits: list[str] = []
+    scan_paths = list(all_files) + test_paths
     for path in scan_paths:
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-        for lineno, raw_line in enumerate(code.splitlines(), 1):
-            line = re.sub(r"//.*", "", raw_line)
+        code = comment_re.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+        for lineno, line in enumerate(code.splitlines(), 1):
             if seq_spill_re.search(line):
                 seq_spill_hits.append(f"{rel}:{lineno}")
 

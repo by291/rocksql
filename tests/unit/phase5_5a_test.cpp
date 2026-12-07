@@ -1444,16 +1444,39 @@ TEST(Phase55aTest,
     return std::move(res.value().back().rows);
   };
 
-  // 1. Spilled HashJoin (sequential + parallel + early LIMIT): verify
-  //    TempBlockManager observes spilled disk & raw bytes and cleans up 100%.
+  auto sort_rows = [](std::vector<std::vector<Value>> rows) {
+    std::sort(rows.begin(), rows.end(),
+              [](const std::vector<Value>& a, const std::vector<Value>& b) {
+                const size_t n = std::min(a.size(), b.size());
+                for (size_t i = 0; i < n; ++i) {
+                  if (a[i].IsNull() != b[i].IsNull()) {
+                    return a[i].IsNull();
+                  }
+                  if (a[i].IsNull()) {
+                    continue;
+                  }
+                  const std::string sa = a[i].ToPgText();
+                  const std::string sb = b[i].ToPgText();
+                  if (sa != sb) {
+                    return sa < sb;
+                  }
+                }
+                return a.size() < b.size();
+              });
+    return rows;
+  };
+
+  // 1. Spilled HashJoin (sequential + parallel + early LIMIT): omit SQL
+  //    `ORDER BY` so `HashJoin` is the SOLE spillable operator in the query and
+  //    `TempBlockManager::GetStats()` deltas strictly measure `HashJoin` spill.
   const std::string hj_sql =
       "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
-      "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k "
-      "ORDER BY l.id, r.id";
-  const auto expected_hj = run_sql("64MB", 0, hj_sql, "hj_in_mem");
+      "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k";
+  const auto expected_hj = sort_rows(run_sql("64MB", 0, hj_sql, "hj_in_mem"));
 
   const auto before_hj_seq = db->temp_block_manager()->GetStats();
-  const auto spilled_hj_seq = run_sql("64KB", 0, hj_sql, "hj_spill_seq");
+  const auto spilled_hj_seq =
+      sort_rows(run_sql("64KB", 0, hj_sql, "hj_spill_seq"));
   const auto after_hj_seq = db->temp_block_manager()->GetStats();
   EXPECT_EQ(spilled_hj_seq, expected_hj);
   EXPECT_GT(after_hj_seq.total_spilled_bytes_disk,
@@ -1462,7 +1485,8 @@ TEST(Phase55aTest,
             before_hj_seq.total_spilled_bytes_raw);
 
   const auto before_hj_par = db->temp_block_manager()->GetStats();
-  const auto spilled_hj_par = run_sql("64KB", 4, hj_sql, "hj_spill_par");
+  const auto spilled_hj_par =
+      sort_rows(run_sql("64KB", 4, hj_sql, "hj_spill_par"));
   const auto after_hj_par = db->temp_block_manager()->GetStats();
   EXPECT_EQ(spilled_hj_par, expected_hj);
   EXPECT_GT(after_hj_par.total_spilled_bytes_disk,
@@ -1470,22 +1494,31 @@ TEST(Phase55aTest,
   EXPECT_GT(after_hj_par.total_spilled_bytes_raw,
             before_hj_par.total_spilled_bytes_raw);
 
+  const auto before_hj_limit = db->temp_block_manager()->GetStats();
   const auto hj_limit = run_sql(
       "64KB", 0,
-      "SELECT l.id, r.id FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k "
-      "LIMIT 7",
+      "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
+      "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k LIMIT 7",
       "hj_spill_limit");
+  const auto after_hj_limit = db->temp_block_manager()->GetStats();
   EXPECT_EQ(hj_limit.size(), 7u);
+  EXPECT_GT(after_hj_limit.total_spilled_bytes_disk,
+            before_hj_limit.total_spilled_bytes_disk);
+  EXPECT_GT(after_hj_limit.total_spilled_bytes_raw,
+            before_hj_limit.total_spilled_bytes_raw);
 
   // 2. Spilled HashAgg (grouped + COUNT(DISTINCT) + parallel + early LIMIT):
-  //    verify TempBlockManager observes spilled disk & raw bytes and cleans up.
+  //    omit SQL `ORDER BY` so `HashAgg` is the SOLE spillable operator in the
+  //    query and `TempBlockManager::GetStats()` deltas strictly measure
+  //    `HashAgg` spill.
   const std::string ha_sql =
       "SELECT k, pad, COUNT(*), SUM(v), COUNT(DISTINCT v) "
-      "FROM tbm_left GROUP BY k, pad ORDER BY k";
-  const auto expected_ha = run_sql("64MB", 0, ha_sql, "ha_in_mem");
+      "FROM tbm_left GROUP BY k, pad";
+  const auto expected_ha = sort_rows(run_sql("64MB", 0, ha_sql, "ha_in_mem"));
 
   const auto before_ha_seq = db->temp_block_manager()->GetStats();
-  const auto spilled_ha_seq = run_sql("64KB", 0, ha_sql, "ha_spill_seq");
+  const auto spilled_ha_seq =
+      sort_rows(run_sql("64KB", 0, ha_sql, "ha_spill_seq"));
   const auto after_ha_seq = db->temp_block_manager()->GetStats();
   EXPECT_EQ(spilled_ha_seq, expected_ha);
   EXPECT_GT(after_ha_seq.total_spilled_bytes_disk,
@@ -1495,10 +1528,12 @@ TEST(Phase55aTest,
 
   const std::string ha_par_sql =
       "SELECT k, pad, COUNT(*), SUM(v) "
-      "FROM tbm_left GROUP BY k, pad ORDER BY k";
-  const auto expected_ha_par = run_sql("64MB", 0, ha_par_sql, "ha_par_in_mem");
+      "FROM tbm_left GROUP BY k, pad";
+  const auto expected_ha_par =
+      sort_rows(run_sql("64MB", 0, ha_par_sql, "ha_par_in_mem"));
   const auto before_ha_par = db->temp_block_manager()->GetStats();
-  const auto spilled_ha_par = run_sql("64KB", 4, ha_par_sql, "ha_spill_par");
+  const auto spilled_ha_par =
+      sort_rows(run_sql("64KB", 4, ha_par_sql, "ha_spill_par"));
   const auto after_ha_par = db->temp_block_manager()->GetStats();
   EXPECT_EQ(spilled_ha_par, expected_ha_par);
   EXPECT_GT(after_ha_par.total_spilled_bytes_disk,
@@ -1506,11 +1541,17 @@ TEST(Phase55aTest,
   EXPECT_GT(after_ha_par.total_spilled_bytes_raw,
             before_ha_par.total_spilled_bytes_raw);
 
+  const auto before_ha_limit = db->temp_block_manager()->GetStats();
   const auto ha_limit = run_sql(
       "64KB", 0,
       "SELECT k, pad, COUNT(*) FROM tbm_left GROUP BY k, pad LIMIT 5",
       "ha_spill_limit");
+  const auto after_ha_limit = db->temp_block_manager()->GetStats();
   EXPECT_EQ(ha_limit.size(), 5u);
+  EXPECT_GT(after_ha_limit.total_spilled_bytes_disk,
+            before_ha_limit.total_spilled_bytes_disk);
+  EXPECT_GT(after_ha_limit.total_spilled_bytes_raw,
+            before_ha_limit.total_spilled_bytes_raw);
 
   // Confirm zero leftover `.spill` files after all spilled join & agg runs.
   const std::filesystem::path live_spill_dir(
