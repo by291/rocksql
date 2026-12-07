@@ -54,6 +54,46 @@ class TxnIterator;
 
 struct SeqScanGlobalState;
 
+namespace detail {
+class SeqScanBatchKernel;
+}  // namespace detail
+
+// Shared resolved Runtime Filter entry consumed by `PhysicalSeqScan`,
+// `PhysicalIndexScan`, and `PhysicalMultiIndexScan` (both serial and parallel).
+struct ActiveRuntimeFilter {
+  std::shared_ptr<const RuntimeFilterState> state;
+  uint32_t probe_col_idx = 0;
+  uint32_t table_col_idx = 0;
+  std::vector<uint32_t> probe_col_indices;
+  std::vector<uint32_t> table_col_indices;
+
+  [[nodiscard]] bool IsComposite() const noexcept {
+    return probe_col_indices.size() >= 2;
+  }
+};
+
+namespace scan_detail {
+
+// Resolves `rf_probes` against `exec_ctx->state.runtime_filters`, validating
+// every `probe_col_idx` / `probe_col_indices` against `output_col_count`.
+// Returns `true` iff any active filter is `AlwaysFalse` (caller short-circuits
+// and `*out_active_rfs` is cleared).
+[[nodiscard]] bool ResolveActiveRuntimeFilters(
+    std::span<const RuntimeFilterProbeSpec> rf_probes, size_t output_col_count,
+    const ExecContext* exec_ctx,
+    std::vector<ActiveRuntimeFilter>* out_active_rfs);
+
+// Applies all active single-column and composite Runtime Filters to `chunk`
+// in-place. Accumulates the count of eliminated rows into `*out_filtered_rows`
+// when non-null so parallel workers stay lock-free and flush once in `Close()`.
+// Returns `true` iff `chunk->size() > 0` after filtering; resets `chunk` and
+// returns `false` when 100% of rows were eliminated.
+[[nodiscard]] bool ApplyRuntimeFiltersToChunk(
+    std::span<const ActiveRuntimeFilter> active_rfs, DataChunk* chunk,
+    std::string* jsonb_scratch, uint64_t* out_filtered_rows = nullptr);
+
+}  // namespace scan_detail
+
 // Sequential MVCC table scan decoding only the column indices retained after
 // Planner column pruning directly from `TxnIterator` into columnar `Vector`s.
 // Supports:
@@ -155,17 +195,7 @@ class PhysicalSeqScan final : public PhysicalSource {
       std::shared_ptr<SeqScanGlobalState> global_state,
       uint32_t worker_id = 0) const;
 
-  struct ActiveRuntimeFilter {
-    std::shared_ptr<const RuntimeFilterState> state;
-    uint32_t probe_col_idx = 0;
-    uint32_t table_col_idx = 0;
-    std::vector<uint32_t> probe_col_indices;
-    std::vector<uint32_t> table_col_indices;
-
-    [[nodiscard]] bool IsComposite() const noexcept {
-      return probe_col_indices.size() >= 2;
-    }
-  };
+  using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   // Reusable contiguous byte arena replacing per-row `std::vector<std::string>`
   // allocations in sequential Path A and parallel Mode A/B scans (Phase 6.2
@@ -220,9 +250,6 @@ class PhysicalSeqScan final : public PhysicalSource {
   };
 
  private:
-  void ResolveRuntimeFilters();
-  void FlushFusedTelemetry() noexcept;
-
   std::shared_ptr<const TableCatalogEntry> table_;
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> full_schema_types_;
@@ -234,36 +261,26 @@ class PhysicalSeqScan final : public PhysicalSource {
   const PhysicalPlanNode* plan_node_ = nullptr;
 
   // Optional EXPLAIN-preserving fused pure `PhysicalFilter` predicate owned by
-  // this scan for two-stage late materialization. When non-null, `Pipeline`
-  // receives `source_plan_node = nullptr` and this scan flushes disjoint
-  // `scan_ms` vs `filter_eval_ms` stats via `AddStatsBatch()` in `Close()`.
-  // `filter_exec_` MUST be declared after `pushed_filter_` so its state tree
-  // destructs before the referenced `BoundExpr` AST.
+  // this scan for two-stage late materialization. Declared strictly BEFORE
+  // `kernel_` so `kernel_`'s `ExpressionExecutor` destructs before the
+  // referenced `BoundExpr` AST.
   std::unique_ptr<BoundExpr> pushed_filter_;
-  ExpressionExecutor filter_exec_;
-  SelectionVector filter_sel_;
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
   size_t max_batch_rows_ = 0;
 
   std::vector<ActiveRuntimeFilter> active_rfs_;
   bool rf_short_circuited_ = false;
-  std::string rf_jsonb_scratch_;
 
   // Two-stage late-materialization plan built once after RF resolution.
   std::vector<ProjectedColumnTarget> early_targets_;
   std::vector<ProjectedColumnTarget> late_targets_;
   bool use_two_stage_ = false;
-  RawRowArena raw_arena_;
 
-  // Lock-free local telemetry counters flushed once when `pushed_filter_ !=
-  // nullptr`.
-  uint64_t local_scan_rows_ = 0;
-  double local_scan_ms_ = 0.0;
-  uint64_t local_filter_rows_ = 0;
-  double local_filter_ms_ = 0.0;
-  RocksPerfAccum perf_accum_;
-  bool telemetry_flushed_ = false;
+  // Unified batch execution kernel (shared with `SeqScanWorkerSource`) owning
+  // filter executor, `RawRowArena`, RF scratch, and disjoint timing/profile
+  // accumulators.
+  std::unique_ptr<detail::SeqScanBatchKernel> kernel_;
 
   // Initialized lazily on the first `GetData()` call so constructor remains
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
@@ -458,17 +475,7 @@ class PhysicalIndexScan final : public PhysicalSource {
     size_t pos = 0;
   };
 
-  struct ActiveRuntimeFilter {
-    std::shared_ptr<const RuntimeFilterState> state;
-    uint32_t probe_col_idx = 0;
-    uint32_t table_col_idx = 0;
-    std::vector<uint32_t> probe_col_indices;
-    std::vector<uint32_t> table_col_indices;
-
-    [[nodiscard]] bool IsComposite() const noexcept {
-      return probe_col_indices.size() >= 2;
-    }
-  };
+  using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   // Materialized scalar range bound produced once by `EnsureBoundsEvaluated()`
   // or passed directly by `IndexNestedLoopProbeOp`.
@@ -607,17 +614,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   void Close() noexcept override;
 
  private:
-  struct ActiveRuntimeFilter {
-    std::shared_ptr<const RuntimeFilterState> state;
-    uint32_t probe_col_idx = 0;
-    uint32_t table_col_idx = 0;
-    std::vector<uint32_t> probe_col_indices;
-    std::vector<uint32_t> table_col_indices;
-
-    [[nodiscard]] bool IsComposite() const noexcept {
-      return probe_col_indices.size() >= 2;
-    }
-  };
+  using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   [[nodiscard]] Status InitializeAndCollectPks();
   [[nodiscard]] Status EnterSeqScanFallback();

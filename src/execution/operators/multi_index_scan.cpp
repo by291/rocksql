@@ -183,37 +183,10 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
   }
 
   // Activate Runtime Filters and check for `IsAlwaysFalse()` short-circuit.
-  active_rfs_.clear();
-  if (!rf_probes_.empty() && exec_ctx_ != nullptr &&
-      exec_ctx_->config.enable_runtime_filter &&
-      exec_ctx_->state.runtime_filters != nullptr) {
-    for (const RuntimeFilterProbeSpec& spec : rf_probes_) {
-      if (spec.IsComposite()) {
-        bool valid = true;
-        for (uint32_t pcol : spec.probe_col_indices) {
-          if (pcol >= output_types_.size()) {
-            valid = false;
-            break;
-          }
-        }
-        if (!valid) {
-          continue;
-        }
-      } else if (spec.probe_col_idx >= output_types_.size()) {
-        continue;
-      }
-      auto state = exec_ctx_->state.runtime_filters->Find(spec.filter_id);
-      if (state == nullptr || !state->published) {
-        continue;
-      }
-      if (state->IsAlwaysFalse()) {
-        initialized_ = true;
-        return Status::Ok();
-      }
-      active_rfs_.push_back(ActiveRuntimeFilter{
-          std::move(state), spec.probe_col_idx, spec.table_col_idx,
-          spec.probe_col_indices, spec.table_col_indices});
-    }
+  if (scan_detail::ResolveActiveRuntimeFilters(
+          rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_)) {
+    initialized_ = true;
+    return Status::Ok();
   }
 
   if (branches_.empty()) {
@@ -412,47 +385,13 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
 
 bool PhysicalMultiIndexScan::FilterOutputChunkByRuntimeFilters(
     DataChunk* chunk) {
-  if (active_rfs_.empty() || chunk->size() == 0) {
-    return chunk->size() > 0;
-  }
-
-  const size_t row_count = chunk->size();
-  SelectionVector sel_a;
-  SelectionVector sel_b;
-  const SelectionVector* cur_sel = nullptr;
-  size_t cur_count = row_count;
-  bool use_b = false;
-
-  for (const ActiveRuntimeFilter& rf : active_rfs_) {
-    SelectionVector* dst = use_b ? &sel_b : &sel_a;
-    if (rf.IsComposite()) {
-      cur_count = rf.state->FilterChunkComposite(
-          *chunk, rf.probe_col_indices, cur_sel, cur_count, dst,
-          &rf_jsonb_scratch_);
-    } else {
-      cur_count = rf.state->FilterChunk(*chunk, rf.probe_col_idx, cur_sel,
-                                        cur_count, dst, &rf_jsonb_scratch_);
-    }
-    cur_sel = dst;
-    use_b = !use_b;
-    if (cur_count == 0) {
-      break;
-    }
-  }
-
-  const uint64_t filtered_out = static_cast<uint64_t>(row_count - cur_count);
+  uint64_t filtered_out = 0;
+  const bool keep = scan_detail::ApplyRuntimeFiltersToChunk(
+      active_rfs_, chunk, &rf_jsonb_scratch_, &filtered_out);
   if (filtered_out > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, filtered_out);
   }
-
-  if (cur_count == 0) {
-    chunk->Reset();
-    return false;
-  }
-  if (cur_count < row_count && cur_sel != nullptr) {
-    chunk->Slice(*cur_sel, cur_count);
-  }
-  return true;
+  return keep;
 }
 
 Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
