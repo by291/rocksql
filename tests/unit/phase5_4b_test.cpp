@@ -2078,6 +2078,7 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
   }
   assert_sql_parity(cte_sql);
 
+  sess_opt.reset();
   db.reset();
   std::filesystem::remove_all(db_dir);
 }
