@@ -24,6 +24,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "common/value_compare.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
 
@@ -32,13 +33,6 @@ namespace rocksql {
 // -----------------------------------------------------------------------------
 // Shared BoundExpr Inspection, Equality & Remapping Utilities
 // -----------------------------------------------------------------------------
-
-// Compares two IEEE-754 doubles using PostgreSQL total order
-// (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`).
-[[nodiscard]] int CompareFloat8Pg(double a, double b) noexcept;
-
-// Total SQL value comparison over two non-NULL values of identical `LogicalType`.
-[[nodiscard]] int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept;
 
 // Collects all logical `ColumnBinding` values referenced inside `expr` (both
 // local `BoundColumnRefExpr::binding` and `BoundSubqueryExpr::outer_col_bindings`

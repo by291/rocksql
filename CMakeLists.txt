@@ -73,6 +73,10 @@ add_library(rocksql_common STATIC
   src/common/timezone.cpp
   src/common/type.cpp
   src/common/value.cpp
+  src/common/value_compare.cpp
+  src/common/value_composite.cpp
+  src/common/value_datetime.cpp
+  src/common/value_numeric_cast.cpp
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly
 # as "common/status.hpp", "storage/key_codec.hpp", etc.

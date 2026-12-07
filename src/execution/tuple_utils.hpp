@@ -32,6 +32,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "common/value_compare.hpp"
 #include "execution/data_chunk.hpp"
 
 namespace rocksql {
@@ -39,20 +40,6 @@ namespace rocksql {
 class PhysicalOperator;
 struct TableCatalogEntry;
 enum class SourceResult;
-
-// -----------------------------------------------------------------------------
-// PostgreSQL Total Value Ordering
-// -----------------------------------------------------------------------------
-
-// Compares two non-NULL `Value`s of identical `TypeId` using PostgreSQL total
-// order (`-Inf < finite < +Inf < NaN`, `-0.0 == +0.0`, `NaN == NaN`).
-[[nodiscard]] int CompareNonNullPgValues(const Value& a,
-                                         const Value& b) noexcept;
-
-// Compares two possibly-NULL `Value`s obeying `is_desc` and explicit
-// `nulls_first` placement (NULL ordering is never flipped by `is_desc`).
-[[nodiscard]] int CompareSortValues(const Value& a, const Value& b,
-                                    bool is_desc, bool nulls_first) noexcept;
 
 // -----------------------------------------------------------------------------
 // Canonical Tuple Key Encoding

@@ -29,6 +29,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "common/value_compare.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/vector.hpp"
@@ -80,29 +81,6 @@ namespace rocksql::expr_detail {
 [[nodiscard]] constexpr bool IsDistinctOp(BinaryOp op) noexcept {
   return op == BinaryOp::IS_DISTINCT_FROM ||
          op == BinaryOp::IS_NOT_DISTINCT_FROM;
-}
-
-// Implements PostgreSQL's total ordering over IEEE-754 doubles:
-//   -Inf < finite < +Inf < NaN, with -0.0 == +0.0 and NaN == NaN.
-[[nodiscard]] inline int CompareFloat8Pg(double a, double b) noexcept {
-  const bool a_nan = std::isnan(a);
-  const bool b_nan = std::isnan(b);
-  if (a_nan && b_nan) {
-    return 0;
-  }
-  if (a_nan) {
-    return 1;
-  }
-  if (b_nan) {
-    return -1;
-  }
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
-  return 0;
 }
 
 template <typename T>

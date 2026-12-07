@@ -181,7 +181,7 @@ bool AreBoundExprsEquivalentForIndex(const BoundExpr& a,
     if (va.IsNull() || vb.IsNull() || va.Type() != vb.Type()) {
       return false;
     }
-    return CompareNonNullSqlValues(va, vb) == 0;
+    return CompareNonNullPgValues(va, vb) == 0;
   }
   return BoundExprEquals(a, b);
 }
@@ -474,7 +474,7 @@ bool TightenLowerBound(std::optional<IndexKeyBound>* low,
     const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
     const Value& cur_val =
         static_cast<const BoundConstantExpr&>(cur_expr).value;
-    const int cmp = CompareNonNullSqlValues(new_val, cur_val);
+    const int cmp = CompareNonNullPgValues(new_val, cur_val);
     if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
       *low = IndexKeyBound{expr.Clone(), inclusive};
     }
@@ -507,7 +507,7 @@ bool TightenUpperBound(std::optional<IndexKeyBound>* high,
     const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
     const Value& cur_val =
         static_cast<const BoundConstantExpr&>(cur_expr).value;
-    const int cmp = CompareNonNullSqlValues(new_val, cur_val);
+    const int cmp = CompareNonNullPgValues(new_val, cur_val);
     if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
       *high = IndexKeyBound{expr.Clone(), inclusive};
     }

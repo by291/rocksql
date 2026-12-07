@@ -43,6 +43,7 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "common/value_compare.hpp"
 #include "execution/tuple_utils.hpp"
 #include "execution/vector.hpp"
 #include "function/aggregate_function.hpp"
@@ -202,17 +203,6 @@ Status CheckedAddFloat8(double cur, double delta, double* out) {
 [[nodiscard]] inline bool IsAllNullArgVector(const Vector& vec) noexcept {
   return vec.type().id == TypeId::SQL_NULL ||
          (vec.vector_type() == VectorType::CONSTANT && vec.IsNull(0));
-}
-
-// PG total-order comparison for non-NULL `FLOAT8` values (`-Inf < finite <
-// +Inf < NaN`, `NaN == NaN`, `-0.0 == +0.0`).
-[[nodiscard]] inline int CompareFloat8Pg(double a, double b) noexcept {
-  const bool a_nan = std::isnan(a);
-  const bool b_nan = std::isnan(b);
-  if (a_nan || b_nan) {
-    return (a_nan && b_nan) ? 0 : (a_nan ? 1 : -1);
-  }
-  return (a < b) ? -1 : ((a > b) ? 1 : 0);
 }
 
 // Unsigned byte comparison guarding `min_len > 0` before `std::memcmp` so

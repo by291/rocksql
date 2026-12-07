@@ -87,7 +87,7 @@ class EquivalenceClassSet {
   // Records a tight range bound (`LT`, `LTE`, `GT`, `GTE`) on `col` iff
   // `col.IsValid()`, `constant` is non-NULL, `col_type == constant.Type()`,
   // and `col_type` has a total SQL comparison order matching
-  // `CompareNonNullSqlValues`. Updates contradictions and pins a constant if
+  // `CompareNonNullPgValues`. Updates contradictions and pins a constant if
   // `lower_bound == upper_bound` with both inclusive (`col >= C AND col <= C`).
   bool AddRangeBound(ColumnBinding col, LogicalType col_type,
                      std::string col_name, BinaryOp op, const Value& constant);

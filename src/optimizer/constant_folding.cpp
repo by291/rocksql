@@ -38,132 +38,8 @@
 namespace rocksql {
 
 // =============================================================================
-// Shared BoundExpr & Value Utilities
+// Shared BoundExpr Utilities
 // =============================================================================
-
-int CompareFloat8Pg(double a, double b) noexcept {
-  const bool a_nan = std::isnan(a);
-  const bool b_nan = std::isnan(b);
-  if (a_nan && b_nan) {
-    return 0;
-  }
-  if (a_nan) {
-    return 1;
-  }
-  if (b_nan) {
-    return -1;
-  }
-  if (a < b) {
-    return -1;
-  }
-  if (a > b) {
-    return 1;
-  }
-  return 0;
-}
-
-int CompareNonNullSqlValues(const Value& a, const Value& b) noexcept {
-  switch (a.Type().id) {
-    case TypeId::BOOLEAN: {
-      const int ba = a.GetBool() ? 1 : 0;
-      const int bb = b.GetBool() ? 1 : 0;
-      return (ba < bb) ? -1 : ((ba > bb) ? 1 : 0);
-    }
-
-    case TypeId::INT4: {
-      const int32_t ia = a.GetInt4();
-      const int32_t ib = b.GetInt4();
-      return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
-    }
-
-    case TypeId::INT8: {
-      const int64_t ia = a.GetInt8();
-      const int64_t ib = b.GetInt8();
-      return (ia < ib) ? -1 : ((ia > ib) ? 1 : 0);
-    }
-
-    case TypeId::FLOAT8:
-      return CompareFloat8Pg(a.GetFloat8(), b.GetFloat8());
-
-    case TypeId::TEXT: {
-      const std::string& sa = a.GetText();
-      const std::string& sb = b.GetText();
-      return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
-    }
-
-    case TypeId::NUMERIC: {
-      const Int128 na = a.GetNumeric();
-      const Int128 nb = b.GetNumeric();
-      return (na < nb) ? -1 : ((na > nb) ? 1 : 0);
-    }
-
-    case TypeId::DATE: {
-      const int32_t da = a.GetDate();
-      const int32_t db = b.GetDate();
-      return (da < db) ? -1 : ((da > db) ? 1 : 0);
-    }
-
-    case TypeId::TIMESTAMP: {
-      const int64_t ta = a.GetTimestamp();
-      const int64_t tb = b.GetTimestamp();
-      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
-    }
-
-    case TypeId::TIMESTAMPTZ: {
-      const int64_t ta = a.GetTimestampTz();
-      const int64_t tb = b.GetTimestampTz();
-      return (ta < tb) ? -1 : ((ta > tb) ? 1 : 0);
-    }
-
-    case TypeId::INTERVAL:
-      return ComparePgInterval(a.GetInterval(), b.GetInterval());
-
-    case TypeId::UUID:
-      return ComparePgUuid(a.GetUuid(), b.GetUuid());
-
-    case TypeId::BYTEA: {
-      const std::string& ba = a.GetBytea();
-      const std::string& bb = b.GetBytea();
-      return (ba < bb) ? -1 : ((ba > bb) ? 1 : 0);
-    }
-
-    case TypeId::JSONB:
-      return jsonb::CompareBinary(a.GetJsonb(), b.GetJsonb());
-
-    case TypeId::ARRAY: {
-      const auto& la = a.GetArray();
-      const auto& lb = b.GetArray();
-      const size_t n = std::min(la.size(), lb.size());
-      for (size_t i = 0; i < n; ++i) {
-        if (la[i].IsNull() && lb[i].IsNull()) continue;
-        if (la[i].IsNull()) return 1;
-        if (lb[i].IsNull()) return -1;
-        const int cmp = CompareNonNullSqlValues(la[i], lb[i]);
-        if (cmp != 0) return cmp;
-      }
-      return (la.size() < lb.size()) ? -1 : ((la.size() > lb.size()) ? 1 : 0);
-    }
-
-    case TypeId::STRUCT: {
-      const auto& fa = a.GetStruct();
-      const auto& fb = b.GetStruct();
-      const size_t n = std::min(fa.size(), fb.size());
-      for (size_t i = 0; i < n; ++i) {
-        if (fa[i].IsNull() && fb[i].IsNull()) continue;
-        if (fa[i].IsNull()) return 1;
-        if (fb[i].IsNull()) return -1;
-        const int cmp = CompareNonNullSqlValues(fa[i], fb[i]);
-        if (cmp != 0) return cmp;
-      }
-      return (fa.size() < fb.size()) ? -1 : ((fa.size() > fb.size()) ? 1 : 0);
-    }
-
-    case TypeId::SQL_NULL:
-    case TypeId::INVALID:
-      return 0;
-  }
-  return 0;
-}
 
 void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
   if (sub == nullptr) {
@@ -555,7 +431,7 @@ std::unique_ptr<BoundExpr> TryFoldBinary(const BoundBinaryExpr& bin) {
       if (bin.op == BinaryOp::EQ || bin.op == BinaryOp::NEQ ||
           bin.op == BinaryOp::LT || bin.op == BinaryOp::LTE ||
           bin.op == BinaryOp::GT || bin.op == BinaryOp::GTE) {
-        const int cmp = CompareNonNullSqlValues(lval, rval);
+        const int cmp = CompareNonNullPgValues(lval, rval);
         bool res = false;
         switch (bin.op) {
           case BinaryOp::EQ:

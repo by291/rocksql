@@ -1247,7 +1247,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
                 distinct_non_nulls.begin(), distinct_non_nulls.end(),
                 [&](const Value& prev) {
                   return prev.Type() == v.Type() &&
-                         CompareNonNullSqlValues(prev, v) == 0;
+                         CompareNonNullPgValues(prev, v) == 0;
                 });
             if (!seen) {
               distinct_non_nulls.push_back(v);
@@ -2529,7 +2529,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
           } else if (!(first_pin->Type() == src.pinned_constant->Type() &&
                        !first_pin->IsNull() &&
                        !src.pinned_constant->IsNull() &&
-                       CompareNonNullSqlValues(*first_pin,
+                       CompareNonNullPgValues(*first_pin,
                                                *src.pinned_constant) == 0)) {
             all_same_pin = false;
           }

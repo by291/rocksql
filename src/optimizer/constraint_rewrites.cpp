@@ -1170,7 +1170,7 @@ BinaryOp FlipComparisonOp(BinaryOp op) noexcept {
 }
 
 bool EvalNonNullCmp(BinaryOp op, const Value& a, const Value& b) noexcept {
-  const int cmp = CompareNonNullSqlValues(a, b);
+  const int cmp = CompareNonNullPgValues(a, b);
   switch (op) {
     case BinaryOp::EQ:
       return cmp == 0;
@@ -1208,7 +1208,7 @@ struct ColumnFacts {
       lower = ValueBound{v, inc};
       return;
     }
-    const int cmp = CompareNonNullSqlValues(v, lower->val);
+    const int cmp = CompareNonNullPgValues(v, lower->val);
     if (cmp > 0 || (cmp == 0 && !inc)) {
       lower = ValueBound{v, inc};
     }
@@ -1219,29 +1219,29 @@ struct ColumnFacts {
       upper = ValueBound{v, inc};
       return;
     }
-    const int cmp = CompareNonNullSqlValues(v, upper->val);
+    const int cmp = CompareNonNullPgValues(v, upper->val);
     if (cmp < 0 || (cmp == 0 && !inc)) {
       upper = ValueBound{v, inc};
     }
   }
 
   [[nodiscard]] bool ValueSatisfiesBounds(const Value& v) const noexcept {
-    if (eq_const.has_value() && CompareNonNullSqlValues(v, *eq_const) != 0) {
+    if (eq_const.has_value() && CompareNonNullPgValues(v, *eq_const) != 0) {
       return false;
     }
     for (const Value& neq : neq_consts) {
-      if (CompareNonNullSqlValues(v, neq) == 0) {
+      if (CompareNonNullPgValues(v, neq) == 0) {
         return false;
       }
     }
     if (lower.has_value()) {
-      const int c = CompareNonNullSqlValues(v, lower->val);
+      const int c = CompareNonNullPgValues(v, lower->val);
       if (c < 0 || (c == 0 && !lower->inclusive)) {
         return false;
       }
     }
     if (upper.has_value()) {
-      const int c = CompareNonNullSqlValues(v, upper->val);
+      const int c = CompareNonNullPgValues(v, upper->val);
       if (c > 0 || (c == 0 && !upper->inclusive)) {
         return false;
       }
@@ -1254,7 +1254,7 @@ struct ColumnFacts {
       return true;
     }
     if (lower.has_value() && upper.has_value()) {
-      const int cmp = CompareNonNullSqlValues(lower->val, upper->val);
+      const int cmp = CompareNonNullPgValues(lower->val, upper->val);
       if (cmp > 0 || (cmp == 0 && (!lower->inclusive || !upper->inclusive))) {
         return true;
       }
@@ -1394,7 +1394,7 @@ struct ScanFactBase {
             std::vector<Value> inter;
             for (const Value& v : *cf.in_set) {
               for (const Value& u : in_vals) {
-                if (CompareNonNullSqlValues(v, u) == 0) {
+                if (CompareNonNullPgValues(v, u) == 0) {
                   inter.push_back(v);
                   break;
                 }
@@ -1479,7 +1479,7 @@ struct ScanFactBase {
           case BinaryOp::EQ:
             if (!cf.eq_const.has_value()) {
               cf.eq_const = c_expr->value;
-            } else if (CompareNonNullSqlValues(*cf.eq_const, c_expr->value) !=
+            } else if (CompareNonNullPgValues(*cf.eq_const, c_expr->value) !=
                        0) {
               // Conflicting equalities -> record tight contradictory bounds.
               cf.neq_consts.push_back(*cf.eq_const);
@@ -1587,8 +1587,8 @@ bool ColCmpConstGuaranteedFalse(BinaryOp op, const ColumnFacts& cf,
       // `col != c` is guaranteed FALSE only if `col` is pinned to `c`.
       if (cf.lower.has_value() && cf.upper.has_value() &&
           cf.lower->inclusive && cf.upper->inclusive &&
-          CompareNonNullSqlValues(cf.lower->val, c_val) == 0 &&
-          CompareNonNullSqlValues(cf.upper->val, c_val) == 0) {
+          CompareNonNullPgValues(cf.lower->val, c_val) == 0 &&
+          CompareNonNullPgValues(cf.upper->val, c_val) == 0) {
         return true;
       }
       return false;
@@ -1597,13 +1597,13 @@ bool ColCmpConstGuaranteedFalse(BinaryOp op, const ColumnFacts& cf,
       // `col > c` is guaranteed FALSE when `upper <= c` (whether inclusive or
       // exclusive: if `col <= c`, `col > c` is always FALSE).
       return cf.upper.has_value() &&
-             CompareNonNullSqlValues(cf.upper->val, c_val) <= 0;
+             CompareNonNullPgValues(cf.upper->val, c_val) <= 0;
 
     case BinaryOp::GTE:
       // `col >= c` is guaranteed FALSE when `upper < c` or (`upper == c` and
       // exclusive).
       if (cf.upper.has_value()) {
-        const int cmp = CompareNonNullSqlValues(cf.upper->val, c_val);
+        const int cmp = CompareNonNullPgValues(cf.upper->val, c_val);
         return cmp < 0 || (cmp == 0 && !cf.upper->inclusive);
       }
       return false;
@@ -1611,13 +1611,13 @@ bool ColCmpConstGuaranteedFalse(BinaryOp op, const ColumnFacts& cf,
     case BinaryOp::LT:
       // `col < c` is guaranteed FALSE when `lower >= c`.
       return cf.lower.has_value() &&
-             CompareNonNullSqlValues(cf.lower->val, c_val) >= 0;
+             CompareNonNullPgValues(cf.lower->val, c_val) >= 0;
 
     case BinaryOp::LTE:
       // `col <= c` is guaranteed FALSE when `lower > c` or (`lower == c` and
       // exclusive).
       if (cf.lower.has_value()) {
-        const int cmp = CompareNonNullSqlValues(cf.lower->val, c_val);
+        const int cmp = CompareNonNullPgValues(cf.lower->val, c_val);
         return cmp > 0 || (cmp == 0 && !cf.lower->inclusive);
       }
       return false;
@@ -1652,33 +1652,33 @@ bool ColCmpConstGuaranteedTrue(BinaryOp op, const ColumnFacts& cf,
     case BinaryOp::EQ:
       return cf.lower.has_value() && cf.upper.has_value() &&
              cf.lower->inclusive && cf.upper->inclusive &&
-             CompareNonNullSqlValues(cf.lower->val, c_val) == 0 &&
-             CompareNonNullSqlValues(cf.upper->val, c_val) == 0;
+             CompareNonNullPgValues(cf.lower->val, c_val) == 0 &&
+             CompareNonNullPgValues(cf.upper->val, c_val) == 0;
 
     case BinaryOp::NEQ:
       return !cf.ValueSatisfiesBounds(c_val);
 
     case BinaryOp::GT:
       if (cf.lower.has_value()) {
-        const int cmp = CompareNonNullSqlValues(cf.lower->val, c_val);
+        const int cmp = CompareNonNullPgValues(cf.lower->val, c_val);
         return cmp > 0 || (cmp == 0 && !cf.lower->inclusive);
       }
       return false;
 
     case BinaryOp::GTE:
       return cf.lower.has_value() &&
-             CompareNonNullSqlValues(cf.lower->val, c_val) >= 0;
+             CompareNonNullPgValues(cf.lower->val, c_val) >= 0;
 
     case BinaryOp::LT:
       if (cf.upper.has_value()) {
-        const int cmp = CompareNonNullSqlValues(cf.upper->val, c_val);
+        const int cmp = CompareNonNullPgValues(cf.upper->val, c_val);
         return cmp < 0 || (cmp == 0 && !cf.upper->inclusive);
       }
       return false;
 
     case BinaryOp::LTE:
       return cf.upper.has_value() &&
-             CompareNonNullSqlValues(cf.upper->val, c_val) <= 0;
+             CompareNonNullPgValues(cf.upper->val, c_val) <= 0;
 
     default:
       return false;
@@ -1847,7 +1847,7 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
         // `a < b`, `a <= b`, and `a = b`).
         if (lf->lower.has_value() && rf->upper.has_value()) {
           const int cmp =
-              CompareNonNullSqlValues(lf->lower->val, rf->upper->val);
+              CompareNonNullPgValues(lf->lower->val, rf->upper->val);
           const bool strict_gt =
               cmp > 0 ||
               (cmp == 0 && (!lf->lower->inclusive || !rf->upper->inclusive));
@@ -1861,7 +1861,7 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
         }
         if (lf->upper.has_value() && rf->lower.has_value()) {
           const int cmp =
-              CompareNonNullSqlValues(lf->upper->val, rf->lower->val);
+              CompareNonNullPgValues(lf->upper->val, rf->lower->val);
           const bool strict_lt =
               cmp < 0 ||
               (cmp == 0 && (!lf->upper->inclusive || !rf->lower->inclusive));

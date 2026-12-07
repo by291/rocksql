@@ -47,7 +47,7 @@ bool SameExactLogicalType(LogicalType a, LogicalType b) noexcept {
 }
 
 // Returns true iff `t` has a total SQL comparison order matching
-// `CompareNonNullSqlValues` (including PostgreSQL `FLOAT8` `NaN` total order).
+// `CompareNonNullPgValues` (including PostgreSQL `FLOAT8` `NaN` total order).
 bool IsEcOrderableType(LogicalType t) noexcept {
   switch (t.id) {
     case TypeId::INT4:
@@ -86,7 +86,7 @@ BinaryOp FlipComparisonOp(BinaryOp op) noexcept {
 // Returns true iff a non-NULL value `val` satisfies a lower or upper bound.
 bool ValueSatisfiesBound(const Value& val, bool is_lower,
                          const EcRangeBound& bound) noexcept {
-  const int cmp = CompareNonNullSqlValues(val, bound.value);
+  const int cmp = CompareNonNullPgValues(val, bound.value);
   if (is_lower) {
     return (cmp > 0) || (cmp == 0 && bound.inclusive);
   }
@@ -97,7 +97,7 @@ bool ValueSatisfiesBound(const Value& val, bool is_lower,
 // is at least as tight as `target` (implying `target` is redundant).
 bool BoundImpliesTarget(const EcRangeBound& existing, bool is_lower,
                         const EcRangeBound& target) noexcept {
-  const int cmp = CompareNonNullSqlValues(existing.value, target.value);
+  const int cmp = CompareNonNullPgValues(existing.value, target.value);
   if (is_lower) {
     if (cmp > 0) {
       return true;
@@ -1909,7 +1909,7 @@ void EquivalenceClassSet::MergeLowerBound(size_t root_id,
     return;
   }
 
-  const int cmp = CompareNonNullSqlValues(bound.value, cls.lower_bound->value);
+  const int cmp = CompareNonNullPgValues(bound.value, cls.lower_bound->value);
   if (cmp > 0) {
     cls.lower_bound = bound;
   } else if (cmp == 0) {
@@ -1925,7 +1925,7 @@ void EquivalenceClassSet::MergeUpperBound(size_t root_id,
     return;
   }
 
-  const int cmp = CompareNonNullSqlValues(bound.value, cls.upper_bound->value);
+  const int cmp = CompareNonNullPgValues(bound.value, cls.upper_bound->value);
   if (cmp < 0) {
     cls.upper_bound = bound;
   } else if (cmp == 0) {
@@ -1937,7 +1937,7 @@ void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
   EquivalenceClass& cls = classes_[root_id];
 
   if (cls.lower_bound.has_value() && cls.upper_bound.has_value()) {
-    const int cmp = CompareNonNullSqlValues(cls.lower_bound->value,
+    const int cmp = CompareNonNullPgValues(cls.lower_bound->value,
                                             cls.upper_bound->value);
     if (cmp > 0 ||
         (cmp == 0 && !(cls.lower_bound->inclusive && cls.upper_bound->inclusive))) {
