@@ -1,7 +1,7 @@
 # Phase 7 Wave 3c-2 Design Spec: `HashJoin` & `HashAgg` Modular Split, `TempBlockStream` Wiring & `SequentialSpillFile` Retirement
 
 - **Date**: 2026-12-07
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R4-ops` (Decompose 4,546-LOC `hash_join.cpp` into 3 domain TUs and 4,148-LOC `hash_agg.cpp` into 4 domain TUs with internal deduplication), `R11-ops` (Retire legacy `SequentialSpillFile` alias, decouple all non-txn execution operators & `spill_partition_set.hpp` from `txn/spill_store.hpp`, and wire `TempBlockManagerForExec` into the 5 remaining un-instrumented spilling operators)
 - **Predecessor**: [Wave 3c-1](2026-12-07-p7-w3c1-window-scan-unification-design.md) (`Completed`, `e78e36f`)
@@ -182,3 +182,16 @@ src/execution/operators/
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - `ctest --preset asan-ubsan` on hash_join, hash_agg, set_op, distinct, sort, cte, spill, temp_block_manager, and Phase 5/6 suites (0 errors, 0 leaks).
    - `ctest --preset tsan` on parallel hash_join, parallel hash_agg, DAG, runtime filter, and Phase 5/6 suites (0 data races).
+
+---
+
+## 6. Verification Summary
+
+All verification gates were executed fresh after the final code edit (`f0b6831`), strictly sequentially, with **0 compiler warnings** under `-Wall -Wextra -Wpedantic` across all three build presets:
+
+- **Commits**: `ca37b04` (`SequentialSpillFile` retirement & `TempBlockStream` wiring), `584d53c` (`HashJoin` 3-TU split & TBM wiring), `a7d8283` (`HashAgg` 4-TU split, TBM wiring & observability test), `beb8ea1` (Rule `2t` & `txn/spill_store.hpp` ceiling tightened to `25.0%`), `f0b6831` (whole-branch adversarial review fixes).
+- **Compile-Firewall (`python3 scripts/check_layer_deps.py`)**: **PASS** — `txn/spill_store.hpp` fan-in dropped from `33.9% (58/171)` to **`21.6% (38/176, limit <= 25.0%)`**; all rules `2a`–`2t` PASS (including `hash_join_internal.hpp` & `hash_agg_internal.hpp` privacy across `src/` & `tests/`, zero `SequentialSpillFile` in `src/` & `tests/`, and non-txn execution isolation from `txn/spill_store.hpp`).
+- **Default Build + Non-E2E Test Suite**: `cmake --build --preset default -j8` (**0 warnings**) + `ctest --preset default -LE e2e --output-on-failure -j4` -> **884/884 PASS** (62.28s), including `Phase55aTest.SpilledHashJoinAndHashAggReportTempBlockManagerStatsAndZeroLeaks` (unconfounded by `ORDER BY`, proving spilled `HashJoin` & `HashAgg` sequential, parallel, and early `LIMIT` paths report `TempBlockManager::GetStats()` disk/raw spill bytes and return to `active_stream_files == 0`, `active_blocks == 0`, `MemoryManager::CurrentBytes() == 0`, and 0 leftover `.spill` files).
+- **E2E Suite**: `ctest --preset default -L e2e --output-on-failure` -> **1/1 PASS** (19.77s).
+- **ASan + UBSan**: `cmake --build --preset asan-ubsan -j8` (**0 warnings**) + targeted `ctest --preset asan-ubsan` -> **143/143 PASS** (16.05s, 0 errors, 0 leaks).
+- **TSan**: `cmake --build --preset tsan -j8` (**0 warnings**) + targeted `ctest --preset tsan` -> **111/111 PASS** (25.57s, 0 data races).
