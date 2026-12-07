@@ -95,6 +95,7 @@ TEST(ExpressionsTest, NumericExactArithmeticCaseCoalesceLikeDistinctAndBuiltins)
   EXPECT_EQ(r3.rows[0][3].GetInt4(), 5);
   EXPECT_EQ(r3.rows[0][4].GetInt4(), 1);
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -308,6 +309,7 @@ TEST(ExpressionsTest, NumericArithmeticPrecisionOverflowAndDateOps) {
   EXPECT_EQ(r_date.value()[0].rows[0][3].GetText(), "2026-02-27");
   EXPECT_EQ(r_date.value()[0].rows[0][4].GetInt4(), 1);
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -478,6 +480,7 @@ TEST(ExpressionsTest, CaseShortCircuitCoalesceNullifLikeDistinctAndBuiltins) {
   EXPECT_NE(plan_joined.find("IS NOT DISTINCT FROM"), std::string::npos)
       << plan_joined;
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }

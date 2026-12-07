@@ -204,6 +204,7 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
       "WHERE small.id IS NULL");
   EXPECT_LT(lj_exp.find("Filter"), lj_exp.find("HashJoin"));
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -329,6 +330,7 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
     EXPECT_EQ(rj->mode, RangeJoinMode::SINGLE_INEQ);
   }
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -587,6 +589,7 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
     EXPECT_EQ(joins.size(), 9u);
   }
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -697,6 +700,7 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
     EXPECT_TRUE(vals->rows.empty());
   }
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -829,6 +833,7 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
     EXPECT_EQ(ob_phys->children[0]->children[0]->schema.size(), 2u);
   }
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
