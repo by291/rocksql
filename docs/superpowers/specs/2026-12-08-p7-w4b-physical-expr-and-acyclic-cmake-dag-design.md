@@ -1,7 +1,7 @@
 # Phase 7 Wave 4b Design Spec: `PhysicalExpr` Cut, Zero-`binder` Execution, & Full-Stack 0-SCC Acyclic CMake DAG
 
 - **Date**: 2026-12-08
-- **Status**: Ready for Approval (Builder-Reviewed — all 6 findings integrated)
+- **Status**: Completed (`9ebc05b`)
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R1-upper` (dissolve `rocksql_core` completely into a strictly acyclic 14-library CMake DAG with **0 module SCCs**), `R7-ir` (introduce slot-indexed `PhysicalExpr` at the Planner/Physical boundary, eliminate 100% of `binder/`, `parser/`, `logical_plan.hpp`, and `optimizer/` includes from `src/execution/`, break the last remaining `optimizer <-> planner` 2-module SCC)
 - **Predecessor**: [Wave 4a](2026-12-07-p7-w4a-runtime-function-parser-split-design.md) (`Completed`, `7953434`)
@@ -309,3 +309,23 @@ flowchart TD
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - `ctest --preset asan-ubsan` across expression, physical plan, explain, selectivity/cost, subquery, FK/ALTER DDL, adaptive join, parallel execution, and Phase 5/6 suites (0 errors, 0 leaks).
    - `ctest --preset tsan` across parallel execution, concurrent function bootstrap, subqueries, and HTAP suites (0 data races).
+
+---
+
+## 6. Verification Summary
+
+All 4 sequential verification gates passed on commit `9ebc05b` (after whole-branch adversarial review and review-fix commit `4c45c4d`):
+
+1. **Compile-Firewall & Zero-SCC Gate**:
+   - `python3 scripts/check_layer_deps.py`: **PASS** (Rules `2a`–`2v`, `0` module SCCs — `none (acyclic module graph)`, `171` headers / `198` TUs).
+   - `CMakeLists.txt`: `rocksql_core` deleted; 14 strictly acyclic static libraries (`rocksql_common`, `rocksql_storage`, `rocksql_txn`, `rocksql_catalog`, `rocksql_parser`, `rocksql_runtime`, `rocksql_function`, `rocksql_binder`, `rocksql_physical_plan`, `rocksql_execution`, `rocksql_planner`, `rocksql_optimizer`, `rocksql_ddl`, `rocksql_server`) with `rocksql_execution` linking strictly `PUBLIC rocksql_physical_plan rocksql_runtime`.
+   - Zero compiler warnings (`-Wall -Wextra -Wpedantic`) across `default`, `asan-ubsan`, and `tsan`.
+2. **Full Default Regression Suite**:
+   - `ctest --preset default -LE e2e --output-on-failure -j4`: **897/897 PASSED (100%)** — `607` unit, `270` integration, `20` SLT.
+   - `ctest --preset default -L e2e --output-on-failure`: **1/1 PASSED (100%)** (`e2e_pytest`).
+3. **ASan + UBSan Sanitizer Gate**:
+   - `cmake --build --preset asan-ubsan -j8`: **0 warnings**.
+   - Targeted ASan+UBSan `ctest` (expressions, `PhysicalExprTest`, subqueries, explain, column bindings, selectivity/cost, FK/ALTER DDL, adaptive join, parallel execution, Phase 4/5/6 suites): **211/211 PASSED (100%)**, 0 memory errors, 0 UB, 0 leaks.
+4. **TSan Concurrency Gate**:
+   - `cmake --build --preset tsan -j8`: **0 warnings**.
+   - Targeted TSan `ctest` (concurrent function bootstrap, subqueries, parallel execution, radix finalize, paged window, runtime filters, FK concurrency, HTAP suites): **100/100 PASSED (100%)**, 0 data races.
