@@ -34,7 +34,7 @@ DOMAIN_MODULES = {
 
 # Wave 1c transitive fan-in ceilings across all `src/**/*.cpp` translation units.
 FAN_IN_CEILINGS_PCT: dict[str, float] = {
-    "txn/spill_store.hpp": 35.0,
+    "txn/spill_store.hpp": 25.0,
     "txn/txn.hpp": 20.0,
     "txn/lock_manager.hpp": 20.0,
     "txn/ssi_manager.hpp": 20.0,
@@ -687,6 +687,111 @@ def main() -> int:
         print(
             "  [OK]   window_internal.hpp is private to window*.cpp and "
             "window_operator.hpp / window*.cpp have zero txn/spill_store.hpp includes"
+        )
+
+    # 2t. HashJoin / HashAgg internal header privacy, SequentialSpillFile
+    #     retirement, and non-txn execution isolation from `txn/spill_store.hpp`:
+    #     - `execution/operators/hash_join_internal.hpp` is strictly private to
+    #       `src/execution/operators/hash_join*.cpp`.
+    #     - `execution/operators/hash_agg_internal.hpp` is strictly private to
+    #       `src/execution/operators/hash_agg*.cpp`.
+    #     - Zero non-comment references to retired `SequentialSpillFile` across
+    #       `src/` and `tests/`.
+    #     - `execution/spill_partition_set.hpp` and every `src/execution/` file
+    #       that does NOT transitively include `txn/txn.hpp` has ZERO transitive
+    #       `txn/spill_store.hpp` includes (sole allowlist:
+    #       `execution/operators/update_plan_buffer.hpp`).
+    #     - Direct `#include "txn/spill_store.hpp"` inside `src/execution/` is
+    #       confined strictly to `{"execution/operators/dml_target_pk_set.cpp",
+    #       "execution/operators/update_plan_buffer.hpp"}`.
+    hj_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "execution/operators/hash_join_internal.hpp" in incs
+        and not (
+            rel.startswith("execution/operators/hash_join")
+            and rel.endswith(".cpp")
+        )
+    )
+    ha_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "execution/operators/hash_agg_internal.hpp" in incs
+        and not (
+            rel.startswith("execution/operators/hash_agg")
+            and rel.endswith(".cpp")
+        )
+    )
+
+    seq_spill_re = re.compile(r"\bSequentialSpillFile\b")
+    seq_spill_hits: list[str] = []
+    tests_root = REPO_ROOT / "tests"
+    scan_paths = list(all_files)
+    if tests_root.exists():
+        scan_paths.extend(sorted(tests_root.rglob("*.hpp")))
+        scan_paths.extend(sorted(tests_root.rglob("*.cpp")))
+    for path in scan_paths:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        for lineno, raw_line in enumerate(code.splitlines(), 1):
+            line = re.sub(r"//.*", "", raw_line)
+            if seq_spill_re.search(line):
+                seq_spill_hits.append(f"{rel}:{lineno}")
+
+    exec_nontxn_spill_allowlist = {"execution/operators/update_plan_buffer.hpp"}
+    exec_nontxn_spill_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if rel.startswith("execution/")
+        and "txn/spill_store.hpp" in incs
+        and (
+            rel == "execution/spill_partition_set.hpp"
+            or (
+                "txn/txn.hpp" not in incs
+                and rel not in exec_nontxn_spill_allowlist
+            )
+        )
+    )
+
+    exec_direct_spill_allowlist = {
+        "execution/operators/dml_target_pk_set.cpp",
+        "execution/operators/update_plan_buffer.hpp",
+    }
+    exec_direct_spill_leaks = sorted(
+        rel
+        for rel, incs in direct_local.items()
+        if rel.startswith("execution/")
+        and "txn/spill_store.hpp" in incs
+        and rel not in exec_direct_spill_allowlist
+    )
+
+    if (
+        hj_internal_leaks
+        or ha_internal_leaks
+        or seq_spill_hits
+        or exec_nontxn_spill_leaks
+        or exec_direct_spill_leaks
+    ):
+        failures.append(
+            "Hash operator / SequentialSpillFile isolation violations: "
+            f"hj_internal_leaks={hj_internal_leaks}, "
+            f"ha_internal_leaks={ha_internal_leaks}, "
+            f"seq_spill_hits={seq_spill_hits}, "
+            f"exec_nontxn_spill_leaks={exec_nontxn_spill_leaks}, "
+            f"exec_direct_spill_leaks={exec_direct_spill_leaks}"
+        )
+        print(
+            "  [FAIL] hash operator / SequentialSpillFile isolation violations: "
+            f"hj_internal={hj_internal_leaks}, ha_internal={ha_internal_leaks}, "
+            f"seq_spill={seq_spill_hits}, nontxn_spill={exec_nontxn_spill_leaks}, "
+            f"direct_spill={exec_direct_spill_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   hash_join_internal.hpp / hash_agg_internal.hpp are private, "
+            "zero SequentialSpillFile in src/ & tests/, and non-txn execution "
+            "has zero txn/spill_store.hpp leaks"
         )
 
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
