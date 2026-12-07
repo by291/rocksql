@@ -16,6 +16,17 @@
 
 namespace rocksql::planner_detail {
 
+// Deep-copies a list of `BoundExpr` nodes for `LogicalPlanNode` construction.
+[[nodiscard]] inline std::vector<std::unique_ptr<BoundExpr>> CloneExprList(
+    const std::vector<std::unique_ptr<BoundExpr>>& src) {
+  std::vector<std::unique_ptr<BoundExpr>> out;
+  out.reserve(src.size());
+  for (const auto& e : src) {
+    out.push_back(e ? e->Clone() : nullptr);
+  }
+  return out;
+}
+
 // Deep-copies a list of `UPDATE` column assignments (`col_idx = expr`).
 [[nodiscard]] inline std::vector<BoundUpdateAssignment> CloneUpdateAssignments(
     const std::vector<BoundUpdateAssignment>& src) {

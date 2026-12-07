@@ -38,7 +38,7 @@
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"

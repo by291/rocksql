@@ -245,7 +245,7 @@ target_link_libraries(rocksql_binder
 #    DDL executor, and server.
 add_library(rocksql_core STATIC
   src/planner/logical_planner.cpp
-  src/planner/physical_planner.cpp
+  src/optimizer/physical_planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/const_eval.cpp

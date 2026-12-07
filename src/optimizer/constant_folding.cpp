@@ -39,21 +39,6 @@ namespace rocksql {
 // Shared BoundExpr Utilities
 // =============================================================================
 
-void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
-  if (sub == nullptr) {
-    return;
-  }
-
-  std::set<ColumnBinding> outer_bindings;
-  bool any_outer_binding = false;
-  if (sub->subquery != nullptr) {
-    CollectSelectOuterBindings(*sub->subquery, /*target_depth=*/1,
-                               &outer_bindings, &any_outer_binding);
-  }
-  sub->outer_col_bindings.assign(outer_bindings.begin(), outer_bindings.end());
-  sub->is_correlated = any_outer_binding;
-}
-
 void CollectReferencedBindings(const BoundExpr* expr,
                                std::unordered_set<ColumnBinding>* out_bindings) {
   if (expr == nullptr || out_bindings == nullptr) {

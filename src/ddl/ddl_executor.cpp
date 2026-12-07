@@ -37,7 +37,7 @@
 #include "optimizer/optimizer_context.hpp"
 #include "parser/ast.hpp"
 #include "planner/physical_plan.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"

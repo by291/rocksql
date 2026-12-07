@@ -2,9 +2,9 @@
 // planner/logical_planner.cpp — BoundStatement to LogicalPlanNode Builder
 // =============================================================================
 //
-// Implements `Planner::CreateLogicalPlan`, translating validated bound DML and
-// query IR (`BoundInsert`, `BoundUpdate`, `BoundDelete`, `BoundSelect`) into an
-// initial unoptimized `LogicalPlanNode` tree before RBO/CBO optimization.
+// Implements `LogicalPlanner::CreateLogicalPlan`, translating validated bound
+// DML and query IR (`BoundInsert`, `BoundUpdate`, `BoundDelete`, `BoundSelect`)
+// into an initial unoptimized `LogicalPlanNode` tree before RBO/CBO.
 //
 // Reading Order:
 //   1. Leaf relation builders (`MakeFullTableGet`, `MakeUserTableGet`,
@@ -15,10 +15,10 @@
 //      `BuildValuesPlan`, `BuildAggregateAndHaving`,
 //      `ResolveOrderByOnProjection`, `BuildSelectPlan`, `BuildInsertPlan`,
 //      `BuildUpdatePlan`, `BuildDeletePlan`).
-//   4. Public `Planner::CreateLogicalPlan` dispatch entry point.
+//   4. Public `LogicalPlanner::CreateLogicalPlan` dispatch entry point.
 // =============================================================================
 
-#include "planner/planner.hpp"
+#include "planner/logical_planner.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,13 +30,13 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "optimizer/optimizer.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql {
 namespace {
 
 using planner_detail::CloneAggList;
+using planner_detail::CloneExprList;
 using planner_detail::CloneOrderByItems;
 using planner_detail::CloneUpdateAssignments;
 
@@ -2183,7 +2183,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
 // 4. Public Logical Plan Builder Entry Point
 // -----------------------------------------------------------------------------
 
-Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
+Result<std::unique_ptr<LogicalPlanNode>> LogicalPlanner::CreateLogicalPlan(
     const BoundStatement& stmt) {
   switch (stmt.kind) {
     case BoundStmtKind::CREATE_SCHEMA:

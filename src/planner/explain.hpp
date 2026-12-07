@@ -4,17 +4,16 @@
 // planner/explain.hpp — Physical Plan EXPLAIN & EXPLAIN ANALYZE Formatter
 // =============================================================================
 //
-// Exposes physical execution plan formatting (`FormatExplainTree` and
-// `Planner::FormatExplain`) so callers including either `"planner/explain.hpp"`
-// or `"planner/planner.hpp"` can format `PhysicalPlanNode` trees with CBO
-// `(cost=.. rows=..)` estimates and optional `OperatorTelemetry` runtime stats.
+// Exposes physical execution plan formatting (`FormatExplainTree`) so
+// `rocksql_physical_plan`, `optimizer/planner.hpp`, `server`, and tests can
+// format `PhysicalPlanNode` trees with CBO `(cost=.. rows=..)` estimates and
+// optional `OperatorTelemetry` runtime stats.
 // =============================================================================
 
 #include <string>
 #include <vector>
 
 #include "planner/physical_plan.hpp"
-#include "planner/planner.hpp"
 
 namespace rocksql {
 

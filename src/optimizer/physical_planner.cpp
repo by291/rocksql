@@ -1,20 +1,15 @@
 // =============================================================================
-// planner/physical_planner.cpp — Pure Physical Slot Lowering & Planner Entry
+// optimizer/physical_planner.cpp — Physical Slot Lowering & Planner Facade
 // =============================================================================
 //
 // Implements the pure logical-to-physical boundary helpers in
 // `rocksql::planner_detail` (`BuildSlotMap`, `ResolvePhysicalExpr`,
 // `ResolvePhysicalExprList`, `ResolveIndexScanSpecRanges`, `AnnotateNodeCost`)
-// and the public `Planner::OptimizeLogicalPlan` / `Planner::CreatePhysicalPlan`
-// entry points.
-//
-// All physical search, access-path ordering enumeration, join algorithm
-// competition, sort elimination / `TopN` fusion, streaming aggregation /
-// distinct selection, `Index-Only MIN/MAX`, and Runtime Filter pushdown live in
-// `src/optimizer/physical_optimizer.{hpp,cpp}` (Phase 4.4a, Bottleneck B2-a).
+// and the public `Planner` facade (`CreateLogicalPlan`, `OptimizeLogicalPlan`,
+// `CreatePhysicalPlan`, `FormatExplain`).
 // =============================================================================
 
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -29,8 +24,10 @@
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/physical_lowering_helpers.hpp"
 #include "optimizer/physical_optimizer.hpp"
-#include "planner/physical_lowering_helpers.hpp"
+#include "planner/explain.hpp"
+#include "planner/logical_planner.hpp"
 
 namespace rocksql {
 namespace {
@@ -41,7 +38,7 @@ namespace {
 // can display and instrument the nested physical plan directly.
 Result<std::shared_ptr<const PhysicalPlanNode>> CompileSubqueryPhysicalPlan(
     const BoundSelect& subquery, const OptimizerContext& parent_ctx) {
-  auto logical_res = Planner::CreateLogicalPlan(subquery);
+  auto logical_res = LogicalPlanner::CreateLogicalPlan(subquery);
   if (!logical_res.ok()) {
     return logical_res.status();
   }
@@ -410,6 +407,11 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
 // Public Optimizer & Physical Lowering Entry Points
 // -----------------------------------------------------------------------------
 
+Result<std::unique_ptr<LogicalPlanNode>> Planner::CreateLogicalPlan(
+    const BoundStatement& stmt) {
+  return LogicalPlanner::CreateLogicalPlan(stmt);
+}
+
 std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
   return Optimizer::Optimize(std::move(plan), ctx);
@@ -437,6 +439,13 @@ Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
   ctx.catalog = catalog;
   ctx.snapshot_read_ts = snapshot_read_ts;
   return CreatePhysicalPlan(logical, ctx);
+}
+
+std::string Planner::FormatExplain(
+    const PhysicalPlanNode& plan,
+    const std::vector<OperatorTelemetry>* actual_stats,
+    double total_elapsed_ms, bool show_buffers) {
+  return FormatExplainTree(plan, actual_stats, total_elapsed_ms, show_buffers);
 }
 
 }  // namespace rocksql

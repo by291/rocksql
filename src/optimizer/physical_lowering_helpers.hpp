@@ -1,17 +1,14 @@
 #pragma once
 
 // =============================================================================
-// planner/physical_lowering_helpers.hpp — Shared Physical Slot-Resolution Utils
+// optimizer/physical_lowering_helpers.hpp — Shared Physical Slot-Resolution Utils
 // =============================================================================
 //
 // Declares the pure logical-to-physical lowering utilities (`SlotMap`,
 // `LowerContext`, `BuildSlotMap`, `ResolvePhysicalExpr*`,
 // `ResolveIndexScanSpecRanges`, `AnnotateNodeCost`) implemented in
-// `src/planner/physical_planner.cpp` and consumed by
+// `src/optimizer/physical_planner.cpp` and consumed by
 // `src/optimizer/physical_optimizer.cpp`.
-//
-// Kept separate from `planner_internal.hpp` so `logical_planner.cpp` does not
-// pull in `physical_plan.hpp` or `optimizer_context.hpp`.
 // =============================================================================
 
 #include <cstdint>

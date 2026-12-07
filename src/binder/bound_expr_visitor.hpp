@@ -1188,6 +1188,10 @@ void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
                                 std::set<ColumnBinding>* out_bindings,
                                 bool* out_any_outer_ref);
 
+// Recomputes `BoundSubqueryExpr::outer_col_bindings` (depth-1 outer refs in
+// the immediate enclosing scope) and `is_correlated` from `sub->subquery`.
+void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub);
+
 // Returns true if `expr` or any same-scope descendant is an unresolved
 // `BoundParamExpr` (`return_type.id == TypeId::SQL_NULL`). Used by aggregate
 // binders and `BindFuncCall` to defer type rejection / `collected_aggs`

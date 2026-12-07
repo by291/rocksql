@@ -22,7 +22,6 @@
 #include "function/scalar_function.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
-#include "planner/planner.hpp"
 
 namespace rocksql::optimizer_detail {
 

@@ -24,7 +24,7 @@
 #include "common/value.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

@@ -967,4 +967,20 @@ void CollectSelectOuterBindings(const BoundSelect& sel, uint32_t target_depth,
       });
 }
 
+void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
+  if (sub == nullptr) {
+    return;
+  }
+
+  std::set<ColumnBinding> outer_bindings;
+  bool any_outer_binding = false;
+  if (sub->subquery != nullptr) {
+    CollectSelectOuterBindings(*sub->subquery, /*target_depth=*/1,
+                               &outer_bindings, &any_outer_binding);
+  }
+
+  sub->outer_col_bindings.assign(outer_bindings.begin(), outer_bindings.end());
+  sub->is_correlated = any_outer_binding;
+}
+
 }  // namespace rocksql

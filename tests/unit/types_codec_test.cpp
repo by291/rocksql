@@ -28,7 +28,7 @@
 #include "execution/expression_executor.hpp"
 #include "runtime/vector.hpp"
 #include "planner/logical_plan.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "wire_test_utils.hpp"
 #include "storage/key_codec.hpp"

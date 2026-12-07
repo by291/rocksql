@@ -25,7 +25,7 @@
 #include "common/session_activity.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/parser.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"

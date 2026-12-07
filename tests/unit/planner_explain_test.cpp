@@ -24,7 +24,7 @@
 #include "execution/pipeline.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn_manager.hpp"
 

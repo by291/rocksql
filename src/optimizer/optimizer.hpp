@@ -40,10 +40,6 @@ namespace rocksql {
 void CollectReferencedBindings(const BoundExpr* expr,
                                std::unordered_set<ColumnBinding>* out_bindings);
 
-// Recomputes `BoundSubqueryExpr::outer_col_bindings` (depth-1 outer refs in
-// the immediate enclosing scope) and `is_correlated` from `sub->subquery`.
-void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub);
-
 // Flattens top-level `BoolOp::AND` trees into a flat list of conjuncts.
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
                          std::vector<std::unique_ptr<BoundExpr>>* out);

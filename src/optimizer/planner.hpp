@@ -1,7 +1,12 @@
 #pragma once
 
 // =============================================================================
-// planner/planner.hpp — Logical Plan Builder, Optimizer Entry, Lowering & EXPLAIN
+// optimizer/planner.hpp — Top-Level Planning, Optimization & EXPLAIN Facade
+// =============================================================================
+//
+// Orchestrates `LogicalPlanner::CreateLogicalPlan`, `Optimizer::Optimize`,
+// `PhysicalOptimizer::Optimize`, and `FormatExplainTree` behind the uniform
+// `Planner` facade consumed by `ddl`, `server`, and tests.
 // =============================================================================
 
 #include <cstdint>

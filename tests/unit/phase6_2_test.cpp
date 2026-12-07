@@ -39,7 +39,7 @@
 #include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"

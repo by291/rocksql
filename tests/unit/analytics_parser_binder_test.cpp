@@ -31,7 +31,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "storage/rocks_engine.hpp"
 
 using namespace rocksql;

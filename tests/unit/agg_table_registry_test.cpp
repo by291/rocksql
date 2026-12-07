@@ -44,7 +44,7 @@
 #include "function/table_function.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/parser.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 

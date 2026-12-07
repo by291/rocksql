@@ -48,7 +48,7 @@
 #include "execution/tuple_utils.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"

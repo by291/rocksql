@@ -35,7 +35,7 @@
 #include "optimizer/physical_optimizer_internal.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
-#include "planner/physical_lowering_helpers.hpp"
+#include "optimizer/physical_lowering_helpers.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql {

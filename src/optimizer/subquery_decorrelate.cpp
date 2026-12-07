@@ -69,7 +69,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "function/scalar_function.hpp"
-#include "planner/planner.hpp"
+#include "planner/logical_planner.hpp"
 
 namespace rocksql {
 namespace {
@@ -2082,7 +2082,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
 // Plans, folds, and recursively decorrelates `sub.subquery` before unnesting.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> BuildDecorrelatedInnerPlan(
     const BoundSelect& subquery) {
-  auto plan_res = Planner::CreateLogicalPlan(subquery);
+  auto plan_res = LogicalPlanner::CreateLogicalPlan(subquery);
   if (!plan_res.ok() || plan_res.value() == nullptr) {
     return nullptr;
   }

@@ -1856,11 +1856,4 @@ std::string FormatExplainTree(
   return fmt::to_string(buf);
 }
 
-std::string Planner::FormatExplain(
-    const PhysicalPlanNode& plan,
-    const std::vector<OperatorTelemetry>* actual_stats,
-    double total_elapsed_ms, bool show_buffers) {
-  return FormatExplainTree(plan, actual_stats, total_elapsed_ms, show_buffers);
-}
-
 }  // namespace rocksql

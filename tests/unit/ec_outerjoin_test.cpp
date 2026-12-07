@@ -21,7 +21,7 @@
 #include "optimizer/outer_join_simplify.hpp"
 #include "parser/parser.hpp"
 #include "planner/logical_plan.hpp"
-#include "planner/planner.hpp"
+#include "optimizer/planner.hpp"
 #include "storage/rocks_engine.hpp"
 
 namespace rocksql {
