@@ -184,7 +184,7 @@ class PhysicalWindowOperator final : public PhysicalOperator {
 
   // Persistent stateful executors and reusable output vectors declared AFTER
   // `partition_by_`, `order_by_`, and `windows_` so state trees destruct
-  // strictly before the referenced `BoundExpr` ASTs.
+  // strictly before the referenced `PhysicalExpr` trees.
   ExpressionExecutor part_exec_;
   bool part_exec_valid_ = true;
   std::vector<Vector> part_vecs_;

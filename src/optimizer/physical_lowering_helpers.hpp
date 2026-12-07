@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Declares the pure logical-to-physical lowering utilities (`SlotMap`,
-// `LowerContext`, `BuildSlotMap`, `ResolvePhysicalExpr*`,
-// `ResolveIndexScanSpecRanges`, `AnnotateNodeCost`) implemented in
+// `LowerContext`, `BuildSlotMap`, `AnnotateNodeCost`,
+// `CompileSubqueryPhysicalPlan`) implemented in
 // `src/optimizer/physical_planner.cpp` and consumed by
 // `src/optimizer/physical_optimizer.cpp`.
 // =============================================================================

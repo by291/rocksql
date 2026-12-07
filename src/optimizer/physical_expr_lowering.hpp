@@ -87,9 +87,7 @@ LowerBoundExprListToPhysical(const std::vector<std::unique_ptr<BoundExpr>>& src,
     const planner_detail::SlotMap& input_slots,
     const planner_detail::LowerContext& lctx);
 
-// Lowers a list of table `BoundCheckConstraint` entries (whose expressions are
-// bound against either `input_slots` or pre-resolved physical base-table slots
-// when `use_simple_slots == true`).
+// Lowers a list of table `BoundCheckConstraint` entries against `input_slots`.
 [[nodiscard]] Result<std::vector<PhysicalCheckConstraint>>
 LowerCheckConstraints(const std::vector<BoundCheckConstraint>& src,
                       const planner_detail::SlotMap& input_slots,

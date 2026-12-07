@@ -332,11 +332,15 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
         return test_res.status();
       }
 
-      // Deep-clone `sub.subquery` locally before pre-stamping correlated outer
-      // slot indices so competing physical join orientations lowering the same
-      // `const LogicalPlanNode` never overwrite each other's outer slots.
-      std::unique_ptr<BoundSelect> cloned_sub = CloneBoundSelect(*sub.subquery);
+      // For correlated subqueries, deep-clone `sub.subquery` locally before
+      // pre-stamping correlated outer slot indices so competing physical join
+      // orientations lowering the same `const LogicalPlanNode` never overwrite
+      // each other's outer slots. Uncorrelated subqueries require no stamping
+      // and can be compiled directly without cloning.
+      std::unique_ptr<BoundSelect> cloned_sub;
+      const BoundSelect* sub_to_compile = sub.subquery.get();
       if (sub.is_correlated) {
+        cloned_sub = CloneBoundSelect(*sub.subquery);
         Status sub_st = StampClonedSubqueryOuterSlots(
             cloned_sub.get(), /*target_depth=*/1, *input_slots);
         if (!sub_st.ok()) {
@@ -354,9 +358,10 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
             }
           }
         }
+        sub_to_compile = cloned_sub.get();
       }
 
-      auto compiled_res = compile_fn(*cloned_sub, lctx->opt_ctx);
+      auto compiled_res = compile_fn(*sub_to_compile, lctx->opt_ctx);
       if (!compiled_res.ok()) {
         return compiled_res.status();
       }

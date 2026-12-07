@@ -444,7 +444,7 @@ class HashAggSink final
 
   // Persistent worker-local stateful executors and reusable output vectors
   // declared AFTER `group_by_` and `aggregates_` so their state trees destruct
-  // strictly before the referenced `BoundExpr` ASTs.
+  // strictly before the referenced `PhysicalExpr` trees.
   struct AggExprSlots {
     ExpressionExecutor filter_exec;
     ExpressionExecutor arg_exec;

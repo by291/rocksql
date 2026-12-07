@@ -54,7 +54,7 @@ TEST(PhysicalExprTest, All13KindsCloneEqualsAndExhaustiveVisit) {
   std::vector<std::unique_ptr<PhysicalExpr>> coal_args;
   coal_args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(7)));
   coal_args.push_back(
-      std::make_unique<PhysicalParamExpr>(0, LogicalType{TypeId::INT4}));
+      std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::INT4}));
   coal_args.push_back(std::make_unique<PhysicalColumnRefExpr>(
       2, LogicalType{TypeId::INT4}, "c2"));
   coal_args.push_back(std::make_unique<PhysicalOuterColRefExpr>(

@@ -105,7 +105,8 @@ struct PhysicalConstantExpr : PhysicalExpr {
   }
 };
 
-// Positional query parameter reference (`$1` -> `param_idx == 0`).
+// Positional query parameter reference (1-based: `$1` -> `param_idx == 1`,
+// matching `BoundParamExpr`).
 struct PhysicalParamExpr : PhysicalExpr {
   uint32_t param_idx = 0;
 

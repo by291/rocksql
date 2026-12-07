@@ -422,25 +422,13 @@ Result<Value> EvalSingleRowExpr(const PhysicalExpr& expr,
   return val;
 }
 
-// Lowers a simple subquery-free `BoundExpr` (`DEFAULT`, `CHECK`, `USING`) and
-// evaluates it against a single row.
-Result<Value> EvalSingleRowExpr(const BoundExpr& expr,
-                                std::span<const LogicalType> schema_types,
-                                std::span<const Value> row_vals,
-                                const ExecContext* exec_ctx) {
-  auto phys_res = LowerSimpleBoundExprToPhysical(expr);
-  if (!phys_res.ok()) {
-    return phys_res.status();
-  }
-  return EvalSingleRowExpr(*phys_res.value(), schema_types, row_vals, exec_ctx);
-}
-
-// Parses and binds all persisted `CHECK` constraints on `tbl` against its
-// current user columns.
-Result<std::vector<std::unique_ptr<BoundExpr>>> BindAllTableChecks(
+// Parses, binds, and lowers all persisted `CHECK` constraints on `tbl` against
+// its current user columns once up front so row-streaming validation avoids
+// per-row lowering allocations.
+Result<std::vector<std::unique_ptr<PhysicalExpr>>> BindAllTableChecks(
     const TableCatalogEntry& tbl, const CatalogView& catalog) {
-  std::vector<std::unique_ptr<BoundExpr>> bound;
-  bound.reserve(tbl.check_constraints.size());
+  std::vector<std::unique_ptr<PhysicalExpr>> checks;
+  checks.reserve(tbl.check_constraints.size());
 
   for (const CheckConstraintDef& chk : tbl.check_constraints) {
     auto ast_res = Parser::ParseExpr(chk.expr_sql);
@@ -451,19 +439,23 @@ Result<std::vector<std::unique_ptr<BoundExpr>>> BindAllTableChecks(
     if (!expr_res.ok()) {
       return expr_res.status();
     }
-    bound.push_back(std::move(expr_res).value());
+    auto phys_res = LowerSimpleBoundExprToPhysical(*expr_res.value());
+    if (!phys_res.ok()) {
+      return phys_res.status();
+    }
+    checks.push_back(std::move(phys_res).value());
   }
 
-  return bound;
+  return checks;
 }
 
-// Enforces all bound `CHECK` constraints on a single user row (`NULL` passes
-// per SQL three-valued logic; `false` raises `23514 CHECK_VIOLATION`).
-Status ValidateRowChecks(const TableCatalogEntry& tbl,
-                         const std::vector<std::unique_ptr<BoundExpr>>& checks,
-                         std::span<const LogicalType> user_types,
-                         std::span<const Value> row_vals,
-                         const ExecContext* exec_ctx) {
+// Enforces all pre-lowered `CHECK` constraints on a single user row (`NULL`
+// passes per SQL three-valued logic; `false` raises `23514 CHECK_VIOLATION`).
+Status ValidateRowChecks(
+    const TableCatalogEntry& tbl,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& checks,
+    std::span<const LogicalType> user_types, std::span<const Value> row_vals,
+    const ExecContext* exec_ctx) {
   for (size_t i = 0; i < checks.size(); ++i) {
     auto eval_res = EvalSingleRowExpr(*checks[i], user_types, row_vals, exec_ctx);
     if (!eval_res.ok()) {
@@ -1677,6 +1669,10 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
   if (!bound_chk_res.ok()) {
     return bound_chk_res.status();
   }
+  auto phys_chk_res = LowerSimpleBoundExprToPhysical(*bound_chk_res.value());
+  if (!phys_chk_res.ok()) {
+    return phys_chk_res.status();
+  }
 
   if (Status st =
           GuardPostSnapshotWrites(*catalog, cur.table_id, *txn, "ADD CHECK");
@@ -1692,7 +1688,7 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
   if (Status st = StreamValidateTableRows(
           cur, *txn, exec_ctx, [&](std::span<const Value> row) -> Status {
             auto eval_res = EvalSingleRowExpr(
-                *bound_chk_res.value(), user_types,
+                *phys_chk_res.value(), user_types,
                 std::span<const Value>(row.data(), user_types.size()), exec_ctx);
             if (!eval_res.ok()) {
               return eval_res.status();
@@ -2461,6 +2457,27 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   const bool col_not_null = !updated.columns[insert_pos].nullable;
   const std::string final_col_name = spec.name;
 
+  // Pre-lower `bound_default` and `new_checks_bound` once before the metadata
+  // fast path or streaming row rewrite so row loops never re-lower expressions.
+  std::unique_ptr<PhysicalExpr> phys_default;
+  if (bound_default != nullptr) {
+    auto phys_def_res = LowerSimpleBoundExprToPhysical(*bound_default);
+    if (!phys_def_res.ok()) {
+      return phys_def_res.status();
+    }
+    phys_default = std::move(phys_def_res).value();
+  }
+
+  std::vector<std::unique_ptr<PhysicalExpr>> new_checks_phys;
+  new_checks_phys.reserve(new_checks_bound.size());
+  for (const auto& bound_chk : new_checks_bound) {
+    auto phys_chk_res = LowerSimpleBoundExprToPhysical(*bound_chk);
+    if (!phys_chk_res.ok()) {
+      return phys_chk_res.status();
+    }
+    new_checks_phys.push_back(std::move(phys_chk_res).value());
+  }
+
   // =========================================================================
   // Fast Path: O(1) Metadata-Only `ADD COLUMN` (Zero `cf_data` Row Writes)
   // =========================================================================
@@ -2474,8 +2491,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     // Evaluate `missing_default_value` ONCE at `ALTER TABLE` time (supports
     // NULL, immutable constants, and STABLE functions like `CURRENT_TIMESTAMP`).
     Value fill_val = Value::Null(col_type);
-    if (bound_default != nullptr) {
-      auto eval_res = EvalSingleRowExpr(*bound_default, {}, {}, exec_ctx);
+    if (phys_default != nullptr) {
+      auto eval_res = EvalSingleRowExpr(*phys_default, {}, {}, exec_ctx);
       if (!eval_res.ok()) {
         return eval_res.status();
       }
@@ -2546,7 +2563,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                                     : Value::Null(upd_user_types[c]));
           }
           for (size_t ci : single_col_checks) {
-            auto eval_res = EvalSingleRowExpr(*new_checks_bound[ci],
+            auto eval_res = EvalSingleRowExpr(*new_checks_phys[ci],
                                               upd_user_types, probe_row,
                                               exec_ctx);
             if (!eval_res.ok()) {
@@ -2574,7 +2591,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
                     full_user_row.push_back(fill_val);
                     for (size_t ci : multi_col_checks) {
                       auto eval_res = EvalSingleRowExpr(
-                          *new_checks_bound[ci], upd_user_types, full_user_row,
+                          *new_checks_phys[ci], upd_user_types, full_user_row,
                           exec_ctx);
                       if (!eval_res.ok()) {
                         return eval_res.status();
@@ -2754,8 +2771,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       } else {
         fill_val = Value::MakeInt8(nv_res.value());
       }
-    } else if (bound_default != nullptr) {
-      auto eval_res = EvalSingleRowExpr(*bound_default, {}, {}, exec_ctx);
+    } else if (phys_default != nullptr) {
+      auto eval_res = EvalSingleRowExpr(*phys_default, {}, {}, exec_ctx);
       if (!eval_res.ok()) {
         return eval_res.status();
       }
@@ -2779,9 +2796,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       row.push_back(old_row.back());
     }
 
-    for (size_t ci = 0; ci < new_checks_bound.size(); ++ci) {
+    for (size_t ci = 0; ci < new_checks_phys.size(); ++ci) {
       auto eval_res = EvalSingleRowExpr(
-          *new_checks_bound[ci], upd_user_types,
+          *new_checks_phys[ci], upd_user_types,
           std::span<const Value>(row.data(), upd_user_types.size()), exec_ctx);
       if (!eval_res.ok()) {
         return eval_res.status();
@@ -3369,10 +3386,15 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   // `updated` is moved into the streaming rewrite helper.
   const TableCatalogEntry check_meta = updated;
 
+  auto phys_conv_res = LowerSimpleBoundExprToPhysical(*conv_expr_res.value());
+  if (!phys_conv_res.ok()) {
+    return phys_conv_res.status();
+  }
+
   auto transform = [&](std::span<const Value> old_row)
       -> Result<std::vector<Value>> {
     auto new_val_res = EvalSingleRowExpr(
-        *conv_expr_res.value(), old_user_types,
+        *phys_conv_res.value(), old_user_types,
         std::span<const Value>(old_row.data(), old_user_types.size()),
         exec_ctx);
     if (!new_val_res.ok()) {

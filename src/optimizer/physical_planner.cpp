@@ -3,10 +3,10 @@
 // =============================================================================
 //
 // Implements the pure logical-to-physical boundary helpers in
-// `rocksql::planner_detail` (`BuildSlotMap`, `ResolvePhysicalExpr`,
-// `ResolvePhysicalExprList`, `ResolveIndexScanSpecRanges`, `AnnotateNodeCost`)
-// and the public `Planner` facade (`CreateLogicalPlan`, `OptimizeLogicalPlan`,
-// `CreatePhysicalPlan`, `FormatExplain`).
+// `rocksql::planner_detail` (`BuildSlotMap`, `AnnotateNodeCost`,
+// `CompileSubqueryPhysicalPlan`) and the public `Planner` facade
+// (`CreateLogicalPlan`, `OptimizeLogicalPlan`, `CreatePhysicalPlan`,
+// `FormatExplain`).
 // =============================================================================
 
 #include "optimizer/planner.hpp"
@@ -20,7 +20,6 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr_visitor.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"

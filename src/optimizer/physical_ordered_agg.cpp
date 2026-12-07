@@ -39,9 +39,6 @@ namespace {
 using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
-using planner_detail::CloneAggList;
-using planner_detail::CloneOrderByItems;
-using planner_detail::CloneUpdateAssignments;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 
