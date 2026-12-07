@@ -19,6 +19,7 @@ SRC_ROOT = REPO_ROOT / "src"
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]')
 
 DOMAIN_MODULES = {
+    "runtime",
     "storage",
     "txn",
     "catalog",
@@ -355,6 +356,7 @@ def main() -> int:
     # 2h. Removed dead headers must not reappear in includes.
     dead_headers = {
         "common/shared_gate.hpp",
+        "execution/memory_manager.hpp",
         "server/stats_analyzer.hpp",
         "server/wire/worker_pool.hpp",
     }
@@ -511,8 +513,8 @@ def main() -> int:
         "common/jsonb_utils.cpp",
         "execution/olap_admission_gate.hpp",
         "execution/parallel_executor.cpp",
-        "function/math_functions.cpp",
-        "function/string_functions.cpp",
+        "execution/functions/math_kernels.cpp",
+        "execution/functions/string_kernels.cpp",
     }
     forbidden_tls_hits: list[str] = []
     unexpected_tls_files: set[str] = set()
@@ -802,7 +804,113 @@ def main() -> int:
             "has zero txn/spill_store.hpp leaks"
         )
 
-    # 3. Report module-level dependency graph SCCs (visibility for future waves).
+    # 2u. Runtime, Function, Parser, Binder & Optimizer modular isolation:
+    #     - `src/runtime/`: zero transitive includes outside `{common, runtime}`.
+    #     - `src/function/`: zero transitive includes outside `{common, function}`.
+    #     - `src/parser/`: zero transitive includes of
+    #       `{function, binder, planner, optimizer, execution, ddl, server}`,
+    #       and `<pg_query.h>` strictly confined to `src/parser/`.
+    #     - `src/binder/`: zero transitive includes of
+    #       `{planner, optimizer, execution, ddl, server}`.
+    #     - `src/optimizer/`: zero transitive includes of `execution/`.
+    #     - `common/value_internal.hpp` strictly private to `src/common/value*.cpp`.
+    #     - Zero references to deleted `execution/memory_manager.hpp` in `tests/`.
+    runtime_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("runtime/")
+        for inc in incs
+        if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in {"common", "runtime"}
+    )
+    function_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("function/")
+        for inc in incs
+        if module_of(inc) in DOMAIN_MODULES and module_of(inc) not in {"common", "function"}
+    )
+    parser_forbidden = {
+        "function",
+        "binder",
+        "planner",
+        "optimizer",
+        "execution",
+        "ddl",
+        "server",
+    }
+    parser_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("parser/")
+        for inc in incs
+        if module_of(inc) in parser_forbidden
+    )
+    pg_query_leaks = sorted(
+        rel
+        for rel, sys_incs in memo_sys.items()
+        if not rel.startswith("parser/")
+        and any(inc == "pg_query.h" or inc.endswith("/pg_query.h") for inc in sys_incs)
+    )
+    binder_forbidden = {"planner", "optimizer", "execution", "ddl", "server"}
+    binder_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("binder/")
+        for inc in incs
+        if module_of(inc) in binder_forbidden
+    )
+    optimizer_exec_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("optimizer/")
+        for inc in incs
+        if inc.startswith("execution/")
+    )
+    val_owner_re = re.compile(r"common/value[^/]*\.cpp")
+    val_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "common/value_internal.hpp" in incs and not val_owner_re.fullmatch(rel)
+    )
+    mem_mgr_test_leaks = sorted(
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in test_paths
+        if "execution/memory_manager.hpp" in parse_includes(path)[0]
+    )
+
+    if (
+        runtime_leaks
+        or function_leaks
+        or parser_leaks
+        or pg_query_leaks
+        or binder_leaks
+        or optimizer_exec_leaks
+        or val_internal_leaks
+        or mem_mgr_test_leaks
+    ):
+        failures.append(
+            "Modular isolation (Rule 2u) violations: "
+            f"runtime={runtime_leaks}, function={function_leaks}, "
+            f"parser={parser_leaks}, pg_query={pg_query_leaks}, "
+            f"binder={binder_leaks}, optimizer_exec={optimizer_exec_leaks}, "
+            f"value_internal={val_internal_leaks}, "
+            f"mem_mgr_tests={mem_mgr_test_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 2u modular isolation violations: "
+            f"runtime={runtime_leaks}, function={function_leaks}, "
+            f"parser={parser_leaks}, pg_query={pg_query_leaks}, "
+            f"binder={binder_leaks}, optimizer_exec={optimizer_exec_leaks}, "
+            f"value_internal={val_internal_leaks}, "
+            f"mem_mgr_tests={mem_mgr_test_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   runtime/, function/, parser/ (<pg_query.h>), binder/, and "
+            "optimizer/ (zero execution/) isolation + value_internal.hpp privacy enforced"
+        )
+
+    # 3. Compute & enforce module-level dependency graph SCC ceiling.
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
     for rel, incs in direct_local.items():
@@ -817,12 +925,17 @@ def main() -> int:
                 mod_edges[src_mod].add(dst_mod)
 
     sccs = [c for c in tarjan_scc(mod_nodes, mod_edges) if len(c) > 1]
-    print("\nModule-level strongly connected components (informational):")
+    print("\nModule-level strongly connected components (ceiling: <= 1 cycle of <= 2 modules):")
     if sccs:
         for comp in sccs:
             print(f"  cycle: {' <-> '.join(comp)}")
     else:
         print("  none (acyclic module graph)")
+
+    if len(sccs) > 1 or any(len(c) > 2 for c in sccs):
+        failures.append(
+            f"Module SCC ceiling exceeded (limit <= 1 cycle of <= 2 modules): {sccs}"
+        )
 
     if failures:
         print("\nLAYER DEPENDENCY CHECK FAILED:")
