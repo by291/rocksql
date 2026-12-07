@@ -198,6 +198,12 @@ TEST(TempBlockManagerTest,
   TempBlockHandle h2(&mgr, id2.value());
   EXPECT_EQ(tracker_b.used_bytes(), tracker_b_used_before);
   EXPECT_GE(mgr.GetStats().eviction_count, 1u);
+  // Regression check: `TempBlockManager` must pass `runs = 1` and exact
+  // uncompressed payload bytes (`8192`) to `MemoryTracker::RecordSpill`.
+  EXPECT_EQ(tracker_a.spill_count(), 1u);
+  EXPECT_EQ(tracker_a.spilled_uncompressed_bytes(), 8192u);
+  EXPECT_GT(tracker_a.spilled_bytes(), 0u);
+  EXPECT_LT(tracker_a.spilled_bytes(), tracker_a.spilled_uncompressed_bytes());
 
   auto id3 = mgr.CreateBlock(a3, &tracker_a, SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(id3.ok());

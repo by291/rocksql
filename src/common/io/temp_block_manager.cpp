@@ -633,7 +633,8 @@ Result<TempBlockId> TempBlockManager::CreateBlock(
     total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
                                        std::memory_order_relaxed);
     if (tracker != nullptr) {
-      tracker->RecordSpill(disk_bytes, static_cast<uint64_t>(raw_len));
+      tracker->RecordSpill(disk_bytes, /*runs=*/1,
+                           static_cast<uint64_t>(raw_len));
     }
     raw_bytes.clear();
     raw_bytes.shrink_to_fit();
@@ -952,7 +953,8 @@ Status TempBlockManager::EvictBlock(TempBlockId id) {
     total_spilled_bytes_raw_.fetch_add(static_cast<uint64_t>(raw_len),
                                        std::memory_order_relaxed);
     if (bound_tracker != nullptr) {
-      bound_tracker->RecordSpill(disk_bytes, static_cast<uint64_t>(raw_len));
+      bound_tracker->RecordSpill(disk_bytes, /*runs=*/1,
+                                 static_cast<uint64_t>(raw_len));
     }
   }
 
