@@ -665,7 +665,9 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
                   ->SetOptions(RocksEngineTestAccess::CfData(db->engine()),
                                {{"disable_auto_compactions", "true"}})
                   .ok());
-  Session sess(db.get());
+  std::optional<Session> sess_opt;
+  sess_opt.emplace(db.get());
+  Session& sess = *sess_opt;
 
   ASSERT_TRUE(
       sess.Execute("CREATE TABLE t_int (id INT PRIMARY KEY, grp INT, payload TEXT)")
@@ -733,6 +735,7 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
   ASSERT_TRUE(sess.Execute("RESET enable_seqscan").ok());
 
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  sess_opt.reset();
   db.reset();
   std::filesystem::remove_all(dir);
 }
@@ -1904,7 +1907,9 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
 
-  Session sess(db.get());
+  std::optional<Session> sess_opt;
+  sess_opt.emplace(db.get());
+  Session& sess = *sess_opt;
   auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
     auto res = sess.Execute(sql);
     EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
@@ -2422,7 +2427,9 @@ TEST(Phase54bTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
 
-  Session sess(db.get());
+  std::optional<Session> sess_opt;
+  sess_opt.emplace(db.get());
+  Session& sess = *sess_opt;
   auto run_sql = [&](const std::string& sql) -> std::vector<std::vector<Value>> {
     auto res = sess.Execute(sql);
     EXPECT_TRUE(res.ok()) << sql << " => " << res.status().message();
@@ -2464,6 +2471,7 @@ TEST(Phase54bTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip
   EXPECT_EQ(r4, r1);
 
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  sess_opt.reset();
   db.reset();
   std::filesystem::remove_all(db_dir);
 }
