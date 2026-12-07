@@ -700,6 +700,7 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     }
   }
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -881,6 +882,7 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   EXPECT_EQ(rows[0][1].GetInt4(), 100);
   EXPECT_EQ(rows[0][2].GetInt4(), 50);
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }
@@ -980,6 +982,7 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   ASSERT_EQ(exec_res.value()[0].rows.size(), 1u);
   EXPECT_EQ(exec_res.value()[0].rows[0][0].GetInt4(), 3);
 
+  s.reset();
   db.reset();
   std::filesystem::remove_all(tmp);
 }

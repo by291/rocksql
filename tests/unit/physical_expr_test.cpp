@@ -436,18 +436,18 @@ TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
-  Session session(db.get());
+  auto session = db->CreateSession();
 
-  ASSERT_TRUE(session.Execute("CREATE TABLE small_t (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(session->Execute("CREATE TABLE small_t (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
-      session.Execute("CREATE TABLE big_t (id INT PRIMARY KEY, v INT)").ok());
-  ASSERT_TRUE(session.Execute("INSERT INTO small_t VALUES (1), (2)").ok());
+      session->Execute("CREATE TABLE big_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(session->Execute("INSERT INTO small_t VALUES (1), (2)").ok());
   ASSERT_TRUE(
       session
-          .Execute("INSERT INTO big_t SELECT g, g FROM generate_series(1, 500) g")
+          ->Execute("INSERT INTO big_t SELECT g, g FROM generate_series(1, 500) g")
           .ok());
-  ASSERT_TRUE(session.Execute("ANALYZE small_t").ok());
-  ASSERT_TRUE(session.Execute("ANALYZE big_t").ok());
+  ASSERT_TRUE(session->Execute("ANALYZE small_t").ok());
+  ASSERT_TRUE(session->Execute("ANALYZE big_t").ok());
 
   auto parsed = Parser::Parse(
       "SELECT small_t.id, big_t.v FROM small_t JOIN big_t ON small_t.id = big_t.id");
@@ -496,6 +496,7 @@ TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
   EXPECT_DOUBLE_EQ(inlj->cost_spec.spill_io_penalty, 0.22);
   EXPECT_GT(inlj->cost_spec.default_table_rows, 0.0);
 
+  session.reset();
   db.reset();
   std::filesystem::remove_all(dir, ec);
 }
@@ -516,14 +517,14 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
-  Session session(db.get());
+  auto session = db->CreateSession();
 
   // Multi-hop FK cascade with non-trivial DEFAULT expression (`90 + 9 = 99`)
   // and a CHECK constraint on the cascaded child table.
-  ASSERT_TRUE(session.Execute("CREATE TABLE parent (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(session->Execute("CREATE TABLE parent (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
       session
-          .Execute(
+          ->Execute(
               "CREATE TABLE child ("
               "  id INT PRIMARY KEY,"
               "  pid INT DEFAULT (90 + 9) REFERENCES parent(id) ON DELETE SET DEFAULT,"
@@ -531,14 +532,14 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
               ")")
           .ok());
   ASSERT_TRUE(
-      session.Execute("INSERT INTO parent VALUES (1), (99)").ok());
-  ASSERT_TRUE(session.Execute("INSERT INTO child VALUES (10, 1)").ok());
+      session->Execute("INSERT INTO parent VALUES (1), (99)").ok());
+  ASSERT_TRUE(session->Execute("INSERT INTO child VALUES (10, 1)").ok());
 
   // Deleting parent(1) triggers `ON DELETE SET DEFAULT` -> `child.pid = 99`,
   // passing both FK lookup and `CHECK (pid > 0)` via lowered `PhysicalExpr`s.
-  ASSERT_TRUE(session.Execute("DELETE FROM parent WHERE id = 1").ok());
+  ASSERT_TRUE(session->Execute("DELETE FROM parent WHERE id = 1").ok());
 
-  auto q1 = session.Execute("SELECT id, pid FROM child");
+  auto q1 = session->Execute("SELECT id, pid FROM child");
   ASSERT_TRUE(q1.ok()) << q1.status().message();
   ASSERT_EQ(q1.value()[0].rows.size(), 1u);
   EXPECT_EQ(q1.value()[0].rows[0][0].GetInt4(), 10);
@@ -547,23 +548,24 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
   // Now verify CHECK rejection when `ON DELETE SET DEFAULT` produces a value
   // that violates `CHECK (pid > 0)`:
   ASSERT_TRUE(
-      session.Execute("CREATE TABLE p2 (id INT PRIMARY KEY)").ok());
+      session->Execute("CREATE TABLE p2 (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(
       session
-          .Execute(
+          ->Execute(
               "CREATE TABLE c2 ("
               "  id INT PRIMARY KEY,"
               "  pid INT DEFAULT (-5) REFERENCES p2(id) ON DELETE SET DEFAULT,"
               "  CHECK (pid > 0)"
               ")")
           .ok());
-  ASSERT_TRUE(session.Execute("INSERT INTO p2 VALUES (-5), (1)").ok());
-  ASSERT_TRUE(session.Execute("INSERT INTO c2 VALUES (20, 1)").ok());
+  ASSERT_TRUE(session->Execute("INSERT INTO p2 VALUES (-5), (1)").ok());
+  ASSERT_TRUE(session->Execute("INSERT INTO c2 VALUES (20, 1)").ok());
 
-  auto bad_del = session.Execute("DELETE FROM p2 WHERE id = 1");
+  auto bad_del = session->Execute("DELETE FROM p2 WHERE id = 1");
   ASSERT_FALSE(bad_del.ok());
   EXPECT_EQ(bad_del.status().sql_state(), SqlState::CHECK_VIOLATION);
 
+  session.reset();
   db.reset();
   std::filesystem::remove_all(dir, ec);
 }
