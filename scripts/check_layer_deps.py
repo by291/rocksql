@@ -585,6 +585,68 @@ def main() -> int:
             "::open/::lseek/::pread/::pwrite calls"
         )
 
+    # 2p. Zero RTTI `dynamic_cast<` in non-comment code across `src/`:
+    #     parallel sinks use `ParallelSinkBase<Derived, SinkKind>` and
+    #     sources use explicit virtual hooks.
+    dynamic_cast_re = re.compile(r"\bdynamic_cast\s*<")
+    dynamic_cast_hits: list[str] = []
+    for path in all_files:
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        for lineno, raw_line in enumerate(code.splitlines(), 1):
+            line = re.sub(r"//.*", "", raw_line)
+            if dynamic_cast_re.search(line):
+                dynamic_cast_hits.append(f"{rel}:{lineno}")
+
+    if dynamic_cast_hits:
+        failures.append(f"RTTI dynamic_cast found in src/: {dynamic_cast_hits}")
+        print(f"  [FAIL] dynamic_cast violations: {dynamic_cast_hits}")
+    else:
+        print("  [OK]   zero dynamic_cast<...> uses across src/")
+
+    # 2q. `execution/pipeline_builder_internal.hpp` is strictly private to
+    #     `src/execution/pipeline_builder*.cpp`.
+    pb_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "execution/pipeline_builder_internal.hpp" in incs
+        and not (rel.startswith("execution/pipeline_builder") and rel.endswith(".cpp"))
+    )
+    if pb_internal_leaks:
+        failures.append(
+            f"execution/pipeline_builder_internal.hpp leaked outside pipeline_builder*.cpp: "
+            f"{pb_internal_leaks}"
+        )
+        print(f"  [FAIL] pipeline_builder_internal.hpp leaks: {pb_internal_leaks}")
+    else:
+        print(
+            "  [OK]   execution/pipeline_builder_internal.hpp is private to "
+            "src/execution/pipeline_builder*.cpp"
+        )
+
+    # 2r. `execution/pipeline.hpp` and `execution/pipeline_driver.hpp` must have
+    #     ZERO transitive includes of umbrella `execution/operator.hpp` or any
+    #     concrete `execution/operators/*` header; and `pipeline_builder*.{hpp,cpp}`
+    #     must never include umbrella `execution/operator.hpp`.
+    pipeline_hdr_leaks: list[str] = []
+    for hdr in ("execution/pipeline.hpp", "execution/pipeline_driver.hpp"):
+        for inc in sorted(memo_local.get(hdr, set())):
+            if inc == "execution/operator.hpp" or inc.startswith("execution/operators/"):
+                pipeline_hdr_leaks.append(f"{hdr} -> {inc}")
+    for rel, incs in sorted(memo_local.items()):
+        if rel.startswith("execution/pipeline_builder") and "execution/operator.hpp" in incs:
+            pipeline_hdr_leaks.append(f"{rel} -> execution/operator.hpp")
+
+    if pipeline_hdr_leaks:
+        failures.append(f"Pipeline header isolation violations: {pipeline_hdr_leaks}")
+        print(f"  [FAIL] pipeline header isolation violations: {pipeline_hdr_leaks}")
+    else:
+        print(
+            "  [OK]   pipeline.hpp & pipeline_driver.hpp have zero operator.hpp / "
+            "operators/* includes (and pipeline_builder* avoids umbrella operator.hpp)"
+        )
+
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
