@@ -600,15 +600,19 @@ class SeqScanBatchKernel {
     }
   }
 
-  // Runs one `GetData()` invocation over `fetch_batch`:
+  // Runs one `GetData()` invocation over `ensure_init` + `fetch_batch`:
+  //   - `ensure_init()` runs INSIDE `ScanTimingGuard` and `ScopedRocksPerfGuard`
+  //     so lazy `txn_->ScanRange(...)` (`DBIter` creation + `Seek()`) captures
+  //     RocksDB block-cache/I/O counters and scan timing accurately. Returns
+  //     `true` to continue scanning, or `false` to finish immediately.
   //   - `fetch_batch(chunk, &raw_arena_, batch_cap)` returns
   //     `Result<FetchedRowBatch>`.
   //   - `on_error_or_cancel()` releases caller iterators + `ReleaseBuffers()`
   //     strictly without flipping `telemetry_flushed_`.
-  template <typename FetchFn, typename OnCleanupFn>
+  template <typename EnsureInitFn, typename FetchFn, typename OnCleanupFn>
   [[nodiscard]] Result<SourceResult> RunBatch(
-      size_t batch_cap, DataChunk* chunk, FetchFn&& fetch_batch,
-      OnCleanupFn&& on_error_or_cancel) {
+      size_t batch_cap, DataChunk* chunk, EnsureInitFn&& ensure_init,
+      FetchFn&& fetch_batch, OnCleanupFn&& on_error_or_cancel) {
     const bool self_time = (pushed_filter_ != nullptr && telemetry_ != nullptr);
     const auto call_t0 = self_time ? std::chrono::steady_clock::now()
                                    : std::chrono::steady_clock::time_point{};
@@ -631,6 +635,16 @@ class SeqScanBatchKernel {
       }
     } timing_guard{self_time, call_t0, &call_filter_ms, &local_scan_ms_};
     ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
+
+    auto init_res = ensure_init();
+    if (!init_res.ok()) {
+      on_error_or_cancel();
+      return init_res.status();
+    }
+    if (!init_res.value()) {
+      chunk->Reset();
+      return SourceResult::FINISHED;
+    }
 
     const std::span<const ActiveRuntimeFilter> active_rfs =
         (active_rfs_ != nullptr) ? std::span<const ActiveRuntimeFilter>(*active_rfs_)
@@ -833,53 +847,6 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
         "PhysicalSeqScan::GetData: chunk column count mismatch");
   }
 
-  if (!initialized_) {
-    rf_short_circuited_ = scan_detail::ResolveActiveRuntimeFilters(
-        rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_);
-    initialized_ = true;
-    if (rf_short_circuited_) {
-      chunk->Reset();
-      return SourceResult::FINISHED;
-    }
-
-    // Narrow the table scan key range when active Runtime Filters constrain
-    // the leading Primary Key column (`pk_col_indices[0]`).
-    std::string narrowed_start;
-    std::string narrowed_end;
-    bool range_empty = false;
-    ComputeNarrowedTableRange(*table_, active_rfs_, &narrowed_start,
-                              &narrowed_end, &range_empty);
-    if (range_empty) {
-      rf_short_circuited_ = true;
-      chunk->Reset();
-      return SourceResult::FINISHED;
-    }
-
-    // Build the two-stage late-materialization plan AFTER RF resolution.
-    ComputeLateMatPlan(projected_col_indices_, active_rfs_,
-                       pushed_filter_.get(), &early_targets_, &late_targets_,
-                       &use_two_stage_);
-    kernel_->ConfigureLateMat(&early_targets_, &late_targets_, &active_rfs_,
-                              use_two_stage_);
-
-    iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
-                            ScanDirection::FORWARD, read_opts_);
-    if (!iter_) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "PhysicalSeqScan failed to open MVCC range iterator");
-    }
-  }
-
-  if (rf_short_circuited_ || iter_ == nullptr) {
-    chunk->Reset();
-    return SourceResult::FINISHED;
-  }
-
-  if (!iter_->status().ok()) {
-    return iter_->status();
-  }
-
   // Clamp per-batch fetch count to `max_batch_rows_` (when unfiltered) and
   // `chunk->capacity()` so small-LIMIT / adaptive-chunk pipelines never exceed
   // allocated vector capacity.
@@ -890,6 +857,52 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
   if (chunk->capacity() > 0) {
     batch_cap = std::min(batch_cap, chunk->capacity());
   }
+
+  auto ensure_init = [&]() -> Result<bool> {
+    if (!initialized_) {
+      rf_short_circuited_ = scan_detail::ResolveActiveRuntimeFilters(
+          rf_probes_, output_types_.size(), exec_ctx_, &active_rfs_);
+      initialized_ = true;
+      if (rf_short_circuited_) {
+        return false;
+      }
+
+      // Narrow the table scan key range when active Runtime Filters constrain
+      // the leading Primary Key column (`pk_col_indices[0]`).
+      std::string narrowed_start;
+      std::string narrowed_end;
+      bool range_empty = false;
+      ComputeNarrowedTableRange(*table_, active_rfs_, &narrowed_start,
+                                &narrowed_end, &range_empty);
+      if (range_empty) {
+        rf_short_circuited_ = true;
+        return false;
+      }
+
+      // Build the two-stage late-materialization plan AFTER RF resolution.
+      ComputeLateMatPlan(projected_col_indices_, active_rfs_,
+                         pushed_filter_.get(), &early_targets_, &late_targets_,
+                         &use_two_stage_);
+      kernel_->ConfigureLateMat(&early_targets_, &late_targets_, &active_rfs_,
+                                use_two_stage_);
+
+      iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
+                              ScanDirection::FORWARD, read_opts_);
+      if (!iter_) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalSeqScan failed to open MVCC range iterator");
+      }
+    }
+
+    if (rf_short_circuited_ || iter_ == nullptr) {
+      return false;
+    }
+    if (!iter_->status().ok()) {
+      return iter_->status();
+    }
+    return true;
+  };
 
   auto fetch_serial =
       [&](DataChunk* dst, RawRowArena* arena,
@@ -951,7 +964,8 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
     kernel_->ReleaseBuffers();
   };
 
-  return kernel_->RunBatch(batch_cap, chunk, fetch_serial, on_cleanup);
+  return kernel_->RunBatch(batch_cap, chunk, ensure_init, fetch_serial,
+                           on_cleanup);
 }
 
 // =============================================================================
@@ -1023,10 +1037,11 @@ class SeqScanWorkerSource final : public PhysicalSource {
       return FetchModeBBatch(arena, cap);
     };
 
+    auto ensure_init = []() -> Result<bool> { return true; };
     auto on_cleanup = [&]() noexcept { ReleaseBuffers(); };
 
-    return kernel_.RunBatch(kStandardVectorSize, chunk, fetch_parallel,
-                            on_cleanup);
+    return kernel_.RunBatch(kStandardVectorSize, chunk, ensure_init,
+                            fetch_parallel, on_cleanup);
   }
 
  private:
