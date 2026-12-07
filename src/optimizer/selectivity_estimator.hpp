@@ -19,11 +19,12 @@
 
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
+#include "common/expr_enums.hpp"
 #include "function/table_function.hpp"
-#include "parser/ast_enums.hpp"
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/physical_expr.hpp"
 
 namespace rocksql::optimizer_detail {
 
@@ -34,8 +35,18 @@ using SelectivityConfig = rocksql::SelectivityConfig;
     const std::vector<ColumnStatSource>& col_sources,
     SelectivityConfig sel_cfg = {});
 
+[[nodiscard]] double EstimateSelectivityPhysical(
+    const PhysicalExpr* predicate,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg = {});
+
 [[nodiscard]] double EstimateAndConjunctsSelectivityPhysical(
     const std::vector<const BoundExpr*>& conjuncts,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg = {});
+
+[[nodiscard]] double EstimateAndConjunctsSelectivityPhysical(
+    const std::vector<const PhysicalExpr*>& conjuncts,
     const std::vector<ColumnStatSource>& col_sources,
     SelectivityConfig sel_cfg = {});
 
@@ -53,6 +64,12 @@ using SelectivityConfig = rocksql::SelectivityConfig;
     const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
     double base_rows, SelectivityConfig sel_cfg = {});
 
+[[nodiscard]] double EstimateSingleRangeSelectivity(
+    const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
+    const PhysicalIndexScanRange& rng,
+    const std::optional<TableStats>& tbl_stats, double base_rows,
+    SelectivityConfig sel_cfg = {});
+
 // Describes one equi-join key pair `(left_src, right_src)` for unified
 // FK-PK referential-integrity + MCV/NDV join selectivity estimation.
 struct EquiJoinPairSpec {
@@ -67,6 +84,9 @@ struct EquiJoinPairSpec {
 // lossy narrowing casts (`INT8 -> INT4`, `TIMESTAMP -> DATE`, etc.).
 [[nodiscard]] const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
     const BoundExpr* expr) noexcept;
+
+[[nodiscard]] const PhysicalColumnRefExpr* UnwrapLosslessJoinColRef(
+    const PhysicalExpr* expr) noexcept;
 
 [[nodiscard]] double EstimateEquiJoinPairSelectivity(
     const ColumnStatSource* l_src, const ColumnStatSource* r_src,
@@ -83,6 +103,14 @@ struct EquiJoinPairSpec {
 [[nodiscard]] CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params = kDefaultCostParameters,
+    SelectivityConfig sel_cfg = {},
+    const JoinCostContext* join_ctx = nullptr);
+
+[[nodiscard]] CostEstimate EstimateJoinStepPhysical(
+    JoinType join_type, const CostEstimate& left_est,
+    const CostEstimate& right_est, const PhysicalExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
     const CostParameters& params = kDefaultCostParameters,
     SelectivityConfig sel_cfg = {},
@@ -106,7 +134,15 @@ void ApplyIndexSpecPinnedConstants(
     const std::vector<uint32_t>& projected_col_indices,
     std::vector<ColumnStatSource>* sources);
 
+void ApplyIndexSpecPinnedConstants(
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+    const std::vector<uint32_t>& projected_col_indices,
+    std::vector<ColumnStatSource>* sources);
+
 void ApplyFilterPinnedConstantsPhysical(const BoundExpr* predicate,
+                                        std::vector<ColumnStatSource>* sources);
+
+void ApplyFilterPinnedConstantsPhysical(const PhysicalExpr* predicate,
                                         std::vector<ColumnStatSource>* sources);
 
 void ClearPinnedConstantsPhysical(
@@ -120,6 +156,9 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept;
 [[nodiscard]] ColumnStatSource ProjectColumnStatSource(
     const BoundExpr* expr, const ColumnStatSource& child_src);
 
+[[nodiscard]] ColumnStatSource ProjectColumnStatSource(
+    const PhysicalExpr* expr, const ColumnStatSource& child_src);
+
 // Estimates distinct output rows for one `GROUP BY` grouping set using
 // per-scan-instance multi-column `ndistinct` greedy subset covering and
 // Cardenas / Yao occupancy scaling when upstream filters reduce `child_rows`
@@ -131,6 +170,11 @@ void ClearPinnedConstantsLogical(LogicalColumnStatMap* col_sources) noexcept;
 
 [[nodiscard]] double EstimateMultiColDistinctRowsPhysical(
     const std::vector<const BoundExpr*>& exprs,
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats = true, double unknown_col_default_ndv = 10.0);
+
+[[nodiscard]] double EstimateMultiColDistinctRowsPhysical(
+    const std::vector<const PhysicalExpr*>& exprs,
     const std::vector<ColumnStatSource>& col_sources, double child_rows,
     bool enable_extended_stats = true, double unknown_col_default_ndv = 10.0);
 
@@ -164,11 +208,16 @@ struct TableFuncEstimate {
     const std::vector<std::unique_ptr<BoundExpr>>& args,
     const std::vector<ColumnSchema>& schema);
 
+[[nodiscard]] TableFuncEstimate EstimateTableFuncProperties(
+    const TableFunction* func,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& args,
+    const std::vector<ColumnSchema>& schema);
+
 // Stats-driven cardinality calibration for `SET_OP` (`INTERSECT [ALL]` and
 // `EXCEPT [ALL]`), shared identically across `LogicalPropertyDeriver` and
 // `CostModel::EstimatePhysicalNode`.
 [[nodiscard]] double EstimateSetOpRows(
-    ast::SetOpKind op, double left_rows, double right_rows,
+    SetOpKind op, double left_rows, double right_rows,
     const std::vector<const ColumnStatSource*>& left_srcs,
     const std::vector<const ColumnStatSource*>& right_srcs,
     bool enable_extended_stats = true);

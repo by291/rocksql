@@ -25,6 +25,7 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "planner/physical_expr_visitor.hpp"
 
 namespace rocksql {
 
@@ -49,6 +50,23 @@ bool HasUnsafeParallelExpr(const BoundExpr* expr) {
   });
 }
 
+bool HasUnsafeParallelExpr(const PhysicalExpr* expr) {
+  if (expr == nullptr) {
+    return false;
+  }
+  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& e) -> bool {
+    if (e.kind == PhysicalExprKind::SUBQUERY) {
+      return true;
+    }
+    if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
+      return sf.func != nullptr &&
+             sf.func->volatility == FunctionVolatility::VOLATILE;
+    }
+    return false;
+  });
+}
+
 // Mirrors `ForEachPhysicalNodeExpr` for `LogicalAggregate` / `PhysicalHashAgg`.
 bool HasUnsafeAggExpr(
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
@@ -66,11 +84,44 @@ bool HasUnsafeAggExpr(
   return false;
 }
 
+bool HasUnsafeAggExpr(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& group_by,
+    const std::vector<PhysicalAggSpec>& aggregates) {
+  for (const auto& g : group_by) {
+    if (HasUnsafeParallelExpr(g.get())) {
+      return true;
+    }
+  }
+  for (const PhysicalAggSpec& a : aggregates) {
+    for (const auto& arg : a.args) {
+      if (HasUnsafeParallelExpr(arg.get())) {
+        return true;
+      }
+    }
+    if (HasUnsafeParallelExpr(a.filter_expr.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Mirrors `ForEachPhysicalNodeExpr` for `SORT` and `TOP_N` nodes.
 bool HasUnsafeOrderExpr(const std::vector<BoundOrderByItem>& order_by,
                         const BoundExpr* limit_expr,
                         const BoundExpr* offset_expr) {
   for (const BoundOrderByItem& item : order_by) {
+    if (HasUnsafeParallelExpr(item.expr.get())) {
+      return true;
+    }
+  }
+  return HasUnsafeParallelExpr(limit_expr) ||
+         HasUnsafeParallelExpr(offset_expr);
+}
+
+bool HasUnsafeOrderExpr(const std::vector<PhysicalOrderByItem>& order_by,
+                        const PhysicalExpr* limit_expr,
+                        const PhysicalExpr* offset_expr) {
+  for (const PhysicalOrderByItem& item : order_by) {
     if (HasUnsafeParallelExpr(item.expr.get())) {
       return true;
     }
@@ -115,6 +166,15 @@ bool AggListHasDistinct(
   return false;
 }
 
+bool AggListHasDistinct(const std::vector<PhysicalAggSpec>& aggs) noexcept {
+  for (const PhysicalAggSpec& a : aggs) {
+    if (a.is_distinct) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Fetches persisted `TableStats` for `table` when `catalog` is non-null.
 std::optional<TableStats> LookupTableStats(const TableCatalogEntry* table,
                                            const CatalogView& catalog) {
@@ -124,21 +184,17 @@ std::optional<TableStats> LookupTableStats(const TableCatalogEntry* table,
   return catalog.GetTableStats(table->table_id);
 }
 
-std::optional<int64_t> ExtractConstLimitValue(const BoundExpr* expr) noexcept {
-  return CostModel::ExtractConstLimitValue(expr);
-}
+namespace {
 
-// Estimates post-LIMIT/OFFSET row cardinality. Constant expressions use exact
-// arithmetic; non-constant dynamic `LIMIT` expressions fall back to a
-// conservative cap so upstream operators remain reasonably priced.
-double EstimateLimitRows(double child_rows, const BoundExpr* limit_expr,
-                         const BoundExpr* offset_expr) noexcept {
-  const double offset_rows =
-      static_cast<double>(ExtractConstLimitValue(offset_expr).value_or(0));
+template <typename ExprT>
+double EstimateLimitRowsT(double child_rows, const ExprT* limit_expr,
+                          const ExprT* offset_expr) noexcept {
+  const double offset_rows = static_cast<double>(
+      CostModel::ExtractConstLimitValue(offset_expr).value_or(0));
   double rem = std::max(0.0, child_rows - offset_rows);
 
   if (limit_expr != nullptr) {
-    if (const auto const_limit = ExtractConstLimitValue(limit_expr);
+    if (const auto const_limit = CostModel::ExtractConstLimitValue(limit_expr);
         const_limit.has_value()) {
       rem = std::min(rem, static_cast<double>(*const_limit));
     } else {
@@ -150,24 +206,21 @@ double EstimateLimitRows(double child_rows, const BoundExpr* limit_expr,
   return rem;
 }
 
-// Estimates post-LIMIT/OFFSET `(rows, total_cost, startup_cost)` using the
-// child's `startup_cost` vs streaming run cost (`child.cost - child.startup_cost`).
-// When a static constant `LIMIT` stops a streaming subtree early (e.g.
-// `Limit(IndexScan)`), only the fetched fraction of streaming cost is charged,
-// whereas full pipeline blockers (`Sort`, `HashAgg`, `Distinct`) still pay
-// their full `startup_cost`.
-CostEstimate EstimateLimitCost(const CostEstimate& child_est,
-                               const BoundExpr* limit_expr,
-                               const BoundExpr* offset_expr) noexcept {
-  const double rem = EstimateLimitRows(child_est.rows, limit_expr, offset_expr);
+template <typename ExprT>
+CostEstimate EstimateLimitCostT(const CostEstimate& child_est,
+                                const ExprT* limit_expr,
+                                const ExprT* offset_expr) noexcept {
+  const double rem = EstimateLimitRowsT(child_est.rows, limit_expr, offset_expr);
   const double child_startup = std::clamp(child_est.startup_cost, 0.0,
                                           std::max(0.0, child_est.cost));
   const double run_cost = std::max(0.0, child_est.cost - child_startup);
 
-  const std::optional<int64_t> const_limit = ExtractConstLimitValue(limit_expr);
+  const std::optional<int64_t> const_limit =
+      CostModel::ExtractConstLimitValue(limit_expr);
   const std::optional<int64_t> const_offset =
-      (offset_expr == nullptr) ? std::optional<int64_t>{0}
-                               : ExtractConstLimitValue(offset_expr);
+      (offset_expr == nullptr)
+          ? std::optional<int64_t>{0}
+          : CostModel::ExtractConstLimitValue(offset_expr);
 
   if (!const_limit.has_value() || !const_offset.has_value()) {
     return CostEstimate{rem, child_est.cost, child_startup};
@@ -186,6 +239,30 @@ CostEstimate EstimateLimitCost(const CostEstimate& child_est,
 
   return CostEstimate{rem, child_startup + run_cost * fetch_frac,
                       child_startup + run_cost * offset_frac};
+}
+
+}  // namespace
+
+double EstimateLimitRows(double child_rows, const BoundExpr* limit_expr,
+                         const BoundExpr* offset_expr) noexcept {
+  return EstimateLimitRowsT(child_rows, limit_expr, offset_expr);
+}
+
+double EstimateLimitRows(double child_rows, const PhysicalExpr* limit_expr,
+                         const PhysicalExpr* offset_expr) noexcept {
+  return EstimateLimitRowsT(child_rows, limit_expr, offset_expr);
+}
+
+CostEstimate EstimateLimitCost(const CostEstimate& child_est,
+                               const BoundExpr* limit_expr,
+                               const BoundExpr* offset_expr) noexcept {
+  return EstimateLimitCostT(child_est, limit_expr, offset_expr);
+}
+
+CostEstimate EstimateLimitCost(const CostEstimate& child_est,
+                               const PhysicalExpr* limit_expr,
+                               const PhysicalExpr* offset_expr) noexcept {
+  return EstimateLimitCostT(child_est, limit_expr, offset_expr);
 }
 
 }  // namespace cost_detail
@@ -279,8 +356,24 @@ double CostModel::EstimateSelectivity(
                                                        sel_cfg);
 }
 
+double CostModel::EstimateSelectivity(
+    const PhysicalExpr* predicate,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateSelectivityPhysical(predicate, col_sources,
+                                                       sel_cfg);
+}
+
 double CostModel::EstimateAndConjunctsSelectivity(
     const std::vector<const BoundExpr*>& conjuncts,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
+      conjuncts, col_sources, sel_cfg);
+}
+
+double CostModel::EstimateAndConjunctsSelectivity(
+    const std::vector<const PhysicalExpr*>& conjuncts,
     const std::vector<ColumnStatSource>& col_sources,
     SelectivityConfig sel_cfg) {
   return optimizer_detail::EstimateAndConjunctsSelectivityPhysical(
@@ -403,10 +496,13 @@ double CostModel::EstimateMultiIndexScanCost(
   return collect_cost + combine_cost + fetch_cost;
 }
 
-double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
-                                               const IndexScanSpec& spec,
-                                               const CatalogView& catalog,
-                                               SelectivityConfig sel_cfg) {
+namespace {
+
+template <typename ExprT>
+double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
+                                     const IndexScanSpecT<ExprT>& spec,
+                                     const CatalogView& catalog,
+                                     SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
   }
@@ -418,7 +514,7 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
   const double base_rows =
       (tbl_stats.has_value() && tbl_stats->row_count > 0)
           ? static_cast<double>(tbl_stats->row_count)
-          : kDefaultTableRows;
+          : CostModel::kDefaultTableRows;
 
   std::vector<uint32_t> key_cols;
   if (spec.index.has_value()) {
@@ -430,48 +526,45 @@ double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
     key_cols = table.pk_col_indices;
   }
 
-  // Combine per-range selectivities using inclusion-exclusion independence so
-  // overlapping multi-range OR/IN scans remain bounded cleanly in `[0, 1]`.
   double fail_prob = 1.0;
-  for (const IndexScanRange& rng : spec.ranges) {
-    const double rng_sel = EstimateSingleRangeSelectivity(
+  for (const IndexScanRangeT<ExprT>& rng : spec.ranges) {
+    const double rng_sel = optimizer_detail::EstimateSingleRangeSelectivity(
         table, key_cols, rng, tbl_stats, base_rows, sel_cfg);
     fail_prob *= (1.0 - rng_sel);
   }
   return std::clamp(1.0 - fail_prob, 0.0, 1.0);
 }
 
-double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
-                                           const IndexScanSpec& spec,
-                                           const CatalogView& catalog,
-                                           SelectivityConfig sel_cfg) {
+template <typename ExprT>
+double EstimateInljPerProbeRowsT(const TableCatalogEntry& table,
+                                 const IndexScanSpecT<ExprT>& spec,
+                                 const CatalogView& catalog,
+                                 SelectivityConfig sel_cfg) {
   if (spec.ranges.empty()) {
     return 0.0;
   }
 
-  const double base_rows = EstimateSeqScanRows(table, catalog);
+  const double base_rows = CostModel::EstimateSeqScanRows(table, catalog);
   const bool has_stats =
       (static_cast<bool>(catalog) &&
        catalog.GetTableStats(table.table_id).has_value());
 
   double sel = 0.0;
   if (has_stats) {
-    sel = EstimateIndexSpecSelectivity(table, spec, catalog, sel_cfg);
+    sel = CostModel::EstimateIndexSpecSelectivity(table, spec, catalog,
+                                                  sel_cfg);
   } else {
-    // Without table statistics, apply per-prefix equality selectivity (`0.1^m`)
-    // so selective FK/PK equality probes accurately beat full-table HashJoin
-    // while unfiltered large outer tables still prefer HashJoin.
     double fail_prob = 1.0;
-    for (const IndexScanRange& rng : spec.ranges) {
+    for (const IndexScanRangeT<ExprT>& rng : spec.ranges) {
       double r_sel = 1.0;
       if (rng.is_point_lookup) {
         r_sel = 1.0 / std::max(1.0, base_rows);
       } else {
         for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
-          r_sel *= kDefaultEqSelectivity;
+          r_sel *= CostModel::kDefaultEqSelectivity;
         }
         if (rng.range_low.has_value() || rng.range_high.has_value()) {
-          r_sel *= kDefaultRangeSelectivity;
+          r_sel *= CostModel::kDefaultRangeSelectivity;
         }
       }
       fail_prob *= (1.0 - std::clamp(r_sel, 0.0, 1.0));
@@ -481,10 +574,40 @@ double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
 
   double per_probe = base_rows * sel;
   if (spec.AllPointLookups()) {
-    per_probe =
-        std::min(per_probe, static_cast<double>(spec.ranges.size()));
+    per_probe = std::min(per_probe, static_cast<double>(spec.ranges.size()));
   }
   return std::max(0.0, per_probe);
+}
+
+}  // namespace
+
+double CostModel::EstimateIndexSpecSelectivity(const TableCatalogEntry& table,
+                                               const IndexScanSpec& spec,
+                                               const CatalogView& catalog,
+                                               SelectivityConfig sel_cfg) {
+  return EstimateIndexSpecSelectivityT<BoundExpr>(table, spec, catalog,
+                                                  sel_cfg);
+}
+
+double CostModel::EstimateIndexSpecSelectivity(
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+    const CatalogView& catalog, SelectivityConfig sel_cfg) {
+  return EstimateIndexSpecSelectivityT<PhysicalExpr>(table, spec, catalog,
+                                                     sel_cfg);
+}
+
+double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
+                                           const IndexScanSpec& spec,
+                                           const CatalogView& catalog,
+                                           SelectivityConfig sel_cfg) {
+  return EstimateInljPerProbeRowsT<BoundExpr>(table, spec, catalog, sel_cfg);
+}
+
+double CostModel::EstimateInljPerProbeRows(const TableCatalogEntry& table,
+                                           const PhysicalIndexScanSpec& spec,
+                                           const CatalogView& catalog,
+                                           SelectivityConfig sel_cfg) {
+  return EstimateInljPerProbeRowsT<PhysicalExpr>(table, spec, catalog, sel_cfg);
 }
 
 double CostModel::EstimateInljCost(
@@ -512,6 +635,17 @@ double CostModel::EstimateInljCost(
 CostEstimate CostModel::EstimateJoinStep(
     JoinType join_type, const CostEstimate& left_est,
     const CostEstimate& right_est, const BoundExpr* condition,
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
+  return optimizer_detail::EstimateJoinStepPhysical(
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params, sel_cfg, join_ctx);
+}
+
+CostEstimate CostModel::EstimateJoinStep(
+    JoinType join_type, const CostEstimate& left_est,
+    const CostEstimate& right_est, const PhysicalExpr* condition,
     const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
     const CostParameters& params, SelectivityConfig sel_cfg,
     const JoinCostContext* join_ctx) {
@@ -1209,6 +1343,26 @@ std::optional<int64_t> CostModel::ExtractConstLimitValue(
   return std::nullopt;
 }
 
+std::optional<int64_t> CostModel::ExtractConstLimitValue(
+    const PhysicalExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != PhysicalExprKind::CONSTANT) {
+    return std::nullopt;
+  }
+
+  const Value& v = static_cast<const PhysicalConstantExpr&>(*expr).value;
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+
+  if (v.Type().id == TypeId::INT8) {
+    return std::max<int64_t>(0, v.GetInt8());
+  }
+  if (v.Type().id == TypeId::INT4) {
+    return std::max<int64_t>(0, static_cast<int64_t>(v.GetInt4()));
+  }
+  return std::nullopt;
+}
+
 CostEstimate CostModel::EstimateSortCost(
     const CostEstimate& child_est, const CostParameters& params,
     double row_width_bytes, uint64_t work_mem_bytes,
@@ -1566,6 +1720,10 @@ bool CostModel::ExprHasUnsafeParallel(const BoundExpr* expr) {
   return HasUnsafeParallelExpr(expr);
 }
 
+bool CostModel::ExprHasUnsafeParallel(const PhysicalExpr* expr) {
+  return HasUnsafeParallelExpr(expr);
+}
+
 bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
                                                 const OptimizerContext* ctx) {
   switch (node.kind) {
@@ -1739,19 +1897,22 @@ double CostModel::EstimateTableRowWidthBytes(
   return ::rocksql::EstimateTableRowWidthBytes(table, tbl_stats);
 }
 
-double CostModel::EstimateIndexKeyWidthBytes(
-    const TableCatalogEntry& table, const IndexScanSpec& spec,
+namespace {
+
+double EstimateIndexEntryWidthBytes(
+    const TableCatalogEntry& table,
+    const std::optional<IndexCatalogEntry>& index_opt,
     const std::optional<TableStats>& tbl_stats) noexcept {
-  if (!spec.index.has_value()) {
-    return EstimateTableRowWidthBytes(table, tbl_stats);
+  if (!index_opt.has_value()) {
+    return ::rocksql::EstimateTableRowWidthBytes(table, tbl_stats);
   }
 
   // Secondary RocksDB index entries store `(index key columns, distinct PK
   // columns)` without wide non-indexed payload columns.
   std::vector<uint32_t> entry_cols;
-  entry_cols.reserve(spec.index->key_columns.size() +
+  entry_cols.reserve(index_opt->key_columns.size() +
                      table.pk_col_indices.size());
-  for (const IndexColumnDef& kc : spec.index->key_columns) {
+  for (const IndexColumnDef& kc : index_opt->key_columns) {
     if (std::find(entry_cols.begin(), entry_cols.end(), kc.col_idx) ==
         entry_cols.end()) {
       entry_cols.push_back(kc.col_idx);
@@ -1764,7 +1925,7 @@ double CostModel::EstimateIndexKeyWidthBytes(
     }
   }
 
-  double width = kTupleHeaderOverheadBytes;
+  double width = CostModel::kTupleHeaderOverheadBytes;
   for (uint32_t col_idx : entry_cols) {
     if (col_idx >= table.columns.size()) {
       width += 8.0;
@@ -1785,6 +1946,20 @@ double CostModel::EstimateIndexKeyWidthBytes(
     width += std::max(1.0, (1.0 - null_frac) * col_w);
   }
   return width;
+}
+
+}  // namespace
+
+double CostModel::EstimateIndexKeyWidthBytes(
+    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const std::optional<TableStats>& tbl_stats) noexcept {
+  return EstimateIndexEntryWidthBytes(table, spec.index, tbl_stats);
+}
+
+double CostModel::EstimateIndexKeyWidthBytes(
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+    const std::optional<TableStats>& tbl_stats) noexcept {
+  return EstimateIndexEntryWidthBytes(table, spec.index, tbl_stats);
 }
 
 double CostModel::EstimateSchemaRowWidthBytes(

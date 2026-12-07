@@ -34,12 +34,13 @@ namespace {
 template <typename Traits>
 CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
                                const CostEstimate& right_est,
-                               const BoundExpr* condition,
+                               const typename Traits::Expr::Expr* condition,
                                const typename Traits::Map& combined_sources,
                                bool is_hash_join,
                                const CostParameters& params,
                                SelectivityConfig sel_cfg = {},
                                const JoinCostContext* join_ctx = nullptr) {
+  using ET = typename Traits::Expr;
   const double l_rows = std::max(0.0, left_est.rows);
   const double r_rows = std::max(0.0, right_est.rows);
 
@@ -55,25 +56,27 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
       out_rows = l_rows * r_rows;
     }
   } else {
-    std::vector<const BoundExpr*> conjuncts;
-    CollectAndConjunctViews(condition, &conjuncts);
+    std::vector<const typename ET::Expr*> conjuncts;
+    CollectAndConjunctViewsT<typename ET::Expr>(condition, &conjuncts);
 
     double total_sel = 1.0;
     std::vector<EquiJoinPairSpec> equi_pairs;
-    std::vector<const BoundExpr*> residual_conjuncts;
+    std::vector<const typename ET::Expr*> residual_conjuncts;
     equi_pairs.reserve(conjuncts.size());
     residual_conjuncts.reserve(conjuncts.size());
 
-    for (const BoundExpr* c : conjuncts) {
+    for (const typename ET::Expr* c : conjuncts) {
       if (c == nullptr) {
         continue;
       }
-      if (c->kind == BoundExprKind::BINARY) {
-        const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+      if (c->kind == ET::Kind::BINARY) {
+        const auto& bin = static_cast<const typename ET::Binary&>(*c);
         if (bin.op == BinaryOp::EQ ||
             bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
-          const auto* l_ref = UnwrapCastColumnRef(bin.left.get());
-          const auto* r_ref = UnwrapCastColumnRef(bin.right.get());
+          const auto* l_ref =
+              UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get());
+          const auto* r_ref =
+              UnwrapCastColumnRefT<typename ET::Expr>(bin.right.get());
           typename Traits::Key l_key{};
           typename Traits::Key r_key{};
           if (l_ref != nullptr && r_ref != nullptr &&
@@ -165,33 +168,34 @@ CostEstimate EstimateJoinStepT(JoinType join_type, const CostEstimate& left_est,
 }
 
 template <typename Traits>
-void ApplyFilterPinnedConstantsT(const BoundExpr* predicate,
+void ApplyFilterPinnedConstantsT(const typename Traits::Expr::Expr* predicate,
                                  typename Traits::Map* col_sources) {
+  using ET = typename Traits::Expr;
   if (predicate == nullptr || col_sources == nullptr) {
     return;
   }
 
-  std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(predicate, &conjuncts);
-  for (const BoundExpr* c : conjuncts) {
-    if (c == nullptr || c->kind != BoundExprKind::BINARY) {
+  std::vector<const typename ET::Expr*> conjuncts;
+  CollectAndConjunctViewsT<typename ET::Expr>(predicate, &conjuncts);
+  for (const typename ET::Expr* c : conjuncts) {
+    if (c == nullptr || c->kind != ET::Kind::BINARY) {
       continue;
     }
-    const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    const auto& bin = static_cast<const typename ET::Binary&>(*c);
     if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
       continue;
     }
 
-    const BoundColumnRefExpr* col_ref = nullptr;
-    const BoundConstantExpr* const_expr = nullptr;
-    if (bin.left->kind == BoundExprKind::COLUMN_REF &&
-        bin.right->kind == BoundExprKind::CONSTANT) {
-      col_ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
-      const_expr = static_cast<const BoundConstantExpr*>(bin.right.get());
-    } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
-               bin.left->kind == BoundExprKind::CONSTANT) {
-      col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
-      const_expr = static_cast<const BoundConstantExpr*>(bin.left.get());
+    const typename ET::ColumnRef* col_ref = nullptr;
+    const typename ET::Constant* const_expr = nullptr;
+    if (bin.left->kind == ET::Kind::COLUMN_REF &&
+        bin.right->kind == ET::Kind::CONSTANT) {
+      col_ref = static_cast<const typename ET::ColumnRef*>(bin.left.get());
+      const_expr = static_cast<const typename ET::Constant*>(bin.right.get());
+    } else if (bin.right->kind == ET::Kind::COLUMN_REF &&
+               bin.left->kind == ET::Kind::CONSTANT) {
+      col_ref = static_cast<const typename ET::ColumnRef*>(bin.right.get());
+      const_expr = static_cast<const typename ET::Constant*>(bin.left.get());
     }
 
     if (col_ref != nullptr && const_expr != nullptr &&
@@ -207,16 +211,16 @@ void ApplyFilterPinnedConstantsT(const BoundExpr* predicate,
   }
 }
 
-}  // namespace
-
-const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
-    const BoundExpr* expr) noexcept {
+template <typename ExprT>
+const typename ExprTraits<ExprT>::ColumnRef* UnwrapLosslessJoinColRefT(
+    const ExprT* expr) noexcept {
+  using ET = ExprTraits<ExprT>;
   while (expr != nullptr) {
-    if (expr->kind == BoundExprKind::COLUMN_REF) {
-      return static_cast<const BoundColumnRefExpr*>(expr);
+    if (expr->kind == ET::Kind::COLUMN_REF) {
+      return static_cast<const typename ET::ColumnRef*>(expr);
     }
-    if (expr->kind == BoundExprKind::CAST) {
-      const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    if (expr->kind == ET::Kind::CAST) {
+      const auto& cast = static_cast<const typename ET::Cast&>(*expr);
       if (cast.arg == nullptr) {
         return nullptr;
       }
@@ -235,6 +239,109 @@ const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
     return nullptr;
   }
   return nullptr;
+}
+
+template <typename ExprT>
+void ApplyIndexSpecPinnedConstantsT(
+    const TableCatalogEntry& table, const IndexScanSpecT<ExprT>& spec,
+    const std::vector<uint32_t>& projected_col_indices,
+    std::vector<ColumnStatSource>* sources) {
+  using ET = ExprTraits<ExprT>;
+  if (spec.ranges.size() != 1 || sources == nullptr) {
+    return;
+  }
+
+  std::vector<uint32_t> key_cols;
+  if (spec.index.has_value()) {
+    key_cols.reserve(spec.index->key_columns.size());
+    for (const IndexColumnDef& kc : spec.index->key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+  } else {
+    key_cols = table.pk_col_indices;
+  }
+
+  const IndexScanRangeT<ExprT>& rng = spec.ranges[0];
+  for (size_t i = 0; i < rng.eq_prefix_exprs.size() && i < key_cols.size();
+       ++i) {
+    const ExprT* eq_expr = rng.eq_prefix_exprs[i].get();
+    if (eq_expr == nullptr || eq_expr->kind != ET::Kind::CONSTANT) {
+      continue;
+    }
+    const Value& val =
+        static_cast<const typename ET::Constant&>(*eq_expr).value;
+    if (val.IsNull()) {
+      continue;
+    }
+
+    const uint32_t key_col_idx = key_cols[i];
+    for (size_t p = 0; p < projected_col_indices.size() && p < sources->size();
+         ++p) {
+      if (projected_col_indices[p] == key_col_idx) {
+        (*sources)[p].pinned_constant = val;
+      }
+    }
+  }
+}
+
+template <typename ExprT>
+ColumnStatSource ProjectColumnStatSourceT(const ExprT* expr,
+                                          const ColumnStatSource& child_src) {
+  using ET = ExprTraits<ExprT>;
+  ColumnStatSource out = child_src;
+  if (expr == nullptr || expr->kind == ET::Kind::COLUMN_REF) {
+    return out;
+  }
+
+  std::vector<LogicalType> cast_chain;
+  const ExprT* cur = expr;
+  while (cur != nullptr && cur->kind == ET::Kind::CAST) {
+    cast_chain.push_back(cur->return_type);
+    cur = static_cast<const typename ET::Cast*>(cur)->arg.get();
+  }
+
+  if (out.pinned_constant.has_value()) {
+    Value folded = *out.pinned_constant;
+    bool cast_ok = true;
+    for (auto it = cast_chain.rbegin(); it != cast_chain.rend(); ++it) {
+      auto res = folded.CastTo(*it);
+      if (!res.ok()) {
+        cast_ok = false;
+        break;
+      }
+      folded = std::move(res).value();
+    }
+    if (cast_ok) {
+      out.pinned_constant = std::move(folded);
+    } else {
+      out.pinned_constant.reset();
+    }
+  }
+
+  if (!cast_chain.empty()) {
+    const LogicalType target = cast_chain.front();
+    const bool safe_widening =
+        (out.col_type == target) ||
+        (out.col_type.id == TypeId::INT4 && target.id == TypeId::INT8);
+    if (!safe_widening) {
+      out.col_stats.reset();
+      out.scan_instance_id = 0;
+      out.col_type = target;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+const BoundColumnRefExpr* UnwrapLosslessJoinColRef(
+    const BoundExpr* expr) noexcept {
+  return UnwrapLosslessJoinColRefT<BoundExpr>(expr);
+}
+
+const PhysicalColumnRefExpr* UnwrapLosslessJoinColRef(
+    const PhysicalExpr* expr) noexcept {
+  return UnwrapLosslessJoinColRefT<PhysicalExpr>(expr);
 }
 
 // Unified PostgreSQL `eqjoinsel` equi-join selectivity estimator for a pair of
@@ -397,95 +504,27 @@ void ApplyIndexSpecPinnedConstants(
     const TableCatalogEntry& table, const IndexScanSpec& spec,
     const std::vector<uint32_t>& projected_col_indices,
     std::vector<ColumnStatSource>* sources) {
-  if (spec.ranges.size() != 1 || sources == nullptr) {
-    return;
-  }
-
-  std::vector<uint32_t> key_cols;
-  if (spec.index.has_value()) {
-    key_cols.reserve(spec.index->key_columns.size());
-    for (const IndexColumnDef& kc : spec.index->key_columns) {
-      key_cols.push_back(kc.col_idx);
-    }
-  } else {
-    key_cols = table.pk_col_indices;
-  }
-
-  const IndexScanRange& rng = spec.ranges[0];
-  for (size_t i = 0; i < rng.eq_prefix_exprs.size() && i < key_cols.size();
-       ++i) {
-    const BoundExpr* eq_expr = rng.eq_prefix_exprs[i].get();
-    if (eq_expr == nullptr || eq_expr->kind != BoundExprKind::CONSTANT) {
-      continue;
-    }
-    const Value& val = static_cast<const BoundConstantExpr&>(*eq_expr).value;
-    if (val.IsNull()) {
-      continue;
-    }
-
-    const uint32_t key_col_idx = key_cols[i];
-    for (size_t p = 0; p < projected_col_indices.size() && p < sources->size();
-         ++p) {
-      if (projected_col_indices[p] == key_col_idx) {
-        (*sources)[p].pinned_constant = val;
-      }
-    }
-  }
+  ApplyIndexSpecPinnedConstantsT<BoundExpr>(table, spec, projected_col_indices,
+                                            sources);
 }
 
-// Records direct `col = <non-null constant>` equalities from `predicate` onto
-// `sources[col_idx].pinned_constant`.
-
+void ApplyIndexSpecPinnedConstants(
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+    const std::vector<uint32_t>& projected_col_indices,
+    std::vector<ColumnStatSource>* sources) {
+  ApplyIndexSpecPinnedConstantsT<PhysicalExpr>(table, spec,
+                                               projected_col_indices, sources);
+}
 
 ColumnStatSource ProjectColumnStatSource(const BoundExpr* expr,
                                          const ColumnStatSource& child_src) {
-  ColumnStatSource out = child_src;
-  if (expr == nullptr || expr->kind == BoundExprKind::COLUMN_REF) {
-    return out;
-  }
-
-  std::vector<LogicalType> cast_chain;
-  const BoundExpr* cur = expr;
-  while (cur != nullptr && cur->kind == BoundExprKind::CAST) {
-    cast_chain.push_back(cur->return_type);
-    cur = static_cast<const BoundCastExpr*>(cur)->arg.get();
-  }
-
-  if (out.pinned_constant.has_value()) {
-    Value folded = *out.pinned_constant;
-    bool cast_ok = true;
-    for (auto it = cast_chain.rbegin(); it != cast_chain.rend(); ++it) {
-      auto res = folded.CastTo(*it);
-      if (!res.ok()) {
-        cast_ok = false;
-        break;
-      }
-      folded = std::move(res).value();
-    }
-    if (cast_ok) {
-      out.pinned_constant = std::move(folded);
-    } else {
-      out.pinned_constant.reset();
-    }
-  }
-
-  // Only keep base `col_stats` if the output type preserves the original type
-  // family cleanly without lossy rounding (e.g., `FLOAT8 -> INT4` changes
-  // cardinality/bounds and must not reuse raw `FLOAT8` histograms).
-  if (!cast_chain.empty()) {
-    const LogicalType target = cast_chain.front();
-    const bool safe_widening =
-        (out.col_type == target) ||
-        (out.col_type.id == TypeId::INT4 && target.id == TypeId::INT8);
-    if (!safe_widening) {
-      out.col_stats.reset();
-      out.scan_instance_id = 0;
-      out.col_type = target;
-    }
-  }
-  return out;
+  return ProjectColumnStatSourceT<BoundExpr>(expr, child_src);
 }
 
+ColumnStatSource ProjectColumnStatSource(const PhysicalExpr* expr,
+                                         const ColumnStatSource& child_src) {
+  return ProjectColumnStatSourceT<PhysicalExpr>(expr, child_src);
+}
 
 CostEstimate EstimateJoinStepPhysical(
     JoinType join_type, const CostEstimate& left_est,
@@ -494,6 +533,17 @@ CostEstimate EstimateJoinStepPhysical(
     const CostParameters& params, SelectivityConfig sel_cfg,
     const JoinCostContext* join_ctx) {
   return EstimateJoinStepT<PhysicalColLookup>(
+      join_type, left_est, right_est, condition, combined_sources, is_hash_join,
+      params, sel_cfg, join_ctx);
+}
+
+CostEstimate EstimateJoinStepPhysical(
+    JoinType join_type, const CostEstimate& left_est,
+    const CostEstimate& right_est, const PhysicalExpr* condition,
+    const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+    const CostParameters& params, SelectivityConfig sel_cfg,
+    const JoinCostContext* join_ctx) {
+  return EstimateJoinStepT<PhysicalExprColLookup>(
       join_type, left_est, right_est, condition, combined_sources, is_hash_join,
       params, sel_cfg, join_ctx);
 }
@@ -770,6 +820,11 @@ void ApplyFilterPinnedConstantsPhysical(
   ApplyFilterPinnedConstantsT<PhysicalColLookup>(predicate, sources);
 }
 
+void ApplyFilterPinnedConstantsPhysical(
+    const PhysicalExpr* predicate, std::vector<ColumnStatSource>* sources) {
+  ApplyFilterPinnedConstantsT<PhysicalExprColLookup>(predicate, sources);
+}
+
 void ClearPinnedConstantsPhysical(
     std::vector<ColumnStatSource>* sources) noexcept {
   if (sources == nullptr) {
@@ -1016,8 +1071,11 @@ double EstimateMultiColDistinctRowsLogical(
                                      unknown_col_default_ndv, nullptr);
 }
 
-double EstimateMultiColDistinctRowsPhysical(
-    const std::vector<const BoundExpr*>& exprs,
+namespace {
+
+template <typename ExprT>
+double EstimateMultiColDistinctRowsPhysicalT(
+    const std::vector<const ExprT*>& exprs,
     const std::vector<ColumnStatSource>& col_sources, double child_rows,
     bool enable_extended_stats, double unknown_col_default_ndv) {
   if (exprs.empty()) {
@@ -1029,8 +1087,8 @@ double EstimateMultiColDistinctRowsPhysical(
   std::unordered_set<uint32_t> seen_slots;
   size_t unknown_count = 0;
 
-  for (const BoundExpr* expr : exprs) {
-    const auto* ref = UnwrapCastColumnRef(expr);
+  for (const ExprT* expr : exprs) {
+    const auto* ref = UnwrapCastColumnRefT<ExprT>(expr);
     if (ref != nullptr && ref->col_idx < col_sources.size()) {
       if (!seen_slots.insert(ref->col_idx).second) {
         continue;
@@ -1046,6 +1104,26 @@ double EstimateMultiColDistinctRowsPhysical(
   return EstimateDistinctFromSources(sources, unknown_count, child_rows,
                                      enable_extended_stats,
                                      unknown_col_default_ndv, nullptr);
+}
+
+}  // namespace
+
+double EstimateMultiColDistinctRowsPhysical(
+    const std::vector<const BoundExpr*>& exprs,
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats, double unknown_col_default_ndv) {
+  return EstimateMultiColDistinctRowsPhysicalT<BoundExpr>(
+      exprs, col_sources, child_rows, enable_extended_stats,
+      unknown_col_default_ndv);
+}
+
+double EstimateMultiColDistinctRowsPhysical(
+    const std::vector<const PhysicalExpr*>& exprs,
+    const std::vector<ColumnStatSource>& col_sources, double child_rows,
+    bool enable_extended_stats, double unknown_col_default_ndv) {
+  return EstimateMultiColDistinctRowsPhysicalT<PhysicalExpr>(
+      exprs, col_sources, child_rows, enable_extended_stats,
+      unknown_col_default_ndv);
 }
 
 std::optional<double> EstimateDistinctNodeRowsLogical(
@@ -1115,9 +1193,11 @@ namespace {
 // Unwraps lossless integer widening (`INT4 -> INT8`), identity, or `SQL_NULL`
 // casts inserted by `BindGenerateSeries` / `BindUnnest` before inspecting a
 // constant literal.
-const BoundExpr* UnwrapLosslessTableFuncArgCast(const BoundExpr* expr) noexcept {
-  while (expr != nullptr && expr->kind == BoundExprKind::CAST) {
-    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+template <typename ExprT>
+const ExprT* UnwrapLosslessTableFuncArgCastT(const ExprT* expr) noexcept {
+  using ET = ExprTraits<ExprT>;
+  while (expr != nullptr && expr->kind == ET::Kind::CAST) {
+    const auto& cast = static_cast<const typename ET::Cast&>(*expr);
     if (cast.arg == nullptr) {
       return expr;
     }
@@ -1141,12 +1221,14 @@ struct ConstIntArg {
   int64_t value = 0;
 };
 
-ConstIntArg ExtractConstIntArg(const BoundExpr* expr) noexcept {
-  const BoundExpr* unwrapped = UnwrapLosslessTableFuncArgCast(expr);
-  if (unwrapped == nullptr || unwrapped->kind != BoundExprKind::CONSTANT) {
+template <typename ExprT>
+ConstIntArg ExtractConstIntArgT(const ExprT* expr) noexcept {
+  using ET = ExprTraits<ExprT>;
+  const ExprT* unwrapped = UnwrapLosslessTableFuncArgCastT<ExprT>(expr);
+  if (unwrapped == nullptr || unwrapped->kind != ET::Kind::CONSTANT) {
     return {};
   }
-  const Value& v = static_cast<const BoundConstantExpr&>(*unwrapped).value;
+  const Value& v = static_cast<const typename ET::Constant&>(*unwrapped).value;
   if (v.IsNull()) {
     return ConstIntArg{/*is_const=*/true, /*is_null=*/true, 0};
   }
@@ -1321,12 +1403,11 @@ double SafeClampRows(double est, double cap) noexcept {
   return std::clamp(est, 1.0, cap);
 }
 
-}  // namespace
-
-TableFuncEstimate EstimateTableFuncProperties(
-    const TableFunction* func,
-    const std::vector<std::unique_ptr<BoundExpr>>& args,
+template <typename ExprT>
+TableFuncEstimate EstimateTableFuncPropertiesT(
+    const TableFunction* func, const std::vector<std::unique_ptr<ExprT>>& args,
     const std::vector<ColumnSchema>& schema) {
+  using ET = ExprTraits<ExprT>;
   TableFuncEstimate out;
   out.col_sources.resize(schema.size());
   for (size_t i = 0; i < schema.size(); ++i) {
@@ -1346,11 +1427,11 @@ TableFuncEstimate EstimateTableFuncProperties(
       return out;
     }
 
-    const ConstIntArg start_arg = ExtractConstIntArg(args[0].get());
-    const ConstIntArg stop_arg = ExtractConstIntArg(args[1].get());
+    const ConstIntArg start_arg = ExtractConstIntArgT<ExprT>(args[0].get());
+    const ConstIntArg stop_arg = ExtractConstIntArgT<ExprT>(args[1].get());
     const ConstIntArg step_arg =
         (args.size() >= 3)
-            ? ExtractConstIntArg(args[2].get())
+            ? ExtractConstIntArgT<ExprT>(args[2].get())
             : ConstIntArg{/*is_const=*/true, /*is_null=*/false, 1};
 
     // Preserve runtime errors in any sibling argument before marking empty,
@@ -1358,7 +1439,8 @@ TableFuncEstimate EstimateTableFuncProperties(
     // `BindGenerateSeries` so unfolded `generate_series(1, NULL)` still prunes.
     const bool any_arg_fault =
         std::any_of(args.begin(), args.end(), [](const auto& a) {
-          return MayRaiseRuntimeError(UnwrapLosslessTableFuncArgCast(a.get()));
+          return MayRaiseRuntimeError(
+              UnwrapLosslessTableFuncArgCastT<ExprT>(a.get()));
         });
 
     if ((start_arg.is_const && start_arg.is_null) ||
@@ -1446,13 +1528,15 @@ TableFuncEstimate EstimateTableFuncProperties(
       return out;
     }
 
-    const BoundExpr* unwrapped = UnwrapLosslessTableFuncArgCast(args[0].get());
+    const ExprT* unwrapped =
+        UnwrapLosslessTableFuncArgCastT<ExprT>(args[0].get());
     if (unwrapped == nullptr) {
       return out;
     }
 
-    if (unwrapped->kind == BoundExprKind::CONSTANT) {
-      const Value& v = static_cast<const BoundConstantExpr&>(*unwrapped).value;
+    if (unwrapped->kind == ET::Kind::CONSTANT) {
+      const Value& v =
+          static_cast<const typename ET::Constant&>(*unwrapped).value;
       if (v.IsNull()) {
         out.estimated_rows = 0.0;
         out.known_empty = true;
@@ -1465,13 +1549,13 @@ TableFuncEstimate EstimateTableFuncProperties(
       return out;
     }
 
-    // Handle unfolded `ARRAY[e1, e2, ...]` (`BoundScalarFuncExpr` with
+    // Handle unfolded `ARRAY[e1, e2, ...]` (`ScalarFuncExpr` with
     // `func->name == "__make_array"`). Check `MayRaiseRuntimeError` per
     // element (never on `__make_array` itself, which is conservatively marked
     // potentially faulting) so fault-bearing elements like `1 / 0` are never
     // pruned away.
-    if (unwrapped->kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*unwrapped);
+    if (unwrapped->kind == ET::Kind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const typename ET::ScalarFunc&>(*unwrapped);
       if (sf.func != nullptr && sf.func->name == "__make_array") {
         const size_t n = sf.args.size();
         const bool any_elem_fault = std::any_of(
@@ -1483,12 +1567,13 @@ TableFuncEstimate EstimateTableFuncProperties(
           std::vector<Value> elems;
           elems.reserve(n);
           for (const auto& a : sf.args) {
-            const BoundExpr* ea = UnwrapLosslessTableFuncArgCast(a.get());
-            if (ea == nullptr || ea->kind != BoundExprKind::CONSTANT) {
+            const ExprT* ea = UnwrapLosslessTableFuncArgCastT<ExprT>(a.get());
+            if (ea == nullptr || ea->kind != ET::Kind::CONSTANT) {
               all_const = false;
               break;
             }
-            elems.push_back(static_cast<const BoundConstantExpr&>(*ea).value);
+            elems.push_back(
+                static_cast<const typename ET::Constant&>(*ea).value);
           }
           if (all_const) {
             PopulateUnnestConstElementsStats(elems, schema, &out);
@@ -1507,8 +1592,24 @@ TableFuncEstimate EstimateTableFuncProperties(
   return out;
 }
 
+}  // namespace
+
+TableFuncEstimate EstimateTableFuncProperties(
+    const TableFunction* func,
+    const std::vector<std::unique_ptr<BoundExpr>>& args,
+    const std::vector<ColumnSchema>& schema) {
+  return EstimateTableFuncPropertiesT<BoundExpr>(func, args, schema);
+}
+
+TableFuncEstimate EstimateTableFuncProperties(
+    const TableFunction* func,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& args,
+    const std::vector<ColumnSchema>& schema) {
+  return EstimateTableFuncPropertiesT<PhysicalExpr>(func, args, schema);
+}
+
 double EstimateSetOpRows(
-    ast::SetOpKind op, double left_rows, double right_rows,
+    SetOpKind op, double left_rows, double right_rows,
     const std::vector<const ColumnStatSource*>& left_srcs,
     const std::vector<const ColumnStatSource*>& right_srcs,
     bool enable_extended_stats) {

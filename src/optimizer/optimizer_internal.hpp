@@ -26,6 +26,7 @@
 
 #include "optimizer/cost_model.hpp"
 #include "optimizer/optimizer.hpp"
+#include "planner/physical_expr.hpp"
 
 namespace rocksql::optimizer_detail {
 
@@ -80,6 +81,7 @@ namespace rocksql::optimizer_detail {
 // Used during boolean short-circuiting so `FALSE AND expr` / `TRUE OR expr`
 // does not silently drop a peer expression that may fault at runtime.
 [[nodiscard]] bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept;
+[[nodiscard]] bool MayRaiseRuntimeError(const PhysicalExpr* expr) noexcept;
 
 // Returns true if `expr` contains any `VOLATILE` (or unresolved) scalar
 // function or nested `BoundSubqueryExpr`.

@@ -25,6 +25,7 @@
 #include "catalog/catalog.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "planner/logical_plan.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql {
@@ -112,6 +113,10 @@ class CostModel {
       const BoundExpr* predicate,
       const std::vector<ColumnStatSource>& col_sources,
       SelectivityConfig sel_cfg = {});
+  [[nodiscard]] static double EstimateSelectivity(
+      const PhysicalExpr* predicate,
+      const std::vector<ColumnStatSource>& col_sources,
+      SelectivityConfig sel_cfg = {});
 
   // Estimates selectivity for a list of AND-conjuncts, tightening any
   // lower/upper bounds targeting the same column into a single `[low, high]`
@@ -119,6 +124,10 @@ class CostModel {
   // backoff across distinct columns of the same scan instance.
   [[nodiscard]] static double EstimateAndConjunctsSelectivity(
       const std::vector<const BoundExpr*>& conjuncts,
+      const std::vector<ColumnStatSource>& col_sources,
+      SelectivityConfig sel_cfg = {});
+  [[nodiscard]] static double EstimateAndConjunctsSelectivity(
+      const std::vector<const PhysicalExpr*>& conjuncts,
       const std::vector<ColumnStatSource>& col_sources,
       SelectivityConfig sel_cfg = {});
 
@@ -158,6 +167,9 @@ class CostModel {
   [[nodiscard]] static double EstimateIndexSpecSelectivity(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
       const CatalogView& catalog, SelectivityConfig sel_cfg = {});
+  [[nodiscard]] static double EstimateIndexSpecSelectivity(
+      const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+      const CatalogView& catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates total INLJ cost (`outer_est.cost + outer_rows * per_probe_cost +
   // out_rows * join_output_row_cost`) given outer cardinality/cost, per-probe
@@ -175,6 +187,9 @@ class CostModel {
   [[nodiscard]] static double EstimateInljPerProbeRows(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
       const CatalogView& catalog, SelectivityConfig sel_cfg = {});
+  [[nodiscard]] static double EstimateInljPerProbeRows(
+      const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+      const CatalogView& catalog, SelectivityConfig sel_cfg = {});
 
   // Estimates `(rows, cost)` for a logical subtree (used by DP join ordering
   // and `PhysicalPlanNode` annotation).
@@ -188,6 +203,13 @@ class CostModel {
   [[nodiscard]] static CostEstimate EstimateJoinStep(
       JoinType join_type, const CostEstimate& left_est,
       const CostEstimate& right_est, const BoundExpr* condition,
+      const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
+      const CostParameters& params = kDefaultCostParameters,
+      SelectivityConfig sel_cfg = {},
+      const JoinCostContext* join_ctx = nullptr);
+  [[nodiscard]] static CostEstimate EstimateJoinStep(
+      JoinType join_type, const CostEstimate& left_est,
+      const CostEstimate& right_est, const PhysicalExpr* condition,
       const std::vector<ColumnStatSource>& combined_sources, bool is_hash_join,
       const CostParameters& params = kDefaultCostParameters,
       SelectivityConfig sel_cfg = {},
@@ -267,6 +289,8 @@ class CostModel {
   // (parameters, scalar functions, or subqueries) or SQL `NULL`.
   [[nodiscard]] static std::optional<int64_t> ExtractConstLimitValue(
       const BoundExpr* expr) noexcept;
+  [[nodiscard]] static std::optional<int64_t> ExtractConstLimitValue(
+      const PhysicalExpr* expr) noexcept;
 
   // Estimates full `Sort` cost (`rows * log2(max(2, rows)) *
   // sort_comparison_cost`) above a child subtree, charging 100% of total cost
@@ -361,6 +385,7 @@ class CostModel {
   // function that disqualifies parallel pipeline execution (matching
   // `Pipeline::CanParallelizePipeline()`).
   [[nodiscard]] static bool ExprHasUnsafeParallel(const BoundExpr* expr);
+  [[nodiscard]] static bool ExprHasUnsafeParallel(const PhysicalExpr* expr);
 
   // Returns `true` iff `node` feeds a parallelizable pipeline source strictly
   // matching `Pipeline::CanParallelizePipeline()` (`GET`/`SEQ_SCAN`/`CTE_SCAN`,
@@ -403,6 +428,9 @@ class CostModel {
   // PK scans), independent of wide non-indexed payload columns.
   [[nodiscard]] static double EstimateIndexKeyWidthBytes(
       const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const std::optional<TableStats>& tbl_stats) noexcept;
+  [[nodiscard]] static double EstimateIndexKeyWidthBytes(
+      const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
       const std::optional<TableStats>& tbl_stats) noexcept;
 
   // Estimates output tuple width in bytes for a physical operator schema +

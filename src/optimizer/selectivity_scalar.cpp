@@ -882,81 +882,31 @@ bool AccumulateRangeBound(const ColumnStatSource& src, BinaryOp op,
 }
 
 
-bool HasLocalColumnRef(const BoundExpr* expr) noexcept {
+namespace {
+
+template <typename ExprT>
+bool HasLocalColumnRefT(const ExprT* expr) noexcept {
+  using ET = ExprTraits<ExprT>;
   return expr != nullptr &&
-         AnyBoundExpr(*expr, [](const BoundExpr& node) {
-           return node.kind == BoundExprKind::COLUMN_REF;
+         ET::Any(*expr, [](const ExprT& node) {
+           return node.kind == ET::Kind::COLUMN_REF;
          });
 }
 
-// Estimates selectivity for a dynamic `col <op> <non-col expr>` comparison
-// (e.g. `id = $1`, `k >= $1`, `u.id = outer#ref_id`) using `cs` when available.
-double EstimateDynamicComparisonSelectivity(BinaryOp op,
-                                            const ColumnStats* cs) noexcept {
-  if (cs != nullptr) {
-    const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
-    const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
-    if (op == BinaryOp::EQ) {
-      return std::clamp(non_null / ndv, 0.0, 1.0);
-    }
-    if (op == BinaryOp::NEQ) {
-      return std::clamp(1.0 - (non_null / ndv), 0.0, 1.0);
-    }
-    if (op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
-        op == BinaryOp::GTE) {
-      return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
-                        1.0);
-    }
-  }
-
-  if (op == BinaryOp::EQ) {
-    return CostModel::kDefaultEqSelectivity;
-  }
-  if (op == BinaryOp::NEQ) {
-    return 1.0 - CostModel::kDefaultEqSelectivity;
-  }
-  return CostModel::kDefaultRangeSelectivity;
-}
-
-// Estimates selectivity for a case-sensitive `col LIKE <const>` pattern using
-// `AnalyzeLikePrefix` so longer literal prefixes receive proportionally lower
-// selectivity than generic wildcard scans.
-double EstimatePrefixLikeSelectivity(std::string_view pattern,
-                                     const ColumnStats* cs) noexcept {
-  const double non_null =
-      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const double ndv =
-      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
-                      : (1.0 / CostModel::kDefaultEqSelectivity);
-
-  const text_utils::LikePrefixAnalysis analysis =
-      text_utils::AnalyzeLikePrefix(pattern);
-  if (analysis.is_exact_equality) {
-    return std::clamp(non_null / ndv, 0.0, 1.0);
-  }
-  if (!analysis.is_indexable || analysis.literal_prefix.empty()) {
-    return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
-  }
-
-  const size_t prefix_len = std::min<size_t>(analysis.literal_prefix.size(), 6);
-  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
-  const double floor_sel = 1.0 / ndv;
-  return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
-}
-
-
-std::optional<double> TryEstimateTextPrefixRangeSelectivity(
-    const std::optional<IndexKeyBound>& range_low,
-    const std::optional<IndexKeyBound>& range_high,
+template <typename ExprT>
+std::optional<double> TryEstimateTextPrefixRangeSelectivityT(
+    const std::optional<IndexKeyBoundT<ExprT>>& range_low,
+    const std::optional<IndexKeyBoundT<ExprT>>& range_high,
     const ColumnStats* cs) noexcept {
+  using ET = ExprTraits<ExprT>;
   if (!range_low.has_value() || !range_low->inclusive ||
       range_low->expr == nullptr ||
-      range_low->expr->kind != BoundExprKind::CONSTANT) {
+      range_low->expr->kind != ET::Kind::CONSTANT) {
     return std::nullopt;
   }
 
   const Value& lo_val =
-      static_cast<const BoundConstantExpr&>(*range_low->expr).value;
+      static_cast<const typename ET::Constant&>(*range_low->expr).value;
   if (lo_val.IsNull() || lo_val.Type().id != TypeId::TEXT ||
       lo_val.GetText().empty()) {
     return std::nullopt;
@@ -970,9 +920,9 @@ std::optional<double> TryEstimateTextPrefixRangeSelectivity(
     matches_prefix_upper = !range_high.has_value();
   } else if (range_high.has_value() && !range_high->inclusive &&
              range_high->expr != nullptr &&
-             range_high->expr->kind == BoundExprKind::CONSTANT) {
+             range_high->expr->kind == ET::Kind::CONSTANT) {
     const Value& hi_val =
-        static_cast<const BoundConstantExpr&>(*range_high->expr).value;
+        static_cast<const typename ET::Constant&>(*range_high->expr).value;
     matches_prefix_upper = !hi_val.IsNull() &&
                            hi_val.Type().id == TypeId::TEXT &&
                            hi_val.GetText() == expected_upper;
@@ -993,27 +943,23 @@ std::optional<double> TryEstimateTextPrefixRangeSelectivity(
   return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
 }
 
-
-// Resolves a constant literal, 1-based `BoundParamExpr` (when `sample_params`
-// is provided for PSP selectivity-only compilation), or a pure `CAST`/`UNARY`
-// wrapper over constants/params into a concrete `Value` for statistics lookup.
-// Evaluated purely on `common/value` (zero `execution/` dependency); returns
-// `std::nullopt` on dynamic/column expressions or any cast/overflow error.
-std::optional<Value> ResolveConstantOrSampleParam(
-    const BoundExpr* expr, const std::vector<Value>* sample_params) {
+template <typename ExprT>
+std::optional<Value> ResolveConstantOrSampleParamT(
+    const ExprT* expr, const std::vector<Value>* sample_params) {
+  using ET = ExprTraits<ExprT>;
   if (expr == nullptr) {
     return std::nullopt;
   }
 
   switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-      return static_cast<const BoundConstantExpr&>(*expr).value;
+    case ET::Kind::CONSTANT:
+      return static_cast<const typename ET::Constant&>(*expr).value;
 
-    case BoundExprKind::PARAM: {
+    case ET::Kind::PARAM: {
       if (sample_params == nullptr) {
         return std::nullopt;
       }
-      const auto& param = static_cast<const BoundParamExpr&>(*expr);
+      const auto& param = static_cast<const typename ET::Param&>(*expr);
       const uint32_t idx = param.param_idx;
       if (idx < 1 || idx > sample_params->size()) {
         return std::nullopt;
@@ -1038,9 +984,10 @@ std::optional<Value> ResolveConstantOrSampleParam(
       return val;
     }
 
-    case BoundExprKind::CAST: {
-      const auto& cast = static_cast<const BoundCastExpr&>(*expr);
-      auto inner = ResolveConstantOrSampleParam(cast.arg.get(), sample_params);
+    case ET::Kind::CAST: {
+      const auto& cast = static_cast<const typename ET::Cast&>(*expr);
+      auto inner =
+          ResolveConstantOrSampleParamT<ExprT>(cast.arg.get(), sample_params);
       if (!inner.has_value()) {
         return std::nullopt;
       }
@@ -1051,9 +998,10 @@ std::optional<Value> ResolveConstantOrSampleParam(
       return std::move(cast_res).value();
     }
 
-    case BoundExprKind::UNARY: {
-      const auto& unary = static_cast<const BoundUnaryExpr&>(*expr);
-      auto inner = ResolveConstantOrSampleParam(unary.arg.get(), sample_params);
+    case ET::Kind::UNARY: {
+      const auto& unary = static_cast<const typename ET::Unary&>(*expr);
+      auto inner =
+          ResolveConstantOrSampleParamT<ExprT>(unary.arg.get(), sample_params);
       if (!inner.has_value()) {
         return std::nullopt;
       }
@@ -1130,6 +1078,97 @@ std::optional<Value> ResolveConstantOrSampleParam(
     default:
       return std::nullopt;
   }
+}
+
+}  // namespace
+
+bool HasLocalColumnRef(const BoundExpr* expr) noexcept {
+  return HasLocalColumnRefT<BoundExpr>(expr);
+}
+
+bool HasLocalColumnRef(const PhysicalExpr* expr) noexcept {
+  return HasLocalColumnRefT<PhysicalExpr>(expr);
+}
+
+// Estimates selectivity for a dynamic `col <op> <non-col expr>` comparison
+// (e.g. `id = $1`, `k >= $1`, `u.id = outer#ref_id`) using `cs` when available.
+double EstimateDynamicComparisonSelectivity(BinaryOp op,
+                                            const ColumnStats* cs) noexcept {
+  if (cs != nullptr) {
+    const double non_null = std::clamp(1.0 - cs->null_frac, 0.0, 1.0);
+    const double ndv = static_cast<double>(std::max<uint64_t>(1, cs->ndv));
+    if (op == BinaryOp::EQ) {
+      return std::clamp(non_null / ndv, 0.0, 1.0);
+    }
+    if (op == BinaryOp::NEQ) {
+      return std::clamp(1.0 - (non_null / ndv), 0.0, 1.0);
+    }
+    if (op == BinaryOp::LT || op == BinaryOp::LTE || op == BinaryOp::GT ||
+        op == BinaryOp::GTE) {
+      return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
+                        1.0);
+    }
+  }
+
+  if (op == BinaryOp::EQ) {
+    return CostModel::kDefaultEqSelectivity;
+  }
+  if (op == BinaryOp::NEQ) {
+    return 1.0 - CostModel::kDefaultEqSelectivity;
+  }
+  return CostModel::kDefaultRangeSelectivity;
+}
+
+// Estimates selectivity for a case-sensitive `col LIKE <const>` pattern using
+// `AnalyzeLikePrefix` so longer literal prefixes receive proportionally lower
+// selectivity than generic wildcard scans.
+double EstimatePrefixLikeSelectivity(std::string_view pattern,
+                                     const ColumnStats* cs) noexcept {
+  const double non_null =
+      (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
+  const double ndv =
+      (cs != nullptr) ? static_cast<double>(std::max<uint64_t>(1, cs->ndv))
+                      : (1.0 / CostModel::kDefaultEqSelectivity);
+
+  const text_utils::LikePrefixAnalysis analysis =
+      text_utils::AnalyzeLikePrefix(pattern);
+  if (analysis.is_exact_equality) {
+    return std::clamp(non_null / ndv, 0.0, 1.0);
+  }
+  if (!analysis.is_indexable || analysis.literal_prefix.empty()) {
+    return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
+  }
+
+  const size_t prefix_len = std::min<size_t>(analysis.literal_prefix.size(), 6);
+  const double heuristic = 0.25 * std::pow(0.5, static_cast<double>(prefix_len));
+  const double floor_sel = 1.0 / ndv;
+  return std::clamp(non_null * std::max(floor_sel, heuristic), 0.0, 1.0);
+}
+
+std::optional<double> TryEstimateTextPrefixRangeSelectivity(
+    const std::optional<IndexKeyBound>& range_low,
+    const std::optional<IndexKeyBound>& range_high,
+    const ColumnStats* cs) noexcept {
+  return TryEstimateTextPrefixRangeSelectivityT<BoundExpr>(range_low,
+                                                           range_high, cs);
+}
+
+std::optional<double> TryEstimateTextPrefixRangeSelectivity(
+    const std::optional<PhysicalIndexKeyBound>& range_low,
+    const std::optional<PhysicalIndexKeyBound>& range_high,
+    const ColumnStats* cs) noexcept {
+  return TryEstimateTextPrefixRangeSelectivityT<PhysicalExpr>(range_low,
+                                                              range_high, cs);
+}
+
+std::optional<Value> ResolveConstantOrSampleParam(
+    const BoundExpr* expr, const std::vector<Value>* sample_params) {
+  return ResolveConstantOrSampleParamT<BoundExpr>(expr, sample_params);
+}
+
+std::optional<Value> ResolveConstantOrSampleParam(
+    const PhysicalExpr* expr, const std::vector<Value>* sample_params) {
+  return ResolveConstantOrSampleParamT<PhysicalExpr>(expr, sample_params);
 }
 
 

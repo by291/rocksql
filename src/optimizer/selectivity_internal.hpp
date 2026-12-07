@@ -14,11 +14,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/physical_expr_visitor.hpp"
 
 namespace rocksql::optimizer_detail {
 
@@ -49,14 +53,116 @@ struct ColumnIntervalAccum {
 };
 
 // -----------------------------------------------------------------------------
+// Expression Traits (`BoundExpr` vs `PhysicalExpr`)
+// -----------------------------------------------------------------------------
+
+template <typename ExprT>
+struct ExprTraits;
+
+template <>
+struct ExprTraits<BoundExpr> {
+  using Expr = BoundExpr;
+  using Kind = BoundExprKind;
+  using Constant = BoundConstantExpr;
+  using Param = BoundParamExpr;
+  using ColumnRef = BoundColumnRefExpr;
+  using Unary = BoundUnaryExpr;
+  using Binary = BoundBinaryExpr;
+  using Bool = BoundBoolExpr;
+  using NullTest = BoundNullTestExpr;
+  using Cast = BoundCastExpr;
+  using ScalarFunc = BoundScalarFuncExpr;
+  using KeyBound = IndexKeyBound;
+  using ScanRange = IndexScanRange;
+  using ScanSpec = IndexScanSpec;
+
+  template <typename Fn>
+  static void Visit(const BoundExpr& expr, Fn&& fn) {
+    VisitBoundExpr(expr, std::forward<Fn>(fn));
+  }
+
+  template <typename Pred>
+  static bool Any(const BoundExpr& expr, Pred&& pred) {
+    return AnyBoundExpr(expr, std::forward<Pred>(pred));
+  }
+};
+
+template <>
+struct ExprTraits<PhysicalExpr> {
+  using Expr = PhysicalExpr;
+  using Kind = PhysicalExprKind;
+  using Constant = PhysicalConstantExpr;
+  using Param = PhysicalParamExpr;
+  using ColumnRef = PhysicalColumnRefExpr;
+  using Unary = PhysicalUnaryExpr;
+  using Binary = PhysicalBinaryExpr;
+  using Bool = PhysicalBoolExpr;
+  using NullTest = PhysicalNullTestExpr;
+  using Cast = PhysicalCastExpr;
+  using ScalarFunc = PhysicalScalarFuncExpr;
+  using KeyBound = PhysicalIndexKeyBound;
+  using ScanRange = PhysicalIndexScanRange;
+  using ScanSpec = PhysicalIndexScanSpec;
+
+  template <typename Fn>
+  static void Visit(const PhysicalExpr& expr, Fn&& fn) {
+    VisitPhysicalExpr(expr, std::forward<Fn>(fn));
+  }
+
+  template <typename Pred>
+  static bool Any(const PhysicalExpr& expr, Pred&& pred) {
+    return AnyPhysicalExpr(expr, std::forward<Pred>(pred));
+  }
+};
+
+// Unwraps implicit `CAST` wrappers to inspect an underlying column reference
+// for either `BoundExpr` or `PhysicalExpr`.
+template <typename ExprT>
+[[nodiscard]] inline const typename ExprTraits<ExprT>::ColumnRef*
+UnwrapCastColumnRefT(const ExprT* expr) noexcept {
+  using ET = ExprTraits<ExprT>;
+  while (expr != nullptr && expr->kind == ET::Kind::CAST) {
+    expr = static_cast<const typename ET::Cast*>(expr)->arg.get();
+  }
+  if (expr != nullptr && expr->kind == ET::Kind::COLUMN_REF) {
+    return static_cast<const typename ET::ColumnRef*>(expr);
+  }
+  return nullptr;
+}
+
+// Flattens top-level `BoolOp::AND` conjunct trees without cloning for either
+// `BoundExpr` or `PhysicalExpr`.
+template <typename ExprT>
+inline void CollectAndConjunctViewsT(const ExprT* expr,
+                                     std::vector<const ExprT*>* out) {
+  using ET = ExprTraits<ExprT>;
+  if (expr == nullptr || out == nullptr) {
+    return;
+  }
+  if (expr->kind == ET::Kind::BOOL) {
+    const auto& b = static_cast<const typename ET::Bool&>(*expr);
+    if (b.op == BoolOp::AND) {
+      for (const auto& arg : b.args) {
+        CollectAndConjunctViewsT<ExprT>(arg.get(), out);
+      }
+      return;
+    }
+  }
+  out->push_back(expr);
+}
+
+// -----------------------------------------------------------------------------
 // Unified Lookup Traits (Physical `col_idx` vs Logical `ColumnBinding`)
 // -----------------------------------------------------------------------------
 
-struct PhysicalColLookup {
+template <typename ExprT>
+struct PhysicalColLookupT {
+  using Expr = ExprTraits<ExprT>;
   using Key = uint32_t;
   using Map = std::vector<ColumnStatSource>;
 
-  static bool ExtractKey(const BoundColumnRefExpr& ref, Key* out) noexcept {
+  static bool ExtractKey(const typename Expr::ColumnRef& ref,
+                         Key* out) noexcept {
     *out = ref.col_idx;
     return true;
   }
@@ -77,14 +183,18 @@ struct PhysicalColLookup {
     }
   }
 
-  static double EstimateAndConjuncts(
-      const std::vector<const BoundExpr*>& conjuncts, const Map& sources,
-      SelectivityConfig sel_cfg) {
+  static double EstimateAndConjuncts(const std::vector<const ExprT*>& conjuncts,
+                                     const Map& sources,
+                                     SelectivityConfig sel_cfg) {
     return EstimateAndConjunctsSelectivityPhysical(conjuncts, sources, sel_cfg);
   }
 };
 
+using PhysicalColLookup = PhysicalColLookupT<BoundExpr>;
+using PhysicalExprColLookup = PhysicalColLookupT<PhysicalExpr>;
+
 struct LogicalColLookup {
+  using Expr = ExprTraits<BoundExpr>;
   using Key = ColumnBinding;
   using Map = LogicalColumnStatMap;
 
@@ -157,6 +267,7 @@ struct LogicalColLookup {
                                         ColumnIntervalAccum* acc);
 
 [[nodiscard]] bool HasLocalColumnRef(const BoundExpr* expr) noexcept;
+[[nodiscard]] bool HasLocalColumnRef(const PhysicalExpr* expr) noexcept;
 
 [[nodiscard]] double EstimateDynamicComparisonSelectivity(
     BinaryOp op, const ColumnStats* cs) noexcept;
@@ -169,8 +280,16 @@ struct LogicalColLookup {
     const std::optional<IndexKeyBound>& range_high,
     const ColumnStats* cs) noexcept;
 
+[[nodiscard]] std::optional<double> TryEstimateTextPrefixRangeSelectivity(
+    const std::optional<PhysicalIndexKeyBound>& range_low,
+    const std::optional<PhysicalIndexKeyBound>& range_high,
+    const ColumnStats* cs) noexcept;
+
 [[nodiscard]] std::optional<Value> ResolveConstantOrSampleParam(
     const BoundExpr* expr, const std::vector<Value>* sample_params);
+
+[[nodiscard]] std::optional<Value> ResolveConstantOrSampleParam(
+    const PhysicalExpr* expr, const std::vector<Value>* sample_params);
 
 // -----------------------------------------------------------------------------
 // Extended Stats Helper (defined in `selectivity_extended.cpp`)

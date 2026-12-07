@@ -17,18 +17,26 @@
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/cost_model.hpp"
+#include "planner/physical_expr.hpp"
 
 namespace rocksql::cost_detail {
 
 [[nodiscard]] bool HasUnsafeParallelExpr(const BoundExpr* expr);
+[[nodiscard]] bool HasUnsafeParallelExpr(const PhysicalExpr* expr);
 
 [[nodiscard]] bool HasUnsafeAggExpr(
     const std::vector<std::unique_ptr<BoundExpr>>& group_by,
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggregates);
+[[nodiscard]] bool HasUnsafeAggExpr(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& group_by,
+    const std::vector<PhysicalAggSpec>& aggregates);
 
 [[nodiscard]] bool HasUnsafeOrderExpr(
     const std::vector<BoundOrderByItem>& order_by, const BoundExpr* limit_expr,
     const BoundExpr* offset_expr);
+[[nodiscard]] bool HasUnsafeOrderExpr(
+    const std::vector<PhysicalOrderByItem>& order_by,
+    const PhysicalExpr* limit_expr, const PhysicalExpr* offset_expr);
 
 [[nodiscard]] uint32_t EffectiveParallelDop(
     double work_rows, uint32_t max_parallel_workers,
@@ -39,6 +47,8 @@ namespace rocksql::cost_detail {
 
 [[nodiscard]] bool AggListHasDistinct(
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept;
+[[nodiscard]] bool AggListHasDistinct(
+    const std::vector<PhysicalAggSpec>& aggs) noexcept;
 
 [[nodiscard]] std::optional<TableStats> LookupTableStats(
     const TableCatalogEntry* table, const CatalogView& catalog);
@@ -46,9 +56,15 @@ namespace rocksql::cost_detail {
 [[nodiscard]] double EstimateLimitRows(double child_rows,
                                        const BoundExpr* limit_expr,
                                        const BoundExpr* offset_expr) noexcept;
+[[nodiscard]] double EstimateLimitRows(
+    double child_rows, const PhysicalExpr* limit_expr,
+    const PhysicalExpr* offset_expr) noexcept;
 
 [[nodiscard]] CostEstimate EstimateLimitCost(
     const CostEstimate& child_est, const BoundExpr* limit_expr,
     const BoundExpr* offset_expr) noexcept;
+[[nodiscard]] CostEstimate EstimateLimitCost(
+    const CostEstimate& child_est, const PhysicalExpr* limit_expr,
+    const PhysicalExpr* offset_expr) noexcept;
 
 }  // namespace rocksql::cost_detail

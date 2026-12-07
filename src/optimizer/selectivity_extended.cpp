@@ -61,24 +61,27 @@ struct ColComparisonT {
 
 template <typename Traits>
 std::optional<ColComparisonT<Traits>> ExtractColConstComparisonT(
-    const BoundBinaryExpr& bin,
+    const typename Traits::Expr::Binary& bin,
     const std::vector<Value>* sample_params = nullptr) {
+  using ET = typename Traits::Expr;
   if (bin.left == nullptr || bin.right == nullptr) {
     return std::nullopt;
   }
 
-  const BoundColumnRefExpr* col_ref = nullptr;
+  const typename ET::ColumnRef* col_ref = nullptr;
   std::optional<Value> const_val;
   BinaryOp op = bin.op;
 
-  if ((col_ref = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+  if ((col_ref = UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get())) !=
+          nullptr &&
       (const_val = ResolveConstantOrSampleParam(bin.right.get(), sample_params))
           .has_value()) {
     // `col <op> const_or_param`
   } else if ((const_val =
                   ResolveConstantOrSampleParam(bin.left.get(), sample_params))
                  .has_value() &&
-             (col_ref = UnwrapCastColumnRef(bin.right.get())) != nullptr) {
+             (col_ref = UnwrapCastColumnRefT<typename ET::Expr>(
+                  bin.right.get())) != nullptr) {
     op = FlipComparisonOp(bin.op);
   } else {
     return std::nullopt;
@@ -109,8 +112,10 @@ double EstimateEqualitySelectivityT(typename Traits::Key key,
 
 template <typename Traits>
 double EstimateSingleComparisonSelectivityT(
-    const BoundBinaryExpr& bin, const typename Traits::Map& col_sources,
+    const typename Traits::Expr::Binary& bin,
+    const typename Traits::Map& col_sources,
     SelectivityConfig sel_cfg = {}) {
+  using ET = typename Traits::Expr;
   if (bin.op == BinaryOp::IS_DISTINCT_FROM ||
       bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
     return (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM)
@@ -120,12 +125,14 @@ double EstimateSingleComparisonSelectivityT(
 
   auto cmp_opt = ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
   if (!cmp_opt.has_value()) {
-    const BoundColumnRefExpr* dyn_col = nullptr;
+    const typename ET::ColumnRef* dyn_col = nullptr;
     BinaryOp dyn_op = bin.op;
-    if ((dyn_col = UnwrapCastColumnRef(bin.left.get())) != nullptr &&
+    if ((dyn_col = UnwrapCastColumnRefT<typename ET::Expr>(bin.left.get())) !=
+            nullptr &&
         !HasLocalColumnRef(bin.right.get())) {
       // `col <op> dynamic_expr`
-    } else if ((dyn_col = UnwrapCastColumnRef(bin.right.get())) != nullptr &&
+    } else if ((dyn_col = UnwrapCastColumnRefT<typename ET::Expr>(
+                    bin.right.get())) != nullptr &&
                !HasLocalColumnRef(bin.left.get())) {
       dyn_op = FlipComparisonOp(bin.op);
     } else {
@@ -190,7 +197,7 @@ double EstimateSingleComparisonSelectivityT(
     }
 
     case BinaryOp::LIKE:
-      if (bin.right != nullptr && bin.right->kind == BoundExprKind::CONSTANT &&
+      if (bin.right != nullptr && bin.right->kind == ET::Kind::CONSTANT &&
           cmp.constant.Type().id == TypeId::TEXT) {
         return EstimatePrefixLikeSelectivity(cmp.constant.GetText(), cs);
       }
@@ -857,18 +864,19 @@ std::optional<McvAtom> BuildMcvAtomForColConst(const ColumnStatSource& src,
 // from a single predicate (`col op const`, `col IS [NOT] NULL`, or bounded
 // `OR` disjunction of atomic single-table predicates).
 template <typename Traits>
-bool TryExtractMcvClauseT(const BoundExpr* expr,
+bool TryExtractMcvClauseT(const typename Traits::Expr::Expr* expr,
                           const typename Traits::Map& col_sources,
                           SelectivityConfig sel_cfg, uint64_t* out_scan_id,
                           uint32_t* out_table_id,
                           std::vector<uint32_t>* out_col_ids,
                           McvClause* out_clause) {
+  using ET = typename Traits::Expr;
   if (expr == nullptr) {
     return false;
   }
 
-  if (expr->kind == BoundExprKind::BINARY) {
-    const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
+  if (expr->kind == ET::Kind::BINARY) {
+    const auto& bin = static_cast<const typename ET::Binary&>(*expr);
     auto cmp_opt =
         ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
     if (!cmp_opt.has_value() || cmp_opt->constant.IsNull()) {
@@ -889,9 +897,9 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
     return true;
   }
 
-  if (expr->kind == BoundExprKind::NULL_TEST) {
-    const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
-    const auto* ref = UnwrapCastColumnRef(nt.arg.get());
+  if (expr->kind == ET::Kind::NULL_TEST) {
+    const auto& nt = static_cast<const typename ET::NullTest&>(*expr);
+    const auto* ref = UnwrapCastColumnRefT<typename ET::Expr>(nt.arg.get());
     if (ref == nullptr) {
       return false;
     }
@@ -914,8 +922,8 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
     return true;
   }
 
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+  if (expr->kind == ET::Kind::BOOL) {
+    const auto& b = static_cast<const typename ET::Bool&>(*expr);
     if (b.op != BoolOp::OR || b.args.empty()) {
       return false;
     }
@@ -925,19 +933,19 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
     McvClause combined;
 
     // Flatten nested OR branches up to 128 atoms.
-    std::vector<const BoundExpr*> stack;
+    std::vector<const typename ET::Expr*> stack;
     for (auto it = b.args.rbegin(); it != b.args.rend(); ++it) {
       stack.push_back(it->get());
     }
     while (!stack.empty()) {
-      const BoundExpr* cur = stack.back();
+      const typename ET::Expr* cur = stack.back();
       stack.pop_back();
       if (cur == nullptr) {
         return false;
       }
-      if (cur->kind == BoundExprKind::BOOL &&
-          static_cast<const BoundBoolExpr&>(*cur).op == BoolOp::OR) {
-        const auto& inner = static_cast<const BoundBoolExpr&>(*cur);
+      if (cur->kind == ET::Kind::BOOL &&
+          static_cast<const typename ET::Bool&>(*cur).op == BoolOp::OR) {
+        const auto& inner = static_cast<const typename ET::Bool&>(*cur);
         for (auto it = inner.args.rbegin(); it != inner.args.rend(); ++it) {
           stack.push_back(it->get());
         }
@@ -986,11 +994,12 @@ bool TryExtractMcvClauseT(const BoundExpr* expr,
 // zero columns, any column with `scan_instance_id == 0`, or `>= 2` scan
 // instances).
 template <typename Traits>
-bool TryExtractSingleScanExprColsT(const BoundExpr* expr,
+bool TryExtractSingleScanExprColsT(const typename Traits::Expr::Expr* expr,
                                    const typename Traits::Map& col_sources,
                                    uint64_t* out_scan_id,
                                    uint32_t* out_table_id,
                                    std::vector<uint32_t>* out_col_ids) {
+  using ET = typename Traits::Expr;
   if (expr == nullptr) {
     return false;
   }
@@ -999,11 +1008,11 @@ bool TryExtractSingleScanExprColsT(const BoundExpr* expr,
   bool valid = true;
   std::unordered_set<uint32_t> cids;
 
-  VisitBoundExpr(*expr, [&](const BoundExpr& e) {
-    if (!valid || e.kind != BoundExprKind::COLUMN_REF) {
+  ET::Visit(*expr, [&](const typename ET::Expr& e) {
+    if (!valid || e.kind != ET::Kind::COLUMN_REF) {
       return;
     }
-    const auto& ref = static_cast<const BoundColumnRefExpr&>(e);
+    const auto& ref = static_cast<const typename ET::ColumnRef&>(e);
     typename Traits::Key key{};
     if (!Traits::ExtractKey(ref, &key)) {
       valid = false;
@@ -1036,30 +1045,31 @@ bool TryExtractSingleScanExprColsT(const BoundExpr* expr,
 
 template <typename Traits>
 double EstimateAndConjunctsSelectivityT(
-    const std::vector<const BoundExpr*>& conjuncts,
+    const std::vector<const typename Traits::Expr::Expr*>& conjuncts,
     const typename Traits::Map& col_sources,
     SelectivityConfig sel_cfg = {});
 
 template <typename Traits>
-double EstimateSelectivityT(const BoundExpr* predicate,
+double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
                             const typename Traits::Map& col_sources,
                             SelectivityConfig sel_cfg = {}) {
+  using ET = typename Traits::Expr;
   if (predicate == nullptr) {
     return 1.0;
   }
 
   switch (predicate->kind) {
-    case BoundExprKind::CONSTANT: {
+    case ET::Kind::CONSTANT: {
       const Value& v =
-          static_cast<const BoundConstantExpr&>(*predicate).value;
+          static_cast<const typename ET::Constant&>(*predicate).value;
       if (v.IsNull() || v.Type().id != TypeId::BOOLEAN) {
         return 0.0;
       }
       return v.GetBool() ? 1.0 : 0.0;
     }
 
-    case BoundExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(*predicate);
+    case ET::Kind::COLUMN_REF: {
+      const auto& ref = static_cast<const typename ET::ColumnRef&>(*predicate);
       typename Traits::Key key{};
       if (Traits::ExtractKey(ref, &key)) {
         if (const ColumnStatSource* src = Traits::Find(key, col_sources);
@@ -1072,8 +1082,8 @@ double EstimateSelectivityT(const BoundExpr* predicate,
       return CostModel::kDefaultOtherSelectivity;
     }
 
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(*predicate);
+    case ET::Kind::BOOL: {
+      const auto& b = static_cast<const typename ET::Bool&>(*predicate);
       if (b.op == BoolOp::NOT) {
         if (b.args.empty()) {
           return CostModel::kDefaultOtherSelectivity;
@@ -1084,8 +1094,8 @@ double EstimateSelectivityT(const BoundExpr* predicate,
             0.0, 1.0);
       }
       if (b.op == BoolOp::AND) {
-        std::vector<const BoundExpr*> conjuncts;
-        CollectAndConjunctViews(predicate, &conjuncts);
+        std::vector<const typename ET::Expr*> conjuncts;
+        CollectAndConjunctViewsT<typename ET::Expr>(predicate, &conjuncts);
         return EstimateAndConjunctsSelectivityT<Traits>(conjuncts, col_sources,
                                                         sel_cfg);
       }
@@ -1097,9 +1107,10 @@ double EstimateSelectivityT(const BoundExpr* predicate,
       return std::clamp(1.0 - fail_prob, 0.0, 1.0);
     }
 
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(*predicate);
-      if (const auto* ref = UnwrapCastColumnRef(nt.arg.get())) {
+    case ET::Kind::NULL_TEST: {
+      const auto& nt = static_cast<const typename ET::NullTest&>(*predicate);
+      if (const auto* ref = UnwrapCastColumnRefT<typename ET::Expr>(
+              nt.arg.get())) {
         typename Traits::Key key{};
         if (Traits::ExtractKey(*ref, &key)) {
           if (const ColumnStatSource* src = Traits::Find(key, col_sources);
@@ -1114,32 +1125,21 @@ double EstimateSelectivityT(const BoundExpr* predicate,
                  : (1.0 - CostModel::kDefaultNullTestSelectivity);
     }
 
-    case BoundExprKind::BINARY:
+    case ET::Kind::BINARY:
       return EstimateSingleComparisonSelectivityT<Traits>(
-          static_cast<const BoundBinaryExpr&>(*predicate), col_sources,
+          static_cast<const typename ET::Binary&>(*predicate), col_sources,
           sel_cfg);
 
-    case BoundExprKind::PARAM:
-    case BoundExprKind::OUTER_COLUMN_REF:
-    case BoundExprKind::SUBQUERY:
-    case BoundExprKind::CAST:
-    case BoundExprKind::CASE:
-    case BoundExprKind::COALESCE:
-    case BoundExprKind::SCALAR_FUNC:
-    case BoundExprKind::UNARY:
-    case BoundExprKind::AGGREGATE:
-    case BoundExprKind::GROUPING_FUNC:
-    case BoundExprKind::WINDOW:
+    default:
       return CostModel::kDefaultOtherSelectivity;
   }
-
-  return CostModel::kDefaultOtherSelectivity;
 }
 
 template <typename Traits>
 double EstimateAndConjunctsSelectivityT(
-    const std::vector<const BoundExpr*>& conjuncts,
+    const std::vector<const typename Traits::Expr::Expr*>& conjuncts,
     const typename Traits::Map& col_sources, SelectivityConfig sel_cfg) {
+  using ET = typename Traits::Expr;
   if (conjuncts.empty()) {
     return 1.0;
   }
@@ -1150,18 +1150,18 @@ double EstimateAndConjunctsSelectivityT(
   };
 
   std::unordered_map<typename Traits::Key, RangeGroupAccum> intervals;
-  std::vector<const BoundExpr*> non_range_conjuncts;
+  std::vector<const typename ET::Expr*> non_range_conjuncts;
   non_range_conjuncts.reserve(conjuncts.size());
 
   // 1. Merge same-column range bounds (`<`, `<=`, `>`, `>=`) into tight
   //    single-column intervals while retaining raw MCV clauses for Stage 1.
-  for (const BoundExpr* c : conjuncts) {
+  for (const typename ET::Expr* c : conjuncts) {
     if (c == nullptr) {
       continue;
     }
 
-    if (c->kind == BoundExprKind::BINARY) {
-      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (c->kind == ET::Kind::BINARY) {
+      const auto& bin = static_cast<const typename ET::Binary&>(*c);
       auto cmp_opt =
           ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
       if (cmp_opt.has_value() && !cmp_opt->constant.IsNull() &&
@@ -1243,7 +1243,7 @@ double EstimateAndConjunctsSelectivityT(
 
   // 3. Classify remaining conjuncts into per-scan-instance groups vs
   //    cross-table / constant ungrouped conjuncts.
-  for (const BoundExpr* c : non_range_conjuncts) {
+  for (const typename ET::Expr* c : non_range_conjuncts) {
     const double c_sel = EstimateSelectivityT<Traits>(c, col_sources, sel_cfg);
 
     uint64_t scan_id = 0;
@@ -1274,8 +1274,8 @@ double EstimateAndConjunctsSelectivityT(
     item.col_ids = cids;
     item.single_sel = c_sel;
 
-    if (c->kind == BoundExprKind::BINARY) {
-      const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (c->kind == ET::Kind::BINARY) {
+      const auto& bin = static_cast<const typename ET::Binary&>(*c);
       auto cmp_opt =
           ExtractColConstComparisonT<Traits>(bin, sel_cfg.sample_params);
       if (cmp_opt.has_value() && cmp_opt->op == BinaryOp::EQ &&
@@ -1330,12 +1330,12 @@ double EstimateAndConjunctsSelectivityT(
   return std::clamp(ungrouped_sel * grouped_sel, 0.0, 1.0);
 }
 
-}  // namespace
-
-double EstimateSingleRangeSelectivity(
+template <typename ExprT>
+double EstimateSingleRangeSelectivityT(
     const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
-    const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
-    double base_rows, SelectivityConfig sel_cfg) {
+    const IndexScanRangeT<ExprT>& rng,
+    const std::optional<TableStats>& tbl_stats, double base_rows,
+    SelectivityConfig sel_cfg) {
   // Unbounded full-index scan (`ORDER BY` / `MergeJoin` index scan) always
   // covers 100% of the index regardless of whether table stats exist yet.
   if (!rng.is_point_lookup && rng.eq_prefix_exprs.empty() &&
@@ -1347,7 +1347,7 @@ double EstimateSingleRangeSelectivity(
   // Any SQL NULL constant (or NULL PSP sample parameter) in an equality prefix
   // or range bound can never match a B-tree key under SQL 3VL comparisons,
   // yielding 0.0 selectivity even when table statistics are absent.
-  auto is_null_bound = [&](const BoundExpr* e) {
+  auto is_null_bound = [&](const ExprT* e) {
     auto val = ResolveConstantOrSampleParam(e, sel_cfg.sample_params);
     return val.has_value() && val->IsNull();
   };
@@ -1406,7 +1406,7 @@ double EstimateSingleRangeSelectivity(
       item.col_ids = {table.columns[col_idx].col_id};
     }
 
-    const BoundExpr* eq_expr = rng.eq_prefix_exprs[i].get();
+    const ExprT* eq_expr = rng.eq_prefix_exprs[i].get();
     if (cs != nullptr) {
       if (auto eq_val_opt =
               ResolveConstantOrSampleParam(eq_expr, sel_cfg.sample_params);
@@ -1569,6 +1569,26 @@ double EstimateSingleRangeSelectivity(
   return std::clamp(sel, 0.0, 1.0);
 }
 
+}  // namespace
+
+double EstimateSingleRangeSelectivity(
+    const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
+    const IndexScanRange& rng, const std::optional<TableStats>& tbl_stats,
+    double base_rows, SelectivityConfig sel_cfg) {
+  return EstimateSingleRangeSelectivityT<BoundExpr>(table, key_cols, rng,
+                                                    tbl_stats, base_rows,
+                                                    sel_cfg);
+}
+
+double EstimateSingleRangeSelectivity(
+    const TableCatalogEntry& table, const std::vector<uint32_t>& key_cols,
+    const PhysicalIndexScanRange& rng,
+    const std::optional<TableStats>& tbl_stats, double base_rows,
+    SelectivityConfig sel_cfg) {
+  return EstimateSingleRangeSelectivityT<PhysicalExpr>(table, key_cols, rng,
+                                                       tbl_stats, base_rows,
+                                                       sel_cfg);
+}
 
 double EstimateSelectivityPhysical(
     const BoundExpr* predicate,
@@ -1578,11 +1598,27 @@ double EstimateSelectivityPhysical(
                                                  sel_cfg);
 }
 
+double EstimateSelectivityPhysical(
+    const PhysicalExpr* predicate,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return EstimateSelectivityT<PhysicalExprColLookup>(predicate, col_sources,
+                                                     sel_cfg);
+}
+
 double EstimateAndConjunctsSelectivityPhysical(
     const std::vector<const BoundExpr*>& conjuncts,
     const std::vector<ColumnStatSource>& col_sources,
     SelectivityConfig sel_cfg) {
   return EstimateAndConjunctsSelectivityT<PhysicalColLookup>(
+      conjuncts, col_sources, sel_cfg);
+}
+
+double EstimateAndConjunctsSelectivityPhysical(
+    const std::vector<const PhysicalExpr*>& conjuncts,
+    const std::vector<ColumnStatSource>& col_sources,
+    SelectivityConfig sel_cfg) {
+  return EstimateAndConjunctsSelectivityT<PhysicalExprColLookup>(
       conjuncts, col_sources, sel_cfg);
 }
 

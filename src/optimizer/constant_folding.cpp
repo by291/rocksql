@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "common/jsonb_utils.hpp"
 #include "optimizer/const_eval.hpp"
 
@@ -107,6 +108,37 @@ bool MayRaiseRuntimeError(const BoundExpr* expr) noexcept {
     }
     if (node.kind == BoundExprKind::BINARY) {
       const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+      return op == BinaryOp::ADD || op == BinaryOp::SUB ||
+             op == BinaryOp::MUL || op == BinaryOp::DIV ||
+             op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
+             op == BinaryOp::REGEX_NOT_MATCH ||
+             op == BinaryOp::REGEX_IMATCH || op == BinaryOp::REGEX_NOT_IMATCH ||
+             op == BinaryOp::JSON_PATH || op == BinaryOp::JSON_PATH_TEXT ||
+             op == BinaryOp::JSON_EXISTS_ANY ||
+             op == BinaryOp::JSON_EXISTS_ALL ||
+             op == BinaryOp::JSON_DELETE_PATH;
+    }
+    return false;
+  });
+}
+
+bool MayRaiseRuntimeError(const PhysicalExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+
+  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& node) {
+    if (node.kind == PhysicalExprKind::PARAM ||
+        node.kind == PhysicalExprKind::SUBQUERY ||
+        node.kind == PhysicalExprKind::CAST ||
+        node.kind == PhysicalExprKind::SCALAR_FUNC) {
+      return true;
+    }
+    if (node.kind == PhysicalExprKind::UNARY) {
+      return static_cast<const PhysicalUnaryExpr&>(node).op == UnaryOp::MINUS;
+    }
+    if (node.kind == PhysicalExprKind::BINARY) {
+      const BinaryOp op = static_cast<const PhysicalBinaryExpr&>(node).op;
       return op == BinaryOp::ADD || op == BinaryOp::SUB ||
              op == BinaryOp::MUL || op == BinaryOp::DIV ||
              op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
