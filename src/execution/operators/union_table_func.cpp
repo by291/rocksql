@@ -71,7 +71,7 @@ void GatherContiguousRows(const TupleDataCollection& tuples, uint64_t start_row,
 // -----------------------------------------------------------------------------
 
 PhysicalTableFuncSource::PhysicalTableFuncSource(
-    const TableFunction* func, std::vector<std::unique_ptr<BoundExpr>> args,
+    const TableFunction* func, std::vector<std::unique_ptr<PhysicalExpr>> args,
     std::shared_ptr<const TableFuncBindData> bind_data,
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx)
     : func_(func),

@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/parallel_executor.hpp"
@@ -50,20 +50,20 @@ bool PlanNodeHasUnsafeParallelExpr(const PhysicalPlanNode* node) noexcept {
   bool unsafe = false;
   ForEachPhysicalNodeExpr(
       *node,
-      [&unsafe](const BoundExpr& expr) {
+      [&unsafe](const PhysicalExpr& expr) {
         if (unsafe) {
           return;
         }
-        VisitBoundExpr(expr, [&unsafe](const BoundExpr& e) {
+        VisitPhysicalExpr(expr, [&unsafe](const PhysicalExpr& e) {
           if (unsafe) {
             return;
           }
-          if (e.kind == BoundExprKind::SUBQUERY) {
+          if (e.kind == PhysicalExprKind::SUBQUERY) {
             unsafe = true;
             return;
           }
-          if (e.kind == BoundExprKind::SCALAR_FUNC) {
-            const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+          if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+            const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
             if (sf.func != nullptr &&
                 sf.func->volatility == FunctionVolatility::VOLATILE) {
               unsafe = true;

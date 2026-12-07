@@ -54,22 +54,11 @@ struct LowerContext {
 [[nodiscard]] Result<SlotMap> BuildSlotMap(
     const std::vector<ColumnBinding>& bindings, std::string_view context_label);
 
-// Resolves local `BoundColumnRefExpr::binding` -> `col_idx`, resolves
-// correlated `BoundOuterColRefExpr` slots against `input_slots` /
-// `lctx.outer_slot_stack`, and pre-compiles nested `BoundSubqueryExpr`s.
-[[nodiscard]] Status ResolvePhysicalExpr(BoundExpr* expr,
-                                         const SlotMap& input_slots,
-                                         const LowerContext& lctx);
-
-[[nodiscard]] Status ResolvePhysicalExprList(
-    std::vector<std::unique_ptr<BoundExpr>>& exprs, const SlotMap& input_slots,
-    const LowerContext& lctx);
-
-// Validates and resolves every bound expression inside `spec->ranges` against
-// an empty local `SlotMap` (allowing params, outer refs, and uncorrelated
-// subqueries while rejecting illegal local column refs).
-[[nodiscard]] Status ResolveIndexScanSpecRanges(IndexScanSpec* spec,
-                                                const LowerContext& lctx);
+// Default subquery physical compiler used when `LowerContext::compile_subquery`
+// is null (e.g. direct `PhysicalOptimizer::Optimize` unit tests).
+[[nodiscard]] Result<std::shared_ptr<const PhysicalPlanNode>>
+CompileSubqueryPhysicalPlan(const BoundSelect& subquery,
+                            const OptimizerContext& parent_ctx);
 
 // Annotates a freshly constructed `PhysicalPlanNode` with `CostModel`
 // `(rows, cost, startup_cost)` and O(1) bottom-up `estimated_row_width_bytes`.

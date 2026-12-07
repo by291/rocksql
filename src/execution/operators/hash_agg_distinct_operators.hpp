@@ -16,7 +16,7 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
+#include "planner/physical_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
@@ -411,8 +411,8 @@ class HashAggSink final
     : public ParallelSinkBase<HashAggSink, SinkKind::HASH_AGG> {
  public:
   HashAggSink(std::shared_ptr<HashAggState> state,
-              std::vector<std::unique_ptr<BoundExpr>> group_by,
-              std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+              std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+              std::vector<PhysicalAggSpec> aggregates,
               const ExecContext* exec_ctx = nullptr,
               std::vector<std::vector<size_t>> grouping_sets = {},
               std::vector<std::vector<size_t>> grouping_func_args = {});
@@ -435,8 +435,8 @@ class HashAggSink final
 
  private:
   std::shared_ptr<HashAggState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> group_by_;
-  std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+  std::vector<std::unique_ptr<PhysicalExpr>> group_by_;
+  std::vector<PhysicalAggSpec> aggregates_;
   std::vector<std::vector<size_t>> grouping_sets_orig_;
   std::vector<std::vector<size_t>> grouping_func_args_orig_;
   const ExecContext* exec_ctx_ = nullptr;

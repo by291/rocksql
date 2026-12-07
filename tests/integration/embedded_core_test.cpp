@@ -398,14 +398,15 @@ TEST(EmbeddedCoreTest, PipelineFinishedWithNonEmptyChunkFlowsDownstream) {
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<EarlyFinishLimitOp>(2));
 
-    std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
-    proj_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+    std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
+    proj_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4},
-        std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::MUL, LogicalType{TypeId::INT4},
-            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(10))),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
+            std::make_unique<PhysicalColumnRefExpr>(0u,
+                                                    LogicalType{TypeId::INT4}),
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10))),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1))));
     ops.push_back(std::make_unique<PhysicalProjection>(
         std::move(proj_exprs),
         std::vector<LogicalType>{LogicalType{TypeId::INT4}}));
@@ -432,11 +433,11 @@ TEST(EmbeddedCoreTest, PipelineFinishedWithNonEmptyChunkFlowsDownstream) {
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<EarlyFinishLimitOp>(0));
 
-    std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
-    proj_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+    std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
+    proj_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::DIV, LogicalType{TypeId::INT4},
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))));
     ops.push_back(std::make_unique<PhysicalProjection>(
         std::move(proj_exprs),
         std::vector<LogicalType>{LogicalType{TypeId::INT4}}));

@@ -29,6 +29,7 @@
 #include "optimizer/physical_optimizer_internal.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"
 #include "planner/planner_internal.hpp"
 
@@ -42,9 +43,6 @@ using planner_detail::CloneAggList;
 using planner_detail::CloneOrderByItems;
 using planner_detail::CloneUpdateAssignments;
 using planner_detail::LowerContext;
-using planner_detail::ResolveIndexScanSpecRanges;
-using planner_detail::ResolvePhysicalExpr;
-using planner_detail::ResolvePhysicalExprList;
 using planner_detail::SlotMap;
 
 // Computes effective cost of a candidate physical plan `est` (with cached
@@ -674,14 +672,15 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     cand->spec.is_covering =
         optimizer_detail::ComputeIsCovering(*table, cand->spec, final_cols);
 
-    IndexScanSpec phys_spec = cand->spec.Clone();
-    if (Status st = ResolveIndexScanSpecRanges(&phys_spec, lctx); !st.ok()) {
-      return st;
+    const SlotMap empty_slots;
+    auto phys_spec_res = LowerIndexScanSpec(cand->spec, empty_slots, lctx);
+    if (!phys_spec_res.ok()) {
+      return phys_spec_res.status();
     }
 
     const bool has_residual = (cand->residual_predicate != nullptr);
     auto scan_node = std::make_unique<PhysicalIndexScanNode>(
-        table, std::move(phys_spec), final_cols, final_schema,
+        table, std::move(phys_spec_res).value(), final_cols, final_schema,
         /*batch_rows_hint=*/has_residual ? 0u : 1u);
     scan_node->preserve_order = true;
     AnnotateNodeCost(scan_node.get(), lctx);
@@ -697,13 +696,13 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     double filter_est_rows = scan_est_rows;
     double filter_est_cost = limit_input->estimated_cost;
     if (has_residual) {
-      auto res_pred = cand->residual_predicate->Clone();
-      if (Status st = ResolvePhysicalExpr(res_pred.get(), cand_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto res_pred = LowerBoundExprToPhysical(cand->residual_predicate.get(),
+                                               cand_slots, lctx);
+      if (!res_pred.ok()) {
+        return res_pred.status();
       }
       auto filter_node = std::make_unique<PhysicalFilterNode>(
-          std::move(res_pred), final_schema, std::move(limit_input));
+          std::move(res_pred).value(), final_schema, std::move(limit_input));
       AnnotateNodeCost(filter_node.get(), lctx);
       filter_est_rows = filter_node->estimated_rows;
       filter_est_cost = filter_node->estimated_cost;
@@ -711,7 +710,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     }
 
     auto limit_node = std::make_unique<PhysicalLimitNode>(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt8(1)), nullptr,
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(1)), nullptr,
         std::move(limit_input));
     AnnotateNodeCost(limit_node.get(), lctx);
 
@@ -724,17 +723,17 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
 
     // Build single-row `PhysicalHashAggNode` evaluating `MIN/MAX(target)` over
     // the at-most-1 row emitted by `Limit(1)` (returns `[NULL]` on 0 rows).
-    std::vector<std::unique_ptr<BoundAggExpr>> phys_aggs;
     auto cloned_agg = agg_expr.CloneAgg();
     cloned_agg->args[0] = make_base_col_ref(target_table_col_idx);
-    if (Status st = ResolvePhysicalExpr(cloned_agg.get(), cand_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto phys_agg_res = LowerAggSpec(*cloned_agg, cand_slots, lctx);
+    if (!phys_agg_res.ok()) {
+      return phys_agg_res.status();
     }
-    phys_aggs.push_back(std::move(cloned_agg));
+    std::vector<PhysicalAggSpec> phys_aggs;
+    phys_aggs.push_back(std::move(phys_agg_res).value());
 
     auto agg_node = std::make_unique<PhysicalHashAggNode>(
-        std::vector<std::unique_ptr<BoundExpr>>{}, std::move(phys_aggs),
+        std::vector<std::unique_ptr<PhysicalExpr>>{}, std::move(phys_aggs),
         agg.schema, std::move(limit_node), agg.grouping_sets,
         agg.grouping_func_args);
     AnnotateNodeCost(agg_node.get(), lctx);
@@ -777,20 +776,18 @@ Result<LoweredPlan> OptimizeAggregateNode(
   const SlotMap& child_slots = slots_res.value();
 
   auto resolve_gb_and_aggs =
-      [&]() -> Result<std::pair<std::vector<std::unique_ptr<BoundExpr>>,
-                                std::vector<std::unique_ptr<BoundAggExpr>>>> {
-    auto gb = CloneExprList(agg.group_by);
-    if (Status st = ResolvePhysicalExprList(gb, child_slots, lctx); !st.ok()) {
-      return st;
+      [&]() -> Result<std::pair<std::vector<std::unique_ptr<PhysicalExpr>>,
+                                std::vector<PhysicalAggSpec>>> {
+    auto gb_res = LowerBoundExprListToPhysical(agg.group_by, child_slots, lctx);
+    if (!gb_res.ok()) {
+      return gb_res.status();
     }
-    auto aggs = CloneAggList(agg.aggregates);
-    for (auto& a : aggs) {
-      if (Status st = ResolvePhysicalExpr(a.get(), child_slots, lctx);
-          !st.ok()) {
-        return st;
-      }
+    auto aggs_res = LowerAggSpecList(agg.aggregates, child_slots, lctx);
+    if (!aggs_res.ok()) {
+      return aggs_res.status();
     }
-    return std::make_pair(std::move(gb), std::move(aggs));
+    return std::make_pair(std::move(gb_res).value(),
+                          std::move(aggs_res).value());
   };
 
   auto base_exprs_res = resolve_gb_and_aggs();
@@ -1049,15 +1046,13 @@ Result<LoweredPlan> OptimizeAggregateNode(
                          std::move(winner_props)};
 
     case AggWinner::STREAM_ON_SORT_BASELINE: {
-      for (BoundOrderByItem& item : winning_sort_items) {
-        if (Status st =
-                ResolvePhysicalExpr(item.expr.get(), child_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto sort_items_res =
+          LowerOrderByItems(winning_sort_items, child_slots, lctx);
+      if (!sort_items_res.ok()) {
+        return sort_items_res.status();
       }
       auto sort_node = std::make_unique<PhysicalSortNode>(
-          std::move(winning_sort_items), std::move(hash_agg->children[0]));
+          std::move(sort_items_res).value(), std::move(hash_agg->children[0]));
       AnnotateNodeCost(sort_node.get(), lctx);
 
       auto sa_node = std::make_unique<PhysicalStreamAggNode>(
@@ -1290,15 +1285,13 @@ Result<LoweredPlan> OptimizeDistinctNode(
       if (!slots_res.ok()) {
         return slots_res.status();
       }
-      for (BoundOrderByItem& item : winning_sort_items) {
-        if (Status st = ResolvePhysicalExpr(item.expr.get(), slots_res.value(),
-                                            lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto sort_items_res =
+          LowerOrderByItems(winning_sort_items, slots_res.value(), lctx);
+      if (!sort_items_res.ok()) {
+        return sort_items_res.status();
       }
       auto sort_node = std::make_unique<PhysicalSortNode>(
-          std::move(winning_sort_items), std::move(hash_dist->children[0]));
+          std::move(sort_items_res).value(), std::move(hash_dist->children[0]));
       AnnotateNodeCost(sort_node.get(), lctx);
 
       auto sd_node =

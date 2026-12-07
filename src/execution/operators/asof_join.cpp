@@ -127,10 +127,10 @@ bool PhysicalAsOfJoinSource::StreamCursor::CurrentKeyHasNull() const noexcept {
 PhysicalAsOfJoinSource::PhysicalAsOfJoinSource(
     JoinType join_type, BinaryOp asof_op, std::unique_ptr<Pipeline> left_pipe,
     std::unique_ptr<Pipeline> right_pipe,
-    std::vector<std::unique_ptr<BoundExpr>> left_equi_keys,
-    std::vector<std::unique_ptr<BoundExpr>> right_equi_keys,
-    std::unique_ptr<BoundExpr> left_asof_key,
-    std::unique_ptr<BoundExpr> right_asof_key,
+    std::vector<std::unique_ptr<PhysicalExpr>> left_equi_keys,
+    std::vector<std::unique_ptr<PhysicalExpr>> right_equi_keys,
+    std::unique_ptr<PhysicalExpr> left_asof_key,
+    std::unique_ptr<PhysicalExpr> right_asof_key,
     std::vector<LogicalType> left_types, std::vector<LogicalType> right_types,
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx)
     : exec_ctx_(exec_ctx),

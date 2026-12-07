@@ -65,8 +65,8 @@ constexpr size_t AlignUp(size_t offset, size_t align) noexcept {
 // =============================================================================
 
 PhysicalStreamAgg::PhysicalStreamAgg(
-    std::vector<std::unique_ptr<BoundExpr>> group_by,
-    std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+    std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+    std::vector<PhysicalAggSpec> aggregates,
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
@@ -117,21 +117,17 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     AggExprSlots& slot = agg_slots_[j];
     slot.filter_exec.SetContext(exec_ctx);
     slot.arg_exec.SetContext(exec_ctx);
-    const auto& agg = aggregates_[j];
-    if (agg == nullptr) {
-      slot.arg_exec_valid = false;
-      continue;
-    }
+    const PhysicalAggSpec& agg = aggregates_[j];
 
-    if (agg->filter_expr != nullptr) {
-      slot.filter_exec.AddExpression(*agg->filter_expr);
+    if (agg.filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*agg.filter_expr);
       slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
                               kStandardVectorSize);
     }
 
-    slot.arg_vecs.reserve(agg->args.size());
-    slot.eval_vecs.reserve(agg->args.size());
-    for (const auto& arg : agg->args) {
+    slot.arg_vecs.reserve(agg.args.size());
+    slot.eval_vecs.reserve(agg.args.size());
+    for (const auto& arg : agg.args) {
       if (arg == nullptr) {
         slot.arg_exec_valid = false;
         slot.arg_exec.ClearExpressions();
@@ -151,48 +147,41 @@ PhysicalStreamAgg::PhysicalStreamAgg(
   size_t cur_offset = 0;
   size_t max_align = alignof(std::max_align_t);
 
-  for (const auto& agg : aggregates_) {
+  for (const PhysicalAggSpec& agg : aggregates_) {
     AggregateExecSpec spec;
-    if (agg != nullptr) {
-      spec.func = agg->func;
-      spec.is_star = agg->is_star;
-      spec.is_distinct = agg->is_distinct;
-      spec.has_filter = (agg->filter_expr != nullptr);
-      spec.return_type = agg->return_type;
-      spec.arg_types.reserve(agg->args.size());
-      for (const auto& arg : agg->args) {
-        spec.arg_types.push_back(
-            arg ? arg->return_type : LogicalType{TypeId::INVALID});
-      }
+    spec.func = agg.func;
+    spec.is_star = agg.is_star;
+    spec.is_distinct = agg.is_distinct;
+    spec.has_filter = (agg.filter_expr != nullptr);
+    spec.return_type = agg.return_type;
+    spec.arg_types.reserve(agg.args.size());
+    for (const auto& arg : agg.args) {
+      spec.arg_types.push_back(
+          arg ? arg->return_type : LogicalType{TypeId::INVALID});
+    }
 
-      if (spec.is_distinct) {
-        distinct_trackers_.push_back(
-            std::make_unique<StreamAggDistinctTracker>(
-                RowLayout(spec.arg_types), &tracker_));
-      } else {
-        distinct_trackers_.push_back(nullptr);
-      }
-
-      if (spec.func == nullptr) {
-        layout_status_ = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalStreamAgg: aggregate expression missing AggregateFunction");
-      } else if (spec.func->state_size == 0 ||
-                 !IsPowerOfTwo(spec.func->state_align)) {
-        layout_status_ = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "PhysicalStreamAgg: aggregate descriptor has invalid state layout");
-      } else {
-        cur_offset = AlignUp(cur_offset, spec.func->state_align);
-        spec.state_offset = cur_offset;
-        cur_offset += spec.func->state_size;
-        max_align = std::max(max_align, spec.func->state_align);
-      }
+    if (spec.is_distinct) {
+      distinct_trackers_.push_back(
+          std::make_unique<StreamAggDistinctTracker>(
+              RowLayout(spec.arg_types), &tracker_));
     } else {
       distinct_trackers_.push_back(nullptr);
+    }
+
+    if (spec.func == nullptr) {
       layout_status_ = Status::Error(
           SqlState::INTERNAL_ERROR,
-          "PhysicalStreamAgg: null aggregate expression");
+          "PhysicalStreamAgg: aggregate expression missing AggregateFunction");
+    } else if (spec.func->state_size == 0 ||
+               !IsPowerOfTwo(spec.func->state_align)) {
+      layout_status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalStreamAgg: aggregate descriptor has invalid state layout");
+    } else {
+      cur_offset = AlignUp(cur_offset, spec.func->state_align);
+      spec.state_offset = cur_offset;
+      cur_offset += spec.func->state_size;
+      max_align = std::max(max_align, spec.func->state_align);
     }
     agg_specs_.push_back(std::move(spec));
   }
@@ -688,7 +677,7 @@ Result<OperatorResult> PhysicalStreamAgg::Execute(const DataChunk& input,
   std::vector<std::vector<const Vector*>> agg_arg_ptrs(num_aggs);
 
   for (size_t j = 0; j < num_aggs; ++j) {
-    const BoundAggExpr& agg = *aggregates_[j];
+    const PhysicalAggSpec& agg = aggregates_[j];
     AggExprSlots& slot = agg_slots_[j];
 
     filter_sel_.indices.clear();

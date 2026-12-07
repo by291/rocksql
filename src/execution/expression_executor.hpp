@@ -4,9 +4,9 @@
 // execution/expression_executor.hpp — Stateful Vectorized Expression Engine
 // =============================================================================
 //
-// Evaluates bound SQL expression trees (`BoundExpr`) over columnar `DataChunk`
-// batches into output `Vector`s (`Evaluate` / `EvaluateExpression`) or filtered
-// `SelectionVector`s (`Select`), matching PostgreSQL semantics:
+// Evaluates physical SQL expression trees (`PhysicalExpr`) over columnar
+// `DataChunk` batches into output `Vector`s (`Evaluate` / `EvaluateExpression`)
+// or filtered `SelectionVector`s (`Select`), matching PostgreSQL semantics:
 //   - Instantiable stateful `ExpressionExecutor` owning a persistent
 //     `ExpressionState` tree (opaque pimpl) that pre-allocates & reuses
 //     intermediate `Vector`, `SelectionVector`, `UnifiedVectorFormat`, and
@@ -18,23 +18,23 @@
 //     unit tests).
 //
 // Lifetime & Thread-Safety Invariants:
-//   - `ExpressionExecutor` holds non-owning `const BoundExpr*` pointers. Every
-//     owning operator MUST declare `std::unique_ptr<BoundExpr>` (or vectors
-//     thereof) BEFORE its `ExpressionExecutor` member(s) so the executor
-//     destructs before its expressions.
+//   - `ExpressionExecutor` holds non-owning `const PhysicalExpr*` pointers.
+//     Every owning operator MUST declare `std::unique_ptr<PhysicalExpr>` (or
+//     vectors thereof) BEFORE its `ExpressionExecutor` member(s) so the
+//     executor destructs before its expressions.
 //   - `ExpressionState` is mutable per-worker state: never share one
 //     `ExpressionExecutor` across threads; parallel workers construct private
-//     instances bound to immutable `BoundExpr` trees.
+//     instances bound to immutable `PhysicalExpr` trees.
 // =============================================================================
 
 #include <cstddef>
 #include <memory>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 
 namespace rocksql {
@@ -44,7 +44,7 @@ struct ExpressionState;
 class ExpressionExecutor {
  public:
   explicit ExpressionExecutor(const ExecContext* ctx = nullptr);
-  explicit ExpressionExecutor(const BoundExpr& expr,
+  explicit ExpressionExecutor(const PhysicalExpr& expr,
                               const ExecContext* ctx = nullptr);
   ~ExpressionExecutor();
 
@@ -56,7 +56,7 @@ class ExpressionExecutor {
   // Registers a non-owning reference to `expr` and builds its persistent
   // `ExpressionState` tree. `expr` MUST outlive this `ExpressionExecutor` (or
   // until `ClearExpressions()` is called).
-  void AddExpression(const BoundExpr& expr);
+  void AddExpression(const PhysicalExpr& expr);
 
   // Clears all registered expressions and releases cached state buffers.
   void ClearExpressions() noexcept;
@@ -89,22 +89,22 @@ class ExpressionExecutor {
 
   // Evaluates `expr` across all `chunk.size()` rows into `out`.
   // Handles `FLAT`, `CONSTANT`, and `DICTIONARY` input vectors uniformly, and
-  // resolves `BoundParamExpr` nodes from `ctx->config.params` when supplied.
-  [[nodiscard]] static Status Evaluate(const BoundExpr& expr,
+  // resolves `PhysicalParamExpr` nodes from `ctx->config.params` when supplied.
+  [[nodiscard]] static Status Evaluate(const PhysicalExpr& expr,
                                        const DataChunk& chunk, Vector* out,
                                        const ExecContext* ctx = nullptr);
 
   // Evaluates boolean (or `SQL_NULL`) `predicate` across `chunk` and populates
   // `sel->indices` with the logical indices `[0 .. chunk.size() - 1]` of rows
   // that are valid (non-NULL) AND `true`. Returns the number of matched rows.
-  [[nodiscard]] static Result<size_t> Select(const BoundExpr& predicate,
+  [[nodiscard]] static Result<size_t> Select(const PhysicalExpr& predicate,
                                              const DataChunk& chunk,
                                              SelectionVector* sel,
                                              const ExecContext* ctx = nullptr);
 
  private:
   const ExecContext* ctx_ = nullptr;
-  std::vector<const BoundExpr*> expressions_;
+  std::vector<const PhysicalExpr*> expressions_;
   std::vector<std::unique_ptr<ExpressionState>> states_;
 };
 

@@ -36,7 +36,7 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
@@ -100,7 +100,7 @@ size_t RunRuntimeFilterCascade(std::span<const ActiveRuntimeFilter> active_rfs,
 // and STILL evaluates `pushed_filter`.
 void ComputeLateMatPlan(std::span<const uint32_t> projected_col_indices,
                         std::span<const ActiveRuntimeFilter> active_rfs,
-                        const BoundExpr* pushed_filter,
+                        const PhysicalExpr* pushed_filter,
                         std::vector<ProjectedColumnTarget>* early_targets,
                         std::vector<ProjectedColumnTarget>* late_targets,
                         bool* use_two_stage) {
@@ -127,9 +127,9 @@ void ComputeLateMatPlan(std::span<const uint32_t> projected_col_indices,
   }
 
   if (pushed_filter != nullptr) {
-    VisitBoundExpr(*pushed_filter, [&](const BoundExpr& e) {
-      if (e.kind == BoundExprKind::COLUMN_REF) {
-        const auto& col = static_cast<const BoundColumnRefExpr&>(e);
+    VisitPhysicalExpr(*pushed_filter, [&](const PhysicalExpr& e) {
+      if (e.kind == PhysicalExprKind::COLUMN_REF) {
+        const auto& col = static_cast<const PhysicalColumnRefExpr&>(e);
         if (col.col_idx < n_proj) {
           is_early[col.col_idx] = 1u;
         }
@@ -521,7 +521,7 @@ class SeqScanBatchKernel {
   SeqScanBatchKernel(const TableCatalogEntry* table,
                      const std::vector<uint32_t>* projected_col_indices,
                      const std::vector<LogicalType>* full_schema_types,
-                     const BoundExpr* pushed_filter,
+                     const PhysicalExpr* pushed_filter,
                      const ExecContext* exec_ctx,
                      detail::PipelineTelemetryTable* telemetry,
                      const PhysicalPlanNode* plan_node,
@@ -735,7 +735,7 @@ class SeqScanBatchKernel {
   const TableCatalogEntry* table_ = nullptr;
   const std::vector<uint32_t>* projected_col_indices_ = nullptr;
   const std::vector<LogicalType>* full_schema_types_ = nullptr;
-  const BoundExpr* pushed_filter_ = nullptr;
+  const PhysicalExpr* pushed_filter_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
@@ -772,7 +772,7 @@ PhysicalSeqScan::PhysicalSeqScan(
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
     std::vector<RuntimeFilterProbeSpec> rf_probes, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
-    const PhysicalPlanNode* plan_node, std::unique_ptr<BoundExpr> pushed_filter,
+    const PhysicalPlanNode* plan_node, std::unique_ptr<PhysicalExpr> pushed_filter,
     const PhysicalPlanNode* filter_plan_node, bool preserve_order,
     size_t max_batch_rows)
     : table_(std::move(table)),

@@ -30,7 +30,9 @@
 #include "optimizer/physical_optimizer_internal.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql::physical_opt_detail {
@@ -39,13 +41,7 @@ namespace {
 using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
-using planner_detail::CloneAggList;
-using planner_detail::CloneOrderByItems;
-using planner_detail::CloneUpdateAssignments;
 using planner_detail::LowerContext;
-using planner_detail::ResolveIndexScanSpecRanges;
-using planner_detail::ResolvePhysicalExpr;
-using planner_detail::ResolvePhysicalExprList;
 using planner_detail::SlotMap;
 
 JoinType FlipOuterJoinType(JoinType jt) noexcept {
@@ -110,13 +106,13 @@ const BoundColumnRefExpr* AsOrderPreservingColRef(
 // and `key_order_specs` and annotates its CBO cost.
 std::unique_ptr<PhysicalPlanNode> WrapChildWithMergeSort(
     std::unique_ptr<PhysicalPlanNode> child,
-    const std::vector<std::unique_ptr<BoundExpr>>& resolved_keys,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& resolved_keys,
     const std::vector<MergeKeyOrder>& key_order_specs,
     const LowerContext& lctx) {
-  std::vector<BoundOrderByItem> sort_items;
+  std::vector<PhysicalOrderByItem> sort_items;
   sort_items.reserve(resolved_keys.size());
   for (size_t i = 0; i < resolved_keys.size(); ++i) {
-    sort_items.push_back(BoundOrderByItem{
+    sort_items.push_back(PhysicalOrderByItem{
         resolved_keys[i] ? resolved_keys[i]->Clone() : nullptr,
         key_order_specs[i].is_desc, key_order_specs[i].nulls_first});
   }
@@ -353,39 +349,39 @@ Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
   const SlotMap& build_slots = build_is_left ? left_slots : right_slots;
   const SlotMap& probe_slots = build_is_left ? right_slots : left_slots;
 
-  std::vector<std::unique_ptr<BoundExpr>> build_equi =
-      CloneExprList(build_is_left ? logical_left_keys : logical_right_keys);
-  std::vector<std::unique_ptr<BoundExpr>> probe_equi =
-      CloneExprList(build_is_left ? logical_right_keys : logical_left_keys);
-  if (Status st = ResolvePhysicalExprList(build_equi, build_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto build_equi_res = LowerBoundExprListToPhysical(
+      build_is_left ? logical_left_keys : logical_right_keys, build_slots, lctx);
+  if (!build_equi_res.ok()) {
+    return build_equi_res.status();
   }
-  if (Status st = ResolvePhysicalExprList(probe_equi, probe_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto probe_equi_res = LowerBoundExprListToPhysical(
+      build_is_left ? logical_right_keys : logical_left_keys, probe_slots, lctx);
+  if (!probe_equi_res.ok()) {
+    return probe_equi_res.status();
   }
-  if (Status st =
-          ResolvePhysicalExpr(spec.probe_range_key.get(), probe_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto probe_range_res = LowerBoundExprToPhysical(spec.probe_range_key.get(),
+                                                  probe_slots, lctx);
+  if (!probe_range_res.ok()) {
+    return probe_range_res.status();
   }
-  if (Status st =
-          ResolvePhysicalExpr(spec.build_lo_key.get(), build_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto build_lo_res =
+      LowerBoundExprToPhysical(spec.build_lo_key.get(), build_slots, lctx);
+  if (!build_lo_res.ok()) {
+    return build_lo_res.status();
   }
+  std::unique_ptr<PhysicalExpr> build_hi_phys;
   if (spec.build_hi_key != nullptr) {
-    if (Status st =
-            ResolvePhysicalExpr(spec.build_hi_key.get(), build_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto build_hi_res =
+        LowerBoundExprToPhysical(spec.build_hi_key.get(), build_slots, lctx);
+    if (!build_hi_res.ok()) {
+      return build_hi_res.status();
     }
+    build_hi_phys = std::move(build_hi_res).value();
   }
-  if (Status st = ResolvePhysicalExprList(spec.remaining_residual,
-                                          combined_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto residual_res = LowerBoundExprListToPhysical(spec.remaining_residual,
+                                                   combined_slots, lctx);
+  if (!residual_res.ok()) {
+    return residual_res.status();
   }
 
   JoinType phys_jt = join.join_type;
@@ -406,10 +402,10 @@ Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
   }
 
   auto rj_node = std::make_unique<PhysicalRangeJoinNode>(
-      phys_jt, spec.mode, std::move(build_equi), std::move(probe_equi),
-      std::move(spec.probe_range_key), std::move(spec.build_lo_key),
-      std::move(spec.build_hi_key), spec.lo_op, spec.hi_op,
-      CombineAndConjuncts(std::move(spec.remaining_residual)),
+      phys_jt, spec.mode, std::move(build_equi_res).value(),
+      std::move(probe_equi_res).value(), std::move(probe_range_res).value(),
+      std::move(build_lo_res).value(), std::move(build_hi_phys), spec.lo_op,
+      spec.hi_op, CombinePhysicalAndConjuncts(std::move(residual_res).value()),
       output_build_first, join.schema, std::move(build_child),
       std::move(probe_child));
   AnnotateNodeCost(rj_node.get(), lctx);
@@ -607,22 +603,20 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       }
     }
 
-    auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
-    if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto nlj_cond_res =
+        LowerBoundExprToPhysical(join.condition.get(), combined_slots, lctx);
+    if (!nlj_cond_res.ok()) {
+      return nlj_cond_res.status();
     }
-    auto nlj_mark_test =
-        join.mark_test_expr ? join.mark_test_expr->Clone() : nullptr;
-    if (Status st =
-            ResolvePhysicalExpr(nlj_mark_test.get(), combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto nlj_mark_test_res = LowerBoundExprToPhysical(join.mark_test_expr.get(),
+                                                      combined_slots, lctx);
+    if (!nlj_mark_test_res.ok()) {
+      return nlj_mark_test_res.status();
     }
     auto nlj_node = std::make_unique<PhysicalNestedLoopJoinNode>(
-        join.join_type, std::move(nlj_cond), std::move(left_base.node),
-        std::move(right_base.node), join.schema, std::move(nlj_mark_test),
-        join.mark_null_aware);
+        join.join_type, std::move(nlj_cond_res).value(),
+        std::move(left_base.node), std::move(right_base.node), join.schema,
+        std::move(nlj_mark_test_res).value(), join.mark_null_aware);
     AnnotateNodeCost(nlj_node.get(), lctx);
     return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
@@ -734,22 +728,25 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     right_merge_req.keys.clear();
   }
 
-  // Resolve keys and residual predicate for both HashJoin and MergeJoin.
-  auto hash_left_keys = CloneExprList(logical_left_keys);
-  auto hash_right_keys = CloneExprList(logical_right_keys);
-  auto hash_residual = CloneExprList(logical_residual);
-  if (Status st = ResolvePhysicalExprList(hash_left_keys, left_slots, lctx);
-      !st.ok()) {
-    return st;
+  // Lower keys and residual predicate for HashJoin.
+  auto hash_left_keys_res =
+      LowerBoundExprListToPhysical(logical_left_keys, left_slots, lctx);
+  if (!hash_left_keys_res.ok()) {
+    return hash_left_keys_res.status();
   }
-  if (Status st = ResolvePhysicalExprList(hash_right_keys, right_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto hash_right_keys_res =
+      LowerBoundExprListToPhysical(logical_right_keys, right_slots, lctx);
+  if (!hash_right_keys_res.ok()) {
+    return hash_right_keys_res.status();
   }
-  if (Status st = ResolvePhysicalExprList(hash_residual, combined_slots, lctx);
-      !st.ok()) {
-    return st;
+  auto hash_residual_res =
+      LowerBoundExprListToPhysical(logical_residual, combined_slots, lctx);
+  if (!hash_residual_res.ok()) {
+    return hash_residual_res.status();
   }
+  auto hash_left_keys = std::move(hash_left_keys_res).value();
+  auto hash_right_keys = std::move(hash_right_keys_res).value();
+  auto hash_residual = std::move(hash_residual_res).value();
 
   // ---------------------------------------------------------------------------
   // Global Effective-Cost Pricing Across Join Candidates
@@ -945,30 +942,32 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     std::optional<LoweredPlan> mj_right;
     bool l_needs_sort = false;
     bool r_needs_sort = false;
-    std::vector<std::unique_ptr<BoundExpr>> left_keys;
-    std::vector<std::unique_ptr<BoundExpr>> right_keys;
-    std::vector<std::unique_ptr<BoundExpr>> residual;
+    std::vector<std::unique_ptr<PhysicalExpr>> left_keys;
+    std::vector<std::unique_ptr<PhysicalExpr>> right_keys;
+    std::vector<std::unique_ptr<PhysicalExpr>> residual;
     PhysicalProperties props;
   };
   std::optional<MergeCandidateState> merge_state;
 
   if (eval_merge_candidate) {
-    auto merge_left_keys = CloneExprList(aligned_left_logical);
-    auto merge_right_keys = CloneExprList(aligned_right_logical);
-    auto merge_residual = CloneExprList(logical_residual);
-    if (Status st = ResolvePhysicalExprList(merge_left_keys, left_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto merge_left_keys_res =
+        LowerBoundExprListToPhysical(aligned_left_logical, left_slots, lctx);
+    if (!merge_left_keys_res.ok()) {
+      return merge_left_keys_res.status();
     }
-    if (Status st = ResolvePhysicalExprList(merge_right_keys, right_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto merge_right_keys_res =
+        LowerBoundExprListToPhysical(aligned_right_logical, right_slots, lctx);
+    if (!merge_right_keys_res.ok()) {
+      return merge_right_keys_res.status();
     }
-    if (Status st =
-            ResolvePhysicalExprList(merge_residual, combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto merge_residual_res =
+        LowerBoundExprListToPhysical(logical_residual, combined_slots, lctx);
+    if (!merge_residual_res.ok()) {
+      return merge_residual_res.status();
     }
+    auto merge_left_keys = std::move(merge_left_keys_res).value();
+    auto merge_right_keys = std::move(merge_right_keys_res).value();
+    auto merge_residual = std::move(merge_residual_res).value();
 
     std::optional<LoweredPlan> mj_left;
     std::optional<LoweredPlan> mj_right;
@@ -1274,32 +1273,30 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     auto mj_node = std::make_unique<PhysicalMergeJoinNode>(
         join.join_type, std::move(merge_state->left_keys),
         std::move(merge_state->right_keys), std::move(aligned_order_specs),
-        CombineAndConjuncts(std::move(merge_state->residual)), join.schema,
-        std::move(final_left), std::move(final_right));
+        CombinePhysicalAndConjuncts(std::move(merge_state->residual)),
+        join.schema, std::move(final_left), std::move(final_right));
     AnnotateNodeCost(mj_node.get(), lctx);
     return LoweredPlan{std::move(mj_node), std::move(merge_state->props)};
   }
 
   if (winner == JoinWinner::NLJ) {
-    // Re-resolve ORIGINAL complete `join.condition` and `join.mark_test_expr`
+    // Lower ORIGINAL complete `join.condition` and `join.mark_test_expr`
     // (NOT `logical_residual`, which stripped equi-keys) against
     // `combined_slots` for `PhysicalNestedLoopJoinNode`.
-    auto nlj_cond = join.condition ? join.condition->Clone() : nullptr;
-    if (Status st = ResolvePhysicalExpr(nlj_cond.get(), combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto nlj_cond_res =
+        LowerBoundExprToPhysical(join.condition.get(), combined_slots, lctx);
+    if (!nlj_cond_res.ok()) {
+      return nlj_cond_res.status();
     }
-    auto nlj_mark_test =
-        join.mark_test_expr ? join.mark_test_expr->Clone() : nullptr;
-    if (Status st =
-            ResolvePhysicalExpr(nlj_mark_test.get(), combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto nlj_mark_test_res = LowerBoundExprToPhysical(join.mark_test_expr.get(),
+                                                      combined_slots, lctx);
+    if (!nlj_mark_test_res.ok()) {
+      return nlj_mark_test_res.status();
     }
     auto nlj_node = std::make_unique<PhysicalNestedLoopJoinNode>(
-        join.join_type, std::move(nlj_cond), std::move(left_base.node),
-        std::move(right_base.node), join.schema, std::move(nlj_mark_test),
-        join.mark_null_aware);
+        join.join_type, std::move(nlj_cond_res).value(),
+        std::move(left_base.node), std::move(right_base.node), join.schema,
+        std::move(nlj_mark_test_res).value(), join.mark_null_aware);
     AnnotateNodeCost(nlj_node.get(), lctx);
     return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
@@ -1327,8 +1324,8 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
   bool output_build_first = true;
   std::unique_ptr<PhysicalPlanNode> build_child;
   std::unique_ptr<PhysicalPlanNode> probe_child;
-  std::vector<std::unique_ptr<BoundExpr>> build_keys;
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
 
   if (build_is_left) {
     build_child = std::move(left_phys);
@@ -1346,20 +1343,20 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     output_build_first = false;
   }
 
-  std::unique_ptr<BoundExpr> hash_mark_test;
+  std::unique_ptr<PhysicalExpr> hash_mark_test;
   if (join.join_type == JoinType::MARK && !mark_uncorrelated_equi &&
       join.mark_test_expr != nullptr) {
-    hash_mark_test = join.mark_test_expr->Clone();
-    if (Status st =
-            ResolvePhysicalExpr(hash_mark_test.get(), combined_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto hash_mark_test_res = LowerBoundExprToPhysical(
+        join.mark_test_expr.get(), combined_slots, lctx);
+    if (!hash_mark_test_res.ok()) {
+      return hash_mark_test_res.status();
     }
+    hash_mark_test = std::move(hash_mark_test_res).value();
   }
 
   auto hj_node = std::make_unique<PhysicalHashJoinNode>(
       phys_jt, std::move(build_keys), std::move(probe_keys),
-      CombineAndConjuncts(std::move(hash_residual)), output_build_first,
+      CombinePhysicalAndConjuncts(std::move(hash_residual)), output_build_first,
       join.schema, std::move(build_child), std::move(probe_child),
       std::move(logical_null_safe_keys), std::move(hash_mark_test),
       join.mark_null_aware, mark_uncorrelated_equi);

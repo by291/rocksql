@@ -304,10 +304,10 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
     full_cols.push_back(c);
   }
 
-  std::vector<BoundUpdateAssignment> assigns;
+  std::vector<PhysicalUpdateAssignment> assigns;
   assigns.reserve(upd_node.assignments.size());
-  for (const BoundUpdateAssignment& a : upd_node.assignments) {
-    assigns.push_back(BoundUpdateAssignment{
+  for (const PhysicalUpdateAssignment& a : upd_node.assignments) {
+    assigns.push_back(PhysicalUpdateAssignment{
         a.col_idx, a.value ? a.value->Clone() : nullptr});
   }
 
@@ -422,15 +422,15 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     auto seq_scan = std::make_unique<PhysicalSeqScanNode>(table, col_indices,
                                                           scan_schema);
 
-    std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
-    proj_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+    std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
+    proj_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "id"),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1000))));
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1000))));
     proj_exprs.push_back(
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}, "grp"));
+        std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}));
     proj_exprs.push_back(
-        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::TEXT}, "val"));
+        std::make_unique<PhysicalColumnRefExpr>(2u, LogicalType{TypeId::TEXT}));
 
     auto proj = std::make_unique<PhysicalProjectionNode>(
         std::move(proj_exprs), scan_schema, std::move(seq_scan));

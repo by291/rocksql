@@ -372,7 +372,7 @@ struct IndexDecodeContext {
 // Encodes `resolved` point lookups into sorted, deduplicated RocksDB logical
 // keys (`out_keys`), reversing order when `reverse_for_backward` is true.
 [[nodiscard]] Status BuildSortedPointKeys(
-    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     const std::vector<bool>& idx_is_desc,
     std::span<const PhysicalIndexScan::ResolvedRange> resolved,
     bool reverse_for_backward, std::vector<std::string>* out_keys) {
@@ -766,7 +766,7 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
 }  // namespace
 
 PhysicalIndexScan::PhysicalIndexScan(
-    std::shared_ptr<const TableCatalogEntry> table, IndexScanSpec spec,
+    std::shared_ptr<const TableCatalogEntry> table, PhysicalIndexScanSpec spec,
     std::vector<uint32_t> projected_col_indices, const Transaction* txn,
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
@@ -872,7 +872,7 @@ bool PhysicalIndexScan::IsSinglePointLookupSpec() const noexcept {
     return false;
   }
 
-  const IndexScanRange& rng = spec_.ranges[0];
+  const PhysicalIndexScanRange& rng = spec_.ranges[0];
   if (!rng.is_point_lookup || rng.range_low.has_value() ||
       rng.range_high.has_value() || rng.eq_prefix_exprs.empty()) {
     return false;
@@ -1087,7 +1087,7 @@ bool PhysicalIndexScan::AllResolvedPointLookups() const noexcept {
   return true;
 }
 
-Status PhysicalIndexScan::EvaluateSpecRanges(const IndexScanSpec& spec,
+Status PhysicalIndexScan::EvaluateSpecRanges(const PhysicalIndexScanSpec& spec,
                                              const ExecContext* exec_ctx,
                                              std::vector<ResolvedRange>* out) {
   out->clear();
@@ -1097,11 +1097,11 @@ Status PhysicalIndexScan::EvaluateSpecRanges(const IndexScanSpec& spec,
   single_row.Initialize(std::vector<LogicalType>{}, 1);
   single_row.SetCardinality(1);
 
-  auto eval_bound_expr = [&](const BoundExpr* expr) -> Result<Value> {
+  auto eval_bound_expr = [&](const PhysicalExpr* expr) -> Result<Value> {
     if (expr == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "PhysicalIndexScan: null BoundExpr inside IndexScanSpec");
+          "PhysicalIndexScan: null PhysicalExpr inside PhysicalIndexScanSpec");
     }
 
     Vector out_vec(expr->return_type, 1);
@@ -1113,9 +1113,9 @@ Status PhysicalIndexScan::EvaluateSpecRanges(const IndexScanSpec& spec,
     return out_vec.GetValue(0);
   };
 
-  // Evaluate each `IndexScanRange` independently so a NULL bound in one `IN`
+  // Evaluate each `PhysicalIndexScanRange` independently so a NULL bound in one `IN`
   // or `OR` branch drops only that branch without suppressing sibling matches.
-  for (const IndexScanRange& rng : spec.ranges) {
+  for (const PhysicalIndexScanRange& rng : spec.ranges) {
     ResolvedRange resolved;
     resolved.is_point_lookup = rng.is_point_lookup;
     resolved.exclude_range_col_nulls = rng.exclude_range_col_nulls;
@@ -1195,7 +1195,7 @@ namespace {
 // invoked identically by sequential `ApplyRuntimeFiltersToResolvedRanges()`
 // and parallel `ApplyRuntimeFiltersToRangesCopy()`.
 void ApplyRuntimeFiltersToRangesShared(
-    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     size_t output_col_count, const ExecContext* exec_ctx,
     const std::vector<RuntimeFilterProbeSpec>& rf_probes,
     std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,
@@ -1614,7 +1614,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 }
 
 Status PhysicalIndexScan::BuildCoalescedScanRanges(
-    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     const std::vector<ResolvedRange>& resolved_ranges,
     std::vector<ScanRange>* out_ranges) {
   out_ranges->clear();
@@ -1907,7 +1907,7 @@ namespace {
 // without mutating `PhysicalIndexScan` member state (so `EffectiveWorkers <= 1`
 // falls back cleanly to sequential `GetData()`).
 void ApplyRuntimeFiltersToRangesCopy(
-    const TableCatalogEntry& table, const IndexScanSpec& spec,
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     size_t output_col_count, const ExecContext* exec_ctx,
     const std::vector<RuntimeFilterProbeSpec>& rf_probes,
     std::vector<PhysicalIndexScan::ResolvedRange>* resolved_ranges,

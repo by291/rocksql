@@ -11,26 +11,26 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql::aqe_detail {
 
-bool PhysicalExprIsPureAndFaultFree(const BoundExpr* expr) noexcept {
+bool PhysicalExprIsPureAndFaultFree(const PhysicalExpr* expr) noexcept {
   if (expr == nullptr) {
     return true;
   }
-  return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY ||
-        node.kind == BoundExprKind::CAST ||
-        node.kind == BoundExprKind::SCALAR_FUNC) {
+  return !AnyPhysicalExpr(*expr, [](const PhysicalExpr& node) {
+    if (node.kind == PhysicalExprKind::SUBQUERY ||
+        node.kind == PhysicalExprKind::CAST ||
+        node.kind == PhysicalExprKind::SCALAR_FUNC) {
       return true;
     }
-    if (node.kind == BoundExprKind::UNARY) {
-      return static_cast<const BoundUnaryExpr&>(node).op == UnaryOp::MINUS;
+    if (node.kind == PhysicalExprKind::UNARY) {
+      return static_cast<const PhysicalUnaryExpr&>(node).op == UnaryOp::MINUS;
     }
-    if (node.kind == BoundExprKind::BINARY) {
-      const BinaryOp op = static_cast<const BoundBinaryExpr&>(node).op;
+    if (node.kind == PhysicalExprKind::BINARY) {
+      const BinaryOp op = static_cast<const PhysicalBinaryExpr&>(node).op;
       return op == BinaryOp::ADD || op == BinaryOp::SUB ||
              op == BinaryOp::MUL || op == BinaryOp::DIV ||
              op == BinaryOp::MOD || op == BinaryOp::REGEX_MATCH ||
@@ -46,13 +46,13 @@ bool PhysicalExprIsPureAndFaultFree(const BoundExpr* expr) noexcept {
   });
 }
 
-bool IndexSpecIsSafeForEmptyBuildSkip(const IndexScanSpec& spec,
+bool IndexSpecIsSafeForEmptyBuildSkip(const PhysicalIndexScanSpec& spec,
                                       const Transaction* txn) noexcept {
   if (spec.index.has_value() && txn != nullptr &&
       spec.index->created_commit_ts > txn->read_ts()) {
     return false;
   }
-  for (const IndexScanRange& rng : spec.ranges) {
+  for (const PhysicalIndexScanRange& rng : spec.ranges) {
     for (const auto& eq : rng.eq_prefix_exprs) {
       if (!PhysicalExprIsPureAndFaultFree(eq.get())) {
         return false;
@@ -125,7 +125,7 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       if (!PhysicalExprIsPureAndFaultFree(s.fallback_predicate.get())) {
         return false;
       }
-      for (const IndexScanSpec& br : s.branches) {
+      for (const PhysicalIndexScanSpec& br : s.branches) {
         if (!IndexSpecIsSafeForEmptyBuildSkip(br, txn)) {
           return false;
         }
@@ -267,13 +267,10 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
         }
       }
       for (const auto& ag : a.aggregates) {
-        if (ag == nullptr) {
+        if (!PhysicalExprIsPureAndFaultFree(ag.filter_expr.get())) {
           return false;
         }
-        if (!PhysicalExprIsPureAndFaultFree(ag->filter_expr.get())) {
-          return false;
-        }
-        for (const auto& arg : ag->args) {
+        for (const auto& arg : ag.args) {
           if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
             return false;
           }
@@ -290,13 +287,10 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
         }
       }
       for (const auto& ag : a.aggregates) {
-        if (ag == nullptr) {
+        if (!PhysicalExprIsPureAndFaultFree(ag.filter_expr.get())) {
           return false;
         }
-        if (!PhysicalExprIsPureAndFaultFree(ag->filter_expr.get())) {
-          return false;
-        }
-        for (const auto& arg : ag->args) {
+        for (const auto& arg : ag.args) {
           if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
             return false;
           }
@@ -351,13 +345,12 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
         }
       }
       for (const auto& wf : w.windows) {
-        if (wf == nullptr) {
+        if (!PhysicalExprIsPureAndFaultFree(wf.filter_expr.get()) ||
+            !PhysicalExprIsPureAndFaultFree(wf.frame.start.offset.get()) ||
+            !PhysicalExprIsPureAndFaultFree(wf.frame.end.offset.get())) {
           return false;
         }
-        if (!PhysicalExprIsPureAndFaultFree(wf->filter_expr.get())) {
-          return false;
-        }
-        for (const auto& arg : wf->args) {
+        for (const auto& arg : wf.args) {
           if (!PhysicalExprIsPureAndFaultFree(arg.get())) {
             return false;
           }
@@ -560,7 +553,7 @@ bool IsAdaptiveInljEligible(
   if (inner_scan_node.spec.ranges.size() != 1) {
     return false;
   }
-  const IndexScanRange& rng = inner_scan_node.spec.ranges[0];
+  const PhysicalIndexScanRange& rng = inner_scan_node.spec.ranges[0];
   if (rng.eq_prefix_exprs.empty() || rng.range_low.has_value() ||
       rng.range_high.has_value()) {
     return false;

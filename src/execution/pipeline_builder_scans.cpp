@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/tuple_utils.hpp"
 
@@ -32,11 +32,11 @@ namespace {
 //   - Rejects any `SUBQUERY` or `VOLATILE` scalar function so side effects,
 //     sequence increments, and nested subplan lifecycles stay strictly in
 //     `PhysicalFilter`.
-//   - Verifies every referenced `BoundColumnRefExpr::col_idx` is in-bounds
+//   - Verifies every referenced `PhysicalColumnRefExpr::col_idx` is in-bounds
 //     (`< projected_col_count`) and that the distinct referenced column count
 //     is strictly less than `projected_col_count` (guaranteeing >= 1 deferred
 //     late column).
-[[nodiscard]] bool IsFilterSafeForSeqScanFusion(const BoundExpr& pred,
+[[nodiscard]] bool IsFilterSafeForSeqScanFusion(const PhysicalExpr& pred,
                                                 size_t projected_col_count) {
   if (projected_col_count == 0) {
     return false;
@@ -46,24 +46,24 @@ namespace {
   std::vector<uint8_t> referenced(projected_col_count, 0u);
   size_t distinct_cols = 0;
 
-  VisitBoundExpr(pred, [&](const BoundExpr& e) {
+  VisitPhysicalExpr(pred, [&](const PhysicalExpr& e) {
     if (!safe) {
       return;
     }
-    if (e.kind == BoundExprKind::SUBQUERY) {
+    if (e.kind == PhysicalExprKind::SUBQUERY) {
       safe = false;
       return;
     }
-    if (e.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+    if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
       if (sf.func != nullptr &&
           sf.func->volatility == FunctionVolatility::VOLATILE) {
         safe = false;
         return;
       }
     }
-    if (e.kind == BoundExprKind::COLUMN_REF) {
-      const auto& col = static_cast<const BoundColumnRefExpr&>(e);
+    if (e.kind == PhysicalExprKind::COLUMN_REF) {
+      const auto& col = static_cast<const PhysicalColumnRefExpr&>(e);
       if (col.col_idx >= projected_col_count) {
         safe = false;
         return;
@@ -131,9 +131,9 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
         out.must_run_serial = true;
       }
 
-      std::vector<IndexScanSpec> cloned_branches;
+      std::vector<PhysicalIndexScanSpec> cloned_branches;
       cloned_branches.reserve(scan.branches.size());
-      for (const IndexScanSpec& br : scan.branches) {
+      for (const PhysicalIndexScanSpec& br : scan.branches) {
         cloned_branches.push_back(br.Clone());
       }
 
@@ -167,7 +167,7 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
         out.must_run_serial = true;
       }
       out.source = std::make_unique<PhysicalTableFuncSource>(
-          tf.func, CloneBoundExprs(tf.args), tf.bind_data,
+          tf.func, ClonePhysicalExprs(tf.args), tf.bind_data,
           ExtractSchemaTypes(tf.schema), ctx.exec_ctx);
       out.source_plan = &node;
       return out;
@@ -244,7 +244,7 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
         out.must_run_serial = true;
       }
       out.ops.push_back(std::make_unique<PhysicalProjection>(
-          CloneBoundExprs(proj.expressions), ExtractSchemaTypes(proj.schema),
+          ClonePhysicalExprs(proj.expressions), ExtractSchemaTypes(proj.schema),
           ctx.exec_ctx));
       out.op_plans.push_back(&node);
       return out;

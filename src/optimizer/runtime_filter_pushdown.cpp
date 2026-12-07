@@ -16,15 +16,12 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_expr_visitor.hpp"
-#include "optimizer/optimizer_internal.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql::physical_opt_detail {
 namespace {
-
-using optimizer_detail::ExprHasVolatileOrSubquery;
 
 // Traces non-null-safe equi-join probe keys from probe-filtering `HashJoin`s
 // (`INNER`, `SEMI`, Build-outer `LEFT`) down to Probe-side `SeqScan` /
@@ -46,16 +43,16 @@ struct RfTargetScan {
   }
 };
 
-bool ExprIsVolatileOrHasSubquery(const BoundExpr* expr) noexcept {
+bool ExprIsVolatileOrHasSubquery(const PhysicalExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;
   }
-  return AnyBoundExpr(*expr, [](const BoundExpr& e) {
-    if (e.kind == BoundExprKind::SUBQUERY) {
+  return AnyPhysicalExpr(*expr, [](const PhysicalExpr& e) {
+    if (e.kind == PhysicalExprKind::SUBQUERY) {
       return true;
     }
-    if (e.kind == BoundExprKind::SCALAR_FUNC) {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+    if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
       return sf.func != nullptr &&
              sf.func->volatility == FunctionVolatility::VOLATILE;
     }
@@ -64,19 +61,32 @@ bool ExprIsVolatileOrHasSubquery(const BoundExpr* expr) noexcept {
 }
 
 bool AggListHasVolatileOrSubquery(
-    const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) noexcept {
+    const std::vector<PhysicalAggSpec>& aggs) noexcept {
   for (const auto& a : aggs) {
-    if (a == nullptr) {
-      continue;
-    }
-    if (ExprIsVolatileOrHasSubquery(a->filter_expr.get())) {
+    if (ExprIsVolatileOrHasSubquery(a.filter_expr.get())) {
       return true;
     }
-    for (const auto& arg : a->args) {
+    for (const auto& arg : a.args) {
       if (ExprIsVolatileOrHasSubquery(arg.get())) {
         return true;
       }
     }
+  }
+  return false;
+}
+
+bool WindowSpecHasVolatileOrSubquery(const PhysicalWindowSpec& w) noexcept {
+  for (const auto& arg : w.args) {
+    if (ExprIsVolatileOrHasSubquery(arg.get())) {
+      return true;
+    }
+  }
+  if (ExprIsVolatileOrHasSubquery(w.filter_expr.get())) {
+    return true;
+  }
+  if (ExprIsVolatileOrHasSubquery(w.frame.start.offset.get()) ||
+      ExprIsVolatileOrHasSubquery(w.frame.end.offset.get())) {
+    return true;
   }
   return false;
 }
@@ -166,7 +176,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       auto& proj = static_cast<PhysicalProjectionNode&>(*node);
       if (proj.children.size() != 1 || col_idx >= proj.expressions.size() ||
           proj.expressions[col_idx] == nullptr ||
-          proj.expressions[col_idx]->kind != BoundExprKind::COLUMN_REF) {
+          proj.expressions[col_idx]->kind != PhysicalExprKind::COLUMN_REF) {
         return;
       }
       for (const auto& expr : proj.expressions) {
@@ -175,7 +185,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         }
       }
       const uint32_t child_col =
-          static_cast<const BoundColumnRefExpr&>(*proj.expressions[col_idx])
+          static_cast<const PhysicalColumnRefExpr&>(*proj.expressions[col_idx])
               .col_idx;
       TraceProbeColumnToScans(proj.children[0].get(), child_col, expected_type,
                               out);
@@ -188,7 +198,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           col_idx >= s.children[0]->schema.size()) {
         return;
       }
-      for (const BoundOrderByItem& ob : s.order_by) {
+      for (const PhysicalOrderByItem& ob : s.order_by) {
         if (ExprIsVolatileOrHasSubquery(ob.expr.get())) {
           return;
         }
@@ -213,7 +223,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       if (agg.children.size() != 1 || agg.children[0] == nullptr ||
           !agg.grouping_sets.empty() || agg.group_by.empty() ||
           col_idx >= agg.group_by.size() || agg.group_by[col_idx] == nullptr ||
-          agg.group_by[col_idx]->kind != BoundExprKind::COLUMN_REF) {
+          agg.group_by[col_idx]->kind != PhysicalExprKind::COLUMN_REF) {
         return;
       }
       for (const auto& g : agg.group_by) {
@@ -225,7 +235,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         return;
       }
       const uint32_t child_col =
-          static_cast<const BoundColumnRefExpr&>(*agg.group_by[col_idx]).col_idx;
+          static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
+              .col_idx;
       TraceProbeColumnToScans(agg.children[0].get(), child_col, expected_type,
                               out);
       return;
@@ -236,7 +247,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       if (agg.children.size() != 1 || agg.children[0] == nullptr ||
           agg.group_by.empty() || col_idx >= agg.group_by.size() ||
           agg.group_by[col_idx] == nullptr ||
-          agg.group_by[col_idx]->kind != BoundExprKind::COLUMN_REF) {
+          agg.group_by[col_idx]->kind != PhysicalExprKind::COLUMN_REF) {
         return;
       }
       for (const auto& g : agg.group_by) {
@@ -248,7 +259,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         return;
       }
       const uint32_t child_col =
-          static_cast<const BoundColumnRefExpr&>(*agg.group_by[col_idx]).col_idx;
+          static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
+              .col_idx;
       TraceProbeColumnToScans(agg.children[0].get(), child_col, expected_type,
                               out);
       return;
@@ -269,21 +281,21 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         if (ExprIsVolatileOrHasSubquery(p.get())) {
           return;
         }
-        if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF &&
-            static_cast<const BoundColumnRefExpr&>(*p).col_idx == col_idx) {
+        if (p != nullptr && p->kind == PhysicalExprKind::COLUMN_REF &&
+            static_cast<const PhysicalColumnRefExpr&>(*p).col_idx == col_idx) {
           matches_partition_by = true;
         }
       }
       if (!matches_partition_by) {
         return;
       }
-      for (const BoundOrderByItem& ob : win.order_by) {
+      for (const PhysicalOrderByItem& ob : win.order_by) {
         if (ExprIsVolatileOrHasSubquery(ob.expr.get())) {
           return;
         }
       }
       for (const auto& w : win.windows) {
-        if (ExprIsVolatileOrHasSubquery(w.get())) {
+        if (WindowSpecHasVolatileOrSubquery(w)) {
           return;
         }
       }
@@ -303,15 +315,15 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         if (ExprIsVolatileOrHasSubquery(p.get())) {
           return;
         }
-        if (p != nullptr && p->kind == BoundExprKind::COLUMN_REF &&
-            static_cast<const BoundColumnRefExpr&>(*p).col_idx == col_idx) {
+        if (p != nullptr && p->kind == PhysicalExprKind::COLUMN_REF &&
+            static_cast<const PhysicalColumnRefExpr&>(*p).col_idx == col_idx) {
           matches_partition_by = true;
         }
       }
       if (!matches_partition_by) {
         return;
       }
-      for (const BoundOrderByItem& ob : ptn.order_by) {
+      for (const PhysicalOrderByItem& ob : ptn.order_by) {
         if (ExprIsVolatileOrHasSubquery(ob.expr.get())) {
           return;
         }
@@ -407,19 +419,19 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           if (k < hj.null_safe_keys.size() && hj.null_safe_keys[k]) {
             continue;
           }
-          const BoundExpr* bk = hj.build_keys[k].get();
-          const BoundExpr* pk = hj.probe_keys[k].get();
+          const PhysicalExpr* bk = hj.build_keys[k].get();
+          const PhysicalExpr* pk = hj.probe_keys[k].get();
           if (bk == nullptr || pk == nullptr ||
-              bk->kind != BoundExprKind::COLUMN_REF ||
-              pk->kind != BoundExprKind::COLUMN_REF ||
+              bk->kind != PhysicalExprKind::COLUMN_REF ||
+              pk->kind != PhysicalExprKind::COLUMN_REF ||
               bk->return_type != expected_type ||
               pk->return_type != expected_type) {
             continue;
           }
           const uint32_t bcol =
-              static_cast<const BoundColumnRefExpr&>(*bk).col_idx;
+              static_cast<const PhysicalColumnRefExpr&>(*bk).col_idx;
           const uint32_t pcol =
-              static_cast<const BoundColumnRefExpr&>(*pk).col_idx;
+              static_cast<const PhysicalColumnRefExpr&>(*pk).col_idx;
           if (trace_build && bcol == child_col) {
             TraceProbeColumnToScans(hj.children[1].get(), pcol, expected_type,
                                     out);
@@ -487,19 +499,19 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         const size_t n_keys =
             std::min(mj.left_keys.size(), mj.right_keys.size());
         for (size_t k = 0; k < n_keys; ++k) {
-          const BoundExpr* lk = mj.left_keys[k].get();
-          const BoundExpr* rk = mj.right_keys[k].get();
+          const PhysicalExpr* lk = mj.left_keys[k].get();
+          const PhysicalExpr* rk = mj.right_keys[k].get();
           if (lk == nullptr || rk == nullptr ||
-              lk->kind != BoundExprKind::COLUMN_REF ||
-              rk->kind != BoundExprKind::COLUMN_REF ||
+              lk->kind != PhysicalExprKind::COLUMN_REF ||
+              rk->kind != PhysicalExprKind::COLUMN_REF ||
               lk->return_type != expected_type ||
               rk->return_type != expected_type) {
             continue;
           }
           const uint32_t lcol =
-              static_cast<const BoundColumnRefExpr&>(*lk).col_idx;
+              static_cast<const PhysicalColumnRefExpr&>(*lk).col_idx;
           const uint32_t rcol =
-              static_cast<const BoundColumnRefExpr&>(*rk).col_idx;
+              static_cast<const PhysicalColumnRefExpr&>(*rk).col_idx;
           if (trace_left && lcol == child_col) {
             TraceProbeColumnToScans(mj.children[1].get(), rcol, expected_type,
                                     out);
@@ -582,10 +594,10 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         if (k < hj.null_safe_keys.size() && hj.null_safe_keys[k]) {
           continue;
         }
-        const BoundExpr* b_key = hj.build_keys[k].get();
-        const BoundExpr* p_key = hj.probe_keys[k].get();
+        const PhysicalExpr* b_key = hj.build_keys[k].get();
+        const PhysicalExpr* p_key = hj.probe_keys[k].get();
         if (b_key == nullptr || p_key == nullptr ||
-            p_key->kind != BoundExprKind::COLUMN_REF) {
+            p_key->kind != PhysicalExprKind::COLUMN_REF) {
           continue;
         }
         if (b_key->return_type.id == TypeId::SQL_NULL ||
@@ -593,13 +605,13 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
             b_key->return_type != p_key->return_type) {
           continue;
         }
-        if (ExprHasVolatileOrSubquery(b_key) ||
-            ExprHasVolatileOrSubquery(p_key)) {
+        if (ExprIsVolatileOrHasSubquery(b_key) ||
+            ExprIsVolatileOrHasSubquery(p_key)) {
           continue;
         }
 
         const uint32_t probe_col =
-            static_cast<const BoundColumnRefExpr&>(*p_key).col_idx;
+            static_cast<const PhysicalColumnRefExpr&>(*p_key).col_idx;
         std::vector<RfTargetScan> traced_targets;
         TraceProbeColumnToScans(hj.children[1].get(), probe_col,
                                 b_key->return_type, &traced_targets);

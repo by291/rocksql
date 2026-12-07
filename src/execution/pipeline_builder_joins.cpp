@@ -93,7 +93,7 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
     auto build_pipe = std::make_unique<Pipeline>(
         std::move(build_chain.source), std::move(build_chain.ops),
         std::make_unique<HashJoinBuildSink>(
-            state, CloneBoundExprs(hj.build_keys), ctx.exec_ctx),
+            state, ClonePhysicalExprs(hj.build_keys), ctx.exec_ctx),
         build_chain.source_plan, std::move(build_chain.op_plans), &node,
         ctx.telemetry, ctx.exec_ctx);
     for (auto& g : build_chain.guards) {
@@ -113,7 +113,7 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
     }
   }
 
-  std::unique_ptr<BoundExpr> residual =
+  std::unique_ptr<PhysicalExpr> residual =
       hj.residual_condition ? hj.residual_condition->Clone() : nullptr;
 
   // Stage-boundary AQE-1 eligibility: `INNER` / `SEMI` joins whose entire
@@ -148,7 +148,7 @@ Result<LoweredChain> FinishStandardHashJoin(const PhysicalHashJoinNode& hj,
   }
 
   out.ops.push_back(std::make_unique<HashJoinProbeOp>(
-      std::move(state), CloneBoundExprs(hj.probe_keys), std::move(residual),
+      std::move(state), ClonePhysicalExprs(hj.probe_keys), std::move(residual),
       ctx.exec_ctx));
   out.op_plans.push_back(&node);
   return out;
@@ -304,7 +304,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
         auto build_pipe = std::make_unique<Pipeline>(
             std::move(bc.source), std::move(bc.ops),
             std::make_unique<RangeJoinBuildSink>(
-                state, CloneBoundExprs(rj.build_equi_keys),
+                state, ClonePhysicalExprs(rj.build_equi_keys),
                 rj.build_lo_key ? rj.build_lo_key->Clone() : nullptr,
                 rj.build_hi_key ? rj.build_hi_key->Clone() : nullptr,
                 ctx.exec_ctx),
@@ -335,7 +335,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
       }
 
       out.ops.push_back(std::make_unique<RangeJoinProbeOp>(
-          std::move(state), CloneBoundExprs(rj.probe_equi_keys),
+          std::move(state), ClonePhysicalExprs(rj.probe_equi_keys),
           rj.probe_range_key ? rj.probe_range_key->Clone() : nullptr,
           rj.residual_condition ? rj.residual_condition->Clone() : nullptr,
           ctx.exec_ctx));
@@ -389,8 +389,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
                             PlanNodeExprsNeedSerial(&node);
       out.source = std::make_unique<PhysicalAsOfJoinSource>(
           aj.join_type, aj.asof_op, std::move(left_pipe), std::move(right_pipe),
-          CloneBoundExprs(aj.left_equi_keys),
-          CloneBoundExprs(aj.right_equi_keys),
+          ClonePhysicalExprs(aj.left_equi_keys),
+          ClonePhysicalExprs(aj.right_equi_keys),
           aj.left_asof_key ? aj.left_asof_key->Clone() : nullptr,
           aj.right_asof_key ? aj.right_asof_key->Clone() : nullptr,
           ExtractSchemaTypes(aj.children[0]->schema),
@@ -445,8 +445,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
           mj.join_type, std::move(left_pipe), std::move(right_pipe),
           ExtractSchemaTypes(mj.children[0]->schema),
           ExtractSchemaTypes(mj.children[1]->schema),
-          ExtractSchemaTypes(mj.schema), CloneBoundExprs(mj.left_keys),
-          CloneBoundExprs(mj.right_keys), std::move(order_specs),
+          ExtractSchemaTypes(mj.schema), ClonePhysicalExprs(mj.left_keys),
+          ClonePhysicalExprs(mj.right_keys), std::move(order_specs),
           mj.residual_condition ? mj.residual_condition->Clone() : nullptr,
           ctx.exec_ctx, ctx.telemetry, &node);
       out.source_plan = &node;
@@ -493,7 +493,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
           ctx, std::move(build_pipe), std::move(rc.direct_deps),
           rc.must_run_serial, /*is_hash_join_build=*/false);
 
-      std::unique_ptr<BoundExpr> cond =
+      std::unique_ptr<PhysicalExpr> cond =
           nlj.condition ? nlj.condition->Clone() : nullptr;
 
       // 2. Lower `children[0]` (left_probe): stream inline when `!right_outer`
@@ -511,7 +511,7 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
       }
 
       if (!state->right_outer) {
-        std::unique_ptr<BoundExpr> mark_test =
+        std::unique_ptr<PhysicalExpr> mark_test =
             nlj.mark_test_expr ? nlj.mark_test_expr->Clone() : nullptr;
         lc.ops.push_back(std::make_unique<NestedLoopProbeOp>(
             std::move(state), std::move(cond), ctx.exec_ctx,
@@ -604,8 +604,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
             inlj.residual_condition ? inlj.residual_condition->Clone()
                                     : nullptr,
             inlj.children[0]->estimated_rows, std::move(outer_row_count_fn),
-            ctx.txn, ctx.exec_ctx, ctx.telemetry, &node,
-            inlj.children[1].get()));
+            ctx.txn, ctx.exec_ctx, ctx.telemetry, &node, inlj.children[1].get(),
+            inlj.cost_spec));
       } else {
         out.ops.push_back(std::make_unique<IndexNestedLoopProbeOp>(
             inlj.join_type, inlj.output_outer_first,

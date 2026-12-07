@@ -413,7 +413,7 @@ void SortState::Cleanup() noexcept {
 // =============================================================================
 
 SortSink::SortSink(std::shared_ptr<SortState> state,
-                   std::vector<BoundOrderByItem> order_by,
+                   std::vector<PhysicalOrderByItem> order_by,
                    std::vector<LogicalType> schema_types,
                    const ExecContext* exec_ctx)
     : state_(std::move(state)),
@@ -422,7 +422,7 @@ SortSink::SortSink(std::shared_ptr<SortState> state,
       exec_ctx_(exec_ctx),
       key_exec_(exec_ctx) {
   key_vecs_.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     if (ob.expr == nullptr) {
       key_exec_valid_ = false;
       key_exec_.ClearExpressions();
@@ -447,7 +447,7 @@ SortSink::SortSink(std::shared_ptr<SortState> state,
   // projects `[num_keys .. num_keys + num_payload)` directly into output chunks.
   std::vector<LogicalType> combined_types;
   combined_types.reserve(order_by_.size() + schema_types_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     state_->order_specs.push_back(SortOrderSpec{ob.is_desc, ob.nulls_first});
     combined_types.push_back((ob.expr != nullptr)
                                  ? ob.expr->return_type
@@ -812,10 +812,10 @@ std::unique_ptr<PhysicalSink> SortSink::CreateWorkerSink() const {
   if (state_ != nullptr) {
     local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
   }
-  std::vector<BoundOrderByItem> cloned_ob;
+  std::vector<PhysicalOrderByItem> cloned_ob;
   cloned_ob.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
-    cloned_ob.push_back(BoundOrderByItem{
+  for (const PhysicalOrderByItem& ob : order_by_) {
+    cloned_ob.push_back(PhysicalOrderByItem{
         ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
   }
   return std::make_unique<SortSink>(std::move(local_state),

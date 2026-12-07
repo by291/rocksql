@@ -163,7 +163,7 @@ BoundSubqueryExpr::BoundSubqueryExpr(
     SubqueryKind kind_in, LogicalType ret_type, std::unique_ptr<BoundExpr> test,
     std::unique_ptr<BoundSelect> sub,
     std::vector<ColumnBinding> outer_bindings, bool correlated, uint64_t id,
-    std::shared_ptr<const PhysicalPlanNode> plan, BinaryOp cmp_op)
+    BinaryOp cmp_op)
     : BoundExpr(BoundExprKind::SUBQUERY, ret_type),
       sub_kind(kind_in),
       test_expr(std::move(test)),
@@ -171,7 +171,6 @@ BoundSubqueryExpr::BoundSubqueryExpr(
       outer_col_bindings(std::move(outer_bindings)),
       is_correlated(correlated),
       subquery_id(id != 0 ? id : NextBoundSubqueryId()),
-      compiled_plan(std::move(plan)),
       compare_op(cmp_op) {}
 
 BoundSubqueryExpr::~BoundSubqueryExpr() = default;
@@ -181,16 +180,13 @@ void BoundSubqueryExpr::ReassignSubqueryId() noexcept {
 }
 
 std::unique_ptr<BoundExpr> BoundSubqueryExpr::Clone() const {
-  // When cloning an uncompiled logical subquery (e.g. during `PredicatePushdown`
-  // or `ORDER BY` alias expansion), assign a fresh `subquery_id` (`0`) so each
-  // cloned `InitPlan` gets its own cache key once lowered. Once `compiled_plan`
-  // is attached (physical cloning inside `PipelineBuilder`), preserve both
-  // `subquery_id` and the shared `compiled_plan` pointer together.
-  const uint64_t cloned_id = (compiled_plan != nullptr) ? subquery_id : 0;
+  // Always assign a fresh logical `subquery_id` (`0`) when cloning a logical
+  // `BoundSubqueryExpr` (e.g. during `PredicatePushdown` or `ORDER BY` alias
+  // expansion).
   return std::make_unique<BoundSubqueryExpr>(
       sub_kind, return_type, test_expr ? test_expr->Clone() : nullptr,
       subquery ? CloneBoundSelect(*subquery) : nullptr, outer_col_bindings,
-      is_correlated, cloned_id, compiled_plan, compare_op);
+      is_correlated, /*id=*/0, compare_op);
 }
 
 // -----------------------------------------------------------------------------

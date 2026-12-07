@@ -30,7 +30,7 @@
 #include "planner/logical_planner.hpp"
 
 namespace rocksql {
-namespace {
+namespace planner_detail {
 
 // Eagerly lowers an expression subquery's `BoundSelect` through the full
 // `LogicalPlan -> OptimizeLogicalPlan -> PhysicalPlan` pipeline so
@@ -62,75 +62,6 @@ Result<std::shared_ptr<const PhysicalPlanNode>> CompileSubqueryPhysicalPlan(
   return std::shared_ptr<const PhysicalPlanNode>(std::move(phys_res).value());
 }
 
-// Walks `sel` recursively and resolves `BoundOuterColRefExpr::outer_col_idx`
-// strictly for references whose `outer_depth == target_depth`. Deeper outer
-// refs (`outer_depth > target_depth`) belong to an enclosing ancestor scope
-// whose `CreatePhysicalPlan` already resolved them, and shallower refs belong
-// to nested subqueries resolved when those subqueries lower.
-Status ResolveSubqueryOuterSlots(BoundSelect* sel, uint32_t target_depth,
-                                 const planner_detail::SlotMap& outer_slots) {
-  if (sel == nullptr) {
-    return Status::Ok();
-  }
-
-  Status err = Status::Ok();
-  VisitBoundSelectAtDepthMut(
-      *sel, target_depth,
-      [&outer_slots, &err](std::unique_ptr<BoundExpr>& e, uint32_t cur_depth) {
-        if (!err.ok() || e == nullptr) {
-          return;
-        }
-        VisitBoundExprMut(*e, [cur_depth, &outer_slots,
-                               &err](BoundExpr& node) -> bool {
-          if (!err.ok()) {
-            return false;
-          }
-
-          if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-            auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-            if (oref.outer_depth == cur_depth) {
-              if (!oref.binding.IsValid()) {
-                err = Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Planner::CreatePhysicalPlan: BoundOuterColRefExpr missing "
-                    "ColumnBinding for '" +
-                        oref.col_name + "'");
-                return false;
-              }
-              const auto it = outer_slots.find(oref.binding);
-              if (it == outer_slots.end()) {
-                err = Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "Planner::CreatePhysicalPlan: unresolved outer "
-                    "ColumnBinding (" +
-                        std::to_string(oref.binding.table_index) + ", " +
-                        std::to_string(oref.binding.column_index) + ") for '" +
-                        oref.col_name + "'");
-                return false;
-              }
-              oref.outer_col_idx = it->second;
-            }
-          } else if (node.kind == BoundExprKind::SUBQUERY) {
-            auto& sub = static_cast<BoundSubqueryExpr&>(node);
-            if (sub.subquery != nullptr) {
-              Status nested = ResolveSubqueryOuterSlots(
-                  sub.subquery.get(), cur_depth + 1, outer_slots);
-              if (!nested.ok()) {
-                err = std::move(nested);
-                return false;
-              }
-            }
-          }
-          return true;
-        });
-      });
-  return err;
-}
-
-}  // namespace
-
-namespace planner_detail {
-
 Result<SlotMap> BuildSlotMap(const std::vector<ColumnBinding>& bindings,
                              std::string_view context_label) {
   SlotMap slots;
@@ -154,161 +85,6 @@ Result<SlotMap> BuildSlotMap(const std::vector<ColumnBinding>& bindings,
     }
   }
   return slots;
-}
-
-Status ResolvePhysicalExpr(BoundExpr* expr, const SlotMap& input_slots,
-                           const LowerContext& lctx) {
-  if (expr == nullptr) {
-    return Status::Ok();
-  }
-
-  Status err = Status::Ok();
-  VisitBoundExprMut(*expr, [&input_slots, &lctx, &err](BoundExpr& node) -> bool {
-    if (!err.ok()) {
-      return false;
-    }
-
-    if (node.kind == BoundExprKind::COLUMN_REF) {
-      auto& ref = static_cast<BoundColumnRefExpr&>(node);
-      if (!ref.binding.IsValid()) {
-        err = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Planner::CreatePhysicalPlan: BoundColumnRefExpr missing "
-            "ColumnBinding for '" +
-                ref.col_name + "'");
-        return false;
-      }
-
-      const auto it = input_slots.find(ref.binding);
-      if (it == input_slots.end()) {
-        err = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Planner::CreatePhysicalPlan: unresolved ColumnBinding (" +
-                std::to_string(ref.binding.table_index) + ", " +
-                std::to_string(ref.binding.column_index) + ") for '" +
-                ref.col_name + "'");
-        return false;
-      }
-      ref.col_idx = it->second;
-    } else if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-      auto& oref = static_cast<BoundOuterColRefExpr&>(node);
-      if (oref.outer_depth >= 1 &&
-          oref.outer_depth <= lctx.outer_slot_stack.size()) {
-        const SlotMap* frame =
-            lctx.outer_slot_stack[lctx.outer_slot_stack.size() -
-                                  oref.outer_depth];
-        if (frame == nullptr || !oref.binding.IsValid()) {
-          err = Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Planner::CreatePhysicalPlan: invalid outer frame/binding for '" +
-                  oref.col_name + "'");
-          return false;
-        }
-        const auto it = frame->find(oref.binding);
-        if (it == frame->end()) {
-          err = Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Planner::CreatePhysicalPlan: unresolved outer ColumnBinding (" +
-                  std::to_string(oref.binding.table_index) + ", " +
-                  std::to_string(oref.binding.column_index) + ") for '" +
-                  oref.col_name + "'");
-          return false;
-        }
-        oref.outer_col_idx = it->second;
-      }
-    } else if (node.kind == BoundExprKind::SUBQUERY) {
-      auto& sub = static_cast<BoundSubqueryExpr&>(node);
-      if (sub.subquery == nullptr) {
-        err = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Planner::CreatePhysicalPlan: BoundSubqueryExpr missing subquery");
-        return false;
-      }
-
-      // 1. Resolve all outer references targeting this scope (`depth == 1` in
-      //    `sub.subquery`) AND any enclosing `DependentJoin` frames on
-      //    `lctx.outer_slot_stack` (`depth == k + 2`) strictly BEFORE compiling
-      //    `sub.subquery`.
-      if (sub.is_correlated) {
-        Status sub_st = ResolveSubqueryOuterSlots(
-            sub.subquery.get(), /*target_depth=*/1, input_slots);
-        if (!sub_st.ok()) {
-          err = std::move(sub_st);
-          return false;
-        }
-        for (size_t k = 0; k < lctx.outer_slot_stack.size(); ++k) {
-          const SlotMap* frame =
-              lctx.outer_slot_stack[lctx.outer_slot_stack.size() - 1 - k];
-          if (frame != nullptr) {
-            Status outer_st = ResolveSubqueryOuterSlots(
-                sub.subquery.get(), static_cast<uint32_t>(k + 2), *frame);
-            if (!outer_st.ok()) {
-              err = std::move(outer_st);
-              return false;
-            }
-          }
-        }
-      }
-
-      // Assign a fresh `subquery_id` for every newly compiled physical subplan
-      // (both correlated `SubPlan` and uncorrelated `InitPlan`) so each distinct
-      // `compiled_plan` tree owns a unique cache key and `EXPLAIN ANALYZE`
-      // never reports false `(never executed)` on cloned `InitPlan`s.
-      sub.ReassignSubqueryId();
-
-      // 2. Eagerly compile the subquery into an immutable `PhysicalPlanNode`
-      //    (recursively lowering any deeper nested subqueries inside it).
-      const PhysicalOptimizer::SubqueryCompileFn compile_fn =
-          (lctx.compile_subquery != nullptr) ? lctx.compile_subquery
-                                             : &CompileSubqueryPhysicalPlan;
-      auto compiled_res = compile_fn(*sub.subquery, lctx.opt_ctx);
-      if (!compiled_res.ok()) {
-        err = compiled_res.status();
-        return false;
-      }
-      sub.compiled_plan = std::move(compiled_res).value();
-    }
-    return true;
-  });
-  return err;
-}
-
-Status ResolvePhysicalExprList(
-    std::vector<std::unique_ptr<BoundExpr>>& exprs,
-    const SlotMap& input_slots, const LowerContext& lctx) {
-  for (auto& e : exprs) {
-    if (Status st = ResolvePhysicalExpr(e.get(), input_slots, lctx); !st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
-}
-
-Status ResolveIndexScanSpecRanges(IndexScanSpec* spec,
-                                  const LowerContext& lctx) {
-  const SlotMap empty_slots;
-  for (IndexScanRange& rng : spec->ranges) {
-    if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs, empty_slots,
-                                            lctx);
-        !st.ok()) {
-      return st;
-    }
-    if (rng.range_low.has_value()) {
-      if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
-                                          empty_slots, lctx);
-          !st.ok()) {
-        return st;
-      }
-    }
-    if (rng.range_high.has_value()) {
-      if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
-                                          empty_slots, lctx);
-          !st.ok()) {
-        return st;
-      }
-    }
-  }
-  return Status::Ok();
 }
 
 void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
@@ -428,8 +204,8 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
     const LogicalPlanNode& logical, const OptimizerContext& ctx) {
-  return PhysicalOptimizer::Optimize(logical, ctx,
-                                     &CompileSubqueryPhysicalPlan);
+  return PhysicalOptimizer::Optimize(
+      logical, ctx, &planner_detail::CompileSubqueryPhysicalPlan);
 }
 
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(

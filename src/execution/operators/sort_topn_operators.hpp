@@ -20,17 +20,17 @@
 #include <unordered_map>
 #include <vector>
 
-#include "binder/bound_stmt.hpp"
+#include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/plan_types.hpp"
+#include "runtime/data_chunk.hpp"
 #include "runtime/tuple_data_collection.hpp"
-#include "planner/logical_plan.hpp"
-#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -156,7 +156,7 @@ struct SortState {
 class SortSink final : public ParallelSinkBase<SortSink, SinkKind::SORT> {
  public:
   SortSink(std::shared_ptr<SortState> state,
-           std::vector<BoundOrderByItem> order_by,
+           std::vector<PhysicalOrderByItem> order_by,
            std::vector<LogicalType> schema_types,
            const ExecContext* exec_ctx = nullptr);
 
@@ -179,7 +179,7 @@ class SortSink final : public ParallelSinkBase<SortSink, SinkKind::SORT> {
   [[nodiscard]] Status CompactRunsIfNeeded();
 
   std::shared_ptr<SortState> state_;
-  std::vector<BoundOrderByItem> order_by_;
+  std::vector<PhysicalOrderByItem> order_by_;
   std::vector<LogicalType> schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
 
@@ -380,7 +380,7 @@ struct TopNState {
 class TopNSink final : public ParallelSinkBase<TopNSink, SinkKind::TOP_N> {
  public:
   TopNSink(std::shared_ptr<TopNState> state,
-           std::vector<BoundOrderByItem> order_by,
+           std::vector<PhysicalOrderByItem> order_by,
            std::vector<LogicalType> schema_types,
            const ExecContext* exec_ctx = nullptr);
 
@@ -400,14 +400,14 @@ class TopNSink final : public ParallelSinkBase<TopNSink, SinkKind::TOP_N> {
       std::span<TopNSink*> worker_sinks) override;
 
  private:
-  [[nodiscard]] std::vector<BoundOrderByItem> CloneOrderByForFallback() const;
+  [[nodiscard]] std::vector<PhysicalOrderByItem> CloneOrderByForFallback() const;
   [[nodiscard]] Status FlushHeapToSortRun(SortState* dst_sort,
                                           TopNState* src_topn);
   [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
       const DataChunk& chunk, size_t trigger_row);
 
   std::shared_ptr<TopNState> state_;
-  std::vector<BoundOrderByItem> order_by_;
+  std::vector<PhysicalOrderByItem> order_by_;
   std::vector<LogicalType> schema_types_;
   const ExecContext* exec_ctx_ = nullptr;
   std::unique_ptr<SortSink> fallback_sink_;
@@ -562,8 +562,8 @@ struct PartitionedTopNState {
 class PartitionedTopNSink final : public PhysicalSink {
  public:
   PartitionedTopNSink(std::shared_ptr<PartitionedTopNState> state,
-                      std::vector<std::unique_ptr<BoundExpr>> partition_by,
-                      std::vector<BoundOrderByItem> order_by,
+                      std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+                      std::vector<PhysicalOrderByItem> order_by,
                       std::vector<LogicalType> child_types,
                       const ExecContext* exec_ctx = nullptr);
 
@@ -571,7 +571,7 @@ class PartitionedTopNSink final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
  private:
-  [[nodiscard]] std::vector<BoundOrderByItem> BuildFallbackSortItems() const;
+  [[nodiscard]] std::vector<PhysicalOrderByItem> BuildFallbackSortItems() const;
   [[nodiscard]] Status FlushPartitionsToSortRun(SortState* dst_sort);
   [[nodiscard]] Result<SinkResult> TransitionToSpillFallback(
       const DataChunk& chunk, size_t trigger_row);
@@ -579,8 +579,8 @@ class PartitionedTopNSink final : public PhysicalSink {
       std::span<const Vector> part_vecs, size_t row_idx, uint64_t part_hash);
 
   std::shared_ptr<PartitionedTopNState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> partition_by_;
-  std::vector<BoundOrderByItem> order_by_;
+  std::vector<std::unique_ptr<PhysicalExpr>> partition_by_;
+  std::vector<PhysicalOrderByItem> order_by_;
   std::vector<LogicalType> child_types_;
   const ExecContext* exec_ctx_ = nullptr;
   std::unique_ptr<SortSink> fallback_sink_;

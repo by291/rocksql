@@ -440,9 +440,9 @@ Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
 PhysicalInsert::PhysicalInsert(
     std::shared_ptr<const TableCatalogEntry> table, Transaction* txn,
     Catalog* catalog, std::shared_ptr<DmlReturningState> returning_state,
-    std::optional<BoundOnConflict> on_conflict, const ExecContext* exec_ctx,
-    std::vector<BoundCheckConstraint> check_constraints,
-    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
+    std::optional<PhysicalOnConflict> on_conflict, const ExecContext* exec_ctx,
+    std::vector<PhysicalCheckConstraint> check_constraints,
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
     : table_(std::move(table)),
       txn_(txn),
       catalog_(catalog),
@@ -993,7 +993,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       // Initialize `updated_full_row` from `existing_full_row` so untouched
       // columns and hidden `_rowid` (on keyless tables) are preserved intact.
       std::vector<Value> updated_full_row = existing_full_row;
-      for (const BoundUpdateAssignment& assign : on_conflict_->assignments) {
+      for (const PhysicalUpdateAssignment& assign : on_conflict_->assignments) {
         const LogicalType target_type = table_->columns[assign.col_idx].type;
         Vector val_vec(target_type, 1);
         if (Status st = ExpressionExecutor::Evaluate(

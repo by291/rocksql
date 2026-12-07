@@ -594,6 +594,11 @@ using PhysicalIndexScanSpec = IndexScanSpecT<PhysicalExpr>;
 [[nodiscard]] std::vector<std::unique_ptr<PhysicalExpr>> ClonePhysicalExprList(
     const std::vector<std::unique_ptr<PhysicalExpr>>& src);
 
+// Combines non-empty physical conjuncts into `conjuncts[0]` or
+// `PhysicalBoolExpr(BoolOp::AND, ...)`. Returns `nullptr` when empty.
+[[nodiscard]] std::unique_ptr<PhysicalExpr> CombinePhysicalAndConjuncts(
+    std::vector<std::unique_ptr<PhysicalExpr>> conjuncts);
+
 // Deep-copies a list of `PhysicalOrderByItem` specs.
 [[nodiscard]] std::vector<PhysicalOrderByItem> ClonePhysicalOrderByItems(
     const std::vector<PhysicalOrderByItem>& src);

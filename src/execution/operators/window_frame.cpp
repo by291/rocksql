@@ -932,7 +932,7 @@ const uint8_t* WindowPageSegmentTree::NodePtr(size_t idx) const noexcept {
 // =============================================================================
 
 std::vector<LogicalType> ExtractExprTypes(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs) {
   std::vector<LogicalType> types;
   types.reserve(exprs.size());
   for (const auto& e : exprs) {
@@ -943,10 +943,10 @@ std::vector<LogicalType> ExtractExprTypes(
 }
 
 std::vector<LogicalType> ExtractOrderTypes(
-    const std::vector<BoundOrderByItem>& items) {
+    const std::vector<PhysicalOrderByItem>& items) {
   std::vector<LogicalType> types;
   types.reserve(items.size());
-  for (const BoundOrderByItem& ob : items) {
+  for (const PhysicalOrderByItem& ob : items) {
     types.push_back(ob.expr != nullptr ? ob.expr->return_type
                                        : LogicalType{TypeId::SQL_NULL});
   }
@@ -1062,7 +1062,7 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
     return is_start ? ctx.cur_peer_lo[local_r] : ctx.cur_peer_hi[local_r];
   }
 
-  const BoundOrderByItem& ob = (*ctx.order_by)[0];
+  const PhysicalOrderByItem& ob = (*ctx.order_by)[0];
   const bool is_desc = ob.is_desc;
   const bool add_offset = (is_desc != is_following);
   const LogicalType ord_type = ctx.order_layout->types()[0];
@@ -1311,7 +1311,7 @@ Result<uint64_t> FindRangeOffsetBound(const FrameLookupContext& ctx,
 
 Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
     const FrameLookupContext& ctx, uint32_t local_r,
-    const BoundWindowFrame& frame, const Vector* start_off_vec,
+    const PhysicalWindowFrame& frame, const Vector* start_off_vec,
     const Vector* end_off_vec) {
   const WindowPartitionStore& store = *ctx.store;
   const uint64_t n = store.total_rows();

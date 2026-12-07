@@ -15,14 +15,13 @@
 #include <string_view>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 
 namespace rocksql {
 
@@ -87,7 +86,7 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
 //     the relation and the violated constraint.
 [[nodiscard]] Status EvaluateCheckConstraints(
     const TableCatalogEntry& table,
-    std::span<const BoundCheckConstraint> check_constraints,
+    std::span<const PhysicalCheckConstraint> check_constraints,
     std::span<const LogicalType> user_schema_types,
     std::span<const Value> row_vals, const ExecContext* exec_ctx);
 
@@ -106,7 +105,7 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
     const TableCatalogEntry& table,
     std::span<const LogicalType> full_schema_types,
     std::span<const uint32_t> all_col_indices, std::string_view logical_key,
-    bool allow_single_table_epq, const BoundExpr* epq_predicate,
+    bool allow_single_table_epq, const PhysicalExpr* epq_predicate,
     Transaction* txn, const ExecContext* exec_ctx);
 
 }  // namespace detail

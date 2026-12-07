@@ -170,8 +170,8 @@ Status NestedLoopBuildSink::Finalize() {
 
 NestedLoopProbeOp::NestedLoopProbeOp(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx,
-    std::unique_ptr<BoundExpr> mark_test_expr, bool mark_null_aware)
+    std::unique_ptr<PhysicalExpr> condition, const ExecContext* exec_ctx,
+    std::unique_ptr<PhysicalExpr> mark_test_expr, bool mark_null_aware)
     : state_(std::move(state)),
       condition_(std::move(condition)),
       mark_test_expr_(std::move(mark_test_expr)),
@@ -811,7 +811,7 @@ Result<OperatorResult> NestedLoopProbeOp::Execute(const DataChunk& input,
 
 NestedLoopProbeSink::NestedLoopProbeSink(
     std::shared_ptr<NestedLoopJoinState> state,
-    std::unique_ptr<BoundExpr> condition, const ExecContext* exec_ctx)
+    std::unique_ptr<PhysicalExpr> condition, const ExecContext* exec_ctx)
     : state_(state),
       probe_op_(std::move(state), std::move(condition), exec_ctx),
       exec_ctx_(exec_ctx) {}

@@ -1114,12 +1114,12 @@ Status EvalUnaryRow(UnaryOp op, LogicalType return_type, const Vector& arg_vec,
 
 }  // namespace
 
-// Mutable per-worker evaluation state mirroring one `BoundExpr` node.
+// Mutable per-worker evaluation state mirroring one `PhysicalExpr` node.
 // Pre-allocates reusable intermediate `Vector`s, control-flow `SelectionVector`
 // and `DataChunk` scratch, `UnifiedVectorFormat` unpack slots, and lazy 1-slot
 // `CompiledLikePattern` / Google `RE2` (`CompiledPosixRegex`) pattern caches.
 struct ExpressionState {
-  const BoundExpr* expr = nullptr;
+  const PhysicalExpr* expr = nullptr;
   std::vector<std::unique_ptr<ExpressionState>> children;
   std::vector<Vector> child_vecs;
   std::optional<Vector> const_scratch;
@@ -1163,11 +1163,11 @@ namespace {
 // Builds an `ExpressionState` tree mirroring `expr` defensively (tolerating
 // malformed null child pointers so runtime evaluation reports `INTERNAL_ERROR`
 // cleanly without crashing in `AddExpression()`).
-std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
+std::unique_ptr<ExpressionState> InitExpressionState(const PhysicalExpr& expr) {
   auto state = std::make_unique<ExpressionState>();
   state->expr = &expr;
 
-  auto add_child = [&](const BoundExpr* child) {
+  auto add_child = [&](const PhysicalExpr* child) {
     if (child == nullptr) {
       state->children.push_back(nullptr);
       state->child_vecs.emplace_back(LogicalType{TypeId::INVALID}, 0);
@@ -1182,19 +1182,19 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
   };
 
   switch (expr.kind) {
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(expr);
+    case PhysicalExprKind::UNARY: {
+      const auto& u = static_cast<const PhysicalUnaryExpr&>(expr);
       add_child(u.arg.get());
       break;
     }
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(expr);
+    case PhysicalExprKind::BINARY: {
+      const auto& b = static_cast<const PhysicalBinaryExpr&>(expr);
       add_child(b.left.get());
       add_child(b.right.get());
       break;
     }
-    case BoundExprKind::BOOL: {
-      const auto& bl = static_cast<const BoundBoolExpr&>(expr);
+    case PhysicalExprKind::BOOL: {
+      const auto& bl = static_cast<const PhysicalBoolExpr&>(expr);
       state->children.reserve(bl.args.size());
       state->child_vecs.reserve(bl.args.size());
       for (const auto& arg : bl.args) {
@@ -1202,22 +1202,22 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
       }
       break;
     }
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
+    case PhysicalExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const PhysicalNullTestExpr&>(expr);
       add_child(nt.arg.get());
       break;
     }
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(expr);
+    case PhysicalExprKind::CAST: {
+      const auto& c = static_cast<const PhysicalCastExpr&>(expr);
       add_child(c.arg.get());
       break;
     }
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(expr);
+    case PhysicalExprKind::CASE: {
+      const auto& cs = static_cast<const PhysicalCaseExpr&>(expr);
       const size_t n = cs.whens.size() * 2 + (cs.else_expr ? 1u : 0u);
       state->children.reserve(n);
       state->child_vecs.reserve(n);
-      for (const BoundCaseWhen& w : cs.whens) {
+      for (const PhysicalCaseWhen& w : cs.whens) {
         add_child(w.cond.get());
         add_child(w.result.get());
       }
@@ -1226,8 +1226,8 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
       }
       break;
     }
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(expr);
+    case PhysicalExprKind::COALESCE: {
+      const auto& co = static_cast<const PhysicalCoalesceExpr&>(expr);
       state->children.reserve(co.args.size());
       state->child_vecs.reserve(co.args.size());
       for (const auto& arg : co.args) {
@@ -1235,8 +1235,8 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
       }
       break;
     }
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
+    case PhysicalExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(expr);
       state->children.reserve(sf.args.size());
       state->child_vecs.reserve(sf.args.size());
       for (const auto& arg : sf.args) {
@@ -1244,20 +1244,17 @@ std::unique_ptr<ExpressionState> InitExpressionState(const BoundExpr& expr) {
       }
       break;
     }
-    case BoundExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+    case PhysicalExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const PhysicalSubqueryExpr&>(expr);
       if (sub.test_expr != nullptr) {
         add_child(sub.test_expr.get());
       }
       break;
     }
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-    case BoundExprKind::OUTER_COLUMN_REF:
-    case BoundExprKind::AGGREGATE:
-    case BoundExprKind::GROUPING_FUNC:
-    case BoundExprKind::WINDOW:
+    case PhysicalExprKind::CONSTANT:
+    case PhysicalExprKind::PARAM:
+    case PhysicalExprKind::COLUMN_REF:
+    case PhysicalExprKind::OUTER_COLUMN_REF:
       break;
   }
 
@@ -1304,7 +1301,7 @@ struct WorkingChunkClearGuard {
 };
 
 // Forward declaration for recursive stateful node dispatch.
-Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
+Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
                     const ExecContext* ctx);
 
@@ -1312,7 +1309,7 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
 // Per-Node Core Expression Evaluators (Stateful)
 // -----------------------------------------------------------------------------
 
-Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
+Status EvalParam(const PhysicalParamExpr& param, const DataChunk& chunk,
                  Vector* out, const ExecContext* ctx) {
   if (ctx == nullptr || ctx->config.params == nullptr) {
     return Status::Error(
@@ -1357,12 +1354,12 @@ Status EvalParam(const BoundParamExpr& param, const DataChunk& chunk,
   return Status::Ok();
 }
 
-Status EvalUnary(const BoundUnaryExpr& unary, ExpressionState* state,
+Status EvalUnary(const PhysicalUnaryExpr& unary, ExpressionState* state,
                  const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   if (unary.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundUnaryExpr missing operand");
+                         "PhysicalUnaryExpr missing operand");
   }
 
   const size_t count = chunk.size();
@@ -1555,13 +1552,13 @@ Status EvalTextRegexBinary(BinaryOp op, const Vector& left_vec,
   return Status::Ok();
 }
 
-Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
+Status EvalBinary(const PhysicalBinaryExpr& bin, ExpressionState* state,
                   const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   if (bin.left == nullptr || bin.right == nullptr ||
       state->children.size() < 2 || state->children[0] == nullptr ||
       state->children[1] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundBinaryExpr missing operand");
+                         "PhysicalBinaryExpr missing operand");
   }
 
   const size_t count = chunk.size();
@@ -1694,7 +1691,7 @@ Status EvalBinary(const BoundBinaryExpr& bin, ExpressionState* state,
   return Status::Ok();
 }
 
-Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
+Status EvalBool(const PhysicalBoolExpr& bool_expr, ExpressionState* state,
                 const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
@@ -1708,7 +1705,7 @@ Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
     if (bool_expr.args.size() != 1 || bool_expr.args[0] == nullptr ||
         state->children.empty() || state->children[0] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundBoolExpr(NOT) expects exactly 1 operand");
+                           "PhysicalBoolExpr(NOT) expects exactly 1 operand");
     }
 
     Vector& arg_vec = state->child_vecs[0];
@@ -1760,7 +1757,7 @@ Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
     if (bool_expr.args[0] == nullptr || state->children.empty() ||
         state->children[0] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundBoolExpr missing operand");
+                           "PhysicalBoolExpr missing operand");
     }
     return EvaluateNode(*bool_expr.args[0], state->children[0].get(), chunk,
                         out, ctx);
@@ -1787,7 +1784,7 @@ Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
     if (arg_ptr == nullptr || arg_idx >= state->children.size() ||
         state->children[arg_idx] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundBoolExpr missing operand");
+                           "PhysicalBoolExpr missing operand");
     }
 
     const size_t cur_count = cur_chunk->size();
@@ -1838,13 +1835,13 @@ Status EvalBool(const BoundBoolExpr& bool_expr, ExpressionState* state,
   return Status::Ok();
 }
 
-Status EvalNullTest(const BoundNullTestExpr& nt, ExpressionState* state,
+Status EvalNullTest(const PhysicalNullTestExpr& nt, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
                     const ExecContext* ctx) {
   if (nt.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundNullTestExpr missing operand");
+                         "PhysicalNullTestExpr missing operand");
   }
 
   const size_t count = chunk.size();
@@ -1884,12 +1881,12 @@ Status EvalNullTest(const BoundNullTestExpr& nt, ExpressionState* state,
   return Status::Ok();
 }
 
-Status EvalCast(const BoundCastExpr& cast, ExpressionState* state,
+Status EvalCast(const PhysicalCastExpr& cast, ExpressionState* state,
                 const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   if (cast.arg == nullptr || state->children.empty() ||
       state->children[0] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundCastExpr missing operand");
+                         "PhysicalCastExpr missing operand");
   }
 
   const size_t count = chunk.size();
@@ -1915,7 +1912,7 @@ Status EvalCast(const BoundCastExpr& cast, ExpressionState* state,
 
 // Evaluates `CASE WHEN c_0 THEN r_0 ... [ELSE e] END` with strict per-row
 // short-circuiting via reusable `SelectionVector` + `DataChunk::Slice`.
-Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
+Status EvalCase(const PhysicalCaseExpr& cs, ExpressionState* state,
                 const DataChunk& chunk, Vector* out, const ExecContext* ctx) {
   const size_t count = chunk.size();
   if (count == 0) {
@@ -1939,7 +1936,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
   bool all_decided = false;
 
   for (size_t wi = 0; wi < cs.whens.size(); ++wi) {
-    const BoundCaseWhen& w = cs.whens[wi];
+    const PhysicalCaseWhen& w = cs.whens[wi];
     const size_t cond_slot = wi * 2;
     const size_t res_slot = wi * 2 + 1;
     if (w.cond == nullptr || w.result == nullptr ||
@@ -1947,7 +1944,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
         state->children[cond_slot] == nullptr ||
         state->children[res_slot] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundCaseExpr missing condition or result");
+                           "PhysicalCaseExpr missing condition or result");
     }
 
     const size_t cur_count = cur_chunk->size();
@@ -2030,7 +2027,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
   if (else_slot >= state->children.size() ||
       state->children[else_slot] == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "BoundCaseExpr missing else state");
+                         "PhysicalCaseExpr missing else state");
   }
 
   Vector& else_vec = state->child_vecs[else_slot];
@@ -2050,7 +2047,7 @@ Status EvalCase(const BoundCaseExpr& cs, ExpressionState* state,
 
 // Evaluates `COALESCE(arg0, arg1, ...)` with per-row short-circuiting so
 // remaining arguments are never evaluated on rows that already yielded non-NULL.
-Status EvalCoalesce(const BoundCoalesceExpr& co, ExpressionState* state,
+Status EvalCoalesce(const PhysicalCoalesceExpr& co, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
                     const ExecContext* ctx) {
   const size_t count = chunk.size();
@@ -2076,7 +2073,7 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, ExpressionState* state,
     if (arg_ptr == nullptr || arg_idx >= state->children.size() ||
         state->children[arg_idx] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundCoalesceExpr missing argument");
+                           "PhysicalCoalesceExpr missing argument");
     }
 
     const size_t cur_count = cur_chunk->size();
@@ -2117,7 +2114,7 @@ Status EvalCoalesce(const BoundCoalesceExpr& co, ExpressionState* state,
   return Status::Ok();
 }
 
-Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
+Status EvaluateNode(const PhysicalExpr& expr, ExpressionState* state,
                     const DataChunk& chunk, Vector* out,
                     const ExecContext* ctx) {
   if (out == nullptr || state == nullptr) {
@@ -2141,32 +2138,32 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
   }
 
   switch (expr.kind) {
-    case BoundExprKind::CONSTANT: {
+    case PhysicalExprKind::CONSTANT: {
       if (chunk.size() == 0) {
         out->Reset(0);
         return Status::Ok();
       }
-      const auto& c = static_cast<const BoundConstantExpr&>(expr);
+      const auto& c = static_cast<const PhysicalConstantExpr&>(expr);
       expr_detail::SetConstantPreservingType(out, c.value);
       return Status::Ok();
     }
 
-    case BoundExprKind::PARAM:
-      return EvalParam(static_cast<const BoundParamExpr&>(expr), chunk, out,
+    case PhysicalExprKind::PARAM:
+      return EvalParam(static_cast<const PhysicalParamExpr&>(expr), chunk, out,
                        ctx);
 
-    case BoundExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(expr);
+    case PhysicalExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const PhysicalColumnRefExpr&>(expr);
       if (ref.col_idx >= chunk.column_count()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "ExpressionExecutor: BoundColumnRefExpr col_idx out of bounds");
+            "ExpressionExecutor: PhysicalColumnRefExpr col_idx out of bounds");
       }
       const Vector& src_col = chunk.data(ref.col_idx);
       if (src_col.type() != expr.return_type) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "ExpressionExecutor: BoundColumnRefExpr column type mismatch");
+            "ExpressionExecutor: PhysicalColumnRefExpr column type mismatch");
       }
       if (src_col.type().id == TypeId::SQL_NULL &&
           out->type().id != TypeId::SQL_NULL) {
@@ -2181,49 +2178,49 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
       return Status::Ok();
     }
 
-    case BoundExprKind::OUTER_COLUMN_REF:
+    case PhysicalExprKind::OUTER_COLUMN_REF:
       return expr_detail::EvalOuterColumnRef(
-          static_cast<const BoundOuterColRefExpr&>(expr), chunk, out, ctx);
+          static_cast<const PhysicalOuterColRefExpr&>(expr), chunk, out, ctx);
 
-    case BoundExprKind::UNARY:
-      return EvalUnary(static_cast<const BoundUnaryExpr&>(expr), state, chunk,
+    case PhysicalExprKind::UNARY:
+      return EvalUnary(static_cast<const PhysicalUnaryExpr&>(expr), state, chunk,
                        out, ctx);
 
-    case BoundExprKind::BINARY:
-      return EvalBinary(static_cast<const BoundBinaryExpr&>(expr), state, chunk,
+    case PhysicalExprKind::BINARY:
+      return EvalBinary(static_cast<const PhysicalBinaryExpr&>(expr), state, chunk,
                         out, ctx);
 
-    case BoundExprKind::BOOL:
-      return EvalBool(static_cast<const BoundBoolExpr&>(expr), state, chunk,
+    case PhysicalExprKind::BOOL:
+      return EvalBool(static_cast<const PhysicalBoolExpr&>(expr), state, chunk,
                       out, ctx);
 
-    case BoundExprKind::NULL_TEST:
-      return EvalNullTest(static_cast<const BoundNullTestExpr&>(expr), state,
+    case PhysicalExprKind::NULL_TEST:
+      return EvalNullTest(static_cast<const PhysicalNullTestExpr&>(expr), state,
                           chunk, out, ctx);
 
-    case BoundExprKind::CAST:
-      return EvalCast(static_cast<const BoundCastExpr&>(expr), state, chunk,
+    case PhysicalExprKind::CAST:
+      return EvalCast(static_cast<const PhysicalCastExpr&>(expr), state, chunk,
                       out, ctx);
 
-    case BoundExprKind::CASE:
-      return EvalCase(static_cast<const BoundCaseExpr&>(expr), state, chunk,
+    case PhysicalExprKind::CASE:
+      return EvalCase(static_cast<const PhysicalCaseExpr&>(expr), state, chunk,
                       out, ctx);
 
-    case BoundExprKind::COALESCE:
-      return EvalCoalesce(static_cast<const BoundCoalesceExpr&>(expr), state,
+    case PhysicalExprKind::COALESCE:
+      return EvalCoalesce(static_cast<const PhysicalCoalesceExpr&>(expr), state,
                           chunk, out, ctx);
 
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(expr);
+    case PhysicalExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(expr);
       if (sf.func == nullptr || sf.func->eval == nullptr) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "BoundScalarFuncExpr missing ScalarFunction descriptor");
+            "PhysicalScalarFuncExpr missing ScalarFunction descriptor");
       }
       if (sf.args.size() < sf.func->min_args ||
           sf.args.size() > sf.func->max_args) {
         return Status::Error(SqlState::INTERNAL_ERROR,
-                             "BoundScalarFuncExpr argument count mismatch");
+                             "PhysicalScalarFuncExpr argument count mismatch");
       }
 
       const size_t count = chunk.size();
@@ -2239,7 +2236,7 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
         if (arg_expr == nullptr || i >= state->children.size() ||
             state->children[i] == nullptr) {
           return Status::Error(SqlState::INTERNAL_ERROR,
-                               "BoundScalarFuncExpr encountered null argument");
+                               "PhysicalScalarFuncExpr encountered null argument");
         }
         Status st = EvaluateNode(*arg_expr, state->children[i].get(), chunk,
                                  &state->child_vecs[i], ctx);
@@ -2260,16 +2257,8 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
                            out, ctx);
     }
 
-    case BoundExprKind::AGGREGATE:
-    case BoundExprKind::GROUPING_FUNC:
-    case BoundExprKind::WINDOW:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "feature not supported: aggregate/GROUPING/window expression "
-          "evaluation requires dedicated operator");
-
-    case BoundExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+    case PhysicalExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const PhysicalSubqueryExpr&>(expr);
       const bool needs_test = (sub.sub_kind == SubqueryKind::IN_SUBQUERY ||
                                sub.sub_kind == SubqueryKind::ANY_SUBQUERY ||
                                sub.sub_kind == SubqueryKind::ALL_SUBQUERY);
@@ -2289,7 +2278,7 @@ Status EvaluateNode(const BoundExpr& expr, ExpressionState* state,
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
-                       "ExpressionExecutor: unknown BoundExprKind");
+                       "ExpressionExecutor: unknown PhysicalExprKind");
 }
 
 // Fills `sel` with contiguous indices `[0, count)`.
@@ -2306,19 +2295,19 @@ inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
 // dropping `NULL` rows early can never swallow a runtime exception in a
 // subsequent conjunct (preserving PostgreSQL 3VL `NULL AND (10 / 0 > 1)` ->
 // `22012` while keeping 100% fused short-circuiting for error-free chains).
-[[nodiscard]] bool ExprCannotFailAtRuntime(const BoundExpr& expr) noexcept {
+[[nodiscard]] bool ExprCannotFailAtRuntime(const PhysicalExpr& expr) noexcept {
   switch (expr.kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::COLUMN_REF:
+    case PhysicalExprKind::CONSTANT:
+    case PhysicalExprKind::COLUMN_REF:
       return true;
 
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(expr);
+    case PhysicalExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const PhysicalNullTestExpr&>(expr);
       return nt.arg != nullptr && ExprCannotFailAtRuntime(*nt.arg);
     }
 
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(expr);
+    case PhysicalExprKind::BOOL: {
+      const auto& b = static_cast<const PhysicalBoolExpr&>(expr);
       for (const auto& arg : b.args) {
         if (arg == nullptr || !ExprCannotFailAtRuntime(*arg)) {
           return false;
@@ -2327,8 +2316,8 @@ inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
       return true;
     }
 
-    case BoundExprKind::BINARY: {
-      const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
+    case PhysicalExprKind::BINARY: {
+      const auto& bin = static_cast<const PhysicalBinaryExpr&>(expr);
       if (bin.left == nullptr || bin.right == nullptr ||
           !ExprCannotFailAtRuntime(*bin.left) ||
           !ExprCannotFailAtRuntime(*bin.right)) {
@@ -2375,10 +2364,10 @@ inline void FillAllSelectionRows(size_t count, SelectionVector* sel) {
   }
 }
 
-// Checks BEFORE evaluating children whether a `BoundBinaryExpr` is eligible for
+// Checks BEFORE evaluating children whether a `PhysicalBinaryExpr` is eligible for
 // fused direct-to-`SelectionVector` evaluation so cold binary predicates
 // (`JSONB @>`, `ARRAY @>`, `STRUCT` cmp, etc.) never evaluate children twice.
-[[nodiscard]] bool CanFuseSelectBinary(const BoundBinaryExpr& bin) noexcept {
+[[nodiscard]] bool CanFuseSelectBinary(const PhysicalBinaryExpr& bin) noexcept {
   if (bin.left == nullptr || bin.right == nullptr) {
     return false;
   }
@@ -2548,7 +2537,7 @@ Result<size_t> SelectTextRegexBinary(BinaryOp op, const Vector& left_vec,
   return sel->size();
 }
 
-Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
+Result<size_t> SelectNode(const PhysicalExpr& predicate, ExpressionState* state,
                           const DataChunk& chunk, SelectionVector* sel,
                           const ExecContext* ctx) {
   if (sel == nullptr || state == nullptr) {
@@ -2581,8 +2570,8 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
   // any trailing conjunct may raise a runtime error (e.g. `10 / v > 1` or
   // `s ~ pat`), fall through to `EvalBool(AND)` so `FALSE` short-circuits
   // while `NULL AND (10 / 0 > 1)` still raises `22012` per PostgreSQL 3VL.
-  if (predicate.kind == BoundExprKind::BOOL) {
-    const auto& bool_expr = static_cast<const BoundBoolExpr&>(predicate);
+  if (predicate.kind == PhysicalExprKind::BOOL) {
+    const auto& bool_expr = static_cast<const PhysicalBoolExpr&>(predicate);
     if (bool_expr.op == BoolOp::AND) {
       if (bool_expr.args.empty()) {
         FillAllSelectionRows(count, sel);
@@ -2590,11 +2579,11 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
       }
       if (bool_expr.args.size() != state->children.size()) {
         return Status::Error(SqlState::INTERNAL_ERROR,
-                             "BoundBoolExpr(AND) state child count mismatch");
+                             "PhysicalBoolExpr(AND) state child count mismatch");
       }
       if (bool_expr.args[0] == nullptr || state->children[0] == nullptr) {
         return Status::Error(SqlState::INTERNAL_ERROR,
-                             "BoundBoolExpr(AND) missing operand");
+                             "PhysicalBoolExpr(AND) missing operand");
       }
       if (bool_expr.args.size() == 1) {
         return SelectNode(*bool_expr.args[0], state->children[0].get(), chunk,
@@ -2622,7 +2611,7 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
           if (bool_expr.args[arg_idx] == nullptr ||
               state->children[arg_idx] == nullptr) {
             return Status::Error(SqlState::INTERNAL_ERROR,
-                                 "BoundBoolExpr(AND) missing operand");
+                                 "PhysicalBoolExpr(AND) missing operand");
           }
 
           // All rows survived so far: skip shallow chunk slicing and evaluate
@@ -2671,14 +2660,14 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Fused `IS [NOT] NULL` (`BoundNullTestExpr`)
+  // 2. Fused `IS [NOT] NULL` (`PhysicalNullTestExpr`)
   // ---------------------------------------------------------------------------
-  if (predicate.kind == BoundExprKind::NULL_TEST) {
-    const auto& nt = static_cast<const BoundNullTestExpr&>(predicate);
+  if (predicate.kind == PhysicalExprKind::NULL_TEST) {
+    const auto& nt = static_cast<const PhysicalNullTestExpr&>(predicate);
     if (nt.arg == nullptr || state->children.empty() ||
         state->children[0] == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
-                           "BoundNullTestExpr missing operand");
+                           "PhysicalNullTestExpr missing operand");
     }
 
     ChildVecReleaseGuard release_guard{&state->child_vecs};
@@ -2730,13 +2719,13 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
   // 3. Fused Binary Predicates (Comparisons, `IS [NOT] DISTINCT FROM`,
   //    `LIKE`/`ILIKE`, and RE2 `REGEX_*`)
   // ---------------------------------------------------------------------------
-  if (predicate.kind == BoundExprKind::BINARY) {
-    const auto& bin = static_cast<const BoundBinaryExpr&>(predicate);
+  if (predicate.kind == PhysicalExprKind::BINARY) {
+    const auto& bin = static_cast<const PhysicalBinaryExpr&>(predicate);
     if (CanFuseSelectBinary(bin)) {
       if (state->children.size() < 2 || state->children[0] == nullptr ||
           state->children[1] == nullptr) {
         return Status::Error(SqlState::INTERNAL_ERROR,
-                             "BoundBinaryExpr missing operand");
+                             "PhysicalBinaryExpr missing operand");
       }
 
       ChildVecReleaseGuard release_guard{&state->child_vecs};
@@ -2885,7 +2874,7 @@ ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {
   execution::EnsureBuiltinFunctionKernelsRegistered();
 }
 
-ExpressionExecutor::ExpressionExecutor(const BoundExpr& expr,
+ExpressionExecutor::ExpressionExecutor(const PhysicalExpr& expr,
                                        const ExecContext* ctx)
     : ctx_(ctx) {
   execution::EnsureBuiltinFunctionKernelsRegistered();
@@ -2897,7 +2886,7 @@ ExpressionExecutor::ExpressionExecutor(ExpressionExecutor&&) noexcept = default;
 ExpressionExecutor& ExpressionExecutor::operator=(
     ExpressionExecutor&&) noexcept = default;
 
-void ExpressionExecutor::AddExpression(const BoundExpr& expr) {
+void ExpressionExecutor::AddExpression(const PhysicalExpr& expr) {
   expressions_.push_back(&expr);
   states_.push_back(InitExpressionState(expr));
 }
@@ -2965,14 +2954,14 @@ Result<size_t> ExpressionExecutor::Select(const DataChunk& chunk,
   return SelectNode(*expressions_[0], states_[0].get(), chunk, sel, ctx_);
 }
 
-Status ExpressionExecutor::Evaluate(const BoundExpr& expr,
+Status ExpressionExecutor::Evaluate(const PhysicalExpr& expr,
                                     const DataChunk& chunk, Vector* out,
                                     const ExecContext* ctx) {
   ExpressionExecutor exec(expr, ctx);
   return exec.EvaluateExpression(0, chunk, out);
 }
 
-Result<size_t> ExpressionExecutor::Select(const BoundExpr& predicate,
+Result<size_t> ExpressionExecutor::Select(const PhysicalExpr& predicate,
                                           const DataChunk& chunk,
                                           SelectionVector* sel,
                                           const ExecContext* ctx) {

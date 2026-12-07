@@ -18,9 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_expr_visitor.hpp"
-#include "binder/bound_stmt.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -163,134 +161,42 @@ const char* JoinTypeLabel(JoinType jt) noexcept {
   return "UNKNOWN";
 }
 
-// Maps each precompiled `BoundSubqueryExpr*` attached to the current physical
-// operator onto its assigned PostgreSQL-style display label (`"InitPlan N"` for
-// uncorrelated subqueries, `"SubPlan N"` for correlated subqueries).
-using SubplanLabelMap = std::unordered_map<const BoundSubqueryExpr*, std::string>;
+// Maps each precompiled `PhysicalSubqueryExpr*` attached to the current
+// physical operator onto its assigned PostgreSQL-style display label
+// (`"InitPlan N"` for uncorrelated subqueries, `"SubPlan N"` for correlated
+// subqueries).
+using SubplanLabelMap =
+    std::unordered_map<const PhysicalSubqueryExpr*, std::string>;
 
-// Formats a bound expression tree into readable SQL-like syntax. When
-// `BoundColumnRefExpr::col_name` is empty (e.g., programmatically constructed
-// expressions), falls back to `input_schema[col_idx].name`. When
-// `subplan_labels` contains an entry for a precompiled `BoundSubqueryExpr`,
+// Formats a physical expression tree into readable SQL-like syntax. When
+// `PhysicalColumnRefExpr::col_name` is empty (e.g., programmatically
+// constructed expressions), falls back to `input_schema[col_idx].name`. When
+// `subplan_labels` contains an entry for a precompiled `PhysicalSubqueryExpr`,
 // emits `EXISTS(SubPlan N)` / `x IN(InitPlan N)` / `SCALAR(SubPlan N)` /
-// `ARRAY(SubPlan N)` instead of an inline SQL summary.
-std::string FormatBoundExpr(const BoundExpr* expr,
-                            const std::vector<ColumnSchema>* input_schema,
-                            bool parenthesize_compound = false,
-                            const SubplanLabelMap* subplan_labels = nullptr);
+// `ARRAY(SubPlan N)`.
+std::string FormatPhysicalExpr(const PhysicalExpr* expr,
+                               const std::vector<ColumnSchema>* input_schema,
+                               bool parenthesize_compound = false,
+                               const SubplanLabelMap* subplan_labels = nullptr);
 
-std::string FormatBoundTableRefSummary(const BoundTableRef* ref) {
-  if (ref == nullptr) {
-    return "<none>";
-  }
-  switch (ref->kind) {
-    case BoundTableRefKind::BASE_TABLE: {
-      const auto& b = static_cast<const BoundBaseTableRef&>(*ref);
-      const std::string_view tbl =
-          b.table ? std::string_view(b.table->table_name)
-                  : std::string_view("<unknown>");
-      return b.alias.empty() ? std::string(tbl)
-                             : fmt::format("{} {}", tbl, b.alias);
-    }
-    case BoundTableRefKind::VIRTUAL_TABLE: {
-      const auto& v = static_cast<const BoundVirtualTableRef&>(*ref);
-      return v.alias.empty()
-                 ? fmt::format("pg_catalog.{}", v.table_name)
-                 : fmt::format("pg_catalog.{} {}", v.table_name, v.alias);
-    }
-    case BoundTableRefKind::SUBQUERY: {
-      const auto& s = static_cast<const BoundSubqueryTableRef&>(*ref);
-      return fmt::format("({}) {}", s.subquery ? "SELECT ..." : "?", s.alias);
-    }
-    case BoundTableRefKind::JOIN: {
-      const auto& j = static_cast<const BoundJoinRef&>(*ref);
-      return fmt::format("{} {} JOIN {}",
-                         FormatBoundTableRefSummary(j.left.get()),
-                         JoinTypeLabel(j.join_type),
-                         FormatBoundTableRefSummary(j.right.get()));
-    }
-    case BoundTableRefKind::TABLE_FUNC: {
-      const auto& tf = static_cast<const BoundTableFuncRef&>(*ref);
-      const std::string_view fn_name = (tf.func != nullptr)
-                                           ? tf.func->name
-                                           : std::string_view{"<unknown>"};
-      return tf.alias.empty() ? fmt::format("{}(...)", fn_name)
-                              : fmt::format("{}(...) {}", fn_name, tf.alias);
-    }
-    case BoundTableRefKind::CTE_SCAN: {
-      const auto& cs = static_cast<const BoundCteScanRef&>(*ref);
-      return (cs.alias.empty() || cs.alias == cs.cte_name)
-                 ? cs.cte_name
-                 : fmt::format("{} {}", cs.cte_name, cs.alias);
-    }
-    case BoundTableRefKind::WORK_TABLE: {
-      const auto& wt = static_cast<const BoundWorkTableRef&>(*ref);
-      return (wt.alias.empty() || wt.alias == wt.cte_name)
-                 ? wt.cte_name
-                 : fmt::format("{} {}", wt.cte_name, wt.alias);
-    }
-  }
-  return "<unknown>";
-}
-
-std::string FormatBoundSelectSummary(const BoundSelect* sel) {
-  if (sel == nullptr) {
-    return "<null>";
-  }
-
-  fmt::memory_buffer buf;
-  auto out = std::back_inserter(buf);
-  fmt::format_to(out, "SELECT {}", sel->is_distinct ? "DISTINCT " : "");
-
-  std::vector<std::string> items;
-  items.reserve(sel->select_list.size());
-  for (const BoundSelectItem& item : sel->select_list) {
-    items.push_back(FormatBoundExpr(item.expr.get(), nullptr));
-  }
-  fmt::format_to(out, "{}", fmt::join(items, ", "));
-
-  if (sel->from_ref != nullptr) {
-    fmt::format_to(out, " FROM {}",
-                   FormatBoundTableRefSummary(sel->from_ref.get()));
-  } else if (sel->table != nullptr) {
-    fmt::format_to(out, " FROM {}", sel->table->table_name);
-  }
-  if (sel->where_expr != nullptr) {
-    fmt::format_to(out, " WHERE {}",
-                   FormatBoundExpr(sel->where_expr.get(), nullptr));
-  }
-  if (!sel->group_by.empty()) {
-    fmt::format_to(out, " GROUP BY ...");
-  }
-  if (sel->having_expr != nullptr) {
-    fmt::format_to(out, " HAVING {}",
-                   FormatBoundExpr(sel->having_expr.get(), nullptr));
-  }
-  if (sel->limit != nullptr) {
-    fmt::format_to(out, " LIMIT {}", FormatBoundExpr(sel->limit.get(), nullptr));
-  }
-
-  return fmt::to_string(buf);
-}
-
-std::string FormatBoundExpr(const BoundExpr* expr,
-                            const std::vector<ColumnSchema>* input_schema,
-                            bool parenthesize_compound,
-                            const SubplanLabelMap* subplan_labels) {
+std::string FormatPhysicalExpr(const PhysicalExpr* expr,
+                               const std::vector<ColumnSchema>* input_schema,
+                               bool parenthesize_compound,
+                               const SubplanLabelMap* subplan_labels) {
   if (expr == nullptr) {
     return "<null>";
   }
 
   switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-      return FormatValue(static_cast<const BoundConstantExpr&>(*expr).value);
+    case PhysicalExprKind::CONSTANT:
+      return FormatValue(static_cast<const PhysicalConstantExpr&>(*expr).value);
 
-    case BoundExprKind::PARAM:
-      return fmt::format("${}",
-                         static_cast<const BoundParamExpr&>(*expr).param_idx);
+    case PhysicalExprKind::PARAM:
+      return fmt::format(
+          "${}", static_cast<const PhysicalParamExpr&>(*expr).param_idx);
 
-    case BoundExprKind::COLUMN_REF: {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+    case PhysicalExprKind::COLUMN_REF: {
+      const auto& ref = static_cast<const PhysicalColumnRefExpr&>(*expr);
       if (!ref.col_name.empty()) {
         return ref.col_name;
       }
@@ -300,43 +206,43 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       return fmt::format("${}", ref.col_idx);
     }
 
-    case BoundExprKind::OUTER_COLUMN_REF: {
-      const auto& oref = static_cast<const BoundOuterColRefExpr&>(*expr);
+    case PhysicalExprKind::OUTER_COLUMN_REF: {
+      const auto& oref = static_cast<const PhysicalOuterColRefExpr&>(*expr);
       if (!oref.col_name.empty()) {
         return fmt::format("outer#{}", oref.col_name);
       }
       return fmt::format("outer#${}.{}", oref.outer_depth, oref.outer_col_idx);
     }
 
-    case BoundExprKind::UNARY: {
-      const auto& u = static_cast<const BoundUnaryExpr&>(*expr);
+    case PhysicalExprKind::UNARY: {
+      const auto& u = static_cast<const PhysicalUnaryExpr&>(*expr);
       const char* prefix = (u.op == UnaryOp::MINUS) ? "-" : "+";
       return fmt::format("{}{}", prefix,
-                         FormatBoundExpr(u.arg.get(), input_schema,
-                                         /*parenthesize=*/true,
-                                         subplan_labels));
+                         FormatPhysicalExpr(u.arg.get(), input_schema,
+                                            /*parenthesize=*/true,
+                                            subplan_labels));
     }
 
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
+    case PhysicalExprKind::BINARY: {
+      const auto& b = static_cast<const PhysicalBinaryExpr&>(*expr);
       std::string out = fmt::format(
           "{} {} {}",
-          FormatBoundExpr(b.left.get(), input_schema, /*parenthesize=*/true,
-                          subplan_labels),
+          FormatPhysicalExpr(b.left.get(), input_schema, /*parenthesize=*/true,
+                             subplan_labels),
           BinaryOpSymbol(b.op),
-          FormatBoundExpr(b.right.get(), input_schema, /*parenthesize=*/true,
-                          subplan_labels));
+          FormatPhysicalExpr(b.right.get(), input_schema, /*parenthesize=*/true,
+                             subplan_labels));
       return parenthesize_compound ? fmt::format("({})", out) : out;
     }
 
-    case BoundExprKind::BOOL: {
-      const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    case PhysicalExprKind::BOOL: {
+      const auto& b = static_cast<const PhysicalBoolExpr&>(*expr);
       if (b.op == BoolOp::NOT) {
         std::string arg_str =
             b.args.empty()
                 ? "<null>"
-                : FormatBoundExpr(b.args[0].get(), input_schema, true,
-                                  subplan_labels);
+                : FormatPhysicalExpr(b.args[0].get(), input_schema, true,
+                                     subplan_labels);
         std::string out = fmt::format("NOT {}", arg_str);
         return parenthesize_compound ? fmt::format("({})", out) : out;
       }
@@ -346,7 +252,7 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       parts.reserve(b.args.size());
       for (const auto& arg : b.args) {
         parts.push_back(
-            FormatBoundExpr(arg.get(), input_schema, true, subplan_labels));
+            FormatPhysicalExpr(arg.get(), input_schema, true, subplan_labels));
       }
       std::string out = fmt::format("{}", fmt::join(parts, sep));
       return (parenthesize_compound && b.args.size() > 1)
@@ -354,59 +260,60 @@ std::string FormatBoundExpr(const BoundExpr* expr,
                  : out;
     }
 
-    case BoundExprKind::NULL_TEST: {
-      const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
+    case PhysicalExprKind::NULL_TEST: {
+      const auto& nt = static_cast<const PhysicalNullTestExpr&>(*expr);
       const char* suffix =
           (nt.op == NullTestOp::IS_NULL) ? " IS NULL" : " IS NOT NULL";
       return fmt::format(
           "{}{}",
-          FormatBoundExpr(nt.arg.get(), input_schema, true, subplan_labels),
+          FormatPhysicalExpr(nt.arg.get(), input_schema, true, subplan_labels),
           suffix);
     }
 
-    case BoundExprKind::CAST: {
-      const auto& c = static_cast<const BoundCastExpr&>(*expr);
+    case PhysicalExprKind::CAST: {
+      const auto& c = static_cast<const PhysicalCastExpr&>(*expr);
       return fmt::format(
           "CAST({} AS {})",
-          FormatBoundExpr(c.arg.get(), input_schema, false, subplan_labels),
+          FormatPhysicalExpr(c.arg.get(), input_schema, false, subplan_labels),
           c.return_type.Name());
     }
 
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
+    case PhysicalExprKind::CASE: {
+      const auto& cs = static_cast<const PhysicalCaseExpr&>(*expr);
       fmt::memory_buffer buf;
       auto out = std::back_inserter(buf);
       fmt::format_to(out, "CASE");
       for (const auto& w : cs.whens) {
         fmt::format_to(
             out, " WHEN {} THEN {}",
-            FormatBoundExpr(w.cond.get(), input_schema, false, subplan_labels),
-            FormatBoundExpr(w.result.get(), input_schema, false,
-                            subplan_labels));
+            FormatPhysicalExpr(w.cond.get(), input_schema, false,
+                               subplan_labels),
+            FormatPhysicalExpr(w.result.get(), input_schema, false,
+                               subplan_labels));
       }
       if (cs.else_expr != nullptr) {
         fmt::format_to(out, " ELSE {}",
-                       FormatBoundExpr(cs.else_expr.get(), input_schema, false,
-                                       subplan_labels));
+                       FormatPhysicalExpr(cs.else_expr.get(), input_schema,
+                                          false, subplan_labels));
       }
       fmt::format_to(out, " END");
       std::string text = fmt::to_string(buf);
       return parenthesize_compound ? fmt::format("({})", text) : text;
     }
 
-    case BoundExprKind::COALESCE: {
-      const auto& co = static_cast<const BoundCoalesceExpr&>(*expr);
+    case PhysicalExprKind::COALESCE: {
+      const auto& co = static_cast<const PhysicalCoalesceExpr&>(*expr);
       std::vector<std::string> args;
       args.reserve(co.args.size());
       for (const auto& arg : co.args) {
         args.push_back(
-            FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
+            FormatPhysicalExpr(arg.get(), input_schema, false, subplan_labels));
       }
       return fmt::format("COALESCE({})", fmt::join(args, ", "));
     }
 
-    case BoundExprKind::SCALAR_FUNC: {
-      const auto& sf = static_cast<const BoundScalarFuncExpr&>(*expr);
+    case PhysicalExprKind::SCALAR_FUNC: {
+      const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(*expr);
       const std::string_view label =
           (sf.func != nullptr) ? sf.func->explain_name
                                : std::string_view{"UNKNOWN"};
@@ -414,80 +321,13 @@ std::string FormatBoundExpr(const BoundExpr* expr,
       args.reserve(sf.args.size());
       for (const auto& arg : sf.args) {
         args.push_back(
-            FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
+            FormatPhysicalExpr(arg.get(), input_schema, false, subplan_labels));
       }
       return fmt::format("{}({})", label, fmt::join(args, ", "));
     }
 
-    case BoundExprKind::AGGREGATE: {
-      const auto& agg = static_cast<const BoundAggExpr&>(*expr);
-      const std::string_view label =
-          (agg.func != nullptr) ? agg.func->explain_name
-                                : std::string_view{"UNKNOWN"};
-
-      std::string out;
-      if (agg.is_star) {
-        out = fmt::format("{}(*)", label);
-      } else {
-        std::vector<std::string> args;
-        args.reserve(agg.args.size());
-        for (const auto& arg : agg.args) {
-          args.push_back(
-              FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
-        }
-        out = fmt::format("{}({}{})", label, agg.is_distinct ? "DISTINCT " : "",
-                          fmt::join(args, ", "));
-      }
-
-      if (agg.filter_expr != nullptr) {
-        out += fmt::format(
-            " FILTER (WHERE {})",
-            FormatBoundExpr(agg.filter_expr.get(), input_schema, false,
-                            subplan_labels));
-      }
-      return out;
-    }
-
-    case BoundExprKind::GROUPING_FUNC: {
-      const auto& gf = static_cast<const BoundGroupingExpr&>(*expr);
-      std::vector<std::string> args;
-      args.reserve(gf.args.size());
-      for (const auto& arg : gf.args) {
-        args.push_back(
-            FormatBoundExpr(arg.get(), input_schema, false, subplan_labels));
-      }
-      return fmt::format("GROUPING({})", fmt::join(args, ", "));
-    }
-
-    case BoundExprKind::WINDOW: {
-      const auto& w = static_cast<const BoundWindowExpr&>(*expr);
-      const std::string name(
-          (w.win_kind == WindowFuncKind::AGGREGATE && w.agg_func != nullptr)
-              ? w.agg_func->explain_name
-              : WindowFuncExplainName(w.win_kind));
-      std::string call;
-      if (w.is_star) {
-        call = fmt::format("{}(*)", name);
-      } else {
-        std::vector<std::string> args;
-        args.reserve(w.args.size());
-        for (const auto& a : w.args) {
-          args.push_back(
-              FormatBoundExpr(a.get(), input_schema, false, subplan_labels));
-        }
-        call = fmt::format("{}({})", name, fmt::join(args, ", "));
-      }
-      if (w.filter_expr != nullptr) {
-        call += fmt::format(
-            " FILTER (WHERE {})",
-            FormatBoundExpr(w.filter_expr.get(), input_schema, false,
-                            subplan_labels));
-      }
-      return call;
-    }
-
-    case BoundExprKind::SUBQUERY: {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(*expr);
+    case PhysicalExprKind::SUBQUERY: {
+      const auto& sub = static_cast<const PhysicalSubqueryExpr&>(*expr);
       std::string sub_str;
       if (subplan_labels != nullptr) {
         if (auto it = subplan_labels->find(&sub); it != subplan_labels->end()) {
@@ -495,27 +335,30 @@ std::string FormatBoundExpr(const BoundExpr* expr,
         }
       }
       if (sub_str.empty()) {
-        sub_str = FormatBoundSelectSummary(sub.subquery.get());
+        sub_str = "<subplan>";
       }
 
       switch (sub.sub_kind) {
         case SubqueryKind::EXISTS:
           return fmt::format("EXISTS({})", sub_str);
         case SubqueryKind::IN_SUBQUERY:
-          return fmt::format("{} IN({})",
-                             FormatBoundExpr(sub.test_expr.get(), input_schema,
-                                             true, subplan_labels),
-                             sub_str);
+          return fmt::format(
+              "{} IN({})",
+              FormatPhysicalExpr(sub.test_expr.get(), input_schema, true,
+                                 subplan_labels),
+              sub_str);
         case SubqueryKind::ANY_SUBQUERY:
-          return fmt::format("{} {} ANY({})",
-                             FormatBoundExpr(sub.test_expr.get(), input_schema,
-                                             true, subplan_labels),
-                             BinaryOpSymbol(sub.compare_op), sub_str);
+          return fmt::format(
+              "{} {} ANY({})",
+              FormatPhysicalExpr(sub.test_expr.get(), input_schema, true,
+                                 subplan_labels),
+              BinaryOpSymbol(sub.compare_op), sub_str);
         case SubqueryKind::ALL_SUBQUERY:
-          return fmt::format("{} {} ALL({})",
-                             FormatBoundExpr(sub.test_expr.get(), input_schema,
-                                             true, subplan_labels),
-                             BinaryOpSymbol(sub.compare_op), sub_str);
+          return fmt::format(
+              "{} {} ALL({})",
+              FormatPhysicalExpr(sub.test_expr.get(), input_schema, true,
+                                 subplan_labels),
+              BinaryOpSymbol(sub.compare_op), sub_str);
         case SubqueryKind::SCALAR:
           return fmt::format("SCALAR({})", sub_str);
         case SubqueryKind::ARRAY:
@@ -526,6 +369,64 @@ std::string FormatBoundExpr(const BoundExpr* expr,
   }
 
   return "<unknown>";
+}
+
+std::string FormatPhysicalAggSpec(
+    const PhysicalAggSpec& agg, const std::vector<ColumnSchema>* input_schema,
+    const SubplanLabelMap* subplan_labels) {
+  const std::string_view label =
+      (agg.func != nullptr) ? agg.func->explain_name
+                            : std::string_view{"UNKNOWN"};
+
+  std::string out;
+  if (agg.is_star) {
+    out = fmt::format("{}(*)", label);
+  } else {
+    std::vector<std::string> args;
+    args.reserve(agg.args.size());
+    for (const auto& arg : agg.args) {
+      args.push_back(
+          FormatPhysicalExpr(arg.get(), input_schema, false, subplan_labels));
+    }
+    out = fmt::format("{}({}{})", label, agg.is_distinct ? "DISTINCT " : "",
+                      fmt::join(args, ", "));
+  }
+
+  if (agg.filter_expr != nullptr) {
+    out += fmt::format(" FILTER (WHERE {})",
+                       FormatPhysicalExpr(agg.filter_expr.get(), input_schema,
+                                          false, subplan_labels));
+  }
+  return out;
+}
+
+std::string FormatPhysicalWindowSpec(
+    const PhysicalWindowSpec& w, const std::vector<ColumnSchema>* input_schema,
+    const SubplanLabelMap* subplan_labels) {
+  const std::string name(
+      (w.win_kind == WindowFuncKind::AGGREGATE && w.agg_func != nullptr)
+          ? w.agg_func->explain_name
+          : WindowFuncExplainName(w.win_kind));
+
+  std::string call;
+  if (w.is_star) {
+    call = fmt::format("{}(*)", name);
+  } else {
+    std::vector<std::string> args;
+    args.reserve(w.args.size());
+    for (const auto& a : w.args) {
+      args.push_back(
+          FormatPhysicalExpr(a.get(), input_schema, false, subplan_labels));
+    }
+    call = fmt::format("{}({})", name, fmt::join(args, ", "));
+  }
+
+  if (w.filter_expr != nullptr) {
+    call += fmt::format(" FILTER (WHERE {})",
+                        FormatPhysicalExpr(w.filter_expr.get(), input_schema,
+                                           false, subplan_labels));
+  }
+  return call;
 }
 
 std::string FormatColumnList(const TableCatalogEntry* table,
@@ -547,7 +448,7 @@ std::string FormatColumnList(const TableCatalogEntry* table,
 }
 
 std::string FormatIndexConditions(
-    const TableCatalogEntry* table, const IndexScanSpec& spec,
+    const TableCatalogEntry* table, const PhysicalIndexScanSpec& spec,
     const SubplanLabelMap* subplan_labels,
     const std::vector<ColumnSchema>* bound_expr_schema = nullptr) {
   std::vector<uint32_t> key_col_indices;
@@ -571,14 +472,14 @@ std::string FormatIndexConditions(
     return fmt::format("key{}", key_pos);
   };
 
-  auto format_single_range = [&](const IndexScanRange& rng,
+  auto format_single_range = [&](const PhysicalIndexScanRange& rng,
                                  bool parenthesize_multi) -> std::string {
     std::vector<std::string> parts;
     parts.reserve(rng.eq_prefix_exprs.size() + 2);
     for (size_t i = 0; i < rng.eq_prefix_exprs.size(); ++i) {
       parts.push_back(fmt::format(
           "{} = {}", col_name_for(i),
-          FormatBoundExpr(rng.eq_prefix_exprs[i].get(), bound_expr_schema,
+          FormatPhysicalExpr(rng.eq_prefix_exprs[i].get(), bound_expr_schema,
                           false, subplan_labels)));
     }
 
@@ -587,14 +488,14 @@ std::string FormatIndexConditions(
       const char* op = rng.range_low->inclusive ? ">=" : ">";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatBoundExpr(rng.range_low->expr.get(), bound_expr_schema, false,
+          FormatPhysicalExpr(rng.range_low->expr.get(), bound_expr_schema, false,
                           subplan_labels)));
     }
     if (rng.range_high.has_value()) {
       const char* op = rng.range_high->inclusive ? "<=" : "<";
       parts.push_back(fmt::format(
           "{} {} {}", col_name_for(range_pos), op,
-          FormatBoundExpr(rng.range_high->expr.get(), bound_expr_schema, false,
+          FormatPhysicalExpr(rng.range_high->expr.get(), bound_expr_schema, false,
                           subplan_labels)));
     }
     if (!rng.range_low.has_value() && !rng.range_high.has_value() &&
@@ -789,7 +690,7 @@ std::string FormatNodeLine(
                                                               : "BitmapAnd";
       std::vector<std::string> idx_names;
       idx_names.reserve(scan.branches.size());
-      for (const IndexScanSpec& br : scan.branches) {
+      for (const PhysicalIndexScanSpec& br : scan.branches) {
         idx_names.emplace_back(br.index.has_value()
                                    ? std::string_view(br.index->index_name)
                                    : std::string_view("PRIMARY"));
@@ -819,7 +720,7 @@ std::string FormatNodeLine(
       const auto& filter = static_cast<const PhysicalFilterNode&>(node);
       return fmt::format(
           "Filter (cond={})",
-          FormatBoundExpr(filter.predicate.get(), child_schema, false,
+          FormatPhysicalExpr(filter.predicate.get(), child_schema, false,
                           subplan_labels));
     }
 
@@ -828,7 +729,7 @@ std::string FormatNodeLine(
       std::vector<std::string> items;
       items.reserve(proj.expressions.size());
       for (size_t i = 0; i < proj.expressions.size(); ++i) {
-        std::string expr_str = FormatBoundExpr(
+        std::string expr_str = FormatPhysicalExpr(
             proj.expressions[i].get(), child_schema, false, subplan_labels);
         if (i < proj.schema.size() && !proj.schema[i].name.empty() &&
             proj.schema[i].name != expr_str) {
@@ -859,10 +760,10 @@ std::string FormatNodeLine(
             (i < hj.null_safe_keys.size() && hj.null_safe_keys[i]);
         keys.push_back(fmt::format(
             "{} {} {}",
-            FormatBoundExpr(hj.build_keys[i].get(), build_schema, false,
+            FormatPhysicalExpr(hj.build_keys[i].get(), build_schema, false,
                             subplan_labels),
             is_ndf ? "IS NOT DISTINCT FROM" : "=",
-            FormatBoundExpr(hj.probe_keys[i].get(), probe_schema, false,
+            FormatPhysicalExpr(hj.probe_keys[i].get(), probe_schema, false,
                             subplan_labels)));
       }
 
@@ -880,12 +781,12 @@ std::string FormatNodeLine(
               CombineSchemasForExplain(probe_schema, build_schema);
           fmt::format_to(
               out, ", cond={}",
-              FormatBoundExpr(hj.residual_condition.get(), &cond_schema, false,
+              FormatPhysicalExpr(hj.residual_condition.get(), &cond_schema, false,
                               subplan_labels));
         } else {
           fmt::format_to(
               out, ", cond={}",
-              FormatBoundExpr(hj.residual_condition.get(), &hj.schema, false,
+              FormatPhysicalExpr(hj.residual_condition.get(), &hj.schema, false,
                               subplan_labels));
         }
       }
@@ -894,7 +795,7 @@ std::string FormatNodeLine(
             CombineSchemasForExplain(probe_schema, build_schema);
         fmt::format_to(
             out, ", mark_test={}",
-            FormatBoundExpr(hj.mark_test_expr.get(), &cond_schema, false,
+            FormatPhysicalExpr(hj.mark_test_expr.get(), &cond_schema, false,
                             subplan_labels));
       }
 
@@ -929,9 +830,9 @@ std::string FormatNodeLine(
       for (size_t i = 0; i < n_keys; ++i) {
         key_pairs.push_back(fmt::format(
             "{} = {}",
-            FormatBoundExpr(mj.left_keys[i].get(), left_schema, false,
+            FormatPhysicalExpr(mj.left_keys[i].get(), left_schema, false,
                             subplan_labels),
-            FormatBoundExpr(mj.right_keys[i].get(), right_schema, false,
+            FormatPhysicalExpr(mj.right_keys[i].get(), right_schema, false,
                             subplan_labels)));
       }
 
@@ -944,7 +845,7 @@ std::string FormatNodeLine(
             CombineSchemasForExplain(left_schema, right_schema);
         fmt::format_to(
             out, ", residual={}",
-            FormatBoundExpr(mj.residual_condition.get(), &cond_schema, false,
+            FormatPhysicalExpr(mj.residual_condition.get(), &cond_schema, false,
                             subplan_labels));
       }
       fmt::format_to(out, ")");
@@ -990,24 +891,24 @@ std::string FormatNodeLine(
         for (size_t i = 0; i < n_equi; ++i) {
           equi_pairs.push_back(fmt::format(
               "{} = {}",
-              FormatBoundExpr(rj.build_equi_keys[i].get(), build_schema, false,
+              FormatPhysicalExpr(rj.build_equi_keys[i].get(), build_schema, false,
                               subplan_labels),
-              FormatBoundExpr(rj.probe_equi_keys[i].get(), probe_schema, false,
+              FormatPhysicalExpr(rj.probe_equi_keys[i].get(), probe_schema, false,
                               subplan_labels)));
         }
         fmt::format_to(out, "equi=[{}]", fmt::join(equi_pairs, ", "));
         has_field = true;
       }
 
-      const std::string probe_str = FormatBoundExpr(
+      const std::string probe_str = FormatPhysicalExpr(
           rj.probe_range_key.get(), probe_schema, false, subplan_labels);
-      const std::string lo_str = FormatBoundExpr(
+      const std::string lo_str = FormatPhysicalExpr(
           rj.build_lo_key.get(), build_schema, false, subplan_labels);
       if (has_field) {
         fmt::format_to(out, ", ");
       }
       if (rj.mode == RangeJoinMode::INTERVAL) {
-        const std::string hi_str = FormatBoundExpr(
+        const std::string hi_str = FormatPhysicalExpr(
             rj.build_hi_key.get(), build_schema, false, subplan_labels);
         fmt::format_to(out, "range=({} {} {} AND {} {} {})", probe_str,
                        op_str(rj.lo_op), lo_str, probe_str, op_str(rj.hi_op),
@@ -1024,7 +925,7 @@ std::string FormatNodeLine(
                 : CombineSchemasForExplain(probe_schema, build_schema);
         fmt::format_to(
             out, ", cond={}",
-            FormatBoundExpr(rj.residual_condition.get(), &cond_schema, false,
+            FormatPhysicalExpr(rj.residual_condition.get(), &cond_schema, false,
                             subplan_labels));
       }
 
@@ -1071,9 +972,9 @@ std::string FormatNodeLine(
         for (size_t i = 0; i < n_equi; ++i) {
           equi_pairs.push_back(fmt::format(
               "{} = {}",
-              FormatBoundExpr(aj.left_equi_keys[i].get(), left_schema, false,
+              FormatPhysicalExpr(aj.left_equi_keys[i].get(), left_schema, false,
                               subplan_labels),
-              FormatBoundExpr(aj.right_equi_keys[i].get(), right_schema, false,
+              FormatPhysicalExpr(aj.right_equi_keys[i].get(), right_schema, false,
                               subplan_labels)));
         }
         fmt::format_to(out, "equi=[{}], ", fmt::join(equi_pairs, ", "));
@@ -1081,10 +982,10 @@ std::string FormatNodeLine(
 
       fmt::format_to(
           out, "asof=({} {} {}))",
-          FormatBoundExpr(aj.right_asof_key.get(), right_schema, false,
+          FormatPhysicalExpr(aj.right_asof_key.get(), right_schema, false,
                           subplan_labels),
           op_str(aj.asof_op),
-          FormatBoundExpr(aj.left_asof_key.get(), left_schema, false,
+          FormatPhysicalExpr(aj.left_asof_key.get(), left_schema, false,
                           subplan_labels));
       return fmt::to_string(buf);
     }
@@ -1113,13 +1014,13 @@ std::string FormatNodeLine(
       bool first = true;
       if (nlj.condition != nullptr) {
         fmt::format_to(out, "cond={}",
-                       FormatBoundExpr(nlj.condition.get(), &cond_schema, false,
+                       FormatPhysicalExpr(nlj.condition.get(), &cond_schema, false,
                                        subplan_labels));
         first = false;
       }
       if (nlj.mark_test_expr != nullptr) {
         fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
-                       FormatBoundExpr(nlj.mark_test_expr.get(), &cond_schema,
+                       FormatPhysicalExpr(nlj.mark_test_expr.get(), &cond_schema,
                                        false, subplan_labels));
       }
       fmt::format_to(out, ")");
@@ -1148,13 +1049,13 @@ std::string FormatNodeLine(
       bool first = true;
       if (dj.condition != nullptr) {
         fmt::format_to(out, "cond={}",
-                       FormatBoundExpr(dj.condition.get(), &cond_schema, false,
+                       FormatPhysicalExpr(dj.condition.get(), &cond_schema, false,
                                        subplan_labels));
         first = false;
       }
       if (dj.mark_test_expr != nullptr) {
         fmt::format_to(out, "{}mark_test={}", first ? "" : ", ",
-                       FormatBoundExpr(dj.mark_test_expr.get(), &cond_schema,
+                       FormatPhysicalExpr(dj.mark_test_expr.get(), &cond_schema,
                                        false, subplan_labels));
       }
       fmt::format_to(out, ")");
@@ -1182,7 +1083,7 @@ std::string FormatNodeLine(
       if (inlj.inner_residual_filter != nullptr) {
         attrs.push_back(fmt::format(
             "inner_filter={}",
-            FormatBoundExpr(inlj.inner_residual_filter.get(), inner_schema,
+            FormatPhysicalExpr(inlj.inner_residual_filter.get(), inner_schema,
                             false, subplan_labels)));
       }
       if (inlj.residual_condition != nullptr) {
@@ -1193,7 +1094,7 @@ std::string FormatNodeLine(
             CombineSchemasForExplain(outer_schema, inner_schema);
         attrs.push_back(fmt::format(
             "join_filter={}",
-            FormatBoundExpr(inlj.residual_condition.get(), &cond_schema, false,
+            FormatPhysicalExpr(inlj.residual_condition.get(), &cond_schema, false,
                             subplan_labels)));
       }
       if (!inlj.output_outer_first) {
@@ -1212,14 +1113,14 @@ std::string FormatNodeLine(
       group_keys.reserve(agg.group_by.size());
       for (const auto& g : agg.group_by) {
         group_keys.push_back(
-            FormatBoundExpr(g.get(), child_schema, false, subplan_labels));
+            FormatPhysicalExpr(g.get(), child_schema, false, subplan_labels));
       }
 
       std::vector<std::string> aggs;
       aggs.reserve(agg.aggregates.size());
-      for (const auto& a : agg.aggregates) {
+      for (const PhysicalAggSpec& a : agg.aggregates) {
         aggs.push_back(
-            FormatBoundExpr(a.get(), child_schema, false, subplan_labels));
+            FormatPhysicalAggSpec(a, child_schema, subplan_labels));
       }
 
       if (!agg.grouping_sets.empty()) {
@@ -1237,14 +1138,14 @@ std::string FormatNodeLine(
       group_keys.reserve(agg.group_by.size());
       for (const auto& g : agg.group_by) {
         group_keys.push_back(
-            FormatBoundExpr(g.get(), child_schema, false, subplan_labels));
+            FormatPhysicalExpr(g.get(), child_schema, false, subplan_labels));
       }
 
       std::vector<std::string> aggs;
       aggs.reserve(agg.aggregates.size());
-      for (const auto& a : agg.aggregates) {
+      for (const PhysicalAggSpec& a : agg.aggregates) {
         aggs.push_back(
-            FormatBoundExpr(a.get(), child_schema, false, subplan_labels));
+            FormatPhysicalAggSpec(a, child_schema, subplan_labels));
       }
 
       return fmt::format("StreamAgg (group_by=[{}], aggs=[{}])",
@@ -1258,7 +1159,7 @@ std::string FormatNodeLine(
       for (const auto& ob : sort.order_by) {
         keys.push_back(fmt::format(
             "{} {} {}",
-            FormatBoundExpr(ob.expr.get(), child_schema, false, subplan_labels),
+            FormatPhysicalExpr(ob.expr.get(), child_schema, false, subplan_labels),
             ob.is_desc ? "DESC" : "ASC",
             ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
       }
@@ -1272,7 +1173,7 @@ std::string FormatNodeLine(
       for (const auto& ob : topn.order_by) {
         keys.push_back(fmt::format(
             "{} {} {}",
-            FormatBoundExpr(ob.expr.get(), child_schema, false, subplan_labels),
+            FormatPhysicalExpr(ob.expr.get(), child_schema, false, subplan_labels),
             ob.is_desc ? "DESC" : "ASC",
             ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
       }
@@ -1282,12 +1183,12 @@ std::string FormatNodeLine(
       if (topn.limit != nullptr) {
         attrs.push_back(fmt::format(
             "limit={}",
-            FormatBoundExpr(topn.limit.get(), nullptr, false, subplan_labels)));
+            FormatPhysicalExpr(topn.limit.get(), nullptr, false, subplan_labels)));
       }
       if (topn.offset != nullptr) {
         attrs.push_back(fmt::format(
             "offset={}",
-            FormatBoundExpr(topn.offset.get(), nullptr, false,
+            FormatPhysicalExpr(topn.offset.get(), nullptr, false,
                             subplan_labels)));
       }
       return fmt::format("TopN ({})", fmt::join(attrs, ", "));
@@ -1299,12 +1200,12 @@ std::string FormatNodeLine(
       if (lim.limit != nullptr) {
         parts.push_back(fmt::format(
             "limit={}",
-            FormatBoundExpr(lim.limit.get(), nullptr, false, subplan_labels)));
+            FormatPhysicalExpr(lim.limit.get(), nullptr, false, subplan_labels)));
       }
       if (lim.offset != nullptr) {
         parts.push_back(fmt::format(
             "offset={}",
-            FormatBoundExpr(lim.offset.get(), nullptr, false, subplan_labels)));
+            FormatPhysicalExpr(lim.offset.get(), nullptr, false, subplan_labels)));
       }
       return fmt::format("Limit ({})", fmt::join(parts, ", "));
     }
@@ -1365,7 +1266,7 @@ std::string FormatNodeLine(
           cells.reserve(row.size());
           for (const auto& cell : row) {
             cells.push_back(
-                FormatBoundExpr(cell.get(), nullptr, false, subplan_labels));
+                FormatPhysicalExpr(cell.get(), nullptr, false, subplan_labels));
           }
           row_strs.push_back(fmt::format("({})", fmt::join(cells, ", ")));
         }
@@ -1386,7 +1287,7 @@ std::string FormatNodeLine(
         arg_strs.reserve(tf.args.size());
         for (const auto& arg : tf.args) {
           arg_strs.push_back(
-              FormatBoundExpr(arg.get(), nullptr, false, subplan_labels));
+              FormatPhysicalExpr(arg.get(), nullptr, false, subplan_labels));
         }
         return fmt::format("FunctionScan on {} (args=[{}])", fn_name,
                            fmt::join(arg_strs, ", "));
@@ -1449,9 +1350,9 @@ std::string FormatNodeLine(
 
       std::vector<std::string> fn_strs;
       fn_strs.reserve(win.windows.size());
-      for (const auto& w : win.windows) {
+      for (const PhysicalWindowSpec& w : win.windows) {
         fn_strs.push_back(
-            FormatBoundExpr(w.get(), child_schema, false, subplan_labels));
+            FormatPhysicalWindowSpec(w, child_schema, subplan_labels));
       }
 
       std::vector<std::string> clauses;
@@ -1460,7 +1361,7 @@ std::string FormatNodeLine(
         p_strs.reserve(win.partition_by.size());
         for (const auto& p : win.partition_by) {
           p_strs.push_back(
-              FormatBoundExpr(p.get(), child_schema, false, subplan_labels));
+              FormatPhysicalExpr(p.get(), child_schema, false, subplan_labels));
         }
         clauses.push_back(
             fmt::format("PARTITION BY {}", fmt::join(p_strs, ", ")));
@@ -1468,11 +1369,11 @@ std::string FormatNodeLine(
       if (!win.order_by.empty()) {
         std::vector<std::string> o_strs;
         o_strs.reserve(win.order_by.size());
-        for (const BoundOrderByItem& ob : win.order_by) {
+        for (const PhysicalOrderByItem& ob : win.order_by) {
           o_strs.push_back(fmt::format(
               "{} {} {}",
-              FormatBoundExpr(ob.expr.get(), child_schema, false,
-                              subplan_labels),
+              FormatPhysicalExpr(ob.expr.get(), child_schema, false,
+                                 subplan_labels),
               ob.is_desc ? "DESC" : "ASC",
               ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
         }
@@ -1506,7 +1407,7 @@ std::string FormatNodeLine(
         p_strs.reserve(ptn.partition_by.size());
         for (const auto& p : ptn.partition_by) {
           p_strs.push_back(
-              FormatBoundExpr(p.get(), child_schema, false, subplan_labels));
+              FormatPhysicalExpr(p.get(), child_schema, false, subplan_labels));
         }
         clauses.push_back(
             fmt::format("PARTITION BY {}", fmt::join(p_strs, ", ")));
@@ -1514,10 +1415,10 @@ std::string FormatNodeLine(
       if (!ptn.order_by.empty()) {
         std::vector<std::string> o_strs;
         o_strs.reserve(ptn.order_by.size());
-        for (const BoundOrderByItem& ob : ptn.order_by) {
+        for (const PhysicalOrderByItem& ob : ptn.order_by) {
           o_strs.push_back(fmt::format(
               "{} {} {}",
-              FormatBoundExpr(ob.expr.get(), child_schema, false,
+              FormatPhysicalExpr(ob.expr.get(), child_schema, false,
                               subplan_labels),
               ob.is_desc ? "DESC" : "ASC",
               ob.nulls_first ? "NULLS FIRST" : "NULLS LAST"));
@@ -1573,7 +1474,7 @@ std::string FormatNodeLine(
                 : fmt::format("${}", a.col_idx);
         sets.push_back(fmt::format(
             "{} = {}", col_name,
-            FormatBoundExpr(a.value.get(), child_schema, false,
+            FormatPhysicalExpr(a.value.get(), child_schema, false,
                             subplan_labels)));
       }
       std::vector<std::string> extras;
@@ -1663,10 +1564,10 @@ void AppendPlanLines(
 
   ForEachPhysicalNodeExpr(
       node,
-      [&](const BoundExpr& expr) {
-        VisitBoundExpr(expr, [&](const BoundExpr& e) {
-          if (e.kind == BoundExprKind::SUBQUERY) {
-            const auto& sub = static_cast<const BoundSubqueryExpr&>(e);
+      [&](const PhysicalExpr& expr) {
+        VisitPhysicalExpr(expr, [&](const PhysicalExpr& e) {
+          if (e.kind == PhysicalExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const PhysicalSubqueryExpr&>(e);
             if (sub.compiled_plan != nullptr) {
               const size_t id = (*next_subplan_id)++;
               std::string label =

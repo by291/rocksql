@@ -27,7 +27,7 @@
 #include "execution/functions/builtin_kernels.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
-#include "optimizer/const_eval.hpp"
+#include "planner/const_eval.hpp"
 #include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
@@ -189,17 +189,18 @@ TEST(FunctionRegistryTest, BoundExprEqualsAndNullSafety) {
   single_row.Initialize(dummy_schema);
   single_row.SetCardinality(1);
   Vector out_null(LogicalType{TypeId::TEXT}, 1);
-  Status null_st = ExpressionExecutor::Evaluate(*null_call_a, single_row,
+  PhysicalScalarFuncExpr phys_null_call(nullptr, LogicalType{TypeId::TEXT}, {});
+  Status null_st = ExpressionExecutor::Evaluate(phys_null_call, single_row,
                                                 &out_null, nullptr);
   EXPECT_FALSE(null_st.ok());
   EXPECT_EQ(null_st.sql_state(), SqlState::INTERNAL_ERROR);
 
   // Zero-arg constant function preserves VectorType::CONSTANT and handles empty
   // chunks safely.
-  auto version_call = MakeCall(version_fn, LogicalType{TypeId::TEXT});
+  PhysicalScalarFuncExpr version_call(version_fn, LogicalType{TypeId::TEXT}, {});
   Vector out_const(LogicalType{TypeId::TEXT}, 1);
-  ASSERT_TRUE(ExpressionExecutor::Evaluate(*version_call, single_row,
-                                           &out_const, nullptr)
+  ASSERT_TRUE(ExpressionExecutor::Evaluate(version_call, single_row, &out_const,
+                                           nullptr)
                   .ok());
   EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
   EXPECT_EQ(out_const.GetText(0), "PostgreSQL 16.0 (RockSQL)");
@@ -208,7 +209,7 @@ TEST(FunctionRegistryTest, BoundExprEqualsAndNullSafety) {
   empty_chunk.Initialize(dummy_schema);
   empty_chunk.SetCardinality(0);
   Vector out_empty(LogicalType{TypeId::TEXT}, 1);
-  ASSERT_TRUE(ExpressionExecutor::Evaluate(*version_call, empty_chunk,
+  ASSERT_TRUE(ExpressionExecutor::Evaluate(version_call, empty_chunk,
                                            &out_empty, nullptr)
                   .ok());
   EXPECT_EQ(out_empty.vector_type(), VectorType::FLAT);

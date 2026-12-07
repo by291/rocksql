@@ -13,21 +13,21 @@
 #include <cstdint>
 #include <optional>
 
-#include "binder/bound_expr.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql {
 namespace {
 
-// Extracts a non-negative integer constant from a `BoundExpr` (used to cap
+// Extracts a non-negative integer constant from a `PhysicalExpr` (used to cap
 // effective scan rows under a constant `PhysicalLimitNode`).
 std::optional<double> TryExtractConstNonNegLimit(
-    const BoundExpr* expr) noexcept {
-  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
+    const PhysicalExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != PhysicalExprKind::CONSTANT) {
     return std::nullopt;
   }
 
-  const auto& c = static_cast<const BoundConstantExpr&>(*expr);
+  const auto& c = static_cast<const PhysicalConstantExpr&>(*expr);
   if (c.value.IsNull()) {
     return std::nullopt;
   }

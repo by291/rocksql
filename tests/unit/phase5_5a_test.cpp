@@ -758,20 +758,17 @@ TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
 
     // Single ROW_NUMBER() OVER (ORDER BY id) window over 30 wide 16 KiB rows
     // (~480 KiB total > 64 KiB work_mem -> guaranteed spill with 1-row pages!).
-    std::vector<BoundOrderByItem> order_by;
-    order_by.push_back(BoundOrderByItem{
-        std::make_unique<BoundColumnRefExpr>(
-            0u, LogicalType{TypeId::INT4}, "id"),
+    std::vector<PhysicalOrderByItem> order_by;
+    order_by.push_back(PhysicalOrderByItem{
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
         /*is_desc=*/false, /*nulls_first=*/false});
 
-    auto win_expr = std::make_unique<BoundWindowExpr>(
-        WindowFuncKind::ROW_NUMBER, nullptr, LogicalType{TypeId::INT8},
-        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/false, nullptr,
-        std::vector<std::unique_ptr<BoundExpr>>{},
-        std::vector<BoundOrderByItem>{}, BoundWindowFrame{});
+    PhysicalWindowSpec win_spec;
+    win_spec.win_kind = WindowFuncKind::ROW_NUMBER;
+    win_spec.return_type = LogicalType{TypeId::INT8};
 
-    std::vector<std::unique_ptr<BoundWindowExpr>> wins;
-    wins.push_back(std::move(win_expr));
+    std::vector<PhysicalWindowSpec> wins;
+    wins.push_back(std::move(win_spec));
 
     PhysicalWindowOperator op(
         /*partition_by=*/{}, std::move(order_by), std::move(wins), child_types,
@@ -951,10 +948,10 @@ TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
       ctx.config.work_mem_bytes = work_mem;
       ctx.config.spill_dir = win_spill_dir.string();
 
-      std::vector<BoundOrderByItem> ob;
-      ob.push_back(BoundOrderByItem{
-          std::make_unique<BoundColumnRefExpr>(
-              0u, LogicalType{TypeId::INT4}, "id"),
+      std::vector<PhysicalOrderByItem> ob;
+      ob.push_back(PhysicalOrderByItem{
+          std::make_unique<PhysicalColumnRefExpr>(0u,
+                                                  LogicalType{TypeId::INT4}),
           /*is_desc=*/false, /*nulls_first=*/false});
 
       // Window 0: SUM(val) OVER (ORDER BY id ROWS BETWEEN 250 PRECEDING AND
@@ -962,40 +959,38 @@ TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
       const AggregateFunction* sum_fn =
           FunctionRegistry::Instance().LookupAggregate("sum");
       EXPECT_NE(sum_fn, nullptr);
-      BoundWindowFrame f0;
+      PhysicalWindowFrame f0;
       f0.mode = WindowFrameMode::ROWS;
       f0.start.kind = WindowFrameBoundKind::OFFSET_PRECEDING;
       f0.start.offset =
-          std::make_unique<BoundConstantExpr>(Value::MakeInt8(250));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(250));
       f0.end.kind = WindowFrameBoundKind::OFFSET_FOLLOWING;
       f0.end.offset =
-          std::make_unique<BoundConstantExpr>(Value::MakeInt8(250));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(250));
       f0.exclude = WindowFrameExclude::NO_OTHERS;
 
-      std::vector<std::unique_ptr<BoundExpr>> args0;
-      args0.push_back(std::make_unique<BoundColumnRefExpr>(
-          1u, LogicalType{TypeId::INT4}, "val"));
-      auto w0 = std::make_unique<BoundWindowExpr>(
-          WindowFuncKind::AGGREGATE, sum_fn, LogicalType{TypeId::INT8},
-          std::move(args0), false, nullptr,
-          std::vector<std::unique_ptr<BoundExpr>>{},
-          std::vector<BoundOrderByItem>{}, std::move(f0));
+      PhysicalWindowSpec w0;
+      w0.win_kind = WindowFuncKind::AGGREGATE;
+      w0.agg_func = sum_fn;
+      w0.return_type = LogicalType{TypeId::INT8};
+      w0.args.push_back(
+          std::make_unique<PhysicalColumnRefExpr>(1u,
+                                                  LogicalType{TypeId::INT4}));
+      w0.frame = std::move(f0);
 
       // Window 1: LAG(val, 200, -999) OVER (ORDER BY id)
-      std::vector<std::unique_ptr<BoundExpr>> args1;
-      args1.push_back(std::make_unique<BoundColumnRefExpr>(
-          1u, LogicalType{TypeId::INT4}, "val"));
-      args1.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(200)));
-      args1.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(-999)));
-      auto w1 = std::make_unique<BoundWindowExpr>(
-          WindowFuncKind::LAG, nullptr, LogicalType{TypeId::INT4},
-          std::move(args1), false, nullptr,
-          std::vector<std::unique_ptr<BoundExpr>>{},
-          std::vector<BoundOrderByItem>{}, BoundWindowFrame{});
+      PhysicalWindowSpec w1;
+      w1.win_kind = WindowFuncKind::LAG;
+      w1.return_type = LogicalType{TypeId::INT4};
+      w1.args.push_back(
+          std::make_unique<PhysicalColumnRefExpr>(1u,
+                                                  LogicalType{TypeId::INT4}));
+      w1.args.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(200)));
+      w1.args.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(-999)));
 
-      std::vector<std::unique_ptr<BoundWindowExpr>> wins;
+      std::vector<PhysicalWindowSpec> wins;
       wins.push_back(std::move(w0));
       wins.push_back(std::move(w1));
 
@@ -1232,18 +1227,18 @@ TEST(Phase55aTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimi
                                      LogicalType{TypeId::TEXT},
                                      LogicalType{TypeId::INT8}};
 
-    std::vector<BoundOrderByItem> ob;
-    ob.push_back(BoundOrderByItem{
-        std::make_unique<BoundColumnRefExpr>(
-            0, LogicalType{TypeId::INT4}, "id"),
+    std::vector<PhysicalOrderByItem> ob;
+    ob.push_back(PhysicalOrderByItem{
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
         false, false});
 
-    std::vector<std::unique_ptr<BoundWindowExpr>> wins;
-    wins.push_back(std::make_unique<BoundWindowExpr>(
-        WindowFuncKind::ROW_NUMBER, nullptr, LogicalType{TypeId::INT8},
-        std::vector<std::unique_ptr<BoundExpr>>{}, false, nullptr,
-        std::vector<std::unique_ptr<BoundExpr>>{},
-        std::vector<BoundOrderByItem>{}, BoundWindowFrame{}));
+    std::vector<PhysicalWindowSpec> wins;
+    {
+      PhysicalWindowSpec w;
+      w.win_kind = WindowFuncKind::ROW_NUMBER;
+      w.return_type = LogicalType{TypeId::INT8};
+      wins.push_back(std::move(w));
+    }
 
     PhysicalWindowOperator op({}, std::move(ob), std::move(wins), c_types,
                               o_types, &ctx);

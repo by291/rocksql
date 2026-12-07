@@ -58,9 +58,9 @@ constexpr size_t kCancelCheckStride = 1024;
 
 PhysicalMultiIndexScan::PhysicalMultiIndexScan(
     std::shared_ptr<const TableCatalogEntry> table,
-    MultiIndexCombineOp combine_op, std::vector<IndexScanSpec> branches,
+    MultiIndexCombineOp combine_op, std::vector<PhysicalIndexScanSpec> branches,
     std::vector<uint32_t> projected_col_indices,
-    std::unique_ptr<BoundExpr> fallback_predicate, const Transaction* txn,
+    std::unique_ptr<PhysicalExpr> fallback_predicate, const Transaction* txn,
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
@@ -199,7 +199,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
   // resolves to 0 ranges (e.g., `$1 = NULL` or inverted bounds).
   std::vector<std::vector<PhysicalIndexScan::ScanRange>> all_branch_ranges;
   all_branch_ranges.reserve(branches_.size());
-  for (const IndexScanSpec& spec : branches_) {
+  for (const PhysicalIndexScanSpec& spec : branches_) {
     std::vector<PhysicalIndexScan::ResolvedRange> resolved;
     if (Status st =
             PhysicalIndexScan::EvaluateSpecRanges(spec, exec_ctx_, &resolved);
@@ -239,7 +239,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
   {
     ScopedRocksPerfGuard perf_guard(telemetry_ != nullptr, &perf_accum_);
     for (size_t b = 0; b < branches_.size(); ++b) {
-      const IndexScanSpec& spec = branches_[b];
+      const PhysicalIndexScanSpec& spec = branches_[b];
       const auto& scan_ranges = all_branch_ranges[b];
 
       std::vector<LogicalType> idx_types;

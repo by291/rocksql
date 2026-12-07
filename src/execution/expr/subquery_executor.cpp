@@ -2,11 +2,12 @@
 // execution/expr/subquery_executor.cpp — Outer Column Refs & Subquery Eval
 // =============================================================================
 //
-// Executes correlated outer-scope column references (`BoundOuterColRefExpr`)
-// and expression subqueries (`BoundSubqueryExpr` for `EXISTS`, `IN_SUBQUERY`,
+// Executes correlated outer-scope column references (`PhysicalOuterColRefExpr`)
+// and expression subqueries (`PhysicalSubqueryExpr` for `EXISTS`, `IN_SUBQUERY`,
 // `SCALAR`, and `ARRAY`):
-//   - Consumes immutable `BoundSubqueryExpr::compiled_plan` pre-planned eagerly
-//     by `Planner::CreatePhysicalPlan` (never invoking `Planner` at runtime).
+//   - Consumes immutable `PhysicalSubqueryExpr::compiled_plan` pre-planned
+//     eagerly by `Planner::CreatePhysicalPlan` (never invoking `Planner` at
+//     runtime).
 //   - Evaluates globally uncorrelated subqueries (`!sub.is_correlated`) once
 //     per query and caches their reduced `CachedSubqueryResult` in
 //     `ctx->state.subquery_cache->uncorrelated_results`.
@@ -296,7 +297,7 @@ void WriteInResultAtRow(const CachedSubqueryResult& rhs, const Vector& test_vec,
 // Cross-TU Entry Points
 // -----------------------------------------------------------------------------
 
-Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
+Status EvalOuterColumnRef(const PhysicalOuterColRefExpr& outer,
                           const DataChunk& chunk, Vector* out,
                           const ExecContext* ctx) {
   if (ctx == nullptr || ctx->state.outer_rows == nullptr || outer.outer_depth == 0 ||
@@ -313,7 +314,7 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
   if (outer.outer_col_idx >= frame.size()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "ExpressionExecutor: BoundOuterColRefExpr outer_col_idx out of "
+        "ExpressionExecutor: PhysicalOuterColRefExpr outer_col_idx out of "
         "bounds for '" +
             outer.col_name + "'");
   }
@@ -336,7 +337,7 @@ Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
     }
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "ExpressionExecutor: BoundOuterColRefExpr type mismatch for '" +
+        "ExpressionExecutor: PhysicalOuterColRefExpr type mismatch for '" +
             outer.col_name + "'");
   }
 
@@ -368,15 +369,15 @@ uint64_t EstimateCachedSubqueryResultBytes(
   return bytes;
 }
 
-Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
+Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
                     Vector* out, const ExecContext* ctx,
                     const Vector* pre_eval_test_vec) {
   // Always enforce the precompiled-plan invariant up front, even on an empty
-  // `DataChunk`, so an unlowered `BoundSubqueryExpr` never slips silently past.
+  // `DataChunk`, so an unlowered `PhysicalSubqueryExpr` never slips silently past.
   if (sub.compiled_plan == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "ExpressionExecutor: BoundSubqueryExpr missing precompiled "
+        "ExpressionExecutor: PhysicalSubqueryExpr missing precompiled "
         "PhysicalPlanNode (must be lowered by Planner::CreatePhysicalPlan)");
   }
 
@@ -403,7 +404,7 @@ Status EvalSubquery(const BoundSubqueryExpr& sub, const DataChunk& chunk,
     if (sub.test_expr == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "BoundSubqueryExpr(quantified) missing test_expr");
+          "PhysicalSubqueryExpr(quantified) missing test_expr");
     }
     owned_test_vec.emplace(sub.test_expr->return_type, count);
     if (Status st = ExpressionExecutor::Evaluate(*sub.test_expr, chunk,

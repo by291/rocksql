@@ -64,10 +64,24 @@ const AggregateFunction* MustLookupAgg(const std::string& name) {
   return fn;
 }
 
-std::unique_ptr<BoundColumnRefExpr> MakeColRef(uint32_t col_idx,
-                                               LogicalType type,
-                                               std::string name) {
-  return std::make_unique<BoundColumnRefExpr>(col_idx, type, std::move(name));
+std::unique_ptr<PhysicalColumnRefExpr> MakeColRef(uint32_t col_idx,
+                                                  LogicalType type,
+                                                  std::string /*name*/) {
+  return std::make_unique<PhysicalColumnRefExpr>(col_idx, type);
+}
+
+PhysicalAggSpec MakeAggSpec(
+    const AggregateFunction* func, LogicalType return_type,
+    std::vector<std::unique_ptr<PhysicalExpr>> args, bool is_star = false,
+    bool is_distinct = false, std::unique_ptr<PhysicalExpr> filter_expr = nullptr) {
+  PhysicalAggSpec spec;
+  spec.func = func;
+  spec.return_type = std::move(return_type);
+  spec.args = std::move(args);
+  spec.is_star = is_star;
+  spec.is_distinct = is_distinct;
+  spec.filter_expr = std::move(filter_expr);
+  return spec;
 }
 
 void AppendRow(DataChunk* chunk, const std::vector<Value>& row) {
@@ -93,13 +107,12 @@ TEST(Phase44aPhysicalOptTest,
 
   // 1. Empty input stream with `GROUP BY` emits 0 rows on `Drain()`.
   {
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(MakeColRef(0, kInt4, "k"));
 
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
-    aggs.push_back(std::make_unique<BoundAggExpr>(
-        MustLookupAgg("count"), kInt8,
-        std::vector<std::unique_ptr<BoundExpr>>{}, /*is_star=*/true));
+    std::vector<PhysicalAggSpec> aggs;
+    aggs.push_back(MakeAggSpec(MustLookupAgg("count"), kInt8, {},
+                               /*is_star=*/true));
 
     PhysicalStreamAgg op(std::move(gb), std::move(aggs), {kInt4, kInt8});
     DataChunk empty_out;
@@ -118,52 +131,50 @@ TEST(Phase44aPhysicalOptTest,
     //                 4: TEXT tag]
     std::vector<LogicalType> in_types = {kFloat8, kText, kInt4, kBool, kText};
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(MakeColRef(0, kFloat8, "k_f"));
     gb.push_back(MakeColRef(1, kText, "k_t"));
 
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    std::vector<PhysicalAggSpec> aggs;
 
     // COUNT(*)
-    aggs.push_back(std::make_unique<BoundAggExpr>(
-        MustLookupAgg("count"), kInt8,
-        std::vector<std::unique_ptr<BoundExpr>>{}, /*is_star=*/true));
+    aggs.push_back(MakeAggSpec(MustLookupAgg("count"), kInt8, {},
+                               /*is_star=*/true));
 
     // SUM(v) FILTER (WHERE flag)
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(2, kInt4, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("sum"), kInt8, std::move(args), /*is_star=*/false,
-          /*is_distinct=*/false, MakeColRef(3, kBool, "flag")));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("sum"), kInt8, std::move(args),
+                                 /*is_star=*/false, /*is_distinct=*/false,
+                                 MakeColRef(3, kBool, "flag")));
     }
 
     // COUNT(DISTINCT v)
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(2, kInt4, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("count"), kInt8, std::move(args), /*is_star=*/false,
-          /*is_distinct=*/true));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("count"), kInt8, std::move(args),
+                                 /*is_star=*/false, /*is_distinct=*/true));
     }
 
     // STRING_AGG(DISTINCT tag, ',')
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(4, kText, "tag"));
-      args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText(",")));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("string_agg"), kText, std::move(args),
-          /*is_star=*/false, /*is_distinct=*/true));
+      args.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeText(",")));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("string_agg"), kText,
+                                 std::move(args), /*is_star=*/false,
+                                 /*is_distinct=*/true));
     }
 
     // ARRAY_AGG(v)
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(2, kInt4, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("array_agg"), LogicalType::Array(kInt4),
-          std::move(args)));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("array_agg"),
+                                 LogicalType::Array(kInt4), std::move(args)));
     }
 
     std::vector<LogicalType> out_types = {kFloat8, kText, kInt8,
@@ -274,16 +285,15 @@ TEST(Phase44aPhysicalOptTest,
     exec_ctx.config.work_mem_bytes = 64 * 1024;
     exec_ctx.config.spill_dir = spill_dir.string();
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(MakeColRef(0, kInt4, "grp"));
 
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    std::vector<PhysicalAggSpec> aggs;
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(1, kText, "payload"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("count"), kInt8, std::move(args), /*is_star=*/false,
-          /*is_distinct=*/true));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("count"), kInt8, std::move(args),
+                                 /*is_star=*/false, /*is_distinct=*/true));
     }
 
     PhysicalStreamAgg op(std::move(gb), std::move(aggs), {kInt4, kInt8},
@@ -346,11 +356,11 @@ TEST(Phase44aPhysicalOptTest,
 
     std::vector<ColumnSchema> val_schema = {ColumnSchema{"k", kInt4},
                                             ColumnSchema{"v", kInt4}};
-    std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+    std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> rows;
     auto add_val_row = [&](int32_t k, int32_t v) {
-      std::vector<std::unique_ptr<BoundExpr>> r;
-      r.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(k)));
-      r.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(v)));
+      std::vector<std::unique_ptr<PhysicalExpr>> r;
+      r.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(k)));
+      r.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(v)));
       rows.push_back(std::move(r));
     };
     add_val_row(1, 10);
@@ -359,14 +369,13 @@ TEST(Phase44aPhysicalOptTest,
     auto values = std::make_unique<PhysicalValuesNode>(std::move(val_schema),
                                                        std::move(rows));
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(MakeColRef(0, kInt4, "k"));
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    std::vector<PhysicalAggSpec> aggs;
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
+      std::vector<std::unique_ptr<PhysicalExpr>> args;
       args.push_back(MakeColRef(1, kInt4, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          MustLookupAgg("sum"), kInt8, std::move(args)));
+      aggs.push_back(MakeAggSpec(MustLookupAgg("sum"), kInt8, std::move(args)));
     }
 
     auto stream_agg = std::make_unique<PhysicalStreamAggNode>(
@@ -504,10 +513,10 @@ TEST(Phase44aPhysicalOptTest,
       200.0 + 500.0 * kDefaultCostParameters.sorted_distinct_row_cost);
 
   std::vector<ColumnSchema> val_schema = {ColumnSchema{"k", kInt4}};
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+  std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> rows;
   for (int32_t v : {1, 1, 2, 2, 2, 3, 4}) {
-    std::vector<std::unique_ptr<BoundExpr>> r;
-    r.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(v)));
+    std::vector<std::unique_ptr<PhysicalExpr>> r;
+    r.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(v)));
     rows.push_back(std::move(r));
   }
   auto values = std::make_unique<PhysicalValuesNode>(std::move(val_schema),
@@ -515,7 +524,7 @@ TEST(Phase44aPhysicalOptTest,
   auto sorted_distinct =
       std::make_unique<PhysicalSortedDistinctNode>(std::move(values));
   auto limited = std::make_unique<PhysicalLimitNode>(
-      std::make_unique<BoundConstantExpr>(Value::MakeInt8(2)), nullptr,
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(2)), nullptr,
       std::move(sorted_distinct));
 
   const std::string explained = FormatExplainTree(*limited);

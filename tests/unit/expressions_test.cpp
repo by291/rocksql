@@ -523,30 +523,30 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
     const auto& proj = static_cast<const PhysicalProjectionNode&>(*physical);
     ASSERT_EQ(proj.expressions.size(), 9u);
     for (size_t i = 0; i < 7; ++i) {
-      EXPECT_EQ(proj.expressions[i]->kind, BoundExprKind::CONSTANT) << i;
+      EXPECT_EQ(proj.expressions[i]->kind, PhysicalExprKind::CONSTANT) << i;
     }
-    EXPECT_EQ(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[0]).value.ToPgText(),
-        "0.30");
-    EXPECT_EQ(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[1]).value.GetInt4(),
-        42);
-    EXPECT_TRUE(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[2]).value.IsNull());
-    EXPECT_EQ(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[3]).value.GetText(),
-        "ok");
-    EXPECT_TRUE(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[4]).value.GetBool());
-    EXPECT_TRUE(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[5]).value.GetBool());
-    EXPECT_EQ(
-        static_cast<const BoundConstantExpr&>(*proj.expressions[6]).value.GetInt4(),
-        7);
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr&>(*proj.expressions[0])
+                  .value.ToPgText(),
+              "0.30");
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr&>(*proj.expressions[1])
+                  .value.GetInt4(),
+              42);
+    EXPECT_TRUE(static_cast<const PhysicalConstantExpr&>(*proj.expressions[2])
+                    .value.IsNull());
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr&>(*proj.expressions[3])
+                  .value.GetText(),
+              "ok");
+    EXPECT_TRUE(static_cast<const PhysicalConstantExpr&>(*proj.expressions[4])
+                    .value.GetBool());
+    EXPECT_TRUE(static_cast<const PhysicalConstantExpr&>(*proj.expressions[5])
+                    .value.GetBool());
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr&>(*proj.expressions[6])
+                  .value.GetInt4(),
+              7);
 
     // Overflowing expressions remain unfolded so execution reports 22003.
-    EXPECT_EQ(proj.expressions[7]->kind, BoundExprKind::BINARY);
-    EXPECT_EQ(proj.expressions[8]->kind, BoundExprKind::SCALAR_FUNC);
+    EXPECT_EQ(proj.expressions[7]->kind, PhysicalExprKind::BINARY);
+    EXPECT_EQ(proj.expressions[8]->kind, PhysicalExprKind::SCALAR_FUNC);
   }
 
   // 2. Column pruning & col_idx remapping inside CASE, COALESCE, SCALAR_FUNC, LIKE.

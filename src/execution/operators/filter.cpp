@@ -11,7 +11,7 @@
 
 namespace rocksql {
 
-PhysicalFilter::PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
+PhysicalFilter::PhysicalFilter(std::unique_ptr<PhysicalExpr> predicate,
                                std::vector<LogicalType> output_types,
                                const ExecContext* exec_ctx)
     : predicate_(std::move(predicate)),

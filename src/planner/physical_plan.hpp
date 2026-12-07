@@ -13,14 +13,16 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "planner/logical_plan.hpp"
+#include "common/expr_enums.hpp"
+#include "function/table_function.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/plan_types.hpp"
 
 namespace rocksql {
 
@@ -220,7 +222,7 @@ struct PhysicalVirtualScanNode : PhysicalPlanNode {
 // columns are decoded directly from index `(key, val)` without base-row Get.
 struct PhysicalIndexScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
-  IndexScanSpec spec;
+  PhysicalIndexScanSpec spec;
   std::vector<uint32_t> projected_col_indices;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
   // Optional per-batch row cap (`0` = default `kStandardVectorSize`). Set to
@@ -233,7 +235,7 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
   bool preserve_order = false;
 
   PhysicalIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
-                        IndexScanSpec scan_spec,
+                        PhysicalIndexScanSpec scan_spec,
                         std::vector<uint32_t> col_indices,
                         std::vector<ColumnSchema> out_schema,
                         size_t batch_rows_hint = 0)
@@ -250,19 +252,18 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
 struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
-  std::vector<IndexScanSpec> branches;
+  std::vector<PhysicalIndexScanSpec> branches;
   std::vector<uint32_t> projected_col_indices;
   // Resolved against full base-table column slots `[0 .. table->columns - 1]`
   // (NOT `projected_col_indices`), used strictly on `work_mem` fallback.
-  std::unique_ptr<BoundExpr> fallback_predicate;
+  std::unique_ptr<PhysicalExpr> fallback_predicate;
   std::vector<RuntimeFilterProbeSpec> rf_probes;
 
-  PhysicalMultiIndexScanNode(std::shared_ptr<const TableCatalogEntry> tbl,
-                             MultiIndexCombineOp op,
-                             std::vector<IndexScanSpec> scan_branches,
-                             std::vector<uint32_t> col_indices,
-                             std::vector<ColumnSchema> out_schema,
-                             std::unique_ptr<BoundExpr> fallback_pred = nullptr)
+  PhysicalMultiIndexScanNode(
+      std::shared_ptr<const TableCatalogEntry> tbl, MultiIndexCombineOp op,
+      std::vector<PhysicalIndexScanSpec> scan_branches,
+      std::vector<uint32_t> col_indices, std::vector<ColumnSchema> out_schema,
+      std::unique_ptr<PhysicalExpr> fallback_pred = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::MULTI_INDEX_SCAN,
                          std::move(out_schema)),
         table(std::move(tbl)),
@@ -275,10 +276,10 @@ struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
 // Inline scalar row source for `INSERT VALUES`, standalone `VALUES`, and
 // table-less `SELECT`.
 struct PhysicalValuesNode : PhysicalPlanNode {
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+  std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> rows;
 
   PhysicalValuesNode(std::vector<ColumnSchema> out_schema,
-                     std::vector<std::vector<std::unique_ptr<BoundExpr>>> r)
+                     std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> r)
       : PhysicalPlanNode(PhysicalPlanKind::VALUES, std::move(out_schema)),
         rows(std::move(r)) {}
 };
@@ -287,11 +288,11 @@ struct PhysicalValuesNode : PhysicalPlanNode {
 // (e.g., `generate_series` or any registered multi-column TVF).
 struct PhysicalTableFuncNode : PhysicalPlanNode {
   const TableFunction* func = nullptr;
-  std::vector<std::unique_ptr<BoundExpr>> args;
+  std::vector<std::unique_ptr<PhysicalExpr>> args;
   std::shared_ptr<const TableFuncBindData> bind_data;
 
   PhysicalTableFuncNode(const TableFunction* fn,
-                        std::vector<std::unique_ptr<BoundExpr>> fn_args,
+                        std::vector<std::unique_ptr<PhysicalExpr>> fn_args,
                         std::shared_ptr<const TableFuncBindData> bdata,
                         std::vector<ColumnSchema> out_schema)
       : PhysicalPlanNode(PhysicalPlanKind::TABLE_FUNC, std::move(out_schema)),
@@ -328,9 +329,9 @@ struct PhysicalSetOpNode : PhysicalPlanNode {
 
 // Vectorized selection filter using `predicate` (three-valued TRUE-only pass).
 struct PhysicalFilterNode : PhysicalPlanNode {
-  std::unique_ptr<BoundExpr> predicate;
+  std::unique_ptr<PhysicalExpr> predicate;
 
-  PhysicalFilterNode(std::unique_ptr<BoundExpr> pred,
+  PhysicalFilterNode(std::unique_ptr<PhysicalExpr> pred,
                      std::vector<ColumnSchema> out_schema,
                      std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::FILTER, std::move(out_schema)),
@@ -341,9 +342,9 @@ struct PhysicalFilterNode : PhysicalPlanNode {
 
 // Vectorized expression evaluator projecting `expressions` into `schema`.
 struct PhysicalProjectionNode : PhysicalPlanNode {
-  std::vector<std::unique_ptr<BoundExpr>> expressions;
+  std::vector<std::unique_ptr<PhysicalExpr>> expressions;
 
-  PhysicalProjectionNode(std::vector<std::unique_ptr<BoundExpr>> exprs,
+  PhysicalProjectionNode(std::vector<std::unique_ptr<PhysicalExpr>> exprs,
                          std::vector<ColumnSchema> out_schema,
                          std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::PROJECTION, std::move(out_schema)),
@@ -374,29 +375,29 @@ struct PhysicalProjectionNode : PhysicalPlanNode {
 //     `PhysicalHashJoinNode::schema`.
 struct PhysicalHashJoinNode : PhysicalPlanNode {
   JoinType join_type;
-  std::vector<std::unique_ptr<BoundExpr>> build_keys;
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
-  std::unique_ptr<BoundExpr> residual_condition;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
+  std::unique_ptr<PhysicalExpr> residual_condition;
   bool output_build_first = true;
   // Per-key null-safe equality flag (`true` for `IS NOT DISTINCT FROM`,
   // `false` for standard SQL `=`). Aligned 1:1 with `build_keys`/`probe_keys`.
   std::vector<bool> null_safe_keys;
   // Optional 3VL test expression and flags used exclusively for `JoinType::MARK`.
-  std::unique_ptr<BoundExpr> mark_test_expr;
+  std::unique_ptr<PhysicalExpr> mark_test_expr;
   bool mark_null_aware = false;
   bool mark_uncorrelated_equi = false;
   std::vector<RuntimeFilterBuildSpec> rf_builds;
 
   PhysicalHashJoinNode(JoinType jt,
-                       std::vector<std::unique_ptr<BoundExpr>> b_keys,
-                       std::vector<std::unique_ptr<BoundExpr>> p_keys,
-                       std::unique_ptr<BoundExpr> residual,
+                       std::vector<std::unique_ptr<PhysicalExpr>> b_keys,
+                       std::vector<std::unique_ptr<PhysicalExpr>> p_keys,
+                       std::unique_ptr<PhysicalExpr> residual,
                        bool build_first,
                        std::vector<ColumnSchema> out_schema,
                        std::unique_ptr<PhysicalPlanNode> build_child,
                        std::unique_ptr<PhysicalPlanNode> probe_child,
                        std::vector<bool> null_safe = {},
-                       std::unique_ptr<BoundExpr> m_test = nullptr,
+                       std::unique_ptr<PhysicalExpr> m_test = nullptr,
                        bool m_null_aware = false,
                        bool m_uncorr_equi = false)
       : PhysicalPlanNode(PhysicalPlanKind::HASH_JOIN, std::move(out_schema)),
@@ -432,16 +433,16 @@ struct MergeKeyOrder {
 // `SEMI`/`ANTI`).
 struct PhysicalMergeJoinNode : PhysicalPlanNode {
   JoinType join_type;
-  std::vector<std::unique_ptr<BoundExpr>> left_keys;
-  std::vector<std::unique_ptr<BoundExpr>> right_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> left_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> right_keys;
   std::vector<MergeKeyOrder> key_order_specs;
-  std::unique_ptr<BoundExpr> residual_condition;
+  std::unique_ptr<PhysicalExpr> residual_condition;
 
   PhysicalMergeJoinNode(JoinType jt,
-                        std::vector<std::unique_ptr<BoundExpr>> l_keys,
-                        std::vector<std::unique_ptr<BoundExpr>> r_keys,
+                        std::vector<std::unique_ptr<PhysicalExpr>> l_keys,
+                        std::vector<std::unique_ptr<PhysicalExpr>> r_keys,
                         std::vector<MergeKeyOrder> order_specs,
-                        std::unique_ptr<BoundExpr> residual,
+                        std::unique_ptr<PhysicalExpr> residual,
                         std::vector<ColumnSchema> out_schema,
                         std::unique_ptr<PhysicalPlanNode> left_child,
                         std::unique_ptr<PhysicalPlanNode> right_child)
@@ -483,23 +484,23 @@ enum class RangeJoinMode : uint8_t {
 struct PhysicalRangeJoinNode : PhysicalPlanNode {
   JoinType join_type;
   RangeJoinMode mode = RangeJoinMode::SINGLE_INEQ;
-  std::vector<std::unique_ptr<BoundExpr>> build_equi_keys;
-  std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys;
-  std::unique_ptr<BoundExpr> probe_range_key;
-  std::unique_ptr<BoundExpr> build_lo_key;
-  std::unique_ptr<BoundExpr> build_hi_key;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_equi_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_equi_keys;
+  std::unique_ptr<PhysicalExpr> probe_range_key;
+  std::unique_ptr<PhysicalExpr> build_lo_key;
+  std::unique_ptr<PhysicalExpr> build_hi_key;
   BinaryOp lo_op = BinaryOp::LT;
   BinaryOp hi_op = BinaryOp::LTE;
-  std::unique_ptr<BoundExpr> residual_condition;
+  std::unique_ptr<PhysicalExpr> residual_condition;
   bool output_build_first = true;
 
   PhysicalRangeJoinNode(JoinType jt, RangeJoinMode m,
-                        std::vector<std::unique_ptr<BoundExpr>> b_equi_keys,
-                        std::vector<std::unique_ptr<BoundExpr>> p_equi_keys,
-                        std::unique_ptr<BoundExpr> p_range_key,
-                        std::unique_ptr<BoundExpr> b_lo_key,
-                        std::unique_ptr<BoundExpr> b_hi_key, BinaryOp l_op,
-                        BinaryOp h_op, std::unique_ptr<BoundExpr> residual,
+                        std::vector<std::unique_ptr<PhysicalExpr>> b_equi_keys,
+                        std::vector<std::unique_ptr<PhysicalExpr>> p_equi_keys,
+                        std::unique_ptr<PhysicalExpr> p_range_key,
+                        std::unique_ptr<PhysicalExpr> b_lo_key,
+                        std::unique_ptr<PhysicalExpr> b_hi_key, BinaryOp l_op,
+                        BinaryOp h_op, std::unique_ptr<PhysicalExpr> residual,
                         bool build_first, std::vector<ColumnSchema> out_schema,
                         std::unique_ptr<PhysicalPlanNode> build_child,
                         std::unique_ptr<PhysicalPlanNode> probe_child)
@@ -524,32 +525,19 @@ struct PhysicalRangeJoinNode : PhysicalPlanNode {
 // `children[1]` = right) lowered automatically from canonical PostgreSQL
 // `INNER` / `LEFT JOIN LATERAL (... WHERE [equi] AND r.ts <=|<|>=|> l.ts
 // ORDER BY r.ts DESC|ASC [, tie_breakers...] LIMIT 1) ON true` patterns.
-//
-// Preconditions guaranteed by `PhysicalOptimizer`:
-//   - Let `preceding = (asof_op == BinaryOp::LTE || asof_op == BinaryOp::LT)`.
-//   - `children[0]` delivers rows ordered by:
-//       `(left_equi_keys ASC NULLS LAST,
-//         left_asof_key (preceding ? ASC NULLS LAST : DESC NULLS FIRST))`.
-//   - `children[1]` delivers rows ordered by:
-//       `(right_equi_keys ASC NULLS LAST,
-//         right_asof_key (preceding ? ASC NULLS LAST : DESC NULLS FIRST),
-//         original secondary tie-breakers...)`.
-//   - Output schema is `children[0]->schema || children[1]->schema` (optionally
-//     followed by a thin `PhysicalProjectionNode` if the `LATERAL` RHS
-//     projected a subset or derived expressions).
 struct PhysicalAsOfJoinNode : PhysicalPlanNode {
   JoinType join_type = JoinType::LEFT;
   BinaryOp asof_op = BinaryOp::LTE;
-  std::vector<std::unique_ptr<BoundExpr>> left_equi_keys;
-  std::vector<std::unique_ptr<BoundExpr>> right_equi_keys;
-  std::unique_ptr<BoundExpr> left_asof_key;
-  std::unique_ptr<BoundExpr> right_asof_key;
+  std::vector<std::unique_ptr<PhysicalExpr>> left_equi_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> right_equi_keys;
+  std::unique_ptr<PhysicalExpr> left_asof_key;
+  std::unique_ptr<PhysicalExpr> right_asof_key;
 
   PhysicalAsOfJoinNode(JoinType jt, BinaryOp op,
-                       std::vector<std::unique_ptr<BoundExpr>> l_equi,
-                       std::vector<std::unique_ptr<BoundExpr>> r_equi,
-                       std::unique_ptr<BoundExpr> l_asof,
-                       std::unique_ptr<BoundExpr> r_asof,
+                       std::vector<std::unique_ptr<PhysicalExpr>> l_equi,
+                       std::vector<std::unique_ptr<PhysicalExpr>> r_equi,
+                       std::unique_ptr<PhysicalExpr> l_asof,
+                       std::unique_ptr<PhysicalExpr> r_asof,
                        std::vector<ColumnSchema> out_schema,
                        std::unique_ptr<PhysicalPlanNode> left_child,
                        std::unique_ptr<PhysicalPlanNode> right_child)
@@ -572,21 +560,20 @@ struct PhysicalAsOfJoinNode : PhysicalPlanNode {
 // evaluate against `left || right` (`nullptr` for unconditional `CROSS JOIN`).
 struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
   JoinType join_type;
-  std::unique_ptr<BoundExpr> condition;
-  std::unique_ptr<BoundExpr> mark_test_expr;
+  std::unique_ptr<PhysicalExpr> condition;
+  std::unique_ptr<PhysicalExpr> mark_test_expr;
   bool mark_null_aware = false;
 
-  PhysicalNestedLoopJoinNode(JoinType jt, std::unique_ptr<BoundExpr> cond,
+  PhysicalNestedLoopJoinNode(JoinType jt, std::unique_ptr<PhysicalExpr> cond,
                              std::unique_ptr<PhysicalPlanNode> left_probe,
                              std::unique_ptr<PhysicalPlanNode> right_build,
                              std::vector<ColumnSchema> out_schema = {},
-                             std::unique_ptr<BoundExpr> m_test = nullptr,
+                             std::unique_ptr<PhysicalExpr> m_test = nullptr,
                              bool m_null_aware = false)
       : PhysicalPlanNode(
             PhysicalPlanKind::NESTED_LOOP_JOIN,
             out_schema.empty()
-                ? LogicalJoin::JoinOutputSchema(jt, left_probe->schema,
-                                                right_build->schema)
+                ? JoinOutputSchema(jt, left_probe->schema, right_build->schema)
                 : std::move(out_schema)),
         join_type(jt),
         condition(std::move(cond)),
@@ -603,15 +590,15 @@ struct PhysicalNestedLoopJoinNode : PhysicalPlanNode {
 // `SINGLE` (`21000`), and `MARK` (`mark_test_expr`, `mark_null_aware`).
 struct PhysicalDependentJoinNode : PhysicalPlanNode {
   JoinType join_type;
-  std::unique_ptr<BoundExpr> condition;
-  std::unique_ptr<BoundExpr> mark_test_expr;
+  std::unique_ptr<PhysicalExpr> condition;
+  std::unique_ptr<PhysicalExpr> mark_test_expr;
   bool mark_null_aware = false;
 
-  PhysicalDependentJoinNode(JoinType jt, std::unique_ptr<BoundExpr> cond,
+  PhysicalDependentJoinNode(JoinType jt, std::unique_ptr<PhysicalExpr> cond,
                             std::vector<ColumnSchema> out_schema,
                             std::unique_ptr<PhysicalPlanNode> left_outer,
                             std::unique_ptr<PhysicalPlanNode> right_inner,
-                            std::unique_ptr<BoundExpr> m_test = nullptr,
+                            std::unique_ptr<PhysicalExpr> m_test = nullptr,
                             bool m_null_aware = false)
       : PhysicalPlanNode(PhysicalPlanKind::DEPENDENT_JOIN,
                          std::move(out_schema)),
@@ -626,31 +613,38 @@ struct PhysicalDependentJoinNode : PhysicalPlanNode {
 
 // Streaming Index Nested Loop Join physical operator:
 //   - `children[0]`: outer driver plan (streamed directly into
-//     `IndexNestedLoopProbeOp` with zero inner materialization).
+//     `IndexNestedLoopProbeOp` or AQE-2 `AdaptiveInljProbeOp`).
 //   - `children[1]`: inner `PhysicalIndexScanNode` whose `spec.ranges`
 //     expressions are resolved against `children[0]->schema` (outer slots!).
 //   - `inner_residual_filter`: resolved against `children[1]->schema`.
 //   - `residual_condition`: resolved against `children[0]->schema ||
 //     children[1]->schema` (`outer || inner`, uniformly across `INNER`, `LEFT`,
 //     `SEMI`, `ANTI` regardless of `output_outer_first`).
+//   - `cost_spec`: session cost parameters snapshotted during physical lowering
+//     so AQE-2 (`AdaptiveInljProbeOp`) honors custom cost GUCs without
+//     depending on `src/optimizer/`.
 struct PhysicalIndexNestedLoopJoinNode : PhysicalPlanNode {
   JoinType join_type;
   bool output_outer_first = true;
-  std::unique_ptr<BoundExpr> inner_residual_filter;
-  std::unique_ptr<BoundExpr> residual_condition;
+  std::unique_ptr<PhysicalExpr> inner_residual_filter;
+  std::unique_ptr<PhysicalExpr> residual_condition;
+  AdaptiveJoinCostSpec cost_spec;
 
   PhysicalIndexNestedLoopJoinNode(
-      JoinType jt, bool outer_first, std::unique_ptr<BoundExpr> inner_filter,
-      std::unique_ptr<BoundExpr> residual_cond,
+      JoinType jt, bool outer_first,
+      std::unique_ptr<PhysicalExpr> inner_filter,
+      std::unique_ptr<PhysicalExpr> residual_cond,
       std::vector<ColumnSchema> out_schema,
       std::unique_ptr<PhysicalPlanNode> outer,
-      std::unique_ptr<PhysicalIndexScanNode> inner)
+      std::unique_ptr<PhysicalIndexScanNode> inner,
+      AdaptiveJoinCostSpec adaptive_cost_spec = {})
       : PhysicalPlanNode(PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN,
                          std::move(out_schema)),
         join_type(jt),
         output_outer_first(outer_first),
         inner_residual_filter(std::move(inner_filter)),
-        residual_condition(std::move(residual_cond)) {
+        residual_condition(std::move(residual_cond)),
+        cost_spec(adaptive_cost_spec) {
     children.push_back(std::move(outer));
     children.push_back(std::move(inner));
   }
@@ -660,13 +654,13 @@ struct PhysicalIndexNestedLoopJoinNode : PhysicalPlanNode {
 // `aggregates` evaluate against `children[0]->schema`).
 // Emits `[group_by..., aggregates..., grouping_funcs...]`.
 struct PhysicalHashAggNode : PhysicalPlanNode {
-  std::vector<std::unique_ptr<BoundExpr>> group_by;
-  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::vector<std::unique_ptr<PhysicalExpr>> group_by;
+  std::vector<PhysicalAggSpec> aggregates;
   std::vector<std::vector<size_t>> grouping_sets;
   std::vector<std::vector<size_t>> grouping_func_args;
 
-  PhysicalHashAggNode(std::vector<std::unique_ptr<BoundExpr>> gb,
-                      std::vector<std::unique_ptr<BoundAggExpr>> aggs,
+  PhysicalHashAggNode(std::vector<std::unique_ptr<PhysicalExpr>> gb,
+                      std::vector<PhysicalAggSpec> aggs,
                       std::vector<ColumnSchema> out_schema,
                       std::unique_ptr<PhysicalPlanNode> child,
                       std::vector<std::vector<size_t>> gsets = {},
@@ -686,13 +680,13 @@ struct PhysicalHashAggNode : PhysicalPlanNode {
 // and emits `[group_by..., aggregates...]` on-the-fly at each group boundary
 // plus the final open group in `Drain()`.
 struct PhysicalStreamAggNode : PhysicalPlanNode {
-  std::vector<std::unique_ptr<BoundExpr>> group_by;
-  std::vector<std::unique_ptr<BoundAggExpr>> aggregates;
+  std::vector<std::unique_ptr<PhysicalExpr>> group_by;
+  std::vector<PhysicalAggSpec> aggregates;
   std::vector<size_t> key_order_perm;
   std::vector<MergeKeyOrder> key_order_specs;
 
-  PhysicalStreamAggNode(std::vector<std::unique_ptr<BoundExpr>> gb,
-                        std::vector<std::unique_ptr<BoundAggExpr>> aggs,
+  PhysicalStreamAggNode(std::vector<std::unique_ptr<PhysicalExpr>> gb,
+                        std::vector<PhysicalAggSpec> aggs,
                         std::vector<ColumnSchema> out_schema,
                         std::unique_ptr<PhysicalPlanNode> child,
                         std::vector<size_t> order_perm = {},
@@ -709,9 +703,9 @@ struct PhysicalStreamAggNode : PhysicalPlanNode {
 // Blocking sort physical breaker (`order_by` keys evaluate against
 // `children[0]->schema`).
 struct PhysicalSortNode : PhysicalPlanNode {
-  std::vector<BoundOrderByItem> order_by;
+  std::vector<PhysicalOrderByItem> order_by;
 
-  PhysicalSortNode(std::vector<BoundOrderByItem> items,
+  PhysicalSortNode(std::vector<PhysicalOrderByItem> items,
                    std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::SORT, child->schema),
         order_by(std::move(items)) {
@@ -723,13 +717,13 @@ struct PhysicalSortNode : PhysicalPlanNode {
 // `offset + limit` rows are retained in memory (falling back to external
 // `SortState` when `work_mem` is exceeded or `offset + limit` is unbounded).
 struct PhysicalTopNNode : PhysicalPlanNode {
-  std::vector<BoundOrderByItem> order_by;
-  std::unique_ptr<BoundExpr> limit;
-  std::unique_ptr<BoundExpr> offset;
+  std::vector<PhysicalOrderByItem> order_by;
+  std::unique_ptr<PhysicalExpr> limit;
+  std::unique_ptr<PhysicalExpr> offset;
 
-  PhysicalTopNNode(std::vector<BoundOrderByItem> items,
-                   std::unique_ptr<BoundExpr> lim,
-                   std::unique_ptr<BoundExpr> off,
+  PhysicalTopNNode(std::vector<PhysicalOrderByItem> items,
+                   std::unique_ptr<PhysicalExpr> lim,
+                   std::unique_ptr<PhysicalExpr> off,
                    std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::TOP_N, child->schema),
         order_by(std::move(items)),
@@ -742,11 +736,11 @@ struct PhysicalTopNNode : PhysicalPlanNode {
 // Streaming LIMIT / OFFSET slicing operator carrying optional `INT8`-coerced
 // scalar expressions evaluated once at pipeline startup.
 struct PhysicalLimitNode : PhysicalPlanNode {
-  std::unique_ptr<BoundExpr> limit;
-  std::unique_ptr<BoundExpr> offset;
+  std::unique_ptr<PhysicalExpr> limit;
+  std::unique_ptr<PhysicalExpr> offset;
 
-  PhysicalLimitNode(std::unique_ptr<BoundExpr> lim,
-                    std::unique_ptr<BoundExpr> off,
+  PhysicalLimitNode(std::unique_ptr<PhysicalExpr> lim,
+                    std::unique_ptr<PhysicalExpr> off,
                     std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::LIMIT, child->schema),
         limit(std::move(lim)),
@@ -761,19 +755,19 @@ struct PhysicalLimitNode : PhysicalPlanNode {
 // `PhysicalSortNode`), appending `windows[0..m-1]` after all pass-through
 // child columns.
 struct PhysicalWindowNode : PhysicalPlanNode {
-  std::vector<std::unique_ptr<BoundExpr>> partition_by;
-  std::vector<BoundOrderByItem> order_by;
-  std::vector<std::unique_ptr<BoundWindowExpr>> windows;
+  std::vector<std::unique_ptr<PhysicalExpr>> partition_by;
+  std::vector<PhysicalOrderByItem> order_by;
+  std::vector<PhysicalWindowSpec> windows;
 
-  PhysicalWindowNode(std::vector<std::unique_ptr<BoundExpr>> part_by,
-                     std::vector<BoundOrderByItem> ord_by,
-                     std::vector<std::unique_ptr<BoundWindowExpr>> win_exprs,
+  PhysicalWindowNode(std::vector<std::unique_ptr<PhysicalExpr>> part_by,
+                     std::vector<PhysicalOrderByItem> ord_by,
+                     std::vector<PhysicalWindowSpec> win_specs,
                      std::vector<ColumnSchema> out_schema,
                      std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::WINDOW, std::move(out_schema)),
         partition_by(std::move(part_by)),
         order_by(std::move(ord_by)),
-        windows(std::move(win_exprs)) {
+        windows(std::move(win_specs)) {
     children.push_back(std::move(child));
   }
 };
@@ -784,12 +778,12 @@ struct PhysicalWindowNode : PhysicalPlanNode {
 struct PhysicalPartitionedTopNNode : PhysicalPlanNode {
   PartitionedTopNFunc func_kind = PartitionedTopNFunc::ROW_NUMBER;
   int64_t limit_k = 1;
-  std::vector<std::unique_ptr<BoundExpr>> partition_by;
-  std::vector<BoundOrderByItem> order_by;
+  std::vector<std::unique_ptr<PhysicalExpr>> partition_by;
+  std::vector<PhysicalOrderByItem> order_by;
 
   PhysicalPartitionedTopNNode(PartitionedTopNFunc fk, int64_t k,
-                              std::vector<std::unique_ptr<BoundExpr>> part_by,
-                              std::vector<BoundOrderByItem> ord_by,
+                              std::vector<std::unique_ptr<PhysicalExpr>> part_by,
+                              std::vector<PhysicalOrderByItem> ord_by,
                               std::vector<ColumnSchema> out_schema,
                               std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::PARTITIONED_TOP_N,
@@ -900,13 +894,13 @@ struct PhysicalLockRowsNode : PhysicalPlanNode {
   std::vector<RowLockPlanTarget> targets;
   bool single_base_table_epq = false;
   std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map;
-  std::unique_ptr<BoundExpr> epq_filter_predicate;
+  std::unique_ptr<PhysicalExpr> epq_filter_predicate;
   bool single_row_streaming = false;
 
   PhysicalLockRowsNode(std::vector<RowLockPlanTarget> lock_targets,
                        bool single_epq,
                        std::vector<std::pair<uint32_t, uint32_t>> epq_cols,
-                       std::unique_ptr<BoundExpr> epq_pred,
+                       std::unique_ptr<PhysicalExpr> epq_pred,
                        bool streaming_for_limit,
                        std::unique_ptr<PhysicalPlanNode> child)
       : PhysicalPlanNode(PhysicalPlanKind::LOCK_ROWS, child->schema),
@@ -926,18 +920,18 @@ struct PhysicalInsertNode : PhysicalPlanNode {
   std::vector<uint32_t> column_indices;
 
   bool has_returning = false;
-  std::optional<BoundOnConflict> on_conflict;
-  std::vector<BoundCheckConstraint> check_constraints;
-  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
+  std::optional<PhysicalOnConflict> on_conflict;
+  std::vector<PhysicalCheckConstraint> check_constraints;
+  std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalInsertNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
       std::vector<uint32_t> col_indices,
       std::unique_ptr<PhysicalPlanNode> child, bool returning_flag = false,
       std::vector<ColumnSchema> out_schema = {},
-      std::optional<BoundOnConflict> conflict_clause = std::nullopt,
-      std::vector<BoundCheckConstraint> checks = {},
-      std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
+      std::optional<PhysicalOnConflict> conflict_clause = std::nullopt,
+      std::vector<PhysicalCheckConstraint> checks = {},
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::INSERT, std::move(out_schema)),
         table(std::move(tbl)),
         column_indices(std::move(col_indices)),
@@ -956,25 +950,25 @@ struct PhysicalInsertNode : PhysicalPlanNode {
 // `extra_returning_col_slots`) to an enclosing `PhysicalProjectionNode`.
 struct PhysicalUpdateNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
-  std::vector<BoundUpdateAssignment> assignments;
-  std::unique_ptr<BoundExpr> where_predicate;
+  std::vector<PhysicalUpdateAssignment> assignments;
+  std::unique_ptr<PhysicalExpr> where_predicate;
   bool has_returning = false;
   bool has_from_clause = false;
   std::vector<uint32_t> target_col_slots;
   std::vector<uint32_t> extra_returning_col_slots;
-  std::vector<BoundCheckConstraint> check_constraints;
-  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
+  std::vector<PhysicalCheckConstraint> check_constraints;
+  std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalUpdateNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
-      std::vector<BoundUpdateAssignment> assigns,
+      std::vector<PhysicalUpdateAssignment> assigns,
       std::unique_ptr<PhysicalPlanNode> child,
-      std::unique_ptr<BoundExpr> where_pred = nullptr,
+      std::unique_ptr<PhysicalExpr> where_pred = nullptr,
       bool returning_flag = false, std::vector<ColumnSchema> out_schema = {},
       bool from_clause_flag = false, std::vector<uint32_t> target_slots = {},
       std::vector<uint32_t> extra_ret_slots = {},
-      std::vector<BoundCheckConstraint> checks = {},
-      std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
+      std::vector<PhysicalCheckConstraint> checks = {},
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::UPDATE, std::move(out_schema)),
         table(std::move(tbl)),
         assignments(std::move(assigns)),
@@ -996,21 +990,21 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
 // `extra_returning_col_slots`) to an enclosing `PhysicalProjectionNode`.
 struct PhysicalDeleteNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
-  std::unique_ptr<BoundExpr> where_predicate;
+  std::unique_ptr<PhysicalExpr> where_predicate;
   bool has_returning = false;
   bool has_from_clause = false;
   std::vector<uint32_t> target_col_slots;
   std::vector<uint32_t> extra_returning_col_slots;
-  std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
+  std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
 
   PhysicalDeleteNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
       std::unique_ptr<PhysicalPlanNode> child,
-      std::unique_ptr<BoundExpr> where_pred = nullptr,
+      std::unique_ptr<PhysicalExpr> where_pred = nullptr,
       bool returning_flag = false, std::vector<ColumnSchema> out_schema = {},
       bool from_clause_flag = false, std::vector<uint32_t> target_slots = {},
       std::vector<uint32_t> extra_ret_slots = {},
-      std::shared_ptr<const FkCascadeExprMap> fk_cascades = nullptr)
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascades = nullptr)
       : PhysicalPlanNode(PhysicalPlanKind::DELETE, std::move(out_schema)),
         table(std::move(tbl)),
         where_predicate(std::move(where_pred)),
@@ -1023,12 +1017,20 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
   }
 };
 
-// Exhaustively visits every top-level `BoundExpr` attached to `node` (all 18
+// Exhaustively visits every top-level `PhysicalExpr` attached to `node` (all 34
 // `PhysicalPlanKind` variants, with no `default:` so `-Wswitch` catches new
 // operator kinds at compile time).
 //
-// When `include_epq_predicates == false` (used by `Planner::FormatExplain`),
-// hidden READ COMMITTED EPQ re-evaluation copies (`LockRows::epq_filter_predicate`,
+// Critical Invariant for Standalone Specs:
+//   `PhysicalAggSpec` and `PhysicalWindowSpec` do NOT inherit from
+//   `PhysicalExpr`; therefore `HASH_AGG`, `STREAM_AGG`, and `WINDOW` explicitly
+//   visit every `agg.{args, filter_expr}` and
+//   `win.{args, filter_expr, frame.start.offset, frame.end.offset}` so EXPLAIN,
+//   telemetry, plan-cache MVCC checks, and parallel safety discover nested
+//   subqueries and volatile expressions everywhere.
+//
+// When `include_epq_predicates == false` (used by `FormatExplainTree`), hidden
+// READ COMMITTED EPQ re-evaluation copies (`LockRows::epq_filter_predicate`,
 // `Update::where_predicate`, `Delete::where_predicate`) are skipped because
 // their visible counterparts already live on the child `PhysicalFilterNode`.
 // When `include_epq_predicates == true` (used by `PipelineTelemetryTable`),
@@ -1036,7 +1038,7 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
 template <typename Fn>
 void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
                              bool include_epq_predicates = false) {
-  auto visit = [&](const BoundExpr* expr) {
+  auto visit = [&](const PhysicalExpr* expr) {
     if (expr != nullptr) {
       fn(*expr);
     }
@@ -1058,12 +1060,12 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);
       if (ins.on_conflict.has_value()) {
-        for (const BoundUpdateAssignment& a : ins.on_conflict->assignments) {
+        for (const PhysicalUpdateAssignment& a : ins.on_conflict->assignments) {
           visit(a.value.get());
         }
         visit(ins.on_conflict->where_expr.get());
       }
-      for (const BoundCheckConstraint& chk : ins.check_constraints) {
+      for (const PhysicalCheckConstraint& chk : ins.check_constraints) {
         visit(chk.expr.get());
       }
       return;
@@ -1071,7 +1073,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      for (const IndexScanRange& rng : scan.spec.ranges) {
+      for (const PhysicalIndexScanRange& rng : scan.spec.ranges) {
         for (const auto& e : rng.eq_prefix_exprs) {
           visit(e.get());
         }
@@ -1087,8 +1089,8 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
       const auto& ms = static_cast<const PhysicalMultiIndexScanNode&>(node);
-      for (const IndexScanSpec& br : ms.branches) {
-        for (const IndexScanRange& rng : br.ranges) {
+      for (const PhysicalIndexScanSpec& br : ms.branches) {
+        for (const PhysicalIndexScanRange& rng : br.ranges) {
           for (const auto& e : rng.eq_prefix_exprs) {
             visit(e.get());
           }
@@ -1140,8 +1142,6 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::HASH_JOIN: {
       const auto& hj = static_cast<const PhysicalHashJoinNode&>(node);
-      // Interleave `build_keys[i]` and `probe_keys[i]` to match `EXPLAIN`'s
-      // left-to-right `build = probe` key formatting order.
       const size_t pair_count =
           std::min(hj.build_keys.size(), hj.probe_keys.size());
       for (size_t i = 0; i < pair_count; ++i) {
@@ -1244,8 +1244,11 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& g : agg.group_by) {
         visit(g.get());
       }
-      for (const auto& a : agg.aggregates) {
-        visit(a.get());
+      for (const PhysicalAggSpec& a : agg.aggregates) {
+        for (const auto& arg : a.args) {
+          visit(arg.get());
+        }
+        visit(a.filter_expr.get());
       }
       return;
     }
@@ -1255,8 +1258,11 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& g : agg.group_by) {
         visit(g.get());
       }
-      for (const auto& a : agg.aggregates) {
-        visit(a.get());
+      for (const PhysicalAggSpec& a : agg.aggregates) {
+        for (const auto& arg : a.args) {
+          visit(arg.get());
+        }
+        visit(a.filter_expr.get());
       }
       return;
     }
@@ -1266,11 +1272,16 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& p : win.partition_by) {
         visit(p.get());
       }
-      for (const auto& ob : win.order_by) {
+      for (const PhysicalOrderByItem& ob : win.order_by) {
         visit(ob.expr.get());
       }
-      for (const auto& w : win.windows) {
-        visit(w.get());
+      for (const PhysicalWindowSpec& w : win.windows) {
+        for (const auto& arg : w.args) {
+          visit(arg.get());
+        }
+        visit(w.filter_expr.get());
+        visit(w.frame.start.offset.get());
+        visit(w.frame.end.offset.get());
       }
       return;
     }
@@ -1280,7 +1291,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       for (const auto& p : ptn.partition_by) {
         visit(p.get());
       }
-      for (const auto& ob : ptn.order_by) {
+      for (const PhysicalOrderByItem& ob : ptn.order_by) {
         visit(ob.expr.get());
       }
       return;
@@ -1288,7 +1299,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::SORT: {
       const auto& s = static_cast<const PhysicalSortNode&>(node);
-      for (const auto& ob : s.order_by) {
+      for (const PhysicalOrderByItem& ob : s.order_by) {
         visit(ob.expr.get());
       }
       return;
@@ -1296,7 +1307,7 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::TOP_N: {
       const auto& t = static_cast<const PhysicalTopNNode&>(node);
-      for (const auto& ob : t.order_by) {
+      for (const PhysicalOrderByItem& ob : t.order_by) {
         visit(ob.expr.get());
       }
       visit(t.limit.get());
@@ -1321,10 +1332,10 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
 
     case PhysicalPlanKind::UPDATE: {
       const auto& upd = static_cast<const PhysicalUpdateNode&>(node);
-      for (const BoundUpdateAssignment& a : upd.assignments) {
+      for (const PhysicalUpdateAssignment& a : upd.assignments) {
         visit(a.value.get());
       }
-      for (const BoundCheckConstraint& chk : upd.check_constraints) {
+      for (const PhysicalCheckConstraint& chk : upd.check_constraints) {
         visit(chk.expr.get());
       }
       if (include_epq_predicates) {

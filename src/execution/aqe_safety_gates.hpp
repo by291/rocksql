@@ -11,8 +11,8 @@
 // swap).
 // =============================================================================
 
-#include "binder/bound_expr.hpp"
 #include "execution/exec_context.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql {
@@ -24,12 +24,12 @@ namespace rocksql::aqe_detail {
 // Returns true iff `expr` is strictly pure and cannot fault (no subqueries,
 // casts, scalar functions, checked arithmetic, regex, or JSON path ops).
 [[nodiscard]] bool PhysicalExprIsPureAndFaultFree(
-    const BoundExpr* expr) noexcept;
+    const PhysicalExpr* expr) noexcept;
 
 // Returns true iff `spec` is visible to `txn` and all bound expressions are
 // pure and fault-free so an empty build side can safely skip probing it.
 [[nodiscard]] bool IndexSpecIsSafeForEmptyBuildSkip(
-    const IndexScanSpec& spec, const Transaction* txn) noexcept;
+    const PhysicalIndexScanSpec& spec, const Transaction* txn) noexcept;
 
 // Returns true iff skipping execution of `node` when an inner/semi/anti/left
 // build side produces zero rows is semantically indistinguishable (no DML,

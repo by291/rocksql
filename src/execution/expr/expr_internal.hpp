@@ -13,8 +13,8 @@
 //                                     distinct & fused selection kernels)
 //   - `expr/vector_cast.cpp`         (unboxed vectorized `CAST` engine)
 //   - `expr/numeric_ops.cpp`         (128-bit/256-bit fixed-point `NUMERIC` ops)
-//   - `expr/subquery_executor.cpp`   (`BoundOuterColRefExpr` and
-//                                     `BoundSubqueryExpr` execution/caching)
+//   - `expr/subquery_executor.cpp`   (`PhysicalOuterColRefExpr` and
+//                                     `PhysicalSubqueryExpr` execution/caching)
 //
 // Visibility Invariant:
 //   This header MUST NEVER be included by `src/execution/expression_executor.hpp`
@@ -25,13 +25,13 @@
 #include <cmath>
 #include <string_view>
 
-#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 
 namespace rocksql::expr_detail {
@@ -220,9 +220,9 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 // Correlated Outer References & Subqueries (`src/execution/expr/subquery_executor.cpp`)
 // -----------------------------------------------------------------------------
 
-// Resolves a `BoundOuterColRefExpr` against `ctx->state.outer_rows`, rescaling
+// Resolves a `PhysicalOuterColRefExpr` against `ctx->state.outer_rows`, rescaling
 // `NUMERIC` modifiers if needed and broadcasting the outer scalar value.
-[[nodiscard]] Status EvalOuterColumnRef(const BoundOuterColRefExpr& outer,
+[[nodiscard]] Status EvalOuterColumnRef(const PhysicalOuterColRefExpr& outer,
                                         const DataChunk& chunk, Vector* out,
                                         const ExecContext* ctx);
 
@@ -230,7 +230,7 @@ inline void SetConstantPreservingType(Vector* out, const Value& val) {
 // statement-cached compiled plans and uncorrelated result caching when safe.
 // When `pre_eval_test_vec` is non-null, reuses the caller's stateful evaluation
 // of `sub.test_expr` instead of allocating and evaluating a transient `Vector`.
-[[nodiscard]] Status EvalSubquery(const BoundSubqueryExpr& sub,
+[[nodiscard]] Status EvalSubquery(const PhysicalSubqueryExpr& sub,
                                   const DataChunk& chunk, Vector* out,
                                   const ExecContext* ctx,
                                   const Vector* pre_eval_test_vec = nullptr);

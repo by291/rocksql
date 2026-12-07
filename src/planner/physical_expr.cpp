@@ -63,6 +63,24 @@ std::vector<std::unique_ptr<PhysicalExpr>> ClonePhysicalExprList(
   return out;
 }
 
+std::unique_ptr<PhysicalExpr> CombinePhysicalAndConjuncts(
+    std::vector<std::unique_ptr<PhysicalExpr>> conjuncts) {
+  std::vector<std::unique_ptr<PhysicalExpr>> non_null;
+  non_null.reserve(conjuncts.size());
+  for (auto& c : conjuncts) {
+    if (c != nullptr) {
+      non_null.push_back(std::move(c));
+    }
+  }
+  if (non_null.empty()) {
+    return nullptr;
+  }
+  if (non_null.size() == 1) {
+    return std::move(non_null[0]);
+  }
+  return std::make_unique<PhysicalBoolExpr>(BoolOp::AND, std::move(non_null));
+}
+
 std::vector<PhysicalOrderByItem> ClonePhysicalOrderByItems(
     const std::vector<PhysicalOrderByItem>& src) {
   std::vector<PhysicalOrderByItem> out;

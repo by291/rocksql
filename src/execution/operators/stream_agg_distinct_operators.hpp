@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
+#include "planner/physical_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
@@ -91,8 +91,8 @@ struct StreamAggDistinctTracker {
 //   release all tracked bytes before `tracker_` destructs.
 class PhysicalStreamAgg final : public PhysicalOperator {
  public:
-  PhysicalStreamAgg(std::vector<std::unique_ptr<BoundExpr>> group_by,
-                    std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+  PhysicalStreamAgg(std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+                    std::vector<PhysicalAggSpec> aggregates,
                     std::vector<LogicalType> output_types,
                     const ExecContext* exec_ctx = nullptr,
                     detail::PipelineTelemetryTable* telemetry = nullptr,
@@ -136,8 +136,8 @@ class PhysicalStreamAgg final : public PhysicalOperator {
   const ExecContext* exec_ctx_ = nullptr;
   std::string spill_dir_;
 
-  std::vector<std::unique_ptr<BoundExpr>> group_by_;
-  std::vector<std::unique_ptr<BoundAggExpr>> aggregates_;
+  std::vector<std::unique_ptr<PhysicalExpr>> group_by_;
+  std::vector<PhysicalAggSpec> aggregates_;
   std::vector<LogicalType> output_types_;
   std::vector<AggregateExecSpec> agg_specs_;
   Status layout_status_ = Status::Ok();

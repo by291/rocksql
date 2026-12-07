@@ -11,8 +11,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <set>
@@ -20,16 +22,22 @@
 #include <utility>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "function/function_registry.hpp"
+#include "optimizer/optimizer_context.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
+#include "optimizer/planner.hpp"
+#include "parser/parser.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
 #include "planner/plan_types.hpp"
+#include "server/database.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 namespace {
@@ -40,7 +48,7 @@ TEST(PhysicalExprTest, All13KindsCloneEqualsAndExhaustiveVisit) {
 
   auto dummy_plan = std::make_shared<PhysicalValuesNode>(
       std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}}},
-      std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+      std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
 
   // Build one composite expression tree exercising all 13 `PhysicalExprKind`s.
   std::vector<std::unique_ptr<PhysicalExpr>> coal_args;
@@ -210,7 +218,7 @@ TEST(PhysicalExprTest, CorrelatedSubqueryLoweringClonesWithoutMutatingSource) {
     return std::shared_ptr<const PhysicalPlanNode>(
         std::make_shared<PhysicalValuesNode>(
             std::vector<ColumnSchema>{{"o", LogicalType{TypeId::INT4}}},
-            std::vector<std::vector<std::unique_ptr<BoundExpr>>>{}));
+            std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{}));
   };
 
   planner_detail::SlotMap candidate_a{{outer_binding, 1u}};
@@ -325,6 +333,239 @@ TEST(PhysicalExprTest, EstimateTableRowWidthUsesLiveTableStats) {
 
   const double live_w = EstimateTableRowWidthBytes(tbl, stats);
   EXPECT_NEAR(live_w, kTupleHeaderOverheadBytes + 4.0 + 200.0, 1e-6);
+}
+
+TEST(PhysicalExprTest, ForEachPhysicalNodeExprVisitsAggAndWindowSpecs) {
+  auto make_sub = [](uint64_t id, TypeId tid = TypeId::INT4) {
+    auto plan = std::make_shared<PhysicalValuesNode>(
+        std::vector<ColumnSchema>{{"v", LogicalType{tid}}},
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+    return std::make_unique<PhysicalSubqueryExpr>(
+        SubqueryKind::SCALAR, LogicalType{tid}, nullptr, false, id,
+        std::move(plan));
+  };
+
+  auto collect_sub_ids = [](const PhysicalPlanNode& node) {
+    std::set<uint64_t> ids;
+    ForEachPhysicalNodeExpr(node, [&](const PhysicalExpr& expr) {
+      VisitPhysicalExpr(expr, [&](const PhysicalExpr& e) {
+        if (e.kind == PhysicalExprKind::SUBQUERY) {
+          ids.insert(static_cast<const PhysicalSubqueryExpr&>(e).subquery_id);
+        }
+      });
+    });
+    return ids;
+  };
+
+  // 1. `PhysicalHashAggNode`: subqueries inside `agg.args` (id=101) and
+  //    `agg.filter_expr` (id=102) must both be visited.
+  {
+    const AggregateFunction* sum_fn =
+        FunctionRegistry::Instance().LookupAggregate("sum");
+    ASSERT_NE(sum_fn, nullptr);
+
+    std::vector<PhysicalAggSpec> aggs;
+    PhysicalAggSpec spec;
+    spec.func = sum_fn;
+    spec.return_type = LogicalType{TypeId::INT8};
+    spec.args.push_back(make_sub(101, TypeId::INT4));
+    spec.filter_expr = make_sub(102, TypeId::BOOLEAN);
+    aggs.push_back(std::move(spec));
+
+    auto child = std::make_unique<PhysicalValuesNode>(
+        std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}}},
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+    PhysicalHashAggNode agg_node(
+        /*group_by=*/{}, std::move(aggs),
+        std::vector<ColumnSchema>{{"s", LogicalType{TypeId::INT8}}},
+        std::move(child));
+
+    EXPECT_EQ(collect_sub_ids(agg_node), (std::set<uint64_t>{101, 102}));
+  }
+
+  // 2. `PhysicalWindowNode`: subqueries inside `win.args` (201),
+  //    `win.filter_expr` (202), `win.frame.start.offset` (203), and
+  //    `win.frame.end.offset` (204) must all be visited.
+  {
+    const AggregateFunction* sum_fn =
+        FunctionRegistry::Instance().LookupAggregate("sum");
+    ASSERT_NE(sum_fn, nullptr);
+
+    PhysicalWindowSpec wspec;
+    wspec.win_kind = WindowFuncKind::AGGREGATE;
+    wspec.agg_func = sum_fn;
+    wspec.return_type = LogicalType{TypeId::INT8};
+    wspec.args.push_back(make_sub(201, TypeId::INT4));
+    wspec.filter_expr = make_sub(202, TypeId::BOOLEAN);
+    wspec.frame.mode = WindowFrameMode::ROWS;
+    wspec.frame.start.kind = WindowFrameBoundKind::OFFSET_PRECEDING;
+    wspec.frame.start.offset = make_sub(203, TypeId::INT8);
+    wspec.frame.end.kind = WindowFrameBoundKind::OFFSET_FOLLOWING;
+    wspec.frame.end.offset = make_sub(204, TypeId::INT8);
+
+    std::vector<PhysicalWindowSpec> wins;
+    wins.push_back(std::move(wspec));
+
+    auto child = std::make_unique<PhysicalValuesNode>(
+        std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}}},
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+    PhysicalWindowNode win_node(
+        /*partition_by=*/{}, /*order_by=*/{}, std::move(wins),
+        std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}},
+                                  {"w", LogicalType{TypeId::INT8}}},
+        std::move(child));
+
+    EXPECT_EQ(collect_sub_ids(win_node),
+              (std::set<uint64_t>{201, 202, 203, 204}));
+  }
+}
+
+TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_phys_expr_inlj_cost_" + std::to_string(nonce));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  Session session(db.get());
+
+  ASSERT_TRUE(session.Execute("CREATE TABLE small_t (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      session.Execute("CREATE TABLE big_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(session.Execute("INSERT INTO small_t VALUES (1), (2)").ok());
+  ASSERT_TRUE(
+      session
+          .Execute("INSERT INTO big_t SELECT g, g FROM generate_series(1, 500) g")
+          .ok());
+  ASSERT_TRUE(session.Execute("ANALYZE small_t").ok());
+  ASSERT_TRUE(session.Execute("ANALYZE big_t").ok());
+
+  auto parsed = Parser::Parse(
+      "SELECT small_t.id, big_t.v FROM small_t JOIN big_t ON small_t.id = big_t.id");
+  ASSERT_TRUE(parsed.ok());
+  auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
+  ASSERT_TRUE(bound.ok());
+  auto logical = Planner::CreateLogicalPlan(*bound.value());
+  ASSERT_TRUE(logical.ok());
+
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  opt_ctx.config.cost.seq_page_cost = 1.75;
+  opt_ctx.config.cost.random_page_cost = 6.25;
+  opt_ctx.config.cost.index_covering_row_cost = 0.08;
+  opt_ctx.config.cost.inlj_probe_setup_cost = 0.35;
+  opt_ctx.config.cost.hash_build_row_cost = 0.07;
+  opt_ctx.config.cost.hash_probe_row_cost = 0.04;
+  opt_ctx.config.cost.spill_io_penalty = 0.22;
+
+  auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                                opt_ctx);
+  auto physical = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
+  ASSERT_TRUE(physical.ok()) << physical.status().message();
+
+  std::function<const PhysicalIndexNestedLoopJoinNode*(const PhysicalPlanNode*)>
+      find_inlj = [&](const PhysicalPlanNode* n)
+      -> const PhysicalIndexNestedLoopJoinNode* {
+    if (n == nullptr) return nullptr;
+    if (n->kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN) {
+      return static_cast<const PhysicalIndexNestedLoopJoinNode*>(n);
+    }
+    for (const auto& ch : n->children) {
+      if (const auto* f = find_inlj(ch.get())) return f;
+    }
+    return nullptr;
+  };
+
+  const auto* inlj = find_inlj(physical.value().get());
+  ASSERT_NE(inlj, nullptr);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.seq_page_cost, 1.75);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.random_page_cost, 6.25);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.index_covering_row_cost, 0.08);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.inlj_probe_setup_cost, 0.35);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.hash_build_row_cost, 0.07);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.hash_probe_row_cost, 0.04);
+  EXPECT_DOUBLE_EQ(inlj->cost_spec.spill_io_penalty, 0.22);
+  EXPECT_GT(inlj->cost_spec.default_table_rows, 0.0);
+
+  db.reset();
+  std::filesystem::remove_all(dir, ec);
+}
+
+TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_phys_expr_fk_cascade_" + std::to_string(nonce));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  Session session(db.get());
+
+  // Multi-hop FK cascade with non-trivial DEFAULT expression (`90 + 9 = 99`)
+  // and a CHECK constraint on the cascaded child table.
+  ASSERT_TRUE(session.Execute("CREATE TABLE parent (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      session
+          .Execute(
+              "CREATE TABLE child ("
+              "  id INT PRIMARY KEY,"
+              "  pid INT DEFAULT (90 + 9) REFERENCES parent(id) ON DELETE SET DEFAULT,"
+              "  CHECK (pid > 0)"
+              ")")
+          .ok());
+  ASSERT_TRUE(
+      session.Execute("INSERT INTO parent VALUES (1), (99)").ok());
+  ASSERT_TRUE(session.Execute("INSERT INTO child VALUES (10, 1)").ok());
+
+  // Deleting parent(1) triggers `ON DELETE SET DEFAULT` -> `child.pid = 99`,
+  // passing both FK lookup and `CHECK (pid > 0)` via lowered `PhysicalExpr`s.
+  ASSERT_TRUE(session.Execute("DELETE FROM parent WHERE id = 1").ok());
+
+  auto q1 = session.Execute("SELECT id, pid FROM child");
+  ASSERT_TRUE(q1.ok()) << q1.status().message();
+  ASSERT_EQ(q1.value()[0].rows.size(), 1u);
+  EXPECT_EQ(q1.value()[0].rows[0][0].GetInt4(), 10);
+  EXPECT_EQ(q1.value()[0].rows[0][1].GetInt4(), 99);
+
+  // Now verify CHECK rejection when `ON DELETE SET DEFAULT` produces a value
+  // that violates `CHECK (pid > 0)`:
+  ASSERT_TRUE(
+      session.Execute("CREATE TABLE p2 (id INT PRIMARY KEY)").ok());
+  ASSERT_TRUE(
+      session
+          .Execute(
+              "CREATE TABLE c2 ("
+              "  id INT PRIMARY KEY,"
+              "  pid INT DEFAULT (-5) REFERENCES p2(id) ON DELETE SET DEFAULT,"
+              "  CHECK (pid > 0)"
+              ")")
+          .ok());
+  ASSERT_TRUE(session.Execute("INSERT INTO p2 VALUES (-5), (1)").ok());
+  ASSERT_TRUE(session.Execute("INSERT INTO c2 VALUES (20, 1)").ok());
+
+  auto bad_del = session.Execute("DELETE FROM p2 WHERE id = 1");
+  ASSERT_FALSE(bad_del.ok());
+  EXPECT_EQ(bad_del.status().sql_state(), SqlState::CHECK_VIOLATION);
+
+  db.reset();
+  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

@@ -251,7 +251,7 @@ add_library(rocksql_core STATIC
   src/optimizer/physical_planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
-  src/optimizer/const_eval.cpp
+  src/planner/const_eval.cpp
   src/optimizer/constant_folding.cpp
   src/optimizer/outer_join_simplify.cpp
   src/optimizer/predicate_pushdown.cpp

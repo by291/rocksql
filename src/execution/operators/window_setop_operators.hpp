@@ -19,21 +19,20 @@
 #include <unordered_map>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
+#include "common/expr_enums.hpp"
+#include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
-#include "common/expr_enums.hpp"
 #include "execution/operator_base.hpp"
-#include "runtime/tuple_data_collection.hpp"
 #include "execution/operators/window_operator.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 

@@ -63,7 +63,7 @@ constexpr uint32_t kInvalidPageIdx = std::numeric_limits<uint32_t>::max();
 constexpr uint32_t kRowCancelCheckStride = 256;
 
 // Classifies an `AGGREGATE` window into its optimal unified evaluation strategy.
-[[nodiscard]] AggStrategy ClassifyAggStrategy(const BoundWindowExpr& w,
+[[nodiscard]] AggStrategy ClassifyAggStrategy(const PhysicalWindowSpec& w,
                                               bool has_order) noexcept {
   if (w.win_kind != WindowFuncKind::AGGREGATE) {
     return AggStrategy::NONE;
@@ -90,7 +90,7 @@ constexpr uint32_t kRowCancelCheckStride = 256;
 }
 
 // Builds an `AggregateExecSpec` for window expression `w`.
-[[nodiscard]] AggregateExecSpec BuildWindowAggSpec(const BoundWindowExpr& w) {
+[[nodiscard]] AggregateExecSpec BuildWindowAggSpec(const PhysicalWindowSpec& w) {
   AggregateExecSpec spec;
   spec.func = w.agg_func;
   spec.is_star = w.is_star;
@@ -109,9 +109,9 @@ constexpr uint32_t kRowCancelCheckStride = 256;
 // =============================================================================
 
 PhysicalWindowOperator::PhysicalWindowOperator(
-    std::vector<std::unique_ptr<BoundExpr>> partition_by,
-    std::vector<BoundOrderByItem> order_by,
-    std::vector<std::unique_ptr<BoundWindowExpr>> windows,
+    std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+    std::vector<PhysicalOrderByItem> order_by,
+    std::vector<PhysicalWindowSpec> windows,
     std::vector<LogicalType> child_types, std::vector<LogicalType> output_types,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
@@ -141,9 +141,8 @@ PhysicalWindowOperator::PhysicalWindowOperator(
   // in-memory sliding partitions cut crisp 256-row pages for fast O(log P)
   // interior aggregation.
   const bool has_order = !order_by_.empty();
-  for (const auto& w : windows_) {
-    if (w != nullptr &&
-        ClassifyAggStrategy(*w, has_order) == AggStrategy::SLIDING_FRAME) {
+  for (const PhysicalWindowSpec& w : windows_) {
+    if (ClassifyAggStrategy(w, has_order) == AggStrategy::SLIDING_FRAME) {
       has_sliding_agg_ = true;
       break;
     }
@@ -164,7 +163,7 @@ PhysicalWindowOperator::PhysicalWindowOperator(
 
   // Initialize persistent `ORDER BY` expression executor and scratch vecs.
   order_vecs_.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     if (ob.expr == nullptr) {
       order_exec_valid_ = false;
       order_exec_.ClearExpressions();
@@ -181,21 +180,18 @@ PhysicalWindowOperator::PhysicalWindowOperator(
     WinExprSlots& slot = win_slots_[wi];
     slot.arg_exec.SetContext(exec_ctx);
     slot.filter_exec.SetContext(exec_ctx);
-    const auto& w = windows_[wi];
-    if (w == nullptr) {
-      continue;
-    }
+    const PhysicalWindowSpec& w = windows_[wi];
 
-    slot.arg_vecs.reserve(w->args.size());
-    for (const auto& a : w->args) {
+    slot.arg_vecs.reserve(w.args.size());
+    for (const auto& a : w.args) {
       if (a != nullptr) {
         slot.arg_exec.AddExpression(*a);
         slot.arg_vecs.emplace_back(a->return_type, kStandardVectorSize);
       }
     }
 
-    if (w->filter_expr != nullptr) {
-      slot.filter_exec.AddExpression(*w->filter_expr);
+    if (w.filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*w.filter_expr);
       slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
                               kStandardVectorSize);
     }
@@ -364,7 +360,7 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
   uint64_t shared_summary_used = 0;
 
   for (size_t wi = 0; wi < nwin; ++wi) {
-    const BoundWindowExpr& w = *windows_[wi];
+    const PhysicalWindowSpec& w = windows_[wi];
     const AggStrategy strat = ClassifyAggStrategy(w, has_order);
     agg_strategies_[wi] = strat;
 
@@ -529,7 +525,7 @@ Status PhysicalWindowOperator::PreparePartitionForEmit() {
         continue;
       }
 
-      const BoundWindowExpr& w = *windows_[wi];
+      const PhysicalWindowSpec& w = windows_[wi];
       WinExprSlots& slot = win_slots_[wi];
 
       std::vector<const Vector*> arg_ptrs;
@@ -821,7 +817,7 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
       return Status::Ok();
     }
     if (!aux_order_exec_init) {
-      for (const BoundOrderByItem& ob : order_by_) {
+      for (const PhysicalOrderByItem& ob : order_by_) {
         aux_order_exec.AddExpression(*ob.expr);
         aux_order_vecs.emplace_back(ob.expr->return_type, kStandardVectorSize);
       }
@@ -958,7 +954,7 @@ Status PhysicalWindowOperator::EmitNextOutputBatch(DataChunk* output) {
   std::vector<size_t> seg_right_nodes;
 
   for (size_t wi = 0; wi < nwin; ++wi) {
-    const BoundWindowExpr& w = *windows_[wi];
+    const PhysicalWindowSpec& w = windows_[wi];
     WinExprSlots& slot = win_slots_[wi];
     Vector& dst_vec = output->data(child_cols + wi);
     aux_win_clear_fn = nullptr;
@@ -1762,23 +1758,23 @@ Result<OperatorResult> PhysicalWindowOperator::Drain(DataChunk* output) {
 
 std::unique_ptr<PhysicalOperator> PhysicalWindowOperator::CloneForWorker()
     const {
-  std::vector<std::unique_ptr<BoundExpr>> cloned_pby;
+  std::vector<std::unique_ptr<PhysicalExpr>> cloned_pby;
   cloned_pby.reserve(partition_by_.size());
   for (const auto& e : partition_by_) {
     cloned_pby.push_back(e ? e->Clone() : nullptr);
   }
 
-  std::vector<BoundOrderByItem> cloned_ob;
+  std::vector<PhysicalOrderByItem> cloned_ob;
   cloned_ob.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
-    cloned_ob.push_back(BoundOrderByItem{ob.expr ? ob.expr->Clone() : nullptr,
-                                         ob.is_desc, ob.nulls_first});
+  for (const PhysicalOrderByItem& ob : order_by_) {
+    cloned_ob.push_back(PhysicalOrderByItem{ob.expr ? ob.expr->Clone() : nullptr,
+                                            ob.is_desc, ob.nulls_first});
   }
 
-  std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
+  std::vector<PhysicalWindowSpec> cloned_wins;
   cloned_wins.reserve(windows_.size());
-  for (const auto& w : windows_) {
-    cloned_wins.push_back(w ? w->CloneWindow() : nullptr);
+  for (const PhysicalWindowSpec& w : windows_) {
+    cloned_wins.push_back(w.Clone());
   }
 
   // Retains `exec_ctx_` (sharing `MemoryManager`, `TempBlockManager`, and one

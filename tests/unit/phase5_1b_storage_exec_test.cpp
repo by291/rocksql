@@ -471,13 +471,13 @@ TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
 
   // 1. PK `IN (7, 2, 7, 99, 4)` multi-point lookup in ASC and DESC order.
   auto make_pk_in_spec = [&](ScanDirection dir) {
-    IndexScanSpec spec;
+    PhysicalIndexScanSpec spec;
     spec.scan_direction = dir;
     for (int32_t k : {7, 2, 7, 99, 4}) {
-      IndexScanRange r;
+      PhysicalIndexScanRange r;
       r.is_point_lookup = true;
       r.eq_prefix_exprs.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(k)));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(k)));
       spec.ranges.push_back(std::move(r));
     }
     return spec;
@@ -508,14 +508,14 @@ TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
   // 2. Non-covering secondary index range scan on `grp = 1` in ASC & DESC order
   //    (matching ids: 1, 4, 7, 10).
   auto make_grp_range_spec = [&](ScanDirection dir) {
-    IndexScanSpec spec;
+    PhysicalIndexScanSpec spec;
     spec.index = tbl->indexes[1];
     spec.is_covering = false;
     spec.scan_direction = dir;
-    IndexScanRange r;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = false;
     r.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
     spec.ranges.push_back(std::move(r));
     return spec;
   };
@@ -547,16 +547,16 @@ TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
   // 3. `PhysicalMultiIndexScan` (`BITMAP_OR` and `BITMAP_AND`) fetching base
   //    rows in a single `MultiGet` batch in monotonic ascending PK order.
   {
-    std::vector<IndexScanSpec> branches;
+    std::vector<PhysicalIndexScanSpec> branches;
     branches.push_back(make_grp_range_spec(ScanDirection::FORWARD));
 
-    IndexScanSpec code_branch;
+    PhysicalIndexScanSpec code_branch;
     code_branch.index = tbl->indexes[0];
     code_branch.is_covering = false;
-    IndexScanRange r;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
     r.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(20)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(20)));
     code_branch.ranges.push_back(std::move(r));
     branches.push_back(std::move(code_branch));
 
@@ -591,13 +591,13 @@ TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
     EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
 
     // Non-covering unique secondary point lookup hits missing PK=7.
-    IndexScanSpec bad_uniq_spec;
+    PhysicalIndexScanSpec bad_uniq_spec;
     bad_uniq_spec.index = tbl->indexes[0];
     bad_uniq_spec.is_covering = false;
-    IndexScanRange r;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
     r.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(70)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(70)));
     bad_uniq_spec.ranges.push_back(std::move(r));
     PhysicalIndexScan bad_point(tbl, std::move(bad_uniq_spec), {0, 3},
                                 txn.get());
@@ -633,11 +633,11 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
 
   // 1. Verify `IsSinglePointLookupSpec()` eligibility guards.
   {
-    IndexScanSpec pk_pt;
-    IndexScanRange r;
+    PhysicalIndexScanSpec pk_pt;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
-    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-        0u, LogicalType{TypeId::INT4}, "k"));
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
     pk_pt.ranges.push_back(std::move(r));
 
     PhysicalIndexScan eligible_pk(tbl, pk_pt.Clone(), {0, 3}, txn.get());
@@ -650,14 +650,14 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
     EXPECT_FALSE(rf_scan.IsSinglePointLookupSpec());
 
     // Non-unique secondary index is NOT eligible for single-point BKA.
-    IndexScanSpec non_uniq = pk_pt.Clone();
+    PhysicalIndexScanSpec non_uniq = pk_pt.Clone();
     non_uniq.index = tbl->indexes[1];
     PhysicalIndexScan non_uniq_scan(tbl, std::move(non_uniq), {0, 3},
                                     txn.get());
     EXPECT_FALSE(non_uniq_scan.IsSinglePointLookupSpec());
 
     // Unique secondary index IS eligible.
-    IndexScanSpec uniq_spec = pk_pt.Clone();
+    PhysicalIndexScanSpec uniq_spec = pk_pt.Clone();
     uniq_spec.index = tbl->indexes[0];
     PhysicalIndexScan uniq_scan(tbl, std::move(uniq_spec), {0, 3}, txn.get());
     EXPECT_TRUE(uniq_scan.IsSinglePointLookupSpec());
@@ -665,11 +665,11 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
 
   // 2. Direct `BatchPointLookup()` verification with duplicate keys & NULLs.
   {
-    IndexScanSpec pk_pt;
-    IndexScanRange r;
+    PhysicalIndexScanSpec pk_pt;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
-    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-        0u, LogicalType{TypeId::INT4}, "k"));
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
     pk_pt.ranges.push_back(std::move(r));
     PhysicalIndexScan pk_scan(tbl, std::move(pk_pt), {0, 3}, txn.get());
 
@@ -735,21 +735,21 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
   outer_chunk.SetCardinality(outer_rows.size());
 
   auto make_unique_code_spec = [&](bool covering) {
-    IndexScanSpec spec;
+    PhysicalIndexScanSpec spec;
     spec.index = tbl->indexes[0];
     spec.is_covering = covering;
-    IndexScanRange r;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
-    r.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-        1u, LogicalType{TypeId::INT4}, "join_key"));
+    r.eq_prefix_exprs.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}));
     spec.ranges.push_back(std::move(r));
     return spec;
   };
 
   auto run_bka = [&](JoinType jtype, bool outer_first, bool covering,
                      std::vector<uint32_t> inner_proj,
-                     std::unique_ptr<BoundExpr> inner_filter,
-                     std::unique_ptr<BoundExpr> residual, size_t out_cap,
+                     std::unique_ptr<PhysicalExpr> inner_filter,
+                     std::unique_ptr<PhysicalExpr> residual, size_t out_cap,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* inner_node) {
     std::vector<LogicalType> inner_types;
@@ -816,16 +816,16 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
     tel.Register(&dummy_inner);
 
     // inner_proj = {0 (id), 2 (grp), 3 (payload)} -> inner col 0=id, col 1=grp
-    auto inner_filter = std::make_unique<BoundBinaryExpr>(
+    auto inner_filter = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(4)));
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(4)));
 
     // combined = outer(0,1,2) || inner(3=id, 4=grp, 5=payload)
-    auto residual = std::make_unique<BoundBinaryExpr>(
+    auto residual = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundColumnRefExpr>(4u, LogicalType{TypeId::INT4}));
+        std::make_unique<PhysicalColumnRefExpr>(2u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalColumnRefExpr>(4u, LogicalType{TypeId::INT4}));
 
     auto rows = run_bka(JoinType::INNER, /*outer_first=*/false,
                         /*covering=*/false, {0, 2, 3}, std::move(inner_filter),
@@ -1245,10 +1245,10 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   {
     detail::PipelineTelemetryTable tel;
     PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
-    auto pred = std::make_unique<BoundBinaryExpr>(
+    auto pred = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+        std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
     PhysicalFilterNode filter_node(pred->Clone(), {}, nullptr);
     tel.Register(&scan_node);
     tel.Register(&filter_node);
@@ -1272,10 +1272,10 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   {
     detail::PipelineTelemetryTable tel;
     PhysicalSeqScanNode scan_node(tbl, {0, 1, 2, 3}, {});
-    auto false_pred = std::make_unique<BoundBinaryExpr>(
+    auto false_pred = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
     PhysicalFilterNode filter_node(false_pred->Clone(), {}, nullptr);
     tel.Register(&scan_node);
     tel.Register(&filter_node);
@@ -1305,10 +1305,10 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
     ctx.config.enable_runtime_filter = true;
     ctx.state.runtime_filters = reg;
 
-    auto grp_eq_3 = std::make_unique<BoundBinaryExpr>(
+    auto grp_eq_3 = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(3)));
+        std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(3)));
 
     PhysicalSeqScan scan(tbl, {0, 1}, rtxn.get(),
                          {RuntimeFilterProbeSpec{7, 0, 0}}, &ctx, nullptr,
@@ -1365,15 +1365,15 @@ TEST(Phase51bTest, IndexScanRangeScanCancellationCleansUpIterator) {
   // First batch succeeds (8 rows); after requesting cancel, the next
   // `GetData()` MUST return `QUERY_CANCELED` and release its iterator cleanly
   // so `Close()` / transaction teardown succeed without hanging.
-  IndexScanSpec spec;
+  PhysicalIndexScanSpec spec;
   spec.is_covering = false;
   spec.scan_direction = ScanDirection::FORWARD;
-  IndexScanRange rng;
+  PhysicalIndexScanRange rng;
   rng.is_point_lookup = false;
-  rng.range_low = IndexKeyBound{
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)), true};
-  rng.range_high = IndexKeyBound{
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(64)), true};
+  rng.range_low = PhysicalIndexKeyBound{
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)), true};
+  rng.range_high = PhysicalIndexKeyBound{
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(64)), true};
   spec.ranges.push_back(std::move(rng));
 
   PhysicalIndexScan scan(tbl, std::move(spec), {0, 1}, rtxn.get(), &ctx, {},

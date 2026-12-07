@@ -27,6 +27,7 @@
 #include "catalog/catalog.hpp"
 #include "execution/exec_context.hpp"
 #include "optimizer/optimizer.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "planner/physical_plan.hpp"
 #include "server/session_internal.hpp"
 #include "txn/txn.hpp"
@@ -35,7 +36,7 @@ namespace rocksql {
 namespace {
 
 // Recursively scans `node` (including INLJ inner index scans and precompiled
-// `BoundSubqueryExpr::compiled_plan` subplans) to find the maximum
+// `PhysicalSubqueryExpr::compiled_plan` subplans) to find the maximum
 // `created_commit_ts` among all secondary/unique indexes referenced by the
 // physical plan. Used to gate cached Generic Plan reuse under older
 // `REPEATABLE READ` / `SERIALIZABLE` snapshots.
@@ -49,7 +50,7 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
     }
   } else if (node.kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
     const auto& mscan = static_cast<const PhysicalMultiIndexScanNode&>(node);
-    for (const IndexScanSpec& br : mscan.branches) {
+    for (const PhysicalIndexScanSpec& br : mscan.branches) {
       if (br.index.has_value()) {
         max_ts = std::max(max_ts, br.index->created_commit_ts);
       }
@@ -64,10 +65,10 @@ uint64_t CollectPlanMaxIndexCreatedCommitTs(const PhysicalPlanNode& node) {
 
   ForEachPhysicalNodeExpr(
       node,
-      [&](const BoundExpr& root_expr) {
-        VisitBoundExpr(root_expr, [&](const BoundExpr& expr) {
-          if (expr.kind == BoundExprKind::SUBQUERY) {
-            const auto& sub = static_cast<const BoundSubqueryExpr&>(expr);
+      [&](const PhysicalExpr& root_expr) {
+        VisitPhysicalExpr(root_expr, [&](const PhysicalExpr& expr) {
+          if (expr.kind == PhysicalExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const PhysicalSubqueryExpr&>(expr);
             if (sub.compiled_plan != nullptr) {
               max_ts = std::max(
                   max_ts,

@@ -24,26 +24,26 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/tuple_data_collection.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/perf_profiler.hpp"
 #include "execution/range_split_utils.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
 #include "function/table_function.hpp"
-#include "planner/logical_plan.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
+#include "planner/plan_types.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "storage/scan_options.hpp"
 
 namespace rocksql {
@@ -111,7 +111,7 @@ class PhysicalSeqScan final : public PhysicalSource {
                   const ExecContext* exec_ctx = nullptr,
                   detail::PipelineTelemetryTable* telemetry = nullptr,
                   const PhysicalPlanNode* plan_node = nullptr,
-                  std::unique_ptr<BoundExpr> pushed_filter = nullptr,
+                  std::unique_ptr<PhysicalExpr> pushed_filter = nullptr,
                   const PhysicalPlanNode* filter_plan_node = nullptr,
                   bool preserve_order = false,
                   size_t max_batch_rows = 0);
@@ -263,8 +263,8 @@ class PhysicalSeqScan final : public PhysicalSource {
   // Optional EXPLAIN-preserving fused pure `PhysicalFilter` predicate owned by
   // this scan for two-stage late materialization. Declared strictly BEFORE
   // `kernel_` so `kernel_`'s `ExpressionExecutor` destructs before the
-  // referenced `BoundExpr` AST.
-  std::unique_ptr<BoundExpr> pushed_filter_;
+  // referenced `PhysicalExpr` AST.
+  std::unique_ptr<PhysicalExpr> pushed_filter_;
   const PhysicalPlanNode* filter_plan_node_ = nullptr;
   bool preserve_order_ = false;
   size_t max_batch_rows_ = 0;
@@ -330,7 +330,7 @@ struct SeqScanGlobalState final : public GlobalSourceState {
 
   // Immutable fused filter + late-materialization plan shared lock-free across
   // all parallel `SeqScanWorkerSource` threads.
-  std::unique_ptr<BoundExpr> pushed_filter;
+  std::unique_ptr<PhysicalExpr> pushed_filter;
   const PhysicalPlanNode* filter_plan_node = nullptr;
   std::vector<ProjectedColumnTarget> early_targets;
   std::vector<ProjectedColumnTarget> late_targets;
@@ -402,7 +402,7 @@ class PhysicalVirtualScan final : public PhysicalSource {
 class PhysicalIndexScan final : public PhysicalSource {
  public:
   PhysicalIndexScan(std::shared_ptr<const TableCatalogEntry> table,
-                    IndexScanSpec spec,
+                    PhysicalIndexScanSpec spec,
                     std::vector<uint32_t> projected_col_indices,
                     const Transaction* txn,
                     const ExecContext* exec_ctx = nullptr,
@@ -503,11 +503,11 @@ class PhysicalIndexScan final : public PhysicalSource {
   // Shared bound-evaluation and byte-interval coalescing helpers reused by
   // `PhysicalIndexScan` and `PhysicalMultiIndexScan`.
   [[nodiscard]] static Status EvaluateSpecRanges(
-      const IndexScanSpec& spec, const ExecContext* exec_ctx,
+      const PhysicalIndexScanSpec& spec, const ExecContext* exec_ctx,
       std::vector<ResolvedRange>* out);
 
   [[nodiscard]] static Status BuildCoalescedScanRanges(
-      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
       const std::vector<ResolvedRange>& resolved,
       std::vector<ScanRange>* out);
 
@@ -551,7 +551,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   [[nodiscard]] Status AdvanceToNextValidRange();
 
   std::shared_ptr<const TableCatalogEntry> table_;
-  IndexScanSpec spec_;
+  PhysicalIndexScanSpec spec_;
   std::vector<uint32_t> projected_col_indices_;
   std::vector<LogicalType> full_schema_types_;
   std::vector<LogicalType> output_types_;
@@ -594,9 +594,9 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
  public:
   PhysicalMultiIndexScan(std::shared_ptr<const TableCatalogEntry> table,
                          MultiIndexCombineOp combine_op,
-                         std::vector<IndexScanSpec> branches,
+                         std::vector<PhysicalIndexScanSpec> branches,
                          std::vector<uint32_t> projected_col_indices,
-                         std::unique_ptr<BoundExpr> fallback_predicate,
+                         std::unique_ptr<PhysicalExpr> fallback_predicate,
                          const Transaction* txn,
                          const ExecContext* exec_ctx = nullptr,
                          std::vector<RuntimeFilterProbeSpec> rf_probes = {},
@@ -629,9 +629,9 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
 
   std::shared_ptr<const TableCatalogEntry> table_;
   MultiIndexCombineOp combine_op_ = MultiIndexCombineOp::BITMAP_OR;
-  std::vector<IndexScanSpec> branches_;
+  std::vector<PhysicalIndexScanSpec> branches_;
   std::vector<uint32_t> projected_col_indices_;
-  std::unique_ptr<BoundExpr> fallback_predicate_;
+  std::unique_ptr<PhysicalExpr> fallback_predicate_;
   // Persistent stateful executor and selection vector for `fallback_predicate_`
   // used when `work_mem` forces streaming SeqScan fallback (declared AFTER
   // `fallback_predicate_` so its state tree destructs first).
@@ -662,7 +662,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   RocksPerfAccum perf_accum_;
 };
 
-// Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row
+// Evaluates inline `PhysicalExpr` tuples (`INSERT VALUES` or table-less 1-row
 // `SELECT`) in batches of up to `kStandardVectorSize` rows.
 //
 // Borrows `PhysicalValuesNode::rows` directly (zero 2x `CloneBoundRows` heap
@@ -674,7 +674,7 @@ class PhysicalValues final : public PhysicalSource {
  public:
   PhysicalValues(
       std::vector<LogicalType> output_types,
-      const std::vector<std::vector<std::unique_ptr<BoundExpr>>>* rows,
+      const std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>* rows,
       const ExecContext* exec_ctx = nullptr);
   ~PhysicalValues() noexcept override;
 
@@ -703,7 +703,7 @@ class PhysicalValues final : public PhysicalSource {
   // tracker releases accounted bytes.
   MemoryTracker tracker_;
   std::vector<LogicalType> output_types_;
-  const std::vector<std::vector<std::unique_ptr<BoundExpr>>>* rows_ref_ =
+  const std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>* rows_ref_ =
       nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   DataChunk one_row_dummy_;
@@ -717,7 +717,7 @@ class PhysicalValues final : public PhysicalSource {
 // `Vector::ReferenceAndSlice` over a `SelectionVector`.
 class PhysicalFilter final : public PhysicalOperator {
  public:
-  PhysicalFilter(std::unique_ptr<BoundExpr> predicate,
+  PhysicalFilter(std::unique_ptr<PhysicalExpr> predicate,
                  std::vector<LogicalType> output_types,
                  const ExecContext* exec_ctx = nullptr);
 
@@ -738,7 +738,7 @@ class PhysicalFilter final : public PhysicalOperator {
   }
 
  private:
-  std::unique_ptr<BoundExpr> predicate_;
+  std::unique_ptr<PhysicalExpr> predicate_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;
 
@@ -749,11 +749,11 @@ class PhysicalFilter final : public PhysicalOperator {
   SelectionVector sel_;
 };
 
-// Vectorized expression projection evaluating each output `BoundExpr` over the
+// Vectorized expression projection evaluating each output `PhysicalExpr` over the
 // incoming `DataChunk` (including `DICTIONARY`-sliced and 0-column chunks).
 class PhysicalProjection final : public PhysicalOperator {
  public:
-  PhysicalProjection(std::vector<std::unique_ptr<BoundExpr>> expressions,
+  PhysicalProjection(std::vector<std::unique_ptr<PhysicalExpr>> expressions,
                      std::vector<LogicalType> output_types,
                      const ExecContext* exec_ctx = nullptr);
 
@@ -769,7 +769,7 @@ class PhysicalProjection final : public PhysicalOperator {
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalOperator> CloneForWorker()
       const override {
-    std::vector<std::unique_ptr<BoundExpr>> cloned;
+    std::vector<std::unique_ptr<PhysicalExpr>> cloned;
     cloned.reserve(expressions_.size());
     for (const auto& e : expressions_) {
       cloned.push_back(e ? e->Clone() : nullptr);
@@ -779,7 +779,7 @@ class PhysicalProjection final : public PhysicalOperator {
   }
 
  private:
-  std::vector<std::unique_ptr<BoundExpr>> expressions_;
+  std::vector<std::unique_ptr<PhysicalExpr>> expressions_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;
 
@@ -798,7 +798,7 @@ class PhysicalLockRows final : public PhysicalOperator {
   PhysicalLockRows(std::vector<RowLockPlanTarget> targets,
                    bool single_base_table_epq,
                    std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map,
-                   std::unique_ptr<BoundExpr> epq_filter_predicate,
+                   std::unique_ptr<PhysicalExpr> epq_filter_predicate,
                    bool single_row_streaming,
                    std::vector<LogicalType> output_types,
                    Transaction* txn,
@@ -819,7 +819,7 @@ class PhysicalLockRows final : public PhysicalOperator {
   std::vector<RowLockPlanTarget> targets_;
   bool single_base_table_epq_ = false;
   std::vector<std::pair<uint32_t, uint32_t>> epq_base_col_map_;
-  std::unique_ptr<BoundExpr> epq_filter_predicate_;
+  std::unique_ptr<PhysicalExpr> epq_filter_predicate_;
   bool single_row_streaming_ = false;
   std::vector<LogicalType> output_types_;
   std::vector<LogicalType> epq_full_schema_types_;
@@ -862,7 +862,7 @@ class PhysicalLimit final : public PhysicalOperator {
 class PhysicalTableFuncSource final : public PhysicalSource {
  public:
   PhysicalTableFuncSource(const TableFunction* func,
-                          std::vector<std::unique_ptr<BoundExpr>> args,
+                          std::vector<std::unique_ptr<PhysicalExpr>> args,
                           std::shared_ptr<const TableFuncBindData> bind_data,
                           std::vector<LogicalType> output_types,
                           const ExecContext* exec_ctx = nullptr);
@@ -876,7 +876,7 @@ class PhysicalTableFuncSource final : public PhysicalSource {
 
  private:
   const TableFunction* func_ = nullptr;
-  std::vector<std::unique_ptr<BoundExpr>> args_;
+  std::vector<std::unique_ptr<PhysicalExpr>> args_;
   std::shared_ptr<const TableFuncBindData> bind_data_;
   std::vector<LogicalType> output_types_;
   const ExecContext* exec_ctx_ = nullptr;

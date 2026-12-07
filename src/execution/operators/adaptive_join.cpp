@@ -25,11 +25,8 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/pipeline.hpp"
-#include "optimizer/cost_model.hpp"
-#include "optimizer/optimizer_context.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql {
@@ -43,9 +40,9 @@ constexpr double kAqeInljCostSavingsRatio = 0.80;
 constexpr uint64_t kAqeSwapMinRows = 256;
 constexpr double kAqeSwapRatio = 4.0;
 
-std::vector<std::unique_ptr<BoundExpr>> CloneExprVec(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
-  std::vector<std::unique_ptr<BoundExpr>> out;
+std::vector<std::unique_ptr<PhysicalExpr>> CloneExprVec(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs) {
+  std::vector<std::unique_ptr<PhysicalExpr>> out;
   out.reserve(exprs.size());
   for (const auto& e : exprs) {
     out.push_back(e ? e->Clone() : nullptr);
@@ -82,13 +79,14 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
     std::vector<LogicalType> outer_types, std::vector<LogicalType> inner_types,
     std::vector<LogicalType> output_types,
     std::shared_ptr<const TableCatalogEntry> inner_table,
-    IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
-    std::unique_ptr<BoundExpr> inner_residual_filter,
-    std::unique_ptr<BoundExpr> residual_condition, double estimated_outer_rows,
+    PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+    std::unique_ptr<PhysicalExpr> inner_residual_filter,
+    std::unique_ptr<PhysicalExpr> residual_condition, double estimated_outer_rows,
     MaterializedRowCountFn outer_row_count_fn, Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* inlj_plan_node,
-    const PhysicalPlanNode* inner_plan_node)
+    const PhysicalPlanNode* inner_plan_node,
+    AdaptiveJoinCostSpec cost_spec)
     : join_type_(join_type),
       output_outer_first_(output_outer_first),
       outer_types_(std::move(outer_types)),
@@ -105,7 +103,8 @@ AdaptiveInljProbeOp::AdaptiveInljProbeOp(
       exec_ctx_(exec_ctx),
       telemetry_(telemetry),
       inlj_plan_node_(inlj_plan_node),
-      inner_plan_node_(inner_plan_node) {}
+      inner_plan_node_(inner_plan_node),
+      cost_spec_(cost_spec) {}
 
 AdaptiveInljProbeOp::~AdaptiveInljProbeOp() { Close(); }
 
@@ -156,11 +155,11 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
         const double inner_rows =
             inner_stats.has_value()
                 ? std::max(1.0, static_cast<double>(inner_stats->row_count))
-                : CostModel::kDefaultTableRows;
+                : cost_spec_.default_table_rows;
         const double inner_row_width =
-            CostModel::EstimateTableRowWidthBytes(*inner_table_, inner_stats);
+            ::rocksql::EstimateTableRowWidthBytes(*inner_table_, inner_stats);
 
-        const CostParameters& cp = kDefaultCostParameters;
+        const AdaptiveJoinCostSpec& cp = cost_spec_;
         const bool is_unique_point =
             !inner_spec_.index.has_value() ||
             (inner_spec_.index->is_unique &&
@@ -247,16 +246,16 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
     inner_scan_types.push_back(inner_table_->columns[col_idx].type);
   }
 
-  std::vector<std::unique_ptr<BoundExpr>> build_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
   build_keys.reserve(num_keys);
   for (size_t i = 0; i < num_keys; ++i) {
     const uint32_t tbl_col = inner_key_cols[i];
     const uint32_t slot = build_key_slots[i];
-    build_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        ColumnBinding{0, slot}, slot, inner_table_->columns[tbl_col].type,
+    build_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        slot, inner_table_->columns[tbl_col].type,
         inner_table_->columns[tbl_col].name));
   }
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys =
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys =
       CloneExprVec(inner_spec_.ranges[0].eq_prefix_exprs);
 
   hj_state_ =
@@ -562,8 +561,8 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
   PreLoweredSide probe_side;
   std::vector<Pipeline::EmptyBuildGuard> build_guards;
   std::vector<Pipeline::EmptyBuildGuard> probe_guards;
-  std::vector<std::unique_ptr<BoundExpr>> build_keys;
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
 
   if (!do_swap) {
     hj_state_->join_type = hj_node_->join_type;
@@ -644,7 +643,7 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
     }
   }
 
-  std::unique_ptr<BoundExpr> residual =
+  std::unique_ptr<PhysicalExpr> residual =
       hj_node_->residual_condition ? hj_node_->residual_condition->Clone()
                                    : nullptr;
 

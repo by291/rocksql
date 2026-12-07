@@ -20,14 +20,14 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/status.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -59,8 +59,8 @@ std::string MakeRowToken(uint32_t table_id, std::string_view pk_key) {
   return tok;
 }
 
-// Evaluates a bound expression on a single-row `DataChunk`.
-Result<Value> EvalOneRow(const BoundExpr& expr,
+// Evaluates a physical expression on a single-row `DataChunk`.
+Result<Value> EvalOneRow(const PhysicalExpr& expr,
                          std::span<const LogicalType> schema_types,
                          std::span<const Value> row_vals,
                          const ExecContext* exec_ctx) {
@@ -162,10 +162,10 @@ bool ChildRowMatchesConvertedKey(const TableCatalogEntry& child_table,
   return true;
 }
 
-// Validates all pre-bound `CHECK` constraints on `table` for a single full row.
+// Validates all pre-lowered `CHECK` constraints on `table` for a single full row.
 Status ValidateChildChecks(
     const TableCatalogEntry& table, std::span<const Value> full_row,
-    const std::shared_ptr<const FkCascadeExprMap>& fk_cascade_exprs,
+    const std::shared_ptr<const PhysicalFkCascadeExprMap>& fk_cascade_exprs,
     const ExecContext* exec_ctx) {
   if (table.check_constraints.empty()) {
     return Status::Ok();
@@ -196,7 +196,7 @@ Status ValidateChildChecks(
   }
 
   const std::span<const Value> user_row(full_row.data(), user_cnt);
-  for (const BoundCheckConstraint& chk : it->second.check_constraints) {
+  for (const PhysicalCheckConstraint& chk : it->second.check_constraints) {
     auto eval_res = EvalOneRow(*chk.expr, user_types, user_row, exec_ctx);
     if (!eval_res.ok()) {
       return eval_res.status();
@@ -234,8 +234,8 @@ Result<std::optional<Value>> FkEnforcer::TryConvertForFkLookup(
 
   // Step 1: Cast `src_val -> target_type`. Overflow or parse failure means no
   // value of `target_type` can equal `src_val`.
-  BoundCastExpr to_target(std::make_unique<BoundConstantExpr>(src_val),
-                          target_type);
+  PhysicalCastExpr to_target(std::make_unique<PhysicalConstantExpr>(src_val),
+                             target_type);
   auto cast_res = EvalOneRow(to_target, {}, {}, exec_ctx);
   if (!cast_res.ok()) {
     return std::optional<Value>(std::nullopt);
@@ -245,19 +245,19 @@ Result<std::optional<Value>> FkEnforcer::TryConvertForFkLookup(
   // Step 2: Verify exact equality `src_val = converted` in `sup` so lossy
   // conversions (e.g. `1.5 -> 1`, `2026-11-30 12:34:56 -> 2026-11-30`) never
   // falsely match.
-  std::unique_ptr<BoundExpr> lhs =
-      std::make_unique<BoundConstantExpr>(src_val);
+  std::unique_ptr<PhysicalExpr> lhs =
+      std::make_unique<PhysicalConstantExpr>(src_val);
   if (src_val.Type() != sup) {
-    lhs = std::make_unique<BoundCastExpr>(std::move(lhs), sup);
+    lhs = std::make_unique<PhysicalCastExpr>(std::move(lhs), sup);
   }
-  std::unique_ptr<BoundExpr> rhs =
-      std::make_unique<BoundConstantExpr>(converted);
+  std::unique_ptr<PhysicalExpr> rhs =
+      std::make_unique<PhysicalConstantExpr>(converted);
   if (converted.Type() != sup) {
-    rhs = std::make_unique<BoundCastExpr>(std::move(rhs), sup);
+    rhs = std::make_unique<PhysicalCastExpr>(std::move(rhs), sup);
   }
 
-  BoundBinaryExpr eq_expr(BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-                          std::move(lhs), std::move(rhs));
+  PhysicalBinaryExpr eq_expr(BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+                             std::move(lhs), std::move(rhs));
   auto eq_res = EvalOneRow(eq_expr, {}, {}, exec_ctx);
   if (!eq_res.ok() || eq_res.value().IsNull() || !eq_res.value().GetBool()) {
     return std::optional<Value>(std::nullopt);
@@ -272,7 +272,7 @@ Result<std::optional<Value>> FkEnforcer::TryConvertForFkLookup(
 
 FkEnforcer::FkEnforcer(
     Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx,
-    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
     : txn_(txn),
       catalog_(catalog),
       exec_ctx_(exec_ctx),
@@ -834,9 +834,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   std::vector<uint32_t> all_indices;
   detail::BuildFullTableSchemaTypes(*child_table, &full_types, &all_indices);
 
-  // Resolve pre-bound column `DEFAULT` expressions once when
+  // Resolve pre-lowered column `DEFAULT` expressions once when
   // `action == SET_DEFAULT` (zero runtime `Parser`/`Binder` calls).
-  std::vector<const BoundExpr*> bound_defaults;
+  std::vector<const PhysicalExpr*> bound_defaults;
   std::vector<uint32_t> child_fk_col_indices;
   child_fk_col_indices.reserve(fk.col_ids.size());
   for (uint32_t cid : fk.col_ids) {
@@ -850,7 +850,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
 
   if (action == ForeignKeyAction::SET_DEFAULT) {
     bound_defaults.resize(child_fk_col_indices.size(), nullptr);
-    const FkCascadeTableExprs* child_exprs = nullptr;
+    const PhysicalFkCascadeTableExprs* child_exprs = nullptr;
     if (fk_cascade_exprs_ != nullptr) {
       if (auto it = fk_cascade_exprs_->find(child_table->table_id);
           it != fk_cascade_exprs_->end()) {
@@ -1034,8 +1034,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         } else if (pnew.Type() == col.type) {
           new_row[cidx] = pnew;
         } else {
-          BoundCastExpr cast_expr(std::make_unique<BoundConstantExpr>(pnew),
-                                  col.type);
+          PhysicalCastExpr cast_expr(
+              std::make_unique<PhysicalConstantExpr>(pnew), col.type);
           auto cast_res = EvalOneRow(cast_expr, {}, {}, exec_ctx_);
           if (!cast_res.ok()) {
             return cast_res.status();

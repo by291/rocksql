@@ -982,8 +982,8 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
 
 HashJoinProbeOp::HashJoinProbeOp(
     std::shared_ptr<HashJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx,
+    std::vector<std::unique_ptr<PhysicalExpr>> probe_keys,
+    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
     bool owns_shared_cleanup)
     : state_(std::move(state)),
       probe_keys_(std::move(probe_keys)),
@@ -1016,7 +1016,7 @@ std::unique_ptr<PhysicalOperator> HashJoinProbeOp::CloneForWorker() const {
     state_->EnsureProbePartitionsInitialized();
   }
 
-  std::vector<std::unique_ptr<BoundExpr>> cloned_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> cloned_keys;
   cloned_keys.reserve(probe_keys_.size());
   for (const auto& k : probe_keys_) {
     cloned_keys.push_back(k ? k->Clone() : nullptr);

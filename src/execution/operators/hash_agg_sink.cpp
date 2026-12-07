@@ -44,8 +44,8 @@ using hash_agg_detail::UpdateGroupAggregate;
 
 HashAggSink::HashAggSink(
     std::shared_ptr<HashAggState> state,
-    std::vector<std::unique_ptr<BoundExpr>> group_by,
-    std::vector<std::unique_ptr<BoundAggExpr>> aggregates,
+    std::vector<std::unique_ptr<PhysicalExpr>> group_by,
+    std::vector<PhysicalAggSpec> aggregates,
     const ExecContext* exec_ctx,
     std::vector<std::vector<size_t>> grouping_sets,
     std::vector<std::vector<size_t>> grouping_func_args)
@@ -77,21 +77,17 @@ HashAggSink::HashAggSink(
     AggExprSlots& slot = agg_slots_[j];
     slot.filter_exec.SetContext(exec_ctx);
     slot.arg_exec.SetContext(exec_ctx);
-    const auto& agg = aggregates_[j];
-    if (agg == nullptr) {
-      slot.arg_exec_valid = false;
-      continue;
-    }
+    const PhysicalAggSpec& agg = aggregates_[j];
 
-    if (agg->filter_expr != nullptr) {
-      slot.filter_exec.AddExpression(*agg->filter_expr);
+    if (agg.filter_expr != nullptr) {
+      slot.filter_exec.AddExpression(*agg.filter_expr);
       slot.filter_vec.emplace(LogicalType{TypeId::BOOLEAN},
                               kStandardVectorSize);
     }
 
-    slot.arg_vecs.reserve(agg->args.size());
-    slot.eval_vecs.reserve(agg->args.size());
-    for (const auto& arg : agg->args) {
+    slot.arg_vecs.reserve(agg.args.size());
+    slot.eval_vecs.reserve(agg.args.size());
+    for (const auto& arg : agg.args) {
       if (arg == nullptr) {
         slot.arg_exec_valid = false;
         slot.arg_exec.ClearExpressions();
@@ -173,59 +169,52 @@ HashAggSink::HashAggSink(
   size_t cur_offset = 0;
   size_t max_align = alignof(std::max_align_t);
 
-  for (const auto& agg : aggregates_) {
+  for (const PhysicalAggSpec& agg : aggregates_) {
     AggregateExecSpec spec;
     state_->arg_col_offsets.push_back(spill_types.size());
     state_->filter_col_offsets.push_back(HashAggState::kInvalidColOffset);
 
-    if (agg != nullptr) {
-      spec.func = agg->func;
-      spec.is_star = agg->is_star;
-      spec.is_distinct = agg->is_distinct;
-      spec.has_filter = (agg->filter_expr != nullptr);
-      spec.return_type = agg->return_type;
-      spec.arg_types.reserve(agg->args.size());
-      for (const auto& arg : agg->args) {
-        const LogicalType arg_t =
-            arg ? arg->return_type : LogicalType{TypeId::INVALID};
-        spec.arg_types.push_back(arg_t);
-        spill_types.push_back(arg_t);
-      }
+    spec.func = agg.func;
+    spec.is_star = agg.is_star;
+    spec.is_distinct = agg.is_distinct;
+    spec.has_filter = (agg.filter_expr != nullptr);
+    spec.return_type = agg.return_type;
+    spec.arg_types.reserve(agg.args.size());
+    for (const auto& arg : agg.args) {
+      const LogicalType arg_t =
+          arg ? arg->return_type : LogicalType{TypeId::INVALID};
+      spec.arg_types.push_back(arg_t);
+      spill_types.push_back(arg_t);
+    }
 
-      if (spec.is_distinct) {
-        std::vector<LogicalType> dist_key_types;
-        dist_key_types.reserve(1 + spec.arg_types.size());
-        dist_key_types.push_back(LogicalType{TypeId::INT8});
-        for (const LogicalType& t : spec.arg_types) {
-          dist_key_types.push_back(t);
-        }
-        state_->distinct_trackers.push_back(
-            std::make_unique<HashAggState::DistinctAggTracker>(
-                RowLayout(std::move(dist_key_types)), &state_->tracker));
-      } else {
-        state_->distinct_trackers.push_back(nullptr);
+    if (spec.is_distinct) {
+      std::vector<LogicalType> dist_key_types;
+      dist_key_types.reserve(1 + spec.arg_types.size());
+      dist_key_types.push_back(LogicalType{TypeId::INT8});
+      for (const LogicalType& t : spec.arg_types) {
+        dist_key_types.push_back(t);
       }
-
-      if (spec.func == nullptr) {
-        layout_status_ = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "HashAggSink: aggregate expression missing AggregateFunction");
-      } else if (spec.func->state_size == 0 ||
-                 !IsPowerOfTwo(spec.func->state_align)) {
-        layout_status_ = Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "HashAggSink: aggregate descriptor has invalid state layout");
-      } else {
-        cur_offset = AlignUp(cur_offset, spec.func->state_align);
-        spec.state_offset = cur_offset;
-        cur_offset += spec.func->state_size;
-        max_align = std::max(max_align, spec.func->state_align);
-      }
+      state_->distinct_trackers.push_back(
+          std::make_unique<HashAggState::DistinctAggTracker>(
+              RowLayout(std::move(dist_key_types)), &state_->tracker));
     } else {
       state_->distinct_trackers.push_back(nullptr);
+    }
+
+    if (spec.func == nullptr) {
       layout_status_ = Status::Error(
           SqlState::INTERNAL_ERROR,
-          "HashAggSink: encountered null BoundAggExpr");
+          "HashAggSink: aggregate expression missing AggregateFunction");
+    } else if (spec.func->state_size == 0 ||
+               !IsPowerOfTwo(spec.func->state_align)) {
+      layout_status_ = Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "HashAggSink: aggregate descriptor has invalid state layout");
+    } else {
+      cur_offset = AlignUp(cur_offset, spec.func->state_align);
+      spec.state_offset = cur_offset;
+      cur_offset += spec.func->state_size;
+      max_align = std::max(max_align, spec.func->state_align);
     }
 
     state_->agg_specs.push_back(std::move(spec));
@@ -325,10 +314,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
   std::vector<const Vector*> agg_filter_ptrs(agg_count, nullptr);
 
   for (size_t j = 0; j < agg_count; ++j) {
-    const auto& agg = aggregates_[j];
+    const PhysicalAggSpec& agg = aggregates_[j];
     AggExprSlots& slot = agg_slots_[j];
-    if (agg == nullptr || agg->func == nullptr ||
-        agg->func->update == nullptr) {
+    if (agg.func == nullptr || agg.func->update == nullptr) {
       state_->Cleanup();
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -343,7 +331,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     size_t pass_count = row_count;
     bool has_selective_filter = false;
 
-    if (agg->filter_expr != nullptr) {
+    if (agg.filter_expr != nullptr) {
       if (Status st =
               slot.filter_exec.EvaluateExpression(0, chunk, &(*slot.filter_vec));
           !st.ok()) {
@@ -370,14 +358,14 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
 
     if (!slot.arg_exec_valid ||
-        slot.arg_exec.expression_count() != agg->args.size()) {
+        slot.arg_exec.expression_count() != agg.args.size()) {
       state_->Cleanup();
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "HashAggSink: aggregate missing argument expr");
     }
 
-    agg_arg_ptrs[j].reserve(agg->args.size());
-    for (size_t a = 0; a < agg->args.size(); ++a) {
+    agg_arg_ptrs[j].reserve(agg.args.size());
+    for (size_t a = 0; a < agg.args.size(); ++a) {
       Vector& dst_vec = slot.arg_vecs[a];
       if (!has_selective_filter) {
         if (Status st = slot.arg_exec.EvaluateExpression(a, chunk, &dst_vec);
@@ -420,7 +408,7 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
     }
 
     slot.distinct_vecs.clear();
-    if (agg->is_distinct) {
+    if (agg.is_distinct) {
       slot.distinct_vecs.reserve(1 + slot.arg_vecs.size());
       slot.distinct_vecs.emplace_back(Value::MakeInt8(0));
       for (const Vector& v : slot.arg_vecs) {
@@ -1018,8 +1006,8 @@ Status HashAggSink::Finalize() {
 }
 
 bool HashAggSink::HasDistinctAgg() const noexcept {
-  for (const auto& agg : aggregates_) {
-    if (agg != nullptr && agg->is_distinct) {
+  for (const PhysicalAggSpec& agg : aggregates_) {
+    if (agg.is_distinct) {
       return true;
     }
   }
@@ -1041,16 +1029,16 @@ std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
     local_state->tracker.AttachStageGroup(state_->tracker.EnsureStageGroup());
   }
 
-  std::vector<std::unique_ptr<BoundExpr>> gb_clone;
+  std::vector<std::unique_ptr<PhysicalExpr>> gb_clone;
   gb_clone.reserve(group_by_.size());
   for (const auto& e : group_by_) {
     gb_clone.push_back(e ? e->Clone() : nullptr);
   }
 
-  std::vector<std::unique_ptr<BoundAggExpr>> agg_clone;
+  std::vector<PhysicalAggSpec> agg_clone;
   agg_clone.reserve(aggregates_.size());
-  for (const auto& a : aggregates_) {
-    agg_clone.push_back(a ? a->CloneAgg() : nullptr);
+  for (const PhysicalAggSpec& a : aggregates_) {
+    agg_clone.push_back(a.Clone());
   }
 
   return std::make_unique<HashAggSink>(

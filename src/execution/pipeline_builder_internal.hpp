@@ -117,15 +117,15 @@ size_t AppendPipelineStage(LowerChainContext& ctx,
     const PhysicalPlanNode* breaker_plan, bool extra_must_serial = false,
     bool is_hash_join_build = false);
 
-// Shared AST/expression cloning & evaluation helpers (`pipeline_builder.cpp`):
-[[nodiscard]] std::vector<std::unique_ptr<BoundExpr>> CloneBoundExprs(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs);
-[[nodiscard]] std::vector<std::unique_ptr<BoundAggExpr>> CloneBoundAggs(
-    const std::vector<std::unique_ptr<BoundAggExpr>>& aggs);
-[[nodiscard]] std::vector<BoundOrderByItem> CloneOrderBy(
-    const std::vector<BoundOrderByItem>& items);
+// Shared expression cloning & evaluation helpers (`pipeline_builder.cpp`):
+[[nodiscard]] std::vector<std::unique_ptr<PhysicalExpr>> ClonePhysicalExprs(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs);
+[[nodiscard]] std::vector<PhysicalAggSpec> ClonePhysicalAggs(
+    const std::vector<PhysicalAggSpec>& aggs);
+[[nodiscard]] std::vector<PhysicalOrderByItem> CloneOrderBy(
+    const std::vector<PhysicalOrderByItem>& items);
 [[nodiscard]] Result<std::optional<int64_t>> EvaluateLimitOrOffsetExpr(
-    const BoundExpr* expr, std::string_view clause_name,
+    const PhysicalExpr* expr, std::string_view clause_name,
     const ExecContext* exec_ctx);
 [[nodiscard]] bool PlanNodeExprsNeedSerial(
     const PhysicalPlanNode* node) noexcept;

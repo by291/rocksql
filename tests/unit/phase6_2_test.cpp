@@ -139,14 +139,14 @@ TEST(Phase6_2Test, H5IndexScanStaticParallelGateAndDirectGet) {
                              std::optional<IndexCatalogEntry> idx =
                                  std::nullopt,
                              bool covering = false) {
-    IndexScanSpec spec;
+    PhysicalIndexScanSpec spec;
     spec.index = std::move(idx);
     spec.is_covering = covering;
     spec.ranges.reserve(count);
     for (size_t i = 0; i < count; ++i) {
-      IndexScanRange r;
+      PhysicalIndexScanRange r;
       r.is_point_lookup = true;
-      r.eq_prefix_exprs.push_back(std::make_unique<BoundConstantExpr>(
+      r.eq_prefix_exprs.push_back(std::make_unique<PhysicalConstantExpr>(
           Value::MakeInt4(static_cast<int32_t>(i + 1))));
       spec.ranges.push_back(std::move(r));
     }
@@ -166,13 +166,13 @@ TEST(Phase6_2Test, H5IndexScanStaticParallelGateAndDirectGet) {
     PhysicalIndexScan scan_256(table, make_point_spec(256), {0, 2}, txn.get());
     EXPECT_TRUE(scan_256.SupportsParallel());
 
-    IndexScanSpec range_spec;
-    IndexScanRange rng;
+    PhysicalIndexScanSpec range_spec;
+    PhysicalIndexScanRange rng;
     rng.is_point_lookup = false;
-    rng.range_low = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)), true};
-    rng.range_high = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(200)), true};
+    rng.range_low = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)), true};
+    rng.range_high = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(200)), true};
     range_spec.ranges.push_back(std::move(rng));
 
     PhysicalIndexScan scan_rng(table, std::move(range_spec), {0, 2}, txn.get());
@@ -310,9 +310,23 @@ TEST(Phase6_2Test, H5PkRangeCostAndParallelParity) {
   EXPECT_FALSE(CostModel::LogicalSubtreeHasParallelSource(log_pt, nullptr));
   EXPECT_TRUE(CostModel::LogicalSubtreeHasParallelSource(log_rng, nullptr));
 
-  PhysicalIndexScanNode phys_pt(dummy_tbl, pt_spec.Clone(), {0}, {});
-  PhysicalIndexScanNode phys_rng(dummy_tbl, rng_spec.Clone(), {0}, {});
-  PhysicalIndexScanNode phys_ord(dummy_tbl, rng_spec.Clone(), {0}, {});
+  PhysicalIndexScanSpec phys_pt_spec;
+  PhysicalIndexScanRange phys_pt_rng;
+  phys_pt_rng.is_point_lookup = true;
+  phys_pt_rng.eq_prefix_exprs.push_back(
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
+  phys_pt_spec.ranges.push_back(std::move(phys_pt_rng));
+
+  PhysicalIndexScanSpec phys_rng_spec;
+  PhysicalIndexScanRange phys_range_r;
+  phys_range_r.is_point_lookup = false;
+  phys_range_r.range_low = PhysicalIndexKeyBound{
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)), true};
+  phys_rng_spec.ranges.push_back(std::move(phys_range_r));
+
+  PhysicalIndexScanNode phys_pt(dummy_tbl, phys_pt_spec.Clone(), {0}, {});
+  PhysicalIndexScanNode phys_rng(dummy_tbl, phys_rng_spec.Clone(), {0}, {});
+  PhysicalIndexScanNode phys_ord(dummy_tbl, phys_rng_spec.Clone(), {0}, {});
   phys_ord.preserve_order = true;
 
   EXPECT_FALSE(CostModel::PhysicalSubtreeHasParallelSource(phys_pt, nullptr));
@@ -981,19 +995,19 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
   //    to multi-row chunks when reusing the same `ExpressionExecutor`.
   {
     auto make_col = []() {
-      return std::make_unique<BoundColumnRefExpr>(
-          uint32_t{0}, LogicalType{TypeId::INT4}, "c0");
+      return std::make_unique<PhysicalColumnRefExpr>(uint32_t{0},
+                                                     LogicalType{TypeId::INT4});
     };
-    auto add = std::make_unique<BoundBinaryExpr>(
+    auto add = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4}, make_col(),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
-    auto gt = std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
+    auto gt = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::GT, LogicalType{TypeId::BOOLEAN}, std::move(add),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)));
-    auto eq = std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)));
+    auto eq = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, make_col(),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(2)));
-    auto or_expr = std::make_unique<BoundBoolExpr>(
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(2)));
+    auto or_expr = std::make_unique<PhysicalBoolExpr>(
         BoolOp::OR, std::move(gt), std::move(eq));
 
     ExpressionExecutor exec;

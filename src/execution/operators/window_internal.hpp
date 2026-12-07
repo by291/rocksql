@@ -26,17 +26,16 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
 #include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
-#include "runtime/tuple_data_collection.hpp"
 #include "function/aggregate_function.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql::window_detail {
 
@@ -363,9 +362,9 @@ class WindowPageSegmentTree {
 // -----------------------------------------------------------------------------
 
 [[nodiscard]] std::vector<LogicalType> ExtractExprTypes(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs);
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs);
 [[nodiscard]] std::vector<LogicalType> ExtractOrderTypes(
-    const std::vector<BoundOrderByItem>& items);
+    const std::vector<PhysicalOrderByItem>& items);
 
 // Computes PostgreSQL 1-based `NTILE(num_buckets)` bucket index for `row_idx`
 // inside a partition of `n` rows.
@@ -387,7 +386,7 @@ class WindowPageSegmentTree {
 struct FrameLookupContext {
   const WindowPartitionStore* store = nullptr;
   uint32_t cur_page_idx = 0;
-  const std::vector<BoundOrderByItem>* order_by = nullptr;
+  const std::vector<PhysicalOrderByItem>* order_by = nullptr;
   const RowLayout* order_layout = nullptr;
   const std::vector<Vector>* cur_order_vecs = nullptr;
   std::span<const uint64_t> cur_peer_group;
@@ -415,7 +414,7 @@ struct FrameLookupContext {
 // `local_r` on `ctx.cur_page_idx` across `ROWS`, `GROUPS`, and `RANGE` modes.
 [[nodiscard]] Result<std::pair<uint64_t, uint64_t>> ComputeFrameBounds(
     const FrameLookupContext& ctx, uint32_t local_r,
-    const BoundWindowFrame& frame, const Vector* start_off_vec,
+    const PhysicalWindowFrame& frame, const Vector* start_off_vec,
     const Vector* end_off_vec);
 
 }  // namespace rocksql::window_detail

@@ -77,9 +77,11 @@
 #include "execution/operators/epq_helpers.hpp"
 #include "runtime/vector.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
 #include "parser/ast.hpp"
 #include "parser/ast_visitor.hpp"
 #include "parser/parser.hpp"
+#include "planner/physical_expr.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -395,9 +397,9 @@ void RenameTableInExpr(ast::Expr* expr, std::string_view schema_name,
 // 1-Row Expression Evaluation, CHECK Validation & Lossless FK Probing
 // =============================================================================
 
-// Evaluates a bound expression against a single row (or empty schema for
+// Evaluates a physical expression against a single row (or empty schema for
 // column-free `DEFAULT` expressions).
-Result<Value> EvalSingleRowExpr(const BoundExpr& expr,
+Result<Value> EvalSingleRowExpr(const PhysicalExpr& expr,
                                 std::span<const LogicalType> schema_types,
                                 std::span<const Value> row_vals,
                                 const ExecContext* exec_ctx) {
@@ -418,6 +420,19 @@ Result<Value> EvalSingleRowExpr(const BoundExpr& expr,
     val = Value::Null(expr.return_type);
   }
   return val;
+}
+
+// Lowers a simple subquery-free `BoundExpr` (`DEFAULT`, `CHECK`, `USING`) and
+// evaluates it against a single row.
+Result<Value> EvalSingleRowExpr(const BoundExpr& expr,
+                                std::span<const LogicalType> schema_types,
+                                std::span<const Value> row_vals,
+                                const ExecContext* exec_ctx) {
+  auto phys_res = LowerSimpleBoundExprToPhysical(expr);
+  if (!phys_res.ok()) {
+    return phys_res.status();
+  }
+  return EvalSingleRowExpr(*phys_res.value(), schema_types, row_vals, exec_ctx);
 }
 
 // Parses and binds all persisted `CHECK` constraints on `tbl` against its
@@ -485,8 +500,8 @@ Result<std::optional<Value>> TryConvertForFkProbe(const Value& src_val,
   }
 
   // Step 1: Cast `src_val -> target_type`.
-  BoundCastExpr to_target(std::make_unique<BoundConstantExpr>(src_val),
-                          target_type);
+  PhysicalCastExpr to_target(std::make_unique<PhysicalConstantExpr>(src_val),
+                             target_type);
   auto cast_res = EvalSingleRowExpr(to_target, {}, {}, exec_ctx);
   if (!cast_res.ok()) {
     // Out-of-range (e.g., INT8 > INT4_MAX) or invalid cast means no parent key
@@ -497,19 +512,19 @@ Result<std::optional<Value>> TryConvertForFkProbe(const Value& src_val,
 
   // Step 2: Verify `src_val = converted` in `sup` so truncations like
   // `1.5 -> 1` or precision loss are never treated as equal.
-  std::unique_ptr<BoundExpr> lhs =
-      std::make_unique<BoundConstantExpr>(src_val);
+  std::unique_ptr<PhysicalExpr> lhs =
+      std::make_unique<PhysicalConstantExpr>(src_val);
   if (src_val.Type() != sup) {
-    lhs = std::make_unique<BoundCastExpr>(std::move(lhs), sup);
+    lhs = std::make_unique<PhysicalCastExpr>(std::move(lhs), sup);
   }
-  std::unique_ptr<BoundExpr> rhs =
-      std::make_unique<BoundConstantExpr>(converted);
+  std::unique_ptr<PhysicalExpr> rhs =
+      std::make_unique<PhysicalConstantExpr>(converted);
   if (converted.Type() != sup) {
-    rhs = std::make_unique<BoundCastExpr>(std::move(rhs), sup);
+    rhs = std::make_unique<PhysicalCastExpr>(std::move(rhs), sup);
   }
 
-  BoundBinaryExpr eq_expr(BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-                          std::move(lhs), std::move(rhs));
+  PhysicalBinaryExpr eq_expr(BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+                             std::move(lhs), std::move(rhs));
   auto eq_res = EvalSingleRowExpr(eq_expr, {}, {}, exec_ctx);
   if (!eq_res.ok()) {
     return std::optional<Value>(std::nullopt);

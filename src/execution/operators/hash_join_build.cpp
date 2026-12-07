@@ -252,7 +252,7 @@ void HashJoinState::Cleanup() noexcept {
 
 HashJoinBuildSink::HashJoinBuildSink(
     std::shared_ptr<HashJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+    std::vector<std::unique_ptr<PhysicalExpr>> build_keys,
     const ExecContext* exec_ctx)
     : state_(std::move(state)),
       build_keys_(std::move(build_keys)),
@@ -634,7 +634,7 @@ std::unique_ptr<PhysicalSink> HashJoinBuildSink::CreateWorkerSink() const {
     local->rf_builds = state_->rf_builds;
   }
 
-  std::vector<std::unique_ptr<BoundExpr>> cloned_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> cloned_keys;
   cloned_keys.reserve(build_keys_.size());
   for (const auto& k : build_keys_) {
     cloned_keys.push_back(k ? k->Clone() : nullptr);

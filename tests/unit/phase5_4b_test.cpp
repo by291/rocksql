@@ -753,44 +753,45 @@ TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   // `COUNT(col1), SUM(col1), AVG(col1), STRING_AGG(col2, ',')`.
   auto make_agg_sink = [&](std::shared_ptr<HashAggState> state,
                            const ExecContext* ctx) {
-    std::vector<std::unique_ptr<BoundExpr>> gb;
-    gb.push_back(std::make_unique<BoundColumnRefExpr>(
-        uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    gb.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}));
 
     auto& reg = FunctionRegistry::Instance();
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+    std::vector<PhysicalAggSpec> aggs;
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          reg.LookupAggregate("count"), LogicalType{TypeId::INT8},
-          std::move(args)));
+      PhysicalAggSpec s;
+      s.func = reg.LookupAggregate("count");
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          reg.LookupAggregate("sum"), LogicalType{TypeId::INT8},
-          std::move(args)));
+      PhysicalAggSpec s;
+      s.func = reg.LookupAggregate("sum");
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{1}, LogicalType{TypeId::INT8}, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          reg.LookupAggregate("avg"), LogicalType{TypeId::FLOAT8},
-          std::move(args)));
+      PhysicalAggSpec s;
+      s.func = reg.LookupAggregate("avg");
+      s.return_type = LogicalType{TypeId::FLOAT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{1}, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> args;
-      args.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{2}, LogicalType{TypeId::TEXT}, "t"));
-      args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText(",")));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          reg.LookupAggregate("string_agg"), LogicalType{TypeId::TEXT},
-          std::move(args)));
+      PhysicalAggSpec s;
+      s.func = reg.LookupAggregate("string_agg");
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{2}, LogicalType{TypeId::TEXT}));
+      s.args.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeText(",")));
+      aggs.push_back(std::move(s));
     }
 
     state->output_types = {
@@ -995,10 +996,10 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
 
   auto make_sort_sink = [&](std::shared_ptr<SortState> state,
                             const ExecContext* ctx) {
-    std::vector<BoundOrderByItem> ob;
-    ob.push_back(BoundOrderByItem{
-        std::make_unique<BoundColumnRefExpr>(
-            uint32_t{0}, LogicalType{TypeId::INT8}, "k"),
+    std::vector<PhysicalOrderByItem> ob;
+    ob.push_back(PhysicalOrderByItem{
+        std::make_unique<PhysicalColumnRefExpr>(uint32_t{0},
+                                                LogicalType{TypeId::INT8}),
         /*is_desc=*/false, /*nulls_first=*/true});
     return std::make_unique<SortSink>(std::move(state), std::move(ob), schema,
                                       ctx);
@@ -1290,18 +1291,18 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
 
   auto make_build_sink = [&](std::shared_ptr<HashJoinState> state,
                              const ExecContext* ctx) {
-    std::vector<std::unique_ptr<BoundExpr>> keys;
-    keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        uint32_t{0}, LogicalType{TypeId::INT4}, "bk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> keys;
+    keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}));
     return std::make_unique<HashJoinBuildSink>(std::move(state),
                                                std::move(keys), ctx);
   };
 
   auto make_probe_op = [&](std::shared_ptr<HashJoinState> state,
                            const ExecContext* ctx) {
-    std::vector<std::unique_ptr<BoundExpr>> keys;
-    keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        uint32_t{0}, LogicalType{TypeId::INT4}, "pk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> keys;
+    keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}));
     return std::make_unique<HashJoinProbeOp>(std::move(state), std::move(keys),
                                              /*residual_condition=*/nullptr,
                                              ctx);
@@ -2336,9 +2337,9 @@ TEST(Phase54bTest,
       //   - Matched pairs: even keys `0..7998` (4000 rows).
       //   - Unmatched build (drained post-Gather!): even keys `8000..11998` (2000 rows).
       //   - Unmatched probe (FULL only): odd keys `1..7999` (4000 rows).
-      std::vector<std::unique_ptr<BoundExpr>> bkeys;
-      bkeys.push_back(std::make_unique<BoundColumnRefExpr>(
-          0u, LogicalType(TypeId::INT4), "b"));
+      std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+      bkeys.push_back(
+          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType(TypeId::INT4)));
       HashJoinBuildSink bsink(state, std::move(bkeys), &run_ctx);
       DataChunk bchunk;
       bchunk.Initialize(state->build_types, kStandardVectorSize);
@@ -2356,9 +2357,9 @@ TEST(Phase54bTest,
       }
       EXPECT_TRUE(bsink.Finalize().ok());
 
-      std::vector<std::unique_ptr<BoundExpr>> pkeys;
-      pkeys.push_back(std::make_unique<BoundColumnRefExpr>(
-          0u, LogicalType(TypeId::INT4), "p"));
+      std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+      pkeys.push_back(
+          std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType(TypeId::INT4)));
       std::vector<std::unique_ptr<PhysicalOperator>> ops;
       ops.push_back(std::make_unique<HashJoinProbeOp>(
           state, std::move(pkeys), nullptr, &run_ctx));

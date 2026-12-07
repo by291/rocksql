@@ -227,10 +227,10 @@ TEST(ExprBoundsLimitTest, PhysicalIndexScanEvaluatesParamAndNullShortCircuit) {
   auto run_pk_lookup = [&](const Value& param_val) -> Result<std::vector<int32_t>> {
     std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
 
-    IndexScanSpec spec;
-    IndexScanRange rng;
+    PhysicalIndexScanSpec spec;
+    PhysicalIndexScanRange rng;
     rng.eq_prefix_exprs.push_back(
-        std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4}));
+        std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::INT4}));
     rng.is_point_lookup = true;
     spec.ranges.push_back(std::move(rng));
 
@@ -292,15 +292,15 @@ TEST(ExprBoundsLimitTest, PhysicalIndexScanPropagatesBoundEvalError) {
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   std::unique_ptr<Transaction> txn = env.db->txn_manager()->Begin();
 
-  // Construct an `IndexScanSpec` whose runtime bound expression divides by `$1`
-  // (`1 / $1`), then bind `$1 = 0` so `EnsureBoundsEvaluated()` propagates
-  // `SqlState::DIVISION_BY_ZERO` (`22012`).
-  IndexScanSpec spec;
-  IndexScanRange rng;
-  rng.eq_prefix_exprs.push_back(std::make_unique<BoundBinaryExpr>(
+  // Construct a `PhysicalIndexScanSpec` whose runtime bound expression divides
+  // by `$1` (`1 / $1`), then bind `$1 = 0` so `EnsureBoundsEvaluated()`
+  // propagates `SqlState::DIVISION_BY_ZERO` (`22012`).
+  PhysicalIndexScanSpec spec;
+  PhysicalIndexScanRange rng;
+  rng.eq_prefix_exprs.push_back(std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::DIV, LogicalType{TypeId::INT4},
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-      std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::INT4})));
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::INT4})));
   rng.is_point_lookup = true;
   spec.ranges.push_back(std::move(rng));
 
@@ -605,7 +605,7 @@ TEST(ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
     ASSERT_EQ(scan->spec.ranges.size(), 1u);
     ASSERT_EQ(scan->spec.ranges[0].eq_prefix_exprs.size(), 1u);
     EXPECT_EQ(scan->spec.ranges[0].eq_prefix_exprs[0]->kind,
-              BoundExprKind::OUTER_COLUMN_REF);
+              PhysicalExprKind::OUTER_COLUMN_REF);
     EXPECT_NE(inner_exp.find("cond=[id = outer#ref_id]"), std::string::npos)
         << inner_exp;
   }

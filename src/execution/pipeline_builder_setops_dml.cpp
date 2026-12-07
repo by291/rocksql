@@ -48,13 +48,13 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
 
   if (dml_node.kind == PhysicalPlanKind::INSERT) {
     const auto& ins = static_cast<const PhysicalInsertNode&>(dml_node);
-    std::optional<BoundOnConflict> oc;
+    std::optional<PhysicalOnConflict> oc;
     if (ins.on_conflict.has_value()) {
       oc = ins.on_conflict->Clone();
     }
-    std::vector<BoundCheckConstraint> checks;
+    std::vector<PhysicalCheckConstraint> checks;
     checks.reserve(ins.check_constraints.size());
-    for (const BoundCheckConstraint& chk : ins.check_constraints) {
+    for (const PhysicalCheckConstraint& chk : ins.check_constraints) {
       checks.push_back(chk.Clone());
     }
 
@@ -70,15 +70,15 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
 
   if (dml_node.kind == PhysicalPlanKind::UPDATE) {
     const auto& upd = static_cast<const PhysicalUpdateNode&>(dml_node);
-    std::vector<BoundUpdateAssignment> assigns;
+    std::vector<PhysicalUpdateAssignment> assigns;
     assigns.reserve(upd.assignments.size());
-    for (const BoundUpdateAssignment& a : upd.assignments) {
-      assigns.push_back(BoundUpdateAssignment{
+    for (const PhysicalUpdateAssignment& a : upd.assignments) {
+      assigns.push_back(PhysicalUpdateAssignment{
           a.col_idx, a.value ? a.value->Clone() : nullptr});
     }
-    std::vector<BoundCheckConstraint> checks;
+    std::vector<PhysicalCheckConstraint> checks;
     checks.reserve(upd.check_constraints.size());
-    for (const BoundCheckConstraint& chk : upd.check_constraints) {
+    for (const PhysicalCheckConstraint& chk : upd.check_constraints) {
       checks.push_back(chk.Clone());
     }
 

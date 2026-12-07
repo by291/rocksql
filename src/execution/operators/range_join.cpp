@@ -391,9 +391,9 @@ void RangeJoinState::Cleanup() noexcept {
 
 RangeJoinBuildSink::RangeJoinBuildSink(
     std::shared_ptr<RangeJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> build_equi_keys,
-    std::unique_ptr<BoundExpr> build_lo_key,
-    std::unique_ptr<BoundExpr> build_hi_key, const ExecContext* exec_ctx)
+    std::vector<std::unique_ptr<PhysicalExpr>> build_equi_keys,
+    std::unique_ptr<PhysicalExpr> build_lo_key,
+    std::unique_ptr<PhysicalExpr> build_hi_key, const ExecContext* exec_ctx)
     : state_(std::move(state)),
       build_equi_keys_(std::move(build_equi_keys)),
       build_lo_key_(std::move(build_lo_key)),
@@ -622,9 +622,9 @@ Status RangeJoinBuildSink::Finalize() {
 
 RangeJoinProbeOp::RangeJoinProbeOp(
     std::shared_ptr<RangeJoinState> state,
-    std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys,
-    std::unique_ptr<BoundExpr> probe_range_key,
-    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx,
+    std::vector<std::unique_ptr<PhysicalExpr>> probe_equi_keys,
+    std::unique_ptr<PhysicalExpr> probe_range_key,
+    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
     bool owns_shared_cleanup)
     : state_(std::move(state)),
       probe_equi_keys_(std::move(probe_equi_keys)),
@@ -675,7 +675,7 @@ RangeJoinProbeOp::RangeJoinProbeOp(
 RangeJoinProbeOp::~RangeJoinProbeOp() noexcept { Close(); }
 
 std::unique_ptr<PhysicalOperator> RangeJoinProbeOp::CloneForWorker() const {
-  std::vector<std::unique_ptr<BoundExpr>> cloned_equi;
+  std::vector<std::unique_ptr<PhysicalExpr>> cloned_equi;
   cloned_equi.reserve(probe_equi_keys_.size());
   for (const auto& k : probe_equi_keys_) {
     cloned_equi.push_back(k ? k->Clone() : nullptr);

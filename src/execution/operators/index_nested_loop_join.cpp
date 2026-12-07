@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Implements `IndexNestedLoopProbeOp`:
-//   - Vectorized per-chunk evaluation of inner `IndexScanSpec::ranges`
+//   - Vectorized per-chunk evaluation of inner `PhysicalIndexScanSpec::ranges`
 //     expressions referencing the outer input `DataChunk`.
 //   - Per-outer-row probing against a single pre-initialized
 //     `PhysicalIndexScan` via `ResetForResolvedRanges()` (zero inner
@@ -36,9 +36,9 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
     std::vector<LogicalType> outer_types, std::vector<LogicalType> inner_types,
     std::vector<LogicalType> output_types,
     std::shared_ptr<const TableCatalogEntry> inner_table,
-    IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
-    std::unique_ptr<BoundExpr> inner_residual_filter,
-    std::unique_ptr<BoundExpr> residual_condition, const Transaction* txn,
+    PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+    std::unique_ptr<PhysicalExpr> inner_residual_filter,
+    std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* inner_plan_node)
     : join_type_(join_type),
@@ -64,7 +64,7 @@ IndexNestedLoopProbeOp::IndexNestedLoopProbeOp(
   // `range_exec_` ONCE (after `lookup_spec_` is initialized) so expression
   // states and output `Vector` buffers persist across all outer chunks.
   chunk_range_vecs_.reserve(lookup_spec_.ranges.size());
-  for (const IndexScanRange& rng : lookup_spec_.ranges) {
+  for (const PhysicalIndexScanRange& rng : lookup_spec_.ranges) {
     EvaluatedRangeVectors ev;
     ev.is_point_lookup = rng.is_point_lookup;
     ev.eq_vecs.reserve(rng.eq_prefix_exprs.size());

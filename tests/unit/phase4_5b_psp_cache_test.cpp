@@ -30,6 +30,7 @@
 #include "optimizer/psp_dispatcher.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "optimizer/planner.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -73,9 +74,9 @@ bool PlanContainsParamExpr(const PhysicalPlanNode& node) {
   bool found = false;
   ForEachPhysicalNodeExpr(
       node,
-      [&](const BoundExpr& expr) {
-        if (AnyBoundExpr(expr, [](const BoundExpr& e) {
-              return e.kind == BoundExprKind::PARAM;
+      [&](const PhysicalExpr& expr) {
+        if (AnyPhysicalExpr(expr, [](const PhysicalExpr& e) {
+              return e.kind == PhysicalExprKind::PARAM;
             })) {
           found = true;
         }

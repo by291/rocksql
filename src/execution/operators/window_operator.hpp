@@ -29,17 +29,16 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
 #include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 #include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
@@ -73,9 +72,9 @@ class WindowPartitionStore;
 class PhysicalWindowOperator final : public PhysicalOperator {
  public:
   PhysicalWindowOperator(
-      std::vector<std::unique_ptr<BoundExpr>> partition_by,
-      std::vector<BoundOrderByItem> order_by,
-      std::vector<std::unique_ptr<BoundWindowExpr>> windows,
+      std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+      std::vector<PhysicalOrderByItem> order_by,
+      std::vector<PhysicalWindowSpec> windows,
       std::vector<LogicalType> child_types,
       std::vector<LogicalType> output_types,
       const ExecContext* exec_ctx = nullptr,
@@ -176,9 +175,9 @@ class PhysicalWindowOperator final : public PhysicalOperator {
   const ExecContext* exec_ctx_ = nullptr;
   std::string spill_dir_;
 
-  std::vector<std::unique_ptr<BoundExpr>> partition_by_;
-  std::vector<BoundOrderByItem> order_by_;
-  std::vector<std::unique_ptr<BoundWindowExpr>> windows_;
+  std::vector<std::unique_ptr<PhysicalExpr>> partition_by_;
+  std::vector<PhysicalOrderByItem> order_by_;
+  std::vector<PhysicalWindowSpec> windows_;
   std::vector<LogicalType> child_types_;
   std::vector<LogicalType> output_types_;
   bool has_sliding_agg_ = false;

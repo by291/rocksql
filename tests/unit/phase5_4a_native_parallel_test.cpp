@@ -701,7 +701,7 @@ TEST(Phase54aTest,
   ExecContext seq_ctx;
   seq_ctx.config.max_parallel_workers = 1;
 
-  auto run_scan = [&](const Transaction* txn, const IndexScanSpec& spec,
+  auto run_scan = [&](const Transaction* txn, const PhysicalIndexScanSpec& spec,
                       const std::vector<uint32_t>& cols, bool preserve_order,
                       const ExecContext& ctx, uint32_t* out_workers) {
     detail::PipelineTelemetryTable tel;
@@ -741,11 +741,11 @@ TEST(Phase54aTest,
 
   // 2. G1 Guardrail: single PK point lookup MUST stay strictly sequential.
   {
-    IndexScanSpec spec;
-    IndexScanRange r;
+    PhysicalIndexScanSpec spec;
+    PhysicalIndexScanRange r;
     r.is_point_lookup = true;
     r.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(42)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(42)));
     spec.ranges.push_back(std::move(r));
 
     uint32_t workers = 99;
@@ -759,22 +759,22 @@ TEST(Phase54aTest,
   // 3. Large `IN` point lookup (>= 256 keys) parallelizes across workers and
   //    matches sequential row-for-row (both PK and non-covering unique index).
   {
-    IndexScanSpec pk_in_spec;
-    IndexScanSpec idx_in_spec;
+    PhysicalIndexScanSpec pk_in_spec;
+    PhysicalIndexScanSpec idx_in_spec;
     idx_in_spec.index = tbl->indexes[1];
     idx_in_spec.is_covering = false;
     for (int32_t i = 0; i < 400; ++i) {
       const int32_t id = i * 3;  // includes existing & missing keys
-      IndexScanRange pr;
+      PhysicalIndexScanRange pr;
       pr.is_point_lookup = true;
       pr.eq_prefix_exprs.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(id)));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(id)));
       pk_in_spec.ranges.push_back(std::move(pr));
 
-      IndexScanRange ir;
+      PhysicalIndexScanRange ir;
       ir.is_point_lookup = true;
       ir.eq_prefix_exprs.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(id * 10)));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(id * 10)));
       idx_in_spec.ranges.push_back(std::move(ir));
     }
 
@@ -803,14 +803,14 @@ TEST(Phase54aTest,
   //    across SSTs via `CollectRangeSplitKeys`, while `preserve_order == true`
   //    stays strictly sequential and preserves exact `ASC` ordering.
   {
-    IndexScanSpec rng_spec;
+    PhysicalIndexScanSpec rng_spec;
     rng_spec.index = tbl->indexes[0];
     rng_spec.is_covering = false;
-    IndexScanRange r;
-    r.range_low = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)), true};
-    r.range_high = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1499)), true};
+    PhysicalIndexScanRange r;
+    r.range_low = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)), true};
+    r.range_high = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1499)), true};
     rng_spec.ranges.push_back(std::move(r));
 
     uint32_t par_w = 0;
@@ -834,14 +834,14 @@ TEST(Phase54aTest,
 
   // 4b. G1 Guardrail on narrow single-SST range + multi-range parallel scan.
   {
-    IndexScanSpec narrow_spec;
+    PhysicalIndexScanSpec narrow_spec;
     narrow_spec.index = tbl->indexes[0];
     narrow_spec.is_covering = true;
-    IndexScanRange nr;
-    nr.range_low = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)), true};
-    nr.range_high = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(50)), true};
+    PhysicalIndexScanRange nr;
+    nr.range_low = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)), true};
+    nr.range_high = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(50)), true};
     narrow_spec.ranges.push_back(std::move(nr));
 
     uint32_t narrow_w = 99;
@@ -851,15 +851,15 @@ TEST(Phase54aTest,
     EXPECT_EQ(narrow_rows.size(), 41u);
     EXPECT_EQ(narrow_w, 0u);
 
-    IndexScanSpec multi_spec;
+    PhysicalIndexScanSpec multi_spec;
     multi_spec.index = tbl->indexes[0];
     multi_spec.is_covering = true;
     for (int32_t base : {10, 500, 900, 1300}) {
-      IndexScanRange mr;
-      mr.range_low = IndexKeyBound{
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(base)), true};
-      mr.range_high = IndexKeyBound{
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(base + 29)),
+      PhysicalIndexScanRange mr;
+      mr.range_low = PhysicalIndexKeyBound{
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(base)), true};
+      mr.range_high = PhysicalIndexKeyBound{
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(base + 29)),
           true};
       multi_spec.ranges.push_back(std::move(mr));
     }
@@ -876,7 +876,7 @@ TEST(Phase54aTest,
   }
 
   // 5. `PhysicalIndexScanNode::preserve_order` defaults to false.
-  PhysicalIndexScanNode default_node(tbl, IndexScanSpec{}, {0}, {});
+  PhysicalIndexScanNode default_node(tbl, PhysicalIndexScanSpec{}, {0}, {});
   EXPECT_FALSE(default_node.preserve_order);
 
   ASSERT_TRUE(txn_mgr.Commit(read_txn.get()).ok());
@@ -1020,16 +1020,18 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
           std::make_shared<HashAggState>(&run_ctx, nullptr, nullptr);
       agg_state->output_types = {LogicalType{TypeId::INT4}, sum_ret_type};
 
-      std::vector<std::unique_ptr<BoundExpr>> gb;
-      gb.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
-      std::vector<std::unique_ptr<BoundAggExpr>> aggs;
-      std::vector<std::unique_ptr<BoundExpr>> sum_args;
-      sum_args.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{1}, LogicalType{TypeId::INT4}, "v"));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          sum_fn, sum_ret_type, std::move(sum_args), /*is_distinct=*/false,
-          /*is_star=*/false, nullptr));
+      std::vector<std::unique_ptr<PhysicalExpr>> gb;
+      gb.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}));
+      std::vector<PhysicalAggSpec> aggs;
+      {
+        PhysicalAggSpec s;
+        s.func = sum_fn;
+        s.return_type = sum_ret_type;
+        s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+            uint32_t{1}, LogicalType{TypeId::INT4}));
+        aggs.push_back(std::move(s));
+      }
 
       Pipeline build_pipe(std::make_unique<PairSource>(agg_input), {},
                           std::make_unique<HashAggSink>(
@@ -1172,14 +1174,14 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
     auto build_sort_state = [&](const std::vector<std::pair<int32_t, int32_t>>&
                                     rows) {
       auto sstate = std::make_shared<SortState>(&ctx, nullptr, nullptr);
-      std::vector<BoundOrderByItem> ob;
-      ob.push_back(BoundOrderByItem{
-          std::make_unique<BoundColumnRefExpr>(
-              uint32_t{0}, LogicalType{TypeId::INT4}, "k"),
+      std::vector<PhysicalOrderByItem> ob;
+      ob.push_back(PhysicalOrderByItem{
+          std::make_unique<PhysicalColumnRefExpr>(uint32_t{0},
+                                                  LogicalType{TypeId::INT4}),
           /*is_desc=*/false, /*nulls_first=*/false});
-      ob.push_back(BoundOrderByItem{
-          std::make_unique<BoundColumnRefExpr>(
-              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
+      ob.push_back(PhysicalOrderByItem{
+          std::make_unique<PhysicalColumnRefExpr>(uint32_t{1},
+                                                  LogicalType{TypeId::INT4}),
           /*is_desc=*/false, /*nulls_first=*/false});
       Pipeline sp(std::make_unique<PairSource>(rows), {},
                   std::make_unique<SortSink>(sstate, std::move(ob), two_int4,
@@ -1215,31 +1217,20 @@ TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) 
 
     // 5b. Partition-aligned `SortSource` -> `PhysicalWindowOperator` (`ROW_NUMBER`).
     auto make_window_op = [&]() {
-      std::vector<std::unique_ptr<BoundExpr>> pby;
-      pby.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
-      std::vector<BoundOrderByItem> wob;
-      wob.push_back(BoundOrderByItem{
-          std::make_unique<BoundColumnRefExpr>(
-              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
+      std::vector<std::unique_ptr<PhysicalExpr>> pby;
+      pby.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          uint32_t{0}, LogicalType{TypeId::INT4}));
+      std::vector<PhysicalOrderByItem> wob;
+      wob.push_back(PhysicalOrderByItem{
+          std::make_unique<PhysicalColumnRefExpr>(uint32_t{1},
+                                                  LogicalType{TypeId::INT4}),
           false, false});
 
-      std::vector<std::unique_ptr<BoundExpr>> w_pby;
-      w_pby.push_back(std::make_unique<BoundColumnRefExpr>(
-          uint32_t{0}, LogicalType{TypeId::INT4}, "k"));
-      std::vector<BoundOrderByItem> w_ob;
-      w_ob.push_back(BoundOrderByItem{
-          std::make_unique<BoundColumnRefExpr>(
-              uint32_t{1}, LogicalType{TypeId::INT4}, "v"),
-          false, false});
-      auto wexpr = std::make_unique<BoundWindowExpr>(
-          WindowFuncKind::ROW_NUMBER, /*agg_func=*/nullptr,
-          LogicalType{TypeId::INT8},
-          std::vector<std::unique_ptr<BoundExpr>>{}, /*is_star=*/false,
-          /*filter_expr=*/nullptr, std::move(w_pby), std::move(w_ob),
-          BoundWindowFrame{});
-      std::vector<std::unique_ptr<BoundWindowExpr>> wins;
-      wins.push_back(std::move(wexpr));
+      PhysicalWindowSpec wspec;
+      wspec.win_kind = WindowFuncKind::ROW_NUMBER;
+      wspec.return_type = LogicalType{TypeId::INT8};
+      std::vector<PhysicalWindowSpec> wins;
+      wins.push_back(std::move(wspec));
 
       std::vector<LogicalType> out_types = two_int4;
       out_types.push_back(LogicalType{TypeId::INT8});
@@ -1498,9 +1489,9 @@ TEST(Phase54aTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
                           LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4}};
     }
 
-    std::vector<std::unique_ptr<BoundExpr>> bkeys;
-    bkeys.push_back(std::make_unique<BoundColumnRefExpr>(
-        uint32_t{0}, LogicalType{TypeId::INT4}, "bk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
+    bkeys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}));
     Pipeline build_pipe(
         std::make_unique<JoinRowsSource>(build_rows), {},
         std::make_unique<HashJoinBuildSink>(st, std::move(bkeys), &ctx));
@@ -1511,9 +1502,9 @@ TEST(Phase54aTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
 
     detail::PipelineTelemetryTable tel;
     PhysicalSeqScanNode dummy_node(nullptr, {}, {});
-    std::vector<std::unique_ptr<BoundExpr>> pkeys;
-    pkeys.push_back(std::make_unique<BoundColumnRefExpr>(
-        uint32_t{0}, LogicalType{TypeId::INT4}, "pk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
+    pkeys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        uint32_t{0}, LogicalType{TypeId::INT4}));
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<HashJoinProbeOp>(
         st, std::move(pkeys), /*residual_condition=*/nullptr, &ctx));

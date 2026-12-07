@@ -98,8 +98,8 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   ASSERT_EQ(idx_scan->spec.ranges.size(), 1u);
   ASSERT_EQ(idx_scan->spec.ranges[0].eq_prefix_exprs.size(), 1u);
   ASSERT_EQ(idx_scan->spec.ranges[0].eq_prefix_exprs[0]->kind,
-            BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr&>(
+            PhysicalExprKind::CONSTANT);
+  EXPECT_EQ(static_cast<const PhysicalConstantExpr&>(
                 *idx_scan->spec.ranges[0].eq_prefix_exprs[0])
                 .value,
             Value::MakeInt4(3));
@@ -126,10 +126,10 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
     ASSERT_EQ(seq_phys.value()->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* filter = static_cast<const PhysicalFilterNode*>(
         seq_phys.value()->children[0].get());
-    ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
-    auto* eq = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
-    ASSERT_EQ(eq->right->kind, BoundExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const BoundConstantExpr*>(eq->right.get())->value,
+    ASSERT_EQ(filter->predicate->kind, PhysicalExprKind::BINARY);
+    auto* eq = static_cast<const PhysicalBinaryExpr*>(filter->predicate.get());
+    ASSERT_EQ(eq->right->kind, PhysicalExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(eq->right.get())->value,
               Value::MakeFloat8(3.0));
 
     const PhysicalPlanNode* cur = seq_phys.value().get();
@@ -315,21 +315,25 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
   ASSERT_EQ(vals->rows.size(), 2u);
 
   // Row 0: id = folded 3, price = NULL(FLOAT8), note = 'alpha'
-  ASSERT_EQ(vals->rows[0][0]->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[0][0].get())->value,
-            Value::MakeInt4(3));
-  ASSERT_EQ(vals->rows[0][1]->kind, BoundExprKind::CONSTANT);
+  ASSERT_EQ(vals->rows[0][0]->kind, PhysicalExprKind::CONSTANT);
+  EXPECT_EQ(
+      static_cast<const PhysicalConstantExpr*>(vals->rows[0][0].get())->value,
+      Value::MakeInt4(3));
+  ASSERT_EQ(vals->rows[0][1]->kind, PhysicalExprKind::CONSTANT);
   EXPECT_TRUE(
-      static_cast<const BoundConstantExpr*>(vals->rows[0][1].get())->value.IsNull());
+      static_cast<const PhysicalConstantExpr*>(vals->rows[0][1].get())
+          ->value.IsNull());
   EXPECT_EQ(vals->rows[0][1]->return_type, LogicalType{TypeId::FLOAT8});
-  ASSERT_EQ(vals->rows[0][2]->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[0][2].get())->value,
-            Value::MakeText("alpha"));
+  ASSERT_EQ(vals->rows[0][2]->kind, PhysicalExprKind::CONSTANT);
+  EXPECT_EQ(
+      static_cast<const PhysicalConstantExpr*>(vals->rows[0][2].get())->value,
+      Value::MakeText("alpha"));
 
   // Row 1: INT4(42) assigned to TEXT column 'note' -> folded to TEXT("42")
-  ASSERT_EQ(vals->rows[1][2]->kind, BoundExprKind::CONSTANT);
-  EXPECT_EQ(static_cast<const BoundConstantExpr*>(vals->rows[1][2].get())->value,
-            Value::MakeText("42"));
+  ASSERT_EQ(vals->rows[1][2]->kind, PhysicalExprKind::CONSTANT);
+  EXPECT_EQ(
+      static_cast<const PhysicalConstantExpr*>(vals->rows[1][2].get())->value,
+      Value::MakeText("42"));
 
   // Error cases for INSERT.
   auto bad_count = Parser::Parse("INSERT INTO items VALUES (1, 2.0)").value();
@@ -386,20 +390,22 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 1u);
-    ASSERT_EQ(proj->expressions[0]->kind, BoundExprKind::COLUMN_REF);
-    EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(proj->expressions[0].get())->col_idx,
-        1u);
+    ASSERT_EQ(proj->expressions[0]->kind, PhysicalExprKind::COLUMN_REF);
+    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
+                  proj->expressions[0].get())
+                  ->col_idx,
+              1u);
 
     ASSERT_EQ(proj->children.size(), 1u);
     ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* filter =
         static_cast<const PhysicalFilterNode*>(proj->children[0].get());
-    ASSERT_EQ(filter->predicate->kind, BoundExprKind::BINARY);
-    auto* cmp = static_cast<const BoundBinaryExpr*>(filter->predicate.get());
-    ASSERT_EQ(cmp->left->kind, BoundExprKind::COLUMN_REF);
-    EXPECT_EQ(static_cast<const BoundColumnRefExpr*>(cmp->left.get())->col_idx,
-              0u);
+    ASSERT_EQ(filter->predicate->kind, PhysicalExprKind::BINARY);
+    auto* cmp = static_cast<const PhysicalBinaryExpr*>(filter->predicate.get());
+    ASSERT_EQ(cmp->left->kind, PhysicalExprKind::COLUMN_REF);
+    EXPECT_EQ(
+        static_cast<const PhysicalColumnRefExpr*>(cmp->left.get())->col_idx,
+        0u);
 
     ASSERT_EQ(filter->children.size(), 1u);
     ASSERT_EQ(filter->children[0]->kind, PhysicalPlanKind::SEQ_SCAN);
@@ -441,16 +447,20 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
 
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
-    ASSERT_EQ(proj->expressions[0]->kind, BoundExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const BoundConstantExpr*>(proj->expressions[0].get())->value,
+    ASSERT_EQ(proj->expressions[0]->kind, PhysicalExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(
+                  proj->expressions[0].get())
+                  ->value,
               Value::MakeInt4(30));
 
     ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* filter =
         static_cast<const PhysicalFilterNode*>(proj->children[0].get());
-    ASSERT_EQ(filter->predicate->kind, BoundExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const BoundConstantExpr*>(filter->predicate.get())->value,
-              Value::MakeBool(true));
+    ASSERT_EQ(filter->predicate->kind, PhysicalExprKind::CONSTANT);
+    EXPECT_EQ(
+        static_cast<const PhysicalConstantExpr*>(filter->predicate.get())
+            ->value,
+        Value::MakeBool(true));
 
     ASSERT_EQ(filter->children[0]->kind, PhysicalPlanKind::VALUES);
     auto* vals =
@@ -476,20 +486,21 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
 
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 9u);
-    EXPECT_EQ(proj->expressions[0]->kind, BoundExprKind::BINARY);
-    EXPECT_EQ(proj->expressions[1]->kind, BoundExprKind::BINARY);
-    EXPECT_EQ(proj->expressions[2]->kind, BoundExprKind::BINARY);
-    EXPECT_EQ(proj->expressions[3]->kind, BoundExprKind::UNARY);
-    EXPECT_EQ(proj->expressions[4]->kind, BoundExprKind::UNARY);
-    EXPECT_EQ(proj->expressions[5]->kind, BoundExprKind::CAST);
-    EXPECT_EQ(proj->expressions[6]->kind, BoundExprKind::CAST);
-    ASSERT_EQ(proj->expressions[7]->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(proj->expressions[0]->kind, PhysicalExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[1]->kind, PhysicalExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[2]->kind, PhysicalExprKind::BINARY);
+    EXPECT_EQ(proj->expressions[3]->kind, PhysicalExprKind::UNARY);
+    EXPECT_EQ(proj->expressions[4]->kind, PhysicalExprKind::UNARY);
+    EXPECT_EQ(proj->expressions[5]->kind, PhysicalExprKind::CAST);
+    EXPECT_EQ(proj->expressions[6]->kind, PhysicalExprKind::CAST);
+    ASSERT_EQ(proj->expressions[7]->kind, PhysicalExprKind::CONSTANT);
     EXPECT_TRUE(
-        static_cast<const BoundConstantExpr*>(proj->expressions[7].get())
+        static_cast<const PhysicalConstantExpr*>(proj->expressions[7].get())
             ->value.IsNull());
-    ASSERT_EQ(proj->expressions[8]->kind, BoundExprKind::CONSTANT);
+    ASSERT_EQ(proj->expressions[8]->kind, PhysicalExprKind::CONSTANT);
     EXPECT_EQ(
-        static_cast<const BoundConstantExpr*>(proj->expressions[8].get())->value,
+        static_cast<const PhysicalConstantExpr*>(proj->expressions[8].get())
+            ->value,
         Value::MakeInt8(2147483648LL));
   }
 
@@ -504,12 +515,14 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
 
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 2u);
-    EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(proj->expressions[0].get())->col_idx,
-        0u);
-    EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(proj->expressions[1].get())->col_idx,
-        0u);
+    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
+                  proj->expressions[0].get())
+                  ->col_idx,
+              0u);
+    EXPECT_EQ(static_cast<const PhysicalColumnRefExpr*>(
+                  proj->expressions[1].get())
+                  ->col_idx,
+              0u);
 
     auto* scan = static_cast<const PhysicalSeqScanNode*>(proj->children[0].get());
     EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{2u}));

@@ -62,12 +62,12 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
           std::vector<bool> matched_pby(k, false);
           bool is_perm = true;
           for (size_t i = 0; i < k; ++i) {
-            const BoundExpr* sort_expr = sort_node.order_by[i].expr.get();
+            const PhysicalExpr* sort_expr = sort_node.order_by[i].expr.get();
             bool found = false;
             for (size_t j = 0; j < k; ++j) {
               if (!matched_pby[j] && sort_expr != nullptr &&
                   win.partition_by[j] != nullptr &&
-                  BoundExprEquals(*sort_expr, *win.partition_by[j])) {
+                  PhysicalExprEquals(*sort_expr, *win.partition_by[j])) {
                 matched_pby[j] = true;
                 found = true;
                 break;
@@ -84,14 +84,14 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
         }
       }
 
-      std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
+      std::vector<PhysicalWindowSpec> cloned_wins;
       cloned_wins.reserve(win.windows.size());
       for (const auto& w : win.windows) {
-        cloned_wins.push_back(w->CloneWindow());
+        cloned_wins.push_back(w.Clone());
       }
 
       out.ops.push_back(std::make_unique<PhysicalWindowOperator>(
-          CloneBoundExprs(win.partition_by), CloneOrderBy(win.order_by),
+          ClonePhysicalExprs(win.partition_by), CloneOrderBy(win.order_by),
           std::move(cloned_wins), ExtractSchemaTypes(win.children[0]->schema),
           ExtractSchemaTypes(win.schema), ctx.exec_ctx, ctx.telemetry, &node));
       out.op_plans.push_back(&node);
@@ -121,7 +121,7 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
       // `PhysicalStreamAgg` is a zero-breaker streaming operator: append it
       // directly onto the active pipeline.
       out.ops.push_back(std::make_unique<PhysicalStreamAgg>(
-          CloneBoundExprs(agg.group_by), CloneBoundAggs(agg.aggregates),
+          ClonePhysicalExprs(agg.group_by), ClonePhysicalAggs(agg.aggregates),
           ExtractSchemaTypes(agg.schema), ctx.exec_ctx, ctx.telemetry, &node));
       out.op_plans.push_back(&node);
       return out;
@@ -199,8 +199,8 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<HashAggSink>(
-                state, CloneBoundExprs(agg.group_by),
-                CloneBoundAggs(agg.aggregates), ctx.exec_ctx, agg.grouping_sets,
+                state, ClonePhysicalExprs(agg.group_by),
+                ClonePhysicalAggs(agg.aggregates), ctx.exec_ctx, agg.grouping_sets,
                 agg.grouping_func_args),
             std::make_unique<HashAggSource>(std::move(state),
                                             std::move(out_types)),
@@ -244,7 +244,7 @@ Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
         out = EmitBreaker(
             ctx, std::move(child),
             std::make_unique<PartitionedTopNSink>(
-                state, CloneBoundExprs(ptn.partition_by),
+                state, ClonePhysicalExprs(ptn.partition_by),
                 CloneOrderBy(ptn.order_by), std::move(child_types),
                 ctx.exec_ctx),
             std::make_unique<PartitionedTopNSource>(std::move(state),

@@ -32,7 +32,8 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "planner/physical_expr_visitor.hpp"
 #include "common/jsonb_utils.hpp"
-#include "optimizer/const_eval.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
+#include "planner/const_eval.hpp"
 
 namespace rocksql {
 
@@ -81,6 +82,17 @@ const BoundColumnRefExpr* UnwrapCastColumnRef(const BoundExpr* expr) noexcept {
   }
   if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
     return static_cast<const BoundColumnRefExpr*>(expr);
+  }
+  return nullptr;
+}
+
+const PhysicalColumnRefExpr* UnwrapCastColumnRef(
+    const PhysicalExpr* expr) noexcept {
+  while (expr != nullptr && expr->kind == PhysicalExprKind::CAST) {
+    expr = static_cast<const PhysicalCastExpr&>(*expr).arg.get();
+  }
+  if (expr != nullptr && expr->kind == PhysicalExprKind::COLUMN_REF) {
+    return static_cast<const PhysicalColumnRefExpr*>(expr);
   }
   return nullptr;
 }
@@ -226,7 +238,12 @@ std::unique_ptr<BoundExpr> TryFoldViaExecutor(const BoundExpr& expr) {
     return nullptr;
   }
 
-  auto res = eval_fn(expr, /*params=*/nullptr, /*tz=*/nullptr);
+  auto phys_res = LowerSimpleBoundExprToPhysical(expr);
+  if (!phys_res.ok() || phys_res.value() == nullptr) {
+    return nullptr;
+  }
+
+  auto res = eval_fn(*phys_res.value(), /*params=*/nullptr, /*tz=*/nullptr);
   if (!res.ok()) {
     return nullptr;
   }

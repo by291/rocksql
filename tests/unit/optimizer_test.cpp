@@ -37,67 +37,6 @@ std::filesystem::path FreshTestDir(const char* name) {
   return dir;
 }
 
-bool ContainsAggregateExpr(const BoundExpr* expr) {
-  if (expr == nullptr) {
-    return false;
-  }
-  switch (expr->kind) {
-    case BoundExprKind::CONSTANT:
-    case BoundExprKind::PARAM:
-    case BoundExprKind::COLUMN_REF:
-    case BoundExprKind::OUTER_COLUMN_REF:
-    case BoundExprKind::GROUPING_FUNC:
-    case BoundExprKind::WINDOW:
-      return false;
-    case BoundExprKind::AGGREGATE:
-      return true;
-    case BoundExprKind::SUBQUERY:
-      return ContainsAggregateExpr(
-          static_cast<const BoundSubqueryExpr&>(*expr).test_expr.get());
-    case BoundExprKind::UNARY:
-      return ContainsAggregateExpr(
-          static_cast<const BoundUnaryExpr&>(*expr).arg.get());
-    case BoundExprKind::BINARY: {
-      const auto& b = static_cast<const BoundBinaryExpr&>(*expr);
-      return ContainsAggregateExpr(b.left.get()) ||
-             ContainsAggregateExpr(b.right.get());
-    }
-    case BoundExprKind::BOOL:
-      for (const auto& a : static_cast<const BoundBoolExpr&>(*expr).args) {
-        if (ContainsAggregateExpr(a.get())) return true;
-      }
-      return false;
-    case BoundExprKind::NULL_TEST:
-      return ContainsAggregateExpr(
-          static_cast<const BoundNullTestExpr&>(*expr).arg.get());
-    case BoundExprKind::CAST:
-      return ContainsAggregateExpr(
-          static_cast<const BoundCastExpr&>(*expr).arg.get());
-    case BoundExprKind::CASE: {
-      const auto& cs = static_cast<const BoundCaseExpr&>(*expr);
-      for (const auto& w : cs.whens) {
-        if (ContainsAggregateExpr(w.cond.get()) ||
-            ContainsAggregateExpr(w.result.get())) {
-          return true;
-        }
-      }
-      return ContainsAggregateExpr(cs.else_expr.get());
-    }
-    case BoundExprKind::COALESCE:
-      for (const auto& a : static_cast<const BoundCoalesceExpr&>(*expr).args) {
-        if (ContainsAggregateExpr(a.get())) return true;
-      }
-      return false;
-    case BoundExprKind::SCALAR_FUNC:
-      for (const auto& a :
-           static_cast<const BoundScalarFuncExpr&>(*expr).args) {
-        if (ContainsAggregateExpr(a.get())) return true;
-      }
-      return false;
-  }
-  return false;
-}
-
 const PhysicalPlanNode* FindNodeKind(const PhysicalPlanNode* node,
                                      PhysicalPlanKind kind) {
   if (node == nullptr) {
@@ -429,8 +368,8 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
 
     // Verify top projection references valid remapped indices matching schema.
     for (const auto& e : proj->expressions) {
-      ASSERT_EQ(e->kind, BoundExprKind::COLUMN_REF);
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(*e);
+      ASSERT_EQ(e->kind, PhysicalExprKind::COLUMN_REF);
+      const auto& ref = static_cast<const PhysicalColumnRefExpr&>(*e);
       ASSERT_LT(ref.col_idx, top_hj->schema.size());
     }
   }
@@ -468,18 +407,22 @@ TEST(OptimizerTest, DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables
     const auto* proj = static_cast<const PhysicalProjectionNode*>(phys.get());
     ASSERT_EQ(proj->expressions.size(), 2u);
     EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(proj->expressions[0].get())->col_idx,
+        static_cast<const PhysicalColumnRefExpr*>(proj->expressions[0].get())
+            ->col_idx,
         0u);
     EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(proj->expressions[1].get())->col_idx,
+        static_cast<const PhysicalColumnRefExpr*>(proj->expressions[1].get())
+            ->col_idx,
         2u);
     ASSERT_EQ(hj->build_keys.size(), 1u);
     ASSERT_EQ(hj->probe_keys.size(), 1u);
     EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(hj->build_keys[0].get())->col_idx,
+        static_cast<const PhysicalColumnRefExpr*>(hj->build_keys[0].get())
+            ->col_idx,
         1u);  // small.mk
     EXPECT_EQ(
-        static_cast<const BoundColumnRefExpr*>(hj->probe_keys[0].get())->col_idx,
+        static_cast<const PhysicalColumnRefExpr*>(hj->probe_keys[0].get())
+            ->col_idx,
         1u);  // big.k
   }
 
@@ -740,18 +683,21 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   ASSERT_EQ(phys->kind, PhysicalPlanKind::TOP_N);
   const auto* topn = static_cast<const PhysicalTopNNode*>(phys.get());
   ASSERT_NE(topn->limit, nullptr);
-  ASSERT_EQ(topn->limit->kind, BoundExprKind::CONSTANT);
+  ASSERT_EQ(topn->limit->kind, PhysicalExprKind::CONSTANT);
   EXPECT_EQ(
-      static_cast<const BoundConstantExpr&>(*topn->limit).value.GetInt8(), 10);
+      static_cast<const PhysicalConstantExpr&>(*topn->limit).value.GetInt8(),
+      10);
   ASSERT_NE(topn->offset, nullptr);
-  ASSERT_EQ(topn->offset->kind, BoundExprKind::CONSTANT);
+  ASSERT_EQ(topn->offset->kind, PhysicalExprKind::CONSTANT);
   EXPECT_EQ(
-      static_cast<const BoundConstantExpr&>(*topn->offset).value.GetInt8(), 2);
+      static_cast<const PhysicalConstantExpr&>(*topn->offset).value.GetInt8(),
+      2);
 
   ASSERT_EQ(topn->order_by.size(), 2u);
   EXPECT_TRUE(topn->order_by[0].is_desc);
   EXPECT_FALSE(topn->order_by[0].nulls_first);
-  EXPECT_FALSE(ContainsAggregateExpr(topn->order_by[0].expr.get()));
+  ASSERT_NE(topn->order_by[0].expr, nullptr);
+  EXPECT_EQ(topn->order_by[0].expr->kind, PhysicalExprKind::COLUMN_REF);
 
   // Phase 4.2b eliminates the redundant `DISTINCT` above `GROUP BY d.name`
   // because `d.name` is already a strict unique key of the aggregate output.
@@ -759,13 +705,15 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   const auto* proj =
       static_cast<const PhysicalProjectionNode*>(topn->children[0].get());
   for (const auto& e : proj->expressions) {
-    EXPECT_FALSE(ContainsAggregateExpr(e.get()));
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->kind, PhysicalExprKind::COLUMN_REF);
   }
 
   ASSERT_EQ(proj->children[0]->kind, PhysicalPlanKind::FILTER);
   const auto* having =
       static_cast<const PhysicalFilterNode*>(proj->children[0].get());
-  EXPECT_FALSE(ContainsAggregateExpr(having->predicate.get()));
+  ASSERT_NE(having->predicate, nullptr);
+  EXPECT_EQ(having->predicate->kind, PhysicalExprKind::BINARY);
 
   ASSERT_EQ(having->children[0]->kind, PhysicalPlanKind::HASH_AGG);
   const auto* agg =

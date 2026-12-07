@@ -38,7 +38,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "binder/bound_expr.hpp"
+#include "common/expr_enums.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"

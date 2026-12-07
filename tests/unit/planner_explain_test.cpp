@@ -32,17 +32,17 @@ using namespace rocksql;
 
 namespace {
 
-Value ConstBoundValue(const BoundExpr* expr) {
+Value ConstBoundValue(const PhysicalExpr* expr) {
   EXPECT_NE(expr, nullptr);
-  EXPECT_EQ(expr->kind, BoundExprKind::CONSTANT);
-  if (expr == nullptr || expr->kind != BoundExprKind::CONSTANT) {
+  EXPECT_EQ(expr->kind, PhysicalExprKind::CONSTANT);
+  if (expr == nullptr || expr->kind != PhysicalExprKind::CONSTANT) {
     return Value::Null();
   }
-  return static_cast<const BoundConstantExpr&>(*expr).value;
+  return static_cast<const PhysicalConstantExpr&>(*expr).value;
 }
 
 std::vector<Value> ConstBoundValues(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs) {
   std::vector<Value> out;
   out.reserve(exprs.size());
   for (const auto& e : exprs) {
@@ -397,8 +397,8 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
     auto* upd = static_cast<const PhysicalUpdateNode*>(p.get());
     ASSERT_EQ(upd->assignments.size(), 2u);
     EXPECT_EQ(upd->assignments[0].col_idx, 1u);
-    ASSERT_EQ(upd->assignments[0].value->kind, BoundExprKind::CONSTANT);
-    EXPECT_EQ(static_cast<const BoundConstantExpr*>(upd->assignments[0].value.get())->value,
+    ASSERT_EQ(upd->assignments[0].value->kind, PhysicalExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const PhysicalConstantExpr*>(upd->assignments[0].value.get())->value,
               Value::MakeInt4(21));
 
     ASSERT_EQ(upd->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);

@@ -429,9 +429,9 @@ TEST(ReverseScanUnitTest,
       -> std::vector<std::optional<int32_t>> {
     auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                         AccessMode::READ_ONLY);
-    IndexScanSpec spec;
+    PhysicalIndexScanSpec spec;
     spec.index = std::move(idx);
-    spec.ranges.push_back(IndexScanRange{});
+    spec.ranges.push_back(PhysicalIndexScanRange{});
     spec.scan_direction = dir;
     spec.unique_nulls_first = unique_nulls_first;
 

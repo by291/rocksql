@@ -207,7 +207,7 @@ void TopNState::Cleanup() noexcept {
 // =============================================================================
 
 TopNSink::TopNSink(std::shared_ptr<TopNState> state,
-                   std::vector<BoundOrderByItem> order_by,
+                   std::vector<PhysicalOrderByItem> order_by,
                    std::vector<LogicalType> schema_types,
                    const ExecContext* exec_ctx)
     : state_(std::move(state)),
@@ -216,7 +216,7 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
       exec_ctx_(exec_ctx),
       key_exec_(exec_ctx) {
   key_vecs_.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     if (ob.expr == nullptr) {
       key_exec_valid_ = false;
       key_exec_.ClearExpressions();
@@ -238,7 +238,7 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
 
   std::vector<LogicalType> combined_types;
   combined_types.reserve(order_by_.size() + schema_types_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     state_->order_specs.push_back(SortOrderSpec{ob.is_desc, ob.nulls_first});
     combined_types.push_back((ob.expr != nullptr)
                                  ? ob.expr->return_type
@@ -262,11 +262,11 @@ TopNSink::TopNSink(std::shared_ptr<TopNState> state,
   }
 }
 
-std::vector<BoundOrderByItem> TopNSink::CloneOrderByForFallback() const {
-  std::vector<BoundOrderByItem> cloned;
+std::vector<PhysicalOrderByItem> TopNSink::CloneOrderByForFallback() const {
+  std::vector<PhysicalOrderByItem> cloned;
   cloned.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
-    cloned.push_back(BoundOrderByItem{
+  for (const PhysicalOrderByItem& ob : order_by_) {
+    cloned.push_back(PhysicalOrderByItem{
         ob.expr ? ob.expr->Clone() : nullptr, ob.is_desc, ob.nulls_first});
   }
   return cloned;

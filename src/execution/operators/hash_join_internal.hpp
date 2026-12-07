@@ -278,7 +278,7 @@ inline void CloneJoinWorkerMetadata(const HashJoinState& src,
 // reusable output `Vector` slots in `out_vecs`. If any key is null, leaves
 // `exec` incomplete so `EvaluateKeyExpressions` returns `INTERNAL_ERROR`.
 inline void InitKeyExecutorAndBuffers(
-    const std::vector<std::unique_ptr<BoundExpr>>& keys,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& keys,
     ExpressionExecutor* exec, std::vector<Vector>* out_vecs) {
   out_vecs->clear();
   out_vecs->reserve(keys.size());
@@ -301,7 +301,7 @@ inline void InitKeyExecutorAndBuffers(
 }
 
 [[nodiscard]] inline Status EvaluateKeyExpressions(
-    const std::vector<std::unique_ptr<BoundExpr>>& keys,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& keys,
     ExpressionExecutor* exec, const DataChunk& chunk,
     std::vector<Vector>* out_vecs) {
   if (exec->expression_count() != keys.size()) {
@@ -333,7 +333,7 @@ inline void InitKeyExecutorAndBuffers(
 // use and syncs `ExecContext` (handling both `spilled_probe_local`, where
 // `residual_condition`/`mark_test_expr` are populated after `HashJoinState`
 // construction, and `AdaptiveInljProbeOp`, where `exec_ctx` is set post-build).
-inline void EnsureLocalResidualExecutor(const BoundExpr& expr,
+inline void EnsureLocalResidualExecutor(const PhysicalExpr& expr,
                                         const ExecContext* ctx,
                                         ExpressionExecutor* exec) {
   exec->SetContext(ctx);

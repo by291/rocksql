@@ -268,8 +268,8 @@ void PartitionedTopNState::Cleanup() noexcept {
 
 PartitionedTopNSink::PartitionedTopNSink(
     std::shared_ptr<PartitionedTopNState> state,
-    std::vector<std::unique_ptr<BoundExpr>> partition_by,
-    std::vector<BoundOrderByItem> order_by,
+    std::vector<std::unique_ptr<PhysicalExpr>> partition_by,
+    std::vector<PhysicalOrderByItem> order_by,
     std::vector<LogicalType> child_types, const ExecContext* exec_ctx)
     : state_(std::move(state)),
       partition_by_(std::move(partition_by)),
@@ -291,7 +291,7 @@ PartitionedTopNSink::PartitionedTopNSink(
   }
 
   order_vecs_.reserve(order_by_.size());
-  for (const BoundOrderByItem& ob : order_by_) {
+  for (const PhysicalOrderByItem& ob : order_by_) {
     if (ob.expr == nullptr) {
       order_exec_valid_ = false;
       order_exec_.ClearExpressions();
@@ -333,19 +333,19 @@ PartitionedTopNSink::PartitionedTopNSink(
   state_->layout = RowLayout(std::move(layout_types));
 }
 
-std::vector<BoundOrderByItem> PartitionedTopNSink::BuildFallbackSortItems()
+std::vector<PhysicalOrderByItem> PartitionedTopNSink::BuildFallbackSortItems()
     const {
-  std::vector<BoundOrderByItem> items;
+  std::vector<PhysicalOrderByItem> items;
   items.reserve(partition_by_.size() + order_by_.size());
   for (const auto& p : partition_by_) {
-    items.push_back(BoundOrderByItem{
+    items.push_back(PhysicalOrderByItem{
         p ? p->Clone() : nullptr,
         /*is_desc=*/false,
         /*nulls_first=*/true,
     });
   }
   for (const auto& ob : order_by_) {
-    items.push_back(BoundOrderByItem{
+    items.push_back(PhysicalOrderByItem{
         ob.expr ? ob.expr->Clone() : nullptr,
         ob.is_desc,
         ob.nulls_first,

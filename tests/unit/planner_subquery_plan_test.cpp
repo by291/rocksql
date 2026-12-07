@@ -29,6 +29,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -90,28 +91,28 @@ std::unique_ptr<PhysicalPlanNode> BuildPhysPlan(Database& db,
   return std::move(phys).value();
 }
 
-// Recursively collects every `BoundSubqueryExpr*` attached to `expr` (including
-// nested subqueries inside `test_expr`).
-void CollectSubqueryExprs(const BoundExpr* expr,
-                          std::vector<const BoundSubqueryExpr*>* out) {
+// Recursively collects every `PhysicalSubqueryExpr*` attached to `expr`
+// (including nested subqueries inside `test_expr`).
+void CollectSubqueryExprs(const PhysicalExpr* expr,
+                          std::vector<const PhysicalSubqueryExpr*>* out) {
   if (expr == nullptr) {
     return;
   }
-  VisitBoundExpr(*expr, [out](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::SUBQUERY) {
-      out->push_back(&static_cast<const BoundSubqueryExpr&>(node));
+  VisitPhysicalExpr(*expr, [out](const PhysicalExpr& node) {
+    if (node.kind == PhysicalExprKind::SUBQUERY) {
+      out->push_back(&static_cast<const PhysicalSubqueryExpr&>(node));
     }
   });
 }
 
-// Walks `plan` and collects every `BoundSubqueryExpr*` attached to visible
+// Walks `plan` and collects every `PhysicalSubqueryExpr*` attached to visible
 // operator expressions.
 void CollectPlanSubqueries(const PhysicalPlanNode& node,
-                           std::vector<const BoundSubqueryExpr*>* out) {
+                           std::vector<const PhysicalSubqueryExpr*>* out) {
   switch (node.kind) {
     case PhysicalPlanKind::INDEX_SCAN: {
       const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
-      for (const IndexScanRange& rng : scan.spec.ranges) {
+      for (const PhysicalIndexScanRange& rng : scan.spec.ranges) {
         for (const auto& e : rng.eq_prefix_exprs) {
           CollectSubqueryExprs(e.get(), out);
         }
@@ -205,31 +206,31 @@ TEST(PlannerSubqueryPlanTest,
   auto phys = BuildPhysPlan(*env.db, kComplexSql);
   ASSERT_NE(phys, nullptr);
 
-  std::vector<const BoundSubqueryExpr*> subs;
+  std::vector<const PhysicalSubqueryExpr*> subs;
   CollectPlanSubqueries(*phys, &subs);
-  // Surviving `BoundSubqueryExpr`s: `ARRAY`, `(SELECT MIN(u.id))`,
+  // Surviving `PhysicalSubqueryExpr`s: `ARRAY`, `(SELECT MIN(u.id))`,
   // `(SELECT MIN) IN (SELECT u.id)`, and `LIMIT (SELECT COUNT(*))`.
   ASSERT_GE(subs.size(), 4u);
 
-  for (const BoundSubqueryExpr* sub : subs) {
+  for (const PhysicalSubqueryExpr* sub : subs) {
     ASSERT_NE(sub, nullptr);
     ASSERT_NE(sub->compiled_plan, nullptr)
-        << "BoundSubqueryExpr must be eagerly compiled by CreatePhysicalPlan";
+        << "PhysicalSubqueryExpr must be eagerly compiled by CreatePhysicalPlan";
 
     // `Clone()` must share the exact same immutable `PhysicalPlanNode*` pointer
     // in O(1) so telemetry node pointers match across `PipelineBuilder`.
     auto cloned_expr = sub->Clone();
-    ASSERT_EQ(cloned_expr->kind, BoundExprKind::SUBQUERY);
+    ASSERT_EQ(cloned_expr->kind, PhysicalExprKind::SUBQUERY);
     const auto& cloned_sub =
-        static_cast<const BoundSubqueryExpr&>(*cloned_expr);
+        static_cast<const PhysicalSubqueryExpr&>(*cloned_expr);
     EXPECT_EQ(cloned_sub.compiled_plan.get(), sub->compiled_plan.get());
   }
 
-  // 2. Uncorrelated scalar subquery inside PK `IndexScanSpec` bound also gets
-  //    precompiled during `CreatePhysicalPlan`.
+  // 2. Uncorrelated scalar subquery inside PK `PhysicalIndexScanSpec` bound
+  //    also gets precompiled during `CreatePhysicalPlan`.
   auto idx_phys = BuildPhysPlan(
       *env.db, "SELECT v FROM u WHERE id = (SELECT MIN(u.id) FROM u)");
-  std::vector<const BoundSubqueryExpr*> idx_subs;
+  std::vector<const PhysicalSubqueryExpr*> idx_subs;
   CollectPlanSubqueries(*idx_phys, &idx_subs);
   ASSERT_EQ(idx_subs.size(), 1u);
   ASSERT_NE(idx_subs[0]->compiled_plan, nullptr);
@@ -281,7 +282,7 @@ TEST(PlannerSubqueryPlanTest,
       "FROM a ORDER BY a.id";
 
   auto phys = BuildPhysPlan(*env.db, kTwoLevelSubplanSql);
-  std::vector<const BoundSubqueryExpr*> outer_subs;
+  std::vector<const PhysicalSubqueryExpr*> outer_subs;
   CollectPlanSubqueries(*phys, &outer_subs);
   ASSERT_EQ(outer_subs.size(), 1u);
   ASSERT_NE(outer_subs[0]->compiled_plan, nullptr);
@@ -325,12 +326,14 @@ TEST(PlannerSubqueryPlanTest,
   ASSERT_EQ(sel.select_list.size(), 1u);
   ASSERT_EQ(sel.select_list[0].expr->kind, BoundExprKind::SUBQUERY);
 
-  const auto& uncompiled =
-      static_cast<const BoundSubqueryExpr&>(*sel.select_list[0].expr);
+  // Construct an uncompiled `PhysicalSubqueryExpr` directly (`compiled_plan ==
+  // nullptr`): executing it must fail fast with `INTERNAL_ERROR` rather than
+  // compiling lazily inside `ExpressionExecutor`.
+  PhysicalSubqueryExpr uncompiled(SubqueryKind::SCALAR,
+                                  LogicalType{TypeId::INT8}, nullptr,
+                                  /*is_correlated=*/false, /*subquery_id=*/0);
   EXPECT_EQ(uncompiled.compiled_plan, nullptr);
 
-  // Executing an uncompiled `BoundSubqueryExpr` directly must fail fast with
-  // `INTERNAL_ERROR` rather than compiling lazily inside `ExpressionExecutor`.
   DataChunk chunk;
   chunk.Initialize(std::vector<LogicalType>{}, 1);
   chunk.SetCardinality(1);
@@ -342,7 +345,7 @@ TEST(PlannerSubqueryPlanTest,
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
 
-  // Even on a 0-row `DataChunk`, an uncompiled `BoundSubqueryExpr` must fail
+  // Even on a 0-row `DataChunk`, an uncompiled `PhysicalSubqueryExpr` must fail
   // fast with `INTERNAL_ERROR` rather than silently succeeding.
   DataChunk empty_chunk;
   empty_chunk.Initialize(std::vector<LogicalType>{}, 0);
@@ -675,7 +678,7 @@ TEST(PlannerSubqueryPlanTest,
                                           env.db->catalog()->View());
   auto phys_live = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View());
   ASSERT_TRUE(phys_live.ok());
-  std::vector<const BoundSubqueryExpr*> live_subs;
+  std::vector<const PhysicalSubqueryExpr*> live_subs;
   CollectPlanSubqueries(*phys_live.value(), &live_subs);
   ASSERT_EQ(live_subs.size(), 1u);
   ASSERT_NE(live_subs[0]->compiled_plan, nullptr);

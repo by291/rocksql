@@ -558,16 +558,17 @@ TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopF
     auto outer_tbl = catalog->GetTable("public", "big_outer").value();
     auto inner_tbl = catalog->GetTable("public", "big_inner").value();
 
-    auto run_nlj = [&](JoinType jt, std::unique_ptr<BoundExpr> cond) {
+    auto run_nlj = [&](JoinType jt, std::unique_ptr<PhysicalExpr> cond) {
       auto left = std::make_unique<PhysicalSeqScanNode>(
           outer_tbl, std::vector<uint32_t>{0, 1},
           std::vector<ColumnSchema>{{"k", {TypeId::INT4}},
                                     {"thresh", {TypeId::INT4}}});
       auto right = std::make_unique<PhysicalFilterNode>(
-          std::make_unique<BoundBinaryExpr>(
+          std::make_unique<PhysicalBinaryExpr>(
               BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-              std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-              std::make_unique<BoundConstantExpr>(Value::MakeInt4(42))),
+              std::make_unique<PhysicalColumnRefExpr>(
+                  0u, LogicalType{TypeId::INT4}),
+              std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(42))),
           std::vector<ColumnSchema>{{"k", {TypeId::INT4}},
                                     {"val", {TypeId::INT4}}},
           std::make_unique<PhysicalSeqScanNode>(
@@ -586,16 +587,20 @@ TEST(SubqueryDecorrelateBasicTest, MultiBatchSemiAntiDuplicateKeysAndNestedLoopF
     // Non-equi condition: `outer.k = inner.k AND inner.val > outer.thresh`
     // (only k=42 matches inner k=42).
     auto make_cond = []() {
-      auto c1 = std::make_unique<BoundBinaryExpr>(
+      auto c1 = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-          std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4}));
-      auto c2 = std::make_unique<BoundBinaryExpr>(
+          std::make_unique<PhysicalColumnRefExpr>(0u,
+                                                  LogicalType{TypeId::INT4}),
+          std::make_unique<PhysicalColumnRefExpr>(2u,
+                                                  LogicalType{TypeId::INT4}));
+      auto c2 = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::INT4}),
-          std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}));
-      return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(c1),
-                                             std::move(c2));
+          std::make_unique<PhysicalColumnRefExpr>(3u,
+                                                  LogicalType{TypeId::INT4}),
+          std::make_unique<PhysicalColumnRefExpr>(1u,
+                                                  LogicalType{TypeId::INT4}));
+      return std::make_unique<PhysicalBoolExpr>(BoolOp::AND, std::move(c1),
+                                                std::move(c2));
     };
 
     auto semi_rows = run_nlj(JoinType::SEMI, make_cond());

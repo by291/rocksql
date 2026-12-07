@@ -5,7 +5,7 @@
 //   - NULL propagation (1 / NULL -> NULL) and IS NULL / IS NOT NULL
 //   - FLAT, CONSTANT, and chained DICTIONARY Vector slicing & StringHeap arena
 //   - Zero-column DataChunk support and PG float comparison semantics
-//   - BoundCastExpr delegation to Value::CastTo (22P02 / 22003)
+//   - PhysicalCastExpr delegation to Value::CastTo (22P02 / 22003)
 
 #include <gtest/gtest.h>
 
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
+#include "planner/physical_expr.hpp"
 #include "common/memory_manager.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
@@ -35,9 +35,9 @@ TEST(VectorExecTest, ThreeValuedLogicAndNullPropagation) {
   chunk.data(0).SetValue(3, Value::Null(TypeId::BOOLEAN)); chunk.data(1).SetValue(3, Value::MakeBool(false));
   chunk.SetCardinality(4);
 
-  auto c0 = std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN});
-  auto c1 = std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN});
-  BoundBoolExpr and_expr(BoolOp::AND, std::move(c0), std::move(c1));
+  auto c0 = std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN});
+  auto c1 = std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN});
+  PhysicalBoolExpr and_expr(BoolOp::AND, std::move(c0), std::move(c1));
 
   Vector out({TypeId::BOOLEAN}, 4);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(and_expr, chunk, &out).ok());
@@ -47,10 +47,10 @@ TEST(VectorExecTest, ThreeValuedLogicAndNullPropagation) {
   EXPECT_EQ(out.GetValue(3).GetBool(), false);  // NULL AND F = FALSE
 
   // Select excludes both FALSE and NULL
-  BoundBoolExpr or_expr(
+  PhysicalBoolExpr or_expr(
       BoolOp::OR,
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN}),
-      std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::BOOLEAN}),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::BOOLEAN}));
   SelectionVector sel;
   auto matched = ExpressionExecutor::Select(or_expr, chunk, &sel);
   ASSERT_TRUE(matched.ok());
@@ -66,10 +66,10 @@ TEST(VectorExecTest, OverflowAndDivisionByZeroAndDictionarySlice) {
   chunk.data(0).SetValue(1, Value::MakeInt4(10));
   chunk.SetCardinality(2);
 
-  BoundBinaryExpr add_overflow(
+  PhysicalBinaryExpr add_overflow(
       BinaryOp::ADD, {TypeId::INT4},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
   Vector out({TypeId::INT4}, 2);
   auto st = ExpressionExecutor::Evaluate(add_overflow, chunk, &out);
   EXPECT_FALSE(st.ok());
@@ -78,10 +78,10 @@ TEST(VectorExecTest, OverflowAndDivisionByZeroAndDictionarySlice) {
   // Slice to row 1 only (10), then divide by 0 -> 22012
   SelectionVector sel{{1}};
   chunk.Slice(sel, 1);
-  BoundBinaryExpr div_zero(
+  PhysicalBinaryExpr div_zero(
       BinaryOp::DIV, {TypeId::INT4},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
   st = ExpressionExecutor::Evaluate(div_zero, chunk, &out);
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::DIVISION_BY_ZERO);
@@ -186,7 +186,7 @@ TEST(VectorExecTest, ZeroColumnDataChunkAndConstantEvaluation) {
   chunk.Slice(sel, 3);
   EXPECT_EQ(chunk.size(), 3u);
 
-  BoundConstantExpr lit(Value::MakeInt4(42));
+  PhysicalConstantExpr lit(Value::MakeInt4(42));
   Vector out({TypeId::INT4}, 3);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(lit, chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetInt4(), 42);
@@ -196,14 +196,14 @@ TEST(VectorExecTest, ZeroColumnDataChunkAndConstantEvaluation) {
   EXPECT_EQ(chunk.size(), 0u);
 
   // Empty chunk evaluation does not trigger division by zero.
-  BoundBinaryExpr div_zero(
+  PhysicalBinaryExpr div_zero(
       BinaryOp::DIV, {TypeId::INT4},
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
   EXPECT_TRUE(ExpressionExecutor::Evaluate(div_zero, chunk, &out).ok());
 
   SelectionVector empty_sel;
-  BoundConstantExpr true_pred(Value::MakeBool(true));
+  PhysicalConstantExpr true_pred(Value::MakeBool(true));
   auto empty_match = ExpressionExecutor::Select(true_pred, chunk, &empty_sel);
   ASSERT_TRUE(empty_match.ok());
   EXPECT_EQ(empty_match.value(), 0u);
@@ -217,8 +217,8 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
   // INT32_MIN negation -> 22003
   {
     chunk.data(0).SetInt4(0, std::numeric_limits<int32_t>::min());
-    BoundUnaryExpr neg(UnaryOp::MINUS, {TypeId::INT4},
-                       std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}));
+    PhysicalUnaryExpr neg(UnaryOp::MINUS, {TypeId::INT4},
+                       std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
     Vector out({TypeId::INT4}, 1);
     Status st = ExpressionExecutor::Evaluate(neg, chunk, &out);
     EXPECT_FALSE(st.ok());
@@ -228,19 +228,19 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
   // INT32_MIN / -1 -> 22003, while INT32_MIN % -1 -> 0
   {
     chunk.data(0).SetInt4(0, std::numeric_limits<int32_t>::min());
-    BoundBinaryExpr div_min(
+    PhysicalBinaryExpr div_min(
         BinaryOp::DIV, {TypeId::INT4},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(-1)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(-1)));
     Vector out({TypeId::INT4}, 1);
     Status st = ExpressionExecutor::Evaluate(div_min, chunk, &out);
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-    BoundBinaryExpr mod_min(
+    PhysicalBinaryExpr mod_min(
         BinaryOp::MOD, {TypeId::INT4},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(-1)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(-1)));
     ASSERT_TRUE(ExpressionExecutor::Evaluate(mod_min, chunk, &out).ok());
     EXPECT_EQ(out.GetValue(0).GetInt4(), 0);
   }
@@ -253,25 +253,25 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
     i8_chunk.SetCardinality(1);
     Vector out({TypeId::INT8}, 1);
 
-    BoundBinaryExpr mul_ov(
+    PhysicalBinaryExpr mul_ov(
         BinaryOp::MUL, {TypeId::INT8},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT8}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt8(2)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT8}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(2)));
     Status st = ExpressionExecutor::Evaluate(mul_ov, i8_chunk, &out);
     EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
     i8_chunk.data(0).SetInt8(0, std::numeric_limits<int64_t>::min());
-    BoundBinaryExpr sub_ov(
+    PhysicalBinaryExpr sub_ov(
         BinaryOp::SUB, {TypeId::INT8},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT8}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt8(1)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT8}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(1)));
     st = ExpressionExecutor::Evaluate(sub_ov, i8_chunk, &out);
     EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
 
-    BoundBinaryExpr mod_zero(
+    PhysicalBinaryExpr mod_zero(
         BinaryOp::MOD, {TypeId::INT8},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT8}),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt8(0)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT8}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(0)));
     st = ExpressionExecutor::Evaluate(mod_zero, i8_chunk, &out);
     EXPECT_EQ(st.sql_state(), SqlState::DIVISION_BY_ZERO);
   }
@@ -283,10 +283,10 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
     null_chunk.data(0).SetNull(0);
     null_chunk.SetCardinality(1);
 
-    BoundBinaryExpr div_null(
+    PhysicalBinaryExpr div_null(
         BinaryOp::DIV, {TypeId::INT4},
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
     Vector out({TypeId::INT4}, 1);
     ASSERT_TRUE(ExpressionExecutor::Evaluate(div_null, null_chunk, &out).ok());
     EXPECT_TRUE(out.GetValue(0).IsNull());
@@ -303,10 +303,10 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
       for (double den : {0.0, -0.0}) {
         f_chunk.data(0).SetFloat8(0, num);
         f_chunk.data(1).SetFloat8(0, den);
-        BoundBinaryExpr fdiv(
+        PhysicalBinaryExpr fdiv(
             BinaryOp::DIV, {TypeId::FLOAT8},
-            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+            std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
+            std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
         Status st = ExpressionExecutor::Evaluate(fdiv, f_chunk, &out);
         EXPECT_FALSE(st.ok());
         EXPECT_EQ(st.sql_state(), SqlState::DIVISION_BY_ZERO);
@@ -315,10 +315,10 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
 
     f_chunk.data(0).SetFloat8(0, 1e308);
     f_chunk.data(1).SetFloat8(0, 10.0);
-    BoundBinaryExpr fmul(
+    PhysicalBinaryExpr fmul(
         BinaryOp::MUL, {TypeId::FLOAT8},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
     Status st = ExpressionExecutor::Evaluate(fmul, f_chunk, &out);
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::NUMERIC_OUT_OF_RANGE);
@@ -326,10 +326,10 @@ TEST(VectorExecTest, CheckedArithmeticEdgeCasesAndFloatRules) {
     // Non-finite operand (Inf + 1.0) remains Inf without raising 22003.
     f_chunk.data(0).SetFloat8(0, std::numeric_limits<double>::infinity());
     f_chunk.data(1).SetFloat8(0, 1.0);
-    BoundBinaryExpr fadd(
+    PhysicalBinaryExpr fadd(
         BinaryOp::ADD, {TypeId::FLOAT8},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
     ASSERT_TRUE(ExpressionExecutor::Evaluate(fadd, f_chunk, &out).ok());
     EXPECT_TRUE(std::isinf(out.GetValue(0).GetFloat8()));
   }
@@ -344,20 +344,20 @@ TEST(VectorExecTest, NaryBoolNotShortCircuitAndNullTest) {
   chunk.SetCardinality(3);
 
   // (col0 != 0) AND ((10 / col0) > 1): row 0 short-circuits FALSE without div0!
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::make_unique<BoundBinaryExpr>(
+  std::vector<std::unique_ptr<PhysicalExpr>> args;
+  args.push_back(std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
-  args.push_back(std::make_unique<BoundBinaryExpr>(
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))));
+  args.push_back(std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-      std::make_unique<BoundBinaryExpr>(
+      std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::DIV, LogicalType{TypeId::INT4},
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)),
-          std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4})),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
-  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
-  BoundBoolExpr nary_and(BoolOp::AND, std::move(args));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)),
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4})),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1))));
+  args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeBool(true)));
+  PhysicalBoolExpr nary_and(BoolOp::AND, std::move(args));
 
   Vector out({TypeId::BOOLEAN}, 3);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(nary_and, chunk, &out).ok());
@@ -366,36 +366,36 @@ TEST(VectorExecTest, NaryBoolNotShortCircuitAndNullTest) {
   EXPECT_TRUE(out.GetValue(2).IsNull());
 
   // NOT over (F, T, NULL) -> (T, F, NULL)
-  BoundBoolExpr not_expr(
+  PhysicalBoolExpr not_expr(
       BoolOp::NOT,
-      std::make_unique<BoundBinaryExpr>(
+      std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}),
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}),
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(not_expr, chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetBool(), true);
   EXPECT_EQ(out.GetValue(1).GetBool(), false);
   EXPECT_TRUE(out.GetValue(2).IsNull());
 
   // IS NULL / IS NOT NULL always produce non-NULL BOOLEAN
-  BoundNullTestExpr is_null(
+  PhysicalNullTestExpr is_null(
       NullTestOp::IS_NULL,
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(is_null, chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetBool(), false);
   EXPECT_EQ(out.GetValue(1).GetBool(), false);
   EXPECT_EQ(out.GetValue(2).GetBool(), true);
 
-  BoundNullTestExpr is_not_null(
+  PhysicalNullTestExpr is_not_null(
       NullTestOp::IS_NOT_NULL,
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(is_not_null, chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetBool(), true);
   EXPECT_EQ(out.GetValue(1).GetBool(), true);
   EXPECT_EQ(out.GetValue(2).GetBool(), false);
 
   // Select on SQL_NULL predicate excludes all rows cleanly
-  BoundConstantExpr sql_null_pred(Value::Null(TypeId::SQL_NULL));
+  PhysicalConstantExpr sql_null_pred(Value::Null(TypeId::SQL_NULL));
   SelectionVector sel;
   auto matched = ExpressionExecutor::Select(sql_null_pred, chunk, &sel);
   ASSERT_TRUE(matched.ok());
@@ -416,10 +416,10 @@ TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
   f_chunk.data(1).SetNull(3);
   f_chunk.SetCardinality(4);
 
-  BoundBinaryExpr eq_expr(
+  PhysicalBinaryExpr eq_expr(
       BinaryOp::EQ, {TypeId::BOOLEAN},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-      std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
   Vector out({TypeId::BOOLEAN}, 4);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(eq_expr, f_chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetBool(), true);   // -0.0 == +0.0
@@ -427,10 +427,10 @@ TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
   EXPECT_EQ(out.GetValue(2).GetBool(), false);  // NaN != +Inf
   EXPECT_TRUE(out.GetValue(3).IsNull());        // NULL = NULL -> NULL
 
-  BoundBinaryExpr gt_expr(
+  PhysicalBinaryExpr gt_expr(
       BinaryOp::GT, {TypeId::BOOLEAN},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
-      std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::FLOAT8}),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::FLOAT8}));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(gt_expr, f_chunk, &out).ok());
   EXPECT_EQ(out.GetValue(2).GetBool(), true);   // NaN > +Inf in PG
 
@@ -444,17 +444,17 @@ TEST(VectorExecTest, PgFloatComparisonsTextComparisonsAndCasts) {
   t_chunk.data(1).SetText(1, "bad");
   t_chunk.SetCardinality(2);
 
-  BoundBinaryExpr text_lt(
+  PhysicalBinaryExpr text_lt(
       BinaryOp::LT, {TypeId::BOOLEAN},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::TEXT}),
-      std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::TEXT}),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}));
   ASSERT_TRUE(ExpressionExecutor::Evaluate(text_lt, t_chunk, &out).ok());
   EXPECT_EQ(out.GetValue(0).GetBool(), true);
   EXPECT_EQ(out.GetValue(1).GetBool(), true);  // '4' (0x34) < 'b' (0x62)
 
-  // BoundCastExpr delegates to Value::CastTo (22P02 on invalid text)
-  BoundCastExpr cast_i4(
-      std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT}),
+  // PhysicalCastExpr delegates to Value::CastTo (22P02 on invalid text)
+  PhysicalCastExpr cast_i4(
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT}),
       LogicalType{TypeId::INT4});
   Vector i4_out({TypeId::INT4}, 2);
   Status st = ExpressionExecutor::Evaluate(cast_i4, t_chunk, &i4_out);
@@ -650,20 +650,20 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
 
   // Build 400 rows each carrying a 256-byte TEXT constant (~100 KiB payload)
   // plus one non-constant arithmetic expression on row 0.
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+  std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> rows;
   rows.reserve(400);
   const std::string payload(256, 'v');
   for (int32_t i = 0; i < 400; ++i) {
-    std::vector<std::unique_ptr<BoundExpr>> row;
+    std::vector<std::unique_ptr<PhysicalExpr>> row;
     if (i == 0) {
-      row.push_back(std::make_unique<BoundBinaryExpr>(
+      row.push_back(std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::ADD, LogicalType{TypeId::INT4},
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)),
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))));
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)),
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(5))));
     } else {
-      row.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(i)));
+      row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(i)));
     }
-    row.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText(payload)));
+    row.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeText(payload)));
     rows.push_back(std::move(row));
   }
 

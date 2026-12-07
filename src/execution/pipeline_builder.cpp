@@ -28,7 +28,7 @@
 #include <utility>
 #include <vector>
 
-#include "binder/bound_expr_visitor.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/olap_plan_classifier.hpp"
 #include "execution/runtime_filter.hpp"
@@ -99,12 +99,12 @@ void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
   if (!needs->subquery_cache) {
     ForEachPhysicalNodeExpr(
         *node,
-        [&](const BoundExpr& root_expr) {
+        [&](const PhysicalExpr& root_expr) {
           if (needs->subquery_cache) {
             return;
           }
-          VisitBoundExpr(root_expr, [&](const BoundExpr& expr) {
-            if (expr.kind == BoundExprKind::SUBQUERY) {
+          VisitPhysicalExpr(root_expr, [&](const PhysicalExpr& expr) {
+            if (expr.kind == PhysicalExprKind::SUBQUERY) {
               needs->subquery_cache = true;
             }
           });
@@ -205,10 +205,10 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
   // expressions with `loops = 0` (including hidden EPQ shadow predicates).
   ForEachPhysicalNodeExpr(
       node,
-      [telemetry](const BoundExpr& expr) {
-        VisitBoundExpr(expr, [telemetry](const BoundExpr& e) {
-          if (e.kind == BoundExprKind::SUBQUERY) {
-            const auto& sub = static_cast<const BoundSubqueryExpr&>(e);
+      [telemetry](const PhysicalExpr& expr) {
+        VisitPhysicalExpr(expr, [telemetry](const PhysicalExpr& e) {
+          if (e.kind == PhysicalExprKind::SUBQUERY) {
+            const auto& sub = static_cast<const PhysicalSubqueryExpr&>(e);
             if (sub.compiled_plan != nullptr) {
               RegisterPlanTelemetry(*sub.compiled_plan, telemetry,
                                     /*increment_loops=*/false);
@@ -481,9 +481,9 @@ LoweredChain EmitBreaker(LowerChainContext& ctx, LoweredChain child,
   return out;
 }
 
-std::vector<std::unique_ptr<BoundExpr>> CloneBoundExprs(
-    const std::vector<std::unique_ptr<BoundExpr>>& exprs) {
-  std::vector<std::unique_ptr<BoundExpr>> cloned;
+std::vector<std::unique_ptr<PhysicalExpr>> ClonePhysicalExprs(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& exprs) {
+  std::vector<std::unique_ptr<PhysicalExpr>> cloned;
   cloned.reserve(exprs.size());
   for (const auto& e : exprs) {
     cloned.push_back(e ? e->Clone() : nullptr);
@@ -491,22 +491,22 @@ std::vector<std::unique_ptr<BoundExpr>> CloneBoundExprs(
   return cloned;
 }
 
-std::vector<std::unique_ptr<BoundAggExpr>> CloneBoundAggs(
-    const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) {
-  std::vector<std::unique_ptr<BoundAggExpr>> cloned;
+std::vector<PhysicalAggSpec> ClonePhysicalAggs(
+    const std::vector<PhysicalAggSpec>& aggs) {
+  std::vector<PhysicalAggSpec> cloned;
   cloned.reserve(aggs.size());
   for (const auto& a : aggs) {
-    cloned.push_back(a ? a->CloneAgg() : nullptr);
+    cloned.push_back(a.Clone());
   }
   return cloned;
 }
 
-std::vector<BoundOrderByItem> CloneOrderBy(
-    const std::vector<BoundOrderByItem>& items) {
-  std::vector<BoundOrderByItem> cloned;
+std::vector<PhysicalOrderByItem> CloneOrderBy(
+    const std::vector<PhysicalOrderByItem>& items) {
+  std::vector<PhysicalOrderByItem> cloned;
   cloned.reserve(items.size());
-  for (const BoundOrderByItem& ob : items) {
-    cloned.push_back(BoundOrderByItem{
+  for (const PhysicalOrderByItem& ob : items) {
+    cloned.push_back(PhysicalOrderByItem{
         ob.expr ? ob.expr->Clone() : nullptr,
         ob.is_desc,
         ob.nulls_first,
@@ -516,7 +516,7 @@ std::vector<BoundOrderByItem> CloneOrderBy(
 }
 
 Result<std::optional<int64_t>> EvaluateLimitOrOffsetExpr(
-    const BoundExpr* expr, std::string_view clause_name,
+    const PhysicalExpr* expr, std::string_view clause_name,
     const ExecContext* exec_ctx) {
   if (expr == nullptr) {
     return std::optional<int64_t>{std::nullopt};
@@ -566,20 +566,20 @@ bool PlanNodeExprsNeedSerial(const PhysicalPlanNode* node) noexcept {
   bool serial = false;
   ForEachPhysicalNodeExpr(
       *node,
-      [&serial](const BoundExpr& expr) {
+      [&serial](const PhysicalExpr& expr) {
         if (serial) {
           return;
         }
-        VisitBoundExpr(expr, [&serial](const BoundExpr& e) {
+        VisitPhysicalExpr(expr, [&serial](const PhysicalExpr& e) {
           if (serial) {
             return;
           }
-          if (e.kind == BoundExprKind::SUBQUERY) {
+          if (e.kind == PhysicalExprKind::SUBQUERY) {
             serial = true;
             return;
           }
-          if (e.kind == BoundExprKind::SCALAR_FUNC) {
-            const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+          if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+            const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
             if (sf.func != nullptr &&
                 sf.func->volatility == FunctionVolatility::VOLATILE) {
               serial = true;

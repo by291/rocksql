@@ -67,7 +67,7 @@ uint64_t EstimateValuePayloadBytes(const Value& val) noexcept {
 
 PhysicalValues::PhysicalValues(
     std::vector<LogicalType> output_types,
-    const std::vector<std::vector<std::unique_ptr<BoundExpr>>>* rows,
+    const std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>* rows,
     const ExecContext* exec_ctx)
     : tracker_(exec_ctx != nullptr ? exec_ctx->services.memory_manager
                                    : nullptr,
@@ -106,7 +106,7 @@ Status PhysicalValues::AccountMemoryOnce() {
   size_t cells_seen = 0;
 
   for (const auto& row_exprs : *rows_ref_) {
-    for (const std::unique_ptr<BoundExpr>& cell : row_exprs) {
+    for (const std::unique_ptr<PhysicalExpr>& cell : row_exprs) {
       if ((cells_seen++ % kCancelCheckCellStride) == 0 &&
           exec_ctx_ != nullptr) {
         if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
@@ -114,9 +114,9 @@ Status PhysicalValues::AccountMemoryOnce() {
         }
       }
 
-      if (cell != nullptr && cell->kind == BoundExprKind::CONSTANT) {
+      if (cell != nullptr && cell->kind == PhysicalExprKind::CONSTANT) {
         total_bytes += EstimateValuePayloadBytes(
-            static_cast<const BoundConstantExpr&>(*cell).value);
+            static_cast<const PhysicalConstantExpr&>(*cell).value);
       } else {
         total_bytes += sizeof(Value);
       }
@@ -194,7 +194,7 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
         }
       }
 
-      const std::unique_ptr<BoundExpr>& cell = row_exprs[c];
+      const std::unique_ptr<PhysicalExpr>& cell = row_exprs[c];
       if (cell == nullptr) {
         Close();
         return Status::Error(
@@ -202,8 +202,8 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
             "PhysicalValues::GetData encountered null cell expression");
       }
 
-      if (cell->kind == BoundExprKind::CONSTANT) {
-        const Value& val = static_cast<const BoundConstantExpr&>(*cell).value;
+      if (cell->kind == PhysicalExprKind::CONSTANT) {
+        const Value& val = static_cast<const PhysicalConstantExpr&>(*cell).value;
         chunk->data(c).SetValue(out_row, val);
       } else {
         // Lazily initialize reusable 1-row evaluation vectors on the first

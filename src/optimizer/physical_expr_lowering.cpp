@@ -322,11 +322,10 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
             SqlState::INTERNAL_ERROR,
             "LowerBoundExprToPhysical: BoundSubqueryExpr missing subquery");
       }
-      if (lctx->compile_subquery == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "LowerBoundExprToPhysical: missing subquery compiler callback");
-      }
+      const PhysicalOptimizer::SubqueryCompileFn compile_fn =
+          (lctx->compile_subquery != nullptr)
+              ? lctx->compile_subquery
+              : &planner_detail::CompileSubqueryPhysicalPlan;
 
       auto test_res = lower_child(sub.test_expr.get());
       if (!test_res.ok()) {
@@ -357,7 +356,7 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
         }
       }
 
-      auto compiled_res = lctx->compile_subquery(*cloned_sub, lctx->opt_ctx);
+      auto compiled_res = compile_fn(*cloned_sub, lctx->opt_ctx);
       if (!compiled_res.ok()) {
         return compiled_res.status();
       }

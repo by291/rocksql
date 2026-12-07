@@ -185,10 +185,10 @@ MergeJoinSource::MergeJoinSource(
     std::unique_ptr<Pipeline> right_pipe, std::vector<LogicalType> left_types,
     std::vector<LogicalType> right_types,
     std::vector<LogicalType> output_types,
-    std::vector<std::unique_ptr<BoundExpr>> left_keys,
-    std::vector<std::unique_ptr<BoundExpr>> right_keys,
+    std::vector<std::unique_ptr<PhysicalExpr>> left_keys,
+    std::vector<std::unique_ptr<PhysicalExpr>> right_keys,
     std::vector<SortOrderSpec> key_order_specs,
-    std::unique_ptr<BoundExpr> residual_condition, const ExecContext* exec_ctx,
+    std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
     : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
@@ -227,7 +227,7 @@ MergeJoinSource::MergeJoinSource(
 
   // Initialize cursor key executors strictly AFTER moving `left_keys` and
   // `right_keys` into `StreamCursor::key_exprs` so `ExpressionState` pointers
-  // reference the stable heap `BoundExpr` nodes owned by each cursor.
+  // reference the stable heap `PhysicalExpr` nodes owned by each cursor.
   left_cursor_.pipe = left_pipe_.get();
   left_cursor_.key_exprs = std::move(left_keys);
   left_cursor_.InitExecutor(exec_ctx_);

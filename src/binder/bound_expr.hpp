@@ -613,14 +613,8 @@ struct BoundWindowExpr : BoundExpr {
   }
 };
 
-// Forward-declared so `BoundSubqueryExpr` carries its precompiled immutable
-// physical execution plan without introducing any `binder -> planner` header
-// dependency (`std::shared_ptr`'s type-erased deleter is constructed in
-// `src/planner/physical_planner.cpp` where `PhysicalPlanNode` is complete).
-struct PhysicalPlanNode;
-
 // Bound expression subquery (`EXISTS (SELECT ...)`, `test_expr IN (SELECT ...)`,
-// scalar `(SELECT ...)`, or `ARRAY(SELECT ...)`).
+// `op ANY`, `op ALL`, scalar `(SELECT ...)`, or `ARRAY(SELECT ...)`).
 //   - `outer_col_bindings` records the sorted, deduplicated logical
 //     `ColumnBinding`s in the immediate enclosing scope that `subquery` reads
 //     (at depth 1 directly, or via nested depth-k subqueries) so optimizer
@@ -630,13 +624,9 @@ struct PhysicalPlanNode;
 //     `BoundOuterColRefExpr` referencing ANY ancestor (`outer_depth >= 1`
 //     relative to `subquery`), preventing unsafe global caching when a nested
 //     subquery skips its immediate parent and references a grandparent!
-//   - `subquery_id` identifies this subquery instance for per-execution
-//     uncorrelated result caching in `SubqueryExecCache::uncorrelated_results`.
-//   - `compiled_plan` holds the immutable `PhysicalPlanNode` tree eagerly
-//     lowered by `Planner::CreatePhysicalPlan` (`nullptr` prior to physical
-//     lowering) and shared O(1) across `Clone()` so `SubqueryExecutor` never
-//     invokes `Planner` at runtime and `EXPLAIN [ANALYZE]` sees exact node
-//     addresses.
+//   - Lowered into a binder-free `PhysicalSubqueryExpr` (carrying its
+//     precompiled `PhysicalPlanNode` and physical `subquery_id`) at the
+//     `PhysicalOptimizer` lowering boundary.
 struct BoundSubqueryExpr : BoundExpr {
   SubqueryKind sub_kind;
   std::unique_ptr<BoundExpr> test_expr;
@@ -644,7 +634,6 @@ struct BoundSubqueryExpr : BoundExpr {
   std::vector<ColumnBinding> outer_col_bindings;
   bool is_correlated = false;
   uint64_t subquery_id = 0;
-  std::shared_ptr<const PhysicalPlanNode> compiled_plan;
   BinaryOp compare_op = BinaryOp::EQ;
 
   BoundSubqueryExpr(SubqueryKind kind_in, LogicalType ret_type,
@@ -652,7 +641,6 @@ struct BoundSubqueryExpr : BoundExpr {
                     std::unique_ptr<BoundSelect> sub,
                     std::vector<ColumnBinding> outer_bindings = {},
                     bool correlated = false, uint64_t id = 0,
-                    std::shared_ptr<const PhysicalPlanNode> plan = nullptr,
                     BinaryOp cmp_op = BinaryOp::EQ);
   ~BoundSubqueryExpr() override;
 

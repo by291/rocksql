@@ -23,19 +23,19 @@
 #include <string_view>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
+#include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/plan_types.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"
-#include "planner/logical_plan.hpp"
-#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -344,8 +344,8 @@ class RecursiveUnionSource final : public PhysicalSource {
 class DependentJoinOp final : public PhysicalOperator {
  public:
   DependentJoinOp(JoinType join_type, const PhysicalPlanNode* right_plan,
-                  std::unique_ptr<BoundExpr> condition,
-                  std::unique_ptr<BoundExpr> mark_test_expr,
+                  std::unique_ptr<PhysicalExpr> condition,
+                  std::unique_ptr<PhysicalExpr> mark_test_expr,
                   bool mark_null_aware, std::vector<LogicalType> left_types,
                   std::vector<LogicalType> right_types,
                   std::vector<LogicalType> output_types, Transaction* txn,
@@ -372,8 +372,8 @@ class DependentJoinOp final : public PhysicalOperator {
 
   JoinType join_type_ = JoinType::INNER;
   const PhysicalPlanNode* right_plan_ = nullptr;
-  std::unique_ptr<BoundExpr> condition_;
-  std::unique_ptr<BoundExpr> mark_test_expr_;
+  std::unique_ptr<PhysicalExpr> condition_;
+  std::unique_ptr<PhysicalExpr> mark_test_expr_;
   bool mark_null_aware_ = false;
   std::vector<LogicalType> left_types_;
   std::vector<LogicalType> right_types_;

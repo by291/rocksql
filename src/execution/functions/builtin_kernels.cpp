@@ -8,11 +8,11 @@
 #include <mutex>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "function/function_registry.hpp"
-#include "optimizer/const_eval.hpp"
+#include "planner/const_eval.hpp"
+#include "planner/physical_expr.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
 
@@ -21,8 +21,9 @@ namespace rocksql::execution {
 namespace {
 
 // Bridges `optimizer/constant_folding.cpp` to `ExpressionExecutor::Evaluate`
-// without creating a compile-time `optimizer -> execution` include edge.
-Result<Value> ExpressionExecutorConstEval(const BoundExpr& expr,
+// via `rocksql_physical_plan` without any `optimizer -> execution` or
+// `execution -> optimizer` edge.
+Result<Value> ExpressionExecutorConstEval(const PhysicalExpr& expr,
                                           const std::vector<Value>* params,
                                           const TimeZoneSpec* tz) {
   DataChunk one_row;

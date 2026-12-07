@@ -767,10 +767,10 @@ TEST(ReviewFindingsRegressionSuite,
 
   // 1. Equality prefix with NULL constant (no TableStats).
   {
-    IndexScanSpec spec;
-    IndexScanRange rng;
+    PhysicalIndexScanSpec spec;
+    PhysicalIndexScanRange rng;
     rng.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::Null(TypeId::INT4)));
+        std::make_unique<PhysicalConstantExpr>(Value::Null(TypeId::INT4)));
     rng.is_point_lookup = true;
     spec.ranges.push_back(std::move(rng));
 
@@ -783,10 +783,10 @@ TEST(ReviewFindingsRegressionSuite,
 
   // 2. Range bound (`range_low`) with NULL constant (no TableStats).
   {
-    IndexScanSpec spec;
-    IndexScanRange rng;
-    rng.range_low = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::Null(TypeId::INT4)),
+    PhysicalIndexScanSpec spec;
+    PhysicalIndexScanRange rng;
+    rng.range_low = PhysicalIndexKeyBound{
+        std::make_unique<PhysicalConstantExpr>(Value::Null(TypeId::INT4)),
         /*inclusive=*/true};
     spec.ranges.push_back(std::move(rng));
 

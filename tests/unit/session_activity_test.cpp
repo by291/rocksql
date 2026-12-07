@@ -341,9 +341,9 @@ std::unique_ptr<PhysicalTableFuncNode> MakeGenerateSeriesNode(int64_t stop) {
       FunctionRegistry::Instance().LookupTable("generate_series");
   EXPECT_NE(fn, nullptr);
 
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(1)));
-  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt8(stop)));
+  std::vector<std::unique_ptr<PhysicalExpr>> args;
+  args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(1)));
+  args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(stop)));
   std::vector<ColumnSchema> schema{
       ColumnSchema{"v", LogicalType{TypeId::INT8}}};
   return std::make_unique<PhysicalTableFuncNode>(
@@ -359,7 +359,7 @@ TEST(PipelineCancellationTest,
   // candidate rounds without emitting early rows.
   auto make_nlj_plan = [](JoinType jt) {
     return std::make_unique<PhysicalNestedLoopJoinNode>(
-        jt, std::make_unique<BoundConstantExpr>(Value::MakeBool(false)),
+        jt, std::make_unique<PhysicalConstantExpr>(Value::MakeBool(false)),
         MakeGenerateSeriesNode(5000), MakeGenerateSeriesNode(5000));
   };
 

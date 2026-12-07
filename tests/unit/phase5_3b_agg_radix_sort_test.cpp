@@ -721,27 +721,32 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
     state->output_types = {LogicalType{TypeId::INT8}, LogicalType{TypeId::INT8},
                            LogicalType{TypeId::INT8}};
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
-    aggs.push_back(std::make_unique<BoundAggExpr>(
-        count_fn, LogicalType{TypeId::INT8},
-        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/true));
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
+    std::vector<PhysicalAggSpec> aggs;
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          sum_fn, LogicalType{TypeId::INT8}, std::move(a)));
+      PhysicalAggSpec s;
+      s.func = count_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.is_star = true;
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
-      auto flt =
-          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN});
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          sum_fn, LogicalType{TypeId::INT8}, std::move(a), false, false,
-          std::move(flt)));
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
+    }
+    {
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      s.filter_expr = std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::BOOLEAN});
+      aggs.push_back(std::move(s));
     }
 
     HashAggSink sink(state, std::move(gb), std::move(aggs), &ctx);
@@ -796,10 +801,10 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
     auto state = std::make_shared<HashAggState>(&ctx);
     state->output_types = {LogicalType{TypeId::INT4}};
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(
-        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<PhysicalAggSpec> aggs;
 
     HashAggSink sink(state, std::move(gb), std::move(aggs), &ctx);
     std::vector<int32_t> expected_keys;
@@ -854,25 +859,27 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
                                   LogicalType{TypeId::INT8},
                                   LogicalType{TypeId::TEXT}};
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(
-        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<PhysicalAggSpec> aggs;
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          sum_fn, LogicalType{TypeId::INT8}, std::move(a)));
+      PhysicalAggSpec s;
+      s.func = sum_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(3u, LogicalType{TypeId::TEXT}));
-      a.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeText(",")));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          str_agg_fn, LogicalType{TypeId::TEXT}, std::move(a)));
+      PhysicalAggSpec s;
+      s.func = str_agg_fn;
+      s.return_type = LogicalType{TypeId::TEXT};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          3u, LogicalType{TypeId::TEXT}));
+      s.args.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeText(",")));
+      aggs.push_back(std::move(s));
     }
 
     HashAggSink global_sink(global_state, std::move(gb), std::move(aggs), &ctx);
@@ -947,26 +954,31 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
         LogicalType{TypeId::BOOLEAN}, LogicalType{TypeId::BOOLEAN},
         LogicalType{TypeId::INT8}};
 
-    std::vector<std::unique_ptr<BoundExpr>> gb;
+    std::vector<std::unique_ptr<PhysicalExpr>> gb;
     gb.push_back(
-        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
-    aggs.push_back(std::make_unique<BoundAggExpr>(
-        count_fn, LogicalType{TypeId::INT8},
-        std::vector<std::unique_ptr<BoundExpr>>{}, /*star=*/true));
+    std::vector<PhysicalAggSpec> aggs;
+    {
+      PhysicalAggSpec s;
+      s.func = count_fn;
+      s.return_type = LogicalType{TypeId::INT8};
+      s.is_star = true;
+      aggs.push_back(std::move(s));
+    }
     auto make_col1_agg = [](const AggregateFunction* fn, LogicalType ret,
                             bool dist = false, bool with_flt = false) {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(1u, LogicalType{TypeId::INT8}));
-      std::unique_ptr<BoundExpr> flt;
+      PhysicalAggSpec s;
+      s.func = fn;
+      s.return_type = ret;
+      s.is_distinct = dist;
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          1u, LogicalType{TypeId::INT8}));
       if (with_flt) {
-        flt = std::make_unique<BoundColumnRefExpr>(
+        s.filter_expr = std::make_unique<PhysicalColumnRefExpr>(
             2u, LogicalType{TypeId::BOOLEAN});
       }
-      return std::make_unique<BoundAggExpr>(fn, ret, std::move(a), false, dist,
-                                            std::move(flt));
+      return s;
     };
     aggs.push_back(make_col1_agg(sum_fn, LogicalType{TypeId::INT8}, false,
                                  /*with_flt=*/true));
@@ -974,18 +986,20 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
     aggs.push_back(make_col1_agg(min_fn, LogicalType{TypeId::INT8}));
     aggs.push_back(make_col1_agg(max_fn, LogicalType{TypeId::INT8}));
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN}));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          bool_and_fn, LogicalType{TypeId::BOOLEAN}, std::move(a)));
+      PhysicalAggSpec s;
+      s.func = bool_and_fn;
+      s.return_type = LogicalType{TypeId::BOOLEAN};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::BOOLEAN}));
+      aggs.push_back(std::move(s));
     }
     {
-      std::vector<std::unique_ptr<BoundExpr>> a;
-      a.push_back(
-          std::make_unique<BoundColumnRefExpr>(2u, LogicalType{TypeId::BOOLEAN}));
-      aggs.push_back(std::make_unique<BoundAggExpr>(
-          bool_or_fn, LogicalType{TypeId::BOOLEAN}, std::move(a)));
+      PhysicalAggSpec s;
+      s.func = bool_or_fn;
+      s.return_type = LogicalType{TypeId::BOOLEAN};
+      s.args.push_back(std::make_unique<PhysicalColumnRefExpr>(
+          2u, LogicalType{TypeId::BOOLEAN}));
+      aggs.push_back(std::move(s));
     }
     aggs.push_back(make_col1_agg(count_fn, LogicalType{TypeId::INT8},
                                  /*dist=*/true));
@@ -1435,9 +1449,9 @@ TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
     };
 
     auto state = std::make_shared<SortState>(&ctx);
-    std::vector<BoundOrderByItem> ob;
-    ob.push_back(BoundOrderByItem{
-        std::make_unique<BoundColumnRefExpr>(0u, LogicalType{TypeId::TEXT}),
+    std::vector<PhysicalOrderByItem> ob;
+    ob.push_back(PhysicalOrderByItem{
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::TEXT}),
         /*is_desc=*/true, /*nulls_first=*/false});
     SortSink sink(state, std::move(ob), schema, &ctx);
 
@@ -1521,9 +1535,9 @@ TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
 
     const std::vector<LogicalType> schema = {LogicalType{TypeId::INT8}};
     auto state = std::make_shared<SortState>(&ctx);
-    std::vector<BoundOrderByItem> ob;
-    ob.push_back(BoundOrderByItem{
-        std::make_unique<BoundConstantExpr>(
+    std::vector<PhysicalOrderByItem> ob;
+    ob.push_back(PhysicalOrderByItem{
+        std::make_unique<PhysicalConstantExpr>(
             Value::Null(LogicalType{TypeId::SQL_NULL})),
         /*is_desc=*/false, /*nulls_first=*/true});
     SortSink sink(state, std::move(ob), schema, &ctx);

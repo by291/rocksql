@@ -166,7 +166,7 @@ detail::EncodedIndexRecord EncodeIndexRecordFromColumnarRow(
 
 Status ApplyAssignedValuesAndCheckNotNull(
     const TableCatalogEntry& table,
-    std::span<const BoundUpdateAssignment> assignments,
+    std::span<const PhysicalUpdateAssignment> assignments,
     std::span<const Vector> assigned_vecs, size_t vec_row,
     std::span<const Value> old_row, std::vector<Value>* out_new_row) {
   const size_t total_cols = table.columns.size();
@@ -202,13 +202,13 @@ Status ApplyAssignedValuesAndCheckNotNull(
 
 PhysicalUpdate::PhysicalUpdate(
     std::shared_ptr<const TableCatalogEntry> table,
-    std::vector<BoundUpdateAssignment> assignments, Transaction* txn,
-    std::unique_ptr<BoundExpr> where_predicate, const ExecContext* exec_ctx,
+    std::vector<PhysicalUpdateAssignment> assignments, Transaction* txn,
+    std::unique_ptr<PhysicalExpr> where_predicate, const ExecContext* exec_ctx,
     std::shared_ptr<DmlReturningState> returning_state, bool has_from_clause,
     std::vector<uint32_t> target_col_slots,
     std::vector<uint32_t> extra_returning_col_slots,
-    std::vector<BoundCheckConstraint> check_constraints, Catalog* catalog,
-    std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs)
+    std::vector<PhysicalCheckConstraint> check_constraints, Catalog* catalog,
+    std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs)
     : table_(std::move(table)),
       assignments_(std::move(assignments)),
       assignment_exec_(exec_ctx),
@@ -273,7 +273,7 @@ PhysicalUpdate::PhysicalUpdate(
     col_to_assign_idx_.assign(table_->columns.size(), -1);
     bool all_assigns_valid = true;
     for (size_t a = 0; a < assignments_.size(); ++a) {
-      const BoundUpdateAssignment& assign = assignments_[a];
+      const PhysicalUpdateAssignment& assign = assignments_[a];
       if (assign.col_idx < assigned_col_mask.size() &&
           assign.value != nullptr) {
         assigned_col_mask[assign.col_idx] = true;

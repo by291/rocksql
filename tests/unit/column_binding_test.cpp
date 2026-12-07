@@ -26,6 +26,7 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
+#include "planner/physical_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
@@ -142,8 +143,11 @@ TEST(ColumnBindingTest, LogicalRefFailsFastInExpressionExecutor) {
   EXPECT_TRUE(logical_ref.binding.IsValid());
   EXPECT_EQ(logical_ref.col_idx, BoundColumnRefExpr::kInvalidSlot);
 
-  // Build a valid 1-column DataChunk so only the sentinel slot guard can reject
-  // evaluation (never silently reading physical slot 0).
+  // Build a valid 1-column DataChunk and evaluate a `PhysicalColumnRefExpr`
+  // carrying `kInvalidSlot` so only the sentinel/out-of-bounds slot guard
+  // rejects evaluation (never silently reading physical slot 0).
+  const PhysicalColumnRefExpr invalid_phys_ref(
+      BoundColumnRefExpr::kInvalidSlot, LogicalType{TypeId::INT4});
   DataChunk chunk;
   const std::vector<LogicalType> types{LogicalType{TypeId::INT4}};
   chunk.Initialize(types, /*capacity=*/1);
@@ -151,7 +155,7 @@ TEST(ColumnBindingTest, LogicalRefFailsFastInExpressionExecutor) {
   chunk.SetCardinality(1);
 
   Vector out(LogicalType{TypeId::INT4}, 1);
-  const Status st = ExpressionExecutor::Evaluate(logical_ref, chunk, &out);
+  const Status st = ExpressionExecutor::Evaluate(invalid_phys_ref, chunk, &out);
 
   EXPECT_FALSE(st.ok());
   EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
@@ -963,11 +967,12 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   // `epq_filter_predicate` (`val > 1`) must be lowered against the full base
   // table schema `(pad=0, val=1, _rowid=2)`, giving `col_idx == 1`.
   ASSERT_NE(phys_lock->epq_filter_predicate, nullptr);
-  ASSERT_EQ(phys_lock->epq_filter_predicate->kind, BoundExprKind::BINARY);
+  ASSERT_EQ(phys_lock->epq_filter_predicate->kind, PhysicalExprKind::BINARY);
   const auto& epq_cmp =
-      static_cast<const BoundBinaryExpr&>(*phys_lock->epq_filter_predicate);
-  ASSERT_EQ(epq_cmp.left->kind, BoundExprKind::COLUMN_REF);
-  EXPECT_EQ(static_cast<const BoundColumnRefExpr&>(*epq_cmp.left).col_idx, 1u);
+      static_cast<const PhysicalBinaryExpr&>(*phys_lock->epq_filter_predicate);
+  ASSERT_EQ(epq_cmp.left->kind, PhysicalExprKind::COLUMN_REF);
+  EXPECT_EQ(static_cast<const PhysicalColumnRefExpr&>(*epq_cmp.left).col_idx,
+            1u);
 
   auto exec_res = s->Execute(kSql);
   ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
@@ -1071,38 +1076,24 @@ void AssertLogicalPlanSlotsUnset(const LogicalPlanNode& node) {
   }
 }
 
-void AssertSubqueryOuterSlotsResolved(const BoundSelect& sel,
-                                      uint32_t target_depth) {
-  VisitBoundSelectExprs(sel, [target_depth](const BoundExpr& expr) {
-    VisitBoundExpr(expr, [target_depth](const BoundExpr& node) {
-      if (node.kind == BoundExprKind::OUTER_COLUMN_REF) {
-        const auto& oref = static_cast<const BoundOuterColRefExpr&>(node);
-        if (oref.outer_depth == target_depth) {
-          EXPECT_NE(oref.outer_col_idx, BoundOuterColRefExpr::kInvalidSlot)
-              << oref.col_name;
-        }
-      } else if (node.kind == BoundExprKind::SUBQUERY) {
-        const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
-        if (sub.subquery != nullptr) {
-          AssertSubqueryOuterSlotsResolved(*sub.subquery, target_depth + 1);
-        }
-      }
-    });
-  });
-}
+void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node);
 
-void AssertPhysicalExprSlotsResolved(const BoundExpr* expr) {
+void AssertPhysicalExprSlotsResolved(const PhysicalExpr* expr) {
   if (expr == nullptr) {
     return;
   }
-  VisitBoundExpr(*expr, [](const BoundExpr& node) {
-    if (node.kind == BoundExprKind::COLUMN_REF) {
-      const auto& ref = static_cast<const BoundColumnRefExpr&>(node);
-      EXPECT_NE(ref.col_idx, BoundColumnRefExpr::kInvalidSlot) << ref.col_name;
-    } else if (node.kind == BoundExprKind::SUBQUERY) {
-      const auto& sub = static_cast<const BoundSubqueryExpr&>(node);
-      if (sub.is_correlated && sub.subquery != nullptr) {
-        AssertSubqueryOuterSlotsResolved(*sub.subquery, /*target_depth=*/1);
+  VisitPhysicalExpr(*expr, [](const PhysicalExpr& node) {
+    if (node.kind == PhysicalExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const PhysicalColumnRefExpr&>(node);
+      EXPECT_NE(ref.col_idx, BoundColumnRefExpr::kInvalidSlot);
+    } else if (node.kind == PhysicalExprKind::OUTER_COLUMN_REF) {
+      const auto& oref = static_cast<const PhysicalOuterColRefExpr&>(node);
+      EXPECT_NE(oref.outer_col_idx, BoundOuterColRefExpr::kInvalidSlot);
+    } else if (node.kind == PhysicalExprKind::SUBQUERY) {
+      const auto& sub = static_cast<const PhysicalSubqueryExpr&>(node);
+      EXPECT_NE(sub.compiled_plan, nullptr);
+      if (sub.compiled_plan != nullptr) {
+        AssertPhysicalPlanSlotsResolved(*sub.compiled_plan);
       }
     }
   });
@@ -1146,7 +1137,10 @@ void AssertPhysicalPlanSlotsResolved(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::HASH_AGG: {
       const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
       for (const auto& gb : agg.group_by) AssertPhysicalExprSlotsResolved(gb.get());
-      for (const auto& a : agg.aggregates) AssertPhysicalExprSlotsResolved(a.get());
+      for (const auto& a : agg.aggregates) {
+        for (const auto& arg : a.args) AssertPhysicalExprSlotsResolved(arg.get());
+        AssertPhysicalExprSlotsResolved(a.filter_expr.get());
+      }
       break;
     }
     case PhysicalPlanKind::SORT:

@@ -62,6 +62,13 @@ void CollectAndConjunctViews(const BoundExpr* expr,
 [[nodiscard]] const BoundColumnRefExpr* UnwrapCastColumnRef(
     const BoundExpr* expr) noexcept;
 
+// Unwraps implicit `PhysicalCastExpr` wrappers to inspect an underlying
+// `PhysicalColumnRefExpr`, or returns `nullptr` if not a column ref (or cast).
+struct PhysicalExpr;
+struct PhysicalColumnRefExpr;
+[[nodiscard]] const PhysicalColumnRefExpr* UnwrapCastColumnRef(
+    const PhysicalExpr* expr) noexcept;
+
 // Constant folding & boolean simplification over a single `BoundExpr` subtree
 // (implemented in `constant_folding.cpp`).
 [[nodiscard]] std::unique_ptr<BoundExpr> FoldConstantExpr(

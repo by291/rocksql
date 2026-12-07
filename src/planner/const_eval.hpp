@@ -1,12 +1,13 @@
 #pragma once
 
 // =============================================================================
-// optimizer/const_eval.hpp — Execution-Free Constant Evaluator Callback
+// planner/const_eval.hpp — Execution-Free Physical Constant Evaluator Callback
 // =============================================================================
 //
 // Decouples `src/optimizer/` from `src/execution/` (`ExpressionExecutor`) by
 // routing compile-time scalar constant folding through a lightweight function
-// pointer installed once by `execution::EnsureBuiltinFunctionKernelsRegistered`.
+// pointer in `rocksql_physical_plan` installed once by
+// `execution::EnsureBuiltinFunctionKernelsRegistered`.
 //
 // Concurrency & Safety Invariants:
 //   - The process-wide default callback is stored in a `std::atomic` with
@@ -26,11 +27,11 @@
 
 namespace rocksql {
 
-struct BoundExpr;
+struct PhysicalExpr;
 
-// Evaluates a single constant (or parameter-bound) `BoundExpr` against a
+// Evaluates a single constant (or parameter-bound) `PhysicalExpr` against a
 // zero-column single-row dummy chunk.
-using ConstEvalFn = Result<Value> (*)(const BoundExpr& expr,
+using ConstEvalFn = Result<Value> (*)(const PhysicalExpr& expr,
                                       const std::vector<Value>* params,
                                       const TimeZoneSpec* tz);
 

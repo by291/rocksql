@@ -752,8 +752,9 @@ TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
 // =============================================================================
 
 TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
-  auto make_col = [](uint32_t idx, LogicalType t) -> std::unique_ptr<BoundExpr> {
-    return std::make_unique<BoundColumnRefExpr>(idx, t);
+  auto make_col = [](uint32_t idx,
+                     LogicalType t) -> std::unique_ptr<PhysicalExpr> {
+    return std::make_unique<PhysicalColumnRefExpr>(idx, t);
   };
 
   // Helper to run an in-memory `HashJoinBuildSink` + `HashJoinProbeOp` and
@@ -765,8 +766,8 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
                       const DataChunk& build_chunk,
                       const DataChunk& probe_chunk,
                       std::vector<LogicalType> probe_schema,
-                      std::unique_ptr<BoundExpr> residual,
-                      std::unique_ptr<BoundExpr> mark_test,
+                      std::unique_ptr<PhysicalExpr> residual,
+                      std::unique_ptr<PhysicalExpr> mark_test,
                       std::vector<std::vector<Value>>* out_rows,
                       Status* out_status = nullptr) {
     MemoryManager mgr(0);
@@ -808,7 +809,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
                                  state->build_types.end());
     }
 
-    std::vector<std::unique_ptr<BoundExpr>> bkeys;
+    std::vector<std::unique_ptr<PhysicalExpr>> bkeys;
     bkeys.push_back(make_col(0, state->build_types[0]));
     HashJoinBuildSink sink(state, std::move(bkeys), &ctx);
     if (build_chunk.size() > 0) {
@@ -817,7 +818,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
     }
     ASSERT_TRUE(sink.Finalize().ok());
 
-    std::vector<std::unique_ptr<BoundExpr>> pkeys;
+    std::vector<std::unique_ptr<PhysicalExpr>> pkeys;
     pkeys.push_back(make_col(0, state->probe_types[0]));
     HashJoinProbeOp probe_op(state, std::move(pkeys), std::move(residual),
                              &ctx);
@@ -938,7 +939,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
 
     // FULL outer with `output_build_first = true` and residual `b_val < p_val`
     // (col 1 < col 3 in `[b_key, b_val, p_key, p_val, p_txt]`).
-    auto res_expr = std::make_unique<BoundBinaryExpr>(
+    auto res_expr = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
         make_col(1, LogicalType{TypeId::INT4}),
         make_col(3, LogicalType{TypeId::INT4}));
@@ -1040,7 +1041,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
     // Residual on `probe || build`: `p_val < b_val` (col 1 < col 3).
     // Only key=1 (50 < 100) satisfies; key=2 (50 < 5) fails; key=3 misses.
     std::vector<std::vector<Value>> rows;
-    auto semi_res = std::make_unique<BoundBinaryExpr>(
+    auto semi_res = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
         make_col(1, LogicalType{TypeId::INT4}),
         make_col(3, LogicalType{TypeId::INT4}));
@@ -1049,7 +1050,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
     ASSERT_EQ(rows.size(), 1U);
     EXPECT_EQ(rows[0][0].GetInt4(), 1);
 
-    auto anti_res = std::make_unique<BoundBinaryExpr>(
+    auto anti_res = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
         make_col(1, LogicalType{TypeId::INT4}),
         make_col(3, LogicalType{TypeId::INT4}));
@@ -1138,7 +1139,7 @@ TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
     corr_probe.data(1).SetInt4(2, 30);
     corr_probe.SetCardinality(3);
 
-    auto mark_test = std::make_unique<BoundBinaryExpr>(
+    auto mark_test = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
         make_col(1, LogicalType{TypeId::INT4}),
         make_col(3, LogicalType{TypeId::INT4}));

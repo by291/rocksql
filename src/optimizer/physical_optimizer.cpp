@@ -35,7 +35,9 @@
 #include "optimizer/physical_optimizer_internal.hpp"
 #include "optimizer/physical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "optimizer/physical_expr_lowering.hpp"
 #include "optimizer/physical_lowering_helpers.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/planner_internal.hpp"
 
 namespace rocksql {
@@ -44,13 +46,7 @@ namespace physical_opt_detail {
 using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
-using planner_detail::CloneAggList;
-using planner_detail::CloneOrderByItems;
-using planner_detail::CloneUpdateAssignments;
 using planner_detail::LowerContext;
-using planner_detail::ResolveIndexScanSpecRanges;
-using planner_detail::ResolvePhysicalExpr;
-using planner_detail::ResolvePhysicalExprList;
 using planner_detail::SlotMap;
 
 // Maximum `limit + offset` threshold for propagating a small per-batch row cap
@@ -159,19 +155,12 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
                                        const LogicalFilter* enclosing_filter,
                                        const OrderSpec& required_order,
                                        const LowerContext& lctx) {
-  IndexScanSpec phys_spec = scan.spec.Clone();
-  if (Status st = ResolveIndexScanSpecRanges(&phys_spec, lctx); !st.ok()) {
-    return st;
-  }
-
-  auto scan_node = std::make_unique<PhysicalIndexScanNode>(
-      scan.table, std::move(phys_spec), scan.projected_col_indices,
-      scan.schema);
-  AnnotateNodeCost(scan_node.get(), lctx);
+  IndexScanSpec tuned_spec = scan.spec.Clone();
+  bool preserve_order = false;
 
   PhysicalProperties base_props;
   if (scan.table != nullptr) {
-    base_props = DeriveIndexScanProperties(*scan.table, scan_node->spec,
+    base_props = DeriveIndexScanProperties(*scan.table, tuned_spec,
                                            scan.projected_col_indices,
                                            scan.bindings);
   }
@@ -187,12 +176,11 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
             : base_props;
 
     if (OrderSatisfies(check_props, required_order)) {
-      scan_node->preserve_order = true;
+      preserve_order = true;
     } else {
       const bool is_single_col_unique =
-          scan_node->spec.index.has_value() &&
-          scan_node->spec.index->is_unique &&
-          scan_node->spec.index->key_columns.size() == 1;
+          tuned_spec.index.has_value() && tuned_spec.index->is_unique &&
+          tuned_spec.index->key_columns.size() == 1;
 
       std::vector<std::pair<ScanDirection, std::optional<bool>>> variants;
       if (is_single_col_unique) {
@@ -208,16 +196,15 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
         variants.emplace_back(ScanDirection::FORWARD, std::nullopt);
       }
 
-      const ScanDirection orig_dir = scan_node->spec.scan_direction;
-      const std::optional<bool> orig_unf = scan_node->spec.unique_nulls_first;
+      const ScanDirection orig_dir = tuned_spec.scan_direction;
+      const std::optional<bool> orig_unf = tuned_spec.unique_nulls_first;
       bool matched = false;
 
       for (const auto& [dir, unf] : variants) {
-        scan_node->spec.scan_direction = dir;
-        scan_node->spec.unique_nulls_first = unf;
+        tuned_spec.scan_direction = dir;
+        tuned_spec.unique_nulls_first = unf;
         PhysicalProperties cand_props = DeriveIndexScanProperties(
-            *scan.table, scan_node->spec, scan.projected_col_indices,
-            scan.bindings);
+            *scan.table, tuned_spec, scan.projected_col_indices, scan.bindings);
         PhysicalProperties cand_post =
             (enclosing_filter != nullptr)
                 ? PropagateFilterProperties(cand_props,
@@ -225,18 +212,29 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
                 : cand_props;
         if (OrderSatisfies(cand_post, required_order)) {
           base_props = std::move(cand_props);
-          scan_node->preserve_order = true;
+          preserve_order = true;
           matched = true;
           break;
         }
       }
 
       if (!matched) {
-        scan_node->spec.scan_direction = orig_dir;
-        scan_node->spec.unique_nulls_first = orig_unf;
+        tuned_spec.scan_direction = orig_dir;
+        tuned_spec.unique_nulls_first = orig_unf;
       }
     }
   }
+
+  auto phys_spec_res = LowerIndexScanSpec(tuned_spec, SlotMap{}, lctx);
+  if (!phys_spec_res.ok()) {
+    return phys_spec_res.status();
+  }
+
+  auto scan_node = std::make_unique<PhysicalIndexScanNode>(
+      scan.table, std::move(phys_spec_res).value(), scan.projected_col_indices,
+      scan.schema);
+  scan_node->preserve_order = preserve_order;
+  AnnotateNodeCost(scan_node.get(), lctx);
 
   if (enclosing_filter == nullptr) {
     return LoweredPlan{std::move(scan_node), std::move(base_props)};
@@ -246,15 +244,15 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
   if (!slots_res.ok()) {
     return slots_res.status();
   }
-  auto pred = enclosing_filter->predicate ? enclosing_filter->predicate->Clone()
-                                          : nullptr;
-  if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value(), lctx);
-      !st.ok()) {
-    return st;
+  auto pred_res = LowerBoundExprToPhysical(enclosing_filter->predicate.get(),
+                                           slots_res.value(), lctx);
+  if (!pred_res.ok()) {
+    return pred_res.status();
   }
 
   auto filter_node = std::make_unique<PhysicalFilterNode>(
-      std::move(pred), enclosing_filter->schema, std::move(scan_node));
+      std::move(pred_res).value(), enclosing_filter->schema,
+      std::move(scan_node));
   AnnotateNodeCost(filter_node.get(), lctx);
 
   PhysicalProperties out_props = PropagateFilterProperties(
@@ -289,16 +287,15 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
     get_slots = std::move(slots_res).value();
 
-    auto pred = enclosing_filter->predicate
-                    ? enclosing_filter->predicate->Clone()
-                    : nullptr;
-    if (Status st = ResolvePhysicalExpr(pred.get(), *get_slots, lctx);
-        !st.ok()) {
-      return st;
+    auto pred_res = LowerBoundExprToPhysical(enclosing_filter->predicate.get(),
+                                             *get_slots, lctx);
+    if (!pred_res.ok()) {
+      return pred_res.status();
     }
 
     auto filter_node = std::make_unique<PhysicalFilterNode>(
-        std::move(pred), enclosing_filter->schema, std::move(base_node));
+        std::move(pred_res).value(), enclosing_filter->schema,
+        std::move(base_node));
     AnnotateNodeCost(filter_node.get(), lctx);
     base_node = std::move(filter_node);
     base_props = PropagateFilterProperties(base_props,
@@ -387,14 +384,14 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
       }
 
       // Satisfies `required_order`: materialize and cost the physical subtree.
-      IndexScanSpec phys_spec = base_cand->spec.Clone();
-      if (Status st = ResolveIndexScanSpecRanges(&phys_spec, lctx); !st.ok()) {
-        return st;
+      auto phys_spec_res = LowerIndexScanSpec(base_cand->spec, SlotMap{}, lctx);
+      if (!phys_spec_res.ok()) {
+        return phys_spec_res.status();
       }
 
       auto cand_scan = std::make_unique<PhysicalIndexScanNode>(
-          get.table, std::move(phys_spec), get.projected_col_indices,
-          get.schema);
+          get.table, std::move(phys_spec_res).value(),
+          get.projected_col_indices, get.schema);
       cand_scan->preserve_order = true;
       std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
       AnnotateNodeCost(cand_node.get(), lctx);
@@ -407,13 +404,13 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
           }
           get_slots = std::move(slots_res).value();
         }
-        auto res_pred = base_cand->residual_predicate->Clone();
-        if (Status st = ResolvePhysicalExpr(res_pred.get(), *get_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto res_pred_res = LowerBoundExprToPhysical(
+            base_cand->residual_predicate.get(), *get_slots, lctx);
+        if (!res_pred_res.ok()) {
+          return res_pred_res.status();
         }
         auto res_filter = std::make_unique<PhysicalFilterNode>(
-            std::move(res_pred), enclosing_filter->schema,
+            std::move(res_pred_res).value(), enclosing_filter->schema,
             std::move(cand_node));
         AnnotateNodeCost(res_filter.get(), lctx);
         cand_node = std::move(res_filter);
@@ -547,38 +544,20 @@ Result<LoweredPlan> LowerLogicalNode(
       const auto& scan = static_cast<const LogicalMultiIndexScan&>(logical);
       const SlotMap empty_slots;
 
-      std::vector<IndexScanSpec> phys_branches;
+      std::vector<PhysicalIndexScanSpec> phys_branches;
       phys_branches.reserve(scan.branches.size());
       for (const IndexScanSpec& br : scan.branches) {
-        IndexScanSpec spec_copy = br.Clone();
-        for (IndexScanRange& rng : spec_copy.ranges) {
-          if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
-                                                  empty_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-          if (rng.range_low.has_value()) {
-            if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
-                                                empty_slots, lctx);
-                !st.ok()) {
-              return st;
-            }
-          }
-          if (rng.range_high.has_value()) {
-            if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
-                                                empty_slots, lctx);
-                !st.ok()) {
-              return st;
-            }
-          }
+        auto br_res = LowerIndexScanSpec(br, empty_slots, lctx);
+        if (!br_res.ok()) {
+          return br_res.status();
         }
-        phys_branches.push_back(std::move(spec_copy));
+        phys_branches.push_back(std::move(br_res).value());
       }
 
-      // Resolve `fallback_predicate` against FULL base-table column slots
+      // Lower `fallback_predicate` against FULL base-table column slots
       // `{scan.table_index, col_idx} -> col_idx` (matching `LogicalLockRows::
       // epq_filter_predicate`), NOT `projected_col_indices`!
-      std::unique_ptr<BoundExpr> phys_fallback;
+      std::unique_ptr<PhysicalExpr> phys_fallback;
       if (scan.fallback_predicate != nullptr && scan.table != nullptr) {
         SlotMap full_table_slots;
         full_table_slots.reserve(scan.table->columns.size());
@@ -586,12 +565,12 @@ Result<LoweredPlan> LowerLogicalNode(
              c < static_cast<uint32_t>(scan.table->columns.size()); ++c) {
           full_table_slots.emplace(ColumnBinding{scan.table_index, c}, c);
         }
-        phys_fallback = scan.fallback_predicate->Clone();
-        if (Status st = ResolvePhysicalExpr(phys_fallback.get(),
-                                            full_table_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto fb_res = LowerBoundExprToPhysical(scan.fallback_predicate.get(),
+                                               full_table_slots, lctx);
+        if (!fb_res.ok()) {
+          return fb_res.status();
         }
+        phys_fallback = std::move(fb_res).value();
       }
 
       out_props = DeriveMultiIndexScanProperties(scan);
@@ -604,32 +583,30 @@ Result<LoweredPlan> LowerLogicalNode(
     case LogicalPlanKind::VALUES: {
       const auto& vals = static_cast<const LogicalValues&>(logical);
       const SlotMap empty_slots;
-      std::vector<std::vector<std::unique_ptr<BoundExpr>>> cloned_rows;
-      cloned_rows.reserve(vals.rows.size());
+      std::vector<std::vector<std::unique_ptr<PhysicalExpr>>> phys_rows;
+      phys_rows.reserve(vals.rows.size());
       for (const auto& row : vals.rows) {
-        auto cloned = CloneExprList(row);
-        if (Status st = ResolvePhysicalExprList(cloned, empty_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto row_res = LowerBoundExprListToPhysical(row, empty_slots, lctx);
+        if (!row_res.ok()) {
+          return row_res.status();
         }
-        cloned_rows.push_back(std::move(cloned));
+        phys_rows.push_back(std::move(row_res).value());
       }
       phys = std::make_unique<PhysicalValuesNode>(vals.schema,
-                                                  std::move(cloned_rows));
+                                                  std::move(phys_rows));
       break;
     }
 
     case LogicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const LogicalTableFunc&>(logical);
       const SlotMap empty_slots;
-      auto args = CloneExprList(tf.args);
-      if (Status st = ResolvePhysicalExprList(args, empty_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto args_res = LowerBoundExprListToPhysical(tf.args, empty_slots, lctx);
+      if (!args_res.ok()) {
+        return args_res.status();
       }
 
       phys = std::make_unique<PhysicalTableFuncNode>(
-          tf.func, std::move(args), tf.bind_data, tf.schema);
+          tf.func, std::move(args_res).value(), tf.bind_data, tf.schema);
       break;
     }
 
@@ -832,16 +809,17 @@ Result<LoweredPlan> LowerLogicalNode(
         return slots_res.status();
       }
 
-      auto pred = filter.predicate ? filter.predicate->Clone() : nullptr;
-      if (Status st = ResolvePhysicalExpr(pred.get(), slots_res.value(), lctx);
-          !st.ok()) {
-        return st;
+      auto pred_res = LowerBoundExprToPhysical(filter.predicate.get(),
+                                               slots_res.value(), lctx);
+      if (!pred_res.ok()) {
+        return pred_res.status();
       }
 
       out_props = PropagateFilterProperties(child.value().props,
                                             filter.predicate.get());
       phys = std::make_unique<PhysicalFilterNode>(
-          std::move(pred), filter.schema, std::move(child.value().node));
+          std::move(pred_res).value(), filter.schema,
+          std::move(child.value().node));
       break;
     }
 
@@ -861,16 +839,16 @@ Result<LoweredPlan> LowerLogicalNode(
         return slots_res.status();
       }
 
-      auto exprs = CloneExprList(proj.expressions);
-      if (Status st =
-              ResolvePhysicalExprList(exprs, slots_res.value(), lctx);
-          !st.ok()) {
-        return st;
+      auto exprs_res = LowerBoundExprListToPhysical(proj.expressions,
+                                                    slots_res.value(), lctx);
+      if (!exprs_res.ok()) {
+        return exprs_res.status();
       }
 
       out_props = PropagateProjectionProperties(child.value().props, proj);
       phys = std::make_unique<PhysicalProjectionNode>(
-          std::move(exprs), proj.schema, std::move(child.value().node));
+          std::move(exprs_res).value(), proj.schema,
+          std::move(child.value().node));
       break;
     }
 
@@ -1018,34 +996,38 @@ Result<LoweredPlan> LowerLogicalNode(
         const SlotMap& left_slots = left_slots_res.value();
         const SlotMap& right_slots = right_slots_res.value();
 
-        // Resolve As-Of key expressions and optional pure RHS filter.
-        if (Status st = ResolvePhysicalExprList(pat.left_equi_keys, left_slots,
-                                                lctx);
-            !st.ok()) {
-          return st;
+        // Lower As-Of key expressions and optional pure RHS filter.
+        auto phys_left_equi_res =
+            LowerBoundExprListToPhysical(pat.left_equi_keys, left_slots, lctx);
+        if (!phys_left_equi_res.ok()) {
+          return phys_left_equi_res.status();
         }
-        if (Status st = ResolvePhysicalExprList(pat.right_equi_keys,
-                                                right_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto phys_right_equi_res = LowerBoundExprListToPhysical(
+            pat.right_equi_keys, right_slots, lctx);
+        if (!phys_right_equi_res.ok()) {
+          return phys_right_equi_res.status();
         }
-        if (Status st = ResolvePhysicalExpr(pat.left_asof_key.get(), left_slots,
-                                            lctx);
-            !st.ok()) {
-          return st;
+        auto phys_left_asof_res = LowerBoundExprToPhysical(
+            pat.left_asof_key.get(), left_slots, lctx);
+        if (!phys_left_asof_res.ok()) {
+          return phys_left_asof_res.status();
         }
-        if (Status st = ResolvePhysicalExpr(pat.right_asof_key.get(),
-                                            right_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto phys_right_asof_res = LowerBoundExprToPhysical(
+            pat.right_asof_key.get(), right_slots, lctx);
+        if (!phys_right_asof_res.ok()) {
+          return phys_right_asof_res.status();
         }
-        for (BoundOrderByItem& tb : pat.right_tie_breakers) {
-          if (Status st =
-                  ResolvePhysicalExpr(tb.expr.get(), right_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
+        auto phys_tie_breakers_res =
+            LowerOrderByItems(pat.right_tie_breakers, right_slots, lctx);
+        if (!phys_tie_breakers_res.ok()) {
+          return phys_tie_breakers_res.status();
         }
+
+        auto phys_left_equi = std::move(phys_left_equi_res).value();
+        auto phys_right_equi = std::move(phys_right_equi_res).value();
+        auto phys_left_asof = std::move(phys_left_asof_res).value();
+        auto phys_right_asof = std::move(phys_right_asof_res).value();
+        auto phys_tie_breakers = std::move(phys_tie_breakers_res).value();
 
         LoweredPlan left_low = std::move(left_res).value();
         LoweredPlan right_low = std::move(right_res).value();
@@ -1053,12 +1035,13 @@ Result<LoweredPlan> LowerLogicalNode(
         // Retain any pure uncorrelated RHS filter conjuncts below the RHS sort
         // (filter preserves scan ordering cleanly).
         if (!pat.pure_rhs_filters.empty()) {
-          if (Status st = ResolvePhysicalExprList(pat.pure_rhs_filters,
-                                                  right_slots, lctx);
-              !st.ok()) {
-            return st;
+          auto rhs_filters_res = LowerBoundExprListToPhysical(
+              pat.pure_rhs_filters, right_slots, lctx);
+          if (!rhs_filters_res.ok()) {
+            return rhs_filters_res.status();
           }
-          auto rhs_pred = CombineAndConjuncts(std::move(pat.pure_rhs_filters));
+          auto rhs_pred =
+              CombinePhysicalAndConjuncts(std::move(rhs_filters_res).value());
           auto r_schema = right_low.node->schema;
           auto flt_node = std::make_unique<PhysicalFilterNode>(
               std::move(rhs_pred), std::move(r_schema),
@@ -1072,13 +1055,13 @@ Result<LoweredPlan> LowerLogicalNode(
         const bool l_needs_sort =
             !left_all_direct || !OrderSatisfies(left_low.props, left_req);
         if (l_needs_sort) {
-          std::vector<BoundOrderByItem> l_items;
-          l_items.reserve(pat.left_equi_keys.size() + 1u);
-          for (const auto& k : pat.left_equi_keys) {
-            l_items.push_back(BoundOrderByItem{k->Clone(), false, false});
+          std::vector<PhysicalOrderByItem> l_items;
+          l_items.reserve(phys_left_equi.size() + 1u);
+          for (const auto& k : phys_left_equi) {
+            l_items.push_back(PhysicalOrderByItem{k->Clone(), false, false});
           }
-          l_items.push_back(BoundOrderByItem{
-              pat.left_asof_key->Clone(), asof_is_desc, asof_nulls_first});
+          l_items.push_back(PhysicalOrderByItem{
+              phys_left_asof->Clone(), asof_is_desc, asof_nulls_first});
           auto l_sort = std::make_unique<PhysicalSortNode>(
               std::move(l_items), std::move(left_low.node));
           AnnotateNodeCost(l_sort.get(), lctx);
@@ -1091,16 +1074,16 @@ Result<LoweredPlan> LowerLogicalNode(
         const bool r_needs_sort =
             !right_all_direct || !OrderSatisfies(right_low.props, right_req);
         if (r_needs_sort) {
-          std::vector<BoundOrderByItem> r_items;
-          r_items.reserve(pat.right_equi_keys.size() + 1u +
-                          pat.right_tie_breakers.size());
-          for (const auto& k : pat.right_equi_keys) {
-            r_items.push_back(BoundOrderByItem{k->Clone(), false, false});
+          std::vector<PhysicalOrderByItem> r_items;
+          r_items.reserve(phys_right_equi.size() + 1u +
+                          phys_tie_breakers.size());
+          for (const auto& k : phys_right_equi) {
+            r_items.push_back(PhysicalOrderByItem{k->Clone(), false, false});
           }
-          r_items.push_back(BoundOrderByItem{
-              pat.right_asof_key->Clone(), asof_is_desc, asof_nulls_first});
-          for (const BoundOrderByItem& tb : pat.right_tie_breakers) {
-            r_items.push_back(BoundOrderByItem{
+          r_items.push_back(PhysicalOrderByItem{
+              phys_right_asof->Clone(), asof_is_desc, asof_nulls_first});
+          for (const PhysicalOrderByItem& tb : phys_tie_breakers) {
+            r_items.push_back(PhysicalOrderByItem{
                 tb.expr ? tb.expr->Clone() : nullptr, tb.is_desc,
                 tb.nulls_first});
           }
@@ -1121,9 +1104,9 @@ Result<LoweredPlan> LowerLogicalNode(
                            right_low.node->schema.end());
 
         auto asof_node = std::make_unique<PhysicalAsOfJoinNode>(
-            pat.join_type, pat.asof_op, std::move(pat.left_equi_keys),
-            std::move(pat.right_equi_keys), std::move(pat.left_asof_key),
-            std::move(pat.right_asof_key), std::move(asof_schema),
+            pat.join_type, pat.asof_op, std::move(phys_left_equi),
+            std::move(phys_right_equi), std::move(phys_left_asof),
+            std::move(phys_right_asof), std::move(asof_schema),
             std::move(left_low.node), std::move(right_low.node));
         AnnotateNodeCost(asof_node.get(), lctx);
 
@@ -1155,19 +1138,19 @@ Result<LoweredPlan> LowerLogicalNode(
         }
         const SlotMap& asof_slots = asof_slots_res.value();
 
-        std::vector<std::unique_ptr<BoundExpr>> proj_exprs;
+        std::vector<std::unique_ptr<PhysicalExpr>> proj_exprs;
         proj_exprs.reserve(left_col_count + pat.final_rhs_exprs.size());
         for (size_t i = 0; i < left_col_count; ++i) {
-          proj_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+          proj_exprs.push_back(std::make_unique<PhysicalColumnRefExpr>(
               static_cast<uint32_t>(i), asof_node->schema[i].type,
               asof_node->schema[i].name));
         }
-        if (Status st = ResolvePhysicalExprList(pat.final_rhs_exprs, asof_slots,
-                                                lctx);
-            !st.ok()) {
-          return st;
+        auto final_rhs_res =
+            LowerBoundExprListToPhysical(pat.final_rhs_exprs, asof_slots, lctx);
+        if (!final_rhs_res.ok()) {
+          return final_rhs_res.status();
         }
-        for (auto& e : pat.final_rhs_exprs) {
+        for (auto& e : final_rhs_res.value()) {
           proj_exprs.push_back(std::move(e));
         }
 
@@ -1216,23 +1199,21 @@ Result<LoweredPlan> LowerLogicalNode(
       }
       const SlotMap& combined_slots = combined_slots_res.value();
 
-      auto dep_cond = dj.condition ? dj.condition->Clone() : nullptr;
-      if (Status st = ResolvePhysicalExpr(dep_cond.get(), combined_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto dep_cond_res =
+          LowerBoundExprToPhysical(dj.condition.get(), combined_slots, lctx);
+      if (!dep_cond_res.ok()) {
+        return dep_cond_res.status();
       }
-      auto dep_mark_test =
-          dj.mark_test_expr ? dj.mark_test_expr->Clone() : nullptr;
-      if (Status st =
-              ResolvePhysicalExpr(dep_mark_test.get(), combined_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto dep_mark_test_res = LowerBoundExprToPhysical(
+          dj.mark_test_expr.get(), combined_slots, lctx);
+      if (!dep_mark_test_res.ok()) {
+        return dep_mark_test_res.status();
       }
 
       phys = std::make_unique<PhysicalDependentJoinNode>(
-          dj.join_type, std::move(dep_cond), dj.schema,
+          dj.join_type, std::move(dep_cond_res).value(), dj.schema,
           std::move(left_res.value().node), std::move(right_res.value().node),
-          std::move(dep_mark_test), dj.mark_null_aware);
+          std::move(dep_mark_test_res).value(), dj.mark_null_aware);
       break;
     }
 
@@ -1277,34 +1258,17 @@ Result<LoweredPlan> LowerLogicalNode(
       }
       const SlotMap& inner_slots = inner_slots_res.value();
 
-      // Resolve all inner `IndexScanSpec` lookup expressions against `outer`'s
+      // Lower all inner `IndexScanSpec` lookup expressions against `outer`'s
       // `SlotMap` so `IndexNestedLoopProbeOp` can evaluate them directly on
       // outer input chunks.
-      IndexScanSpec phys_spec = inner_logical.spec.Clone();
-      for (IndexScanRange& rng : phys_spec.ranges) {
-        if (Status st = ResolvePhysicalExprList(rng.eq_prefix_exprs,
-                                                outer_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
-        if (rng.range_low.has_value()) {
-          if (Status st = ResolvePhysicalExpr(rng.range_low->expr.get(),
-                                              outer_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-        }
-        if (rng.range_high.has_value()) {
-          if (Status st = ResolvePhysicalExpr(rng.range_high->expr.get(),
-                                              outer_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-        }
+      auto phys_spec_res =
+          LowerIndexScanSpec(inner_logical.spec, outer_slots, lctx);
+      if (!phys_spec_res.ok()) {
+        return phys_spec_res.status();
       }
 
       auto inner_phys = std::make_unique<PhysicalIndexScanNode>(
-          inner_logical.table, std::move(phys_spec),
+          inner_logical.table, std::move(phys_spec_res).value(),
           inner_logical.projected_col_indices, inner_logical.schema);
       if (inner_phys->table != nullptr) {
         const CostParameters& cost_params = lctx.opt_ctx.config.cost;
@@ -1336,24 +1300,18 @@ Result<LoweredPlan> LowerLogicalNode(
                 std::max<size_t>(1, inner_phys->spec.ranges.size()));
       }
 
-      // Resolve `inner_residual_filter` against `inner_slots`, and resolve
+      // Lower `inner_residual_filter` against `inner_slots`, and lower
       // `residual_condition` uniformly against `outer || inner` (matching
       // `IndexNestedLoopProbeOp`'s evaluation layout regardless of
       // `output_outer_first`).
-      std::unique_ptr<BoundExpr> phys_inner_filter =
-          inlj.inner_residual_filter ? inlj.inner_residual_filter->Clone()
-                                     : nullptr;
-      if (phys_inner_filter != nullptr) {
-        if (Status st = ResolvePhysicalExpr(phys_inner_filter.get(),
-                                            inner_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto phys_inner_filter_res = LowerBoundExprToPhysical(
+          inlj.inner_residual_filter.get(), inner_slots, lctx);
+      if (!phys_inner_filter_res.ok()) {
+        return phys_inner_filter_res.status();
       }
 
-      std::unique_ptr<BoundExpr> phys_residual =
-          inlj.residual_condition ? inlj.residual_condition->Clone() : nullptr;
-      if (phys_residual != nullptr) {
+      std::unique_ptr<PhysicalExpr> phys_residual;
+      if (inlj.residual_condition != nullptr) {
         std::vector<ColumnBinding> outer_inner_bindings =
             inlj.children[0]->bindings;
         outer_inner_bindings.insert(outer_inner_bindings.end(),
@@ -1364,17 +1322,33 @@ Result<LoweredPlan> LowerLogicalNode(
         if (!combined_slots_res.ok()) {
           return combined_slots_res.status();
         }
-        if (Status st = ResolvePhysicalExpr(
-                phys_residual.get(), combined_slots_res.value(), lctx);
-            !st.ok()) {
-          return st;
+        auto res_cond = LowerBoundExprToPhysical(
+            inlj.residual_condition.get(), combined_slots_res.value(), lctx);
+        if (!res_cond.ok()) {
+          return res_cond.status();
         }
+        phys_residual = std::move(res_cond).value();
       }
 
+      // Snapshot active session cost GUCs onto the physical INLJ node so AQE-2
+      // (`AdaptiveInljProbeOp`) honors custom cost parameters at runtime
+      // without depending on `src/optimizer/`.
+      const CostParameters& cp = lctx.opt_ctx.config.cost;
+      AdaptiveJoinCostSpec adaptive_cost_spec;
+      adaptive_cost_spec.default_table_rows = CostModel::kDefaultTableRows;
+      adaptive_cost_spec.seq_page_cost = cp.seq_page_cost;
+      adaptive_cost_spec.random_page_cost = cp.random_page_cost;
+      adaptive_cost_spec.index_covering_row_cost = cp.index_covering_row_cost;
+      adaptive_cost_spec.inlj_probe_setup_cost = cp.inlj_probe_setup_cost;
+      adaptive_cost_spec.hash_build_row_cost = cp.hash_build_row_cost;
+      adaptive_cost_spec.hash_probe_row_cost = cp.hash_probe_row_cost;
+      adaptive_cost_spec.spill_io_penalty = cp.spill_io_penalty;
+
       phys = std::make_unique<PhysicalIndexNestedLoopJoinNode>(
-          inlj.join_type, inlj.output_outer_first, std::move(phys_inner_filter),
-          std::move(phys_residual), inlj.schema, std::move(outer_phys),
-          std::move(inner_phys));
+          inlj.join_type, inlj.output_outer_first,
+          std::move(phys_inner_filter_res).value(), std::move(phys_residual),
+          inlj.schema, std::move(outer_phys), std::move(inner_phys),
+          adaptive_cost_spec);
       break;
     }
 
@@ -1464,52 +1438,41 @@ Result<LoweredPlan> LowerLogicalNode(
           });
         }
 
-        std::vector<BoundOrderByItem> phys_sort_items =
-            CloneOrderByItems(logical_sort_items);
-        for (BoundOrderByItem& item : phys_sort_items) {
-          if (Status st = ResolvePhysicalExpr(item.expr.get(), child_slots,
-                                              lctx);
-              !st.ok()) {
-            return st;
-          }
+        auto phys_sort_items_res =
+            LowerOrderByItems(logical_sort_items, child_slots, lctx);
+        if (!phys_sort_items_res.ok()) {
+          return phys_sort_items_res.status();
         }
 
         auto sort_node = std::make_unique<PhysicalSortNode>(
-            std::move(phys_sort_items), std::move(input_node));
+            std::move(phys_sort_items_res).value(), std::move(input_node));
         AnnotateNodeCost(sort_node.get(), lctx);
 
         out_props = DeriveSortProperties(child_props, logical_sort_items);
         input_node = std::move(sort_node);
       }
 
-      auto phys_part = CloneExprList(win.partition_by);
-      if (Status st = ResolvePhysicalExprList(phys_part, child_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto phys_part_res =
+          LowerBoundExprListToPhysical(win.partition_by, child_slots, lctx);
+      if (!phys_part_res.ok()) {
+        return phys_part_res.status();
       }
 
-      auto phys_order = CloneOrderByItems(win.order_by);
-      for (BoundOrderByItem& ob : phys_order) {
-        if (Status st = ResolvePhysicalExpr(ob.expr.get(), child_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto phys_order_res =
+          LowerOrderByItems(win.order_by, child_slots, lctx);
+      if (!phys_order_res.ok()) {
+        return phys_order_res.status();
       }
 
-      std::vector<std::unique_ptr<BoundWindowExpr>> phys_wins;
-      phys_wins.reserve(win.windows.size());
-      for (const auto& w : win.windows) {
-        auto wc = w->CloneWindow();
-        if (Status st = ResolvePhysicalExpr(wc.get(), child_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
-        phys_wins.push_back(std::move(wc));
+      auto phys_wins_res =
+          LowerWindowSpecList(win.windows, child_slots, lctx);
+      if (!phys_wins_res.ok()) {
+        return phys_wins_res.status();
       }
 
       phys = std::make_unique<PhysicalWindowNode>(
-          std::move(phys_part), std::move(phys_order), std::move(phys_wins),
-          win.schema, std::move(input_node));
+          std::move(phys_part_res).value(), std::move(phys_order_res).value(),
+          std::move(phys_wins_res).value(), win.schema, std::move(input_node));
       break;
     }
 
@@ -1528,18 +1491,15 @@ Result<LoweredPlan> LowerLogicalNode(
       }
       const SlotMap& child_slots = slots_res.value();
 
-      auto phys_part = CloneExprList(ptn.partition_by);
-      if (Status st = ResolvePhysicalExprList(phys_part, child_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto phys_part_res =
+          LowerBoundExprListToPhysical(ptn.partition_by, child_slots, lctx);
+      if (!phys_part_res.ok()) {
+        return phys_part_res.status();
       }
 
-      auto phys_order = CloneOrderByItems(ptn.order_by);
-      for (BoundOrderByItem& ob : phys_order) {
-        if (Status st = ResolvePhysicalExpr(ob.expr.get(), child_slots, lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto phys_order_res = LowerOrderByItems(ptn.order_by, child_slots, lctx);
+      if (!phys_order_res.ok()) {
+        return phys_order_res.status();
       }
 
       // When `partition_by` is empty, `PhysicalPartitionedTopN` emits the
@@ -1552,8 +1512,9 @@ Result<LoweredPlan> LowerLogicalNode(
       }
 
       phys = std::make_unique<PhysicalPartitionedTopNNode>(
-          ptn.func_kind, ptn.limit_k, std::move(phys_part),
-          std::move(phys_order), ptn.schema, std::move(child.value().node));
+          ptn.func_kind, ptn.limit_k, std::move(phys_part_res).value(),
+          std::move(phys_order_res).value(), ptn.schema,
+          std::move(child.value().node));
       break;
     }
 
@@ -1585,17 +1546,14 @@ Result<LoweredPlan> LowerLogicalNode(
 
       out_props = DeriveSortProperties(child.value().props, sort.order_by);
 
-      auto order_by = CloneOrderByItems(sort.order_by);
-      for (auto& ob : order_by) {
-        if (Status st =
-                ResolvePhysicalExpr(ob.expr.get(), slots_res.value(), lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto order_by_res =
+          LowerOrderByItems(sort.order_by, slots_res.value(), lctx);
+      if (!order_by_res.ok()) {
+        return order_by_res.status();
       }
 
       phys = std::make_unique<PhysicalSortNode>(
-          std::move(order_by), std::move(child.value().node));
+          std::move(order_by_res).value(), std::move(child.value().node));
       break;
     }
 
@@ -1643,21 +1601,23 @@ Result<LoweredPlan> LowerLogicalNode(
         }
       }
 
-      // Resolve `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
+      // Lower `LIMIT` / `OFFSET` expressions against an empty `SlotMap{}`:
       // parameters and uncorrelated scalar subqueries pass cleanly (and get
       // eagerly pre-planned) while any illegal local `BoundColumnRefExpr`
       // fails fast at physical planning.
-      auto limit_expr = lim.limit ? lim.limit->Clone() : nullptr;
-      auto offset_expr = lim.offset ? lim.offset->Clone() : nullptr;
       const SlotMap empty_slots;
-      if (Status st = ResolvePhysicalExpr(limit_expr.get(), empty_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto limit_expr_res =
+          LowerBoundExprToPhysical(lim.limit.get(), empty_slots, lctx);
+      if (!limit_expr_res.ok()) {
+        return limit_expr_res.status();
       }
-      if (Status st = ResolvePhysicalExpr(offset_expr.get(), empty_slots, lctx);
-          !st.ok()) {
-        return st;
+      auto offset_expr_res =
+          LowerBoundExprToPhysical(lim.offset.get(), empty_slots, lctx);
+      if (!offset_expr_res.ok()) {
+        return offset_expr_res.status();
       }
+      auto limit_expr = std::move(limit_expr_res).value();
+      auto offset_expr = std::move(offset_expr_res).value();
 
       // TopN Fusion (`PhysicalTopNNode`):
       // Eligible ONLY when `lim.limit != nullptr` (never pure `OFFSET`) and
@@ -1734,16 +1694,16 @@ Result<LoweredPlan> LowerLogicalNode(
               if (!slots_res.ok()) {
                 return slots_res.status();
               }
-              auto exprs = CloneExprList(strip_proj->expressions);
-              if (Status st = ResolvePhysicalExprList(
-                      exprs, slots_res.value(), lctx);
-                  !st.ok()) {
-                return st;
+              auto exprs_res = LowerBoundExprListToPhysical(
+                  strip_proj->expressions, slots_res.value(), lctx);
+              if (!exprs_res.ok()) {
+                return exprs_res.status();
               }
               lim_props =
                   PropagateProjectionProperties(lim_props, *strip_proj);
               auto proj_node = std::make_unique<PhysicalProjectionNode>(
-                  std::move(exprs), strip_proj->schema, std::move(lim_child));
+                  std::move(exprs_res).value(), strip_proj->schema,
+                  std::move(lim_child));
               AnnotateNodeCost(proj_node.get(), lctx);
               lim_child = std::move(proj_node);
             }
@@ -1774,17 +1734,14 @@ Result<LoweredPlan> LowerLogicalNode(
           PhysicalProperties topn_props =
               DeriveSortProperties(sort_child.props, fused_sort->order_by);
 
-          auto order_by = CloneOrderByItems(fused_sort->order_by);
-          for (auto& ob : order_by) {
-            if (Status st = ResolvePhysicalExpr(
-                    ob.expr.get(), sort_slots_res.value(), lctx);
-                !st.ok()) {
-              return st;
-            }
+          auto order_by_res = LowerOrderByItems(
+              fused_sort->order_by, sort_slots_res.value(), lctx);
+          if (!order_by_res.ok()) {
+            return order_by_res.status();
           }
 
           auto topn_node = std::make_unique<PhysicalTopNNode>(
-              std::move(order_by), std::move(limit_expr),
+              std::move(order_by_res).value(), std::move(limit_expr),
               std::move(offset_expr), std::move(sort_child.node));
           AnnotateNodeCost(topn_node.get(), lctx);
           const bool limit_known_empty =
@@ -1800,16 +1757,16 @@ Result<LoweredPlan> LowerLogicalNode(
             if (!proj_slots_res.ok()) {
               return proj_slots_res.status();
             }
-            auto exprs = CloneExprList(strip_proj->expressions);
-            if (Status st = ResolvePhysicalExprList(
-                    exprs, proj_slots_res.value(), lctx);
-                !st.ok()) {
-              return st;
+            auto exprs_res = LowerBoundExprListToPhysical(
+                strip_proj->expressions, proj_slots_res.value(), lctx);
+            if (!exprs_res.ok()) {
+              return exprs_res.status();
             }
             PhysicalProperties proj_props =
                 PropagateProjectionProperties(topn_props, *strip_proj);
             auto proj_node = std::make_unique<PhysicalProjectionNode>(
-                std::move(exprs), strip_proj->schema, std::move(topn_node));
+                std::move(exprs_res).value(), strip_proj->schema,
+                std::move(topn_node));
             AnnotateNodeCost(proj_node.get(), lctx);
             if (limit_known_empty) {
               proj_node->estimated_rows = 0.0;
@@ -1903,12 +1860,11 @@ Result<LoweredPlan> LowerLogicalNode(
         }
       }
 
-      // Resolve `epq_filter_predicate` against the full base-table layout
+      // Lower `epq_filter_predicate` against the full base-table layout
       // (`{epq_base_table_index, c} -> c`) because EPQ re-evaluates the filter
       // on a complete re-fetched base-table row.
-      auto epq_pred =
-          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr;
-      if (epq_pred != nullptr) {
+      std::unique_ptr<PhysicalExpr> epq_pred;
+      if (lr.epq_filter_predicate != nullptr) {
         SlotMap full_table_slots;
         if (lr.epq_base_table_index != ColumnBinding::kInvalidTableIndex &&
             !lr.logical_targets.empty() &&
@@ -1920,11 +1876,12 @@ Result<LoweredPlan> LowerLogicalNode(
                 ColumnBinding{lr.epq_base_table_index, c}, c);
           }
         }
-        if (Status st =
-                ResolvePhysicalExpr(epq_pred.get(), full_table_slots, lctx);
-            !st.ok()) {
-          return st;
+        auto epq_res = LowerBoundExprToPhysical(lr.epq_filter_predicate.get(),
+                                                full_table_slots, lctx);
+        if (!epq_res.ok()) {
+          return epq_res.status();
         }
+        epq_pred = std::move(epq_res).value();
       }
 
       out_props = std::move(child.value().props);
@@ -1943,46 +1900,35 @@ Result<LoweredPlan> LowerLogicalNode(
         return child.status();
       }
 
-      std::optional<BoundOnConflict> phys_conflict;
-      if (ins.on_conflict.has_value()) {
-        phys_conflict = ins.on_conflict->Clone();
-        if (phys_conflict->action == ast::OnConflictAction::DO_UPDATE &&
-            ins.table != nullptr) {
-          // Lower `DO UPDATE SET` and `WHERE` expressions against a combined
-          // `2 * user_col_count` slot layout:
-          //   - `[0 .. user_cols - 1]`: existing target row (`ins.table_index`)
-          //   - `[user_cols .. 2 * user_cols - 1]`: proposed `EXCLUDED` row
-          const size_t total = ins.table->columns.size();
-          const uint32_t user_cols =
-              (ins.table->has_hidden_rowid && total > 0)
-                  ? static_cast<uint32_t>(total - 1)
-                  : static_cast<uint32_t>(total);
+      SlotMap conflict_slots;
+      if (ins.on_conflict.has_value() &&
+          ins.on_conflict->action == OnConflictAction::DO_UPDATE &&
+          ins.table != nullptr) {
+        // Lower `DO UPDATE SET` and `WHERE` expressions against a combined
+        // `2 * user_col_count` slot layout:
+        //   - `[0 .. user_cols - 1]`: existing target row (`ins.table_index`)
+        //   - `[user_cols .. 2 * user_cols - 1]`: proposed `EXCLUDED` row
+        const size_t total = ins.table->columns.size();
+        const uint32_t user_cols =
+            (ins.table->has_hidden_rowid && total > 0)
+                ? static_cast<uint32_t>(total - 1)
+                : static_cast<uint32_t>(total);
 
-          SlotMap conflict_slots;
-          conflict_slots.reserve(static_cast<size_t>(user_cols) * 2);
-          for (uint32_t c = 0; c < user_cols; ++c) {
-            conflict_slots.emplace(ColumnBinding{ins.table_index, c}, c);
-            conflict_slots.emplace(
-                ColumnBinding{phys_conflict->excluded_table_index, c},
-                user_cols + c);
-          }
-
-          for (BoundUpdateAssignment& assign : phys_conflict->assignments) {
-            if (Status st = ResolvePhysicalExpr(assign.value.get(),
-                                                conflict_slots, lctx);
-                !st.ok()) {
-              return st;
-            }
-          }
-          if (Status st = ResolvePhysicalExpr(phys_conflict->where_expr.get(),
-                                              conflict_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
+        conflict_slots.reserve(static_cast<size_t>(user_cols) * 2);
+        for (uint32_t c = 0; c < user_cols; ++c) {
+          conflict_slots.emplace(ColumnBinding{ins.table_index, c}, c);
+          conflict_slots.emplace(
+              ColumnBinding{ins.on_conflict->excluded_table_index, c},
+              user_cols + c);
         }
       }
+      auto phys_conflict_res =
+          LowerOnConflict(ins.on_conflict, conflict_slots, lctx);
+      if (!phys_conflict_res.ok()) {
+        return phys_conflict_res.status();
+      }
 
-      std::vector<BoundCheckConstraint> phys_checks;
+      std::vector<PhysicalCheckConstraint> phys_checks;
       if (!ins.check_constraints.empty() && ins.table != nullptr) {
         const size_t total = ins.table->columns.size();
         const uint32_t user_cols = static_cast<uint32_t>(
@@ -1992,22 +1938,28 @@ Result<LoweredPlan> LowerLogicalNode(
         for (uint32_t c = 0; c < user_cols; ++c) {
           check_slots.emplace(ColumnBinding{ins.table_index, c}, c);
         }
-        phys_checks.reserve(ins.check_constraints.size());
-        for (const BoundCheckConstraint& chk : ins.check_constraints) {
-          BoundCheckConstraint lowered = chk.Clone();
-          if (Status st =
-                  ResolvePhysicalExpr(lowered.expr.get(), check_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-          phys_checks.push_back(std::move(lowered));
+        auto checks_res =
+            LowerCheckConstraints(ins.check_constraints, check_slots, lctx);
+        if (!checks_res.ok()) {
+          return checks_res.status();
         }
+        phys_checks = std::move(checks_res).value();
+      }
+
+      std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
+      if (ins.fk_cascade_exprs != nullptr) {
+        auto fk_res = LowerFkCascadeExprMap(*ins.fk_cascade_exprs);
+        if (!fk_res.ok()) {
+          return fk_res.status();
+        }
+        phys_fk_exprs = std::make_shared<const PhysicalFkCascadeExprMap>(
+            std::move(fk_res).value());
       }
 
       phys = std::make_unique<PhysicalInsertNode>(
           ins.table, ins.column_indices, std::move(child.value().node),
-          ins.has_returning, ins.schema, std::move(phys_conflict),
-          std::move(phys_checks), ins.fk_cascade_exprs);
+          ins.has_returning, ins.schema, std::move(phys_conflict_res).value(),
+          std::move(phys_checks), std::move(phys_fk_exprs));
       break;
     }
 
@@ -2059,22 +2011,18 @@ Result<LoweredPlan> LowerLogicalNode(
         }
       }
 
-      auto assigns = CloneUpdateAssignments(upd.assignments);
-      for (BoundUpdateAssignment& assign : assigns) {
-        if (Status st = ResolvePhysicalExpr(assign.value.get(), slots, lctx);
-            !st.ok()) {
-          return st;
-        }
+      auto assigns_res = LowerUpdateAssignments(upd.assignments, slots, lctx);
+      if (!assigns_res.ok()) {
+        return assigns_res.status();
       }
 
-      auto where_pred =
-          upd.where_predicate ? upd.where_predicate->Clone() : nullptr;
-      if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
-          !st.ok()) {
-        return st;
+      auto where_pred_res =
+          LowerBoundExprToPhysical(upd.where_predicate.get(), slots, lctx);
+      if (!where_pred_res.ok()) {
+        return where_pred_res.status();
       }
 
-      std::vector<BoundCheckConstraint> phys_checks;
+      std::vector<PhysicalCheckConstraint> phys_checks;
       if (!upd.check_constraints.empty() && upd.table != nullptr) {
         const size_t total = upd.table->columns.size();
         const uint32_t user_cols = static_cast<uint32_t>(
@@ -2084,24 +2032,30 @@ Result<LoweredPlan> LowerLogicalNode(
         for (uint32_t c = 0; c < user_cols; ++c) {
           check_slots.emplace(ColumnBinding{upd.table_index, c}, c);
         }
-        phys_checks.reserve(upd.check_constraints.size());
-        for (const BoundCheckConstraint& chk : upd.check_constraints) {
-          BoundCheckConstraint lowered = chk.Clone();
-          if (Status st =
-                  ResolvePhysicalExpr(lowered.expr.get(), check_slots, lctx);
-              !st.ok()) {
-            return st;
-          }
-          phys_checks.push_back(std::move(lowered));
+        auto checks_res =
+            LowerCheckConstraints(upd.check_constraints, check_slots, lctx);
+        if (!checks_res.ok()) {
+          return checks_res.status();
         }
+        phys_checks = std::move(checks_res).value();
+      }
+
+      std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
+      if (upd.fk_cascade_exprs != nullptr) {
+        auto fk_res = LowerFkCascadeExprMap(*upd.fk_cascade_exprs);
+        if (!fk_res.ok()) {
+          return fk_res.status();
+        }
+        phys_fk_exprs = std::make_shared<const PhysicalFkCascadeExprMap>(
+            std::move(fk_res).value());
       }
 
       phys = std::make_unique<PhysicalUpdateNode>(
-          upd.table, std::move(assigns), std::move(child.value().node),
-          std::move(where_pred), upd.has_returning, upd.schema,
-          upd.has_from_clause, std::move(target_col_slots),
-          std::move(extra_returning_col_slots), std::move(phys_checks),
-          upd.fk_cascade_exprs);
+          upd.table, std::move(assigns_res).value(),
+          std::move(child.value().node), std::move(where_pred_res).value(),
+          upd.has_returning, upd.schema, upd.has_from_clause,
+          std::move(target_col_slots), std::move(extra_returning_col_slots),
+          std::move(phys_checks), std::move(phys_fk_exprs));
       break;
     }
 
@@ -2164,12 +2118,11 @@ Result<LoweredPlan> LowerLogicalNode(
 
       // Critical EPQ Invariant: `PhysicalDelete`'s `where_predicate_` is ONLY
       // evaluated by `CheckPostLockRow()` against a fresh FULL-TABLE-WIDTH row
-      // decoded from RocksDB (`[0 .. total - 1]`). Resolve against full table
+      // decoded from RocksDB (`[0 .. total - 1]`). Lower against full table
       // slots when `!has_from_clause` so pruned `DELETE` scans still re-check
       // arbitrary `WHERE` columns accurately under `READ COMMITTED` EPQ.
-      auto where_pred =
-          del.where_predicate ? del.where_predicate->Clone() : nullptr;
-      if (where_pred != nullptr) {
+      std::unique_ptr<PhysicalExpr> where_pred;
+      if (del.where_predicate != nullptr) {
         if (!del.has_from_clause && del.table != nullptr) {
           SlotMap full_table_slots;
           const size_t total = del.table->columns.size();
@@ -2177,24 +2130,37 @@ Result<LoweredPlan> LowerLogicalNode(
           for (uint32_t c = 0; c < static_cast<uint32_t>(total); ++c) {
             full_table_slots.emplace(ColumnBinding{del.table_index, c}, c);
           }
-          if (Status st = ResolvePhysicalExpr(where_pred.get(),
-                                              full_table_slots, lctx);
-              !st.ok()) {
-            return st;
+          auto wp_res = LowerBoundExprToPhysical(del.where_predicate.get(),
+                                                 full_table_slots, lctx);
+          if (!wp_res.ok()) {
+            return wp_res.status();
           }
+          where_pred = std::move(wp_res).value();
         } else {
-          if (Status st = ResolvePhysicalExpr(where_pred.get(), slots, lctx);
-              !st.ok()) {
-            return st;
+          auto wp_res =
+              LowerBoundExprToPhysical(del.where_predicate.get(), slots, lctx);
+          if (!wp_res.ok()) {
+            return wp_res.status();
           }
+          where_pred = std::move(wp_res).value();
         }
+      }
+
+      std::shared_ptr<const PhysicalFkCascadeExprMap> phys_fk_exprs;
+      if (del.fk_cascade_exprs != nullptr) {
+        auto fk_res = LowerFkCascadeExprMap(*del.fk_cascade_exprs);
+        if (!fk_res.ok()) {
+          return fk_res.status();
+        }
+        phys_fk_exprs = std::make_shared<const PhysicalFkCascadeExprMap>(
+            std::move(fk_res).value());
       }
 
       phys = std::make_unique<PhysicalDeleteNode>(
           del.table, std::move(child.value().node), std::move(where_pred),
           del.has_returning, del.schema, del.has_from_clause,
           std::move(target_col_slots), std::move(extra_returning_col_slots),
-          del.fk_cascade_exprs);
+          std::move(phys_fk_exprs));
       break;
     }
   }

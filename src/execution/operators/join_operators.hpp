@@ -27,21 +27,20 @@
 #include <tuple>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
-#include "binder/bound_stmt.hpp"
+#include "common/io/temp_block_manager.hpp"
+#include "common/memory_manager.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
-#include "execution/runtime_filter.hpp"
 #include "execution/operators/scan_operators.hpp"
+#include "execution/runtime_filter.hpp"
+#include "planner/physical_expr.hpp"
+#include "planner/plan_types.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"
-#include "planner/logical_plan.hpp"
-#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -70,7 +69,7 @@ struct HashJoinProbeLocalState {
 
   // Worker-local stateful executors initialized lazily on first use from
   // `HashJoinState::residual_condition` / `mark_test_expr` (safe across both
-  // `HashJoinState::spilled_probe_local`, where those `BoundExpr`s are assigned
+  // `HashJoinState::spilled_probe_local`, where those `PhysicalExpr`s are assigned
   // post-ctor, and `AdaptiveInljProbeOp`, where `exec_ctx` is set post-build).
   ExpressionExecutor residual_exec;
   ExpressionExecutor mark_test_exec;
@@ -399,10 +398,10 @@ struct HashJoinState {
   RowLayout probe_layout;
   bool layouts_initialized = false;
 
-  std::unique_ptr<BoundExpr> residual_condition;
+  std::unique_ptr<PhysicalExpr> residual_condition;
 
   std::vector<bool> null_safe_keys;
-  std::unique_ptr<BoundExpr> mark_test_expr;
+  std::unique_ptr<PhysicalExpr> mark_test_expr;
   bool mark_null_aware = false;
   bool mark_uncorrelated_equi = false;
   uint64_t total_build_rows = 0;
@@ -487,7 +486,7 @@ class HashJoinBuildSink final
     : public ParallelSinkBase<HashJoinBuildSink, SinkKind::HASH_JOIN_BUILD> {
  public:
   HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
-                    std::vector<std::unique_ptr<BoundExpr>> build_keys,
+                    std::vector<std::unique_ptr<PhysicalExpr>> build_keys,
                     const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -511,12 +510,12 @@ class HashJoinBuildSink final
                                               std::string* spill_buf);
 
   std::shared_ptr<HashJoinState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> build_keys_;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys_;
   const ExecContext* exec_ctx_ = nullptr;
 
   // Persistent worker-local stateful key executor and reusable key/combined
   // vectors (declared AFTER `build_keys_` so `build_key_exec_` destructs
-  // before the referenced `BoundExpr` ASTs). Shared upstream references are
+  // before the referenced `PhysicalExpr` ASTs). Shared upstream references are
   // cleared via `ReleaseSharedRef()` on every `Consume()` exit.
   ExpressionExecutor build_key_exec_;
   std::vector<Vector> key_vecs_;
@@ -538,8 +537,8 @@ class HashJoinBuildSink final
 class HashJoinProbeOp final : public PhysicalOperator {
  public:
   HashJoinProbeOp(std::shared_ptr<HashJoinState> state,
-                  std::vector<std::unique_ptr<BoundExpr>> probe_keys,
-                  std::unique_ptr<BoundExpr> residual_condition,
+                  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys,
+                  std::unique_ptr<PhysicalExpr> residual_condition,
                   const ExecContext* exec_ctx = nullptr,
                   bool owns_shared_cleanup = true);
 
@@ -588,7 +587,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
       const DataChunk& input, DataChunk* output);
 
   std::shared_ptr<HashJoinState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys_;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys_;
   const ExecContext* exec_ctx_ = nullptr;
   bool owns_shared_cleanup_ = true;
   bool in_mem_drain_started_ = false;
@@ -597,7 +596,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
 
   // Persistent worker-local stateful probe-key executor and probe cursor state
   // (declared AFTER `state_` and `probe_keys_` so state trees destruct before
-  // any referenced `BoundExpr` ASTs).
+  // any referenced `PhysicalExpr` ASTs).
   ExpressionExecutor probe_key_exec_;
   HashJoinProbeLocalState probe_local_;
   std::vector<Vector> active_key_vecs_;
@@ -666,9 +665,9 @@ class NestedLoopBuildSink final : public PhysicalSink {
 class NestedLoopProbeOp final : public PhysicalOperator {
  public:
   NestedLoopProbeOp(std::shared_ptr<NestedLoopJoinState> state,
-                    std::unique_ptr<BoundExpr> condition,
+                    std::unique_ptr<PhysicalExpr> condition,
                     const ExecContext* exec_ctx = nullptr,
-                    std::unique_ptr<BoundExpr> mark_test_expr = nullptr,
+                    std::unique_ptr<PhysicalExpr> mark_test_expr = nullptr,
                     bool mark_null_aware = false);
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
@@ -690,8 +689,8 @@ class NestedLoopProbeOp final : public PhysicalOperator {
   void ResetInputCursor() noexcept;
 
   std::shared_ptr<NestedLoopJoinState> state_;
-  std::unique_ptr<BoundExpr> condition_;
-  std::unique_ptr<BoundExpr> mark_test_expr_;
+  std::unique_ptr<PhysicalExpr> condition_;
+  std::unique_ptr<PhysicalExpr> mark_test_expr_;
   bool mark_null_aware_ = false;
   const ExecContext* exec_ctx_ = nullptr;
 
@@ -717,7 +716,7 @@ class NestedLoopProbeOp final : public PhysicalOperator {
 class NestedLoopProbeSink final : public PhysicalSink {
  public:
   NestedLoopProbeSink(std::shared_ptr<NestedLoopJoinState> state,
-                      std::unique_ptr<BoundExpr> condition,
+                      std::unique_ptr<PhysicalExpr> condition,
                       const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -761,9 +760,9 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
       std::vector<LogicalType> inner_types,
       std::vector<LogicalType> output_types,
       std::shared_ptr<const TableCatalogEntry> inner_table,
-      IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
-      std::unique_ptr<BoundExpr> inner_residual_filter,
-      std::unique_ptr<BoundExpr> residual_condition, const Transaction* txn,
+      PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      std::unique_ptr<PhysicalExpr> inner_residual_filter,
+      std::unique_ptr<PhysicalExpr> residual_condition, const Transaction* txn,
       const ExecContext* exec_ctx = nullptr,
       detail::PipelineTelemetryTable* telemetry = nullptr,
       const PhysicalPlanNode* inner_plan_node = nullptr);
@@ -813,9 +812,9 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
   std::vector<LogicalType> inner_types_;
   std::vector<LogicalType> output_types_;
 
-  IndexScanSpec lookup_spec_;
-  std::unique_ptr<BoundExpr> inner_residual_filter_;
-  std::unique_ptr<BoundExpr> residual_condition_;
+  PhysicalIndexScanSpec lookup_spec_;
+  std::unique_ptr<PhysicalExpr> inner_residual_filter_;
+  std::unique_ptr<PhysicalExpr> residual_condition_;
   PhysicalIndexScan inner_scan_;
   const ExecContext* exec_ctx_ = nullptr;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
@@ -823,7 +822,7 @@ class IndexNestedLoopProbeOp final : public PhysicalOperator {
 
   // Persistent stateful executors declared AFTER `lookup_spec_`,
   // `inner_residual_filter_`, and `residual_condition_` so their state trees
-  // destruct strictly before the referenced `BoundExpr` ASTs.
+  // destruct strictly before the referenced `PhysicalExpr` ASTs.
   ExpressionExecutor range_exec_;
   ExpressionExecutor inner_filter_exec_;
   ExpressionExecutor residual_exec_;
@@ -866,14 +865,15 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
       std::vector<LogicalType> inner_types,
       std::vector<LogicalType> output_types,
       std::shared_ptr<const TableCatalogEntry> inner_table,
-      IndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
-      std::unique_ptr<BoundExpr> inner_residual_filter,
-      std::unique_ptr<BoundExpr> residual_condition,
+      PhysicalIndexScanSpec inner_spec, std::vector<uint32_t> inner_projected_cols,
+      std::unique_ptr<PhysicalExpr> inner_residual_filter,
+      std::unique_ptr<PhysicalExpr> residual_condition,
       double estimated_outer_rows, MaterializedRowCountFn outer_row_count_fn,
       Transaction* txn, const ExecContext* exec_ctx,
       detail::PipelineTelemetryTable* telemetry,
       const PhysicalPlanNode* inlj_plan_node,
-      const PhysicalPlanNode* inner_plan_node);
+      const PhysicalPlanNode* inner_plan_node,
+      AdaptiveJoinCostSpec cost_spec = {});
 
   ~AdaptiveInljProbeOp() override;
 
@@ -898,10 +898,10 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
   std::vector<LogicalType> output_types_;
 
   std::shared_ptr<const TableCatalogEntry> inner_table_;
-  IndexScanSpec inner_spec_;
+  PhysicalIndexScanSpec inner_spec_;
   std::vector<uint32_t> inner_projected_cols_;
-  std::unique_ptr<BoundExpr> inner_residual_filter_;
-  std::unique_ptr<BoundExpr> residual_condition_;
+  std::unique_ptr<PhysicalExpr> inner_residual_filter_;
+  std::unique_ptr<PhysicalExpr> residual_condition_;
   double estimated_outer_rows_ = 1.0;
   MaterializedRowCountFn outer_row_count_fn_;
 
@@ -910,6 +910,7 @@ class AdaptiveInljProbeOp final : public PhysicalOperator {
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* inlj_plan_node_ = nullptr;
   const PhysicalPlanNode* inner_plan_node_ = nullptr;
+  AdaptiveJoinCostSpec cost_spec_;
 
   bool decided_ = false;
   bool switched_to_hash_join_ = false;
@@ -990,10 +991,10 @@ class MergeJoinSource final : public PhysicalSource {
                   std::vector<LogicalType> left_types,
                   std::vector<LogicalType> right_types,
                   std::vector<LogicalType> output_types,
-                  std::vector<std::unique_ptr<BoundExpr>> left_keys,
-                  std::vector<std::unique_ptr<BoundExpr>> right_keys,
+                  std::vector<std::unique_ptr<PhysicalExpr>> left_keys,
+                  std::vector<std::unique_ptr<PhysicalExpr>> right_keys,
                   std::vector<SortOrderSpec> key_order_specs,
-                  std::unique_ptr<BoundExpr> residual_condition,
+                  std::unique_ptr<PhysicalExpr> residual_condition,
                   const ExecContext* exec_ctx = nullptr,
                   detail::PipelineTelemetryTable* telemetry = nullptr,
                   const PhysicalPlanNode* plan_node = nullptr);
@@ -1021,7 +1022,7 @@ class MergeJoinSource final : public PhysicalSource {
 
   struct StreamCursor {
     Pipeline* pipe = nullptr;
-    std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    std::vector<std::unique_ptr<PhysicalExpr>> key_exprs;
     // Declared AFTER `key_exprs` and initialized post-move in `MergeJoinSource`
     // constructor so `key_exec` destructs strictly before `key_exprs`.
     ExpressionExecutor key_exec;
@@ -1060,7 +1061,7 @@ class MergeJoinSource final : public PhysicalSource {
   std::vector<LogicalType> right_types_;
   std::vector<LogicalType> output_types_;
   std::vector<SortOrderSpec> key_order_specs_;
-  std::unique_ptr<BoundExpr> residual_condition_;
+  std::unique_ptr<PhysicalExpr> residual_condition_;
   // Persistent stateful executor declared AFTER `residual_condition_`.
   ExpressionExecutor residual_exec_;
 
@@ -1220,9 +1221,9 @@ struct RangeJoinState {
 class RangeJoinBuildSink final : public PhysicalSink {
  public:
   RangeJoinBuildSink(std::shared_ptr<RangeJoinState> state,
-                     std::vector<std::unique_ptr<BoundExpr>> build_equi_keys,
-                     std::unique_ptr<BoundExpr> build_lo_key,
-                     std::unique_ptr<BoundExpr> build_hi_key,
+                     std::vector<std::unique_ptr<PhysicalExpr>> build_equi_keys,
+                     std::unique_ptr<PhysicalExpr> build_lo_key,
+                     std::unique_ptr<PhysicalExpr> build_hi_key,
                      const ExecContext* exec_ctx = nullptr);
 
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
@@ -1230,13 +1231,13 @@ class RangeJoinBuildSink final : public PhysicalSink {
 
  private:
   std::shared_ptr<RangeJoinState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> build_equi_keys_;
-  std::unique_ptr<BoundExpr> build_lo_key_;
-  std::unique_ptr<BoundExpr> build_hi_key_;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_equi_keys_;
+  std::unique_ptr<PhysicalExpr> build_lo_key_;
+  std::unique_ptr<PhysicalExpr> build_hi_key_;
   const ExecContext* exec_ctx_ = nullptr;
 
   // Persistent stateful expression executors declared AFTER owned ASTs so they
-  // destruct strictly before referenced `BoundExpr` nodes.
+  // destruct strictly before referenced `PhysicalExpr` nodes.
   ExpressionExecutor key_exec_;
   std::vector<Vector> key_vecs_;
   std::vector<Vector> combined_cols_;
@@ -1250,9 +1251,9 @@ class RangeJoinBuildSink final : public PhysicalSink {
 class RangeJoinProbeOp final : public PhysicalOperator {
  public:
   RangeJoinProbeOp(std::shared_ptr<RangeJoinState> state,
-                   std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys,
-                   std::unique_ptr<BoundExpr> probe_range_key,
-                   std::unique_ptr<BoundExpr> residual_condition,
+                   std::vector<std::unique_ptr<PhysicalExpr>> probe_equi_keys,
+                   std::unique_ptr<PhysicalExpr> probe_range_key,
+                   std::unique_ptr<PhysicalExpr> residual_condition,
                    const ExecContext* exec_ctx = nullptr,
                    bool owns_shared_cleanup = true);
   ~RangeJoinProbeOp() noexcept override;
@@ -1324,9 +1325,9 @@ class RangeJoinProbeOp final : public PhysicalOperator {
   void ReleaseSpilledProbeBuffer() noexcept;
 
   std::shared_ptr<RangeJoinState> state_;
-  std::vector<std::unique_ptr<BoundExpr>> probe_equi_keys_;
-  std::unique_ptr<BoundExpr> probe_range_key_;
-  std::unique_ptr<BoundExpr> residual_condition_;
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_equi_keys_;
+  std::unique_ptr<PhysicalExpr> probe_range_key_;
+  std::unique_ptr<PhysicalExpr> residual_condition_;
   const ExecContext* exec_ctx_ = nullptr;
   bool owns_shared_cleanup_ = true;
 
@@ -1390,10 +1391,10 @@ class PhysicalAsOfJoinSource final : public PhysicalSource {
   PhysicalAsOfJoinSource(
       JoinType join_type, BinaryOp asof_op,
       std::unique_ptr<Pipeline> left_pipe, std::unique_ptr<Pipeline> right_pipe,
-      std::vector<std::unique_ptr<BoundExpr>> left_equi_keys,
-      std::vector<std::unique_ptr<BoundExpr>> right_equi_keys,
-      std::unique_ptr<BoundExpr> left_asof_key,
-      std::unique_ptr<BoundExpr> right_asof_key,
+      std::vector<std::unique_ptr<PhysicalExpr>> left_equi_keys,
+      std::vector<std::unique_ptr<PhysicalExpr>> right_equi_keys,
+      std::unique_ptr<PhysicalExpr> left_asof_key,
+      std::unique_ptr<PhysicalExpr> right_asof_key,
       std::vector<LogicalType> left_types, std::vector<LogicalType> right_types,
       std::vector<LogicalType> output_types,
       const ExecContext* exec_ctx = nullptr);
@@ -1410,7 +1411,7 @@ class PhysicalAsOfJoinSource final : public PhysicalSource {
  private:
   struct StreamCursor {
     Pipeline* pipe = nullptr;
-    std::vector<std::unique_ptr<BoundExpr>> key_exprs;
+    std::vector<std::unique_ptr<PhysicalExpr>> key_exprs;
     // Declared AFTER `key_exprs` so `key_exec` destructs strictly before ASTs.
     ExpressionExecutor key_exec;
     DataChunk data_chunk;

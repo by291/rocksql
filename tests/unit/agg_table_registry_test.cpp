@@ -808,8 +808,8 @@ TEST(AggTableRegistryTest,
       .scan = scan_fn,
   };
 
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(1500)));
+  std::vector<std::unique_ptr<PhysicalExpr>> args;
+  args.push_back(std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1500)));
 
   const std::vector<LogicalType> out_types{
       LogicalType{TypeId::INT4},
@@ -966,11 +966,11 @@ TEST(AggTableRegistryTest,
 
   // 3. Argument evaluation failure (`1 / 0`) latches `DIVISION_BY_ZERO` across
   //    repeated `GetData` calls without ever calling `scan`.
-  std::vector<std::unique_ptr<BoundExpr>> div0_args;
-  div0_args.push_back(std::make_unique<BoundBinaryExpr>(
+  std::vector<std::unique_ptr<PhysicalExpr>> div0_args;
+  div0_args.push_back(std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::DIV, LogicalType{TypeId::INT4},
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))));
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))));
   PhysicalTableFuncSource eval_src(&fail_tvf, std::move(div0_args), nullptr,
                                    out_types, nullptr);
   auto e1 = eval_src.GetData(&chunk);
@@ -1151,10 +1151,12 @@ TEST(AggTableRegistryTest,
 
     auto hash_state = std::make_shared<HashAggState>();
     hash_state->output_types = {LogicalType{TypeId::INT8}};
-    std::vector<std::unique_ptr<BoundAggExpr>> aggs;
-    aggs.push_back(std::make_unique<BoundAggExpr>(
-        &bad_agg, LogicalType{TypeId::INT8},
-        std::vector<std::unique_ptr<BoundExpr>>{}, true));
+    std::vector<PhysicalAggSpec> aggs;
+    PhysicalAggSpec spec;
+    spec.func = &bad_agg;
+    spec.return_type = LogicalType{TypeId::INT8};
+    spec.is_star = true;
+    aggs.push_back(std::move(spec));
     HashAggSink sink(hash_state, {}, std::move(aggs));
 
     DataChunk empty_chunk;

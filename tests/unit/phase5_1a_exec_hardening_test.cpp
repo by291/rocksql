@@ -117,7 +117,7 @@ class RepetitiveSortSource final : public PhysicalSource {
 TEST(Phase51aTest, SpillCompressionTelemetryFormatting) {
   auto plan = std::make_unique<PhysicalValuesNode>(
       std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}}},
-      std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+      std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
 
   // 1. When compressed on-disk spill bytes are strictly smaller than logical
   //    uncompressed bytes, `FormatExplainTree` appends `raw=...` right after
@@ -187,10 +187,10 @@ TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
                                                : SpillCompressionCodec::NONE;
 
     auto state = std::make_shared<SortState>(&ctx);
-    std::vector<BoundOrderByItem> order_by;
-    BoundOrderByItem item;
+    std::vector<PhysicalOrderByItem> order_by;
+    PhysicalOrderByItem item;
     item.expr =
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k");
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4});
     order_by.push_back(std::move(item));
 
     const std::vector<LogicalType> schema{LogicalType{TypeId::INT4},
@@ -316,9 +316,9 @@ std::shared_ptr<HashJoinState> BuildIntPairHashState(
   state->output_types.assign(2 + probe_col_count, LogicalType{TypeId::INT4});
   state->rf_builds = std::move(rf_builds);
 
-  std::vector<std::unique_ptr<BoundExpr>> build_keys;
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
   build_keys.push_back(
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+      std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
   auto src = std::make_unique<CountingIntPairSource>(build_rows, nullptr);
   auto sink =
@@ -389,22 +389,22 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
     auto state =
         BuildIntPairHashState(jt, build_rows, &ctx, build_first);
 
-    std::vector<std::unique_ptr<BoundExpr>> probe_keys;
-    probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "pk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
+    probe_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
-    std::unique_ptr<BoundExpr> residual;
+    std::unique_ptr<PhysicalExpr> residual;
     if (with_residual) {
       // Output layout when `build_first == true`: [bk, bv, pk, pv] -> bv < pv
       // Output layout when `build_first == false`: [pk, pv, bk, bv] -> bv < pv
-      const size_t bv_col = build_first ? 1 : 3;
-      const size_t pv_col = build_first ? 3 : 1;
-      residual = std::make_unique<BoundBinaryExpr>(
+      const uint32_t bv_col = build_first ? 1u : 3u;
+      const uint32_t pv_col = build_first ? 3u : 1u;
+      residual = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(
-              bv_col, LogicalType{TypeId::INT4}, "bv"),
-          std::make_unique<BoundColumnRefExpr>(
-              pv_col, LogicalType{TypeId::INT4}, "pv"));
+          std::make_unique<PhysicalColumnRefExpr>(bv_col,
+                                                  LogicalType{TypeId::INT4}),
+          std::make_unique<PhysicalColumnRefExpr>(pv_col,
+                                                  LogicalType{TypeId::INT4}));
     }
 
     auto src = std::make_unique<CountingIntPairSource>(probe_rows, nullptr);
@@ -464,9 +464,9 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
   {
     auto state = BuildIntPairHashState(JoinType::LEFT, {{1, 100}, {2, 200}},
                                        &ctx);
-    std::vector<std::unique_ptr<BoundExpr>> probe_keys;
-    probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "pk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
+    probe_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
     auto src = std::make_unique<CountingIntPairSource>(
         large_probe, &pulled_rows, /*batch_size=*/64);
@@ -505,18 +505,18 @@ TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
 
     PhysicalValuesNode inner_plan_tag(
         std::vector<ColumnSchema>{{"k", LogicalType{TypeId::INT4}}},
-        std::vector<std::vector<std::unique_ptr<BoundExpr>>>{});
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
 
     size_t probe_rows_pulled = 0;
     auto src = std::make_unique<CountingIntPairSource>(
         std::vector<IntPairRow>{{10, 1}, {20, 2}, {30, 3}}, &probe_rows_pulled);
 
-    std::vector<std::unique_ptr<BoundExpr>> inner_keys;
-    inner_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "pk0"));
-    std::vector<std::unique_ptr<BoundExpr>> left_keys;
-    left_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "pk1"));
+    std::vector<std::unique_ptr<PhysicalExpr>> inner_keys;
+    inner_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<std::unique_ptr<PhysicalExpr>> left_keys;
+    left_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
     ops.push_back(std::make_unique<HashJoinProbeOp>(
@@ -615,9 +615,9 @@ TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
       tbl, std::vector<uint32_t>{0, 1}, rtxn.get(),
       std::vector<RuntimeFilterProbeSpec>{probe_rf}, &ctx);
 
-  std::vector<std::unique_ptr<BoundExpr>> probe_keys;
-  probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-      0, LogicalType{TypeId::INT4}, "pk"));
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
+  probe_keys.push_back(
+      std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
   std::vector<std::unique_ptr<PhysicalOperator>> ops;
   ops.push_back(std::make_unique<HashJoinProbeOp>(
@@ -693,12 +693,12 @@ TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
                                          /*output_build_first=*/true,
                                          /*probe_col_count=*/4);
 
-    std::vector<std::unique_ptr<BoundExpr>> b_probe_keys;
-    b_probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "ck"));
-    std::vector<std::unique_ptr<BoundExpr>> a_probe_keys;
-    a_probe_keys.push_back(std::make_unique<BoundColumnRefExpr>(
-        0, LogicalType{TypeId::INT4}, "bk"));
+    std::vector<std::unique_ptr<PhysicalExpr>> b_probe_keys;
+    b_probe_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
+    std::vector<std::unique_ptr<PhysicalExpr>> a_probe_keys;
+    a_probe_keys.push_back(
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
 
     auto cte_src = std::make_unique<CteScanSource>(1, pair_types, &ctx);
     std::vector<std::unique_ptr<PhysicalOperator>> ops;
@@ -768,10 +768,10 @@ TEST(Phase51aTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
   }
 
   auto make_filter = []() {
-    auto pred = std::make_unique<BoundBinaryExpr>(
+    auto pred = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)));
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)));
     return std::make_unique<PhysicalFilter>(
         std::move(pred),
         std::vector<LogicalType>{LogicalType{TypeId::INT4},
@@ -779,11 +779,11 @@ TEST(Phase51aTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
   };
 
   auto make_proj = []() {
-    std::vector<std::unique_ptr<BoundExpr>> exprs;
+    std::vector<std::unique_ptr<PhysicalExpr>> exprs;
     exprs.push_back(
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "k"));
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4}));
     exprs.push_back(
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4}, "v"));
+        std::make_unique<PhysicalColumnRefExpr>(1u, LogicalType{TypeId::INT4}));
     return std::make_unique<PhysicalProjection>(
         std::move(exprs),
         std::vector<LogicalType>{LogicalType{TypeId::INT4},

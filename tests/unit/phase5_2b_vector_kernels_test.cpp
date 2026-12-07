@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
+#include "planner/physical_expr.hpp"
 #include "common/status.hpp"
 #include "common/timezone.hpp"
 #include "common/type.hpp"
@@ -985,20 +985,20 @@ namespace {
 
 // Builds a `CASE WHEN col0 > 0 THEN NULL ELSE NULL END` expression producing a
 // non-`CONSTANT` `FLAT` vector of `TypeId::SQL_NULL` (`std::monostate` payload).
-std::unique_ptr<BoundExpr> MakeFlatSqlNullCaseExpr() {
-  auto cond = std::make_unique<BoundBinaryExpr>(
+std::unique_ptr<PhysicalExpr> MakeFlatSqlNullCaseExpr() {
+  auto cond = std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-      std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c0"),
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c0"),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
 
-  std::vector<BoundCaseWhen> whens;
-  whens.push_back(BoundCaseWhen{
+  std::vector<PhysicalCaseWhen> whens;
+  whens.push_back(PhysicalCaseWhen{
       std::move(cond),
-      std::make_unique<BoundConstantExpr>(Value::Null(TypeId::SQL_NULL))});
+      std::make_unique<PhysicalConstantExpr>(Value::Null(TypeId::SQL_NULL))});
 
-  return std::make_unique<BoundCaseExpr>(
+  return std::make_unique<PhysicalCaseExpr>(
       LogicalType{TypeId::SQL_NULL}, std::move(whens),
-      std::make_unique<BoundConstantExpr>(Value::Null(TypeId::SQL_NULL)));
+      std::make_unique<PhysicalConstantExpr>(Value::Null(TypeId::SQL_NULL)));
 }
 
 }  // namespace
@@ -1035,7 +1035,7 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   // ---------------------------------------------------------------------------
   {
     // `- (CASE WHEN c0 > 0 THEN NULL ELSE NULL END)`
-    auto neg_null = std::make_unique<BoundUnaryExpr>(
+    auto neg_null = std::make_unique<PhysicalUnaryExpr>(
         UnaryOp::MINUS, LogicalType{TypeId::SQL_NULL},
         MakeFlatSqlNullCaseExpr());
 
@@ -1050,9 +1050,9 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
     EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
 
     // `c0 + (FLAT SQL_NULL)`
-    auto add_null = std::make_unique<BoundBinaryExpr>(
+    auto add_null = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                              "c0"),
         MakeFlatSqlNullCaseExpr());
 
@@ -1067,10 +1067,10 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
     EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
 
     // `(FLAT SQL_NULL) IS DISTINCT FROM c0`
-    auto dist_null = std::make_unique<BoundBinaryExpr>(
+    auto dist_null = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::IS_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
         MakeFlatSqlNullCaseExpr(),
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                              "c0"));
 
     ExpressionExecutor exec_dist;
@@ -1084,7 +1084,7 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
     EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
 
     // `(FLAT SQL_NULL)::INT4`
-    auto cast_null = std::make_unique<BoundCastExpr>(
+    auto cast_null = std::make_unique<PhysicalCastExpr>(
         MakeFlatSqlNullCaseExpr(), LogicalType{TypeId::INT4});
 
     ExpressionExecutor exec_cast;
@@ -1103,14 +1103,14 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   {
     // `(+c0) + 1`: intermediate `+c0` uses zero-copy `Reference` into parent's
     // `child_vecs[0]`, which MUST be released before returning!
-    auto plus_c0 = std::make_unique<BoundUnaryExpr>(
+    auto plus_c0 = std::make_unique<PhysicalUnaryExpr>(
         UnaryOp::PLUS, LogicalType{TypeId::INT4},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                              "c0"));
 
-    auto plus_and_one = std::make_unique<BoundBinaryExpr>(
+    auto plus_and_one = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4}, std::move(plus_c0),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
 
     ExpressionExecutor exec;
     exec.AddExpression(*plus_and_one);
@@ -1123,9 +1123,9 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
     EXPECT_FALSE(chunk.data(0).HasSharedBuffer());
 
     // Invalid unary `+TEXT` must still return `UNDEFINED_FUNCTION`.
-    auto plus_text = std::make_unique<BoundUnaryExpr>(
+    auto plus_text = std::make_unique<PhysicalUnaryExpr>(
         UnaryOp::PLUS, LogicalType{TypeId::TEXT},
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT},
                                              "c1"));
 
     ExpressionExecutor exec_bad;
@@ -1142,22 +1142,22 @@ TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   // ---------------------------------------------------------------------------
   {
     // `(c1::INT4) + c0`
-    auto cast_c1 = std::make_unique<BoundCastExpr>(
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::TEXT},
+    auto cast_c1 = std::make_unique<PhysicalCastExpr>(
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::TEXT},
                                              "c1"),
         LogicalType{TypeId::INT4});
 
-    auto sum_expr = std::make_unique<BoundBinaryExpr>(
+    auto sum_expr = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ADD, LogicalType{TypeId::INT4}, std::move(cast_c1),
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                              "c0"));
 
     // Cold JSONB fallback: `c2 -> 'a'`
-    auto json_expr = std::make_unique<BoundBinaryExpr>(
+    auto json_expr = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::JSON_GET, LogicalType{TypeId::JSONB},
-        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::JSONB},
+        std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::JSONB},
                                              "c2"),
-        std::make_unique<BoundConstantExpr>(Value::MakeText("a")));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("a")));
 
     ExpressionExecutor exec;
     exec.AddExpression(*sum_expr);
@@ -1199,7 +1199,7 @@ namespace {
 // Asserts that stateful `ExpressionExecutor::Select()` produces identical row
 // indices to materializing `ExpressionExecutor::Evaluate()` AND leaves zero
 // upstream `VectorBuffer` references pinned (`HasSharedBuffer() == false`).
-void ExpectSelectParityAndNoPinning(const BoundExpr& pred,
+void ExpectSelectParityAndNoPinning(const PhysicalExpr& pred,
                                     const DataChunk& chunk,
                                     const ExecContext* ctx = nullptr) {
   ExpressionExecutor sel_exec(pred, ctx);
@@ -1357,113 +1357,113 @@ TEST(Phase52bTest,
   // Comparisons across types & all 6 comparison ops.
   for (BinaryOp op : {BinaryOp::EQ, BinaryOp::NEQ, BinaryOp::LT, BinaryOp::LTE,
                       BinaryOp::GT, BinaryOp::GTE}) {
-    auto cmp_i4 = std::make_unique<BoundBinaryExpr>(
+    auto cmp_i4 = std::make_unique<PhysicalBinaryExpr>(
         op, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "a"),
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}, "a"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(10)));
     ExpectSelectParityAndNoPinning(*cmp_i4, chunk);
 
-    auto cmp_f8_zero = std::make_unique<BoundBinaryExpr>(
+    auto cmp_f8_zero = std::make_unique<PhysicalBinaryExpr>(
         op, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+        std::make_unique<PhysicalColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
                                              "f"),
-        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(0.0)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeFloat8(0.0)));
     ExpectSelectParityAndNoPinning(*cmp_f8_zero, chunk);
 
-    auto cmp_f8_nan = std::make_unique<BoundBinaryExpr>(
+    auto cmp_f8_nan = std::make_unique<PhysicalBinaryExpr>(
         op, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+        std::make_unique<PhysicalColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
                                              "f"),
-        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(kNan)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeFloat8(kNan)));
     ExpectSelectParityAndNoPinning(*cmp_f8_nan, chunk);
 
-    auto cmp_num = std::make_unique<BoundBinaryExpr>(
+    auto cmp_num = std::make_unique<PhysicalBinaryExpr>(
         op, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(5, kNumType, "num"),
-        std::make_unique<BoundConstantExpr>(Value::MakeNumeric(1050, 10, 2)));
+        std::make_unique<PhysicalColumnRefExpr>(5, kNumType, "num"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeNumeric(1050, 10, 2)));
     ExpectSelectParityAndNoPinning(*cmp_num, chunk);
   }
 
   // DATE, TIMESTAMP, UUID, INTERVAL, BOOLEAN, TEXT comparisons.
   {
-    auto cmp_date = std::make_unique<BoundBinaryExpr>(
+    auto cmp_date = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(7, LogicalType{TypeId::DATE}, "d"),
-        std::make_unique<BoundConstantExpr>(Value::MakeDate(103)));
+        std::make_unique<PhysicalColumnRefExpr>(7, LogicalType{TypeId::DATE}, "d"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeDate(103)));
     ExpectSelectParityAndNoPinning(*cmp_date, chunk);
 
-    auto cmp_ts = std::make_unique<BoundBinaryExpr>(
+    auto cmp_ts = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(8, LogicalType{TypeId::TIMESTAMP},
+        std::make_unique<PhysicalColumnRefExpr>(8, LogicalType{TypeId::TIMESTAMP},
                                              "ts"),
-        std::make_unique<BoundConstantExpr>(Value::MakeTimestamp(3000)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeTimestamp(3000)));
     ExpectSelectParityAndNoPinning(*cmp_ts, chunk);
 
     PgUuid u2{};
     u2.bytes[15] = 2;
-    auto cmp_uuid = std::make_unique<BoundBinaryExpr>(
+    auto cmp_uuid = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(9, LogicalType{TypeId::UUID}, "u"),
-        std::make_unique<BoundConstantExpr>(Value::MakeUuid(u2)));
+        std::make_unique<PhysicalColumnRefExpr>(9, LogicalType{TypeId::UUID}, "u"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeUuid(u2)));
     ExpectSelectParityAndNoPinning(*cmp_uuid, chunk);
 
-    auto cmp_iv = std::make_unique<BoundBinaryExpr>(
+    auto cmp_iv = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::LTE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(10, LogicalType{TypeId::INTERVAL},
+        std::make_unique<PhysicalColumnRefExpr>(10, LogicalType{TypeId::INTERVAL},
                                              "iv"),
-        std::make_unique<BoundConstantExpr>(
+        std::make_unique<PhysicalConstantExpr>(
             Value::MakeInterval(PgInterval{0, 2, 0})));
     ExpectSelectParityAndNoPinning(*cmp_iv, chunk);
 
-    auto cmp_bool = std::make_unique<BoundBinaryExpr>(
+    auto cmp_bool = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(11, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<PhysicalColumnRefExpr>(11, LogicalType{TypeId::BOOLEAN},
                                              "flag"),
-        std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeBool(true)));
     ExpectSelectParityAndNoPinning(*cmp_bool, chunk);
   }
 
   // IS [NOT] DISTINCT FROM (including FLAT SQL_NULL) & IS [NOT] NULL.
   {
-    auto dist_sql_null = std::make_unique<BoundBinaryExpr>(
+    auto dist_sql_null = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::IS_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
         MakeFlatSqlNullCaseExpr(),
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                              "a"));
     ExpectSelectParityAndNoPinning(*dist_sql_null, chunk);
 
-    auto not_dist_f8 = std::make_unique<BoundBinaryExpr>(
+    auto not_dist_f8 = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::IS_NOT_DISTINCT_FROM, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
+        std::make_unique<PhysicalColumnRefExpr>(3, LogicalType{TypeId::FLOAT8},
                                              "f"),
-        std::make_unique<BoundConstantExpr>(Value::MakeFloat8(kNan)));
+        std::make_unique<PhysicalConstantExpr>(Value::MakeFloat8(kNan)));
     ExpectSelectParityAndNoPinning(*not_dist_f8, chunk);
 
-    auto is_null = std::make_unique<BoundNullTestExpr>(
+    auto is_null = std::make_unique<PhysicalNullTestExpr>(
         NullTestOp::IS_NULL,
-        std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::INT4},
                                              "c"));
     ExpectSelectParityAndNoPinning(*is_null, chunk);
 
-    auto is_not_null = std::make_unique<BoundNullTestExpr>(
+    auto is_not_null = std::make_unique<PhysicalNullTestExpr>(
         NullTestOp::IS_NOT_NULL,
-        std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+        std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
                                              "b"));
     ExpectSelectParityAndNoPinning(*is_not_null, chunk);
   }
 
   // LIKE / ILIKE and RE2 regex + NULL ~ '[' safety + dynamic $1 rebinding.
   {
-    auto ilike = std::make_unique<BoundBinaryExpr>(
+    auto ilike = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::ILIKE, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
-        std::make_unique<BoundConstantExpr>(Value::MakeText("alpha%")));
+        std::make_unique<PhysicalColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("alpha%")));
     ExpectSelectParityAndNoPinning(*ilike, chunk);
 
-    auto regex_p = std::make_unique<BoundBinaryExpr>(
+    auto regex_p = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::REGEX_IMATCH, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
-        std::make_unique<BoundParamExpr>(1, LogicalType{TypeId::TEXT}));
+        std::make_unique<PhysicalColumnRefExpr>(4, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::TEXT}));
 
     ExpressionExecutor re_exec(*regex_p);
     std::vector<Value> params = {Value::MakeText("^alpha_[0-9]+$")};
@@ -1482,10 +1482,10 @@ TEST(Phase52bTest,
     EXPECT_FALSE(chunk.data(4).HasSharedBuffer());
 
     // NULL ~ '[' MUST return 0 rows (NOT 2201B invalid regex error!).
-    auto null_re_bad = std::make_unique<BoundBinaryExpr>(
+    auto null_re_bad = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundConstantExpr>(Value::Null(TypeId::TEXT)),
-        std::make_unique<BoundConstantExpr>(Value::MakeText("[")));
+        std::make_unique<PhysicalConstantExpr>(Value::Null(TypeId::TEXT)),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("[")));
     ExpectSelectParityAndNoPinning(*null_re_bad, chunk);
   }
 
@@ -1499,32 +1499,32 @@ TEST(Phase52bTest,
     // 3a. Pure error-free nested AND: `(a > 0 AND b < 30) AND (c IS NOT NULL AND c > 0)`
     //     Runs 100% fused in `SelectNode` without boolean vector allocation!
     auto make_pure_nested_and = []() {
-      auto a_gt_0 = std::make_unique<BoundBinaryExpr>(
+      auto a_gt_0 = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                                "a"),
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
-      auto b_lt_30 = std::make_unique<BoundBinaryExpr>(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
+      auto b_lt_30 = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+          std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
                                                "b"),
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(30)));
-      auto left_and = std::make_unique<BoundBoolExpr>(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(30)));
+      auto left_and = std::make_unique<PhysicalBoolExpr>(
           BoolOp::AND, std::move(a_gt_0), std::move(b_lt_30));
 
-      auto c_not_null = std::make_unique<BoundNullTestExpr>(
+      auto c_not_null = std::make_unique<PhysicalNullTestExpr>(
           NullTestOp::IS_NOT_NULL,
-          std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+          std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::INT4},
                                                "c"));
-      auto c_gt_0 = std::make_unique<BoundBinaryExpr>(
+      auto c_gt_0 = std::make_unique<PhysicalBinaryExpr>(
           BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-          std::make_unique<BoundColumnRefExpr>(2, LogicalType{TypeId::INT4},
+          std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::INT4},
                                                "c"),
-          std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
-      auto right_and = std::make_unique<BoundBoolExpr>(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)));
+      auto right_and = std::make_unique<PhysicalBoolExpr>(
           BoolOp::AND, std::move(c_not_null), std::move(c_gt_0));
 
-      return std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(left_and),
+      return std::make_unique<PhysicalBoolExpr>(BoolOp::AND, std::move(left_and),
                                              std::move(right_and));
     };
 
@@ -1553,54 +1553,54 @@ TEST(Phase52bTest,
     // 3b. Guarded division `((a IS NOT NULL AND a > 0) AND b < 30) AND
     //     ((c IS NOT NULL AND c <> 0) AND 100 / c > 1)`: every `c = 0` row has
     //     a `FALSE` guard before `100 / c`, so zero `22012` errors!
-    auto guarded_div = std::make_unique<BoundBoolExpr>(
+    auto guarded_div = std::make_unique<PhysicalBoolExpr>(
         BoolOp::AND,
-        std::make_unique<BoundBoolExpr>(
+        std::make_unique<PhysicalBoolExpr>(
             BoolOp::AND,
-            std::make_unique<BoundNullTestExpr>(
+            std::make_unique<PhysicalNullTestExpr>(
                 NullTestOp::IS_NOT_NULL,
-                std::make_unique<BoundColumnRefExpr>(
+                std::make_unique<PhysicalColumnRefExpr>(
                     0, LogicalType{TypeId::INT4}, "a")),
-            std::make_unique<BoundBinaryExpr>(
+            std::make_unique<PhysicalBinaryExpr>(
                 BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-                std::make_unique<BoundColumnRefExpr>(
+                std::make_unique<PhysicalColumnRefExpr>(
                     0, LogicalType{TypeId::INT4}, "a"),
-                std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)))),
-        std::make_unique<BoundBoolExpr>(
+                std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0)))),
+        std::make_unique<PhysicalBoolExpr>(
             BoolOp::AND,
-            std::make_unique<BoundBinaryExpr>(
+            std::make_unique<PhysicalBinaryExpr>(
                 BinaryOp::NEQ, LogicalType{TypeId::BOOLEAN},
-                std::make_unique<BoundColumnRefExpr>(
+                std::make_unique<PhysicalColumnRefExpr>(
                     2, LogicalType{TypeId::INT4}, "c"),
-                std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
-            std::make_unique<BoundBinaryExpr>(
+                std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))),
+            std::make_unique<PhysicalBinaryExpr>(
                 BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-                std::make_unique<BoundBinaryExpr>(
+                std::make_unique<PhysicalBinaryExpr>(
                     BinaryOp::DIV, LogicalType{TypeId::INT4},
-                    std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
-                    std::make_unique<BoundColumnRefExpr>(
+                    std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)),
+                    std::make_unique<PhysicalColumnRefExpr>(
                         2, LogicalType{TypeId::INT4}, "c")),
-                std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)))));
+                std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)))));
     ExpectSelectParityAndNoPinning(*guarded_div, chunk);
 
     // 3c. Strict 3VL parity: `(a > 0) AND (100 / c > 1)` on Row 5 (`a = NULL,
     //     c = 0`) MUST NOT swallow `22012` because `NULL` does not short-circuit
     //     `AND` in PostgreSQL!
-    auto null_does_not_swallow = std::make_unique<BoundBoolExpr>(
+    auto null_does_not_swallow = std::make_unique<PhysicalBoolExpr>(
         BoolOp::AND,
-        std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                                  "a"),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
-        std::make_unique<BoundBinaryExpr>(
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))),
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundBinaryExpr>(
+            std::make_unique<PhysicalBinaryExpr>(
                 BinaryOp::DIV, LogicalType{TypeId::INT4},
-                std::make_unique<BoundConstantExpr>(Value::MakeInt4(100)),
-                std::make_unique<BoundColumnRefExpr>(
+                std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100)),
+                std::make_unique<PhysicalColumnRefExpr>(
                     2, LogicalType{TypeId::INT4}, "c")),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))));
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1))));
     ExpressionExecutor err_exec(*null_does_not_swallow);
     auto err_res = err_exec.Select(chunk, &sel);
     ASSERT_FALSE(err_res.ok());
@@ -1610,24 +1610,24 @@ TEST(Phase52bTest,
     }
 
     // Cold binary fallback (`JSONB @>`) + `OR` fallback.
-    auto jb_contains = std::make_unique<BoundBinaryExpr>(
+    auto jb_contains = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::JSON_CONTAINS, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(6, LogicalType{TypeId::JSONB},
+        std::make_unique<PhysicalColumnRefExpr>(6, LogicalType{TypeId::JSONB},
                                              "jb"),
-        std::make_unique<BoundConstantExpr>(
+        std::make_unique<PhysicalConstantExpr>(
             Value::ParseFromText(TypeId::JSONB, R"({"k":1})").value()));
     ExpectSelectParityAndNoPinning(*jb_contains, chunk);
 
-    auto or_pred = std::make_unique<BoundBoolExpr>(
+    auto or_pred = std::make_unique<PhysicalBoolExpr>(
         BoolOp::OR,
-        std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                                  "a"),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))),
-        std::make_unique<BoundNullTestExpr>(
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(5))),
+        std::make_unique<PhysicalNullTestExpr>(
             NullTestOp::IS_NULL,
-            std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
                                                  "a")));
     ExpectSelectParityAndNoPinning(*or_pred, chunk);
   }
@@ -1761,36 +1761,36 @@ TEST(Phase52bTest,
     chunk.data(1).SetInt4(0, 10);
     chunk.data(1).SetInt4(1, 20);
 
-    auto flat_null_rx = std::make_unique<BoundBinaryExpr>(
+    auto flat_null_rx = std::make_unique<PhysicalBinaryExpr>(
         BinaryOp::REGEX_MATCH, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::TEXT}, "s"),
-        std::make_unique<BoundConstantExpr>(Value::MakeText("[")));
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::TEXT}, "s"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeText("[")));
     ExpectSelectParityAndNoPinning(*flat_null_rx, chunk);
 
     // `SelectNode` `AND` when conjunct 0 passes ALL rows (`TRUE AND c1 > 15`)
     // and when conjunct 1 drops to 0 rows (`c1 > 0 AND c1 > 100`).
-    auto all_true_and = std::make_unique<BoundBoolExpr>(
+    auto all_true_and = std::make_unique<PhysicalBoolExpr>(
         BoolOp::AND,
-        std::make_unique<BoundConstantExpr>(Value::MakeBool(true)),
-        std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalConstantExpr>(Value::MakeBool(true)),
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
                                                  "c1"),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(15))));
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(15))));
     ExpectSelectParityAndNoPinning(*all_true_and, chunk);
 
-    auto late_zero_and = std::make_unique<BoundBoolExpr>(
+    auto late_zero_and = std::make_unique<PhysicalBoolExpr>(
         BoolOp::AND,
-        std::make_unique<BoundBinaryExpr>(
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
                                                  "c1"),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(0))),
-        std::make_unique<BoundBinaryExpr>(
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(0))),
+        std::make_unique<PhysicalBinaryExpr>(
             BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
-            std::make_unique<BoundColumnRefExpr>(1, LogicalType{TypeId::INT4},
+            std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
                                                  "c1"),
-            std::make_unique<BoundConstantExpr>(Value::MakeInt4(100))));
+            std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(100))));
     ExpectSelectParityAndNoPinning(*late_zero_and, chunk);
   }
 
@@ -1849,7 +1849,7 @@ TEST(Phase52bTest,
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Cast hardening: multi-chunk `BoundCastExpr` with `NUMERIC(0, 0)`,
+  // 4. Cast hardening: multi-chunk `PhysicalCastExpr` with `NUMERIC(0, 0)`,
   //    `NUMERIC(0, 0)` FLAT source, `DATE -> TIMESTAMP` overflow,
   //    `NUMERIC -> INT4/INT8` overflow, and `[NULL, "bad"]::INT4`
   // ---------------------------------------------------------------------------
@@ -1861,10 +1861,10 @@ TEST(Phase52bTest,
     chunk.data(0).SetInt4(0, 12);
     chunk.data(0).SetInt4(1, -34);
 
-    // Synthetic `BoundCastExpr` with unparameterized `NUMERIC(0, 0)` reused
+    // Synthetic `PhysicalCastExpr` with unparameterized `NUMERIC(0, 0)` reused
     // across multiple chunks MUST NOT fail on chunk 2 after normalizing `out`.
-    auto cast_unparam = std::make_unique<BoundCastExpr>(
-        std::make_unique<BoundColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c"),
+    auto cast_unparam = std::make_unique<PhysicalCastExpr>(
+        std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4}, "c"),
         LogicalType{TypeId::NUMERIC});
     ExpressionExecutor exec(*cast_unparam);
     Vector out_n(LogicalType{TypeId::NUMERIC}, 2);

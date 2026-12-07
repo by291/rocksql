@@ -38,8 +38,8 @@ namespace rocksql {
 
 DependentJoinOp::DependentJoinOp(
     JoinType join_type, const PhysicalPlanNode* right_plan,
-    std::unique_ptr<BoundExpr> condition,
-    std::unique_ptr<BoundExpr> mark_test_expr, bool mark_null_aware,
+    std::unique_ptr<PhysicalExpr> condition,
+    std::unique_ptr<PhysicalExpr> mark_test_expr, bool mark_null_aware,
     std::vector<LogicalType> left_types, std::vector<LogicalType> right_types,
     std::vector<LogicalType> output_types, Transaction* txn, Catalog* catalog,
     bool collect_telemetry, const ExecContext* exec_ctx)

@@ -181,7 +181,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
         s.scan_instance_id = scan_id;
       }
       if (scan.combine_op == MultiIndexCombineOp::BITMAP_AND) {
-        for (const IndexScanSpec& br : scan.branches) {
+        for (const PhysicalIndexScanSpec& br : scan.branches) {
           ApplyIndexSpecPinnedConstants(*scan.table, br,
                                         scan.projected_col_indices, &srcs);
         }
@@ -654,7 +654,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       double combined_sel =
           (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) ? 0.0 : 1.0;
       double prod_miss = 1.0;
-      for (const IndexScanSpec& br : scan.branches) {
+      for (const PhysicalIndexScanSpec& br : scan.branches) {
         const double bsel = EstimateIndexSpecSelectivity(
             *scan.table, br, catalog, SelectivityConfigFrom(ctx));
         double brows = base_rows * bsel;
@@ -783,7 +783,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       if (!ptn.partition_by.empty()) {
         const auto child_srcs = ResolvePhysicalColumnSourcesRoot(
             child, catalog, ctx.physical_cte_stats);
-        std::vector<const BoundExpr*> part_exprs;
+        std::vector<const PhysicalExpr*> part_exprs;
         part_exprs.reserve(ptn.partition_by.size());
         for (const auto& p : ptn.partition_by) {
           part_exprs.push_back(p.get());
@@ -1399,7 +1399,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
 
       auto estimate_set_ndv = [&](const std::vector<size_t>& indices) {
-        std::vector<const BoundExpr*> active_exprs;
+        std::vector<const PhysicalExpr*> active_exprs;
         active_exprs.reserve(indices.size());
         for (size_t idx : indices) {
           if (idx < agg.group_by.size()) {
@@ -1445,7 +1445,7 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
       const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
           ch, catalog, ctx.physical_cte_stats);
-      std::vector<const BoundExpr*> active_exprs;
+      std::vector<const PhysicalExpr*> active_exprs;
       active_exprs.reserve(agg.group_by.size());
       for (const auto& gb : agg.group_by) {
         active_exprs.push_back(gb.get());

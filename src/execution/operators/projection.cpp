@@ -12,7 +12,7 @@
 namespace rocksql {
 
 PhysicalProjection::PhysicalProjection(
-    std::vector<std::unique_ptr<BoundExpr>> expressions,
+    std::vector<std::unique_ptr<PhysicalExpr>> expressions,
     std::vector<LogicalType> output_types,
     const ExecContext* exec_ctx)
     : expressions_(std::move(expressions)),

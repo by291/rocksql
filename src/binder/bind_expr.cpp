@@ -1738,7 +1738,7 @@ Result<std::unique_ptr<BoundExpr>> BindSubqueryExpr(
   return std::make_unique<BoundSubqueryExpr>(
       bound_kind, LogicalType{TypeId::BOOLEAN}, std::move(bound_test),
       std::move(bound_sub), std::move(outer_bindings), is_correlated,
-      /*id=*/0, /*plan=*/nullptr, cmp_op);
+      /*id=*/0, cmp_op);
 }
 
 }  // namespace

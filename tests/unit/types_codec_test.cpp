@@ -539,9 +539,9 @@ TEST(TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
   chunk.data(0).SetValue(3, Value::Null(num_type));
   chunk.SetCardinality(4);
 
-  BoundUnaryExpr unary_plus(
+  PhysicalUnaryExpr unary_plus(
       UnaryOp::PLUS, num_type,
-      std::make_unique<BoundColumnRefExpr>(0, num_type));
+      std::make_unique<PhysicalColumnRefExpr>(0, num_type));
   Vector out_plus(num_type, 4);
   Status st_plus = ExpressionExecutor::Evaluate(unary_plus, chunk, &out_plus);
   ASSERT_TRUE(st_plus.ok()) << st_plus.message();
@@ -551,9 +551,9 @@ TEST(TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
   EXPECT_TRUE(out_plus.GetValue(3).IsNull());
   EXPECT_EQ(out_plus.GetValue(3).Type(), num_type);
 
-  BoundUnaryExpr unary_minus(
+  PhysicalUnaryExpr unary_minus(
       UnaryOp::MINUS, num_type,
-      std::make_unique<BoundColumnRefExpr>(0, num_type));
+      std::make_unique<PhysicalColumnRefExpr>(0, num_type));
   Vector out_minus(num_type, 4);
   Status st_minus =
       ExpressionExecutor::Evaluate(unary_minus, chunk, &out_minus);
@@ -565,18 +565,18 @@ TEST(TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
   EXPECT_EQ(out_minus.GetValue(3).Type(), num_type);
 
   // 2. Constant vector evaluation for unary +/- on NUMERIC (including NULL).
-  BoundUnaryExpr const_minus(
+  PhysicalUnaryExpr const_minus(
       UnaryOp::MINUS, num_type,
-      std::make_unique<BoundConstantExpr>(
+      std::make_unique<PhysicalConstantExpr>(
           Value::ParseFromText(num_type, "99.95").value()));
   Vector out_const(num_type, 4);
   ASSERT_TRUE(ExpressionExecutor::Evaluate(const_minus, chunk, &out_const).ok());
   EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
   EXPECT_EQ(out_const.GetValue(0).ToPgText(), "-99.95");
 
-  BoundUnaryExpr const_null_minus(
+  PhysicalUnaryExpr const_null_minus(
       UnaryOp::MINUS, num_type,
-      std::make_unique<BoundConstantExpr>(Value::Null(num_type)));
+      std::make_unique<PhysicalConstantExpr>(Value::Null(num_type)));
   ASSERT_TRUE(
       ExpressionExecutor::Evaluate(const_null_minus, chunk, &out_const).ok());
   EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
