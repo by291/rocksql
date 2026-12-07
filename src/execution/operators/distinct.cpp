@@ -302,19 +302,17 @@ std::unique_ptr<PhysicalSink> DistinctSink::CreateWorkerSink() const {
                                         exec_ctx_);
 }
 
-Status DistinctSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
+Status DistinctSink::CombineTypedWorkers(
+    std::span<DistinctSink*> worker_sinks) {
+  if (state_ == nullptr) {
     return Status::Ok();
   }
 
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-      for (auto& s : *worker_sinks) {
-        if (auto* w = dynamic_cast<DistinctSink*>(s.get())) {
-          if (w->state_) {
-            w->state_->Cleanup();
-          }
+      for (DistinctSink* w : worker_sinks) {
+        if (w->state_) {
+          w->state_->Cleanup();
         }
       }
       state_->Cleanup();
@@ -323,17 +321,15 @@ Status DistinctSink::CombineWorkerSinks(
   }
 
   bool any_spilled = state_->spilled;
-  for (auto& s : *worker_sinks) {
-    if (auto* w = dynamic_cast<DistinctSink*>(s.get())) {
-      if (w->state_ != nullptr) {
-        if (w->state_->spilled) {
-          any_spilled = true;
-        }
-        if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-            w->state_->tracker.peak_bytes() > 0) {
-          state_->telemetry->RecordMemoryStats(
-              state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
-        }
+  for (DistinctSink* w : worker_sinks) {
+    if (w->state_ != nullptr) {
+      if (w->state_->spilled) {
+        any_spilled = true;
+      }
+      if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+          w->state_->tracker.peak_bytes() > 0) {
+        state_->telemetry->RecordMemoryStats(
+            state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
       }
     }
   }
@@ -411,19 +407,16 @@ Status DistinctSink::CombineWorkerSinks(
   };
 
   if (any_spilled) {
-    for (auto& s : *worker_sinks) {
-      auto* w = dynamic_cast<DistinctSink*>(s.get());
-      if (w == nullptr || w->state_ == nullptr) {
+    for (DistinctSink* w : worker_sinks) {
+      if (w->state_ == nullptr) {
         continue;
       }
       Status st = spill_local_into_global(w->state_.get());
       w->state_->Cleanup();
       if (!st.ok()) {
-        for (auto& rem : *worker_sinks) {
-          if (auto* rw = dynamic_cast<DistinctSink*>(rem.get())) {
-            if (rw->state_) {
-              rw->state_->Cleanup();
-            }
+        for (DistinctSink* rw : worker_sinks) {
+          if (rw->state_) {
+            rw->state_->Cleanup();
           }
         }
         state_->Cleanup();
@@ -435,9 +428,8 @@ Status DistinctSink::CombineWorkerSinks(
 
   // In-memory HT merge (transitioning seamlessly to 16-way spill if combined
   // unique rows cross `work_mem`).
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<DistinctSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (DistinctSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
     if (state_->spilled) {

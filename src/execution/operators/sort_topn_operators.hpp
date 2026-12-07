@@ -153,7 +153,7 @@ struct SortState {
 // `[keys..., payload...]` rows into `TupleDataCollection`, spilling sorted runs
 // into a single `SequentialSpillFile` when `work_mem` is exceeded, and running
 // multi-pass K-way merge compaction in `Finalize()`.
-class SortSink final : public PhysicalSink {
+class SortSink final : public ParallelSinkBase<SortSink, SinkKind::SORT> {
  public:
   SortSink(std::shared_ptr<SortState> state,
            std::vector<BoundOrderByItem> order_by,
@@ -164,16 +164,16 @@ class SortSink final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] Status FlushInMemoryRun();
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
-  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
-      uint32_t effective_workers) override;
   [[nodiscard]] const std::shared_ptr<SortState>& state() const noexcept {
     return state_;
   }
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<SortSink*> worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeTypedParallel(
+      std::span<SortSink*> worker_sinks, uint32_t effective_workers) override;
 
  private:
   [[nodiscard]] Status CompactRunsIfNeeded();
@@ -210,7 +210,7 @@ class SortSource final : public PhysicalSource {
   // Called by `PipelineBuilder` ONLY when a `PhysicalWindowNode` sits directly
   // over this `PhysicalSortNode` AND the first `k` items of `sort.order_by`
   // are a verified permutation of `win.partition_by`.
-  void SetWindowPartitionKeyCount(size_t k) noexcept {
+  void SetWindowPartitionKeyCount(size_t k) noexcept override {
     window_partition_key_count_ = k;
   }
 
@@ -377,7 +377,7 @@ struct TopNState {
 // Blocking TopN sink maintaining a bounded max-heap of at most `offset + limit`
 // rows (with zero-allocation fast-reject via `CompareVectorsToCompactRow`) and
 // seamless single-tracker spill handoff to `SortSink` if `work_mem` is exceeded.
-class TopNSink final : public PhysicalSink {
+class TopNSink final : public ParallelSinkBase<TopNSink, SinkKind::TOP_N> {
  public:
   TopNSink(std::shared_ptr<TopNState> state,
            std::vector<BoundOrderByItem> order_by,
@@ -394,8 +394,10 @@ class TopNSink final : public PhysicalSink {
     return !IsZeroLimit();
   }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<TopNSink*> worker_sinks) override;
 
  private:
   [[nodiscard]] std::vector<BoundOrderByItem> CloneOrderByForFallback() const;

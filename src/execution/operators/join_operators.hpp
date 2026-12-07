@@ -483,7 +483,8 @@ struct HashJoinState {
 // Build-side pipeline sink materializing `children[0]` rows into `HashJoinState`
 // (`TupleDataCollection` + `LinearProbingHashTable`), transitioning to 16-way
 // Grace-Hash partitioning when `work_mem` is exceeded.
-class HashJoinBuildSink final : public PhysicalSink {
+class HashJoinBuildSink final
+    : public ParallelSinkBase<HashJoinBuildSink, SinkKind::HASH_JOIN_BUILD> {
  public:
   HashJoinBuildSink(std::shared_ptr<HashJoinState> state,
                     std::vector<std::unique_ptr<BoundExpr>> build_keys,
@@ -492,17 +493,18 @@ class HashJoinBuildSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
-  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
-      uint32_t effective_workers) override;
 
   [[nodiscard]] const std::shared_ptr<HashJoinState>& state() const noexcept {
     return state_;
   }
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<HashJoinBuildSink*> worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeTypedParallel(
+      std::span<HashJoinBuildSink*> worker_sinks,
+      uint32_t effective_workers) override;
 
  private:
   [[nodiscard]] Status TransitionBuildToSpill(std::string* jsonb_scratch,

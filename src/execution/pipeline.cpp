@@ -299,28 +299,15 @@ std::unique_ptr<PhysicalSink> QueryResultSink::CreateWorkerSink() const {
   return std::make_unique<QueryResultSink>(exec_ctx_, discard_results_);
 }
 
-Status QueryResultSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (worker_sinks == nullptr) {
-    return Status::Ok();
-  }
-
-  // Every worker sink passed here was allocated by `CreateWorkerSink()` on
-  // this same `QueryResultSink`, so `static_cast` is exact without RTTI.
+Status QueryResultSink::CombineTypedWorkers(
+    std::span<QueryResultSink*> worker_sinks) {
   size_t extra_chunks = 0;
-  for (const auto& s : *worker_sinks) {
-    if (s != nullptr) {
-      extra_chunks += static_cast<const QueryResultSink*>(s.get())->chunks_.size();
-    }
+  for (const QueryResultSink* worker : worker_sinks) {
+    extra_chunks += worker->chunks_.size();
   }
   chunks_.reserve(chunks_.size() + extra_chunks);
 
-  for (auto& s : *worker_sinks) {
-    if (s == nullptr) {
-      continue;
-    }
-
-    auto* worker = static_cast<QueryResultSink*>(s.get());
+  for (QueryResultSink* worker : worker_sinks) {
     const uint64_t worker_bytes = worker->tracker_.used_bytes();
 
     if (column_types_.empty() && !worker->column_types_.empty()) {

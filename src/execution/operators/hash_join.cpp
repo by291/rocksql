@@ -3171,17 +3171,15 @@ Status HashJoinState::CombineBuildStates(
   return Status::Ok();
 }
 
-Status HashJoinBuildSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
+Status HashJoinBuildSink::CombineTypedWorkers(
+    std::span<HashJoinBuildSink*> worker_sinks) {
+  if (state_ == nullptr) {
     return Status::Ok();
   }
   std::vector<std::shared_ptr<HashJoinState>> locals;
-  locals.reserve(worker_sinks->size());
-  for (auto& s : *worker_sinks) {
-    if (auto* b = dynamic_cast<HashJoinBuildSink*>(s.get())) {
-      locals.push_back(b->state_);
-    }
+  locals.reserve(worker_sinks.size());
+  for (HashJoinBuildSink* b : worker_sinks) {
+    locals.push_back(b->state_);
   }
   return state_->CombineBuildStates(&locals);
 }
@@ -3221,18 +3219,18 @@ Status CopyJoinSpillFileRecords(SequentialSpillFile* src,
 
 }  // namespace
 
-Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
-    uint32_t effective_workers) {
+Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
+    std::span<HashJoinBuildSink*> worker_sinks, uint32_t effective_workers) {
   if (state_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "HashJoinBuildSink::CombineAndFinalizeParallel called with null state");
+        "HashJoinBuildSink::CombineAndFinalizeTypedParallel called with null "
+        "state");
   }
   if (state_->build_finalized) {
     return true;
   }
-  if (worker_sinks == nullptr || worker_sinks->empty()) {
+  if (worker_sinks.empty()) {
     return false;
   }
 
@@ -3246,16 +3244,15 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeParallel(
   }
 
   std::vector<std::shared_ptr<HashJoinState>> locals;
-  locals.reserve(worker_sinks->size());
+  locals.reserve(worker_sinks.size());
   bool any_spilled = state_->spilled;
   uint64_t combined_rows = state_->total_build_rows;
   uint64_t combined_resident_bytes =
       (state_->build_tuples != nullptr) ? state_->build_tuples->ResidentBytes()
                                         : 0;
 
-  for (auto& s : *worker_sinks) {
-    auto* b = dynamic_cast<HashJoinBuildSink*>(s.get());
-    if (b == nullptr || b->state_ == nullptr) {
+  for (HashJoinBuildSink* b : worker_sinks) {
+    if (b->state_ == nullptr) {
       continue;
     }
     if (b->state_->spilled) {

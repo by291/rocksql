@@ -372,5 +372,37 @@ TEST_F(StreamingPipelineTest, DependenciesMidStreamErrorAndModeGuards) {
   }
 }
 
+TEST(ParallelSinkBaseTest, TagCheckedWorkerDowncastAndMismatchRejection) {
+  QueryResultSink qr_sink;
+  EXPECT_EQ(qr_sink.Kind(), SinkKind::QUERY_RESULT);
+  EXPECT_TRUE(qr_sink.SupportsParallel());
+
+  // Matching worker sink passes tag validation and combines cleanly.
+  std::vector<std::unique_ptr<PhysicalSink>> matching;
+  matching.push_back(qr_sink.CreateWorkerSink());
+  EXPECT_TRUE(qr_sink.CombineWorkerSinks(&matching).ok());
+
+  // Mismatched `SinkKind` (e.g. `GENERIC` sink passed to `QueryResultSink`)
+  // fails fast with `INTERNAL_ERROR` instead of invoking undefined casts.
+  class DummyGenericSink final : public PhysicalSink {
+   public:
+    Result<SinkResult> Consume(const DataChunk&) override {
+      return SinkResult::NEED_MORE_INPUT;
+    }
+    Status Finalize() override { return Status::Ok(); }
+  };
+
+  std::vector<std::unique_ptr<PhysicalSink>> mismatched;
+  mismatched.push_back(std::make_unique<DummyGenericSink>());
+
+  Status st = qr_sink.CombineWorkerSinks(&mismatched);
+  ASSERT_FALSE(st.ok());
+  EXPECT_EQ(st.sql_state(), SqlState::INTERNAL_ERROR);
+
+  auto par_res = qr_sink.CombineAndFinalizeParallel(&mismatched, 2u);
+  ASSERT_FALSE(par_res.ok());
+  EXPECT_EQ(par_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+}
+
 }  // namespace
 }  // namespace rocksql

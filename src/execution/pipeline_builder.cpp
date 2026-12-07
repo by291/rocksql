@@ -1073,10 +1073,8 @@ Status BuildPipelineChain(
               break;
             }
           }
-          if (is_perm) {
-            if (auto* sort_src = dynamic_cast<SortSource*>(out_source->get())) {
-              sort_src->SetWindowPartitionKeyCount(k);
-            }
+          if (is_perm && *out_source != nullptr) {
+            (*out_source)->SetWindowPartitionKeyCount(k);
           }
         }
       }

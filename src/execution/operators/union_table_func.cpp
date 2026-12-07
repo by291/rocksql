@@ -187,9 +187,8 @@ std::unique_ptr<PhysicalSink> UnionSink::CreateWorkerSink() const {
                                      /*mark_finalized=*/false);
 }
 
-Status UnionSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
+Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
+  if (state_ == nullptr) {
     return Status::Ok();
   }
 
@@ -198,7 +197,7 @@ Status UnionSink::CombineWorkerSinks(
     if (branch_idx_ >= state_->branch_rows.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "UnionSink::CombineWorkerSinks: branch_idx out of bounds");
+          "UnionSink::CombineTypedWorkers: branch_idx out of bounds");
     }
     target = &state_->branch_rows[branch_idx_];
   } else {
@@ -209,18 +208,15 @@ Status UnionSink::CombineWorkerSinks(
   // preserving `SupportsOrderedParallelCombine() == true` and lock-free
   // per-branch isolation when multiple DAG `UNION` branches run concurrently.
   size_t total_extra = 0;
-  for (const auto& s : *worker_sinks) {
-    if (const auto* w = dynamic_cast<const UnionSink*>(s.get())) {
-      if (w->state_ != nullptr) {
-        total_extra += w->state_->rows.size();
-      }
+  for (const UnionSink* w : worker_sinks) {
+    if (w->state_ != nullptr) {
+      total_extra += w->state_->rows.size();
     }
   }
 
   target->reserve(target->size() + total_extra);
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<UnionSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (UnionSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
     for (auto& row : w->state_->rows) {

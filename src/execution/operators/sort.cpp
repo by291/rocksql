@@ -823,19 +823,16 @@ std::unique_ptr<PhysicalSink> SortSink::CreateWorkerSink() const {
                                     exec_ctx_);
 }
 
-Status SortSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
+Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
+  if (state_ == nullptr) {
     return Status::Ok();
   }
 
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-      for (auto& s : *worker_sinks) {
-        if (auto* w = dynamic_cast<SortSink*>(s.get())) {
-          if (w->state_) {
-            w->state_->Cleanup();
-          }
+      for (SortSink* w : worker_sinks) {
+        if (w->state_) {
+          w->state_->Cleanup();
         }
       }
       state_->Cleanup();
@@ -844,17 +841,15 @@ Status SortSink::CombineWorkerSinks(
   }
 
   bool any_spilled = !state_->runs.empty();
-  for (auto& s : *worker_sinks) {
-    if (auto* w = dynamic_cast<SortSink*>(s.get())) {
-      if (w->state_ != nullptr) {
-        if (!w->state_->runs.empty()) {
-          any_spilled = true;
-        }
-        if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-            w->state_->tracker.peak_bytes() > 0) {
-          state_->telemetry->RecordMemoryStats(
-              state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
-        }
+  for (SortSink* w : worker_sinks) {
+    if (w->state_ != nullptr) {
+      if (!w->state_->runs.empty()) {
+        any_spilled = true;
+      }
+      if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+          w->state_->tracker.peak_bytes() > 0) {
+        state_->telemetry->RecordMemoryStats(
+            state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
       }
     }
   }
@@ -901,25 +896,21 @@ Status SortSink::CombineWorkerSinks(
         return st;
       }
     }
-    for (auto& s : *worker_sinks) {
+    for (SortSink* w : worker_sinks) {
       if (exec_ctx_ != nullptr) {
         if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
           state_->Cleanup();
           return st;
         }
       }
-      if (auto* w = dynamic_cast<SortSink*>(s.get())) {
-        if (Status st = absorb_spilled_worker(w); !st.ok()) {
-          for (auto& rem : *worker_sinks) {
-            if (auto* rw = dynamic_cast<SortSink*>(rem.get())) {
-              if (rw->state_) {
-                rw->state_->Cleanup();
-              }
-            }
+      if (Status st = absorb_spilled_worker(w); !st.ok()) {
+        for (SortSink* rw : worker_sinks) {
+          if (rw->state_) {
+            rw->state_->Cleanup();
           }
-          state_->Cleanup();
-          return st;
         }
+        state_->Cleanup();
+        return st;
       }
     }
     return Status::Ok();
@@ -927,9 +918,8 @@ Status SortSink::CombineWorkerSinks(
 
   // In-memory merge path (seamlessly spills mid-combine if combined bytes
   // exceed `work_mem`).
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<SortSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (SortSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
 
@@ -974,18 +964,17 @@ Status SortSink::CombineWorkerSinks(
   return Status::Ok();
 }
 
-Result<bool> SortSink::CombineAndFinalizeParallel(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
-    uint32_t effective_workers) {
+Result<bool> SortSink::CombineAndFinalizeTypedParallel(
+    std::span<SortSink*> worker_sinks, uint32_t effective_workers) {
   if (state_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "SortSink::CombineAndFinalizeParallel called with null state");
+        "SortSink::CombineAndFinalizeTypedParallel called with null state");
   }
   if (state_->finalized) {
     return true;
   }
-  if (worker_sinks == nullptr || worker_sinks->empty()) {
+  if (worker_sinks.empty()) {
     return false;
   }
 
@@ -999,7 +988,7 @@ Result<bool> SortSink::CombineAndFinalizeParallel(
   }
 
   std::vector<SortSink*> workers;
-  workers.reserve(worker_sinks->size());
+  workers.reserve(worker_sinks.size());
   bool any_spilled = !state_->runs.empty();
   uint64_t total_rows =
       (state_->in_mem_tuples != nullptr) ? state_->in_mem_tuples->RowCount()
@@ -1009,9 +998,8 @@ Result<bool> SortSink::CombineAndFinalizeParallel(
           ? state_->in_mem_tuples->ResidentBytes()
           : 0;
 
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<SortSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (SortSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
     if (!w->state_->runs.empty()) {

@@ -95,7 +95,8 @@ struct DistinctState {
 // Blocking duplicate-elimination sink using `LinearProbingHashTable` +
 // `TupleDataCollection` in memory, transitioning to 16-way partitioned spill
 // when `work_mem` is exceeded.
-class DistinctSink final : public PhysicalSink {
+class DistinctSink final
+    : public ParallelSinkBase<DistinctSink, SinkKind::DISTINCT> {
  public:
   DistinctSink(std::shared_ptr<DistinctState> state,
                std::vector<LogicalType> schema_types,
@@ -104,10 +105,11 @@ class DistinctSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<DistinctSink*> worker_sinks) override;
 
  private:
   [[nodiscard]] Status TransitionToSpill(std::string* jsonb_scratch,
@@ -405,7 +407,8 @@ struct HashAggState {
 // Blocking hash-aggregation sink grouping rows via compact `TupleDataCollection`
 // + `LinearProbingHashTable` with Partition-Freeze spilling when `work_mem` is
 // exceeded.
-class HashAggSink final : public PhysicalSink {
+class HashAggSink final
+    : public ParallelSinkBase<HashAggSink, SinkKind::HASH_AGG> {
  public:
   HashAggSink(std::shared_ptr<HashAggState> state,
               std::vector<std::unique_ptr<BoundExpr>> group_by,
@@ -422,10 +425,12 @@ class HashAggSink final : public PhysicalSink {
     return !HasDistinctAgg();
   }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
-  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<HashAggSink*> worker_sinks) override;
+  [[nodiscard]] Result<bool> CombineAndFinalizeTypedParallel(
+      std::span<HashAggSink*> worker_sinks,
       uint32_t effective_workers) override;
 
  private:

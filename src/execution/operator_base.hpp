@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -216,6 +217,12 @@ class PhysicalSource {
       uint32_t /*worker_id*/) const {
     return nullptr;
   }
+
+  // Optional hint invoked by `PipelineBuilder` when a `WINDOW` operator sits
+  // directly over a sorted source whose leading sort keys are a permutation of
+  // `PARTITION BY`, enabling partition-aligned parallel chunk slicing without
+  // RTTI (`dynamic_cast`).
+  virtual void SetWindowPartitionKeyCount(size_t /*key_count*/) noexcept {}
 };
 
 // Streaming row-batch transformer positioned between a source and a sink.
@@ -309,10 +316,30 @@ class PhysicalOperator {
   }
 };
 
+// Concrete sink kind tag enabling O(1), RTTI-free (`dynamic_cast`-free)
+// type-checked worker sink merging inside `ParallelSinkBase<Derived, K>`.
+enum class SinkKind : uint8_t {
+  GENERIC = 0,
+  QUERY_RESULT,
+  HASH_AGG,
+  DISTINCT,
+  TOP_N,
+  UNION,
+  SORT,
+  HASH_JOIN_BUILD,
+  CTE_MATERIALIZE,
+};
+
 // Terminal consumer at the tail of a push pipeline.
 class PhysicalSink {
  public:
   virtual ~PhysicalSink() = default;
+
+  // Runtime type tag used by `ParallelSinkBase` to validate worker sinks
+  // without C++ RTTI (`dynamic_cast`).
+  [[nodiscard]] virtual SinkKind Kind() const noexcept {
+    return SinkKind::GENERIC;
+  }
 
   // Consumes a non-empty batch emitted by the upstream source/operator chain.
   [[nodiscard]] virtual Result<SinkResult> Consume(const DataChunk& chunk) = 0;
@@ -358,6 +385,83 @@ class PhysicalSink {
   }
 };
 
+// CRTP base for parallel-capable sinks providing O(1) tag-verified worker sink
+// downcasting with zero RTTI (`dynamic_cast`).
+//
+// Subclasses inherit from `ParallelSinkBase<ConcreteSink, SinkKind::...>` and
+// implement `CombineTypedWorkers(std::span<ConcreteSink*>)` (and optionally
+// `CombineAndFinalizeTypedParallel(std::span<ConcreteSink*>, uint32_t)`).
+// `SupportsParallel()` defaults to `true` and remains overridable for sinks
+// whose parallelism depends on runtime configuration (e.g. `HashAggSink` with
+// `DISTINCT`, `TopNSink` with `LIMIT 0`).
+template <typename Derived, SinkKind K>
+class ParallelSinkBase : public PhysicalSink {
+ public:
+  [[nodiscard]] SinkKind Kind() const noexcept final { return K; }
+  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+
+  // Tag-checked O(1) downcast from `PhysicalSink*` to `Derived*`.
+  [[nodiscard]] static Derived* CastWorker(PhysicalSink* sink) noexcept {
+    return (sink != nullptr && sink->Kind() == K)
+               ? static_cast<Derived*>(sink)
+               : nullptr;
+  }
+
+  [[nodiscard]] Status CombineWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) final {
+    std::vector<Derived*> typed;
+    if (Status st = ValidateWorkerSinks(worker_sinks, &typed); !st.ok()) {
+      return st;
+    }
+    return CombineTypedWorkers(typed);
+  }
+
+  [[nodiscard]] Result<bool> CombineAndFinalizeParallel(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+      uint32_t effective_workers) final {
+    std::vector<Derived*> typed;
+    if (Status st = ValidateWorkerSinks(worker_sinks, &typed); !st.ok()) {
+      return st;
+    }
+    return CombineAndFinalizeTypedParallel(typed, effective_workers);
+  }
+
+ protected:
+  [[nodiscard]] virtual Status CombineTypedWorkers(
+      std::span<Derived*> worker_sinks) = 0;
+
+  [[nodiscard]] virtual Result<bool> CombineAndFinalizeTypedParallel(
+      std::span<Derived*> /*worker_sinks*/, uint32_t /*effective_workers*/) {
+    return false;
+  }
+
+ private:
+  [[nodiscard]] static Status ValidateWorkerSinks(
+      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
+      std::vector<Derived*>* out_typed) {
+    out_typed->clear();
+    if (worker_sinks == nullptr) {
+      return Status::Ok();
+    }
+
+    out_typed->reserve(worker_sinks->size());
+    for (const auto& s : *worker_sinks) {
+      if (s == nullptr) {
+        continue;
+      }
+      Derived* typed = CastWorker(s.get());
+      if (typed == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ParallelSinkBase: worker sink SinkKind mismatch during combine");
+      }
+      out_typed->push_back(typed);
+    }
+
+    return Status::Ok();
+  }
+};
+
 // Materializing sink that collects result batches from a `SELECT` or
 // `DML ... RETURNING` pipeline as owned, coalesced, memory-tracked `DataChunk`s.
 //
@@ -365,7 +469,8 @@ class PhysicalSink {
 // boxing, while embedded C++ callers materialize owned rows via `TakeRows()`
 // on demand. Execution-scoped RAM is accounted in `tracker_` as non-spillable
 // bytes and released immediately upon `TakeChunks()` / `TakeRows()` / teardown.
-class QueryResultSink final : public PhysicalSink {
+class QueryResultSink final
+    : public ParallelSinkBase<QueryResultSink, SinkKind::QUERY_RESULT> {
  public:
   explicit QueryResultSink(const ExecContext* exec_ctx = nullptr,
                            bool discard_results = false);
@@ -390,10 +495,11 @@ class QueryResultSink final : public PhysicalSink {
   // Parallel worker support: spawns an independent worker-local chunk sink
   // sharing `exec_ctx_` and merges worker chunks in deterministic `worker_id`
   // order via zero-spike `MemoryTracker::TransferBytesTo()`.
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<QueryResultSink*> worker_sinks) override;
 
  private:
   const ExecContext* exec_ctx_ = nullptr;

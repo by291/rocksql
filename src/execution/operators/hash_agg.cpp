@@ -2174,27 +2174,26 @@ std::unique_ptr<PhysicalSink> HashAggSink::CreateWorkerSink() const {
       exec_ctx_, grouping_sets_orig_, grouping_func_args_orig_);
 }
 
-Status HashAggSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
+Status HashAggSink::CombineTypedWorkers(
+    std::span<HashAggSink*> worker_sinks) {
   if (state_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "HashAggSink::CombineWorkerSinks called with null state");
+        "HashAggSink::CombineTypedWorkers called with null state");
   }
   if (!layout_status_.ok()) {
     return layout_status_;
   }
-  if (worker_sinks == nullptr || worker_sinks->empty()) {
+  if (worker_sinks.empty()) {
     return Status::Ok();
   }
 
   std::vector<HashAggState*> locals;
-  locals.reserve(worker_sinks->size());
+  locals.reserve(worker_sinks.size());
   bool any_spilled = state_->spilled || state_->resident_flushed_to_partial;
 
-  for (auto& ws : *worker_sinks) {
-    auto* hs = dynamic_cast<HashAggSink*>(ws.get());
-    if (hs == nullptr || hs->state_ == nullptr) {
+  for (HashAggSink* hs : worker_sinks) {
+    if (hs->state_ == nullptr) {
       continue;
     }
     if (!hs->layout_status_.ok()) {
@@ -2547,13 +2546,12 @@ Status HashAggSink::CombineWorkerSinks(
   return Status::Ok();
 }
 
-Result<bool> HashAggSink::CombineAndFinalizeParallel(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks,
-    uint32_t effective_workers) {
+Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
+    std::span<HashAggSink*> worker_sinks, uint32_t effective_workers) {
   if (state_ == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "HashAggSink::CombineAndFinalizeParallel called with null state");
+        "HashAggSink::CombineAndFinalizeTypedParallel called with null state");
   }
   if (!layout_status_.ok()) {
     return layout_status_;
@@ -2561,7 +2559,7 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   if (state_->finalized) {
     return true;
   }
-  if (worker_sinks == nullptr || worker_sinks->empty()) {
+  if (worker_sinks.empty()) {
     return false;
   }
 
@@ -2576,14 +2574,13 @@ Result<bool> HashAggSink::CombineAndFinalizeParallel(
   }
 
   std::vector<HashAggState*> locals;
-  locals.reserve(worker_sinks->size());
+  locals.reserve(worker_sinks.size());
   bool any_spilled = state_->spilled || state_->resident_flushed_to_partial;
   size_t total_local_groups = state_->groups.size();
   uint64_t extra_input_rows = 0;
 
-  for (auto& ws : *worker_sinks) {
-    auto* hs = dynamic_cast<HashAggSink*>(ws.get());
-    if (hs == nullptr || hs->state_ == nullptr) {
+  for (HashAggSink* hs : worker_sinks) {
+    if (hs->state_ == nullptr) {
       continue;
     }
     if (!hs->layout_status_.ok()) {

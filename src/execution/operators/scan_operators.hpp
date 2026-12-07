@@ -915,7 +915,7 @@ struct UnionState {
 // Per-branch DAG construction passes `(state, branch_idx, total_branches)` so
 // each branch writes lock-free into its own `branch_rows[branch_idx]` slot and
 // atomically flips `finalized = true` once all `total_branches` complete.
-class UnionSink final : public PhysicalSink {
+class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
  public:
   UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized);
   UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
@@ -924,12 +924,13 @@ class UnionSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  // Native parallel sink contract (Phase 5.4a): appends worker buffers in
-  // deterministic `worker_id` order (`SupportsOrderedParallelCombine == true`).
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
+  // Native parallel sink contract: appends worker buffers in deterministic
+  // `worker_id` order (`SupportsOrderedParallelCombine == true`).
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<UnionSink*> worker_sinks) override;
 
  private:
   std::shared_ptr<UnionState> state_;

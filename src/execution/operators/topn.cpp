@@ -584,20 +584,16 @@ std::unique_ptr<PhysicalSink> TopNSink::CreateWorkerSink() const {
       exec_ctx_);
 }
 
-Status TopNSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr ||
-      state_->mode == TopNState::Mode::ZERO_LIMIT) {
+Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
+  if (state_ == nullptr || state_->mode == TopNState::Mode::ZERO_LIMIT) {
     return Status::Ok();
   }
 
   if (exec_ctx_ != nullptr) {
     if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-      for (auto& s : *worker_sinks) {
-        if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
-          if (w->state_) {
-            w->state_->Cleanup();
-          }
+      for (TopNSink* w : worker_sinks) {
+        if (w->state_) {
+          w->state_->Cleanup();
         }
       }
       state_->Cleanup();
@@ -606,22 +602,20 @@ Status TopNSink::CombineWorkerSinks(
   }
 
   bool any_fallback = (state_->mode == TopNState::Mode::FALLBACK_SORT);
-  for (auto& s : *worker_sinks) {
-    if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
-      if (w->state_ != nullptr) {
-        if (w->state_->mode == TopNState::Mode::FALLBACK_SORT) {
-          any_fallback = true;
+  for (TopNSink* w : worker_sinks) {
+    if (w->state_ != nullptr) {
+      if (w->state_->mode == TopNState::Mode::FALLBACK_SORT) {
+        any_fallback = true;
+      }
+      if (state_->telemetry != nullptr && state_->plan_node != nullptr) {
+        uint64_t worker_peak = w->state_->tracker.peak_bytes();
+        if (w->state_->fallback_sort != nullptr) {
+          worker_peak = std::max(worker_peak,
+                                 w->state_->fallback_sort->tracker.peak_bytes());
         }
-        if (state_->telemetry != nullptr && state_->plan_node != nullptr) {
-          uint64_t worker_peak = w->state_->tracker.peak_bytes();
-          if (w->state_->fallback_sort != nullptr) {
-            worker_peak = std::max(worker_peak,
-                                   w->state_->fallback_sort->tracker.peak_bytes());
-          }
-          if (worker_peak > 0) {
-            state_->telemetry->RecordMemoryStats(state_->plan_node, worker_peak,
-                                                 0, 0);
-          }
+        if (worker_peak > 0) {
+          state_->telemetry->RecordMemoryStats(state_->plan_node, worker_peak,
+                                               0, 0);
         }
       }
     }
@@ -679,19 +673,15 @@ Status TopNSink::CombineWorkerSinks(
   };
 
   if (any_fallback) {
-    for (auto& s : *worker_sinks) {
-      if (auto* w = dynamic_cast<TopNSink*>(s.get())) {
-        if (Status st = merge_worker_into_fallback(w); !st.ok()) {
-          for (auto& rem : *worker_sinks) {
-            if (auto* rw = dynamic_cast<TopNSink*>(rem.get())) {
-              if (rw->state_) {
-                rw->state_->Cleanup();
-              }
-            }
+    for (TopNSink* w : worker_sinks) {
+      if (Status st = merge_worker_into_fallback(w); !st.ok()) {
+        for (TopNSink* rw : worker_sinks) {
+          if (rw->state_) {
+            rw->state_->Cleanup();
           }
-          state_->Cleanup();
-          return st;
         }
+        state_->Cleanup();
+        return st;
       }
     }
     return Status::Ok();
@@ -705,9 +695,8 @@ Status TopNSink::CombineWorkerSinks(
   const bool can_spill =
       (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
 
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<TopNSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (TopNSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
     if (state_->mode == TopNState::Mode::FALLBACK_SORT) {

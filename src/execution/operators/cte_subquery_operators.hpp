@@ -95,7 +95,8 @@ struct CteMaterializeState {
 };
 
 // Producer sink for `PhysicalCteAnchorNode` (`children[0]`).
-class CteMaterializeSink final : public PhysicalSink {
+class CteMaterializeSink final
+    : public ParallelSinkBase<CteMaterializeSink, SinkKind::CTE_MATERIALIZE> {
  public:
   CteMaterializeSink(std::shared_ptr<CteMaterializeState> state,
                      const ExecContext* exec_ctx = nullptr);
@@ -106,10 +107,11 @@ class CteMaterializeSink final : public PhysicalSink {
   // Native parallel sink contract (Phase 5.4a): merges worker-local CTE states
   // (in-memory or spilled) in deterministic `worker_id` order before
   // `Finalize()` flushes and exposes the single `CteMaterializeState`.
-  [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
-  [[nodiscard]] Status CombineWorkerSinks(
-      std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) override;
+
+ protected:
+  [[nodiscard]] Status CombineTypedWorkers(
+      std::span<CteMaterializeSink*> worker_sinks) override;
 
  private:
   std::shared_ptr<CteMaterializeState> state_;

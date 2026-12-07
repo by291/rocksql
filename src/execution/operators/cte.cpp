@@ -212,18 +212,16 @@ std::unique_ptr<PhysicalSink> CteMaterializeSink::CreateWorkerSink() const {
   return std::make_unique<CteMaterializeSink>(std::move(local), exec_ctx_);
 }
 
-Status CteMaterializeSink::CombineWorkerSinks(
-    std::vector<std::unique_ptr<PhysicalSink>>* worker_sinks) {
-  if (state_ == nullptr || worker_sinks == nullptr) {
+Status CteMaterializeSink::CombineTypedWorkers(
+    std::span<CteMaterializeSink*> worker_sinks) {
+  if (state_ == nullptr) {
     return Status::Ok();
   }
 
   auto cleanup_all = [&]() noexcept {
-    for (auto& s : *worker_sinks) {
-      if (auto* w = dynamic_cast<CteMaterializeSink*>(s.get())) {
-        if (w->state_ != nullptr) {
-          w->state_->Cleanup();
-        }
+    for (CteMaterializeSink* w : worker_sinks) {
+      if (w->state_ != nullptr) {
+        w->state_->Cleanup();
       }
     }
     state_->Cleanup();
@@ -237,11 +235,9 @@ Status CteMaterializeSink::CombineWorkerSinks(
   }
 
   bool any_spilled = state_->spilled;
-  for (const auto& s : *worker_sinks) {
-    if (const auto* w = dynamic_cast<const CteMaterializeSink*>(s.get())) {
-      if (w->state_ != nullptr && w->state_->spilled) {
-        any_spilled = true;
-      }
+  for (const CteMaterializeSink* w : worker_sinks) {
+    if (w->state_ != nullptr && w->state_->spilled) {
+      any_spilled = true;
     }
   }
 
@@ -326,8 +322,7 @@ Status CteMaterializeSink::CombineWorkerSinks(
         return st;
       }
     }
-    for (auto& s : *worker_sinks) {
-      auto* w = dynamic_cast<CteMaterializeSink*>(s.get());
+    for (CteMaterializeSink* w : worker_sinks) {
       if (Status st = absorb_into_spill(w); !st.ok()) {
         cleanup_all();
         return st;
@@ -338,9 +333,8 @@ Status CteMaterializeSink::CombineWorkerSinks(
 
   // All workers stayed in-memory: copy compact rows in deterministic
   // `worker_id` order, transitioning cleanly to spill if `work_mem` is hit.
-  for (auto& s : *worker_sinks) {
-    auto* w = dynamic_cast<CteMaterializeSink*>(s.get());
-    if (w == nullptr || w->state_ == nullptr) {
+  for (CteMaterializeSink* w : worker_sinks) {
+    if (w->state_ == nullptr) {
       continue;
     }
 
