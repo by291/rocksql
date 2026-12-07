@@ -281,16 +281,14 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
           if (!spec.index.has_value()) {
             pk_key = std::string(iter->LogicalKey());
           } else {
-            auto decoded = KeyCodec::DecodeIndexEntry(
-                iter->LogicalKey(), iter->Value(), spec.index->is_unique,
-                idx_types, idx_is_desc, pk_types_);
-            if (!decoded.ok()) {
-              Status err = decoded.status();
+            if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+                    table_->table_id, iter->LogicalKey(), iter->Value(),
+                    spec.index->is_unique, idx_types, idx_is_desc, pk_types_,
+                    &pk_key);
+                !st.ok()) {
               release_temp();
-              return err;
+              return st;
             }
-            pk_key = KeyCodec::EncodeTableLogicalKey(table_->table_id,
-                                                     decoded.value().pk_vals);
           }
 
           const uint64_t need_bytes = PkKeyTrackedBytes(pk_key);

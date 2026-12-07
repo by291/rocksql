@@ -40,11 +40,61 @@ void AppendCanonicalKey(const Value& val, std::string* out) {
 
 void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
                               std::string* out) {
+  KeyCodec::KeyBuilder builder(out);
   if (vec.IsNull(row_idx)) {
-    out->push_back(static_cast<char>(KeyCodec::kNullMarker));
+    builder.AppendNull();
     return;
   }
-  KeyCodec::EncodeValueAsc(vec.GetValue(row_idx), out);
+
+  switch (vec.type().id) {
+    case TypeId::BOOLEAN:
+      builder.AppendBool(vec.GetBool(row_idx));
+      return;
+    case TypeId::INT4:
+      builder.AppendInt4(vec.GetInt4(row_idx));
+      return;
+    case TypeId::INT8:
+      builder.AppendInt8(vec.GetInt8(row_idx));
+      return;
+    case TypeId::FLOAT8:
+      builder.AppendFloat8(vec.GetFloat8(row_idx));
+      return;
+    case TypeId::TEXT:
+      builder.AppendText(vec.GetText(row_idx));
+      return;
+    case TypeId::NUMERIC:
+      builder.AppendNumeric(vec.GetNumeric(row_idx));
+      return;
+    case TypeId::DATE:
+      builder.AppendDate(vec.GetDate(row_idx));
+      return;
+    case TypeId::TIMESTAMP:
+      builder.AppendTimestamp(vec.GetTimestamp(row_idx));
+      return;
+    case TypeId::TIMESTAMPTZ:
+      builder.AppendTimestampTz(vec.GetTimestampTz(row_idx));
+      return;
+    case TypeId::INTERVAL:
+      builder.AppendInterval(vec.GetInterval(row_idx));
+      return;
+    case TypeId::UUID:
+      builder.AppendUuid(vec.GetUuid(row_idx));
+      return;
+    case TypeId::BYTEA:
+      builder.AppendBytea(vec.GetBytea(row_idx));
+      return;
+    case TypeId::JSONB:
+      builder.AppendJsonb(vec.GetJsonb(row_idx));
+      return;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      builder.AppendValue(vec.GetValue(row_idx));
+      return;
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      builder.AppendNull();
+      return;
+  }
 }
 
 void EncodeTupleKey(const DataChunk& chunk, size_t row_idx, std::string* out) {

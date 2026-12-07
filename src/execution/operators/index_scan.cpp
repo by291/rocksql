@@ -52,6 +52,155 @@ void AppendOrderedKeyValue(const Value& val, bool is_desc, std::string* out) {
   }
 }
 
+// Writes one unboxed `KeyCodec::UnboxedKeyCell` directly into `dst[dst_row]`
+// with zero intermediate `Value` allocation for all 13 scalar types.
+void WriteUnboxedKeyCellToVector(const KeyCodec::UnboxedKeyCell& cell,
+                                 Vector* dst, size_t dst_row) {
+  if (cell.is_null) {
+    dst->SetNull(dst_row);
+    return;
+  }
+
+  switch (cell.type.id) {
+    case TypeId::BOOLEAN:
+      dst->SetBool(dst_row, cell.bool_val);
+      return;
+    case TypeId::INT4:
+      dst->SetInt4(dst_row, cell.i32_val);
+      return;
+    case TypeId::INT8:
+      dst->SetInt8(dst_row, cell.i64_val);
+      return;
+    case TypeId::FLOAT8:
+      dst->SetFloat8(dst_row, cell.f64_val);
+      return;
+    case TypeId::NUMERIC:
+      dst->SetNumeric(dst_row, cell.i128_val);
+      return;
+    case TypeId::DATE:
+      dst->SetDate(dst_row, cell.i32_val);
+      return;
+    case TypeId::TIMESTAMP:
+      dst->SetTimestamp(dst_row, cell.i64_val);
+      return;
+    case TypeId::TIMESTAMPTZ:
+      dst->SetTimestampTz(dst_row, cell.i64_val);
+      return;
+    case TypeId::INTERVAL:
+      dst->SetInterval(dst_row, cell.interval_val);
+      return;
+    case TypeId::UUID:
+      dst->SetUuid(dst_row, cell.uuid_val);
+      return;
+    case TypeId::TEXT:
+      dst->SetText(dst_row, cell.bytes_val);
+      return;
+    case TypeId::BYTEA:
+      dst->SetBytea(dst_row, cell.bytes_val);
+      return;
+    case TypeId::JSONB:
+      dst->SetJsonb(dst_row, cell.bytes_val);
+      return;
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      dst->SetValue(dst_row, *cell.composite_val);
+      return;
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      dst->SetNull(dst_row);
+      return;
+  }
+}
+
+// Decodes a covering index `(logical_key, encoded_val)` directly into `chunk`
+// at `dst_row` using `KeyCodec::ForEachKeyCell` without boxing `idx_vals` or
+// `pk_vals` into temporary `std::vector<Value>` buffers.
+[[nodiscard]] Status DecodeCoveringIndexEntryToChunk(
+    std::string_view logical_key, std::string_view encoded_val, bool is_unique,
+    std::span<const LogicalType> idx_types,
+    const std::vector<bool>& idx_is_desc, std::span<const LogicalType> pk_types,
+    std::span<const PhysicalIndexScan::CoveringSlot> covering_slots,
+    DataChunk* chunk, size_t dst_row) {
+  constexpr size_t kIndexPrefixBytes = 9;
+  if (logical_key.size() < kIndexPrefixBytes ||
+      static_cast<uint8_t>(logical_key[0]) != KeyCodec::kIndexPrefix) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan: invalid index logical key prefix");
+  }
+
+  std::string_view key_cursor = logical_key.substr(kIndexPrefixBytes);
+  std::string_view val_cursor = encoded_val;
+  bool pk_in_value = false;
+  bool expect_null_in_idx = false;
+
+  if (is_unique) {
+    if (key_cursor.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalIndexScan: missing unique index discriminator");
+    }
+    const uint8_t disc = static_cast<uint8_t>(key_cursor[0]);
+    key_cursor.remove_prefix(1);
+    if (disc == KeyCodec::kUniqueNonNullMarker) {
+      pk_in_value = true;
+    } else if (disc == KeyCodec::kUniqueNullMarker) {
+      expect_null_in_idx = true;
+    } else {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "PhysicalIndexScan: invalid unique index discriminator");
+    }
+  }
+
+  bool any_null = false;
+  if (Status st = KeyCodec::ForEachKeyCell(
+          &key_cursor, idx_types, idx_is_desc,
+          [&](size_t idx_pos, const KeyCodec::UnboxedKeyCell& cell) {
+            if (cell.is_null) {
+              any_null = true;
+            }
+            for (size_t c = 0; c < covering_slots.size(); ++c) {
+              if (covering_slots[c].from_idx &&
+                  covering_slots[c].pos == idx_pos) {
+                WriteUnboxedKeyCellToVector(cell, &chunk->data(c), dst_row);
+              }
+            }
+          });
+      !st.ok()) {
+    return st;
+  }
+
+  if (is_unique && any_null != expect_null_in_idx) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan: unique index nullability mismatch");
+  }
+
+  std::string_view* pk_cursor = pk_in_value ? &val_cursor : &key_cursor;
+  if (Status st = KeyCodec::ForEachKeyCell(
+          pk_cursor, pk_types, std::span<const bool>{},
+          [&](size_t pk_pos, const KeyCodec::UnboxedKeyCell& cell) {
+            for (size_t c = 0; c < covering_slots.size(); ++c) {
+              if (!covering_slots[c].from_idx &&
+                  covering_slots[c].pos == pk_pos) {
+                WriteUnboxedKeyCellToVector(cell, &chunk->data(c), dst_row);
+              }
+            }
+          });
+      !st.ok()) {
+    return st;
+  }
+
+  if (!key_cursor.empty() || !val_cursor.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan: trailing bytes in index entry");
+  }
+
+  return Status::Ok();
+}
+
 // Translates SQL-space `[range_low, range_high]` bounds on the range column
 // immediately following `base_prefix` into an exact half-open byte interval
 // `[start_key, end_key)` for `Transaction::ScanRange`:
@@ -334,20 +483,12 @@ struct IndexDecodeContext {
       }
 
       if (!ctx.projected_col_indices.empty()) {
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            key_views[i], *lookup_vals[i], /*is_unique=*/true, ctx.idx_types,
-            *ctx.idx_is_desc, ctx.pk_types);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-
-        const auto& idx_vals = decoded_idx.value().idx_vals;
-        const auto& pk_vals = decoded_idx.value().pk_vals;
-        for (size_t c = 0; c < ctx.covering_slots.size(); ++c) {
-          const PhysicalIndexScan::CoveringSlot slot = ctx.covering_slots[c];
-          const Value& val =
-              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-          chunk->data(c).SetValue(*io_row_count, val);
+        if (Status st = DecodeCoveringIndexEntryToChunk(
+                key_views[i], *lookup_vals[i], /*is_unique=*/true,
+                ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types,
+                ctx.covering_slots, chunk, *io_row_count);
+            !st.ok()) {
+          return st;
         }
       }
 
@@ -374,15 +515,16 @@ struct IndexDecodeContext {
       continue;
     }
 
-    auto decoded_idx = KeyCodec::DecodeIndexEntry(
-        key_views[i], *lookup_vals[i], /*is_unique=*/true, ctx.idx_types,
-        *ctx.idx_is_desc, ctx.pk_types);
-    if (!decoded_idx.ok()) {
-      return decoded_idx.status();
+    std::string table_pk_key;
+    if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+            ctx.table->table_id, key_views[i], *lookup_vals[i],
+            /*is_unique=*/true, ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types,
+            &table_pk_key);
+        !st.ok()) {
+      return st;
     }
 
-    batch_pk_keys->push_back(KeyCodec::EncodeTableLogicalKey(
-        ctx.table->table_id, decoded_idx.value().pk_vals));
+    batch_pk_keys->push_back(std::move(table_pk_key));
     if (out_key_to_output_row != nullptr) {
       hit_key_indices.push_back(static_cast<uint32_t>(i));
     }
@@ -502,15 +644,16 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
           break;
         }
 
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            it->LogicalKey(), it->Value(), ctx.index->is_unique, ctx.idx_types,
-            *ctx.idx_is_desc, ctx.pk_types);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
+        std::string table_pk_key;
+        if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+                ctx.table->table_id, it->LogicalKey(), it->Value(),
+                ctx.index->is_unique, ctx.idx_types, *ctx.idx_is_desc,
+                ctx.pk_types, &table_pk_key);
+            !st.ok()) {
+          return st;
         }
 
-        batch_pk_keys->push_back(KeyCodec::EncodeTableLogicalKey(
-            ctx.table->table_id, decoded_idx.value().pk_vals));
+        batch_pk_keys->push_back(std::move(table_pk_key));
         on_row_advanced();
 
         it->Next();
@@ -588,19 +731,12 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
         } else if (ctx.projected_col_indices.empty()) {
           ++row_count;
         } else {
-          auto decoded_idx = KeyCodec::DecodeIndexEntry(
-              it->LogicalKey(), it->Value(), ctx.index->is_unique,
-              ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types);
-          if (!decoded_idx.ok()) {
-            return decoded_idx.status();
-          }
-          const auto& idx_vals = decoded_idx.value().idx_vals;
-          const auto& pk_vals = decoded_idx.value().pk_vals;
-          for (size_t c = 0; c < ctx.covering_slots.size(); ++c) {
-            const PhysicalIndexScan::CoveringSlot slot = ctx.covering_slots[c];
-            const Value& val =
-                slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-            chunk->data(c).SetValue(row_count, val);
+          if (Status st = DecodeCoveringIndexEntryToChunk(
+                  it->LogicalKey(), it->Value(), ctx.index->is_unique,
+                  ctx.idx_types, *ctx.idx_is_desc, ctx.pk_types,
+                  ctx.covering_slots, chunk, row_count);
+              !st.ok()) {
+            return st;
           }
           ++row_count;
         }
@@ -1405,34 +1541,23 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
           continue;
         }
 
-        auto decoded_idx = KeyCodec::DecodeIndexEntry(
-            lk, *idx_res.value(), /*is_unique=*/true, idx_types_, idx_is_desc_,
-            pk_types_);
-        if (!decoded_idx.ok()) {
-          return decoded_idx.status();
-        }
-
-        const auto& idx_vals = decoded_idx.value().idx_vals;
-        const auto& pk_vals = decoded_idx.value().pk_vals;
-        for (size_t c = 0; c < covering_slots_.size(); ++c) {
-          const CoveringSlot slot = covering_slots_[c];
-          const Value& val =
-              slot.from_idx ? idx_vals[slot.pos] : pk_vals[slot.pos];
-          chunk->data(c).SetValue(row_count, val);
+        if (Status st = DecodeCoveringIndexEntryToChunk(
+                lk, *idx_res.value(), /*is_unique=*/true, idx_types_,
+                idx_is_desc_, pk_types_, covering_slots_, chunk, row_count);
+            !st.ok()) {
+          return st;
         }
         ++row_count;
         continue;
       }
 
-      auto decoded_idx = KeyCodec::DecodeIndexEntry(
-          lk, *idx_res.value(), /*is_unique=*/true, idx_types_, idx_is_desc_,
-          pk_types_);
-      if (!decoded_idx.ok()) {
-        return decoded_idx.status();
+      std::string pk_key;
+      if (Status st = KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+              table_->table_id, lk, *idx_res.value(), /*is_unique=*/true,
+              idx_types_, idx_is_desc_, pk_types_, &pk_key);
+          !st.ok()) {
+        return st;
       }
-
-      const std::string pk_key = KeyCodec::EncodeTableLogicalKey(
-          table_->table_id, decoded_idx.value().pk_vals);
       auto base_res = txn_->Get(pk_key);
       if (!base_res.ok()) {
         return base_res.status();

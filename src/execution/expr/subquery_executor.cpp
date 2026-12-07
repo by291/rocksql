@@ -277,7 +277,7 @@ void WriteInResultAtRow(const CachedSubqueryResult& rhs, const Vector& test_vec,
   }
 
   scratch_key->clear();
-  KeyCodec::EncodeValueAsc(test_vec.GetValue(test_row), scratch_key);
+  AppendCanonicalVectorKey(test_vec, test_row, scratch_key);
   if (rhs.encoded_keys.contains(*scratch_key)) {
     out->SetBool(out_row, true);
     return;

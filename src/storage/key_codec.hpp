@@ -103,6 +103,60 @@ class KeyCodec {
     std::vector<Value> pk_vals;
   };
 
+  // Unboxed single-cell representation populated by `ForEachKeyCell` /
+  // `DecodeKeyCellUnboxed`. Fixed-width scalars incur zero heap allocations;
+  // `TEXT`/`BYTEA`/`JSONB` borrow a reusable caller scratch buffer; composite
+  // `ARRAY`/`STRUCT` cells point to a reusable `Value` scratch slot.
+  struct UnboxedKeyCell {
+    LogicalType type{TypeId::INVALID};
+    bool is_null = true;
+    bool bool_val = false;
+    int32_t i32_val = 0;
+    int64_t i64_val = 0;
+    double f64_val = 0.0;
+    Int128 i128_val = 0;
+    PgInterval interval_val{};
+    PgUuid uuid_val{};
+    std::string_view bytes_val;
+    const Value* composite_val = nullptr;
+  };
+
+  // Unboxed streaming key encoder targeting a caller-owned `std::string*` so
+  // hot paths (`AppendCanonicalVectorKey`, `IN` subquery probes, index keys)
+  // emit exact MemComparable bytes without boxing scalars into `Value`.
+  class KeyBuilder {
+   public:
+    explicit KeyBuilder(std::string* out) noexcept : out_(out) {}
+
+    void Reset() noexcept { out_->clear(); }
+    void Reserve(size_t bytes) { out_->reserve(bytes); }
+
+    void WriteTablePrefix(uint32_t table_id);
+    void WriteIndexPrefix(uint32_t table_id, uint32_t index_id);
+    void WriteRawBytes(std::string_view bytes);
+
+    void AppendNull(bool is_desc = false);
+    void AppendBool(bool v, bool is_desc = false);
+    void AppendInt4(int32_t v, bool is_desc = false);
+    void AppendInt8(int64_t v, bool is_desc = false);
+    void AppendFloat8(double v, bool is_desc = false);
+    void AppendNumeric(Int128 v, bool is_desc = false);
+    void AppendDate(int32_t v, bool is_desc = false);
+    void AppendTimestamp(int64_t v, bool is_desc = false);
+    void AppendTimestampTz(int64_t v, bool is_desc = false);
+    void AppendInterval(const PgInterval& v, bool is_desc = false);
+    void AppendUuid(const PgUuid& v, bool is_desc = false);
+    void AppendText(std::string_view v, bool is_desc = false);
+    void AppendBytea(std::string_view v, bool is_desc = false);
+    void AppendJsonb(std::string_view v, bool is_desc = false);
+    void AppendValue(const Value& v, bool is_desc = false);
+
+   private:
+    void MaybeInvertFrom(size_t start_pos, bool is_desc) noexcept;
+
+    std::string* out_ = nullptr;
+  };
+
   // Appends the MemComparable ascending encoding of `val` (including its 1-byte
   // nullability prefix) to `out`.
   static void EncodeValueAsc(const Value& val, std::string* out);
@@ -250,6 +304,112 @@ class KeyCodec {
     return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
       return DecodeIndexEntry(logical_key, encoded_val, is_unique, idx_types,
                               desc_span, pk_types);
+    });
+  }
+
+  // --- Unboxed Hot-Path Key Skipping, PK Extraction & Cell Iteration -------
+
+  // Validates and advances `*cursor` past one MemComparable key cell of `type`
+  // (`ASC` or `DESC`) without boxing into `Value`. If `was_null_out != nullptr`,
+  // records whether the skipped cell was SQL NULL.
+  [[nodiscard]] static Status SkipKeyCell(const LogicalType& type, bool is_desc,
+                                          std::string_view* cursor,
+                                          bool* was_null_out = nullptr);
+
+  // Zero-copy extracts the raw ascending `[pk_cols...]` byte slice from a
+  // secondary or unique index `(logical_key, encoded_val)` pair while
+  // validating header tags, unique nullability invariants, and exact column
+  // boundaries (`O(cols)`, zero heap allocations).
+  [[nodiscard]] static Result<std::string_view> ExtractEncodedPkFromIndexEntry(
+      std::string_view logical_key, std::string_view encoded_val,
+      bool is_unique, std::span<const LogicalType> idx_types,
+      std::span<const bool> is_desc, std::span<const LogicalType> pk_types);
+
+  template <std::same_as<std::vector<bool>> VecBool>
+  [[nodiscard]] static Result<std::string_view> ExtractEncodedPkFromIndexEntry(
+      std::string_view logical_key, std::string_view encoded_val,
+      bool is_unique, std::span<const LogicalType> idx_types,
+      const VecBool& is_desc, std::span<const LogicalType> pk_types) {
+    return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
+      return ExtractEncodedPkFromIndexEntry(logical_key, encoded_val, is_unique,
+                                            idx_types, desc_span, pk_types);
+    });
+  }
+
+  // Builds the base-table logical key `[0x01][table_id BE][0x00][pk_cols...]`
+  // directly from a secondary/unique index `(logical_key, encoded_val)` pair
+  // with zero `Value` decoding or re-encoding.
+  [[nodiscard]] static Status BuildTableLogicalKeyFromIndexEntry(
+      uint32_t table_id, std::string_view logical_key,
+      std::string_view encoded_val, bool is_unique,
+      std::span<const LogicalType> idx_types, std::span<const bool> is_desc,
+      std::span<const LogicalType> pk_types, std::string* out_table_key);
+
+  template <std::same_as<std::vector<bool>> VecBool>
+  [[nodiscard]] static Status BuildTableLogicalKeyFromIndexEntry(
+      uint32_t table_id, std::string_view logical_key,
+      std::string_view encoded_val, bool is_unique,
+      std::span<const LogicalType> idx_types, const VecBool& is_desc,
+      std::span<const LogicalType> pk_types, std::string* out_table_key) {
+    return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
+      return BuildTableLogicalKeyFromIndexEntry(table_id, logical_key,
+                                                encoded_val, is_unique,
+                                                idx_types, desc_span, pk_types,
+                                                out_table_key);
+    });
+  }
+
+  // Decodes one MemComparable cell into `*out_cell`, reusing `*bytes_scratch`
+  // for `TEXT`/`BYTEA`/`JSONB` and `*composite_scratch` for `ARRAY`/`STRUCT`.
+  [[nodiscard]] static Status DecodeKeyCellUnboxed(
+      const LogicalType& type, bool is_desc, std::string_view* cursor,
+      UnboxedKeyCell* out_cell, std::string* bytes_scratch,
+      Value* composite_scratch);
+
+  // Iterates a sequence of MemComparable cells starting at `*cursor`, invoking
+  // `fn(size_t col_idx, const UnboxedKeyCell& cell)` with zero `Value` boxing
+  // for all 13 scalar types. `is_desc` may be empty (all-ASC).
+  template <typename Fn>
+  [[nodiscard]] static Status ForEachKeyCell(
+      std::string_view* cursor, std::span<const LogicalType> types,
+      std::span<const bool> is_desc, Fn&& fn) {
+    if (!is_desc.empty() && is_desc.size() != types.size()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::ForEachKeyCell: types and is_desc size mismatch");
+    }
+
+    std::string bytes_scratch;
+    Value composite_scratch;
+    UnboxedKeyCell cell;
+
+    for (size_t i = 0; i < types.size(); ++i) {
+      const bool desc = !is_desc.empty() && is_desc[i];
+      if (Status st = DecodeKeyCellUnboxed(types[i], desc, cursor, &cell,
+                                           &bytes_scratch, &composite_scratch);
+          !st.ok()) {
+        return st;
+      }
+
+      if constexpr (std::is_same_v<std::invoke_result_t<Fn&, size_t,
+                                                        const UnboxedKeyCell&>,
+                                   Status>) {
+        if (Status st = fn(i, cell); !st.ok()) {
+          return st;
+        }
+      } else {
+        fn(i, cell);
+      }
+    }
+    return Status::Ok();
+  }
+
+  template <std::same_as<std::vector<bool>> VecBool, typename Fn>
+  [[nodiscard]] static Status ForEachKeyCell(
+      std::string_view* cursor, std::span<const LogicalType> types,
+      const VecBool& is_desc, Fn&& fn) {
+    return WithBoolSpan(is_desc, [&](std::span<const bool> desc_span) {
+      return ForEachKeyCell(cursor, types, desc_span, std::forward<Fn>(fn));
     });
   }
 

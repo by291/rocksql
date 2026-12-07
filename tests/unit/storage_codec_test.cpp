@@ -730,3 +730,163 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
                    std::vector<uint32_t>{0})
                    .ok());
 }
+
+TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
+  const LogicalType num_type = LogicalType::Numeric(18, 4);
+  const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
+  const LogicalType struct_type = LogicalType::Struct(
+      {StructField{"x", LogicalType{TypeId::INT4}},
+       StructField{"y", LogicalType{TypeId::TEXT}}});
+
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::BOOLEAN},     LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT8},        LogicalType{TypeId::FLOAT8},
+      num_type,                         LogicalType{TypeId::DATE},
+      LogicalType{TypeId::TIMESTAMP},   LogicalType{TypeId::TIMESTAMPTZ},
+      LogicalType{TypeId::INTERVAL},    LogicalType{TypeId::UUID},
+      LogicalType{TypeId::TEXT},        LogicalType{TypeId::BYTEA},
+      LogicalType{TypeId::JSONB},       arr_type,
+      struct_type,                      LogicalType{TypeId::INT4},
+  };
+
+  PgUuid sample_uuid;
+  for (size_t i = 0; i < 16; ++i) {
+    sample_uuid.bytes[i] = static_cast<uint8_t>(0xA0u + i);
+  }
+  const PgInterval sample_iv{13, -4, 1234567LL};
+  const std::string sample_jsonb =
+      Value::ParseFromText(LogicalType{TypeId::JSONB}, R"({"k":[1,true,"hi"]})")
+          .value()
+          .GetJsonb();
+  const std::string embedded_nul("a\0b\0cdefghij", 12);
+
+  const std::vector<Value> vals = {
+      Value::MakeBool(true),
+      Value::MakeInt4(-123456),
+      Value::MakeInt8(9876543210123LL),
+      Value::MakeFloat8(-3.1415926535),
+      Value::MakeNumeric(Int128{-99999999999LL}, 18, 4),
+      Value::MakeDate(-42),
+      Value::MakeTimestamp(123456789012345LL),
+      Value::MakeTimestampTz(-5555555555LL),
+      Value::MakeInterval(sample_iv),
+      Value::MakeUuid(sample_uuid),
+      Value::MakeText(embedded_nul),
+      Value::MakeBytea(embedded_nul),
+      Value::MakeJsonb(sample_jsonb),
+      Value::MakeArray(arr_type, {Value::MakeInt4(1), Value::Null(TypeId::INT4),
+                                  Value::MakeInt4(9)}),
+      Value::MakeStruct(struct_type, {Value::MakeInt4(7), Value::MakeText("z")}),
+      Value::Null(TypeId::INT4),
+  };
+
+  for (bool is_desc : {false, true}) {
+    std::string legacy;
+    for (const Value& v : vals) {
+      if (is_desc) {
+        KeyCodec::EncodeValueDesc(v, &legacy);
+      } else {
+        KeyCodec::EncodeValueAsc(v, &legacy);
+      }
+    }
+
+    std::string built;
+    KeyCodec::KeyBuilder kb(&built);
+    kb.AppendBool(true, is_desc);
+    kb.AppendInt4(-123456, is_desc);
+    kb.AppendInt8(9876543210123LL, is_desc);
+    kb.AppendFloat8(-3.1415926535, is_desc);
+    kb.AppendNumeric(Int128{-99999999999LL}, is_desc);
+    kb.AppendDate(-42, is_desc);
+    kb.AppendTimestamp(123456789012345LL, is_desc);
+    kb.AppendTimestampTz(-5555555555LL, is_desc);
+    kb.AppendInterval(sample_iv, is_desc);
+    kb.AppendUuid(sample_uuid, is_desc);
+    kb.AppendText(embedded_nul, is_desc);
+    kb.AppendBytea(embedded_nul, is_desc);
+    kb.AppendJsonb(sample_jsonb, is_desc);
+    kb.AppendValue(vals[13], is_desc);
+    kb.AppendValue(vals[14], is_desc);
+    kb.AppendNull(is_desc);
+
+    ASSERT_EQ(built, legacy) << "Parity mismatch for is_desc=" << is_desc;
+
+    // Verify `SkipKeyCell` consumes the exact byte range cleanly.
+    std::string_view skip_cursor(built);
+    for (size_t i = 0; i < types.size(); ++i) {
+      bool was_null = false;
+      ASSERT_TRUE(
+          KeyCodec::SkipKeyCell(types[i], is_desc, &skip_cursor, &was_null).ok());
+      EXPECT_EQ(was_null, vals[i].IsNull());
+    }
+    EXPECT_TRUE(skip_cursor.empty());
+
+    // Verify `ForEachKeyCell` (including `std::vector<bool>` overload) matches
+    // every decoded scalar, varlen, composite, and NULL cell.
+    std::vector<bool> desc_flags(types.size(), is_desc);
+    std::string_view read_cursor(built);
+    size_t visited = 0;
+    Status st = KeyCodec::ForEachKeyCell(
+        &read_cursor, types, desc_flags,
+        [&](size_t col, const KeyCodec::UnboxedKeyCell& cell) {
+          ++visited;
+          EXPECT_EQ(cell.is_null, vals[col].IsNull());
+          if (cell.is_null) {
+            return;
+          }
+          switch (types[col].id) {
+            case TypeId::BOOLEAN:
+              EXPECT_EQ(cell.bool_val, vals[col].GetBool());
+              break;
+            case TypeId::INT4:
+              EXPECT_EQ(cell.i32_val, vals[col].GetInt4());
+              break;
+            case TypeId::DATE:
+              EXPECT_EQ(cell.i32_val, vals[col].GetDate());
+              break;
+            case TypeId::INT8:
+              EXPECT_EQ(cell.i64_val, vals[col].GetInt8());
+              break;
+            case TypeId::TIMESTAMP:
+              EXPECT_EQ(cell.i64_val, vals[col].GetTimestamp());
+              break;
+            case TypeId::TIMESTAMPTZ:
+              EXPECT_EQ(cell.i64_val, vals[col].GetTimestampTz());
+              break;
+            case TypeId::FLOAT8:
+              EXPECT_DOUBLE_EQ(cell.f64_val, vals[col].GetFloat8());
+              break;
+            case TypeId::NUMERIC:
+              EXPECT_EQ(cell.i128_val, vals[col].GetNumeric());
+              break;
+            case TypeId::INTERVAL:
+              EXPECT_EQ(IntervalTotalUsecs(cell.interval_val),
+                        IntervalTotalUsecs(vals[col].GetInterval()));
+              break;
+            case TypeId::UUID:
+              EXPECT_EQ(cell.uuid_val, vals[col].GetUuid());
+              break;
+            case TypeId::TEXT:
+              EXPECT_EQ(cell.bytes_val, vals[col].GetText());
+              break;
+            case TypeId::BYTEA:
+              EXPECT_EQ(cell.bytes_val, vals[col].GetBytea());
+              break;
+            case TypeId::JSONB:
+              EXPECT_EQ(cell.bytes_val, vals[col].GetJsonb());
+              break;
+            case TypeId::ARRAY:
+            case TypeId::STRUCT:
+              ASSERT_NE(cell.composite_val, nullptr);
+              EXPECT_EQ(*cell.composite_val, vals[col]);
+              break;
+            case TypeId::SQL_NULL:
+            case TypeId::INVALID:
+              FAIL();
+          }
+        });
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(visited, types.size());
+    EXPECT_TRUE(read_cursor.empty());
+  }
+}

@@ -582,3 +582,96 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     std::filesystem::remove_all(tmp);
   }
 }
+
+TEST(IndexCodecRangeTest, ExtractEncodedPkAndBuildTableKeyParity) {
+  using namespace std::string_literals;
+
+  const uint32_t kTableId = 42;
+  const uint32_t kIndexId = 7;
+  const std::vector<LogicalType> idx_types = {
+      LogicalType{TypeId::TEXT}, LogicalType{TypeId::INT4},
+      LogicalType::Numeric(10, 2)};
+  const std::vector<bool> desc_flags = {true, false, true};
+  const std::vector<LogicalType> pk_types = {
+      LogicalType{TypeId::INT8}, LogicalType{TypeId::TEXT}};
+
+  const std::vector<Value> pk_vals = {
+      Value::MakeInt8(99001LL), Value::MakeText("pk\0part"s)};
+  const std::string expected_table_key =
+      KeyCodec::EncodeTableLogicalKey(kTableId, pk_vals);
+
+  // 1. Non-unique index entry: trailing `[pk_cols...]` inside `logical_key`.
+  {
+    const std::vector<Value> idx_vals = {
+        Value::MakeText("alpha-beta-gamma"), Value::MakeInt4(-5),
+        Value::MakeNumeric(Int128{12345}, 10, 2)};
+    const std::string idx_key = KeyCodec::EncodeNonUniqueIndexKey(
+        kTableId, kIndexId, idx_vals, desc_flags, pk_vals);
+    const std::string idx_val = KeyCodec::EncodeIndexValue(false, pk_vals);
+
+    std::string built_key;
+    ASSERT_TRUE(KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+                    kTableId, idx_key, idx_val, /*is_unique=*/false, idx_types,
+                    desc_flags, pk_types, &built_key)
+                    .ok());
+    EXPECT_EQ(built_key, expected_table_key);
+  }
+
+  // 2. Unique non-NULL index entry (`0x01` discriminator): PK in `encoded_val`.
+  {
+    const std::vector<Value> idx_vals = {
+        Value::MakeText("unique-key"), Value::MakeInt4(100),
+        Value::MakeNumeric(Int128{-50}, 10, 2)};
+    bool has_null = false;
+    const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
+        kTableId, kIndexId, idx_vals, desc_flags, pk_vals, &has_null);
+    ASSERT_FALSE(has_null);
+    const std::string idx_val = KeyCodec::EncodeIndexValue(true, pk_vals);
+
+    std::string built_key;
+    ASSERT_TRUE(KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+                    kTableId, idx_key, idx_val, /*is_unique=*/true, idx_types,
+                    desc_flags, pk_types, &built_key)
+                    .ok());
+    EXPECT_EQ(built_key, expected_table_key);
+
+    // Reject corrupted trailing bytes or mismatched nullability discriminator.
+    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
+                     idx_key + "\x00"s, idx_val, true, idx_types, desc_flags,
+                     pk_types)
+                     .ok());
+    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
+                     idx_key, idx_val + "\x00"s, true, idx_types, desc_flags,
+                     pk_types)
+                     .ok());
+    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
+                     idx_key, "", true, idx_types, desc_flags, pk_types)
+                     .ok());
+  }
+
+  // 3. Unique NULL-containing index entry (`0x00` discriminator): PK in key.
+  {
+    const std::vector<Value> idx_vals = {
+        Value::Null(TypeId::TEXT), Value::MakeInt4(7),
+        Value::MakeNumeric(Int128{0}, 10, 2)};
+    bool has_null = false;
+    const std::string idx_key = KeyCodec::EncodeUniqueIndexKey(
+        kTableId, kIndexId, idx_vals, desc_flags, pk_vals, &has_null);
+    ASSERT_TRUE(has_null);
+    const std::string idx_val = KeyCodec::EncodeIndexValue(false, pk_vals);
+
+    std::string built_key;
+    ASSERT_TRUE(KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+                    kTableId, idx_key, idx_val, /*is_unique=*/true, idx_types,
+                    desc_flags, pk_types, &built_key)
+                    .ok());
+    EXPECT_EQ(built_key, expected_table_key);
+
+    // Flipping discriminator to `0x01` while idx_vals contains NULL must fail.
+    std::string flipped = idx_key;
+    flipped[9] = static_cast<char>(KeyCodec::kUniqueNonNullMarker);
+    EXPECT_FALSE(KeyCodec::ExtractEncodedPkFromIndexEntry(
+                     flipped, "", true, idx_types, desc_flags, pk_types)
+                     .ok());
+  }
+}

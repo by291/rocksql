@@ -1068,4 +1068,815 @@ std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
   return {};
 }
 
+// =============================================================================
+// KeyCodec::KeyBuilder — Unboxed MemComparable Key Construction
+// =============================================================================
+
+void KeyCodec::KeyBuilder::MaybeInvertFrom(size_t start_pos,
+                                           bool is_desc) noexcept {
+  if (!is_desc) {
+    return;
+  }
+  for (size_t i = start_pos; i < out_->size(); ++i) {
+    (*out_)[i] = static_cast<char>(~static_cast<uint8_t>((*out_)[i]));
+  }
+}
+
+void KeyCodec::KeyBuilder::WriteTablePrefix(uint32_t table_id) {
+  assert(out_ != nullptr);
+  out_->push_back(static_cast<char>(kTablePrefix));
+  AppendUint32BE(table_id, out_);
+  out_->push_back('\x00');
+}
+
+void KeyCodec::KeyBuilder::WriteIndexPrefix(uint32_t table_id,
+                                            uint32_t index_id) {
+  assert(out_ != nullptr);
+  out_->push_back(static_cast<char>(kIndexPrefix));
+  AppendUint32BE(table_id, out_);
+  AppendUint32BE(index_id, out_);
+}
+
+void KeyCodec::KeyBuilder::WriteRawBytes(std::string_view bytes) {
+  assert(out_ != nullptr);
+  if (!bytes.empty()) {
+    out_->append(bytes.data(), bytes.size());
+  }
+}
+
+void KeyCodec::KeyBuilder::AppendNull(bool is_desc) {
+  assert(out_ != nullptr);
+  const uint8_t marker =
+      is_desc ? static_cast<uint8_t>(~kNullMarker) : kNullMarker;
+  out_->push_back(static_cast<char>(marker));
+}
+
+void KeyCodec::KeyBuilder::AppendBool(bool v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  out_->push_back(v ? '\x01' : '\x00');
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendInt4(int32_t v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  const uint32_t u = static_cast<uint32_t>(v) ^ (uint32_t{1} << 31);
+  AppendUint32BE(u, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendInt8(int64_t v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  const uint64_t u = static_cast<uint64_t>(v) ^ (uint64_t{1} << 63);
+  AppendUint64BE(u, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendFloat8(double d, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+
+  uint64_t raw_bits = 0;
+  if (std::isnan(d)) {
+    raw_bits = kCanonicalNaNBits;
+  } else if (d == 0.0) {
+    raw_bits = 0;
+  } else {
+    raw_bits = std::bit_cast<uint64_t>(d);
+  }
+
+  const uint64_t encoded = (raw_bits & (uint64_t{1} << 63)) != 0
+                               ? ~raw_bits
+                               : (raw_bits ^ (uint64_t{1} << 63));
+  AppendUint64BE(encoded, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendNumeric(Int128 v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  const UInt128 u = static_cast<UInt128>(v) ^ (UInt128{1} << 127);
+  AppendUint128BE(u, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendDate(int32_t v, bool is_desc) {
+  AppendInt4(v, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendTimestamp(int64_t v, bool is_desc) {
+  AppendInt8(v, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendTimestampTz(int64_t v, bool is_desc) {
+  AppendInt8(v, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendInterval(const PgInterval& v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  const Int128 total = IntervalTotalUsecs(v);
+  const UInt128 u = static_cast<UInt128>(total) ^ (UInt128{1} << 127);
+  AppendUint128BE(u, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendUuid(const PgUuid& v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  out_->append(reinterpret_cast<const char*>(v.bytes.data()), 16);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendText(std::string_view v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  EncodeTextChunks(v, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendBytea(std::string_view v, bool is_desc) {
+  AppendText(v, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendJsonb(std::string_view v, bool is_desc) {
+  assert(out_ != nullptr);
+  const size_t start = out_->size();
+  out_->push_back(static_cast<char>(kNonNullMarker));
+  jsonb::EncodeJsonbAsc(v, out_);
+  MaybeInvertFrom(start, is_desc);
+}
+
+void KeyCodec::KeyBuilder::AppendValue(const Value& v, bool is_desc) {
+  assert(out_ != nullptr);
+  AppendOrderedValue(v, is_desc, out_);
+}
+
+// =============================================================================
+// Unboxed Key Cell Skipping, PK Extraction & Unboxed Cell Decoding
+// =============================================================================
+
+namespace {
+
+// Decodes a 128-bit total-microsecond interval into `(months, days, usecs)`
+// identically to `KeyCodec::DecodeValueAsc(INTERVAL)`.
+[[nodiscard]] PgInterval DecodeIntervalFromTotalUsecs(Int128 total) noexcept {
+  constexpr Int128 kDayUs = static_cast<Int128>(kUsecsPerDay);
+  const Int128 total_days = total / kDayUs;
+  const int64_t rem_usecs = static_cast<int64_t>(total % kDayUs);
+
+  Int128 months128 = total_days / static_cast<Int128>(30);
+  Int128 days128 = total_days % static_cast<Int128>(30);
+  constexpr Int128 kMaxI32 =
+      static_cast<Int128>(std::numeric_limits<int32_t>::max());
+  constexpr Int128 kMinI32 =
+      static_cast<Int128>(std::numeric_limits<int32_t>::min());
+
+  if (months128 > kMaxI32) {
+    days128 += (months128 - kMaxI32) * static_cast<Int128>(30);
+    months128 = kMaxI32;
+  } else if (months128 < kMinI32) {
+    days128 += (months128 - kMinI32) * static_cast<Int128>(30);
+    months128 = kMinI32;
+  }
+  days128 = std::clamp(days128, kMinI32, kMaxI32);
+  return PgInterval{static_cast<int32_t>(months128),
+                    static_cast<int32_t>(days128), rem_usecs};
+}
+
+// Decodes TiDB-style 8-byte chunks (either ASC or bitwise-inverted DESC) into
+// `*out` with zero intermediate copy buffers.
+[[nodiscard]] Status DecodeTextChunksInto(std::string_view* cursor,
+                                          bool is_desc, std::string* out) {
+  out->clear();
+  const uint8_t xor_mask = is_desc ? 0xFFu : 0x00u;
+
+  while (true) {
+    if (cursor->size() < kTextChunkSize + 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeKeyCellUnboxed: truncated TEXT/BYTEA chunk");
+    }
+
+    const uint8_t marker =
+        static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^
+                             xor_mask);
+    const char* chunk_ptr = cursor->data();
+    cursor->remove_prefix(kTextChunkSize + 1);
+
+    if (marker == kTextChunkFullMarker) {
+      if (!is_desc) {
+        out->append(chunk_ptr, kTextChunkSize);
+      } else {
+        for (size_t i = 0; i < kTextChunkSize; ++i) {
+          out->push_back(
+              static_cast<char>(static_cast<uint8_t>(chunk_ptr[i]) ^ 0xFFu));
+        }
+      }
+      continue;
+    }
+
+    if (marker < kTextChunkEmptyPadMarker) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::DecodeKeyCellUnboxed: invalid TEXT/BYTEA chunk marker");
+    }
+
+    const size_t pad_count = kTextChunkFullMarker - marker;
+    const size_t data_len = kTextChunkSize - pad_count;
+    for (size_t i = data_len; i < kTextChunkSize; ++i) {
+      if ((static_cast<uint8_t>(chunk_ptr[i]) ^ xor_mask) != 0x00u) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: non-zero TEXT/BYTEA padding byte");
+      }
+    }
+
+    if (!is_desc) {
+      out->append(chunk_ptr, data_len);
+    } else {
+      for (size_t i = 0; i < data_len; ++i) {
+        out->push_back(
+            static_cast<char>(static_cast<uint8_t>(chunk_ptr[i]) ^ 0xFFu));
+      }
+    }
+    break;
+  }
+
+  return Status::Ok();
+}
+
+// Skips TiDB-style 8-byte chunks (ASC or inverted DESC) while validating
+// markers and zero padding bytes without allocating.
+[[nodiscard]] Status SkipTextChunks(std::string_view* cursor, bool is_desc) {
+  const uint8_t xor_mask = is_desc ? 0xFFu : 0x00u;
+
+  while (true) {
+    if (cursor->size() < kTextChunkSize + 1) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::SkipKeyCell: truncated TEXT/BYTEA chunk");
+    }
+
+    const uint8_t marker =
+        static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[kTextChunkSize]) ^
+                             xor_mask);
+    const char* chunk_ptr = cursor->data();
+    cursor->remove_prefix(kTextChunkSize + 1);
+
+    if (marker == kTextChunkFullMarker) {
+      continue;
+    }
+
+    if (marker < kTextChunkEmptyPadMarker) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::SkipKeyCell: invalid TEXT/BYTEA chunk marker");
+    }
+
+    const size_t pad_count = kTextChunkFullMarker - marker;
+    const size_t data_len = kTextChunkSize - pad_count;
+    for (size_t i = data_len; i < kTextChunkSize; ++i) {
+      if ((static_cast<uint8_t>(chunk_ptr[i]) ^ xor_mask) != 0x00u) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::SkipKeyCell: non-zero TEXT/BYTEA padding byte");
+      }
+    }
+    break;
+  }
+
+  return Status::Ok();
+}
+
+}  // namespace
+
+Status KeyCodec::SkipKeyCell(const LogicalType& type, bool is_desc,
+                             std::string_view* cursor, bool* was_null_out) {
+  if (was_null_out != nullptr) {
+    *was_null_out = false;
+  }
+
+  if (cursor == nullptr || cursor->empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::SkipKeyCell: empty key cursor");
+  }
+
+  const uint8_t xor_mask = is_desc ? 0xFFu : 0x00u;
+  const uint8_t marker =
+      static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
+  cursor->remove_prefix(1);
+
+  if (marker == kNullMarker) {
+    if (was_null_out != nullptr) {
+      *was_null_out = true;
+    }
+    return Status::Ok();
+  }
+
+  if (marker != kNonNullMarker) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::SkipKeyCell: invalid nullability prefix byte");
+  }
+
+  switch (type.id) {
+    case TypeId::BOOLEAN: {
+      if (cursor->empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: truncated BOOLEAN");
+      }
+      const uint8_t b =
+          static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
+      if (b != 0x00u && b != 0x01u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: invalid BOOLEAN byte");
+      }
+      cursor->remove_prefix(1);
+      return Status::Ok();
+    }
+
+    case TypeId::INT4:
+    case TypeId::DATE:
+      if (cursor->size() < 4) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: truncated 4-byte key");
+      }
+      cursor->remove_prefix(4);
+      return Status::Ok();
+
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+      if (cursor->size() < 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: truncated 8-byte key");
+      }
+      cursor->remove_prefix(8);
+      return Status::Ok();
+
+    case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+      if (cursor->size() < 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: truncated 16-byte key");
+      }
+      cursor->remove_prefix(16);
+      return Status::Ok();
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+      return SkipTextChunks(cursor, is_desc);
+
+    case TypeId::JSONB: {
+      if (!is_desc) {
+        auto decoded = jsonb::DecodeJsonbAsc(cursor);
+        if (!decoded.ok()) {
+          return decoded.status();
+        }
+        return Status::Ok();
+      }
+      auto span_res = jsonb::ScanInvertedJsonbPayloadSpan(*cursor);
+      if (!span_res.ok()) {
+        return span_res.status();
+      }
+      const size_t payload_len = span_res.value();
+      if (cursor->size() < payload_len) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::SkipKeyCell: truncated DESC JSONB");
+      }
+      cursor->remove_prefix(payload_len);
+      return Status::Ok();
+    }
+
+    case TypeId::ARRAY: {
+      if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+        return Status::Error(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "KeyCodec::SkipKeyCell: composite exceeds max nesting depth");
+      }
+      const LogicalType& elem_type = type.ArrayElemType();
+      while (true) {
+        if (cursor->empty()) {
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "KeyCodec::SkipKeyCell: truncated ARRAY");
+        }
+        const uint8_t tag =
+            static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
+        cursor->remove_prefix(1);
+        if (tag == 0x00u) {
+          break;
+        }
+        if (tag != 0x01u) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "KeyCodec::SkipKeyCell: invalid ARRAY element marker");
+        }
+        if (Status st = SkipKeyCell(elem_type, is_desc, cursor); !st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::STRUCT: {
+      if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
+        return Status::Error(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "KeyCodec::SkipKeyCell: composite exceeds max nesting depth");
+      }
+      for (const StructField& f : type.StructFields()) {
+        if (Status st = SkipKeyCell(f.type, is_desc, cursor); !st.ok()) {
+          return st;
+        }
+      }
+      return Status::Ok();
+    }
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "KeyCodec::SkipKeyCell: cannot skip non-null SQL_NULL/INVALID");
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "KeyCodec::SkipKeyCell: unknown TypeId");
+}
+
+Result<std::string_view> KeyCodec::ExtractEncodedPkFromIndexEntry(
+    std::string_view logical_key, std::string_view encoded_val, bool is_unique,
+    std::span<const LogicalType> idx_types, std::span<const bool> is_desc,
+    std::span<const LogicalType> pk_types) {
+  if (idx_types.size() != is_desc.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::ExtractEncodedPkFromIndexEntry: idx_types/is_desc mismatch");
+  }
+
+  if (logical_key.size() < kIndexPrefixBytes ||
+      static_cast<uint8_t>(logical_key[0]) != kIndexPrefix) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::ExtractEncodedPkFromIndexEntry: invalid index key prefix");
+  }
+
+  std::string_view key_cursor = logical_key.substr(kIndexPrefixBytes);
+  bool pk_in_value = false;
+  bool expect_null_in_idx = false;
+
+  if (is_unique) {
+    if (key_cursor.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::ExtractEncodedPkFromIndexEntry: missing "
+                           "unique index discriminator");
+    }
+
+    const uint8_t disc = static_cast<uint8_t>(key_cursor[0]);
+    key_cursor.remove_prefix(1);
+
+    if (disc == kUniqueNonNullMarker) {
+      pk_in_value = true;
+    } else if (disc == kUniqueNullMarker) {
+      expect_null_in_idx = true;
+    } else {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::ExtractEncodedPkFromIndexEntry: invalid "
+                           "unique index discriminator");
+    }
+  }
+
+  // Advance past all indexed columns in `logical_key`, tracking nullability to
+  // preserve exact parity with `DecodeIndexEntry`'s unique-index invariant.
+  bool any_null = false;
+  for (size_t i = 0; i < idx_types.size(); ++i) {
+    bool col_null = false;
+    if (Status st = SkipKeyCell(idx_types[i], is_desc[i], &key_cursor, &col_null);
+        !st.ok()) {
+      return st;
+    }
+    any_null = any_null || col_null;
+  }
+
+  if (is_unique && any_null != expect_null_in_idx) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::ExtractEncodedPkFromIndexEntry: unique "
+                         "index nullability mismatch");
+  }
+
+  // Locate raw `[pk_cols...]` slice and validate exact column boundaries with
+  // zero heap allocations.
+  std::string_view pk_slice;
+  if (pk_in_value) {
+    if (!key_cursor.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::ExtractEncodedPkFromIndexEntry: trailing "
+                           "bytes in unique non-null key");
+    }
+    pk_slice = encoded_val;
+  } else {
+    if (!encoded_val.empty()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::ExtractEncodedPkFromIndexEntry: "
+                           "unexpected value bytes in index entry");
+    }
+    pk_slice = key_cursor;
+  }
+
+  std::string_view pk_validate = pk_slice;
+  for (const LogicalType& pk_type : pk_types) {
+    if (Status st = SkipKeyCell(pk_type, /*is_desc=*/false, &pk_validate);
+        !st.ok()) {
+      return st;
+    }
+  }
+  if (!pk_validate.empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::ExtractEncodedPkFromIndexEntry: trailing "
+                         "bytes after PK columns");
+  }
+
+  return pk_slice;
+}
+
+Status KeyCodec::BuildTableLogicalKeyFromIndexEntry(
+    uint32_t table_id, std::string_view logical_key,
+    std::string_view encoded_val, bool is_unique,
+    std::span<const LogicalType> idx_types, std::span<const bool> is_desc,
+    std::span<const LogicalType> pk_types, std::string* out_table_key) {
+  if (out_table_key == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::BuildTableLogicalKeyFromIndexEntry: null output buffer");
+  }
+
+  auto pk_res = ExtractEncodedPkFromIndexEntry(
+      logical_key, encoded_val, is_unique, idx_types, is_desc, pk_types);
+  if (!pk_res.ok()) {
+    return pk_res.status();
+  }
+
+  const std::string_view pk_slice = pk_res.value();
+  out_table_key->clear();
+  out_table_key->reserve(kTablePrefixBytes + pk_slice.size());
+
+  KeyBuilder builder(out_table_key);
+  builder.WriteTablePrefix(table_id);
+  builder.WriteRawBytes(pk_slice);
+  return Status::Ok();
+}
+
+Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
+                                      std::string_view* cursor,
+                                      UnboxedKeyCell* out_cell,
+                                      std::string* bytes_scratch,
+                                      Value* composite_scratch) {
+  assert(out_cell != nullptr && bytes_scratch != nullptr &&
+         composite_scratch != nullptr);
+
+  out_cell->type = type;
+  out_cell->is_null = true;
+  out_cell->bytes_val = {};
+  out_cell->composite_val = nullptr;
+
+  if (cursor == nullptr || cursor->empty()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "KeyCodec::DecodeKeyCellUnboxed: empty key cursor");
+  }
+
+  const uint8_t xor_mask = is_desc ? 0xFFu : 0x00u;
+  const uint8_t marker =
+      static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
+
+  if (marker == kNullMarker) {
+    cursor->remove_prefix(1);
+    out_cell->is_null = true;
+    return Status::Ok();
+  }
+
+  if (marker != kNonNullMarker) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "KeyCodec::DecodeKeyCellUnboxed: invalid nullability prefix byte");
+  }
+
+  // Composite `ARRAY`/`STRUCT` cells delegate cleanly to the existing
+  // recursive decoder into caller-owned `*composite_scratch`.
+  if (type.id == TypeId::ARRAY || type.id == TypeId::STRUCT) {
+    auto res = is_desc ? DecodeValueDesc(type, cursor)
+                       : DecodeValueAsc(type, cursor);
+    if (!res.ok()) {
+      return res.status();
+    }
+    *composite_scratch = std::move(res).value();
+    out_cell->is_null = false;
+    out_cell->composite_val = composite_scratch;
+    return Status::Ok();
+  }
+
+  // Consume non-null prefix byte now that composite delegation is complete.
+  cursor->remove_prefix(1);
+  out_cell->is_null = false;
+
+  auto read_u32_be_unmasked = [&](const char* src) noexcept -> uint32_t {
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      v = (v << 8) |
+          static_cast<uint8_t>(static_cast<uint8_t>(src[i]) ^ xor_mask);
+    }
+    return v;
+  };
+
+  auto read_u64_be_unmasked = [&](const char* src) noexcept -> uint64_t {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i) {
+      v = (v << 8) |
+          static_cast<uint8_t>(static_cast<uint8_t>(src[i]) ^ xor_mask);
+    }
+    return v;
+  };
+
+  auto read_u128_be_unmasked = [&](const char* src) noexcept -> UInt128 {
+    UInt128 v = 0;
+    for (size_t i = 0; i < 16; ++i) {
+      v = (v << 8) | static_cast<UInt128>(static_cast<uint8_t>(
+                         static_cast<uint8_t>(src[i]) ^ xor_mask));
+    }
+    return v;
+  };
+
+  switch (type.id) {
+    case TypeId::BOOLEAN: {
+      if (cursor->empty()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeKeyCellUnboxed: truncated BOOLEAN");
+      }
+      const uint8_t b =
+          static_cast<uint8_t>(static_cast<uint8_t>((*cursor)[0]) ^ xor_mask);
+      cursor->remove_prefix(1);
+      if (b != 0x00u && b != 0x01u) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeKeyCellUnboxed: invalid BOOLEAN");
+      }
+      out_cell->bool_val = (b == 0x01u);
+      return Status::Ok();
+    }
+
+    case TypeId::INT4:
+    case TypeId::DATE: {
+      if (cursor->size() < 4) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated INT4/DATE");
+      }
+      const uint32_t u =
+          read_u32_be_unmasked(cursor->data()) ^ (uint32_t{1} << 31);
+      cursor->remove_prefix(4);
+      out_cell->i32_val = static_cast<int32_t>(u);
+      return Status::Ok();
+    }
+
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ: {
+      if (cursor->size() < 8) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated INT8/TIMESTAMP");
+      }
+      const uint64_t u =
+          read_u64_be_unmasked(cursor->data()) ^ (uint64_t{1} << 63);
+      cursor->remove_prefix(8);
+      out_cell->i64_val = static_cast<int64_t>(u);
+      return Status::Ok();
+    }
+
+    case TypeId::FLOAT8: {
+      if (cursor->size() < 8) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeKeyCellUnboxed: truncated FLOAT8");
+      }
+      const uint64_t encoded = read_u64_be_unmasked(cursor->data());
+      cursor->remove_prefix(8);
+      const uint64_t raw_bits = (encoded & (uint64_t{1} << 63)) != 0
+                                    ? (encoded ^ (uint64_t{1} << 63))
+                                    : ~encoded;
+      out_cell->f64_val = std::bit_cast<double>(raw_bits);
+      return Status::Ok();
+    }
+
+    case TypeId::NUMERIC: {
+      if (cursor->size() < 16) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated NUMERIC");
+      }
+      const UInt128 u =
+          read_u128_be_unmasked(cursor->data()) ^ (UInt128{1} << 127);
+      cursor->remove_prefix(16);
+      out_cell->i128_val = static_cast<Int128>(u);
+      return Status::Ok();
+    }
+
+    case TypeId::INTERVAL: {
+      if (cursor->size() < 16) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated INTERVAL");
+      }
+      const UInt128 u =
+          read_u128_be_unmasked(cursor->data()) ^ (UInt128{1} << 127);
+      cursor->remove_prefix(16);
+      out_cell->interval_val =
+          DecodeIntervalFromTotalUsecs(static_cast<Int128>(u));
+      return Status::Ok();
+    }
+
+    case TypeId::UUID: {
+      if (cursor->size() < 16) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "KeyCodec::DecodeKeyCellUnboxed: truncated UUID");
+      }
+      for (size_t i = 0; i < 16; ++i) {
+        out_cell->uuid_val.bytes[i] = static_cast<uint8_t>(
+            static_cast<uint8_t>((*cursor)[i]) ^ xor_mask);
+      }
+      cursor->remove_prefix(16);
+      return Status::Ok();
+    }
+
+    case TypeId::TEXT:
+    case TypeId::BYTEA: {
+      if (Status st = DecodeTextChunksInto(cursor, is_desc, bytes_scratch);
+          !st.ok()) {
+        return st;
+      }
+      out_cell->bytes_val = *bytes_scratch;
+      return Status::Ok();
+    }
+
+    case TypeId::JSONB: {
+      if (!is_desc) {
+        auto canon = jsonb::DecodeJsonbAsc(cursor);
+        if (!canon.ok()) {
+          return canon.status();
+        }
+        *bytes_scratch = std::move(canon).value();
+        out_cell->bytes_val = *bytes_scratch;
+        return Status::Ok();
+      }
+
+      auto span_res = jsonb::ScanInvertedJsonbPayloadSpan(*cursor);
+      if (!span_res.ok()) {
+        return span_res.status();
+      }
+      const size_t payload_len = span_res.value();
+      if (cursor->size() < payload_len) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "KeyCodec::DecodeKeyCellUnboxed: truncated DESC JSONB");
+      }
+      std::string asc_buf(payload_len, '\0');
+      for (size_t i = 0; i < payload_len; ++i) {
+        asc_buf[i] = static_cast<char>(~static_cast<uint8_t>((*cursor)[i]));
+      }
+      std::string_view asc_cursor(asc_buf);
+      auto canon = jsonb::DecodeJsonbAsc(&asc_cursor);
+      if (!canon.ok()) {
+        return canon.status();
+      }
+      cursor->remove_prefix(payload_len);
+      *bytes_scratch = std::move(canon).value();
+      out_cell->bytes_val = *bytes_scratch;
+      return Status::Ok();
+    }
+
+    case TypeId::ARRAY:
+    case TypeId::STRUCT:
+      // Handled above before prefix consumption.
+      return Status::Ok();
+
+    case TypeId::SQL_NULL:
+    case TypeId::INVALID:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "KeyCodec::DecodeKeyCellUnboxed: cannot decode "
+                           "non-null SQL_NULL/INVALID");
+  }
+
+  return Status::Error(SqlState::INTERNAL_ERROR,
+                       "KeyCodec::DecodeKeyCellUnboxed: unknown TypeId");
+}
+
 }  // namespace rocksql
