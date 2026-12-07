@@ -245,6 +245,9 @@ target_link_libraries(rocksql_binder
 #    DDL executor, and server.
 add_library(rocksql_core STATIC
   src/planner/logical_planner.cpp
+  src/planner/physical_expr.cpp
+  src/planner/physical_plan.cpp
+  src/optimizer/physical_expr_lowering.cpp
   src/optimizer/physical_planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
@@ -435,6 +438,7 @@ if(BUILD_TESTING)
     tests/unit/expr_bounds_limit_test.cpp
     tests/unit/agg_table_registry_test.cpp
     tests/unit/planner_subquery_plan_test.cpp
+    tests/unit/physical_expr_test.cpp
     tests/unit/binder_planner_test.cpp
     tests/unit/dml_index_parser_binder_test.cpp
     tests/unit/analytics_parser_binder_test.cpp

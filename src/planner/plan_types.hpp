@@ -1,0 +1,244 @@
+#pragma once
+
+// =============================================================================
+// planner/plan_types.hpp — Shared Binder-Free Plan Metadata & Index Scan Specs
+// =============================================================================
+//
+// Houses plan-level value types, schema helpers, and parameterized index-scan
+// range templates shared across `LogicalPlanNode` (`rocksql_planner`),
+// `PhysicalPlanNode` (`rocksql_physical_plan`), `Optimizer`, and `Execution`.
+//
+// Layer Isolation:
+//   - Lives in `rocksql_physical_plan` (`PUBLIC rocksql_catalog rocksql_function`).
+//   - Strictly FREE of `binder/`, `parser/`, `optimizer/`, `execution/`, and
+//     `planner/logical_plan.hpp`.
+// =============================================================================
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "catalog/catalog_types.hpp"
+#include "common/type.hpp"
+#include "storage/scan_options.hpp"
+#include "txn/lock_mode.hpp"
+
+namespace rocksql {
+
+// -----------------------------------------------------------------------------
+// Schema & Row-Width Descriptors
+// -----------------------------------------------------------------------------
+
+// Output column descriptor shared across LogicalPlan, PhysicalPlan, and
+// QueryResult schemas.
+struct ColumnSchema {
+  std::string name;
+  LogicalType type;
+
+  bool operator==(const ColumnSchema&) const = default;
+};
+
+// Extracts the `LogicalType` vector from any `ColumnSchema` span (shared across
+// planner, optimizer, and execution operators).
+[[nodiscard]] inline std::vector<LogicalType> ExtractSchemaTypes(
+    std::span<const ColumnSchema> schema) {
+  std::vector<LogicalType> types;
+  types.reserve(schema.size());
+  for (const ColumnSchema& col : schema) {
+    types.push_back(col.type);
+  }
+  return types;
+}
+
+// Computes the output schema of a join operator given `jt`, `lhs`, `rhs`, and
+// optional mark column name (`__mark` for `JoinType::MARK`).
+[[nodiscard]] std::vector<ColumnSchema> JoinOutputSchema(
+    JoinType jt, std::span<const ColumnSchema> lhs,
+    std::span<const ColumnSchema> rhs, std::string_view mark_name = "__mark");
+
+// Per-tuple fixed header overhead (bytes) shared between `CostModel` and
+// `AdaptiveInljProbeOp` row-width estimation.
+inline constexpr double kTupleHeaderOverheadBytes = 24.0;
+
+// Estimates average table row width (bytes) from catalog column definitions and
+// optional live `TableStats` (falling back to `DefaultTypeWidthBytes` when
+// column stats are unavailable). Shared by `CostModel` and runtime AQE-2 so
+// cached generic plans reflect up-to-date `TableStats` without coupling
+// `src/execution/` to `src/optimizer/`.
+[[nodiscard]] double EstimateTableRowWidthBytes(
+    const TableCatalogEntry& table,
+    const std::optional<TableStats>& tbl_stats) noexcept;
+
+// -----------------------------------------------------------------------------
+// Index-Scan & Operator Discriminator Types
+// -----------------------------------------------------------------------------
+
+// Minimum point-lookup key count before parallelizing multi-key `IN (...)`
+// point lookups across `PhysicalIndexScan`, CBO parallel-source checks, and
+// AQE safety gates. Single PK lookups (`WHERE id = $1`) and small `IN` lists
+// stay strictly on the zero-overhead sequential path.
+inline constexpr size_t kMinParallelIndexPointKeys = 256;
+
+// Combination operator for `LogicalMultiIndexScan` /
+// `PhysicalMultiIndexScanNode` PK-RID merge scans.
+enum class MultiIndexCombineOp : uint8_t {
+  BITMAP_OR = 0,
+  BITMAP_AND = 1,
+};
+
+// Ranking function kind supported by `LogicalPartitionedTopN` and
+// `PhysicalPartitionedTopNNode`.
+enum class PartitionedTopNFunc : uint8_t {
+  ROW_NUMBER = 0,
+  RANK = 1,
+  DENSE_RANK = 2,
+};
+
+// Target base relation descriptor carried by `PhysicalLockRowsNode`.
+// `pk_col_positions` holds 0-based indices into the operator's child
+// `DataChunk` corresponding to `table->pk_col_indices`.
+struct RowLockPlanTarget {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::vector<uint32_t> pk_col_positions;
+  RowLockMode mode = RowLockMode::EXCLUSIVE;
+  LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+};
+
+// Pre-populated cost parameters snapshotted from `OptimizerContext::config.cost`
+// onto `PhysicalIndexNestedLoopJoinNode` during physical lowering so runtime
+// AQE-2 (`AdaptiveInljProbeOp`) honors session cost GUCs without depending on
+// `src/optimizer/`.
+struct AdaptiveJoinCostSpec {
+  double default_table_rows = 1000.0;
+  double seq_page_cost = 1.0;
+  double random_page_cost = 4.0;
+  double index_covering_row_cost = 0.05;
+  double inlj_probe_setup_cost = 0.25;
+  double hash_build_row_cost = 0.04;
+  double hash_probe_row_cost = 0.02;
+  double spill_io_penalty = 0.15;
+};
+
+// -----------------------------------------------------------------------------
+// Parameterized Index Scan Spec Templates (`BoundExpr` & `PhysicalExpr`)
+// -----------------------------------------------------------------------------
+
+// Single range bound on the index key column immediately following
+// `IndexScanRangeT::eq_prefix_exprs`.
+template <typename ExprT>
+struct IndexKeyBoundT {
+  std::unique_ptr<ExprT> expr;
+  bool inclusive = true;
+
+  [[nodiscard]] IndexKeyBoundT Clone() const {
+    return IndexKeyBoundT{expr ? expr->Clone() : nullptr, inclusive};
+  }
+};
+
+// One contiguous key-space interval on an index:
+//   - `eq_prefix_exprs`: expressions matching leading key columns `[0 .. m-1]`,
+//     coerced to each key column's exact `LogicalType`.
+//   - `range_low` / `range_high`: optional SQL-space lower/upper bounds on key
+//     column `m`.
+//   - `is_point_lookup`: true iff `range_low` and `range_high` are both absent,
+//     all key columns are equality-matched, and the candidate index is unique.
+//   - `exclude_range_col_nulls`: when true, excludes SQL NULLs on the range
+//     column at the storage boundary (used by `Index-Only MIN/MAX`).
+template <typename ExprT>
+struct IndexScanRangeT {
+  std::vector<std::unique_ptr<ExprT>> eq_prefix_exprs;
+  std::optional<IndexKeyBoundT<ExprT>> range_low;
+  std::optional<IndexKeyBoundT<ExprT>> range_high;
+  bool is_point_lookup = false;
+  bool exclude_range_col_nulls = false;
+
+  IndexScanRangeT() = default;
+  IndexScanRangeT(const IndexScanRangeT&) = delete;
+  IndexScanRangeT& operator=(const IndexScanRangeT&) = delete;
+  IndexScanRangeT(IndexScanRangeT&&) noexcept = default;
+  IndexScanRangeT& operator=(IndexScanRangeT&&) noexcept = default;
+
+  [[nodiscard]] IndexScanRangeT Clone() const {
+    IndexScanRangeT copy;
+    copy.eq_prefix_exprs.reserve(eq_prefix_exprs.size());
+    for (const auto& e : eq_prefix_exprs) {
+      copy.eq_prefix_exprs.push_back(e ? e->Clone() : nullptr);
+    }
+
+    if (range_low.has_value()) {
+      copy.range_low = range_low->Clone();
+    }
+    if (range_high.has_value()) {
+      copy.range_high = range_high->Clone();
+    }
+
+    copy.is_point_lookup = is_point_lookup;
+    copy.exclude_range_col_nulls = exclude_range_col_nulls;
+    return copy;
+  }
+};
+
+// Access-path specification selected by the Optimizer (`IndexScanSpec` over
+// `BoundExpr` in logical plans; `PhysicalIndexScanSpec` over `PhysicalExpr` in
+// physical plans and execution operators).
+template <typename ExprT>
+struct IndexScanSpecT {
+  std::optional<IndexCatalogEntry> index;
+  std::vector<IndexScanRangeT<ExprT>> ranges;
+  bool is_covering = false;
+  ScanDirection scan_direction = ScanDirection::FORWARD;
+  std::optional<bool> unique_nulls_first;
+
+  IndexScanSpecT() = default;
+  IndexScanSpecT(const IndexScanSpecT&) = delete;
+  IndexScanSpecT& operator=(const IndexScanSpecT&) = delete;
+  IndexScanSpecT(IndexScanSpecT&&) noexcept = default;
+  IndexScanSpecT& operator=(IndexScanSpecT&&) noexcept = default;
+
+  // Returns true iff `ranges` is non-empty and every range is a full-key
+  // unique point lookup eligible for the `txn_->Get` fast path.
+  [[nodiscard]] bool AllPointLookups() const noexcept {
+    if (ranges.empty()) {
+      return false;
+    }
+    for (const IndexScanRangeT<ExprT>& r : ranges) {
+      if (!r.is_point_lookup) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Returns true iff this spec represents an unbounded full-index scan
+  // (single empty range with no equality prefix and no range bounds).
+  [[nodiscard]] bool IsFullIndexScan() const noexcept {
+    if (ranges.size() != 1) {
+      return false;
+    }
+    const IndexScanRangeT<ExprT>& r = ranges[0];
+    return !r.is_point_lookup && r.eq_prefix_exprs.empty() &&
+           !r.range_low.has_value() && !r.range_high.has_value() &&
+           !r.exclude_range_col_nulls;
+  }
+
+  [[nodiscard]] IndexScanSpecT Clone() const {
+    IndexScanSpecT copy;
+    copy.index = index;
+    copy.ranges.reserve(ranges.size());
+    for (const IndexScanRangeT<ExprT>& r : ranges) {
+      copy.ranges.push_back(r.Clone());
+    }
+    copy.is_covering = is_covering;
+    copy.scan_direction = scan_direction;
+    copy.unique_nulls_first = unique_nulls_first;
+    return copy;
+  }
+};
+
+}  // namespace rocksql

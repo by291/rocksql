@@ -1736,26 +1736,7 @@ CostEstimate CostModel::EstimateMergeJoinCost(
 double CostModel::EstimateTableRowWidthBytes(
     const TableCatalogEntry& table,
     const std::optional<TableStats>& tbl_stats) noexcept {
-  double width = kTupleHeaderOverheadBytes;
-  for (const ColumnDef& col : table.columns) {
-    if (table.has_hidden_rowid && col.name == "_rowid") {
-      width += 8.0;
-      continue;
-    }
-    double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
-    double null_frac = 0.0;
-    if (tbl_stats.has_value()) {
-      if (const ColumnStats* cs = FindColumnStats(*tbl_stats, col.col_id);
-          cs != nullptr) {
-        if (cs->avg_width > 0) {
-          col_w = static_cast<double>(cs->avg_width);
-        }
-        null_frac = std::clamp(cs->null_frac, 0.0, 1.0);
-      }
-    }
-    width += std::max(1.0, (1.0 - null_frac) * col_w);
-  }
-  return width;
+  return ::rocksql::EstimateTableRowWidthBytes(table, tbl_stats);
 }
 
 double CostModel::EstimateIndexKeyWidthBytes(
