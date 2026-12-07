@@ -1085,5 +1085,77 @@ TEST_F(DecorrelationLateralTest, EdgeCasesAndRegressions) {
   }
 }
 
+TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
+  auto s = MakeSession();
+
+  ExecOk(*s, "CREATE TABLE lat_outer (id INT PRIMARY KEY, lim INT)");
+  ExecOk(*s, "INSERT INTO lat_outer VALUES (1, 5000), (2, 0), (3, 4000)");
+
+  // 1. High fan-out `LATERAL generate_series` streamed through `DependentJoinOp`
+  //    with early `LIMIT 15`: must stop after the first 15 rows and leave
+  //    `MemoryManager::CurrentBytes() == 0` with zero leaked `.spill` files.
+  {
+    const std::string sql =
+        "SELECT o.id, g.x FROM lat_outer o, generate_series(1, o.lim) g(x) "
+        "LIMIT 15";
+    const std::string plan = ExplainText(*s, sql);
+    EXPECT_NE(plan.find("DependentJoin"), std::string::npos) << plan;
+
+    QueryResult r = ExecOk(*s, sql);
+    ASSERT_EQ(r.rows.size(), 15u);
+    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  }
+
+  // 2. Full `LEFT JOIN LATERAL generate_series` crossing multiple 1024-row
+  //    chunks verifies multi-chunk resumption (`HAVE_MORE_OUTPUT`) + NULL
+  //    padding for empty outer row `id=2`.
+  {
+    QueryResult r = ExecOk(
+        *s,
+        "SELECT COUNT(*), COUNT(g.x), SUM(g.x) "
+        "FROM lat_outer o "
+        "LEFT JOIN LATERAL generate_series(1, o.lim) g(x) ON g.x <= 2500");
+    ASSERT_EQ(r.rows.size(), 1u);
+    // id=1: 2500 rows; id=2: 1 NULL row; id=3: 2500 rows -> total 5001, non-null 5000.
+    EXPECT_EQ(r.rows[0][0].GetInt8(), 5001);
+    EXPECT_EQ(r.rows[0][1].GetInt8(), 5000);
+    EXPECT_EQ(r.rows[0][2].GetInt8(), 2LL * (2500LL * 2501LL / 2LL));
+    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  }
+
+  // 3. `SEMI` / `ANTI` / `MARK` (3VL) / `SINGLE` over large `DependentJoin`:
+  //    short-circuits immediately without materializing 50000 right rows.
+  {
+    QueryResult r_semi = ExecOk(
+        *s,
+        "SELECT o.id FROM lat_outer o "
+        "WHERE EXISTS (SELECT 1 FROM generate_series(1, o.lim * 10) g(x) "
+        "              WHERE g.x = 5) "
+        "ORDER BY o.id");
+    ASSERT_EQ(r_semi.rows.size(), 2u);
+    EXPECT_EQ(r_semi.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(r_semi.rows[1][0].GetInt4(), 3);
+
+    QueryResult r_mark = ExecOk(
+        *s,
+        "SELECT o.id, "
+        "  o.id = ANY (SELECT CASE WHEN g.x = 2 THEN NULL ELSE g.x END "
+        "              FROM generate_series(1, o.lim) g(x)) "
+        "FROM lat_outer o ORDER BY o.id");
+    ASSERT_EQ(r_mark.rows.size(), 3u);
+    EXPECT_TRUE(r_mark.rows[0][1].GetBool());   // id=1 hits 1 -> TRUE
+    EXPECT_FALSE(r_mark.rows[1][1].GetBool());  // id=2 empty -> FALSE
+    EXPECT_TRUE(r_mark.rows[2][1].GetBool());   // id=3 hits 3 -> TRUE
+
+    Status single_err = ExecErr(
+        *s,
+        "SELECT o.id, (SELECT g.x FROM generate_series(1, o.lim) g(x)) "
+        "FROM lat_outer o");
+    EXPECT_EQ(single_err.sql_state(), SqlState::CARDINALITY_VIOLATION);
+    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

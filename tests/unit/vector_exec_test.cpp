@@ -18,6 +18,8 @@
 #include "binder/bound_expr.hpp"
 #include "execution/data_chunk.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/memory_manager.hpp"
+#include "execution/operators/scan_operators.hpp"
 
 using namespace rocksql;
 
@@ -638,4 +640,72 @@ TEST(VectorExecTest, DataChunkDetachSharedBuffersAllLayoutsAndNestedComposites) 
   EXPECT_EQ(dst.data(3).GetValue(3).GetText(), "dict_row_0");
   EXPECT_EQ(dst.data(4).GetValue(1).GetArray()[1].GetText(), "elem_b_1");
   EXPECT_EQ(dst.data(5).GetValue(3).GetStruct()[1].GetText(), "sv_3");
+}
+
+TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
+  std::vector<LogicalType> types = {LogicalType{TypeId::INT4},
+                                    LogicalType{TypeId::TEXT}};
+
+  // Build 400 rows each carrying a 256-byte TEXT constant (~100 KiB payload)
+  // plus one non-constant arithmetic expression on row 0.
+  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows;
+  rows.reserve(400);
+  const std::string payload(256, 'v');
+  for (int32_t i = 0; i < 400; ++i) {
+    std::vector<std::unique_ptr<BoundExpr>> row;
+    if (i == 0) {
+      row.push_back(std::make_unique<BoundBinaryExpr>(
+          BinaryOp::ADD, LogicalType{TypeId::INT4},
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(10)),
+          std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))));
+    } else {
+      row.push_back(std::make_unique<BoundConstantExpr>(Value::MakeInt4(i)));
+    }
+    row.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText(payload)));
+    rows.push_back(std::move(row));
+  }
+
+  // 1. Tight global memory limit (`32 KiB`) rejects oversized `VALUES` payload
+  //    cleanly with `53200 OUT_OF_MEMORY` and leaves `CurrentBytes() == 0`.
+  {
+    MemoryManager tight_mgr(/*max_query_memory_bytes=*/32 * 1024);
+    ExecContext ctx;
+    ctx.services.memory_manager = &tight_mgr;
+
+    PhysicalValues vals(types, &rows, &ctx);
+    DataChunk out;
+    out.Initialize(types, kStandardVectorSize);
+
+    auto res = vals.GetData(&out);
+    ASSERT_FALSE(res.ok());
+    EXPECT_EQ(res.status().sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(tight_mgr.CurrentBytes(), 0u);
+  }
+
+  // 2. Sufficient memory limit evaluates both non-constant and constant cells
+  //    and releases all tracked bytes cleanly upon EOF / `Close()`.
+  {
+    MemoryManager ample_mgr(/*max_query_memory_bytes=*/4 * 1024 * 1024);
+    ExecContext ctx;
+    ctx.services.memory_manager = &ample_mgr;
+
+    PhysicalValues vals(types, &rows, &ctx);
+    DataChunk out;
+    out.Initialize(types, 128);
+
+    size_t total_rows = 0;
+    while (true) {
+      auto res = vals.GetData(&out);
+      ASSERT_TRUE(res.ok()) << res.status().message();
+      if (res.value() == SourceResult::FINISHED) {
+        break;
+      }
+      if (total_rows == 0) {
+        EXPECT_EQ(out.data(0).GetValue(0).GetInt4(), 15);
+      }
+      total_rows += out.size();
+    }
+    EXPECT_EQ(total_rows, 400u);
+    EXPECT_EQ(ample_mgr.CurrentBytes(), 0u);
+  }
 }

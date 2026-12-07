@@ -1,5 +1,5 @@
 // =============================================================================
-// execution/operators/dependent_join.cpp — Streaming Correlated Apply Operator
+// execution/operators/dependent_join.cpp — O(1)-RAM Streaming Correlated Apply
 // =============================================================================
 //
 // Implements `DependentJoinOp` backing `PhysicalDependentJoinNode` for
@@ -7,22 +7,25 @@
 // un-unnestable `LATERAL` subqueries (dynamic `LIMIT`/`OFFSET`, `GROUPING
 // SETS`, `RecursiveUnion`), and general correlated fallback plans:
 //   - Streams incoming outer chunks from `children[0]`, pushing each outer row
-//     onto `ExecContext::outer_rows` at `outer_depth == 1` and executing the
-//     precompiled `children[1]` subplan via `PipelineBuilder::BuildExecutor`.
-//   - Shallow-copies `cte_registry` and `work_table_registry` per outer row so
-//     enclosing outer CTEs stay visible (zero data copy) while CTEs defined
-//     inside `children[1]` remain strictly isolated per outer row.
-//   - Supports `INNER`, `LEFT`, `SEMI`, `ANTI`, `SINGLE` (raising SQLSTATE
-//     `21000` on `> 1` matches), and `MARK` (2VL `EXISTS` and 3VL `IN`/`ANY`).
-//   - Handles unbounded fan-out via `OperatorResult::HAVE_MORE_OUTPUT`, checks
-//     `ExecContext::CheckCancelled()` on every outer row, and clears buffered
-//     state deterministically in `Close()`.
+//     onto `active_outer_stack_` (`outer_depth == 1`) and executing the
+//     precompiled `children[1]` subplan incrementally via
+//     `ExecuteDependencies()` + `PullNextChunk(&active_right_chunk_)`.
+//   - Strictly O(1) memory per outer row (at most one `kStandardVectorSize`
+//     right-side `DataChunk` resident at a time; zero `active_right_rows_`
+//     materialization or right-side `Value` boxing).
+//   - Immediate short-circuit & stream teardown for `SEMI`/`ANTI` (first
+//     passing row), `MARK` (first `TRUE` under 3VL or first passing row under
+//     2VL), and `SINGLE` (immediate `21000 CARDINALITY_VIOLATION` on 2nd match).
+//   - Deterministically closes `active_right_exec_` in `ResetInputCursor()` and
+//     `Close()` so early `LIMIT`, cancellation, errors, or portal close never
+//     leak inner `TxnIterator`s or spill files.
 // =============================================================================
 
 #include "execution/operators/cte_subquery_operators.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -61,6 +64,8 @@ DependentJoinOp::DependentJoinOp(
     mark_exec_.AddExpression(*mark_test_expr_);
   }
 
+  active_right_chunk_.Initialize(right_types_, kStandardVectorSize);
+
   if (condition_ != nullptr || mark_test_expr_ != nullptr) {
     std::vector<LogicalType> cand_types;
     cand_types.reserve(left_types_.size() + right_types_.size());
@@ -73,16 +78,172 @@ DependentJoinOp::DependentJoinOp(
 
 DependentJoinOp::~DependentJoinOp() noexcept { Close(); }
 
+void DependentJoinOp::CloseActiveRightStream() noexcept {
+  if (active_right_exec_ != nullptr) {
+    active_right_exec_->CloseStream();
+    active_right_exec_.reset();
+  }
+  active_right_chunk_.Reset();
+  active_right_chunk_.SetCardinality(0);
+  right_pass_count_ = 0;
+  right_pass_cursor_ = 0;
+}
+
 void DependentJoinOp::ResetInputCursor() noexcept {
+  CloseActiveRightStream();
   has_active_input_ = false;
   left_cursor_ = 0;
-  active_right_rows_.clear();
-  right_cursor_ = 0;
   active_left_loaded_ = false;
   active_left_matched_ = false;
 }
 
 void DependentJoinOp::Close() noexcept { ResetInputCursor(); }
+
+Status DependentJoinOp::OpenRightStreamForRow(const DataChunk& input,
+                                              size_t l_row) {
+  CloseActiveRightStream();
+
+  if (exec_ctx_ != nullptr) {
+    if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+      return st;
+    }
+  }
+
+  // Build the correlated outer-row stack in place without invalidating any
+  // active executor (we closed `active_right_exec_` above).
+  active_outer_stack_.clear();
+  if (exec_ctx_ != nullptr && exec_ctx_->state.outer_rows != nullptr) {
+    active_outer_stack_.reserve(exec_ctx_->state.outer_rows->size() + 1);
+    active_outer_stack_.insert(active_outer_stack_.end(),
+                               exec_ctx_->state.outer_rows->begin(),
+                               exec_ctx_->state.outer_rows->end());
+  }
+  active_outer_stack_.push_back(ExtractChunkRow(input, l_row, left_types_));
+
+  active_row_ctx_ = ExecContext{};
+  if (exec_ctx_ != nullptr) {
+    active_row_ctx_ = *exec_ctx_;
+  }
+  active_row_ctx_.config.txn = txn_;
+  active_row_ctx_.services.catalog = catalog_;
+  active_row_ctx_.state.outer_rows = &active_outer_stack_;
+
+  // Disable inner parallelism inside per-row correlated LATERAL loops and
+  // isolate runtime filters per inner execution.
+  active_row_ctx_.config.max_parallel_workers = 0;
+  active_row_ctx_.state.runtime_filters.reset();
+
+  // Shallow-copy `cte_registry` and `work_table_registry` so enclosing CTEs
+  // remain visible while local CTEs inside `right_plan_` are isolated per
+  // outer row and cleaned up immediately when `active_right_exec_` closes.
+  if (exec_ctx_ != nullptr && exec_ctx_->state.cte_registry != nullptr) {
+    active_row_ctx_.state.cte_registry =
+        std::make_shared<CteExecRegistry>(*exec_ctx_->state.cte_registry);
+  } else {
+    active_row_ctx_.state.cte_registry = std::make_shared<CteExecRegistry>();
+  }
+
+  if (exec_ctx_ != nullptr && exec_ctx_->state.work_table_registry != nullptr) {
+    active_row_ctx_.state.work_table_registry =
+        std::make_shared<WorkTableRegistry>(
+            *exec_ctx_->state.work_table_registry);
+  } else {
+    active_row_ctx_.state.work_table_registry =
+        std::make_shared<WorkTableRegistry>();
+  }
+
+  auto exec_res = PipelineBuilder::BuildExecutor(
+      *right_plan_, txn_, catalog_, collect_telemetry_, &active_row_ctx_);
+  if (!exec_res.ok()) {
+    return exec_res.status();
+  }
+
+  active_right_exec_ = std::move(exec_res).value();
+  if (!active_right_exec_->IsStreamable()) {
+    CloseActiveRightStream();
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DependentJoinOp: correlated right subplan is not streamable");
+  }
+
+  if (Status st = active_right_exec_->ExecuteDependencies(); !st.ok()) {
+    CloseActiveRightStream();
+    return st;
+  }
+
+  return Status::Ok();
+}
+
+Result<bool> DependentJoinOp::PullNextPassingRightBatch(const DataChunk& input,
+                                                        size_t l_row) {
+  right_pass_count_ = 0;
+  right_pass_cursor_ = 0;
+
+  if (active_right_exec_ == nullptr) {
+    return false;
+  }
+
+  const size_t left_cols = left_types_.size();
+  const size_t right_cols = right_types_.size();
+
+  while (true) {
+    if (exec_ctx_ != nullptr) {
+      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+        CloseActiveRightStream();
+        return st;
+      }
+    }
+
+    auto pull_res = active_right_exec_->PullNextChunk(&active_right_chunk_);
+    if (!pull_res.ok()) {
+      CloseActiveRightStream();
+      return pull_res.status();
+    }
+
+    if (pull_res.value() == SourceResult::FINISHED) {
+      CloseActiveRightStream();
+      return false;
+    }
+
+    const size_t batch_n = active_right_chunk_.size();
+    if (batch_n == 0) {
+      continue;
+    }
+
+    if (condition_ == nullptr) {
+      right_pass_sel_.indices.resize(batch_n);
+      for (size_t i = 0; i < batch_n; ++i) {
+        right_pass_sel_.indices[i] = static_cast<uint32_t>(i);
+      }
+      right_pass_count_ = batch_n;
+      right_pass_cursor_ = 0;
+      return true;
+    }
+
+    // Evaluate join `condition_` in 2VL against `[input[l_row], right_chunk]`.
+    cand_chunk_.Reset();
+    for (size_t i = 0; i < batch_n; ++i) {
+      CopyChunkRowToChunk(input, l_row, &cand_chunk_, i, 0);
+      if (right_cols > 0) {
+        CopyChunkRowToChunk(active_right_chunk_, i, &cand_chunk_, i, left_cols);
+      }
+    }
+    cand_chunk_.SetCardinality(batch_n);
+
+    auto sel_res = cond_exec_.Select(cand_chunk_, &right_pass_sel_);
+    if (!sel_res.ok()) {
+      CloseActiveRightStream();
+      return sel_res.status();
+    }
+
+    const size_t pass_n = sel_res.value();
+    if (pass_n > 0) {
+      right_pass_count_ = pass_n;
+      right_pass_cursor_ = 0;
+      return true;
+    }
+  }
+}
 
 Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
                                                 DataChunk* output) {
@@ -101,155 +262,83 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
   }
 
   if (!has_active_input_) {
-    left_cursor_ = 0;
-    active_right_rows_.clear();
-    right_cursor_ = 0;
-    active_left_loaded_ = false;
-    active_left_matched_ = false;
+    ResetInputCursor();
     has_active_input_ = true;
   }
 
   const size_t left_cols = left_types_.size();
   const size_t right_cols = right_types_.size();
-
-  // Reusable outer-row scope stack preserving any enclosing ancestor scopes.
-  std::vector<std::vector<Value>> outer_stack;
-  if (exec_ctx_ != nullptr && exec_ctx_->state.outer_rows != nullptr) {
-    outer_stack.reserve(exec_ctx_->state.outer_rows->size() + 1);
-    outer_stack.insert(outer_stack.end(), exec_ctx_->state.outer_rows->begin(),
-                       exec_ctx_->state.outer_rows->end());
-  }
-  outer_stack.emplace_back();
-
-  auto run_right_for_row = [&](size_t l_row) -> Status {
-    if (exec_ctx_ != nullptr) {
-      if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
-        return st;
-      }
-    }
-
-    outer_stack.back() = ExtractChunkRow(input, l_row, left_types_);
-
-    ExecContext row_ctx;
-    if (exec_ctx_ != nullptr) {
-      row_ctx = *exec_ctx_;
-    }
-    row_ctx.config.txn = txn_;
-    row_ctx.services.catalog = catalog_;
-    row_ctx.state.outer_rows = &outer_stack;
-    // Disable inner parallelism inside per-row correlated LATERAL loops and
-    // isolate runtime filters per inner execution.
-    row_ctx.config.max_parallel_workers = 0;
-    row_ctx.state.runtime_filters.reset();
-
-    // Shallow-copy `cte_registry` and `work_table_registry` so enclosing CTEs
-    // remain visible while local CTEs inside `right_plan_` are isolated per
-    // outer row and cleaned up immediately when `exec` destructs.
-    if (exec_ctx_ != nullptr && exec_ctx_->state.cte_registry != nullptr) {
-      row_ctx.state.cte_registry =
-          std::make_shared<CteExecRegistry>(*exec_ctx_->state.cte_registry);
-    } else {
-      row_ctx.state.cte_registry = std::make_shared<CteExecRegistry>();
-    }
-    if (exec_ctx_ != nullptr && exec_ctx_->state.work_table_registry != nullptr) {
-      row_ctx.state.work_table_registry =
-          std::make_shared<WorkTableRegistry>(*exec_ctx_->state.work_table_registry);
-    } else {
-      row_ctx.state.work_table_registry = std::make_shared<WorkTableRegistry>();
-    }
-
-    auto exec_res = PipelineBuilder::BuildExecutor(
-        *right_plan_, txn_, catalog_, collect_telemetry_, &row_ctx);
-    if (!exec_res.ok()) {
-      return exec_res.status();
-    }
-    if (Status st = exec_res.value()->Execute(); !st.ok()) {
-      return st;
-    }
-
-    std::vector<std::vector<Value>> raw_rows =
-        exec_res.value()->TakeResultRows();
-
-    // Filter `raw_rows` by `condition_` (2VL) when present.
-    if (condition_ == nullptr || raw_rows.empty()) {
-      active_right_rows_ = std::move(raw_rows);
-      return Status::Ok();
-    }
-
-    active_right_rows_.clear();
-    size_t offset = 0;
-    while (offset < raw_rows.size()) {
-      const size_t batch_n =
-          std::min(kStandardVectorSize, raw_rows.size() - offset);
-      cand_chunk_.Reset();
-      for (size_t i = 0; i < batch_n; ++i) {
-        CopyChunkRowToChunk(input, l_row, &cand_chunk_, i, 0);
-        WriteRowValuesToChunk(raw_rows[offset + i], &cand_chunk_, i, left_cols);
-      }
-      cand_chunk_.SetCardinality(batch_n);
-
-      auto sel_res = cond_exec_.Select(cand_chunk_, &cond_sel_);
-      if (!sel_res.ok()) {
-        return sel_res.status();
-      }
-      const size_t pass_n = sel_res.value();
-      for (size_t i = 0; i < pass_n; ++i) {
-        active_right_rows_.push_back(
-            std::move(raw_rows[offset + cond_sel_.indices[i]]));
-      }
-      offset += batch_n;
-    }
-
-    return Status::Ok();
-  };
-
   size_t out_row = 0;
+
   while (left_cursor_ < input_count && out_row < kStandardVectorSize) {
     if (!active_left_loaded_) {
-      if (Status st = run_right_for_row(left_cursor_); !st.ok()) {
+      if (Status st = OpenRightStreamForRow(input, left_cursor_); !st.ok()) {
         ResetInputCursor();
         return st;
       }
-      right_cursor_ = 0;
       active_left_loaded_ = true;
-      active_left_matched_ = !active_right_rows_.empty();
+      active_left_matched_ = false;
     }
 
+    // 1. `SEMI` / `ANTI`: pull until the very first passing right row, then
+    //    short-circuit and close the inner stream immediately.
     if (join_type_ == JoinType::SEMI || join_type_ == JoinType::ANTI) {
-      const bool emit = (join_type_ == JoinType::SEMI) ? active_left_matched_
-                                                       : !active_left_matched_;
+      auto has_match_res = PullNextPassingRightBatch(input, left_cursor_);
+      if (!has_match_res.ok()) {
+        ResetInputCursor();
+        return has_match_res.status();
+      }
+      const bool matched = has_match_res.value();
+      CloseActiveRightStream();
+
+      const bool emit = (join_type_ == JoinType::SEMI) ? matched : !matched;
       if (emit) {
         CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
         ++out_row;
       }
+
       ++left_cursor_;
       active_left_loaded_ = false;
-      active_right_rows_.clear();
       continue;
     }
 
+    // 2. `MARK`: 2VL short-circuits on the first passing row; 3VL streams
+    //    passing batches evaluating `mark_test_expr_` and short-circuits the
+    //    moment `mark_state == 2` (`TRUE`).
     if (join_type_ == JoinType::MARK) {
       CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
       Vector& mark_out = output->data(left_cols);
 
-      if (active_right_rows_.empty()) {
-        mark_out.SetBool(out_row, false);
-      } else if (!mark_null_aware_ || mark_test_expr_ == nullptr) {
-        mark_out.SetBool(out_row, true);
+      if (!mark_null_aware_ || mark_test_expr_ == nullptr) {
+        auto has_match_res = PullNextPassingRightBatch(input, left_cursor_);
+        if (!has_match_res.ok()) {
+          ResetInputCursor();
+          return has_match_res.status();
+        }
+        mark_out.SetBool(out_row, has_match_res.value());
+        CloseActiveRightStream();
       } else {
-        // Evaluate `mark_test_expr_` (3VL) across all surviving right rows.
         uint8_t mark_state = 0;  // 0 = FALSE, 1 = NULL, 2 = TRUE
-        size_t offset = 0;
-        while (offset < active_right_rows_.size() && mark_state != 2) {
-          const size_t batch_n =
-              std::min(kStandardVectorSize, active_right_rows_.size() - offset);
-          cand_chunk_.Reset();
-          for (size_t i = 0; i < batch_n; ++i) {
-            CopyChunkRowToChunk(input, left_cursor_, &cand_chunk_, i, 0);
-            WriteRowValuesToChunk(active_right_rows_[offset + i], &cand_chunk_,
-                                  i, left_cols);
+        while (mark_state != 2) {
+          auto has_batch_res = PullNextPassingRightBatch(input, left_cursor_);
+          if (!has_batch_res.ok()) {
+            ResetInputCursor();
+            return has_batch_res.status();
           }
-          cand_chunk_.SetCardinality(batch_n);
+          if (!has_batch_res.value()) {
+            break;
+          }
+
+          cand_chunk_.Reset();
+          for (size_t i = 0; i < right_pass_count_; ++i) {
+            const size_t r_idx = right_pass_sel_.indices[i];
+            CopyChunkRowToChunk(input, left_cursor_, &cand_chunk_, i, 0);
+            if (right_cols > 0) {
+              CopyChunkRowToChunk(active_right_chunk_, r_idx, &cand_chunk_, i,
+                                  left_cols);
+            }
+          }
+          cand_chunk_.SetCardinality(right_pass_count_);
 
           if (Status st =
                   mark_exec_.EvaluateExpression(0, cand_chunk_, &mark_vec_);
@@ -258,7 +347,8 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
             ResetInputCursor();
             return st;
           }
-          for (size_t i = 0; i < batch_n; ++i) {
+
+          for (size_t i = 0; i < right_pass_count_; ++i) {
             if (mark_vec_.type().id == TypeId::SQL_NULL ||
                 mark_vec_.IsNull(i)) {
               if (mark_state == 0) {
@@ -270,8 +360,9 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
             }
           }
           mark_vec_.ReleaseSharedRef();
-          offset += batch_n;
         }
+        CloseActiveRightStream();
+
         if (mark_state == 2) {
           mark_out.SetBool(out_row, true);
         } else if (mark_state == 1) {
@@ -284,62 +375,93 @@ Result<OperatorResult> DependentJoinOp::Execute(const DataChunk& input,
       ++out_row;
       ++left_cursor_;
       active_left_loaded_ = false;
-      active_right_rows_.clear();
       continue;
     }
 
+    // 3. `SINGLE`: stream until at most 1 matching row is found; abort
+    //    immediately with `21000 CARDINALITY_VIOLATION` as soon as a 2nd
+    //    matching row arrives.
     if (join_type_ == JoinType::SINGLE) {
-      if (active_right_rows_.size() > 1) {
-        ResetInputCursor();
-        return Status::Error(
-            SqlState::CARDINALITY_VIOLATION,
-            "more than one row returned by a subquery used as an expression");
+      size_t match_count = 0;
+      std::vector<Value> single_row;
+
+      while (true) {
+        auto has_batch_res = PullNextPassingRightBatch(input, left_cursor_);
+        if (!has_batch_res.ok()) {
+          ResetInputCursor();
+          return has_batch_res.status();
+        }
+        if (!has_batch_res.value()) {
+          break;
+        }
+
+        match_count += right_pass_count_;
+        if (match_count > 1) {
+          ResetInputCursor();
+          return Status::Error(
+              SqlState::CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression");
+        }
+
+        if (right_cols > 0) {
+          single_row = ExtractChunkRow(active_right_chunk_,
+                                       right_pass_sel_.indices[0],
+                                       right_types_);
+        }
       }
+      CloseActiveRightStream();
+
       CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
       if (right_cols > 0) {
-        if (active_right_rows_.size() == 1) {
-          WriteRowValuesToChunk(active_right_rows_[0], output, out_row,
-                                left_cols);
+        if (match_count == 1) {
+          WriteRowValuesToChunk(single_row, output, out_row, left_cols);
         } else {
           NullPadChunkCols(output, out_row, left_cols, right_cols);
         }
       }
+
       ++out_row;
       ++left_cursor_;
       active_left_loaded_ = false;
-      active_right_rows_.clear();
       continue;
     }
 
-    // `INNER` / `LEFT` (and `CROSS` normalized to `INNER`).
-    if (active_right_rows_.empty()) {
-      if (join_type_ == JoinType::LEFT) {
-        CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
-        if (right_cols > 0) {
-          NullPadChunkCols(output, out_row, left_cols, right_cols);
-        }
-        ++out_row;
+    // 4. `INNER` / `LEFT` (and `CROSS` normalized to `INNER`): stream one
+    //    passing right chunk at a time across `HAVE_MORE_OUTPUT` resumptions
+    //    with zero right-side `Value` boxing.
+    if (right_pass_cursor_ == right_pass_count_) {
+      auto has_batch_res = PullNextPassingRightBatch(input, left_cursor_);
+      if (!has_batch_res.ok()) {
+        ResetInputCursor();
+        return has_batch_res.status();
       }
-      ++left_cursor_;
-      active_left_loaded_ = false;
-      continue;
+
+      if (!has_batch_res.value()) {
+        if (join_type_ == JoinType::LEFT && !active_left_matched_) {
+          CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
+          if (right_cols > 0) {
+            NullPadChunkCols(output, out_row, left_cols, right_cols);
+          }
+          ++out_row;
+        }
+        ++left_cursor_;
+        active_left_loaded_ = false;
+        active_left_matched_ = false;
+        continue;
+      }
     }
 
-    while (right_cursor_ < active_right_rows_.size() &&
+    while (right_pass_cursor_ < right_pass_count_ &&
            out_row < kStandardVectorSize) {
+      const size_t r_idx = right_pass_sel_.indices[right_pass_cursor_];
       CopyChunkRowToChunk(input, left_cursor_, output, out_row, 0);
       if (right_cols > 0) {
-        WriteRowValuesToChunk(active_right_rows_[right_cursor_], output,
-                              out_row, left_cols);
+        CopyChunkRowToChunk(active_right_chunk_, r_idx, output, out_row,
+                            left_cols);
       }
-      ++right_cursor_;
+      active_left_matched_ = true;
+      ++right_pass_cursor_;
       ++out_row;
-    }
-
-    if (right_cursor_ == active_right_rows_.size()) {
-      ++left_cursor_;
-      active_left_loaded_ = false;
-      active_right_rows_.clear();
     }
   }
 

@@ -665,11 +665,19 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
 
 // Evaluates inline `BoundExpr` tuples (`INSERT VALUES` or table-less 1-row
 // `SELECT`) in batches of up to `kStandardVectorSize` rows.
+//
+// Borrows `PhysicalValuesNode::rows` directly (zero 2x `CloneBoundRows` heap
+// spike) because every `PipelineExecutor` caller guarantees `PhysicalPlanNode`
+// outlives execution, accounts inline payload memory against `MemoryTracker`
+// (`TryReserveNonSpillable`), lazily allocates reusable `eval_vecs_` only when
+// non-constant cells are present, and checks cooperative cancellation.
 class PhysicalValues final : public PhysicalSource {
  public:
-  PhysicalValues(std::vector<LogicalType> output_types,
-                 std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows,
-                 const ExecContext* exec_ctx = nullptr);
+  PhysicalValues(
+      std::vector<LogicalType> output_types,
+      const std::vector<std::vector<std::unique_ptr<BoundExpr>>>* rows,
+      const ExecContext* exec_ctx = nullptr);
+  ~PhysicalValues() noexcept override;
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -677,22 +685,33 @@ class PhysicalValues final : public PhysicalSource {
   }
 
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
+  void Close() noexcept override;
 
-  // Adaptive batch sizing (Phase 6.2 H6.4): single-row / small `VALUES`
-  // sources (`<= 16` inline rows) allocate only as many slots as needed.
+  // Adaptive batch sizing: single-row / small `VALUES` sources (`<= 16` inline
+  // rows) allocate only as many slots as needed.
   [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
-    if (rows_.size() <= 16) {
-      return std::max<size_t>(1, rows_.size());
+    const size_t n = (rows_ref_ != nullptr) ? rows_ref_->size() : 0;
+    if (n <= 16) {
+      return std::max<size_t>(1, n);
     }
     return kStandardVectorSize;
   }
 
  private:
+  [[nodiscard]] Status AccountMemoryOnce();
+
+  // `tracker_` declared BEFORE `eval_vecs_` so vectors destruct before the
+  // tracker releases accounted bytes.
+  MemoryTracker tracker_;
   std::vector<LogicalType> output_types_;
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> rows_;
+  const std::vector<std::vector<std::unique_ptr<BoundExpr>>>* rows_ref_ =
+      nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   DataChunk one_row_dummy_;
+  std::vector<Vector> eval_vecs_;
   size_t row_cursor_ = 0;
+  uint64_t reserved_bytes_ = 0;
+  bool memory_accounted_ = false;
 };
 
 // Vectorized row filter using `ExpressionExecutor::Select` and zero-copy lazy

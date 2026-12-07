@@ -338,7 +338,9 @@ class RecursiveUnionSource final : public PhysicalSource {
 };
 
 // Streaming correlated Apply operator executing precompiled `right_plan_` once
-// per incoming outer row from `children[0]`.
+// per incoming outer row from `children[0]` in strictly O(1) memory (at most
+// one `kStandardVectorSize` right-hand `DataChunk` resident at a time, with
+// immediate early-exit on `SEMI`/`ANTI`/`MARK`/`SINGLE`).
 class DependentJoinOp final : public PhysicalOperator {
  public:
   DependentJoinOp(JoinType join_type, const PhysicalPlanNode* right_plan,
@@ -361,7 +363,12 @@ class DependentJoinOp final : public PhysicalOperator {
   void Close() noexcept override;
 
  private:
+  void CloseActiveRightStream() noexcept;
   void ResetInputCursor() noexcept;
+  [[nodiscard]] Status OpenRightStreamForRow(const DataChunk& input,
+                                             size_t l_row);
+  [[nodiscard]] Result<bool> PullNextPassingRightBatch(const DataChunk& input,
+                                                       size_t l_row);
 
   JoinType join_type_ = JoinType::INNER;
   const PhysicalPlanNode* right_plan_ = nullptr;
@@ -380,16 +387,25 @@ class DependentJoinOp final : public PhysicalOperator {
   // `mark_test_expr_` so their state trees destruct before the ASTs.
   ExpressionExecutor cond_exec_;
   ExpressionExecutor mark_exec_;
-  SelectionVector cond_sel_;
+  SelectionVector right_pass_sel_;
   Vector mark_vec_{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
+  DataChunk cand_chunk_;
+  DataChunk active_right_chunk_;
+
+  // Lifetime invariant: `active_right_exec_` borrows `&active_row_ctx_`,
+  // which in turn borrows `&active_outer_stack_`. C++ reverse member
+  // destruction order guarantees `active_right_exec_` is destroyed strictly
+  // before `active_row_ctx_` and `active_outer_stack_`.
+  std::vector<std::vector<Value>> active_outer_stack_;
+  ExecContext active_row_ctx_;
+  std::unique_ptr<PipelineExecutor> active_right_exec_;
 
   bool has_active_input_ = false;
   size_t left_cursor_ = 0;
-  std::vector<std::vector<Value>> active_right_rows_;
-  size_t right_cursor_ = 0;
+  size_t right_pass_count_ = 0;
+  size_t right_pass_cursor_ = 0;
   bool active_left_loaded_ = false;
   bool active_left_matched_ = false;
-  DataChunk cand_chunk_;
 };
 
 }  // namespace rocksql

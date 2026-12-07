@@ -252,16 +252,6 @@ std::vector<std::unique_ptr<BoundExpr>> CloneBoundExprs(
   return cloned;
 }
 
-std::vector<std::vector<std::unique_ptr<BoundExpr>>> CloneBoundRows(
-    const std::vector<std::vector<std::unique_ptr<BoundExpr>>>& rows) {
-  std::vector<std::vector<std::unique_ptr<BoundExpr>>> cloned;
-  cloned.reserve(rows.size());
-  for (const auto& row : rows) {
-    cloned.push_back(CloneBoundExprs(row));
-  }
-  return cloned;
-}
-
 std::vector<std::unique_ptr<BoundAggExpr>> CloneBoundAggs(
     const std::vector<std::unique_ptr<BoundAggExpr>>& aggs) {
   std::vector<std::unique_ptr<BoundAggExpr>> cloned;
@@ -702,7 +692,7 @@ Status BuildPipelineChain(
         mark_serial();
       }
       *out_source = std::make_unique<PhysicalValues>(
-          ExtractSchemaTypes(vals.schema), CloneBoundRows(vals.rows), exec_ctx);
+          ExtractSchemaTypes(vals.schema), &vals.rows, exec_ctx);
       record_source_plan(&node);
       return Status::Ok();
     }
