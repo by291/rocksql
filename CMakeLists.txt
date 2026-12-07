@@ -265,7 +265,10 @@ add_library(rocksql_core STATIC
   src/execution/operators/topn.cpp
   src/execution/operators/partitioned_topn.cpp
   src/execution/operators/distinct.cpp
-  src/execution/operators/hash_agg.cpp
+  src/execution/operators/hash_agg_state.cpp
+  src/execution/operators/hash_agg_sink.cpp
+  src/execution/operators/hash_agg_combine.cpp
+  src/execution/operators/hash_agg_source.cpp
   src/execution/operators/stream_agg.cpp
   src/execution/operators/hash_join_build.cpp
   src/execution/operators/hash_join_probe.cpp

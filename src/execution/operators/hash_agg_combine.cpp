@@ -1,0 +1,885 @@
+// =============================================================================
+// execution/operators/hash_agg_combine.cpp — Parallel Hash Aggregate Combine
+// =============================================================================
+//
+// Implements parallel worker state combination and 16-way radix parallel
+// finalization for `HashAggSink`:
+//   - `CombineTypedWorkers`: serial coordinator merge for ungrouped global
+//     aggregates, spilled workers, and small/sequential grouped builds (with
+//     depth-0 Partition-Freeze overflow and mixed batch/immediate combine).
+//   - `CombineAndFinalizeTypedParallel`: 16-partition parallel radix combine
+//     and direct per-partition finalization (with depth-1 Partition-Freeze
+//     overflow and race-free per-partition spill accounting).
+// =============================================================================
+
+#include "execution/operators/hash_agg_internal.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "execution/parallel_executor.hpp"
+#include "execution/pipeline.hpp"
+
+namespace rocksql {
+
+using hash_agg_detail::ClassifyCombineModes;
+using hash_agg_detail::CombineModeFlags;
+using hash_agg_detail::ComputeParallelWorkerWorkMem;
+using hash_agg_detail::CopyHashAggStateMetadata;
+using hash_agg_detail::CopySpillFileRecords;
+using hash_agg_detail::EnsureGlobalPartialAggFile;
+using hash_agg_detail::EnsurePartialAggPartitions;
+using hash_agg_detail::EnsureSinkPartitions;
+using hash_agg_detail::FinalizeActiveGroupsToResults;
+using hash_agg_detail::HashSeedForDepth;
+using hash_agg_detail::InitGroupAggBuffer;
+using hash_agg_detail::kCancelCheckStride;
+using hash_agg_detail::MergeGroupStates;
+using hash_agg_detail::MergeImmediateAggs;
+using hash_agg_detail::NextNewGroupGrowthBytes;
+using hash_agg_detail::PartitionOfHash;
+using hash_agg_detail::RunBatchCombines;
+using hash_agg_detail::SerializePartialGroupRecord;
+using hash_agg_detail::SpillResidentGroupsToPartialPartitions;
+using hash_agg_detail::SpillUngroupedGlobalToPartial;
+
+// =============================================================================
+// HashAggSink::CombineTypedWorkers
+// =============================================================================
+
+Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "HashAggSink::CombineTypedWorkers called with null state");
+  }
+  if (!layout_status_.ok()) {
+    return layout_status_;
+  }
+  if (worker_sinks.empty()) {
+    return Status::Ok();
+  }
+
+  std::vector<HashAggState*> locals;
+  locals.reserve(worker_sinks.size());
+  bool any_spilled = state_->spilled || state_->resident_flushed_to_partial;
+
+  for (HashAggSink* hs : worker_sinks) {
+    if (hs->state_ == nullptr) {
+      continue;
+    }
+    if (!hs->layout_status_.ok()) {
+      return hs->layout_status_;
+    }
+    HashAggState* local = hs->state_.get();
+    state_->total_input_rows += local->total_input_rows;
+    if (local->spilled || local->resident_flushed_to_partial) {
+      any_spilled = true;
+    }
+    // Fold worker peak memory into telemetry (spill bytes are accounted when
+    // global `Finalize()` flushes combined partitions, avoiding double counts).
+    if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+        local->tracker.peak_bytes() > 0) {
+      state_->telemetry->RecordMemoryStats(state_->plan_node,
+                                           local->tracker.peak_bytes(), 0, 0);
+    }
+    locals.push_back(local);
+  }
+
+  // Case 1: Ungrouped global aggregate (no `GROUP BY`, no explicit grouping
+  // sets). Merge non-empty worker accumulators into `state_->groups[0]`; if all
+  // workers saw 0 rows, leave `state_->groups` empty so `Finalize()`
+  // synthesizes the single default empty-table row once.
+  if (!state_->has_set_id_col && state_->num_group_cols == 0) {
+    if (any_spilled) {
+      std::string agg_buf;
+      std::string rec_buf;
+      state_->spilled = true;
+      state_->resident_flushed_to_partial = true;
+      if (!state_->groups.empty()) {
+        if (Status st = SpillUngroupedGlobalToPartial(
+                state_.get(), state_.get(), &agg_buf, &rec_buf);
+            !st.ok()) {
+          state_->Cleanup();
+          return st;
+        }
+        state_->DestroyActiveGroups();
+      }
+      for (HashAggState* local : locals) {
+        if (!local->partial_agg_partitions.empty()) {
+          EnsureGlobalPartialAggFile(state_.get());
+          if (Status st = CopySpillFileRecords(
+                  &local->partial_agg_partitions[0],
+                  &state_->partial_agg_partitions[0], state_->exec_ctx);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        if (!local->groups.empty()) {
+          if (Status st = SpillUngroupedGlobalToPartial(
+                  local, state_.get(), &agg_buf, &rec_buf);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        local->Cleanup();
+      }
+      return Status::Ok();
+    }
+
+    for (HashAggState* local : locals) {
+      if (local->groups.empty()) {
+        local->Cleanup();
+        continue;
+      }
+      if (state_->groups.empty()) {
+        state_->groups.emplace_back();
+        state_->SyncGroupVecTrackedBytes();
+        if (Status st = InitGroupAggBuffer(state_.get(), &state_->groups[0]);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+      }
+      if (Status st = MergeGroupStates(state_.get(), state_->agg_specs,
+                                       local->groups[0], &state_->groups[0]);
+          !st.ok()) {
+        local->Cleanup();
+        state_->Cleanup();
+        return st;
+      }
+      local->Cleanup();
+    }
+    return Status::Ok();
+  }
+
+  std::string jsonb_scratch;
+  std::string key_buf;
+  std::string agg_buf;
+  std::string rec_buf;
+
+  // Case 2a: At least one worker spilled raw tuples into
+  // `sink_partitions[0..15]` or flushed partial states into
+  // `partial_agg_partitions[0..15]`. To preserve strict disjointness, spill
+  // EVERY worker's resident groups into `partial_agg_partitions[0..15]` and
+  // concatenate all partial and raw spill partitions, leaving `state_->groups`
+  // empty so `HashAggSource::LoadNextPartition` reconciles each partition once.
+  if (any_spilled) {
+    state_->spilled = true;
+    state_->resident_flushed_to_partial = true;
+    if (!state_->groups.empty()) {
+      if (Status st = SpillResidentGroupsToPartialPartitions(
+              state_.get(), state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
+              &rec_buf);
+          !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+      state_->DestroyActiveGroups();
+    }
+
+    for (HashAggState* local : locals) {
+      if (!local->partial_agg_partitions.empty()) {
+        EnsurePartialAggPartitions(state_.get());
+        for (size_t p = 0; p < local->partial_agg_partitions.size(); ++p) {
+          if (Status st = CopySpillFileRecords(
+                  &local->partial_agg_partitions[p],
+                  &state_->partial_agg_partitions[p], state_->exec_ctx);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+      }
+      if (Status st = SpillResidentGroupsToPartialPartitions(
+              local, state_.get(), &jsonb_scratch, &key_buf, &agg_buf,
+              &rec_buf);
+          !st.ok()) {
+        local->Cleanup();
+        state_->Cleanup();
+        return st;
+      }
+      if (!local->sink_partitions.empty()) {
+        EnsureSinkPartitions(state_.get());
+        for (size_t p = 0; p < local->sink_partitions.size(); ++p) {
+          if (Status st = CopySpillFileRecords(
+                  &local->sink_partitions[p], &state_->sink_partitions[p],
+                  state_->exec_ctx);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+      }
+      local->Cleanup();
+    }
+    return Status::Ok();
+  }
+
+  // Case 2b: No worker spilled raw tuples. Merge worker groups directly into
+  // `state_->group_ht` in RAM. If `work_mem` is exceeded mid-combine, freeze
+  // `state_->group_ht` in place: matching keys still merge into resident groups
+  // while unseen keys stream to `state_->partial_agg_partitions[0..15]`.
+  // `batch_src_states` / `batch_dst_states` flush per worker strictly BEFORE
+  // `local->Cleanup()` releases `local->state_arena`.
+  const CombineModeFlags combine_modes = ClassifyCombineModes(*state_);
+  std::vector<const uint8_t*> batch_src_states;
+  std::vector<uint8_t*> batch_dst_states;
+
+  const uint64_t seed0 = HashSeedForDepth(0);
+  for (HashAggState* local : locals) {
+    batch_src_states.clear();
+    batch_dst_states.clear();
+    if (combine_modes.has_batch_combine) {
+      batch_src_states.reserve(local->groups.size());
+      batch_dst_states.reserve(local->groups.size());
+    }
+
+    for (size_t gid = 0; gid < local->groups.size(); ++gid) {
+      if ((gid % kCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
+        if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+      }
+
+      const uint8_t* key_ptr =
+          local->group_keys->RowPtr(static_cast<uint64_t>(gid));
+      const uint64_t h =
+          state_->group_layout.HashCompactRow(key_ptr, seed0, &jsonb_scratch);
+
+      const uint64_t* found =
+          state_->group_ht.Find(h, [&](uint64_t existing_gid) {
+            return state_->group_layout.EqualCompactRows(
+                state_->group_keys->RowPtr(existing_gid), key_ptr);
+          });
+
+      if (found != nullptr) {
+        const size_t dst_idx = static_cast<size_t>(*found);
+        if (combine_modes.has_immediate_combine) {
+          if (Status st = MergeImmediateAggs(state_.get(), local->groups[gid],
+                                             &state_->groups[dst_idx]);
+              !st.ok()) {
+            local->Cleanup();
+            state_->Cleanup();
+            return st;
+          }
+        }
+        if (combine_modes.has_batch_combine) {
+          batch_src_states.push_back(local->groups[gid].state_buf);
+          batch_dst_states.push_back(state_->groups[dst_idx].state_buf);
+        }
+        continue;
+      }
+
+      if (!state_->spilled && !state_->spill_dir.empty() &&
+          state_->group_keys->RowCount() > 0 &&
+          state_->tracker.ShouldSpill(NextNewGroupGrowthBytes(*state_))) {
+        EnsurePartialAggPartitions(state_.get());
+        state_->spilled = true;
+      }
+
+      if (state_->spilled) {
+        if (Status st = SerializePartialGroupRecord(
+                *local, key_ptr, local->groups[gid], &key_buf, &agg_buf,
+                &rec_buf);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+        const size_t p = PartitionOfHash(h);
+        if (Status st = state_->partial_agg_partitions[p].AppendRecord(rec_buf);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+        continue;
+      }
+
+      const uint64_t new_gid = state_->group_keys->AppendCompactRow(key_ptr);
+      const size_t dst_idx = static_cast<size_t>(new_gid);
+      state_->groups.emplace_back();
+      state_->SyncGroupVecTrackedBytes();
+      if (Status st =
+              InitGroupAggBuffer(state_.get(), &state_->groups[dst_idx]);
+          !st.ok()) {
+        local->Cleanup();
+        state_->Cleanup();
+        return st;
+      }
+      if (combine_modes.has_immediate_combine) {
+        if (Status st = MergeImmediateAggs(state_.get(), local->groups[gid],
+                                           &state_->groups[dst_idx]);
+            !st.ok()) {
+          local->Cleanup();
+          state_->Cleanup();
+          return st;
+        }
+      }
+      if (combine_modes.has_batch_combine) {
+        batch_src_states.push_back(local->groups[gid].state_buf);
+        batch_dst_states.push_back(state_->groups[dst_idx].state_buf);
+      }
+      (void)state_->group_ht.InsertUnique(h, new_gid);
+
+      if (!state_->spill_dir.empty() && state_->tracker.ShouldSpill()) {
+        EnsurePartialAggPartitions(state_.get());
+        state_->spilled = true;
+      }
+    }
+
+    if (combine_modes.has_batch_combine && !batch_src_states.empty()) {
+      if (Status st =
+              RunBatchCombines(*state_, batch_src_states, batch_dst_states);
+          !st.ok()) {
+        local->Cleanup();
+        state_->Cleanup();
+        return st;
+      }
+    }
+
+    local->Cleanup();
+  }
+
+  return Status::Ok();
+}
+
+// =============================================================================
+// HashAggSink::CombineAndFinalizeTypedParallel
+// =============================================================================
+
+Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
+    std::span<HashAggSink*> worker_sinks, uint32_t effective_workers) {
+  if (state_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "HashAggSink::CombineAndFinalizeTypedParallel called with null state");
+  }
+  if (!layout_status_.ok()) {
+    return layout_status_;
+  }
+  if (state_->finalized) {
+    return true;
+  }
+  if (worker_sinks.empty()) {
+    return false;
+  }
+
+  // Guardrails G1/G2: bypass radix partitioning completely when sequential,
+  // nested inside a pool worker, ungrouped global aggregate (O(W) 1-row merge),
+  // or below the minimum parallel-finalize group threshold.
+  constexpr size_t kMinParallelFinalizeGroups = 2048;
+  if (effective_workers <= 1 || exec_ctx_ == nullptr ||
+      exec_ctx_->services.parallel_executor == nullptr ||
+      ParallelExecutor::InParallelWorker() || state_->NumKeyCols() == 0) {
+    return false;
+  }
+
+  std::vector<HashAggState*> locals;
+  locals.reserve(worker_sinks.size());
+  bool any_spilled = state_->spilled || state_->resident_flushed_to_partial;
+  size_t total_local_groups = state_->groups.size();
+  uint64_t extra_input_rows = 0;
+
+  for (HashAggSink* hs : worker_sinks) {
+    if (hs->state_ == nullptr) {
+      continue;
+    }
+    if (!hs->layout_status_.ok()) {
+      return hs->layout_status_;
+    }
+    HashAggState* local = hs->state_.get();
+    extra_input_rows += local->total_input_rows;
+    total_local_groups += local->groups.size();
+    if (local->spilled || local->resident_flushed_to_partial) {
+      any_spilled = true;
+    }
+    locals.push_back(local);
+  }
+
+  if (locals.empty()) {
+    return false;
+  }
+
+  if (!any_spilled && total_local_groups < kMinParallelFinalizeGroups) {
+    return false;
+  }
+
+  if (state_->output_types.size() !=
+      state_->num_group_cols + state_->agg_specs.size() +
+          state_->num_grouping_funcs) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "HashAggSink::CombineAndFinalizeParallel: schema arity mismatch");
+  }
+
+  auto cleanup_all = [&]() noexcept {
+    for (HashAggState* local : locals) {
+      if (local != nullptr) {
+        local->Cleanup();
+      }
+    }
+    state_->Cleanup();
+  };
+
+  state_->total_input_rows += extra_input_rows;
+  for (HashAggState* local : locals) {
+    if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+        local->tracker.peak_bytes() > 0) {
+      state_->telemetry->RecordMemoryStats(state_->plan_node,
+                                           local->tracker.peak_bytes(), 0, 0);
+    }
+  }
+
+  // Build unified list of input states (`state_` if non-empty + all `locals`).
+  std::vector<HashAggState*> inputs;
+  inputs.reserve(locals.size() + 1);
+  if (!state_->groups.empty() || !state_->partial_agg_partitions.empty() ||
+      !state_->sink_partitions.empty()) {
+    inputs.push_back(state_.get());
+  }
+  for (HashAggState* local : locals) {
+    inputs.push_back(local);
+  }
+
+  const uint32_t pool_workers = std::min<uint32_t>(
+      effective_workers,
+      exec_ctx_->services.parallel_executor->max_concurrency());
+
+  // ---------------------------------------------------------------------------
+  // Path A: Spilled Parallel Radix Combine & Finalize
+  // ---------------------------------------------------------------------------
+  if (any_spilled) {
+    // Phase 1: Spill every input state's resident groups into its OWN
+    // `partial_agg_partitions[0..15]` concurrently across workers.
+    const uint32_t spill_w = static_cast<uint32_t>(
+        std::min<size_t>(pool_workers, inputs.size()));
+    std::atomic<size_t> next_in{0};
+
+    Status p1_st = exec_ctx_->services.parallel_executor->RunParallel(
+        spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+          std::string jsonb_scratch;
+          std::string key_buf;
+          std::string agg_buf;
+          std::string rec_buf;
+
+          while (true) {
+            const size_t idx = next_in.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= inputs.size()) {
+              break;
+            }
+            HashAggState* src = inputs[idx];
+            if (src->groups.empty()) {
+              continue;
+            }
+            if (Status st = SpillResidentGroupsToPartialPartitions(
+                    src, src, &jsonb_scratch, &key_buf, &agg_buf, &rec_buf);
+                !st.ok()) {
+              return st;
+            }
+            src->DestroyActiveGroups();
+          }
+          return Status::Ok();
+        });
+
+    if (!p1_st.ok()) {
+      cleanup_all();
+      return p1_st;
+    }
+
+    // Phase 2: Pre-allocate coordinator destination partition slots, then merge
+    // worker partition files for `p in [0..15]` concurrently across workers.
+    EnsurePartialAggPartitions(state_.get());
+    EnsureSinkPartitions(state_.get());
+
+    const uint32_t merge_w = static_cast<uint32_t>(
+        std::min<size_t>(pool_workers, HashAggState::kNumPartitions));
+    std::atomic<size_t> next_part{0};
+
+    Status p2_st = exec_ctx_->services.parallel_executor->RunParallel(
+        merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+          while (true) {
+            const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
+            if (p >= HashAggState::kNumPartitions) {
+              break;
+            }
+            for (HashAggState* local : locals) {
+              if (p < local->partial_agg_partitions.size() &&
+                  local->partial_agg_partitions[p].RecordCount() > 0) {
+                if (Status st = CopySpillFileRecords(
+                        &local->partial_agg_partitions[p],
+                        &state_->partial_agg_partitions[p], state_->exec_ctx);
+                    !st.ok()) {
+                  return st;
+                }
+              }
+              if (p < local->sink_partitions.size() &&
+                  local->sink_partitions[p].RecordCount() > 0) {
+                if (Status st = CopySpillFileRecords(
+                        &local->sink_partitions[p], &state_->sink_partitions[p],
+                        state_->exec_ctx);
+                    !st.ok()) {
+                  return st;
+                }
+              }
+            }
+          }
+          return Status::Ok();
+        });
+
+    for (HashAggState* local : locals) {
+      local->Cleanup();
+    }
+
+    if (!p2_st.ok()) {
+      state_->Cleanup();
+      return p2_st;
+    }
+
+    state_->spilled = true;
+    state_->resident_flushed_to_partial = true;
+    if (Status fin_st = Finalize(); !fin_st.ok()) {
+      state_->Cleanup();
+      return fin_st;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Path B: In-Memory 16-Way Radix-Partitioned Parallel Finalize
+  // ---------------------------------------------------------------------------
+  struct GroupRef {
+    uint32_t gid = 0;
+    uint64_t hash = 0;
+  };
+
+  // Phase 1: Parallel per-input hashing and 16-way index classification
+  // (zero row/state copying; workers only hash their own `group_keys`).
+  const size_t num_inputs = inputs.size();
+  std::vector<std::array<std::vector<GroupRef>, HashAggState::kNumPartitions>>
+      part_refs(num_inputs);
+  const uint64_t seed0 = HashSeedForDepth(0);
+
+  const uint32_t hash_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, num_inputs));
+  std::atomic<size_t> next_hash_in{0};
+
+  Status hash_st = exec_ctx_->services.parallel_executor->RunParallel(
+      hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        std::string jsonb_scratch;
+        while (true) {
+          const size_t idx =
+              next_hash_in.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= num_inputs) {
+            break;
+          }
+          const HashAggState* src = inputs[idx];
+          const size_t n_groups = src->groups.size();
+          if (n_groups == 0 || src->group_keys == nullptr) {
+            continue;
+          }
+
+          auto& buckets = part_refs[idx];
+          for (size_t gid = 0; gid < n_groups; ++gid) {
+            if ((gid % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+              if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                return st;
+              }
+            }
+            const uint8_t* key_ptr =
+                src->group_keys->RowPtr(static_cast<uint64_t>(gid));
+            const uint64_t h = state_->group_layout.HashCompactRow(
+                key_ptr, seed0, &jsonb_scratch);
+            buckets[PartitionOfHash(h)].push_back(
+                GroupRef{static_cast<uint32_t>(gid), h});
+          }
+        }
+        return Status::Ok();
+      });
+
+  if (!hash_st.ok()) {
+    cleanup_all();
+    return hash_st;
+  }
+
+  const CombineModeFlags combine_modes = ClassifyCombineModes(*state_);
+
+  // Phase 2: Dynamically claim radix partitions `p in [0..15]` across workers,
+  // merging into isolated partition-local `HashAggState`s with scaled
+  // `work_mem` and finalizing each partition directly into its own
+  // `TupleDataCollection` (or spilling overflow to depth-1 `PendingPartition`s
+  // with per-partition spill counters to avoid concurrent `RecordSpill` races).
+  const uint32_t part_w = static_cast<uint32_t>(
+      std::min<size_t>(pool_workers, HashAggState::kNumPartitions));
+  const uint64_t part_work_mem = ComputeParallelWorkerWorkMem(*state_, part_w);
+
+  std::array<std::unique_ptr<HashAggState>, HashAggState::kNumPartitions>
+      part_states;
+  std::array<std::vector<HashAggState::PendingPartition>,
+             HashAggState::kNumPartitions>
+      part_pending;
+  std::array<uint64_t, HashAggState::kNumPartitions> part_spill_bytes{};
+  std::array<uint64_t, HashAggState::kNumPartitions> part_spill_uncomp{};
+  std::array<uint32_t, HashAggState::kNumPartitions> part_spill_runs{};
+
+  // Pre-create the stage group on the coordinator thread strictly BEFORE
+  // launching parallel workers so `stage_group_` is never mutated concurrently.
+  auto stage_group = state_->tracker.EnsureStageGroup();
+  std::atomic<size_t> next_part{0};
+
+  Status part_st = exec_ctx_->services.parallel_executor->RunParallel(
+      part_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+        std::string jsonb_scratch;
+        std::string key_buf;
+        std::string agg_buf;
+        std::string rec_buf;
+        std::vector<const uint8_t*> batch_src_states;
+        std::vector<uint8_t*> batch_dst_states;
+
+        while (true) {
+          const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
+          if (p >= HashAggState::kNumPartitions) {
+            break;
+          }
+
+          size_t total_refs = 0;
+          for (size_t i = 0; i < num_inputs; ++i) {
+            total_refs += part_refs[i][p].size();
+          }
+          if (total_refs == 0) {
+            continue;
+          }
+
+          // Construct partition-local `HashAggState` with `telemetry = nullptr`
+          // so coordinator folds peak RAM & spill deltas once without races.
+          // Attach to the parent stage group so 16 radix partitions count as 1
+          // global arbitration slot rather than 16.
+          auto ps = std::make_unique<HashAggState>(
+              state_->exec_ctx, /*tel=*/nullptr, /*node=*/nullptr,
+              part_work_mem);
+          ps->tracker.AttachStageGroup(stage_group);
+          CopyHashAggStateMetadata(*state_, ps.get());
+
+          const uint64_t seed1 = HashSeedForDepth(1);
+          batch_src_states.clear();
+          batch_dst_states.clear();
+          if (combine_modes.has_batch_combine) {
+            batch_src_states.reserve(total_refs);
+            batch_dst_states.reserve(total_refs);
+          }
+
+          for (size_t i = 0; i < num_inputs; ++i) {
+            const HashAggState* src = inputs[i];
+            const auto& refs = part_refs[i][p];
+            for (size_t ri = 0; ri < refs.size(); ++ri) {
+              if ((ri % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
+                if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+                  ps->Cleanup();
+                  return st;
+                }
+              }
+
+              const GroupRef& ref = refs[ri];
+              const uint8_t* key_ptr = src->group_keys->RowPtr(ref.gid);
+              const uint64_t* found =
+                  ps->group_ht.Find(ref.hash, [&](uint64_t existing_gid) {
+                    return ps->group_layout.EqualCompactRows(
+                        ps->group_keys->RowPtr(existing_gid), key_ptr);
+                  });
+
+              if (found != nullptr) {
+                const size_t dst_idx = static_cast<size_t>(*found);
+                if (combine_modes.has_immediate_combine) {
+                  if (Status st = MergeImmediateAggs(
+                          ps.get(), src->groups[ref.gid], &ps->groups[dst_idx]);
+                      !st.ok()) {
+                    ps->Cleanup();
+                    return st;
+                  }
+                }
+                if (combine_modes.has_batch_combine) {
+                  batch_src_states.push_back(src->groups[ref.gid].state_buf);
+                  batch_dst_states.push_back(ps->groups[dst_idx].state_buf);
+                }
+                continue;
+              }
+
+              if (!ps->spilled && !ps->spill_dir.empty() &&
+                  ps->group_keys->RowCount() > 0 &&
+                  ps->tracker.ShouldSpill(NextNewGroupGrowthBytes(*ps))) {
+                EnsurePartialAggPartitions(ps.get());
+                ps->spilled = true;
+              }
+
+              if (ps->spilled) {
+                // Partition-Freeze overflow: stream unseen keys into depth-1
+                // sub-partitions keyed by `seed1` so resident groups stay 100%
+                // disjoint from spilled partial records.
+                if (Status st = SerializePartialGroupRecord(
+                        *src, key_ptr, src->groups[ref.gid], &key_buf, &agg_buf,
+                        &rec_buf);
+                    !st.ok()) {
+                  ps->Cleanup();
+                  return st;
+                }
+                const uint64_t h1 = ps->group_layout.HashCompactRow(
+                    key_ptr, seed1, &jsonb_scratch);
+                if (Status st = ps->partial_agg_partitions[PartitionOfHash(h1)]
+                                    .AppendRecord(rec_buf);
+                    !st.ok()) {
+                  ps->Cleanup();
+                  return st;
+                }
+                continue;
+              }
+
+              const uint64_t new_gid =
+                  ps->group_keys->AppendCompactRow(key_ptr);
+              const size_t dst_idx = static_cast<size_t>(new_gid);
+              ps->groups.emplace_back();
+              ps->SyncGroupVecTrackedBytes();
+              if (Status st =
+                      InitGroupAggBuffer(ps.get(), &ps->groups[dst_idx]);
+                  !st.ok()) {
+                ps->Cleanup();
+                return st;
+              }
+              if (combine_modes.has_immediate_combine) {
+                if (Status st = MergeImmediateAggs(
+                        ps.get(), src->groups[ref.gid], &ps->groups[dst_idx]);
+                    !st.ok()) {
+                  ps->Cleanup();
+                  return st;
+                }
+              }
+              if (combine_modes.has_batch_combine) {
+                batch_src_states.push_back(src->groups[ref.gid].state_buf);
+                batch_dst_states.push_back(ps->groups[dst_idx].state_buf);
+              }
+              (void)ps->group_ht.InsertUnique(ref.hash, new_gid);
+
+              if (!ps->spill_dir.empty() && ps->tracker.ShouldSpill()) {
+                EnsurePartialAggPartitions(ps.get());
+                ps->spilled = true;
+              }
+            }
+          }
+
+          if (combine_modes.has_batch_combine && !batch_src_states.empty()) {
+            if (Status st =
+                    RunBatchCombines(*ps, batch_src_states, batch_dst_states);
+                !st.ok()) {
+              ps->Cleanup();
+              return st;
+            }
+          }
+
+          // Finalize partition `p`'s resident groups directly into
+          // `ps->active_results` and release `group_ht`/`state_arena`/`groups`.
+          if (Status st = FinalizeActiveGroupsToResults(ps.get()); !st.ok()) {
+            ps->Cleanup();
+            return st;
+          }
+
+          // Flush any depth-1 overflow partial partitions for `HashAggSource`.
+          if (ps->spilled) {
+            for (size_t sp = 0; sp < ps->partial_agg_partitions.size(); ++sp) {
+              TempBlockStream& pf = ps->partial_agg_partitions[sp];
+              if (pf.RecordCount() == 0) {
+                pf.Reset();
+                continue;
+              }
+              if (Status st = pf.Flush(); !st.ok()) {
+                ps->Cleanup();
+                return st;
+              }
+              part_spill_bytes[p] += pf.TotalDiskBytes();
+              part_spill_uncomp[p] += pf.TotalUncompressedBytes();
+              ++part_spill_runs[p];
+              part_pending[p].push_back(HashAggState::PendingPartition{
+                  TempBlockStream{}, std::move(pf), /*depth=*/1});
+            }
+            ps->partial_agg_partitions.clear();
+          }
+
+          part_states[p] = std::move(ps);
+        }
+        return Status::Ok();
+      });
+
+  if (!part_st.ok()) {
+    for (auto& ps : part_states) {
+      if (ps != nullptr) {
+        ps->Cleanup();
+      }
+    }
+    for (auto& pend : part_pending) {
+      for (auto& pp : pend) {
+        pp.file.Reset();
+        pp.partial_agg_file.Reset();
+      }
+      pend.clear();
+    }
+    cleanup_all();
+    return part_st;
+  }
+
+  // Phase 3: Coordinator zero-copy assembly. Release all worker inputs and
+  // coordinator active groups first, then transfer completed per-partition
+  // `TupleDataCollection`s directly onto `state_->tracker`.
+  for (HashAggState* local : locals) {
+    local->Cleanup();
+  }
+  state_->DestroyActiveGroups();
+
+  state_->partitioned_results.reserve(HashAggState::kNumPartitions);
+  for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
+    if (part_states[p] != nullptr) {
+      if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
+          part_states[p]->tracker.peak_bytes() > 0) {
+        state_->telemetry->RecordMemoryStats(
+            state_->plan_node, part_states[p]->tracker.peak_bytes(), 0, 0);
+      }
+      if (part_states[p]->active_results != nullptr &&
+          part_states[p]->active_results->RowCount() > 0) {
+        part_states[p]->active_results->RebindTracker(&state_->tracker);
+        state_->partitioned_results.push_back(
+            std::move(part_states[p]->active_results));
+      }
+      part_states[p]->Cleanup();
+    }
+    if (!part_pending[p].empty()) {
+      state_->spilled = true;
+      state_->tracker.RecordSpill(part_spill_bytes[p], part_spill_runs[p],
+                                  part_spill_uncomp[p]);
+      for (auto& pp : part_pending[p]) {
+        state_->pending_partitions.push_back(std::move(pp));
+      }
+      part_pending[p].clear();
+    }
+  }
+
+  state_->ReportTelemetry();
+  state_->finalized = true;
+  return true;
+}
+
+}  // namespace rocksql

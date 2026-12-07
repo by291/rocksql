@@ -1366,5 +1366,165 @@ TEST(Phase55aTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimi
   EXPECT_EQ(leftover, 0u);
 }
 
+TEST(Phase55aTest,
+     SpilledHashJoinAndHashAggReportTempBlockManagerStatsAndZeroLeaks) {
+  const auto unique_tag = std::to_string(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path db_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_tbm_hj_ha_stats_" + unique_tag);
+  std::filesystem::remove_all(db_dir);
+
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{db_dir};
+
+  DbConfig cfg;
+  cfg.data_dir = db_dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE tbm_left ("
+                      "  id INT PRIMARY KEY, "
+                      "  k INT, "
+                      "  v INT, "
+                      "  pad TEXT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE tbm_right ("
+                      "  id INT PRIMARY KEY, "
+                      "  k INT, "
+                      "  v INT, "
+                      "  pad TEXT)")
+                  .ok());
+
+  // 1,600 wide rows per table (~400 KiB raw payload each) so `work_mem = 64KB`
+  // guarantees Grace-Hash spill on `HashJoin` and Partition-Freeze spill on
+  // `HashAgg` (including `COUNT(DISTINCT ...)`).
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO tbm_left "
+              "SELECT g, g % 800, g % 97, repeat('L', 240) "
+              "FROM generate_series(1, 1600) AS g")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO tbm_right "
+              "SELECT g, g % 800, g % 53, repeat('R', 240) "
+              "FROM generate_series(1, 1600) AS g")
+          .ok());
+
+  auto assert_clean_resources = [&](std::string_view label) {
+    const auto st = db->temp_block_manager()->GetStats();
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    EXPECT_EQ(st.active_stream_files, 0u) << label;
+    EXPECT_EQ(st.active_blocks, 0u) << label;
+  };
+
+  auto run_sql = [&](const std::string& work_mem, int workers,
+                     const std::string& sql, std::string_view label) {
+    EXPECT_TRUE(sess->Execute("SET work_mem = '" + work_mem + "'").ok());
+    EXPECT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = " +
+                              std::to_string(workers))
+                    .ok());
+    auto res = sess->Execute(sql);
+    EXPECT_TRUE(res.ok()) << label << ": " << res.status().message();
+    assert_clean_resources(label);
+    if (!res.ok() || res.value().empty()) {
+      return std::vector<std::vector<Value>>{};
+    }
+    return std::move(res.value().back().rows);
+  };
+
+  // 1. Spilled HashJoin (sequential + parallel + early LIMIT): verify
+  //    TempBlockManager observes spilled disk & raw bytes and cleans up 100%.
+  const std::string hj_sql =
+      "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
+      "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k "
+      "ORDER BY l.id, r.id";
+  const auto expected_hj = run_sql("64MB", 0, hj_sql, "hj_in_mem");
+
+  const auto before_hj_seq = db->temp_block_manager()->GetStats();
+  const auto spilled_hj_seq = run_sql("64KB", 0, hj_sql, "hj_spill_seq");
+  const auto after_hj_seq = db->temp_block_manager()->GetStats();
+  EXPECT_EQ(spilled_hj_seq, expected_hj);
+  EXPECT_GT(after_hj_seq.total_spilled_bytes_disk,
+            before_hj_seq.total_spilled_bytes_disk);
+  EXPECT_GT(after_hj_seq.total_spilled_bytes_raw,
+            before_hj_seq.total_spilled_bytes_raw);
+
+  const auto before_hj_par = db->temp_block_manager()->GetStats();
+  const auto spilled_hj_par = run_sql("64KB", 4, hj_sql, "hj_spill_par");
+  const auto after_hj_par = db->temp_block_manager()->GetStats();
+  EXPECT_EQ(spilled_hj_par, expected_hj);
+  EXPECT_GT(after_hj_par.total_spilled_bytes_disk,
+            before_hj_par.total_spilled_bytes_disk);
+  EXPECT_GT(after_hj_par.total_spilled_bytes_raw,
+            before_hj_par.total_spilled_bytes_raw);
+
+  const auto hj_limit = run_sql(
+      "64KB", 0,
+      "SELECT l.id, r.id FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k "
+      "LIMIT 7",
+      "hj_spill_limit");
+  EXPECT_EQ(hj_limit.size(), 7u);
+
+  // 2. Spilled HashAgg (grouped + COUNT(DISTINCT) + parallel + early LIMIT):
+  //    verify TempBlockManager observes spilled disk & raw bytes and cleans up.
+  const std::string ha_sql =
+      "SELECT k, pad, COUNT(*), SUM(v), COUNT(DISTINCT v) "
+      "FROM tbm_left GROUP BY k, pad ORDER BY k";
+  const auto expected_ha = run_sql("64MB", 0, ha_sql, "ha_in_mem");
+
+  const auto before_ha_seq = db->temp_block_manager()->GetStats();
+  const auto spilled_ha_seq = run_sql("64KB", 0, ha_sql, "ha_spill_seq");
+  const auto after_ha_seq = db->temp_block_manager()->GetStats();
+  EXPECT_EQ(spilled_ha_seq, expected_ha);
+  EXPECT_GT(after_ha_seq.total_spilled_bytes_disk,
+            before_ha_seq.total_spilled_bytes_disk);
+  EXPECT_GT(after_ha_seq.total_spilled_bytes_raw,
+            before_ha_seq.total_spilled_bytes_raw);
+
+  const std::string ha_par_sql =
+      "SELECT k, pad, COUNT(*), SUM(v) "
+      "FROM tbm_left GROUP BY k, pad ORDER BY k";
+  const auto expected_ha_par = run_sql("64MB", 0, ha_par_sql, "ha_par_in_mem");
+  const auto before_ha_par = db->temp_block_manager()->GetStats();
+  const auto spilled_ha_par = run_sql("64KB", 4, ha_par_sql, "ha_spill_par");
+  const auto after_ha_par = db->temp_block_manager()->GetStats();
+  EXPECT_EQ(spilled_ha_par, expected_ha_par);
+  EXPECT_GT(after_ha_par.total_spilled_bytes_disk,
+            before_ha_par.total_spilled_bytes_disk);
+  EXPECT_GT(after_ha_par.total_spilled_bytes_raw,
+            before_ha_par.total_spilled_bytes_raw);
+
+  const auto ha_limit = run_sql(
+      "64KB", 0,
+      "SELECT k, pad, COUNT(*) FROM tbm_left GROUP BY k, pad LIMIT 5",
+      "ha_spill_limit");
+  EXPECT_EQ(ha_limit.size(), 5u);
+
+  // Confirm zero leftover `.spill` files after all spilled join & agg runs.
+  const std::filesystem::path live_spill_dir(
+      db->temp_block_manager()->spill_dir());
+  size_t leftover = 0;
+  if (std::filesystem::exists(live_spill_dir)) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(live_spill_dir)) {
+      (void)entry;
+      ++leftover;
+    }
+  }
+  EXPECT_EQ(leftover, 0u);
+}
+
 }  // namespace
 }  // namespace rocksql
