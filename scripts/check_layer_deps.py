@@ -647,6 +647,48 @@ def main() -> int:
             "operators/* includes (and pipeline_builder* avoids umbrella operator.hpp)"
         )
 
+    # 2s. Unified Window `TempBlockManager` isolation & internal header privacy:
+    #     - `execution/operators/window_internal.hpp` is strictly private to
+    #       `src/execution/operators/window*.cpp`.
+    #     - `execution/operators/window_operator.hpp` and all
+    #       `src/execution/operators/window*.cpp` files have ZERO transitive
+    #       includes of legacy `txn/spill_store.hpp`.
+    window_internal_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if "execution/operators/window_internal.hpp" in incs
+        and not (
+            rel.startswith("execution/operators/window") and rel.endswith(".cpp")
+        )
+    )
+    window_spill_store_leaks = sorted(
+        rel
+        for rel, incs in memo_local.items()
+        if (
+            rel == "execution/operators/window_operator.hpp"
+            or (
+                rel.startswith("execution/operators/window")
+                and rel.endswith(".cpp")
+            )
+        )
+        and "txn/spill_store.hpp" in incs
+    )
+    if window_internal_leaks or window_spill_store_leaks:
+        failures.append(
+            f"Window isolation violations: internal_leaks={window_internal_leaks}, "
+            f"spill_store_leaks={window_spill_store_leaks}"
+        )
+        print(
+            f"  [FAIL] window isolation violations: "
+            f"internal_leaks={window_internal_leaks}, "
+            f"spill_store_leaks={window_spill_store_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   window_internal.hpp is private to window*.cpp and "
+            "window_operator.hpp / window*.cpp have zero txn/spill_store.hpp includes"
+        )
+
     # 3. Report module-level dependency graph SCCs (visibility for future waves).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
