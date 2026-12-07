@@ -1,40 +1,25 @@
 // =============================================================================
-// function/table_functions.cpp — Built-In SQL Table-Valued Functions
-// =============================================================================
-//
-// Implements and registers built-in SQL table-valued functions (`FROM fn(...)`)
-// inside `FunctionRegistry`:
-//   - `generate_series(start, stop[, step])`: streaming `INT4` / `INT8` integer
-//     sequence generator supporting positive/negative steps, NULL-arg empty
-//     result, signed overflow termination, and `step == 0` rejection (`22003`).
+// execution/functions/table_kernels.cpp — Built-In Table Function Kernels
 // =============================================================================
 
-#include "function/function_registry.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <memory>
-#include <string>
-#include <utility>
 #include <vector>
 
-#include "binder/binder_internal.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/operator_base.hpp"
+#include "function/function_registry.hpp"
 #include "function/table_function.hpp"
-#include "parser/ast.hpp"
+#include "runtime/data_chunk.hpp"
 
-namespace rocksql::function_detail {
+namespace rocksql::exec_function_detail {
 namespace {
-
-using binder_detail::BindContext;
-using binder_detail::BindExpr;
-using binder_detail::EnsureCast;
 
 // -----------------------------------------------------------------------------
 // 1. generate_series(start, stop[, step])
@@ -47,49 +32,6 @@ struct GenerateSeriesState final : TableFuncState {
   bool want_int4 = true;
   bool empty = false;
 };
-
-Result<TableFuncBindResult> BindGenerateSeries(const TableFunction& self,
-                                               const ast::TableFuncExpr& tf,
-                                               const BindContext& ctx) {
-  if (tf.args.size() < self.min_args || tf.args.size() > self.max_args) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function generate_series expects 2 or 3 arguments, got " +
-            std::to_string(tf.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> bound_args;
-  bound_args.reserve(tf.args.size());
-  bool any_int8 = false;
-
-  for (const auto& a : tf.args) {
-    auto arg_res = BindExpr(*a, ctx, LogicalType{TypeId::INT4});
-    if (!arg_res.ok()) {
-      return arg_res.status();
-    }
-    const LogicalType t = arg_res.value()->return_type;
-    if (t.id == TypeId::INT8) {
-      any_int8 = true;
-    } else if (t.id != TypeId::INT4 && t.id != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function generate_series expects integer arguments, got " +
-              t.Name());
-    }
-    bound_args.push_back(std::move(arg_res.value()));
-  }
-
-  const LogicalType col_type =
-      any_int8 ? LogicalType{TypeId::INT8} : LogicalType{TypeId::INT4};
-  for (auto& ba : bound_args) {
-    ba = EnsureCast(std::move(ba), col_type);
-  }
-
-  TableFuncBindResult res;
-  res.bound_args = std::move(bound_args);
-  res.columns.push_back(TableFuncColumn{std::string(self.name), col_type});
-  return res;
-}
 
 Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
     const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
@@ -167,50 +109,13 @@ Result<SourceResult> ScanGenerateSeries(TableFuncState* base_state,
 }
 
 // -----------------------------------------------------------------------------
-// 2. unnest(array_expr) -> 1 column (unnest: elem_type)
+// 2. unnest(array_expr)
 // -----------------------------------------------------------------------------
 
 struct UnnestState final : TableFuncState {
   std::vector<Value> elems;
   size_t cursor = 0;
 };
-
-Result<TableFuncBindResult> BindUnnest(const TableFunction& self,
-                                       const ast::TableFuncExpr& tf,
-                                       const BindContext& ctx) {
-  if (tf.args.size() > 1) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "multi-argument unnest is not supported");
-  }
-  if (tf.args.empty()) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function unnest() does not exist");
-  }
-
-  auto arg_res = BindExpr(*tf.args[0], ctx);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const LogicalType& arg_t = arg->return_type;
-  if (arg_t.id != TypeId::ARRAY && arg_t.id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function unnest(" + arg_t.Name() + ") does not exist");
-  }
-
-  const LogicalType elem_t = (arg_t.id == TypeId::ARRAY)
-                                 ? arg_t.ArrayElemType()
-                                 : LogicalType{TypeId::TEXT};
-  if (arg_t.id == TypeId::SQL_NULL) {
-    arg = EnsureCast(std::move(arg), LogicalType::Array(elem_t));
-  }
-
-  TableFuncBindResult res;
-  res.bound_args.push_back(std::move(arg));
-  res.columns.push_back(TableFuncColumn{std::string(self.name), elem_t});
-  return res;
-}
 
 Result<std::unique_ptr<TableFuncState>> InitUnnest(
     const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
@@ -252,30 +157,10 @@ Result<SourceResult> ScanUnnest(TableFuncState* base_state, DataChunk* chunk) {
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
-// Table Function Registrar Entry Point
-// -----------------------------------------------------------------------------
-
-void RegisterTableFunctions(FunctionRegistry& registry) {
-  registry.RegisterTable(TableFunction{
-      .name = "generate_series",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .bind = &BindGenerateSeries,
-      .init = &InitGenerateSeries,
-      .scan = &ScanGenerateSeries,
-  });
-
-  registry.RegisterTable(TableFunction{
-      .name = "unnest",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = std::numeric_limits<size_t>::max(),
-      .bind = &BindUnnest,
-      .init = &InitUnnest,
-      .scan = &ScanUnnest,
-  });
+void AttachTableKernels(FunctionRegistry& registry) {
+  registry.AttachTableKernel("generate_series", &InitGenerateSeries,
+                             &ScanGenerateSeries);
+  registry.AttachTableKernel("unnest", &InitUnnest, &ScanUnnest);
 }
 
-}  // namespace rocksql::function_detail
+}  // namespace rocksql::exec_function_detail

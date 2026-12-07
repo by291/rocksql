@@ -1,22 +1,20 @@
 #pragma once
 
 // =============================================================================
-// function/function_helpers.hpp — Shared Bind & Vectorized Execution Helpers
+// binder/functions/function_bind_helpers.hpp — Shared Function Binding Helpers
 // =============================================================================
 //
-// Private authoring utilities shared across the category modules in
-// `src/function/` (`math_functions.cpp`, `string_functions.cpp`,
-// `array_functions.cpp`, `pg_catalog_functions.cpp`):
+// Private bind-side argument validation & coercion utilities shared across the
+// category binder modules in `src/binder/functions/`:
+//   - `MakeScalarFunc`, `BindTextArg`, `BindIntArg`, `BindBoolArg`
+//   - Reusable bind templates for unary TEXT, zero-arg TEXT, and unary OID
+//     functions.
 //
-//   1. Bind-side argument validation & coercion helpers (`MakeScalarFunc`,
-//      `BindTextArg`, `BindIntArg`, `BindBoolArg`, plus concise reusable bind
-//      templates for unary TEXT, zero-arg TEXT, and unary OID functions).
-//   2. Execution-side compile-time vectorized loop driver (`RunScalarRowLoop`)
-//      that preserves `VectorType::CONSTANT` folding with zero per-row virtual
-//      dispatch, plus shared row evaluators for constant metadata and NULL stubs.
+// Layer Isolation:
+//   - Depends ONLY on `binder/`, `common/`, `function/`, and `parser/`.
+//   - Contains zero `runtime/` or `execution/` includes.
 // =============================================================================
 
-#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -27,15 +25,9 @@
 #include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "execution/exec_context.hpp"
-#include "runtime/vector.hpp"
 #include "function/scalar_function.hpp"
 
 namespace rocksql::function_detail {
-
-// -----------------------------------------------------------------------------
-// Bind-Side Argument Coercion & Reusable Bind Templates
-// -----------------------------------------------------------------------------
 
 // Constructs a `BoundScalarFuncExpr` referencing the registered descriptor
 // `self` with resolved `ret_type` and bound operand list `args`.
@@ -124,56 +116,6 @@ Result<std::unique_ptr<BoundExpr>> BindUnaryOidFunc(
   std::vector<std::unique_ptr<BoundExpr>> args;
   args.push_back(std::move(oid_res.value()));
   return MakeScalarFunc(self, LogicalType{ReturnTypeId}, std::move(args));
-}
-
-// -----------------------------------------------------------------------------
-// Execution-Side Vectorized Loop Driver & Common Row Evaluators
-// -----------------------------------------------------------------------------
-
-// Compiles a flat, direct chunk loop for `RowFn` so `sf.func` is dispatched
-// once per expression node while `RowFn` inlines cleanly inside the hot loop.
-// When `all_const` is true, evaluates row 0 once and broadcasts a
-// `VectorType::CONSTANT` output vector.
-template <auto RowFn>
-Status RunScalarRowLoop(const BoundScalarFuncExpr& sf,
-                        const std::vector<Vector>& arg_vecs, bool all_const,
-                        size_t count, Vector* out, const ExecContext* ctx) {
-  if (all_const) {
-    Vector tmp(out->type(), 1);
-    Status st = RowFn(sf, arg_vecs, 0, &tmp, 0, ctx);
-    if (!st.ok()) {
-      return st;
-    }
-    out->SetConstant(tmp.GetValue(0));
-    return Status::Ok();
-  }
-
-  out->Reset(count);
-  for (size_t i = 0; i < count; ++i) {
-    Status st = RowFn(sf, arg_vecs, i, out, i, ctx);
-    if (!st.ok()) {
-      return st;
-    }
-  }
-  return Status::Ok();
-}
-
-// Row evaluator that unconditionally writes SQL `NULL` (used by compatibility
-// `pg_catalog` stub functions whose features are absent in RockSQL).
-[[nodiscard]] Status EvalAlwaysNullRow(const BoundScalarFuncExpr& sf,
-                                       const std::vector<Vector>& arg_vecs,
-                                       size_t in_idx, Vector* dst,
-                                       size_t out_idx, const ExecContext* ctx);
-
-// Row evaluator that writes a compile-time constant `TEXT` literal (used by
-// zero-argument session metadata functions).
-template <const std::string_view& Literal>
-Status EvalConstMetadataRow(const BoundScalarFuncExpr& /*sf*/,
-                            const std::vector<Vector>& /*arg_vecs*/,
-                            size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                            const ExecContext* /*ctx*/) {
-  dst->SetText(out_idx, Literal);
-  return Status::Ok();
 }
 
 }  // namespace rocksql::function_detail

@@ -30,10 +30,8 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
-#include "runtime/data_chunk.hpp"
 #include "common/jsonb_utils.hpp"
-#include "execution/expression_executor.hpp"
-#include "runtime/vector.hpp"
+#include "optimizer/const_eval.hpp"
 
 namespace rocksql {
 
@@ -201,19 +199,21 @@ bool ApplyFloat8Comparison(BinaryOp op, double lhs, double rhs) noexcept {
   }
 }
 
-// Evaluates constant expressions via `ExpressionExecutor` over a single dummy
-// row (used for complex operators such as `LIKE`, regex, `NUMERIC`, `DATE`, and
-// stateless scalar functions). Leaves the node unfolded if evaluation fails.
+// Evaluates constant expressions via the registered `ConstEvalFn` callback
+// (used for complex operators such as `LIKE`, regex, `NUMERIC`, `DATE`, and
+// stateless scalar functions). Gracefully leaves the node unfolded if no
+// callback is installed or if evaluation returns a runtime error.
 std::unique_ptr<BoundExpr> TryFoldViaExecutor(const BoundExpr& expr) {
-  DataChunk one_row;
-  one_row.Initialize(std::vector<LogicalType>{}, 1);
-  one_row.SetCardinality(1);
-
-  Vector out(expr.return_type, 1);
-  if (!ExpressionExecutor::Evaluate(expr, one_row, &out).ok()) {
+  const ConstEvalFn eval_fn = DefaultConstEvalFn();
+  if (eval_fn == nullptr) {
     return nullptr;
   }
-  return std::make_unique<BoundConstantExpr>(out.GetValue(0));
+
+  auto res = eval_fn(expr, /*params=*/nullptr, /*tz=*/nullptr);
+  if (!res.ok()) {
+    return nullptr;
+  }
+  return std::make_unique<BoundConstantExpr>(std::move(res).value());
 }
 
 std::unique_ptr<BoundExpr> TryFoldUnary(const BoundUnaryExpr& unary) {

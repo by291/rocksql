@@ -208,4 +208,22 @@ struct AggregateFunction {
   AggStateCombineBatchFn combine_batch = nullptr;
 };
 
+// Execution-side kernel bundle attached to a metadata-only `AggregateFunction`
+// entry by `src/execution/functions/` via `FunctionRegistry::AttachAggregateKernel`.
+struct AggregateKernelSpec {
+  size_t state_size = 0;
+  size_t state_align = 1;
+
+  AggStateInitFn init = nullptr;
+  AggStateUpdateFn update = nullptr;
+  AggStateCombineFn combine = nullptr;
+  AggStateFinalizeFn finalize = nullptr;
+  AggStateDestroyFn destroy = nullptr;
+  AggStateSerializeFn serialize = nullptr;
+  AggStateDeserializeFn deserialize = nullptr;
+  AggStateDynamicBytesFn dynamic_bytes = nullptr;
+  AggStateUpdateBatchFn update_batch = nullptr;
+  AggStateCombineBatchFn combine_batch = nullptr;
+};
+
 }  // namespace rocksql

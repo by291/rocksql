@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 
 namespace rocksql {
 
@@ -55,6 +56,8 @@ HashAggSink::HashAggSink(
       grouping_func_args_orig_(grouping_func_args),
       exec_ctx_(exec_ctx),
       gb_exec_(exec_ctx) {
+  execution::EnsureBuiltinFunctionKernelsRegistered();
+
   // Initialize persistent stateful executors for `group_by_` and every
   // aggregate's optional `FILTER` and argument expressions.
   gb_vecs_.reserve(group_by_.size());

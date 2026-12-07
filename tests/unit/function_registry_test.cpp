@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -20,10 +21,14 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
+#include "binder/functions/builtin_binders.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/const_eval.hpp"
+#include "optimizer/optimizer.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
 #include "runtime/data_chunk.hpp"
@@ -389,4 +394,101 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   cat_res.value().reset();
   eng_res.value().reset();
   std::filesystem::remove_all(tmp);
+}
+
+TEST(FunctionRegistryTest, SplitMetadataAttachmentAndConcurrentBootstrap) {
+  // 1. Isolated registry validates metadata registration + single-shot split
+  //    attachment (rejecting null callbacks, unknown names, alias names, and
+  //    double attachment).
+  FunctionRegistry isolated;
+  const FunctionRegistry& builtins = FunctionRegistry::Instance();
+  const ScalarFunction* abs_fn = builtins.LookupScalar("abs");
+  ASSERT_NE(abs_fn, nullptr);
+
+  ASSERT_TRUE(isolated
+                  .TryRegisterScalarMetadata(ScalarFunction{
+                      .name = "custom_fn",
+                      .explain_name = "CUSTOM_FN",
+                      .aliases = {"custom_alias"},
+                      .min_args = 1,
+                      .max_args = 1,
+                  })
+                  .ok());
+
+  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", nullptr).ok());
+  EXPECT_FALSE(isolated.TryAttachScalarBinder("missing_fn", abs_fn->bind).ok());
+  EXPECT_FALSE(
+      isolated.TryAttachScalarBinder("custom_alias", abs_fn->bind).ok());
+  ASSERT_TRUE(isolated.TryAttachScalarBinder("custom_fn", abs_fn->bind).ok());
+  EXPECT_FALSE(isolated.TryAttachScalarBinder("custom_fn", abs_fn->bind).ok());
+
+  EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", nullptr).ok());
+  EXPECT_FALSE(
+      isolated.TryAttachScalarKernel("custom_alias", abs_fn->eval).ok());
+  ASSERT_TRUE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
+  EXPECT_FALSE(isolated.TryAttachScalarKernel("custom_fn", abs_fn->eval).ok());
+
+  // 2. Multi-threaded bootstrap + lookup stress (TSan barrier coverage).
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([t]() {
+      for (int i = 0; i < 64; ++i) {
+        if ((t & 1) == 0) {
+          binder::EnsureBuiltinFunctionBindersRegistered();
+        } else {
+          execution::EnsureBuiltinFunctionKernelsRegistered();
+        }
+        const auto& reg = FunctionRegistry::Instance();
+        EXPECT_NE(reg.LookupScalar("abs")->bind, nullptr);
+        EXPECT_NE(reg.LookupScalar("abs")->eval, nullptr);
+        EXPECT_NE(reg.LookupAggregate("sum")->bind, nullptr);
+        EXPECT_NE(reg.LookupAggregate("sum")->init, nullptr);
+        EXPECT_NE(reg.LookupTable("generate_series")->bind, nullptr);
+        EXPECT_NE(reg.LookupTable("generate_series")->scan, nullptr);
+      }
+    });
+  }
+  for (auto& th : threads) {
+    th.join();
+  }
+}
+
+TEST(FunctionRegistryTest, ConstantFoldingDegradesGracefullyWithoutConstEvalFn) {
+  const ConstEvalFn saved = DefaultConstEvalFn();
+  ASSERT_NE(saved, nullptr);
+
+  struct ScopedRestore {
+    ConstEvalFn fn;
+    ~ScopedRestore() { SetDefaultConstEvalFn(fn); }
+  } restore{saved};
+
+  const ScalarFunction* lower_fn =
+      FunctionRegistry::Instance().LookupScalar("lower");
+  ASSERT_NE(lower_fn, nullptr);
+
+  // With `DefaultConstEvalFn() == nullptr`, `FoldConstantExpr` must NOT crash
+  // and must safely leave scalar function expressions unfolded for runtime.
+  SetDefaultConstEvalFn(nullptr);
+  {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText("ABC")));
+    auto call = MakeCall(lower_fn, LogicalType{TypeId::TEXT}, std::move(args));
+    auto folded = FoldConstantExpr(std::move(call));
+    ASSERT_NE(folded, nullptr);
+    EXPECT_EQ(folded->kind, BoundExprKind::SCALAR_FUNC);
+  }
+
+  // Restoring `ConstEvalFn` resumes full compile-time scalar folding.
+  SetDefaultConstEvalFn(saved);
+  {
+    std::vector<std::unique_ptr<BoundExpr>> args;
+    args.push_back(std::make_unique<BoundConstantExpr>(Value::MakeText("ABC")));
+    auto call = MakeCall(lower_fn, LogicalType{TypeId::TEXT}, std::move(args));
+    auto folded = FoldConstantExpr(std::move(call));
+    ASSERT_NE(folded, nullptr);
+    ASSERT_EQ(folded->kind, BoundExprKind::CONSTANT);
+    EXPECT_EQ(static_cast<const BoundConstantExpr&>(*folded).value.GetText(),
+              "abc");
+  }
 }

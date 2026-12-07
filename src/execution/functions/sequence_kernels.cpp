@@ -1,39 +1,16 @@
 // =============================================================================
-// function/sequence_functions.cpp — Built-In Sequence Scalar Functions
+// execution/functions/sequence_kernels.cpp — Built-In Sequence Kernels
 // =============================================================================
-//
-// Implements PostgreSQL sequence manipulation & introspection functions:
-//   - `nextval(regclass | text) -> bigint` (`VOLATILE`)
-//   - `currval(regclass | text) -> bigint` (`VOLATILE`)
-//   - `setval(regclass | text, bigint [, boolean]) -> bigint` (`VOLATILE`)
-//   - `lastval() -> bigint` (`VOLATILE`)
-//   - `pg_get_serial_sequence(text, text) -> text` (`CATALOG_DEPENDENT`)
-//
-// Critical Vectorized & Transactional Invariants:
-//   - All four sequence manipulation functions are `FunctionVolatility::VOLATILE`
-//     and evaluate per-row via `RunVolatileSequenceLoop` (never collapsing into
-//     `VectorType::CONSTANT`), so multi-row queries like
-//     `SELECT nextval('s') FROM generate_series(1, 10)` and `INSERT ... SELECT`
-//     invoke `Catalog::NextVal` once per row.
-//   - `nextval` and `setval` reject execution inside `READ ONLY` transactions
-//     with SQLSTATE `25006` (`READ_ONLY_SQL_TRANSACTION`).
-//   - `currval` and `lastval` read per-session `ExecContext::seq_state` and
-//     return SQLSTATE `55000` (`OBJECT_NOT_IN_PREREQUISITE_STATE`) when not yet
-//     defined in the current session.
-//   - All five functions are STRICT (any SQL `NULL` input yields SQL `NULL`
-//     without mutating sequence state).
-// =============================================================================
+
+#include "execution/functions/builtin_kernels.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
-#include "binder/binder_internal.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
@@ -41,18 +18,16 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/exec_context.hpp"
-#include "runtime/vector.hpp"
-#include "function/function_helpers.hpp"
+#include "execution/functions/function_eval_helpers.hpp"
 #include "function/function_registry.hpp"
 #include "function/scalar_function.hpp"
+#include "runtime/vector.hpp"
 #include "txn/txn.hpp"
 
-namespace rocksql::function_detail {
+namespace rocksql::exec_function_detail {
 namespace {
 
-// -----------------------------------------------------------------------------
-// Qualified Relation / Sequence Name Parsing & Resolution Helpers
-// -----------------------------------------------------------------------------
+using function_detail::RunScalarRowLoop;
 
 // Formats a PostgreSQL identifier for `pg_get_serial_sequence` output
 // (double-quoting only when required by non-lowercase / special characters).
@@ -130,135 +105,6 @@ Status RunVolatileSequenceLoop(const BoundScalarFuncExpr& sf,
   }
   return Status::Ok();
 }
-
-// -----------------------------------------------------------------------------
-// Bind Helpers
-// -----------------------------------------------------------------------------
-
-// Binds the sequence identifier argument of `nextval`/`currval`/`setval`,
-// accepting `TEXT`, `INT8` (including `'seq'::regclass`), `INT4` (widened to
-// `INT8`), or untyped `SQL_NULL` (cast to `TEXT`).
-Result<std::unique_ptr<BoundExpr>> BindSeqRefArg(
-    std::string_view func_name, const ast::Expr& ast_arg,
-    const binder_detail::BindContext& ctx) {
-  auto arg_res =
-      binder_detail::BindExpr(ast_arg, ctx, LogicalType{TypeId::TEXT});
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const TypeId tid = arg->return_type.id;
-  if (tid == TypeId::TEXT || tid == TypeId::INT8) {
-    return arg;
-  }
-  if (tid == TypeId::INT4) {
-    return binder_detail::EnsureCast(std::move(arg), LogicalType{TypeId::INT8});
-  }
-  if (tid == TypeId::SQL_NULL) {
-    return binder_detail::EnsureCast(std::move(arg), LogicalType{TypeId::TEXT});
-  }
-
-  return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                        "function {}({}) does not exist", func_name,
-                        arg->return_type.Name());
-}
-
-Result<std::unique_ptr<BoundExpr>> BindUnarySeqFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 1) {
-    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function {} expects 1 argument, got {}",
-                          fc.func_name, fc.args.size());
-  }
-
-  auto seq_res = BindSeqRefArg(fc.func_name, *fc.args[0], ctx);
-  if (!seq_res.ok()) {
-    return seq_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(seq_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::INT8}, std::move(args));
-}
-
-Result<std::unique_ptr<BoundExpr>> BindSetValFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() < 2 || fc.args.size() > 3) {
-    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function setval expects 2 or 3 arguments, got {}",
-                          fc.args.size());
-  }
-
-  auto seq_res = BindSeqRefArg(fc.func_name, *fc.args[0], ctx);
-  if (!seq_res.ok()) {
-    return seq_res.status();
-  }
-
-  auto val_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT8});
-  if (!val_res.ok()) {
-    return val_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  args.push_back(std::move(seq_res.value()));
-  args.push_back(std::move(val_res.value()));
-
-  if (fc.args.size() == 3) {
-    auto called_res = BindBoolArg(fc.func_name, *fc.args[2], ctx);
-    if (!called_res.ok()) {
-      return called_res.status();
-    }
-    args.push_back(std::move(called_res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::INT8}, std::move(args));
-}
-
-Result<std::unique_ptr<BoundExpr>> BindLastValFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& /*ctx*/, LogicalType /*expected_type*/) {
-  if (!fc.args.empty()) {
-    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
-                          "function lastval() expects 0 arguments, got {}",
-                          fc.args.size());
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::INT8}, {});
-}
-
-Result<std::unique_ptr<BoundExpr>> BindPgGetSerialSequenceFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Errorf(
-        SqlState::UNDEFINED_FUNCTION,
-        "function pg_get_serial_sequence expects 2 arguments, got {}",
-        fc.args.size());
-  }
-
-  auto tbl_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!tbl_res.ok()) {
-    return tbl_res.status();
-  }
-  auto col_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!col_res.ok()) {
-    return col_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(tbl_res.value()));
-  args.push_back(std::move(col_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
-// -----------------------------------------------------------------------------
-// Row Evaluators
-// -----------------------------------------------------------------------------
 
 Status EvalNextValRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
@@ -451,66 +297,18 @@ Status EvalPgGetSerialSequenceRow(const BoundScalarFuncExpr& /*sf*/,
 
 }  // namespace
 
-void RegisterSequenceFunctions(FunctionRegistry& registry) {
-  registry.RegisterScalar(ScalarFunction{
-      .name = "nextval",
-      .explain_name = "nextval",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = BindUnarySeqFunc,
-      .eval = RunVolatileSequenceLoop<EvalNextValRow>,
-      .is_internal = false,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "currval",
-      .explain_name = "currval",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = BindUnarySeqFunc,
-      .eval = RunVolatileSequenceLoop<EvalCurrValRow>,
-      .is_internal = false,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "setval",
-      .explain_name = "setval",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = BindSetValFunc,
-      .eval = RunVolatileSequenceLoop<EvalSetValRow>,
-      .is_internal = false,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "lastval",
-      .explain_name = "lastval",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 0,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = BindLastValFunc,
-      .eval = RunVolatileSequenceLoop<EvalLastValRow>,
-      .is_internal = false,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "pg_get_serial_sequence",
-      .explain_name = "pg_get_serial_sequence",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
-      .bind = BindPgGetSerialSequenceFunc,
-      .eval = RunScalarRowLoop<EvalPgGetSerialSequenceRow>,
-      .is_internal = false,
-  });
+void AttachSequenceKernels(FunctionRegistry& registry) {
+  registry.AttachScalarKernel("nextval",
+                              &RunVolatileSequenceLoop<&EvalNextValRow>);
+  registry.AttachScalarKernel("currval",
+                              &RunVolatileSequenceLoop<&EvalCurrValRow>);
+  registry.AttachScalarKernel("setval",
+                              &RunVolatileSequenceLoop<&EvalSetValRow>);
+  registry.AttachScalarKernel("lastval",
+                              &RunVolatileSequenceLoop<&EvalLastValRow>);
+  registry.AttachScalarKernel(
+      "pg_get_serial_sequence",
+      &RunScalarRowLoop<&EvalPgGetSerialSequenceRow>);
 }
 
-}  // namespace rocksql::function_detail
+}  // namespace rocksql::exec_function_detail

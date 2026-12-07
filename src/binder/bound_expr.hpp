@@ -28,6 +28,7 @@
 #include "function/aggregate_function.hpp"
 #include "function/scalar_function.hpp"
 #include "function/window_function.hpp"
+#include "parser/ast_enums.hpp"
 
 namespace rocksql {
 

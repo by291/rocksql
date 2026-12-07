@@ -1,30 +1,8 @@
 // =============================================================================
-// function/datetime_functions.cpp — Built-In PostgreSQL Date/Time Functions
-// =============================================================================
-//
-// Co-locates binding, volatility metadata, and vectorized execution for
-// PostgreSQL-compatible temporal scalar functions:
-//   - Clock / transaction timestamps: `now` (aliases `transaction_timestamp`,
-//     `current_timestamp`), `statement_timestamp`, `clock_timestamp`,
-//     `current_date`, `localtimestamp`
-//   - Timezone conversion: `timezone(zone, ts)` (`AT TIME ZONE`)
-//   - Field extraction & truncation: `extract` (alias `date_part`), `date_trunc`
-//   - Calendar diff & constructors: `age`, `make_date`, `make_timestamp`,
-//     `make_timestamptz`, `make_interval`
-//   - Formatting: `to_char(temporal, fmt)`
-//
-// Volatility Discipline:
-//   - `now`, `statement_timestamp`, `current_date`, `localtimestamp`, `age`,
-//     `make_timestamptz`, `extract`, `date_trunc`, `to_char` are marked
-//     `STABLE` so `ConstantFolding` does not bake transaction clocks or
-//     session-dependent `TimeZone` results into reusable generic plans.
-//   - `clock_timestamp` is marked `VOLATILE` so every row reads the live clock.
-//   - `timezone(zone, ts)`, `make_date`, `make_timestamp`, `make_interval` are
-//     `IMMUTABLE`.
+// execution/functions/datetime_kernels.cpp — Built-In Date/Time Kernels
 // =============================================================================
 
-#include "function/function_helpers.hpp"
-#include "function/function_registry.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 
 #include <fmt/format.h>
 
@@ -34,7 +12,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,13 +20,13 @@
 #include "common/text_utils.hpp"
 #include "common/timezone.hpp"
 #include "common/value.hpp"
+#include "execution/functions/function_eval_helpers.hpp"
+#include "function/function_registry.hpp"
 
-namespace rocksql::function_detail {
+namespace rocksql::exec_function_detail {
 namespace {
 
-// -----------------------------------------------------------------------------
-// Shared Calendar, Precision & Decomposition Helpers
-// -----------------------------------------------------------------------------
+using function_detail::RunScalarRowLoop;
 
 constexpr std::array<int64_t, 7> kFracDivisors = {
     1'000'000LL, 100'000LL, 10'000LL, 1'000LL, 100LL, 10LL, 1LL};
@@ -195,63 +172,6 @@ Result<int64_t> ComposeCheckedTimestamp(int64_t year, unsigned month,
   }
   return total;
 }
-
-Result<std::unique_ptr<BoundExpr>> BindFloatArg(
-    std::string_view func_name, const ast::Expr& ast_arg,
-    const binder_detail::BindContext& ctx) {
-  auto res =
-      binder_detail::BindExpr(ast_arg, ctx, LogicalType{TypeId::FLOAT8});
-  if (!res.ok()) {
-    return res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(res.value());
-  const LogicalType t = arg->return_type;
-  if (t.IsNumeric() || t.id == TypeId::SQL_NULL ||
-      (t.id == TypeId::TEXT && binder_detail::IsStringLiteral(ast_arg))) {
-    return binder_detail::EnsureCast(std::move(arg),
-                                     LogicalType{TypeId::FLOAT8});
-  }
-
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "function " + std::string(func_name) + " expects numeric argument, got " +
-          t.Name());
-}
-
-// -----------------------------------------------------------------------------
-// 1. Clock & Transaction Timestamps
-//    `now()` / `transaction_timestamp()` / `current_timestamp([p])`
-//    `statement_timestamp()`, `clock_timestamp()`, `current_date()`,
-//    `localtimestamp([p])`
-// -----------------------------------------------------------------------------
-
-template <TypeId RetType, bool AllowOptionalPrecision>
-Result<std::unique_ptr<BoundExpr>> BindClockFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  const size_t max_arity = AllowOptionalPrecision ? 1 : 0;
-  if (fc.args.size() > max_arity) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects at most " +
-            std::to_string(max_arity) + " argument(s), got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  if (fc.args.size() == 1) {
-    auto prec_res =
-        BindIntArg(fc.func_name, *fc.args[0], ctx, LogicalType{TypeId::INT4});
-    if (!prec_res.ok()) {
-      return prec_res.status();
-    }
-    args.push_back(std::move(prec_res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{RetType}, std::move(args));
-}
-
 int64_t ReadTxnStartUsecs(const ExecContext* ctx) noexcept {
   if (ctx != nullptr && ctx->config.txn_start_pg_usecs != 0) {
     return ctx->config.txn_start_pg_usecs;
@@ -346,57 +266,6 @@ Status EvalLocalTimestampRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 2. timezone(zone text, ts timestamp | timestamptz) (`AT TIME ZONE`)
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindTimezoneFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function timezone expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto zone_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!zone_res.ok()) {
-    return zone_res.status();
-  }
-
-  auto ts_res = binder_detail::BindExpr(*fc.args[1], ctx);
-  if (!ts_res.ok()) {
-    return ts_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> ts = std::move(ts_res.value());
-  const LogicalType ts_type = ts->return_type;
-  LogicalType ret_type{TypeId::INVALID};
-
-  if (ts_type.id == TypeId::TIMESTAMPTZ) {
-    ret_type = LogicalType{TypeId::TIMESTAMP};
-  } else if (ts_type.id == TypeId::TIMESTAMP) {
-    ret_type = LogicalType{TypeId::TIMESTAMPTZ};
-  } else if (ts_type.id == TypeId::DATE) {
-    ts = binder_detail::EnsureCast(std::move(ts),
-                                   LogicalType{TypeId::TIMESTAMP});
-    ret_type = LogicalType{TypeId::TIMESTAMPTZ};
-  } else if (ts_type.id == TypeId::SQL_NULL ||
-             (ts_type.id == TypeId::TEXT &&
-              binder_detail::IsStringLiteral(*fc.args[1]))) {
-    ts = binder_detail::EnsureCast(std::move(ts),
-                                   LogicalType{TypeId::TIMESTAMPTZ});
-    ret_type = LogicalType{TypeId::TIMESTAMP};
-  } else {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function timezone(text, " + ts_type.Name() + ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(zone_res.value()));
-  args.push_back(std::move(ts));
-  return MakeScalarFunc(self, ret_type, std::move(args));
-}
-
 Status EvalTimezoneRow(const BoundScalarFuncExpr& /*sf*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
@@ -428,44 +297,6 @@ Status EvalTimezoneRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 3. extract(field, source) / date_part(field, source) -> FLOAT8
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindExtractFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto field_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!field_res.ok()) {
-    return field_res.status();
-  }
-
-  auto src_res = binder_detail::BindExpr(*fc.args[1], ctx);
-  if (!src_res.ok()) {
-    return src_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> src = std::move(src_res.value());
-  const LogicalType src_type = src->return_type;
-  if (src_type.id != TypeId::DATE && src_type.id != TypeId::TIMESTAMP &&
-      src_type.id != TypeId::TIMESTAMPTZ && src_type.id != TypeId::INTERVAL &&
-      src_type.id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + "(text, " + src_type.Name() +
-            ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(field_res.value()));
-  args.push_back(std::move(src));
-  return MakeScalarFunc(self, LogicalType{TypeId::FLOAT8}, std::move(args));
-}
-
 Result<double> ExtractFromInterval(std::string_view field,
                                    const PgInterval& iv) {
   const int64_t years = iv.months / 12;
@@ -703,79 +534,6 @@ Status EvalExtractRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 4. date_trunc(field, source [, time_zone])
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindDateTruncFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() < 2 || fc.args.size() > 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function date_trunc expects 2 or 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto field_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!field_res.ok()) {
-    return field_res.status();
-  }
-
-  auto src_res = binder_detail::BindExpr(*fc.args[1], ctx);
-  if (!src_res.ok()) {
-    return src_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> src = std::move(src_res.value());
-  LogicalType src_type = src->return_type;
-  if (src_type.id == TypeId::DATE) {
-    src = binder_detail::EnsureCast(std::move(src),
-                                    LogicalType{TypeId::TIMESTAMP});
-    src_type = LogicalType{TypeId::TIMESTAMP};
-  }
-
-  if (fc.args.size() == 3) {
-    // 3-argument `date_trunc(field, timestamptz, tz)` only applies to
-    // `TIMESTAMPTZ` (per PostgreSQL).
-    if (src_type.id != TypeId::TIMESTAMPTZ && src_type.id != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function date_trunc(text, " + src_type.Name() +
-              ", text) does not exist");
-    }
-    if (src_type.id == TypeId::SQL_NULL) {
-      src = binder_detail::EnsureCast(std::move(src),
-                                      LogicalType{TypeId::TIMESTAMPTZ});
-      src_type = LogicalType{TypeId::TIMESTAMPTZ};
-    }
-
-    auto tz_res = BindTextArg(fc.func_name, *fc.args[2], ctx);
-    if (!tz_res.ok()) {
-      return tz_res.status();
-    }
-
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(field_res.value()));
-    args.push_back(std::move(src));
-    args.push_back(std::move(tz_res.value()));
-    return MakeScalarFunc(self, LogicalType{TypeId::TIMESTAMPTZ},
-                          std::move(args));
-  }
-
-  if (src_type.id != TypeId::TIMESTAMP && src_type.id != TypeId::TIMESTAMPTZ &&
-      src_type.id != TypeId::INTERVAL && src_type.id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function date_trunc(text, " + src_type.Name() + ") does not exist");
-  }
-
-  const LogicalType ret_type = (src_type.id == TypeId::SQL_NULL)
-                                   ? LogicalType{TypeId::TIMESTAMP}
-                                   : src_type;
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(field_res.value()));
-  args.push_back(std::move(src));
-  return MakeScalarFunc(self, ret_type, std::move(args));
-}
-
 Result<int64_t> TruncateLocalTimestamp(std::string_view field,
                                        int64_t pg_usecs) {
   const DecomposedTimestamp d = DecomposePgTimestamp(pg_usecs);
@@ -976,74 +734,6 @@ Status EvalDateTruncRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 5. age(ts1 [, ts2]) -> INTERVAL (Symbolic PostgreSQL Calendar Diff)
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindAgeFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.empty() || fc.args.size() > 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function age expects 1 or 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto a_res = binder_detail::BindExpr(*fc.args[0], ctx);
-  if (!a_res.ok()) {
-    return a_res.status();
-  }
-  std::unique_ptr<BoundExpr> a = std::move(a_res.value());
-
-  if (fc.args.size() == 1) {
-    if (a->return_type.id == TypeId::DATE) {
-      a = binder_detail::EnsureCast(std::move(a),
-                                    LogicalType{TypeId::TIMESTAMP});
-    } else if (a->return_type.id != TypeId::TIMESTAMP &&
-               a->return_type.id != TypeId::TIMESTAMPTZ &&
-               a->return_type.id != TypeId::SQL_NULL) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function age(" + a->return_type.Name() + ") does not exist");
-    }
-
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(a));
-    return MakeScalarFunc(self, LogicalType{TypeId::INTERVAL}, std::move(args));
-  }
-
-  auto b_res = binder_detail::BindExpr(*fc.args[1], ctx);
-  if (!b_res.ok()) {
-    return b_res.status();
-  }
-  std::unique_ptr<BoundExpr> b = std::move(b_res.value());
-
-  auto is_ts_like = [](TypeId id) {
-    return id == TypeId::DATE || id == TypeId::TIMESTAMP ||
-           id == TypeId::TIMESTAMPTZ || id == TypeId::SQL_NULL;
-  };
-  if (!is_ts_like(a->return_type.id) || !is_ts_like(b->return_type.id)) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function age(" + a->return_type.Name() + ", " + b->return_type.Name() +
-            ") does not exist");
-  }
-
-  const TypeId common_id =
-      (a->return_type.id == TypeId::TIMESTAMPTZ ||
-       b->return_type.id == TypeId::TIMESTAMPTZ)
-          ? TypeId::TIMESTAMPTZ
-          : TypeId::TIMESTAMP;
-  a = binder_detail::EnsureCast(std::move(a), LogicalType{common_id});
-  b = binder_detail::EnsureCast(std::move(b), LogicalType{common_id});
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(a));
-  args.push_back(std::move(b));
-  return MakeScalarFunc(self, LogicalType{TypeId::INTERVAL}, std::move(args));
-}
-
-// Computes exact PostgreSQL symbolic calendar age (`a - b`) matching PG's
-// `timestamp_age` borrow rules across microseconds, seconds, minutes, hours,
-// days (borrowing days of the preceding month), months, and years.
 PgInterval ComputeSymbolicAge(const DecomposedTimestamp& a,
                               const DecomposedTimestamp& b) noexcept {
   int64_t years = a.year - b.year;
@@ -1158,31 +848,6 @@ Status EvalAgeRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 6. make_date / make_timestamp / make_timestamptz / make_interval
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindMakeDate(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function make_date expects 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(3);
-  for (size_t i = 0; i < 3; ++i) {
-    auto res =
-        BindIntArg(fc.func_name, *fc.args[i], ctx, LogicalType{TypeId::INT4});
-    if (!res.ok()) {
-      return res.status();
-    }
-    args.push_back(std::move(res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::DATE}, std::move(args));
-}
-
 Status EvalMakeDateRow(const BoundScalarFuncExpr& /*sf*/,
                        const std::vector<Vector>& arg_vecs, size_t in_idx,
                        Vector* dst, size_t out_idx,
@@ -1225,51 +890,6 @@ Status EvalMakeDateRow(const BoundScalarFuncExpr& /*sf*/,
   dst->SetDate(out_idx, static_cast<int32_t>(pg_days));
   return Status::Ok();
 }
-
-template <bool WithTz>
-Result<std::unique_ptr<BoundExpr>> BindMakeTimestamp(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  const size_t min_a = 6;
-  const size_t max_a = WithTz ? 7 : 6;
-  if (fc.args.size() < min_a || fc.args.size() > max_a) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects " +
-            (WithTz ? "6 or 7" : "6") + " arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  for (size_t i = 0; i < 5; ++i) {
-    auto res =
-        BindIntArg(fc.func_name, *fc.args[i], ctx, LogicalType{TypeId::INT4});
-    if (!res.ok()) {
-      return res.status();
-    }
-    args.push_back(std::move(res.value()));
-  }
-
-  auto sec_res = BindFloatArg(fc.func_name, *fc.args[5], ctx);
-  if (!sec_res.ok()) {
-    return sec_res.status();
-  }
-  args.push_back(std::move(sec_res.value()));
-
-  if (fc.args.size() == 7) {
-    auto tz_res = BindTextArg(fc.func_name, *fc.args[6], ctx);
-    if (!tz_res.ok()) {
-      return tz_res.status();
-    }
-    args.push_back(std::move(tz_res.value()));
-  }
-
-  return MakeScalarFunc(
-      self, LogicalType{WithTz ? TypeId::TIMESTAMPTZ : TypeId::TIMESTAMP},
-      std::move(args));
-}
-
 Result<int64_t> BuildLocalTimestampFromParts(int32_t year, int32_t month,
                                              int32_t day, int32_t hour,
                                              int32_t minute, double sec) {
@@ -1353,39 +973,6 @@ Status EvalMakeTimestampRow(const BoundScalarFuncExpr& /*sf*/,
     return Status::Ok();
   }
 }
-
-Result<std::unique_ptr<BoundExpr>> BindMakeInterval(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() > 7) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function make_interval expects at most 7 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  for (size_t i = 0; i < fc.args.size(); ++i) {
-    if (i < 6) {
-      auto res =
-          BindIntArg(fc.func_name, *fc.args[i], ctx, LogicalType{TypeId::INT4});
-      if (!res.ok()) {
-        return res.status();
-      }
-      args.push_back(std::move(res.value()));
-    } else {
-      auto res = BindFloatArg(fc.func_name, *fc.args[i], ctx);
-      if (!res.ok()) {
-        return res.status();
-      }
-      args.push_back(std::move(res.value()));
-    }
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::INTERVAL}, std::move(args));
-}
-
 Status EvalMakeIntervalRow(const BoundScalarFuncExpr& /*sf*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
                            Vector* dst, size_t out_idx,
@@ -1443,43 +1030,6 @@ Status EvalMakeIntervalRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 7. to_char(temporal, fmt) -> TEXT
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindToCharFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function to_char expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto val_res = binder_detail::BindExpr(*fc.args[0], ctx);
-  if (!val_res.ok()) {
-    return val_res.status();
-  }
-  std::unique_ptr<BoundExpr> val = std::move(val_res.value());
-  const TypeId val_id = val->return_type.id;
-  if (val_id != TypeId::DATE && val_id != TypeId::TIMESTAMP &&
-      val_id != TypeId::TIMESTAMPTZ && val_id != TypeId::INTERVAL &&
-      val_id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function to_char(" + val->return_type.Name() +
-            ", text) does not exist");
-  }
-
-  auto fmt_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!fmt_res.ok()) {
-    return fmt_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(val));
-  args.push_back(std::move(fmt_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 constexpr std::array<const char*, 12> kMonthNames = {
     "January", "February", "March",     "April",   "May",      "June",
     "July",    "August",   "September", "October", "November", "December"};
@@ -1889,166 +1439,29 @@ Status EvalToCharRow(const BoundScalarFuncExpr& /*sf*/,
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
-// Category Registration
-// -----------------------------------------------------------------------------
-
-void RegisterDateTimeFunctions(FunctionRegistry& registry) {
-  registry.RegisterScalar(ScalarFunction{
-      .name = "now",
-      .explain_name = "now",
-      .aliases = {"transaction_timestamp", "current_timestamp"},
-      .min_args = 0,
-      .max_args = 1,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindClockFunc<TypeId::TIMESTAMPTZ, true>,
-      .eval = &RunScalarRowLoop<&EvalNowRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "statement_timestamp",
-      .explain_name = "statement_timestamp",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 0,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindClockFunc<TypeId::TIMESTAMPTZ, false>,
-      .eval = &RunScalarRowLoop<&EvalStatementTimestampRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "clock_timestamp",
-      .explain_name = "clock_timestamp",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 0,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = &BindClockFunc<TypeId::TIMESTAMPTZ, false>,
-      .eval = &RunScalarRowLoop<&EvalClockTimestampRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "current_date",
-      .explain_name = "current_date",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 0,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindClockFunc<TypeId::DATE, false>,
-      .eval = &RunScalarRowLoop<&EvalCurrentDateRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "localtimestamp",
-      .explain_name = "localtimestamp",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 1,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindClockFunc<TypeId::TIMESTAMP, true>,
-      .eval = &RunScalarRowLoop<&EvalLocalTimestampRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "timezone",
-      .explain_name = "timezone",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTimezoneFunc,
-      .eval = &RunScalarRowLoop<&EvalTimezoneRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "extract",
-      .explain_name = "extract",
-      .aliases = {"date_part"},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindExtractFunc,
-      .eval = &RunScalarRowLoop<&EvalExtractRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "date_trunc",
-      .explain_name = "date_trunc",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindDateTruncFunc,
-      .eval = &RunScalarRowLoop<&EvalDateTruncRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "age",
-      .explain_name = "age",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 2,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindAgeFunc,
-      .eval = &RunScalarRowLoop<&EvalAgeRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "make_date",
-      .explain_name = "make_date",
-      .aliases = {},
-      .min_args = 3,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindMakeDate,
-      .eval = &RunScalarRowLoop<&EvalMakeDateRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "make_timestamp",
-      .explain_name = "make_timestamp",
-      .aliases = {},
-      .min_args = 6,
-      .max_args = 6,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindMakeTimestamp<false>,
-      .eval = &RunScalarRowLoop<&EvalMakeTimestampRow<false>>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "make_timestamptz",
-      .explain_name = "make_timestamptz",
-      .aliases = {},
-      .min_args = 6,
-      .max_args = 7,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindMakeTimestamp<true>,
-      .eval = &RunScalarRowLoop<&EvalMakeTimestampRow<true>>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "make_interval",
-      .explain_name = "make_interval",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 7,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindMakeInterval,
-      .eval = &RunScalarRowLoop<&EvalMakeIntervalRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "to_char",
-      .explain_name = "to_char",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindToCharFunc,
-      .eval = &RunScalarRowLoop<&EvalToCharRow>,
-  });
+void AttachDateTimeKernels(FunctionRegistry& registry) {
+  registry.AttachScalarKernel("now", &RunScalarRowLoop<&EvalNowRow>);
+  registry.AttachScalarKernel("statement_timestamp",
+                              &RunScalarRowLoop<&EvalStatementTimestampRow>);
+  registry.AttachScalarKernel("clock_timestamp",
+                              &RunScalarRowLoop<&EvalClockTimestampRow>);
+  registry.AttachScalarKernel("current_date",
+                              &RunScalarRowLoop<&EvalCurrentDateRow>);
+  registry.AttachScalarKernel("localtimestamp",
+                              &RunScalarRowLoop<&EvalLocalTimestampRow>);
+  registry.AttachScalarKernel("timezone", &RunScalarRowLoop<&EvalTimezoneRow>);
+  registry.AttachScalarKernel("extract", &RunScalarRowLoop<&EvalExtractRow>);
+  registry.AttachScalarKernel("date_trunc",
+                              &RunScalarRowLoop<&EvalDateTruncRow>);
+  registry.AttachScalarKernel("age", &RunScalarRowLoop<&EvalAgeRow>);
+  registry.AttachScalarKernel("make_date", &RunScalarRowLoop<&EvalMakeDateRow>);
+  registry.AttachScalarKernel("make_timestamp",
+                              &RunScalarRowLoop<&EvalMakeTimestampRow<false>>);
+  registry.AttachScalarKernel("make_timestamptz",
+                              &RunScalarRowLoop<&EvalMakeTimestampRow<true>>);
+  registry.AttachScalarKernel("make_interval",
+                              &RunScalarRowLoop<&EvalMakeIntervalRow>);
+  registry.AttachScalarKernel("to_char", &RunScalarRowLoop<&EvalToCharRow>);
 }
 
-}  // namespace rocksql::function_detail
+}  // namespace rocksql::exec_function_detail

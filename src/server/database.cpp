@@ -4,6 +4,9 @@
 
 #include "server/database.hpp"
 
+#include "binder/functions/builtin_binders.hpp"
+#include "execution/functions/builtin_kernels.hpp"
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -72,6 +75,11 @@ Database::~Database() {
 }
 
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
+  // Ensure built-in function binders, execution kernels, and the optimizer
+  // constant-folding callback are attached once before any query runs.
+  binder::EnsureBuiltinFunctionBindersRegistered();
+  execution::EnsureBuiltinFunctionKernelsRegistered();
+
   const auto t0 = std::chrono::steady_clock::now();
 
   // Normalize query memory governance knobs so embedded C++ callers cannot

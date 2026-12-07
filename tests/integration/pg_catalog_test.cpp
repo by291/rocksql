@@ -718,8 +718,12 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
   EXPECT_EQ(fks.rows[0][5].GetText(), "c");
   EXPECT_EQ(fks.rows[0][6].GetText(), "r");
   EXPECT_EQ(fks.rows[0][7].GetText(), "s");
-  EXPECT_EQ(fks.rows[0][8].GetText(), "{2,3}");
-  EXPECT_EQ(fks.rows[0][9].GetText(), "{1,2}");
+  EXPECT_EQ(fks.rows[0][8].Type(),
+            LogicalType::Array(LogicalType{TypeId::INT4}));
+  EXPECT_EQ(fks.rows[0][8].ToPgText(), "{2,3}");
+  EXPECT_EQ(fks.rows[0][9].Type(),
+            LogicalType::Array(LogicalType{TypeId::INT4}));
+  EXPECT_EQ(fks.rows[0][9].ToPgText(), "{1,2}");
   EXPECT_EQ(fks.rows[0][10].GetText(),
             "FOREIGN KEY (pa, pb) REFERENCES public.custom_pk_t(a, b) "
             "ON UPDATE CASCADE ON DELETE RESTRICT");
@@ -729,8 +733,8 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
   EXPECT_EQ(fks.rows[1][0].GetText(), "fk_na");
   EXPECT_EQ(fks.rows[1][5].GetText(), "a");
   EXPECT_EQ(fks.rows[1][6].GetText(), "a");
-  EXPECT_EQ(fks.rows[1][8].GetText(), "{5}");
-  EXPECT_EQ(fks.rows[1][9].GetText(), "{1}");
+  EXPECT_EQ(fks.rows[1][8].ToPgText(), "{5}");
+  EXPECT_EQ(fks.rows[1][9].ToPgText(), "{1}");
   EXPECT_EQ(fks.rows[1][10].GetText(),
             "FOREIGN KEY (rid1) REFERENCES public.renamed_tbl(id)");
 
@@ -738,8 +742,8 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
   EXPECT_EQ(fks.rows[2][0].GetText(), "fk_uq");
   EXPECT_EQ(fks.rows[2][5].GetText(), "n");
   EXPECT_EQ(fks.rows[2][6].GetText(), "d");
-  EXPECT_EQ(fks.rows[2][8].GetText(), "{4}");
-  EXPECT_EQ(fks.rows[2][9].GetText(), "{2}");
+  EXPECT_EQ(fks.rows[2][8].ToPgText(), "{4}");
+  EXPECT_EQ(fks.rows[2][9].ToPgText(), "{2}");
   EXPECT_EQ(fks.rows[2][10].GetText(),
             "FOREIGN KEY (rcode) REFERENCES public.renamed_tbl(code) "
             "ON UPDATE SET NULL ON DELETE SET DEFAULT");
@@ -826,14 +830,14 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
   //    enforce schema shadowing.
   EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].GetText(),
             "public");
-  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
-                .rows[0][0]
-                .GetText(),
-            "{public}");
-  EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(true)")
-                .rows[0][0]
-                .GetText(),
-            "{pg_catalog,public}");
+  const Value cs_false_1 =
+      MustExecOne(s.get(), "SELECT current_schemas(false)").rows[0][0];
+  EXPECT_EQ(cs_false_1.Type(), LogicalType::Array(LogicalType{TypeId::TEXT}));
+  EXPECT_EQ(cs_false_1.ToPgText(), "{public}");
+  const Value cs_true_1 =
+      MustExecOne(s.get(), "SELECT current_schemas(true)").rows[0][0];
+  EXPECT_EQ(cs_true_1.Type(), LogicalType::Array(LogicalType{TypeId::TEXT}));
+  EXPECT_EQ(cs_true_1.ToPgText(), "{pg_catalog,public}");
 
   // Under default `search_path`: `public.t` is visible; `s1.t` & `s1.v_t` are not.
   EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('public.t'::regclass)")
@@ -852,11 +856,11 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
             "s1");
   EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
                 .rows[0][0]
-                .GetText(),
+                .ToPgText(),
             "{s1,public}");
   EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(true)")
                 .rows[0][0]
-                .GetText(),
+                .ToPgText(),
             "{pg_catalog,s1,public}");
   EXPECT_TRUE(MustExecOne(s.get(), "SELECT pg_table_is_visible('s1.t'::regclass)")
                   .rows[0][0]
@@ -874,7 +878,7 @@ TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
       MustExecOne(s.get(), "SELECT current_schema()").rows[0][0].IsNull());
   EXPECT_EQ(MustExecOne(s.get(), "SELECT current_schemas(false)")
                 .rows[0][0]
-                .GetText(),
+                .ToPgText(),
             "{}");
 }
 

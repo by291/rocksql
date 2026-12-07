@@ -1,23 +1,8 @@
 // =============================================================================
-// function/string_functions.cpp — Built-In String, Bytea & UUID Scalar Functions
-// =============================================================================
-//
-// Co-locates binding, volatility metadata, and vectorized execution for SQL
-// text, binary (`BYTEA`), and UUID scalar built-ins:
-//   - Case & inspection: `lower`, `upper`, `initcap`, `length` (text & bytea),
-//     `char_length`/`character_length`, `octet_length` (text & bytea)
-//   - Slicing & padding: `substr`, `substring` (text positional, text POSIX
-//     regex, and bytea positional), `left`, `right`, `lpad`, `rpad`, `repeat`,
-//     `reverse`
-//   - Trimming, search & splitting: `btrim` (`trim`), `ltrim`, `rtrim`,
-//     `replace`, `split_part`, `strpos`, `position`, `regexp_replace`
-//   - Concatenation: `concat`, `concat_ws`
-//   - Binary (`BYTEA`): `get_byte`, `set_byte`, `encode`, `decode`
-//   - UUID: `gen_random_uuid` (RFC 4122 version 4)
+// execution/functions/string_kernels.cpp — Built-In String & Bytea Kernels
 // =============================================================================
 
-#include "function/function_helpers.hpp"
-#include "function/function_registry.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +12,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
-#include <memory>
 #include <random>
 #include <string>
 #include <string_view>
@@ -36,12 +20,14 @@
 
 #include "common/text_utils.hpp"
 #include "common/value.hpp"
+#include "execution/functions/function_eval_helpers.hpp"
+#include "function/function_registry.hpp"
 
-namespace rocksql::function_detail {
+namespace rocksql::exec_function_detail {
 namespace {
 
-// Upper bound on output size produced by `repeat` / `lpad` / `rpad` to guard
-// against adversarial allocations (`repeat('a', 2000000000)` -> SQLSTATE 54000).
+using function_detail::RunScalarRowLoop;
+
 constexpr size_t kMaxGeneratedTextBytes = 64ULL * 1024ULL * 1024ULL;
 
 // -----------------------------------------------------------------------------
@@ -62,60 +48,6 @@ std::vector<size_t> BuildUtf8Offsets(std::string_view sv) {
   offsets.push_back(sv.size());
   return offsets;
 }
-
-Result<std::unique_ptr<BoundExpr>> BindByteaArg(
-    std::string_view func_name, const ast::Expr& ast_arg,
-    const binder_detail::BindContext& ctx) {
-  auto res =
-      binder_detail::BindExpr(ast_arg, ctx, LogicalType{TypeId::BYTEA});
-  if (!res.ok()) {
-    return res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(res.value());
-  const LogicalType t = arg->return_type;
-  if (t.id == TypeId::BYTEA) {
-    return arg;
-  }
-  if (t.id == TypeId::SQL_NULL ||
-      (t.id == TypeId::TEXT && binder_detail::IsStringLiteral(ast_arg))) {
-    return binder_detail::EnsureCast(std::move(arg),
-                                     LogicalType{TypeId::BYTEA});
-  }
-
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "function " + std::string(func_name) + "(" + t.Name() +
-          ") does not exist");
-}
-
-Result<std::unique_ptr<BoundExpr>> BindTextOrByteaArg(
-    std::string_view func_name, const ast::Expr& ast_arg,
-    const binder_detail::BindContext& ctx, bool allow_bytea) {
-  auto res = binder_detail::BindExpr(ast_arg, ctx, LogicalType{TypeId::TEXT});
-  if (!res.ok()) {
-    return res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(res.value());
-  const LogicalType t = arg->return_type;
-  if (t.id == TypeId::TEXT || t.id == TypeId::SQL_NULL) {
-    return binder_detail::EnsureCast(std::move(arg), LogicalType{TypeId::TEXT});
-  }
-  if (allow_bytea && t.id == TypeId::BYTEA) {
-    return arg;
-  }
-
-  return Status::Error(
-      SqlState::UNDEFINED_FUNCTION,
-      "function " + std::string(func_name) + "(" + t.Name() +
-          ") does not exist");
-}
-
-// -----------------------------------------------------------------------------
-// 1. LOWER(text), UPPER(text), INITCAP(text)
-// -----------------------------------------------------------------------------
-
 template <bool ToLower>
 Status EvalTextCaseFoldRow(const BoundScalarFuncExpr& /*sf*/,
                            const std::vector<Vector>& arg_vecs, size_t in_idx,
@@ -171,30 +103,6 @@ Status EvalInitcapRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 2. LENGTH(text | bytea), CHAR_LENGTH(text), OCTET_LENGTH(text | bytea)
 // -----------------------------------------------------------------------------
-
-template <bool ByteaAllowedForAllAliases>
-Result<std::unique_ptr<BoundExpr>> BindLengthOrOctetLength(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 1) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 1 argument, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  const bool allow_bytea =
-      ByteaAllowedForAllAliases || (fc.func_name == "length");
-  auto arg_res = BindTextOrByteaArg(fc.func_name, *fc.args[0], ctx, allow_bytea);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::INT4}, std::move(args));
-}
-
 Status EvalLengthRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -259,85 +167,6 @@ Status EvalOctetLengthRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 3. SUBSTR / SUBSTRING (TEXT positional, TEXT POSIX regex, BYTEA positional)
 // -----------------------------------------------------------------------------
-
-template <bool AllowRegexOverload>
-Result<std::unique_ptr<BoundExpr>> BindSubstrFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() < 2 || fc.args.size() > 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 2 or 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto src_res =
-      BindTextOrByteaArg(fc.func_name, *fc.args[0], ctx, /*allow_bytea=*/true);
-  if (!src_res.ok()) {
-    return src_res.status();
-  }
-  std::unique_ptr<BoundExpr> src = std::move(src_res.value());
-  const LogicalType ret_type = src->return_type;
-
-  // Disambiguate 2-arg `substring(text, pattern_text)` (generated by SQL
-  // `SUBSTRING(s FROM 'regex')`) from positional `substring(text, start_int)`.
-  if constexpr (AllowRegexOverload) {
-    if (fc.args.size() == 2 && ret_type.id == TypeId::TEXT) {
-      auto second_res = binder_detail::BindExpr(*fc.args[1], ctx);
-      if (!second_res.ok()) {
-        return second_res.status();
-      }
-      std::unique_ptr<BoundExpr> second = std::move(second_res.value());
-      const TypeId s_id = second->return_type.id;
-      if (s_id == TypeId::TEXT || s_id == TypeId::SQL_NULL) {
-        second = binder_detail::EnsureCast(std::move(second),
-                                           LogicalType{TypeId::TEXT});
-        std::vector<std::unique_ptr<BoundExpr>> args;
-        args.push_back(std::move(src));
-        args.push_back(std::move(second));
-        return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-      }
-      if (s_id == TypeId::INT4 || s_id == TypeId::INT8) {
-        second = binder_detail::EnsureCast(std::move(second),
-                                           LogicalType{TypeId::INT4});
-        std::vector<std::unique_ptr<BoundExpr>> args;
-        args.push_back(std::move(src));
-        args.push_back(std::move(second));
-        return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-      }
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function substring(text, " + second->return_type.Name() +
-              ") does not exist");
-    }
-  }
-
-  auto start_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT4});
-  if (!start_res.ok()) {
-    return start_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  args.push_back(std::move(src));
-  args.push_back(std::move(start_res.value()));
-
-  if (fc.args.size() == 3) {
-    auto len_res =
-        BindIntArg(fc.func_name, *fc.args[2], ctx, LogicalType{TypeId::INT4});
-    if (!len_res.ok()) {
-      return len_res.status();
-    }
-    args.push_back(std::move(len_res.value()));
-  }
-
-  return MakeScalarFunc(self, ret_type, std::move(args));
-}
-
-// Computes PostgreSQL 1-based inclusive-start / exclusive-end slice bounds
-// `[out_start0, out_end0)` in 0-based unit indices over a sequence of length
-// `total_units`.
 Status ComputePgSliceBounds(int64_t total_units, int32_t start1, bool has_len,
                             int32_t len, bool reject_negative_len,
                             size_t* out_start0, size_t* out_end0) {
@@ -445,30 +274,6 @@ Status EvalSubstrRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 4. BTRIM / TRIM / LTRIM / RTRIM (UTF-8 Code-Point Aware)
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindTrimFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.empty() || fc.args.size() > 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 1 or 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  for (const auto& a : fc.args) {
-    auto res = BindTextArg(fc.func_name, *a, ctx);
-    if (!res.ok()) {
-      return res.status();
-    }
-    args.push_back(std::move(res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 bool ContainsUtf8Char(const std::vector<std::string_view>& char_set,
                       std::string_view cp) noexcept {
   for (std::string_view c : char_set) {
@@ -534,30 +339,6 @@ Status EvalTrimRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 5. REPLACE(str, from, to) & SPLIT_PART(str, delim, field)
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindReplaceFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function replace expects 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(3);
-  for (const auto& a : fc.args) {
-    auto res = BindTextArg(fc.func_name, *a, ctx);
-    if (!res.ok()) {
-      return res.status();
-    }
-    args.push_back(std::move(res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 Status EvalReplaceRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -598,38 +379,6 @@ Status EvalReplaceRow(const BoundScalarFuncExpr& /*sf*/,
   dst->SetText(out_idx, out);
   return Status::Ok();
 }
-
-Result<std::unique_ptr<BoundExpr>> BindSplitPartFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function split_part expects 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto src_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!src_res.ok()) {
-    return src_res.status();
-  }
-  auto delim_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!delim_res.ok()) {
-    return delim_res.status();
-  }
-  auto field_res =
-      BindIntArg(fc.func_name, *fc.args[2], ctx, LogicalType{TypeId::INT4});
-  if (!field_res.ok()) {
-    return field_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(src_res.value()));
-  args.push_back(std::move(delim_res.value()));
-  args.push_back(std::move(field_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 Status EvalSplitPartRow(const BoundScalarFuncExpr& /*sf*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
@@ -683,33 +432,6 @@ Status EvalSplitPartRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 6. LEFT(str, n), RIGHT(str, n), LPAD / RPAD, REPEAT, REVERSE
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindTextIntFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto s_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!s_res.ok()) {
-    return s_res.status();
-  }
-  auto n_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT4});
-  if (!n_res.ok()) {
-    return n_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(s_res.value()));
-  args.push_back(std::move(n_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 template <bool FromLeft>
 Status EvalLeftRightRow(const BoundScalarFuncExpr& /*sf*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
@@ -739,42 +461,6 @@ Status EvalLeftRightRow(const BoundScalarFuncExpr& /*sf*/,
   }
   return Status::Ok();
 }
-
-Result<std::unique_ptr<BoundExpr>> BindPadFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() < 2 || fc.args.size() > 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 2 or 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto s_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!s_res.ok()) {
-    return s_res.status();
-  }
-  auto len_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT4});
-  if (!len_res.ok()) {
-    return len_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(s_res.value()));
-  args.push_back(std::move(len_res.value()));
-
-  if (fc.args.size() == 3) {
-    auto fill_res = BindTextArg(fc.func_name, *fc.args[2], ctx);
-    if (!fill_res.ok()) {
-      return fill_res.status();
-    }
-    args.push_back(std::move(fill_res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 template <bool PadLeft>
 Status EvalPadRow(const BoundScalarFuncExpr& /*sf*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
@@ -905,32 +591,6 @@ Status EvalReverseRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 7. STRPOS(str, sub) & POSITION(sub IN str -> position(str, sub))
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindStrposFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto haystack_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!haystack_res.ok()) {
-    return haystack_res.status();
-  }
-  auto needle_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!needle_res.ok()) {
-    return needle_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(haystack_res.value()));
-  args.push_back(std::move(needle_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::INT4}, std::move(args));
-}
-
 Status EvalStrposRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -969,41 +629,6 @@ Status EvalStrposRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 8. CONCAT(...) & CONCAT_WS(sep, ...)
 // -----------------------------------------------------------------------------
-
-template <bool WithSeparator>
-Result<std::unique_ptr<BoundExpr>> BindConcatFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if constexpr (WithSeparator) {
-    if (fc.args.empty()) {
-      return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                           "function concat_ws expects at least 1 argument");
-    }
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-
-  for (size_t i = 0; i < fc.args.size(); ++i) {
-    if (WithSeparator && i == 0) {
-      auto sep_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-      if (!sep_res.ok()) {
-        return sep_res.status();
-      }
-      args.push_back(std::move(sep_res.value()));
-      continue;
-    }
-
-    auto arg_res = binder_detail::BindExpr(*fc.args[i], ctx);
-    if (!arg_res.ok()) {
-      return arg_res.status();
-    }
-    args.push_back(std::move(arg_res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 template <bool WithSeparator>
 Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
@@ -1043,34 +668,6 @@ Status EvalConcatRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 9. REGEXP_REPLACE(str, pattern, replacement [, flags])
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindRegexpReplace(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() < 3 || fc.args.size() > 4) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function regexp_replace expects 3 or 4 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(fc.args.size());
-  for (const auto& a : fc.args) {
-    auto res = BindTextArg(fc.func_name, *a, ctx);
-    if (!res.ok()) {
-      return res.status();
-    }
-    args.push_back(std::move(res.value()));
-  }
-
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
-// Batch evaluator for `substring(...)` that compiles `CONSTANT` regex patterns
-// lazily once on the first all-non-NULL row (preserving NULL-before-compile PG
-// semantics and `all_const -> SetConstant()` folding) while delegating
-// positional overloads to `RunScalarRowLoop<&EvalSubstrRow<true>>`.
 Status EvalSubstringVec(const BoundScalarFuncExpr& sf,
                         const std::vector<Vector>& arg_vecs, bool all_const,
                         size_t count, Vector* out, const ExecContext* ctx) {
@@ -1270,33 +867,6 @@ Status EvalRegexpReplaceVec(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 10. BYTEA Functions: GET_BYTE, SET_BYTE, ENCODE, DECODE
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindGetByte(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function get_byte expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto data_res = BindByteaArg(fc.func_name, *fc.args[0], ctx);
-  if (!data_res.ok()) {
-    return data_res.status();
-  }
-  auto off_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT4});
-  if (!off_res.ok()) {
-    return off_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(data_res.value()));
-  args.push_back(std::move(off_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::INT4}, std::move(args));
-}
-
 Status EvalGetByteRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -1317,39 +887,6 @@ Status EvalGetByteRow(const BoundScalarFuncExpr& /*sf*/,
                static_cast<int32_t>(static_cast<unsigned char>(bytes[off])));
   return Status::Ok();
 }
-
-Result<std::unique_ptr<BoundExpr>> BindSetByte(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 3) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function set_byte expects 3 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto data_res = BindByteaArg(fc.func_name, *fc.args[0], ctx);
-  if (!data_res.ok()) {
-    return data_res.status();
-  }
-  auto off_res =
-      BindIntArg(fc.func_name, *fc.args[1], ctx, LogicalType{TypeId::INT4});
-  if (!off_res.ok()) {
-    return off_res.status();
-  }
-  auto val_res =
-      BindIntArg(fc.func_name, *fc.args[2], ctx, LogicalType{TypeId::INT4});
-  if (!val_res.ok()) {
-    return val_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(data_res.value()));
-  args.push_back(std::move(off_res.value()));
-  args.push_back(std::move(val_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::BYTEA}, std::move(args));
-}
-
 Status EvalSetByteRow(const BoundScalarFuncExpr& /*sf*/,
                       const std::vector<Vector>& arg_vecs, size_t in_idx,
                       Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -1600,32 +1137,6 @@ std::string NormalizeFormatName(std::string_view fmt) {
   }
   return out;
 }
-
-Result<std::unique_ptr<BoundExpr>> BindEncodeFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function encode expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto data_res = BindByteaArg(fc.func_name, *fc.args[0], ctx);
-  if (!data_res.ok()) {
-    return data_res.status();
-  }
-  auto fmt_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!fmt_res.ok()) {
-    return fmt_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(data_res.value()));
-  args.push_back(std::move(fmt_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 Status EvalEncodeRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -1649,32 +1160,6 @@ Status EvalEncodeRow(const BoundScalarFuncExpr& /*sf*/,
   }
   return Status::Ok();
 }
-
-Result<std::unique_ptr<BoundExpr>> BindDecodeFunc(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function decode expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  auto text_res = BindTextArg(fc.func_name, *fc.args[0], ctx);
-  if (!text_res.ok()) {
-    return text_res.status();
-  }
-  auto fmt_res = BindTextArg(fc.func_name, *fc.args[1], ctx);
-  if (!fmt_res.ok()) {
-    return fmt_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(text_res.value()));
-  args.push_back(std::move(fmt_res.value()));
-  return MakeScalarFunc(self, LogicalType{TypeId::BYTEA}, std::move(args));
-}
-
 Status EvalDecodeRow(const BoundScalarFuncExpr& /*sf*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const ExecContext* /*ctx*/) {
@@ -1708,19 +1193,6 @@ Status EvalDecodeRow(const BoundScalarFuncExpr& /*sf*/,
 // -----------------------------------------------------------------------------
 // 11. GEN_RANDOM_UUID() -> UUID (RFC 4122 Version 4, VOLATILE)
 // -----------------------------------------------------------------------------
-
-Result<std::unique_ptr<BoundExpr>> BindGenRandomUuid(
-    const ScalarFunction& self, const ast::FuncCallExpr& fc,
-    const binder_detail::BindContext& /*ctx*/, LogicalType /*expected_type*/) {
-  if (!fc.args.empty()) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function gen_random_uuid expects 0 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-  return MakeScalarFunc(self, LogicalType{TypeId::UUID}, {});
-}
-
 void FillCryptoRandomBytes(uint8_t* dst, size_t len) {
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__)
   arc4random_buf(dst, len);
@@ -1755,326 +1227,47 @@ Status EvalGenRandomUuidRow(const BoundScalarFuncExpr& /*sf*/,
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
-// Category Registration
-// -----------------------------------------------------------------------------
-
-void RegisterStringFunctions(FunctionRegistry& registry) {
-  registry.RegisterScalar(ScalarFunction{
-      .name = "lower",
-      .explain_name = "LOWER",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindUnaryTextFunc<TypeId::TEXT>,
-      .eval = &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "upper",
-      .explain_name = "UPPER",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindUnaryTextFunc<TypeId::TEXT>,
-      .eval = &RunScalarRowLoop<&EvalTextCaseFoldRow<false>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "initcap",
-      .explain_name = "initcap",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindUnaryTextFunc<TypeId::TEXT>,
-      .eval = &RunScalarRowLoop<&EvalInitcapRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "length",
-      .explain_name = "LENGTH",
-      .aliases = {"char_length", "character_length"},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindLengthOrOctetLength<false>,
-      .eval = &RunScalarRowLoop<&EvalLengthRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "octet_length",
-      .explain_name = "octet_length",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindLengthOrOctetLength<true>,
-      .eval = &RunScalarRowLoop<&EvalOctetLengthRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "substr",
-      .explain_name = "substr",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindSubstrFunc<false>,
-      .eval = &RunScalarRowLoop<&EvalSubstrRow<false>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "substring",
-      .explain_name = "substring",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindSubstrFunc<true>,
-      .eval = &EvalSubstringVec,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "btrim",
-      .explain_name = "btrim",
-      .aliases = {"trim"},
-      .min_args = 1,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTrimFunc,
-      .eval = &RunScalarRowLoop<&EvalTrimRow<true, true>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "ltrim",
-      .explain_name = "ltrim",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTrimFunc,
-      .eval = &RunScalarRowLoop<&EvalTrimRow<true, false>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "rtrim",
-      .explain_name = "rtrim",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTrimFunc,
-      .eval = &RunScalarRowLoop<&EvalTrimRow<false, true>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "replace",
-      .explain_name = "replace",
-      .aliases = {},
-      .min_args = 3,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindReplaceFunc,
-      .eval = &RunScalarRowLoop<&EvalReplaceRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "split_part",
-      .explain_name = "split_part",
-      .aliases = {},
-      .min_args = 3,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindSplitPartFunc,
-      .eval = &RunScalarRowLoop<&EvalSplitPartRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "left",
-      .explain_name = "left",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTextIntFunc,
-      .eval = &RunScalarRowLoop<&EvalLeftRightRow<true>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "right",
-      .explain_name = "right",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTextIntFunc,
-      .eval = &RunScalarRowLoop<&EvalLeftRightRow<false>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "lpad",
-      .explain_name = "lpad",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindPadFunc,
-      .eval = &RunScalarRowLoop<&EvalPadRow<true>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "rpad",
-      .explain_name = "rpad",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindPadFunc,
-      .eval = &RunScalarRowLoop<&EvalPadRow<false>>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "repeat",
-      .explain_name = "repeat",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindTextIntFunc,
-      .eval = &RunScalarRowLoop<&EvalRepeatRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "reverse",
-      .explain_name = "reverse",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindUnaryTextFunc<TypeId::TEXT>,
-      .eval = &RunScalarRowLoop<&EvalReverseRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "strpos",
-      .explain_name = "strpos",
-      .aliases = {"position"},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindStrposFunc,
-      .eval = &RunScalarRowLoop<&EvalStrposRow>,
-      .is_strict = true,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "concat",
-      .explain_name = "concat",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = std::numeric_limits<size_t>::max(),
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindConcatFunc<false>,
-      .eval = &RunScalarRowLoop<&EvalConcatRow<false>>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "concat_ws",
-      .explain_name = "concat_ws",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = std::numeric_limits<size_t>::max(),
-      .volatility = FunctionVolatility::STABLE,
-      .bind = &BindConcatFunc<true>,
-      .eval = &RunScalarRowLoop<&EvalConcatRow<true>>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "regexp_replace",
-      .explain_name = "regexp_replace",
-      .aliases = {},
-      .min_args = 3,
-      .max_args = 4,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindRegexpReplace,
-      .eval = &EvalRegexpReplaceVec,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "get_byte",
-      .explain_name = "get_byte",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindGetByte,
-      .eval = &RunScalarRowLoop<&EvalGetByteRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "set_byte",
-      .explain_name = "set_byte",
-      .aliases = {},
-      .min_args = 3,
-      .max_args = 3,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindSetByte,
-      .eval = &RunScalarRowLoop<&EvalSetByteRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "encode",
-      .explain_name = "encode",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindEncodeFunc,
-      .eval = &RunScalarRowLoop<&EvalEncodeRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "decode",
-      .explain_name = "decode",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .volatility = FunctionVolatility::IMMUTABLE,
-      .bind = &BindDecodeFunc,
-      .eval = &RunScalarRowLoop<&EvalDecodeRow>,
-  });
-
-  registry.RegisterScalar(ScalarFunction{
-      .name = "gen_random_uuid",
-      .explain_name = "gen_random_uuid",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 0,
-      .volatility = FunctionVolatility::VOLATILE,
-      .bind = &BindGenRandomUuid,
-      .eval = &RunScalarRowLoop<&EvalGenRandomUuidRow>,
-  });
+void AttachStringKernels(FunctionRegistry& registry) {
+  registry.AttachScalarKernel("lower",
+                              &RunScalarRowLoop<&EvalTextCaseFoldRow<true>>);
+  registry.AttachScalarKernel("upper",
+                              &RunScalarRowLoop<&EvalTextCaseFoldRow<false>>);
+  registry.AttachScalarKernel("initcap", &RunScalarRowLoop<&EvalInitcapRow>);
+  registry.AttachScalarKernel("length", &RunScalarRowLoop<&EvalLengthRow>);
+  registry.AttachScalarKernel("octet_length",
+                              &RunScalarRowLoop<&EvalOctetLengthRow>);
+  registry.AttachScalarKernel("substr",
+                              &RunScalarRowLoop<&EvalSubstrRow<false>>);
+  registry.AttachScalarKernel("substring", &EvalSubstringVec);
+  registry.AttachScalarKernel("btrim",
+                              &RunScalarRowLoop<&EvalTrimRow<true, true>>);
+  registry.AttachScalarKernel("ltrim",
+                              &RunScalarRowLoop<&EvalTrimRow<true, false>>);
+  registry.AttachScalarKernel("rtrim",
+                              &RunScalarRowLoop<&EvalTrimRow<false, true>>);
+  registry.AttachScalarKernel("replace", &RunScalarRowLoop<&EvalReplaceRow>);
+  registry.AttachScalarKernel("split_part",
+                              &RunScalarRowLoop<&EvalSplitPartRow>);
+  registry.AttachScalarKernel("left",
+                              &RunScalarRowLoop<&EvalLeftRightRow<true>>);
+  registry.AttachScalarKernel("right",
+                              &RunScalarRowLoop<&EvalLeftRightRow<false>>);
+  registry.AttachScalarKernel("lpad", &RunScalarRowLoop<&EvalPadRow<true>>);
+  registry.AttachScalarKernel("rpad", &RunScalarRowLoop<&EvalPadRow<false>>);
+  registry.AttachScalarKernel("repeat", &RunScalarRowLoop<&EvalRepeatRow>);
+  registry.AttachScalarKernel("reverse", &RunScalarRowLoop<&EvalReverseRow>);
+  registry.AttachScalarKernel("strpos", &RunScalarRowLoop<&EvalStrposRow>);
+  registry.AttachScalarKernel("concat",
+                              &RunScalarRowLoop<&EvalConcatRow<false>>);
+  registry.AttachScalarKernel("concat_ws",
+                              &RunScalarRowLoop<&EvalConcatRow<true>>);
+  registry.AttachScalarKernel("regexp_replace", &EvalRegexpReplaceVec);
+  registry.AttachScalarKernel("get_byte", &RunScalarRowLoop<&EvalGetByteRow>);
+  registry.AttachScalarKernel("set_byte", &RunScalarRowLoop<&EvalSetByteRow>);
+  registry.AttachScalarKernel("encode", &RunScalarRowLoop<&EvalEncodeRow>);
+  registry.AttachScalarKernel("decode", &RunScalarRowLoop<&EvalDecodeRow>);
+  registry.AttachScalarKernel("gen_random_uuid",
+                              &RunScalarRowLoop<&EvalGenRandomUuidRow>);
 }
 
-}  // namespace rocksql::function_detail
+}  // namespace rocksql::exec_function_detail

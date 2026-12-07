@@ -1,12 +1,8 @@
 // =============================================================================
-// function/function_helpers.cpp — Shared Bind & Row Evaluator Helper Bodies
-// =============================================================================
-//
-// Implements the non-template argument-binding helpers and common row
-// evaluators declared in `function/function_helpers.hpp`.
+// binder/functions/function_bind_helpers.cpp — Shared Bind Helper Bodies
 // =============================================================================
 
-#include "function/function_helpers.hpp"
+#include "binder/functions/function_bind_helpers.hpp"
 
 #include <memory>
 #include <string>
@@ -15,10 +11,6 @@
 #include <vector>
 
 namespace rocksql::function_detail {
-
-// -----------------------------------------------------------------------------
-// Bind-Side Argument Coercion Helpers
-// -----------------------------------------------------------------------------
 
 std::unique_ptr<BoundExpr> MakeScalarFunc(
     const ScalarFunction& self, LogicalType ret_type,
@@ -109,18 +101,6 @@ Result<std::unique_ptr<BoundExpr>> BindZeroArgTextFunc(
   }
 
   return MakeScalarFunc(self, LogicalType{TypeId::TEXT}, {});
-}
-
-// -----------------------------------------------------------------------------
-// Common Row Evaluators
-// -----------------------------------------------------------------------------
-
-Status EvalAlwaysNullRow(const BoundScalarFuncExpr& /*sf*/,
-                         const std::vector<Vector>& /*arg_vecs*/,
-                         size_t /*in_idx*/, Vector* dst, size_t out_idx,
-                         const ExecContext* /*ctx*/) {
-  dst->SetNull(out_idx);
-  return Status::Ok();
 }
 
 }  // namespace rocksql::function_detail

@@ -32,6 +32,7 @@
 #include "common/text_utils.hpp"
 #include "execution/expr/expr_internal.hpp"
 #include "execution/expr/vector_kernels.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -2879,11 +2880,14 @@ Result<size_t> SelectNode(const BoundExpr& predicate, ExpressionState* state,
 // Public ExpressionExecutor Lifecycle & Entry Points
 // -----------------------------------------------------------------------------
 
-ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {}
+ExpressionExecutor::ExpressionExecutor(const ExecContext* ctx) : ctx_(ctx) {
+  execution::EnsureBuiltinFunctionKernelsRegistered();
+}
 
 ExpressionExecutor::ExpressionExecutor(const BoundExpr& expr,
                                        const ExecContext* ctx)
     : ctx_(ctx) {
+  execution::EnsureBuiltinFunctionKernelsRegistered();
   AddExpression(expr);
 }
 

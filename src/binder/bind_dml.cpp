@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include "binder/binder_internal.hpp"
+#include "binder/functions/builtin_binders.hpp"
 #include "parser/parser.hpp"
 
 #include <fmt/format.h>
@@ -990,6 +991,8 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
 Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
     const TableCatalogEntry& target_table, const CatalogView& catalog,
     bool root_triggers_delete, bool root_triggers_update) {
+  binder::EnsureBuiltinFunctionBindersRegistered();
+
   auto expr_map = std::make_shared<FkCascadeExprMap>();
   ankerl::unordered_dense::set<uint32_t> bound_checks_for_table;
   ankerl::unordered_dense::set<uint32_t> visited_delete;

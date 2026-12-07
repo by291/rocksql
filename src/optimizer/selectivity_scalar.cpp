@@ -23,8 +23,6 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "common/text_utils.hpp"
-#include "execution/exec_context.hpp"
-#include "execution/expression_executor.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "storage/key_codec.hpp"
@@ -999,63 +997,98 @@ std::optional<double> TryEstimateTextPrefixRangeSelectivity(
 // Resolves a constant literal, 1-based `BoundParamExpr` (when `sample_params`
 // is provided for PSP selectivity-only compilation), or a pure `CAST`/`UNARY`
 // wrapper over constants/params into a concrete `Value` for statistics lookup.
-// Never mutates the expression tree; returns `std::nullopt` on dynamic/column
-// expressions or any evaluation failure.
+// Evaluated purely on `common/value` (zero `execution/` dependency); returns
+// `std::nullopt` on dynamic/column expressions or any cast/overflow error.
 std::optional<Value> ResolveConstantOrSampleParam(
     const BoundExpr* expr, const std::vector<Value>* sample_params) {
   if (expr == nullptr) {
     return std::nullopt;
   }
-  if (expr->kind == BoundExprKind::CONSTANT) {
-    return static_cast<const BoundConstantExpr&>(*expr).value;
-  }
-  if (expr->kind == BoundExprKind::PARAM) {
-    if (sample_params == nullptr) {
-      return std::nullopt;
-    }
-    const uint32_t idx = static_cast<const BoundParamExpr&>(*expr).param_idx;
-    if (idx < 1 || idx > sample_params->size()) {
-      return std::nullopt;
-    }
-    return (*sample_params)[idx - 1];
-  }
-  if (expr->kind != BoundExprKind::CAST && expr->kind != BoundExprKind::UNARY) {
-    return std::nullopt;
-  }
 
-  bool has_param = false;
-  bool pure_const_or_param = true;
-  VisitBoundExpr(*expr, [&](const BoundExpr& n) -> VisitControl {
-    switch (n.kind) {
-      case BoundExprKind::CONSTANT:
-        return VisitControl::CONTINUE;
-      case BoundExprKind::PARAM:
-        has_param = true;
-        return VisitControl::CONTINUE;
-      case BoundExprKind::CAST:
-      case BoundExprKind::UNARY:
-        return VisitControl::CONTINUE;
-      default:
-        pure_const_or_param = false;
-        return VisitControl::STOP;
-    }
-  });
-  if (!pure_const_or_param || (has_param && sample_params == nullptr)) {
-    return std::nullopt;
-  }
+  switch (expr->kind) {
+    case BoundExprKind::CONSTANT:
+      return static_cast<const BoundConstantExpr&>(*expr).value;
 
-  DataChunk dummy_chunk;
-  dummy_chunk.Initialize(std::vector<LogicalType>{}, 1);
-  dummy_chunk.SetCardinality(1);
-  Vector out_vec(expr->return_type, 1);
-  ExecContext eval_ctx;
-  eval_ctx.config.params = sample_params;
-  if (Status st =
-          ExpressionExecutor::Evaluate(*expr, dummy_chunk, &out_vec, &eval_ctx);
-      !st.ok()) {
-    return std::nullopt;
+    case BoundExprKind::PARAM: {
+      if (sample_params == nullptr) {
+        return std::nullopt;
+      }
+      const uint32_t idx = static_cast<const BoundParamExpr&>(*expr).param_idx;
+      if (idx < 1 || idx > sample_params->size()) {
+        return std::nullopt;
+      }
+      return (*sample_params)[idx - 1];
+    }
+
+    case BoundExprKind::CAST: {
+      const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+      auto inner = ResolveConstantOrSampleParam(cast.arg.get(), sample_params);
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+      auto cast_res = inner->CastTo(cast.return_type, /*tz=*/nullptr);
+      if (!cast_res.ok()) {
+        return std::nullopt;
+      }
+      return std::move(cast_res).value();
+    }
+
+    case BoundExprKind::UNARY: {
+      const auto& unary = static_cast<const BoundUnaryExpr&>(*expr);
+      auto inner = ResolveConstantOrSampleParam(unary.arg.get(), sample_params);
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+      if (inner->IsNull()) {
+        return Value::Null(unary.return_type);
+      }
+      if (unary.op == UnaryOp::PLUS) {
+        return inner;
+      }
+
+      switch (unary.return_type.id) {
+        case TypeId::INT4: {
+          const int32_t v = inner->GetInt4();
+          if (v == std::numeric_limits<int32_t>::min()) {
+            return std::nullopt;
+          }
+          return Value::MakeInt4(-v);
+        }
+        case TypeId::INT8: {
+          const int64_t v = inner->GetInt8();
+          if (v == std::numeric_limits<int64_t>::min()) {
+            return std::nullopt;
+          }
+          return Value::MakeInt8(-v);
+        }
+        case TypeId::FLOAT8:
+          return Value::MakeFloat8(-inner->GetFloat8());
+        case TypeId::NUMERIC: {
+          constexpr Int128 kMinInt128 = static_cast<Int128>(UInt128{1} << 127);
+          const Int128 v = inner->GetNumeric();
+          if (v == kMinInt128) {
+            return std::nullopt;
+          }
+          const LogicalType t = inner->Type();
+          return Value::MakeNumeric(-v, t.precision, t.scale);
+        }
+        case TypeId::INTERVAL: {
+          const PgInterval iv = inner->GetInterval();
+          if (iv.months == std::numeric_limits<int32_t>::min() ||
+              iv.days == std::numeric_limits<int32_t>::min() ||
+              iv.usecs == std::numeric_limits<int64_t>::min()) {
+            return std::nullopt;
+          }
+          return Value::MakeInterval(PgInterval{-iv.months, -iv.days, -iv.usecs});
+        }
+        default:
+          return std::nullopt;
+      }
+    }
+
+    default:
+      return std::nullopt;
   }
-  return out_vec.GetValue(0);
 }
 
 

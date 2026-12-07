@@ -1118,7 +1118,7 @@ def test_views_multi_schema_search_path_and_pg_catalog(
         assert conn.execute("SHOW search_path").fetchone() == ('"$user", public',)
         assert conn.execute("SELECT current_schema()").fetchone() == ("public",)
         assert conn.execute("SELECT current_schemas(true)").fetchone() == (
-            "{pg_catalog,public}",
+            ["pg_catalog", "public"],
         )
 
         assert conn.execute("CREATE SCHEMA app").statusmessage == "CREATE SCHEMA"
@@ -1131,7 +1131,7 @@ def test_views_multi_schema_search_path_and_pg_catalog(
         assert conn.execute("SHOW search_path").fetchone() == ("app, public",)
         assert conn.execute("SELECT current_schema()").fetchone() == ("app",)
         assert conn.execute("SELECT current_schemas(false)").fetchone() == (
-            "{app,public}",
+            ["app", "public"],
         )
 
         # Unqualified CREATE TABLE / VIEW land in `app`, shadowing `public.accounts`.

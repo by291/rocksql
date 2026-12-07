@@ -13,8 +13,6 @@
 #include <optional>
 #include <string_view>
 
-#include "parser/ast_enums.hpp"
-
 namespace rocksql {
 
 // Discriminator for built-in window functions (`OVER (...)`).

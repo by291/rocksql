@@ -1,25 +1,8 @@
 // =============================================================================
-// function/aggregate_functions.cpp — Built-In SQL Aggregate Functions
-// =============================================================================
-//
-// Implements and registers all built-in SQL aggregates inside
-// `FunctionRegistry`:
-//   - `count` (`COUNT(*)` and `COUNT(x)`)
-//   - `sum` (`INT4` / `INT8` -> `INT8`, `FLOAT8` -> `FLOAT8`, `NUMERIC` ->
-//     `NUMERIC(38, s)`)
-//   - `avg` (`INT4` / `INT8` / `FLOAT8` -> `FLOAT8`, `NUMERIC` ->
-//     `NUMERIC(38, max(6, s))` with 256-bit exact accumulation & rounding)
-//   - `min` / `max` (all SQL scalar types using PostgreSQL total ordering)
-//   - `string_agg(val, delim)` (associative `Combine` preserving per-row delims)
-//   - `bool_and` (alias `every`) & `bool_or` (PostgreSQL boolean aggregates)
-//
-// Each aggregate owns its compact, self-contained state struct together with
-// `Bind`, `Init`, `Update`, `Combine`, `Finalize`, and optional `Destroy`
-// callbacks. `HashAgg` packs these states into strictly over-aligned per-group
-// buffers with RAII teardown.
+// execution/functions/aggregate_kernels.cpp — Built-In Aggregate Kernels
 // =============================================================================
 
-#include "function/function_registry.hpp"
+#include "execution/functions/builtin_kernels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,78 +19,18 @@
 #include <utility>
 #include <vector>
 
-#include "binder/binder_internal.hpp"
-#include "binder/bound_expr.hpp"
-#include "binder/bound_expr_visitor.hpp"
+#include "common/composite_codec.hpp"
 #include "common/jsonb_utils.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "common/value_compare.hpp"
-#include "execution/tuple_utils.hpp"
-#include "runtime/vector.hpp"
 #include "function/aggregate_function.hpp"
-#include "common/composite_codec.hpp"
+#include "function/function_registry.hpp"
+#include "runtime/vector.hpp"
 
-namespace rocksql::function_detail {
+namespace rocksql::exec_function_detail {
 namespace {
-
-using binder_detail::BindContext;
-using binder_detail::BindExpr;
-using binder_detail::EnsureCast;
-
-// -----------------------------------------------------------------------------
-// Shared Bind & 256-Bit Fixed-Point Numeric Helpers
-// -----------------------------------------------------------------------------
-
-// Builds a child `BindContext` for aggregate arguments that preserves active
-// FROM/outer bindings while blocking nested aggregates (`SUM(COUNT(*))`).
-// When binding the arguments of a *window* aggregate (`ctx.binding_window_agg`),
-// regular aggregates remain permitted inside the window argument (`SUM(SUM(x))
-// OVER ()`) while still blocking nested windows and 2-level nested aggregates.
-BindContext MakeAggArgContext(const BindContext& ctx) noexcept {
-  BindContext arg_ctx = ctx;
-  if (ctx.binding_window_agg) {
-    arg_ctx.binding_window_agg = false;
-    arg_ctx.inside_aggregate = false;
-    arg_ctx.inside_window = true;
-    arg_ctx.allow_windows = false;
-  } else {
-    arg_ctx.inside_aggregate = true;
-    arg_ctx.collected_aggs = nullptr;
-    arg_ctx.allow_windows = false;
-  }
-  return arg_ctx;
-}
-
-// Validates single-argument arity (rejecting `func(*)`) and binds `fc.args[0]`
-// inside `MakeAggArgContext(ctx)`.
-Result<std::unique_ptr<BoundExpr>> BindUnaryAggArg(
-    const ast::FuncCallExpr& fc, const BindContext& ctx,
-    LogicalType expected_type = LogicalType{TypeId::INVALID}) {
-  if (fc.agg_star) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + "(*) does not exist");
-  }
-
-  if (fc.args.size() != 1) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + " expects 1 argument, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  BindContext arg_ctx = MakeAggArgContext(ctx);
-  return BindExpr(*fc.args[0], arg_ctx, expected_type);
-}
-
-std::unique_ptr<BoundExpr> MakeBoundAgg(
-    const AggregateFunction& self, LogicalType ret_type,
-    std::vector<std::unique_ptr<BoundExpr>> args, bool is_star = false) {
-  return std::make_unique<BoundAggExpr>(&self, ret_type, std::move(args),
-                                        is_star);
-}
 
 constexpr std::array<UInt128, 39> BuildPow10Table() noexcept {
   std::array<UInt128, 39> table{};
@@ -462,30 +385,6 @@ Result<Value> DeserializeNonNullValue(std::string_view* sv,
 struct CountState {
   int64_t count = 0;
 };
-
-Result<std::unique_ptr<BoundExpr>> BindCountAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.agg_star) {
-    if (!fc.args.empty()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "function " + fc.func_name + "(*) does not exist");
-    }
-    return MakeBoundAgg(self, LogicalType{TypeId::INT8}, {}, /*is_star=*/true);
-  }
-
-  auto arg_res = BindUnaryAggArg(fc, ctx);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg_res.value()));
-  return MakeBoundAgg(self, LogicalType{TypeId::INT8}, std::move(args),
-                      /*is_star=*/false);
-}
-
 void InitCountState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) CountState{};
 }
@@ -651,49 +550,6 @@ struct SumState {
   UInt128 num_mag = 0;
   PgInterval iv_sum{};
 };
-
-Result<std::unique_ptr<BoundExpr>> BindSumAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  auto arg_res = BindUnaryAggArg(fc, ctx);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const LogicalType arg_type = arg->return_type;
-
-  // Defer final return-type validation when `$n` (or an expression wrapping
-  // `$n`, e.g. `SUM(-$1)`) is still unresolved so the Binder's fixed-point
-  // parameter inference loop can converge cleanly.
-  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(arg));
-    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
-  }
-
-  LogicalType ret_type{TypeId::INVALID};
-  if (arg_type.id == TypeId::INT4 || arg_type.id == TypeId::INT8) {
-    ret_type = LogicalType{TypeId::INT8};
-  } else if (arg_type.id == TypeId::FLOAT8) {
-    ret_type = LogicalType{TypeId::FLOAT8};
-  } else if (arg_type.id == TypeId::NUMERIC) {
-    const uint8_t s = (arg_type.precision == 0)
-                          ? LogicalType::kDefaultNumericScale
-                          : arg_type.scale;
-    ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, s);
-  } else if (arg_type.id == TypeId::INTERVAL) {
-    ret_type = LogicalType{TypeId::INTERVAL};
-  } else {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function sum(" + arg_type.Name() + ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg));
-  return MakeBoundAgg(self, ret_type, std::move(args));
-}
-
 void InitSumState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) SumState{};
 }
@@ -1172,47 +1028,6 @@ struct AvgState {
   UInt128 num_mag_lo = 0;
   PgInterval iv_sum{};
 };
-
-Result<std::unique_ptr<BoundExpr>> BindAvgAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  auto arg_res = BindUnaryAggArg(fc, ctx);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const LogicalType arg_type = arg->return_type;
-
-  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(arg));
-    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
-  }
-
-  LogicalType ret_type{TypeId::INVALID};
-  if (arg_type.id == TypeId::INT4 || arg_type.id == TypeId::INT8 ||
-      arg_type.id == TypeId::FLOAT8) {
-    ret_type = LogicalType{TypeId::FLOAT8};
-  } else if (arg_type.id == TypeId::NUMERIC) {
-    const uint8_t in_s = (arg_type.precision == 0)
-                             ? LogicalType::kDefaultNumericScale
-                             : arg_type.scale;
-    const uint8_t out_s =
-        std::max<uint8_t>(LogicalType::kDefaultNumericScale, in_s);
-    ret_type = LogicalType::Numeric(LogicalType::kMaxNumericPrecision, out_s);
-  } else if (arg_type.id == TypeId::INTERVAL) {
-    ret_type = LogicalType{TypeId::INTERVAL};
-  } else {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function avg(" + arg_type.Name() + ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg));
-  return MakeBoundAgg(self, ret_type, std::move(args));
-}
-
 void InitAvgState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) AvgState{};
 }
@@ -1802,28 +1617,6 @@ uint64_t DynamicBytesMinMaxState(const AggregateExecSpec& /*spec*/,
   }
   return EstimateValueHeapBytes(*st->val);
 }
-
-Result<std::unique_ptr<BoundExpr>> BindMinMaxAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  auto arg_res = BindUnaryAggArg(fc, ctx);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const LogicalType arg_type = arg->return_type;
-  if (arg_type.id == TypeId::INVALID) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "function " + fc.func_name + "(" + arg_type.Name() +
-                             ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg));
-  return MakeBoundAgg(self, arg_type, std::move(args));
-}
-
 void InitMinMaxState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) MinMaxState{};
 }
@@ -2164,42 +1957,6 @@ struct StringAggState {
   std::string first_delim;
   std::string acc;
 };
-
-Result<std::unique_ptr<BoundExpr>> BindStringAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  if (fc.agg_star) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + "(*) does not exist");
-  }
-
-  if (fc.args.size() != 2) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function string_agg expects 2 arguments, got " +
-            std::to_string(fc.args.size()));
-  }
-
-  BindContext arg_ctx = MakeAggArgContext(ctx);
-  auto val_res = BindExpr(*fc.args[0], arg_ctx, LogicalType{TypeId::TEXT});
-  if (!val_res.ok()) {
-    return val_res.status();
-  }
-  auto sep_res = BindExpr(*fc.args[1], arg_ctx, LogicalType{TypeId::TEXT});
-  if (!sep_res.ok()) {
-    return sep_res.status();
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.reserve(2);
-  args.push_back(
-      EnsureCast(std::move(val_res.value()), LogicalType{TypeId::TEXT}));
-  args.push_back(
-      EnsureCast(std::move(sep_res.value()), LogicalType{TypeId::TEXT}));
-  return MakeBoundAgg(self, LogicalType{TypeId::TEXT}, std::move(args));
-}
-
 void InitStringAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) StringAggState{};
 }
@@ -2333,35 +2090,6 @@ struct BoolAggState {
   bool has_value = false;
   bool acc = false;
 };
-
-Result<std::unique_ptr<BoundExpr>> BindBoolAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType /*expected_type*/) {
-  auto arg_res = BindUnaryAggArg(fc, ctx, LogicalType{TypeId::BOOLEAN});
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  const LogicalType arg_type = arg->return_type;
-
-  if (arg_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(arg));
-    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
-  }
-
-  if (arg_type.id != TypeId::BOOLEAN && arg_type.id != TypeId::SQL_NULL) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function " + fc.func_name + "(" + arg_type.Name() + ") does not exist");
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(EnsureCast(std::move(arg), LogicalType{TypeId::BOOLEAN}));
-  return MakeBoundAgg(self, LogicalType{TypeId::BOOLEAN}, std::move(args));
-}
-
 void InitBoolAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) BoolAggState{};
 }
@@ -2573,53 +2301,6 @@ struct ArrayAggState {
   std::vector<Value> elems;
   uint64_t payload_bytes = 0;
 };
-
-Result<std::unique_ptr<BoundExpr>> BindArrayAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType expected_type) {
-  const LogicalType elem_hint =
-      (expected_type.id == TypeId::ARRAY) ? expected_type.ArrayElemType()
-                                          : LogicalType{TypeId::INVALID};
-  auto arg_res = BindUnaryAggArg(fc, ctx, elem_hint);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  LogicalType elem_type = arg->return_type;
-  if (elem_type.id == TypeId::INVALID) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function array_agg(" + elem_type.Name() + ") does not exist");
-  }
-
-  if (elem_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(arg));
-    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
-  }
-
-  if (elem_type.id == TypeId::SQL_NULL) {
-    elem_type = (elem_hint.id != TypeId::INVALID &&
-                 elem_hint.id != TypeId::SQL_NULL)
-                    ? elem_hint
-                    : LogicalType{TypeId::TEXT};
-    arg = EnsureCast(std::move(arg), elem_type);
-  }
-
-  const LogicalType ret_type = LogicalType::Array(elem_type);
-  if (ret_type.NestingDepth() > LogicalType::kMaxNestingDepth) {
-    return Status::Errorf(SqlState::PROGRAM_LIMIT_EXCEEDED,
-                          "array nesting depth {} exceeds maximum {}",
-                          ret_type.NestingDepth(),
-                          LogicalType::kMaxNestingDepth);
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg));
-  return MakeBoundAgg(self, ret_type, std::move(args));
-}
-
 void InitArrayAggState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) ArrayAggState{};
 }
@@ -2750,42 +2431,6 @@ struct AnyValueState {
   Value val;
   uint64_t payload_bytes = 0;
 };
-
-Result<std::unique_ptr<BoundExpr>> BindAnyValueAgg(
-    const AggregateFunction& self, const ast::FuncCallExpr& fc,
-    const BindContext& ctx, LogicalType expected_type) {
-  auto arg_res = BindUnaryAggArg(fc, ctx, expected_type);
-  if (!arg_res.ok()) {
-    return arg_res.status();
-  }
-
-  std::unique_ptr<BoundExpr> arg = std::move(arg_res.value());
-  LogicalType ret_type = arg->return_type;
-  if (ret_type.id == TypeId::INVALID) {
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "function any_value(" + ret_type.Name() + ") does not exist");
-  }
-
-  if (ret_type.id == TypeId::SQL_NULL && ContainsUnresolvedParam(*arg)) {
-    std::vector<std::unique_ptr<BoundExpr>> args;
-    args.push_back(std::move(arg));
-    return MakeBoundAgg(self, LogicalType{TypeId::SQL_NULL}, std::move(args));
-  }
-
-  if (ret_type.id == TypeId::SQL_NULL) {
-    ret_type = (expected_type.id != TypeId::INVALID &&
-                expected_type.id != TypeId::SQL_NULL)
-                   ? expected_type
-                   : LogicalType{TypeId::TEXT};
-    arg = EnsureCast(std::move(arg), ret_type);
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> args;
-  args.push_back(std::move(arg));
-  return MakeBoundAgg(self, ret_type, std::move(args));
-}
-
 void InitAnyValueState(const AggregateExecSpec& /*spec*/, uint8_t* state) {
   ::new (static_cast<void*>(state)) AnyValueState{};
 }
@@ -2880,219 +2525,155 @@ uint64_t DynamicBytesAnyValueState(const AggregateExecSpec& /*spec*/,
 
 }  // namespace
 
-// -----------------------------------------------------------------------------
-// Aggregate Function Registrar Entry Point
-// -----------------------------------------------------------------------------
+void AttachAggregateKernels(FunctionRegistry& registry) {
+  registry.AttachAggregateKernel(
+      "count", AggregateKernelSpec{
+                   .state_size = sizeof(CountState),
+                   .state_align = alignof(CountState),
+                   .init = &InitCountState,
+                   .update = &UpdateCountState,
+                   .combine = &CombineCountState,
+                   .finalize = &FinalizeCountState,
+                   .destroy = nullptr,
+                   .serialize = &SerializeCountState,
+                   .deserialize = &DeserializeCountState,
+                   .update_batch = &UpdateCountBatch,
+                   .combine_batch = &CombineCountBatch,
+               });
 
-void RegisterAggregateFunctions(FunctionRegistry& registry) {
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "count",
-      .explain_name = "COUNT",
-      .aliases = {},
-      .min_args = 0,
-      .max_args = 1,
-      .allow_star = true,
-      .state_size = sizeof(CountState),
-      .state_align = alignof(CountState),
-      .bind = &BindCountAgg,
-      .init = &InitCountState,
-      .update = &UpdateCountState,
-      .combine = &CombineCountState,
-      .finalize = &FinalizeCountState,
-      .destroy = nullptr,
-      .serialize = &SerializeCountState,
-      .deserialize = &DeserializeCountState,
-      .update_batch = &UpdateCountBatch,
-      .combine_batch = &CombineCountBatch,
-  });
+  registry.AttachAggregateKernel(
+      "sum", AggregateKernelSpec{
+                 .state_size = sizeof(SumState),
+                 .state_align = alignof(SumState),
+                 .init = &InitSumState,
+                 .update = &UpdateSumState,
+                 .combine = &CombineSumState,
+                 .finalize = &FinalizeSumState,
+                 .destroy = nullptr,
+                 .serialize = &SerializeSumState,
+                 .deserialize = &DeserializeSumState,
+                 .update_batch = &UpdateSumBatch,
+                 .combine_batch = &CombineSumBatch,
+             });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "sum",
-      .explain_name = "SUM",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(SumState),
-      .state_align = alignof(SumState),
-      .bind = &BindSumAgg,
-      .init = &InitSumState,
-      .update = &UpdateSumState,
-      .combine = &CombineSumState,
-      .finalize = &FinalizeSumState,
-      .destroy = nullptr,
-      .serialize = &SerializeSumState,
-      .deserialize = &DeserializeSumState,
-      .update_batch = &UpdateSumBatch,
-      .combine_batch = &CombineSumBatch,
-  });
+  registry.AttachAggregateKernel(
+      "avg", AggregateKernelSpec{
+                 .state_size = sizeof(AvgState),
+                 .state_align = alignof(AvgState),
+                 .init = &InitAvgState,
+                 .update = &UpdateAvgState,
+                 .combine = &CombineAvgState,
+                 .finalize = &FinalizeAvgState,
+                 .destroy = nullptr,
+                 .serialize = &SerializeAvgState,
+                 .deserialize = &DeserializeAvgState,
+                 .update_batch = &UpdateAvgBatch,
+                 .combine_batch = &CombineAvgBatch,
+             });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "avg",
-      .explain_name = "AVG",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(AvgState),
-      .state_align = alignof(AvgState),
-      .bind = &BindAvgAgg,
-      .init = &InitAvgState,
-      .update = &UpdateAvgState,
-      .combine = &CombineAvgState,
-      .finalize = &FinalizeAvgState,
-      .destroy = nullptr,
-      .serialize = &SerializeAvgState,
-      .deserialize = &DeserializeAvgState,
-      .update_batch = &UpdateAvgBatch,
-      .combine_batch = &CombineAvgBatch,
-  });
+  registry.AttachAggregateKernel(
+      "min", AggregateKernelSpec{
+                 .state_size = sizeof(MinMaxState),
+                 .state_align = alignof(MinMaxState),
+                 .init = &InitMinMaxState,
+                 .update = &UpdateMinMaxState</*IsMin=*/true>,
+                 .combine = &CombineMinMaxState</*IsMin=*/true>,
+                 .finalize = &FinalizeMinMaxState,
+                 .destroy = &DestroyMinMaxState,
+                 .serialize = &SerializeMinMaxState,
+                 .deserialize = &DeserializeMinMaxState,
+                 .dynamic_bytes = &DynamicBytesMinMaxState,
+                 .update_batch = &UpdateMinMaxBatch</*IsMin=*/true>,
+                 .combine_batch = &CombineMinMaxBatch</*IsMin=*/true>,
+             });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "min",
-      .explain_name = "MIN",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(MinMaxState),
-      .state_align = alignof(MinMaxState),
-      .bind = &BindMinMaxAgg,
-      .init = &InitMinMaxState,
-      .update = &UpdateMinMaxState</*IsMin=*/true>,
-      .combine = &CombineMinMaxState</*IsMin=*/true>,
-      .finalize = &FinalizeMinMaxState,
-      .destroy = &DestroyMinMaxState,
-      .serialize = &SerializeMinMaxState,
-      .deserialize = &DeserializeMinMaxState,
-      .dynamic_bytes = &DynamicBytesMinMaxState,
-      .update_batch = &UpdateMinMaxBatch</*IsMin=*/true>,
-      .combine_batch = &CombineMinMaxBatch</*IsMin=*/true>,
-  });
+  registry.AttachAggregateKernel(
+      "max", AggregateKernelSpec{
+                 .state_size = sizeof(MinMaxState),
+                 .state_align = alignof(MinMaxState),
+                 .init = &InitMinMaxState,
+                 .update = &UpdateMinMaxState</*IsMin=*/false>,
+                 .combine = &CombineMinMaxState</*IsMin=*/false>,
+                 .finalize = &FinalizeMinMaxState,
+                 .destroy = &DestroyMinMaxState,
+                 .serialize = &SerializeMinMaxState,
+                 .deserialize = &DeserializeMinMaxState,
+                 .dynamic_bytes = &DynamicBytesMinMaxState,
+                 .update_batch = &UpdateMinMaxBatch</*IsMin=*/false>,
+                 .combine_batch = &CombineMinMaxBatch</*IsMin=*/false>,
+             });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "max",
-      .explain_name = "MAX",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(MinMaxState),
-      .state_align = alignof(MinMaxState),
-      .bind = &BindMinMaxAgg,
-      .init = &InitMinMaxState,
-      .update = &UpdateMinMaxState</*IsMin=*/false>,
-      .combine = &CombineMinMaxState</*IsMin=*/false>,
-      .finalize = &FinalizeMinMaxState,
-      .destroy = &DestroyMinMaxState,
-      .serialize = &SerializeMinMaxState,
-      .deserialize = &DeserializeMinMaxState,
-      .dynamic_bytes = &DynamicBytesMinMaxState,
-      .update_batch = &UpdateMinMaxBatch</*IsMin=*/false>,
-      .combine_batch = &CombineMinMaxBatch</*IsMin=*/false>,
-  });
+  registry.AttachAggregateKernel(
+      "string_agg", AggregateKernelSpec{
+                        .state_size = sizeof(StringAggState),
+                        .state_align = alignof(StringAggState),
+                        .init = &InitStringAggState,
+                        .update = &UpdateStringAggState,
+                        .combine = &CombineStringAggState,
+                        .finalize = &FinalizeStringAggState,
+                        .destroy = &DestroyStringAggState,
+                        .serialize = &SerializeStringAggState,
+                        .deserialize = &DeserializeStringAggState,
+                        .dynamic_bytes = &DynamicBytesStringAggState,
+                    });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "string_agg",
-      .explain_name = "STRING_AGG",
-      .aliases = {},
-      .min_args = 2,
-      .max_args = 2,
-      .allow_star = false,
-      .state_size = sizeof(StringAggState),
-      .state_align = alignof(StringAggState),
-      .bind = &BindStringAgg,
-      .init = &InitStringAggState,
-      .update = &UpdateStringAggState,
-      .combine = &CombineStringAggState,
-      .finalize = &FinalizeStringAggState,
-      .destroy = &DestroyStringAggState,
-      .serialize = &SerializeStringAggState,
-      .deserialize = &DeserializeStringAggState,
-      .dynamic_bytes = &DynamicBytesStringAggState,
-  });
+  registry.AttachAggregateKernel(
+      "bool_and", AggregateKernelSpec{
+                      .state_size = sizeof(BoolAggState),
+                      .state_align = alignof(BoolAggState),
+                      .init = &InitBoolAggState,
+                      .update = &UpdateBoolAggState</*IsAnd=*/true>,
+                      .combine = &CombineBoolAggState</*IsAnd=*/true>,
+                      .finalize = &FinalizeBoolAggState,
+                      .destroy = nullptr,
+                      .serialize = &SerializeBoolAggState,
+                      .deserialize = &DeserializeBoolAggState,
+                      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/true>,
+                      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/true>,
+                  });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "bool_and",
-      .explain_name = "BOOL_AND",
-      .aliases = {"every"},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(BoolAggState),
-      .state_align = alignof(BoolAggState),
-      .bind = &BindBoolAgg,
-      .init = &InitBoolAggState,
-      .update = &UpdateBoolAggState</*IsAnd=*/true>,
-      .combine = &CombineBoolAggState</*IsAnd=*/true>,
-      .finalize = &FinalizeBoolAggState,
-      .destroy = nullptr,
-      .serialize = &SerializeBoolAggState,
-      .deserialize = &DeserializeBoolAggState,
-      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/true>,
-      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/true>,
-  });
+  registry.AttachAggregateKernel(
+      "bool_or", AggregateKernelSpec{
+                     .state_size = sizeof(BoolAggState),
+                     .state_align = alignof(BoolAggState),
+                     .init = &InitBoolAggState,
+                     .update = &UpdateBoolAggState</*IsAnd=*/false>,
+                     .combine = &CombineBoolAggState</*IsAnd=*/false>,
+                     .finalize = &FinalizeBoolAggState,
+                     .destroy = nullptr,
+                     .serialize = &SerializeBoolAggState,
+                     .deserialize = &DeserializeBoolAggState,
+                     .update_batch = &UpdateBoolAggBatch</*IsAnd=*/false>,
+                     .combine_batch = &CombineBoolAggBatch</*IsAnd=*/false>,
+                 });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "bool_or",
-      .explain_name = "BOOL_OR",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(BoolAggState),
-      .state_align = alignof(BoolAggState),
-      .bind = &BindBoolAgg,
-      .init = &InitBoolAggState,
-      .update = &UpdateBoolAggState</*IsAnd=*/false>,
-      .combine = &CombineBoolAggState</*IsAnd=*/false>,
-      .finalize = &FinalizeBoolAggState,
-      .destroy = nullptr,
-      .serialize = &SerializeBoolAggState,
-      .deserialize = &DeserializeBoolAggState,
-      .update_batch = &UpdateBoolAggBatch</*IsAnd=*/false>,
-      .combine_batch = &CombineBoolAggBatch</*IsAnd=*/false>,
-  });
+  registry.AttachAggregateKernel(
+      "array_agg", AggregateKernelSpec{
+                       .state_size = sizeof(ArrayAggState),
+                       .state_align = alignof(ArrayAggState),
+                       .init = &InitArrayAggState,
+                       .update = &UpdateArrayAggState,
+                       .combine = &CombineArrayAggState,
+                       .finalize = &FinalizeArrayAggState,
+                       .destroy = &DestroyArrayAggState,
+                       .serialize = &SerializeArrayAggState,
+                       .deserialize = &DeserializeArrayAggState,
+                       .dynamic_bytes = &DynamicBytesArrayAggState,
+                   });
 
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "array_agg",
-      .explain_name = "ARRAY_AGG",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(ArrayAggState),
-      .state_align = alignof(ArrayAggState),
-      .bind = &BindArrayAgg,
-      .init = &InitArrayAggState,
-      .update = &UpdateArrayAggState,
-      .combine = &CombineArrayAggState,
-      .finalize = &FinalizeArrayAggState,
-      .destroy = &DestroyArrayAggState,
-      .serialize = &SerializeArrayAggState,
-      .deserialize = &DeserializeArrayAggState,
-      .dynamic_bytes = &DynamicBytesArrayAggState,
-  });
-
-  registry.RegisterAggregate(AggregateFunction{
-      .name = "any_value",
-      .explain_name = "ANY_VALUE",
-      .aliases = {},
-      .min_args = 1,
-      .max_args = 1,
-      .allow_star = false,
-      .state_size = sizeof(AnyValueState),
-      .state_align = alignof(AnyValueState),
-      .bind = &BindAnyValueAgg,
-      .init = &InitAnyValueState,
-      .update = &UpdateAnyValueState,
-      .combine = &CombineAnyValueState,
-      .finalize = &FinalizeAnyValueState,
-      .destroy = &DestroyAnyValueState,
-      .serialize = &SerializeAnyValueState,
-      .deserialize = &DeserializeAnyValueState,
-      .dynamic_bytes = &DynamicBytesAnyValueState,
-  });
+  registry.AttachAggregateKernel(
+      "any_value", AggregateKernelSpec{
+                       .state_size = sizeof(AnyValueState),
+                       .state_align = alignof(AnyValueState),
+                       .init = &InitAnyValueState,
+                       .update = &UpdateAnyValueState,
+                       .combine = &CombineAnyValueState,
+                       .finalize = &FinalizeAnyValueState,
+                       .destroy = &DestroyAnyValueState,
+                       .serialize = &SerializeAnyValueState,
+                       .deserialize = &DeserializeAnyValueState,
+                       .dynamic_bytes = &DynamicBytesAnyValueState,
+                   });
 }
 
-}  // namespace rocksql::function_detail
+}  // namespace rocksql::exec_function_detail

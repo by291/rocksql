@@ -199,8 +199,21 @@ target_link_libraries(rocksql_runtime
     rocksql_common
 )
 
-# 7. `rocksql_core`: binder, functions, planner, optimizer, execution, server.
-add_library(rocksql_core STATIC
+# 7. `rocksql_function`: Pure built-in function metadata descriptors and
+#    `FunctionRegistry` singleton (strictly acyclic over `rocksql_common`).
+add_library(rocksql_function STATIC
+  src/function/builtin_function_metadata.cpp
+  src/function/function_registry.cpp
+)
+target_compile_options(rocksql_function PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_function
+  PUBLIC
+    rocksql_common
+)
+
+# 8. `rocksql_binder`: SQL name/type resolver, bound IR, and built-in function
+#    binders (strictly acyclic over catalog, parser, and function metadata).
+add_library(rocksql_binder STATIC
   src/binder/binder.cpp
   src/binder/bind_ddl.cpp
   src/binder/bind_dml.cpp
@@ -208,21 +221,34 @@ add_library(rocksql_core STATIC
   src/binder/bind_functions.cpp
   src/binder/bind_select.cpp
   src/binder/bound_expr_utils.cpp
-  src/function/function_registry.cpp
-  src/function/function_helpers.cpp
-  src/function/math_functions.cpp
-  src/function/string_functions.cpp
-  src/function/datetime_functions.cpp
-  src/function/jsonb_functions.cpp
-  src/function/array_functions.cpp
-  src/function/pg_catalog_functions.cpp
-  src/function/sequence_functions.cpp
-  src/function/aggregate_functions.cpp
-  src/function/table_functions.cpp
+  src/binder/functions/aggregate_bind.cpp
+  src/binder/functions/array_bind.cpp
+  src/binder/functions/builtin_binders.cpp
+  src/binder/functions/datetime_bind.cpp
+  src/binder/functions/function_bind_helpers.cpp
+  src/binder/functions/jsonb_bind.cpp
+  src/binder/functions/math_bind.cpp
+  src/binder/functions/pg_catalog_bind.cpp
+  src/binder/functions/sequence_bind.cpp
+  src/binder/functions/string_bind.cpp
+  src/binder/functions/table_bind.cpp
+)
+target_compile_options(rocksql_binder PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_binder
+  PUBLIC
+    rocksql_catalog
+    rocksql_parser
+    rocksql_function
+)
+
+# 9. `rocksql_core`: planner, optimizer, execution (incl. function kernels),
+#    DDL executor, and server.
+add_library(rocksql_core STATIC
   src/planner/logical_planner.cpp
   src/planner/physical_planner.cpp
   src/planner/explain.cpp
   src/optimizer/optimizer.cpp
+  src/optimizer/const_eval.cpp
   src/optimizer/constant_folding.cpp
   src/optimizer/outer_join_simplify.cpp
   src/optimizer/predicate_pushdown.cpp
@@ -256,6 +282,17 @@ add_library(rocksql_core STATIC
   src/execution/expr/numeric_ops.cpp
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
+  src/execution/functions/aggregate_kernels.cpp
+  src/execution/functions/array_kernels.cpp
+  src/execution/functions/builtin_kernels.cpp
+  src/execution/functions/datetime_kernels.cpp
+  src/execution/functions/function_eval_helpers.cpp
+  src/execution/functions/jsonb_kernels.cpp
+  src/execution/functions/math_kernels.cpp
+  src/execution/functions/pg_catalog_kernels.cpp
+  src/execution/functions/sequence_kernels.cpp
+  src/execution/functions/string_kernels.cpp
+  src/execution/functions/table_kernels.cpp
   src/execution/fk_enforcer.cpp
   src/execution/olap_plan_classifier.cpp
   src/execution/parallel_executor.cpp
@@ -336,8 +373,7 @@ add_library(rocksql_core STATIC
 target_compile_options(rocksql_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_core
   PUBLIC
-    rocksql_catalog
-    rocksql_parser
+    rocksql_binder
     rocksql_runtime
   PRIVATE
     CLI11::CLI11
@@ -371,6 +407,7 @@ if(BUILD_TESTING)
   # Tier 1a: Consolidated Unit Tests (`rocksql_unit_tests`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_unit_tests
+    tests/unit/test_env_init.cpp
     tests/unit/common_test.cpp
     tests/unit/common_utils_test.cpp
     tests/unit/session_activity_test.cpp
@@ -466,6 +503,7 @@ if(BUILD_TESTING)
   # Tier 1b: Consolidated Embedded Integration Tests (`rocksql_integration_tests`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_integration_tests
+    tests/unit/test_env_init.cpp
     tests/integration/embedded_core_test.cpp
     tests/integration/dml_index_test.cpp
     tests/integration/txn_concurrency_test.cpp

@@ -1024,20 +1024,20 @@ const VirtualColumnDef kPgConstraintCols[] = {
     {"coninhcount", LogicalType{TypeId::INT4}},
     {"connoinherit", LogicalType{TypeId::BOOLEAN}},
     {"conperiod", LogicalType{TypeId::BOOLEAN}},
-    {"conkey", LogicalType{TypeId::TEXT}},
-    {"confkey", LogicalType{TypeId::TEXT}},
+    {"conkey", LogicalType::Array(LogicalType{TypeId::INT4})},
+    {"confkey", LogicalType::Array(LogicalType{TypeId::INT4})},
 };
 
-std::string FormatConKeyArray(std::span<const uint32_t> col_indices) {
-  std::string out = "{";
-  for (size_t i = 0; i < col_indices.size(); ++i) {
-    if (i > 0) {
-      out.push_back(',');
-    }
-    out += std::to_string(col_indices[i] + 1);
+// Materializes a 1-based column attnum array (`INT4[]`, PG OID `1007`) for
+// `pg_constraint.conkey` / `confkey`.
+Value MakeConKeyArrayValue(std::span<const uint32_t> col_indices) {
+  std::vector<Value> elems;
+  elems.reserve(col_indices.size());
+  for (uint32_t col_idx : col_indices) {
+    elems.push_back(Value::MakeInt4(static_cast<int32_t>(col_idx + 1)));
   }
-  out.push_back('}');
-  return out;
+  return Value::MakeArray(LogicalType::Array(LogicalType{TypeId::INT4}),
+                          std::move(elems));
 }
 
 std::string PgFkActionCode(ForeignKeyAction act) {
@@ -1100,10 +1100,11 @@ int64_t ResolveParentConstraintIndexOid(const TableCatalogEntry& parent,
 
 std::vector<Value> MakePgConstraintRow(
     int64_t oid, std::string conname, int64_t ns_oid, std::string contype,
-    int64_t conrelid, int64_t conindid, std::optional<std::string> conkey,
+    int64_t conrelid, int64_t conindid, std::optional<Value> conkey,
     int64_t confrelid = 0, std::string confupdtype = " ",
     std::string confdeltype = " ", std::string confmatchtype = " ",
-    std::optional<std::string> confkey = std::nullopt) {
+    std::optional<Value> confkey = std::nullopt) {
+  const LogicalType int4_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
   return {
       Value::MakeInt8(oid),
       Value::MakeText(std::move(conname)),
@@ -1124,10 +1125,8 @@ std::vector<Value> MakePgConstraintRow(
       Value::MakeInt4(0),      // coninhcount
       Value::MakeBool(false),  // connoinherit
       Value::MakeBool(false),  // conperiod
-      conkey.has_value() ? Value::MakeText(std::move(*conkey))
-                         : Value::Null(LogicalType{TypeId::TEXT}),
-      confkey.has_value() ? Value::MakeText(std::move(*confkey))
-                          : Value::Null(LogicalType{TypeId::TEXT}),
+      conkey.has_value() ? std::move(*conkey) : Value::Null(int4_arr_t),
+      confkey.has_value() ? std::move(*confkey) : Value::Null(int4_arr_t),
   };
 }
 
@@ -1151,7 +1150,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
       const std::vector<Value> pk_row = MakePgConstraintRow(
           PgPkConstraintOid(tbl->table_id), tbl->EffectivePkName(), ns_oid, "p",
           rel_oid, PgPkIndexOid(tbl->table_id),
-          FormatConKeyArray(tbl->pk_col_indices));
+          MakeConKeyArrayValue(tbl->pk_col_indices));
       rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
     }
 
@@ -1169,7 +1168,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
       }
       const std::vector<Value> uq_row = MakePgConstraintRow(
           PgUniqueConstraintOid(idx.index_id), idx.index_name, ns_oid, "u",
-          rel_oid, PgIndexOid(idx.index_id), FormatConKeyArray(cols));
+          rel_oid, PgIndexOid(idx.index_id), MakeConKeyArrayValue(cols));
       rows.push_back(ProjectVirtualRow(uq_row, projected_col_indices));
     }
 
@@ -1193,7 +1192,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
       }
 
       int64_t conindid = 0;
-      std::optional<std::string> confkey;
+      std::optional<Value> confkey;
       auto parent_res = catalog.GetTableById(fk.ref_table_id);
       if (parent_res.ok() && parent_res.value() != nullptr) {
         const TableCatalogEntry& parent = *parent_res.value();
@@ -1206,12 +1205,12 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
             parent_col_indices.push_back(*pidx);
           }
         }
-        confkey = FormatConKeyArray(parent_col_indices);
+        confkey = MakeConKeyArrayValue(parent_col_indices);
       }
 
       const std::vector<Value> fk_row = MakePgConstraintRow(
           PgFkConstraintOid(tbl->table_id, fk.fk_id), fk.name, ns_oid, "f",
-          rel_oid, conindid, FormatConKeyArray(child_col_indices),
+          rel_oid, conindid, MakeConKeyArrayValue(child_col_indices),
           PgTableOid(fk.ref_table_id), PgFkActionCode(fk.on_update),
           PgFkActionCode(fk.on_delete), "s", std::move(confkey));
       rows.push_back(ProjectVirtualRow(fk_row, projected_col_indices));
