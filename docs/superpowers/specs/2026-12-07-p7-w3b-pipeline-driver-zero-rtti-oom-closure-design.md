@@ -1,7 +1,7 @@
 # Phase 7 Wave 3b Design Spec: Single `PipelineDriver`, `PipelineBuilder` Split, Zero `dynamic_cast` & HTAP OOM Closure
 
 - **Date**: 2026-12-07
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R4-pipeline` (Collapse 6 Push/Pull loops in `pipeline.cpp` into 1 composable `PipelineDriver` + split `pipeline.cpp` & `pipeline_builder.cpp`), `R16-rtti` (Eliminate all 25 `dynamic_cast` calls across `src/` via `SinkKind`/`ParallelSinkBase` & virtual source hooks), `R11-oom` (Close all 4 remaining HTAP OOM blind spots: `UnionState`, `DmlReturningState`, `DependentJoinOp`, `PhysicalValues`)
 - **Predecessor**: [Wave 3a](2026-12-07-p7-w3a-temp-block-manager-exec-context-zero-tls-fk-design.md) (`Completed`, `1368033`)
@@ -609,3 +609,14 @@ Add three permanent Wave 3b invariants to `scripts/check_layer_deps.py`:
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - `ctest --preset asan-ubsan` on pipeline, parallel, streaming, union, returning, lateral/decorrelation, values, spill, and Phase 5/6 suites (0 errors).
    - `ctest --preset tsan` on parallel, DAG, gather, union, lateral, streaming, and Phase 5/6 suites (0 data races).
+
+---
+
+## 6. Verification Summary
+
+- **Commits**: `c8c1019` (spec & plan) -> `3cbf235` (zero `dynamic_cast` via `ParallelSinkBase` & `SetWindowPartitionKeyCount`) -> `80c2422` (O(1) streaming `DependentJoinOp` & zero-clone tracked `PhysicalValues`) -> `2f52699` (`UnionState` & `DmlReturningState` `MemoryTracker` + `TempBlockStream` spill) -> `6643af8` (unified `PipelineDriver` + 5-TU `pipeline` split) -> `a45dd82` (5-TU `PipelineBuilder` domain split + `pipeline_builder_internal.hpp`) -> `9f9dbcd` (compile-firewall rules `2p`/`2q`/`2r`) -> `b08f442` (adversarial whole-branch review fixes: non-spillable `MemoryTracker` bucket alignment, active `ParallelGather` move safety, `UnionSink::CombineTypedWorkers` `ShouldSpill()` & cap, `EnterDrainOnlyMode` telemetry reset, `chunk->capacity()` bounds) -> `ae5a464` (`phase5_4b_test.cpp` `Session` before `Database` teardown order fix).
+- **Compile-Firewall (`python3 scripts/check_layer_deps.py`)**: **PASS** (`152 headers, 170 TUs`; rules `2a`–`2r` all `[OK]`, including **0** `dynamic_cast<` in `src/`, strict `pipeline_builder_internal.hpp` privacy, and zero `execution/operator.hpp` / `execution/operators/*` transitive includes in `pipeline.hpp` & `pipeline_driver.hpp`).
+- **Compiler Warnings (`-Wall -Wextra -Wpedantic`)**: **0 warnings** across `default`, `asan-ubsan`, and `tsan`.
+- **Default Functional Gate**: **881/881** non-E2E unit/integration/SLT tests PASS (100%, 60.16s) + **1/1 `e2e_pytest`** (100 live PG wire E2E tests, 18.75s) PASS.
+- **ASan+UBSan Gate**: **183/183** targeted pipeline, parallel, streaming, union/setops, returning, lateral/decorrelation, values, spill, and Phase 4/5/6 tests PASS (0 memory/UB errors, 16.30s).
+- **TSan Gate**: **124/124** targeted parallel, DAG, gather, streaming, union/setops, returning, lateral/decorrelation, runtime-filter, and Phase 5/6 tests PASS (0 data races, 23.79s).
