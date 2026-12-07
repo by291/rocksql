@@ -1721,9 +1721,6 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       return st;
     }
     initialized_ = true;
-    if (Status st = AdvanceToNextValidRange(); !st.ok()) {
-      return st;
-    }
   }
 
   if (iter_ != nullptr && !iter_->status().ok()) {
@@ -1931,9 +1928,13 @@ class IndexScanWorkerSource final : public PhysicalSource {
 
   [[nodiscard]] Result<SourceResult> GetDataPointSlice(DataChunk* chunk) {
     const IndexDecodeContext decode_ctx = MakeDecodeContext();
+    const size_t batch_cap =
+        (chunk->capacity() > 0)
+            ? std::min(kStandardVectorSize, chunk->capacity())
+            : kStandardVectorSize;
     size_t row_count = 0;
 
-    while (row_count < kStandardVectorSize) {
+    while (row_count < batch_cap) {
       if (global_->exec_ctx != nullptr) {
         if (Status st = global_->exec_ctx->CheckCancelled(); !st.ok()) {
           return st;
@@ -1951,8 +1952,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
             std::min(start + global_->point_stride, global_->point_keys.size());
       }
 
-      const size_t slice_len = std::min(kStandardVectorSize - row_count,
-                                        cur_point_end_ - cur_point_pos_);
+      const size_t slice_len =
+          std::min(batch_cap - row_count, cur_point_end_ - cur_point_pos_);
       const size_t slice_start = cur_point_pos_;
       cur_point_pos_ += slice_len;
 
@@ -2048,9 +2049,13 @@ class IndexScanWorkerSource final : public PhysicalSource {
 
     auto on_cancelled = [&]() noexcept { ReleaseRangeSlot(); };
 
+    const size_t batch_cap =
+        (chunk->capacity() > 0)
+            ? std::min(kStandardVectorSize, chunk->capacity())
+            : kStandardVectorSize;
     return ExecuteRangeScanBatch(
-        decode_ctx, kStandardVectorSize, global_->active_rfs, global_->exec_ctx,
-        chunk, &batch_pk_keys_, &rf_jsonb_scratch_,
+        decode_ctx, batch_cap, global_->active_rfs, global_->exec_ctx, chunk,
+        &batch_pk_keys_, &rf_jsonb_scratch_,
         global_->telemetry != nullptr ? &perf_accum_ : nullptr,
         &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
         on_batch_keys_collected, on_cancelled);

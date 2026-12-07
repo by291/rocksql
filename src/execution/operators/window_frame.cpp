@@ -253,7 +253,6 @@ void WindowPartitionStore::SealActiveResidentChunk() {
   WindowPageMeta meta;
   meta.start_row = active_page_start_row_;
   meta.row_count = static_cast<uint32_t>(active_chunk_.size());
-  meta.logical_bytes = active_row_bytes_;
   meta.resident_tracked_bytes = active_tracked_bytes_;
   meta.resident_chunk = std::move(active_chunk_);
 
@@ -268,9 +267,8 @@ void WindowPartitionStore::SealActiveResidentChunk() {
 }
 
 Status WindowPartitionStore::CreateSpilledBlockPage(
-    uint64_t start_row, uint32_t row_count, uint64_t logical_bytes,
-    std::vector<uint8_t> block_buf, TempBlockManager* tbm,
-    std::vector<WindowPageMeta>* out) {
+    uint64_t start_row, uint32_t row_count, std::vector<uint8_t> block_buf,
+    TempBlockManager* tbm, std::vector<WindowPageMeta>* out) {
   auto id_res = tbm->CreateBlock(std::move(block_buf), tracker_,
                                  SpillCompressionForExec(exec_ctx_));
   if (!id_res.ok()) {
@@ -291,7 +289,6 @@ Status WindowPartitionStore::CreateSpilledBlockPage(
   WindowPageMeta meta;
   meta.start_row = start_row;
   meta.row_count = row_count;
-  meta.logical_bytes = logical_bytes;
   meta.block = std::move(handle);
   out->push_back(std::move(meta));
   return Status::Ok();
@@ -311,7 +308,6 @@ Status WindowPartitionStore::FlushActiveSpillPage() {
 
   const uint32_t rows = active_spill_rows_;
   const uint64_t start_row = active_page_start_row_;
-  const uint64_t logical_bytes = static_cast<uint64_t>(active_spill_buf_.size());
   std::vector<uint8_t> block_buf;
   block_buf.swap(active_spill_buf_);
 
@@ -319,8 +315,8 @@ Status WindowPartitionStore::FlushActiveSpillPage() {
   active_page_start_row_ += rows;
   max_page_rows_observed_ = std::max(max_page_rows_observed_, rows);
 
-  return CreateSpilledBlockPage(start_row, rows, logical_bytes,
-                                std::move(block_buf), tbm, &pages_);
+  return CreateSpilledBlockPage(start_row, rows, std::move(block_buf), tbm,
+                                &pages_);
 }
 
 Status WindowPartitionStore::TransitionToSpilled() {
@@ -359,7 +355,6 @@ Status WindowPartitionStore::TransitionToSpilled() {
   struct SerializedSubPage {
     uint64_t start_row = 0;
     uint32_t row_count = 0;
-    uint64_t logical_bytes = 0;
     std::vector<uint8_t> buf;
   };
 
@@ -396,7 +391,6 @@ Status WindowPartitionStore::TransitionToSpilled() {
 
       AppendLengthPrefixedRow(row_serialize_scratch_, &cur.buf);
       ++cur.row_count;
-      cur.logical_bytes += static_cast<uint64_t>(row_serialize_scratch_.size());
 
       if (cur.row_count >= max_page_rows_ ||
           cur.buf.size() >= target_page_bytes_) {
@@ -421,7 +415,6 @@ Status WindowPartitionStore::TransitionToSpilled() {
     for (SerializedSubPage& sub : sub_pages) {
       new_max_rows = std::max(new_max_rows, sub.row_count);
       if (Status st = CreateSpilledBlockPage(sub.start_row, sub.row_count,
-                                             sub.logical_bytes,
                                              std::move(sub.buf), tbm,
                                              &spilled_pages);
           !st.ok()) {

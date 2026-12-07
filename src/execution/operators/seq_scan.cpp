@@ -1037,11 +1037,15 @@ class SeqScanWorkerSource final : public PhysicalSource {
       return FetchModeBBatch(arena, cap);
     };
 
+    const size_t batch_cap =
+        (chunk->capacity() > 0)
+            ? std::min(kStandardVectorSize, chunk->capacity())
+            : kStandardVectorSize;
     auto ensure_init = []() -> Result<bool> { return true; };
     auto on_cleanup = [&]() noexcept { ReleaseBuffers(); };
 
-    return kernel_.RunBatch(kStandardVectorSize, chunk, ensure_init,
-                            fetch_parallel, on_cleanup);
+    return kernel_.RunBatch(batch_cap, chunk, ensure_init, fetch_parallel,
+                            on_cleanup);
   }
 
  private:

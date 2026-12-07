@@ -108,9 +108,8 @@ class ScopedAggState {
 // -----------------------------------------------------------------------------
 
 struct WindowPageMeta {
-  uint64_t start_row = 0;      // Inclusive global partition row index
-  uint32_t row_count = 0;      // 1 .. max_page_rows (<= 1024)
-  uint64_t logical_bytes = 0;  // O(1) incremental logical payload bytes
+  uint64_t start_row = 0;  // Inclusive global partition row index
+  uint32_t row_count = 0;  // 1 .. max_page_rows (<= 1024)
   uint64_t first_peer_group = 0;
   uint64_t last_peer_group = 0;
 
@@ -255,7 +254,6 @@ class WindowPartitionStore {
   [[nodiscard]] Status TransitionToSpilled();
   [[nodiscard]] Status CreateSpilledBlockPage(uint64_t start_row,
                                               uint32_t row_count,
-                                              uint64_t logical_bytes,
                                               std::vector<uint8_t> block_buf,
                                               TempBlockManager* tbm,
                                               std::vector<WindowPageMeta>* out);
