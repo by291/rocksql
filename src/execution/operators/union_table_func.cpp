@@ -161,11 +161,26 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
 // UnionState
 // -----------------------------------------------------------------------------
 
+namespace {
+
+[[nodiscard]] bool CanSpillUnionContext(const ExecContext* ctx) noexcept {
+  if (ctx == nullptr) {
+    return false;
+  }
+  const TempBlockManager* tbm = ctx->services.temp_block_manager;
+  if (tbm != nullptr && !tbm->spill_dir().empty()) {
+    return true;
+  }
+  return !ctx->config.spill_dir.empty();
+}
+
+}  // namespace
+
 UnionState::BranchBuffer::BranchBuffer(
     std::vector<LogicalType> types, const ExecContext* ctx,
     std::shared_ptr<SpillableStageGroup> group)
     : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
-              ctx != nullptr ? ctx->config.work_mem_bytes : 0,
+              CanSpillUnionContext(ctx) ? ctx->config.work_mem_bytes : 0,
               ExecMemoryClass(ctx)),
       layout(std::move(types)) {
   if (group != nullptr) {
@@ -188,7 +203,8 @@ UnionState::UnionState(std::vector<LogicalType> types, const ExecContext* ctx,
       exec_ctx(ctx),
       telemetry(tel),
       plan_node(node) {
-  if (ctx != nullptr && ctx->services.memory_manager != nullptr) {
+  if (ctx != nullptr && ctx->services.memory_manager != nullptr &&
+      CanSpillUnionContext(ctx)) {
     stage_group =
         std::make_shared<SpillableStageGroup>(ctx->services.memory_manager);
   }
@@ -218,11 +234,7 @@ UnionState::BranchBuffer* UnionState::EnsureLegacyBranch() {
 }
 
 bool UnionState::CanSpill() const noexcept {
-  if (exec_ctx == nullptr) {
-    return false;
-  }
-  return exec_ctx->services.temp_block_manager != nullptr ||
-         !exec_ctx->config.spill_dir.empty();
+  return CanSpillUnionContext(exec_ctx);
 }
 
 Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
@@ -235,7 +247,9 @@ Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
   TempBlockManager* tbm = nullptr;
   if (exec_ctx != nullptr) {
     tbm = exec_ctx->services.temp_block_manager;
-    dir = (tbm != nullptr) ? tbm->spill_dir() : exec_ctx->config.spill_dir;
+    dir = (tbm != nullptr && !tbm->spill_dir().empty())
+              ? tbm->spill_dir()
+              : exec_ctx->config.spill_dir;
     codec = exec_ctx->config.spill_compression;
   }
 
@@ -644,12 +658,30 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
     }
 
     if (src->in_mem_tuples != nullptr) {
+      // When spill storage is disabled, verify the worker's footprint fits
+      // inside `max_query_memory_bytes` before absorbing its rows into
+      // `target` (safe because `target->tracker` uses `NON_SPILLABLE` bucket
+      // whenever `!state_->CanSpill()`).
+      if (!state_->CanSpill() && state_->exec_ctx != nullptr &&
+          state_->exec_ctx->services.memory_manager != nullptr) {
+        const uint64_t est = src->tracker.used_bytes();
+        if (est > 0) {
+          if (!target->tracker.TryReserveNonSpillable(est)) {
+            cleanup_workers();
+            target->Cleanup();
+            return Status::Error(
+                SqlState::OUT_OF_MEMORY,
+                "UNION materialization buffer exceeded max_query_memory_bytes");
+          }
+          target->tracker.Release(est);
+        }
+      }
+
       if (target->in_mem_tuples == nullptr) {
         target->in_mem_tuples = std::make_unique<TupleDataCollection>(
             target->layout, &target->tracker);
       }
       const uint64_t lcount = src->in_mem_tuples->RowCount();
-      const uint64_t stage_wm = target->tracker.StageWorkMemBytes();
 
       for (uint64_t r = 0; r < lcount; ++r) {
         if ((r % kUnionCancelCheckStride) == 0 && state_->exec_ctx != nullptr) {
@@ -682,8 +714,7 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
             src->in_mem_tuples->RowPtr(r));
         ++target->row_count;
 
-        if (state_->CanSpill() && stage_wm > 0 &&
-            target->tracker.used_bytes() > stage_wm) {
+        if (state_->CanSpill() && target->tracker.ShouldSpill()) {
           if (Status st = state_->SpillBranchToDisk(target); !st.ok()) {
             cleanup_workers();
             target->Cleanup();
@@ -729,11 +760,19 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
 
   chunk->Reset();
   const size_t ncols = output_types_.size();
+  const size_t batch_cap =
+      std::min<size_t>(kStandardVectorSize, chunk->capacity());
+  if (batch_cap == 0) {
+    Close();
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "UnionSource::GetData called with zero-capacity chunk");
+  }
   const size_t num_branches =
       state_->use_branch_slots ? state_->branches.size() : size_t{1};
   size_t out_idx = 0;
 
-  while (branch_cursor_ < num_branches && out_idx < kStandardVectorSize) {
+  while (branch_cursor_ < num_branches && out_idx < batch_cap) {
     UnionState::BranchBuffer* cur =
         state_->use_branch_slots ? state_->branches[branch_cursor_].get()
                                  : state_->legacy_branch.get();
@@ -754,7 +793,7 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
       }
 
       const size_t take = static_cast<size_t>(
-          std::min<uint64_t>(kStandardVectorSize - out_idx,
+          std::min<uint64_t>(batch_cap - out_idx,
                              cur->in_mem_tuples->RowCount() - cursor_));
       GatherContiguousRows(*cur->in_mem_tuples, cursor_, take, ncols, chunk,
                            out_idx);
@@ -780,7 +819,7 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
       }
     }
 
-    while (out_idx < kStandardVectorSize && spill_reader_->Valid()) {
+    while (out_idx < batch_cap && spill_reader_->Valid()) {
       if (Status st = cur->layout.DeserializeRowToChunk(
               spill_reader_->Payload(), 0, ncols, chunk, out_idx);
           !st.ok()) {
@@ -858,16 +897,23 @@ class UnionWorkerSource final : public PhysicalSource {
                            "UnionWorkerSource::GetData null argument");
     }
 
+    const size_t batch_cap =
+        std::min<size_t>(kStandardVectorSize, chunk->capacity());
+    if (batch_cap == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "UnionWorkerSource::GetData called with zero-capacity chunk");
+    }
+
     const uint64_t total = global_->total_rows;
     const uint64_t start = global_->next_row.fetch_add(
-        kStandardVectorSize, std::memory_order_relaxed);
+        batch_cap, std::memory_order_relaxed);
     if (start >= total) {
       chunk->Reset();
       return SourceResult::FINISHED;
     }
 
-    const uint64_t end =
-        std::min<uint64_t>(start + kStandardVectorSize, total);
+    const uint64_t end = std::min<uint64_t>(start + batch_cap, total);
     const size_t count = static_cast<size_t>(end - start);
     const size_t ncols = global_->output_types.size();
 
@@ -922,6 +968,12 @@ Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "UnionSource::CreateGlobalSourceState called with unfinalized state");
+  }
+  if (state_->AnyBranchSpilled()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "UnionSource::CreateGlobalSourceState cannot parallelize spilled "
+        "UnionState");
   }
 
   auto gs = std::make_shared<UnionGlobalState>();

@@ -58,6 +58,11 @@ void PipelineDriver::EnsureInitialized() {
 
 void PipelineDriver::EnterDrainOnlyMode(size_t drain_op_idx,
                                         size_t new_batch_capacity) {
+  // Flush any prior pull-phase telemetry before resetting local counters so
+  // stats are neither dropped nor double-counted across the mode transition.
+  FlushTelemetry();
+  local_tel_ = detail::LocalTelemetry{};
+
   source_ = nullptr;
   source_exhausted_ = true;
   finished_ = false;
@@ -80,7 +85,6 @@ void PipelineDriver::EnterDrainOnlyMode(size_t drain_op_idx,
     local_tel_.op_rows.assign(ops_.size(), 0);
     local_tel_.op_ms.assign(ops_.size(), 0.0);
     local_tel_.op_touched.assign(ops_.size(), 0);
-    local_tel_.flushed = false;
   }
 
   initialized_ = true;

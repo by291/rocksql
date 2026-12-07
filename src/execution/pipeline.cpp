@@ -267,10 +267,13 @@ Pipeline::Pipeline(std::unique_ptr<PhysicalSource> source,
       telemetry_(telemetry) {}
 
 Pipeline&& Pipeline::PrepareForMove(Pipeline&& other) noexcept {
-  // Drain any in-flight Yield-on-Full Gather workers strictly BEFORE member
-  // initializers move `source_`, `operators_`, or `op_plan_nodes_`.
+  // Drain any in-flight Yield-on-Full Gather workers AND close stream state
+  // strictly BEFORE member initializers move `source_`, `operators_`, or
+  // `op_plan_nodes_`, so the moved-to `Pipeline` never observes a half-closed
+  // streaming cursor (`initialized == true`, `gather_ == nullptr`,
+  // `driver == nullptr`).
   if (other.gather_ != nullptr) {
-    other.CloseParallelGather();
+    other.CloseStream();
   }
   return std::move(other);
 }
@@ -304,7 +307,7 @@ Pipeline& Pipeline::operator=(Pipeline&& other) noexcept {
 
   CloseStream();
   if (other.gather_ != nullptr) {
-    other.CloseParallelGather();
+    other.CloseStream();
   }
 
   owned_exec_ctx_ = std::move(other.owned_exec_ctx_);
@@ -1278,6 +1281,11 @@ Result<SourceResult> Pipeline::PullNextChunk(DataChunk* out_chunk) {
     }
     // `std::nullopt` signals clean handoff from parallel Gather to sequential
     // post-gather coordinator `Drain()` via `stream_.driver`.
+  }
+
+  if (stream_.driver == nullptr) {
+    CloseStream();
+    return SourceResult::FINISHED;
   }
 
   auto step_res = stream_.driver->NextChunk(out_chunk);

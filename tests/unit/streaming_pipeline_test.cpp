@@ -28,6 +28,8 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
+#include "execution/operators/dml_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline_driver.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/status.hpp"
@@ -597,6 +599,87 @@ TEST(PipelineDriverTest, EarlyFinishDownstreamFanoutDrainAndSinkStop) {
     ASSERT_TRUE(r2.ok());
     EXPECT_EQ(r2.value(), SourceResult::FINISHED);
     driver.Close(/*close_operators=*/true);
+  }
+}
+
+TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap) {
+  // Configure a MemoryManager with non-zero `work_mem_bytes` and NO spill
+  // directory (`!CanSpill()`). Both `DmlReturningState` and `UnionState` must
+  // use the `NON_SPILLABLE` bucket so `CurrentBytes()` returns strictly to 0
+  // upon cleanup, and sources must clamp output batches to `chunk->capacity()`.
+  MemoryManager mem_mgr(/*max_query_memory_bytes=*/16ull * 1024 * 1024);
+  ExecContext ctx;
+  ctx.services.memory_manager = &mem_mgr;
+  ctx.config.work_mem_bytes = 64ull * 1024;
+  ctx.config.spill_dir.clear();
+  ctx.services.temp_block_manager = nullptr;
+
+  const std::vector<LogicalType> types = {LogicalType{TypeId::INT4},
+                                          LogicalType{TypeId::TEXT}};
+
+  // 1. `DmlReturningState` non-spillable accounting & cleanup.
+  {
+    auto ret = std::make_shared<DmlReturningState>(types, &ctx);
+    for (int32_t i = 0; i < 200; ++i) {
+      std::vector<Value> row = {Value::MakeInt4(i),
+                                Value::MakeText("non_spill_ret_payload")};
+      ASSERT_TRUE(ret->AppendRow(row).ok());
+    }
+    ASSERT_TRUE(ret->MarkFinalized(200).ok());
+    EXPECT_GT(mem_mgr.CurrentBytes(), 0u);
+
+    DmlReturningSource src(ret);
+    DataChunk out;
+    out.Initialize(types, kStandardVectorSize);
+    size_t total = 0;
+    while (true) {
+      auto r = src.GetData(&out);
+      ASSERT_TRUE(r.ok());
+      if (r.value() == SourceResult::FINISHED) {
+        break;
+      }
+      total += out.size();
+    }
+    EXPECT_EQ(total, 200u);
+    src.Close();
+    ret.reset();
+    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  }
+
+  // 2. `UnionState` non-spillable accounting + small `chunk->capacity()` clamp.
+  {
+    auto ustate = std::make_shared<UnionState>(types, &ctx);
+    ustate->InitBranches(1);
+    UnionSink sink(ustate, /*branch_idx=*/0, /*total_branches=*/1);
+
+    DataChunk in;
+    in.Initialize(types, 64);
+    for (size_t i = 0; i < 64; ++i) {
+      in.data(0).SetValue(i, Value::MakeInt4(static_cast<int32_t>(i)));
+      in.data(1).SetValue(i, Value::MakeText("union_non_spill_payload"));
+    }
+    in.SetCardinality(64);
+    ASSERT_TRUE(sink.Consume(in).ok());
+    ASSERT_TRUE(sink.Finalize().ok());
+    EXPECT_GT(mem_mgr.CurrentBytes(), 0u);
+
+    UnionSource src(ustate, types);
+    DataChunk small_out;
+    small_out.Initialize(types, 16);
+    size_t total = 0;
+    while (true) {
+      auto r = src.GetData(&small_out);
+      ASSERT_TRUE(r.ok());
+      if (r.value() == SourceResult::FINISHED) {
+        break;
+      }
+      EXPECT_LE(small_out.size(), 16u);
+      total += small_out.size();
+    }
+    EXPECT_EQ(total, 64u);
+    src.Close();
+    ustate.reset();
+    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
   }
 }
 

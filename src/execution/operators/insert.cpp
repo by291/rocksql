@@ -29,12 +29,27 @@ namespace rocksql {
 // DmlReturningState & DmlReturningSource (Tracked & Spillable RETURNING Buffer)
 // =============================================================================
 
+namespace {
+
+[[nodiscard]] bool CanSpillContext(const ExecContext* ctx) noexcept {
+  if (ctx == nullptr) {
+    return false;
+  }
+  const TempBlockManager* tbm = ctx->services.temp_block_manager;
+  if (tbm != nullptr && !tbm->spill_dir().empty()) {
+    return true;
+  }
+  return !ctx->config.spill_dir.empty();
+}
+
+}  // namespace
+
 DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
                                      const ExecContext* ctx,
                                      detail::PipelineTelemetryTable* tel,
                                      const PhysicalPlanNode* node)
     : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
-              ctx != nullptr ? ctx->config.work_mem_bytes : 0,
+              CanSpillContext(ctx) ? ctx->config.work_mem_bytes : 0,
               ExecMemoryClass(ctx)),
       output_types(std::move(types)),
       layout(output_types),
@@ -45,11 +60,7 @@ DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
 DmlReturningState::~DmlReturningState() noexcept { Cleanup(); }
 
 bool DmlReturningState::CanSpill() const noexcept {
-  if (exec_ctx == nullptr) {
-    return false;
-  }
-  return exec_ctx->services.temp_block_manager != nullptr ||
-         !exec_ctx->config.spill_dir.empty();
+  return CanSpillContext(exec_ctx);
 }
 
 void DmlReturningState::ReportTelemetry() noexcept {
@@ -137,7 +148,9 @@ Status DmlReturningState::SpillResidentToDisk() {
   TempBlockManager* tbm = nullptr;
   if (exec_ctx != nullptr) {
     tbm = exec_ctx->services.temp_block_manager;
-    dir = (tbm != nullptr) ? tbm->spill_dir() : exec_ctx->config.spill_dir;
+    dir = (tbm != nullptr && !tbm->spill_dir().empty())
+              ? tbm->spill_dir()
+              : exec_ctx->config.spill_dir;
     codec = exec_ctx->config.spill_compression;
   }
 
@@ -208,9 +221,17 @@ Status DmlReturningState::AppendRow(std::span<const Value> user_row) {
   assert(user_row.size() == output_types.size());
 
   // Spilled path: buffer into a single reusable `spill_staging_chunk` and
-  // flush to `TempBlockStream` every `kStandardVectorSize` rows.
+  // flush to `TempBlockStream` whenever the chunk reaches `kStandardVectorSize`
+  // rows or exceeds a 1 MiB payload ceiling (bounding transient RAM on wide
+  // TEXT/BYTEA/JSONB returning rows).
   if (spilled) {
-    if (spill_staging_chunk.size() >= kStandardVectorSize) {
+    constexpr uint64_t kMaxSpillStagingBytes = 1024ull * 1024ull;
+    const size_t cur_n = spill_staging_chunk.size();
+    const bool over_byte_cap =
+        (cur_n > 0 && (cur_n & 15u) == 0u &&
+         EstimateChunkMemoryBytes(spill_staging_chunk) >=
+             kMaxSpillStagingBytes);
+    if (cur_n >= kStandardVectorSize || over_byte_cap) {
       if (Status st = FlushStagingChunkToSpill(); !st.ok()) {
         return st;
       }
@@ -376,9 +397,17 @@ Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
   }
 
   const size_t ncols = output_types_.size();
+  const size_t batch_cap =
+      std::min<size_t>(kStandardVectorSize, chunk->capacity());
+  if (batch_cap == 0) {
+    Close();
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "DmlReturningSource::GetData called with zero-capacity chunk");
+  }
   size_t out_row = 0;
 
-  while (out_row < kStandardVectorSize && spill_reader_->Valid()) {
+  while (out_row < batch_cap && spill_reader_->Valid()) {
     if (Status st = state_->layout.DeserializeRowToChunk(
             spill_reader_->Payload(), 0, ncols, chunk, out_row);
         !st.ok()) {
