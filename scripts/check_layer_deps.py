@@ -357,6 +357,9 @@ def main() -> int:
     dead_headers = {
         "common/shared_gate.hpp",
         "execution/memory_manager.hpp",
+        "optimizer/const_eval.hpp",
+        "planner/physical_lowering_helpers.hpp",
+        "planner/planner.hpp",
         "server/stats_analyzer.hpp",
         "server/wire/worker_pool.hpp",
     }
@@ -915,7 +918,86 @@ def main() -> int:
             "optimizer/ (zero execution/) isolation + value_internal.hpp privacy enforced"
         )
 
-    # 3. Compute & enforce module-level dependency graph SCC ceiling.
+    # 2v. Physical-plan & execution compile firewall:
+    #     - `src/execution/`: zero transitive includes of `binder/`, `parser/`,
+    #       `optimizer/`, `ddl/`, `server/`, or logical planner headers
+    #       (`planner/{logical_plan,logical_plan_visitor,logical_planner}.hpp`).
+    #     - `src/planner/`: zero transitive includes of `optimizer/`,
+    #       `execution/`, `ddl/`, or `server/`.
+    #     - `rocksql_physical_plan` files (`planner/{plan_types,physical_expr,
+    #       physical_expr_visitor,physical_plan,explain,const_eval}.{hpp,cpp}`):
+    #       zero transitive includes of `binder/`, `parser/`, logical planner
+    #       headers, `optimizer/`, `execution/`, `ddl/`, or `server/`.
+    logical_planner_headers = {
+        "planner/logical_plan.hpp",
+        "planner/logical_plan_visitor.hpp",
+        "planner/logical_planner.hpp",
+    }
+    exec_forbidden_mods = {"binder", "parser", "optimizer", "ddl", "server"}
+    exec_firewall_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("execution/")
+        for inc in incs
+        if module_of(inc) in exec_forbidden_mods or inc in logical_planner_headers
+    )
+
+    planner_forbidden_mods = {"optimizer", "execution", "ddl", "server"}
+    planner_firewall_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel.startswith("planner/")
+        for inc in incs
+        if module_of(inc) in planner_forbidden_mods
+    )
+
+    physical_plan_files = {
+        "planner/plan_types.hpp",
+        "planner/physical_expr.hpp",
+        "planner/physical_expr.cpp",
+        "planner/physical_expr_visitor.hpp",
+        "planner/physical_plan.hpp",
+        "planner/physical_plan.cpp",
+        "planner/explain.hpp",
+        "planner/explain.cpp",
+        "planner/const_eval.hpp",
+        "planner/const_eval.cpp",
+    }
+    phys_plan_forbidden_mods = {
+        "binder",
+        "parser",
+        "optimizer",
+        "execution",
+        "ddl",
+        "server",
+    }
+    phys_plan_firewall_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if rel in physical_plan_files
+        for inc in incs
+        if module_of(inc) in phys_plan_forbidden_mods
+        or inc in logical_planner_headers
+    )
+
+    if exec_firewall_leaks or planner_firewall_leaks or phys_plan_firewall_leaks:
+        failures.append(
+            "Physical-plan / execution firewall (Rule 2v) violations: "
+            f"execution={exec_firewall_leaks}, planner={planner_firewall_leaks}, "
+            f"physical_plan={phys_plan_firewall_leaks}"
+        )
+        print(
+            "  [FAIL] Rule 2v physical-plan/execution firewall violations: "
+            f"execution={exec_firewall_leaks}, planner={planner_firewall_leaks}, "
+            f"physical_plan={phys_plan_firewall_leaks}"
+        )
+    else:
+        print(
+            "  [OK]   execution/, planner/, and rocksql_physical_plan compile "
+            "firewall enforced (zero binder/parser/optimizer/logical_plan leaks)"
+        )
+
+    # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
     for rel, incs in direct_local.items():
@@ -930,16 +1012,16 @@ def main() -> int:
                 mod_edges[src_mod].add(dst_mod)
 
     sccs = [c for c in tarjan_scc(mod_nodes, mod_edges) if len(c) > 1]
-    print("\nModule-level strongly connected components (ceiling: <= 1 cycle of <= 2 modules):")
+    print("\nModule-level strongly connected components (ceiling: 0 cycles):")
     if sccs:
         for comp in sccs:
             print(f"  cycle: {' <-> '.join(comp)}")
     else:
         print("  none (acyclic module graph)")
 
-    if len(sccs) > 1 or any(len(c) > 2 for c in sccs):
+    if sccs:
         failures.append(
-            f"Module SCC ceiling exceeded (limit <= 1 cycle of <= 2 modules): {sccs}"
+            f"Module SCC ceiling exceeded (limit 0 cycles): {sccs}"
         )
 
     if failures:
