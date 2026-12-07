@@ -1,7 +1,7 @@
 # Phase 7 Wave 3a Design Spec: `TempBlockManager`, Split `ExecContext`, Zero Session TLS & `FkEnforcer` Decoupling
 
 - **Date**: 2026-12-07
-- **Status**: Approved
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R11-core` (Unified `TempBlockManager` with `LZ4` default + GUC-selectable `Zstd level 1` & unified `XXH3_64bits` hashing), `R19` (Split `ExecContext` into `EngineServices`/`QueryConfig`/`QueryState` + `DataChunk::DetachSharedBuffers()`), `R10` (Eliminate all 4 session/execution `thread_local` clusters via `CatalogView` & explicit `TimeZoneSpec*`/`ViewExpandState*`), `R7-fk` (Remove `Parser::ParseExpr` & `Binder::Bind*` from `FkEnforcer`)
 - **Predecessor**: [Wave 2b](2026-12-07-p7-w2b-session-wire-decoupling-unified-exec-scheduler-design.md) (`Completed`, `2a9303b`)
@@ -501,3 +501,29 @@ Add three permanent Wave 3a enforcement checks:
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS — live PG wire E2E).
    - `ctest --preset asan-ubsan` on spill, DDL, FK, timezone, catalog/view, parallel execution, streaming, wire, and Phase 6 suites (0 errors).
    - `ctest --preset tsan` on concurrency, parallel execution, spill, FK, timezone/search_path, and Phase 6 suites (0 races).
+
+---
+
+## 6. Verification Summary
+
+All commits landed cleanly on `main` (`29e17a6..1d91f8d`):
+- `29e17a6` — Wave 3a design spec & TDD implementation plan
+- `8e610de` — `TempBlockManager` (`src/common/io/temp_block_manager.{hpp,cpp}`) with `LZ4` default + GUC-selectable `Zstd level 1` / `none` (`spill_compression` / `enable_spill_compression`), `TempBlockStream`, and migration of `SpillableRowStream` (`AlterTableExecutor`) + `execution/spill_stream`
+- `5e001d9` — Unified `RowLayout` hashing on `XXH3_64bits` + `DataChunk::DetachSharedBuffers()` / `Vector::DetachSharedBuffer()`
+- `8e6e046` — Pre-bound transitive FK cascade expressions (`Binder::BindFkCascadeExprs` / `FkCascadeExprMap`) removing `Parser` & `Binder` from `src/execution/fk_enforcer.cpp`
+- `f8e2a16` — Split `ExecContext` into `EngineServices`, `QueryConfig`, and `QueryState`
+- `7afa10d` — Removed `TimeZone` (`ScopedTimeZone` / `CurrentTimeZone()` / `g_thread_timezone`) and view-expand (`ScopedViewExpandState` / `tls_view_expand_state`) `thread_local` globals
+- `b6e305a` — Replaced catalog transaction overlay (`ScopedCatalogTxnView`) and `search_path` (`ScopedSearchPath`) TLS with explicit non-implicit `CatalogView` + `CatalogReadContext`
+- `4421ce0` — Enforced compile-firewall rules **2m** (zero `Parser`/`Binder` in `src/execution/`), **2n** (zero session/query TLS + 6-file mechanical `thread_local` allowlist), and **2o** (zero raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` in `src/ddl/` and `src/execution/`) in `scripts/check_layer_deps.py`
+- `741553d` — Adversarial whole-branch review fixes: concurrent `PinBlock` reload re-check preventing UAF & reservation double-counting, concurrent `EvictBlock` `disk_path` race & accurate spill stats accounting, pre-allocation frame header validation, zero-byte block eviction skip, recursive CTE `LIMIT`/`OFFSET` `view_expand_state` propagation, and `tests/` TLS firewall scanning
+- `1d91f8d` — Fixed pre-existing `Session` vs `Database::reset()` destruction order caught by ASan in `tests/unit/phase5_4b_test.cpp`
+
+### Observed Gate Results
+| Gate | Command | Result |
+| :--- | :--- | :--- |
+| **Compile Firewall** | `python3 scripts/check_layer_deps.py` | **PASS** (150 headers / 162 TUs; all rules `2a`–`2o` green) |
+| **Default Build** | `cmake --build --preset default -j8` | **PASS** (`0` warnings under `-Wall -Wextra -Wpedantic`) |
+| **Default Non-E2E** | `ctest --preset default -LE e2e --output-on-failure -j4` | **874 / 874 PASS** (587 unit + 267 integration + 20 SLT) + `Phase54bTest` 13/13 re-verified on `1d91f8d` |
+| **Live PG Wire E2E** | `ctest --preset default -L e2e --output-on-failure` | **1 / 1 PASS** (`e2e_pytest`) |
+| **ASan + UBSan** | `cmake --build --preset asan-ubsan -j8` + targeted `ctest` | **300 / 300 PASS** (`0` warnings, `0` ASan/UBSan errors) |
+| **TSan** | `cmake --build --preset tsan -j8` + targeted `ctest` | **206 / 206 PASS** (`0` warnings, `0` data races) |
