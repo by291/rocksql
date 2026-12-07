@@ -1193,5 +1193,178 @@ TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
       "FROM w_main ORDER BY id LIMIT 10");
 }
 
+// Regression test for the unified paged Window evaluator over TempBlockManager:
+//   1. Monotonic-prefix `RANGE`/`ROWS` crossing multi-page peer groups +
+//      whole-partition `COUNT(*) FILTER (WHERE ...)` parity between in-memory
+//      and spilled `work_mem = 64KB`.
+//   2. Empty `spill_dir` stays cleanly in memory when `work_mem` is exceeded
+//      and releases 100% of tracked bytes on `Close()`.
+//   3. Parallel partition-aligned `SortSource -> Window` with `TempBlockManager`
+//      spill + early `LIMIT` cleans up all blocks and spill files cleanly.
+TEST(Phase55aTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
+  const auto unique_tag =
+      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::filesystem::path db_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_p55a_unified_win_" + unique_tag);
+  std::filesystem::remove_all(db_dir);
+
+  struct DirCleanup {
+    std::filesystem::path p;
+    ~DirCleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{db_dir};
+
+  // 1. Empty `spill_dir` stays cleanly in memory without error even when
+  //    partition RAM exceeds `work_mem = 64 KiB`.
+  {
+    MemoryManager mgr(8ULL * 1024ULL * 1024ULL);
+    ExecContext ctx;
+    ctx.services.memory_manager = &mgr;
+    ctx.config.work_mem_bytes = 64ULL * 1024ULL;
+    ctx.config.spill_dir = "";  // intentionally empty
+
+    std::vector<LogicalType> c_types{LogicalType{TypeId::INT4},
+                                     LogicalType{TypeId::TEXT}};
+    std::vector<LogicalType> o_types{LogicalType{TypeId::INT4},
+                                     LogicalType{TypeId::TEXT},
+                                     LogicalType{TypeId::INT8}};
+
+    std::vector<BoundOrderByItem> ob;
+    ob.push_back(BoundOrderByItem{
+        std::make_unique<BoundColumnRefExpr>(
+            0, LogicalType{TypeId::INT4}, "id"),
+        false, false});
+
+    std::vector<std::unique_ptr<BoundWindowExpr>> wins;
+    wins.push_back(std::make_unique<BoundWindowExpr>(
+        WindowFuncKind::ROW_NUMBER, nullptr, LogicalType{TypeId::INT8},
+        std::vector<std::unique_ptr<BoundExpr>>{}, false, nullptr,
+        std::vector<std::unique_ptr<BoundExpr>>{},
+        std::vector<BoundOrderByItem>{}, BoundWindowFrame{}));
+
+    PhysicalWindowOperator op({}, std::move(ob), std::move(wins), c_types,
+                              o_types, &ctx);
+
+    const std::string wide(4096, 'M');
+    DataChunk in;
+    in.Initialize(c_types, 64);
+    for (size_t i = 0; i < 64; ++i) {
+      in.data(0).SetInt4(i, static_cast<int32_t>(i + 1));
+      in.data(1).SetText(i, wide);
+    }
+    in.SetCardinality(64);
+
+    DataChunk out;
+    out.Initialize(o_types, kStandardVectorSize);
+    auto exec_res = op.Execute(in, &out);
+    ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
+
+    size_t rows = 0;
+    for (;;) {
+      auto drain_res = op.Drain(&out);
+      ASSERT_TRUE(drain_res.ok()) << drain_res.status().message();
+      for (size_t r = 0; r < out.size(); ++r) {
+        EXPECT_EQ(out.data(2).GetInt8(r), static_cast<int64_t>(rows + 1));
+        ++rows;
+      }
+      if (drain_res.value() == OperatorResult::FINISHED) {
+        break;
+      }
+    }
+    EXPECT_EQ(rows, 64u);
+    EXPECT_EQ(op.last_spilled_page_count(), 0u);
+
+    op.Close();
+    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  }
+
+  // 2 & 3. End-to-end SQL monotonic-prefix crossing-page peer groups +
+  //        parallel spilled partition-aligned Window with early `LIMIT`.
+  DbConfig cfg;
+  cfg.data_dir = db_dir.string();
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE w_mono ("
+                      "  id INT PRIMARY KEY, "
+                      "  part_k INT, "
+                      "  peer_k INT, "
+                      "  val INT, "
+                      "  pad TEXT)")
+                  .ok());
+
+  // 2,400 rows across 4 partitions, with wide 220-byte padding and only 6
+  // distinct `peer_k` values per partition so each peer group spans multiple
+  // 8 KiB spill pages under `work_mem = 64KB`.
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO w_mono "
+              "SELECT g, g % 4, (g / 4) % 6, (g % 29) - 10, repeat('X', 220) "
+              "FROM generate_series(1, 2400) AS g")
+          .ok());
+
+  auto run_sql = [&](const std::string& work_mem, int workers,
+                     const std::string& sql) {
+    EXPECT_TRUE(sess->Execute("SET work_mem = '" + work_mem + "'").ok());
+    EXPECT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = " +
+                              std::to_string(workers))
+                    .ok());
+    auto res = sess->Execute(sql);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->temp_block_manager()->GetStats().active_blocks, 0u);
+    if (!res.ok() || res.value().empty()) {
+      return std::vector<std::vector<Value>>{};
+    }
+    return std::move(res.value().back().rows);
+  };
+
+  // Multi-page crossing peer group `RANGE` monotonic prefix + `ROWS` monotonic
+  // prefix + `COUNT(*) FILTER (WHERE ...)` whole-partition aggregate.
+  const std::string mono_sql =
+      "SELECT id, "
+      "  SUM(val) OVER (ORDER BY peer_k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "  SUM(val) OVER (ORDER BY peer_k, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "  COUNT(*) FILTER (WHERE val > 0) OVER (), "
+      "  DENSE_RANK() OVER (ORDER BY peer_k) "
+      "FROM w_mono WHERE part_k = 0 ORDER BY id";
+
+  auto expected_mono = run_sql("64MB", 0, mono_sql);
+  auto spilled_mono = run_sql("64KB", 0, mono_sql);
+  ASSERT_EQ(expected_mono.size(), 600u);
+  EXPECT_EQ(spilled_mono, expected_mono);
+
+  // Parallel partition-aligned `SortSource -> Window` with spill + early LIMIT.
+  const std::string parallel_limit_sql =
+      "SELECT id, part_k, "
+      "  SUM(val) OVER (PARTITION BY part_k ORDER BY peer_k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), "
+      "  LAG(val, 25, -555) OVER (PARTITION BY part_k ORDER BY peer_k, id) "
+      "FROM w_mono ORDER BY id LIMIT 15";
+
+  auto expected_par = run_sql("64MB", 0, parallel_limit_sql);
+  auto spilled_par = run_sql("64KB", 4, parallel_limit_sql);
+  ASSERT_EQ(expected_par.size(), 15u);
+  EXPECT_EQ(spilled_par, expected_par);
+
+  // Confirm zero leftover `.spill` files after all runs.
+  const std::filesystem::path live_spill_dir(
+      db->temp_block_manager()->spill_dir());
+  size_t leftover = 0;
+  if (std::filesystem::exists(live_spill_dir)) {
+    for (const auto& entry : std::filesystem::directory_iterator(live_spill_dir)) {
+      (void)entry;
+      ++leftover;
+    }
+  }
+  EXPECT_EQ(leftover, 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

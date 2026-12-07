@@ -276,6 +276,7 @@ add_library(rocksql_core STATIC
   src/execution/operators/adaptive_join.cpp
   src/execution/operators/dependent_join.cpp
   src/execution/operators/set_op.cpp
+  src/execution/operators/window_frame.cpp
   src/execution/operators/window.cpp
   src/execution/operators/cte.cpp
   src/execution/operators/union_table_func.cpp
