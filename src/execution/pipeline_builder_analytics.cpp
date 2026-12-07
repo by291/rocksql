@@ -1,0 +1,275 @@
+// =============================================================================
+// execution/pipeline_builder_analytics.cpp — Analytical & Breaker Lowering
+// =============================================================================
+//
+// Lowers streaming and blocking analytical operators:
+//   - Streaming: `WINDOW` (including partition-boundary alignment hint on
+//     `SortSource` via `PhysicalSource::SetWindowPartitionKeyCount`),
+//     `STREAM_AGG`, `SORTED_DISTINCT`
+//   - Breakers: `HASH_AGG`, `SORT`, `TOP_N`, `PARTITIONED_TOP_N`, `DISTINCT`
+// =============================================================================
+
+#include "execution/pipeline_builder_internal.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "execution/operators/hash_agg_distinct_operators.hpp"
+#include "execution/operators/sort_topn_operators.hpp"
+#include "execution/operators/stream_agg_distinct_operators.hpp"
+#include "execution/operators/window_setop_operators.hpp"
+#include "execution/tuple_utils.hpp"
+
+namespace rocksql::pipeline_builder_detail {
+
+Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
+                                        LowerChainContext& ctx) {
+  switch (node.kind) {
+    case PhysicalPlanKind::WINDOW: {
+      const auto& win = static_cast<const PhysicalWindowNode&>(node);
+      if (win.children.size() != 1 || win.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalWindowNode expected 1 child");
+      }
+
+      auto child_res = BuildPipelineChain(*win.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+
+      // Enable partition-boundary-aligned parallel `SortSource -> Window` ONLY
+      // when `win` sits directly over `PhysicalSortNode` (`out.ops` is empty)
+      // AND the leading `k = win.partition_by.size()` sort keys are a
+      // structural permutation of `win.partition_by`.
+      if (!win.partition_by.empty() && out.ops.empty() &&
+          win.children[0]->kind == PhysicalPlanKind::SORT) {
+        const auto& sort_node =
+            static_cast<const PhysicalSortNode&>(*win.children[0]);
+        const size_t k = win.partition_by.size();
+        if (sort_node.order_by.size() >= k) {
+          std::vector<bool> matched_pby(k, false);
+          bool is_perm = true;
+          for (size_t i = 0; i < k; ++i) {
+            const BoundExpr* sort_expr = sort_node.order_by[i].expr.get();
+            bool found = false;
+            for (size_t j = 0; j < k; ++j) {
+              if (!matched_pby[j] && sort_expr != nullptr &&
+                  win.partition_by[j] != nullptr &&
+                  BoundExprEquals(*sort_expr, *win.partition_by[j])) {
+                matched_pby[j] = true;
+                found = true;
+                break;
+              }
+            }
+            if (!found) {
+              is_perm = false;
+              break;
+            }
+          }
+          if (is_perm && out.source != nullptr) {
+            out.source->SetWindowPartitionKeyCount(k);
+          }
+        }
+      }
+
+      std::vector<std::unique_ptr<BoundWindowExpr>> cloned_wins;
+      cloned_wins.reserve(win.windows.size());
+      for (const auto& w : win.windows) {
+        cloned_wins.push_back(w->CloneWindow());
+      }
+
+      out.ops.push_back(std::make_unique<PhysicalWindowOperator>(
+          CloneBoundExprs(win.partition_by), CloneOrderBy(win.order_by),
+          std::move(cloned_wins), ExtractSchemaTypes(win.children[0]->schema),
+          ExtractSchemaTypes(win.schema), ctx.exec_ctx, ctx.telemetry, &node));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::STREAM_AGG: {
+      const auto& agg = static_cast<const PhysicalStreamAggNode&>(node);
+      if (agg.children.size() != 1 || agg.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalStreamAggNode expected 1 child");
+      }
+
+      auto child_res = BuildPipelineChain(*agg.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+
+      // `PhysicalStreamAgg` is a zero-breaker streaming operator: append it
+      // directly onto the active pipeline.
+      out.ops.push_back(std::make_unique<PhysicalStreamAgg>(
+          CloneBoundExprs(agg.group_by), CloneBoundAggs(agg.aggregates),
+          ExtractSchemaTypes(agg.schema), ctx.exec_ctx, ctx.telemetry, &node));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::SORTED_DISTINCT: {
+      const auto& sd = static_cast<const PhysicalSortedDistinctNode&>(node);
+      if (sd.children.size() != 1 || sd.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSortedDistinctNode expected 1 child");
+      }
+
+      auto child_res = BuildPipelineChain(*sd.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      out.ops.push_back(std::make_unique<PhysicalSortedDistinct>(
+          ExtractSchemaTypes(sd.schema), ctx.exec_ctx));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::HASH_AGG:
+    case PhysicalPlanKind::SORT:
+    case PhysicalPlanKind::TOP_N:
+    case PhysicalPlanKind::PARTITIONED_TOP_N:
+    case PhysicalPlanKind::DISTINCT: {
+      if (node.children.size() != 1 || node.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: breaker node expected 1 child");
+      }
+
+      // For `TOP_N`, evaluate dynamic `LIMIT` / `OFFSET` expressions upfront
+      // so negative bounds fail fast with SQLSTATE `22003` even on empty input.
+      std::optional<int64_t> topn_limit_val;
+      std::optional<int64_t> topn_offset_val;
+      if (node.kind == PhysicalPlanKind::TOP_N) {
+        const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+        auto lim_res =
+            EvaluateLimitOrOffsetExpr(topn.limit.get(), "LIMIT", ctx.exec_ctx);
+        if (!lim_res.ok()) {
+          return lim_res.status();
+        }
+        auto off_res = EvaluateLimitOrOffsetExpr(topn.offset.get(), "OFFSET",
+                                                 ctx.exec_ctx);
+        if (!off_res.ok()) {
+          return off_res.status();
+        }
+        topn_limit_val = lim_res.value();
+        topn_offset_val = off_res.value();
+      }
+
+      auto child_res = BuildPipelineChain(*node.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain child = std::move(child_res).value();
+      const bool extra_serial = PlanNodeExprsNeedSerial(&node);
+
+      std::vector<LogicalType> out_types = ExtractSchemaTypes(node.schema);
+      LoweredChain out;
+
+      if (node.kind == PhysicalPlanKind::HASH_AGG) {
+        const auto& agg = static_cast<const PhysicalHashAggNode&>(node);
+        auto state =
+            std::make_shared<HashAggState>(ctx.exec_ctx, ctx.telemetry, &node);
+        state->output_types = out_types;
+        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        out = EmitBreaker(
+            ctx, std::move(child),
+            std::make_unique<HashAggSink>(
+                state, CloneBoundExprs(agg.group_by),
+                CloneBoundAggs(agg.aggregates), ctx.exec_ctx, agg.grouping_sets,
+                agg.grouping_func_args),
+            std::make_unique<HashAggSource>(std::move(state),
+                                            std::move(out_types)),
+            &node, extra_serial);
+        out.row_count_fn = std::move(rcb);
+      } else if (node.kind == PhysicalPlanKind::SORT) {
+        const auto& sort = static_cast<const PhysicalSortNode&>(node);
+        auto state =
+            std::make_shared<SortState>(ctx.exec_ctx, ctx.telemetry, &node);
+        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        out = EmitBreaker(
+            ctx, std::move(child),
+            std::make_unique<SortSink>(state, CloneOrderBy(sort.order_by),
+                                       out_types, ctx.exec_ctx),
+            std::make_unique<SortSource>(std::move(state),
+                                         std::move(out_types)),
+            &node, extra_serial);
+        out.row_count_fn = std::move(rcb);
+      } else if (node.kind == PhysicalPlanKind::TOP_N) {
+        const auto& topn = static_cast<const PhysicalTopNNode&>(node);
+        auto state = std::make_shared<TopNState>(
+            topn_limit_val, topn_offset_val, ctx.exec_ctx, ctx.telemetry,
+            &node);
+        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        out = EmitBreaker(
+            ctx, std::move(child),
+            std::make_unique<TopNSink>(state, CloneOrderBy(topn.order_by),
+                                       out_types, ctx.exec_ctx),
+            std::make_unique<TopNSource>(std::move(state),
+                                         std::move(out_types)),
+            &node, extra_serial);
+        out.row_count_fn = std::move(rcb);
+      } else if (node.kind == PhysicalPlanKind::PARTITIONED_TOP_N) {
+        const auto& ptn =
+            static_cast<const PhysicalPartitionedTopNNode&>(node);
+        auto state = std::make_shared<PartitionedTopNState>(
+            ptn.func_kind, ptn.limit_k, ctx.exec_ctx, ctx.telemetry, &node);
+        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        std::vector<LogicalType> child_types =
+            ExtractSchemaTypes(ptn.children[0]->schema);
+        out = EmitBreaker(
+            ctx, std::move(child),
+            std::make_unique<PartitionedTopNSink>(
+                state, CloneBoundExprs(ptn.partition_by),
+                CloneOrderBy(ptn.order_by), std::move(child_types),
+                ctx.exec_ctx),
+            std::make_unique<PartitionedTopNSource>(std::move(state),
+                                                    std::move(out_types)),
+            &node, extra_serial);
+        out.row_count_fn = std::move(rcb);
+      } else {
+        auto state =
+            std::make_shared<DistinctState>(ctx.exec_ctx, ctx.telemetry, &node);
+        RowCountCallback rcb = [s = state]() { return s->ActualOutputRows(); };
+        out = EmitBreaker(
+            ctx, std::move(child),
+            std::make_unique<DistinctSink>(state, out_types, ctx.exec_ctx),
+            std::make_unique<DistinctSource>(std::move(state),
+                                             std::move(out_types)),
+            &node, extra_serial);
+        out.row_count_fn = std::move(rcb);
+      }
+      return out;
+    }
+
+    default:
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "LowerAnalyticsNode: unexpected PhysicalPlanKind");
+  }
+}
+
+}  // namespace rocksql::pipeline_builder_detail

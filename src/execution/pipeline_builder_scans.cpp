@@ -1,0 +1,345 @@
+// =============================================================================
+// execution/pipeline_builder_scans.cpp — Scan & Streaming Operator Lowering
+// =============================================================================
+//
+// Lowers leaf scan sources and zero-breaker streaming operators:
+//   - `SEQ_SCAN`, `VIRTUAL_SCAN`, `INDEX_SCAN`, `MULTI_INDEX_SCAN`,
+//     `VALUES`, `TABLE_FUNC`
+//   - `FILTER` (including EXPLAIN-preserving `Filter(SeqScan)` two-stage late
+//     materialization fusion), `PROJECTION`, `LIMIT` (with small-LIMIT RocksDB
+//     Block Cache hint), `LOCK_ROWS`
+// =============================================================================
+
+#include "execution/pipeline_builder_internal.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "binder/bound_expr_visitor.hpp"
+#include "execution/operators/scan_operators.hpp"
+#include "execution/tuple_utils.hpp"
+
+namespace rocksql::pipeline_builder_detail {
+
+namespace {
+
+// Returns true iff `pred` can be fused into a directly-underlying
+// `PhysicalSeqScan` for EXPLAIN-preserving two-stage late materialization:
+//   - Rejects any `SUBQUERY` or `VOLATILE` scalar function so side effects,
+//     sequence increments, and nested subplan lifecycles stay strictly in
+//     `PhysicalFilter`.
+//   - Verifies every referenced `BoundColumnRefExpr::col_idx` is in-bounds
+//     (`< projected_col_count`) and that the distinct referenced column count
+//     is strictly less than `projected_col_count` (guaranteeing >= 1 deferred
+//     late column).
+[[nodiscard]] bool IsFilterSafeForSeqScanFusion(const BoundExpr& pred,
+                                                size_t projected_col_count) {
+  if (projected_col_count == 0) {
+    return false;
+  }
+
+  bool safe = true;
+  std::vector<uint8_t> referenced(projected_col_count, 0u);
+  size_t distinct_cols = 0;
+
+  VisitBoundExpr(pred, [&](const BoundExpr& e) {
+    if (!safe) {
+      return;
+    }
+    if (e.kind == BoundExprKind::SUBQUERY) {
+      safe = false;
+      return;
+    }
+    if (e.kind == BoundExprKind::SCALAR_FUNC) {
+      const auto& sf = static_cast<const BoundScalarFuncExpr&>(e);
+      if (sf.func != nullptr &&
+          sf.func->volatility == FunctionVolatility::VOLATILE) {
+        safe = false;
+        return;
+      }
+    }
+    if (e.kind == BoundExprKind::COLUMN_REF) {
+      const auto& col = static_cast<const BoundColumnRefExpr&>(e);
+      if (col.col_idx >= projected_col_count) {
+        safe = false;
+        return;
+      }
+      if (referenced[col.col_idx] == 0u) {
+        referenced[col.col_idx] = 1u;
+        ++distinct_cols;
+      }
+    }
+  });
+
+  return safe && distinct_cols < projected_col_count;
+}
+
+}  // namespace
+
+Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
+                                              LowerChainContext& ctx) {
+  switch (node.kind) {
+    case PhysicalPlanKind::SEQ_SCAN: {
+      const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
+      LoweredChain out;
+      AddRfProbeDeps(scan.rf_probes, ctx.dag, &out.direct_deps);
+      out.source = std::make_unique<PhysicalSeqScan>(
+          scan.table, scan.projected_col_indices, ctx.txn, scan.rf_probes,
+          ctx.exec_ctx, ctx.telemetry, &node, /*pushed_filter=*/nullptr,
+          /*filter_plan_node=*/nullptr, scan.preserve_order,
+          scan.max_batch_rows);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::VIRTUAL_SCAN: {
+      const auto& scan = static_cast<const PhysicalVirtualScanNode&>(node);
+      LoweredChain out;
+      out.must_run_serial = true;
+      Catalog* cat = (ctx.exec_ctx != nullptr) ? ctx.exec_ctx->services.catalog
+                                               : ctx.catalog;
+      out.source = std::make_unique<PhysicalVirtualScan>(
+          scan.virtual_table, scan.projected_col_indices, cat, ctx.exec_ctx);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(node);
+      LoweredChain out;
+      AddRfProbeDeps(scan.rf_probes, ctx.dag, &out.direct_deps);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      out.source = std::make_unique<PhysicalIndexScan>(
+          scan.table, scan.spec.Clone(), scan.projected_col_indices, ctx.txn,
+          ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node,
+          scan.max_batch_rows, scan.preserve_order);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::MULTI_INDEX_SCAN: {
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(node);
+      LoweredChain out;
+      AddRfProbeDeps(scan.rf_probes, ctx.dag, &out.direct_deps);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+
+      std::vector<IndexScanSpec> cloned_branches;
+      cloned_branches.reserve(scan.branches.size());
+      for (const IndexScanSpec& br : scan.branches) {
+        cloned_branches.push_back(br.Clone());
+      }
+
+      out.source = std::make_unique<PhysicalMultiIndexScan>(
+          scan.table, scan.combine_op, std::move(cloned_branches),
+          scan.projected_col_indices,
+          scan.fallback_predicate ? scan.fallback_predicate->Clone() : nullptr,
+          ctx.txn, ctx.exec_ctx, scan.rf_probes, ctx.telemetry, &node);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::VALUES: {
+      const auto& vals = static_cast<const PhysicalValuesNode&>(node);
+      LoweredChain out;
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      // Borrow `vals.rows` directly without deep-cloning the bound AST grid;
+      // the compiled `PhysicalPlanNode` tree outlives pipeline execution.
+      out.source = std::make_unique<PhysicalValues>(
+          ExtractSchemaTypes(vals.schema), &vals.rows, ctx.exec_ctx);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::TABLE_FUNC: {
+      const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
+      LoweredChain out;
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      out.source = std::make_unique<PhysicalTableFuncSource>(
+          tf.func, CloneBoundExprs(tf.args), tf.bind_data,
+          ExtractSchemaTypes(tf.schema), ctx.exec_ctx);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::FILTER: {
+      const auto& filter = static_cast<const PhysicalFilterNode&>(node);
+      if (filter.children.size() != 1 || filter.children[0] == nullptr ||
+          filter.predicate == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalFilterNode missing child or predicate");
+      }
+
+      // EXPLAIN-preserving pure `PhysicalFilter(PhysicalSeqScan)` fusion for
+      // two-stage late materialization: fuse `filter.predicate` directly into
+      // `PhysicalSeqScan` when it leaves >= 1 deferred late column. Leave
+      // `source_plan = nullptr` so `Pipeline` never double-times the combined
+      // scan+filter call; `PhysicalSeqScan` / `SeqScanWorkerSource` flush
+      // disjoint `(scan_node, pre_filter_rows, scan_ms)` and
+      // `(filter_node, post_filter_rows, filter_eval_ms)` stats in `Close()`.
+      if (filter.children[0]->kind == PhysicalPlanKind::SEQ_SCAN) {
+        const auto& scan =
+            static_cast<const PhysicalSeqScanNode&>(*filter.children[0]);
+        if (IsFilterSafeForSeqScanFusion(*filter.predicate,
+                                         scan.projected_col_indices.size())) {
+          LoweredChain out;
+          AddRfProbeDeps(scan.rf_probes, ctx.dag, &out.direct_deps);
+          out.source = std::make_unique<PhysicalSeqScan>(
+              scan.table, scan.projected_col_indices, ctx.txn, scan.rf_probes,
+              ctx.exec_ctx, ctx.telemetry, filter.children[0].get(),
+              filter.predicate->Clone(), &node, scan.preserve_order);
+          out.source_plan = nullptr;
+          return out;
+        }
+      }
+
+      auto child_res = BuildPipelineChain(*filter.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      out.ops.push_back(std::make_unique<PhysicalFilter>(
+          filter.predicate->Clone(), ExtractSchemaTypes(filter.schema),
+          ctx.exec_ctx));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::PROJECTION: {
+      const auto& proj = static_cast<const PhysicalProjectionNode&>(node);
+      if (proj.children.size() != 1 || proj.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalProjectionNode expected 1 child");
+      }
+
+      // Preserve both `dml_returning_state` and `row_count_fn` across
+      // pass-through `PROJECTION` so `RETURNING` projections and AQE-2/3
+      // breaker chains propagate cleanly.
+      auto child_res = BuildPipelineChain(*proj.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+      out.ops.push_back(std::make_unique<PhysicalProjection>(
+          CloneBoundExprs(proj.expressions), ExtractSchemaTypes(proj.schema),
+          ctx.exec_ctx));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::LIMIT: {
+      const auto& lim = static_cast<const PhysicalLimitNode&>(node);
+      if (lim.children.size() != 1 || lim.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalLimitNode expected 1 child");
+      }
+
+      // Resolve dynamic `LIMIT` / `OFFSET` expressions once at startup so
+      // negative bounds fail immediately even on empty input tables.
+      auto limit_val =
+          EvaluateLimitOrOffsetExpr(lim.limit.get(), "LIMIT", ctx.exec_ctx);
+      if (!limit_val.ok()) {
+        return limit_val.status();
+      }
+      auto offset_val =
+          EvaluateLimitOrOffsetExpr(lim.offset.get(), "OFFSET", ctx.exec_ctx);
+      if (!offset_val.ok()) {
+        return offset_val.status();
+      }
+
+      auto child_res = BuildPipelineChain(*lim.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      // When a small bounded `LIMIT` sits directly over a pure pass-through
+      // chain (strictly `PROJECTION` / `LIMIT` operators), allow
+      // `PhysicalSeqScan` to keep RocksDB Block Cache fills enabled.
+      constexpr int64_t kSmallLimitCachedScanCeiling = 1000;
+      if (limit_val.value().has_value() && out.source != nullptr) {
+        const int64_t off =
+            std::max<int64_t>(0, offset_val.value().value_or(0));
+        const int64_t lim_n = std::max<int64_t>(0, *limit_val.value());
+        bool pure_passthrough_below = true;
+        for (const PhysicalPlanNode* op_plan : out.op_plans) {
+          if (op_plan != nullptr &&
+              op_plan->kind != PhysicalPlanKind::PROJECTION &&
+              op_plan->kind != PhysicalPlanKind::LIMIT) {
+            pure_passthrough_below = false;
+            break;
+          }
+        }
+        if (pure_passthrough_below && off < kSmallLimitCachedScanCeiling &&
+            lim_n < kSmallLimitCachedScanCeiling - off) {
+          out.source->PreferCachedReads();
+        }
+      }
+
+      out.ops.push_back(std::make_unique<PhysicalLimit>(
+          limit_val.value(), offset_val.value(),
+          ExtractSchemaTypes(lim.schema)));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    case PhysicalPlanKind::LOCK_ROWS: {
+      const auto& lr = static_cast<const PhysicalLockRowsNode&>(node);
+      if (lr.children.size() != 1 || lr.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalLockRowsNode expected 1 child");
+      }
+
+      auto child_res = BuildPipelineChain(*lr.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+      out.must_run_serial = true;
+
+      out.ops.push_back(std::make_unique<PhysicalLockRows>(
+          lr.targets, lr.single_base_table_epq, lr.epq_base_col_map,
+          lr.epq_filter_predicate ? lr.epq_filter_predicate->Clone() : nullptr,
+          lr.single_row_streaming, ExtractSchemaTypes(lr.schema), ctx.txn,
+          ctx.exec_ctx, ctx.telemetry, &node));
+      out.op_plans.push_back(&node);
+      return out;
+    }
+
+    default:
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "LowerScanOrStreamingNode: unexpected PhysicalPlanKind");
+  }
+}
+
+}  // namespace rocksql::pipeline_builder_detail
