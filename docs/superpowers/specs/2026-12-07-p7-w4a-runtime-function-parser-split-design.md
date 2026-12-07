@@ -1,7 +1,7 @@
 # Phase 7 Wave 4a Design Spec: `src/runtime/` Extraction, `TypeTraits`/`VisitType`, `value.cpp` Split, Unboxed `KeyCodec`, `src/function/` 3-Way Split & `Parser` Decoupling
 
 - **Date**: 2026-12-07
-- **Status**: Ready for Approval (Builder-Reviewed — all 10 findings integrated)
+- **Status**: Completed (`7953434`)
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R1-upper` (first 4 upper acyclic static CMake libraries: `rocksql_runtime`, `rocksql_function`, `rocksql_parser` with `PRIVATE` `libpg-query`, `rocksql_binder`), `R7-ir` (decouple `Parser` from `FunctionRegistry`, decouple `Optimizer` constant folding from `Execution` via `ConstEvalFn`), `R14-expr/types` (`TypeTraits`/`VisitType<Fn>` collapsing `tuple_data_collection.cpp` + `vector.cpp` switches, deleting 5 duplicate `CopyVector*` helpers, unboxing `CopyChunkRowToChunk`, splitting `common/value.cpp`), `R15-array` (`pg_catalog` native `ARRAY<T>`), `R16-codecs` (unboxed `KeyCodec::KeyBuilder`, `ExtractEncodedPkFromIndexEntry`, `ForEachKeyCell`)
 - **Predecessor**: [Wave 3c-2](2026-12-07-p7-w3c2-hash-join-agg-split-spill-stream-retirement-design.md) (`Completed`, `82b048e`)
@@ -329,3 +329,28 @@ src/execution/functions/          # Static lib: rocksql_core (Wave 4b -> rocksql
    - `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - `ctest --preset asan-ubsan` across runtime, value, key_codec, parser, binder, function, optimizer, index_scan, hash_join, hash_agg, pg_catalog, and Phase 5/6 suites (0 errors, 0 leaks).
    - `ctest --preset tsan` across parallel execution, function registration concurrency (`std::call_once`), index scan, and HTAP suites (0 data races).
+
+---
+
+## 6. Verification Summary
+
+All verification gates were executed strictly sequentially on final commit `7953434` (after addressing all 3 whole-branch adversarial review findings in `e1e4e38` and fixing 8 pre-existing unit-test `Session`/`Database` teardown order bugs in `7953434`):
+
+| Gate | Command / Scope | Result |
+| :--- | :--- | :--- |
+| **Compile Firewall** | `python3 scripts/check_layer_deps.py` (Rules `2a`–`2u`, SCC ceiling `<= 2`) | **PASS** — 165 headers, 195 TUs; `<rocksdb/...>` `1.0%`; `txn/spill_store.hpp` `19.5%`; SCC reduced from 6 modules to 2 (`optimizer <-> planner` only) |
+| **Default Build** | `cmake --build --preset default -j8` (`-Wall -Wextra -Wpedantic`) | **PASS** — **0 warnings** across all 9 static libraries (`rocksql_{common,runtime,function,parser,storage,txn,catalog,binder,core}`) & 4 executables |
+| **Default Non-E2E** | `ctest --preset default -LE e2e --output-on-failure -j4` | **889/889 PASS** (599 unit + 270 integration + 20 sqllogictest, 62.27s) |
+| **Live Wire E2E** | `ctest --preset default -L e2e --output-on-failure` | **1/1 PASS** (`e2e_pytest`, 20.32s — verified native `current_schemas` `TEXT[]` OID `1009` and `pg_constraint.{conkey,confkey}` `INT4[]` OID `1007` over `psycopg3` & `psql`) |
+| **ASan + UBSan** | `cmake --build --preset asan-ubsan -j8` (0 warnings) + targeted `ctest` | **236/236 PASS** (0 errors, 0 leaks, 0 UB, 17.36s) |
+| **TSan** | `cmake --build --preset tsan -j8` (0 warnings) + targeted `ctest` | **171/171 PASS** (0 data races across cold & hot concurrent `FunctionRegistry` split attachment, parallel scans/joins/aggs, and HTAP suites, 25.41s) |
+
+### Commits Landed
+- `e3780ca`: `refactor(common): split value.cpp into domain modules and lower PG value comparison`
+- `d687782`: `refactor(runtime): extract rocksql_runtime library with TypeTraits, VisitType, and unified CopySlotFrom`
+- `569c423`: `perf(storage): add unboxed KeyCodec builder/extractor and wire hot index scan paths`
+- `fd3eada`: `refactor(parser): extract rocksql_parser, add ast_visitor, and move function validation to binder`
+- `0a936e2`: `refactor(function): split function metadata, binders, and kernels with ConstEvalFn and native pg_catalog arrays`
+- `38abb5c`: `chore(scripts): enforce runtime, function, parser, binder, and optimizer layer isolation`
+- `e1e4e38`: `fix(optimizer): validate and rescale sample params in selectivity evaluator and harden split-bootstrap test`
+- `7953434`: `fix(tests): reset Session before Database in expressions and optimizer unit tests`
