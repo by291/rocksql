@@ -1,7 +1,7 @@
 # Phase 8 Stage 8.1 Design Spec: Hierarchical `MemoryPool`, Unified `SpillEngine`, RocksDB I/O Isolation & Out-of-the-Box HTAP Governance
 
 - **Date**: 2026-12-08
-- **Status**: Draft (Pending Review & Approval)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-08-phase8-htap-dual-engine-roadmap.md](2026-12-08-phase8-htap-dual-engine-roadmap.md)
 - **Targets**: `D1` (replace flat voluntary `MemoryManager` + duplicate `txn/spill_store` + unthrottled 30s exclusive full-DB GC + cache-polluting scans + disabled-by-default governance)
 - **Predecessor**: Phase 7 Wave 5c (`8862a69`)
@@ -320,3 +320,32 @@ The builder has full freedom to choose:
    - CLI & SQL Observability tests: negative tests for all 5 previously omitted env vars + new flags; `rocksql-server` default memory budget & `idle_in_transaction_session_timeout` active out of the box (and overridable to `0`); SQL queries against `pg_catalog.rocksql_memory_pools`, `pg_catalog.rocksql_storage_stats`, `pg_catalog.rocksql_spill_stats`, and `SHOW` for all new `POSTMASTER_RO` GUCs.
 3. **Full Regression & Sanitizer Gate**:
    - `100%` non-E2E unit, integration, and SLT suites PASS; `100%` live wire `e2e_pytest` PASS; `asan-ubsan` & `tsan` clean on `rocksql_storage_txn_tests`, `rocksql_execution_tests`, `rocksql_server_wire_tests`, and HTAP/memory/spill integration suites.
+
+---
+
+## 7. Verification Summary
+
+- **Implementation Commits** (`main`):
+  - `5baf4fb`: `feat(common): add hierarchical RootMemoryPool, QueryMemoryPool, and TrackedByteBuffer`
+  - `7f80405`: `feat(common): add unified SpillEngine and migrate SortedSpillFile/UndoSpillLog`
+  - `0697959`: `fix(common): finish OperatorMemoryPool updates before clearing EVICTING/LOADING state`
+  - `ac7c26a`: `refactor: migrate engine to hierarchical MemoryPool and unified SpillEngine, deleting legacy managers`
+  - `ba803b0`: `refactor(common): unwrap temporary inline coexistence namespaces`
+  - `5a7f12b`: `fix(execution): bound NestedLoopJoin, ParallelGather, and skewed HashJoin memory`
+  - `3c21f2a`: `fix(execution): enforce MemoryPool bounds in FkEnforcer, scans, and StatsAnalyzer`
+  - `1b8341e`: `test(memory): add unit and integration coverage for memory blind spots`
+  - `50f81be`: `fix(execution): reserve gather ring before handoff and refine skew slicing`
+  - `1933cc0`: `fix(execution): tighten stats reservoir fallback, multi-index cursor, and index key tracking`
+  - `2e22b98`: `test(memory): cover spilled gather fallback, BNL skew slicing, and stats/index bounds`
+  - `fb9bcae`: `feat(storage): tune RocksDB rate limiter, high-pri cache, WBM stall, prefix bloom, and live stats`
+  - `36c9e7f`: `feat(storage): decouple background GC watermark advancement from exclusive full-DB compaction`
+  - `f57299a`: `feat(storage,execution): propagate ScanReadOptions across MultiGet, IndexScan, DDL, FK, and AQE-2`
+  - `e785c88`: `feat(server): add unified elastic memory budget, CLI safe defaults, and read-only GUCs`
+  - `eb830cf`: `feat(catalog,server): add EngineTelemetryProvider and three live pg_catalog views`
+  - Completion commit (`HEAD`): `scripts/check_layer_deps.py` Rule `3a` (retired memory/spill firewall) + Rule `2w` (`rocksql_engine_unit_tests` zero `asio` isolation) + roadmap/spec ledger sync
+- **Verification Gates**:
+  - **Gate 1 (`python3 scripts/check_layer_deps.py`)**: PASS (`174` headers, `200` translation units under `src/`, Rules `2a`–`2z` & `3a` all OK, `0` module SCCs).
+  - **Gate 2 (`default`)**: `cmake --build --preset default` (`0` warnings); `ctest --preset default -LE e2e --output-on-failure -j 4` **948/948 PASS** (`unit 651` = `storage_txn 149` + `execution 72` + `frontend_opt 76` + `server_wire 162` + `engine_unit 192`; `integration 277`; `slt 20`).
+  - **Gate 3 (`e2e_pytest`)**: `.venv/bin/pytest tests/e2e/ -v` **102/102 PASS**.
+  - **Gate 4 (`asan-ubsan`)**: `cmake --build --preset asan-ubsan` (`0` warnings); `ctest --preset asan-ubsan --output-on-failure -L "storage_txn|execution|server_wire" -j 4` **383/383 PASS** + `ctest --preset asan-ubsan --output-on-failure -L integration -R "Memory|Htap|Spill|Gc|ConcurrencyMdl|PgCatalog" -j 4` **72/72 PASS** (**455/455 PASS**, `0` ASan/UBSan errors, `0` leaks).
+  - **Gate 5 (`tsan`)**: `cmake --build --preset tsan` (`0` warnings); `ctest --preset tsan --output-on-failure -L "storage_txn|execution|server_wire" -j 4` **383/383 PASS** + `ctest --preset tsan --output-on-failure -L integration -R "Memory|Htap|Spill|Gc|ConcurrencyMdl|PgCatalog" -j 4` **72/72 PASS** (**455/455 PASS**, `0` data races).

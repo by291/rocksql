@@ -72,27 +72,27 @@ Phase 8 explicitly authorizes internal API, catalog protobuf, on-disk columnar d
 ## 3. Master Capability Checklist (Stages 8.1 – 8.6)
 
 ### Stage 8.1: Enforced Memory Pool, Storage I/O Isolation & Out-of-the-Box HTAP Governance *(Resolves D1)*
-- [ ] **GC & RocksDB I/O Isolation**:
-  - [ ] Decouple `AdvanceFullHistoryTsLow()` from `CompactData()`; periodic `GcLoop` advances UDT timestamp low watermark only, letting RocksDB incremental auto-compaction prune old versions
-  - [ ] Switch `DeferredDropQueue` reclamation to targeted non-exclusive `CompactRange(exclusive = false, &start, &end)` per dropped table/index range
-  - [ ] Attach `rocksdb::RateLimiter` (configurable via `DbConfig`/CLI) and enable `bytes_per_sync` / `wal_bytes_per_sync` on `RocksEngine`
-  - [ ] Configure `LRUCache` `high_pri_pool_ratio` (e.g. `0.2`–`0.25`) + `cache_index_and_filter_blocks_with_high_priority = true` on all 4 active CFs; enable `WriteBufferManager` `allow_stall = true` with per-CF tuned `write_buffer_size` / `max_write_buffer_number` and `>= 2` background flush threads
-  - [ ] Add `prefix_extractor` on `cf_index` so non-unique secondary index equality lookups & FK probes use SST Prefix Bloom Filters
-- [ ] **Universal Cache-Bypass (`ScanReadOptions`) Closure**:
-  - [ ] Plumb `ScanReadOptions` into `Transaction::Get`, `Transaction::MultiGet`, and `Transaction::ForEachPrefixIncludingLatest`
-  - [ ] Wire `kOlapScanReadOptions` (`fill_cache = false`, `auto_readahead = true`) into wide/parallel `PhysicalIndexScan`, `MultiIndexScan`, OLAP non-covering `MultiGet`/BKA, all 9 DDL full scans (`TRUNCATE`, `ALTER TABLE`, `ADD UNIQUE`), `FkEnforcer` unindexed child scans, and AQE-2 fallback inner scans
-- [ ] **Allocator-Enforced Memory Pool & Elastic Cache Sharing**:
-  - [ ] Introduce `TrackedAllocator<T>` / `MemoryPool` enforced on `VectorBuffer`, `TupleDataCollection`, `SwissTable`, `ParallelGatherState`, `TempBlockStream`, `SeqScan::RawRowArena`, `NestedLoopJoin` (`RIGHT`/`FULL` output), `FkEnforcer` buffers, `StatsAnalyzer` accumulators (with varlen cap), and `MultiIndexScan` (removing silent cap bypass)
-  - [ ] Fix `MemoryManager::TryReserveNonSpillable` to enforce unified `TotalTrackedBytes()` + `olap_cap = max_query_memory - oltp_shield` so `OLTP_SHIELDED` receives full `oltp_shield_bytes_` headroom (not 64 KiB shared grace)
-  - [ ] Add `ElasticCacheCoordinator` adjusting RocksDB `BlockCache::SetCapacity()` dynamically between `[min_oltp_cache, max_cache]` based on live query memory pressure
-- [ ] **`TempBlockManager` Hardening**:
-  - [ ] Track live on-disk spill bytes (decrement on `DestroyBlock`/`Reset`) and enforce configurable `temp_file_limit` (`53100 disk_full`) to protect RocksDB WAL volume
-  - [ ] Add spill write I/O rate limiting and replace global-mutex O(N) eviction scan + in-lock `raw_data` deep copy with per-tracker O(1) intrusive LRU + lock-free/moved spill writeback
-  - [ ] Migrate `UpdatePlanBuffer` and `DmlTargetPkSet` off legacy `txn/spill_store.hpp` onto `TempBlockManager` (removing `check_layer_deps.py:788-806` allowlist)
-- [ ] **Out-of-the-Box Defaults, CLI Fixes & SQL Telemetry**:
-  - [ ] Enable safe default `total_memory_budget_bytes` and `idle_in_transaction_session_timeout` in standalone `rocksql-server` CLI (keeping embedded C++ unit tests deterministic)
-  - [ ] Fix 5 missing `ValidateUnconsumedEnvVars()` checks in `cli_config.cpp` (`ROCKSQL_PORT`, `ROCKSQL_LOG_LEVEL`, `ROCKSQL_STATEMENT_TIMEOUT_MS`, `ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS`, `ROCKSQL_LOCK_TIMEOUT_MS`) and expose `parallel_query_threads`, `max_parallel_workers_per_gather`, `enable_runtime_filter`, `spill_compression`, `temp_file_limit`, and RocksDB rate-limit knobs
-  - [ ] Expose SQL system views / `SHOW` parameters for memory buckets (`GetMemorySnapshot`), RocksDB cache hit rate / L0 count / write-stall / pending compaction bytes, `TempBlockManager` live spill usage, and MVCC GC watermark lag
+- [x] **GC & RocksDB I/O Isolation**:
+  - [x] Decouple `AdvanceFullHistoryTsLow()` from `CompactData()`; periodic `GcLoop` advances UDT timestamp low watermark only, letting RocksDB incremental auto-compaction prune old versions
+  - [x] Switch `DeferredDropQueue` reclamation to targeted non-exclusive `CompactRange(exclusive = false, &start, &end)` per dropped table/index range
+  - [x] Attach `rocksdb::RateLimiter` (configurable via `DbConfig`/CLI) and enable `bytes_per_sync` / `wal_bytes_per_sync` on `RocksEngine`
+  - [x] Configure `LRUCache` `high_pri_pool_ratio` (e.g. `0.2`–`0.25`) + `cache_index_and_filter_blocks_with_high_priority = true` on all 4 active CFs; enable `WriteBufferManager` `allow_stall = true` with per-CF tuned `write_buffer_size` / `max_write_buffer_number` and `>= 2` background flush threads
+  - [x] Add `prefix_extractor` on `cf_index` so non-unique secondary index equality lookups & FK probes use SST Prefix Bloom Filters
+- [x] **Universal Cache-Bypass (`ScanReadOptions`) Closure**:
+  - [x] Plumb `ScanReadOptions` into `Transaction::Get`, `Transaction::MultiGet`, and `Transaction::ForEachPrefixIncludingLatest`
+  - [x] Wire `kOlapScanReadOptions` (`fill_cache = false`, `auto_readahead = true`) into wide/parallel `PhysicalIndexScan`, `MultiIndexScan`, OLAP non-covering `MultiGet`/BKA, all 9 DDL full scans (`TRUNCATE`, `ALTER TABLE`, `ADD UNIQUE`), `FkEnforcer` unindexed child scans, and AQE-2 fallback inner scans
+- [x] **Allocator-Enforced Memory Pool & Elastic Cache Sharing**:
+  - [x] Introduce `TrackedAllocator<T>` / `MemoryPool` enforced on `VectorBuffer`, `TupleDataCollection`, `SwissTable`, `ParallelGatherState`, `TempBlockStream`, `SeqScan::RawRowArena`, `NestedLoopJoin` (`RIGHT`/`FULL` output), `FkEnforcer` buffers, `StatsAnalyzer` accumulators (with varlen cap), and `MultiIndexScan` (removing silent cap bypass)
+  - [x] Fix `MemoryManager::TryReserveNonSpillable` to enforce unified `TotalTrackedBytes()` + `olap_cap = max_query_memory - oltp_shield` so `OLTP_SHIELDED` receives full `oltp_shield_bytes_` headroom (not 64 KiB shared grace)
+  - [x] Add `ElasticCacheCoordinator` adjusting RocksDB `BlockCache::SetCapacity()` dynamically between `[min_oltp_cache, max_cache]` based on live query memory pressure
+- [x] **`TempBlockManager` Hardening**:
+  - [x] Track live on-disk spill bytes (decrement on `DestroyBlock`/`Reset`) and enforce configurable `temp_file_limit` (`53100 disk_full`) to protect RocksDB WAL volume
+  - [x] Add spill write I/O rate limiting and replace global-mutex O(N) eviction scan + in-lock `raw_data` deep copy with per-tracker O(1) intrusive LRU + lock-free/moved spill writeback
+  - [x] Migrate `UpdatePlanBuffer` and `DmlTargetPkSet` off legacy `txn/spill_store.hpp` onto `TempBlockManager` (removing `check_layer_deps.py:788-806` allowlist)
+- [x] **Out-of-the-Box Defaults, CLI Fixes & SQL Telemetry**:
+  - [x] Enable safe default `total_memory_budget_bytes` and `idle_in_transaction_session_timeout` in standalone `rocksql-server` CLI (keeping embedded C++ unit tests deterministic)
+  - [x] Fix 5 missing `ValidateUnconsumedEnvVars()` checks in `cli_config.cpp` (`ROCKSQL_PORT`, `ROCKSQL_LOG_LEVEL`, `ROCKSQL_STATEMENT_TIMEOUT_MS`, `ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS`, `ROCKSQL_LOCK_TIMEOUT_MS`) and expose `parallel_query_threads`, `max_parallel_workers_per_gather`, `enable_runtime_filter`, `spill_compression`, `temp_file_limit`, and RocksDB rate-limit knobs
+  - [x] Expose SQL system views / `SHOW` parameters for memory buckets (`GetMemorySnapshot`), RocksDB cache hit rate / L0 count / write-stall / pending compaction bytes, `TempBlockManager` live spill usage, and MVCC GC watermark lag
 
 ### Stage 8.2: Unified Cooperative MLFQ Scheduler & Runtime Workload Demotion *(Resolves D2)*
 - [ ] **Single Core-Aligned Cooperative Scheduler**:
@@ -306,7 +306,7 @@ Every stage MUST pass all five gates before merge:
 
 | Stage | Milestone | Targets | Status | Spec / Plan | Notes |
 | :---: | :--- | :---: | :---: | :---: | :--- |
-| **8.1** | Enforced Memory Pool, Storage I/O Isolation & Out-of-the-Box HTAP Governance | D1 | `[ ]` Planned | *TBD* | Allocator-enforced `MemoryPool`, elastic `BlockCache`, smart non-exclusive GC + RocksDB `RateLimiter`/high-pri pool/prefix bloom, universal `fill_cache=false`, `TempBlockManager` quota/throttle/O(1) LRU, CLI defaults/fixes & SQL telemetry |
+| **8.1** | Enforced Memory Pool, Storage I/O Isolation & Out-of-the-Box HTAP Governance | D1 | `[x]` Complete | [Spec](2026-12-08-p8-1-memory-pool-storage-io-isolation-design.md) / [Plan](../plans/2026-12-08-p8-1-memory-pool-storage-io-isolation.md) | Hierarchical `RootMemoryPool`/`QueryMemoryPool`/`OperatorMemoryPool` + `TrackedByteBuffer`/`TrackedReservation` & elastic `BlockCache::SetCapacity()` sharing; unified `SpillEngine` (O(1) per-pool LRU, zero-copy eviction, `temp_file_limit` `53100`, write rate limiter, migrated `SortedSpillFile`/`UndoSpillLog`, deleting `memory_manager.*`, `memory_accounting.hpp`, `temp_block_manager.*`, and `txn/spill_store.*`); closure of all 9 untracked memory blind spots; RocksDB `RateLimiter`, `bytes_per_sync`, high-pri index/filter pool, `WriteBufferManager(allow_stall=true)`, `cf_data`/`cf_index` prefix bloom, live stats & non-exclusive two-mode Smart GC (`CompactKeyRanges`); universal `ScanReadOptions` cache-bypass closure; `rocksql-server` CLI safe defaults, env-var validation & 8 `POSTMASTER_RO` GUCs; `EngineTelemetryProvider` + 3 live `pg_catalog` views (`rocksql_memory_pools`, `rocksql_storage_stats`, `rocksql_spill_stats`); and `check_layer_deps.py` Rule `3a` + Rule `2w` (`rocksql_engine_unit_tests`) isolation (`0` warnings across default/ASan/TSan; `948/948` non-E2E + `102/102` `e2e_pytest` + `455/455` ASan/UBSan + `455/455` TSan + `check_layer_deps` PASS) |
 | **8.2** | Unified Cooperative MLFQ Scheduler & Runtime Workload Demotion | D2 | `[ ]` Planned | *TBD* | Merge `WorkerPool` + `ParallelExecutor` into single core-aligned MLFQ scheduler, runtime `L0->L1/L2` CPU/row/spill demotion, retire `OlapAdmissionGate` blocking queue, `pg_stat_activity` `wait_event`/`read_ts`, mixed-workload P99 benchmark gate |
 | **8.3** | OLTP `PointExecutor` Fast Path, Wire Buffering & Per-Table PlanCache | D3 | `[ ]` Planned | *TBD* | Zero-pipeline `PointExecutor` for PK/unique point `SELECT`/`UPDATE`/`DELETE` & `INSERT VALUES`, `CheckPostLockRow` O(1) skip, coalesced wire read/write buffers, per-table schema-epoch `PlanCache`, prorated `LIMIT $1`, pre-bound `CHECK`/`DEFAULT`, `SeqScan` parallel gate |
 | **8.4** | Pipelined Commit Engine, Async `ChangeStream`, Large-Txn Pre-Write & Lock/SSI Scaling | D4 | `[ ]` Planned | *TBD* | 3-stage pipelined commit via `CommitWatermarkTracker`, async `ChangeStream` hook, chunked large-txn pre-write (lifting 256 MiB cap), O(1) `DeferredDropQueue` `TRUNCATE`, Per-Session Fast-Path weak MDL, row-lock escalation, bounded `SsiManager` + `RO_SAFE`, sharded `SequenceManager`, `SIGKILL` crash suite |

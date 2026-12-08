@@ -35,7 +35,6 @@ DOMAIN_MODULES = {
 
 # Transitive fan-in ceilings across all `src/**/*.cpp` translation units.
 FAN_IN_CEILINGS_PCT: dict[str, float] = {
-    "txn/spill_store.hpp": 25.0,
     "txn/txn.hpp": 20.0,
     "txn/lock_manager.hpp": 20.0,
     "txn/ssi_manager.hpp": 20.0,
@@ -737,11 +736,9 @@ def main() -> int:
     #       `src/` and `tests/`.
     #     - `execution/spill_partition_set.hpp` and every `src/execution/` file
     #       that does NOT transitively include `txn/txn.hpp` has ZERO transitive
-    #       `txn/spill_store.hpp` includes (sole allowlist:
-    #       `execution/operators/update_plan_buffer.hpp`).
+    #       `txn/spill_store.hpp` includes (zero allowlist exemptions).
     #     - Direct `#include "txn/spill_store.hpp"` inside `src/execution/` is
-    #       confined strictly to `{"execution/operators/dml_target_pk_set.cpp",
-    #       "execution/operators/update_plan_buffer.hpp"}`.
+    #       forbidden everywhere (zero allowlist exemptions).
     hj_owner_re = re.compile(r"execution/operators/hash_join[^/]*\.cpp")
     ha_owner_re = re.compile(r"execution/operators/hash_agg[^/]*\.cpp")
     hj_internal_leaks = sorted(
@@ -785,31 +782,18 @@ def main() -> int:
             if seq_spill_re.search(line):
                 seq_spill_hits.append(f"{rel}:{lineno}")
 
-    exec_nontxn_spill_allowlist = {"execution/operators/update_plan_buffer.hpp"}
     exec_nontxn_spill_leaks = sorted(
         rel
         for rel, incs in memo_local.items()
         if rel.startswith("execution/")
         and "txn/spill_store.hpp" in incs
-        and (
-            rel == "execution/spill_partition_set.hpp"
-            or (
-                "txn/txn.hpp" not in incs
-                and rel not in exec_nontxn_spill_allowlist
-            )
-        )
+        and (rel == "execution/spill_partition_set.hpp" or "txn/txn.hpp" not in incs)
     )
 
-    exec_direct_spill_allowlist = {
-        "execution/operators/dml_target_pk_set.cpp",
-        "execution/operators/update_plan_buffer.hpp",
-    }
     exec_direct_spill_leaks = sorted(
         rel
         for rel, incs in direct_local.items()
-        if rel.startswith("execution/")
-        and "txn/spill_store.hpp" in incs
-        and rel not in exec_direct_spill_allowlist
+        if rel.startswith("execution/") and "txn/spill_store.hpp" in incs
     )
 
     if (
@@ -1040,10 +1024,11 @@ def main() -> int:
     #       and zero `phase\d` in Python `def`/`class` names under
     #       `tests/e2e/*.py`.
     #     - Dynamic `CMakeLists.txt` target header-isolation enforcement across
-    #       all three lower-layer subsystem unit binaries:
+    #       all four non-wire subsystem unit binaries:
     #         * `rocksql_storage_txn_tests`
     #         * `rocksql_execution_tests`
     #         * `rocksql_frontend_opt_tests`
+    #         * `rocksql_engine_unit_tests` (zero `asio` includes)
     phase_num_re = re.compile(r"phase\d", re.IGNORECASE)
     gtest_decl_re = re.compile(
         r"\bTEST(?:_F|_P)?\s*\(\s*([^,\s]+)\s*,\s*([^)\s]+)",
@@ -1089,10 +1074,11 @@ def main() -> int:
                     if phase_num_re.search(ident):
                         test_phase_ident_hits.append(f"{rel}: {ident}")
 
-    # Parse lower-layer unit test targets dynamically from `CMakeLists.txt` so
+    # Parse isolated unit test targets dynamically from `CMakeLists.txt` so
     # newly added TUs are automatically checked and missing/empty targets fail.
+    # Each entry maps target_name -> (forbidden_modules, forbidden_headers, forbid_asio).
     cmake_path = REPO_ROOT / "CMakeLists.txt"
-    unit_target_rules: dict[str, tuple[set[str], set[str]]] = {
+    unit_target_rules: dict[str, tuple[set[str], set[str], bool]] = {
         "rocksql_storage_txn_tests": (
             {
                 "runtime",
@@ -1106,21 +1092,33 @@ def main() -> int:
                 "server",
             },
             set(),
+            True,
         ),
         "rocksql_execution_tests": (
             {"parser", "binder", "optimizer", "ddl", "server"},
             logical_planner_headers,
+            True,
         ),
         "rocksql_frontend_opt_tests": (
             {"ddl", "server"},
             set(),
+            True,
+        ),
+        "rocksql_engine_unit_tests": (
+            set(),
+            set(),
+            True,
         ),
     }
 
     unit_target_missing: list[str] = []
     unit_target_header_leaks: list[str] = []
 
-    for target_name, (forbidden_mods, forbidden_hdrs) in unit_target_rules.items():
+    for target_name, (
+        forbidden_mods,
+        forbidden_hdrs,
+        forbid_asio,
+    ) in unit_target_rules.items():
         sources = parse_cmake_executable_sources(cmake_path, target_name)
         if not sources:
             unit_target_missing.append(target_name)
@@ -1132,21 +1130,25 @@ def main() -> int:
                 unit_target_missing.append(f"{target_name}:{rel_src}")
                 continue
 
-            # Compute full transitive local include closure for this test TU,
-            # traversing both `src/` headers (via `memo_local`) and any nested
-            # test-local `.hpp` helpers under `tests/` so indirect leaks through
-            # helper headers (e.g., `wire_test_utils.hpp`) cannot bypass Rule 2w.
+            # Compute full transitive local and system include closures for
+            # this test TU, traversing both `src/` headers (via `memo_local` /
+            # `memo_sys`) and any nested test-local `.hpp` helpers under
+            # `tests/` so indirect leaks through helper headers (e.g.,
+            # `wire_test_utils.hpp`) cannot bypass Rule 2w.
             tu_closure: set[str] = set()
+            tu_sys_closure: set[str] = set()
             visited_test_files: set[pathlib.Path] = {src_path.resolve()}
             worklist: list[pathlib.Path] = [src_path]
 
             while worklist:
                 cur_file = worklist.pop()
-                direct_incs, _ = parse_includes(cur_file)
+                direct_incs, sys_incs = parse_includes(cur_file)
+                tu_sys_closure.update(sys_incs)
                 for inc in direct_incs:
                     tu_closure.add(inc)
                     if inc in memo_local:
                         tu_closure.update(memo_local[inc])
+                        tu_sys_closure.update(memo_sys.get(inc, ()))
                         continue
 
                     # Resolve sibling or repo-relative test-local headers.
@@ -1166,6 +1168,13 @@ def main() -> int:
                     unit_target_header_leaks.append(
                         f"{target_name} ({rel_src}) -> {inc}"
                     )
+
+            if forbid_asio:
+                for inc in sorted(tu_closure | tu_sys_closure):
+                    if inc == "asio.hpp" or inc.startswith("asio/"):
+                        unit_target_header_leaks.append(
+                            f"{target_name} ({rel_src}) -> {inc}"
+                        )
 
     if (
         test_phase_filename_hits
@@ -1189,9 +1198,9 @@ def main() -> int:
         )
     else:
         print(
-            "  [OK]   Test hygiene & lower-layer unit-binary header isolation "
-            "enforced (zero phase-numbered tests; storage_txn/execution/"
-            "frontend_opt binaries isolated)"
+            "  [OK]   Test hygiene & unit-binary header isolation enforced "
+            "(zero phase-numbered tests; storage_txn/execution/frontend_opt/"
+            "engine_unit binaries isolated)"
         )
 
     # 2x. Optimizer private analysis headers & rewrite hygiene:
@@ -1440,6 +1449,86 @@ def main() -> int:
             "  [OK]   Pure Logical IR & retired physical-pass firewall enforced "
             "(zero LogicalIndexScan/MultiIndexScan/INLJ/hints in src/, zero "
             "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
+        )
+
+    # 3a. MemoryPool / SpillEngine unification & retired legacy memory/spill
+    #     firewall:
+    #     - Zero `#include` of retired headers (`common/memory_manager.hpp`,
+    #       `common/memory_accounting.hpp`, `common/io/temp_block_manager.hpp`,
+    #       or `txn/spill_store.hpp`) across `src/` and `tests/`.
+    #     - Zero files matching the 7 deleted legacy implementation/header
+    #       paths exist on disk under `src/`.
+    retired_memory_spill_headers = {
+        "common/memory_manager.hpp",
+        "common/memory_accounting.hpp",
+        "common/io/temp_block_manager.hpp",
+        "txn/spill_store.hpp",
+    }
+    retired_memory_spill_paths = (
+        "src/common/memory_manager.hpp",
+        "src/common/memory_manager.cpp",
+        "src/common/memory_accounting.hpp",
+        "src/common/io/temp_block_manager.hpp",
+        "src/common/io/temp_block_manager.cpp",
+        "src/txn/spill_store.hpp",
+        "src/txn/spill_store.cpp",
+    )
+
+    retired_memory_spill_includes: list[str] = []
+    source_suffixes = {".hpp", ".cpp", ".h", ".cc", ".cxx", ".c"}
+    for root in scan_roots:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in source_suffixes:
+                continue
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            loc_incs, sys_incs = parse_includes(path)
+            for inc in loc_incs + sys_incs:
+                normalized = inc.replace("\\", "/")
+                if (
+                    normalized in retired_memory_spill_headers
+                    or normalized.removeprefix("src/")
+                    in retired_memory_spill_headers
+                ):
+                    retired_memory_spill_includes.append(f"{rel} -> {inc}")
+                    continue
+                # Also catch relative includes inside `src/` subdirectories
+                # (e.g. `#include "memory_manager.hpp"` in `src/common/`).
+                if root == SRC_ROOT:
+                    try:
+                        rel_from_src = (
+                            (path.parent / normalized)
+                            .resolve()
+                            .relative_to(SRC_ROOT.resolve())
+                            .as_posix()
+                        )
+                    except ValueError:
+                        rel_from_src = ""
+                    if rel_from_src in retired_memory_spill_headers:
+                        retired_memory_spill_includes.append(f"{rel} -> {inc}")
+
+    retired_memory_spill_files = [
+        rel_path
+        for rel_path in retired_memory_spill_paths
+        if (REPO_ROOT / rel_path).exists()
+    ]
+
+    if retired_memory_spill_includes or retired_memory_spill_files:
+        failures.append(
+            "MemoryPool / SpillEngine retired legacy firewall (Rule 3a) "
+            "violations: "
+            f"includes={retired_memory_spill_includes}, "
+            f"files={retired_memory_spill_files}"
+        )
+        print(
+            "  [FAIL] Rule 3a retired memory/spill firewall violations: "
+            f"includes={retired_memory_spill_includes}, "
+            f"files={retired_memory_spill_files}"
+        )
+    else:
+        print(
+            "  [OK]   MemoryPool / SpillEngine firewall (Rule 3a) enforced "
+            "(zero retired memory/spill includes across src/ & tests/, "
+            "7 legacy paths absent)"
         )
 
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
