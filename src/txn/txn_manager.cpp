@@ -18,6 +18,7 @@
 
 #include "common/binary_codec.hpp"
 #include "common/blocking_wait_scope.hpp"
+#include "common/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/active_txn_registry.hpp"
@@ -55,6 +56,7 @@ struct TxnManager::CommitRequest {
   };
 
   Transaction* txn = nullptr;
+  SessionActivity* activity = nullptr;
   bool is_barrier = false;
   bool force_solo = false;
   size_t estimated_bytes = 0;
@@ -363,13 +365,15 @@ bool TxnManager::AcquireLeadershipOrWait(CommitRequest* req) {
 
   // Wait outside `commit_queue_mu_` so `commit_queue_mu_` and
   // `CommitRequest::mu` remain strictly independent leaf mutexes. Wrap the
-  // contended sleep in `ScopedBlockingWait` (strictly outside `req->mu`) so a
-  // follower waiting behind a group-commit WAL fsync never pins a
-  // `CooperativeScheduler` compute slot.
+  // contended sleep in `ScopedWaitEvent("WAL", "GroupCommit")` and
+  // `ScopedBlockingWait` (strictly outside `req->mu`) so a follower waiting
+  // behind a group-commit WAL fsync publishes live wait telemetry and never
+  // pins a `CooperativeScheduler` compute slot.
   std::unique_lock<std::mutex> req_lock(req->mu);
   if (req->role == CommitRequest::Role::FOLLOWER) {
     req_lock.unlock();
     {
+      ScopedWaitEvent wait_event(req->activity, "WAL", "GroupCommit");
       ScopedBlockingWait blocking_wait;
       req_lock.lock();
       req->cv.wait(req_lock, [&]() {
@@ -762,6 +766,8 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       if (!ready_to_seal()) {
         q_lock.unlock();
         {
+          ScopedWaitEvent wait_event(leader_req->activity, "WAL",
+                                     "GroupCommit");
           ScopedBlockingWait blocking_wait;
           q_lock.lock();
           (void)leader_wait_cv_.wait_until(q_lock, deadline, ready_to_seal);
@@ -1237,7 +1243,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   return Status::Ok();
 }
 
-Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant) {
+Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
+                          SessionActivity* activity) {
   if (txn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called with null transaction");
@@ -1279,6 +1286,7 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant) {
   //   - `!has_ddl && !HasSpilledData()`: coalesced DML group commit.
   CommitRequest req;
   req.txn = txn;
+  req.activity = activity;
   req.is_barrier = has_ddl;
   req.force_solo = (!has_ddl && txn->write_buffer_.HasSpilledData());
   req.estimated_bytes =

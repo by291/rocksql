@@ -156,11 +156,13 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] DatabaseMemorySnapshot GetMemorySnapshot() const noexcept;
 
   // `EngineTelemetryProvider` implementation backing live
-  // `pg_catalog.rocksql_{memory_pools,storage_stats,spill_stats}` views.
+  // `pg_catalog.rocksql_{memory_pools,storage_stats,spill_stats,scheduler_stats}`
+  // views.
   [[nodiscard]] std::vector<MemoryPoolSnapshotRow> SnapshotMemoryPools()
       const override;
   [[nodiscard]] StorageStatsSnapshot SnapshotStorageStats() const override;
   [[nodiscard]] SpillStatsSnapshot SnapshotSpillStats() const override;
+  [[nodiscard]] SchedulerStatsSnapshot SnapshotSchedulerStats() const override;
 
  private:
   Database(DbConfig config, std::string spill_dir,

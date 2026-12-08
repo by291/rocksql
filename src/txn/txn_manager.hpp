@@ -153,7 +153,8 @@ class TxnManager {
   //     staging, and leaf-lock publication to
   //     `participant->ValidateStageAndCommitDdl()`.
   [[nodiscard]] Status Commit(Transaction* txn,
-                              TxnCommitParticipant* participant = nullptr);
+                              TxnCommitParticipant* participant = nullptr,
+                              SessionActivity* activity = nullptr);
 
   // Discards buffered writes, DDL journal entries, and unregisters `txn`.
   void Abort(Transaction* txn);

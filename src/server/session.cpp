@@ -919,17 +919,22 @@ void Session::SyncActivityTxnState() noexcept {
     return;
   }
 
-  // Update `xact_start` / `backend_xid` ONLY when the active explicit
-  // transaction ID actually changes so statements inside `IN_TXN` preserve
-  // the original `BEGIN` timestamp in `pg_stat_activity.xact_start`.
+  // Update `xact_start` / `backend_xid` / `backend_xmin` ONLY when the active
+  // explicit transaction ID actually changes so statements inside `IN_TXN`
+  // preserve the original `BEGIN` timestamp in `pg_stat_activity.xact_start`.
+  // When `active_txn_` is unchanged, still refresh `backend_xmin` in case
+  // `READ COMMITTED` or `SET TRANSACTION` updated `read_ts()`.
   const uint64_t cur_txn_id = active_txn_ ? active_txn_->txn_id() : 0;
   if (cur_txn_id == activity_txn_id_) {
+    if (active_txn_) {
+      activity_->SetBackendXmin(active_txn_->read_ts());
+    }
     return;
   }
 
   activity_txn_id_ = cur_txn_id;
   if (cur_txn_id != 0) {
-    activity_->OnTransactionStart(cur_txn_id);
+    activity_->OnTransactionStart(cur_txn_id, active_txn_->read_ts());
   } else {
     activity_->OnTransactionEnd();
   }
@@ -954,6 +959,7 @@ void Session::RefreshIdleInTxnTimer() noexcept {
 
 void Session::OnNonQueryProtocolStepEnd() noexcept {
   if (activity_) {
+    activity_->SetWorkloadTier(nullptr);
     activity_->UpdateStateAndQuery(IdleStateName(), std::nullopt,
                                    /*update_query_start=*/false);
   }
@@ -964,6 +970,7 @@ void Session::OnIdleInTransactionTimeout() {
   AbortAndResetExplicitTxn("idle_in_transaction_timeout");
   if (activity_) {
     activity_->MarkTerminated();
+    activity_->SetWorkloadTier(nullptr);
     activity_->UpdateStateAndQuery("idle", std::nullopt,
                                    /*update_query_start=*/false);
   }
@@ -975,6 +982,7 @@ void Session::AbortForTermination() {
     if (!activity_->IsTerminated()) {
       activity_->MarkTerminated();
     }
+    activity_->SetWorkloadTier(nullptr);
     activity_->UpdateStateAndQuery("idle", std::nullopt,
                                    /*update_query_start=*/false);
   }
@@ -1660,7 +1668,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
     // Regardless of whether Commit succeeds or fails (e.g. `40001` / `23505`),
     // PostgreSQL ends the transaction block, clears open portals, and restores
     // `'I'` (without chaining on commit failure).
-    Status commit_st = txn_mgr->Commit(active_txn_.get(), db_->catalog());
+    Status commit_st =
+        txn_mgr->Commit(active_txn_.get(), db_->catalog(), activity_.get());
     if (!commit_st.ok()) {
       AbortAndResetExplicitTxn("commit_failed");
       return commit_st;

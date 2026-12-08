@@ -678,6 +678,7 @@ if(BUILD_TESTING)
     tests/integration/row_locks_deadlock_test.cpp
     tests/integration/serializable_ssi_test.cpp
     tests/integration/session_timeouts_activity_test.cpp
+    tests/integration/pg_stat_activity_scheduler_stats_test.cpp
     tests/integration/agg_sort_limit_test.cpp
     tests/integration/join_exec_test.cpp
     tests/integration/cte_derived_test.cpp

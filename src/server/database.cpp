@@ -562,6 +562,37 @@ SpillStatsSnapshot Database::SnapshotSpillStats() const {
   return out;
 }
 
+SchedulerStatsSnapshot Database::SnapshotSchedulerStats() const {
+  SchedulerStatsSnapshot out{};
+  if (!resource_scheduler_) {
+    return out;
+  }
+
+  const ResourceSchedulerSnapshot snap = resource_scheduler_->GetSnapshot();
+  const CooperativeSchedulerStats& s = snap.scheduler_stats;
+  out.compute_cores = s.compute_cores;
+  out.olap_max_cores = s.olap_max_cores;
+  out.interactive_max_cores = s.interactive_max_cores;
+  out.max_threads = s.max_threads;
+  out.active_compute_threads = s.active_compute_threads;
+  out.active_l1_threads = s.active_l1_threads;
+  out.active_l2_threads = s.active_l2_threads;
+  out.blocked_threads = s.blocked_threads;
+  out.live_os_threads = s.live_os_threads;
+  out.peak_os_threads = s.peak_os_threads;
+  out.l0_control_queued = s.l0_control_queued;
+  out.l0_oltp_queued = s.l0_oltp_queued;
+  out.l1_queued = s.l1_queued;
+  out.l2_queued = s.l2_queued;
+  out.demotions_l0_to_l1 = s.demotions_l0_to_l1;
+  out.demotions_l1_to_l2 = s.demotions_l1_to_l2;
+  out.cooperative_yields = s.cooperative_yields;
+  out.rejected_submissions = s.rejected_submissions;
+  out.gc_thread_running = snap.gc_thread_running;
+  out.auto_analyze_thread_running = snap.auto_analyze_thread_running;
+  return out;
+}
+
 Result<GcStats> Database::RunVacuum() {
   return resource_scheduler_->RunGcSerialized(
       [this]() { return RunVacuumBody("vacuum"); });

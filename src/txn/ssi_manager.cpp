@@ -1635,6 +1635,7 @@ Status SsiManager::AcquireSafeSnapshot(
       };
 
       while (!wake_pred()) {
+        ScopedWaitEvent wait_event(activity, "IPC", "SafeSnapshot");
         ScopedBlockingWait blocking_wait;
         const int64_t stmt_deadline_ns =
             activity != nullptr ? activity->StatementDeadlineNs() : 0;

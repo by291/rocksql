@@ -694,8 +694,13 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       return false;
     };
 
-    // Notify `CooperativeScheduler` strictly around actual condition-variable sleeps.
+    // Notify `CooperativeScheduler` and publish live `pg_stat_activity` wait
+    // events (`Lock/tuple` vs `Lock/relation`) strictly around actual
+    // condition-variable sleeps.
     if (!wake_pred()) {
+      const bool is_mdl = (kind != LockResourceKind::TUPLE);
+      ScopedWaitEvent wait_event(activity, "Lock",
+                                 is_mdl ? "relation" : "tuple");
       ScopedBlockingWait blocking_wait;
       if (wait_deadline_ns == 0) {
         key_shard.cv.wait(key_lock, wake_pred);

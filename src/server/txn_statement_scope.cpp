@@ -108,6 +108,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       owner_guard.Disarm();
       session->last_txn_id_ = owned_txn->txn_id();
       Transaction* raw_txn = owned_txn.get();
+      if (session->activity_) {
+        session->activity_->OnTransactionStart(raw_txn->txn_id(),
+                                               raw_txn->read_ts());
+      }
       return TxnStatementScope(session, Mode::IDLE_AUTOCOMMIT, raw_txn,
                                std::move(owned_txn), /*commit_catalog=*/true);
     }
@@ -154,6 +158,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     owner_guard.Disarm();
     session->last_txn_id_ = owned_txn->txn_id();
     Transaction* raw_txn = owned_txn.get();
+    if (session->activity_) {
+      session->activity_->OnTransactionStart(raw_txn->txn_id(),
+                                             raw_txn->read_ts());
+    }
 
     TxnStatementScope scope(session, Mode::IDLE_AUTOCOMMIT, raw_txn,
                             std::move(owned_txn), /*commit_catalog=*/false);
@@ -162,6 +170,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       if (Status safe_st = session->EnsureSafeSnapshot(scope.txn());
           !safe_st.ok()) {
         return scope.Fail(std::move(safe_st));
+      }
+      if (session->activity_) {
+        session->activity_->SetBackendXmin(scope.txn()->read_ts());
       }
 
       if (defer_mdl) {
@@ -222,6 +233,9 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
   // AFTER acquiring statement MDL so scans/backfills observe committed DDL.
   active_txn->MarkQueryExecuted();
   txn_mgr->BeginStatement(active_txn);
+  if (session->activity_) {
+    session->activity_->SetBackendXmin(active_txn->read_ts());
+  }
   session->last_txn_id_ = active_txn->txn_id();
 
   return TxnStatementScope(session, Mode::EXPLICIT_IN_TXN, active_txn,
@@ -254,9 +268,14 @@ Status TxnStatementScope::Commit() {
 
   if (Status stmt_st = raw_txn->CommitStatement(); !stmt_st.ok()) {
     raw_txn->RollbackStatement();
-    if (is_idle && local_owned && txn_mgr != nullptr) {
-      txn_mgr->Abort(local_owned.get());
+    if (is_idle && local_owned) {
+      if (txn_mgr != nullptr) {
+        txn_mgr->Abort(local_owned.get());
+      }
       local_owned.reset();
+      if (sess != nullptr && sess->activity_) {
+        sess->activity_->OnTransactionEnd();
+      }
     }
     if (sess != nullptr) {
       if (stmt_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
@@ -269,10 +288,15 @@ Status TxnStatementScope::Commit() {
   }
 
   if (is_idle && local_owned && txn_mgr != nullptr) {
-    if (Status commit_st = txn_mgr->Commit(local_owned.get(), catalog);
+    SessionActivity* const activity =
+        (sess != nullptr) ? sess->activity_.get() : nullptr;
+    if (Status commit_st = txn_mgr->Commit(local_owned.get(), catalog, activity);
         !commit_st.ok()) {
       txn_mgr->Abort(local_owned.get());
       local_owned.reset();
+      if (activity != nullptr) {
+        activity->OnTransactionEnd();
+      }
       if (sess != nullptr &&
           commit_st.sql_state() == SqlState::ADMIN_SHUTDOWN) {
         sess->AbortForTermination();
@@ -280,6 +304,9 @@ Status TxnStatementScope::Commit() {
       return commit_st;
     }
     local_owned.reset();
+    if (activity != nullptr) {
+      activity->OnTransactionEnd();
+    }
   }
 
   return Status::Ok();
@@ -306,6 +333,9 @@ void TxnStatementScope::Abort(bool fail_in_txn) noexcept {
       sess->db_->txn_manager()->Abort(local_owned.get());
     }
     local_owned.reset();
+    if (sess != nullptr && sess->activity_) {
+      sess->activity_->OnTransactionEnd();
+    }
   } else if (!is_idle && fail_in_txn && sess != nullptr &&
              sess->txn_state_ == Session::TxnState::IN_TXN) {
     sess->txn_state_ = Session::TxnState::FAILED_TXN;

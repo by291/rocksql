@@ -79,19 +79,23 @@ def _wait_for_session_state(
     expected_state: str,
     *,
     query_substring: str | None = None,
+    expected_wait_event: str | None = None,
     timeout: float = 3.0,
 ) -> tuple[Any, ...]:
     """Wait until `pg_stat_activity` shows `target_pid` in `expected_state`."""
 
     def _matches() -> tuple[Any, ...] | None:
         row = observer.execute(
-            "SELECT pid, state, query, xact_start, backend_xid "
+            "SELECT pid, state, query, xact_start, backend_xid, "
+            "       wait_event_type, wait_event, workload_tier, backend_xmin "
             "FROM pg_catalog.pg_stat_activity WHERE pid = %t",
             (target_pid,),
         ).fetchone()
         if row is None or row[1] != expected_state:
             return None
         if query_substring is not None and query_substring not in (row[2] or ""):
+            return None
+        if expected_wait_event is not None and row[6] != expected_wait_event:
             return None
         return row
 
@@ -101,6 +105,7 @@ def _wait_for_session_state(
         description=(
             f"pid {target_pid} state={expected_state!r}"
             + (f" query~={query_substring!r}" if query_substring else "")
+            + (f" wait_event={expected_wait_event!r}" if expected_wait_event else "")
         ),
     )
     assert res is not None
@@ -395,11 +400,16 @@ def test_pg_stat_activity_shows_live_wire_metadata(
         assert pid_row is not None
         probe_pid = pid_row[0]
 
-        # 1. Self-inspection while idle outside explicit txn (`state = 'active'`).
+        # Seed one DDL commit so `CurrentTimestamp() >= 1` and active snapshots
+        # expose strictly positive `backend_xmin`.
+        conn_probe.execute("CREATE TABLE pg_stat_seed (id INT PRIMARY KEY)")
+
+        # 1. Self-inspection during active autocommit (`state = 'active'`).
         self_row = conn_probe.execute(
             "SELECT datid, datname, pid, usename, application_name, client_addr, "
             "       backend_start, xact_start, query_start, state_change, state, "
-            "       backend_xid, query "
+            "       backend_xid, query, wait_event_type, wait_event, "
+            "       workload_tier, backend_xmin "
             "FROM pg_catalog.pg_stat_activity "
             "WHERE pid = pg_backend_pid()"
         ).fetchone()
@@ -418,6 +428,10 @@ def test_pg_stat_activity_shows_live_wire_metadata(
             state,
             backend_xid,
             query_text,
+            wait_event_type,
+            wait_event,
+            workload_tier,
+            backend_xmin,
         ) = self_row
         assert datid == 16384
         assert datname == "rocksql"
@@ -426,12 +440,16 @@ def test_pg_stat_activity_shows_live_wire_metadata(
         assert app_name == "rocksql_e2e_probe"
         assert isinstance(client_addr, str) and client_addr.startswith("127.0.0.1:")
         assert backend_start is not None
-        assert xact_start is None
+        assert xact_start is not None
         assert query_start is not None
         assert state_change is not None
         assert state == "active"
-        assert backend_xid is None
+        assert backend_xid is not None and backend_xid > 0
         assert "pg_stat_activity" in query_text
+        assert wait_event_type is None
+        assert wait_event is None
+        assert workload_tier == "L0_OLTP"
+        assert backend_xmin is not None and backend_xmin > 0
 
         # 2. Peer-observed `'active'` state during `pg_sleep`.
         sleep_err: list[BaseException] = []
@@ -450,9 +468,13 @@ def test_pg_stat_activity_shows_live_wire_metadata(
             probe_pid,
             "active",
             query_substring="pg_sleep",
+            expected_wait_event="PgSleep",
         )
-        assert active_row[3] is None
-        assert active_row[4] is None
+        assert active_row[3] is not None
+        assert active_row[4] is not None and active_row[4] > 0
+        assert active_row[5] == "Timeout"
+        assert active_row[6] == "PgSleep"
+        assert active_row[8] is not None and active_row[8] > 0
 
         conn_probe.cancel()
         worker.join(timeout=5.0)
@@ -482,3 +504,7 @@ def test_pg_stat_activity_shows_live_wire_metadata(
         )
         assert idle_row[3] is None
         assert idle_row[4] is None
+        assert idle_row[5] is None
+        assert idle_row[6] is None
+        assert idle_row[7] is None
+        assert idle_row[8] is None

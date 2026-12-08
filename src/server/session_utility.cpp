@@ -476,11 +476,27 @@ Result<QueryResult> Session::ExecuteExplain(
   // Finalize snapshot consumption and `READ_COMMITTED` statement `read_ts_`
   // strictly BEFORE `BuildPhysicalPlan` so `IndexSelection` enforces
   // `created_commit_ts <= snapshot_read_ts` using the exact execution snapshot.
+  struct ScopedExplainOwnedTxnActivity {
+    SessionActivity* activity = nullptr;
+    bool active = false;
+    ~ScopedExplainOwnedTxnActivity() noexcept {
+      if (active && activity != nullptr) {
+        activity->OnTransactionEnd();
+      }
+    }
+  } explain_txn_activity{activity_.get(), false};
+
   uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max();
   if (ast_analyze) {
     run_txn->MarkQueryExecuted();
     if (active_txn != nullptr) {
       txn_mgr->BeginStatement(run_txn);
+      if (activity_) {
+        activity_->SetBackendXmin(run_txn->read_ts());
+      }
+    } else if (owned_txn && activity_) {
+      activity_->OnTransactionStart(owned_txn->txn_id(), owned_txn->read_ts());
+      explain_txn_activity.active = true;
     }
     snapshot_read_ts = run_txn->read_ts();
   } else if (active_txn == nullptr) {
@@ -598,7 +614,10 @@ Result<QueryResult> Session::ExecuteExplain(
   }
 
   if (owned_txn) {
-    if (Status commit_st = txn_mgr->Commit(owned_txn.get()); !commit_st.ok()) {
+    if (Status commit_st = txn_mgr->Commit(owned_txn.get(),
+                                           /*participant=*/nullptr,
+                                           activity_.get());
+        !commit_st.ok()) {
       txn_mgr->Abort(owned_txn.get());
       return commit_st;
     }

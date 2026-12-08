@@ -528,7 +528,7 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
         s1.get(),
         "SELECT datid, datname, pid, usename, application_name, client_addr, "
         "       backend_start, xact_start, query_start, state_change, state, "
-        "       backend_xid, query "
+        "       backend_xid, query, backend_xmin "
         "FROM pg_catalog.pg_stat_activity "
         "WHERE pid = pg_backend_pid()");
     ASSERT_EQ(self.rows.size(), 1u);
@@ -539,13 +539,16 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
     EXPECT_EQ(self.rows[0][4].GetText(), "app1");
     EXPECT_EQ(self.rows[0][5].GetText(), "127.0.0.1");
     EXPECT_FALSE(self.rows[0][6].IsNull());
-    EXPECT_TRUE(self.rows[0][7].IsNull());  // Not in explicit txn -> xact_start NULL
+    EXPECT_FALSE(self.rows[0][7].IsNull());  // Active autocommit exposes xact_start
     EXPECT_FALSE(self.rows[0][8].IsNull());
     EXPECT_FALSE(self.rows[0][9].IsNull());
     EXPECT_EQ(self.rows[0][10].GetText(), "active");
-    EXPECT_TRUE(self.rows[0][11].IsNull());  // No explicit txn -> backend_xid NULL
+    ASSERT_FALSE(self.rows[0][11].IsNull());  // Active autocommit exposes backend_xid
+    EXPECT_GT(self.rows[0][11].GetInt8(), 0);
     EXPECT_NE(self.rows[0][12].GetText().find("pg_stat_activity"),
               std::string::npos);
+    ASSERT_FALSE(self.rows[0][13].IsNull());  // Active autocommit exposes backend_xmin
+    EXPECT_GT(self.rows[0][13].GetInt8(), 0);
   }
 
   // 2. Peer visibility of `s1` across `idle in transaction`, `aborted`, and `idle`.
@@ -591,13 +594,14 @@ TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
   {
     QueryResult idle_view = MustExecOne(
         s2.get(),
-        "SELECT state, xact_start, backend_xid FROM pg_stat_activity "
-        "WHERE pid = " +
+        "SELECT state, xact_start, backend_xid, backend_xmin "
+        "FROM pg_stat_activity WHERE pid = " +
             std::to_string(pid1));
     ASSERT_EQ(idle_view.rows.size(), 1u);
     EXPECT_EQ(idle_view.rows[0][0].GetText(), "idle");
     EXPECT_TRUE(idle_view.rows[0][1].IsNull());
     EXPECT_TRUE(idle_view.rows[0][2].IsNull());
+    EXPECT_TRUE(idle_view.rows[0][3].IsNull());
   }
 
   // 3. `pg_cancel_backend`: NULL -> NULL, missing PID -> false, idle -> true.

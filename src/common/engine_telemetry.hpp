@@ -7,8 +7,9 @@
 // Declares plain POD snapshot structs and the pure abstract
 // `EngineTelemetryProvider` interface consumed by `Catalog` / `pg_catalog`
 // virtual views (`rocksql_memory_pools`, `rocksql_storage_stats`,
-// `rocksql_spill_stats`) and implemented by `Database` without introducing
-// any upward `catalog -> server/storage/txn` library dependency cycle.
+// `rocksql_spill_stats`, `rocksql_scheduler_stats`) and implemented by
+// `Database` without introducing any upward `catalog -> server/storage/txn`
+// library dependency cycle.
 // =============================================================================
 
 #include <cstdint>
@@ -67,9 +68,34 @@ struct SpillStatsSnapshot {
   uint64_t write_rate_limit_bps = 0;
 };
 
+// Point-in-time summary row exposed by `pg_catalog.rocksql_scheduler_stats`.
+struct SchedulerStatsSnapshot {
+  uint32_t compute_cores = 0;
+  uint32_t olap_max_cores = 0;
+  uint32_t interactive_max_cores = 0;
+  uint32_t max_threads = 0;
+  uint32_t active_compute_threads = 0;
+  uint32_t active_l1_threads = 0;
+  uint32_t active_l2_threads = 0;
+  uint32_t blocked_threads = 0;
+  uint32_t live_os_threads = 0;
+  uint32_t peak_os_threads = 0;
+  uint64_t l0_control_queued = 0;
+  uint64_t l0_oltp_queued = 0;
+  uint64_t l1_queued = 0;
+  uint64_t l2_queued = 0;
+  uint64_t demotions_l0_to_l1 = 0;
+  uint64_t demotions_l1_to_l2 = 0;
+  uint64_t cooperative_yields = 0;
+  uint64_t rejected_submissions = 0;
+  bool gc_thread_running = false;
+  bool auto_analyze_thread_running = false;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
-// before tearing down `engine_`, `memory_pool_`, or `spill_engine_`.
+// before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
+// `resource_scheduler_`.
 class EngineTelemetryProvider {
  public:
   virtual ~EngineTelemetryProvider() = default;
@@ -80,6 +106,9 @@ class EngineTelemetryProvider {
   [[nodiscard]] virtual StorageStatsSnapshot SnapshotStorageStats() const = 0;
 
   [[nodiscard]] virtual SpillStatsSnapshot SnapshotSpillStats() const = 0;
+
+  [[nodiscard]] virtual SchedulerStatsSnapshot SnapshotSchedulerStats()
+      const = 0;
 };
 
 }  // namespace rocksql

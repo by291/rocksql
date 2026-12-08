@@ -675,23 +675,25 @@ SELECT pg_backend_pid() > 0
 ----
 t
 
-query ITTTTTTTTTIT nosort
+query ITTTTTTTTTTTTT nosort
 SELECT datid,
        datname,
        usename,
        application_name,
        client_addr,
        backend_start IS NOT NULL,
-       xact_start,
+       xact_start IS NOT NULL,
        query_start IS NOT NULL,
        state_change IS NOT NULL,
        state,
-       backend_xid,
+       backend_xid IS NOT NULL,
+       backend_xid > 0,
+       backend_xmin IS NOT NULL AND backend_xmin > 0,
        query LIKE '%pg_stat_activity%'
 FROM pg_catalog.pg_stat_activity
 WHERE pid = pg_backend_pid()
 ----
-16384	rocksql	rocksql	slt_main	NULL	t	NULL	t	t	active	NULL	t
+16384	rocksql	rocksql	slt_main	NULL	t	t	t	t	active	t	t	t	t
 
 query TTTTTTT nosort
 SELECT application_name,
@@ -734,12 +736,12 @@ txn-state I
 
 connection default
 
-query TTI nosort
-SELECT state, xact_start, backend_xid
+query TTII nosort
+SELECT state, xact_start, backend_xid, backend_xmin
 FROM pg_catalog.pg_stat_activity
 WHERE application_name = 'slt_worker'
 ----
-idle	NULL	NULL
+idle	NULL	NULL	NULL
 
 disconnect s1
 

@@ -19,9 +19,10 @@
 //   8. `pg_views`              — user views
 //   9. `pg_statistic_ext`      — extended statistics definitions
 //  10. `pg_stats_ext`          — formatted extended statistics summaries
-//  11. `rocksql_memory_pools`  — live memory pool tier usage & elastic cache
-//  12. `rocksql_storage_stats` — live RocksDB cache, WBM, compaction, & GC watermarks
-//  13. `rocksql_spill_stats`   — live spill block, disk quota, & rate-limit telemetry
+//  11. `rocksql_memory_pools`    — live memory pool tier usage & elastic cache
+//  12. `rocksql_storage_stats`   — live RocksDB cache, WBM, compaction, & GC watermarks
+//  13. `rocksql_spill_stats`     — live spill block, disk quota, & rate-limit telemetry
+//  14. `rocksql_scheduler_stats` — live MLFQ scheduler cores, queues, demotions & yields
 //
 // Each relation keeps its column schema, row-count estimator, and row
 // synthesizer immediately adjacent so column alignment can be verified at a
@@ -764,6 +765,10 @@ const VirtualColumnDef kPgStatActivityCols[] = {
     {"state", LogicalType{TypeId::TEXT}},
     {"backend_xid", LogicalType{TypeId::INT8}},
     {"query", LogicalType{TypeId::TEXT}},
+    {"wait_event_type", LogicalType{TypeId::TEXT}},
+    {"wait_event", LogicalType{TypeId::TEXT}},
+    {"workload_tier", LogicalType{TypeId::TEXT}},
+    {"backend_xmin", LogicalType{TypeId::INT8}},
 };
 
 double EstimatePgStatActivityRows(const CatalogView& catalog) noexcept {
@@ -809,6 +814,18 @@ std::vector<std::vector<Value>> MaterializePgStatActivity(
             ? Value::MakeInt8(*snap.backend_xid)
             : Value::Null(LogicalType{TypeId::INT8}),
         Value::MakeText(snap.query),
+        snap.wait_event_type.has_value()
+            ? Value::MakeText(*snap.wait_event_type)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        snap.wait_event.has_value()
+            ? Value::MakeText(*snap.wait_event)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        snap.workload_tier.has_value()
+            ? Value::MakeText(*snap.workload_tier)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        snap.backend_xmin.has_value()
+            ? Value::MakeInt8(*snap.backend_xmin)
+            : Value::Null(LogicalType{TypeId::INT8}),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }
@@ -1716,6 +1733,64 @@ std::vector<std::vector<Value>> MaterializeRocksqlSpillStats(
   return rows;
 }
 
+const VirtualColumnDef kRocksqlSchedulerStatsCols[] = {
+    {"compute_cores", LogicalType{TypeId::INT4}},
+    {"olap_max_cores", LogicalType{TypeId::INT4}},
+    {"interactive_max_cores", LogicalType{TypeId::INT4}},
+    {"max_threads", LogicalType{TypeId::INT4}},
+    {"active_compute_threads", LogicalType{TypeId::INT4}},
+    {"active_l1_threads", LogicalType{TypeId::INT4}},
+    {"active_l2_threads", LogicalType{TypeId::INT4}},
+    {"blocked_threads", LogicalType{TypeId::INT4}},
+    {"live_os_threads", LogicalType{TypeId::INT4}},
+    {"peak_os_threads", LogicalType{TypeId::INT4}},
+    {"l0_control_queued", LogicalType{TypeId::INT8}},
+    {"l0_oltp_queued", LogicalType{TypeId::INT8}},
+    {"l1_queued", LogicalType{TypeId::INT8}},
+    {"l2_queued", LogicalType{TypeId::INT8}},
+    {"demotions_l0_to_l1", LogicalType{TypeId::INT8}},
+    {"demotions_l1_to_l2", LogicalType{TypeId::INT8}},
+    {"cooperative_yields", LogicalType{TypeId::INT8}},
+    {"rejected_submissions", LogicalType{TypeId::INT8}},
+    {"gc_thread_running", LogicalType{TypeId::BOOLEAN}},
+    {"auto_analyze_thread_running", LogicalType{TypeId::BOOLEAN}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlSchedulerStats(
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const SchedulerStatsSnapshot s =
+      catalog.telemetry_provider()->SnapshotSchedulerStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt4(ClampUint32ToInt4(s.compute_cores)),
+      Value::MakeInt4(ClampUint32ToInt4(s.olap_max_cores)),
+      Value::MakeInt4(ClampUint32ToInt4(s.interactive_max_cores)),
+      Value::MakeInt4(ClampUint32ToInt4(s.max_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.active_compute_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.active_l1_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.active_l2_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.blocked_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.live_os_threads)),
+      Value::MakeInt4(ClampUint32ToInt4(s.peak_os_threads)),
+      Value::MakeInt8(ClampUint64ToInt8(s.l0_control_queued)),
+      Value::MakeInt8(ClampUint64ToInt8(s.l0_oltp_queued)),
+      Value::MakeInt8(ClampUint64ToInt8(s.l1_queued)),
+      Value::MakeInt8(ClampUint64ToInt8(s.l2_queued)),
+      Value::MakeInt8(ClampUint64ToInt8(s.demotions_l0_to_l1)),
+      Value::MakeInt8(ClampUint64ToInt8(s.demotions_l1_to_l2)),
+      Value::MakeInt8(ClampUint64ToInt8(s.cooperative_yields)),
+      Value::MakeInt8(ClampUint64ToInt8(s.rejected_submissions)),
+      Value::MakeBool(s.gc_thread_running),
+      Value::MakeBool(s.auto_analyze_thread_running),
+  };
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1826,6 +1901,13 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlSpillStatsCols,
       .estimate_rows = &EstimateRocksqlSingleRow,
       .materialize = &MaterializeRocksqlSpillStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_scheduler_stats",
+      .columns = kRocksqlSchedulerStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlSchedulerStats,
   });
 }
 
