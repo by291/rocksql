@@ -1524,6 +1524,85 @@ def main() -> int:
             "7 legacy paths absent)"
         )
 
+    # 3b. CooperativeScheduler unification & retired legacy scheduling firewall:
+    #     - Zero `#include` of retired headers (`server/worker_pool.hpp`,
+    #       `execution/parallel_executor.hpp`,
+    #       `execution/olap_admission_gate.hpp`, or
+    #       `execution/olap_plan_classifier.hpp`) across `src/` and `tests/`.
+    #     - Zero files matching the 7 deleted legacy implementation/header
+    #       paths exist on disk under `src/`.
+    retired_sched_headers = {
+        "server/worker_pool.hpp",
+        "execution/parallel_executor.hpp",
+        "execution/olap_admission_gate.hpp",
+        "execution/olap_plan_classifier.hpp",
+    }
+    retired_sched_paths = (
+        "src/server/worker_pool.hpp",
+        "src/server/worker_pool.cpp",
+        "src/execution/parallel_executor.hpp",
+        "src/execution/parallel_executor.cpp",
+        "src/execution/olap_admission_gate.hpp",
+        "src/execution/olap_plan_classifier.hpp",
+        "src/execution/olap_plan_classifier.cpp",
+    )
+
+    retired_sched_includes: list[str] = []
+    for root in scan_roots:
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix not in source_suffixes:
+                continue
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            loc_incs, sys_incs = parse_includes(path)
+            for inc in loc_incs + sys_incs:
+                normalized = inc.replace("\\", "/")
+                if (
+                    normalized in retired_sched_headers
+                    or normalized.removeprefix("src/") in retired_sched_headers
+                ):
+                    retired_sched_includes.append(f"{rel} -> {inc}")
+                    continue
+                # Also catch relative includes inside `src/` subdirectories
+                # (e.g. `#include "worker_pool.hpp"` in `src/server/` or
+                # `#include "parallel_executor.hpp"` in `src/execution/`).
+                if root == SRC_ROOT:
+                    try:
+                        rel_from_src = (
+                            (path.parent / normalized)
+                            .resolve()
+                            .relative_to(SRC_ROOT.resolve())
+                            .as_posix()
+                        )
+                    except ValueError:
+                        rel_from_src = ""
+                    if rel_from_src in retired_sched_headers:
+                        retired_sched_includes.append(f"{rel} -> {inc}")
+
+    retired_sched_files = [
+        rel_path
+        for rel_path in retired_sched_paths
+        if (REPO_ROOT / rel_path).exists()
+    ]
+
+    if retired_sched_includes or retired_sched_files:
+        failures.append(
+            "CooperativeScheduler retired legacy firewall (Rule 3b) "
+            "violations: "
+            f"includes={retired_sched_includes}, "
+            f"files={retired_sched_files}"
+        )
+        print(
+            "  [FAIL] Rule 3b retired scheduling firewall violations: "
+            f"includes={retired_sched_includes}, "
+            f"files={retired_sched_files}"
+        )
+    else:
+        print(
+            "  [OK]   CooperativeScheduler firewall (Rule 3b) enforced "
+            "(zero retired scheduling includes across src/ & tests/, "
+            "7 legacy paths absent)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)

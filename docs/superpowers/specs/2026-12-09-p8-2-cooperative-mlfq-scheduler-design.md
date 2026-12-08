@@ -1,7 +1,7 @@
 # Phase 8 Stage 8.2 Design Spec: Unified Cooperative MLFQ Scheduler, Runtime Workload Demotion & `pg_stat_activity` Observability
 
 - **Date**: 2026-12-09
-- **Status**: Draft (Pending Review & Approval)
+- **Status**: Completed
 - **Parent Roadmap**: [2026-12-08-phase8-htap-dual-engine-roadmap.md](2026-12-08-phase8-htap-dual-engine-roadmap.md)
 - **Targets**: `D2` (retire compile-time static `OlapPlanClassifier` hard isolation, blocking `OlapAdmissionGate`, and dual uncoordinated `WorkerPool` + `ParallelExecutor`; replace with single core-aligned Cooperative MLFQ Scheduler + runtime OLTP->OLAP demotion + wait-event/snapshot observability + mixed-workload P99 benchmark gate)
 - **Predecessor**: Stage 8.1 (`5f3c82c`)

@@ -78,7 +78,7 @@
     - `void OnBatchCheckpoint(uint64_t rows_delta, bool spilled_now, int64_t* local_last_clock_ns, uint32_t* local_chunk_counter)`
     - `void OnSpillTriggered() noexcept`, `void MaybeYield(int64_t now_ns)`
 
-- [ ] **Step 1: Write failing unit tests in `tests/unit/cooperative_scheduler_test.cpp`**
+- [x] **Step 1: Write failing unit tests in `tests/unit/cooperative_scheduler_test.cpp`**
 
 Cover:
 1. `PriorityOrderAndComputeCoresCap`: saturates `compute_cores`, verifies `L0_TXN_CONTROL > L0_OLTP > L1_INTERACTIVE > L2_OLAP` dequeue order and `active_compute <= compute_cores`.
@@ -93,15 +93,15 @@ Cover:
 10. `LazyStartZeroWaitReapingAndExceptionSafety`: lazy start spawns `0` threads until first submit; elastic threads retire after `idle_shrink_timeout_ms` and are reaped on workers (never blocking `TrySubmit`); task exceptions do not leak tokens.
 11. `QueryExecutionBudgetDemotionReparentsMemoryAndSetsActivityTier`: verifies `4096` rows / `5ms` triggers `L0 -> L1` + `QueryMemoryPool::ReparentToOlap()` (draining `OltpShieldedBytes()` to `0`) + `SessionActivity::Snapshot().workload_tier == "L1_INTERACTIVE"`; `65536` rows or `QueryMemoryPool::MarkSpilled()` triggers `L1 -> L2`; off-pool execution demotes cleanly without touching scheduler active counters.
 
-- [ ] **Step 2: Register test target in `CMakeLists.txt` and verify compile/test failure**
+- [x] **Step 2: Register test target in `CMakeLists.txt` and verify compile/test failure**
 
 Run: `cmake --build build/default --target rocksql_common_unit_tests` (expected fail: headers not created yet).
 
-- [ ] **Step 3: Extend `SessionActivity` (`src/common/session_activity.{hpp,cpp}`), `QueryMemoryPool::MarkSpilled()` (`src/common/memory_pool.hpp`), and update `blocking_wait_scope.{hpp,cpp}` comments**
+- [x] **Step 3: Extend `SessionActivity` (`src/common/session_activity.{hpp,cpp}`), `QueryMemoryPool::MarkSpilled()` (`src/common/memory_pool.hpp`), and update `blocking_wait_scope.{hpp,cpp}` comments**
 
 Add atomic `wait_event_type_`, `wait_event_`, `workload_tier_`, `backend_xmin_` (plus `ScopedWaitEvent` with nested save/restore, `OnTransactionStart(xid, xmin)`, `SetBackendXmin(xmin)`). In `SessionActivity::EndStatementExecution()`, clear `workload_tier_` and wait events cleanly. In `OnTransactionEnd()`, clear `xact_start_pg_usecs_`, `backend_xid_`, and `backend_xmin_`.
 
-- [ ] **Step 4: Implement `CooperativeScheduler` (`src/common/cooperative_scheduler.{hpp,cpp}`) and `QueryExecutionBudget` (`src/common/workload_budget.{hpp,cpp}`)**
+- [x] **Step 4: Implement `CooperativeScheduler` (`src/common/cooperative_scheduler.{hpp,cpp}`) and `QueryExecutionBudget` (`src/common/workload_budget.{hpp,cpp}`)**
 
 Follow all lock-ordering invariants:
 - `CooperativeScheduler::mu_` is strictly below external locks; `OnExitBlocking` NEVER blocks; `TrySubmit` NEVER spawns/joins threads under `mu_` (deferring thread construction outside `mu_` and reaping retired threads on worker loop ticks and in `Stop()`).
@@ -109,14 +109,14 @@ Follow all lock-ordering invariants:
 - `thread_local WorkerTlsState* tls_worker_state` tracks whether the current OS thread is a scheduler worker, its `current_tier`, `is_l0_control_reserved`, and `in_parallel_worker` flag (keeping total TLS files to 1 new file replacing 2 deleted files).
 - `RecommendedParallelWorkers(tier, requested_max)` clamps to `std::min(requested_max, olap_max_cores)` (and `>= 1`).
 
-- [ ] **Step 5: Build and run `CooperativeSchedulerTest` under `default`, `asan-ubsan`, and `tsan`**
+- [x] **Step 5: Build and run `CooperativeSchedulerTest` under `default`, `asan-ubsan`, and `tsan`**
 
 Run:
 - `cmake --build build/default --target rocksql_common_unit_tests && ./build/default/rocksql_common_unit_tests --gtest_filter="CooperativeSchedulerTest.*"`
 - `cmake --build build/tsan --target rocksql_common_unit_tests && ./build/tsan/rocksql_common_unit_tests --gtest_filter="CooperativeSchedulerTest.*"`
 Expected: `100%` PASS with `0` compiler warnings and `0` TSan races.
 
-- [ ] **Step 6: Commit Task 1**
+- [x] **Step 6: Commit Task 1**
 
 ```bash
 git add CMakeLists.txt src/common/session_activity.hpp src/common/session_activity.cpp src/common/memory_pool.hpp src/common/blocking_wait_scope.hpp src/common/blocking_wait_scope.cpp src/common/cooperative_scheduler.hpp src/common/cooperative_scheduler.cpp src/common/workload_budget.hpp src/common/workload_budget.cpp tests/unit/cooperative_scheduler_test.cpp
@@ -153,7 +153,7 @@ git commit -m "feat(common): add cooperative MLFQ scheduler, workload budget, an
   - `Session::ActiveStreamWorkloadTier() const noexcept -> WorkloadTier` (reads active stream/portal `workload_budget->tier()`, defaulting to `WorkloadTier::L0_OLTP`)
   - All execution operators, `Pipeline`, `DagScheduler`, `ParallelGather`, and `AUTO-ANALYZE` running exclusively on `CooperativeScheduler` + `QueryExecutionBudget`
 
-- [ ] **Step 1: Write/update failing `RuntimeDemotionTest` cases in `tests/unit/htap_isolation_test.cpp` and `tests/integration/htap_isolation_integration_test.cpp`**
+- [x] **Step 1: Write/update failing `RuntimeDemotionTest` cases in `tests/unit/htap_isolation_test.cpp` and `tests/integration/htap_isolation_integration_test.cpp`**
 
 Replace legacy `OlapPlanClassifier` / `OlapAdmissionGate` tests with runtime demotion tests verifying:
 1. Unanalyzed large table scan starts at `L0_OLTP` (`OLTP_SHIELDED`), demotes `L0 -> L1` past `4,096` rows (calling `ReparentToOlap()`, vacating `OltpShieldedBytes()`), switches subsequent scans to `fill_cache = false`, and demotes `L1 -> L2` past `65,536` rows.
@@ -162,7 +162,7 @@ Replace legacy `OlapPlanClassifier` / `OlapAdmissionGate` tests with runtime dem
 4. `BEGIN; <heavy OLAP>` demotes out of `L0_OLTP` within `4,096` rows / `5ms` CPU and does not starve concurrent OLTP `COMMIT`s.
 5. `AUTO-ANALYZE` runs at `WorkloadTier::L2_OLAP` on `CooperativeScheduler` inside `olap_max_cores`.
 
-- [ ] **Step 2: Delete the 5 legacy execution files and migrate `execution/`, `common/io/`, `ResourceScheduler`, `Database`, `Session`, and tests**
+- [x] **Step 2: Delete the 5 legacy execution files and migrate `execution/`, `common/io/`, `ResourceScheduler`, `Database`, `Session`, and tests**
 
 Key details:
 - `PipelineBuilder::BuildExecutor`:
@@ -177,7 +177,7 @@ Key details:
 - `ResourceScheduler::RunAutoAnalyzeNow()` dispatches `auto_analyze_tick_fn_` onto `scheduler_` at `WorkloadTier::L2_OLAP` (waiting on completion via mutex/cv while checking `auto_analyze_stop_`) so `auto_analyze_thread_` stays a lightweight timer thread.
 - `Session::PullStreamingBatch` removes all `OlapAdmissionGuard` re-acquire code; streaming `Portal` / `StreamingQueryState` retains `ExecContext` (including `std::shared_ptr<QueryExecutionBudget>`), so `Session::ActiveStreamWorkloadTier()` returns `budget->tier()`.
 
-- [ ] **Step 3: Build & run affected unit/integration tests under `default` and `tsan`**
+- [x] **Step 3: Build & run affected unit/integration tests under `default` and `tsan`**
 
 Run:
 - `cmake --build build/default`
@@ -187,7 +187,7 @@ Run:
 - `./build/tsan/htap_isolation_integration_test`
 Expected: `100%` PASS with `0` warnings and `0` TSan races.
 
-- [ ] **Step 4: Commit Task 2**
+- [x] **Step 4: Commit Task 2**
 
 ```bash
 git rm src/execution/parallel_executor.hpp src/execution/parallel_executor.cpp src/execution/olap_admission_gate.hpp src/execution/olap_plan_classifier.hpp src/execution/olap_plan_classifier.cpp
@@ -221,7 +221,7 @@ git commit -m "refactor(execution): replace parallel executor and static OLAP ga
   - `DbConfig::olap_max_cores`, CLI `--olap-max-cores` / `ROCKSQL_OLAP_MAX_CORES`, `SHOW olap_max_cores`, `SHOW worker_threads`
   - `ResourceScheduler::GetSnapshot()` returning `CooperativeSchedulerStats` + `gc_thread_running` + `auto_analyze_thread_running`
 
-- [ ] **Step 1: Add failing tests for streaming continuation tier/bypass, CLI `--olap-max-cores`, `SHOW olap_max_cores`, and `ResourceScheduler::Stop()` under active `AUTO-ANALYZE`**
+- [x] **Step 1: Add failing tests for streaming continuation tier/bypass, CLI `--olap-max-cores`, `SHOW olap_max_cores`, and `ResourceScheduler::Stop()` under active `AUTO-ANALYZE`**
 
 In `tests/unit/asio_server_test.cpp`:
 - `StreamingContinuationDispatchesAtDemotedTierAndBypassesQueueCap`: starts `PgServer` with small `max_queued_tasks`, runs a streaming query that demotes past `4,096` rows, verifies batches `2..N` complete with zero `53300` errors even under concurrent `L0` traffic and `demotions_l0_to_l1 > 0`.
@@ -231,11 +231,11 @@ In `tests/unit/cooperative_scheduler_test.cpp`:
 - `ConcurrencyPolicyResolveOlapMaxCoresAndInteractiveBudget`: verifies `olap_max_cores = max(1, compute_cores / 2)` default, `[1, compute_cores]` clamping, `interactive_max_cores = max(olap_max_cores, ceil(compute_cores * 3 / 4))`.
 - `ResourceSchedulerStopDrainsActiveAutoAnalyzeCleanly`: triggers an active `AUTO-ANALYZE` task dispatched onto `CooperativeScheduler` and calls `ResourceScheduler::Stop()`, asserting prompt clean exit with zero hang.
 
-- [ ] **Step 2: Delete `worker_pool.{hpp,cpp}` and `worker_pool_test.cpp`; migrate `PgServer`, `PgConnection`, `ResourceScheduler`, `ConcurrencyPolicy`, `cli_config`, and `guc_registry`**
+- [x] **Step 2: Delete `worker_pool.{hpp,cpp}` and `worker_pool_test.cpp`; migrate `PgServer`, `PgConnection`, `ResourceScheduler`, `ConcurrencyPolicy`, `cli_config`, and `guc_registry`**
 
 Ensure `PgServer` never creates a second thread pool and never calls `scheduler_->Stop()` on `PgServer::Stop()` (since `ResourceScheduler` owns `scheduler_`; `PgServer::Stop()` simply stops accepting, cancels active sessions via `SessionRegistry::CancelAllForShutdown()`, and joins `io_thread_` once all active connection coroutines drain!). Wait — verify `PgServer::Stop()` waits for in-flight wire session tasks submitted to `scheduler_` to finish before destroying `PgConnection`! (`PgConnection` uses `std::shared_ptr<PgConnection>` captured in posted tasks + `active_connections_` drain — verify `PgServer::Stop()` drains active wire tasks cleanly without stopping `Database`'s shared `CooperativeScheduler`, so restarting `PgServer` on the same `Database` works seamlessly!).
 
-- [ ] **Step 3: Build & run wire, CLI, and scheduler tests under `default`, `asan-ubsan`, and `tsan`**
+- [x] **Step 3: Build & run wire, CLI, and scheduler tests under `default`, `asan-ubsan`, and `tsan`**
 
 Run:
 - `cmake --build build/default`
@@ -244,7 +244,7 @@ Run:
 - `./build/tsan/rocksql_server_wire_unit_tests --gtest_filter="AsioServerTest.*"`
 Expected: `100%` PASS with `0` warnings and `0` TSan races.
 
-- [ ] **Step 4: Commit Task 3**
+- [x] **Step 4: Commit Task 3**
 
 ```bash
 git rm src/server/worker_pool.hpp src/server/worker_pool.cpp tests/unit/worker_pool_test.cpp
@@ -276,7 +276,7 @@ git commit -m "refactor(server): unify wire server onto cooperative scheduler an
   - 20-column `pg_catalog.rocksql_scheduler_stats` via `EngineTelemetryProvider::SnapshotSchedulerStats()`
   - Live `ScopedWaitEvent` instrumentation at all 5 wait sites (`Lock`/`IPC`/`WAL`/`CPU`/`Timeout`)
 
-- [ ] **Step 1: Write failing `tests/integration/pg_stat_activity_scheduler_stats_test.cpp`**
+- [x] **Step 1: Write failing `tests/integration/pg_stat_activity_scheduler_stats_test.cpp`**
 
 Verify:
 1. All 17 columns of `pg_stat_activity` in exact positional order (`1..13` backward-compatible + `14=wait_event_type`, `15=wait_event`, `16=workload_tier`, `17=backend_xmin`).
@@ -284,11 +284,11 @@ Verify:
 3. Row-lock waiter exposes `wait_event_type = 'Lock'`, `wait_event = 'tuple'`; table MDL waiter exposes `wait_event_type = 'Lock'`, `wait_event = 'relation'`; `SERIALIZABLE READ ONLY DEFERRABLE` waiter exposes `wait_event_type = 'IPC'`, `wait_event = 'SafeSnapshot'`.
 4. `SELECT * FROM pg_catalog.rocksql_scheduler_stats` returns 1 row with all 20 columns matching configured `compute_cores`, `olap_max_cores`, `interactive_max_cores`, `demotions_l0_to_l1`, `demotions_l1_to_l2`, `cooperative_yields`, `gc_thread_running`, `auto_analyze_thread_running`; `SHOW olap_max_cores` and `SHOW worker_threads` match resolved policy.
 
-- [ ] **Step 2: Wire all 5 `ScopedWaitEvent` sites, `TxnStatementScope`/`Session` autocommit visibility, `EngineTelemetryProvider`, and `pg_catalog/live_tables.cpp`**
+- [x] **Step 2: Wire all 5 `ScopedWaitEvent` sites, `TxnStatementScope`/`Session` autocommit visibility, `EngineTelemetryProvider`, and `pg_catalog/live_tables.cpp`**
 
 Note: In `TxnManager::Commit()`, check whether `Transaction` already stores or can accept `SessionActivity*` (optional parameter with default `nullptr`) so `ScopedWaitEvent(activity, "WAL", "GroupCommit")` wraps the group-commit `cv.wait` cleanly without breaking any existing `Commit()` callers.
 
-- [ ] **Step 3: Update the 3 pre-existing autocommit `pg_stat_activity` assertions and run tests**
+- [x] **Step 3: Update the 3 pre-existing autocommit `pg_stat_activity` assertions and run tests**
 
 Run:
 - `cmake --build build/default --target pg_stat_activity_scheduler_stats_test session_timeouts_activity_test rocksql_sqllogictest`
@@ -297,7 +297,7 @@ Run:
 - `ctest --test-dir build/default --output-on-failure -R "session_timeouts_activity"`
 Expected: `100%` PASS with `0` warnings.
 
-- [ ] **Step 4: Commit Task 4**
+- [x] **Step 4: Commit Task 4**
 
 ```bash
 git add CMakeLists.txt src/ tests/
@@ -316,7 +316,7 @@ git commit -m "feat(observability): add pg_stat_activity wait events, workload t
 - Consumes: `Database`, `PgServer` / `CooperativeScheduler`, `pg_catalog.rocksql_scheduler_stats`, `pg_catalog.rocksql_storage_stats`, `RootMemoryPool::QueryCurrentBytes()` (Tasks 1–4)
 - Produces: Automated empirical mixed-workload OLTP P50/P95/P99 latency isolation gate (`HtapP99IsolationTest`).
 
-- [ ] **Step 1: Write `tests/integration/htap_p99_isolation_test.cpp`**
+- [x] **Step 1: Write `tests/integration/htap_p99_isolation_test.cpp`**
 
 Design deterministic, non-flaky mixed-workload harness running with `sync_wal = true` and `worker_threads = 4`, `olap_max_cores = 2`, dispatching all OLTP and OLAP work through `CooperativeScheduler` (so real MLFQ compute tokens, `olap_max_cores` caps, and `2ms` cooperative yields are exercised!):
 1. Populate a hot OLTP table (`oltp_accounts`: 2,000 rows, analyzed) and two large analytical tables (`olap_orders` **intentionally unanalyzed**, 80,000 rows; `olap_items`, 80,000 rows).
@@ -335,14 +335,14 @@ Design deterministic, non-flaky mixed-workload harness running with `sync_wal = 
    - Assert `db->memory_pool()->QueryCurrentBytes() == 0` once all sessions return to idle.
    - Assert OLTP BlockCache hit ratio stays high after the OLAP storm (verifying dynamic `fill_cache = false` prevented cache eviction).
 
-- [ ] **Step 2: Build & run `htap_p99_isolation_test` under `default` and `tsan`**
+- [x] **Step 2: Build & run `htap_p99_isolation_test` under `default` and `tsan`**
 
 Run:
 - `cmake --build build/default --target htap_p99_isolation_test && ./build/default/htap_p99_isolation_test`
 - `cmake --build build/tsan --target htap_p99_isolation_test && ./build/tsan/htap_p99_isolation_test`
 Expected: PASS with logged P50/P95/P99 latency isolation metrics and `0` TSan races.
 
-- [ ] **Step 3: Commit Task 5**
+- [x] **Step 3: Commit Task 5**
 
 ```bash
 git add CMakeLists.txt tests/integration/htap_p99_isolation_test.cpp
@@ -366,12 +366,12 @@ git commit -m "test(integration): add mixed-workload OLTP P95/P99 latency isolat
 - Consumes: Clean deletion of all 7 retired files from Tasks 2–3
 - Produces: Permanent compile-firewall Rule `3b` + verified `default`/`asan-ubsan`/`tsan`/`e2e_pytest` green baseline + updated roadmap ledger.
 
-- [ ] **Step 1: Update `scripts/check_layer_deps.py` with Rule `3b` and TLS allowlist cleanup**
+- [x] **Step 1: Update `scripts/check_layer_deps.py` with Rule `3b` and TLS allowlist cleanup**
 
 Run: `python3 scripts/check_layer_deps.py`
 Expected: `All compile-firewall checks PASSED.` with `0` SCCs and Rule `3b` `[OK]`.
 
-- [ ] **Step 2: Run full multi-preset verification (`default`, `asan-ubsan`, `tsan`, `e2e_pytest`)**
+- [x] **Step 2: Run full multi-preset verification (`default`, `asan-ubsan`, `tsan`, `e2e_pytest`)**
 
 Run:
 1. `cmake --build build/default` (`0` warnings) & `ctest --test-dir build/default --output-on-failure -E "e2e_pytest" -j4`
@@ -380,7 +380,7 @@ Run:
 4. `.venv/bin/pytest tests/e2e/ -v` (`100%` PASS including updated `test_session_control.py`)
 5. `python3 scripts/check_layer_deps.py`
 
-- [ ] **Step 3: Update roadmap ledger & spec status, then commit**
+- [x] **Step 3: Update roadmap ledger & spec status, then commit**
 
 ```bash
 git add scripts/check_layer_deps.py docs/superpowers/specs/2026-12-08-phase8-htap-dual-engine-roadmap.md docs/superpowers/specs/2026-12-09-p8-2-cooperative-mlfq-scheduler-design.md docs/superpowers/plans/2026-12-09-p8-2-cooperative-mlfq-scheduler.md
