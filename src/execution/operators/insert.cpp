@@ -1182,11 +1182,18 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
 
       if (fk_enforcer_ != nullptr) {
         if (!table_->foreign_keys.empty()) {
-          fk_enforcer_->RecordChildRow(table_, updated_full_row);
+          if (Status st =
+                  fk_enforcer_->RecordChildRow(table_, updated_full_row);
+              !st.ok()) {
+            return st;
+          }
         }
         if (has_incoming_fks_) {
-          fk_enforcer_->RecordParentUpdate(table_, existing_full_row,
-                                           updated_full_row);
+          if (Status st = fk_enforcer_->RecordParentUpdate(
+                  table_, existing_full_row, updated_full_row);
+              !st.ok()) {
+            return st;
+          }
         }
       }
 
@@ -1330,7 +1337,10 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
     stmt_touched_pks_.insert(pk_key);
 
     if (fk_enforcer_ != nullptr && !table_->foreign_keys.empty()) {
-      fk_enforcer_->RecordChildRow(table_, full_row_values);
+      if (Status st = fk_enforcer_->RecordChildRow(table_, full_row_values);
+          !st.ok()) {
+        return st;
+      }
     }
 
     if (returning_state_ != nullptr) {
@@ -1560,7 +1570,10 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     }
 
     if (fk_enforcer_ != nullptr && !table_->foreign_keys.empty()) {
-      fk_enforcer_->RecordChildRow(table_, full_row_values);
+      if (Status st = fk_enforcer_->RecordChildRow(table_, full_row_values);
+          !st.ok()) {
+        return st;
+      }
     }
 
     if (returning_state_ != nullptr) {

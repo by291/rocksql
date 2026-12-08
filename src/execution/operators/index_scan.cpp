@@ -369,13 +369,53 @@ struct IndexDecodeContext {
   const Transaction* txn = nullptr;
 };
 
+// Only track `point_keys_` + `batch_pk_keys_` when combined capacity exceeds
+// 64 KiB so small OLTP index scans pay zero `OperatorMemoryPool` overhead.
+constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
+
+[[nodiscard]] uint64_t EstimateKeyVecBytes(
+    const std::vector<std::string>& keys) noexcept {
+  uint64_t bytes =
+      static_cast<uint64_t>(keys.capacity()) * sizeof(std::string);
+  for (const std::string& k : keys) {
+    bytes += static_cast<uint64_t>(k.capacity());
+  }
+  return bytes;
+}
+
+[[nodiscard]] Status SyncKeyVecReservation(
+    const std::vector<std::string>& point_keys,
+    const std::vector<std::string>& batch_keys,
+    TrackedReservation* keys_res) {
+  if (keys_res == nullptr) {
+    return Status::Ok();
+  }
+  const uint64_t total =
+      EstimateKeyVecBytes(point_keys) + EstimateKeyVecBytes(batch_keys);
+  const uint64_t target =
+      (total > kIndexScanKeyTrackThresholdBytes) ? total : 0u;
+  const uint64_t cur = keys_res->reserved_bytes();
+  if (target > cur) {
+    return keys_res->TryAdd(target - cur);
+  }
+  if (cur > target) {
+    keys_res->Release(cur - target);
+  }
+  return Status::Ok();
+}
+
 // Encodes `resolved` point lookups into sorted, deduplicated RocksDB logical
 // keys (`out_keys`), reversing order when `reverse_for_backward` is true.
 [[nodiscard]] Status BuildSortedPointKeys(
     const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
     const std::vector<bool>& idx_is_desc,
     std::span<const PhysicalIndexScan::ResolvedRange> resolved,
-    bool reverse_for_backward, std::vector<std::string>* out_keys) {
+    bool reverse_for_backward, std::vector<std::string>* out_keys,
+    TrackedReservation* keys_res = nullptr,
+    const std::vector<std::string>* batch_keys = nullptr) {
+  static const std::vector<std::string> kEmptyKeys;
+  const std::vector<std::string>& other =
+      (batch_keys != nullptr) ? *batch_keys : kEmptyKeys;
   out_keys->clear();
   out_keys->reserve(resolved.size());
 
@@ -391,14 +431,15 @@ struct IndexDecodeContext {
       continue;
     }
 
+    std::string encoded_key;
     if (!spec.index.has_value()) {
       if (rng.eq_prefix.size() != table.pk_col_indices.size()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalIndexScan: PK point lookup arity mismatch");
       }
-      out_keys->push_back(
-          KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix));
+      encoded_key =
+          KeyCodec::EncodeTableLogicalKey(table.table_id, rng.eq_prefix);
     } else {
       const IndexCatalogEntry& idx = *spec.index;
       if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
@@ -407,9 +448,21 @@ struct IndexDecodeContext {
             "PhysicalIndexScan: secondary point lookup requires full unique "
             "key");
       }
-      out_keys->push_back(KeyCodec::EncodeIndexSearchPrefix(
+      encoded_key = KeyCodec::EncodeIndexSearchPrefix(
           table.table_id, idx.index_id, /*is_unique=*/true, rng.eq_prefix,
-          idx_is_desc));
+          idx_is_desc);
+    }
+    const bool large_key = (encoded_key.capacity() >= 4096u);
+    out_keys->push_back(std::move(encoded_key));
+    if (keys_res != nullptr &&
+        (large_key || (out_keys->size() & 255u) == 0u)) {
+      if (Status st = SyncKeyVecReservation(*out_keys, other, keys_res);
+          !st.ok()) {
+        out_keys->clear();
+        std::vector<std::string>().swap(*out_keys);
+        (void)SyncKeyVecReservation(*out_keys, other, keys_res);
+        return st;
+      }
     }
   }
 
@@ -419,6 +472,15 @@ struct IndexDecodeContext {
                     out_keys->end());
     if (reverse_for_backward) {
       std::reverse(out_keys->begin(), out_keys->end());
+    }
+  }
+  if (keys_res != nullptr) {
+    if (Status st = SyncKeyVecReservation(*out_keys, other, keys_res);
+        !st.ok()) {
+      out_keys->clear();
+      std::vector<std::string>().swap(*out_keys);
+      (void)SyncKeyVecReservation(*out_keys, other, keys_res);
+      return st;
     }
   }
   return Status::Ok();
@@ -436,7 +498,9 @@ struct IndexDecodeContext {
     const IndexDecodeContext& ctx, std::span<const std::string_view> key_views,
     DataChunk* chunk, size_t* io_row_count,
     std::vector<std::string>* batch_pk_keys, RocksPerfAccum* perf_accum,
-    std::vector<uint32_t>* out_key_to_output_row = nullptr) {
+    std::vector<uint32_t>* out_key_to_output_row = nullptr,
+    TrackedReservation* keys_res = nullptr,
+    const std::vector<std::string>* point_keys = nullptr) {
   if (out_key_to_output_row != nullptr) {
     out_key_to_output_row->assign(key_views.size(),
                                   PhysicalIndexScan::kNoMatch);
@@ -533,6 +597,16 @@ struct IndexDecodeContext {
   if (batch_pk_keys->empty()) {
     return Status::Ok();
   }
+  if (keys_res != nullptr) {
+    static const std::vector<std::string> kEmptyKeys;
+    const std::vector<std::string>& pks =
+        (point_keys != nullptr) ? *point_keys : kEmptyKeys;
+    if (Status st = SyncKeyVecReservation(pks, *batch_pk_keys, keys_res);
+        !st.ok()) {
+      batch_pk_keys->clear();
+      return st;
+    }
+  }
 
   std::vector<std::string_view> pk_views;
   pk_views.reserve(batch_pk_keys->size());
@@ -596,7 +670,8 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
     RocksPerfAccum* perf_accum, uint64_t* out_rf_filtered_rows,
     EnsureValidIterFn&& ensure_valid_iter, OnRowAdvancedFn&& on_row_advanced,
     OnBatchKeysCollectedFn&& on_batch_keys_collected,
-    OnCancelledFn&& on_cancelled) {
+    OnCancelledFn&& on_cancelled,
+    TrackedReservation* keys_res = nullptr) {
   constexpr size_t kRangeCancelStride = 256;
 
   while (true) {
@@ -666,6 +741,16 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
 
       if (batch_pk_keys->empty()) {
         return SourceResult::FINISHED;
+      }
+      if (keys_res != nullptr) {
+        static const std::vector<std::string> kEmptyKeys;
+        if (Status st =
+                SyncKeyVecReservation(kEmptyKeys, *batch_pk_keys, keys_res);
+            !st.ok()) {
+          batch_pk_keys->clear();
+          on_cancelled();
+          return st;
+        }
       }
 
       std::vector<std::string_view> pk_views;
@@ -777,6 +862,9 @@ PhysicalIndexScan::PhysicalIndexScan(
       projected_col_indices_(std::move(projected_col_indices)),
       txn_(txn),
       exec_ctx_(exec_ctx),
+      tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                /*is_spillable=*/false)),
+      keys_res_(&tracker_),
       rf_probes_(std::move(rf_probes)),
       telemetry_(telemetry),
       plan_node_(plan_node),
@@ -858,6 +946,9 @@ void PhysicalIndexScan::Close() noexcept {
   iter_.reset();
   batch_pk_keys_.clear();
   std::vector<std::string>().swap(batch_pk_keys_);
+  point_keys_.clear();
+  std::vector<std::string>().swap(point_keys_);
+  keys_res_.Reset();
   FlushIndexScanProfile(telemetry_, plan_node_, &perf_accum_);
 }
 
@@ -1034,7 +1125,7 @@ Status PhysicalIndexScan::BatchPointLookup(
   if (Status st = ExecuteMultiKeyPointBatch(
           decode_ctx, unique_views, out_inner_chunk, &inner_row_count,
           &batch_pk_keys_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
-          &unique_to_inner);
+          &unique_to_inner, &keys_res_, &point_keys_);
       !st.ok()) {
     return st;
   }
@@ -1067,6 +1158,8 @@ void PhysicalIndexScan::ResetForResolvedRanges(
   iter_.reset();
   point_keys_.clear();
   point_cursor_ = 0;
+  batch_pk_keys_.clear();
+  (void)SyncKeyVecReservation(point_keys_, batch_pk_keys_, &keys_res_);
   scan_ranges_.clear();
   range_cursor_ = 0;
   active_rfs_.clear();
@@ -1464,7 +1557,8 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
 Status PhysicalIndexScan::InitPointLookups() {
   if (Status st = BuildSortedPointKeys(
           *table_, spec_, idx_is_desc_, resolved_ranges_,
-          spec_.scan_direction == ScanDirection::BACKWARD, &point_keys_);
+          spec_.scan_direction == ScanDirection::BACKWARD, &point_keys_,
+          &keys_res_, &batch_pk_keys_);
       !st.ok()) {
     return st;
   }
@@ -1599,7 +1693,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     };
     if (Status st = ExecuteMultiKeyPointBatch(
             decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
-            telemetry_ != nullptr ? &perf_accum_ : nullptr);
+            telemetry_ != nullptr ? &perf_accum_ : nullptr,
+            /*out_key_to_output_row=*/nullptr, &keys_res_, &point_keys_);
         !st.ok()) {
       return st;
     }
@@ -1888,7 +1983,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       decode_ctx, batch_cap, active_rfs_, exec_ctx_, chunk, &batch_pk_keys_,
       &rf_jsonb_scratch_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
       &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook,
-      on_cancelled);
+      on_cancelled, &keys_res_);
 
   if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);
@@ -1934,7 +2029,26 @@ struct IndexScanGlobalState final : public GlobalSourceState {
     RANGE_MORSELS = 1,
   };
 
-  void Close() noexcept override { range_queue.Close(); }
+  explicit IndexScanGlobalState(const ExecContext* ctx) noexcept
+      : tracker(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                 /*is_spillable=*/false)),
+        keys_res(&tracker) {
+    exec_ctx = ctx;
+  }
+
+  ~IndexScanGlobalState() noexcept override { Close(); }
+
+  void Close() noexcept override {
+    range_queue.Close();
+    point_keys.clear();
+    std::vector<std::string>().swap(point_keys);
+    keys_res.Reset();
+  }
+
+  // Declared BEFORE `point_keys` so `keys_res` releases tracked bytes
+  // before `tracker` destructs.
+  OperatorMemoryPool tracker;
+  TrackedReservation keys_res;
 
   [[nodiscard]] bool IsShortCircuited() const noexcept override {
     return short_circuited;
@@ -1979,7 +2093,12 @@ class IndexScanWorkerSource final : public PhysicalSource {
  public:
   explicit IndexScanWorkerSource(std::shared_ptr<IndexScanGlobalState> global,
                                  uint32_t worker_id = 0)
-      : global_(std::move(global)), worker_id_(worker_id) {}
+      : global_(std::move(global)),
+        worker_id_(worker_id),
+        tracker_(MakeOperatorPool(
+            global_ != nullptr ? global_->exec_ctx : nullptr,
+            /*work_mem_bytes=*/0, /*is_spillable=*/false)),
+        keys_res_(&tracker_) {}
 
   ~IndexScanWorkerSource() override { Close(); }
 
@@ -1992,6 +2111,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
     ReleaseRangeSlot();
     batch_pk_keys_.clear();
     std::vector<std::string>().swap(batch_pk_keys_);
+    keys_res_.Reset();
     if (global_ != nullptr) {
       FlushIndexScanProfile(global_->telemetry, global_->plan_node,
                             &perf_accum_, &local_rf_filtered_rows_);
@@ -2090,7 +2210,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
 
       if (Status st = ExecuteMultiKeyPointBatch(
               decode_ctx, key_views, chunk, &row_count, &batch_pk_keys_,
-              global_->telemetry != nullptr ? &perf_accum_ : nullptr);
+              global_->telemetry != nullptr ? &perf_accum_ : nullptr,
+              /*out_key_to_output_row=*/nullptr, &keys_res_);
           !st.ok()) {
         return st;
       }
@@ -2183,7 +2304,7 @@ class IndexScanWorkerSource final : public PhysicalSource {
         &batch_pk_keys_, &rf_jsonb_scratch_,
         global_->telemetry != nullptr ? &perf_accum_ : nullptr,
         &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
-        on_batch_keys_collected, on_cancelled);
+        on_batch_keys_collected, on_cancelled, &keys_res_);
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
@@ -2192,6 +2313,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
   std::string local_end_;
   uint64_t rows_in_range_ = 0;
   bool range_active_ = false;
+  OperatorMemoryPool tracker_;
+  TrackedReservation keys_res_;
   std::vector<std::string> batch_pk_keys_;
   size_t cur_point_pos_ = 0;
   size_t cur_point_end_ = 0;
@@ -2228,7 +2351,7 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
         "PhysicalIndexScan: invalid covering index slot mapping");
   }
 
-  auto global = std::make_shared<IndexScanGlobalState>();
+  auto global = std::make_shared<IndexScanGlobalState>(exec_ctx_);
   global->table = table_;
   global->index = spec_.index;
   global->is_covering = spec_.is_covering;
@@ -2275,7 +2398,8 @@ PhysicalIndexScan::CreateGlobalSourceState(const ParallelSourceRequest& req) {
   if (all_points) {
     if (Status st = BuildSortedPointKeys(*table_, spec_, idx_is_desc_, resolved,
                                          /*reverse_for_backward=*/false,
-                                         &global->point_keys);
+                                         &global->point_keys,
+                                         &global->keys_res);
         !st.ok()) {
       return st;
     }

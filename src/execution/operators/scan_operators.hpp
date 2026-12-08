@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -198,45 +199,105 @@ class PhysicalSeqScan final : public PhysicalSource {
   using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   // Reusable contiguous byte arena replacing per-row `std::vector<std::string>`
-  // allocations in sequential Path A and parallel Mode A/B scans. Calling
-  // `Clear()` preserves heap capacity across batches (`<= 16 MiB`) while
-  // keeping copied row payloads 100% safe against `TxnIterator::Value()`
-  // invalidation across `Next()` (including `BACKWARD` and spilled iterators).
+  // allocations in sequential Path A and parallel Mode A/B scans. Backed by
+  // `TrackedByteBuffer` (`NON_SPILLABLE`) and capped to retain at most 256 KiB
+  // across chunks while keeping copied row payloads 100% safe against
+  // `TxnIterator::Value()` invalidation across `Next()` (including `BACKWARD`
+  // and spilled iterators).
   struct RawRowSpan {
     size_t offset = 0;
     size_t length = 0;
   };
 
   struct RawRowArena {
-    static constexpr size_t kMaxRetainedBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedBytes = 256u * 1024u;
+    static constexpr size_t kSmallBufferBytes = 64u * 1024u;
 
-    std::vector<char> bytes;
+    explicit RawRowArena(OperatorMemoryPool* pool = nullptr) noexcept
+        : bytes(pool), spans_res(pool) {}
+    ~RawRowArena() noexcept { Release(); }
+
+    RawRowArena(const RawRowArena&) = delete;
+    RawRowArena& operator=(const RawRowArena&) = delete;
+    RawRowArena(RawRowArena&&) = default;
+    RawRowArena& operator=(RawRowArena&&) = default;
+
+    TrackedByteBuffer bytes;
     std::vector<RawRowSpan> spans;
+    TrackedReservation spans_res;
 
     void Clear() noexcept {
+      if (bytes.size() > 0u) {
+        Status st = bytes.Resize(0u);
+        (void)st;
+      }
       if (bytes.capacity() > kMaxRetainedBytes) {
-        std::vector<char>().swap(bytes);
-      } else {
-        bytes.clear();
+        bytes.ShrinkToFit(kMaxRetainedBytes);
       }
       spans.clear();
     }
 
     void Release() noexcept {
-      std::vector<char>().swap(bytes);
       std::vector<RawRowSpan>().swap(spans);
+      spans_res.Reset();
+      bytes.Reset();
     }
 
-    void ReserveRows(size_t max_rows) {
-      if (spans.capacity() < max_rows) {
+    [[nodiscard]] Status ReserveRows(size_t max_rows) {
+      if (max_rows > spans.capacity()) {
+        const uint64_t need =
+            static_cast<uint64_t>(max_rows) * sizeof(RawRowSpan);
+        if (need > spans_res.reserved_bytes()) {
+          const uint64_t delta = need - spans_res.reserved_bytes();
+          if (Status st = spans_res.TryAdd(delta); !st.ok()) {
+            // Keep small <= 64 KiB scan row-span tables resilient even when
+            // concurrent SpillStream scratch buffers transiently exhaust the
+            // OLAP cap, while strictly accounting every byte on the pool.
+            if (need <= kSmallBufferBytes) {
+              spans_res.ForceAdd(delta);
+            } else {
+              return st;
+            }
+          }
+        }
         spans.reserve(max_rows);
       }
+      return Status::Ok();
     }
 
-    void Append(std::string_view sv) {
+    [[nodiscard]] Status Append(std::string_view sv) {
       const size_t off = bytes.size();
-      bytes.insert(bytes.end(), sv.data(), sv.data() + sv.size());
+      const size_t need = off + sv.size();
+      if (need > bytes.capacity()) {
+        const size_t doubled = bytes.capacity() * 2u;
+        const size_t grow =
+            std::max<size_t>(need, std::max<size_t>(4096u, doubled));
+        Status st = bytes.Reserve(grow, /*force=*/false);
+        if (!st.ok() && grow > need) {
+          st = bytes.Reserve(need, /*force=*/false);
+        }
+        if (!st.ok() && need <= kSmallBufferBytes) {
+          st = bytes.Reserve(need, /*force=*/true);
+        }
+        if (!st.ok()) {
+          return st;
+        }
+      }
+      if (spans.size() == spans.capacity()) {
+        const size_t next_cap = std::max<size_t>(64u, spans.capacity() * 2u);
+        if (Status st = ReserveRows(next_cap); !st.ok()) {
+          return st;
+        }
+      }
+      if (!sv.empty()) {
+        // Resize before memcpy because `TrackedByteBuffer::Resize` zeroes the
+        // newly exposed `[old_size, need)` tail.
+        Status st = bytes.Resize(need);
+        (void)st;
+        std::memcpy(bytes.data() + off, sv.data(), sv.size());
+      }
       spans.push_back(RawRowSpan{off, sv.size()});
+      return Status::Ok();
     }
 
     [[nodiscard]] size_t size() const noexcept { return spans.size(); }
@@ -244,7 +305,11 @@ class PhysicalSeqScan final : public PhysicalSource {
 
     [[nodiscard]] std::string_view Row(size_t i) const noexcept {
       const RawRowSpan s = spans[i];
-      return std::string_view(bytes.data() + s.offset, s.length);
+      if (s.length == 0u || bytes.data() == nullptr) {
+        return std::string_view{};
+      }
+      return std::string_view(
+          reinterpret_cast<const char*>(bytes.data() + s.offset), s.length);
     }
   };
 
@@ -560,6 +625,10 @@ class PhysicalIndexScan final : public PhysicalSource {
   std::vector<CoveringSlot> covering_slots_;
   const Transaction* txn_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
+  // Declared BEFORE `point_keys_` and `batch_pk_keys_` so `keys_res_`
+  // releases tracked capacity back to `tracker_` before destruction.
+  OperatorMemoryPool tracker_;
+  TrackedReservation keys_res_;
   std::vector<RuntimeFilterProbeSpec> rf_probes_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
@@ -614,11 +683,13 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   void Close() noexcept override;
 
  private:
+  struct MultiIndexSpillState;
   using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   [[nodiscard]] Status InitializeAndCollectPks();
   [[nodiscard]] Status EnterSeqScanFallback();
   [[nodiscard]] Result<SourceResult> GetDataFallbackSeqScan(DataChunk* chunk);
+  [[nodiscard]] Result<SourceResult> GetDataSpilled(DataChunk* chunk);
   [[nodiscard]] bool FilterOutputChunkByRuntimeFilters(DataChunk* chunk);
   void ReleasePkMemory() noexcept;
   void ReportTelemetry() noexcept;
@@ -650,6 +721,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   std::string rf_jsonb_scratch_;
 
   std::vector<std::string> merged_pk_keys_;
+  std::unique_ptr<MultiIndexSpillState> spill_state_;
   uint64_t tracked_pk_bytes_ = 0;
   size_t pk_cursor_ = 0;
 
@@ -658,6 +730,9 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   std::unique_ptr<TxnIterator> fallback_iter_;
   DataChunk fallback_scratch_;
   bool fallback_scratch_init_ = false;
+  uint64_t reported_spilled_bytes_ = 0;
+  uint32_t reported_spill_runs_ = 0;
+  uint64_t reported_spilled_uncompressed_bytes_ = 0;
   bool telemetry_reported_ = false;
   RocksPerfAccum perf_accum_;
 };

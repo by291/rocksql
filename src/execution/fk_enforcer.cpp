@@ -26,6 +26,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/tuple_utils.hpp"
 #include "planner/physical_expr.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/vector.hpp"
@@ -57,6 +58,31 @@ std::string MakeRowToken(uint32_t table_id, std::string_view pk_key) {
   tok.push_back(static_cast<char>(table_id & 0xFF));
   tok.append(pk_key.data(), pk_key.size());
   return tok;
+}
+
+uint64_t EstimateValueVecBytes(const std::vector<Value>& vals) noexcept {
+  uint64_t bytes =
+      static_cast<uint64_t>(vals.capacity()) * sizeof(Value);
+  for (const Value& v : vals) {
+    const uint64_t vb = EstimateValueMemoryBytes(v);
+    if (vb > sizeof(Value)) {
+      bytes += vb - sizeof(Value);
+    }
+  }
+  return bytes;
+}
+
+uint64_t EstimateStringBytes(const std::string& s) noexcept {
+  return static_cast<uint64_t>(sizeof(std::string) + s.capacity());
+}
+
+uint64_t EstimateHashTokenBytes(std::string_view tok) noexcept {
+  // Accounts `std::string` heap payload + `std::unordered_set` node links.
+  return static_cast<uint64_t>(sizeof(std::string) + tok.size() + 32u);
+}
+
+uint64_t EstimateU32VecBytes(const std::vector<uint32_t>& v) noexcept {
+  return static_cast<uint64_t>(v.capacity()) * sizeof(uint32_t);
 }
 
 // Evaluates a physical expression on a single-row `DataChunk`.
@@ -276,47 +302,96 @@ FkEnforcer::FkEnforcer(
     : txn_(txn),
       catalog_(catalog),
       exec_ctx_(exec_ctx),
-      fk_cascade_exprs_(std::move(fk_cascade_exprs)) {}
+      fk_cascade_exprs_(std::move(fk_cascade_exprs)),
+      tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                /*is_spillable=*/false)),
+      child_checks_res_(&tracker_),
+      parent_events_res_(&tracker_),
+      deferred_no_action_res_(&tracker_),
+      deleted_tokens_res_(&tracker_) {}
 
-void FkEnforcer::RecordChildRow(
+FkEnforcer::~FkEnforcer() noexcept { ResetTrackedState(); }
+
+void FkEnforcer::ResetTrackedState() noexcept {
+  std::vector<ChildCheckItem>().swap(child_checks_);
+  std::vector<ParentEvent>().swap(parent_events_);
+  std::vector<NoActionCheckItem>().swap(deferred_no_action_);
+  deleted_row_tokens_.clear();
+  child_checks_res_.Reset();
+  parent_events_res_.Reset();
+  deferred_no_action_res_.Reset();
+  deleted_tokens_res_.Reset();
+}
+
+Status FkEnforcer::RecordChildRow(
     std::shared_ptr<const TableCatalogEntry> child_table,
     std::vector<Value> row_values) {
   if (child_table == nullptr || child_table->foreign_keys.empty()) {
-    return;
+    return Status::Ok();
   }
   std::vector<Value> pk_vals;
   std::string pk_key =
       detail::EncodePkFromRowValues(*child_table, row_values, &pk_vals);
+  const uint64_t item_bytes =
+      sizeof(ChildCheckItem) + pk_key.capacity() +
+      EstimateValueVecBytes(row_values);
+  if (Status st = child_checks_res_.TryAdd(item_bytes); !st.ok()) {
+    return st;
+  }
   child_checks_.push_back(ChildCheckItem{
       std::move(child_table), std::move(pk_key), std::move(row_values)});
+  return Status::Ok();
 }
 
-void FkEnforcer::RecordParentDelete(
+Status FkEnforcer::RecordParentDelete(
     std::shared_ptr<const TableCatalogEntry> parent_table,
     std::vector<Value> old_row_values) {
   if (parent_table == nullptr) {
-    return;
+    return Status::Ok();
   }
   std::vector<Value> pk_vals;
   const std::string pk_key =
       detail::EncodePkFromRowValues(*parent_table, old_row_values, &pk_vals);
-  deleted_row_tokens_.insert(MakeRowToken(parent_table->table_id, pk_key));
+  std::string token = MakeRowToken(parent_table->table_id, pk_key);
+  const uint64_t tok_bytes = deleted_row_tokens_.contains(token)
+                                 ? 0u
+                                 : EstimateHashTokenBytes(token);
+  const uint64_t ev_bytes =
+      sizeof(ParentEvent) + EstimateValueVecBytes(old_row_values);
+  if (tok_bytes > 0u) {
+    if (Status st = deleted_tokens_res_.TryAdd(tok_bytes); !st.ok()) {
+      return st;
+    }
+  }
+  if (Status st = parent_events_res_.TryAdd(ev_bytes); !st.ok()) {
+    deleted_tokens_res_.Release(tok_bytes);
+    return st;
+  }
 
+  deleted_row_tokens_.insert(std::move(token));
   parent_events_.push_back(ParentEvent{
       /*is_delete=*/true, std::move(parent_table), std::move(old_row_values),
       {}});
+  return Status::Ok();
 }
 
-void FkEnforcer::RecordParentUpdate(
+Status FkEnforcer::RecordParentUpdate(
     std::shared_ptr<const TableCatalogEntry> parent_table,
     std::vector<Value> old_row_values, std::vector<Value> new_row_values) {
   if (parent_table == nullptr) {
-    return;
+    return Status::Ok();
+  }
+  const uint64_t ev_bytes = sizeof(ParentEvent) +
+                            EstimateValueVecBytes(old_row_values) +
+                            EstimateValueVecBytes(new_row_values);
+  if (Status st = parent_events_res_.TryAdd(ev_bytes); !st.ok()) {
+    return st;
   }
   parent_events_.push_back(ParentEvent{/*is_delete=*/false,
                                        std::move(parent_table),
                                        std::move(old_row_values),
                                        std::move(new_row_values)});
+  return Status::Ok();
 }
 
 // =============================================================================
@@ -489,7 +564,8 @@ FkEnforcer::FindParentRowPkIncludingStatement(
 Result<std::vector<FkEnforcer::MatchedChildRow>>
 FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
                                   const ForeignKeyConstraintDef& fk,
-                                  const std::vector<Value>& parent_key_vals) {
+                                  const std::vector<Value>& parent_key_vals,
+                                  TrackedReservation* match_res) {
   std::vector<MatchedChildRow> matches;
   if (AnyNull(parent_key_vals)) {
     // `MATCH SIMPLE`: a parent key containing NULL can never be matched by any
@@ -606,9 +682,17 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
             }
             std::string child_pk_key = KeyCodec::EncodeTableLogicalKey(
                 child_table.table_id, dec_idx.value().pk_vals);
-            if (!seen_pks.insert(child_pk_key).second) {
+            if (seen_pks.contains(child_pk_key)) {
               return true;
             }
+            if (match_res != nullptr) {
+              if (Status st = match_res->TryAdd(
+                      EstimateHashTokenBytes(child_pk_key));
+                  !st.ok()) {
+                return st;
+              }
+            }
+            seen_pks.insert(child_pk_key);
             if (deleted_row_tokens_.contains(
                     MakeRowToken(child_table.table_id, child_pk_key))) {
               return true;
@@ -646,10 +730,19 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
             }
             if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
                                             expected_child_vals)) {
-              matches.push_back(MatchedChildRow{std::move(child_pk_key),
-                                                std::move(dec_row).value(),
-                                                expected_child_vals, post_snap,
-                                                row_cts});
+              MatchedChildRow match{std::move(child_pk_key),
+                                    std::move(dec_row).value(),
+                                    expected_child_vals, post_snap, row_cts};
+              if (match_res != nullptr) {
+                const uint64_t bytes =
+                    sizeof(MatchedChildRow) + match.pk_key.capacity() +
+                    EstimateValueVecBytes(match.row_values) +
+                    EstimateValueVecBytes(match.expected_child_vals);
+                if (Status st = match_res->TryAdd(bytes); !st.ok()) {
+                  return st;
+                }
+              }
+              matches.push_back(std::move(match));
             }
             return true;
           });
@@ -675,10 +768,21 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
         }
         if (ChildRowMatchesConvertedKey(child_table, fk, dec_row.value(),
                                         expected_child_vals)) {
-          matches.push_back(MatchedChildRow{
-              std::string(entry.logical_key), std::move(dec_row).value(),
-              expected_child_vals, entry.from_post_snapshot_commit,
-              entry.commit_ts});
+          MatchedChildRow match{std::string(entry.logical_key),
+                                std::move(dec_row).value(),
+                                expected_child_vals,
+                                entry.from_post_snapshot_commit,
+                                entry.commit_ts};
+          if (match_res != nullptr) {
+            const uint64_t bytes =
+                sizeof(MatchedChildRow) + match.pk_key.capacity() +
+                EstimateValueVecBytes(match.row_values) +
+                EstimateValueVecBytes(match.expected_child_vals);
+            if (Status st = match_res->TryAdd(bytes); !st.ok()) {
+              return st;
+            }
+          }
+          matches.push_back(std::move(match));
         }
         return true;
       });
@@ -696,7 +800,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
     const std::shared_ptr<const TableCatalogEntry>& child_table,
     const ForeignKeyConstraintDef& fk,
     const std::vector<MatchedChildRow>& matches,
-    std::vector<ParentEvent>* next_wave) {
+    std::vector<ParentEvent>* next_wave,
+    TrackedReservation* next_wave_res) {
   if (matches.empty()) {
     return Status::Ok();
   }
@@ -801,14 +906,39 @@ Status FkEnforcer::ApplyChildWaveDelete(
       }
     }
 
+    const uint64_t tok_bytes = deleted_row_tokens_.contains(token)
+                                   ? 0u
+                                   : EstimateHashTokenBytes(token);
+    const uint64_t ev_bytes =
+        sizeof(ParentEvent) + EstimateValueVecBytes(eff_row);
+    if (tok_bytes > 0u) {
+      if (Status st = deleted_tokens_res_.TryAdd(tok_bytes); !st.ok()) {
+        return st;
+      }
+    }
+    if (next_wave_res != nullptr) {
+      if (Status st = next_wave_res->TryAdd(ev_bytes); !st.ok()) {
+        deleted_tokens_res_.Release(tok_bytes);
+        return st;
+      }
+    }
+
     (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
     if (Status st = txn_->BufferDelete(m.pk_key); !st.ok()) {
+      deleted_tokens_res_.Release(tok_bytes);
+      if (next_wave_res != nullptr) {
+        next_wave_res->Release(ev_bytes);
+      }
       return st;
     }
     for (const IndexCatalogEntry& idx : child_table->indexes) {
       detail::EncodedIndexRecord rec = detail::EncodeIndexRecordFromRow(
           child_table->table_id, idx, eff_row, pk_vals);
       if (Status st = txn_->BufferDelete(rec.key); !st.ok()) {
+        deleted_tokens_res_.Release(tok_bytes);
+        if (next_wave_res != nullptr) {
+          next_wave_res->Release(ev_bytes);
+        }
         return st;
       }
     }
@@ -825,7 +955,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     const std::shared_ptr<const TableCatalogEntry>& child_table,
     const ForeignKeyConstraintDef& fk, ForeignKeyAction action,
     const std::vector<ChildWaveUpdateSpec>& specs,
-    std::vector<ParentEvent>* next_wave) {
+    std::vector<ParentEvent>* next_wave,
+    TrackedReservation* next_wave_res) {
   if (specs.empty()) {
     return Status::Ok();
   }
@@ -897,6 +1028,7 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   };
 
   std::vector<PlannedChildMutation> plan;
+  TrackedReservation plan_res(&tracker_);
   plan.reserve(specs.size());
 
   // Phase A: Lock every matched child row, verify post-lock freshness, compute
@@ -1070,6 +1202,15 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         detail::EncodePkFromRowValues(*child_table, new_row, &pm.new_pk_vals);
     pm.old_row = std::move(old_row);
     pm.new_row = std::move(new_row);
+    const uint64_t pm_bytes =
+        sizeof(PlannedChildMutation) + pm.old_pk_key.capacity() +
+        pm.new_pk_key.capacity() + EstimateValueVecBytes(pm.old_row) +
+        EstimateValueVecBytes(pm.new_row) +
+        EstimateValueVecBytes(pm.old_pk_vals) +
+        EstimateValueVecBytes(pm.new_pk_vals);
+    if (Status st = plan_res.TryAdd(pm_bytes); !st.ok()) {
+      return st;
+    }
     plan.push_back(std::move(pm));
   }
 
@@ -1245,8 +1386,22 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     // `SET DEFAULT` and secondary FKs on `child_table`), and enqueue a parent
     // update event for any grandchildren referencing `child_table`.
     if (!child_table->foreign_keys.empty()) {
+      const uint64_t chk_bytes =
+          sizeof(ChildCheckItem) + pm.new_pk_key.capacity() +
+          EstimateValueVecBytes(pm.new_row);
+      if (Status st = child_checks_res_.TryAdd(chk_bytes); !st.ok()) {
+        return st;
+      }
       child_checks_.push_back(
           ChildCheckItem{child_table, pm.new_pk_key, pm.new_row});
+    }
+    const uint64_t next_bytes =
+        sizeof(ParentEvent) + EstimateValueVecBytes(pm.old_row) +
+        EstimateValueVecBytes(pm.new_row);
+    if (next_wave_res != nullptr) {
+      if (Status st = next_wave_res->TryAdd(next_bytes); !st.ok()) {
+        return st;
+      }
     }
     next_wave->push_back(ParentEvent{
         /*is_delete=*/false, child_table, pm.old_row, pm.new_row});
@@ -1473,6 +1628,15 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
 // =============================================================================
 
 Status FkEnforcer::FinalizeAndVerify() {
+  struct ScopeCleanup {
+    FkEnforcer* self = nullptr;
+    ~ScopeCleanup() noexcept {
+      if (self != nullptr) {
+        self->ResetTrackedState();
+      }
+    }
+  } cleanup_guard{this};
+
   // ---------------------------------------------------------------------------
   // Step A: BFS Parent -> Child Cascade & RESTRICT Wave Loop
   // ---------------------------------------------------------------------------
@@ -1484,9 +1648,11 @@ Status FkEnforcer::FinalizeAndVerify() {
           "foreign key cascade depth limit ({}) exceeded", kMaxFkCascadeDepth);
     }
 
+    TrackedReservation wave_res = std::move(parent_events_res_);
     std::vector<ParentEvent> wave = std::move(parent_events_);
     parent_events_.clear();
     std::vector<ParentEvent> next_wave;
+    TrackedReservation next_wave_res(&tracker_);
 
     // Group wave events by parent `table_id` while preserving deterministic
     // order.
@@ -1576,7 +1742,9 @@ Status FkEnforcer::FinalizeAndVerify() {
       if (!item.del_old_keys.empty() &&
           item.fk.on_delete == ForeignKeyAction::RESTRICT) {
         for (const auto& old_key : item.del_old_keys) {
-          auto m_res = FindMatchingChildRows(*item.child_tbl, item.fk, old_key);
+          TrackedReservation restrict_res(&tracker_);
+          auto m_res = FindMatchingChildRows(
+              *item.child_tbl, item.fk, old_key, &restrict_res);
           if (!m_res.ok()) {
             return m_res.status();
           }
@@ -1604,8 +1772,9 @@ Status FkEnforcer::FinalizeAndVerify() {
       if (!item.upd_keys.empty() &&
           item.fk.on_update == ForeignKeyAction::RESTRICT) {
         for (const UpdKeyPair& kp : item.upd_keys) {
-          auto m_res =
-              FindMatchingChildRows(*item.child_tbl, item.fk, kp.old_key);
+          TrackedReservation restrict_res(&tracker_);
+          auto m_res = FindMatchingChildRows(
+              *item.child_tbl, item.fk, kp.old_key, &restrict_res);
           if (!m_res.ok()) {
             return m_res.status();
           }
@@ -1638,29 +1807,47 @@ Status FkEnforcer::FinalizeAndVerify() {
           item.fk.on_delete != ForeignKeyAction::RESTRICT) {
         if (item.fk.on_delete == ForeignKeyAction::NO_ACTION) {
           for (auto& old_key : item.del_old_keys) {
+            const uint64_t na_bytes =
+                sizeof(NoActionCheckItem) +
+                EstimateStringBytes(item.fk.name) +
+                EstimateU32VecBytes(item.fk.col_ids) +
+                EstimateU32VecBytes(item.fk.ref_col_ids) +
+                EstimateValueVecBytes(old_key);
+            if (Status st = deferred_no_action_res_.TryAdd(na_bytes);
+                !st.ok()) {
+              return st;
+            }
             deferred_no_action_.push_back(NoActionCheckItem{
                 item.parent_tbl, item.child_tbl, item.fk, std::move(old_key)});
           }
         } else {
           // Snapshot all matched child rows across the wave BEFORE mutating.
+          TrackedReservation wave_match_res(&tracker_);
           std::unordered_set<std::string> seen_child_pks;
           std::vector<MatchedChildRow> wave_matches;
           for (const auto& old_key : item.del_old_keys) {
-            auto m_res =
-                FindMatchingChildRows(*item.child_tbl, item.fk, old_key);
+            auto m_res = FindMatchingChildRows(
+                *item.child_tbl, item.fk, old_key, &wave_match_res);
             if (!m_res.ok()) {
               return m_res.status();
             }
             for (MatchedChildRow& m : m_res.value()) {
-              if (seen_child_pks.insert(m.pk_key).second) {
+              if (!seen_child_pks.contains(m.pk_key)) {
+                if (Status st = wave_match_res.TryAdd(
+                        EstimateHashTokenBytes(m.pk_key));
+                    !st.ok()) {
+                  return st;
+                }
+                seen_child_pks.insert(m.pk_key);
                 wave_matches.push_back(std::move(m));
               }
             }
           }
 
           if (item.fk.on_delete == ForeignKeyAction::CASCADE) {
-            if (Status st = ApplyChildWaveDelete(item.child_tbl, item.fk,
-                                                 wave_matches, &next_wave);
+            if (Status st = ApplyChildWaveDelete(
+                    item.child_tbl, item.fk, wave_matches, &next_wave,
+                    &next_wave_res);
                 !st.ok()) {
               return st;
             }
@@ -1672,7 +1859,7 @@ Status FkEnforcer::FinalizeAndVerify() {
             }
             if (Status st = ApplyChildWaveUpdate(
                     item.child_tbl, item.fk, item.fk.on_delete, specs,
-                    &next_wave);
+                    &next_wave, &next_wave_res);
                 !st.ok()) {
               return st;
             }
@@ -1684,6 +1871,16 @@ Status FkEnforcer::FinalizeAndVerify() {
           item.fk.on_update != ForeignKeyAction::RESTRICT) {
         if (item.fk.on_update == ForeignKeyAction::NO_ACTION) {
           for (UpdKeyPair& kp : item.upd_keys) {
+            const uint64_t na_bytes =
+                sizeof(NoActionCheckItem) +
+                EstimateStringBytes(item.fk.name) +
+                EstimateU32VecBytes(item.fk.col_ids) +
+                EstimateU32VecBytes(item.fk.ref_col_ids) +
+                EstimateValueVecBytes(kp.old_key);
+            if (Status st = deferred_no_action_res_.TryAdd(na_bytes);
+                !st.ok()) {
+              return st;
+            }
             deferred_no_action_.push_back(NoActionCheckItem{
                 item.parent_tbl, item.child_tbl, item.fk,
                 std::move(kp.old_key)});
@@ -1692,23 +1889,31 @@ Status FkEnforcer::FinalizeAndVerify() {
           // Snapshot all matched child rows for ALL parent update events in
           // this wave BEFORE applying any child mutation so multi-row PK shifts
           // (`1->2, 2->3`) shift every child row strictly ONCE.
+          TrackedReservation wave_match_res(&tracker_);
           std::unordered_set<std::string> seen_child_pks;
           std::vector<ChildWaveUpdateSpec> specs;
           for (const UpdKeyPair& kp : item.upd_keys) {
-            auto m_res =
-                FindMatchingChildRows(*item.child_tbl, item.fk, kp.old_key);
+            auto m_res = FindMatchingChildRows(
+                *item.child_tbl, item.fk, kp.old_key, &wave_match_res);
             if (!m_res.ok()) {
               return m_res.status();
             }
             for (MatchedChildRow& m : m_res.value()) {
-              if (seen_child_pks.insert(m.pk_key).second) {
+              if (!seen_child_pks.contains(m.pk_key)) {
+                if (Status st = wave_match_res.TryAdd(
+                        EstimateHashTokenBytes(m.pk_key) +
+                        EstimateValueVecBytes(kp.new_key));
+                    !st.ok()) {
+                  return st;
+                }
+                seen_child_pks.insert(m.pk_key);
                 specs.push_back(ChildWaveUpdateSpec{std::move(m), kp.new_key});
               }
             }
           }
           if (Status st = ApplyChildWaveUpdate(
                   item.child_tbl, item.fk, item.fk.on_update, specs,
-                  &next_wave);
+                  &next_wave, &next_wave_res);
               !st.ok()) {
             return st;
           }
@@ -1717,6 +1922,7 @@ Status FkEnforcer::FinalizeAndVerify() {
     }
 
     parent_events_ = std::move(next_wave);
+    parent_events_res_ = std::move(next_wave_res);
     ++depth;
   }
 
@@ -1735,8 +1941,9 @@ Status FkEnforcer::FinalizeAndVerify() {
       continue;
     }
 
-    auto m_res =
-        FindMatchingChildRows(*chk.child_table, chk.fk, chk.old_parent_key_vals);
+    TrackedReservation na_match_res(&tracker_);
+    auto m_res = FindMatchingChildRows(
+        *chk.child_table, chk.fk, chk.old_parent_key_vals, &na_match_res);
     if (!m_res.ok()) {
       return m_res.status();
     }
@@ -1764,13 +1971,19 @@ Status FkEnforcer::FinalizeAndVerify() {
   // ---------------------------------------------------------------------------
   // Step C: Child -> Parent Existence Checks & Parent `SHARE` Row Locks
   // ---------------------------------------------------------------------------
+  TrackedReservation verified_res(&tracker_);
   std::unordered_set<std::string> verified_child_tokens;
   for (const ChildCheckItem& item : child_checks_) {
     const std::string tok =
         MakeRowToken(item.child_table->table_id, item.child_pk_key);
-    if (!verified_child_tokens.insert(tok).second) {
+    if (verified_child_tokens.contains(tok)) {
       continue;
     }
+    if (Status st = verified_res.TryAdd(EstimateHashTokenBytes(tok));
+        !st.ok()) {
+      return st;
+    }
+    verified_child_tokens.insert(tok);
     if (Status st =
             VerifyChildRowOutgoingFks(*item.child_table, item.child_pk_key);
         !st.ok()) {

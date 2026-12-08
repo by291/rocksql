@@ -27,16 +27,19 @@
 //     cooperative shutdown via `stop_flag`.
 // =============================================================================
 
+#include <ankerl/unordered_dense.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
@@ -55,9 +58,16 @@ struct ColumnStatsAccumulator {
   uint64_t non_null_count = 0;
   uint64_t total_width_bytes = 0;
 
-  std::unordered_set<std::string> distinct_keys;
+  // 8-byte `XXH3_64bits` canonical value hashes (zero unbounded varlen
+  // string storage); cleared and shrunk immediately when `distinct_capped`
+  // trips at `kMaxExactNdvSamples`.
+  ankerl::unordered_dense::set<uint64_t> distinct_keys;
   bool distinct_capped = false;
+  uint64_t distinct_at_cap = 0;
   uint64_t non_null_at_cap = 0;
+  uint64_t tracked_distinct_bytes = 0;
+  uint64_t tracked_sample_bytes = 0;
+  uint64_t tracked_minmax_bytes = 0;
 
   bool has_min_max = false;
   std::string min_key;
@@ -66,8 +76,10 @@ struct ColumnStatsAccumulator {
   std::optional<Value> max_val;
 
   // Deterministic Vitter Algorithm R reservoir sample over eligible non-NULL
-  // values (`<= kAnalyzeSampleRows`).
+  // values (`<= kAnalyzeSampleRows`), adaptively capped if pool headroom runs
+  // tight while maintaining exact uniform sampling probabilities.
   uint64_t summary_seen = 0;
+  bool sample_capped = false;
   std::vector<Value> sample;
 };
 
@@ -88,6 +100,11 @@ struct RowReservoirEntry {
 // references to `Transaction` or RocksDB iterators so callers can immediately
 // commit and destroy the MVCC snapshot before invoking Phase 2.
 struct TableAnalyzeSample {
+  // Declared BEFORE `reservation` and sampled containers so `reservation`
+  // releases tracked memory deterministically before `tracker` destructs.
+  std::unique_ptr<OperatorMemoryPool> tracker;
+  TrackedReservation reservation;
+
   uint32_t table_id = 0;
   size_t user_col_count = 0;
   uint64_t row_count = 0;
@@ -96,6 +113,50 @@ struct TableAnalyzeSample {
   std::vector<uint32_t> ext_col_indices;
   std::unordered_map<uint32_t, size_t> col_idx_to_ext_slot;
   std::vector<RowReservoirEntry> row_sample;
+  uint64_t tracked_accs_bytes = 0;
+  uint64_t tracked_row_sample_bytes = 0;
+  bool row_sample_capped = false;
+
+  TableAnalyzeSample() = default;
+  ~TableAnalyzeSample() noexcept { ReleaseTrackedMemory(); }
+
+  TableAnalyzeSample(const TableAnalyzeSample&) = delete;
+  TableAnalyzeSample& operator=(const TableAnalyzeSample&) = delete;
+
+  TableAnalyzeSample(TableAnalyzeSample&&) noexcept = default;
+  TableAnalyzeSample& operator=(TableAnalyzeSample&& other) noexcept {
+    if (this == &other) {
+      return *this;
+    }
+    ReleaseTrackedMemory();
+    tracker = std::move(other.tracker);
+    reservation = std::move(other.reservation);
+    table_id = other.table_id;
+    user_col_count = other.user_col_count;
+    row_count = other.row_count;
+    accs = std::move(other.accs);
+    ext_col_indices = std::move(other.ext_col_indices);
+    col_idx_to_ext_slot = std::move(other.col_idx_to_ext_slot);
+    row_sample = std::move(other.row_sample);
+    tracked_accs_bytes = other.tracked_accs_bytes;
+    tracked_row_sample_bytes = other.tracked_row_sample_bytes;
+    other.table_id = 0;
+    other.user_col_count = 0;
+    other.row_count = 0;
+    other.tracked_accs_bytes = 0;
+    other.tracked_row_sample_bytes = 0;
+    return *this;
+  }
+
+  void ReleaseTrackedMemory() noexcept {
+    row_sample.clear();
+    row_sample.shrink_to_fit();
+    accs.clear();
+    accs.shrink_to_fit();
+    tracked_accs_bytes = 0;
+    tracked_row_sample_bytes = 0;
+    reservation.Reset();
+  }
 };
 
 // Phase 1: Scans live committed rows of `table` through the pinned MVCC

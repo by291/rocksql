@@ -24,14 +24,15 @@
 #include <random>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/hash_utils.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn_iterator.hpp"
@@ -157,34 +158,137 @@ struct GroupedSampleEntry {
   uint64_t count = 0;
 };
 
+[[nodiscard]] std::unique_ptr<OperatorMemoryPool> MakeStatsOperatorPool(
+    const ExecContext* ctx) {
+  if (ctx != nullptr && ctx->state.query_memory_pool != nullptr &&
+      (ctx->services.memory_pool == nullptr ||
+       ctx->state.query_memory_pool->root() == ctx->services.memory_pool)) {
+    return std::make_unique<OperatorMemoryPool>(
+        ctx->state.query_memory_pool, /*work_mem_bytes=*/0u,
+        /*is_spillable=*/false);
+  }
+  return std::make_unique<OperatorMemoryPool>(
+      (ctx != nullptr) ? ctx->services.memory_pool : nullptr,
+      /*work_mem_bytes=*/0u, /*is_spillable=*/false, ExecMemoryClass(ctx));
+}
+
+[[nodiscard]] uint64_t EstimateValueHeapBytes(const Value& val) noexcept {
+  const uint64_t total = EstimateValueMemoryBytes(val);
+  return (total > sizeof(Value)) ? (total - sizeof(Value)) : 0u;
+}
+
+[[nodiscard]] uint64_t EstimateDistinctSetBytes(
+    const ankerl::unordered_dense::set<uint64_t>& set) noexcept {
+  if (set.empty() && set.bucket_count() == 0u && set.values().capacity() == 0u) {
+    return 0u;
+  }
+  return static_cast<uint64_t>(set.values().capacity() * sizeof(uint64_t) +
+                               set.bucket_count() * 8u);
+}
+
+[[nodiscard]] uint64_t EstimateMinMaxBytes(
+    const ColumnStatsAccumulator& acc) noexcept {
+  uint64_t bytes =
+      static_cast<uint64_t>(acc.min_key.capacity() + acc.max_key.capacity());
+  if (acc.min_val.has_value()) {
+    bytes += EstimateValueHeapBytes(*acc.min_val);
+  }
+  if (acc.max_val.has_value()) {
+    bytes += EstimateValueHeapBytes(*acc.max_val);
+  }
+  return bytes;
+}
+
+[[nodiscard]] uint64_t EstimateRowReservoirEntryBytes(
+    const RowReservoirEntry& entry) noexcept {
+  uint64_t bytes =
+      static_cast<uint64_t>(entry.values.capacity() * sizeof(Value) +
+                            entry.eligible.capacity() * sizeof(uint8_t));
+  for (const Value& v : entry.values) {
+    bytes += EstimateValueHeapBytes(v);
+  }
+  return bytes;
+}
+
+[[nodiscard]] Status SyncTrackedDelta(uint64_t new_bytes, uint64_t* cur_bytes,
+                                      TrackedReservation* res) {
+  if (res == nullptr) {
+    *cur_bytes = new_bytes;
+    return Status::Ok();
+  }
+  if (new_bytes > *cur_bytes) {
+    if (Status st = res->TryAdd(new_bytes - *cur_bytes); !st.ok()) {
+      return st;
+    }
+    *cur_bytes = new_bytes;
+  } else if (*cur_bytes > new_bytes) {
+    res->Release(*cur_bytes - new_bytes);
+    *cur_bytes = new_bytes;
+  }
+  return Status::Ok();
+}
+
 // Builds `cs->mcv` and `cs->histogram_bounds` from one column's reservoir
-// sample, using canonical `KeyCodec::EncodeValueAsc` ordering throughout.
-void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac,
-                          uint64_t estimated_ndv, ColumnStats* cs) {
+// sample, using canonical `KeyCodec::EncodeValueAsc` ordering throughout and
+// sorting directly in-place (zero duplicate `unordered_map<std::string, size_t>`
+// key copies) while releasing Phase 1 sample buffers immediately.
+[[nodiscard]] Status BuildMcvAndHistogram(ColumnStatsAccumulator* acc,
+                                          double non_null_frac,
+                                          uint64_t estimated_ndv,
+                                          ColumnStats* cs,
+                                          TrackedReservation* res) {
+  std::vector<Value>& sample = acc->sample;
   const size_t sample_size = sample.size();
   if (sample_size == 0 || non_null_frac <= 0.0) {
-    return;
+    return Status::Ok();
   }
 
-  // 1. Aggregate sample frequencies keyed by canonical MemComparable bytes
-  //    (canonicalizes FLOAT8 -0.0 == +0.0, NaN == NaN, NUMERIC, INTERVAL, etc.).
-  std::unordered_map<std::string, size_t> key_to_idx;
-  key_to_idx.reserve(std::min<size_t>(sample_size, 4096));
+  TrackedReservation local_res(res != nullptr ? res->pool() : nullptr);
 
-  std::vector<GroupedSampleEntry> grouped;
+  // 1. Encode each sampled value once and move into a compact grouping buffer,
+  //    immediately releasing Phase 1 `sample` heap reservations as entries move.
+  std::vector<GroupedSampleEntry> raw_entries;
+  raw_entries.reserve(sample_size);
   std::string enc_key;
 
-  for (const Value& val : sample) {
+  for (size_t i = 0; i < sample.size(); ++i) {
+    Value val = std::move(sample[i]);
+    sample[i] = Value();
     enc_key.clear();
     KeyCodec::EncodeValueAsc(val, &enc_key);
 
-    auto [it, inserted] = key_to_idx.emplace(enc_key, grouped.size());
-    if (inserted) {
-      grouped.push_back(GroupedSampleEntry{enc_key, val, 1});
+    const uint64_t item_bytes =
+        static_cast<uint64_t>(sizeof(GroupedSampleEntry) + enc_key.size());
+    if (Status st = local_res.TryAdd(item_bytes); !st.ok()) {
+      return st;
+    }
+    raw_entries.push_back(
+        GroupedSampleEntry{std::move(enc_key), std::move(val), 1});
+  }
+  std::vector<Value>().swap(sample);
+  if (res != nullptr && acc->tracked_sample_bytes > 0u) {
+    res->Release(acc->tracked_sample_bytes);
+    acc->tracked_sample_bytes = 0u;
+  }
+
+  std::sort(raw_entries.begin(), raw_entries.end(),
+            [](const GroupedSampleEntry& a, const GroupedSampleEntry& b) {
+              return a.enc_key < b.enc_key;
+            });
+
+  std::vector<GroupedSampleEntry> grouped;
+  grouped.reserve(raw_entries.size());
+  for (GroupedSampleEntry& e : raw_entries) {
+    if (!grouped.empty() && grouped.back().enc_key == e.enc_key) {
+      ++grouped.back().count;
+      const uint64_t dup_bytes = static_cast<uint64_t>(
+          sizeof(GroupedSampleEntry) + e.enc_key.size());
+      local_res.Release(dup_bytes);
     } else {
-      ++grouped[it->second].count;
+      grouped.push_back(std::move(e));
     }
   }
+  std::vector<GroupedSampleEntry>().swap(raw_entries);
 
   const size_t distinct_in_sample = grouped.size();
   const double sample_d = static_cast<double>(sample_size);
@@ -230,7 +334,7 @@ void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac
         m.freq *= scale;
       }
     }
-    return;
+    return Status::Ok();
   }
 
   // 3. Case B — General skewed / high-cardinality column:
@@ -298,7 +402,7 @@ void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac
 
   const size_t distinct_rem = non_mcv_indices.size();
   if (total_non_mcv_rows < 2 || distinct_rem < 2) {
-    return;
+    return Status::Ok();
   }
 
   std::sort(non_mcv_indices.begin(), non_mcv_indices.end(),
@@ -329,6 +433,7 @@ void BuildMcvAndHistogram(const std::vector<Value>& sample, double non_null_frac
 
     cs->histogram_bounds.push_back(grouped[non_mcv_indices[cur_group]].value);
   }
+  return Status::Ok();
 }
 
 // =============================================================================
@@ -763,8 +868,19 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
   }
 
   TableAnalyzeSample out;
+  out.tracker = MakeStatsOperatorPool(exec_ctx);
+  out.reservation = TrackedReservation(out.tracker.get());
   out.table_id = table.table_id;
   out.user_col_count = user_col_count;
+  {
+    const uint64_t accs_bytes =
+        static_cast<uint64_t>(user_col_count) * sizeof(ColumnStatsAccumulator);
+    if (Status st = SyncTrackedDelta(accs_bytes, &out.tracked_accs_bytes,
+                                     &out.reservation);
+        !st.ok()) {
+      return st;
+    }
+  }
   out.accs.resize(user_col_count);
 
   std::string encoded_key;
@@ -777,7 +893,7 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
   // Optional row-level Vitter Algorithm R reservoir populated ONLY when the
   // table defines at least one `ExtendedStatDef` (zero overhead otherwise).
   if (!table.extended_stats.empty()) {
-    std::unordered_set<uint32_t> ext_idx_set;
+    ankerl::unordered_dense::set<uint32_t> ext_idx_set;
     for (const ExtendedStatDef& def : table.extended_stats) {
       for (uint32_t cid : def.col_ids) {
         if (auto cidx = table.FindColumnIndexById(cid);
@@ -796,7 +912,30 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
   std::mt19937_64 ext_rng(0x4558545354415453ULL ^
                           static_cast<uint64_t>(table.table_id));
   if (!out.ext_col_indices.empty()) {
-    out.row_sample.reserve(1024);
+    const size_t init_cap = 1024;
+    const uint64_t cap_bytes =
+        static_cast<uint64_t>(init_cap) * sizeof(RowReservoirEntry);
+    if (Status st = out.reservation.TryAdd(cap_bytes); !st.ok()) {
+      return st;
+    }
+    out.tracked_row_sample_bytes += cap_bytes;
+    out.row_sample.reserve(init_cap);
+  }
+
+  // Reserve at least half of the query ceiling for Phase 2 histogram/MCV
+  // grouping buffers before Phase 1 stops expanding column/row reservoirs.
+  uint64_t reservoir_soft_budget = std::numeric_limits<uint64_t>::max();
+  if (out.tracker != nullptr && out.tracker->Root() != nullptr &&
+      out.tracker->Root()->MaxQueryMemoryBytes() > 0u) {
+    const RootMemoryPool* root = out.tracker->Root();
+    uint64_t effective_limit = root->MaxQueryMemoryBytes();
+    if (out.tracker->MemClass() == MemoryClass::OLTP_SHIELDED &&
+        root->OltpShieldBytes() > 0u) {
+      effective_limit = root->OltpShieldBytes();
+    } else if (root->OlapCapBytes() > 0u) {
+      effective_limit = root->OlapCapBytes();
+    }
+    reservoir_soft_budget = std::max<uint64_t>(16384u, effective_limit / 3u);
   }
 
   for (; iter->Valid(); iter->Next()) {
@@ -834,35 +973,147 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
         acc.min_val = val;
         acc.max_val = val;
         acc.has_min_max = true;
+        if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(acc),
+                                         &acc.tracked_minmax_bytes,
+                                         &out.reservation);
+            !st.ok()) {
+          return st;
+        }
       } else {
+        bool mm_changed = false;
         if (encoded_key < acc.min_key) {
           acc.min_key = encoded_key;
           acc.min_val = val;
+          mm_changed = true;
         }
         if (encoded_key > acc.max_key) {
           acc.max_key = encoded_key;
           acc.max_val = val;
+          mm_changed = true;
+        }
+        if (mm_changed) {
+          if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(acc),
+                                           &acc.tracked_minmax_bytes,
+                                           &out.reservation);
+              !st.ok()) {
+            return st;
+          }
         }
       }
 
       if (!acc.distinct_capped) {
-        acc.distinct_keys.insert(encoded_key);
-        if (acc.distinct_keys.size() >= kMaxExactNdvSamples) {
-          acc.distinct_capped = true;
-          acc.non_null_at_cap = acc.non_null_count;
+        const uint64_t key_hash = HashBytes64(encoded_key);
+        const auto [it, inserted] = acc.distinct_keys.insert(key_hash);
+        (void)it;
+        if (inserted) {
+          const size_t cur_cnt = acc.distinct_keys.size();
+          if (cur_cnt >= kMaxExactNdvSamples) {
+            acc.distinct_capped = true;
+            acc.distinct_at_cap = kMaxExactNdvSamples;
+            acc.non_null_at_cap = acc.non_null_count;
+            acc.distinct_keys.clear();
+            ankerl::unordered_dense::set<uint64_t>().swap(acc.distinct_keys);
+            (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
+                                   &out.reservation);
+          } else {
+            Status st = SyncTrackedDelta(
+                EstimateDistinctSetBytes(acc.distinct_keys),
+                &acc.tracked_distinct_bytes, &out.reservation);
+            if (!st.ok()) {
+              acc.distinct_capped = true;
+              acc.distinct_at_cap = static_cast<uint64_t>(
+                  std::max<size_t>(1u, cur_cnt - 1u));
+              acc.non_null_at_cap = std::max<uint64_t>(1u, acc.non_null_count);
+              acc.distinct_keys.clear();
+              ankerl::unordered_dense::set<uint64_t>().swap(acc.distinct_keys);
+              (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
+                                     &out.reservation);
+            }
+          }
         }
       }
 
-      // Feed eligible non-NULL values into Vitter's Algorithm R reservoir.
+      // Feed eligible non-NULL values into Vitter's Algorithm R reservoir,
+      // adaptively freezing target sample size `M` if memory pool headroom
+      // runs tight while preserving uniform `M / summary_seen` sampling.
       if (IsEligibleForValueSummary(val)) {
         ++acc.summary_seen;
-        if (acc.sample.size() < kAnalyzeSampleRows) {
-          acc.sample.push_back(val);
-        } else {
-          std::uniform_int_distribution<uint64_t> dist(0, acc.summary_seen - 1);
-          const uint64_t slot = dist(rng);
-          if (slot < kAnalyzeSampleRows) {
-            acc.sample[static_cast<size_t>(slot)] = val;
+        if (!acc.sample_capped && acc.sample.size() < kAnalyzeSampleRows) {
+          const uint64_t val_heap = EstimateValueHeapBytes(val);
+          bool can_append =
+              acc.sample.empty() ||
+              (out.reservation.reserved_bytes() + val_heap <
+               reservoir_soft_budget);
+          if (can_append && acc.sample.size() == acc.sample.capacity()) {
+            size_t next_cap = std::min<size_t>(
+                kAnalyzeSampleRows,
+                std::max<size_t>(16u, acc.sample.capacity() * 2u));
+            uint64_t cap_delta =
+                static_cast<uint64_t>(next_cap - acc.sample.capacity()) *
+                sizeof(Value);
+            if (out.reservation.reserved_bytes() + cap_delta + val_heap >
+                    reservoir_soft_budget ||
+                !out.reservation.TryAdd(cap_delta + val_heap).ok()) {
+              next_cap = std::min<size_t>(kAnalyzeSampleRows,
+                                          acc.sample.capacity() + 64u);
+              cap_delta =
+                  static_cast<uint64_t>(next_cap - acc.sample.capacity()) *
+                  sizeof(Value);
+              if (out.reservation.reserved_bytes() + cap_delta + val_heap >
+                      reservoir_soft_budget ||
+                  !out.reservation.TryAdd(cap_delta + val_heap).ok()) {
+                can_append = false;
+              }
+            }
+            if (can_append) {
+              acc.tracked_sample_bytes += cap_delta + val_heap;
+              acc.sample.reserve(next_cap);
+            }
+          } else if (can_append && val_heap > 0u) {
+            if (!out.reservation.TryAdd(val_heap).ok()) {
+              can_append = false;
+            } else {
+              acc.tracked_sample_bytes += val_heap;
+            }
+          }
+          if (can_append) {
+            acc.sample.push_back(val);
+          } else if (!acc.sample.empty()) {
+            acc.sample_capped = true;
+          } else if (val_heap > 0u) {
+            return Status::Error(
+                SqlState::OUT_OF_MEMORY,
+                "StatsAnalyzer memory pool exhausted buffering first sample");
+          }
+        } else if (acc.sample_capped ||
+                   acc.sample.size() >= kAnalyzeSampleRows) {
+          const size_t cap_rows = acc.sample.size();
+          if (cap_rows > 0u) {
+            std::uniform_int_distribution<uint64_t> dist(0,
+                                                         acc.summary_seen - 1);
+            const uint64_t slot = dist(rng);
+            if (slot < cap_rows) {
+              const size_t idx = static_cast<size_t>(slot);
+              const uint64_t old_heap = EstimateValueHeapBytes(acc.sample[idx]);
+              const uint64_t new_heap = EstimateValueHeapBytes(val);
+              bool replace_ok = true;
+              if (new_heap > old_heap) {
+                const uint64_t add = new_heap - old_heap;
+                if (out.reservation.TryAdd(add).ok()) {
+                  acc.tracked_sample_bytes += add;
+                } else {
+                  replace_ok = false;
+                }
+              } else if (old_heap > new_heap) {
+                const uint64_t sub = old_heap - new_heap;
+                const uint64_t rel = std::min(sub, acc.tracked_sample_bytes);
+                out.reservation.Release(rel);
+                acc.tracked_sample_bytes -= rel;
+              }
+              if (replace_ok) {
+                acc.sample[idx] = val;
+              }
+            }
           }
         }
       }
@@ -891,13 +1142,80 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
         return entry;
       };
 
-      if (out.row_sample.size() < kAnalyzeSampleRows) {
-        out.row_sample.push_back(make_row_entry());
-      } else {
-        std::uniform_int_distribution<uint64_t> dist(0, out.row_count - 1);
-        const uint64_t slot = dist(ext_rng);
-        if (slot < kAnalyzeSampleRows) {
-          out.row_sample[static_cast<size_t>(slot)] = make_row_entry();
+      if (!out.row_sample_capped && out.row_sample.size() < kAnalyzeSampleRows) {
+        RowReservoirEntry entry = make_row_entry();
+        const uint64_t entry_bytes = EstimateRowReservoirEntryBytes(entry);
+        bool can_append =
+            out.row_sample.empty() ||
+            (out.reservation.reserved_bytes() + entry_bytes <
+             reservoir_soft_budget);
+        if (can_append && out.row_sample.size() == out.row_sample.capacity()) {
+          size_t next_cap = std::min<size_t>(
+              kAnalyzeSampleRows,
+              std::max<size_t>(16u, out.row_sample.capacity() * 2u));
+          uint64_t cap_delta =
+              static_cast<uint64_t>(next_cap - out.row_sample.capacity()) *
+              sizeof(RowReservoirEntry);
+          if (out.reservation.reserved_bytes() + cap_delta + entry_bytes >
+                  reservoir_soft_budget ||
+              !out.reservation.TryAdd(cap_delta + entry_bytes).ok()) {
+            next_cap = std::min<size_t>(kAnalyzeSampleRows,
+                                        out.row_sample.capacity() + 64u);
+            cap_delta =
+                static_cast<uint64_t>(next_cap - out.row_sample.capacity()) *
+                sizeof(RowReservoirEntry);
+            if (out.reservation.reserved_bytes() + cap_delta + entry_bytes >
+                    reservoir_soft_budget ||
+                !out.reservation.TryAdd(cap_delta + entry_bytes).ok()) {
+              can_append = false;
+            }
+          }
+          if (can_append) {
+            out.tracked_row_sample_bytes += cap_delta + entry_bytes;
+            out.row_sample.reserve(next_cap);
+          }
+        } else if (can_append && entry_bytes > 0u) {
+          if (!out.reservation.TryAdd(entry_bytes).ok()) {
+            can_append = false;
+          } else {
+            out.tracked_row_sample_bytes += entry_bytes;
+          }
+        }
+        if (can_append) {
+          out.row_sample.push_back(std::move(entry));
+        } else if (!out.row_sample.empty()) {
+          out.row_sample_capped = true;
+        }
+      } else if (out.row_sample_capped ||
+                 out.row_sample.size() >= kAnalyzeSampleRows) {
+        const size_t cap_rows = out.row_sample.size();
+        if (cap_rows > 0u) {
+          std::uniform_int_distribution<uint64_t> dist(0, out.row_count - 1);
+          const uint64_t slot = dist(ext_rng);
+          if (slot < cap_rows) {
+            const size_t idx = static_cast<size_t>(slot);
+            RowReservoirEntry entry = make_row_entry();
+            const uint64_t old_bytes =
+                EstimateRowReservoirEntryBytes(out.row_sample[idx]);
+            const uint64_t new_bytes = EstimateRowReservoirEntryBytes(entry);
+            bool replace_ok = true;
+            if (new_bytes > old_bytes) {
+              const uint64_t add = new_bytes - old_bytes;
+              if (out.reservation.TryAdd(add).ok()) {
+                out.tracked_row_sample_bytes += add;
+              } else {
+                replace_ok = false;
+              }
+            } else if (old_bytes > new_bytes) {
+              const uint64_t sub = old_bytes - new_bytes;
+              const uint64_t rel = std::min(sub, out.tracked_row_sample_bytes);
+              out.reservation.Release(rel);
+              out.tracked_row_sample_bytes -= rel;
+            }
+            if (replace_ok) {
+              out.row_sample[idx] = std::move(entry);
+            }
+          }
         }
       }
     }
@@ -932,6 +1250,38 @@ Result<TableStats> BuildTableStatsFromSample(
   stats.row_count = row_count;
   stats.column_stats.reserve(user_col_count);
 
+  if (sample.tracker == nullptr) {
+    sample.tracker = MakeStatsOperatorPool(exec_ctx);
+    sample.reservation = TrackedReservation(sample.tracker.get());
+  }
+
+  // Extract NDV estimates first and immediately release all per-column
+  // `distinct_keys` hash sets so Phase 2 MCV/histogram grouping reclaims 100%
+  // of NDV memory up front.
+  std::vector<uint64_t> resolved_ndvs(user_col_count, 0u);
+  for (size_t c = 0; c < user_col_count; ++c) {
+    ColumnStatsAccumulator& acc = sample.accs[c];
+    if (!acc.distinct_capped) {
+      resolved_ndvs[c] = static_cast<uint64_t>(acc.distinct_keys.size());
+    } else {
+      const uint64_t cap_ndv =
+          (acc.distinct_at_cap > 0u) ? acc.distinct_at_cap : kMaxExactNdvSamples;
+      const double scaled =
+          static_cast<double>(cap_ndv) *
+          (static_cast<double>(acc.non_null_count) /
+           static_cast<double>(std::max<uint64_t>(1u, acc.non_null_at_cap)));
+      const uint64_t est =
+          (scaled >= static_cast<double>(acc.non_null_count))
+              ? acc.non_null_count
+              : static_cast<uint64_t>(std::llround(scaled));
+      resolved_ndvs[c] = std::clamp(est, cap_ndv, acc.non_null_count);
+    }
+    acc.distinct_keys.clear();
+    ankerl::unordered_dense::set<uint64_t>().swap(acc.distinct_keys);
+    (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
+                           &sample.reservation);
+  }
+
   for (size_t c = 0; c < user_col_count; ++c) {
     if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
       return st;
@@ -944,28 +1294,35 @@ Result<TableStats> BuildTableStatsFromSample(
                        ? 0.0
                        : static_cast<double>(acc.null_count) /
                              static_cast<double>(row_count);
-
-    if (!acc.distinct_capped) {
-      cs.ndv = static_cast<uint64_t>(acc.distinct_keys.size());
-    } else {
-      // Scale observed distinct density linearly across all non-NULL values,
-      // clamped cleanly to [kMaxExactNdvSamples, non_null_count].
-      const double scaled =
-          static_cast<double>(kMaxExactNdvSamples) *
-          (static_cast<double>(acc.non_null_count) /
-           static_cast<double>(acc.non_null_at_cap));
-      const uint64_t est =
-          (scaled >= static_cast<double>(acc.non_null_count))
-              ? acc.non_null_count
-              : static_cast<uint64_t>(std::llround(scaled));
-      cs.ndv = std::clamp(est, kMaxExactNdvSamples, acc.non_null_count);
-    }
+    cs.ndv = resolved_ndvs[c];
 
     cs.min_val = std::move(acc.min_val);
     cs.max_val = std::move(acc.max_val);
 
     const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
-    BuildMcvAndHistogram(acc.sample, non_null_frac, cs.ndv, &cs);
+    if (Status st = BuildMcvAndHistogram(&acc, non_null_frac, cs.ndv, &cs,
+                                         &sample.reservation);
+        !st.ok()) {
+      return st;
+    }
+
+    // Eagerly release per-column Phase 1 buffers and tracked bytes as each
+    // column summary completes.
+    acc.distinct_keys.clear();
+    ankerl::unordered_dense::set<uint64_t>().swap(acc.distinct_keys);
+    std::vector<Value>().swap(acc.sample);
+    acc.min_key.clear();
+    acc.min_key.shrink_to_fit();
+    acc.max_key.clear();
+    acc.max_key.shrink_to_fit();
+    (void)SyncTrackedDelta(0u, &acc.tracked_distinct_bytes,
+                           &sample.reservation);
+    if (acc.tracked_sample_bytes > 0u) {
+      sample.reservation.Release(acc.tracked_sample_bytes);
+      acc.tracked_sample_bytes = 0u;
+    }
+    (void)SyncTrackedDelta(0u, &acc.tracked_minmax_bytes,
+                           &sample.reservation);
 
     if (acc.non_null_count > 0) {
       const double avg = static_cast<double>(acc.total_width_bytes) /
@@ -984,6 +1341,14 @@ Result<TableStats> BuildTableStatsFromSample(
   // `(row, ext_slot)` once via canonical `KeyCodec::EncodeValueAsc`.
   if (!table.extended_stats.empty() && !sample.row_sample.empty() &&
       !sample.ext_col_indices.empty()) {
+    TrackedReservation ext_encode_res(sample.tracker.get());
+    const uint64_t vec_bytes =
+        static_cast<uint64_t>(sample.row_sample.size()) *
+        (sizeof(std::vector<std::string>) +
+         sample.ext_col_indices.size() * sizeof(std::string));
+    if (Status st = ext_encode_res.TryAdd(vec_bytes); !st.ok()) {
+      return st;
+    }
     std::vector<std::vector<std::string>> encoded_sample(
         sample.row_sample.size(),
         std::vector<std::string>(sample.ext_col_indices.size()));
@@ -994,10 +1359,17 @@ Result<TableStats> BuildTableStatsFromSample(
           return st;
         }
       }
+      uint64_t row_enc_bytes = 0u;
       for (size_t s = 0; s < sample.ext_col_indices.size(); ++s) {
         if (sample.row_sample[r].eligible[s] != 0) {
           KeyCodec::EncodeValueAsc(sample.row_sample[r].values[s],
                                    &encoded_sample[r][s]);
+          row_enc_bytes += static_cast<uint64_t>(encoded_sample[r][s].capacity());
+        }
+      }
+      if (row_enc_bytes > 0u) {
+        if (Status st = ext_encode_res.TryAdd(row_enc_bytes); !st.ok()) {
+          return st;
         }
       }
     }
@@ -1061,6 +1433,7 @@ Result<TableStats> BuildTableStatsFromSample(
     }
   }
 
+  sample.ReleaseTrackedMemory();
   return stats;
 }
 

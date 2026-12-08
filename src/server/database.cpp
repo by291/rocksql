@@ -592,7 +592,13 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     // opens/commits its short `READ_ONLY` Phase 1 snapshot and then performs
     // pure-CPU stats building + `cf_sys` persistence with `force_bump_version =
     // false` so steady-state OLTP avoids plan-cache thrash.
+    ExecContext auto_analyze_ctx;
+    auto_analyze_ctx.services.catalog = catalog_.get();
+    auto_analyze_ctx.services.memory_pool = memory_pool_.get();
+    auto_analyze_ctx.config.work_mem_bytes = config_.work_mem_bytes;
+
     AnalyzeRunOptions opts;
+    opts.exec_ctx = &auto_analyze_ctx;
     opts.stop_flag = stop_flag;
     opts.session_pid = 0;
     opts.force_bump_version = false;

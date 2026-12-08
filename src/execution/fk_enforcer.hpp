@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -77,22 +78,25 @@ class FkEnforcer {
   FkEnforcer(Transaction* txn, Catalog* catalog, const ExecContext* exec_ctx,
              std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
                  nullptr);
+  ~FkEnforcer() noexcept;
 
   // Records a newly inserted or updated child row for end-of-statement parent
   // existence + `SHARE` row lock verification.
-  void RecordChildRow(std::shared_ptr<const TableCatalogEntry> child_table,
-                      std::vector<Value> row_values);
+  [[nodiscard]] Status RecordChildRow(
+      std::shared_ptr<const TableCatalogEntry> child_table,
+      std::vector<Value> row_values);
 
   // Records a deleted parent row for referential action enforcement
   // (`NO ACTION` / `RESTRICT` / `CASCADE` / `SET NULL` / `SET DEFAULT`).
-  void RecordParentDelete(std::shared_ptr<const TableCatalogEntry> parent_table,
-                          std::vector<Value> old_row_values);
+  [[nodiscard]] Status RecordParentDelete(
+      std::shared_ptr<const TableCatalogEntry> parent_table,
+      std::vector<Value> old_row_values);
 
   // Records an updated parent row (`old_row_values -> new_row_values`) for
   // `ON UPDATE` referential action enforcement on referencing child tables.
-  void RecordParentUpdate(std::shared_ptr<const TableCatalogEntry> parent_table,
-                          std::vector<Value> old_row_values,
-                          std::vector<Value> new_row_values);
+  [[nodiscard]] Status RecordParentUpdate(
+      std::shared_ptr<const TableCatalogEntry> parent_table,
+      std::vector<Value> old_row_values, std::vector<Value> new_row_values);
 
   // Executes all pending parent cascades (BFS waves), deferred `NO ACTION`
   // checks, and child->parent existence + `SHARE` lock verifications.
@@ -131,10 +135,11 @@ class FkEnforcer {
 
   // Finds all currently live rows in `child_table` (across `stmt_`,
   // `committed_`, and RocksDB latest published versions) whose `fk.col_ids`
-  // match `parent_key_vals` losslessly.
+  // match `parent_key_vals` losslessly, billing matched rows onto `match_res`.
   [[nodiscard]] Result<std::vector<MatchedChildRow>> FindMatchingChildRows(
       const TableCatalogEntry& child_table, const ForeignKeyConstraintDef& fk,
-      const std::vector<Value>& parent_key_vals);
+      const std::vector<Value>& parent_key_vals,
+      TrackedReservation* match_res = nullptr);
 
   // Locates a live parent row matching `(fk.ref_col_ids == probe_vals)` using
   // `Transaction::GetIncludingStatement` (PK / UNIQUE index fast path) or
@@ -163,18 +168,30 @@ class FkEnforcer {
       const std::shared_ptr<const TableCatalogEntry>& child_table,
       const ForeignKeyConstraintDef& fk, ForeignKeyAction action,
       const std::vector<ChildWaveUpdateSpec>& specs,
-      std::vector<ParentEvent>* next_wave);
+      std::vector<ParentEvent>* next_wave,
+      TrackedReservation* next_wave_res);
 
   [[nodiscard]] Status ApplyChildWaveDelete(
       const std::shared_ptr<const TableCatalogEntry>& child_table,
       const ForeignKeyConstraintDef& fk,
       const std::vector<MatchedChildRow>& matches,
-      std::vector<ParentEvent>* next_wave);
+      std::vector<ParentEvent>* next_wave,
+      TrackedReservation* next_wave_res);
+
+  void ResetTrackedState() noexcept;
 
   Transaction* txn_ = nullptr;
   Catalog* catalog_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
+
+  // Declared BEFORE tracked state containers so `*_res_` and `tracker_`
+  // outlive all vectors/sets during normal unwind or early error return.
+  OperatorMemoryPool tracker_;
+  TrackedReservation child_checks_res_;
+  TrackedReservation parent_events_res_;
+  TrackedReservation deferred_no_action_res_;
+  TrackedReservation deleted_tokens_res_;
 
   std::vector<ChildCheckItem> child_checks_;
   std::vector<ParentEvent> parent_events_;

@@ -508,13 +508,19 @@ Status PhysicalUpdate::EmitOrBufferRow(
 
   if (fk_enforcer_ != nullptr) {
     if (modifies_outgoing_fk_) {
-      fk_enforcer_->RecordChildRow(
-          table_, std::vector<Value>(new_row.begin(), new_row.end()));
+      if (Status st = fk_enforcer_->RecordChildRow(
+              table_, std::vector<Value>(new_row.begin(), new_row.end()));
+          !st.ok()) {
+        return st;
+      }
     }
     if (has_incoming_fks_) {
-      fk_enforcer_->RecordParentUpdate(
-          table_, std::vector<Value>(old_row.begin(), old_row.end()),
-          std::vector<Value>(new_row.begin(), new_row.end()));
+      if (Status st = fk_enforcer_->RecordParentUpdate(
+              table_, std::vector<Value>(old_row.begin(), old_row.end()),
+              std::vector<Value>(new_row.begin(), new_row.end()));
+          !st.ok()) {
+        return st;
+      }
     }
   }
   return Status::Ok();

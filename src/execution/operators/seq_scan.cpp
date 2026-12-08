@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -232,6 +233,33 @@ void ComputeNarrowedTableRange(const TableCatalogEntry& table,
   if (*out_start >= *out_end) {
     *out_empty = true;
   }
+}
+
+// Computes an adaptive soft byte limit for `RawRowArena` batching based on
+// live remaining pool headroom: when remaining headroom is tight (`<= 4 MiB`),
+// stops multi-row batches around `max(32 KiB, avail / 8)` so concurrent scan
+// workers stay below the cap; when headroom is ample (`> 4 MiB`), preserves
+// full `normal_limit` batches and relies on `RawRowArena::Clear()` shrinking
+// back to `<= 256 KiB` after each batch.
+[[nodiscard]] size_t ComputeSeqScanSoftArenaLimit(
+    const OperatorMemoryPool* pool, size_t normal_limit) noexcept {
+  if (pool == nullptr || pool->Root() == nullptr ||
+      pool->Root()->MaxQueryMemoryBytes() == 0u) {
+    return normal_limit;
+  }
+  const RootMemoryPool* root = pool->Root();
+  const uint64_t tier_cap =
+      (pool->MemClass() == MemoryClass::STANDARD && root->OlapCapBytes() > 0u)
+          ? root->OlapCapBytes()
+          : root->MaxQueryMemoryBytes();
+  const uint64_t used = root->TotalTrackedBytes();
+  const uint64_t avail = (tier_cap > used) ? (tier_cap - used) : 0u;
+  constexpr uint64_t kTightHeadroomThreshold = 4ULL * 1024ULL * 1024ULL;
+  if (avail <= kTightHeadroomThreshold) {
+    const uint64_t tight_cap = std::max<uint64_t>(32ULL * 1024ULL, avail / 8ULL);
+    return std::min<size_t>(normal_limit, static_cast<size_t>(tight_cap));
+  }
+  return normal_limit;
 }
 
 // Evaluates Path A (two-stage late materialization) over a non-empty raw arena:
@@ -536,7 +564,10 @@ class SeqScanBatchKernel {
         plan_node_(plan_node),
         filter_plan_node_(filter_plan_node),
         accumulate_rf_locally_(accumulate_rf_locally),
-        filter_exec_(exec_ctx) {
+        filter_exec_(exec_ctx),
+        tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                  /*is_spillable=*/false)),
+        raw_arena_(&tracker_) {
     if (pushed_filter_ != nullptr) {
       filter_exec_.AddExpression(*pushed_filter_);
     }
@@ -712,6 +743,7 @@ class SeqScanBatchKernel {
 
       call_filter_ms += batch_filter_ms;
       local_filter_ms_ += batch_filter_ms;
+      raw_arena_.Clear();
       if (batch_rf_filtered > 0) {
         if (accumulate_rf_locally_) {
           local_rf_filtered_ += batch_rf_filtered;
@@ -749,6 +781,7 @@ class SeqScanBatchKernel {
 
   ExpressionExecutor filter_exec_;
   SelectionVector filter_sel_;
+  OperatorMemoryPool tracker_;
   PhysicalSeqScan::RawRowArena raw_arena_;
   std::string rf_jsonb_scratch_;
 
@@ -911,17 +944,34 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       // Path A: decode `early_targets_` inline zero-copy directly from
       // `iter_->Value()` BEFORE `iter_->Next()` and append raw bytes to
       // `arena` for Stage 2 late-column decode of surviving rows.
+      // Stop batching cleanly once `RawRowArena` has buffered >= 1 row and
+      // either exceeds `kMaxRetainedBytes` (256 KiB) or hits the query cap,
+      // leaving `iter_` positioned at the unconsumed row for the next batch.
       arena->Clear();
-      arena->ReserveRows(cap);
+      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
+          !st.ok()) {
+        return st;
+      }
+      const size_t soft_limit = ComputeSeqScanSoftArenaLimit(
+          arena->bytes.pool(), RawRowArena::kMaxRetainedBytes);
       while (arena->size() < cap && iter_->Valid()) {
         const std::string_view val = iter_->Value();
+        if (!arena->empty() && arena->bytes.size() + val.size() > soft_limit) {
+          break;
+        }
         if (Status st = DecodeLiveRowColumnsToChunk(
                 val, *table_, full_schema_types_, early_targets_, dst,
                 arena->size());
             !st.ok()) {
           return st;
         }
-        arena->Append(val);
+        if (Status st = arena->Append(val); !st.ok()) {
+          if (!arena->empty() &&
+              st.sql_state() == SqlState::OUT_OF_MEMORY) {
+            break;
+          }
+          return st;
+        }
         iter_->Next();
         if (!iter_->status().ok()) {
           return iter_->status();
@@ -1103,9 +1153,15 @@ class SeqScanWorkerSource final : public PhysicalSource {
   [[nodiscard]] Result<FetchedRowBatch> FetchModeABatch(
       DataChunk* chunk, PhysicalSeqScan::RawRowArena* arena, size_t cap) {
     const bool two_stage = global_->use_two_stage;
+    size_t mode_a_soft_limit = PhysicalSeqScan::RawRowArena::kMaxRetainedBytes;
     if (two_stage) {
       arena->Clear();
-      arena->ReserveRows(cap);
+      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
+          !st.ok()) {
+        return st;
+      }
+      mode_a_soft_limit = ComputeSeqScanSoftArenaLimit(
+          arena->bytes.pool(), PhysicalSeqScan::RawRowArena::kMaxRetainedBytes);
     }
 
     size_t row_count = 0;
@@ -1119,13 +1175,23 @@ class SeqScanWorkerSource final : public PhysicalSource {
 
       const std::string_view val = range_iter_->Value();
       if (two_stage) {
+        if (!arena->empty() &&
+            arena->bytes.size() + val.size() > mode_a_soft_limit) {
+          break;
+        }
         if (Status st = DecodeLiveRowColumnsToChunk(
                 val, *global_->table, global_->full_schema_types,
                 global_->early_targets, chunk, row_count);
             !st.ok()) {
           return st;
         }
-        arena->Append(val);
+        if (Status st = arena->Append(val); !st.ok()) {
+          if (!arena->empty() &&
+              st.sql_state() == SqlState::OUT_OF_MEMORY) {
+            break;
+          }
+          return st;
+        }
       } else {
         if (Status st = DecodeLiveRowToChunk(
                 val, *global_->table, global_->full_schema_types,
@@ -1173,9 +1239,25 @@ class SeqScanWorkerSource final : public PhysicalSource {
         return err;
       }
 
-      arena->ReserveRows(cap);
+      if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
+          !st.ok()) {
+        return st;
+      }
+      const size_t mode_b_soft_bytes = ComputeSeqScanSoftArenaLimit(
+          arena->bytes.pool(), std::numeric_limits<size_t>::max());
       while (arena->size() < cap && global_->shared_iter->Valid()) {
-        arena->Append(global_->shared_iter->Value());
+        const std::string_view val = global_->shared_iter->Value();
+        if (!arena->empty() &&
+            arena->bytes.size() + val.size() > mode_b_soft_bytes) {
+          break;
+        }
+        if (Status st = arena->Append(val); !st.ok()) {
+          if (!arena->empty() &&
+              st.sql_state() == SqlState::OUT_OF_MEMORY) {
+            break;
+          }
+          return st;
+        }
         global_->shared_iter->Next();
         if (!global_->shared_iter->status().ok()) {
           Status err = global_->shared_iter->status();

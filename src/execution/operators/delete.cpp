@@ -301,7 +301,10 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
     }
 
     if (fk_enforcer_ != nullptr && has_incoming_fks_) {
-      fk_enforcer_->RecordParentDelete(table_, row_vals);
+      if (Status st = fk_enforcer_->RecordParentDelete(table_, row_vals);
+          !st.ok()) {
+        return st;
+      }
     }
 
     if (returning_state_ != nullptr) {
