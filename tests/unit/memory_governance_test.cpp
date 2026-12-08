@@ -43,6 +43,7 @@
 #include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
 #include "runtime/data_chunk.hpp"
+#include "runtime/tuple_data_collection.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -1332,6 +1333,9 @@ TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
       EXPECT_EQ(mark_false, 4u);
     }
 
+    EXPECT_GT(state->skew_slice_count, 0u);
+    EXPECT_GT(state->skew_max_build_rows, 10u);
+
     state.reset();
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
     EXPECT_LE(db->memory_pool()->QueryPeakBytes(), 512 * kKiB);
@@ -1414,6 +1418,150 @@ TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
     EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
     EXPECT_EQ(dir.CountSpillFiles(), 0u);
   }
+}
+
+TEST(MemoryBlindSpotsUnit, StatsAnalyzerReservoirFallbackAndEmptyOom) {
+  ScopedUnitTempDir dir("stats_reservoir_oom");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path() + "/db";
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 64 * kKiB;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  {
+    auto s = db->CreateSession();
+    ASSERT_TRUE(s->Execute("CREATE TABLE st_int (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO st_int "
+                     "SELECT g FROM generate_series(1, 200) AS g")
+                    .ok());
+  }
+
+  auto tbl_res = db->catalog()->GetTable("public", "st_int");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = tbl_res.value();
+
+  const uint64_t olap_cap = db->memory_pool()->OlapCapBytes();
+  const uint64_t sso_pair = static_cast<uint64_t>(std::string().capacity()) * 2u;
+
+  // 1. Empty fixed-width sample (`val_heap == 0`) must fail cleanly with
+  //    `53200 OUT_OF_MEMORY` rather than silently skipping when even a 1-slot
+  //    reservoir allocation exceeds remaining headroom.
+  {
+    const uint64_t leave_bytes =
+        sizeof(ColumnStatsAccumulator) + sso_pair + (sizeof(Value) - 1u);
+    ASSERT_GT(olap_cap, leave_bytes);
+    const uint64_t ballast_bytes = olap_cap - leave_bytes;
+    db->memory_pool()->ForceReserve(ballast_bytes,
+                                    MemoryPoolKind::NON_SPILLABLE);
+
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.config.txn = txn.get();
+
+    auto sample_res = ScanAndSampleTable(*txn, *tbl, &ctx);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+    db->memory_pool()->Release(ballast_bytes, MemoryPoolKind::NON_SPILLABLE);
+
+    ASSERT_FALSE(sample_res.ok());
+    EXPECT_EQ(sample_res.status().sql_state(), SqlState::OUT_OF_MEMORY)
+        << sample_res.status().message();
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  }
+
+  // 2. When `next_cap = 16` exceeds remaining headroom, fallback shrinks
+  //    strictly smaller (`fallback_cap = 4 < 16`) instead of jumping 4x larger,
+  //    caps cleanly once exhausted, and leaks zero bytes.
+  {
+    const uint64_t leave_bytes =
+        sizeof(ColumnStatsAccumulator) + sso_pair + 6u * sizeof(Value);
+    ASSERT_GT(olap_cap, leave_bytes);
+    const uint64_t ballast_bytes = olap_cap - leave_bytes;
+    db->memory_pool()->ForceReserve(ballast_bytes,
+                                    MemoryPoolKind::NON_SPILLABLE);
+
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.config.txn = txn.get();
+
+    auto sample_res = ScanAndSampleTable(*txn, *tbl, &ctx);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+
+    ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
+    EXPECT_EQ(sample_res.value().row_count, 200u);
+    ASSERT_EQ(sample_res.value().accs.size(), 1u);
+    EXPECT_TRUE(sample_res.value().accs[0].sample_capped);
+    EXPECT_GE(sample_res.value().accs[0].sample.size(), 4u);
+    EXPECT_LE(sample_res.value().accs[0].sample.capacity(), 8u);
+
+    sample_res.value() = TableAnalyzeSample{};
+    db->memory_pool()->Release(ballast_bytes, MemoryPoolKind::NON_SPILLABLE);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  }
+}
+
+TEST(MemoryBlindSpotsUnit,
+     TupleDataCollectionEstimateSerializedRowAdditionalBytes) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/0);
+  OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0, /*is_spillable=*/false);
+  const std::vector<LogicalType> types = {
+      LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT},
+  };
+  RowLayout layout(types);
+  TupleDataCollection tdc(layout, &pool);
+
+  DataChunk chunk;
+  chunk.Initialize(types, /*capacity=*/2);
+  chunk.SetCardinality(2);
+  chunk.data(0).SetInt4(0, 1);
+  chunk.data(1).SetText(0, std::string(32, 'A'));
+  chunk.data(0).SetInt4(1, 2);
+  chunk.data(1).SetText(1, std::string(32, 'B'));
+
+  std::string rec0;
+  std::string rec1;
+  ASSERT_TRUE(layout.SerializeChunkRow(chunk, 0, &rec0).ok());
+  ASSERT_TRUE(layout.SerializeChunkRow(chunk, 1, &rec1).ok());
+
+  // First varlen > 12 B row allocates both initial data block and heap block.
+  const uint64_t est0 = tdc.EstimateSerializedRowAdditionalBytes(rec0);
+  EXPECT_EQ(est0, TupleDataCollection::kDataBlockBytes +
+                      TupleDataCollection::kHeapBlockBytes);
+  const uint64_t before0 = tdc.ResidentBytes();
+  ASSERT_TRUE(tdc.AppendSerializedRow(rec0).ok());
+  EXPECT_EQ(tdc.ResidentBytes() - before0, est0);
+
+  // Subsequent rows fitting inside active blocks predict 0 additional bytes.
+  const uint64_t est1 = tdc.EstimateSerializedRowAdditionalBytes(rec1);
+  EXPECT_EQ(est1, 0u);
+  const uint64_t before1 = tdc.ResidentBytes();
+  ASSERT_TRUE(tdc.AppendSerializedRow(rec1).ok());
+  EXPECT_EQ(tdc.ResidentBytes() - before1, 0u);
+
+  // Keep appending until the first data block or heap block fills and verify
+  // every transition matches actual `ResidentBytes()` growth bit-for-bit.
+  for (size_t i = 0; i < 3000; ++i) {
+    const uint64_t est = tdc.EstimateSerializedRowAdditionalBytes(rec1);
+    const uint64_t before = tdc.ResidentBytes();
+    ASSERT_TRUE(tdc.AppendSerializedRow(rec1).ok());
+    EXPECT_EQ(tdc.ResidentBytes() - before, est) << "iteration=" << i;
+  }
+
+  tdc.Reset();
+  EXPECT_EQ(pool.UsedBytes(), 0u);
 }
 
 }  // namespace
