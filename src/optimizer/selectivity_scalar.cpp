@@ -11,11 +11,13 @@
 #include "optimizer/selectivity_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -450,85 +452,6 @@ double SumMcvFrequencies(const ColumnStats& cs) noexcept {
 
 namespace {
 
-// Legacy linear range interpolation over `[min_val, max_val]` for numeric and
-// temporal types (used when `histogram_bounds` is empty, e.g. legacy stats).
-double EstimateLegacyRangeFraction(const ColumnStats& cs,
-                                   std::optional<double> low_val, bool low_inc,
-                                   std::optional<double> high_val,
-                                   bool high_inc) {
-  const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
-  if (!cs.min_val.has_value() || !cs.max_val.has_value()) {
-    if (low_val.has_value() && high_val.has_value()) {
-      return non_null * CostModel::kDefaultRangeSelectivity *
-             CostModel::kDefaultRangeSelectivity;
-    }
-    return non_null * CostModel::kDefaultRangeSelectivity;
-  }
-
-  const auto min_d = NumericLikeToDouble(*cs.min_val);
-  const auto max_d = NumericLikeToDouble(*cs.max_val);
-  if (!min_d.has_value() || !max_d.has_value()) {
-    if (low_val.has_value() && high_val.has_value()) {
-      return non_null * CostModel::kDefaultRangeSelectivity *
-             CostModel::kDefaultRangeSelectivity;
-    }
-    return non_null * CostModel::kDefaultRangeSelectivity;
-  }
-
-  const double lo_domain = *min_d;
-  const double hi_domain = *max_d;
-  const double ndv = static_cast<double>(std::max<uint64_t>(1, cs.ndv));
-  const double point_sel = 1.0 / ndv;
-
-  // Degenerate single-point domain [v, v].
-  if (hi_domain <= lo_domain) {
-    const double lo_eff = low_val.value_or(lo_domain);
-    const double hi_eff = high_val.value_or(hi_domain);
-    if (lo_eff > hi_domain || hi_eff < lo_domain) {
-      return 0.0;
-    }
-    if ((low_val.has_value() && *low_val == lo_domain && !low_inc) ||
-        (high_val.has_value() && *high_val == hi_domain && !high_inc)) {
-      return 0.0;
-    }
-    return non_null;
-  }
-
-  const double span = hi_domain - lo_domain;
-  if (!std::isfinite(span) || span <= 0.0) {
-    return non_null * CostModel::kDefaultRangeSelectivity;
-  }
-
-  const double lo_frac =
-      low_val.has_value() ? std::clamp((*low_val - lo_domain) / span, 0.0, 1.0)
-                          : 0.0;
-  const double hi_frac =
-      high_val.has_value()
-          ? std::clamp((*high_val - lo_domain) / span, 0.0, 1.0)
-          : 1.0;
-
-  if (low_val.has_value() && high_val.has_value() &&
-      (*low_val > *high_val ||
-       (*low_val == *high_val && (!low_inc || !high_inc)))) {
-    return 0.0;
-  }
-  if (low_val.has_value() &&
-      (*low_val > hi_domain || (*low_val == hi_domain && !low_inc))) {
-    return 0.0;
-  }
-  if (high_val.has_value() &&
-      (*high_val < lo_domain || (*high_val == lo_domain && !high_inc))) {
-    return 0.0;
-  }
-
-  double frac = std::max(0.0, hi_frac - lo_frac);
-  if ((low_val.has_value() && low_inc) ||
-      (high_val.has_value() && high_inc)) {
-    frac = std::min(1.0, frac + point_sel);
-  }
-  return std::clamp(non_null * frac, 0.0, 1.0);
-}
-
 // Intra-bucket interpolation factor `t in [0.0, 1.0]` for `lo < val < hi`.
 // Uses linear numeric interpolation for numeric/temporal types (guarded
 // against `Inf`/`NaN` subtraction overflow) and common-prefix 8-byte
@@ -587,7 +510,7 @@ double InterpolateInsideBucket(const Value& lo, const Value& hi,
 // HistCdf(v2, inc2)` ALWAYS holds (including duplicate-bound plateaus). Never
 // add a point-mass bump inside `HistCdf`; handle single-point `[x, x]` and
 // closed-endpoint floors outside `HistCdf` at the interval level.
-double HistCdf(const std::vector<Value>& bounds, const Value& val,
+double HistCdf(std::span<const Value> bounds, const Value& val,
                bool inclusive) {
   if (bounds.size() < 2) {
     return 0.5;
@@ -776,54 +699,81 @@ double EstimateColumnRangeSelectivity(const ColumnStats& cs,
     mcv_match += entry.freq;
   }
 
-  // 2. Remaining non-MCV mass via Equi-Depth Histogram (or legacy linear
-  //    `[min_val, max_val]` fallback when `histogram_bounds` is absent).
+  // 2. Remaining non-MCV mass via unified Equi-Depth Histogram CDF over either
+  //    persisted `histogram_bounds` (>= 2) or a synthetic zero-allocation
+  //    2-bound `{min_val, max_val}` span covering all 13 ordered SQL types
+  //    (including `TEXT`, `BYTEA`, `UUID`, `JSONB`, `INT8`, `NUMERIC`, and
+  //    temporal types).
   const double rem_mass = std::max(0.0, non_null - sum_mcv);
   double hist_sel = 0.0;
 
+  auto estimate_hist_range_fraction = [&](std::span<const Value> bounds) {
+    const double cdf_lo =
+        low.has_value() ? HistCdf(bounds, *low, !low_inc) : 0.0;
+    const double cdf_hi =
+        high.has_value() ? HistCdf(bounds, *high, high_inc) : 1.0;
+    double hist_frac = std::clamp(cdf_hi - cdf_lo, 0.0, 1.0);
+
+    // Apply closed-endpoint floor strictly OUTSIDE `HistCdf` when an inclusive
+    // endpoint touches `[bounds.front(), bounds.back()]` so
+    // `col <= bounds.front()` or `col >= bounds.back()` never degenerates to
+    // 0.0 while preserving strict `HistCdf` monotonicity everywhere.
+    if (hist_frac == 0.0) {
+      const std::string enc_first = EncodeCanonicalAsc(bounds.front());
+      const std::string enc_last = EncodeCanonicalAsc(bounds.back());
+      const bool lo_hits = enc_lo.has_value() && low_inc &&
+                           *enc_lo >= enc_first && *enc_lo <= enc_last &&
+                           (!enc_hi.has_value() || *enc_lo <= *enc_hi);
+      const bool hi_hits = enc_hi.has_value() && high_inc &&
+                           *enc_hi >= enc_first && *enc_hi <= enc_last &&
+                           (!enc_lo.has_value() || *enc_lo <= *enc_hi);
+      if (lo_hits || hi_hits) {
+        const double rem_ndv = std::max(
+            1.0, static_cast<double>(cs.ndv) -
+                     static_cast<double>(cs.mcv.size()));
+        hist_frac = std::min(1.0, 1.0 / rem_ndv);
+      }
+    }
+    return hist_frac;
+  };
+
+  auto default_range_fallback = [&]() noexcept {
+    const double def_frac =
+        (low.has_value() && high.has_value())
+            ? (CostModel::kDefaultRangeSelectivity *
+               CostModel::kDefaultRangeSelectivity)
+            : CostModel::kDefaultRangeSelectivity;
+    return rem_mass * def_frac;
+  };
+
   if (rem_mass > 1e-12) {
     if (cs.histogram_bounds.size() >= 2) {
-      const double cdf_lo =
-          low.has_value() ? HistCdf(cs.histogram_bounds, *low, !low_inc) : 0.0;
-      const double cdf_hi =
-          high.has_value() ? HistCdf(cs.histogram_bounds, *high, high_inc)
-                           : 1.0;
-      double hist_frac = std::clamp(cdf_hi - cdf_lo, 0.0, 1.0);
+      hist_sel = rem_mass * estimate_hist_range_fraction(cs.histogram_bounds);
+    } else if (cs.min_val.has_value() && cs.max_val.has_value() &&
+               !cs.min_val->IsNull() && !cs.max_val->IsNull() &&
+               cs.min_val->Type() == col_type &&
+               cs.max_val->Type() == col_type) {
+      const std::string enc_min = EncodeCanonicalAsc(*cs.min_val);
+      const std::string enc_max = EncodeCanonicalAsc(*cs.max_val);
 
-      // Apply closed-endpoint floor strictly OUTSIDE `HistCdf` when an
-      // inclusive endpoint touches `[bounds.front(), bounds.back()]` so
-      // `col <= bounds.front()` or `col >= bounds.back()` never degenerates
-      // to 0.0 while preserving strict `HistCdf` monotonicity everywhere.
-      if (hist_frac == 0.0) {
-        const std::string enc_first =
-            EncodeCanonicalAsc(cs.histogram_bounds.front());
-        const std::string enc_last =
-            EncodeCanonicalAsc(cs.histogram_bounds.back());
-        const bool lo_hits =
-            enc_lo.has_value() && low_inc && *enc_lo >= enc_first &&
-            *enc_lo <= enc_last &&
-            (!enc_hi.has_value() || *enc_lo <= *enc_hi);
-        const bool hi_hits =
-            enc_hi.has_value() && high_inc && *enc_hi >= enc_first &&
-            *enc_hi <= enc_last &&
-            (!enc_lo.has_value() || *enc_lo <= *enc_hi);
-        if (lo_hits || hi_hits) {
-          const double rem_ndv = std::max(
-              1.0, static_cast<double>(cs.ndv) -
-                       static_cast<double>(cs.mcv.size()));
-          hist_frac = std::min(1.0, 1.0 / rem_ndv);
-        }
+      if (enc_min > enc_max) {
+        // Inverted/corrupt manual stats: never feed unsorted bounds into
+        // binary-search `HistCdf`.
+        hist_sel = default_range_fallback();
+      } else if (enc_min == enc_max) {
+        // Degenerate single-point domain `[v, v]`: check interval membership
+        // directly using canonical byte order.
+        const bool lo_ok = !enc_lo.has_value() || enc_min > *enc_lo ||
+                           (low_inc && enc_min == *enc_lo);
+        const bool hi_ok = !enc_hi.has_value() || enc_min < *enc_hi ||
+                           (high_inc && enc_min == *enc_hi);
+        hist_sel = (lo_ok && hi_ok) ? rem_mass : 0.0;
+      } else {
+        const std::array<Value, 2> synth_bounds{*cs.min_val, *cs.max_val};
+        hist_sel = rem_mass * estimate_hist_range_fraction(synth_bounds);
       }
-
-      hist_sel = rem_mass * hist_frac;
     } else {
-      const std::optional<double> lo_d =
-          low.has_value() ? NumericLikeToDouble(*low) : std::nullopt;
-      const std::optional<double> hi_d =
-          high.has_value() ? NumericLikeToDouble(*high) : std::nullopt;
-      const double legacy =
-          EstimateLegacyRangeFraction(cs, lo_d, low_inc, hi_d, high_inc);
-      hist_sel = legacy * (rem_mass / non_null);
+      hist_sel = default_range_fallback();
     }
   }
 

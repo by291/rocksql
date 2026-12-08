@@ -30,6 +30,7 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/correl_analysis.hpp"
+#include "optimizer/cost_model_internal.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/outer_join_simplify.hpp"
@@ -735,25 +736,6 @@ bool IndexRangeHasNullConstBound(const IndexScanRange& rng) noexcept {
     return true;
   }
   return false;
-}
-
-// Computes the exact post-LIMIT/OFFSET row count matching `cost_model.cpp`.
-double EstimateLimitRowsLocal(double child_rows, const BoundExpr* limit_expr,
-                              const BoundExpr* offset_expr) noexcept {
-  const double offset_rows = static_cast<double>(
-      CostModel::ExtractConstLimitValue(offset_expr).value_or(0));
-  double rem = std::max(0.0, child_rows - offset_rows);
-
-  if (limit_expr != nullptr) {
-    if (const auto const_limit = CostModel::ExtractConstLimitValue(limit_expr);
-        const_limit.has_value()) {
-      rem = std::min(rem, static_cast<double>(*const_limit));
-    } else {
-      constexpr double kDefaultDynamicLimitRows = 10.0;
-      rem = std::min(rem, kDefaultDynamicLimitRows);
-    }
-  }
-  return rem;
 }
 
 // RAII scope guard for pushing/restoring one CTE or work-table entry inside
@@ -2767,7 +2749,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
         return out;
       }
 
-      out.estimated_rows = EstimateLimitRowsLocal(
+      out.estimated_rows = cost_detail::EstimateLimitRows(
           out.estimated_rows, lim.limit.get(), lim.offset.get());
       if (const_lim.has_value() && *const_lim == 1) {
         out.max_one_row = true;

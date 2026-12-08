@@ -565,13 +565,6 @@ using namespace cost_detail;
 using namespace optimizer_detail;
 
 CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
-                                             const CatalogView& catalog) {
-  OptimizerContext default_ctx;
-  default_ctx.catalog = catalog;
-  return EstimatePhysicalNode(node, default_ctx);
-}
-
-CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                              const OptimizerContext& ctx) {
   const CatalogView& catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;

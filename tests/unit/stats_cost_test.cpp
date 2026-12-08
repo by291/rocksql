@@ -542,5 +542,150 @@ TEST(StatsCostUnitTest,
   EXPECT_GT(lim_sort_est.cost, lim_seq_est.cost * 10.0);
 }
 
+TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
+  auto range_sel = [&](const ColumnStats& cs, LogicalType type,
+                       const std::optional<Value>& low, bool low_inc,
+                       const std::optional<Value>& high, bool high_inc) {
+    ColumnStatSource src;
+    src.col_type = type;
+    TableStats ts;
+    ts.row_count = 1000;
+    src.table_stats = ts;
+    src.col_stats = cs;
+    std::vector<ColumnStatSource> srcs{src};
+
+    std::vector<std::unique_ptr<BoundExpr>> conjs;
+    if (low.has_value()) {
+      conjs.push_back(std::make_unique<BoundBinaryExpr>(
+          low_inc ? BinaryOp::GTE : BinaryOp::GT,
+          LogicalType{TypeId::BOOLEAN}, MakeColRef(0, type, "c", 1),
+          std::make_unique<BoundConstantExpr>(*low)));
+    }
+    if (high.has_value()) {
+      conjs.push_back(std::make_unique<BoundBinaryExpr>(
+          high_inc ? BinaryOp::LTE : BinaryOp::LT,
+          LogicalType{TypeId::BOOLEAN}, MakeColRef(0, type, "c", 1),
+          std::make_unique<BoundConstantExpr>(*high)));
+    }
+    auto pred = (conjs.size() == 1)
+                    ? std::move(conjs[0])
+                    : std::make_unique<BoundBoolExpr>(BoolOp::AND,
+                                                      std::move(conjs));
+    return CostModel::EstimateSelectivity(pred.get(), srcs);
+  };
+
+  // 1. TEXT min/max-only stats (empty histogram): previously fell back to flat
+  //    0.3; unified 2-bound HistCdf interpolates smoothly across `[aaa, zzz]`.
+  {
+    ColumnStats cs;
+    cs.col_id = 0;
+    cs.null_frac = 0.0;
+    cs.ndv = 100;
+    cs.min_val = Value::MakeText("aaa");
+    cs.max_val = Value::MakeText("zzz");
+
+    const double sel_low = range_sel(cs, LogicalType{TypeId::TEXT},
+                                     std::nullopt, false,
+                                     Value::MakeText("ccc"), true);
+    const double sel_mid = range_sel(cs, LogicalType{TypeId::TEXT},
+                                     std::nullopt, false,
+                                     Value::MakeText("nnn"), true);
+    const double sel_out = range_sel(cs, LogicalType{TypeId::TEXT},
+                                     Value::MakeText("zzzz"), true,
+                                     std::nullopt, false);
+    EXPECT_GT(sel_low, 0.0);
+    EXPECT_LT(sel_low, sel_mid);
+    EXPECT_LT(sel_mid, 1.0);
+    EXPECT_DOUBLE_EQ(sel_out, 0.0);
+  }
+
+  // 2. BYTEA, UUID, JSONB, INT8, DATE min/max-only stats all interpolate cleanly.
+  {
+    ColumnStats b_cs;
+    b_cs.ndv = 50;
+    b_cs.min_val = Value::MakeBytea(std::string("\x01\x00", 2));
+    b_cs.max_val = Value::MakeBytea(std::string("\x05\x00", 2));
+    const double b_sel = range_sel(b_cs, LogicalType{TypeId::BYTEA},
+                                   Value::MakeBytea(std::string("\x02\x00", 2)),
+                                   true,
+                                   Value::MakeBytea(std::string("\x04\x00", 2)),
+                                   true);
+    EXPECT_NEAR(b_sel, 0.5, 0.05);
+
+    PgUuid u_lo{}, u_mid{}, u_hi{};
+    u_lo.bytes[0] = 0x10;
+    u_mid.bytes[0] = 0x50;
+    u_hi.bytes[0] = 0x90;
+    ColumnStats u_cs;
+    u_cs.ndv = 100;
+    u_cs.min_val = Value::MakeUuid(u_lo);
+    u_cs.max_val = Value::MakeUuid(u_hi);
+    const double u_sel = range_sel(u_cs, LogicalType{TypeId::UUID},
+                                   std::nullopt, false, Value::MakeUuid(u_mid),
+                                   true);
+    EXPECT_NEAR(u_sel, 0.5, 0.05);
+
+    ColumnStats j_cs;
+    j_cs.ndv = 20;
+    j_cs.min_val = Value::ParseFromText(TypeId::JSONB, "{\"a\": 1}").value();
+    j_cs.max_val = Value::ParseFromText(TypeId::JSONB, "{\"z\": 9}").value();
+    const double j_out = range_sel(
+        j_cs, LogicalType{TypeId::JSONB},
+        Value::ParseFromText(TypeId::JSONB, "{\"zz\": 99}").value(), true,
+        std::nullopt, false);
+    EXPECT_DOUBLE_EQ(j_out, 0.0);
+
+    ColumnStats i8_cs;
+    i8_cs.ndv = 1000;
+    i8_cs.min_val = Value::MakeInt8(0);
+    i8_cs.max_val = Value::MakeInt8(1000);
+    EXPECT_NEAR(range_sel(i8_cs, LogicalType{TypeId::INT8}, Value::MakeInt8(250),
+                          true, Value::MakeInt8(750), true),
+                0.5, 0.02);
+
+    ColumnStats d_cs;
+    d_cs.ndv = 100;
+    d_cs.min_val = Value::MakeDate(100);
+    d_cs.max_val = Value::MakeDate(200);
+    EXPECT_NEAR(range_sel(d_cs, LogicalType{TypeId::DATE}, Value::MakeDate(100),
+                          true, Value::MakeDate(125), true),
+                0.25, 0.02);
+  }
+
+  // 3. Degenerate `min == max`, inverted `min > max`, and missing `min`/`max`.
+  {
+    ColumnStats single_cs;
+    single_cs.ndv = 1;
+    single_cs.null_frac = 0.2;
+    single_cs.min_val = Value::MakeInt4(42);
+    single_cs.max_val = Value::MakeInt4(42);
+    EXPECT_NEAR(range_sel(single_cs, LogicalType{TypeId::INT4},
+                          Value::MakeInt4(42), true, std::nullopt, false),
+                0.8, 1e-6);
+    EXPECT_DOUBLE_EQ(range_sel(single_cs, LogicalType{TypeId::INT4},
+                               Value::MakeInt4(42), false, std::nullopt, false),
+                     0.0);
+
+    // Inverted manual stats (`min > max`) fall back cleanly without crashing.
+    ColumnStats inv_cs;
+    inv_cs.ndv = 10;
+    inv_cs.min_val = Value::MakeInt4(100);
+    inv_cs.max_val = Value::MakeInt4(10);
+    EXPECT_NEAR(range_sel(inv_cs, LogicalType{TypeId::INT4},
+                          Value::MakeInt4(20), true, Value::MakeInt4(50), true),
+                0.09, 1e-6);
+
+    // Missing `min_val`/`max_val` keeps 0.3 (one-sided) / 0.09 (two-sided).
+    ColumnStats empty_cs;
+    empty_cs.ndv = 10;
+    EXPECT_NEAR(range_sel(empty_cs, LogicalType{TypeId::INT4},
+                          Value::MakeInt4(20), true, std::nullopt, false),
+                0.3, 1e-6);
+    EXPECT_NEAR(range_sel(empty_cs, LogicalType{TypeId::INT4},
+                          Value::MakeInt4(20), true, Value::MakeInt4(50), true),
+                0.09, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -282,8 +282,6 @@ class CostModel {
   // Estimates physical node `(rows, cost)` given already-costed `node.children`.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
       const PhysicalPlanNode& node, const OptimizerContext& ctx);
-  [[nodiscard]] static CostEstimate EstimatePhysicalNode(
-      const PhysicalPlanNode& node, const CatalogView& catalog);
 
   // Extracts a non-negative compile-time constant integer from a `LIMIT` or
   // `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions
