@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_2b_constraint_rewrites_test.cpp
+// tests/unit/constraint_rewrites_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.2b (Constraint-Driven Semantic Rewrites):
@@ -90,7 +90,7 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
 // Task 1: MVCC Constraint Timestamps & Snapshot Visibility
 // =============================================================================
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      MvccConstraintCommitTimestampsAndSnapshotVisibility) {
   const std::filesystem::path dir = MakeFreshDir("mvcc_constraint_ts");
 
@@ -206,7 +206,7 @@ TEST(Phase42bConstraintRewritesTest,
 // Task 2: PG-16 Polymorphic `any_value(x)` Aggregate
 // =============================================================================
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      AnyValueAggregateAllTypesNullsParallelAndSpill) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("any_value_agg");
@@ -361,7 +361,7 @@ std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db,
   return Optimizer::Optimize(std::move(logical), ctx);
 }
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      RedundantDistinctEliminationAndGroupByFdPruning) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("distinct_groupby_fd");
@@ -534,7 +534,7 @@ TEST(Phase42bConstraintRewritesTest,
 // Task 4: Redundant `LEFT` / `RIGHT JOIN` & `FK + NOT NULL` `INNER JOIN`
 // =============================================================================
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      RedundantLeftRightAndFkInnerJoinElimination) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("join_elim");
@@ -885,7 +885,7 @@ TEST(Phase42bConstraintRewritesTest,
 // Task 5: 3VL `CHECK`-Constraint Contradiction Pruning
 // =============================================================================
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      CheckConstraintThreeValuedContradictionPruning) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("check_pruning");
@@ -1066,7 +1066,7 @@ TEST(Phase42bConstraintRewritesTest,
   }
 }
 
-TEST(Phase42bConstraintRewritesTest,
+TEST(ConstraintRewritesTest,
      OuterJoinAndPkPropertiesRespectMinCompatibleReadTs) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("outer_join_pk_min_compat");

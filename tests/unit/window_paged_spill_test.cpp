@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_5a_test.cpp — Phase 5.5a Unit Tests
+// tests/unit/window_paged_spill_test.cpp — Phase 5.5a Unit Tests
 // =============================================================================
 //
 // Exercises all Phase 5.5a subsystems (Bottleneck E5-b):
@@ -58,7 +58,7 @@ namespace {
 // Task 1: Cooperative Wait-Free MemoryManager Arbitration & TransferBytesTo
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aTest, MemoryManagerCooperativeArbitrationFloorTransferAndStress) {
+TEST(WindowPagedSpillTest, MemoryManagerCooperativeArbitrationFloorTransferAndStress) {
   constexpr uint64_t kKiB = 1024ULL;
 
   // 1. Unlimited fast path (`max_query_memory_bytes == 0`): zero registration
@@ -251,7 +251,7 @@ TEST(Phase55aTest, MemoryManagerCooperativeArbitrationFloorTransferAndStress) {
 //         CombineWorkerSinks
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombine) {
+TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombine) {
   const LogicalType kArrText = LogicalType::Array(LogicalType{TypeId::TEXT});
   const LogicalType kStructType = LogicalType::Struct({
       StructField{"a", LogicalType{TypeId::INT4}},
@@ -446,7 +446,7 @@ TEST(Phase55aTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSpikeCombi
 // Task 3: Zero-Copy Chunk PG Wire Parity & Materialized Portal Memory Cleanup
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
+TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
   // 1. Byte-for-byte PG Wire parity between `QueryResult::chunks` and
   //    `QueryResult::rows` across scalar, varlen, numeric, TIMESTAMPTZ (with
   //    explicit non-UTC timezone), ARRAY, and NULLs.
@@ -665,7 +665,7 @@ TEST(Phase55aTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup) {
 // Task 4: MinMaxState::dynamic_bytes & Byte-Bounded Window Paged Spill Slicing
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
+TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
   // 1. Verify `MIN` / `MAX` aggregate functions expose `.dynamic_bytes`,
   //    reporting >= 10 KiB for a 10 KiB TEXT payload and 0 for fixed-width INT4.
   for (const char* name : {"min", "max"}) {
@@ -829,7 +829,7 @@ TEST(Phase55aTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) {
 // Task 5: Out-of-Core Block-Paged Sliding Window Parity & Bounded-RAM Proof
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
+TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
   const auto unique_tag =
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
   const std::filesystem::path db_dir =
@@ -1196,7 +1196,7 @@ TEST(Phase55aTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
 //      and releases 100% of tracked bytes on `Close()`.
 //   3. Parallel partition-aligned `SortSource -> Window` with `TempBlockManager`
 //      spill + early `LIMIT` cleans up all blocks and spill files cleanly.
-TEST(Phase55aTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
+TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
   const auto unique_tag =
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
   const std::filesystem::path db_dir =
@@ -1361,7 +1361,7 @@ TEST(Phase55aTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimi
   EXPECT_EQ(leftover, 0u);
 }
 
-TEST(Phase55aTest,
+TEST(WindowPagedSpillTest,
      SpilledHashJoinAndHashAggReportTempBlockManagerStatsAndZeroLeaks) {
   const auto unique_tag = std::to_string(
       std::chrono::steady_clock::now().time_since_epoch().count());

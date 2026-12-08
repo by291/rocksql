@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_2b_vector_kernels_test.cpp — Phase 5.2b Vector Kernel Tests
+// tests/unit/vector_kernels_test.cpp — Phase 5.2b Vector Kernel Tests
 // =============================================================================
 //
 // Verifies Phase 5.2b deliverables in isolation:
@@ -119,7 +119,7 @@ void ExpectCastError(const Vector& src, size_t count, LogicalType target,
 // Task 1: Shared Unboxed `scalar_cast` & Vectorized Unboxed `CAST`
 // =============================================================================
 
-TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
+TEST(VectorKernelsTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
   // ---------------------------------------------------------------------------
   // 1. Direct `scalar_cast` smoke check
   // ---------------------------------------------------------------------------
@@ -469,7 +469,7 @@ TEST(Phase52bTest, VectorizedCastParityBoundariesTimezoneAndFallback) {
 // Task 2: SIMD-Friendly Templated Unary, Binary, Distinct & Batch NUMERIC
 // =============================================================================
 
-TEST(Phase52bTest, TemplatedUnaryBinaryArithmeticOverflowAndNullSafety) {
+TEST(VectorKernelsTest, TemplatedUnaryBinaryArithmeticOverflowAndNullSafety) {
   UnifiedVectorFormat l_fmt;
   UnifiedVectorFormat r_fmt;
 
@@ -779,7 +779,7 @@ TEST(Phase52bTest, TemplatedUnaryBinaryArithmeticOverflowAndNullSafety) {
   }
 }
 
-TEST(Phase52bTest, TemplatedComparisonsFloat8NanDistinctConcatAndOversized) {
+TEST(VectorKernelsTest, TemplatedComparisonsFloat8NanDistinctConcatAndOversized) {
   UnifiedVectorFormat l_fmt;
   UnifiedVectorFormat r_fmt;
   bool handled = false;
@@ -1003,7 +1003,7 @@ std::unique_ptr<PhysicalExpr> MakeFlatSqlNullCaseExpr() {
 
 }  // namespace
 
-TEST(Phase52bTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
+TEST(VectorKernelsTest, ExpressionExecutorHoistedKernelsSqlNullAndZeroPinning) {
   const std::vector<LogicalType> schema = {LogicalType{TypeId::INT4},
                                            LogicalType{TypeId::TEXT},
                                            LogicalType{TypeId::JSONB}};
@@ -1230,7 +1230,7 @@ void ExpectSelectParityAndNoPinning(const PhysicalExpr& pred,
 
 }  // namespace
 
-TEST(Phase52bTest,
+TEST(VectorKernelsTest,
      FusedSelectComparisonsNullTestLikeRe2AndShortCircuitNoPinning) {
   // ---------------------------------------------------------------------------
   // 1. Direct `TrySelectBinaryVectorized` & `TrySelectDistinctVectorized` smoke
@@ -1638,7 +1638,7 @@ TEST(Phase52bTest,
 // Hoisted NUMERIC Scale-Up, Multi-Chunk `NUMERIC(0, 0)` & `AND` Edge Cases)
 // =============================================================================
 
-TEST(Phase52bTest,
+TEST(VectorKernelsTest,
      HardeningEdgeCasesOverflowNullBeforeCompileAndNumericSpecs) {
   UnifiedVectorFormat l_fmt;
   UnifiedVectorFormat r_fmt;

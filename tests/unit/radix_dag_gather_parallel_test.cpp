@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_4b_test.cpp — Phase 5.4b Unit Tests
+// tests/unit/radix_dag_gather_parallel_test.cpp — Phase 5.4b Unit Tests
 // =============================================================================
 //
 // Exercises all Phase 5.4b subsystems:
@@ -55,7 +55,7 @@ namespace {
 // Task 1: DRR Fair ParallelExecutor, TupleDataCollection & CombineAndFinalizeParallel
 // -----------------------------------------------------------------------------
 
-TEST(Phase54bTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock) {
+TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock) {
   ParallelExecutor pool(/*num_threads=*/2);
 
   const uint64_t key_heavy = pool.NextFairKey();
@@ -161,7 +161,7 @@ TEST(Phase54bTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock) {
   EXPECT_FALSE(pool.SubmitAsync(pool.NextFairKey(), []() {}));
 }
 
-TEST(Phase54bTest, TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
+TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
   MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
   MemoryTracker tracker_a(&mgr, 16ULL * 1024ULL * 1024ULL);
   MemoryTracker tracker_b(&mgr, 16ULL * 1024ULL * 1024ULL);
@@ -382,7 +382,7 @@ class StubParallelFinalizeSink final : public PhysicalSink {
   int64_t local_sum_ = 0;
 };
 
-TEST(Phase54bTest, PipelineCallsCombineAndFinalizeParallelHook) {
+TEST(RadixDagGatherParallelTest, PipelineCallsCombineAndFinalizeParallelHook) {
   ParallelExecutor pool(/*num_threads=*/4);
 
   auto run_case = [&](bool handle_parallel) -> StubSinkCounters {
@@ -454,7 +454,7 @@ std::filesystem::path MakeTempTestDir(const std::string& tag) {
 
 }  // namespace
 
-TEST(Phase54bTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
+TEST(RadixDagGatherParallelTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
   // Reversed / equal / empty-hi bounds must return nullopt.
   EXPECT_FALSE(ComputeMidpointKey("abc", "abc").has_value());
   EXPECT_FALSE(ComputeMidpointKey("abd", "abc").has_value());
@@ -547,7 +547,7 @@ TEST(Phase54bTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
   }
 }
 
-TEST(Phase54bTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
+TEST(RadixDagGatherParallelTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
   // Part A: `allow_wait = true` — 1 hot range `[0, 10000)` + 3 empty ranges;
   // idle workers must trigger dynamic splits and steal disjoint sub-ranges.
   {
@@ -653,7 +653,7 @@ TEST(Phase54bTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode) {
   }
 }
 
-TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
+TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
   const auto dir = MakeTempTestDir("scan_split_parity");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -744,7 +744,7 @@ TEST(Phase54bTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
 // Task 3: Radix-Partitioned Parallel Finalize for HashAggSink & SortSink
 // -----------------------------------------------------------------------------
 
-TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
+TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
   MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
@@ -983,7 +983,7 @@ TEST(Phase54bTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   std::filesystem::remove_all(spill_dir);
 }
 
-TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
+TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
   MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
@@ -1237,7 +1237,7 @@ TEST(Phase54bTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
 // Task 4: Radix-Partitioned Parallel Finalize for HashJoinBuildSink
 // -----------------------------------------------------------------------------
 
-TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
+TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
   MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
@@ -1567,7 +1567,7 @@ TEST(Phase54bTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
 // Task 5: Per-Branch UnionState & Dependency-Driven PipelineExecutor DAG Scheduler
 // -----------------------------------------------------------------------------
 
-TEST(Phase54bTest,
+TEST(RadixDagGatherParallelTest,
      PipelineExecutorDagRunsIndependentBranchesConcurrentlyAndSerializesDeps) {
   ParallelExecutor pool(/*num_threads=*/4);
 
@@ -1894,7 +1894,7 @@ TEST(Phase54bTest,
   }
 }
 
-TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
+TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p54b_dag_sql_" +
@@ -2088,7 +2088,7 @@ TEST(Phase54bTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
 // Task 6: Yield-on-Full Bounded ParallelGatherState for PullNextChunk()
 // -----------------------------------------------------------------------------
 
-TEST(Phase54bTest,
+TEST(RadixDagGatherParallelTest,
      ParallelGatherYieldOnFullSuspendedPortalsAndPostGatherDrain) {
   ParallelExecutor pool(/*num_threads=*/2);
   MemoryManager mgr(128ULL * 1024ULL * 1024ULL);
@@ -2414,7 +2414,7 @@ TEST(Phase54bTest,
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
-TEST(Phase54bTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
+TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
   const std::filesystem::path db_dir =
       std::filesystem::temp_directory_path() /
       ("rocksql_p54b_aqe3_reg_" +

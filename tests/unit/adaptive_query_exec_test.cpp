@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_5b_aqe_test.cpp — Phase 4.5b Stage-Boundary AQE Tests
+// tests/unit/adaptive_query_exec_test.cpp — Phase 4.5b Stage-Boundary AQE Tests
 // =============================================================================
 //
 // Tests:
@@ -84,7 +84,7 @@ std::string ExplainText(Session& sess, std::string_view sql,
 // Task 1: Phase 4.5b GUCs (`enable_aqe`, `enable_psp_cache`)
 // =============================================================================
 
-TEST(Phase45bAqeTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
+TEST(AdaptiveQueryExecTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
   auto db = OpenFreshDb("rocksql_p45b_gucs");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -114,7 +114,7 @@ TEST(Phase45bAqeTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
 // Task 1: AQE-1 Empty-Build Stage Short-Circuit & Safety Gates
 // =============================================================================
 
-TEST(Phase45bAqeTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
+TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
   auto db = OpenFreshDb("rocksql_p45b_aqe1");
   ASSERT_NE(db, nullptr);
   Session s1(db.get());
@@ -227,7 +227,7 @@ TEST(Phase45bAqeTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
 // Task 1: AQE-4 Dynamic DOP on Materialized `CteScan` Stages
 // =============================================================================
 
-TEST(Phase45bAqeTest, DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
+TEST(AdaptiveQueryExecTest, DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
   auto db = OpenFreshDb("rocksql_p45b_aqe4", /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -304,7 +304,7 @@ static std::vector<std::vector<std::string>> NormalizeRows(
   return out;
 }
 
-TEST(Phase45bAqeTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
+TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
   auto db = OpenFreshDb("rocksql_p45b_aqe2");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -461,7 +461,7 @@ TEST(Phase45bAqeTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
 // Task 2: AQE-3 Adaptive `HashJoin` Build/Probe Swap (`AdaptiveHashJoinSource`)
 // =============================================================================
 
-TEST(Phase45bAqeTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) {
+TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) {
   auto db = OpenFreshDb("rocksql_p45b_aqe3");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());

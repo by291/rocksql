@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_3b_cost_and_fk_test.cpp
+// tests/unit/cost_model_fk_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.3b (FK-PK Cardinality & Storage / Memory /
@@ -77,7 +77,7 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 // Task 1: `ColumnStats::avg_width` Collection, Persistence & Tuple Width
 // =============================================================================
 
-TEST(Phase43bCostAndFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
+TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
   const auto dir = MakeFreshDir("task1_avg_width");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -194,7 +194,7 @@ TEST(Phase43bCostAndFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
 // Task 2: MVCC-Safe FK-PK Referential-Integrity Join Cardinality Estimation
 // =============================================================================
 
-TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
+TEST(CostModelFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
   const auto dir = MakeFreshDir("task2_fk_pk_cardinality");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -407,7 +407,7 @@ TEST(Phase43bCostAndFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
 // Task 3: Row-Width LSM, `work_mem` Spill Cliffs, Build Orientation & DOP
 // =============================================================================
 
-TEST(Phase43bCostAndFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
+TEST(CostModelFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
   const auto dir = MakeFreshDir("task3_width_lsm");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -475,7 +475,7 @@ TEST(Phase43bCostAndFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
   EXPECT_LT(pk_get, idx_seek);
 }
 
-TEST(Phase43bCostAndFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
+TEST(CostModelFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
   const auto dir = MakeFreshDir("task3_spill_cliffs");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -604,7 +604,7 @@ TEST(Phase43bCostAndFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
   EXPECT_GT(topn_64k.cost, topn_64m.cost * 2.0);
 }
 
-TEST(Phase43bCostAndFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
+TEST(CostModelFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
   const auto dir = MakeFreshDir("task3_parallel_gucs");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -709,7 +709,7 @@ TEST(Phase43bCostAndFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
   EXPECT_DOUBLE_EQ(phys.value()->estimated_startup_cost, 0.0);
 }
 
-TEST(Phase43bCostAndFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
+TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
   const auto dir = MakeFreshDir("task4_table_func_set_op");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -872,7 +872,7 @@ TEST(Phase43bCostAndFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
   }
 }
 
-TEST(Phase43bCostAndFkTest, ReviewHardeningRegressions) {
+TEST(CostModelFkTest, ReviewHardeningRegressions) {
   const auto dir = MakeFreshDir("review_hardening");
   DbConfig cfg;
   cfg.data_dir = dir.string();

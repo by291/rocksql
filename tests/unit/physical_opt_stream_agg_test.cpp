@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_4a_physical_opt_test.cpp
+// tests/unit/physical_opt_stream_agg_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.4a (PhysicalOptimizer Decoupling, PhysicalStreamAgg,
@@ -96,7 +96,7 @@ void AppendRow(DataChunk* chunk, const std::vector<Value>& row) {
 // Task 2: `PhysicalStreamAgg` & `PhysicalSortedDistinct` Operators
 // =============================================================================
 
-TEST(Phase44aPhysicalOptTest,
+TEST(PhysicalOptStreamAggTest,
      StreamAggOperatorAllTypesFilterDistinctSpillAndDrain) {
   const auto spill_dir = MakeFreshDir("stream_agg_spill");
   const LogicalType kInt4{TypeId::INT4};
@@ -406,7 +406,7 @@ TEST(Phase44aPhysicalOptTest,
   std::filesystem::remove_all(spill_dir, ec);
 }
 
-TEST(Phase44aPhysicalOptTest,
+TEST(PhysicalOptStreamAggTest,
      SortedDistinctOperatorZeroAllocMultiBatchAndLimit) {
   const LogicalType kInt4{TypeId::INT4};
   const LogicalType kFloat8{TypeId::FLOAT8};
@@ -587,7 +587,7 @@ std::vector<std::string> SortedRowText(const QueryResult& qr) {
 
 }  // namespace
 
-TEST(Phase44aPhysicalOptTest,
+TEST(PhysicalOptStreamAggTest,
      StreamAggAndSortedDistinctCostBasedSelectionAndOrderElimination) {
   const auto dir = MakeFreshDir("task3_stream_agg_selection");
   DbConfig cfg;
@@ -839,7 +839,7 @@ std::string ExplainAnalyzeText(Session& sess, const std::string& sql) {
 
 }  // namespace
 
-TEST(Phase44aPhysicalOptTest,
+TEST(PhysicalOptStreamAggTest,
      IndexOnlyMinMaxSingleSeekNullExclusionCompositeAndSafety) {
   const auto dir = MakeFreshDir("task4_index_minmax");
   DbConfig cfg;

@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_3a_swisstable_hash_join_test.cpp — Phase 5.3a Unit Tests
+// tests/unit/hash_join_swisstable_test.cpp — Phase 5.3a Unit Tests
 // =============================================================================
 //
 // Verifies Phase 5.3a deliverables in isolation:
@@ -26,7 +26,6 @@
 #include <tuple>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
@@ -54,7 +53,7 @@ std::vector<size_t> CollectLanes(MaskT mask) {
 // Task 1: 16-Byte SwissTable SIMD vs Portable SWAR `LinearProbingHashTable`
 // =============================================================================
 
-TEST(Phase53aTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
+TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
   // ---------------------------------------------------------------------------
   // 1. Exhaustive lane-by-lane equivalence between `SwissGroupNative` and
   //    `SwissGroupPortable`, explicitly pinning adjacent `(b, b ^ 1)` salt
@@ -340,7 +339,7 @@ TEST(Phase53aTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMemory) {
 // Task 2: Bit-Exact `RowLayout::HashVectorTupleBatch` & `GatherColumns`
 // =============================================================================
 
-TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
+TEST(HashJoinSwissTableTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
   const LogicalType arr_type = LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_type = LogicalType::Struct({
       {"a", LogicalType{TypeId::INT4}},
@@ -751,7 +750,7 @@ TEST(Phase53aTest, HashVectorTupleBatchBitExactAndGatherColumnsParity) {
 //         & Zero-Pinning Invariants (All 8 Join Types)
 // =============================================================================
 
-TEST(Phase53aTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
+TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPinning) {
   auto make_col = [](uint32_t idx,
                      LogicalType t) -> std::unique_ptr<PhysicalExpr> {
     return std::make_unique<PhysicalColumnRefExpr>(idx, t);

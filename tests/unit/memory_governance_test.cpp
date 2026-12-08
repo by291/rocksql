@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase6_3_test.cpp — Phase 6.3 Unified Memory Governance & OLTP
+// tests/unit/memory_governance_test.cpp — Phase 6.3 Unified Memory Governance & OLTP
 //                                Shielded Cooperative Arbitration Unit Tests
 // =============================================================================
 //
@@ -45,7 +45,7 @@ namespace {
 constexpr uint64_t kKiB = 1024ULL;
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
-TEST(Phase6_3Test, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
+TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
   // 1. Verify cache-line alignment of `MemoryManager` and `TxnWriteMemoryCounter`.
   static_assert(alignof(MemoryManager) >= 64,
                 "MemoryManager must be 64-byte cache-line aligned");
@@ -167,7 +167,7 @@ TEST(Phase6_3Test, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
   }
 }
 
-TEST(Phase6_3Test, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) {
+TEST(MemoryGovernanceTest, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) {
   // 4 MiB global cap with 1 MiB reserved OLTP shield -> OLAP cap is 3 MiB,
   // per-operator OLTP protected floor is 512 KiB.
   MemoryManager mgr(/*max_query_memory_bytes=*/4 * kMiB,
@@ -260,7 +260,7 @@ class TempDirGuard63 {
 
 }  // namespace
 
-TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
+TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   // 1. `QueryResultSink` zero-spike handoff via `TakeChunks(&dst_tracker)` and
   //    strict `53200 out_of_memory` enforcement on non-spillable overflow.
   {
@@ -448,7 +448,7 @@ TEST(Phase6_3Test, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   EXPECT_EQ(recovered.value().back().rows[0][0].GetInt4(), 42);
 }
 
-TEST(Phase6_3Test, H7DmlTargetPkSetSpillAndExactParity) {
+TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
   TempDirGuard63 dir("h7_3_dml_pk_set");
 
   // 1. Direct unit stress of `DmlTargetPkSet` spilling across multiple runs +
@@ -537,7 +537,7 @@ TEST(Phase6_3Test, H7DmlTargetPkSetSpillAndExactParity) {
   EXPECT_EQ(rem.value().back().rows[0][0].GetInt8(), 0);
 }
 
-TEST(Phase6_3Test, H7TxnWriteBufferGlobalAccountingZeroDrift) {
+TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   TempDirGuard63 dir("h7_4_txn_mem");
   const std::string spill_dir = dir.Path() + "/tmp";
   std::filesystem::create_directories(spill_dir);
@@ -685,7 +685,7 @@ TEST(Phase6_3Test, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   EXPECT_EQ(db->memory_manager()->TxnWriteBytes(), 0u);
 }
 
-TEST(Phase6_3Test, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
+TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
   TempDirGuard63 dir("h7_5_unified_budget");
 
   // 1. CLI + environment variable (`ROCKSQL_TOTAL_MEMORY_BUDGET`) parsing and

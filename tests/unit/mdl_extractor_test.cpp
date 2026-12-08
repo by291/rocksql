@@ -583,7 +583,7 @@ TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
   }
 }
 
-TEST(MdlExtractorTest, Phase22cSchemaAndViewMdlOrdering) {
+TEST(MdlExtractorTest, SchemaAndViewMdlOrdering) {
   // 1. CREATE/DROP/ALTER SCHEMA emit SCHEMA domain EXCLUSIVE locks sorted.
   {
     auto cs = ParseOne("CREATE SCHEMA app");

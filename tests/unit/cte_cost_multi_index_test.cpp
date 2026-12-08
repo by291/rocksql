@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_5a_cost_cte_and_multi_index_test.cpp
+// tests/unit/cte_cost_multi_index_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.5a Pillars 3 & 4:
@@ -141,7 +141,7 @@ void CollectAllTableIndices(const LogicalPlanNode* node,
 // Task 3: Cost-Based CTE Materialization vs Inlining
 // =============================================================================
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      CostBasedCteInlinesSelectiveMultiRefAndMaterializesHeavySharedAgg) {
   auto db = OpenFreshDb("rocksql_p45a_cte_cbo");
   ASSERT_NE(db, nullptr);
@@ -226,7 +226,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
   }
 }
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      CostBasedCteRespectsVolatileRecursiveNestedCteAndCheckCloning) {
   auto db = OpenFreshDb("rocksql_p45a_cte_guards");
   ASSERT_NE(db, nullptr);
@@ -335,7 +335,7 @@ QueryResult AssertMultiIndexMatchesBaseline(Session& sess,
   return opt;
 }
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      MultiIndexBitmapOrDedupPkSortElimLikeGuardAndToggle) {
   auto db = OpenFreshDb("rocksql_p45a_multi_or");
   ASSERT_NE(db, nullptr);
@@ -395,7 +395,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
   }
 }
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      MultiIndexBitmapAndIntersectionCorrelationGuardAndNullShortCircuit) {
   auto db = OpenFreshDb("rocksql_p45a_multi_and");
   ASSERT_NE(db, nullptr);
@@ -475,7 +475,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
   }
 }
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      MultiIndexCountStarPrunedFallbackWorkMemAndPlanCacheMvccGate) {
   auto db = OpenFreshDb("rocksql_p45a_multi_fallback_mvcc");
   ASSERT_NE(db, nullptr);
@@ -561,7 +561,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
 // Hardening Regressions (Findings 2, 5, 7, 8)
 // =============================================================================
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      CteMultiRefLimitDeterminismGuardAndInlinedTopNTelemetry) {
   auto db = OpenFreshDb("rocksql_p45a_harden_cte");
   ASSERT_NE(db, nullptr);
@@ -615,7 +615,7 @@ TEST(Phase45aCostCteAndMultiIndexTest,
   EXPECT_GE(stats.partitioned_topn_rewrites, 1u);
 }
 
-TEST(Phase45aCostCteAndMultiIndexTest,
+TEST(CteCostMultiIndexTest,
      MultiIndexFaultingBoundShortCircuitAndUnanalyzedTableSelection) {
   auto db = OpenFreshDb("rocksql_p45a_harden_mi");
   ASSERT_NE(db, nullptr);

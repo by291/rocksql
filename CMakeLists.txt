@@ -508,29 +508,29 @@ if(BUILD_TESTING)
     tests/unit/optimizer_test.cpp
     tests/unit/optimizer_context_rewrite_loop_test.cpp
     tests/unit/logical_properties_test.cpp
-    tests/unit/phase4_2a_rewrites_test.cpp
-    tests/unit/phase4_2b_constraint_rewrites_test.cpp
-    tests/unit/phase4_3a_extended_stats_test.cpp
-    tests/unit/phase4_3b_cost_and_fk_test.cpp
-    tests/unit/phase4_4a_physical_opt_test.cpp
-    tests/unit/phase4_4b_dphyp_and_pareto_test.cpp
-    tests/unit/phase4_5a_eager_agg_and_topn_test.cpp
-    tests/unit/phase4_5a_cost_cte_and_multi_index_test.cpp
-    tests/unit/phase4_5b_aqe_test.cpp
-    tests/unit/phase4_5b_psp_cache_test.cpp
-    tests/unit/phase5_1a_exec_hardening_test.cpp
-    tests/unit/phase5_1b_storage_exec_test.cpp
-    tests/unit/phase5_2a_expr_state_test.cpp
-    tests/unit/phase5_2b_vector_kernels_test.cpp
-    tests/unit/phase5_3a_swisstable_hash_join_test.cpp
-    tests/unit/phase5_3b_agg_radix_sort_test.cpp
-    tests/unit/phase5_4a_native_parallel_test.cpp
-    tests/unit/phase5_4b_test.cpp
-    tests/unit/phase5_5a_test.cpp
-    tests/unit/phase5_5b_test.cpp
-    tests/unit/phase6_1_test.cpp
-    tests/unit/phase6_2_test.cpp
-    tests/unit/phase6_3_test.cpp
+    tests/unit/optimizer_rewrites_test.cpp
+    tests/unit/constraint_rewrites_test.cpp
+    tests/unit/extended_stats_test.cpp
+    tests/unit/cost_model_fk_test.cpp
+    tests/unit/physical_opt_stream_agg_test.cpp
+    tests/unit/dphyp_pareto_join_order_test.cpp
+    tests/unit/eager_agg_partitioned_topn_test.cpp
+    tests/unit/cte_cost_multi_index_test.cpp
+    tests/unit/adaptive_query_exec_test.cpp
+    tests/unit/psp_plan_cache_test.cpp
+    tests/unit/exec_hardening_telemetry_test.cpp
+    tests/unit/storage_exec_bka_test.cpp
+    tests/unit/expr_state_engine_test.cpp
+    tests/unit/vector_kernels_test.cpp
+    tests/unit/hash_join_swisstable_test.cpp
+    tests/unit/agg_radix_sort_test.cpp
+    tests/unit/native_parallel_exec_test.cpp
+    tests/unit/radix_dag_gather_parallel_test.cpp
+    tests/unit/window_paged_spill_test.cpp
+    tests/unit/range_asof_join_rf_test.cpp
+    tests/unit/htap_isolation_test.cpp
+    tests/unit/oltp_fast_path_test.cpp
+    tests/unit/memory_governance_test.cpp
     tests/unit/multirange_like_test.cpp
     tests/unit/inlj_test.cpp
     tests/unit/streaming_pipeline_test.cpp
@@ -545,7 +545,7 @@ if(BUILD_TESTING)
     tests/unit/composite_type_codec_test.cpp
     tests/unit/vector_exec_test.cpp
     tests/unit/mdl_extractor_test.cpp
-    tests/unit/phase6_4a_test.cpp
+    tests/unit/concurrency_mdl_analyze_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
     tests/unit/asio_server_test.cpp

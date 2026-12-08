@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_5b_psp_cache_test.cpp — Phase 4.5b PSP Cache Unit Tests
+// tests/unit/psp_plan_cache_test.cpp — Phase 4.5b PSP Cache Unit Tests
 // =============================================================================
 //
 // Tests:
@@ -109,7 +109,7 @@ bool PlanContainsKind(const PhysicalPlanNode& node, PhysicalPlanKind kind) {
 // Task 3: `AnalyzePspSensitivity` & `ClassifyPspBucket`
 // =============================================================================
 
-TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
+TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
   auto db = OpenFreshDb("rocksql_p45b_psp_dispatcher");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -308,7 +308,7 @@ TEST(Phase45bPspCacheTest, AnalyzePspSensitivityAndBucketClassification) {
 // Task 3: Selectivity-Only Sample Params (`OptimizerContext::psp_sample_params`)
 // =============================================================================
 
-TEST(Phase45bPspCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
+TEST(PspPlanCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
   auto db = OpenFreshDb("rocksql_p45b_sample_params");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -415,7 +415,7 @@ std::string ExplainPreparedTextParams(
 
 }  // namespace
 
-TEST(Phase45bPspCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
+TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
   auto db = OpenFreshDb("rocksql_p45b_session_psp");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -579,7 +579,7 @@ TEST(Phase45bPspCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity)
   }
 }
 
-TEST(Phase45bPspCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
+TEST(PspPlanCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
   auto db = OpenFreshDb("rocksql_p45b_session_psp_lifecycle");
   ASSERT_NE(db, nullptr);
   Session s1(db.get());

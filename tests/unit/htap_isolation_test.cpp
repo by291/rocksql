@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase6_1_test.cpp — Phase 6.1 HTAP Isolation Bleed-Stop Unit Tests
+// tests/unit/htap_isolation_test.cpp — Phase 6.1 HTAP Isolation Bleed-Stop Unit Tests
 // =============================================================================
 //
 // Validates all four Phase 6.1 pillars:
@@ -131,7 +131,7 @@ std::string ExplainText(Session* sess, const std::string& sql, bool analyze,
 // H1: RocksDB Block Cache, WriteBufferManager, CLI Validation & Scan Isolation
 // =============================================================================
 
-TEST(Phase6_1Test, H1RocksEngineConfigAndCliValidation) {
+TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
   TempDirGuard dir("h1_cfg");
 
   // 1. Verify `RocksEngine::Open` wires explicit block cache, write-buffer
@@ -221,7 +221,7 @@ TEST(Phase6_1Test, H1RocksEngineConfigAndCliValidation) {
   }
 }
 
-TEST(Phase6_1Test, H1OlapColdScanDoesNotEvictOltpBlockCache) {
+TEST(HtapIsolationTest, H1OlapColdScanDoesNotEvictOltpBlockCache) {
   TempDirGuard dir("h1_cache_isolation");
 
   DbConfig cfg;
@@ -352,7 +352,7 @@ TEST(Phase6_1Test, H1OlapColdScanDoesNotEvictOltpBlockCache) {
 // H2: Smart GcLoop Under Pinned OLAP Snapshots, Prefix-Bloom Conflicts & Cancel
 // =============================================================================
 
-TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
+TEST(HtapIsolationTest, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
   TempDirGuard dir("h2_smart_gc");
 
   DbConfig cfg;
@@ -444,7 +444,7 @@ TEST(Phase6_1Test, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
       std::chrono::seconds(2)));
 }
 
-TEST(Phase6_1Test, H2PrefixBloomConflictValidationAndCompactCancel) {
+TEST(HtapIsolationTest, H2PrefixBloomConflictValidationAndCompactCancel) {
   TempDirGuard dir("h2_bloom_cancel");
 
   DbConfig cfg;
@@ -502,7 +502,7 @@ TEST(Phase6_1Test, H2PrefixBloomConflictValidationAndCompactCancel) {
 // H3: OlapAdmissionGate Concurrency, Waiter Cap, Cancel, Re-Entrancy & Portals
 // =============================================================================
 
-TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
+TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/2);
 
   // 1. Acquire slot 1 on coordinator thread; verify both same-thread nested
@@ -636,7 +636,7 @@ TEST(Phase6_1Test, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   EXPECT_EQ(cap_at_two.load(std::memory_order_acquire), 4u);
 }
 
-TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
+TEST(HtapIsolationTest, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
   TempDirGuard dir("h3_olap_exec");
 
   DbConfig cfg;
@@ -765,7 +765,7 @@ TEST(Phase6_1Test, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
   }
 }
 
-TEST(Phase6_1Test, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
+TEST(HtapIsolationTest, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
   OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/4);
   {
     auto ctx = std::make_shared<ExecContext>();
@@ -797,7 +797,7 @@ TEST(Phase6_1Test, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
 // H4: O(1) Reverse FK Index & Non-Blocking Catalog Stats / Index / Sequences
 // =============================================================================
 
-TEST(Phase6_1Test, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
+TEST(HtapIsolationTest, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
   TempDirGuard dir("h4_rev_fk");
 
   DbConfig cfg;
@@ -900,7 +900,7 @@ TEST(Phase6_1Test, H4ReverseFkIndexParityAcrossDdlOverlayAndRestart) {
   }
 }
 
-TEST(Phase6_1Test, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
+TEST(HtapIsolationTest, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
   TempDirGuard dir("h4_nonblocking_catalog");
 
   DbConfig cfg;
@@ -1042,7 +1042,7 @@ TEST(Phase6_1Test, H4NonBlockingCreateIndexStatsAndPerObjectSequences) {
   EXPECT_GE(idx_q.value()[0].rows[0][0].GetInt8(), 1);
 }
 
-TEST(Phase6_1Test, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
+TEST(HtapIsolationTest, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
   TempDirGuard dir("h4_race_reopen");
 
   DbConfig cfg;
@@ -1123,7 +1123,7 @@ TEST(Phase6_1Test, H4CatalogSequenceAlterDropAndStatsRaceReopenSafety) {
   }
 }
 
-TEST(Phase6_1Test, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne) {
+TEST(HtapIsolationTest, H4ReviewRegressionsTransactionalSeqBarrierOverlayStatsAndIne) {
   TempDirGuard dir("h4_review_regressions");
 
   DbConfig cfg;

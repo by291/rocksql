@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_4b_dphyp_and_pareto_test.cpp
+// tests/unit/dphyp_pareto_join_order_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.4b (DPhyp Hypergraph Join Reordering & Property-Aware
@@ -95,7 +95,7 @@ std::unique_ptr<BoundExpr> MakeColEq(uint64_t t1, uint32_t c1, uint64_t t2,
 // Task 1: Moerkotte–Neumann CD-C Truth Tables & `JoinHypergraph`
 // =============================================================================
 
-TEST(Phase44bDphypAndParetoTest,
+TEST(DphypParetoJoinOrderTest,
      BitsetHelpersAndMn13ConflictTruthTablesExactness) {
   // 1. UB-free `uint64_t` bit helpers including boundary `i = 63` / `n = 64`.
   EXPECT_EQ(FullNodeMask(0), 0ULL);
@@ -153,7 +153,7 @@ TEST(Phase44bDphypAndParetoTest,
   EXPECT_TRUE(IsJoinRightAsscom(JoinType::FULL, JoinType::FULL, true, true));
 }
 
-TEST(Phase44bDphypAndParetoTest,
+TEST(DphypParetoJoinOrderTest,
      HypergraphCdcConflictRulesScopedEcAndSafetyGuards) {
   OptimizerContext ctx;
   auto ta = MakeTestTable(1, "a");
@@ -380,7 +380,7 @@ class Phase44bDb {
 // Task 2: True DPhyp Enumeration, Cross-Outer/Semi/Anti Reordering & Fallback
 // =============================================================================
 
-TEST(Phase44bDphypAndParetoTest, CrossOuterSemiAntiReorderingAndSqlEquivalence) {
+TEST(DphypParetoJoinOrderTest, CrossOuterSemiAntiReorderingAndSqlEquivalence) {
   Phase44bDb env("task2_outer");
 
   env.MustExec("CREATE TABLE a (k INT PRIMARY KEY, v INT)");
@@ -531,7 +531,7 @@ TEST(Phase44bDphypAndParetoTest, CrossOuterSemiAntiReorderingAndSqlEquivalence) 
   }
 }
 
-TEST(Phase44bDphypAndParetoTest, DphypScalabilityTwelveAndSixteenTableJoins) {
+TEST(DphypParetoJoinOrderTest, DphypScalabilityTwelveAndSixteenTableJoins) {
   Phase44bDb env("task2_scale");
 
   for (int i = 0; i < 16; ++i) {
@@ -626,7 +626,7 @@ TEST(Phase44bDphypAndParetoTest, DphypScalabilityTwelveAndSixteenTableJoins) {
   }
 }
 
-TEST(Phase44bDphypAndParetoTest,
+TEST(DphypParetoJoinOrderTest,
      GooAndLinearizedDpFallbackOnLargeAndBudgetExhaustedQueries) {
   Phase44bDb env("task2_fallback");
 
@@ -723,7 +723,7 @@ TEST(Phase44bDphypAndParetoTest,
 // Stage 3 Access-Path Alignment
 // =============================================================================
 
-TEST(Phase44bDphypAndParetoTest,
+TEST(DphypParetoJoinOrderTest,
      PropertyAwareParetoZeroSortMergeJoinAndStreamAggSynergy) {
   Phase44bDb env("task3_pareto");
 
@@ -889,7 +889,7 @@ TEST(Phase44bDphypAndParetoTest,
 // Task 4: Expected Runtime Filter Pruning Benefit in DPhyp & Stage 3 Alignment
 // =============================================================================
 
-TEST(Phase44bDphypAndParetoTest,
+TEST(DphypParetoJoinOrderTest,
      RuntimeFilterAwareJoinCostingToggleCrossoverAndSafetyGuards) {
   Phase44bDb env("task4_rf");
 
@@ -995,7 +995,7 @@ TEST(Phase44bDphypAndParetoTest,
 // Independent Pro Review Hardening Regressions (C1, C2, I1, I2, I3, I4)
 // =============================================================================
 
-TEST(Phase44bDphypAndParetoTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
+TEST(DphypParetoJoinOrderTest, ProReviewHardeningC1C2AndI1ToI4Regressions) {
   Phase44bDb env("hardening");
 
   // ---------------------------------------------------------------------------

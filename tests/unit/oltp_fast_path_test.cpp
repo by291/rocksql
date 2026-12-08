@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase6_2_test.cpp — Phase 6.2 OLTP Fast-Path & Cost/Cache Tests
+// tests/unit/oltp_fast_path_test.cpp — Phase 6.2 OLTP Fast-Path & Cost/Cache Tests
 // =============================================================================
 //
 // Unit tests covering Phase 6.2 (H5 & H6) HTAP hot-path optimizations:
@@ -101,7 +101,7 @@ std::string ExplainText(Session* sess, std::string_view sql,
 // H5.1: PhysicalIndexScan Static Parallel Gate, Direct Get() & Capacity Clamp
 // =============================================================================
 
-TEST(Phase6_2Test, H5IndexScanStaticParallelGateAndDirectGet) {
+TEST(OltpFastPathTest, H5IndexScanStaticParallelGateAndDirectGet) {
   TempDirGuard dir("h5_idx_scan");
 
   DbConfig cfg;
@@ -242,7 +242,7 @@ TEST(Phase6_2Test, H5IndexScanStaticParallelGateAndDirectGet) {
 // H5.2: Clustered PK Range Cost Calibration & Logical/Physical/AQE Parity
 // =============================================================================
 
-TEST(Phase6_2Test, H5PkRangeCostAndParallelParity) {
+TEST(OltpFastPathTest, H5PkRangeCostAndParallelParity) {
   const CostParameters params = kDefaultCostParameters;
 
   // 1. Clustered PK range scan (`seq_page_cost = 1.0` + parallel speedup)
@@ -367,7 +367,7 @@ TEST(Phase6_2Test, H5PkRangeCostAndParallelParity) {
 // H5.3: Runtime Filter Minimum Probe-Row Gate
 // =============================================================================
 
-TEST(Phase6_2Test, H5RuntimeFilterProbeRowGate) {
+TEST(OltpFastPathTest, H5RuntimeFilterProbeRowGate) {
   TempDirGuard dir("h5_rf_gate");
 
   DbConfig cfg;
@@ -440,7 +440,7 @@ TEST(Phase6_2Test, H5RuntimeFilterProbeRowGate) {
 // H5.4: Unique-PK Instant PlanCache & Smart AUTO-ANALYZE Version Bumping
 // =============================================================================
 
-TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
+TEST(OltpFastPathTest, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
   TempDirGuard dir("h5_pk_plancache");
 
   DbConfig cfg;
@@ -562,7 +562,7 @@ TEST(Phase6_2Test, H5UniquePkInstantPlanCacheAndSmartAutoAnalyze) {
 // H6.1: Single-Table OLTP Optimizer Fast-Path Bypass & Safety Guards
 // =============================================================================
 
-TEST(Phase6_2Test, H6OptimizerOltpFastPathAndSafetyGuards) {
+TEST(OltpFastPathTest, H6OptimizerOltpFastPathAndSafetyGuards) {
   TempDirGuard dir("h6_opt_fastpath");
 
   DbConfig cfg;
@@ -640,7 +640,7 @@ TEST(Phase6_2Test, H6OptimizerOltpFastPathAndSafetyGuards) {
 // H6.3: Lazy TxnWriteBuffer Spill Stores & Lazy ExecContext Registries
 // =============================================================================
 
-TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
+TEST(OltpFastPathTest, H6LazyTxnWriteBufferAndExecContextRegistries) {
   TempDirGuard dir("h6_lazy_allocs");
 
   // 1. `TxnWriteBuffer` leaves `spill_stores_configured() == false` on
@@ -725,7 +725,7 @@ TEST(Phase6_2Test, H6LazyTxnWriteBufferAndExecContextRegistries) {
 // H6.2: Single-Hop Simple Query Fusion & Extended Query Parse Bind Reuse
 // =============================================================================
 
-TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
+TEST(OltpFastPathTest, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
   TempDirGuard dir("h6_wire_bind");
 
   DbConfig cfg;
@@ -841,7 +841,7 @@ TEST(Phase6_2Test, H6SingleHopSimpleQueryAndExtendedParseBindReuse) {
 // -----------------------------------------------------------------------------
 // H6.4: Adaptive Small-Capacity DataChunk & Lazy ExpressionState Sizing
 // -----------------------------------------------------------------------------
-TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
+TEST(OltpFastPathTest, H6AdaptiveSmallDataChunkAndExpressionState) {
   TempDirGuard dir("h6_adapt_chunk");
   DbConfig cfg;
   cfg.data_dir = dir.Path();
@@ -1043,7 +1043,7 @@ TEST(Phase6_2Test, H6AdaptiveSmallDataChunkAndExpressionState) {
 // H6.5a & H6.5b: Column-Pruned DELETE, RowCodec::LiveRowBuilder Parity &
 //                Low-Boxing Streaming UPDATE
 // -----------------------------------------------------------------------------
-TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
+TEST(OltpFastPathTest, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
   // 1. Byte-for-byte parity between `RowCodec::LiveRowBuilder` and
   //    `RowCodec::EncodeLiveRow` across all scalar + composite types + NULLs.
   {
@@ -1274,7 +1274,7 @@ TEST(Phase6_2Test, H6ColumnPrunedDeleteAndLowBoxingUpdate) {
 // -----------------------------------------------------------------------------
 // H6.5c: PhysicalSeqScan Contiguous Byte Arena & Inline Zero-Copy Late-Mat
 // -----------------------------------------------------------------------------
-TEST(Phase6_2Test, H6SeqScanContiguousArenaLateMaterialization) {
+TEST(OltpFastPathTest, H6SeqScanContiguousArenaLateMaterialization) {
   TempDirGuard dir("h6_seq_arena");
   DbConfig cfg;
   cfg.data_dir = dir.Path();

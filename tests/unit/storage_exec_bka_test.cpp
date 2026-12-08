@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_1b_storage_exec_test.cpp — Phase 5.1b Storage & Exec Tests
+// tests/unit/storage_exec_bka_test.cpp — Phase 5.1b Storage & Exec Tests
 // =============================================================================
 //
 // Verifies Phase 5.1b storage-execution synergy deliverables in isolation:
@@ -26,7 +26,6 @@
 
 #include <rocksdb/options.h>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -80,7 +79,7 @@ std::string MakeLiveRow(int32_t id, const std::string& payload) {
 // Task 1: `cf_data` MVCC Prefix Bloom Filter & `Transaction::MultiGet`
 // =============================================================================
 
-TEST(Phase51bTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
+TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
   ScopedTestTempDir tmp("prefix_bloom_ssts");
   constexpr uint32_t kTableId = 42;
 
@@ -181,7 +180,7 @@ TEST(Phase51bTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
-TEST(Phase51bTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
+TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
   ScopedTestTempDir tmp("multiget_mvcc_ryow_ssi");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -440,7 +439,7 @@ std::vector<std::vector<Value>> DrainSource(PhysicalSource* src) {
 
 }  // namespace
 
-TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
+TEST(StorageExecBkaTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
   ScopedTestTempDir tmp("batched_index_multi_index");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -610,7 +609,7 @@ TEST(Phase51bTest, BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
   txn_mgr.Abort(txn.get());
 }
 
-TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
+TEST(StorageExecBkaTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
   ScopedTestTempDir tmp("bka_inlj_unit");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -895,7 +894,7 @@ TEST(Phase51bTest, BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap)
 // Task 3: `DecodeLiveRowColumnsToChunk`, PK-Prefix RF Narrowing & Late Mat
 // =============================================================================
 
-TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
+TEST(StorageExecBkaTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
   const LogicalType int4_arr_type =
       LogicalType::Array(LogicalType{TypeId::INT4});
   const LogicalType struct_type = LogicalType::Struct(
@@ -1030,7 +1029,7 @@ TEST(Phase51bTest, DecodeLiveRowColumnsToChunkAllThirteenTypesAndEmptyTargets) {
   EXPECT_EQ(trunc_st.sql_state(), SqlState::INTERNAL_ERROR);
 }
 
-TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
+TEST(StorageExecBkaTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
   ScopedTestTempDir tmp("seq_scan_pk_rf_narrowing");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1161,7 +1160,7 @@ TEST(Phase51bTest, SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
-TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
+TEST(StorageExecBkaTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   ScopedTestTempDir tmp("seq_scan_two_stage_late_mat");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1323,7 +1322,7 @@ TEST(Phase51bTest, SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
   ASSERT_TRUE(txn_mgr.Commit(rtxn.get()).ok());
 }
 
-TEST(Phase51bTest, IndexScanRangeScanCancellationCleansUpIterator) {
+TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
   ScopedTestTempDir tmp("index_scan_range_cancel");
   auto eng_res = RocksEngine::Open(tmp.path());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();

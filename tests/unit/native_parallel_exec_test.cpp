@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_4a_native_parallel_test.cpp — Phase 5.4a Unit Tests
+// tests/unit/native_parallel_exec_test.cpp — Phase 5.4a Unit Tests
 // =============================================================================
 //
 // Verifies Phase 5.4a deliverables in isolation:
@@ -29,7 +29,6 @@
 
 #include <rocksdb/options.h>
 
-#include "binder/bound_expr.hpp"
 #include "catalog/catalog_types.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
@@ -363,7 +362,7 @@ class MockSumSink final : public PhysicalSink {
   int64_t local_sum_ = 0;
 };
 
-TEST(Phase54aTest, NativeVirtualParallelInterfacesMockPipelineAndFallback) {
+TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallback) {
   ParallelExecutor pool(4);
   ExecContext ctx;
   ctx.services.parallel_executor = &pool;
@@ -574,7 +573,7 @@ std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable() {
   return tbl;
 }
 
-TEST(Phase54aTest,
+TEST(NativeParallelExecTest,
      RocksRangeSplitKeysAndParallelIndexScanWithOrderAndG1Guards) {
   ScopedTestTempDir tmp("index_scan_parallel");
   auto eng_res = RocksEngine::Open(tmp.path());
@@ -975,7 +974,7 @@ class PairSource final : public PhysicalSource {
 
 }  // namespace
 
-TEST(Phase54aTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
+TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
   ScopedTestTempDir spill_tmp("task3_spills");
   ParallelExecutor par_exec(/*num_threads=*/4);
   MemoryManager mem_mgr;
@@ -1421,7 +1420,7 @@ std::string CanonicalRowKey(const std::vector<Value>& row) {
 
 }  // namespace
 
-TEST(Phase54aTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
+TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
   ScopedTestTempDir spill_tmp("task4_hj_spills");
   ParallelExecutor par_exec(/*num_threads=*/4);
   MemoryManager mem_mgr;

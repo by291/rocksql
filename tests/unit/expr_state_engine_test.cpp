@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_2a_expr_state_test.cpp — Phase 5.2a Expression Engine Tests
+// tests/unit/expr_state_engine_test.cpp — Phase 5.2a Expression Engine Tests
 // =============================================================================
 //
 // Verifies Phase 5.2a deliverables in isolation:
@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "planner/physical_expr.hpp"
-#include "binder/bound_stmt.hpp"
 #include "common/status.hpp"
 #include "common/text_utils.hpp"
 #include "common/type.hpp"
@@ -46,7 +45,7 @@ namespace {
 // Task 1: `UnifiedVectorFormat`, `ToUnifiedFormat()` & `ReleaseSharedRef()`
 // =============================================================================
 
-TEST(Phase52aTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
+TEST(ExprStateEngineTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
   // 1. `FLAT` vector (all-valid and with NULLs).
   {
     Vector flat(LogicalType{TypeId::INT4}, 8);
@@ -216,7 +215,7 @@ TEST(Phase52aTest, UnifiedVectorFormatAllLayoutsOversizedAndReleaseSharedRef) {
 // Task 2: `CompiledLikePattern` & Google `RE2`-Backed `CompiledPosixRegex`
 // =============================================================================
 
-TEST(Phase52aTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull) {
+TEST(ExprStateEngineTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull) {
   using Kind = text_utils::CompiledLikePattern::Kind;
 
   // Verify classification of all 6 dispatch kinds.
@@ -282,7 +281,7 @@ TEST(Phase52aTest, CompiledLikePatternAllKindsUtf8EscapesMalformedAndBinaryNull)
   }
 }
 
-TEST(Phase52aTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
+TEST(ExprStateEngineTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
   // 1. Single-line anchors (`^`/`$`), dot matching `\n`, and case folding.
   {
     auto rx_anchor = text_utils::CompiledPosixRegex::Compile("^b", false);
@@ -422,7 +421,7 @@ TEST(Phase52aTest, CompiledPosixRegexRe2SemanticsSubstringReplaceAndReDoS) {
 // Task 3: Stateful `ExpressionExecutor` & `ExpressionState` Tree
 // =============================================================================
 
-TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPinning) {
+TEST(ExprStateEngineTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPinning) {
   // Input schema: (id INT4, flag BOOLEAN, name TEXT)
   const std::vector<LogicalType> schema = {
       LogicalType{TypeId::INT4},
@@ -646,7 +645,7 @@ TEST(Phase52aTest, StatefulExpressionExecutorReusePatternCacheNullSafetyAndNoPin
   }
 }
 
-TEST(Phase52aTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) {
+TEST(ExprStateEngineTest, ParallelWorkersIsolatedStatefulExecutorsAndNoPinning) {
   const std::vector<LogicalType> schema = {
       LogicalType{TypeId::INT4},
       LogicalType{TypeId::TEXT},

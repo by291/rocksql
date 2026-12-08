@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_5a_eager_agg_and_topn_test.cpp
+// tests/unit/eager_agg_partitioned_topn_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.5a Pillars 1 & 2:
@@ -152,7 +152,7 @@ QueryResult AssertEagerAggMatchesBaseline(Session& sess, std::string_view sql) {
 // Task 1: Phase 4.5a GUC Toggles
 // =============================================================================
 
-TEST(Phase45aEagerAggAndTopNTest, FourPhase45aGucTogglesSetShowResetAndLocal) {
+TEST(EagerAggPartitionedTopNTest, OlapRewriteGucTogglesSetShowResetAndLocal) {
   auto db = OpenFreshDb("rocksql_p45a_gucs");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -200,7 +200,7 @@ TEST(Phase45aEagerAggAndTopNTest, FourPhase45aGucTogglesSetShowResetAndLocal) {
 // Task 1: Eager Aggregation — INNER JOIN, All Aggregates, 1:M, AVG(INT8)
 // =============================================================================
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      EagerAggregationInnerJoinPushesPartialAggAndMatchesBaseline) {
   auto db = OpenFreshDb("rocksql_p45a_eager_inner");
   ASSERT_NE(db, nullptr);
@@ -288,7 +288,7 @@ TEST(Phase45aEagerAggAndTopNTest,
   AssertEagerAggMatchesBaseline(sess, sql_pure_gb);
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      EagerAggregationManyToOneAndManyToManyMultiplicityExact) {
   auto db = OpenFreshDb("rocksql_p45a_eager_m2m");
   ASSERT_NE(db, nullptr);
@@ -323,7 +323,7 @@ TEST(Phase45aEagerAggAndTopNTest,
   AssertEagerAggMatchesBaseline(sess, sql);
 }
 
-TEST(Phase45aEagerAggAndTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
+TEST(EagerAggPartitionedTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
   auto db = OpenFreshDb("rocksql_p45a_eager_left");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -379,7 +379,7 @@ TEST(Phase45aEagerAggAndTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
   AssertEagerAggMatchesBaseline(sess, sql_rhs_cnt);
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      EagerAggregationSafetyGuardsBlockUnsoundOrUnprofitableRewrites) {
   auto db = OpenFreshDb("rocksql_p45a_eager_guards");
   ASSERT_NE(db, nullptr);
@@ -501,7 +501,7 @@ QueryResult AssertPartitionedTopNMatchesBaseline(Session& sess,
   return opt;
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNRowNumberRankDenseRankAndTieEviction) {
   auto db = OpenFreshDb("rocksql_p45a_ptopn_core");
   ASSERT_NE(db, nullptr);
@@ -607,7 +607,7 @@ TEST(Phase45aEagerAggAndTopNTest,
   }
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNEmptyOrderByEmptyPartSortElimAndZeroKGuard) {
   auto db = OpenFreshDb("rocksql_p45a_ptopn_edge");
   ASSERT_NE(db, nullptr);
@@ -671,7 +671,7 @@ TEST(Phase45aEagerAggAndTopNTest,
   }
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNWorkMemSpillFallbackAndZeroMemoryLeak) {
   auto db = OpenFreshDb("rocksql_p45a_ptopn_spill");
   ASSERT_NE(db, nullptr);
@@ -736,7 +736,7 @@ TEST(Phase45aEagerAggAndTopNTest,
 // Hardening Regressions (Findings 1, 4, 6)
 // =============================================================================
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      EagerAggLeftJoinNullableRhsGuardsNonNullStrictArgsAndOverflow) {
   auto db = OpenFreshDb("rocksql_p45a_harden_eager");
   ASSERT_NE(db, nullptr);
@@ -836,7 +836,7 @@ TEST(Phase45aEagerAggAndTopNTest,
   }
 }
 
-TEST(Phase45aEagerAggAndTopNTest,
+TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNDoesNotBypassPrecedingFaultingSiblingConjunct) {
   auto db = OpenFreshDb("rocksql_p45a_harden_topn_fault");
   ASSERT_NE(db, nullptr);

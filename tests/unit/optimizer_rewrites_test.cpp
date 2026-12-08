@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_2a_rewrites_test.cpp — Phase 4.2a Optimizer Rewrites Unit
+// tests/unit/optimizer_rewrites_test.cpp — Phase 4.2a Optimizer Rewrites Unit
 // Tests
 // =============================================================================
 
@@ -77,7 +77,7 @@ const LogicalPlanNode* FindFirstNode(const LogicalPlanNode* node,
   return nullptr;
 }
 
-TEST(Phase42aRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
+TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
   auto dir = FreshTestDir("rocksql_p42a_cnf");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -238,7 +238,7 @@ TEST(Phase42aRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
   }
 }
 
-TEST(Phase42aRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
+TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   auto dir = FreshTestDir("rocksql_p42a_agg_subq");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -389,7 +389,7 @@ TEST(Phase42aRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   }
 }
 
-TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
+TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   auto dir = FreshTestDir("rocksql_p42a_union_cte");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -577,7 +577,7 @@ TEST(Phase42aRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   }
 }
 
-TEST(Phase42aRewritesTest,
+TEST(OptimizerRewritesTest,
      EquivalenceClassRangePropagationContradictionsAndCteIdempotency) {
   auto dir = FreshTestDir("rocksql_p42a_ec_range");
   DbConfig cfg;
@@ -800,7 +800,7 @@ TEST(Phase42aRewritesTest,
   }
 }
 
-TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
+TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   auto dir = FreshTestDir("rocksql_p42a_large_in");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -1018,8 +1018,8 @@ TEST(Phase42aRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
   }
 }
 
-TEST(ReviewFindingsRegressionSuite,
-     Phase42aCteDependentJoinFaultOrderEcContradictionAndRuntimeFilterSafety) {
+TEST(OptimizerRewritesTest,
+     CteDependentJoinFaultOrderEcContradictionAndRuntimeFilterSafety) {
   auto dir = FreshTestDir("rocksql_p42a_rev_findings");
   DbConfig cfg;
   cfg.data_dir = dir.string();

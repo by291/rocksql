@@ -242,7 +242,7 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
   }
 }
 
-TEST(DmlIndexParserBinderTest, Phase1TransactionControlParsingAndRejections) {
+TEST(DmlIndexParserBinderTest, TransactionControlParsingAndRejections) {
   TempCatalogEnv env("rocksql_phase1_txn_ctrl_test");
 
   // 1. BEGIN / START TRANSACTION access modes, options, and last-option-wins.

@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_3b_agg_radix_sort_test.cpp — Phase 5.3b Unit Tests
+// tests/unit/agg_radix_sort_test.cpp — Phase 5.3b Unit Tests
 // =============================================================================
 //
 // Verifies Phase 5.3b deliverables in isolation:
@@ -28,7 +28,6 @@
 #include <string>
 #include <vector>
 
-#include "binder/bound_expr.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -102,7 +101,7 @@ void ExpectValuesEqual(const Value& actual, const Value& expected,
 // Task 1: `AggregateFunction::update_batch` & `combine_batch` Parity & Errors
 // =============================================================================
 
-TEST(Phase53bTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
+TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
   const auto& reg = FunctionRegistry::Instance();
 
   // Verify the 7 core aggregates expose non-null `update_batch` and
@@ -562,7 +561,7 @@ TEST(Phase53bTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
   }
 }
 
-TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
+TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   // 1. `AggStateArena` progressive block sizing (4 -> 8 -> 16 -> 32 -> 64 KiB
   //    cap), >64 KiB oversized slot, mixed alignment, zero-slot safety, pointer
   //    stability, and exact `MemoryTracker` zero-leak accounting.
@@ -1068,7 +1067,7 @@ TEST(Phase53bTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   }
 }
 
-TEST(Phase53bTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
+TEST(AggRadixSortTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
   // 1. `BuildSortPrefixPlan` budget and exactness verification (including
   //    trailing `SQL_NULL` after 16 active bytes).
   {

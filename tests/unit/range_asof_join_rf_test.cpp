@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_5b_test.cpp — Phase 5.5b Unit Tests
+// tests/unit/range_asof_join_rf_test.cpp — Phase 5.5b Unit Tests
 // =============================================================================
 //
 // Exercises all Phase 5.5b Executor v2 capabilities:
@@ -114,7 +114,7 @@ void ExpectRowsEqual(std::string_view label,
 // Task 1: PhysicalRangeJoin — SINGLE_INEQ, INTERVAL, Equi+Band, NaN, Spill, DOP
 // -----------------------------------------------------------------------------
 
-TEST(Phase55bTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
+TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
   TempDbDir dir("rocksql_p55b_range_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -349,7 +349,7 @@ TEST(Phase55bTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
 // Tie-Breakers, NaN Total Order, Sort Elimination & Spill Parity
 // -----------------------------------------------------------------------------
 
-TEST(Phase55bTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
+TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
   TempDbDir dir("rocksql_p55b_asof_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -592,7 +592,7 @@ TEST(Phase55bTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
 // Overflow Bloom Synthesis, Multi-Column Composite RF & IndexScan Point Push
 // -----------------------------------------------------------------------------
 
-TEST(Phase55bTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
+TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
   MemoryManager mem_mgr;
 
   // 1. Dense integer bitset (`distinct <= 128`, `span <= 4096`): 0% FP!
@@ -793,7 +793,7 @@ TEST(Phase55bTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPoint
 // Breakers + Automatic SQL Composite RF & AQE-3 DAG Ordering Guard
 // -----------------------------------------------------------------------------
 
-TEST(Phase55bTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
+TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
   TempDbDir dir("rocksql_p55b_transitive_rf");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -941,7 +941,7 @@ TEST(Phase55bTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql
 // Task 5: Fine-Grained EXPLAIN (ANALYZE, BUFFERS) Execution Profiling
 // ============================================================================
 
-TEST(Phase55bTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
+TEST(RangeAsOfJoinRfTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
   TempDbDir dir("rocksql_p55b_explain_buffers");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -1117,7 +1117,7 @@ TEST(Phase55bTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
 // Whole-Branch Code Review Regressions (Critical #1/#2, Important #1/#2/#3)
 // ============================================================================
 
-TEST(Phase55bTest, WholeBranchReviewFindingsRegressions) {
+TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
   TempDbDir dir("rocksql_p55b_review_regressions");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();

@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase5_1a_exec_hardening_test.cpp — Phase 5.1a Execution Unit Tests
+// tests/unit/exec_hardening_telemetry_test.cpp — Phase 5.1a Execution Unit Tests
 // =============================================================================
 //
 // Verifies Phase 5.1a executor hardening deliverables in isolation:
@@ -114,7 +114,7 @@ class RepetitiveSortSource final : public PhysicalSource {
 // Task 2: Spill Compression Telemetry & `enable_spill_compression` GUC
 // =============================================================================
 
-TEST(Phase51aTest, SpillCompressionTelemetryFormatting) {
+TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
   auto plan = std::make_unique<PhysicalValuesNode>(
       std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}}},
       std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
@@ -154,7 +154,7 @@ TEST(Phase51aTest, SpillCompressionTelemetryFormatting) {
   EXPECT_EQ(raw_out.find("raw="), std::string::npos) << raw_out;
 }
 
-TEST(Phase51aTest, MemoryTrackerRecordsUncompressedBytes) {
+TEST(ExecHardeningTelemetryTest, MemoryTrackerRecordsUncompressedBytes) {
   MemoryManager mgr(0);
   MemoryTracker tracker(&mgr, 64u * 1024u);
 
@@ -173,7 +173,7 @@ TEST(Phase51aTest, MemoryTrackerRecordsUncompressedBytes) {
   EXPECT_EQ(tracker.spilled_uncompressed_bytes(), 21024u);
 }
 
-TEST(Phase51aTest, SortSpillRespectsEnableSpillCompressionGuc) {
+TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
   ScopedTestTempDir tmp("sort_compress_guc");
 
   auto run_sort = [&](bool enable_compression, uint64_t* out_disk_bytes,
@@ -370,7 +370,7 @@ std::vector<std::vector<Value>> PullAllRows(Pipeline* pipe) {
 
 }  // namespace
 
-TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
+TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
   MemoryManager mgr(0);
   ExecContext ctx;
   ctx.services.memory_manager = &mgr;
@@ -487,7 +487,7 @@ TEST(Phase51aTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
-TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
+TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
   MemoryManager mgr(0);
   ExecContext ctx;
   ctx.services.memory_manager = &mgr;
@@ -566,7 +566,7 @@ TEST(Phase51aTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
-TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
+TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
   ScopedTestTempDir tmp("par_left_null_rf");
   DbConfig cfg;
   cfg.data_dir = tmp.path();
@@ -638,7 +638,7 @@ TEST(Phase51aTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
   EXPECT_EQ(mgr.CurrentBytes(), 0u);
 }
 
-TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
+TEST(ExecHardeningTelemetryTest, ParallelChainedLeftJoinsCombineCleanly) {
   MemoryManager mgr(0);
   ParallelExecutor par_exec(4);
 
@@ -726,7 +726,7 @@ TEST(Phase51aTest, ParallelChainedLeftJoinsCombineCleanly) {
 // Task 4: Lock-Free Stage-Local Telemetry Accumulators (`AddStatsBatch`)
 // =============================================================================
 
-TEST(Phase51aTest, AddStatsBatchAccumulatesUnderSingleLock) {
+TEST(ExecHardeningTelemetryTest, AddStatsBatchAccumulatesUnderSingleLock) {
   const std::vector<ColumnSchema> schema{{"x", LogicalType{TypeId::INT4}}};
   PhysicalValuesNode node_a(schema, {});
   PhysicalValuesNode node_b(schema, {});
@@ -749,7 +749,7 @@ TEST(Phase51aTest, AddStatsBatchAccumulatesUnderSingleLock) {
   EXPECT_DOUBLE_EQ(table.records[1].elapsed_ms, 0.5);
 }
 
-TEST(Phase51aTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
+TEST(ExecHardeningTelemetryTest, SequentialAndStreamingLocalTelemetryFlushOnce) {
   const std::vector<ColumnSchema> schema{
       {"k", LogicalType{TypeId::INT4}},
       {"v", LogicalType{TypeId::INT4}},

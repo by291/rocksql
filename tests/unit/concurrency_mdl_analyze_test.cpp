@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase6_4a_test.cpp — Phase 6.4a Sharded Locks, Registry, SSI &
+// tests/unit/concurrency_mdl_analyze_test.cpp — Phase 6.4a Sharded Locks, Registry, SSI &
 // Two-Phase Short-Snapshot ANALYZE Unit Tests
 // =============================================================================
 //
@@ -118,7 +118,7 @@ WriteSetMap MakeWriteSet(uint32_t table_id, std::vector<std::string> keys) {
 // 1. H8.1 / H8.2 — 6x6 Lock Conflict Matrix, Lattice Join & Fairness
 // =============================================================================
 
-TEST(Phase6_4aTest, SixModeSymmetricConflictMatrixAndLatticeJoin) {
+TEST(ConcurrencyMdlAnalyzeTest, SixModeSymmetricConflictMatrixAndLatticeJoin) {
   constexpr std::array<RowLockMode, 6> kModes = {
       RowLockMode::ACCESS_SHARE,        RowLockMode::ROW_EXCLUSIVE,
       RowLockMode::SHARE_UPDATE_EXCLUSIVE, RowLockMode::SHARE_LOCK,
@@ -185,7 +185,7 @@ TEST(Phase6_4aTest, SixModeSymmetricConflictMatrixAndLatticeJoin) {
   }
 }
 
-TEST(Phase6_4aTest, ReentrancyMetadataRefreshAndSavepointDowngradeNotify) {
+TEST(ConcurrencyMdlAnalyzeTest, ReentrancyMetadataRefreshAndSavepointDowngradeNotify) {
   LockManager lm;
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "items");
 
@@ -243,7 +243,7 @@ TEST(Phase6_4aTest, ReentrancyMetadataRefreshAndSavepointDowngradeNotify) {
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(Phase6_4aTest, ConflictAwareFairnessOnlineDdlNeverBlocksSelect) {
+TEST(ConcurrencyMdlAnalyzeTest, ConflictAwareFairnessOnlineDdlNeverBlocksSelect) {
   LockManager lm;
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "orders");
 
@@ -304,7 +304,7 @@ TEST(Phase6_4aTest, ConflictAwareFairnessOnlineDdlNeverBlocksSelect) {
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(Phase6_4aTest, DynamicSixModeUpgradeDeadlockAndSavepointWfgRefresh) {
+TEST(ConcurrencyMdlAnalyzeTest, DynamicSixModeUpgradeDeadlockAndSavepointWfgRefresh) {
   LockManager lm;
   const std::string k1 = LockManager::EncodeTableMdlKey("public", "k1");
   const std::string k2 = LockManager::EncodeTableMdlKey("public", "k2");
@@ -426,7 +426,7 @@ TEST(Phase6_4aTest, DynamicSixModeUpgradeDeadlockAndSavepointWfgRefresh) {
   EXPECT_TRUE(lm.Snapshot().empty());
 }
 
-TEST(Phase6_4aTest, SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
+TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
   LockManager lm;
 
   // 1. Cross-layer AB-BA deadlock (`RELATION` MDL key <-> `TUPLE` row key):
@@ -539,7 +539,7 @@ TEST(Phase6_4aTest, SixteenThreadCrossShardStressAndCrossLayerMdlRowDeadlock) {
 // 2. H8.3 — 16-Thread Dekker `seq_cst` ActiveTxnRegistry Stress & OLAP Skip
 // =============================================================================
 
-TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
+TEST(ConcurrencyMdlAnalyzeTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
   detail::ActiveTxnRegistry registry;
   CommitWatermarkTracker watermark(1);
 
@@ -636,7 +636,7 @@ TEST(Phase6_4aTest, SixteenThreadActiveTxnRegistryDekkerNoOvershootAndIdle) {
             watermark.VisibleTs());
 }
 
-TEST(Phase6_4aTest,
+TEST(ConcurrencyMdlAnalyzeTest,
      ActiveTxnRegistryTransientPrePinAndIdleAdvanceNeverWedgeWatermark) {
   detail::ActiveTxnRegistry registry;
   CommitWatermarkTracker watermark(10);
@@ -735,7 +735,7 @@ TEST(Phase6_4aTest,
 // 3. H8.4 — Table-Sharded SsiManager, Batch `OnReadPoints` & 256-Key Escalation
 // =============================================================================
 
-TEST(Phase6_4aTest, SsiCrossTableConcurrentReadsSameShardBatchAndEscalation) {
+TEST(ConcurrencyMdlAnalyzeTest, SsiCrossTableConcurrentReadsSameShardBatchAndEscalation) {
   SsiManager ssi;
 
   // 1. Concurrent cross-table reads under `shared_lock(graph_mu)` plus
@@ -897,7 +897,7 @@ TEST(Phase6_4aTest, SsiCrossTableConcurrentReadsSameShardBatchAndEscalation) {
 //    Parity & Immediate MVCC Unpinning Before Phase 2
 // =============================================================================
 
-TEST(Phase6_4aTest, TwoPhaseAnalyzeExactParityAndImmediateSnapshotUnpin) {
+TEST(ConcurrencyMdlAnalyzeTest, TwoPhaseAnalyzeExactParityAndImmediateSnapshotUnpin) {
   const auto dir = FreshUnitDir("two_phase_analyze");
 
   DbConfig cfg;

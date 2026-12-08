@@ -689,7 +689,7 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
   }
 }
 
-TEST(ParserTest, Phase22cSchemaViewAndSearchPathStatements) {
+TEST(ParserTest, SchemaViewAndSearchPathStatements) {
   // 1. CREATE / DROP / ALTER SCHEMA.
   {
     auto r = Parser::Parse(

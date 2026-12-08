@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/phase4_3a_extended_stats_test.cpp
+// tests/unit/extended_stats_test.cpp
 // =============================================================================
 //
 // Unit tests for Phase 4.3a (Extended Multi-Column Statistics):
@@ -73,7 +73,7 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 // Task 1: Catalog Metadata, Overlay, Savepoints, Persistence & pg_catalog Views
 // =============================================================================
 
-TEST(Phase43aExtendedStatsTest,
+TEST(ExtendedStatsTest,
      CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
   const std::filesystem::path dir = MakeFreshDir("catalog_overlay_persist");
   uint32_t table_id = 0;
@@ -320,7 +320,7 @@ TEST(Phase43aExtendedStatsTest,
 // Task 2: SQL CREATE/DROP STATISTICS Parser/Binder, MDL & Cascade Lifecycle
 // =============================================================================
 
-TEST(Phase43aExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
+TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("ddl_lifecycle");
   cfg.sync_wal = false;
@@ -475,7 +475,7 @@ TEST(Phase43aExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
 // Task 3: Row-Level Reservoir Collection in `AnalyzeSingleTable`
 // =============================================================================
 
-TEST(Phase43aExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
+TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("analyze_collect");
   cfg.sync_wal = false;
@@ -702,7 +702,7 @@ TEST(Phase43aExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
 // Task 4: GUCs, `scan_instance_id` & Multi-Column Selectivity Engine
 // =============================================================================
 
-TEST(Phase43aExtendedStatsTest,
+TEST(ExtendedStatsTest,
      MultiColSelectivityMcvDepsBackoffSplitIndexAndSelfJoin) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("multi_col_selectivity");
@@ -1011,7 +1011,7 @@ TEST(Phase43aExtendedStatsTest,
   }
 }
 
-TEST(Phase43aExtendedStatsTest,
+TEST(ExtendedStatsTest,
      MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
   auto dir = MakeFreshDir("task5_groupby_distinct");
   DbConfig cfg;
@@ -1187,7 +1187,7 @@ TEST(Phase43aExtendedStatsTest,
   }
 }
 
-TEST(Phase43aExtendedStatsTest, ReviewHardeningRegressions) {
+TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
   auto dir = MakeFreshDir("review_hardening");
   DbConfig cfg;
   cfg.data_dir = dir.string();
