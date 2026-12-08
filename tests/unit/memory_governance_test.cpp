@@ -24,20 +24,30 @@
 #include <thread>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/config.hpp"
-#include "common/status.hpp"
-#include "execution/exec_context.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/memory_pool.hpp"
+#include "common/status.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/fk_enforcer.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
+#include "execution/operators/join_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
+#include "execution/pipeline.hpp"
+#include "execution/stats/stats_analyzer.hpp"
 #include "execution/tuple_utils.hpp"
+#include "planner/physical_expr.hpp"
 #include "planner/physical_plan.hpp"
+#include "runtime/data_chunk.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -45,6 +55,42 @@ namespace {
 
 constexpr uint64_t kKiB = 1024ULL;
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+
+class ScopedUnitTempDir {
+ public:
+  explicit ScopedUnitTempDir(std::string_view tag) {
+    static std::atomic<uint64_t> seq{1};
+    path_ = std::filesystem::temp_directory_path() /
+            ("rocksql_mem_unit_" + std::string(tag) + "_" +
+             std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    std::filesystem::create_directories(path_, ec);
+  }
+
+  ~ScopedUnitTempDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+
+  [[nodiscard]] std::string Path() const { return path_.string(); }
+
+  [[nodiscard]] size_t CountSpillFiles() const {
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(path_, ec)) {
+      if (entry.is_regular_file() &&
+          entry.path().filename().string().ends_with(".spill")) {
+        ++n;
+      }
+    }
+    return n;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
 
 TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
   // 1. Verify cache-line alignment of `RootMemoryPool` and `SpillableStageGroup`.
@@ -858,6 +904,515 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     ASSERT_FALSE(upd_dup.ok());
     EXPECT_EQ(upd_dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
     EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  }
+}
+
+TEST(MemoryBlindSpotsUnit, SpillStreamScratchBuffersTrackedAndZeroLeak) {
+  ScopedUnitTempDir dir("spill_stream_scratch");
+  RootMemoryPool root(/*max_query_memory_bytes=*/512 * kKiB,
+                      /*oltp_shield_bytes=*/0);
+  {
+    // 512 KiB pool: 85% OLAP spillable soft cushion is ~435 KiB. Filling 400 KiB
+    // via `TryAdd` leaves `SpillStream`'s 64 KiB `write_buf_` (`force = true`)
+    // able to make forward progress past the soft cushion without self-OOMing.
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/512 * kKiB,
+                            /*is_spillable=*/true);
+    SpillEngine engine(dir.Path());
+
+    TrackedReservation ballast(&pool);
+    ASSERT_TRUE(ballast.TryAdd(400 * kKiB).ok());
+
+    SpillStream stream(dir.Path(), "unit_stream", SpillCompressionCodec::LZ4,
+                       &engine, &pool);
+    const std::string small_rec(16 * kKiB, 'A');
+    const std::string big_rec(192 * kKiB, 'B');
+
+    ASSERT_TRUE(stream.AppendRecord(small_rec).ok());
+    // Buffered in `write_buf_` (`kIoBufferBytes` = 64 KiB) backed by `pool`.
+    EXPECT_GE(pool.UsedBytes(), 400 * kKiB + SpillStream::kIoBufferBytes);
+    EXPECT_GT(root.QueryPeakBytes(), 400 * kKiB);
+
+    ASSERT_TRUE(stream.AppendRecord(big_rec).ok());
+    ASSERT_TRUE(stream.Flush().ok());
+    EXPECT_GT(stream.SpilledBytesDisk(), 0u);
+
+    ballast.Reset();
+
+    SpillStream::Reader reader = stream.NewReader();
+    ASSERT_TRUE(reader.status().ok());
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), small_rec);
+    // Reader read-ahead + frame buffers are tracked on `pool`.
+    EXPECT_GT(pool.UsedBytes(), SpillStream::kIoBufferBytes);
+    reader.Next();
+    ASSERT_TRUE(reader.Valid());
+    EXPECT_EQ(reader.Payload(), big_rec);
+    reader.Next();
+    EXPECT_FALSE(reader.Valid());
+    EXPECT_TRUE(reader.status().ok());
+
+    reader.Reset();
+    stream.Reset();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+    EXPECT_EQ(engine.GetStats().active_stream_files, 0u);
+  }
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+  EXPECT_EQ(dir.CountSpillFiles(), 0u);
+}
+
+TEST(MemoryBlindSpotsUnit, SeqScanRawRowArenaTrackedAndShrinks) {
+  RootMemoryPool root(/*max_query_memory_bytes=*/512 * kKiB,
+                      /*oltp_shield_bytes=*/0);
+  {
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0,
+                            /*is_spillable=*/false, MemoryClass::STANDARD);
+    PhysicalSeqScan::RawRowArena arena(&pool);
+
+    const std::string r1(512, 'x');
+    const std::string r_huge(384 * kKiB, 'y');
+    const std::string r_oom(200 * kKiB, 'z');
+
+    ASSERT_TRUE(arena.Append(r1).ok());
+    const uint64_t after_small = pool.UsedBytes();
+    EXPECT_GT(after_small, 0u);
+
+    ASSERT_TRUE(arena.Append(r_huge).ok());
+    EXPECT_GT(arena.bytes.capacity(),
+              PhysicalSeqScan::RawRowArena::kMaxRetainedBytes);
+    EXPECT_GE(pool.UsedBytes(), 384 * kKiB);
+    EXPECT_EQ(arena.size(), 2u);
+    EXPECT_EQ(arena.Row(0), r1);
+    EXPECT_EQ(arena.Row(1), r_huge);
+
+    // Next oversized row pushes NON_SPILLABLE above 512 KiB -> clean `53200`.
+    const Status oom = arena.Append(r_oom);
+    ASSERT_FALSE(oom.ok());
+    EXPECT_EQ(oom.sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_EQ(arena.size(), 2u);
+    EXPECT_EQ(arena.Row(0), r1);
+    EXPECT_EQ(arena.Row(1), r_huge);
+
+    // `Clear()` shrinks retained arena bytes back down to `<= 256 KiB`.
+    arena.Clear();
+    EXPECT_TRUE(arena.empty());
+    EXPECT_LE(arena.bytes.capacity(),
+              PhysicalSeqScan::RawRowArena::kMaxRetainedBytes);
+    EXPECT_LT(pool.UsedBytes(), 300 * kKiB);
+
+    arena.Release();
+    EXPECT_EQ(pool.UsedBytes(), 0u);
+  }
+  EXPECT_EQ(root.QueryCurrentBytes(), 0u);
+}
+
+TEST(MemoryBlindSpotsUnit, FkEnforcerEnforcesNonSpillableCapAndZeroLeak) {
+  ScopedUnitTempDir dir("fk_unit");
+  DbConfig seed_cfg;
+  seed_cfg.data_dir = dir.Path() + "/db";
+  seed_cfg.sync_wal = false;
+  seed_cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(seed_cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  {
+    auto s = db->CreateSession();
+    ASSERT_TRUE(s->Execute("CREATE TABLE fk_u_p (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE fk_u_c ("
+             "  id INT PRIMARY KEY,"
+             "  pid INT REFERENCES fk_u_p(id) ON DELETE CASCADE,"
+             "  pad TEXT NOT NULL)")
+            .ok());
+  }
+
+  auto parent_tbl = db->catalog()->GetTable("public", "fk_u_p").value();
+  auto child_tbl = db->catalog()->GetTable("public", "fk_u_c").value();
+
+  RootMemoryPool tight_pool(/*max_query_memory_bytes=*/64 * kKiB,
+                            /*oltp_shield_bytes=*/0);
+  auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                      AccessMode::READ_WRITE);
+  ASSERT_NE(txn, nullptr);
+
+  ExecContext ctx;
+  ctx.services.catalog = db->catalog();
+  ctx.services.memory_pool = &tight_pool;
+  ctx.config.txn = txn.get();
+
+  {
+    FkEnforcer enforcer(txn.get(), db->catalog(), &ctx);
+    const std::string wide_pad(16 * kKiB, 'F');
+    Status last_st = Status::Ok();
+    for (int i = 1; i <= 16; ++i) {
+      last_st = enforcer.RecordChildRow(
+          child_tbl, {Value::MakeInt4(i), Value::MakeInt4(1),
+                      Value::MakeText(wide_pad)});
+      if (!last_st.ok()) {
+        break;
+      }
+    }
+    ASSERT_FALSE(last_st.ok());
+    EXPECT_EQ(last_st.sql_state(), SqlState::OUT_OF_MEMORY);
+    EXPECT_GT(tight_pool.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(tight_pool.NonSpillableBytes(), tight_pool.QueryCurrentBytes());
+
+    // Parent delete events also enforce the NON_SPILLABLE cap cleanly.
+    Status del_st = enforcer.RecordParentDelete(
+        parent_tbl, {Value::MakeInt4(1)});
+    if (del_st.ok()) {
+      del_st = enforcer.RecordParentDelete(
+          child_tbl, {Value::MakeInt4(99), Value::MakeInt4(1),
+                      Value::MakeText(std::string(64 * kKiB, 'D'))});
+      EXPECT_FALSE(del_st.ok());
+      EXPECT_EQ(del_st.sql_state(), SqlState::OUT_OF_MEMORY);
+    } else {
+      EXPECT_EQ(del_st.sql_state(), SqlState::OUT_OF_MEMORY);
+    }
+  }
+  // Destruction without `FinalizeAndVerify()` unwinds all tracked reservations.
+  EXPECT_EQ(tight_pool.QueryCurrentBytes(), 0u);
+  EXPECT_EQ(tight_pool.NonSpillableBytes(), 0u);
+  db->txn_manager()->Abort(txn.get());
+}
+
+TEST(MemoryBlindSpotsUnit,
+     StatsAnalyzerDistinctKeyHashesBoundedAndClearedOnCap) {
+  ScopedUnitTempDir dir("stats_ndv_hash_cap");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path() + "/db";
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 8 * kMiB;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  {
+    auto s = db->CreateSession();
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE ndv_hash_t (id INT PRIMARY KEY, body TEXT NOT "
+                   "NULL)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO ndv_hash_t "
+             "SELECT g, g::TEXT || '_' || repeat('N', 120) "
+             "FROM generate_series(1, 66000) AS g")
+            .ok());
+  }
+
+  auto tbl_res = db->catalog()->GetTable("public", "ndv_hash_t");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = tbl_res.value();
+
+  db->memory_pool()->ResetQueryPeakBytes();
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.config.txn = txn.get();
+
+    auto sample_res = ScanAndSampleTable(*txn, *tbl, &ctx);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+    ASSERT_TRUE(sample_res.ok()) << sample_res.status().message();
+
+    TableAnalyzeSample sample = std::move(sample_res).value();
+    ASSERT_EQ(sample.accs.size(), 2u);
+
+    // 66,000 > 65,536 trips `distinct_capped` and immediately clears + shrinks
+    // `distinct_keys` while keeping `tracked_distinct_bytes == 0`.
+    EXPECT_TRUE(sample.accs[0].distinct_capped);
+    EXPECT_TRUE(sample.accs[1].distinct_capped);
+    EXPECT_EQ(sample.accs[1].distinct_at_cap, 65536u);
+    EXPECT_TRUE(sample.accs[1].distinct_keys.empty());
+    EXPECT_EQ(sample.accs[1].distinct_keys.bucket_count(), 0u);
+    EXPECT_EQ(sample.accs[1].tracked_distinct_bytes, 0u);
+
+    // Live reservoir buffers remain explicitly accounted via `tracker`.
+    EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
+
+    auto stats_res = BuildTableStatsFromSample(*tbl, std::move(sample), &ctx);
+    ASSERT_TRUE(stats_res.ok()) << stats_res.status().message();
+    EXPECT_EQ(stats_res.value().row_count, 66000u);
+    EXPECT_GE(stats_res.value().column_stats[1].ndv, 65536u);
+    EXPECT_LE(stats_res.value().column_stats[1].ndv, 66000u);
+  }
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_LT(db->memory_pool()->QueryPeakBytes(), 8 * kMiB);
+}
+
+TEST(MemoryBlindSpotsUnit, HashJoinSingleKeySkewAllJoinTypesBounded) {
+  ScopedUnitTempDir dir("hj_skew_all_types");
+  {
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path() + "/db";
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto seed_db = Database::Open(seed_cfg);
+    ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+    auto s = seed_db.value()->CreateSession();
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE skew_b (id INT PRIMARY KEY, k INT NOT NULL, "
+                   "pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE skew_p (id INT PRIMARY KEY, k INT NOT NULL, "
+                   "pad TEXT NOT NULL)")
+            .ok());
+    // 400 rows x 200B pad (~88 KiB > 32 KiB work_mem), all sharing `k = 42`
+    // so the spilled partition hits `build_ht.Size() == 1` and splits across
+    // bounded BNL build slices.
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO skew_b "
+             "SELECT g, 42, repeat('B', 200) "
+             "FROM generate_series(1, 400) AS g")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "INSERT INTO skew_p "
+             "SELECT g, 42, repeat('P', 32) "
+             "FROM generate_series(391, 400) AS g")
+            .ok());
+  }
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path() + "/db";
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.work_mem_bytes = 32 * kKiB;
+  cfg.max_query_memory_bytes = 512 * kKiB;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto b_tbl = db->catalog()->GetTable("public", "skew_b").value();
+  auto p_tbl = db->catalog()->GetTable("public", "skew_p").value();
+
+  struct SkewCase {
+    JoinType join_type;
+    bool build_outer;
+    bool probe_outer;
+    bool output_build_first;
+    uint64_t expected_rows;
+  };
+  const std::vector<SkewCase> cases = {
+      {JoinType::INNER, false, false, true, 6u},
+      {JoinType::LEFT, true, false, true, 400u},
+      {JoinType::RIGHT, false, true, true, 10u},
+      {JoinType::FULL, true, true, true, 404u},
+      {JoinType::SEMI, false, false, false, 6u},
+      {JoinType::ANTI, false, false, false, 4u},
+      {JoinType::MARK, false, false, false, 10u},
+      {JoinType::SINGLE, false, false, false, 10u},
+  };
+
+  for (const SkewCase& tc : cases) {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    db->memory_pool()->ResetQueryPeakBytes();
+
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.services.spill_engine = db->spill_engine();
+    ctx.config.txn = txn.get();
+    ctx.config.work_mem_bytes = 32 * kKiB;
+    ctx.config.spill_dir = db->spill_dir();
+    ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        db->memory_pool(), MemoryClass::STANDARD);
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = tc.join_type;
+    state->build_outer = tc.build_outer;
+    state->probe_outer = tc.probe_outer;
+    state->output_build_first = tc.output_build_first;
+    state->build_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::TEXT}};
+    state->probe_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::TEXT}};
+    if (tc.join_type == JoinType::SEMI || tc.join_type == JoinType::ANTI) {
+      state->output_types = state->probe_types;
+    } else if (tc.join_type == JoinType::MARK) {
+      state->output_types = state->probe_types;
+      state->output_types.push_back(LogicalType{TypeId::BOOLEAN});
+    } else if (!tc.output_build_first) {
+      state->output_types = state->probe_types;
+      state->output_types.insert(state->output_types.end(),
+                                 state->build_types.begin(),
+                                 state->build_types.end());
+    } else {
+      state->output_types = state->build_types;
+      state->output_types.insert(state->output_types.end(),
+                                 state->probe_types.begin(),
+                                 state->probe_types.end());
+    }
+
+    // Residual: `(col[0] == col[3]) AND (col[0] >= 395)`. Symmetric on slots
+    // `{0, 3}` regardless of `output_build_first`; matches sit at the tail
+    // build slice (`395..400`), forcing all preceding slices to be scanned.
+    auto eq_ids = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4},
+                                                "id_a"),
+        std::make_unique<PhysicalColumnRefExpr>(3u, LogicalType{TypeId::INT4},
+                                                "id_b"));
+    auto ge_tail = std::make_unique<PhysicalBinaryExpr>(
+        BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<PhysicalColumnRefExpr>(0u, LogicalType{TypeId::INT4},
+                                                "id_a"),
+        std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(395)));
+    state->residual_condition = std::make_unique<PhysicalBoolExpr>(
+        BoolOp::AND, std::move(eq_ids), std::move(ge_tail));
+
+    std::vector<std::unique_ptr<PhysicalExpr>> b_keys;
+    b_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        1u, LogicalType{TypeId::INT4}, "k"));
+    std::vector<std::unique_ptr<PhysicalExpr>> p_keys;
+    p_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        1u, LogicalType{TypeId::INT4}, "k"));
+
+    {
+      auto b_scan = std::make_unique<PhysicalSeqScan>(
+          b_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+          std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+      auto b_sink = std::make_unique<HashJoinBuildSink>(
+          state, std::move(b_keys), &ctx);
+      Pipeline b_pipe(std::move(b_scan), {}, std::move(b_sink), nullptr, {},
+                      nullptr, nullptr, &ctx);
+      ASSERT_TRUE(b_pipe.Execute().ok());
+    }
+    ASSERT_TRUE(state->spilled);
+
+    uint64_t rows = 0;
+    uint64_t mark_true = 0;
+    uint64_t mark_false = 0;
+    {
+      auto p_scan = std::make_unique<PhysicalSeqScan>(
+          p_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+          std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+      std::vector<std::unique_ptr<PhysicalOperator>> ops;
+      ops.push_back(std::make_unique<HashJoinProbeOp>(
+          state, std::move(p_keys), /*residual=*/nullptr, &ctx));
+      Pipeline p_pipe(std::move(p_scan), std::move(ops), nullptr, nullptr, {},
+                      nullptr, nullptr, &ctx);
+
+      DataChunk out;
+      out.Initialize(state->output_types, kStandardVectorSize);
+      while (true) {
+        auto pull = p_pipe.PullNextChunk(&out);
+        ASSERT_TRUE(pull.ok()) << pull.status().message();
+        if (pull.value() == SourceResult::FINISHED) {
+          break;
+        }
+        rows += out.size();
+        if (tc.join_type == JoinType::MARK) {
+          for (size_t r = 0; r < out.size(); ++r) {
+            EXPECT_FALSE(out.data(3).IsNull(r));
+            if (out.data(3).GetBool(r)) {
+              ++mark_true;
+            } else {
+              ++mark_false;
+            }
+          }
+        }
+      }
+      p_pipe.CloseStream();
+    }
+    EXPECT_EQ(rows, tc.expected_rows)
+        << "join_type=" << static_cast<int>(tc.join_type);
+    if (tc.join_type == JoinType::MARK) {
+      EXPECT_EQ(mark_true, 6u);
+      EXPECT_EQ(mark_false, 4u);
+    }
+
+    state.reset();
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+    EXPECT_LE(db->memory_pool()->QueryPeakBytes(), 512 * kKiB);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(dir.CountSpillFiles(), 0u);
+  }
+
+  // Also verify `SINGLE` cardinality violation (`21000`) when >1 build match
+  // spans skewed slices without a narrowing residual predicate.
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.services.spill_engine = db->spill_engine();
+    ctx.config.txn = txn.get();
+    ctx.config.work_mem_bytes = 32 * kKiB;
+    ctx.config.spill_dir = db->spill_dir();
+    ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        db->memory_pool(), MemoryClass::STANDARD);
+
+    auto state = std::make_shared<HashJoinState>(&ctx);
+    state->join_type = JoinType::SINGLE;
+    state->output_build_first = false;
+    state->build_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::TEXT}};
+    state->probe_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                          LogicalType{TypeId::TEXT}};
+    state->output_types = state->probe_types;
+    state->output_types.insert(state->output_types.end(),
+                               state->build_types.begin(),
+                               state->build_types.end());
+
+    std::vector<std::unique_ptr<PhysicalExpr>> b_keys;
+    b_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        1u, LogicalType{TypeId::INT4}, "k"));
+    std::vector<std::unique_ptr<PhysicalExpr>> p_keys;
+    p_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+        1u, LogicalType{TypeId::INT4}, "k"));
+
+    auto b_scan = std::make_unique<PhysicalSeqScan>(
+        b_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+        std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+    auto b_sink =
+        std::make_unique<HashJoinBuildSink>(state, std::move(b_keys), &ctx);
+    Pipeline b_pipe(std::move(b_scan), {}, std::move(b_sink), nullptr, {},
+                    nullptr, nullptr, &ctx);
+    ASSERT_TRUE(b_pipe.Execute().ok());
+
+    auto p_scan = std::make_unique<PhysicalSeqScan>(
+        p_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+        std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        state, std::move(p_keys), /*residual=*/nullptr, &ctx));
+    Pipeline p_pipe(std::move(p_scan), std::move(ops), nullptr, nullptr, {},
+                    nullptr, nullptr, &ctx);
+
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    Status err = Status::Ok();
+    while (true) {
+      auto pull = p_pipe.PullNextChunk(&out);
+      if (!pull.ok()) {
+        err = pull.status();
+        break;
+      }
+      if (pull.value() == SourceResult::FINISHED) {
+        break;
+      }
+    }
+    p_pipe.CloseStream();
+    ASSERT_FALSE(err.ok());
+    EXPECT_EQ(err.sql_state(), SqlState::CARDINALITY_VIOLATION);
+
+    state.reset();
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(dir.CountSpillFiles(), 0u);
   }
 }
 

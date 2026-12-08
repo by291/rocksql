@@ -27,10 +27,22 @@
 #include <thread>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "common/config.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/operators/join_operators.hpp"
+#include "execution/operators/scan_operators.hpp"
+#include "execution/pipeline.hpp"
+#include "execution/stats/stats_analyzer.hpp"
+#include "execution/tuple_utils.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -385,6 +397,906 @@ TEST(MemoryGovernanceIntegrationTest,
     ASSERT_TRUE(ok_after.ok()) << ok_after.status().message();
     EXPECT_EQ(ok_after.value().back().rows[0][0].GetInt8(), 250);
   }
+}
+
+namespace {
+
+class ScopedBlindSpotDir {
+ public:
+  explicit ScopedBlindSpotDir(std::string_view tag) {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    path_ = std::filesystem::temp_directory_path() /
+            ("rocksql_blindspot_" + std::string(tag) + "_" + std::to_string(ts));
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+    std::filesystem::create_directories(path_, ec);
+  }
+  ~ScopedBlindSpotDir() noexcept {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  [[nodiscard]] std::string Path() const { return path_.string(); }
+
+  [[nodiscard]] size_t CountSpillFiles() const {
+    size_t n = 0;
+    const auto tmp = path_ / "tmp";
+    std::error_code ec;
+    if (!std::filesystem::exists(tmp, ec)) {
+      return 0;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(tmp, ec)) {
+      if (entry.path().extension() == ".spill") {
+        ++n;
+      }
+    }
+    return n;
+  }
+
+ private:
+  std::filesystem::path path_;
+};
+
+std::string JoinExplainLines(const QueryResult& qr) {
+  std::string full;
+  for (const auto& row : qr.rows) {
+    if (!row.empty()) {
+      full += row[0].GetText();
+      full += '\n';
+    }
+  }
+  return full;
+}
+
+struct RootPoolReserveGuard {
+  RootMemoryPool* pool = nullptr;
+  uint64_t bytes = 0;
+  MemoryPoolKind tier = MemoryPoolKind::OLAP_SPILLABLE;
+
+  ~RootPoolReserveGuard() noexcept {
+    if (pool != nullptr && bytes > 0) {
+      pool->Release(bytes, tier);
+    }
+  }
+};
+
+}  // namespace
+
+TEST(MemoryBlindSpots, NestedLoopJoinRightFullSpillsAndBuildEnforcesCap) {
+  // 1. `RIGHT`/`FULL` NLJ with tight `work_mem` spills probe output chunks via
+  //    `TupleDataCollection`/`SpillStream` without blowing `max_query_memory`.
+  {
+    ScopedBlindSpotDir dir("nlj_full_spill");
+    DbConfig cfg;
+    cfg.data_dir = dir.Path();
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+    cfg.work_mem_bytes = 64 * kKiB;
+    cfg.max_query_memory_bytes = 512 * kKiB;
+
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ASSERT_TRUE(sess->Execute(
+                        "CREATE TABLE nlj_l (id INT PRIMARY KEY, v INT NOT NULL, "
+                        "pad TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(sess->Execute(
+                        "CREATE TABLE nlj_r (id INT PRIMARY KEY, v INT NOT NULL, "
+                        "pad TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(sess->Execute(
+                        "INSERT INTO nlj_l "
+                        "SELECT g, g, repeat('L', 350) "
+                        "FROM generate_series(1, 200) AS g")
+                    .ok());
+    ASSERT_TRUE(sess->Execute(
+                        "INSERT INTO nlj_r "
+                        "SELECT g, 1, repeat('R', 350) "
+                        "FROM generate_series(1, 20) AS g")
+                    .ok());
+
+    db->memory_pool()->ResetQueryPeakBytes();
+    auto exp = sess->Execute(
+        "EXPLAIN ANALYZE SELECT l.id, r.id, l.pad, r.pad "
+        "FROM nlj_l l FULL JOIN nlj_r r ON l.v + r.v >= 0");
+    ASSERT_TRUE(exp.ok()) << exp.status().message();
+    const std::string plan = JoinExplainLines(exp.value().back());
+    EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("spill="), std::string::npos)
+        << "FULL NLJ probe output should spill under 64 KiB work_mem:\n"
+        << plan;
+    EXPECT_LE(db->memory_pool()->QueryPeakBytes(), 512 * kKiB);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(dir.CountSpillFiles(), 0u);
+
+    // Also drain all rows through a streaming portal and check exact row count.
+    ASSERT_TRUE(sess->Parse(
+                        "st_nlj_full",
+                        "SELECT l.id, r.id, l.pad, r.pad "
+                        "FROM nlj_l l FULL JOIN nlj_r r ON l.v + r.v >= 0",
+                        {})
+                    .ok());
+    ASSERT_TRUE(sess->BindText("p_nlj_full", "st_nlj_full", {}).ok());
+    size_t total_rows = 0;
+    while (true) {
+      auto step = sess->ExecutePortal("p_nlj_full", /*max_rows=*/256);
+      ASSERT_TRUE(step.ok()) << step.status().message();
+      total_rows += step.value().rows.size();
+      if (!step.value().suspended) {
+        break;
+      }
+    }
+    EXPECT_EQ(total_rows, 4000u);
+    ASSERT_TRUE(sess->ClosePortal("p_nlj_full").ok());
+    ASSERT_TRUE(sess->CloseStatement("st_nlj_full").ok());
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(dir.CountSpillFiles(), 0u);
+  }
+
+  // 2. Oversized NLJ build fails cleanly with `53200 OUT_OF_MEMORY`.
+  {
+    ScopedBlindSpotDir dir("nlj_build_oom");
+    {
+      DbConfig seed_cfg;
+      seed_cfg.data_dir = dir.Path();
+      seed_cfg.sync_wal = false;
+      seed_cfg.gc_interval_ms = 0;
+      auto seed_db = Database::Open(seed_cfg);
+      ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+      auto s = seed_db.value()->CreateSession();
+      ASSERT_TRUE(s->Execute(
+                       "CREATE TABLE nlj_big (id INT PRIMARY KEY, "
+                       "v INT NOT NULL, pad TEXT NOT NULL)")
+                      .ok());
+      ASSERT_TRUE(s->Execute(
+                       "INSERT INTO nlj_big "
+                       "SELECT g, g, repeat('B', 1500) "
+                       "FROM generate_series(1, 400) AS g")
+                      .ok());
+    }
+
+    DbConfig cfg;
+    cfg.data_dir = dir.Path();
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+    cfg.max_query_memory_bytes = 256 * kKiB;
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    auto oom = sess->Execute(
+        "SELECT SUM(octet_length(a.pad) + octet_length(b.pad)) "
+        "FROM nlj_big a CROSS JOIN nlj_big b");
+    ASSERT_FALSE(oom.ok());
+    EXPECT_EQ(oom.status().sql_state(), SqlState::OUT_OF_MEMORY)
+        << oom.status().message();
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  }
+}
+
+TEST(MemoryBlindSpots, FkEnforcerCascadeEnforcesNonSpillableCap) {
+  ScopedBlindSpotDir dir("fk_cascade_oom");
+  {
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path();
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto seed_db = Database::Open(seed_cfg);
+    ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+    auto s = seed_db.value()->CreateSession();
+    ASSERT_TRUE(s->Execute("CREATE TABLE fk_p (id INT PRIMARY KEY)").ok());
+    ASSERT_TRUE(
+        s->Execute(
+             "CREATE TABLE fk_c ("
+             "  id INT PRIMARY KEY,"
+             "  pid INT REFERENCES fk_p(id) ON DELETE CASCADE ON UPDATE CASCADE,"
+             "  pad TEXT NOT NULL)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO fk_p SELECT g FROM generate_series(1, 10) AS g")
+            .ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO fk_c "
+                     "SELECT g, ((g - 1) % 10) + 1, repeat('F', 1500) "
+                     "FROM generate_series(1, 300) AS g")
+                    .ok());
+  }
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 256 * kKiB;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  auto del = sess->Execute("DELETE FROM fk_p");
+  ASSERT_FALSE(del.ok());
+  EXPECT_EQ(del.status().sql_state(), SqlState::OUT_OF_MEMORY)
+      << del.status().message();
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->TxnWriteBytes(), 0u);
+
+  auto upd = sess->Execute("UPDATE fk_p SET id = id + 100");
+  ASSERT_FALSE(upd.ok());
+  EXPECT_EQ(upd.status().sql_state(), SqlState::OUT_OF_MEMORY)
+      << upd.status().message();
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->TxnWriteBytes(), 0u);
+
+  auto cnt = sess->Execute("SELECT COUNT(*) FROM fk_c");
+  ASSERT_TRUE(cnt.ok()) << cnt.status().message();
+  EXPECT_EQ(cnt.value().back().rows[0][0].GetInt8(), 300);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
+TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
+  ScopedBlindSpotDir dir("parallel_gather_fallback");
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 2 * kMiB;
+  cfg.parallel_query_threads = 4;
+  cfg.max_parallel_workers_per_gather = 4;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  {
+    auto seed = db->CreateSession();
+    ASSERT_TRUE(seed->Execute(
+                        "CREATE TABLE pg_wide ("
+                        "  id INT PRIMARY KEY, grp INT NOT NULL, "
+                        "  v1 BIGINT NOT NULL, v2 BIGINT NOT NULL, "
+                        "  v3 BIGINT NOT NULL, v4 BIGINT NOT NULL, "
+                        "  v5 BIGINT NOT NULL, v6 BIGINT NOT NULL, "
+                        "  v7 BIGINT NOT NULL, v8 BIGINT NOT NULL, "
+                        "  pad TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(seed->Execute(
+                        "INSERT INTO pg_wide "
+                        "SELECT g, g % 10, g, g * 2, g * 3, g * 4, "
+                        "       g * 5, g * 6, g * 7, g * 8, repeat('P', 120) "
+                        "FROM generate_series(1, 4096) AS g")
+                    .ok());
+    ASSERT_TRUE(seed->Execute("ANALYZE pg_wide").ok());
+  }
+
+  auto tbl_res = db->catalog()->GetTable("public", "pg_wide");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = tbl_res.value();
+
+  auto run_gather_pipeline = [&](bool fill_olap_95, bool* out_used_parallel,
+                                 uint64_t* out_rows) {
+    *out_used_parallel = false;
+    *out_rows = 0;
+
+    RootPoolReserveGuard olap_fill;
+    if (fill_olap_95) {
+      const uint64_t fill_bytes = (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
+      db->memory_pool()->ForceReserve(fill_bytes, MemoryPoolKind::OLAP_SPILLABLE);
+      olap_fill.pool = db->memory_pool();
+      olap_fill.bytes = fill_bytes;
+    }
+
+    auto txn =
+        db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                 AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.services.spill_engine = db->spill_engine();
+    ctx.services.parallel_executor = db->parallel_executor();
+    ctx.services.olap_gate = db->olap_gate();
+    ctx.config.txn = txn.get();
+    ctx.config.max_parallel_workers = 4;
+    ctx.config.min_parallel_rows = 4096.0;
+    ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        db->memory_pool(), MemoryClass::STANDARD);
+
+    std::vector<uint32_t> cols(11);
+    for (uint32_t c = 0; c < 11; ++c) {
+      cols[c] = c;
+    }
+    auto scan = std::make_unique<PhysicalSeqScan>(
+        tbl, cols, txn.get(), std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+    Pipeline pipe(std::move(scan), {}, nullptr, nullptr, {}, nullptr, nullptr,
+                  &ctx);
+
+    DataChunk chunk;
+    chunk.Initialize(pipe.IsUsingParallelGather() ? std::vector<LogicalType>{}
+                                                : ExtractSchemaTypes(
+                                                      [&]() {
+                                                        std::vector<ColumnSchema> s;
+                                                        for (const auto& c : tbl->columns) {
+                                                          s.push_back({c.name, c.type});
+                                                        }
+                                                        return s;
+                                                      }()),
+                     kStandardVectorSize);
+
+    auto first_res = pipe.PullNextChunk(&chunk);
+    ASSERT_TRUE(first_res.ok()) << first_res.status().message();
+    *out_used_parallel = pipe.IsUsingParallelGather();
+    if (first_res.value() == SourceResult::HAVE_MORE_OUTPUT) {
+      *out_rows += chunk.size();
+      while (true) {
+        auto next_res = pipe.PullNextChunk(&chunk);
+        ASSERT_TRUE(next_res.ok()) << next_res.status().message();
+        if (next_res.value() == SourceResult::FINISHED) {
+          break;
+        }
+        *out_rows += chunk.size();
+      }
+    }
+    pipe.CloseStream();
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  };
+
+  // Baseline under relaxed budget uses ParallelGather and accounts peak bytes.
+  bool used_parallel_ok = false;
+  uint64_t rows_ok = 0;
+  db->memory_pool()->ResetQueryPeakBytes();
+  run_gather_pipeline(/*fill_olap_95=*/false, &used_parallel_ok, &rows_ok);
+  EXPECT_TRUE(used_parallel_ok);
+  EXPECT_EQ(rows_ok, 4096u);
+  EXPECT_GT(db->memory_pool()->QueryPeakBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+
+  // When OLAP headroom is 95% exhausted, ParallelGather reservation fails cleanly
+  // and falls back to serial 1-chunk execution without raising `53200`.
+  bool used_parallel_95 = true;
+  uint64_t rows_95 = 0;
+  run_gather_pipeline(/*fill_olap_95=*/true, &used_parallel_95, &rows_95);
+  EXPECT_FALSE(used_parallel_95);
+  EXPECT_EQ(rows_95, 4096u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+
+  // Also verify SQL streaming Portal completes without `53200` under 95% fill.
+  {
+    const uint64_t fill_bytes = (db->memory_pool()->OlapCapBytes() * 95u) / 100u;
+    db->memory_pool()->ForceReserve(fill_bytes, MemoryPoolKind::OLAP_SPILLABLE);
+    RootPoolReserveGuard olap_fill{db->memory_pool(), fill_bytes,
+                                   MemoryPoolKind::OLAP_SPILLABLE};
+
+    auto sess = db->CreateSession();
+    ASSERT_TRUE(sess->Parse(
+                        "st_pg_fb",
+                        "SELECT id, v1, v2, v3, v4, v5, v6, v7, v8, pad "
+                        "FROM pg_wide",
+                        {})
+                    .ok());
+    ASSERT_TRUE(sess->BindText("p_pg_fb", "st_pg_fb", {}).ok());
+    size_t portal_rows = 0;
+    while (true) {
+      auto step = sess->ExecutePortal("p_pg_fb", /*max_rows=*/256);
+      ASSERT_TRUE(step.ok()) << step.status().message();
+      portal_rows += step.value().rows.size();
+      if (!step.value().suspended) {
+        break;
+      }
+    }
+    EXPECT_EQ(portal_rows, 4096u);
+    ASSERT_TRUE(sess->ClosePortal("p_pg_fb").ok());
+    ASSERT_TRUE(sess->CloseStatement("st_pg_fb").ok());
+  }
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
+TEST(MemoryBlindSpots, SeqScanRawRowArenaAndIndexScanKeysTrackedAndShrink) {
+  // 1. RawRowArena must cap retained bytes to <= 256 KiB and bill oversized
+  //    rows through OperatorMemoryPool.
+  EXPECT_LE(PhysicalSeqScan::RawRowArena::kMaxRetainedBytes, 256u * kKiB);
+
+  {
+    ScopedBlindSpotDir dir("seq_arena_cap");
+    {
+      DbConfig seed_cfg;
+      seed_cfg.data_dir = dir.Path();
+      seed_cfg.sync_wal = false;
+      seed_cfg.gc_interval_ms = 0;
+      auto seed_db = Database::Open(seed_cfg);
+      ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+      auto s = seed_db.value()->CreateSession();
+      ASSERT_TRUE(s->Execute(
+                       "CREATE TABLE wide_scan ("
+                       "  id INT PRIMARY KEY, tag INT NOT NULL, "
+                       "  pad TEXT NOT NULL)")
+                      .ok());
+      ASSERT_TRUE(s->Execute(
+                       "INSERT INTO wide_scan "
+                       "SELECT g, g % 10, repeat('W', 4000) "
+                       "FROM generate_series(1, 600) AS g")
+                      .ok());
+      ASSERT_TRUE(s->Execute(
+                       "INSERT INTO wide_scan VALUES "
+                       "(10000, 1, repeat('Z', 524288))")
+                      .ok());
+    }
+
+    // Tight 1 MiB ceiling: a single oversized 512 KiB row exceeds the
+    // shielded scan budget and fails cleanly with `53200`, while multi-row
+    // 4 KB batches chunk within cap.
+    {
+      DbConfig tight_cfg;
+      tight_cfg.data_dir = dir.Path();
+      tight_cfg.sync_wal = false;
+      tight_cfg.gc_interval_ms = 0;
+      tight_cfg.max_query_memory_bytes = 1 * kMiB;
+      auto db_res = Database::Open(tight_cfg);
+      ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+      auto db = std::move(db_res).value();
+      auto sess = db->CreateSession();
+
+      auto oom = sess->Execute(
+          "SELECT id, pad FROM wide_scan WHERE tag = 1");
+      ASSERT_FALSE(oom.ok());
+      EXPECT_EQ(oom.status().sql_state(), SqlState::OUT_OF_MEMORY)
+          << oom.status().message();
+      EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    }
+
+    // Ample 8 MiB ceiling: succeeds on the 512 KiB row + 600 wide rows,
+    // bills RawRowArena to QueryPeakBytes, and shrinks cleanly afterward.
+    {
+      DbConfig ok_cfg;
+      ok_cfg.data_dir = dir.Path();
+      ok_cfg.sync_wal = false;
+      ok_cfg.gc_interval_ms = 0;
+      ok_cfg.max_query_memory_bytes = 8 * kMiB;
+      auto db_res = Database::Open(ok_cfg);
+      ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+      auto db = std::move(db_res).value();
+      auto sess = db->CreateSession();
+
+      db->memory_pool()->ResetQueryPeakBytes();
+      auto ok = sess->Execute(
+          "SELECT id, pad FROM wide_scan WHERE tag = 1");
+      ASSERT_TRUE(ok.ok()) << ok.status().message();
+      EXPECT_EQ(ok.value().back().rows.size(), 61u);
+      EXPECT_GE(db->memory_pool()->QueryPeakBytes(), 500 * kKiB);
+      EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    }
+  }
+
+  // 2. PhysicalIndexScan bills `point_keys_` above 64 KiB via
+  //    TrackedReservation while keeping small scans <= 64 KiB zero-overhead.
+  {
+    ScopedBlindSpotDir dir("index_scan_keys");
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path();
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto db_res = Database::Open(seed_cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+
+    {
+      auto s = db->CreateSession();
+      ASSERT_TRUE(
+          s->Execute("CREATE TABLE idx_keys (id TEXT PRIMARY KEY, v INT NOT NULL)")
+              .ok());
+      ASSERT_TRUE(s->Execute(
+                       "INSERT INTO idx_keys "
+                       "SELECT repeat('K', 140) || g::TEXT, g "
+                       "FROM generate_series(1, 2000) AS g")
+                      .ok());
+    }
+
+    auto tbl_res = db->catalog()->GetTable("public", "idx_keys");
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+    auto tbl = tbl_res.value();
+
+    auto make_point_spec = [](size_t count) {
+      PhysicalIndexScanSpec spec;
+      spec.ranges.reserve(count);
+      for (size_t i = 1; i <= count; ++i) {
+        PhysicalIndexScanRange rng;
+        rng.is_point_lookup = true;
+        rng.eq_prefix_exprs.push_back(std::make_unique<PhysicalConstantExpr>(
+            Value::MakeText(std::string(140, 'K') + std::to_string(i))));
+        spec.ranges.push_back(std::move(rng));
+      }
+      return spec;
+    };
+
+    auto run_idx_scan = [&](size_t key_count, uint64_t pool_cap,
+                            Status* out_status, uint64_t* out_rows,
+                            uint64_t* out_peak) {
+      RootMemoryPool pool(pool_cap);
+      auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                          AccessMode::READ_ONLY);
+      ASSERT_NE(txn, nullptr);
+      ExecContext ctx;
+      ctx.services.catalog = db->catalog();
+      ctx.services.memory_pool = &pool;
+      ctx.config.txn = txn.get();
+
+      PhysicalIndexScan scan(tbl, make_point_spec(key_count), {0u, 1u},
+                             txn.get(), &ctx);
+      DataChunk chunk;
+      chunk.Initialize(scan.OutputTypes(), kStandardVectorSize);
+      *out_rows = 0;
+      *out_status = Status::Ok();
+      while (true) {
+        auto res = scan.GetData(&chunk);
+        if (!res.ok()) {
+          *out_status = res.status();
+          break;
+        }
+        if (res.value() == SourceResult::FINISHED) {
+          break;
+        }
+        *out_rows += chunk.size();
+      }
+      scan.Close();
+      *out_peak = pool.QueryPeakBytes();
+      EXPECT_EQ(pool.QueryCurrentBytes(), 0u);
+      ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+    };
+
+    // Small <= 64 KiB lookup pays zero TrackedReservation overhead.
+    {
+      Status st;
+      uint64_t rows = 0;
+      uint64_t peak = 0;
+      run_idx_scan(/*key_count=*/200, /*pool_cap=*/256 * kKiB, &st, &rows,
+                   &peak);
+      ASSERT_TRUE(st.ok()) << st.message();
+      EXPECT_EQ(rows, 200u);
+      EXPECT_EQ(peak, 0u);
+    }
+
+    // 2,000 wide point keys (~320 KiB) under 256 KiB cap fails with `53200`.
+    {
+      Status st;
+      uint64_t rows = 0;
+      uint64_t peak = 0;
+      run_idx_scan(/*key_count=*/2000, /*pool_cap=*/256 * kKiB, &st, &rows,
+                   &peak);
+      ASSERT_FALSE(st.ok());
+      EXPECT_EQ(st.sql_state(), SqlState::OUT_OF_MEMORY) << st.message();
+    }
+
+    // Under 4 MiB cap, all 2,000 rows succeed and peak reflects > 64 KiB keys.
+    {
+      Status st;
+      uint64_t rows = 0;
+      uint64_t peak = 0;
+      run_idx_scan(/*key_count=*/2000, /*pool_cap=*/4 * kMiB, &st, &rows, &peak);
+      ASSERT_TRUE(st.ok()) << st.message();
+      EXPECT_EQ(rows, 2000u);
+      EXPECT_GT(peak, 200 * kKiB);
+    }
+  }
+}
+
+TEST(MemoryBlindSpots, StatsAnalyzerWideVarlenDistinctKeysBounded) {
+  ScopedBlindSpotDir dir("stats_wide_varlen");
+  {
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path();
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto seed_db = Database::Open(seed_cfg);
+    ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+    auto s = seed_db.value()->CreateSession();
+    ASSERT_TRUE(s->Execute(
+                     "CREATE TABLE wide_stats (id INT PRIMARY KEY, "
+                     "body TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO wide_stats "
+                     "SELECT g, g::TEXT || '_' || repeat('S', 10200) "
+                     "FROM generate_series(1, 5000) AS g")
+                    .ok());
+  }
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.max_query_memory_bytes = 8 * kMiB;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  db->memory_pool()->ResetQueryPeakBytes();
+  auto res = sess->Execute("ANALYZE wide_stats");
+  ASSERT_TRUE(res.ok()) << res.status().message();
+
+  // 8-byte XXH3_64bits hashes for 5,000 keys occupy well under 1 MiB rather
+  // than ~50 MiB of raw TEXT strings, while billing StatsAnalyzer reservoirs
+  // cleanly through QueryMemoryPool.
+  EXPECT_GT(db->memory_pool()->QueryPeakBytes(), 0u);
+  EXPECT_LT(db->memory_pool()->QueryPeakBytes(), 4 * kMiB);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+
+  auto tbl_res = db->catalog()->GetTable("public", "wide_stats");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto stats_opt = db->catalog()->GetTableStats(tbl_res.value()->table_id);
+  ASSERT_TRUE(stats_opt.has_value());
+  EXPECT_EQ(stats_opt->row_count, 5000u);
+  EXPECT_EQ(stats_opt->column_stats[1].ndv, 5000u);
+}
+
+TEST(MemoryBlindSpots, MultiIndexScanWithoutFallbackSpillsOrFailsCleanly) {
+  ScopedBlindSpotDir dir("multi_index_spill");
+  {
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path();
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto seed_db = Database::Open(seed_cfg);
+    ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+    auto s = seed_db.value()->CreateSession();
+    ASSERT_TRUE(s->Execute(
+                     "CREATE TABLE mis_t ("
+                     "  id TEXT PRIMARY KEY, grp INT NOT NULL, tag INT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(s->Execute("CREATE INDEX idx_mis_grp ON mis_t (grp)").ok());
+    ASSERT_TRUE(s->Execute("CREATE INDEX idx_mis_tag ON mis_t (tag)").ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO mis_t "
+                     "SELECT repeat('M', 200) || g::TEXT, 1, 1 "
+                     "FROM generate_series(1, 2000) AS g")
+                    .ok());
+  }
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.work_mem_bytes = 32 * kKiB;
+  cfg.max_query_memory_bytes = 256 * kKiB;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto tbl_res = db->catalog()->GetTable("public", "mis_t");
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  auto tbl = tbl_res.value();
+  ASSERT_EQ(tbl->indexes.size(), 2u);
+
+  auto make_branches = [&]() {
+    std::vector<PhysicalIndexScanSpec> branches;
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      PhysicalIndexScanSpec spec;
+      spec.index = idx;
+      PhysicalIndexScanRange rng;
+      rng.eq_prefix_exprs.push_back(
+          std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(1)));
+      spec.ranges.push_back(std::move(rng));
+      branches.push_back(std::move(spec));
+    }
+    return branches;
+  };
+
+  auto run_mis = [&](MultiIndexCombineOp op, bool with_spill_engine,
+                     Status* out_status, uint64_t* out_rows,
+                     uint64_t* out_peak) {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_ONLY);
+    ASSERT_NE(txn, nullptr);
+    db->memory_pool()->ResetQueryPeakBytes();
+
+    ExecContext ctx;
+    ctx.services.catalog = db->catalog();
+    ctx.services.memory_pool = db->memory_pool();
+    ctx.services.spill_engine =
+        with_spill_engine ? db->spill_engine() : nullptr;
+    ctx.config.txn = txn.get();
+    ctx.config.work_mem_bytes = 32 * kKiB;
+    ctx.config.spill_dir = with_spill_engine ? db->spill_dir() : std::string{};
+    ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        db->memory_pool(), MemoryClass::STANDARD);
+
+    PhysicalMultiIndexScan scan(tbl, op, make_branches(), {0u},
+                                /*fallback_predicate=*/nullptr, txn.get(),
+                                &ctx);
+    DataChunk chunk;
+    chunk.Initialize(scan.OutputTypes(), kStandardVectorSize);
+    *out_rows = 0;
+    *out_status = Status::Ok();
+    std::string prev_pk;
+    while (true) {
+      auto res = scan.GetData(&chunk);
+      if (!res.ok()) {
+        *out_status = res.status();
+        break;
+      }
+      if (res.value() == SourceResult::FINISHED) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        const std::string cur_pk(chunk.data(0).GetText(r));
+        EXPECT_GT(cur_pk, prev_pk);
+        prev_pk = cur_pk;
+      }
+      *out_rows += chunk.size();
+    }
+    scan.Close();
+    *out_peak = db->memory_pool()->QueryPeakBytes();
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(dir.CountSpillFiles(), 0u);
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+  };
+
+  // 1. BITMAP_OR without `fallback_predicate_` spills excess PKs and stays
+  //    strictly below `max_query_memory_bytes` (`256 KiB`).
+  {
+    Status st;
+    uint64_t rows = 0;
+    uint64_t peak = 0;
+    run_mis(MultiIndexCombineOp::BITMAP_OR, /*with_spill_engine=*/true, &st,
+            &rows, &peak);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(rows, 2000u);
+    EXPECT_LE(peak, 256 * kKiB);
+  }
+
+  // 2. BITMAP_AND without `fallback_predicate_` spills excess branch PKs and
+  //    streams exact sorted intersection within cap.
+  {
+    Status st;
+    uint64_t rows = 0;
+    uint64_t peak = 0;
+    run_mis(MultiIndexCombineOp::BITMAP_AND, /*with_spill_engine=*/true, &st,
+            &rows, &peak);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_EQ(rows, 2000u);
+    EXPECT_LE(peak, 256 * kKiB);
+  }
+
+  // 3. Without `fallback_predicate_` AND without `SpillEngine`, must fail
+  //    cleanly with `53200 OUT_OF_MEMORY` (no silent `Reserve()` bypass).
+  {
+    Status st;
+    uint64_t rows = 0;
+    uint64_t peak = 0;
+    run_mis(MultiIndexCombineOp::BITMAP_OR, /*with_spill_engine=*/false, &st,
+            &rows, &peak);
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::OUT_OF_MEMORY) << st.message();
+  }
+}
+
+TEST(MemoryBlindSpots, HashJoinSingleKeySkewBoundedByCap) {
+  ScopedBlindSpotDir dir("hash_join_skew");
+  {
+    DbConfig seed_cfg;
+    seed_cfg.data_dir = dir.Path();
+    seed_cfg.sync_wal = false;
+    seed_cfg.gc_interval_ms = 0;
+    auto seed_db = Database::Open(seed_cfg);
+    ASSERT_TRUE(seed_db.ok()) << seed_db.status().message();
+    auto s = seed_db.value()->CreateSession();
+    ASSERT_TRUE(s->Execute(
+                     "CREATE TABLE hj_skew_b ("
+                     "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(s->Execute(
+                     "CREATE TABLE hj_skew_p ("
+                     "  id INT PRIMARY KEY, k INT NOT NULL, pad TEXT NOT NULL)")
+                    .ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO hj_skew_b "
+                     "SELECT g, 42, repeat('B', 64) "
+                     "FROM generate_series(1, 50000) AS g")
+                    .ok());
+    ASSERT_TRUE(s->Execute(
+                     "INSERT INTO hj_skew_p "
+                     "SELECT g, 42, repeat('P', 32) "
+                     "FROM generate_series(1, 20) AS g")
+                    .ok());
+  }
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.work_mem_bytes = 64 * kKiB;
+  cfg.max_query_memory_bytes = 512 * kKiB;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto build_tbl_res = db->catalog()->GetTable("public", "hj_skew_b");
+  auto probe_tbl_res = db->catalog()->GetTable("public", "hj_skew_p");
+  ASSERT_TRUE(build_tbl_res.ok());
+  ASSERT_TRUE(probe_tbl_res.ok());
+  auto build_tbl = build_tbl_res.value();
+  auto probe_tbl = probe_tbl_res.value();
+
+  auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                      AccessMode::READ_ONLY);
+  ASSERT_NE(txn, nullptr);
+  db->memory_pool()->ResetQueryPeakBytes();
+
+  ExecContext ctx;
+  ctx.services.catalog = db->catalog();
+  ctx.services.memory_pool = db->memory_pool();
+  ctx.services.spill_engine = db->spill_engine();
+  ctx.config.txn = txn.get();
+  ctx.config.work_mem_bytes = 64 * kKiB;
+  ctx.config.spill_dir = db->spill_dir();
+  ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+      db->memory_pool(), MemoryClass::STANDARD);
+
+  auto state = std::make_shared<HashJoinState>(&ctx);
+  state->join_type = JoinType::INNER;
+  state->output_build_first = true;
+  state->build_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                        LogicalType{TypeId::TEXT}};
+  state->probe_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+                        LogicalType{TypeId::TEXT}};
+  state->output_types = {
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
+      LogicalType{TypeId::TEXT}, LogicalType{TypeId::INT4},
+      LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
+  };
+
+  std::vector<std::unique_ptr<PhysicalExpr>> build_keys;
+  build_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+      1u, LogicalType{TypeId::INT4}, "k"));
+  std::vector<std::unique_ptr<PhysicalExpr>> probe_keys;
+  probe_keys.push_back(std::make_unique<PhysicalColumnRefExpr>(
+      1u, LogicalType{TypeId::INT4}, "k"));
+
+  {
+    auto build_scan = std::make_unique<PhysicalSeqScan>(
+        build_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+        std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+    auto build_sink = std::make_unique<HashJoinBuildSink>(
+        state, std::move(build_keys), &ctx);
+    Pipeline build_pipe(std::move(build_scan), {}, std::move(build_sink),
+                        nullptr, {}, nullptr, nullptr, &ctx);
+    ASSERT_TRUE(build_pipe.Execute().ok());
+  }
+
+  ASSERT_TRUE(state->spilled);
+
+  {
+    auto probe_scan = std::make_unique<PhysicalSeqScan>(
+        probe_tbl, std::vector<uint32_t>{0u, 1u, 2u}, txn.get(),
+        std::vector<RuntimeFilterProbeSpec>{}, &ctx);
+    std::vector<std::unique_ptr<PhysicalOperator>> ops;
+    ops.push_back(std::make_unique<HashJoinProbeOp>(
+        state, std::move(probe_keys), /*residual=*/nullptr, &ctx));
+    Pipeline probe_pipe(std::move(probe_scan), std::move(ops), nullptr, nullptr,
+                        {}, nullptr, nullptr, &ctx);
+
+    DataChunk out;
+    out.Initialize(state->output_types, kStandardVectorSize);
+    uint64_t total_rows = 0;
+    while (true) {
+      auto pull = probe_pipe.PullNextChunk(&out);
+      ASSERT_TRUE(pull.ok()) << pull.status().message();
+      if (pull.value() == SourceResult::FINISHED) {
+        break;
+      }
+      total_rows += out.size();
+    }
+    probe_pipe.CloseStream();
+    EXPECT_EQ(total_rows, 50000ULL * 20ULL);
+  }
+
+  state.reset();
+  ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
+
+  EXPECT_LE(db->memory_pool()->QueryPeakBytes(), 512 * kKiB);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(dir.CountSpillFiles(), 0u);
 }
 
 }  // namespace
