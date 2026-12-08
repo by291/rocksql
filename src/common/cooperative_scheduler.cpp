@@ -883,9 +883,8 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
   if (notify_control) {
     control_cv_.notify_one();
   }
-  bool spawn_failed = false;
   if (spawn_ticket.active) {
-    spawn_failed = !FinishSpawnWorker(spawn_ticket);
+    (void)FinishSpawnWorker(spawn_ticket);
   }
 
   {
@@ -894,12 +893,21 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
       if (stopping_ || is_cancelled()) {
         return true;
       }
-      // Guard against stranding `l0_oltp_queue_` when all other general threads
-      // are blocked (zero idle/running general threads and either at
-      // `max_threads_` or our elastic thread spawn failed under OS pressure).
-      if (!is_control && !l0_oltp_queue_.empty() && general_running_ == 0u &&
-          AvailableGeneralLocked() == 0u &&
-          (general_threads_ >= max_threads_ || spawn_failed)) {
+      // Stranding-prevention invariant: any in-flight spawn already holds a
+      // slot in `general_threads_` / `control_threads_`, so
+      // `Available*Locked() == 0u` guarantees zero idle and zero spawning
+      // threads — whether due to `max_threads_` or any `FinishSpawnWorker`
+      // rollback.
+      if (!is_control && general_running_ == 0u &&
+          AvailableGeneralLocked() == 0u) {
+        if (!l0_oltp_queue_.empty() ||
+            (!l0_control_queue_.empty() && control_running_ == 0u &&
+             AvailableControlLocked() == 0u)) {
+          return true;
+        }
+      }
+      if (is_control && !l0_control_queue_.empty() && control_running_ == 0u &&
+          AvailableControlLocked() == 0u) {
         return true;
       }
       return CanResumeLocked(effective_tier);
@@ -1206,14 +1214,21 @@ bool CooperativeScheduler::ShouldWakeYieldedLocked() const noexcept {
     return true;
   }
 
-  // Stranding-prevention wake: all non-yielded general threads are blocked
-  // (`general_running_ == 0`, `AvailableGeneralLocked() == 0`) and we have hit
-  // `max_threads_` with `l0_oltp_queue_` waiting. Wake a yielded general worker
-  // so it can finish its task (releasing any locks held across yield) and
-  // return to the worker loop to drain `l0_oltp_queue_`.
-  if (yielded_general_threads_ > 0u && !l0_oltp_queue_.empty() &&
-      general_running_ == 0u && AvailableGeneralLocked() == 0u &&
-      general_threads_ >= max_threads_) {
+  // Stranding-prevention wake (exact mirror of `YieldIfHigherPriorityWaiting`
+  // `can_wake()`): because in-flight spawns already hold a slot in
+  // `general_threads_` / `control_threads_`, `Available*Locked() == 0u`
+  // guarantees zero idle and zero spawning workers (whether capped at
+  // `max_threads_` or after any `FinishSpawnWorker` failure rollback).
+  if (yielded_general_threads_ > 0u && general_running_ == 0u &&
+      AvailableGeneralLocked() == 0u) {
+    if (!l0_oltp_queue_.empty() ||
+        (!l0_control_queue_.empty() && control_running_ == 0u &&
+         AvailableControlLocked() == 0u)) {
+      return true;
+    }
+  }
+  if (yielded_control_threads_ > 0u && !l0_control_queue_.empty() &&
+      control_running_ == 0u && AvailableControlLocked() == 0u) {
     return true;
   }
 
@@ -1453,13 +1468,10 @@ bool CooperativeScheduler::FinishSpawnWorker(
         peak_os_threads_ =
             std::max(ticket.prev_peak, general_threads_ + control_threads_);
       }
-      // If elastic thread creation failed while yielded workers were waiting
-      // for the new thread to drain `l0_oltp_queue_`, wake `resume_cv_` so no
-      // yielded worker can remain stranded.
-      if (!ticket.is_control && yielded_general_threads_ > 0u &&
-          general_running_ == 0u && AvailableGeneralLocked() == 0u) {
-        notify_resume = true;
-      }
+      // If elastic thread creation failed (on either the general or control
+      // lane) while yielded workers were waiting for a worker to drain queued
+      // `L0` tasks, wake `resume_cv_` symmetrically with `can_wake()`.
+      notify_resume = ShouldWakeYieldedLocked();
     }
 
     assert(pending_spawns_ > 0u);
