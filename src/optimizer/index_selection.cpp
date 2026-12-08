@@ -46,6 +46,7 @@
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "optimizer/value_domain.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -458,8 +459,9 @@ bool TightenLowerBound(std::optional<IndexKeyBound>* low,
     const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
     const Value& cur_val =
         static_cast<const BoundConstantExpr&>(cur_expr).value;
-    const int cmp = CompareNonNullPgValues(new_val, cur_val);
-    if (cmp > 0 || (cmp == 0 && !inclusive && (*low)->inclusive)) {
+    optimizer_detail::ValueDomain dom;
+    dom.TightenLower(cur_val, (*low)->inclusive);
+    if (dom.TightenLower(new_val, inclusive)) {
       *low = IndexKeyBound{expr.Clone(), inclusive};
     }
     return true;
@@ -491,8 +493,9 @@ bool TightenUpperBound(std::optional<IndexKeyBound>* high,
     const Value& new_val = static_cast<const BoundConstantExpr&>(expr).value;
     const Value& cur_val =
         static_cast<const BoundConstantExpr&>(cur_expr).value;
-    const int cmp = CompareNonNullPgValues(new_val, cur_val);
-    if (cmp < 0 || (cmp == 0 && !inclusive && (*high)->inclusive)) {
+    optimizer_detail::ValueDomain dom;
+    dom.TightenUpper(cur_val, (*high)->inclusive);
+    if (dom.TightenUpper(new_val, inclusive)) {
       *high = IndexKeyBound{expr.Clone(), inclusive};
     }
     return true;

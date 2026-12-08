@@ -18,6 +18,7 @@
 #include "optimizer/equivalence_class.hpp"
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
+#include "optimizer/value_domain.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
 #include "planner/explain.hpp"
@@ -1391,6 +1392,111 @@ TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
   EXPECT_EQ(views[0], raw1);
   EXPECT_EQ(views[1], raw2);
   EXPECT_EQ(views[2], raw3);
+}
+
+TEST(OptimizerRewritesTest, UnifiedValueDomainBoundsPinningAndContradictions) {
+  using namespace optimizer_detail;
+
+  // 1. Orderable domain types include BYTEA and scalar types, exclude JSONB/ARRAY.
+  EXPECT_TRUE(IsOrderableDomainType(LogicalType{TypeId::INT4}));
+  EXPECT_TRUE(IsOrderableDomainType(LogicalType{TypeId::BYTEA}));
+  EXPECT_TRUE(IsOrderableDomainType(LogicalType{TypeId::FLOAT8}));
+  EXPECT_FALSE(IsOrderableDomainType(LogicalType{TypeId::JSONB}));
+  EXPECT_FALSE(IsOrderableDomainType(LogicalType{TypeId::INVALID}));
+
+  // 2. Tightening & strict vs inclusive tie-breaking + singleton pinning.
+  {
+    ValueDomain dom;
+    EXPECT_TRUE(dom.TightenLower(Value::MakeInt4(5), /*inclusive=*/true,
+                                 /*pin_singleton=*/true));
+    // Looser bound does not tighten.
+    EXPECT_FALSE(dom.TightenLower(Value::MakeInt4(3), /*inclusive=*/true,
+                                  /*pin_singleton=*/true));
+    // Same value inclusive -> exclusive DOES tighten.
+    EXPECT_TRUE(dom.TightenLower(Value::MakeInt4(5), /*inclusive=*/false,
+                                 /*pin_singleton=*/true));
+    EXPECT_TRUE(dom.TightenUpper(Value::MakeInt4(10), /*inclusive=*/true,
+                                 /*pin_singleton=*/true));
+    EXPECT_FALSE(dom.IsContradicted());
+    EXPECT_TRUE(dom.ImpliesComparison(BinaryOp::GT, Value::MakeInt4(5)));
+    EXPECT_TRUE(dom.ImpliesComparison(BinaryOp::GTE, Value::MakeInt4(5)));
+    EXPECT_FALSE(dom.ImpliesComparison(BinaryOp::GT, Value::MakeInt4(6)));
+    EXPECT_TRUE(dom.RefutesComparison(BinaryOp::LTE, Value::MakeInt4(5)));
+    EXPECT_TRUE(dom.RefutesComparison(BinaryOp::GT, Value::MakeInt4(10)));
+    EXPECT_FALSE(dom.RefutesComparison(BinaryOp::EQ, Value::MakeInt4(7)));
+
+    // Tightening upper to 5 against `> 5` causes contradiction!
+    EXPECT_TRUE(dom.TightenUpper(Value::MakeInt4(5), /*inclusive=*/true,
+                                 /*pin_singleton=*/true));
+    EXPECT_TRUE(dom.IsContradicted());
+    // Contradicted domain contract: refutes everything, implies nothing.
+    EXPECT_TRUE(dom.RefutesComparison(BinaryOp::EQ, Value::MakeInt4(5)));
+    EXPECT_FALSE(dom.ImpliesComparison(BinaryOp::EQ, Value::MakeInt4(5)));
+  }
+
+  // 3. Singleton `[7, 7]` pins `eq_const_` when `pin_singleton=true`.
+  {
+    ValueDomain dom;
+    dom.TightenLower(Value::MakeInt4(7), /*inclusive=*/true,
+                     /*pin_singleton=*/true);
+    dom.TightenUpper(Value::MakeInt4(7), /*inclusive=*/true,
+                     /*pin_singleton=*/true);
+    EXPECT_FALSE(dom.IsContradicted());
+    ASSERT_TRUE(dom.eq_const().has_value());
+    EXPECT_EQ(dom.eq_const()->GetInt4(), 7);
+    EXPECT_TRUE(dom.ImpliesComparison(BinaryOp::EQ, Value::MakeInt4(7)));
+    EXPECT_TRUE(dom.RefutesComparison(BinaryOp::NEQ, Value::MakeInt4(7)));
+  }
+
+  // 4. `AddNotEqual` + `IntersectInSet` + 3VL nullability contradiction.
+  {
+    ValueDomain dom;
+    dom.MarkKnownNotNull();
+    dom.IntersectInSet({Value::MakeInt4(1), Value::MakeInt4(2),
+                        Value::MakeInt4(3)});
+    dom.AddNotEqual(Value::MakeInt4(1));
+    dom.TightenLower(Value::MakeInt4(2), /*inclusive=*/true);
+    EXPECT_FALSE(dom.IsContradicted());
+    EXPECT_TRUE(dom.ValueSatisfies(Value::MakeInt4(2)));
+    EXPECT_FALSE(dom.ValueSatisfies(Value::MakeInt4(1)));
+    EXPECT_TRUE(dom.ImpliesComparison(BinaryOp::GTE, Value::MakeInt4(2)));
+    EXPECT_TRUE(dom.RefutesComparison(BinaryOp::LT, Value::MakeInt4(2)));
+
+    // Excluding remaining candidates via second `IN` triggers contradiction.
+    dom.IntersectInSet({Value::MakeInt4(1), Value::MakeInt4(9)});
+    EXPECT_TRUE(dom.IsContradicted());
+  }
+  {
+    ValueDomain dom;
+    dom.MarkKnownNull();
+    EXPECT_FALSE(dom.IsContradicted());
+    dom.MarkKnownNotNull();
+    EXPECT_TRUE(dom.IsContradicted());
+  }
+
+  // 5. FLOAT8 `-0.0 == +0.0`, `IsFloatNanValue`, BYTEA ordering, and MergeFrom.
+  {
+    EXPECT_TRUE(IsFloatNanValue(
+        Value::MakeFloat8(std::numeric_limits<double>::quiet_NaN())));
+    EXPECT_FALSE(IsFloatNanValue(Value::MakeFloat8(0.0)));
+
+    ValueDomain fdom;
+    fdom.AddEqual(Value::MakeFloat8(-0.0), /*tighten_bounds=*/true);
+    fdom.AddEqual(Value::MakeFloat8(+0.0), /*tighten_bounds=*/true);
+    EXPECT_FALSE(fdom.IsContradicted());
+
+    ValueDomain b1;
+    b1.TightenLower(Value::MakeBytea(std::string("\x01\x02", 2)),
+                    /*inclusive=*/true);
+    ValueDomain b2;
+    b2.TightenUpper(Value::MakeBytea(std::string("\x01\x05", 2)),
+                    /*inclusive=*/false);
+    b1.MergeFrom(b2, /*pin_singleton=*/false);
+    EXPECT_FALSE(b1.IsContradicted());
+    EXPECT_TRUE(b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x03", 2))));
+    EXPECT_FALSE(
+        b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x05", 2))));
+  }
 }
 
 }  // namespace

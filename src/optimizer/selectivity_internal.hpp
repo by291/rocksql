@@ -21,6 +21,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/selectivity_estimator.hpp"
+#include "optimizer/value_domain.hpp"
 #include "planner/physical_expr.hpp"
 #include "planner/physical_expr_visitor.hpp"
 
@@ -42,14 +43,28 @@ struct CoercedStatComparison {
 };
 
 struct ColumnIntervalAccum {
-  std::optional<Value> low_val;
-  bool low_inc = true;
-
-  std::optional<Value> high_val;
-  bool high_inc = true;
-
-  bool contradictory = false;
+  ValueDomain domain;
   bool touched = false;
+
+  [[nodiscard]] bool contradictory() const noexcept {
+    return domain.IsContradicted();
+  }
+  [[nodiscard]] std::optional<Value> low_val() const {
+    return domain.lower().has_value()
+               ? std::optional<Value>(domain.lower()->value)
+               : std::nullopt;
+  }
+  [[nodiscard]] bool low_inc() const noexcept {
+    return domain.lower().has_value() ? domain.lower()->inclusive : true;
+  }
+  [[nodiscard]] std::optional<Value> high_val() const {
+    return domain.upper().has_value()
+               ? std::optional<Value>(domain.upper()->value)
+               : std::nullopt;
+  }
+  [[nodiscard]] bool high_inc() const noexcept {
+    return domain.upper().has_value() ? domain.upper()->inclusive : true;
+  }
 };
 
 // -----------------------------------------------------------------------------

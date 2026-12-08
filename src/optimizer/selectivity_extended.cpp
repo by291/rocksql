@@ -188,12 +188,12 @@ double EstimateSingleComparisonSelectivityT(
         return std::clamp(1.0 - cs->null_frac, 0.0, 1.0) *
                CostModel::kDefaultRangeSelectivity;
       }
-      if (acc.contradictory) {
+      if (acc.contradictory()) {
         return 0.0;
       }
       return EstimateColumnRangeSelectivity(
-          *cs, InferStatColumnType(*src), acc.low_val, acc.low_inc,
-          acc.high_val, acc.high_inc, InferTableRows(*src));
+          *cs, InferStatColumnType(*src), acc.low_val(), acc.low_inc(),
+          acc.high_val(), acc.high_inc(), InferTableRows(*src));
     }
 
     case BinaryOp::LIKE:
@@ -1212,7 +1212,7 @@ double EstimateAndConjunctsSelectivityT(
     if (!grp.interval.touched) {
       continue;
     }
-    if (grp.interval.contradictory) {
+    if (grp.interval.contradictory()) {
       return 0.0;
     }
     const ColumnStatSource* src = Traits::Find(key, col_sources);
@@ -1220,9 +1220,9 @@ double EstimateAndConjunctsSelectivityT(
       continue;
     }
     const double r_sel = EstimateColumnRangeSelectivity(
-        *src->col_stats, InferStatColumnType(*src), grp.interval.low_val,
-        grp.interval.low_inc, grp.interval.high_val, grp.interval.high_inc,
-        InferTableRows(*src));
+        *src->col_stats, InferStatColumnType(*src), grp.interval.low_val(),
+        grp.interval.low_inc(), grp.interval.high_val(),
+        grp.interval.high_inc(), InferTableRows(*src));
 
     if (src->scan_instance_id != 0 && src->table_id != 0) {
       const TableStats* ts =
@@ -1519,7 +1519,7 @@ double EstimateSingleRangeSelectivityT(
           }
         }
 
-        if (acc.contradictory) {
+        if (acc.contradictory()) {
           return 0.0;
         }
         if (dynamic_or_uncoercible) {
@@ -1529,8 +1529,8 @@ double EstimateSingleRangeSelectivityT(
           rng_item.mcv_clauses.clear();
         } else {
           rng_item.single_sel = EstimateColumnRangeSelectivity(
-              *cs, col_type, acc.low_val, acc.low_inc, acc.high_val,
-              acc.high_inc, base_rows);
+              *cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
+              acc.high_inc(), base_rows);
         }
       } else {
         rng_item.single_sel = CostModel::kDefaultRangeSelectivity;

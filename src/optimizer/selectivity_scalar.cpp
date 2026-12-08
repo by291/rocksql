@@ -842,7 +842,7 @@ bool AccumulateRangeBound(const ColumnStatSource& src, BinaryOp op,
     return false;
   }
   if (coerced.kind == CoercedStatComparison::Kind::ALWAYS_FALSE) {
-    acc->contradictory = true;
+    acc->domain.MarkContradicted();
     acc->touched = true;
     return true;
   }
@@ -854,29 +854,9 @@ bool AccumulateRangeBound(const ColumnStatSource& src, BinaryOp op,
 
   acc->touched = true;
   if (coerced.op == BinaryOp::GT || coerced.op == BinaryOp::GTE) {
-    const bool inc = (coerced.op == BinaryOp::GTE);
-    if (!acc->low_val.has_value()) {
-      acc->low_val = coerced.value;
-      acc->low_inc = inc;
-    } else {
-      const int cmp = CompareCanonicalAsc(coerced.value, *acc->low_val);
-      if (cmp > 0 || (cmp == 0 && !inc && acc->low_inc)) {
-        acc->low_val = coerced.value;
-        acc->low_inc = inc;
-      }
-    }
+    acc->domain.TightenLower(coerced.value, coerced.op == BinaryOp::GTE);
   } else {
-    const bool inc = (coerced.op == BinaryOp::LTE);
-    if (!acc->high_val.has_value()) {
-      acc->high_val = coerced.value;
-      acc->high_inc = inc;
-    } else {
-      const int cmp = CompareCanonicalAsc(coerced.value, *acc->high_val);
-      if (cmp < 0 || (cmp == 0 && !inc && acc->high_inc)) {
-        acc->high_val = coerced.value;
-        acc->high_inc = inc;
-      }
-    }
+    acc->domain.TightenUpper(coerced.value, coerced.op == BinaryOp::LTE);
   }
   return true;
 }
@@ -1201,13 +1181,13 @@ double CostModel::EstimateColumnParamSelectivity(const ColumnStats& cs,
       return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0,
                         1.0);
     }
-    if (acc.contradictory) {
+    if (acc.contradictory()) {
       return 0.0;
     }
     return std::clamp(
         optimizer_detail::EstimateColumnRangeSelectivity(
-            cs, col_type, acc.low_val, acc.low_inc, acc.high_val, acc.high_inc,
-            rows),
+            cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
+            acc.high_inc(), rows),
         0.0, 1.0);
   }
   return CostModel::kDefaultOtherSelectivity;
@@ -1231,13 +1211,13 @@ double CostModel::EstimateColumnRangeSelectivity(
     const double non_null = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
     return std::clamp(non_null * CostModel::kDefaultRangeSelectivity, 0.0, 1.0);
   }
-  if (acc.contradictory) {
+  if (acc.contradictory()) {
     return 0.0;
   }
   return std::clamp(
       optimizer_detail::EstimateColumnRangeSelectivity(
-          cs, col_type, acc.low_val, acc.low_inc, acc.high_val, acc.high_inc,
-          rows),
+          cs, col_type, acc.low_val(), acc.low_inc(), acc.high_val(),
+          acc.high_inc(), rows),
       0.0, 1.0);
 }
 

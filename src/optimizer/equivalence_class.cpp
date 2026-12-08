@@ -32,6 +32,7 @@
 #include "optimizer/expr_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/value_domain.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -47,63 +48,57 @@ bool SameExactLogicalType(LogicalType a, LogicalType b) noexcept {
   return a.id != TypeId::INVALID && a.id != TypeId::SQL_NULL && a == b;
 }
 
-// Returns true iff `t` has a total SQL comparison order matching
-// `CompareNonNullPgValues` (including PostgreSQL `FLOAT8` `NaN` total order).
-bool IsEcOrderableType(LogicalType t) noexcept {
-  switch (t.id) {
-    case TypeId::INT4:
-    case TypeId::INT8:
-    case TypeId::FLOAT8:
-    case TypeId::NUMERIC:
-    case TypeId::TEXT:
-    case TypeId::DATE:
-    case TypeId::TIMESTAMP:
-    case TypeId::TIMESTAMPTZ:
-    case TypeId::INTERVAL:
-    case TypeId::UUID:
-    case TypeId::BYTEA:
-      return true;
-    default:
-      return false;
-  }
-}
-
 using optimizer_detail::FlipComparisonOp;
+using optimizer_detail::IsOrderableDomainType;
+using optimizer_detail::ValueDomain;
+
+// Builds a `ValueDomain` snapshot from `cls` for unified bound tightening,
+// singleton pinning, and contradiction detection.
+ValueDomain BuildDomainFromEcClass(const EquivalenceClass& cls) {
+  ValueDomain dom;
+  if (cls.has_contradiction) {
+    dom.MarkContradicted();
+  }
+  for (const Value& c : cls.constants) {
+    dom.AddEqual(c, /*tighten_bounds=*/false);
+  }
+  if (cls.lower_bound.has_value()) {
+    dom.TightenLower(cls.lower_bound->value, cls.lower_bound->inclusive,
+                     /*pin_singleton=*/false);
+  }
+  if (cls.upper_bound.has_value()) {
+    dom.TightenUpper(cls.upper_bound->value, cls.upper_bound->inclusive,
+                     /*pin_singleton=*/false);
+  }
+  return dom;
+}
 
 // Returns true iff a non-NULL value `val` satisfies a lower or upper bound.
 bool ValueSatisfiesBound(const Value& val, bool is_lower,
                          const EcRangeBound& bound) noexcept {
-  const int cmp = CompareNonNullPgValues(val, bound.value);
+  ValueDomain dom;
   if (is_lower) {
-    return (cmp > 0) || (cmp == 0 && bound.inclusive);
+    dom.TightenLower(bound.value, bound.inclusive);
+  } else {
+    dom.TightenUpper(bound.value, bound.inclusive);
   }
-  return (cmp < 0) || (cmp == 0 && bound.inclusive);
+  return dom.ValueSatisfiesBounds(val);
 }
 
 // Returns true iff an existing bound `existing` on the same side (`is_lower`)
 // is at least as tight as `target` (implying `target` is redundant).
 bool BoundImpliesTarget(const EcRangeBound& existing, bool is_lower,
                         const EcRangeBound& target) noexcept {
-  const int cmp = CompareNonNullPgValues(existing.value, target.value);
+  ValueDomain dom;
   if (is_lower) {
-    if (cmp > 0) {
-      return true;
-    }
-    if (cmp < 0) {
-      return false;
-    }
-    // Same value: `>` implies both `>` and `>=`; `>=` implies only `>=`.
-    return !existing.inclusive || target.inclusive;
+    dom.TightenLower(existing.value, existing.inclusive);
+    return dom.ImpliesComparison(
+        target.inclusive ? BinaryOp::GTE : BinaryOp::GT, target.value);
   }
 
-  if (cmp < 0) {
-    return true;
-  }
-  if (cmp > 0) {
-    return false;
-  }
-  // Same value: `<` implies both `<` and `<=`; `<=` implies only `<=`.
-  return !existing.inclusive || target.inclusive;
+  dom.TightenUpper(existing.value, existing.inclusive);
+  return dom.ImpliesComparison(
+      target.inclusive ? BinaryOp::LTE : BinaryOp::LT, target.value);
 }
 
 // Builds `BoundBinaryExpr(op, BoundColumnRefExpr(binding), BoundConstantExpr(val))`.
@@ -1884,77 +1879,54 @@ void EquivalenceClassSet::AddConstantToClass(size_t root_id,
 void EquivalenceClassSet::MergeLowerBound(size_t root_id,
                                           const EcRangeBound& bound) {
   EquivalenceClass& cls = classes_[root_id];
-  if (!cls.lower_bound.has_value()) {
-    cls.lower_bound = bound;
-    return;
-  }
-
-  const int cmp = CompareNonNullPgValues(bound.value, cls.lower_bound->value);
-  if (cmp > 0) {
-    cls.lower_bound = bound;
-  } else if (cmp == 0) {
-    cls.lower_bound->inclusive = cls.lower_bound->inclusive && bound.inclusive;
+  ValueDomain dom = BuildDomainFromEcClass(cls);
+  dom.TightenLower(bound.value, bound.inclusive, /*pin_singleton=*/false);
+  if (dom.lower().has_value()) {
+    cls.lower_bound = EcRangeBound{dom.lower()->value, dom.lower()->inclusive};
   }
 }
 
 void EquivalenceClassSet::MergeUpperBound(size_t root_id,
                                           const EcRangeBound& bound) {
   EquivalenceClass& cls = classes_[root_id];
-  if (!cls.upper_bound.has_value()) {
-    cls.upper_bound = bound;
-    return;
-  }
-
-  const int cmp = CompareNonNullPgValues(bound.value, cls.upper_bound->value);
-  if (cmp < 0) {
-    cls.upper_bound = bound;
-  } else if (cmp == 0) {
-    cls.upper_bound->inclusive = cls.upper_bound->inclusive && bound.inclusive;
+  ValueDomain dom = BuildDomainFromEcClass(cls);
+  dom.TightenUpper(bound.value, bound.inclusive, /*pin_singleton=*/false);
+  if (dom.upper().has_value()) {
+    cls.upper_bound = EcRangeBound{dom.upper()->value, dom.upper()->inclusive};
   }
 }
 
 void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
   EquivalenceClass& cls = classes_[root_id];
+  ValueDomain dom = BuildDomainFromEcClass(cls);
 
-  if (cls.lower_bound.has_value() && cls.upper_bound.has_value()) {
-    const int cmp = CompareNonNullPgValues(cls.lower_bound->value,
-                                            cls.upper_bound->value);
-    if (cmp > 0 ||
-        (cmp == 0 && !(cls.lower_bound->inclusive && cls.upper_bound->inclusive))) {
-      cls.has_contradiction = true;
-      return;
-    }
-
-    // Tight point (`col >= C AND col <= C`) implies `col = C`: pin `C` as a
-    // canonical constant so equality propagation and index point lookups fire!
-    if (cmp == 0 && cls.lower_bound->inclusive && cls.upper_bound->inclusive) {
-      const Value pinned = cls.lower_bound->value;
-      const std::string enc = EncodeCanonicalAsc(pinned);
-      bool already_pinned = false;
-      for (const Value& existing : cls.constants) {
-        if (EncodeCanonicalAsc(existing) == enc) {
-          already_pinned = true;
-          break;
-        }
-      }
-      if (!already_pinned) {
-        if (!cls.constants.empty()) {
-          cls.has_contradiction = true;
-        }
-        cls.constants.push_back(pinned);
-      }
-    }
+  // Re-evaluate singleton pinning (`col >= C AND col <= C` -> pin `col = C`)
+  // and bound/constant consistency via unified `ValueDomain`.
+  if (dom.lower().has_value()) {
+    dom.TightenLower(dom.lower()->value, dom.lower()->inclusive,
+                     /*pin_singleton=*/true);
   }
 
-  if (!cls.constants.empty()) {
-    const Value& c = cls.constants.front();
-    if (cls.lower_bound.has_value() &&
-        !ValueSatisfiesBound(c, /*is_lower=*/true, *cls.lower_bound)) {
-      cls.has_contradiction = true;
+  if (dom.IsContradicted()) {
+    cls.has_contradiction = true;
+    return;
+  }
+
+  if (dom.eq_const().has_value()) {
+    const Value& pinned = *dom.eq_const();
+    const std::string enc = EncodeCanonicalAsc(pinned);
+    bool already_pinned = false;
+    for (const Value& existing : cls.constants) {
+      if (EncodeCanonicalAsc(existing) == enc) {
+        already_pinned = true;
+        break;
+      }
     }
-    if (cls.upper_bound.has_value() &&
-        !ValueSatisfiesBound(c, /*is_lower=*/false, *cls.upper_bound)) {
-      cls.has_contradiction = true;
+    if (!already_pinned) {
+      if (!cls.constants.empty()) {
+        cls.has_contradiction = true;
+      }
+      cls.constants.push_back(pinned);
     }
   }
 }
@@ -2045,7 +2017,7 @@ bool EquivalenceClassSet::AddRangeBound(ColumnBinding col, LogicalType col_type,
   const bool is_upper = (op == BinaryOp::LT || op == BinaryOp::LTE);
   if ((!is_lower && !is_upper) || !col.IsValid() || constant.IsNull() ||
       !SameExactLogicalType(col_type, constant.Type()) ||
-      !IsEcOrderableType(col_type)) {
+      !IsOrderableDomainType(col_type) || col_type.id == TypeId::BOOLEAN) {
     return false;
   }
 

@@ -42,6 +42,7 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_internal.hpp"
+#include "optimizer/value_domain.hpp"
 
 namespace rocksql {
 namespace {
@@ -1106,124 +1107,13 @@ std::unique_ptr<LogicalPlanNode> TryPruneGroupByFunctionalDeps(
 
 constexpr size_t kMaxGeneralOrBranchesForCheckPruning = 32;
 
-bool IsFloatNanValue(const Value& v) noexcept {
-  return !v.IsNull() && v.Type().id == TypeId::FLOAT8 &&
-         std::isnan(v.GetFloat8());
-}
+using optimizer_detail::IsFloatNanValue;
+using optimizer_detail::ValueDomain;
 
 bool IsComparisonBinaryOp(BinaryOp op) noexcept {
   return op == BinaryOp::EQ || op == BinaryOp::NEQ || op == BinaryOp::LT ||
          op == BinaryOp::LTE || op == BinaryOp::GT || op == BinaryOp::GTE;
 }
-
-bool EvalNonNullCmp(BinaryOp op, const Value& a, const Value& b) noexcept {
-  const int cmp = CompareNonNullPgValues(a, b);
-  switch (op) {
-    case BinaryOp::EQ:
-      return cmp == 0;
-    case BinaryOp::NEQ:
-      return cmp != 0;
-    case BinaryOp::LT:
-      return cmp < 0;
-    case BinaryOp::LTE:
-      return cmp <= 0;
-    case BinaryOp::GT:
-      return cmp > 0;
-    case BinaryOp::GTE:
-      return cmp >= 0;
-    default:
-      return false;
-  }
-}
-
-struct ValueBound {
-  Value val;
-  bool inclusive = false;
-};
-
-struct ColumnFacts {
-  bool is_known_null = false;
-  bool is_known_not_null = false;
-  std::optional<Value> eq_const;
-  std::vector<Value> neq_consts;
-  std::optional<ValueBound> lower;
-  std::optional<ValueBound> upper;
-  std::optional<std::vector<Value>> in_set;
-
-  void TightenLower(const Value& v, bool inc) {
-    if (!lower.has_value()) {
-      lower = ValueBound{v, inc};
-      return;
-    }
-    const int cmp = CompareNonNullPgValues(v, lower->val);
-    if (cmp > 0 || (cmp == 0 && !inc)) {
-      lower = ValueBound{v, inc};
-    }
-  }
-
-  void TightenUpper(const Value& v, bool inc) {
-    if (!upper.has_value()) {
-      upper = ValueBound{v, inc};
-      return;
-    }
-    const int cmp = CompareNonNullPgValues(v, upper->val);
-    if (cmp < 0 || (cmp == 0 && !inc)) {
-      upper = ValueBound{v, inc};
-    }
-  }
-
-  [[nodiscard]] bool ValueSatisfiesBounds(const Value& v) const noexcept {
-    if (eq_const.has_value() && CompareNonNullPgValues(v, *eq_const) != 0) {
-      return false;
-    }
-    for (const Value& neq : neq_consts) {
-      if (CompareNonNullPgValues(v, neq) == 0) {
-        return false;
-      }
-    }
-    if (lower.has_value()) {
-      const int c = CompareNonNullPgValues(v, lower->val);
-      if (c < 0 || (c == 0 && !lower->inclusive)) {
-        return false;
-      }
-    }
-    if (upper.has_value()) {
-      const int c = CompareNonNullPgValues(v, upper->val);
-      if (c > 0 || (c == 0 && !upper->inclusive)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  [[nodiscard]] bool IsContradicted() const noexcept {
-    if (is_known_null && is_known_not_null) {
-      return true;
-    }
-    if (lower.has_value() && upper.has_value()) {
-      const int cmp = CompareNonNullPgValues(lower->val, upper->val);
-      if (cmp > 0 || (cmp == 0 && (!lower->inclusive || !upper->inclusive))) {
-        return true;
-      }
-    }
-    if (eq_const.has_value() && !ValueSatisfiesBounds(*eq_const)) {
-      return true;
-    }
-    if (in_set.has_value()) {
-      bool any_viable = false;
-      for (const Value& v : *in_set) {
-        if (ValueSatisfiesBounds(v)) {
-          any_viable = true;
-          break;
-        }
-      }
-      if (!any_viable) {
-        return true;
-      }
-    }
-    return false;
-  }
-};
 
 struct PairColRel {
   ColumnBinding lhs;
@@ -1293,7 +1183,7 @@ bool TryExtractHomogeneousInOr(const BoundExpr* expr, ColumnBinding* out_col,
 }
 
 struct ScanFactBase {
-  std::unordered_map<ColumnBinding, ColumnFacts> cols;
+  std::unordered_map<ColumnBinding, ValueDomain> cols;
   std::vector<PairColRel> pair_rels;
   std::vector<const BoundExpr*> general_or_conjuncts;
 
@@ -1314,31 +1204,16 @@ struct ScanFactBase {
         ColumnBinding in_col;
         std::vector<Value> in_vals;
         if (TryExtractHomogeneousInOr(expr, &in_col, &in_vals)) {
-          ColumnFacts& cf = cols[in_col];
-          cf.is_known_not_null = true;
-          if (!cf.in_set.has_value()) {
-            cf.in_set = std::move(in_vals);
-          } else {
-            // Intersect with existing `in_set`.
-            std::vector<Value> inter;
-            for (const Value& v : *cf.in_set) {
-              for (const Value& u : in_vals) {
-                if (CompareNonNullPgValues(v, u) == 0) {
-                  inter.push_back(v);
-                  break;
-                }
-              }
-            }
-            cf.in_set = std::move(inter);
-          }
+          ValueDomain& dom = cols[in_col];
+          dom.MarkKnownNotNull();
+          dom.IntersectInSet(in_vals);
         } else if (record_general_or) {
           general_or_conjuncts.push_back(expr);
         }
         return;
       }
       if (b.op == BoolOp::NOT && b.args.size() == 1 && b.args[0] != nullptr) {
-        // Normalize simple negated comparisons (`NOT (x = 5)` -> `x != 5`,
-        // `NOT (x IS NULL)` -> `x IS NOT NULL`).
+        // Normalize simple negated null tests (`NOT (x IS NULL)` -> `IS NOT NULL`).
         const BoundExpr* inner = b.args[0].get();
         if (inner->kind == BoundExprKind::NULL_TEST) {
           const auto& nt = static_cast<const BoundNullTestExpr&>(*inner);
@@ -1346,9 +1221,9 @@ struct ScanFactBase {
             const auto& ref = static_cast<const BoundColumnRefExpr&>(*nt.arg);
             if (ref.binding.IsValid()) {
               if (nt.op == NullTestOp::IS_NULL) {
-                cols[ref.binding].is_known_not_null = true;
+                cols[ref.binding].MarkKnownNotNull();
               } else {
-                cols[ref.binding].is_known_null = true;
+                cols[ref.binding].MarkKnownNull();
               }
             }
           }
@@ -1364,9 +1239,9 @@ struct ScanFactBase {
         const auto& ref = static_cast<const BoundColumnRefExpr&>(*nt.arg);
         if (ref.binding.IsValid()) {
           if (nt.op == NullTestOp::IS_NULL) {
-            cols[ref.binding].is_known_null = true;
+            cols[ref.binding].MarkKnownNull();
           } else {
-            cols[ref.binding].is_known_not_null = true;
+            cols[ref.binding].MarkKnownNotNull();
           }
         }
       }
@@ -1402,34 +1277,26 @@ struct ScanFactBase {
             col_ref->return_type != c_expr->value.Type()) {
           return;
         }
-        ColumnFacts& cf = cols[col_ref->binding];
-        cf.is_known_not_null = true;
+        ValueDomain& dom = cols[col_ref->binding];
+        dom.MarkKnownNotNull();
         switch (norm_op) {
           case BinaryOp::EQ:
-            if (!cf.eq_const.has_value()) {
-              cf.eq_const = c_expr->value;
-            } else if (CompareNonNullPgValues(*cf.eq_const, c_expr->value) !=
-                       0) {
-              // Conflicting equalities -> record tight contradictory bounds.
-              cf.neq_consts.push_back(*cf.eq_const);
-            }
-            cf.TightenLower(c_expr->value, /*inc=*/true);
-            cf.TightenUpper(c_expr->value, /*inc=*/true);
+            dom.AddEqual(c_expr->value, /*tighten_bounds=*/true);
             break;
           case BinaryOp::NEQ:
-            cf.neq_consts.push_back(c_expr->value);
+            dom.AddNotEqual(c_expr->value);
             break;
           case BinaryOp::GT:
-            cf.TightenLower(c_expr->value, /*inc=*/false);
+            dom.TightenLower(c_expr->value, /*inclusive=*/false);
             break;
           case BinaryOp::GTE:
-            cf.TightenLower(c_expr->value, /*inc=*/true);
+            dom.TightenLower(c_expr->value, /*inclusive=*/true);
             break;
           case BinaryOp::LT:
-            cf.TightenUpper(c_expr->value, /*inc=*/false);
+            dom.TightenUpper(c_expr->value, /*inclusive=*/false);
             break;
           case BinaryOp::LTE:
-            cf.TightenUpper(c_expr->value, /*inc=*/true);
+            dom.TightenUpper(c_expr->value, /*inclusive=*/true);
             break;
           default:
             break;
@@ -1444,8 +1311,8 @@ struct ScanFactBase {
         const auto& rref = static_cast<const BoundColumnRefExpr&>(*bin.right);
         if (lref.binding.IsValid() && rref.binding.IsValid() &&
             lref.return_type == rref.return_type) {
-          cols[lref.binding].is_known_not_null = true;
-          cols[rref.binding].is_known_not_null = true;
+          cols[lref.binding].MarkKnownNotNull();
+          cols[rref.binding].MarkKnownNotNull();
           pair_rels.push_back(PairColRel{lref.binding, rref.binding, bin.op});
           pair_rels.push_back(
               PairColRel{rref.binding, lref.binding, FlipComparisonOp(bin.op)});
@@ -1458,26 +1325,26 @@ struct ScanFactBase {
       if (bin.left->kind == BoundExprKind::COLUMN_REF) {
         const auto& ref = static_cast<const BoundColumnRefExpr&>(*bin.left);
         if (ref.binding.IsValid()) {
-          cols[ref.binding].is_known_not_null = true;
+          cols[ref.binding].MarkKnownNotNull();
         }
       }
       if (bin.right->kind == BoundExprKind::COLUMN_REF) {
         const auto& ref = static_cast<const BoundColumnRefExpr&>(*bin.right);
         if (ref.binding.IsValid()) {
-          cols[ref.binding].is_known_not_null = true;
+          cols[ref.binding].MarkKnownNotNull();
         }
       }
     }
   }
 
-  [[nodiscard]] const ColumnFacts* FindCol(ColumnBinding b) const noexcept {
+  [[nodiscard]] const ValueDomain* FindCol(ColumnBinding b) const noexcept {
     const auto it = cols.find(b);
     return (it == cols.end()) ? nullptr : &it->second;
   }
 
   [[nodiscard]] bool IsContradicted() const noexcept {
-    for (const auto& [b, cf] : cols) {
-      if (cf.IsContradicted()) {
+    for (const auto& [b, dom] : cols) {
+      if (dom.IsContradicted()) {
         return true;
       }
     }
@@ -1489,130 +1356,6 @@ struct ScanFactBase {
 bool IsGuaranteedTrue(const BoundExpr& expr, const ScanFactBase& facts) noexcept;
 bool IsGuaranteedFalse(const BoundExpr& expr,
                        const ScanFactBase& facts) noexcept;
-
-// Checks whether `col_val op c_val` is provably FALSE for every value admitted
-// by `cf` (caller has already verified `cf.is_known_not_null == true`).
-bool ColCmpConstGuaranteedFalse(BinaryOp op, const ColumnFacts& cf,
-                                const Value& c_val) noexcept {
-  if (cf.eq_const.has_value()) {
-    return !EvalNonNullCmp(op, *cf.eq_const, c_val);
-  }
-  if (cf.in_set.has_value()) {
-    for (const Value& v : *cf.in_set) {
-      if (cf.ValueSatisfiesBounds(v) && EvalNonNullCmp(op, v, c_val)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  switch (op) {
-    case BinaryOp::EQ:
-      // `col = c` is guaranteed FALSE if `c` itself violates `cf`'s bounds or
-      // appears in `cf.neq_consts`.
-      return !cf.ValueSatisfiesBounds(c_val);
-
-    case BinaryOp::NEQ:
-      // `col != c` is guaranteed FALSE only if `col` is pinned to `c`.
-      if (cf.lower.has_value() && cf.upper.has_value() &&
-          cf.lower->inclusive && cf.upper->inclusive &&
-          CompareNonNullPgValues(cf.lower->val, c_val) == 0 &&
-          CompareNonNullPgValues(cf.upper->val, c_val) == 0) {
-        return true;
-      }
-      return false;
-
-    case BinaryOp::GT:
-      // `col > c` is guaranteed FALSE when `upper <= c` (whether inclusive or
-      // exclusive: if `col <= c`, `col > c` is always FALSE).
-      return cf.upper.has_value() &&
-             CompareNonNullPgValues(cf.upper->val, c_val) <= 0;
-
-    case BinaryOp::GTE:
-      // `col >= c` is guaranteed FALSE when `upper < c` or (`upper == c` and
-      // exclusive).
-      if (cf.upper.has_value()) {
-        const int cmp = CompareNonNullPgValues(cf.upper->val, c_val);
-        return cmp < 0 || (cmp == 0 && !cf.upper->inclusive);
-      }
-      return false;
-
-    case BinaryOp::LT:
-      // `col < c` is guaranteed FALSE when `lower >= c`.
-      return cf.lower.has_value() &&
-             CompareNonNullPgValues(cf.lower->val, c_val) >= 0;
-
-    case BinaryOp::LTE:
-      // `col <= c` is guaranteed FALSE when `lower > c` or (`lower == c` and
-      // exclusive).
-      if (cf.lower.has_value()) {
-        const int cmp = CompareNonNullPgValues(cf.lower->val, c_val);
-        return cmp > 0 || (cmp == 0 && !cf.lower->inclusive);
-      }
-      return false;
-
-    default:
-      return false;
-  }
-}
-
-// Checks whether `col_val op c_val` is provably TRUE for every value admitted
-// by `cf` (caller has already verified `cf.is_known_not_null == true`).
-bool ColCmpConstGuaranteedTrue(BinaryOp op, const ColumnFacts& cf,
-                               const Value& c_val) noexcept {
-  if (cf.eq_const.has_value()) {
-    return EvalNonNullCmp(op, *cf.eq_const, c_val);
-  }
-  if (cf.in_set.has_value()) {
-    bool any_viable = false;
-    for (const Value& v : *cf.in_set) {
-      if (!cf.ValueSatisfiesBounds(v)) {
-        continue;
-      }
-      any_viable = true;
-      if (!EvalNonNullCmp(op, v, c_val)) {
-        return false;
-      }
-    }
-    return any_viable;
-  }
-
-  switch (op) {
-    case BinaryOp::EQ:
-      return cf.lower.has_value() && cf.upper.has_value() &&
-             cf.lower->inclusive && cf.upper->inclusive &&
-             CompareNonNullPgValues(cf.lower->val, c_val) == 0 &&
-             CompareNonNullPgValues(cf.upper->val, c_val) == 0;
-
-    case BinaryOp::NEQ:
-      return !cf.ValueSatisfiesBounds(c_val);
-
-    case BinaryOp::GT:
-      if (cf.lower.has_value()) {
-        const int cmp = CompareNonNullPgValues(cf.lower->val, c_val);
-        return cmp > 0 || (cmp == 0 && !cf.lower->inclusive);
-      }
-      return false;
-
-    case BinaryOp::GTE:
-      return cf.lower.has_value() &&
-             CompareNonNullPgValues(cf.lower->val, c_val) >= 0;
-
-    case BinaryOp::LT:
-      if (cf.upper.has_value()) {
-        const int cmp = CompareNonNullPgValues(cf.upper->val, c_val);
-        return cmp < 0 || (cmp == 0 && !cf.upper->inclusive);
-      }
-      return false;
-
-    case BinaryOp::LTE:
-      return cf.upper.has_value() &&
-             CompareNonNullPgValues(cf.upper->val, c_val) <= 0;
-
-    default:
-      return false;
-  }
-}
 
 // Checks whether a direct relation `fact_op` (`a fact_op b`) proves `chk_op`
 // (`a chk_op b`) is strictly FALSE (both operands non-NULL).
@@ -1704,13 +1447,13 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
       if (nt.arg == nullptr || nt.arg->kind != BoundExprKind::COLUMN_REF) {
         return false;
       }
-      const ColumnFacts* cf =
+      const ValueDomain* cf =
           facts.FindCol(static_cast<const BoundColumnRefExpr&>(*nt.arg).binding);
       if (cf == nullptr) {
         return false;
       }
-      return (nt.op == NullTestOp::IS_NOT_NULL) ? cf->is_known_null
-                                                : cf->is_known_not_null;
+      return (nt.op == NullTestOp::IS_NOT_NULL) ? cf->is_known_null()
+                                                : cf->is_known_not_null();
     }
 
     case BoundExprKind::BINARY: {
@@ -1741,12 +1484,12 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
             col_ref->return_type != c_expr->value.Type()) {
           return false;
         }
-        const ColumnFacts* cf = facts.FindCol(col_ref->binding);
-        if (cf == nullptr || !cf->is_known_not_null) {
+        const ValueDomain* cf = facts.FindCol(col_ref->binding);
+        if (cf == nullptr || !cf->is_known_not_null()) {
           // Nullable column could evaluate to `UNKNOWN`, which passes CHECK!
           return false;
         }
-        return ColCmpConstGuaranteedFalse(norm_op, *cf, c_expr->value);
+        return cf->RefutesComparison(norm_op, c_expr->value);
       }
 
       // Cross-column comparison (`a < b`, `a <= b`, `a = b`, `a != b`, ...).
@@ -1757,10 +1500,10 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
         if (lref.return_type != rref.return_type) {
           return false;
         }
-        const ColumnFacts* lf = facts.FindCol(lref.binding);
-        const ColumnFacts* rf = facts.FindCol(rref.binding);
-        if (lf == nullptr || rf == nullptr || !lf->is_known_not_null ||
-            !rf->is_known_not_null) {
+        const ValueDomain* lf = facts.FindCol(lref.binding);
+        const ValueDomain* rf = facts.FindCol(rref.binding);
+        if (lf == nullptr || rf == nullptr || !lf->is_known_not_null() ||
+            !rf->is_known_not_null()) {
           return false;
         }
 
@@ -1774,12 +1517,12 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
 
         // Cross-column interval bounds (e.g. `a >= 10` and `b <= 5` refutes
         // `a < b`, `a <= b`, and `a = b`).
-        if (lf->lower.has_value() && rf->upper.has_value()) {
+        if (lf->lower().has_value() && rf->upper().has_value()) {
           const int cmp =
-              CompareNonNullPgValues(lf->lower->val, rf->upper->val);
+              CompareNonNullPgValues(lf->lower()->value, rf->upper()->value);
           const bool strict_gt =
               cmp > 0 ||
-              (cmp == 0 && (!lf->lower->inclusive || !rf->upper->inclusive));
+              (cmp == 0 && (!lf->lower()->inclusive || !rf->upper()->inclusive));
           if (bin.op == BinaryOp::LT && cmp >= 0) {
             return true;
           }
@@ -1788,12 +1531,12 @@ bool IsGuaranteedFalse(const BoundExpr& expr,
             return true;
           }
         }
-        if (lf->upper.has_value() && rf->lower.has_value()) {
+        if (lf->upper().has_value() && rf->lower().has_value()) {
           const int cmp =
-              CompareNonNullPgValues(lf->upper->val, rf->lower->val);
+              CompareNonNullPgValues(lf->upper()->value, rf->lower()->value);
           const bool strict_lt =
               cmp < 0 ||
-              (cmp == 0 && (!lf->upper->inclusive || !rf->lower->inclusive));
+              (cmp == 0 && (!lf->upper()->inclusive || !rf->lower()->inclusive));
           if (bin.op == BinaryOp::GT && cmp <= 0) {
             return true;
           }
@@ -1853,13 +1596,13 @@ bool IsGuaranteedTrue(const BoundExpr& expr,
       if (nt.arg == nullptr || nt.arg->kind != BoundExprKind::COLUMN_REF) {
         return false;
       }
-      const ColumnFacts* cf =
+      const ValueDomain* cf =
           facts.FindCol(static_cast<const BoundColumnRefExpr&>(*nt.arg).binding);
       if (cf == nullptr) {
         return false;
       }
-      return (nt.op == NullTestOp::IS_NULL) ? cf->is_known_null
-                                            : cf->is_known_not_null;
+      return (nt.op == NullTestOp::IS_NULL) ? cf->is_known_null()
+                                            : cf->is_known_not_null();
     }
 
     case BoundExprKind::BINARY: {
@@ -1889,11 +1632,11 @@ bool IsGuaranteedTrue(const BoundExpr& expr,
             col_ref->return_type != c_expr->value.Type()) {
           return false;
         }
-        const ColumnFacts* cf = facts.FindCol(col_ref->binding);
-        if (cf == nullptr || !cf->is_known_not_null) {
+        const ValueDomain* cf = facts.FindCol(col_ref->binding);
+        if (cf == nullptr || !cf->is_known_not_null()) {
           return false;
         }
-        return ColCmpConstGuaranteedTrue(norm_op, *cf, c_expr->value);
+        return cf->ImpliesComparison(norm_op, c_expr->value);
       }
 
       if (bin.left->kind == BoundExprKind::COLUMN_REF &&
@@ -1903,10 +1646,10 @@ bool IsGuaranteedTrue(const BoundExpr& expr,
         if (lref.return_type != rref.return_type) {
           return false;
         }
-        const ColumnFacts* lf = facts.FindCol(lref.binding);
-        const ColumnFacts* rf = facts.FindCol(rref.binding);
-        if (lf == nullptr || rf == nullptr || !lf->is_known_not_null ||
-            !rf->is_known_not_null) {
+        const ValueDomain* lf = facts.FindCol(lref.binding);
+        const ValueDomain* rf = facts.FindCol(rref.binding);
+        if (lf == nullptr || rf == nullptr || !lf->is_known_not_null() ||
+            !rf->is_known_not_null()) {
           return false;
         }
         for (const PairColRel& pr : facts.pair_rels) {
@@ -1982,8 +1725,7 @@ std::unique_ptr<LogicalPlanNode> TryPruneFilterOverGetByCheckConstraints(
     if (col_idx < get.table->columns.size()) {
       const ColumnDef& col = get.table->columns[col_idx];
       if (!col.nullable && col.not_null_commit_ts <= ctx.snapshot_read_ts) {
-        facts.cols[ColumnBinding{get.table_index, col_idx}].is_known_not_null =
-            true;
+        facts.cols[ColumnBinding{get.table_index, col_idx}].MarkKnownNotNull();
       }
     }
   }
