@@ -277,7 +277,7 @@ TEST(OltpFastPathTest, H5PkRangeCostAndParallelParity) {
   EXPECT_LT(pk_rng_80k_4, seq_100k_4);
   EXPECT_LT(pk_rng_80k_4, pk_rng_80k_1);
 
-  // 2. Logical, Physical, and AQE parallel-source checks agree on `INDEX_SCAN`:
+  // 2. Physical and AQE parallel-source checks agree on `INDEX_SCAN`:
   //    false for `< 256` point lookups, true for range scans (without
   //    `preserve_order`).
   auto dummy_tbl = std::make_shared<TableCatalogEntry>();
@@ -290,25 +290,6 @@ TEST(OltpFastPathTest, H5PkRangeCostAndParallelParity) {
   id_col.nullable = false;
   dummy_tbl->columns.push_back(std::move(id_col));
   dummy_tbl->pk_col_indices = {0};
-
-  IndexScanSpec pt_spec;
-  IndexScanRange pt_rng;
-  pt_rng.is_point_lookup = true;
-  pt_rng.eq_prefix_exprs.push_back(
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
-  pt_spec.ranges.push_back(std::move(pt_rng));
-
-  IndexScanSpec rng_spec;
-  IndexScanRange range_r;
-  range_r.is_point_lookup = false;
-  range_r.range_low = IndexKeyBound{
-      std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)), true};
-  rng_spec.ranges.push_back(std::move(range_r));
-
-  LogicalIndexScan log_pt(dummy_tbl, pt_spec.Clone(), {0}, {}, 1);
-  LogicalIndexScan log_rng(dummy_tbl, rng_spec.Clone(), {0}, {}, 1);
-  EXPECT_FALSE(CostModel::LogicalSubtreeHasParallelSource(log_pt, nullptr));
-  EXPECT_TRUE(CostModel::LogicalSubtreeHasParallelSource(log_rng, nullptr));
 
   PhysicalIndexScanSpec phys_pt_spec;
   PhysicalIndexScanRange phys_pt_rng;

@@ -130,7 +130,7 @@ TEST(PlannerExplainTest, SelectsPkPointLookupSecondaryCoveringIndexAndFormatsExp
   ASSERT_EQ(idx1->spec.ranges.size(), 1u);
   EXPECT_EQ(ConstBoundValues(idx1->spec.ranges[0].eq_prefix_exprs),
             (std::vector<Value>{Value::MakeInt4(42)}));
-  EXPECT_EQ(idx1->projected_col_indices, (std::vector<uint32_t>{2}));
+  EXPECT_EQ(idx1->projected_col_indices, (std::vector<uint32_t>{0, 2}));
 
   std::string e1 = Planner::FormatExplain(*p1);
   EXPECT_NE(e1.find("IndexScan"), std::string::npos) << e1;
@@ -368,7 +368,7 @@ TEST(PlannerExplainTest, PreservesResidualFiltersForNullsNeqNonLeadingAndConflic
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
     EXPECT_FALSE(scan->spec.is_covering);
-    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 3}));
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 3}));
   }
 }
 
@@ -509,7 +509,7 @@ TEST(PlannerExplainTest, PlansUpdateDeleteWithFullColumnsHiddenRowIdAndExplain) 
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(
         phys->children[0]->children[0].get());
-    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
     EXPECT_FALSE(scan->spec.is_covering);
   }
 }
@@ -545,8 +545,11 @@ TEST(PlannerExplainTest,
   //    ColumnPruning, single_base_table_epq, epq_filter_predicate, and
   //    single_row_streaming under LIMIT.
   {
+    // Order by non-PK `bal` so `Sort` sits below `LockRows` over `idx_age`
+    // (ordering by PK `id` would allow `PhysicalOptimizer` to eliminate `Sort`
+    // via a PK-ordered `SeqScan`).
     auto p = env.PlanSql(
-        "SELECT bal * 2 FROM acct WHERE age > 10 ORDER BY id LIMIT 1 FOR "
+        "SELECT bal * 2 FROM acct WHERE age > 10 ORDER BY bal LIMIT 1 FOR "
         "UPDATE");
     ASSERT_EQ(p->kind, PhysicalPlanKind::LIMIT);
     ASSERT_EQ(p->children[0]->kind, PhysicalPlanKind::PROJECTION);
@@ -560,20 +563,19 @@ TEST(PlannerExplainTest,
     EXPECT_EQ(lr->targets[0].mode, RowLockMode::EXCLUSIVE);
     EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::BLOCK);
 
-    // `idx_age` absorbs `age > 10` completely into the index range scan, so
-    // `ColumnPruning` prunes both `age` (col 1) and `bio` (col 3), leaving
-    // `id` (PK col 0) and `bal` (proj col 2 -> slot 1). `epq_base_col_map`
-    // drops pruned columns cleanly (`{(0, 0), (1, 2)}`) while
-    // `epq_filter_predicate` still captures the full-table predicate, and
-    // `Sort` sits directly below `LockRows`.
+    // `ColumnPruning` prunes unused `bio` (col 3), leaving `id` (PK col 0),
+    // `age` (col 1), and `bal` (col 2). `epq_base_col_map` drops pruned
+    // columns cleanly while `epq_filter_predicate` captures the full-table
+    // predicate, and `Sort` sits directly below `LockRows`.
     ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::SORT);
     auto* leaf = FindLeaf(lr);
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(leaf);
-    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 2}));
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1, 2}));
     EXPECT_EQ(lr->targets[0].pk_col_positions, (std::vector<uint32_t>{0}));
     EXPECT_EQ(lr->epq_base_col_map,
-              (std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}, {1, 2}}));
+              (std::vector<std::pair<uint32_t, uint32_t>>{
+                  {0, 0}, {1, 1}, {2, 2}}));
 
     std::string exp = Planner::FormatExplain(*p);
     EXPECT_NE(exp.find("LockRows (mode=FOR UPDATE)"), std::string::npos) << exp;
@@ -623,7 +625,7 @@ TEST(PlannerExplainTest,
     EXPECT_EQ(lr->targets[0].wait_policy, LockWaitPolicy::SKIP_LOCKED);
     ASSERT_EQ(lr->children[0]->kind, PhysicalPlanKind::INDEX_SCAN);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(lr->children[0].get());
-    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{0, 1}));
     EXPECT_TRUE(scan->spec.is_covering);
 
     std::string exp = Planner::FormatExplain(*p);

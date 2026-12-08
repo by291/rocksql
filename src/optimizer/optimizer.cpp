@@ -382,13 +382,14 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     feat = optimizer_detail::CollectPlanFeatures(plan.get());
   }
 
-  // Stage 3: Context-aware CBO enumeration & access-path selection.
+  // Stage 3: Pure logical CBO join-order enumeration.
   //   1. Rewrite non-index-absorbable large `IN`/`NOT IN` filters into hash
   //      `SEMI`/`ANTI` joins BEFORE `ReorderJoinsInPlan` so DPhyp orders them
   //      globally alongside base-table joins.
   //   2. Reorder joins when any join is present (including freshly synthesized
-  //      `SEMI`/`ANTI` joins).
-  //   3. Select PK / secondary / multi-index access paths.
+  //      `SEMI`/`ANTI` joins), emitting strictly pure logical IR (`LogicalGet`,
+  //      `LogicalFilter`, `LogicalJoin`). Physical access-path and 5-way join
+  //      selection run exclusively in `PhysicalOptimizer::Optimize`.
   if (feat.has_in_or_neq) {
     plan = RewriteLargeInListsInPlan(std::move(plan), ctx);
     if (plan == nullptr) {
@@ -404,14 +405,8 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     }
   }
 
-  plan = SelectIndexesInPlan(std::move(plan), ctx);
-  if (plan == nullptr) {
-    return nullptr;
-  }
-
-  // Stage 4: Top-down column pruning & covering-index finalization.
+  // Stage 4: Top-down column pruning on pure logical IR.
   PruneColumnsInPlan(plan.get(), ctx.catalog);
-  FinalizeCoveringFlags(plan.get());
 
   return plan;
 }

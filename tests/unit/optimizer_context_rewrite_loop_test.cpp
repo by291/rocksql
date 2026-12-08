@@ -69,10 +69,6 @@ bool LogicalPlanHasJoinType(const LogicalPlanNode* node, JoinType jt) {
       static_cast<const LogicalJoin&>(*node).join_type == jt) {
     return true;
   }
-  if (node->kind == LogicalPlanKind::INDEX_NESTED_LOOP_JOIN &&
-      static_cast<const LogicalIndexNestedLoopJoin&>(*node).join_type == jt) {
-    return true;
-  }
   for (const auto& ch : node->children) {
     if (LogicalPlanHasJoinType(ch.get(), jt)) {
       return true;
@@ -690,7 +686,7 @@ TEST(OptimizerContextRewriteLoopTest,
   ctx.catalog = db->catalog()->View();
 
   // 1. Sibling PK predicate written AFTER an unindexed large `IN` MUST flush
-  //    below the inserted `SEMI` join onto `LogicalGet` so `SelectIndexesInPlan`
+  //    below the inserted `SEMI` join onto `LogicalGet` so `PhysicalOptimizer`
   //    still picks a PK `IndexScan` alongside the hash `SEMI` join.
   {
     const std::string sql =
@@ -698,9 +694,6 @@ TEST(OptimizerContextRewriteLoopTest,
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
-    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
-      return n.kind == LogicalPlanKind::INDEX_SCAN;
-    }));
 
     const std::string exp = ExplainSqlWithCtx(*db, sql, ctx);
     EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
@@ -712,16 +705,15 @@ TEST(OptimizerContextRewriteLoopTest,
   }
 
   // 2. Indexed column `IN` list (`<= 1024` branches) MUST NOT be prematurely
-  //    rewritten to a `SEMI` join; `SelectIndexesInPlan` absorbs it into a
+  //    rewritten to a `SEMI` join; `PhysicalOptimizer` absorbs it into a
   //    multi-range PK `IndexScan`.
   {
     const std::string sql = "SELECT id, pad FROM t_in WHERE id IN (" + in_list + ")";
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
-    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
-      return n.kind == LogicalPlanKind::INDEX_SCAN;
-    }));
+    const std::string exp = ExplainSqlWithCtx(*db, sql, ctx);
+    EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
   }
 
   // 3. Multi-table join + unindexed large `IN` rewrites to a `SEMI` join
@@ -755,13 +747,12 @@ TEST(OptimizerContextRewriteLoopTest,
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr);
     EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
-    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
-      return n.kind == LogicalPlanKind::INDEX_SCAN;
-    }));
+    const std::string exp = ExplainSqlWithCtx(*db, sql, ctx);
+    EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
   }
 
   // 5. Oversized indexed `IN` list (`1100 > kMaxIndexOrBranches = 1024`) MUST
-  //    rewrite to a hash `SEMI` join because `SelectIndexesInPlan` rejects
+  //    rewrite to a hash `SEMI` join because index selection rejects
   //    multi-range `OR` chains exceeding 1024 raw disjuncts.
   {
     std::string huge_in;

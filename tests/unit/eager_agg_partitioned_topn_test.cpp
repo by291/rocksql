@@ -93,9 +93,7 @@ bool HasAggregateBelowJoin(const LogicalPlanNode* node,
   if (seen_join && node->kind == LogicalPlanKind::AGGREGATE) {
     return true;
   }
-  const bool next_seen =
-      seen_join || node->kind == LogicalPlanKind::JOIN ||
-      node->kind == LogicalPlanKind::INDEX_NESTED_LOOP_JOIN;
+  const bool next_seen = seen_join || node->kind == LogicalPlanKind::JOIN;
   for (const auto& ch : node->children) {
     if (HasAggregateBelowJoin(ch.get(), next_seen)) {
       return true;

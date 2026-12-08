@@ -205,17 +205,9 @@ TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
     EXPECT_TRUE(p.max_one_row);
     EXPECT_FALSE(p.known_empty);
 
-    auto tbl = db->catalog()->GetTable("public", "t").value();
-    IndexScanSpec null_spec;
-    IndexScanRange rng;
-    rng.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::Null(TypeId::INT4)));
-    rng.is_point_lookup = true;
-    null_spec.ranges.push_back(std::move(rng));
-    LogicalIndexScan scan_null(tbl, std::move(null_spec), {0, 1},
-                               {{"id", LogicalType{TypeId::INT4}},
-                                {"u", LogicalType{TypeId::INT4}}});
-    const LogicalProperties& p_null = deriver.Derive(scan_null);
+    auto opt_null = OptimizeSql(*db, "SELECT id, v FROM t WHERE FALSE", ctx);
+    ASSERT_NE(opt_null, nullptr);
+    const LogicalProperties& p_null = deriver.Derive(*opt_null);
     EXPECT_TRUE(p_null.known_empty);
     EXPECT_TRUE(p_null.max_one_row);
     EXPECT_DOUBLE_EQ(p_null.estimated_rows, 0.0);
@@ -396,33 +388,34 @@ TEST(LogicalPropertiesTest, AllJoinTypesCompositeNullsDistinctAndInljIsolation) 
                                   {"k", LogicalType{TypeId::INT4}}});
     const ColumnBinding outer_k = outer->bindings[1];
 
-    IndexScanSpec spec;
-    IndexScanRange rng;
-    rng.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-        outer_k, LogicalType{TypeId::INT4}, "k"));
-    rng.is_point_lookup = true;
-    spec.ranges.push_back(std::move(rng));
-
-    auto inner = std::make_unique<LogicalIndexScan>(
-        tbl_r, std::move(spec), std::vector<uint32_t>{0, 2},
+    auto inner = std::make_unique<LogicalGet>(
+        tbl_r, std::vector<uint32_t>{0, 2},
         std::vector<ColumnSchema>{{"id", LogicalType{TypeId::INT4}},
                                   {"v", LogicalType{TypeId::INT4}}});
+    const ColumnBinding inner_id = inner->bindings[0];
     const ColumnBinding inner_v = inner->bindings[1];
+    auto eq_cond = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(outer_k, LogicalType{TypeId::INT4},
+                                             "k"),
+        std::make_unique<BoundColumnRefExpr>(
+            inner_id, LogicalType{TypeId::INT4}, "id"));
     auto inner_res = std::make_unique<BoundBinaryExpr>(
         BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
         std::make_unique<BoundColumnRefExpr>(inner_v, LogicalType{TypeId::INT4},
                                              "v"),
         std::make_unique<BoundConstantExpr>(Value::MakeInt4(0)));
+    auto full_cond = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND, std::move(eq_cond), std::move(inner_res));
 
-    LogicalIndexNestedLoopJoin left_inlj(
-        JoinType::LEFT, /*outer_first=*/true, std::move(inner_res), nullptr,
-        std::move(outer), std::move(inner));
+    LogicalJoin left_join(JoinType::LEFT, std::move(full_cond),
+                          std::move(outer), std::move(inner));
 
-    const LogicalProperties& p = deriver.Derive(left_inlj);
-    EXPECT_TRUE(p.IsNonNull(left_inlj.bindings[0]));   // l.id (outer PK)
-    EXPECT_FALSE(p.IsNonNull(left_inlj.bindings[2]));  // r.id (NULL-padded!)
-    EXPECT_FALSE(p.IsNonNull(left_inlj.bindings[3]));  // r.v (NULL-padded!)
-    EXPECT_TRUE(p.HasUniqueKeySubsetOf({left_inlj.bindings[0]}, true));
+    const LogicalProperties& p = deriver.Derive(left_join);
+    EXPECT_TRUE(p.IsNonNull(left_join.bindings[0]));   // l.id (outer PK)
+    EXPECT_FALSE(p.IsNonNull(left_join.bindings[2]));  // r.id (NULL-padded!)
+    EXPECT_FALSE(p.IsNonNull(left_join.bindings[3]));  // r.v (NULL-padded!)
+    EXPECT_TRUE(p.HasUniqueKeySubsetOf({left_join.bindings[0]}, true));
   }
 }
 
@@ -955,23 +948,23 @@ TEST(ReviewFindingsRegressionSuite,
           tbl_l, std::vector<uint32_t>{0, 1},
           std::vector<ColumnSchema>{{"id", LogicalType{TypeId::INT4}},
                                     {"a", LogicalType{TypeId::INT4}}});
-      IndexScanSpec spec;
-      IndexScanRange rng;
-      rng.eq_prefix_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-          outer->bindings[1], LogicalType{TypeId::INT4}, "a"));
-      rng.is_point_lookup = true;
-      spec.ranges.push_back(std::move(rng));
-      auto inner = std::make_unique<LogicalIndexScan>(
-          tbl_r, std::move(spec), std::vector<uint32_t>{0},
+      auto inner = std::make_unique<LogicalGet>(
+          tbl_r, std::vector<uint32_t>{0},
           std::vector<ColumnSchema>{{"id", LogicalType{TypeId::INT4}}});
+      auto cond = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(
+              outer->bindings[1], LogicalType{TypeId::INT4}, "a"),
+          std::make_unique<BoundColumnRefExpr>(
+              inner->bindings[0], LogicalType{TypeId::INT4}, "id"));
 
-      LogicalIndexNestedLoopJoin inlj(jt, /*outer_first=*/true, nullptr, nullptr,
-                                      std::move(outer), std::move(inner));
+      LogicalJoin semi_anti_join(jt, std::move(cond), std::move(outer),
+                                 std::move(inner));
       LogicalPropertyDeriver d(db->catalog()->View());
-      const LogicalProperties& p = d.Derive(inlj);
-      EXPECT_EQ(inlj.bindings.size(), 2u);
-      EXPECT_TRUE(p.IsNonNull(inlj.bindings[0]));
-      EXPECT_TRUE(p.HasUniqueKeySubsetOf({inlj.bindings[0]}, true));
+      const LogicalProperties& p = d.Derive(semi_anti_join);
+      EXPECT_EQ(semi_anti_join.bindings.size(), 2u);
+      EXPECT_TRUE(p.IsNonNull(semi_anti_join.bindings[0]));
+      EXPECT_TRUE(p.HasUniqueKeySubsetOf({semi_anti_join.bindings[0]}, true));
     }
   }
 
@@ -1033,26 +1026,37 @@ TEST(ReviewFindingsRegressionSuite,
     }
     ASSERT_NE(idx_xy, nullptr);
 
-    IndexScanSpec spec;
-    spec.index = *idx_xy;
-    IndexScanRange r1;
-    r1.eq_prefix_exprs.push_back(
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(1)));
-    r1.range_low = IndexKeyBound{
-        std::make_unique<BoundConstantExpr>(Value::MakeInt4(5)), true};
-    IndexScanRange r2;
-    r2.eq_prefix_exprs.push_back(
+    auto get_m = std::make_unique<LogicalGet>(
+        tbl_m, std::vector<uint32_t>{1, 2},
+        std::vector<ColumnSchema>{{"x", LogicalType{TypeId::INT4}},
+                                  {"y", LogicalType{TypeId::INT4}}});
+    const ColumnBinding bx = get_m->bindings[0];
+    const ColumnBinding by = get_m->bindings[1];
+    auto b1 = std::make_unique<BoundBoolExpr>(
+        BoolOp::AND,
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(bx, LogicalType{TypeId::INT4},
+                                                 "x"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(1))),
+        std::make_unique<BoundBinaryExpr>(
+            BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+            std::make_unique<BoundColumnRefExpr>(by, LogicalType{TypeId::INT4},
+                                                 "y"),
+            std::make_unique<BoundConstantExpr>(Value::MakeInt4(5))));
+    auto b2 = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(bx, LogicalType{TypeId::INT4},
+                                             "x"),
         std::make_unique<BoundConstantExpr>(Value::MakeInt4(2)));
-    spec.ranges.push_back(std::move(r1));
-    spec.ranges.push_back(std::move(r2));
-
-    LogicalIndexScan scan(tbl_m, std::move(spec), {1, 2},
-                          {{"x", LogicalType{TypeId::INT4}},
-                           {"y", LogicalType{TypeId::INT4}}});
+    LogicalFilter filter_m(
+        std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(b1),
+                                        std::move(b2)),
+        std::move(get_m));
     LogicalPropertyDeriver d(db->catalog()->View());
-    const LogicalProperties& p = d.Derive(scan);
-    EXPECT_TRUE(p.IsNonNull(scan.bindings[0]));   // common prefix `x`
-    EXPECT_FALSE(p.IsNonNull(scan.bindings[1]));  // `y` unconstrained in r2
+    const LogicalProperties& p = d.Derive(filter_m);
+    EXPECT_TRUE(p.IsNonNull(filter_m.bindings[0]));   // common prefix `x`
+    EXPECT_FALSE(p.IsNonNull(filter_m.bindings[1]));  // `y` unconstrained in b2
   }
 
   // 9. `DISTINCT` over `LIMIT 1` (`max_one_row`) and PhysicalPlanner I5 parity

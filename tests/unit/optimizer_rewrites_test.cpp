@@ -489,8 +489,6 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
     EXPECT_TRUE(anc->explicit_materialized);
     EXPECT_EQ(FindFirstNode(anc->children[0].get(), LogicalPlanKind::FILTER),
               nullptr);
-    EXPECT_EQ(FindFirstNode(anc->children[0].get(), LogicalPlanKind::INDEX_SCAN),
-              nullptr);
   }
 
   // 5. Auto-materialized CTE (`explicit_materialized == false`):
@@ -519,12 +517,9 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
         FindFirstNode(single_opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc1, nullptr);
     EXPECT_FALSE(anc1->explicit_materialized);
-    // `id = 2` hoisted into producer and selected PK `IndexScan`!
-    EXPECT_TRUE(
-        FindFirstNode(anc1->children[0].get(), LogicalPlanKind::INDEX_SCAN) !=
-            nullptr ||
-        FindFirstNode(anc1->children[0].get(), LogicalPlanKind::FILTER) !=
-            nullptr);
+    // `id = 2` hoisted into producer!
+    EXPECT_NE(FindFirstNode(anc1->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
 
     // (b) Multi-consumer common filter hoists `v > 10` into producer.
     auto multi_opt = OptimizeSql(
@@ -559,8 +554,6 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
         FindFirstNode(vol_opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc3, nullptr);
     EXPECT_EQ(FindFirstNode(anc3->children[0].get(), LogicalPlanKind::FILTER),
-              nullptr);
-    EXPECT_EQ(FindFirstNode(anc3->children[0].get(), LogicalPlanKind::INDEX_SCAN),
               nullptr);
   }
 
@@ -682,14 +675,15 @@ TEST(OptimizerRewritesTest,
         ctx);
     EXPECT_TRUE(stats.rewrite_converged);
 
+    auto phys = Planner::CreatePhysicalPlan(*opt, ctx).value();
     size_t idx_scans = 0;
-    std::function<void(const LogicalPlanNode*)> count_idx =
-        [&](const LogicalPlanNode* n) {
+    std::function<void(const PhysicalPlanNode*)> count_idx =
+        [&](const PhysicalPlanNode* n) {
           if (n == nullptr) return;
-          if (n->kind == LogicalPlanKind::INDEX_SCAN) ++idx_scans;
+          if (n->kind == PhysicalPlanKind::INDEX_SCAN) ++idx_scans;
           for (const auto& ch : n->children) count_idx(ch.get());
         };
-    count_idx(opt.get());
+    count_idx(phys.get());
     EXPECT_EQ(idx_scans, 2u);
 
     auto res = ExecOk(
@@ -732,8 +726,18 @@ TEST(OptimizerRewritesTest,
         ctx);
     const auto* lj = FindFirstNode(opt_left.get(), LogicalPlanKind::JOIN);
     ASSERT_NE(lj, nullptr);
-    EXPECT_NE(FindFirstNode(lj->children[1].get(), LogicalPlanKind::INDEX_SCAN),
+    EXPECT_NE(FindFirstNode(lj->children[1].get(), LogicalPlanKind::FILTER),
               nullptr);
+    auto phys_left = Planner::CreatePhysicalPlan(*opt_left, ctx).value();
+    size_t left_idx_scans = 0;
+    std::function<void(const PhysicalPlanNode*)> count_left_idx =
+        [&](const PhysicalPlanNode* n) {
+          if (n == nullptr) return;
+          if (n->kind == PhysicalPlanKind::INDEX_SCAN) ++left_idx_scans;
+          for (const auto& ch : n->children) count_left_idx(ch.get());
+        };
+    count_left_idx(phys_left.get());
+    EXPECT_EQ(left_idx_scans, 2u);
 
     auto res_on_only = ExecOk(
         *sess,
@@ -779,12 +783,9 @@ TEST(OptimizerRewritesTest,
     const auto* anc = static_cast<const LogicalCteAnchor*>(
         FindFirstNode(opt.get(), LogicalPlanKind::CTE_ANCHOR));
     ASSERT_NE(anc, nullptr);
-    // Producer received `k >= 290` (pushed into `IndexScan` or `Filter`).
-    EXPECT_TRUE(
-        FindFirstNode(anc->children[0].get(), LogicalPlanKind::INDEX_SCAN) !=
-            nullptr ||
-        FindFirstNode(anc->children[0].get(), LogicalPlanKind::FILTER) !=
-            nullptr);
+    // Producer received `k >= 290` as a pushed `LogicalFilter`.
+    EXPECT_NE(FindFirstNode(anc->children[0].get(), LogicalPlanKind::FILTER),
+              nullptr);
 
     // No redundant `LogicalFilter` sits directly atop `LogicalCteScan(c)`.
     bool filter_directly_on_cte_scan = false;
@@ -873,7 +874,9 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
     ctx.catalog = db->catalog()->View();
     auto opt = OptimizeSql(*db, sql, ctx);
     EXPECT_FALSE(has_join_type(opt.get(), JoinType::SEMI));
-    EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::INDEX_SCAN), nullptr);
+    auto phys = Planner::CreatePhysicalPlan(*opt, ctx).value();
+    const std::string explain = Planner::FormatExplain(*phys);
+    EXPECT_NE(explain.find("IndexScan"), std::string::npos) << explain;
   }
 
   // 3. Oversized PK `id IN (1..1200)` (`> 1024`) rewrites to `SEMI` join over

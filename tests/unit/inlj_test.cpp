@@ -290,23 +290,39 @@ TEST(InljTest, MultiWayChainLimitEarlyCloseForUpdateAndUpdateFrom) {
   }
 
   // 1. 3-table OLTP join chain -> stacked IndexNestedLoopJoins chosen by
-  //    INLJ-aware Pass 4 DP + Pass 5!
+  //    unified 5-way physical join search!
+  //    - `WHERE u.name = 'u7'` prevents EC constant-pinning on `orders.user_id`,
+  //      so `users -> INLJ(orders) -> INLJ(order_items)` stacks TWO INLJs.
+  //    - `WHERE u.id = 7` allows EC to pin `orders.user_id = 7` and returns
+  //      exact 12 rows (with `INLJ` on `order_items`).
   {
-    const std::string sql =
+    const std::string sql_stacked =
         "SELECT u.name, o.id, i.sku "
         "FROM order_items i "
         "JOIN orders o ON i.order_id = o.id "
         "JOIN users u ON o.user_id = u.id "
-        "WHERE u.id = 7 ORDER BY o.id, i.sku";
-    const std::string plan = env.MustExplain(sql, /*analyze=*/true);
+        "WHERE u.name = 'u7' ORDER BY o.id, i.sku";
+    const std::string plan = env.MustExplain(sql_stacked, /*analyze=*/true);
     const size_t first_inlj = plan.find("IndexNestedLoopJoin");
     ASSERT_NE(first_inlj, std::string::npos) << plan;
     EXPECT_NE(plan.find("IndexNestedLoopJoin", first_inlj + 1),
               std::string::npos)
         << plan;
 
-    QueryResult res = env.MustExec(sql);
-    EXPECT_EQ(res.rows.size(), 12u);  // 4 orders x 3 items
+    QueryResult res_stacked = env.MustExec(sql_stacked);
+    EXPECT_EQ(res_stacked.rows.size(), 12u);  // 4 orders x 3 items
+
+    const std::string sql_pk =
+        "SELECT u.name, o.id, i.sku "
+        "FROM order_items i "
+        "JOIN orders o ON i.order_id = o.id "
+        "JOIN users u ON o.user_id = u.id "
+        "WHERE u.id = 7 ORDER BY o.id, i.sku";
+    const std::string plan_pk = env.MustExplain(sql_pk, /*analyze=*/true);
+    EXPECT_NE(plan_pk.find("IndexNestedLoopJoin"), std::string::npos)
+        << plan_pk;
+    QueryResult res_pk = env.MustExec(sql_pk);
+    EXPECT_EQ(res_pk.rows.size(), 12u);
   }
 
   // 2. Streaming `LIMIT 2` inside an explicit transaction -> stops early and

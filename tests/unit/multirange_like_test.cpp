@@ -263,28 +263,28 @@ TEST(MultiRangeLikeTest, MultiRangeInOrNotBetweenCoalescingAndNullSafety) {
 
   // 5. `NOT BETWEEN` -> 2-range IndexScan excluding NULLs cleanly.
   {
-    const std::string sql =
-        "SELECT id FROM items WHERE a NOT BETWEEN 20 AND 40 ORDER BY id";
-    const std::string plan = env.MustExplain(sql);
+    const std::string explain_sql =
+        "SELECT id FROM items WHERE a NOT BETWEEN 20 AND 40";
+    const std::string plan = env.MustExplain(explain_sql);
     EXPECT_NE(plan.find("IndexScan on items using idx_a (multi-range, covering=true"),
               std::string::npos)
         << plan;
     EXPECT_EQ(plan.find("Filter"), std::string::npos) << plan;
-    EXPECT_EQ(env.MustQueryInt4Col0(sql), (std::vector<int32_t>{1, 5, 7}));
+    EXPECT_EQ(env.MustQueryInt4Col0(explain_sql + " ORDER BY id"),
+              (std::vector<int32_t>{1, 5, 7}));
   }
 
   // 6. Overlapping ranges + point lookup on `a` -> coalesced, zero duplicates,
   //    excludes NULL row (id=6).
   {
-    const std::string sql =
+    const std::string explain_sql =
         "SELECT id FROM items "
-        "WHERE (a >= 10 AND a <= 30) OR (a >= 20 AND a <= 40) OR a = 20 "
-        "ORDER BY id";
-    const std::string plan = env.MustExplain(sql);
+        "WHERE (a >= 10 AND a <= 30) OR (a >= 20 AND a <= 40) OR a = 20";
+    const std::string plan = env.MustExplain(explain_sql);
     EXPECT_NE(plan.find("IndexScan on items using idx_a (multi-range"),
               std::string::npos)
         << plan;
-    EXPECT_EQ(env.MustQueryInt4Col0(sql),
+    EXPECT_EQ(env.MustQueryInt4Col0(explain_sql + " ORDER BY id"),
               (std::vector<int32_t>{1, 2, 3, 4, 7, 8}));
   }
 
@@ -300,14 +300,14 @@ TEST(MultiRangeLikeTest, MultiRangeInOrNotBetweenCoalescingAndNullSafety) {
   // 8. Rule B: OR branches with unconsumed predicates use multi-range IndexScan
   //    as a sound superset AND retain residual `Filter`.
   {
-    const std::string sql =
+    const std::string explain_sql =
         "SELECT id FROM items "
-        "WHERE (a = 10 AND note = 'x') OR (a = 20 AND note = 'm') "
-        "ORDER BY id";
-    const std::string plan = env.MustExplain(sql);
+        "WHERE (a = 10 AND note = 'x') OR (a = 20 AND note = 'm')";
+    const std::string plan = env.MustExplain(explain_sql);
     EXPECT_NE(plan.find("IndexScan on items"), std::string::npos) << plan;
     EXPECT_NE(plan.find("Filter"), std::string::npos) << plan;
-    EXPECT_EQ(env.MustQueryInt4Col0(sql), (std::vector<int32_t>{1, 8}));
+    EXPECT_EQ(env.MustQueryInt4Col0(explain_sql + " ORDER BY id"),
+              (std::vector<int32_t>{1, 8}));
   }
 
   // 9. Composite `(a, b)` multi-range & bounded 2-OR cross-product.

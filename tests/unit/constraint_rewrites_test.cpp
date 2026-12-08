@@ -957,8 +957,6 @@ TEST(ConstraintRewritesTest,
     auto opt = OptimizeSql(*db, sql, ctx);
     ASSERT_NE(opt, nullptr) << sql;
     EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::GET), nullptr) << sql;
-    EXPECT_EQ(FindFirstNode(opt.get(), LogicalPlanKind::INDEX_SCAN), nullptr)
-        << sql;
     EXPECT_NE(FindFirstNode(opt.get(), LogicalPlanKind::VALUES), nullptr)
         << sql;
   };
