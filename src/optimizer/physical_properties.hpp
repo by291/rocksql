@@ -161,6 +161,12 @@ struct PhysicalProperties {
 [[nodiscard]] OrderSpec MapRequiredOrderThroughInljOuter(
     const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required);
 
+// Pure overload mapping `required` to an INLJ outer child directly from its
+// `outer_bindings` without requiring a `LogicalIndexNestedLoopJoin` node.
+[[nodiscard]] OrderSpec MapRequiredOrderThroughInljOuter(
+    const OrderSpec& required,
+    const std::vector<ColumnBinding>& outer_bindings);
+
 // -----------------------------------------------------------------------------
 // Bottom-Up Property Derivation & Propagation
 // -----------------------------------------------------------------------------
@@ -177,6 +183,15 @@ struct PhysicalProperties {
 // `work_mem` SeqScan fallback modes.
 [[nodiscard]] PhysicalProperties DeriveMultiIndexScanProperties(
     const LogicalMultiIndexScan& scan);
+
+// Pure overload deriving `MultiIndexScan` physical properties directly from
+// catalog table metadata, projected columns, and output bindings (preserving
+// PK ascending order and NOT NULL constraints without requiring a
+// `LogicalMultiIndexScan` node).
+[[nodiscard]] PhysicalProperties DeriveMultiIndexScanProperties(
+    const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices,
+    const std::vector<ColumnBinding>& bindings);
 
 // Derives properties for `PhysicalIndexScanNode` over `table` and `spec`:
 //   - Emits `OrderKey`s for single-partition scans (PK, non-unique secondary

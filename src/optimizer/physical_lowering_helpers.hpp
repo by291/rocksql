@@ -11,7 +11,9 @@
 // `src/optimizer/physical_optimizer.cpp`.
 // =============================================================================
 
+#include <bit>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -23,12 +25,64 @@
 #include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/physical_optimizer.hpp"
+#include "optimizer/physical_properties.hpp"
 #include "planner/logical_plan.hpp"
 #include "planner/physical_plan.hpp"
 
 namespace rocksql::planner_detail {
 
 using SlotMap = ankerl::unordered_dense::map<ColumnBinding, uint32_t>;
+
+// Memoization key for ordered child probes that failed to satisfy
+// `required_order` under `limit_sentinel` (`enclosing_limit_rows.value_or(-1.0)`).
+// Including `strict_prefix_count` and `limit_sentinel` guarantees a failed probe
+// under one strictness or LIMIT context never masks a valid probe under another.
+struct OrderProbeKey {
+  const LogicalPlanNode* node = nullptr;
+  OrderSpec required_order;
+  double limit_sentinel = -1.0;
+
+  bool operator==(const OrderProbeKey& other) const noexcept {
+    if (node != other.node ||
+        required_order.strict_prefix_count !=
+            other.required_order.strict_prefix_count ||
+        required_order.keys.size() != other.required_order.keys.size() ||
+        std::bit_cast<uint64_t>(limit_sentinel) !=
+            std::bit_cast<uint64_t>(other.limit_sentinel)) {
+      return false;
+    }
+    for (size_t i = 0; i < required_order.keys.size(); ++i) {
+      const OrderKey& a = required_order.keys[i];
+      const OrderKey& b = other.required_order.keys[i];
+      if (a.binding != b.binding || a.is_desc != b.is_desc ||
+          a.nulls_first != b.nulls_first) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+struct OrderProbeKeyHash {
+  size_t operator()(const OrderProbeKey& key) const noexcept {
+    size_t h = std::hash<const LogicalPlanNode*>{}(key.node);
+    auto mix = [&](size_t v) noexcept {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(std::hash<size_t>{}(key.required_order.strict_prefix_count));
+    mix(std::hash<uint64_t>{}(std::bit_cast<uint64_t>(key.limit_sentinel)));
+    for (const OrderKey& k : key.required_order.keys) {
+      mix(std::hash<uint64_t>{}(k.binding.table_index));
+      mix(std::hash<uint32_t>{}(k.binding.column_index));
+      mix(static_cast<size_t>((k.is_desc ? 2u : 0u) |
+                              (k.nulls_first ? 1u : 0u)));
+    }
+    return h;
+  }
+};
+
+using FailedOrderProbeCache =
+    ankerl::unordered_dense::set<OrderProbeKey, OrderProbeKeyHash>;
 
 // Immutable lowering environment threaded recursively through physical
 // optimization and expression slot resolution so nested `BoundSubqueryExpr`
@@ -41,6 +95,11 @@ struct LowerContext {
   // trees so deep 10-way joins stay strictly linear-time while smaller trees
   // receive full ordered access-path exploration.
   int* merge_explore_budget = nullptr;
+
+  // Per-`PhysicalOptimizer::Optimize` call cache of `(node, required_order,
+  // limit_sentinel)` probes known not to satisfy `required_order`, avoiding
+  // redundant ordered retries across sibling join/aggregate candidates.
+  FailedOrderProbeCache* failed_order_probes = nullptr;
 
   // Stack of enclosing `LogicalDependentJoin` left-side `SlotMap`s ordered
   // from outermost (`index 0`) to immediate enclosing outer relation

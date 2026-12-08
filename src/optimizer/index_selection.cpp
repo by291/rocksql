@@ -948,34 +948,41 @@ std::set<uint32_t> MapBindingsToTableCols(
   return out;
 }
 
-std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
-    std::unique_ptr<LogicalFilter> filter_owner,
-    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
-    bool preserve_all_columns, const OptimizerContext& ctx) {
-  if (!ctx.config.toggles.enable_indexscan) {
-    return filter_owner;
+struct MultiIndexCandidateEval {
+  MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
+  std::vector<IndexScanSpec> branches;
+  std::vector<bool> consumed;
+  std::unique_ptr<BoundExpr> fallback_predicate;
+  double est_cost = 0.0;
+};
+
+struct CoreFilterIndexEval {
+  std::optional<IndexCandidateEval> best_single;
+  std::optional<MultiIndexCandidateEval> best_multi;
+  std::vector<std::unique_ptr<BoundExpr>> conjuncts;
+  std::optional<TableStats> tbl_stats;
+  bool has_stats = false;
+  double table_rows = CostModel::kDefaultTableRows;
+};
+
+// Evaluates all MVCC-visible single-index (single-range, single-OR multi-range,
+// bounded 2-OR cross-product) and multi-index (`BITMAP_OR` / `BITMAP_AND`)
+// candidates for `get` + `filter_predicate` without mutating the logical plan.
+CoreFilterIndexEval EvaluateFilterIndexCore(
+    const LogicalGet& get, const BoundExpr& filter_predicate,
+    const std::set<uint32_t>& parent_needed_table_cols, bool allow_multi_index,
+    const OptimizerContext& ctx) {
+  CoreFilterIndexEval core;
+  if (!ctx.config.toggles.enable_indexscan || get.table == nullptr) {
+    return core;
   }
+
   const CatalogView& catalog = ctx.catalog;
   const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
   const CostParameters& cost_params = ctx.config.cost;
 
-  auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
-  if (get.table == nullptr || filter_owner->predicate == nullptr) {
-    return filter_owner;
-  }
-
-  std::set<uint32_t> parent_needed_table_cols;
-  if (preserve_all_columns || parent_needed_bindings == nullptr) {
-    for (uint32_t col_idx : get.projected_col_indices) {
-      parent_needed_table_cols.insert(col_idx);
-    }
-  } else {
-    parent_needed_table_cols =
-        MapBindingsToTableCols(*parent_needed_bindings, get);
-  }
-
-  std::vector<std::unique_ptr<BoundExpr>> conjuncts;
-  FlattenAndConjuncts(filter_owner->predicate->Clone(), &conjuncts);
+  FlattenAndConjuncts(filter_predicate.Clone(), &core.conjuncts);
+  const auto& conjuncts = core.conjuncts;
 
   std::vector<std::optional<ExtractedPredicate>> extracted;
   extracted.reserve(conjuncts.size());
@@ -1001,13 +1008,14 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   }
 
-  std::optional<TableStats> tbl_stats;
   if (catalog) {
-    tbl_stats = catalog.GetTableStats(get.table->table_id);
+    core.tbl_stats = catalog.GetTableStats(get.table->table_id);
   }
-  const bool has_stats = tbl_stats.has_value();
+  const auto& tbl_stats = core.tbl_stats;
+  core.has_stats = tbl_stats.has_value();
+  const bool has_stats = core.has_stats;
 
-  std::optional<IndexCandidateEval> best;
+  auto& best = core.best_single;
   auto accept_if_better = [&](std::optional<IndexCandidateEval> cand) {
     if (cand.has_value() &&
         (!best.has_value() ||
@@ -1050,7 +1058,7 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
         parent_needed_table_cols, tbl_stats, catalog, cost_params, sel_cfg,
         ctx.config.max_parallel_workers);
     if (single_cand.has_value()) {
-      if (ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order) {
+      if (allow_multi_index) {
         // Save a lightweight clone for `BITMAP_AND` intersection evaluation.
         IndexCandidateEval copy;
         copy.spec = single_cand->spec.Clone();
@@ -1120,25 +1128,18 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 4.5a Multi-Index Access Paths (`BITMAP_OR` & `BITMAP_AND`)
+  // Multi-Index Access Paths (`BITMAP_OR` & `BITMAP_AND`)
   // ---------------------------------------------------------------------------
-  struct MultiIndexCandidateEval {
-    MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;
-    std::vector<IndexScanSpec> branches;
-    std::vector<bool> consumed;
-    std::unique_ptr<BoundExpr> fallback_predicate;
-    double est_cost = 0.0;
-  };
-  std::optional<MultiIndexCandidateEval> best_multi;
+  auto& best_multi = core.best_multi;
 
-  const double table_rows =
+  core.table_rows =
       has_stats ? std::max(1.0, static_cast<double>(tbl_stats->row_count))
                 : CostModel::kDefaultTableRows;
+  const double table_rows = core.table_rows;
   const double table_width =
       CostModel::EstimateTableRowWidthBytes(*get.table, tbl_stats);
 
-  if (ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order &&
-      visible_indexes.size() >= 2) {
+  if (allow_multi_index && visible_indexes.size() >= 2) {
     constexpr size_t kMaxMultiIndexBranches = 8;
 
     // Fault & volatility short-circuit boundary: permit bare `$n` parameters so
@@ -1481,6 +1482,43 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
       }
     }
   }
+
+  return core;
+}
+
+std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
+    std::unique_ptr<LogicalFilter> filter_owner,
+    const ankerl::unordered_dense::set<ColumnBinding>* parent_needed_bindings,
+    bool preserve_all_columns, const OptimizerContext& ctx) {
+  if (!ctx.config.toggles.enable_indexscan) {
+    return filter_owner;
+  }
+
+  const CostParameters& cost_params = ctx.config.cost;
+  auto& get = static_cast<LogicalGet&>(*filter_owner->children[0]);
+  if (get.table == nullptr || filter_owner->predicate == nullptr) {
+    return filter_owner;
+  }
+
+  std::set<uint32_t> parent_needed_table_cols;
+  if (preserve_all_columns || parent_needed_bindings == nullptr) {
+    for (uint32_t col_idx : get.projected_col_indices) {
+      parent_needed_table_cols.insert(col_idx);
+    }
+  } else {
+    parent_needed_table_cols =
+        MapBindingsToTableCols(*parent_needed_bindings, get);
+  }
+
+  CoreFilterIndexEval core = EvaluateFilterIndexCore(
+      get, *filter_owner->predicate, parent_needed_table_cols,
+      ctx.config.toggles.enable_multi_index_scan && !get.prefer_pk_order, ctx);
+  auto& conjuncts = core.conjuncts;
+  auto& best = core.best_single;
+  auto& best_multi = core.best_multi;
+  const auto& tbl_stats = core.tbl_stats;
+  const bool has_stats = core.has_stats;
+  const double table_rows = core.table_rows;
 
   // Compare `SeqScan` (row or columnar access path) vs best single-index vs
   // best `MultiIndexScan`. Because `SelectIndexesInPlan` runs before
@@ -2105,6 +2143,74 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 }
 
 }  // namespace
+
+namespace index_selection_detail {
+
+FilterIndexEvalResult EvaluateFilterIndexCandidates(
+    const LogicalGet& get, const BoundExpr& filter_predicate,
+    bool zero_output_cols, const OptimizerContext& ctx) {
+  FilterIndexEvalResult out;
+  if (!ctx.config.toggles.enable_indexscan || get.table == nullptr) {
+    return out;
+  }
+
+  // When the parent consumes zero columns (e.g. `COUNT(*)`), pass an empty
+  // parent-needed set so secondary index covering and zero-column
+  // `MultiIndexScan` cost calculations match post-pruning execution.
+  std::set<uint32_t> parent_needed_table_cols;
+  if (!zero_output_cols) {
+    for (uint32_t col_idx : get.projected_col_indices) {
+      parent_needed_table_cols.insert(col_idx);
+    }
+  }
+
+  CoreFilterIndexEval core = EvaluateFilterIndexCore(
+      get, filter_predicate, parent_needed_table_cols,
+      ctx.config.toggles.enable_multi_index_scan, ctx);
+  out.has_stats = core.has_stats;
+
+  // Clone unconsumed conjuncts into each candidate's residual predicate so
+  // `best_single` and `best_multi` can both be returned independently to
+  // `PhysicalOptimizer::LowerGetLeaf`.
+  auto build_residual = [&](const std::vector<bool>& consumed) {
+    std::vector<std::unique_ptr<BoundExpr>> residual;
+    for (size_t i = 0; i < core.conjuncts.size(); ++i) {
+      if (i >= consumed.size() || !consumed[i]) {
+        if (core.conjuncts[i] != nullptr) {
+          residual.push_back(core.conjuncts[i]->Clone());
+        }
+      }
+    }
+    return CombineAndConjuncts(std::move(residual));
+  };
+
+  if (core.best_single.has_value()) {
+    FilterSingleIndexCandidate single;
+    single.spec = std::move(core.best_single->spec);
+    single.spec.is_covering =
+        core.best_single->is_pk ? true : core.best_single->no_extra_lookup;
+    single.residual_predicate = build_residual(core.best_single->consumed);
+    single.est_scan_rows = core.best_single->est_scan_rows;
+    single.est_cost = core.best_single->est_cost;
+    single.is_pk = core.best_single->is_pk;
+    single.is_pk_point = core.best_single->is_pk_point;
+    out.best_single = std::move(single);
+  }
+
+  if (core.best_multi.has_value()) {
+    FilterMultiIndexCandidate multi;
+    multi.combine_op = core.best_multi->combine_op;
+    multi.branches = std::move(core.best_multi->branches);
+    multi.residual_predicate = build_residual(core.best_multi->consumed);
+    multi.fallback_predicate = std::move(core.best_multi->fallback_predicate);
+    multi.est_cost = core.best_multi->est_cost;
+    out.best_multi = std::move(multi);
+  }
+
+  return out;
+}
+
+}  // namespace index_selection_detail
 
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {

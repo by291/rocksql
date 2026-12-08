@@ -721,9 +721,29 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
 Result<LoweredPlan> OptimizeAggregateNode(
     const LogicalAggregate& agg, const OrderSpec& required_order,
     std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
+  // Detect zero-column-consuming aggregates (e.g. `SELECT COUNT(*) FROM t
+  // WHERE a = 1 OR b = 2`) so leaf lowering can price and emit zero-column
+  // covering / `MultiIndexScan` plans without fetching base-table rows.
+  bool child_zero_cols = false;
+  if (agg.group_by.empty() && agg.children.size() == 1 &&
+      agg.children[0] != nullptr) {
+    ankerl::unordered_dense::set<ColumnBinding> agg_refs;
+    for (const auto& a : agg.aggregates) {
+      CollectReferencedBindings(a.get(), &agg_refs);
+    }
+    bool refs_child = false;
+    for (const ColumnBinding& b : agg.children[0]->bindings) {
+      if (agg_refs.contains(b)) {
+        refs_child = true;
+        break;
+      }
+    }
+    child_zero_cols = !refs_child;
+  }
+
   auto baseline_res =
-      LowerSingleChild(agg, "LogicalAggregate", OrderSpec{}, std::nullopt,
-                       lctx);
+      LowerSingleChild(agg, "LogicalAggregate", OrderSpec{}, std::nullopt, lctx,
+                       child_zero_cols);
   if (!baseline_res.ok()) {
     return baseline_res.status();
   }

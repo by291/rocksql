@@ -34,16 +34,20 @@ namespace {
 //
 // Enforces strict C6 nullability, volatility/subquery side-effect safety, and
 // `MARK`/`SINGLE`/`FULL` barriers.
-struct RfTargetScan {
-  PhysicalPlanNode* scan_node = nullptr;
+template <typename NodeT>
+struct RfTargetScanT {
+  NodeT* scan_node = nullptr;
   uint32_t probe_col_idx = 0;
   uint32_t table_col_idx = 0;
 
-  bool operator==(const RfTargetScan& o) const noexcept {
+  bool operator==(const RfTargetScanT& o) const noexcept {
     return scan_node == o.scan_node && probe_col_idx == o.probe_col_idx &&
            table_col_idx == o.table_col_idx;
   }
 };
+
+using RfTargetScan = RfTargetScanT<PhysicalPlanNode>;
+using ConstRfTargetScan = RfTargetScanT<const PhysicalPlanNode>;
 
 bool ExprIsVolatileOrHasSubquery(const PhysicalExpr* expr) noexcept {
   return optimizer_detail::ExprHasVolatileOrSubquery(expr);
@@ -80,9 +84,10 @@ bool WindowSpecHasVolatileOrSubquery(const PhysicalWindowSpec& w) noexcept {
   return false;
 }
 
-void AppendUniqueTarget(std::vector<RfTargetScan>* out,
-                        const RfTargetScan& target) {
-  for (const RfTargetScan& existing : *out) {
+template <typename NodeT>
+void AppendUniqueTarget(std::vector<RfTargetScanT<NodeT>>* out,
+                        const RfTargetScanT<NodeT>& target) {
+  for (const RfTargetScanT<NodeT>& existing : *out) {
     if (existing == target) {
       return;
     }
@@ -108,44 +113,50 @@ void AttachProbeSpecToScan(PhysicalPlanNode* scan_node,
 }
 
 // Multi-target downward-only tracer: strictly descends child pointers, so
-// termination is guaranteed with zero cycles.
-void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
+// termination is guaranteed with zero cycles. Templated over `NodeT`
+// (`PhysicalPlanNode` or `const PhysicalPlanNode`) so both mutation-time RF
+// attachment and read-only `LowerJoinNode` RF cost estimation share one tracer.
+template <typename NodeT>
+void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
                              const LogicalType& expected_type,
-                             std::vector<RfTargetScan>* out) {
+                             std::vector<RfTargetScanT<NodeT>>* out) {
   if (node == nullptr) {
     return;
   }
 
   switch (node->kind) {
     case PhysicalPlanKind::SEQ_SCAN: {
-      auto& scan = static_cast<PhysicalSeqScanNode&>(*node);
+      const auto& scan = static_cast<const PhysicalSeqScanNode&>(*node);
       if (col_idx < scan.schema.size() &&
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScan{node, col_idx, scan.projected_col_indices[col_idx]});
+            out, RfTargetScanT<NodeT>{node, col_idx,
+                                      scan.projected_col_indices[col_idx]});
       }
       return;
     }
 
     case PhysicalPlanKind::INDEX_SCAN: {
-      auto& scan = static_cast<PhysicalIndexScanNode&>(*node);
+      const auto& scan = static_cast<const PhysicalIndexScanNode&>(*node);
       if (col_idx < scan.schema.size() &&
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScan{node, col_idx, scan.projected_col_indices[col_idx]});
+            out, RfTargetScanT<NodeT>{node, col_idx,
+                                      scan.projected_col_indices[col_idx]});
       }
       return;
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {
-      auto& scan = static_cast<PhysicalMultiIndexScanNode&>(*node);
+      const auto& scan = static_cast<const PhysicalMultiIndexScanNode&>(*node);
       if (col_idx < scan.schema.size() &&
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScan{node, col_idx, scan.projected_col_indices[col_idx]});
+            out, RfTargetScanT<NodeT>{node, col_idx,
+                                      scan.projected_col_indices[col_idx]});
       }
       return;
     }
@@ -156,13 +167,13 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           ExprIsVolatileOrHasSubquery(filt.predicate.get())) {
         return;
       }
-      TraceProbeColumnToScans(filt.children[0].get(), col_idx, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(filt.children[0].get(), col_idx,
+                                     expected_type, out);
       return;
     }
 
     case PhysicalPlanKind::PROJECTION: {
-      auto& proj = static_cast<PhysicalProjectionNode&>(*node);
+      const auto& proj = static_cast<const PhysicalProjectionNode&>(*node);
       if (proj.children.size() != 1 || col_idx >= proj.expressions.size() ||
           proj.expressions[col_idx] == nullptr ||
           proj.expressions[col_idx]->kind != PhysicalExprKind::COLUMN_REF) {
@@ -176,8 +187,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       const uint32_t child_col =
           static_cast<const PhysicalColumnRefExpr&>(*proj.expressions[col_idx])
               .col_idx;
-      TraceProbeColumnToScans(proj.children[0].get(), child_col, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(proj.children[0].get(), child_col,
+                                     expected_type, out);
       return;
     }
 
@@ -192,7 +203,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           return;
         }
       }
-      TraceProbeColumnToScans(s.children[0].get(), col_idx, expected_type, out);
+      TraceProbeColumnToScans<NodeT>(s.children[0].get(), col_idx,
+                                     expected_type, out);
       return;
     }
 
@@ -202,8 +214,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           col_idx >= node->children[0]->schema.size()) {
         return;
       }
-      TraceProbeColumnToScans(node->children[0].get(), col_idx, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(node->children[0].get(), col_idx,
+                                     expected_type, out);
       return;
     }
 
@@ -226,8 +238,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       const uint32_t child_col =
           static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
               .col_idx;
-      TraceProbeColumnToScans(agg.children[0].get(), child_col, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(agg.children[0].get(), child_col,
+                                     expected_type, out);
       return;
     }
 
@@ -250,8 +262,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
       const uint32_t child_col =
           static_cast<const PhysicalColumnRefExpr&>(*agg.group_by[col_idx])
               .col_idx;
-      TraceProbeColumnToScans(agg.children[0].get(), child_col, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(agg.children[0].get(), child_col,
+                                     expected_type, out);
       return;
     }
 
@@ -288,8 +300,8 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           return;
         }
       }
-      TraceProbeColumnToScans(win.children[0].get(), col_idx, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(win.children[0].get(), col_idx,
+                                     expected_type, out);
       return;
     }
 
@@ -317,13 +329,13 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           return;
         }
       }
-      TraceProbeColumnToScans(ptn.children[0].get(), col_idx, expected_type,
-                              out);
+      TraceProbeColumnToScans<NodeT>(ptn.children[0].get(), col_idx,
+                                     expected_type, out);
       return;
     }
 
     case PhysicalPlanKind::HASH_JOIN: {
-      auto& hj = static_cast<PhysicalHashJoinNode&>(*node);
+      const auto& hj = static_cast<const PhysicalHashJoinNode&>(*node);
       if (hj.children.size() != 2 || hj.children[0] == nullptr ||
           hj.children[1] == nullptr) {
         return;
@@ -379,16 +391,16 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
         if (hj.join_type != JoinType::INNER && hj.join_type != JoinType::LEFT) {
           return;
         }
-        TraceProbeColumnToScans(hj.children[0].get(), child_col, expected_type,
-                                out);
+        TraceProbeColumnToScans<NodeT>(hj.children[0].get(), child_col,
+                                       expected_type, out);
       } else {
         if (hj.join_type != JoinType::INNER &&
             hj.join_type != JoinType::RIGHT &&
             hj.join_type != JoinType::SEMI && hj.join_type != JoinType::ANTI) {
           return;
         }
-        TraceProbeColumnToScans(hj.children[1].get(), child_col, expected_type,
-                                out);
+        TraceProbeColumnToScans<NodeT>(hj.children[1].get(), child_col,
+                                       expected_type, out);
       }
 
       // Downward-only transitive cross-side propagation:
@@ -422,11 +434,11 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           const uint32_t pcol =
               static_cast<const PhysicalColumnRefExpr&>(*pk).col_idx;
           if (trace_build && bcol == child_col) {
-            TraceProbeColumnToScans(hj.children[1].get(), pcol, expected_type,
-                                    out);
+            TraceProbeColumnToScans<NodeT>(hj.children[1].get(), pcol,
+                                           expected_type, out);
           } else if (!trace_build && pcol == child_col) {
-            TraceProbeColumnToScans(hj.children[0].get(), bcol, expected_type,
-                                    out);
+            TraceProbeColumnToScans<NodeT>(hj.children[0].get(), bcol,
+                                           expected_type, out);
           }
         }
       }
@@ -434,7 +446,7 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
     }
 
     case PhysicalPlanKind::MERGE_JOIN: {
-      auto& mj = static_cast<PhysicalMergeJoinNode&>(*node);
+      const auto& mj = static_cast<const PhysicalMergeJoinNode&>(*node);
       if (mj.children.size() != 2 || mj.children[0] == nullptr ||
           mj.children[1] == nullptr) {
         return;
@@ -470,15 +482,15 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
             mj.join_type != JoinType::SEMI && mj.join_type != JoinType::ANTI) {
           return;
         }
-        TraceProbeColumnToScans(mj.children[0].get(), child_col, expected_type,
-                                out);
+        TraceProbeColumnToScans<NodeT>(mj.children[0].get(), child_col,
+                                       expected_type, out);
       } else {
         if (mj.join_type != JoinType::INNER &&
             mj.join_type != JoinType::RIGHT) {
           return;
         }
-        TraceProbeColumnToScans(mj.children[1].get(), child_col, expected_type,
-                                out);
+        TraceProbeColumnToScans<NodeT>(mj.children[1].get(), child_col,
+                                       expected_type, out);
       }
 
       const bool allow_cross =
@@ -502,11 +514,11 @@ void TraceProbeColumnToScans(PhysicalPlanNode* node, uint32_t col_idx,
           const uint32_t rcol =
               static_cast<const PhysicalColumnRefExpr&>(*rk).col_idx;
           if (trace_left && lcol == child_col) {
-            TraceProbeColumnToScans(mj.children[1].get(), rcol, expected_type,
-                                    out);
+            TraceProbeColumnToScans<NodeT>(mj.children[1].get(), rcol,
+                                           expected_type, out);
           } else if (!trace_left && rcol == child_col) {
-            TraceProbeColumnToScans(mj.children[0].get(), lcol, expected_type,
-                                    out);
+            TraceProbeColumnToScans<NodeT>(mj.children[0].get(), lcol,
+                                           expected_type, out);
           }
         }
       }
@@ -602,8 +614,9 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         const uint32_t probe_col =
             static_cast<const PhysicalColumnRefExpr&>(*p_key).col_idx;
         std::vector<RfTargetScan> traced_targets;
-        TraceProbeColumnToScans(hj.children[1].get(), probe_col,
-                                b_key->return_type, &traced_targets);
+        TraceProbeColumnToScans<PhysicalPlanNode>(
+            hj.children[1].get(), probe_col, b_key->return_type,
+            &traced_targets);
 
         std::vector<RfTargetScan> targets;
         targets.reserve(traced_targets.size());
@@ -688,6 +701,134 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
 void AttachRuntimeFilters(PhysicalPlanNode* root) {
   uint32_t next_filter_id = 0;
   AttachRuntimeFiltersRec(root, &next_filter_id);
+}
+
+double EstimatePhysicalHashJoinRfSavings(
+    JoinType phys_join_type, bool spilled, const PhysicalPlanNode& build_node,
+    const PhysicalPlanNode& probe_node,
+    const std::vector<std::unique_ptr<BoundExpr>>& build_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& probe_keys,
+    const planner_detail::SlotMap& probe_slots,
+    const std::vector<bool>& null_safe_keys,
+    const LogicalColumnStatMap& build_stats,
+    const LogicalColumnStatMap& probe_stats, const OptimizerContext& ctx) {
+  constexpr double kRfSavingsWeight = 0.5;
+  constexpr double kRfMinSelectivity = 0.05;
+  constexpr double kRfMaxBeneficialSelectivity = 0.85;
+
+  if (!ctx.config.toggles.enable_runtime_filter ||
+      !ctx.config.toggles.enable_hashjoin || spilled) {
+    return 0.0;
+  }
+
+  // Strictly match `AttachRuntimeFiltersRec`: only `INNER`, `SEMI`, and
+  // build-outer `LEFT` physical HashJoins publish Runtime Filters.
+  const bool eligible_join = (phys_join_type == JoinType::INNER ||
+                              phys_join_type == JoinType::SEMI ||
+                              phys_join_type == JoinType::LEFT);
+  if (!eligible_join) {
+    return 0.0;
+  }
+
+  const double build_rows = build_node.estimated_rows;
+  const double probe_rows = probe_node.estimated_rows;
+  if (build_rows <= 0.0 || probe_rows < kMinRfProbeRows) {
+    return 0.0;
+  }
+
+  // Bloom non-saturation gate matching `runtime_filter.cpp` (`max_bloom_bits /
+  // 2 = max_bloom_bytes * 4`).
+  const size_t max_bloom_bytes = std::min<size_t>(
+      2ULL * 1024ULL * 1024ULL,
+      std::max<size_t>(64ULL * 1024ULL,
+                       static_cast<size_t>(ctx.config.work_mem_bytes / 4ULL)));
+  if (build_rows > static_cast<double>(max_bloom_bytes) * 4.0) {
+    return 0.0;
+  }
+
+  auto estimate_key_ndv = [](const BoundExpr* expr, double side_rows,
+                             const LogicalColumnStatMap& stats) noexcept {
+    const double clamped_rows = std::max(1.0, side_rows);
+    if (expr != nullptr && expr->kind == BoundExprKind::COLUMN_REF) {
+      const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
+      const auto it = stats.find(cref.binding);
+      if (it != stats.end() && it->second.col_stats.has_value() &&
+          it->second.col_stats->ndv > 0) {
+        return std::min(clamped_rows,
+                        static_cast<double>(it->second.col_stats->ndv));
+      }
+    }
+    return clamped_rows;
+  };
+
+  double best_savings = 0.0;
+  const size_t n_keys = std::min(build_keys.size(), probe_keys.size());
+  for (size_t k = 0; k < n_keys; ++k) {
+    if (k < null_safe_keys.size() && null_safe_keys[k]) {
+      continue;
+    }
+
+    const BoundExpr* b_key = build_keys[k].get();
+    const BoundExpr* p_key = probe_keys[k].get();
+    if (b_key == nullptr || p_key == nullptr ||
+        p_key->kind != BoundExprKind::COLUMN_REF) {
+      continue;
+    }
+    if (b_key->return_type.id == TypeId::SQL_NULL ||
+        b_key->return_type.id == TypeId::INVALID ||
+        b_key->return_type != p_key->return_type) {
+      continue;
+    }
+    if (optimizer_detail::ExprHasVolatileOrSubquery(b_key) ||
+        optimizer_detail::ExprHasVolatileOrSubquery(p_key)) {
+      continue;
+    }
+
+    const auto& p_col = static_cast<const BoundColumnRefExpr&>(*p_key);
+    const auto slot_it = probe_slots.find(p_col.binding);
+    if (slot_it == probe_slots.end()) {
+      continue;
+    }
+
+    std::vector<ConstRfTargetScan> traced_targets;
+    TraceProbeColumnToScans<const PhysicalPlanNode>(
+        &probe_node, slot_it->second, b_key->return_type, &traced_targets);
+
+    // Filter traced targets through the exact same `ShouldSkipRuntimeFilterForTarget`
+    // predicate used by `AttachRuntimeFiltersRec` so small OLTP point-lookup
+    // scans never receive unearned RF savings.
+    double target_scan_cost = 0.0;
+    ankerl::unordered_dense::set<const PhysicalPlanNode*> seen_scans;
+    for (const ConstRfTargetScan& t : traced_targets) {
+      if (ShouldSkipRuntimeFilterForTarget(t.scan_node, build_rows)) {
+        continue;
+      }
+      if (seen_scans.insert(t.scan_node).second) {
+        target_scan_cost += std::max(0.0, t.scan_node->estimated_cost);
+      }
+    }
+    if (target_scan_cost <= 0.0) {
+      continue;
+    }
+
+    const double build_ndv = estimate_key_ndv(b_key, build_rows, build_stats);
+    const double probe_ndv = estimate_key_ndv(p_key, probe_rows, probe_stats);
+    const double rf_sel = std::clamp(build_ndv / std::max(1.0, probe_ndv),
+                                     kRfMinSelectivity, 1.0);
+    if (rf_sel >= kRfMaxBeneficialSelectivity) {
+      continue;
+    }
+
+    const double reducible_cost =
+        target_scan_cost + probe_rows * ctx.config.cost.hash_probe_row_cost;
+    const double cand_savings =
+        reducible_cost * (1.0 - rf_sel) * kRfSavingsWeight;
+    if (cand_savings > best_savings) {
+      best_savings = cand_savings;
+    }
+  }
+
+  return best_savings;
 }
 
 }  // namespace rocksql::physical_opt_detail

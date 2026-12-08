@@ -32,15 +32,20 @@ struct LoweredPlan {
 
 // Core recursive logical -> physical lowering helpers (defined in
 // `physical_optimizer.cpp`).
+//
+// `zero_output_cols` is `true` strictly when the immediate parent consumes zero
+// output columns from `logical` (e.g. `COUNT(*)` or a constant-only
+// `Projection`), enabling zero-column covering/multi-index lowering when
+// `required_order` is empty and no residual predicate remains.
 [[nodiscard]] Result<LoweredPlan> LowerLogicalNode(
     const LogicalPlanNode& logical, const OrderSpec& required_order,
     std::optional<double> enclosing_limit_rows,
-    const planner_detail::LowerContext& lctx);
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
 
 [[nodiscard]] Result<LoweredPlan> LowerSingleChild(
     const LogicalPlanNode& logical, std::string_view node_label,
     const OrderSpec& required_order, std::optional<double> enclosing_limit_rows,
-    const planner_detail::LowerContext& lctx);
+    const planner_detail::LowerContext& lctx, bool zero_output_cols = false);
 
 [[nodiscard]] double ComputeEffectiveOrderedCost(
     const PhysicalPlanNode& node, bool satisfies_order,
@@ -80,5 +85,19 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
 // Post-lowering HashJoin -> probe-scan Runtime Bloom/MinMax Filter pushdown,
 // defined in `runtime_filter_pushdown.cpp`.
 void AttachRuntimeFilters(PhysicalPlanNode* root);
+
+// Read-only Runtime Filter scan + hash-probe savings estimator for a candidate
+// physical `HashJoin` orientation (`build_node` -> `probe_node`), reusing the
+// exact probe-key tracer and `ShouldSkipRuntimeFilterForTarget` filter used by
+// `AttachRuntimeFilters`. Defined in `runtime_filter_pushdown.cpp`.
+[[nodiscard]] double EstimatePhysicalHashJoinRfSavings(
+    JoinType phys_join_type, bool spilled, const PhysicalPlanNode& build_node,
+    const PhysicalPlanNode& probe_node,
+    const std::vector<std::unique_ptr<BoundExpr>>& build_keys,
+    const std::vector<std::unique_ptr<BoundExpr>>& probe_keys,
+    const planner_detail::SlotMap& probe_slots,
+    const std::vector<bool>& null_safe_keys,
+    const LogicalColumnStatMap& build_stats,
+    const LogicalColumnStatMap& probe_stats, const OptimizerContext& ctx);
 
 }  // namespace rocksql::physical_opt_detail

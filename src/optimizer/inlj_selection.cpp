@@ -211,15 +211,7 @@ std::optional<InljExtractedPred> TryExtractInljPredicate(
   return out;
 }
 
-struct InljCandidateResult {
-  JoinType effective_join_type = JoinType::INNER;
-  bool output_outer_first = true;
-  IndexScanSpec inner_spec;
-  std::unique_ptr<BoundExpr> inner_residual_filter;
-  std::unique_ptr<BoundExpr> residual_condition;
-  double estimated_out_rows = 0.0;
-  double estimated_cost = 0.0;
-};
+}  // namespace
 
 std::optional<InljCandidateResult> BuildBestInljCandidate(
     JoinType effective_jt, bool output_outer_first,
@@ -227,8 +219,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
     const ankerl::unordered_dense::set<ColumnBinding>& outer_bindings,
     const InljInnerSnapshot& inner, const BoundExpr* join_condition,
     const std::set<uint32_t>& parent_needed_inner_cols,
-    const OptimizerContext& ctx,
-    std::optional<double> override_out_rows = std::nullopt) {
+    const OptimizerContext& ctx, std::optional<double> override_out_rows) {
   const CatalogView& catalog = ctx.catalog;
   const uint64_t snapshot_read_ts = ctx.snapshot_read_ts;
   const CostParameters& cost_params = ctx.config.cost;
@@ -437,6 +428,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
       cand.inner_residual_filter =
           CombineAndConjuncts(std::move(inner_res_list));
       cand.residual_condition = CombineAndConjuncts(std::move(join_res_list));
+      cand.per_probe_rows = per_probe_rows;
       cand.estimated_out_rows = out_rows;
       cand.estimated_cost = cost;
       best = std::move(cand);
@@ -455,6 +447,8 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
 
   return best;
 }
+
+namespace {
 
 // Computes a toggle-aware baseline join cost for INLJ comparison in
 // `SelectIndexesInSubtree`:

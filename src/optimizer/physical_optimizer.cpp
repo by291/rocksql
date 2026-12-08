@@ -271,7 +271,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  const LogicalFilter* enclosing_filter,
                                  const OrderSpec& required_order,
                                  std::optional<double> enclosing_limit_rows,
-                                 const LowerContext& lctx) {
+                                 const LowerContext& lctx,
+                                 bool zero_output_cols = false) {
+  (void)zero_output_cols;
   auto seq_node = std::make_unique<PhysicalSeqScanNode>(
       get.table, get.projected_col_indices, get.schema);
   PhysicalSeqScanNode* seq_ptr = seq_node.get();
@@ -453,14 +455,15 @@ Result<LoweredPlan> LowerSingleChild(const LogicalPlanNode& logical,
                                      std::string_view node_label,
                                      const OrderSpec& required_order,
                                      std::optional<double> enclosing_limit_rows,
-                                     const LowerContext& lctx) {
+                                     const LowerContext& lctx,
+                                     bool zero_output_cols) {
   if (logical.children.size() != 1 || logical.children[0] == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "Planner: " + std::string(node_label) + " expected 1 child");
   }
   return LowerLogicalNode(*logical.children[0], required_order,
-                          enclosing_limit_rows, lctx);
+                          enclosing_limit_rows, lctx, zero_output_cols);
 }
 
 // Returns true iff `node` contains a nested `LogicalJoin` anywhere below it.
@@ -509,6 +512,7 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
       case PhysicalPlanKind::LOCK_ROWS:
       case PhysicalPlanKind::STREAM_AGG:
       case PhysicalPlanKind::SORTED_DISTINCT:
+      case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:
         cur = cur->children.empty() ? nullptr : cur->children[0].get();
         break;
       case PhysicalPlanKind::CTE_ANCHOR:
@@ -526,7 +530,8 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
 
 Result<LoweredPlan> LowerLogicalNode(
     const LogicalPlanNode& logical, const OrderSpec& required_order,
-    std::optional<double> enclosing_limit_rows, const LowerContext& lctx) {
+    std::optional<double> enclosing_limit_rows, const LowerContext& lctx,
+    bool zero_output_cols) {
   std::unique_ptr<PhysicalPlanNode> phys;
   PhysicalProperties out_props;
 
@@ -534,7 +539,7 @@ Result<LoweredPlan> LowerLogicalNode(
     case LogicalPlanKind::GET: {
       return LowerGetLeaf(static_cast<const LogicalGet&>(logical),
                           /*enclosing_filter=*/nullptr, required_order,
-                          enclosing_limit_rows, lctx);
+                          enclosing_limit_rows, lctx, zero_output_cols);
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
@@ -706,7 +711,8 @@ Result<LoweredPlan> LowerLogicalNode(
       cons_lctx.opt_ctx.cte_props = &scoped_logical_ctes;
 
       auto cons_res = LowerLogicalNode(*anc.children[1], required_order,
-                                       enclosing_limit_rows, cons_lctx);
+                                       enclosing_limit_rows, cons_lctx,
+                                       zero_output_cols);
       if (!cons_res.ok()) {
         return cons_res.status();
       }
@@ -798,8 +804,8 @@ Result<LoweredPlan> LowerLogicalNode(
       // and prices `Filter -> IndexScan` directly under `enclosing_limit_rows`.
       if (filter.children[0]->kind == LogicalPlanKind::GET) {
         return LowerGetLeaf(static_cast<const LogicalGet&>(*filter.children[0]),
-                            &filter, required_order, enclosing_limit_rows,
-                            lctx);
+                            &filter, required_order, enclosing_limit_rows, lctx,
+                            zero_output_cols);
       }
       if (filter.children[0]->kind == LogicalPlanKind::INDEX_SCAN) {
         return LowerIndexScanLeaf(
@@ -837,8 +843,30 @@ Result<LoweredPlan> LowerLogicalNode(
       const auto& proj = static_cast<const LogicalProjection&>(logical);
       const OrderSpec child_req =
           MapRequiredOrderThroughProjection(proj, required_order);
+
+      // Compute `child_zero_cols` strictly from whether `proj.expressions`
+      // references zero bindings of `proj.children[0]` (never blindly forward
+      // incoming `zero_output_cols` when a projection still evaluates child
+      // column expressions such as `SELECT 1 / a`).
+      bool child_zero_cols = false;
+      if (proj.children.size() == 1 && proj.children[0] != nullptr) {
+        ankerl::unordered_dense::set<ColumnBinding> proj_refs;
+        for (const auto& expr : proj.expressions) {
+          CollectReferencedBindings(expr.get(), &proj_refs);
+        }
+        bool refs_child = false;
+        for (const ColumnBinding& b : proj.children[0]->bindings) {
+          if (proj_refs.contains(b)) {
+            refs_child = true;
+            break;
+          }
+        }
+        child_zero_cols = !refs_child;
+      }
+
       auto child = LowerSingleChild(proj, "LogicalProjection", child_req,
-                                    enclosing_limit_rows, lctx);
+                                    enclosing_limit_rows, lctx,
+                                    child_zero_cols);
       if (!child.ok()) {
         return child.status();
       }
@@ -867,7 +895,8 @@ Result<LoweredPlan> LowerLogicalNode(
       const OrderSpec child_req =
           MapRequiredOrderThroughSubquery(sub, required_order);
       auto child = LowerSingleChild(sub, "LogicalSubquery", child_req,
-                                    enclosing_limit_rows, lctx);
+                                    enclosing_limit_rows, lctx,
+                                    zero_output_cols);
       if (!child.ok()) {
         return child.status();
       }
@@ -1654,7 +1683,8 @@ Result<LoweredPlan> LowerLogicalNode(
               sort_order_opt.has_value() ? *sort_order_opt : OrderSpec{};
 
           auto sort_child_res = LowerLogicalNode(
-              *fused_sort->children[0], child_req, child_limit_rows, lctx);
+              *fused_sort->children[0], child_req, child_limit_rows, lctx,
+              /*zero_output_cols=*/false);
           if (!sort_child_res.ok()) {
             return sort_child_res.status();
           }
@@ -1751,7 +1781,7 @@ Result<LoweredPlan> LowerLogicalNode(
       }
 
       auto child = LowerSingleChild(lim, "LogicalLimit", required_order,
-                                    child_limit_rows, lctx);
+                                    child_limit_rows, lctx, zero_output_cols);
       if (!child.ok()) {
         return child.status();
       }
@@ -2161,7 +2191,9 @@ Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
   (void)lower_opt_ctx.logical_props->Derive(logical);
 
   int merge_explore_budget = 16;
-  planner_detail::LowerContext lctx{lower_opt_ctx, &merge_explore_budget, {}, compile_subquery};
+  planner_detail::FailedOrderProbeCache failed_order_probes;
+  planner_detail::LowerContext lctx{lower_opt_ctx, &merge_explore_budget,
+                                    &failed_order_probes, {}, compile_subquery};
   auto lowered_res =
       physical_opt_detail::LowerLogicalNode(logical, OrderSpec{}, std::nullopt, lctx);
   if (!lowered_res.ok()) {

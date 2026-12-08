@@ -608,15 +608,14 @@ OrderSpec MapRequiredOrderThroughSubquery(const LogicalSubquery& sub,
 }
 
 OrderSpec MapRequiredOrderThroughInljOuter(
-    const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required) {
-  if (required.Empty() || inlj.children.empty() ||
-      inlj.children[0] == nullptr) {
+    const OrderSpec& required,
+    const std::vector<ColumnBinding>& outer_bindings) {
+  if (required.Empty() || outer_bindings.empty()) {
     return {};
   }
 
-  const auto& outer_bindings = inlj.children[0]->bindings;
   ankerl::unordered_dense::set<ColumnBinding> outer_set(outer_bindings.begin(),
-                                              outer_bindings.end());
+                                                        outer_bindings.end());
 
   for (const OrderKey& req : required.keys) {
     if (!outer_set.contains(req.binding)) {
@@ -625,6 +624,16 @@ OrderSpec MapRequiredOrderThroughInljOuter(
   }
 
   return required;
+}
+
+OrderSpec MapRequiredOrderThroughInljOuter(
+    const LogicalIndexNestedLoopJoin& inlj, const OrderSpec& required) {
+  if (required.Empty() || inlj.children.empty() ||
+      inlj.children[0] == nullptr) {
+    return {};
+  }
+
+  return MapRequiredOrderThroughInljOuter(required, inlj.children[0]->bindings);
 }
 
 // =============================================================================
@@ -683,24 +692,20 @@ PhysicalProperties DeriveSeqScanProperties(const LogicalGet& get) {
 }
 
 PhysicalProperties DeriveMultiIndexScanProperties(
-    const LogicalMultiIndexScan& scan) {
+    const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices,
+    const std::vector<ColumnBinding>& bindings) {
   PhysicalProperties props;
-  if (scan.table == nullptr) {
-    return props;
-  }
-
-  const TableCatalogEntry& table = *scan.table;
-  const size_t n =
-      std::min(scan.projected_col_indices.size(), scan.bindings.size());
+  const size_t n = std::min(projected_col_indices.size(), bindings.size());
 
   ankerl::unordered_dense::map<uint32_t, ColumnBinding> col_to_binding;
   col_to_binding.reserve(n);
   ankerl::unordered_dense::set<uint32_t> pk_col_set(table.pk_col_indices.begin(),
-                                          table.pk_col_indices.end());
+                                                    table.pk_col_indices.end());
 
   for (size_t i = 0; i < n; ++i) {
-    const uint32_t col_idx = scan.projected_col_indices[i];
-    const ColumnBinding binding = scan.bindings[i];
+    const uint32_t col_idx = projected_col_indices[i];
+    const ColumnBinding binding = bindings[i];
     if (!binding.IsValid()) {
       continue;
     }
@@ -730,6 +735,15 @@ PhysicalProperties DeriveMultiIndexScanProperties(
   }
 
   return props;
+}
+
+PhysicalProperties DeriveMultiIndexScanProperties(
+    const LogicalMultiIndexScan& scan) {
+  if (scan.table == nullptr) {
+    return PhysicalProperties{};
+  }
+  return DeriveMultiIndexScanProperties(
+      *scan.table, scan.projected_col_indices, scan.bindings);
 }
 
 PhysicalProperties DeriveIndexScanProperties(
