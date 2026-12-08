@@ -29,6 +29,10 @@ struct CliParseResult {
   std::string message;
 };
 
+// Detects host physical RAM in bytes (using `hw.memsize` on macOS or
+// `_SC_PHYS_PAGES * _SC_PAGESIZE` on POSIX systems); returns `0` if unknown.
+[[nodiscard]] uint64_t DetectHostPhysicalMemoryBytes() noexcept;
+
 // Parses `argc`/`argv` (plus `ROCKSQL_*` environment fallbacks and optional
 // `--config <path>`) into `*out_config`. Never throws C++ exceptions.
 [[nodiscard]] CliParseResult ParseServerConfig(int argc,

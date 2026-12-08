@@ -49,17 +49,11 @@
 #include <string_view>
 #include <vector>
 
+#include "common/config.hpp"
 #include "common/memory_pool.hpp"
 #include "common/status.hpp"
 
 namespace rocksql {
-
-// Compression codec applied to spilled blocks and framed spill streams.
-enum class SpillCompressionCodec : uint8_t {
-  NONE = 0,
-  LZ4 = 1,
-  ZSTD = 2,
-};
 
 // Returns the canonical lowercase GUC name (`"none"`, `"lz4"`, `"zstd"`).
 [[nodiscard]] constexpr std::string_view SpillCompressionCodecName(

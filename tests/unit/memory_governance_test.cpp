@@ -780,8 +780,10 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     EXPECT_EQ(env_parsed.total_memory_budget_bytes, 64ULL * kMiB);
   }
 
-  // 2. Proportional derivation (35% block cache / 15% write buffer / 50% query
-  //    memory, with 25% of query memory up to 16 MiB as OLTP shield).
+  // 2. Elastic unified partitioning (10% headroom / 15% write buffer / 75%
+  //    shared elastic pool: BlockCache starts at 50% max and scales down to
+  //    25% min as queries consume up to 50%, with 25% of query memory up to 16
+  //    MiB as OLTP shield).
   {
     DbConfig cfg;
     cfg.data_dir = dir.Path() + "/db1";
@@ -795,7 +797,9 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
 
     const DatabaseMemorySnapshot snap = db->GetMemorySnapshot();
     EXPECT_EQ(snap.total_memory_budget_bytes, 100ULL * kMiB);
-    EXPECT_EQ(snap.block_cache_capacity_bytes, 35ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_capacity_bytes, 50ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_min_bytes, 25ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_max_bytes, 50ULL * kMiB);
     EXPECT_EQ(snap.rocksdb_write_buffer_capacity_bytes, 15ULL * kMiB);
     EXPECT_EQ(snap.max_query_memory_bytes, 50ULL * kMiB);
     EXPECT_EQ(snap.oltp_shield_bytes, (50ULL * kMiB) / 4u);
@@ -811,6 +815,10 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     ASSERT_TRUE(show_qm.ok()) << show_qm.status().message();
     EXPECT_EQ(show_qm.value().back().rows[0][0].GetText(), "50MB");
 
+    auto show_bc = sess->Execute("SHOW block_cache_bytes");
+    ASSERT_TRUE(show_bc.ok()) << show_bc.status().message();
+    EXPECT_EQ(show_bc.value().back().rows[0][0].GetText(), "50MB");
+
     auto set_qm = sess->Execute("SET max_query_memory = '16MB'");
     ASSERT_FALSE(set_qm.ok());
     EXPECT_EQ(set_qm.status().sql_state(), SqlState::CANT_CHANGE_RUNTIME_PARAM);
@@ -823,11 +831,50 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     auto set_sv = sess->Execute("SET server_version = '17.0'");
     ASSERT_FALSE(set_sv.ok());
     EXPECT_EQ(set_sv.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+    // Exercise live elastic BlockCache shrink and expansion on `Database`.
+    db->memory_pool()->SetElasticCacheThrottleForTest(std::chrono::nanoseconds(0));
+    OperatorMemoryPool probe(db->memory_pool(), 0, /*is_spillable=*/false,
+                             MemoryClass::STANDARD);
+    ASSERT_TRUE(probe.TryReserveNonSpillable(35ULL * kMiB));
+    // shared = 75 MiB, used = 35 MiB => target = 40 MiB (diff 10 MiB >= 4 MiB).
+    EXPECT_EQ(db->GetMemorySnapshot().block_cache_capacity_bytes, 40ULL * kMiB);
+    EXPECT_EQ(db->memory_pool()->CurrentElasticCacheBytes(), 40ULL * kMiB);
+
+    probe.Release(35ULL * kMiB);
+    EXPECT_EQ(db->GetMemorySnapshot().block_cache_capacity_bytes, 50ULL * kMiB);
+    EXPECT_EQ(db->memory_pool()->CurrentElasticCacheBytes(), 50ULL * kMiB);
   }
 
-  // 3. Reject explicit budgets whose sum exceeds `total_memory_budget_bytes`:
-  //    both `block_cache + write_buffer >= total` and
-  //    `block_cache + write_buffer + max_query_memory > total`.
+  // 2b. Explicit `block_cache_bytes` alongside `total_memory_budget_bytes`
+  //     disables elasticity and sizes `max_query_memory_bytes` to
+  //     `90% B - explicit_cache - eff_wbm`.
+  {
+    DbConfig cfg;
+    cfg.data_dir = dir.Path() + "/db1b";
+    cfg.sync_wal = false;
+    cfg.gc_interval_ms = 0;
+    cfg.total_memory_budget_bytes = 100ULL * kMiB;
+    cfg.block_cache_bytes = 30ULL * kMiB;
+    cfg.block_cache_bytes_explicit = true;
+
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+
+    const DatabaseMemorySnapshot snap = db->GetMemorySnapshot();
+    EXPECT_EQ(snap.block_cache_capacity_bytes, 30ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_min_bytes, 30ULL * kMiB);
+    EXPECT_EQ(snap.block_cache_max_bytes, 30ULL * kMiB);
+    EXPECT_EQ(snap.rocksdb_write_buffer_capacity_bytes, 15ULL * kMiB);
+    EXPECT_EQ(snap.max_query_memory_bytes, 45ULL * kMiB);  // 90 - 30 - 15
+    EXPECT_EQ(db->memory_pool()->CurrentElasticCacheBytes(), 0u);
+  }
+
+  // 3. Reject explicit budgets whose sum exceeds `90%` of
+  //    `total_memory_budget_bytes` (preserving 10% static headroom):
+  //    both `block_cache + write_buffer >= 90% total` and
+  //    `min_block_cache + write_buffer + max_query_memory > 90% total`.
   {
     DbConfig bad_cfg;
     bad_cfg.data_dir = dir.Path() + "/db2";
@@ -848,11 +895,29 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     bad_qm_cfg.sync_wal = false;
     bad_qm_cfg.gc_interval_ms = 0;
     bad_qm_cfg.total_memory_budget_bytes = 64ULL * kMiB;
-    bad_qm_cfg.max_query_memory_bytes = 40ULL * kMiB;  // 22 + 10 + 40 = 72 > 64
+    bad_qm_cfg.max_query_memory_bytes = 40ULL * kMiB;  // 16 + 9.6 + 40 > 57.6
 
     auto bad_qm_db = Database::Open(bad_qm_cfg);
     ASSERT_FALSE(bad_qm_db.ok());
     EXPECT_EQ(bad_qm_db.status().sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+
+    // Also reject when explicit sub-budgets fit inside 100% B (95 MiB) but
+    // violate the 10% static headroom ceiling (90% of 100 MiB = 90 MiB).
+    DbConfig bad_headroom_cfg;
+    bad_headroom_cfg.data_dir = dir.Path() + "/db3b";
+    bad_headroom_cfg.sync_wal = false;
+    bad_headroom_cfg.gc_interval_ms = 0;
+    bad_headroom_cfg.total_memory_budget_bytes = 100ULL * kMiB;
+    bad_headroom_cfg.block_cache_bytes = 35ULL * kMiB;
+    bad_headroom_cfg.block_cache_bytes_explicit = true;
+    bad_headroom_cfg.rocksdb_write_buffer_bytes = 15ULL * kMiB;
+    bad_headroom_cfg.rocksdb_write_buffer_bytes_explicit = true;
+    bad_headroom_cfg.max_query_memory_bytes = 45ULL * kMiB;  // 95 > 90
+
+    auto bad_headroom_db = Database::Open(bad_headroom_cfg);
+    ASSERT_FALSE(bad_headroom_db.ok());
+    EXPECT_EQ(bad_headroom_db.status().sql_state(),
               SqlState::INVALID_PARAMETER_VALUE);
   }
 

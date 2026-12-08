@@ -70,6 +70,8 @@ struct DatabaseMemorySnapshot {
   uint64_t max_query_memory_bytes = 0;
   uint64_t oltp_shield_bytes = 0;
   uint64_t block_cache_capacity_bytes = 0;
+  uint64_t block_cache_min_bytes = 0;
+  uint64_t block_cache_max_bytes = 0;
   uint64_t rocksdb_write_buffer_capacity_bytes = 0;
 
   uint64_t olap_spillable_bytes = 0;
@@ -156,6 +158,7 @@ class Database {
 
  private:
   Database(DbConfig config, std::string spill_dir,
+           uint64_t block_cache_min_bytes, uint64_t block_cache_max_bytes,
            std::unique_ptr<RocksEngine> engine,
            std::unique_ptr<RootMemoryPool> memory_pool,
            std::unique_ptr<SpillEngine> spill_engine,
@@ -176,6 +179,8 @@ class Database {
 
   DbConfig config_;
   std::string spill_dir_;
+  uint64_t block_cache_min_bytes_ = 0;
+  uint64_t block_cache_max_bytes_ = 0;
 
   // Declaration order ensures `memory_pool_` and `spill_engine_` outlive all
   // session/operator trackers and spill streams, `catalog_` is destroyed before

@@ -2,10 +2,14 @@
 // server/guc_registry.cpp — Table-Driven PostgreSQL GUC Registry Implementation
 // =============================================================================
 //
-// Implements all 37 supported configuration parameters behind a single
+// Implements all 45 supported configuration parameters behind a single
 // `ankerl::unordered_dense::map<std::string_view, const GucDescriptor*>` table:
 //   - 28 writable parameters (plus `"time zone"` alias for `"timezone"`)
-//   - 2 startup-read-only parameters (`max_query_memory`, `total_memory_budget`)
+//   - 10 startup-read-only parameters (`max_query_memory`,
+//     `total_memory_budget`, `block_cache_bytes`, `rocksdb_write_buffer_bytes`,
+//     `rocksdb_max_background_jobs`, `rocksdb_rate_limit_bytes_per_sec`,
+//     `temp_file_limit`, `spill_io_limit_bytes_per_sec`, `gc_interval_ms`,
+//     `auto_analyze_interval_ms`)
 //   - 7 internal-read-only parameters (`server_version`, `transaction_*`,
 //     `default_transaction_*`)
 // =============================================================================
@@ -613,7 +617,7 @@ struct GucRegistry::Impl {
 
 GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   std::vector<GucDescriptor>& d = impl_->descriptors;
-  d.reserve(40);
+  d.reserve(48);
 
   // --- 1. Session Timeouts (3) ---------------------------------------------
   d.push_back(
@@ -702,6 +706,103 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                                    ? ctx.db_config->total_memory_budget_bytes
                                    : 0u;
         return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "block_cache_bytes",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bytes = (ctx.db_config != nullptr)
+                                   ? ctx.db_config->block_cache_bytes
+                                   : 0u;
+        return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksdb_write_buffer_bytes",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bytes = (ctx.db_config != nullptr)
+                                   ? ctx.db_config->rocksdb_write_buffer_bytes
+                                   : 0u;
+        return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksdb_max_background_jobs",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint32_t jobs = (ctx.db_config != nullptr)
+                                  ? ctx.db_config->rocksdb_max_background_jobs
+                                  : 0u;
+        return std::to_string(jobs);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksdb_rate_limit_bytes_per_sec",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bps =
+            (ctx.db_config != nullptr)
+                ? ctx.db_config->rocksdb_rate_limit_bytes_per_sec
+                : 0u;
+        return std::to_string(bps);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "temp_file_limit",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bytes = (ctx.db_config != nullptr)
+                                   ? ctx.db_config->temp_file_limit_bytes
+                                   : 0u;
+        return FormatWorkMemBytes(bytes);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "spill_io_limit_bytes_per_sec",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t bps =
+            (ctx.db_config != nullptr)
+                ? ctx.db_config->spill_io_limit_bytes_per_sec
+                : 0u;
+        return std::to_string(bps);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "gc_interval_ms",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t ms =
+            (ctx.db_config != nullptr) ? ctx.db_config->gc_interval_ms : 0u;
+        return std::to_string(ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "auto_analyze_interval_ms",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t ms = (ctx.db_config != nullptr)
+                                ? ctx.db_config->auto_analyze_interval_ms
+                                : 0u;
+        return std::to_string(ms);
       },
   });
 

@@ -181,6 +181,7 @@ class OlapAdmissionGate {
     }
 
     ++waiting_;
+    waiting_atomic_.store(waiting_, std::memory_order_relaxed);
     total_waited_.fetch_add(1, std::memory_order_relaxed);
 
     // Release `mu_` strictly BEFORE entering `ScopedBlockingWait` so
@@ -203,6 +204,7 @@ class OlapAdmissionGate {
       }
 
       --waiting_;
+      waiting_atomic_.store(waiting_, std::memory_order_relaxed);
       if (wait_err.ok()) {
         ++active_;
         active_atomic_.store(active_, std::memory_order_relaxed);
@@ -240,6 +242,9 @@ class OlapAdmissionGate {
   [[nodiscard]] uint32_t active_count() const noexcept {
     return active_atomic_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] uint32_t waiting_count() const noexcept {
+    return waiting_atomic_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t total_admitted() const noexcept {
     return total_admitted_.load(std::memory_order_relaxed);
   }
@@ -273,6 +278,7 @@ class OlapAdmissionGate {
   uint32_t waiting_ = 0;
 
   std::atomic<uint32_t> active_atomic_{0};
+  std::atomic<uint32_t> waiting_atomic_{0};
   std::atomic<uint64_t> total_admitted_{0};
   std::atomic<uint64_t> total_waited_{0};
   std::atomic<uint64_t> total_rejected_{0};

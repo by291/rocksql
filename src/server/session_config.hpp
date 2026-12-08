@@ -108,6 +108,7 @@ class SessionConfig {
           db_cfg->max_parallel_workers_per_gather;
       base.optimizer.toggles.enable_runtime_filter =
           db_cfg->enable_runtime_filter;
+      base.spill_compression = db_cfg->default_spill_compression;
     }
 
     if (!startup_timezone.empty()) {

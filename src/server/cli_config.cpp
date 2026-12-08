@@ -6,19 +6,44 @@
 
 #include <CLI/CLI.hpp>
 #include <fmt/format.h>
+#include <unistd.h>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
+#endif
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <string>
 
+#include "common/io/spill_engine.hpp"
 #include "common/session_activity.hpp"
 #include "common/text_utils.hpp"
 
 namespace rocksql {
 namespace {
+
+constexpr uint64_t kCliMinAutoMemoryBudgetBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kCliDefaultIdleInTxnTimeoutMs = 300000ULL;
+constexpr uint64_t kCliDefaultRocksDbRateLimitBytesPerSec =
+    100ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kCliDefaultTempFileLimitBytes =
+    4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+uint64_t AutoDetectTotalMemoryBudgetBytes() noexcept {
+  const uint64_t phys = DetectHostPhysicalMemoryBytes();
+  if (phys == 0u) {
+    return kCliMinAutoMemoryBudgetBytes;
+  }
+  return std::clamp<uint64_t>(phys / 2u, kCliMinAutoMemoryBudgetBytes,
+                              kMaxTotalMemoryBudgetBytes);
+}
 
 // CLI11's `_process_env()` skips `add_result()` silently when an environment
 // variable fails an attached validator (e.g. `CLI::Range`), leaving
@@ -51,6 +76,29 @@ CliParseResult ValidateUnconsumedEnvVars(
 
 }  // namespace
 
+uint64_t DetectHostPhysicalMemoryBytes() noexcept {
+#if defined(__APPLE__)
+  uint64_t mem_bytes = 0;
+  size_t len = sizeof(mem_bytes);
+  if (::sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0 &&
+      len == sizeof(mem_bytes) && mem_bytes > 0u) {
+    return mem_bytes;
+  }
+#endif
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+  const long pages = ::sysconf(_SC_PHYS_PAGES);
+  const long page_size = ::sysconf(_SC_PAGESIZE);
+  if (pages > 0 && page_size > 0) {
+    const uint64_t p = static_cast<uint64_t>(pages);
+    const uint64_t ps = static_cast<uint64_t>(page_size);
+    if (p <= std::numeric_limits<uint64_t>::max() / ps) {
+      return p * ps;
+    }
+  }
+#endif
+  return 0u;
+}
+
 CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  DbConfig* out_config) {
   if (out_config == nullptr) {
@@ -61,6 +109,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
 
   DbConfig cfg;
+
+  // Standalone `rocksql-server` CLI applies safe out-of-the-box HTAP
+  // governance defaults before parsing CLI/env/`--config` overrides (all remain
+  // `0` in embedded `DbConfig{}` so C++ unit tests stay deterministic).
+  cfg.total_memory_budget_bytes = AutoDetectTotalMemoryBudgetBytes();
+  cfg.idle_in_transaction_timeout_ms = kCliDefaultIdleInTxnTimeoutMs;
+  cfg.rocksdb_rate_limit_bytes_per_sec =
+      kCliDefaultRocksDbRateLimitBytesPerSec;
+  cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
+  cfg.auto_analyze_interval_ms = 5000;
 
   CLI::App app{
       "RockSQL — Single-node PostgreSQL-compatible SQL database on RocksDB",
@@ -77,10 +135,11 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   // Bind port via `uint32_t` + explicit `CLI::Range(0, 65535)` so negative or
   // out-of-range values produce clear range diagnostics.
   uint32_t port_value = cfg.port;
-  app.add_option("--port", port_value, "TCP listen port (0..65535)")
-      ->envname("ROCKSQL_PORT")
-      ->check(CLI::Range(0u, 65535u))
-      ->capture_default_str();
+  CLI::Option* opt_port =
+      app.add_option("--port", port_value, "TCP listen port (0..65535)")
+          ->envname("ROCKSQL_PORT")
+          ->check(CLI::Range(0u, 65535u))
+          ->capture_default_str();
 
   app.add_option("--data-dir", cfg.data_dir, "RocksDB data directory")
       ->envname("ROCKSQL_DATA_DIR")
@@ -96,13 +155,15 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
       ->envname("ROCKSQL_GC_INTERVAL_MS")
       ->capture_default_str();
 
-  app.add_option("--log-level", cfg.log_level,
-                 "Log verbosity: trace|debug|info|warn|error|off")
-      ->envname("ROCKSQL_LOG_LEVEL")
-      ->check(CLI::IsMember(
-          {"trace", "debug", "info", "warn", "warning", "error", "err", "off"},
-          CLI::ignore_case))
-      ->capture_default_str();
+  CLI::Option* opt_log_level =
+      app.add_option("--log-level", cfg.log_level,
+                     "Log verbosity: trace|debug|info|warn|error|off")
+          ->envname("ROCKSQL_LOG_LEVEL")
+          ->check(CLI::IsMember(
+              {"trace", "debug", "info", "warn", "warning", "error", "err",
+               "off"},
+              CLI::ignore_case))
+          ->capture_default_str();
 
   app.add_option("--log-file", cfg.log_file,
                  "Optional rotating log file path (stderr only when empty)")
@@ -137,24 +198,29 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   // Timeout GUCs share PostgreSQL's `[0, kMaxPgTimeoutMs]` (`INT32_MAX` ms)
   // millisecond ceiling so CLI/TOML defaults map 1:1 into `Session` GUCs.
-  app.add_option("--statement-timeout-ms", cfg.statement_timeout_ms,
-                 "Default per-statement timeout in ms (0 disables)")
-      ->envname("ROCKSQL_STATEMENT_TIMEOUT_MS")
-      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
-      ->capture_default_str();
+  CLI::Option* opt_statement_timeout =
+      app.add_option("--statement-timeout-ms", cfg.statement_timeout_ms,
+                     "Default per-statement timeout in ms (0 disables)")
+          ->envname("ROCKSQL_STATEMENT_TIMEOUT_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
+          ->capture_default_str();
 
-  app.add_option("--idle-in-transaction-timeout-ms",
-                 cfg.idle_in_transaction_timeout_ms,
-                 "Default idle-in-transaction timeout in ms (0 disables)")
-      ->envname("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS")
-      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
-      ->capture_default_str();
+  CLI::Option* opt_idle_in_txn_timeout =
+      app.add_option(
+             "--idle-in-transaction-timeout-ms",
+             cfg.idle_in_transaction_timeout_ms,
+             "Default idle-in-transaction timeout in ms (default 300000, "
+             "0 disables)")
+          ->envname("ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
+          ->capture_default_str();
 
-  app.add_option("--lock-timeout-ms", cfg.lock_timeout_ms,
-                 "Default lock wait timeout in ms (0 disables)")
-      ->envname("ROCKSQL_LOCK_TIMEOUT_MS")
-      ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
-      ->capture_default_str();
+  CLI::Option* opt_lock_timeout =
+      app.add_option("--lock-timeout-ms", cfg.lock_timeout_ms,
+                     "Default lock wait timeout in ms (0 disables)")
+          ->envname("ROCKSQL_LOCK_TIMEOUT_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxPgTimeoutMs))
+          ->capture_default_str();
 
   // Group-commit bounds keep WAL batching responsive and memory-bounded:
   //   - delay_us in [0, 1_000_000]: caps single-commit coalescing wait at 1 s.
@@ -186,6 +252,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      cfg.group_commit_max_batch_bytes,
                      "Soft byte limit per coalesced WriteBatch")
           ->envname("ROCKSQL_GROUP_COMMIT_MAX_BATCH_BYTES")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{1}, kMaxGroupCommitBatchBytes))
           ->capture_default_str();
 
@@ -204,6 +271,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "Per-txn resident buffer threshold before spilling to "
                      "disk (0 disables)")
           ->envname("ROCKSQL_TXN_BUFFER_SPILL_BYTES")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTxnBufferSpillBytes))
           ->capture_default_str();
 
@@ -212,6 +280,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "Hard per-txn active write payload limit in bytes "
                      "(0 disables)")
           ->envname("ROCKSQL_TXN_MAX_WRITE_BYTES")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTxnMaxWriteBytes))
           ->capture_default_str();
 
@@ -220,13 +289,11 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   //     spilling `Sort` / `Distinct` / `HashAgg` / `HashJoin` to disk.
   //   - max_query_memory_bytes in [0, 64 GiB]: optional instance-wide ceiling
   //     across all concurrent sessions (0 = unlimited).
-  constexpr uint64_t kMaxQueryMemoryCeiling =
-      64ULL * 1024ULL * 1024ULL * 1024ULL;
-
   CLI::Option* opt_work_mem =
       app.add_option("--work-mem", cfg.work_mem_bytes,
                      "Default per-operator work_mem in bytes (64KiB..1GiB)")
           ->envname("ROCKSQL_WORK_MEM")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(kMinWorkMemBytes, kMaxWorkMemBytes))
           ->capture_default_str();
 
@@ -235,21 +302,22 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "Instance-wide resident query memory limit in bytes "
                      "(0 = unlimited)")
           ->envname("ROCKSQL_MAX_QUERY_MEMORY")
-          ->check(CLI::Range(uint64_t{0}, kMaxQueryMemoryCeiling))
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{0}, kMaxQueryMemoryBytes))
           ->capture_default_str();
 
   CLI::Option* opt_total_memory_budget =
       app.add_option("--total-memory-budget", cfg.total_memory_budget_bytes,
-                     "Unified instance memory budget in bytes coordinating "
-                     "RocksDB caches and query memory (0 = independent knobs, "
-                     "range 32MiB..256GiB)")
+                     "Unified instance memory budget coordinating RocksDB "
+                     "caches and query memory (default RAM/2 in 512MiB..144GiB, "
+                     "0 = independent knobs, explicit range 32MiB..144GiB)")
           ->envname("ROCKSQL_TOTAL_MEMORY_BUDGET")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxTotalMemoryBudgetBytes))
           ->capture_default_str();
 
   // Standalone `rocksql-server` enables background `AUTO-ANALYZE` by default
   // (`5000` ms polling interval; `0` disables).
-  cfg.auto_analyze_interval_ms = 5000;
   constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
   constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
 
@@ -283,6 +351,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "RocksDB shared LRU block cache budget in bytes "
                      "(0 = 128MiB default, range 1MiB..64GiB)")
           ->envname("ROCKSQL_BLOCK_CACHE_BYTES")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxBlockCacheBytes))
           ->capture_default_str();
 
@@ -292,6 +361,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "RocksDB shared WriteBufferManager budget in bytes "
                      "(0 = 64MiB default, range 4MiB..16GiB)")
           ->envname("ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES")
+          ->transform(CLI::AsSizeValue(false))
           ->check(CLI::Range(uint64_t{0}, kMaxRocksDbWriteBufferBytes))
           ->capture_default_str();
 
@@ -303,6 +373,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->check(CLI::Range(uint32_t{0}, kMaxRocksDbBackgroundJobs))
           ->capture_default_str();
 
+  CLI::Option* opt_rocksdb_rate_limit =
+      app.add_option("--rocksdb-rate-limit-bytes-per-sec",
+                     cfg.rocksdb_rate_limit_bytes_per_sec,
+                     "RocksDB background flush/compaction write rate limit in "
+                     "bytes/sec (default 100MiB, 0 disables)")
+          ->envname("ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{0}, kMaxRocksDbRateLimitBytesPerSec))
+          ->capture_default_str();
+
   CLI::Option* opt_max_concurrent_olap =
       app.add_option("--max-concurrent-olap-queries",
                      cfg.max_concurrent_olap_queries,
@@ -310,6 +390,58 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "(0 = auto)")
           ->envname("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES")
           ->check(CLI::Range(uint32_t{0}, kMaxConcurrentOlapQueriesCeiling))
+          ->capture_default_str();
+
+  CLI::Option* opt_parallel_query_threads =
+      app.add_option("--parallel-query-threads", cfg.parallel_query_threads,
+                     "Intra-query parallel executor threads (0 = auto, "
+                     "range 0..64)")
+          ->envname("ROCKSQL_PARALLEL_QUERY_THREADS")
+          ->check(CLI::Range(uint32_t{0}, kMaxParallelWorkersPerGather))
+          ->capture_default_str();
+
+  CLI::Option* opt_max_parallel_workers_per_gather =
+      app.add_option("--max-parallel-workers-per-gather",
+                     cfg.max_parallel_workers_per_gather,
+                     "Default session max_parallel_workers_per_gather "
+                     "(range 0..64)")
+          ->envname("ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER")
+          ->check(CLI::Range(uint32_t{0}, kMaxParallelWorkersPerGather))
+          ->capture_default_str();
+
+  app.add_option("--enable-runtime-filter", cfg.enable_runtime_filter,
+                 "Enable runtime filter pushdown by default: true|false")
+      ->envname("ROCKSQL_ENABLE_RUNTIME_FILTER")
+      ->capture_default_str();
+
+  std::string spill_compression_str =
+      std::string(SpillCompressionCodecName(cfg.default_spill_compression));
+  CLI::Option* opt_spill_compression =
+      app.add_option("--spill-compression", spill_compression_str,
+                     "Default spill compression codec: lz4|zstd|none|off")
+          ->envname("ROCKSQL_SPILL_COMPRESSION")
+          ->check(CLI::IsMember({"none", "off", "lz4", "zstd"},
+                                CLI::ignore_case))
+          ->capture_default_str();
+
+  CLI::Option* opt_temp_file_limit =
+      app.add_option("--temp-file-limit", cfg.temp_file_limit_bytes,
+                     "Max cumulative temporary spill disk bytes across "
+                     "queries and txns (default 4GiB, 0 = unlimited, "
+                     "max 1TiB)")
+          ->envname("ROCKSQL_TEMP_FILE_LIMIT")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{0}, kMaxTempFileLimitBytes))
+          ->capture_default_str();
+
+  CLI::Option* opt_spill_io_limit =
+      app.add_option("--spill-io-limit-bytes-per-sec",
+                     cfg.spill_io_limit_bytes_per_sec,
+                     "Write rate limit for spill files in bytes/sec "
+                     "(0 = unlimited, max 10GiB/s)")
+          ->envname("ROCKSQL_SPILL_IO_LIMIT_BYTES_PER_SEC")
+          ->transform(CLI::AsSizeValue(false))
+          ->check(CLI::Range(uint64_t{0}, kMaxSpillIoLimitBytesPerSec))
           ->capture_default_str();
 
   try {
@@ -332,15 +464,32 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   }
 
   const CliParseResult env_check = ValidateUnconsumedEnvVars(
-      {opt_max_worker_threads, opt_gc_delay, opt_gc_batch_size,
-       opt_gc_batch_bytes, opt_txn_spill_bytes, opt_txn_max_write_bytes,
-       opt_work_mem, opt_max_query_memory, opt_total_memory_budget,
-       opt_auto_analyze_interval, opt_auto_analyze_threshold,
-       opt_auto_analyze_scale, opt_block_cache_bytes,
-       opt_rocksdb_write_buffer_bytes, opt_rocksdb_background_jobs,
-       opt_max_concurrent_olap});
+      {opt_port, opt_log_level, opt_max_worker_threads, opt_statement_timeout,
+       opt_idle_in_txn_timeout, opt_lock_timeout, opt_gc_delay,
+       opt_gc_batch_size, opt_gc_batch_bytes, opt_txn_spill_bytes,
+       opt_txn_max_write_bytes, opt_work_mem, opt_max_query_memory,
+       opt_total_memory_budget, opt_auto_analyze_interval,
+       opt_auto_analyze_threshold, opt_auto_analyze_scale,
+       opt_block_cache_bytes, opt_rocksdb_write_buffer_bytes,
+       opt_rocksdb_background_jobs, opt_rocksdb_rate_limit,
+       opt_max_concurrent_olap, opt_parallel_query_threads,
+       opt_max_parallel_workers_per_gather, opt_spill_compression,
+       opt_temp_file_limit, opt_spill_io_limit});
   if (env_check.status != CliParseStatus::OK) {
     return env_check;
+  }
+
+  // Suppress the auto `RAM/2` total-memory budget whenever the user explicitly
+  // supplies manual sub-budgets (`--block-cache-bytes`,
+  // `--rocksdb-write-buffer-bytes`, or `--max-query-memory`) without
+  // specifying `--total-memory-budget`, so standalone sub-knob tuning is never
+  // rejected against an implicit host-RAM default.
+  const bool manual_sub_budget_set =
+      (opt_block_cache_bytes->count() > 0 ||
+       opt_rocksdb_write_buffer_bytes->count() > 0 ||
+       opt_max_query_memory->count() > 0);
+  if (opt_total_memory_budget->count() == 0 && manual_sub_budget_set) {
+    cfg.total_memory_budget_bytes = 0;
   }
 
   // Enforce non-zero lower bounds for storage cache & write-buffer budgets
@@ -377,6 +526,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
             kMinTotalMemoryBudgetBytes, kMaxTotalMemoryBudgetBytes),
     };
   }
+
+  auto codec_res = ParseSpillCompressionCodec(spill_compression_str);
+  if (!codec_res.ok()) {
+    return CliParseResult{
+        .status = CliParseStatus::ERROR,
+        .message = fmt::format("{}\nRun with --help for usage.",
+                               codec_res.status().message()),
+    };
+  }
+  cfg.default_spill_compression = codec_res.value();
 
   // Record explicit non-zero CLI/env overrides so `Database::Open()` preserves
   // user-chosen storage budgets even when they happen to match the default.

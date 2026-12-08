@@ -30,7 +30,8 @@
 namespace rocksql {
 
 Database::Database(
-    DbConfig config, std::string spill_dir, std::unique_ptr<RocksEngine> engine,
+    DbConfig config, std::string spill_dir, uint64_t block_cache_min_bytes,
+    uint64_t block_cache_max_bytes, std::unique_ptr<RocksEngine> engine,
     std::unique_ptr<RootMemoryPool> memory_pool,
     std::unique_ptr<SpillEngine> spill_engine,
     std::unique_ptr<TxnManager> txn_manager,
@@ -39,6 +40,8 @@ Database::Database(
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
+      block_cache_min_bytes_(block_cache_min_bytes),
+      block_cache_max_bytes_(block_cache_max_bytes),
       engine_(std::move(engine)),
       memory_pool_(std::move(memory_pool)),
       spill_engine_(std::move(spill_engine)),
@@ -72,6 +75,12 @@ Database::~Database() {
   if (txn_manager_ != nullptr) {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
   }
+  // Detach the elastic BlockCache hook BEFORE `engine_` or `spill_engine_`
+  // begins tearing down so no residual memory release can invoke a stale
+  // `RocksEngine*`.
+  if (memory_pool_ != nullptr) {
+    memory_pool_->ClearElasticCacheHook();
+  }
 }
 
 Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
@@ -92,12 +101,14 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     normalized.work_mem_bytes = std::clamp(normalized.work_mem_bytes,
                                            kMinWorkMemBytes, kMaxWorkMemBytes);
   }
-  constexpr uint64_t kMaxQueryMemoryCeiling =
-      64ULL * 1024ULL * 1024ULL * 1024ULL;
   normalized.max_query_memory_bytes =
-      std::min(normalized.max_query_memory_bytes, kMaxQueryMemoryCeiling);
+      std::min(normalized.max_query_memory_bytes, kMaxQueryMemoryBytes);
   normalized.max_parallel_workers_per_gather = std::min(
       normalized.max_parallel_workers_per_gather, kMaxParallelWorkersPerGather);
+  normalized.temp_file_limit_bytes =
+      std::min(normalized.temp_file_limit_bytes, kMaxTempFileLimitBytes);
+  normalized.spill_io_limit_bytes_per_sec = std::min(
+      normalized.spill_io_limit_bytes_per_sec, kMaxSpillIoLimitBytesPerSec);
 
   // Normalize `AUTO-ANALYZE` knobs to safe bounded ranges.
   constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
@@ -114,41 +125,42 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   }
 
   // Normalize HTAP RocksDB cache, write-buffer, unified total memory budget,
-  // background job, and OLAP concurrency knobs strictly BEFORE opening
-  // `RocksEngine` or `RootMemoryPool`.
+  // elastic BlockCache bounds, background job, and OLAP concurrency knobs
+  // strictly BEFORE opening `RocksEngine` or `RootMemoryPool`.
+  //
+  // Unified Budget Partitioning (`total_memory_budget_bytes > 0`, clamped
+  // `[32 MiB, 144 GiB]`):
+  //   - 10% static headroom (RocksDB table readers, L0 filter/index pins, OS)
+  //   - 15% RocksDB `WriteBufferManager` (`clamp(15% B, 4 MiB, 16 GiB)`)
+  //   - 75% shared elastic pool:
+  //       * `min_oltp_block_cache = clamp(25% B, 1 MiB, 64 GiB)`
+  //       * `max_block_cache = clamp(50% B, min_oltp_block_cache, 64 GiB)`
+  //       * `max_query_memory = clamp(50% B, 4 MiB, 64 GiB)`
+  uint64_t block_cache_min_bytes = 0;
+  uint64_t block_cache_max_bytes = 0;
+  uint64_t elastic_shared_budget = 0;
+  bool enable_elastic_cache = false;
+
   if (normalized.total_memory_budget_bytes > 0) {
     const uint64_t total = std::clamp(normalized.total_memory_budget_bytes,
                                       kMinTotalMemoryBudgetBytes,
                                       kMaxTotalMemoryBudgetBytes);
     normalized.total_memory_budget_bytes = total;
 
-    // Round proportional storage splits to the nearest 1 MiB so derived
-    // `block_cache_bytes`, `rocksdb_write_buffer_bytes`, and
-    // `max_query_memory_bytes` stay cleanly aligned (e.g., 64 MiB -> 22/10/32
-    // MiB; 100 MiB -> 35/15/50 MiB) instead of odd byte counts.
-    constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
-    auto round_to_mib = [](uint64_t bytes) noexcept -> uint64_t {
-      return ((bytes + (kOneMiB / 2u)) / kOneMiB) * kOneMiB;
-    };
+    const uint64_t usable_budget = (total * 90u) / 100u;
+    const bool block_cache_explicit =
+        normalized.block_cache_bytes_explicit ||
+        (normalized.block_cache_bytes != kDefaultBlockCacheBytes &&
+         normalized.block_cache_bytes != 0);
+    const bool wbm_explicit =
+        normalized.rocksdb_write_buffer_bytes_explicit ||
+        (normalized.rocksdb_write_buffer_bytes !=
+             kDefaultRocksDbWriteBufferBytes &&
+         normalized.rocksdb_write_buffer_bytes != 0);
 
-    if (!normalized.block_cache_bytes_explicit &&
-        (normalized.block_cache_bytes == kDefaultBlockCacheBytes ||
-         normalized.block_cache_bytes == 0)) {
-      normalized.block_cache_bytes = std::clamp<uint64_t>(
-          round_to_mib((total * 35u) / 100u), kMinBlockCacheBytes,
-          kMaxBlockCacheBytes);
-    } else {
-      normalized.block_cache_bytes = std::clamp(
-          normalized.block_cache_bytes, kMinBlockCacheBytes,
-          kMaxBlockCacheBytes);
-    }
-
-    if (!normalized.rocksdb_write_buffer_bytes_explicit &&
-        (normalized.rocksdb_write_buffer_bytes ==
-             kDefaultRocksDbWriteBufferBytes ||
-         normalized.rocksdb_write_buffer_bytes == 0)) {
+    if (!wbm_explicit) {
       normalized.rocksdb_write_buffer_bytes = std::clamp<uint64_t>(
-          round_to_mib((total * 15u) / 100u), kMinRocksDbWriteBufferBytes,
+          (total * 15u) / 100u, kMinRocksDbWriteBufferBytes,
           kMaxRocksDbWriteBufferBytes);
     } else {
       normalized.rocksdb_write_buffer_bytes = std::clamp(
@@ -156,29 +168,99 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           kMaxRocksDbWriteBufferBytes);
     }
 
-    const uint64_t storage_sum =
-        normalized.block_cache_bytes + normalized.rocksdb_write_buffer_bytes;
-    if (storage_sum >= total) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) must be "
-          "smaller than total_memory_budget_bytes ({})",
-          normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
-          total);
-    }
+    if (block_cache_explicit) {
+      normalized.block_cache_bytes = std::clamp(
+          normalized.block_cache_bytes, kMinBlockCacheBytes,
+          kMaxBlockCacheBytes);
+      block_cache_min_bytes = normalized.block_cache_bytes;
+      block_cache_max_bytes = normalized.block_cache_bytes;
 
-    if (normalized.max_query_memory_bytes == 0) {
-      normalized.max_query_memory_bytes = std::min<uint64_t>(
-          kMaxQueryMemoryCeiling,
-          std::max<uint64_t>(RootMemoryPool::kMinArbitratedWorkMemBytes,
-                             total - storage_sum));
-    } else if (normalized.max_query_memory_bytes > total - storage_sum) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) + "
-          "max_query_memory_bytes ({}) exceeds total_memory_budget_bytes ({})",
-          normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
-          normalized.max_query_memory_bytes, total);
+      const uint64_t storage_sum =
+          normalized.block_cache_bytes + normalized.rocksdb_write_buffer_bytes;
+      if (storage_sum >= usable_budget) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) must be "
+            "smaller than 90% usable portion ({}) of "
+            "total_memory_budget_bytes ({})",
+            normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
+            usable_budget, total);
+      }
+
+      const uint64_t remaining_for_queries = usable_budget - storage_sum;
+      if (normalized.max_query_memory_bytes == 0) {
+        if (remaining_for_queries < kMinQueryMemoryBytes) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) "
+              "leaves less than 4 MiB for max_query_memory_bytes within 90% "
+              "usable budget ({}) of total_memory_budget_bytes ({})",
+              normalized.block_cache_bytes,
+              normalized.rocksdb_write_buffer_bytes, usable_budget, total);
+        }
+        normalized.max_query_memory_bytes = std::clamp(
+            remaining_for_queries, kMinQueryMemoryBytes, kMaxQueryMemoryBytes);
+      } else if (normalized.max_query_memory_bytes > remaining_for_queries) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "block_cache_bytes ({}) + rocksdb_write_buffer_bytes ({}) + "
+            "max_query_memory_bytes ({}) exceeds 90% usable budget ({}) of "
+            "total_memory_budget_bytes ({})",
+            normalized.block_cache_bytes, normalized.rocksdb_write_buffer_bytes,
+            normalized.max_query_memory_bytes, usable_budget, total);
+      }
+    } else {
+      block_cache_min_bytes = std::clamp<uint64_t>(
+          (total * 25u) / 100u, kMinBlockCacheBytes, kMaxBlockCacheBytes);
+      block_cache_max_bytes = std::clamp<uint64_t>(
+          (total * 50u) / 100u, block_cache_min_bytes, kMaxBlockCacheBytes);
+
+      if (normalized.rocksdb_write_buffer_bytes >= usable_budget ||
+          block_cache_min_bytes + normalized.rocksdb_write_buffer_bytes >=
+              usable_budget) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "min_oltp_block_cache ({}) + rocksdb_write_buffer_bytes ({}) "
+            "exceeds 90% usable budget ({}) of total_memory_budget_bytes ({})",
+            block_cache_min_bytes, normalized.rocksdb_write_buffer_bytes,
+            usable_budget, total);
+      }
+
+      const uint64_t remaining_after_wbm =
+          usable_budget - normalized.rocksdb_write_buffer_bytes;
+      block_cache_max_bytes = std::clamp<uint64_t>(
+          block_cache_max_bytes, block_cache_min_bytes, remaining_after_wbm);
+
+      const uint64_t max_query_headroom =
+          remaining_after_wbm - block_cache_min_bytes;
+      if (normalized.max_query_memory_bytes == 0) {
+        if (max_query_headroom < kMinQueryMemoryBytes) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "min_oltp_block_cache ({}) + rocksdb_write_buffer_bytes ({}) "
+              "leaves less than 4 MiB for max_query_memory_bytes within 90% "
+              "usable budget ({}) of total_memory_budget_bytes ({})",
+              block_cache_min_bytes, normalized.rocksdb_write_buffer_bytes,
+              usable_budget, total);
+        }
+        const uint64_t default_query = std::clamp<uint64_t>(
+            (total * 50u) / 100u, kMinQueryMemoryBytes, kMaxQueryMemoryBytes);
+        normalized.max_query_memory_bytes =
+            std::min(default_query, max_query_headroom);
+      } else if (normalized.max_query_memory_bytes > max_query_headroom) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "min_oltp_block_cache ({}) + rocksdb_write_buffer_bytes ({}) + "
+            "max_query_memory_bytes ({}) exceeds 90% usable budget ({}) of "
+            "total_memory_budget_bytes ({})",
+            block_cache_min_bytes, normalized.rocksdb_write_buffer_bytes,
+            normalized.max_query_memory_bytes, usable_budget, total);
+      }
+
+      normalized.block_cache_bytes = block_cache_max_bytes;
+      enable_elastic_cache = true;
+      elastic_shared_budget =
+          std::min(remaining_after_wbm, (total * 75u) / 100u);
     }
   } else {
     if (normalized.block_cache_bytes == 0) {
@@ -196,6 +278,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           normalized.rocksdb_write_buffer_bytes, kMinRocksDbWriteBufferBytes,
           kMaxRocksDbWriteBufferBytes);
     }
+
+    block_cache_min_bytes = normalized.block_cache_bytes;
+    block_cache_max_bytes = normalized.block_cache_bytes;
   }
 
   normalized.rocksdb_max_background_jobs = std::min(
@@ -238,8 +323,23 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
           : 0u;
   auto memory_pool = std::make_unique<RootMemoryPool>(
       normalized.max_query_memory_bytes, eff_oltp_shield);
-  auto spill_engine =
-      std::make_unique<SpillEngine>(SpillEngineConfig{.spill_dir = spill_dir});
+  if (enable_elastic_cache) {
+    RocksEngine* raw_engine = engine.get();
+    memory_pool->SetElasticCacheHook(ElasticCacheConfig{
+        .min_cache_bytes = block_cache_min_bytes,
+        .max_cache_bytes = block_cache_max_bytes,
+        .shared_budget_bytes = elastic_shared_budget,
+        .resize_fn =
+            [raw_engine](size_t new_cap) {
+              raw_engine->SetBlockCacheCapacity(new_cap);
+            },
+    });
+  }
+  auto spill_engine = std::make_unique<SpillEngine>(SpillEngineConfig{
+      .spill_dir = spill_dir,
+      .max_disk_bytes = normalized.temp_file_limit_bytes,
+      .max_write_bytes_per_sec = normalized.spill_io_limit_bytes_per_sec,
+  });
 
   const GroupCommitConfig group_commit_config{
       .delay_us = normalized.group_commit_delay_us,
@@ -295,9 +395,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
-      normalized, spill_dir, std::move(engine), std::move(memory_pool),
-      std::move(spill_engine), std::move(txn_manager),
-      std::move(session_registry), std::move(catalog),
+      normalized, spill_dir, block_cache_min_bytes, block_cache_max_bytes,
+      std::move(engine), std::move(memory_pool), std::move(spill_engine),
+      std::move(txn_manager), std::move(session_registry), std::move(catalog),
       std::move(resource_scheduler)));
 
   const double elapsed_ms =
@@ -311,11 +411,24 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       "database_opened data_dir=\"{}\" tables={} global_ts={} sync_wal={} "
       "gc_interval_ms={} group_commit_delay_us={} "
       "group_commit_max_batch_size={} group_commit_max_batch_bytes={} "
-      "elapsed_ms={:.2f}",
-      config.data_dir, table_count, recovered_ts, config.sync_wal,
-      config.gc_interval_ms, config.group_commit_delay_us,
-      config.group_commit_max_batch_size, config.group_commit_max_batch_bytes,
-      elapsed_ms);
+      "total_memory_budget_bytes={} max_query_memory_bytes={} "
+      "block_cache_bytes={} block_cache_min_bytes={} block_cache_max_bytes={} "
+      "write_buffer_bytes={} rocksdb_rate_limit_bps={} "
+      "rocksdb_background_jobs={} temp_file_limit_bytes={} "
+      "spill_io_limit_bps={} max_concurrent_olap={} "
+      "auto_analyze_interval_ms={} elapsed_ms={:.2f}",
+      normalized.data_dir, table_count, recovered_ts, normalized.sync_wal,
+      normalized.gc_interval_ms, normalized.group_commit_delay_us,
+      normalized.group_commit_max_batch_size,
+      normalized.group_commit_max_batch_bytes,
+      normalized.total_memory_budget_bytes, normalized.max_query_memory_bytes,
+      normalized.block_cache_bytes, block_cache_min_bytes,
+      block_cache_max_bytes, normalized.rocksdb_write_buffer_bytes,
+      normalized.rocksdb_rate_limit_bytes_per_sec,
+      normalized.rocksdb_max_background_jobs, normalized.temp_file_limit_bytes,
+      normalized.spill_io_limit_bytes_per_sec,
+      concurrency_policy.max_concurrent_olap,
+      normalized.auto_analyze_interval_ms, elapsed_ms);
 
   // Launch background workers only after all owned subsystems are constructed.
   Database* raw_db = db.get();
@@ -353,6 +466,8 @@ DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
 
   if (engine_ != nullptr) {
     snap.block_cache_capacity_bytes = engine_->BlockCacheCapacityBytes();
+    snap.block_cache_min_bytes = block_cache_min_bytes_;
+    snap.block_cache_max_bytes = block_cache_max_bytes_;
     snap.block_cache_usage_bytes = engine_->BlockCacheUsageBytes();
     snap.rocksdb_write_buffer_capacity_bytes =
         engine_->WriteBufferCapacityBytes();

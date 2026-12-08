@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Centralizes parsing, validation, formatting, mutability checks, and alias
-// dispatch for all 37 supported PostgreSQL configuration parameters (28
-// writable + `"time zone"` alias, 2 startup-read-only `55P02`, and 7 internal
+// dispatch for all 45 supported PostgreSQL configuration parameters (28
+// writable + `"time zone"` alias, 10 startup-read-only `55P02`, and 7 internal
 // read-only `0A000`) inside a single `ankerl::unordered_dense`-indexed
 // descriptor table.
 //

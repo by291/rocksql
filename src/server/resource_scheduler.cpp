@@ -127,6 +127,7 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
 
   if (olap_gate_ != nullptr) {
     snap.olap_active_count = olap_gate_->active_count();
+    snap.olap_waiting_count = olap_gate_->waiting_count();
     snap.olap_total_admitted = olap_gate_->total_admitted();
     snap.olap_total_waited = olap_gate_->total_waited();
     snap.olap_total_rejected = olap_gate_->total_rejected();

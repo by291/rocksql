@@ -60,6 +60,7 @@ struct ResourceSchedulerSnapshot {
   ConcurrencyPolicy policy;
   uint32_t parallel_executor_threads = 0;
   uint32_t olap_active_count = 0;
+  uint32_t olap_waiting_count = 0;
   uint64_t olap_total_admitted = 0;
   uint64_t olap_total_waited = 0;
   uint64_t olap_total_rejected = 0;

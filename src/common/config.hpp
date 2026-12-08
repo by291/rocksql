@@ -14,6 +14,14 @@
 
 namespace rocksql {
 
+// Compression codec applied to spilled blocks, framed spill streams, and
+// session `spill_compression` defaults.
+enum class SpillCompressionCodec : uint8_t {
+  NONE = 0,
+  LZ4 = 1,
+  ZSTD = 2,
+};
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB].
@@ -45,13 +53,22 @@ inline constexpr uint64_t kMaxRocksDbRateLimitBytesPerSec =
     10ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
 
+inline constexpr uint64_t kMinQueryMemoryBytes = 4ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxQueryMemoryBytes =
+    64ULL * 1024ULL * 1024ULL * 1024ULL;
+
+inline constexpr uint64_t kMaxTempFileLimitBytes =
+    1024ULL * 1024ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxSpillIoLimitBytesPerSec =
+    10ULL * 1024ULL * 1024ULL * 1024ULL;
+
 // Unified instance memory budget bounds: `0` disables
 // top-level coordination (legacy independent-knob mode); when non-zero,
-// must be in `[32 MiB, 256 GiB]`.
+// must be in `[32 MiB, 144 GiB]`.
 inline constexpr uint64_t kMinTotalMemoryBudgetBytes =
     32ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxTotalMemoryBudgetBytes =
-    256ULL * 1024ULL * 1024ULL * 1024ULL;
+    144ULL * 1024ULL * 1024ULL * 1024ULL;
 
 // Configuration knobs controlling `TxnManager`'s Leader-Follower group-commit
 // WAL batch coalescing pipeline.
@@ -222,12 +239,24 @@ struct DbConfig {
   uint64_t rocksdb_rate_limit_bytes_per_sec = 0;
   uint32_t max_concurrent_olap_queries = 0;
 
+  // Spill disk quota, write I/O rate ceiling, and default session codec
+  // (all `0` / `LZ4` in `DbConfig{}` so embedded unit tests stay
+  // deterministic; standalone `rocksql-server` CLI defaults `temp_file_limit`
+  // to `4 GiB` and `rocksdb_rate_limit_bytes_per_sec` to `100 MiB/s`):
+  //   - `temp_file_limit_bytes`: `[0, 1 TiB]` (`0` = unlimited)
+  //   - `spill_io_limit_bytes_per_sec`: `[0, 10 GiB/s]` (`0` = unlimited)
+  //   - `default_spill_compression`: initial per-session `spill_compression`
+  uint64_t temp_file_limit_bytes = 0;
+  uint64_t spill_io_limit_bytes_per_sec = 0;
+  SpillCompressionCodec default_spill_compression = SpillCompressionCodec::LZ4;
+
   // Optional unified instance memory ceiling coordinating RocksDB caches/
   // memtables and query execution memory (`0` = disabled / independent knobs;
-  // when non-zero, range `[32 MiB, 256 GiB]`). Uncustomized sub-budgets are
-  // partitioned 35% `block_cache_bytes` / 15% `rocksdb_write_buffer_bytes` /
-  // 50% `max_query_memory_bytes` (with 25% of query memory, up to 16 MiB,
-  // reserved as OLTP shield headroom).
+  // when non-zero, range `[32 MiB, 144 GiB]`). Uncustomized budgets partition
+  // as 10% static headroom, 15% `rocksdb_write_buffer_bytes` (clamped
+  // `[4 MiB, 16 GiB]`), and a 75% elastic shared pool (`BlockCache` bounds
+  // `[25%, 50%]`, `max_query_memory_bytes` `50%` clamped `[4 MiB, 64 GiB]`,
+  // with 25% of query memory up to 16 MiB reserved as OLTP shield headroom).
   uint64_t total_memory_budget_bytes = 0;
   bool block_cache_bytes_explicit = false;
   bool rocksdb_write_buffer_bytes_explicit = false;

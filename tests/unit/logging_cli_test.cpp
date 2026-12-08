@@ -109,9 +109,21 @@ class ScopedClearRocksqlEnv {
         txn_max_write_bytes_("ROCKSQL_TXN_MAX_WRITE_BYTES", nullptr),
         work_mem_("ROCKSQL_WORK_MEM", nullptr),
         max_query_memory_("ROCKSQL_MAX_QUERY_MEMORY", nullptr),
+        total_memory_budget_("ROCKSQL_TOTAL_MEMORY_BUDGET", nullptr),
         auto_analyze_interval_("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", nullptr),
         auto_analyze_threshold_("ROCKSQL_AUTO_ANALYZE_THRESHOLD", nullptr),
-        auto_analyze_scale_("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", nullptr) {}
+        auto_analyze_scale_("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", nullptr),
+        block_cache_bytes_("ROCKSQL_BLOCK_CACHE_BYTES", nullptr),
+        write_buffer_bytes_("ROCKSQL_ROCKSDB_WRITE_BUFFER_BYTES", nullptr),
+        bg_jobs_("ROCKSQL_ROCKSDB_BACKGROUND_JOBS", nullptr),
+        rate_limit_("ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC", nullptr),
+        max_olap_("ROCKSQL_MAX_CONCURRENT_OLAP_QUERIES", nullptr),
+        parallel_threads_("ROCKSQL_PARALLEL_QUERY_THREADS", nullptr),
+        max_parallel_workers_("ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER", nullptr),
+        enable_rf_("ROCKSQL_ENABLE_RUNTIME_FILTER", nullptr),
+        spill_comp_("ROCKSQL_SPILL_COMPRESSION", nullptr),
+        temp_file_limit_("ROCKSQL_TEMP_FILE_LIMIT", nullptr),
+        spill_io_limit_("ROCKSQL_SPILL_IO_LIMIT_BYTES_PER_SEC", nullptr) {}
 
  private:
   ScopedEnvVar host_;
@@ -135,9 +147,21 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar txn_max_write_bytes_;
   ScopedEnvVar work_mem_;
   ScopedEnvVar max_query_memory_;
+  ScopedEnvVar total_memory_budget_;
   ScopedEnvVar auto_analyze_interval_;
   ScopedEnvVar auto_analyze_threshold_;
   ScopedEnvVar auto_analyze_scale_;
+  ScopedEnvVar block_cache_bytes_;
+  ScopedEnvVar write_buffer_bytes_;
+  ScopedEnvVar bg_jobs_;
+  ScopedEnvVar rate_limit_;
+  ScopedEnvVar max_olap_;
+  ScopedEnvVar parallel_threads_;
+  ScopedEnvVar max_parallel_workers_;
+  ScopedEnvVar enable_rf_;
+  ScopedEnvVar spill_comp_;
+  ScopedEnvVar temp_file_limit_;
+  ScopedEnvVar spill_io_limit_;
 };
 
 // RAII helper creating and cleaning up a unique temporary directory per test.
@@ -204,7 +228,7 @@ TEST(CliConfigTest, ParsesDefaultsWhenNoArgsProvided) {
   EXPECT_EQ(cfg.max_worker_threads, 0u);
   EXPECT_EQ(cfg.max_connections, 1024u);
   EXPECT_EQ(cfg.statement_timeout_ms, 0u);
-  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0u);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 300000u);
   EXPECT_EQ(cfg.lock_timeout_ms, 0u);
   EXPECT_EQ(cfg.group_commit_delay_us, 0u);
   EXPECT_EQ(cfg.group_commit_max_batch_size, 64u);
@@ -1004,6 +1028,122 @@ TEST(LoggingCliTest, AutoAnalyzeCliEnvAndRangeValidation) {
     ScopedEnvVar bad_sf("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", "nan");
     EXPECT_EQ(RunCli({"rocksql-server"}, &bad).status, CliParseStatus::ERROR);
   }
+}
+
+// -----------------------------------------------------------------------------
+// Out-of-the-Box HTAP CLI Governance, Precedence & Validator Coverage
+// -----------------------------------------------------------------------------
+
+TEST(CliConfigHtapDefaults, BareCliEnablesSafeMemoryTimeoutRateAndSpillDefaults) {
+  ScopedClearRocksqlEnv clear_env;
+
+  constexpr uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t k144GiB = 144ULL * 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t k100MiB = 100ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t k4GiB = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_GE(cfg.total_memory_budget_bytes, k512MiB);
+  EXPECT_LE(cfg.total_memory_budget_bytes, k144GiB);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 300000ULL);
+  EXPECT_EQ(cfg.rocksdb_rate_limit_bytes_per_sec, k100MiB);
+  EXPECT_EQ(cfg.temp_file_limit_bytes, k4GiB);
+}
+
+TEST(CliConfigHtapDefaults,
+     ExplicitSubKnobWithoutTotalBudgetSuppressesAutoBudget) {
+  ScopedClearRocksqlEnv clear_env;
+
+  constexpr uint64_t k64MiB = 64ULL * 1024ULL * 1024ULL;
+
+  DbConfig cfg_mq;
+  const CliParseResult res_mq =
+      RunCli({"rocksql-server", "--max-query-memory=64MiB"}, &cfg_mq);
+  ASSERT_EQ(res_mq.status, CliParseStatus::OK) << res_mq.message;
+  EXPECT_EQ(cfg_mq.total_memory_budget_bytes, 0ULL);
+  EXPECT_EQ(cfg_mq.max_query_memory_bytes, k64MiB);
+
+  DbConfig cfg_bc;
+  const CliParseResult res_bc =
+      RunCli({"rocksql-server", "--block-cache-bytes=16MiB"}, &cfg_bc);
+  ASSERT_EQ(res_bc.status, CliParseStatus::OK) << res_bc.message;
+  EXPECT_EQ(cfg_bc.total_memory_budget_bytes, 0ULL);
+  EXPECT_EQ(cfg_bc.block_cache_bytes, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_TRUE(cfg_bc.block_cache_bytes_explicit);
+
+  DbConfig cfg_wbm;
+  const CliParseResult res_wbm = RunCli(
+      {"rocksql-server", "--rocksdb-write-buffer-bytes=16MiB"}, &cfg_wbm);
+  ASSERT_EQ(res_wbm.status, CliParseStatus::OK) << res_wbm.message;
+  EXPECT_EQ(cfg_wbm.total_memory_budget_bytes, 0ULL);
+  EXPECT_EQ(cfg_wbm.rocksdb_write_buffer_bytes, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_TRUE(cfg_wbm.rocksdb_write_buffer_bytes_explicit);
+}
+
+TEST(CliConfigHtapDefaults, ExplicitZeroDisablesAutoDefaults) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+  const CliParseResult res =
+      RunCli({"rocksql-server", "--total-memory-budget=0",
+              "--idle-in-transaction-timeout-ms=0",
+              "--rocksdb-rate-limit-bytes-per-sec=0", "--temp-file-limit=0"},
+             &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.total_memory_budget_bytes, 0ULL);
+  EXPECT_EQ(cfg.idle_in_transaction_timeout_ms, 0ULL);
+  EXPECT_EQ(cfg.rocksdb_rate_limit_bytes_per_sec, 0ULL);
+  EXPECT_EQ(cfg.temp_file_limit_bytes, 0ULL);
+}
+
+TEST(CliConfigHtapDefaults, InvalidCheckedEnvVarsFailStartup) {
+  ScopedClearRocksqlEnv clear_env;
+
+  const std::vector<std::pair<std::string, std::string>> invalid_envs = {
+      {"ROCKSQL_PORT", "99999"},
+      {"ROCKSQL_LOG_LEVEL", "bogus"},
+      {"ROCKSQL_STATEMENT_TIMEOUT_MS", "-1"},
+      {"ROCKSQL_IDLE_IN_TRANSACTION_TIMEOUT_MS", "60s"},
+      {"ROCKSQL_LOCK_TIMEOUT_MS", "abc"},
+      {"ROCKSQL_TEMP_FILE_LIMIT", "bad"},
+      {"ROCKSQL_ROCKSDB_RATE_LIMIT_BYTES_PER_SEC", "bad"},
+      {"ROCKSQL_SPILL_IO_LIMIT_BYTES_PER_SEC", "bad"},
+      {"ROCKSQL_SPILL_COMPRESSION", "brotli"},
+      {"ROCKSQL_PARALLEL_QUERY_THREADS", "999"},
+      {"ROCKSQL_MAX_PARALLEL_WORKERS_PER_GATHER", "999"},
+  };
+
+  for (const auto& [env_name, bad_val] : invalid_envs) {
+    ScopedEnvVar bad_env(env_name, bad_val.c_str());
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR)
+        << "Expected ERROR for " << env_name << "=" << bad_val;
+  }
+}
+
+TEST(CliConfigHtapDefaults, NewParallelAndSpillFlagsParseCleanly) {
+  ScopedClearRocksqlEnv clear_env;
+
+  DbConfig cfg;
+  const CliParseResult res =
+      RunCli({"rocksql-server", "--parallel-query-threads=6",
+              "--max-parallel-workers-per-gather=4",
+              "--enable-runtime-filter=false", "--spill-compression=zstd",
+              "--temp-file-limit=2GiB",
+              "--spill-io-limit-bytes-per-sec=50MiB",
+              "--rocksdb-rate-limit-bytes-per-sec=200MiB"},
+             &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.parallel_query_threads, 6u);
+  EXPECT_EQ(cfg.max_parallel_workers_per_gather, 4u);
+  EXPECT_FALSE(cfg.enable_runtime_filter);
+  EXPECT_EQ(cfg.default_spill_compression, SpillCompressionCodec::ZSTD);
+  EXPECT_EQ(cfg.temp_file_limit_bytes, 2ULL * 1024ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(cfg.spill_io_limit_bytes_per_sec, 50ULL * 1024ULL * 1024ULL);
+  EXPECT_EQ(cfg.rocksdb_rate_limit_bytes_per_sec, 200ULL * 1024ULL * 1024ULL);
 }
 
 }  // namespace

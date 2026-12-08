@@ -295,8 +295,11 @@ TEST(MemoryGovernanceIntegrationTest,
 
   const DatabaseMemorySnapshot init_snap = db->GetMemorySnapshot();
   EXPECT_EQ(init_snap.total_memory_budget_bytes, 64 * kMiB);
-  EXPECT_EQ(init_snap.block_cache_capacity_bytes, 22 * kMiB);
-  EXPECT_EQ(init_snap.rocksdb_write_buffer_capacity_bytes, 10 * kMiB);
+  EXPECT_EQ(init_snap.block_cache_capacity_bytes, 32 * kMiB);
+  EXPECT_EQ(init_snap.block_cache_min_bytes, 16 * kMiB);
+  EXPECT_EQ(init_snap.block_cache_max_bytes, 32 * kMiB);
+  EXPECT_EQ(init_snap.rocksdb_write_buffer_capacity_bytes,
+            ((64 * kMiB) * 15u) / 100u);
   EXPECT_EQ(init_snap.max_query_memory_bytes, 32 * kMiB);
   EXPECT_EQ(init_snap.oltp_shield_bytes, 8 * kMiB);
 
