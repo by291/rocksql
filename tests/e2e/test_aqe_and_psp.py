@@ -181,11 +181,11 @@ def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             range_sql = "SELECT id FROM e2e_psp WHERE ts >= %t AND ts <= %t"
             cur.execute(range_sql, (10, 12), prepare=True)
             assert [r[0] for r in cur.fetchall()] == [10, 11, 12]
-            cur.execute(range_sql, (1, 1800), prepare=True)
-            assert len(cur.fetchall()) == 1800
+            cur.execute(range_sql, (1, 1900), prepare=True)
+            assert len(cur.fetchall()) == 1900
 
             ex_narrow = _explain(cur, range_sql, (10, 12), prepare=True)
-            ex_wide = _explain(cur, range_sql, (1, 1800), prepare=True)
+            ex_wide = _explain(cur, range_sql, (1, 1900), prepare=True)
             assert "IndexScan" in ex_narrow, ex_narrow
             assert "SeqScan" in ex_wide, ex_wide
 

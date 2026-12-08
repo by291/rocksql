@@ -230,6 +230,10 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
 
     cbo_ea_sql = (
         "EXPLAIN ANALYZE SELECT b.id, g.label "
+        "FROM big_items b LEFT JOIN tiny_groups g ON b.grp = g.id;"
+    )
+    cbo_limit_sql = (
+        "EXPLAIN ANALYZE SELECT b.id, g.label "
         "FROM big_items b LEFT JOIN tiny_groups g ON b.grp = g.id "
         "ORDER BY b.id LIMIT 5;"
     )
@@ -243,7 +247,6 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
         "rows=2)",
         "rows=20)",
         "actual rows=20 ",
-        "actual rows=5 ",
     ):
         assert expected in out5b, out5b
 
@@ -253,9 +256,21 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
             "HashJoin [RIGHT]",
             "build_first=false",
             "actual rows=20 ",
-            "actual rows=5 ",
         ):
             assert expected in cbo_ea_text, cbo_ea_text
+
+        # With `ORDER BY b.id LIMIT 5`, the unified property-enforced physical
+        # optimizer eliminates `Sort` via streaming `IndexNestedLoopJoin [LEFT]`
+        # over PK-ordered `big_items`.
+        cbo_limit_text = "\n".join(
+            row[0] for row in conn.execute(cbo_limit_sql).fetchall()
+        )
+        for expected in (
+            "IndexNestedLoopJoin [LEFT]",
+            "actual rows=5 ",
+        ):
+            assert expected in cbo_limit_text, cbo_limit_text
+        assert "Sort" not in cbo_limit_text, cbo_limit_text
 
 
 def test_explain_analyze_dml_commit_rollback_and_error_state(
