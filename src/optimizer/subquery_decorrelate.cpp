@@ -286,6 +286,43 @@ struct PushedPlan {
 // the exact original `node->bindings` (preserving all original bindings via
 // `explicit_bindings`).
 PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+
+PushedPlan PushDependentJoinIntoFilterOrProjection(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+PushedPlan PushDependentJoinIntoAggregate(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+PushedPlan PushDependentJoinIntoWindowOrLimit(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+PushedPlan PushDependentJoinIntoJoin(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+PushedPlan PushDependentJoinIntoSetOpOrUnion(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+PushedPlan PushDependentJoinIntoCteAnchor(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains);
+
+PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                              const DomainFactory& make_domain,
                              const std::vector<ColumnBinding>& corr,
                              const std::vector<ColumnSchema>& corr_schema,
@@ -329,6 +366,56 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                       std::move(d.schema)};
   }
 
+
+  switch (node->kind) {
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::SUBQUERY:
+    case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::SORT:
+      return PushDependentJoinIntoFilterOrProjection(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    case LogicalPlanKind::AGGREGATE:
+      return PushDependentJoinIntoAggregate(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::LIMIT:
+      return PushDependentJoinIntoWindowOrLimit(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    case LogicalPlanKind::JOIN:
+      return PushDependentJoinIntoJoin(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
+      return PushDependentJoinIntoSetOpOrUnion(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    case LogicalPlanKind::CTE_ANCHOR:
+      return PushDependentJoinIntoCteAnchor(
+          std::move(node), make_domain, corr, corr_schema, cte_domains);
+
+    default: {
+      // Unreachable when `CanPushDependentJoin` returned `true`.
+      DomainPlan d = make_domain();
+      auto crossed = std::make_unique<LogicalJoin>(
+          JoinType::CROSS, nullptr, std::move(d.plan), std::move(node));
+      return PushedPlan{std::move(crossed), std::move(d.bindings),
+                        std::move(d.schema)};
+    }
+  }
+}
+
+// Pushes the domain relation `D` through unary relational passthroughs
+// (`FILTER`, `PROJECTION`, `SUBQUERY`, `DISTINCT`, `SORT`).
+PushedPlan PushDependentJoinIntoFilterOrProjection(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
   switch (node->kind) {
     case LogicalPlanKind::FILTER: {
       auto filter = std::unique_ptr<LogicalFilter>(
@@ -436,160 +523,180 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                         std::move(child.d_schema)};
     }
 
-    case LogicalPlanKind::AGGREGATE: {
-      auto agg = std::unique_ptr<LogicalAggregate>(
-          static_cast<LogicalAggregate*>(node.release()));
+    default:
+      return PushedPlan{};
+  }
+}
 
-      if (!agg->group_by.empty()) {
-        // Grouped aggregate: prepend `d_bindings` to `group_by` and preserve
-        // original output bindings via `explicit_bindings`.
-        PushedPlan child = PushDependentJoin(std::move(agg->children[0]),
-                                             make_domain, corr, corr_schema,
-                                             cte_domains);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, child.d_bindings, child.d_schema);
+// Pushes the domain relation `D` through `LogicalAggregate` (preserving exact
+// empty-group / `COUNT(*)` semantics via `LEFT JOIN` against `D`).
+PushedPlan PushDependentJoinIntoAggregate(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
+  auto agg = std::unique_ptr<LogicalAggregate>(
+      static_cast<LogicalAggregate*>(node.release()));
 
-        std::vector<std::unique_ptr<BoundExpr>> new_gb;
-        new_gb.reserve(child.d_bindings.size() + agg->group_by.size());
-        for (size_t i = 0; i < child.d_bindings.size(); ++i) {
-          new_gb.push_back(std::make_unique<BoundColumnRefExpr>(
-              child.d_bindings[i], child.d_schema[i].type,
-              child.d_schema[i].name));
-        }
-        for (auto& g : agg->group_by) {
-          RewriteOuterRefsInExpr(g, cmap, /*decrement_deeper=*/true);
-          new_gb.push_back(std::move(g));
-        }
+  if (!agg->group_by.empty()) {
+    // Grouped aggregate: prepend `d_bindings` to `group_by` and preserve
+    // original output bindings via `explicit_bindings`.
+    PushedPlan child = PushDependentJoin(std::move(agg->children[0]),
+                                         make_domain, corr, corr_schema,
+                                         cte_domains);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, child.d_bindings, child.d_schema);
 
-        for (auto& a : agg->aggregates) {
-          if (a == nullptr) {
-            continue;
-          }
-          for (auto& arg : a->args) {
-            RewriteOuterRefsInExpr(arg, cmap, /*decrement_deeper=*/true);
-          }
-          RewriteOuterRefsInExpr(a->filter_expr, cmap,
-                                 /*decrement_deeper=*/true);
-        }
-
-        // Shift any `GROUPING(...)` group_by slot references by `d.size()`.
-        const size_t d_offset = child.d_bindings.size();
-        for (auto& gfunc : agg->grouping_func_args) {
-          for (size_t& slot_idx : gfunc) {
-            slot_idx += d_offset;
-          }
-        }
-
-        std::vector<ColumnSchema> new_schema = child.d_schema;
-        new_schema.insert(new_schema.end(), agg->schema.begin(),
-                          agg->schema.end());
-
-        std::vector<ColumnBinding> new_bindings = child.d_bindings;
-        new_bindings.insert(new_bindings.end(), agg->bindings.begin(),
-                            agg->bindings.end());
-
-        auto out = std::make_unique<LogicalAggregate>(
-            std::move(new_gb), std::move(agg->aggregates),
-            std::move(new_schema), std::move(child.plan), agg->table_index,
-            std::move(agg->grouping_sets), std::move(agg->grouping_func_args),
-            std::move(new_bindings));
-        return PushedPlan{std::move(out), std::move(child.d_bindings),
-                          std::move(child.d_schema)};
-      }
-
-      // Ungrouped aggregate (empty `group_by`) — Count-Bug & Fault Free!
-      //   1. Push `D` into `child` and append non-NULL `__present = TRUE`.
-      //   2. `D_outer LEFT JOIN inner_marked ON (d_outer IS NOT DISTINCT FROM
-      //      d_inner)` so every domain value produces >= 1 group row, with
-      //      `__present IS NULL` on empty groups.
-      //   3. Group by `d_outer` and prepend `__present IS NOT NULL` to every
-      //      aggregate's `filter_expr` so filter-first `HashAgg` skips args on
-      //      NULL-padded empty-group rows and emits the exact empty identity
-      //      (`COUNT(*) = 0`, `SUM(COALESCE(v,1)) = NULL`, etc.).
-      PushedPlan inner = PushDependentJoin(std::move(agg->children[0]),
-                                           make_domain, corr, corr_schema,
-                                           cte_domains);
-
-      const uint64_t present_tbl = AllocateTableIndex();
-      const ColumnBinding present_binding{present_tbl, 0};
-
-      std::vector<std::unique_ptr<BoundExpr>> mark_exprs;
-      std::vector<ColumnSchema> mark_schema = inner.plan->schema;
-      std::vector<ColumnBinding> mark_bindings = inner.plan->bindings;
-      mark_exprs.reserve(mark_bindings.size() + 1);
-      for (size_t i = 0; i < mark_bindings.size(); ++i) {
-        mark_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-            mark_bindings[i], mark_schema[i].type, mark_schema[i].name));
-      }
-      mark_exprs.push_back(
-          std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
-      mark_schema.push_back(
-          ColumnSchema{"__present", LogicalType{TypeId::BOOLEAN}});
-      mark_bindings.push_back(present_binding);
-
-      auto inner_marked = std::make_unique<LogicalProjection>(
-          std::move(mark_exprs), std::move(mark_schema), std::move(inner.plan),
-          AllocateTableIndex(), std::move(mark_bindings));
-
-      DomainPlan d_outer = make_domain();
-      auto lj_cond = BuildNotDistinctJoinCondition(
-          d_outer.bindings, d_outer.schema, inner.d_bindings, inner.d_schema);
-      auto left_joined = std::make_unique<LogicalJoin>(
-          JoinType::LEFT, std::move(lj_cond), std::move(d_outer.plan),
-          std::move(inner_marked));
-
-      // Map outer correlation refs to `d_outer` (never NULL-padded!).
-      const OuterBindingMap cmap =
-          BuildCorrMap(corr, d_outer.bindings, d_outer.schema);
-
-      std::vector<std::unique_ptr<BoundExpr>> new_gb;
-      new_gb.reserve(d_outer.bindings.size());
-      for (size_t i = 0; i < d_outer.bindings.size(); ++i) {
-        new_gb.push_back(std::make_unique<BoundColumnRefExpr>(
-            d_outer.bindings[i], d_outer.schema[i].type,
-            d_outer.schema[i].name));
-      }
-
-      for (auto& a : agg->aggregates) {
-        if (a == nullptr) {
-          continue;
-        }
-        for (auto& arg : a->args) {
-          RewriteOuterRefsInExpr(arg, cmap, /*decrement_deeper=*/true);
-        }
-        RewriteOuterRefsInExpr(a->filter_expr, cmap, /*decrement_deeper=*/true);
-
-        auto present_ok = std::make_unique<BoundNullTestExpr>(
-            NullTestOp::IS_NOT_NULL,
-            std::make_unique<BoundColumnRefExpr>(
-                present_binding, LogicalType{TypeId::BOOLEAN}, "__present"));
-        if (a->filter_expr == nullptr) {
-          a->filter_expr = std::move(present_ok);
-        } else {
-          // Place `present_ok` FIRST so `EvalBool` lazy active-row slicing
-          // short-circuits `a->filter_expr` on NULL-padded empty-group rows.
-          a->filter_expr = std::make_unique<BoundBoolExpr>(
-              BoolOp::AND, std::move(present_ok), std::move(a->filter_expr));
-        }
-      }
-
-      std::vector<ColumnSchema> new_schema = d_outer.schema;
-      new_schema.insert(new_schema.end(), agg->schema.begin(),
-                        agg->schema.end());
-
-      std::vector<ColumnBinding> new_bindings = d_outer.bindings;
-      new_bindings.insert(new_bindings.end(), agg->bindings.begin(),
-                          agg->bindings.end());
-
-      auto out = std::make_unique<LogicalAggregate>(
-          std::move(new_gb), std::move(agg->aggregates), std::move(new_schema),
-          std::move(left_joined), agg->table_index,
-          std::vector<std::vector<size_t>>{},
-          std::vector<std::vector<size_t>>{}, std::move(new_bindings));
-      return PushedPlan{std::move(out), std::move(d_outer.bindings),
-                        std::move(d_outer.schema)};
+    std::vector<std::unique_ptr<BoundExpr>> new_gb;
+    new_gb.reserve(child.d_bindings.size() + agg->group_by.size());
+    for (size_t i = 0; i < child.d_bindings.size(); ++i) {
+      new_gb.push_back(std::make_unique<BoundColumnRefExpr>(
+          child.d_bindings[i], child.d_schema[i].type,
+          child.d_schema[i].name));
+    }
+    for (auto& g : agg->group_by) {
+      RewriteOuterRefsInExpr(g, cmap, /*decrement_deeper=*/true);
+      new_gb.push_back(std::move(g));
     }
 
+    for (auto& a : agg->aggregates) {
+      if (a == nullptr) {
+        continue;
+      }
+      for (auto& arg : a->args) {
+        RewriteOuterRefsInExpr(arg, cmap, /*decrement_deeper=*/true);
+      }
+      RewriteOuterRefsInExpr(a->filter_expr, cmap,
+                             /*decrement_deeper=*/true);
+    }
+
+    // Shift any `GROUPING(...)` group_by slot references by `d.size()`.
+    const size_t d_offset = child.d_bindings.size();
+    for (auto& gfunc : agg->grouping_func_args) {
+      for (size_t& slot_idx : gfunc) {
+        slot_idx += d_offset;
+      }
+    }
+
+    std::vector<ColumnSchema> new_schema = child.d_schema;
+    new_schema.insert(new_schema.end(), agg->schema.begin(),
+                      agg->schema.end());
+
+    std::vector<ColumnBinding> new_bindings = child.d_bindings;
+    new_bindings.insert(new_bindings.end(), agg->bindings.begin(),
+                        agg->bindings.end());
+
+    auto out = std::make_unique<LogicalAggregate>(
+        std::move(new_gb), std::move(agg->aggregates),
+        std::move(new_schema), std::move(child.plan), agg->table_index,
+        std::move(agg->grouping_sets), std::move(agg->grouping_func_args),
+        std::move(new_bindings));
+    return PushedPlan{std::move(out), std::move(child.d_bindings),
+                      std::move(child.d_schema)};
+  }
+
+  // Ungrouped aggregate (empty `group_by`) — Count-Bug & Fault Free!
+  //   1. Push `D` into `child` and append non-NULL `__present = TRUE`.
+  //   2. `D_outer LEFT JOIN inner_marked ON (d_outer IS NOT DISTINCT FROM
+  //      d_inner)` so every domain value produces >= 1 group row, with
+  //      `__present IS NULL` on empty groups.
+  //   3. Group by `d_outer` and prepend `__present IS NOT NULL` to every
+  //      aggregate's `filter_expr` so filter-first `HashAgg` skips args on
+  //      NULL-padded empty-group rows and emits the exact empty identity
+  //      (`COUNT(*) = 0`, `SUM(COALESCE(v,1)) = NULL`, etc.).
+  PushedPlan inner = PushDependentJoin(std::move(agg->children[0]),
+                                       make_domain, corr, corr_schema,
+                                       cte_domains);
+
+  const uint64_t present_tbl = AllocateTableIndex();
+  const ColumnBinding present_binding{present_tbl, 0};
+
+  std::vector<std::unique_ptr<BoundExpr>> mark_exprs;
+  std::vector<ColumnSchema> mark_schema = inner.plan->schema;
+  std::vector<ColumnBinding> mark_bindings = inner.plan->bindings;
+  mark_exprs.reserve(mark_bindings.size() + 1);
+  for (size_t i = 0; i < mark_bindings.size(); ++i) {
+    mark_exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        mark_bindings[i], mark_schema[i].type, mark_schema[i].name));
+  }
+  mark_exprs.push_back(
+      std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
+  mark_schema.push_back(
+      ColumnSchema{"__present", LogicalType{TypeId::BOOLEAN}});
+  mark_bindings.push_back(present_binding);
+
+  auto inner_marked = std::make_unique<LogicalProjection>(
+      std::move(mark_exprs), std::move(mark_schema), std::move(inner.plan),
+      AllocateTableIndex(), std::move(mark_bindings));
+
+  DomainPlan d_outer = make_domain();
+  auto lj_cond = BuildNotDistinctJoinCondition(
+      d_outer.bindings, d_outer.schema, inner.d_bindings, inner.d_schema);
+  auto left_joined = std::make_unique<LogicalJoin>(
+      JoinType::LEFT, std::move(lj_cond), std::move(d_outer.plan),
+      std::move(inner_marked));
+
+  // Map outer correlation refs to `d_outer` (never NULL-padded!).
+  const OuterBindingMap cmap =
+      BuildCorrMap(corr, d_outer.bindings, d_outer.schema);
+
+  std::vector<std::unique_ptr<BoundExpr>> new_gb;
+  new_gb.reserve(d_outer.bindings.size());
+  for (size_t i = 0; i < d_outer.bindings.size(); ++i) {
+    new_gb.push_back(std::make_unique<BoundColumnRefExpr>(
+        d_outer.bindings[i], d_outer.schema[i].type,
+        d_outer.schema[i].name));
+  }
+
+  for (auto& a : agg->aggregates) {
+    if (a == nullptr) {
+      continue;
+    }
+    for (auto& arg : a->args) {
+      RewriteOuterRefsInExpr(arg, cmap, /*decrement_deeper=*/true);
+    }
+    RewriteOuterRefsInExpr(a->filter_expr, cmap, /*decrement_deeper=*/true);
+
+    auto present_ok = std::make_unique<BoundNullTestExpr>(
+        NullTestOp::IS_NOT_NULL,
+        std::make_unique<BoundColumnRefExpr>(
+            present_binding, LogicalType{TypeId::BOOLEAN}, "__present"));
+    if (a->filter_expr == nullptr) {
+      a->filter_expr = std::move(present_ok);
+    } else {
+      // Place `present_ok` FIRST so `EvalBool` lazy active-row slicing
+      // short-circuits `a->filter_expr` on NULL-padded empty-group rows.
+      a->filter_expr = std::make_unique<BoundBoolExpr>(
+          BoolOp::AND, std::move(present_ok), std::move(a->filter_expr));
+    }
+  }
+
+  std::vector<ColumnSchema> new_schema = d_outer.schema;
+  new_schema.insert(new_schema.end(), agg->schema.begin(),
+                    agg->schema.end());
+
+  std::vector<ColumnBinding> new_bindings = d_outer.bindings;
+  new_bindings.insert(new_bindings.end(), agg->bindings.begin(),
+                      agg->bindings.end());
+
+  auto out = std::make_unique<LogicalAggregate>(
+      std::move(new_gb), std::move(agg->aggregates), std::move(new_schema),
+      std::move(left_joined), agg->table_index,
+      std::vector<std::vector<size_t>>{},
+      std::vector<std::vector<size_t>>{}, std::move(new_bindings));
+  return PushedPlan{std::move(out), std::move(d_outer.bindings),
+                    std::move(d_outer.schema)};
+}
+
+// Pushes the domain relation `D` through `LogicalWindow` (prepending `D` keys
+// to `PARTITION BY`) and `LogicalLimit` (translating correlated `LIMIT`/`OFFSET`
+// into per-domain `ROW_NUMBER()` windows).
+PushedPlan PushDependentJoinIntoWindowOrLimit(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
+  switch (node->kind) {
     case LogicalPlanKind::WINDOW: {
       auto win = std::unique_ptr<LogicalWindow>(
           static_cast<LogicalWindow*>(node.release()));
@@ -829,299 +936,310 @@ PushedPlan PushDependentJoin(std::unique_ptr<LogicalPlanNode> node,
                         std::move(pushed_body.d_schema)};
     }
 
-    case LogicalPlanKind::JOIN: {
-      auto j = std::unique_ptr<LogicalJoin>(
-          static_cast<LogicalJoin*>(node.release()));
-      const std::vector<ColumnSchema> orig_schema = j->schema;
-      const std::vector<ColumnBinding> orig_bindings = j->bindings;
+    default:
+      return PushedPlan{};
+  }
+}
 
-      const bool left_corr =
-          PlanHasOuterRefAtDepth(j->children[0].get(), 1) ||
-          SubtreeUsesCteDomain(j->children[0].get(), cte_domains);
-      const bool right_corr =
-          PlanHasOuterRefAtDepth(j->children[1].get(), 1) ||
-          SubtreeUsesCteDomain(j->children[1].get(), cte_domains);
+// Pushes the domain relation `D` through `LogicalJoin`, pushing only into
+// correlated side(s) and aligning domain columns with null-safe equality.
+PushedPlan PushDependentJoinIntoJoin(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
+  auto j = std::unique_ptr<LogicalJoin>(
+      static_cast<LogicalJoin*>(node.release()));
+  const std::vector<ColumnSchema> orig_schema = j->schema;
+  const std::vector<ColumnBinding> orig_bindings = j->bindings;
 
-      const JoinType jt = j->join_type;
+  const bool left_corr =
+      PlanHasOuterRefAtDepth(j->children[0].get(), 1) ||
+      SubtreeUsesCteDomain(j->children[0].get(), cte_domains);
+  const bool right_corr =
+      PlanHasOuterRefAtDepth(j->children[1].get(), 1) ||
+      SubtreeUsesCteDomain(j->children[1].get(), cte_domains);
 
-      // For `LEFT`/`SEMI`/`ANTI`/`SINGLE`/`MARK`, left is the preserved side
-      // so `D` MUST always be pushed into left (avoiding NULL-padded `d`).
-      if (jt == JoinType::LEFT || jt == JoinType::SEMI ||
-          jt == JoinType::ANTI || jt == JoinType::SINGLE ||
-          jt == JoinType::MARK) {
-        PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
-                                         corr, corr_schema, cte_domains);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, l.d_bindings, l.d_schema);
-        RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-        RewriteOuterRefsInExpr(j->mark_test_expr, cmap,
-                               /*decrement_deeper=*/true);
+  const JoinType jt = j->join_type;
 
-        std::unique_ptr<LogicalPlanNode> r_plan;
-        bool need_strip_r_d = false;
-        if (right_corr) {
-          PushedPlan r = PushDependentJoin(std::move(j->children[1]),
-                                           make_domain, corr, corr_schema,
-                                           cte_domains);
-          auto d_eq = BuildNotDistinctJoinCondition(
-              l.d_bindings, l.d_schema, r.d_bindings, r.d_schema);
-          j->condition =
-              CombineTwoPredicates(std::move(d_eq), std::move(j->condition));
-          r_plan = std::move(r.plan);
-          need_strip_r_d = (jt == JoinType::LEFT || jt == JoinType::SINGLE);
-        } else {
-          DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
-          r_plan = std::move(j->children[1]);
-        }
+  // For `LEFT`/`SEMI`/`ANTI`/`SINGLE`/`MARK`, left is the preserved side
+  // so `D` MUST always be pushed into left (avoiding NULL-padded `d`).
+  if (jt == JoinType::LEFT || jt == JoinType::SEMI ||
+      jt == JoinType::ANTI || jt == JoinType::SINGLE ||
+      jt == JoinType::MARK) {
+    PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
+                                     corr, corr_schema, cte_domains);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, l.d_bindings, l.d_schema);
+    RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+    RewriteOuterRefsInExpr(j->mark_test_expr, cmap,
+                           /*decrement_deeper=*/true);
 
-        std::unique_ptr<LogicalPlanNode> out = std::make_unique<LogicalJoin>(
-            jt, std::move(j->condition), std::move(l.plan), std::move(r_plan),
-            j->mark_binding, std::move(j->mark_col_name),
-            std::move(j->mark_test_expr), j->mark_null_aware);
-
-        if (need_strip_r_d) {
-          std::vector<ColumnSchema> keep_schema = l.d_schema;
-          keep_schema.insert(keep_schema.end(), orig_schema.begin(),
-                             orig_schema.end());
-          std::vector<ColumnBinding> keep_bindings = l.d_bindings;
-          keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
-                               orig_bindings.end());
-          out = MakeSelectBindingsProjection(std::move(out), keep_schema,
-                                             keep_bindings);
-        }
-
-        return PushedPlan{std::move(out), std::move(l.d_bindings),
-                          std::move(l.d_schema)};
-      }
-
-      // For `RIGHT`, right is the preserved side so `D` MUST always be pushed
-      // into right; reorder `d_R` to the front via thin projection.
-      if (jt == JoinType::RIGHT) {
-        PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
-                                         corr, corr_schema, cte_domains);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, r.d_bindings, r.d_schema);
-        RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-
-        std::unique_ptr<LogicalPlanNode> l_plan;
-        if (left_corr) {
-          PushedPlan l = PushDependentJoin(std::move(j->children[0]),
-                                           make_domain, corr, corr_schema,
-                                           cte_domains);
-          auto d_eq = BuildNotDistinctJoinCondition(
-              l.d_bindings, l.d_schema, r.d_bindings, r.d_schema);
-          j->condition =
-              CombineTwoPredicates(std::move(d_eq), std::move(j->condition));
-          l_plan = std::move(l.plan);
-        } else {
-          DecrementOuterDepthsInPlan(j->children[0].get(), /*min_depth=*/2);
-          l_plan = std::move(j->children[0]);
-        }
-
-        std::unique_ptr<LogicalPlanNode> joined = std::make_unique<LogicalJoin>(
-            JoinType::RIGHT, std::move(j->condition), std::move(l_plan),
-            std::move(r.plan));
-
-        std::vector<ColumnSchema> keep_schema = r.d_schema;
-        keep_schema.insert(keep_schema.end(), orig_schema.begin(),
-                           orig_schema.end());
-        std::vector<ColumnBinding> keep_bindings = r.d_bindings;
-        keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
-                             orig_bindings.end());
-        auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
-                                                keep_bindings);
-        return PushedPlan{std::move(out), std::move(r.d_bindings),
-                          std::move(r.d_schema)};
-      }
-
-      // `INNER` or `CROSS`:
-      if (left_corr && !right_corr) {
-        PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
-                                         corr, corr_schema, cte_domains);
-        DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, l.d_bindings, l.d_schema);
-        RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-        auto out = std::make_unique<LogicalJoin>(
-            jt, std::move(j->condition), std::move(l.plan),
-            std::move(j->children[1]));
-        return PushedPlan{std::move(out), std::move(l.d_bindings),
-                          std::move(l.d_schema)};
-      }
-
-      if (!left_corr && right_corr) {
-        DecrementOuterDepthsInPlan(j->children[0].get(), /*min_depth=*/2);
-        PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
-                                         corr, corr_schema, cte_domains);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, r.d_bindings, r.d_schema);
-        RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-        auto joined = std::make_unique<LogicalJoin>(
-            jt, std::move(j->condition), std::move(j->children[0]),
-            std::move(r.plan));
-
-        // Move `d_R` to front `[d_R..., L..., R...]`.
-        std::vector<ColumnSchema> keep_schema = r.d_schema;
-        keep_schema.insert(keep_schema.end(), orig_schema.begin(),
-                           orig_schema.end());
-        std::vector<ColumnBinding> keep_bindings = r.d_bindings;
-        keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
-                             orig_bindings.end());
-        auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
-                                                keep_bindings);
-        return PushedPlan{std::move(out), std::move(r.d_bindings),
-                          std::move(r.d_schema)};
-      }
-
-      if (!left_corr && !right_corr) {
-        // Correlation appears solely in `j->condition`; push `D` into left.
-        PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
-                                         corr, corr_schema, cte_domains);
-        DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
-        const OuterBindingMap cmap =
-            BuildCorrMap(corr, l.d_bindings, l.d_schema);
-        RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-        auto out = std::make_unique<LogicalJoin>(
-            jt, std::move(j->condition), std::move(l.plan),
-            std::move(j->children[1]));
-        return PushedPlan{std::move(out), std::move(l.d_bindings),
-                          std::move(l.d_schema)};
-      }
-
-      // Both sides correlated: push `D` into both and equate `d_L` and `d_R`.
-      PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
-                                       corr, corr_schema, cte_domains);
-      PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
-                                       corr, corr_schema, cte_domains);
-      const OuterBindingMap cmap = BuildCorrMap(corr, l.d_bindings, l.d_schema);
-      RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
-      auto d_eq = BuildNotDistinctJoinCondition(l.d_bindings, l.d_schema,
-                                                r.d_bindings, r.d_schema);
+    std::unique_ptr<LogicalPlanNode> r_plan;
+    bool need_strip_r_d = false;
+    if (right_corr) {
+      PushedPlan r = PushDependentJoin(std::move(j->children[1]),
+                                       make_domain, corr, corr_schema,
+                                       cte_domains);
+      auto d_eq = BuildNotDistinctJoinCondition(
+          l.d_bindings, l.d_schema, r.d_bindings, r.d_schema);
       j->condition =
           CombineTwoPredicates(std::move(d_eq), std::move(j->condition));
-      const JoinType out_jt =
-          (jt == JoinType::CROSS) ? JoinType::INNER : jt;
-      auto joined = std::make_unique<LogicalJoin>(
-          out_jt, std::move(j->condition), std::move(l.plan),
-          std::move(r.plan));
+      r_plan = std::move(r.plan);
+      need_strip_r_d = (jt == JoinType::LEFT || jt == JoinType::SINGLE);
+    } else {
+      DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
+      r_plan = std::move(j->children[1]);
+    }
 
+    std::unique_ptr<LogicalPlanNode> out = std::make_unique<LogicalJoin>(
+        jt, std::move(j->condition), std::move(l.plan), std::move(r_plan),
+        j->mark_binding, std::move(j->mark_col_name),
+        std::move(j->mark_test_expr), j->mark_null_aware);
+
+    if (need_strip_r_d) {
       std::vector<ColumnSchema> keep_schema = l.d_schema;
       keep_schema.insert(keep_schema.end(), orig_schema.begin(),
                          orig_schema.end());
       std::vector<ColumnBinding> keep_bindings = l.d_bindings;
       keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
                            orig_bindings.end());
-      auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
-                                              keep_bindings);
-      return PushedPlan{std::move(out), std::move(l.d_bindings),
-                        std::move(l.d_schema)};
+      out = MakeSelectBindingsProjection(std::move(out), keep_schema,
+                                         keep_bindings);
     }
 
-    case LogicalPlanKind::UNION:
-    case LogicalPlanKind::SET_OP: {
-      const bool is_union = (node->kind == LogicalPlanKind::UNION);
-      const ast::SetOpKind set_op_kind =
-          is_union ? ast::SetOpKind::UNION_ALL
-                   : static_cast<const LogicalSetOp&>(*node).op;
-      std::vector<ColumnSchema> orig_schema = node->schema;
-      std::vector<ColumnBinding> orig_bindings = node->bindings;
-
-      PushedPlan l = PushDependentJoin(std::move(node->children[0]),
-                                       make_domain, corr, corr_schema,
-                                       cte_domains);
-      PushedPlan r = PushDependentJoin(std::move(node->children[1]),
-                                       make_domain, corr, corr_schema,
-                                       cte_domains);
-
-      std::vector<ColumnSchema> combined_schema = l.d_schema;
-      combined_schema.insert(combined_schema.end(), orig_schema.begin(),
-                             orig_schema.end());
-
-      std::unique_ptr<LogicalPlanNode> combined;
-      if (is_union) {
-        combined = std::make_unique<LogicalUnion>(
-            combined_schema, std::move(l.plan), std::move(r.plan),
-            AllocateTableIndex());
-      } else {
-        combined = std::make_unique<LogicalSetOp>(
-            set_op_kind, combined_schema, std::move(l.plan), std::move(r.plan),
-            AllocateTableIndex());
-      }
-
-      // `LogicalUnion` / `LogicalSetOp` assign fresh sequential bindings;
-      // preserve `orig_bindings` via a thin binding-preserving projection.
-      const size_t d_count = l.d_schema.size();
-      std::vector<ColumnBinding> new_d(
-          combined->bindings.begin(),
-          combined->bindings.begin() + static_cast<std::ptrdiff_t>(d_count));
-
-      std::vector<std::unique_ptr<BoundExpr>> exprs;
-      std::vector<ColumnBinding> out_bindings;
-      exprs.reserve(combined->bindings.size());
-      out_bindings.reserve(combined->bindings.size());
-      for (size_t i = 0; i < combined->bindings.size(); ++i) {
-        exprs.push_back(std::make_unique<BoundColumnRefExpr>(
-            combined->bindings[i], combined->schema[i].type,
-            combined->schema[i].name));
-        out_bindings.push_back(i < d_count ? combined->bindings[i]
-                                           : orig_bindings[i - d_count]);
-      }
-
-      auto out = std::make_unique<LogicalProjection>(
-          std::move(exprs), std::move(combined_schema), std::move(combined),
-          AllocateTableIndex(), std::move(out_bindings));
-      return PushedPlan{std::move(out), std::move(new_d),
-                        std::move(l.d_schema)};
-    }
-
-    case LogicalPlanKind::CTE_ANCHOR: {
-      auto anc = std::unique_ptr<LogicalCteAnchor>(
-          static_cast<LogicalCteAnchor*>(node.release()));
-      const bool prod_corr =
-          PlanHasOuterRefAtDepth(anc->children[0].get(), 1) ||
-          SubtreeUsesCteDomain(anc->children[0].get(), cte_domains);
-
-      if (prod_corr) {
-        PushedPlan prod = PushDependentJoin(std::move(anc->children[0]),
-                                            make_domain, corr, corr_schema,
-                                            cte_domains);
-        CteDomainMap next_domains = cte_domains;
-        next_domains.emplace(anc->cte_id, CteDomainInfo{prod.d_schema});
-
-        PushedPlan cons = PushDependentJoin(std::move(anc->children[1]),
-                                            make_domain, corr, corr_schema,
-                                            next_domains);
-        auto out = std::make_unique<LogicalCteAnchor>(
-            anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
-            std::move(prod.plan), std::move(cons.plan),
-            anc->explicit_materialized);
-        return PushedPlan{std::move(out), std::move(cons.d_bindings),
-                          std::move(cons.d_schema)};
-      }
-
-      // Uncorrelated producer: keep producer unchanged (decrementing depth>=2)
-      // and push `D` only into the correlated consumer.
-      DecrementOuterDepthsInPlan(anc->children[0].get(), /*min_depth=*/2);
-      PushedPlan cons = PushDependentJoin(std::move(anc->children[1]),
-                                          make_domain, corr, corr_schema,
-                                          cte_domains);
-      auto out = std::make_unique<LogicalCteAnchor>(
-          anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
-          std::move(anc->children[0]), std::move(cons.plan),
-          anc->explicit_materialized);
-      return PushedPlan{std::move(out), std::move(cons.d_bindings),
-                        std::move(cons.d_schema)};
-    }
-
-    default: {
-      // Unreachable when guarded by `CanPushDependentJoin`.
-      DomainPlan d = make_domain();
-      auto crossed = std::make_unique<LogicalJoin>(
-          JoinType::CROSS, nullptr, std::move(d.plan), std::move(node));
-      return PushedPlan{std::move(crossed), std::move(d.bindings),
-                        std::move(d.schema)};
-    }
+    return PushedPlan{std::move(out), std::move(l.d_bindings),
+                      std::move(l.d_schema)};
   }
+
+  // For `RIGHT`, right is the preserved side so `D` MUST always be pushed
+  // into right; reorder `d_R` to the front via thin projection.
+  if (jt == JoinType::RIGHT) {
+    PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
+                                     corr, corr_schema, cte_domains);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, r.d_bindings, r.d_schema);
+    RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+
+    std::unique_ptr<LogicalPlanNode> l_plan;
+    if (left_corr) {
+      PushedPlan l = PushDependentJoin(std::move(j->children[0]),
+                                       make_domain, corr, corr_schema,
+                                       cte_domains);
+      auto d_eq = BuildNotDistinctJoinCondition(
+          l.d_bindings, l.d_schema, r.d_bindings, r.d_schema);
+      j->condition =
+          CombineTwoPredicates(std::move(d_eq), std::move(j->condition));
+      l_plan = std::move(l.plan);
+    } else {
+      DecrementOuterDepthsInPlan(j->children[0].get(), /*min_depth=*/2);
+      l_plan = std::move(j->children[0]);
+    }
+
+    std::unique_ptr<LogicalPlanNode> joined = std::make_unique<LogicalJoin>(
+        JoinType::RIGHT, std::move(j->condition), std::move(l_plan),
+        std::move(r.plan));
+
+    std::vector<ColumnSchema> keep_schema = r.d_schema;
+    keep_schema.insert(keep_schema.end(), orig_schema.begin(),
+                       orig_schema.end());
+    std::vector<ColumnBinding> keep_bindings = r.d_bindings;
+    keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
+                         orig_bindings.end());
+    auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
+                                            keep_bindings);
+    return PushedPlan{std::move(out), std::move(r.d_bindings),
+                      std::move(r.d_schema)};
+  }
+
+  // `INNER` or `CROSS`:
+  if (left_corr && !right_corr) {
+    PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
+                                     corr, corr_schema, cte_domains);
+    DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, l.d_bindings, l.d_schema);
+    RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+    auto out = std::make_unique<LogicalJoin>(
+        jt, std::move(j->condition), std::move(l.plan),
+        std::move(j->children[1]));
+    return PushedPlan{std::move(out), std::move(l.d_bindings),
+                      std::move(l.d_schema)};
+  }
+
+  if (!left_corr && right_corr) {
+    DecrementOuterDepthsInPlan(j->children[0].get(), /*min_depth=*/2);
+    PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
+                                     corr, corr_schema, cte_domains);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, r.d_bindings, r.d_schema);
+    RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+    auto joined = std::make_unique<LogicalJoin>(
+        jt, std::move(j->condition), std::move(j->children[0]),
+        std::move(r.plan));
+
+    // Move `d_R` to front `[d_R..., L..., R...]`.
+    std::vector<ColumnSchema> keep_schema = r.d_schema;
+    keep_schema.insert(keep_schema.end(), orig_schema.begin(),
+                       orig_schema.end());
+    std::vector<ColumnBinding> keep_bindings = r.d_bindings;
+    keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
+                         orig_bindings.end());
+    auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
+                                            keep_bindings);
+    return PushedPlan{std::move(out), std::move(r.d_bindings),
+                      std::move(r.d_schema)};
+  }
+
+  if (!left_corr && !right_corr) {
+    // Correlation appears solely in `j->condition`; push `D` into left.
+    PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
+                                     corr, corr_schema, cte_domains);
+    DecrementOuterDepthsInPlan(j->children[1].get(), /*min_depth=*/2);
+    const OuterBindingMap cmap =
+        BuildCorrMap(corr, l.d_bindings, l.d_schema);
+    RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+    auto out = std::make_unique<LogicalJoin>(
+        jt, std::move(j->condition), std::move(l.plan),
+        std::move(j->children[1]));
+    return PushedPlan{std::move(out), std::move(l.d_bindings),
+                      std::move(l.d_schema)};
+  }
+
+  // Both sides correlated: push `D` into both and equate `d_L` and `d_R`.
+  PushedPlan l = PushDependentJoin(std::move(j->children[0]), make_domain,
+                                   corr, corr_schema, cte_domains);
+  PushedPlan r = PushDependentJoin(std::move(j->children[1]), make_domain,
+                                   corr, corr_schema, cte_domains);
+  const OuterBindingMap cmap = BuildCorrMap(corr, l.d_bindings, l.d_schema);
+  RewriteOuterRefsInExpr(j->condition, cmap, /*decrement_deeper=*/true);
+  auto d_eq = BuildNotDistinctJoinCondition(l.d_bindings, l.d_schema,
+                                            r.d_bindings, r.d_schema);
+  j->condition =
+      CombineTwoPredicates(std::move(d_eq), std::move(j->condition));
+  const JoinType out_jt =
+      (jt == JoinType::CROSS) ? JoinType::INNER : jt;
+  auto joined = std::make_unique<LogicalJoin>(
+      out_jt, std::move(j->condition), std::move(l.plan),
+      std::move(r.plan));
+
+  std::vector<ColumnSchema> keep_schema = l.d_schema;
+  keep_schema.insert(keep_schema.end(), orig_schema.begin(),
+                     orig_schema.end());
+  std::vector<ColumnBinding> keep_bindings = l.d_bindings;
+  keep_bindings.insert(keep_bindings.end(), orig_bindings.begin(),
+                       orig_bindings.end());
+  auto out = MakeSelectBindingsProjection(std::move(joined), keep_schema,
+                                          keep_bindings);
+  return PushedPlan{std::move(out), std::move(l.d_bindings),
+                    std::move(l.d_schema)};
+}
+
+// Pushes the domain relation `D` through `LogicalUnion` and `LogicalSetOp`
+// (`INTERSECT`/`EXCEPT`) by widening both branches with matching domain columns.
+PushedPlan PushDependentJoinIntoSetOpOrUnion(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
+  const bool is_union = (node->kind == LogicalPlanKind::UNION);
+  const ast::SetOpKind set_op_kind =
+      is_union ? ast::SetOpKind::UNION_ALL
+               : static_cast<const LogicalSetOp&>(*node).op;
+  std::vector<ColumnSchema> orig_schema = node->schema;
+  std::vector<ColumnBinding> orig_bindings = node->bindings;
+
+  PushedPlan l = PushDependentJoin(std::move(node->children[0]),
+                                   make_domain, corr, corr_schema,
+                                   cte_domains);
+  PushedPlan r = PushDependentJoin(std::move(node->children[1]),
+                                   make_domain, corr, corr_schema,
+                                   cte_domains);
+
+  std::vector<ColumnSchema> combined_schema = l.d_schema;
+  combined_schema.insert(combined_schema.end(), orig_schema.begin(),
+                         orig_schema.end());
+
+  std::unique_ptr<LogicalPlanNode> combined;
+  if (is_union) {
+    combined = std::make_unique<LogicalUnion>(
+        combined_schema, std::move(l.plan), std::move(r.plan),
+        AllocateTableIndex());
+  } else {
+    combined = std::make_unique<LogicalSetOp>(
+        set_op_kind, combined_schema, std::move(l.plan), std::move(r.plan),
+        AllocateTableIndex());
+  }
+
+  // `LogicalUnion` / `LogicalSetOp` assign fresh sequential bindings;
+  // preserve `orig_bindings` via a thin binding-preserving projection.
+  const size_t d_count = l.d_schema.size();
+  std::vector<ColumnBinding> new_d(
+      combined->bindings.begin(),
+      combined->bindings.begin() + static_cast<std::ptrdiff_t>(d_count));
+
+  std::vector<std::unique_ptr<BoundExpr>> exprs;
+  std::vector<ColumnBinding> out_bindings;
+  exprs.reserve(combined->bindings.size());
+  out_bindings.reserve(combined->bindings.size());
+  for (size_t i = 0; i < combined->bindings.size(); ++i) {
+    exprs.push_back(std::make_unique<BoundColumnRefExpr>(
+        combined->bindings[i], combined->schema[i].type,
+        combined->schema[i].name));
+    out_bindings.push_back(i < d_count ? combined->bindings[i]
+                                       : orig_bindings[i - d_count]);
+  }
+
+  auto out = std::make_unique<LogicalProjection>(
+      std::move(exprs), std::move(combined_schema), std::move(combined),
+      AllocateTableIndex(), std::move(out_bindings));
+  return PushedPlan{std::move(out), std::move(new_d),
+                    std::move(l.d_schema)};
+}
+
+// Pushes the domain relation `D` through `LogicalCteAnchor`, widening the CTE
+// producer when correlated and recording its domain schema in `cte_domains`.
+PushedPlan PushDependentJoinIntoCteAnchor(std::unique_ptr<LogicalPlanNode> node,
+    const DomainFactory& make_domain,
+    const std::vector<ColumnBinding>& corr,
+    const std::vector<ColumnSchema>& corr_schema,
+    const CteDomainMap& cte_domains) {
+  auto anc = std::unique_ptr<LogicalCteAnchor>(
+      static_cast<LogicalCteAnchor*>(node.release()));
+  const bool prod_corr =
+      PlanHasOuterRefAtDepth(anc->children[0].get(), 1) ||
+      SubtreeUsesCteDomain(anc->children[0].get(), cte_domains);
+
+  if (prod_corr) {
+    PushedPlan prod = PushDependentJoin(std::move(anc->children[0]),
+                                        make_domain, corr, corr_schema,
+                                        cte_domains);
+    CteDomainMap next_domains = cte_domains;
+    next_domains.emplace(anc->cte_id, CteDomainInfo{prod.d_schema});
+
+    PushedPlan cons = PushDependentJoin(std::move(anc->children[1]),
+                                        make_domain, corr, corr_schema,
+                                        next_domains);
+    auto out = std::make_unique<LogicalCteAnchor>(
+        anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
+        std::move(prod.plan), std::move(cons.plan),
+        anc->explicit_materialized);
+    return PushedPlan{std::move(out), std::move(cons.d_bindings),
+                      std::move(cons.d_schema)};
+  }
+
+  // Uncorrelated producer: keep producer unchanged (decrementing depth>=2)
+  // and push `D` only into the correlated consumer.
+  DecrementOuterDepthsInPlan(anc->children[0].get(), /*min_depth=*/2);
+  PushedPlan cons = PushDependentJoin(std::move(anc->children[1]),
+                                      make_domain, corr, corr_schema,
+                                      cte_domains);
+  auto out = std::make_unique<LogicalCteAnchor>(
+      anc->cte_id, std::move(anc->cte_name), anc->is_recursive,
+      std::move(anc->children[0]), std::move(cons.plan),
+      anc->explicit_materialized);
+  return PushedPlan{std::move(out), std::move(cons.d_bindings),
+                    std::move(cons.d_schema)};
 }
 
 // Checks whether Case 1 (Zero-Domain Fast Path) can directly pull all depth-1

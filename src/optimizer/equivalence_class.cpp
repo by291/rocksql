@@ -357,31 +357,199 @@ ankerl::unordered_dense::set<size_t> CommonAggregateGroupByIndices(
   return common;
 }
 
-// Checks whether `node` (or any transparent SPJ / Subquery / Projection /
-// Window / Sort / Distinct / Union / SetOp / Aggregate / CTE_ANCHOR / CTE_SCAN
-// subtree beneath it) already enforces a conjunct structurally equal to `target`.
-bool SubtreeAlreadyHasExprConjunct(
-    const LogicalPlanNode* node, const BoundExpr& target,
+// Parameterized query passed through `SubtreeAlreadySatisfiesPredicate` to
+// verify whether a transparent operator subtree already guarantees:
+//   - `EXPR`:      a conjunct structurally equal to `target_expr`,
+//   - `COL_EQ`:    `binding = constant` (or tighter constant folding), or
+//   - `COL_BOUND`: a range bound at least as tight as `(is_lower, bound)`.
+struct SubtreePredicateQuery {
+  enum class Kind { EXPR, COL_EQ, COL_BOUND };
+
+  Kind kind = Kind::EXPR;
+  const BoundExpr* target_expr = nullptr;
+  ColumnBinding binding{};
+  LogicalType col_type{};
+  const Value* constant = nullptr;
+  bool is_lower = false;
+  const EcRangeBound* bound = nullptr;
+
+  static SubtreePredicateQuery ForExpr(const BoundExpr& expr) noexcept {
+    SubtreePredicateQuery q;
+    q.kind = Kind::EXPR;
+    q.target_expr = &expr;
+    return q;
+  }
+
+  static SubtreePredicateQuery ForColEq(ColumnBinding b, LogicalType type,
+                                        const Value& val) noexcept {
+    SubtreePredicateQuery q;
+    q.kind = Kind::COL_EQ;
+    q.binding = b;
+    q.col_type = type;
+    q.constant = &val;
+    return q;
+  }
+
+  static SubtreePredicateQuery ForColBound(ColumnBinding b, LogicalType type,
+                                           bool lower,
+                                           const EcRangeBound& rng) noexcept {
+    SubtreePredicateQuery q;
+    q.kind = Kind::COL_BOUND;
+    q.binding = b;
+    q.col_type = type;
+    q.is_lower = lower;
+    q.bound = &rng;
+    return q;
+  }
+};
+
+// Recursively verifies whether `node` (or any transparent SPJ / Subquery /
+// Projection / Window / Sort / Distinct / Union / SetOp / Aggregate /
+// CTE_ANCHOR / CTE_SCAN subtree beneath it) already satisfies `query`, so
+// repeated Stage 2 rewrite iterations never duplicate derived filters or
+// re-attach hoisted CTE predicates.
+bool SubtreeAlreadySatisfiesPredicate(
+    const LogicalPlanNode* node, const SubtreePredicateQuery& query,
     const CteProducerMap* cte_producers = nullptr) {
   if (node == nullptr) {
     return false;
   }
 
+  // Fast check on any top `LogicalFilter` chain directly at `node`.
+  if (query.kind == SubtreePredicateQuery::Kind::COL_EQ) {
+    if (TopFiltersAlreadyHaveColEqConst(node, query.binding, *query.constant)) {
+      return true;
+    }
+  } else if (query.kind == SubtreePredicateQuery::Kind::COL_BOUND) {
+    if (TopFiltersAlreadyGuaranteeColBound(node, query.binding, query.col_type,
+                                           query.is_lower, *query.bound)) {
+      return true;
+    }
+  }
+
+  // Helper remapping `query` positionally from `parent` onto `child` (used by
+  // `CTE_SCAN`, `SUBQUERY`, `UNION`, and `SET_OP`).
+  auto check_positional_child = [&](const LogicalPlanNode& parent,
+                                    const LogicalPlanNode* child,
+                                    bool check_child_type) -> bool {
+    if (child == nullptr) {
+      return false;
+    }
+
+    if (query.kind == SubtreePredicateQuery::Kind::EXPR) {
+      if (parent.bindings.size() != child->bindings.size() ||
+          child->schema.size() != child->bindings.size()) {
+        return false;
+      }
+      std::vector<std::unique_ptr<BoundExpr>> ch_refs;
+      ch_refs.reserve(child->bindings.size());
+      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
+      remap.reserve(parent.bindings.size());
+      for (size_t i = 0; i < parent.bindings.size(); ++i) {
+        ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
+            child->bindings[i], child->schema[i].type, child->schema[i].name));
+        remap.emplace(parent.bindings[i], ch_refs.back().get());
+      }
+      auto remapped = optimizer_detail::SubstituteColumnBindings(
+          query.target_expr->Clone(), remap);
+      return remapped != nullptr &&
+             SubtreeAlreadySatisfiesPredicate(
+                 child, SubtreePredicateQuery::ForExpr(*remapped),
+                 cte_producers);
+    }
+
+    for (size_t i = 0; i < parent.bindings.size() && i < child->bindings.size();
+         ++i) {
+      if (parent.bindings[i] != query.binding) {
+        continue;
+      }
+      if (check_child_type &&
+          (i >= child->schema.size() ||
+           !SameExactLogicalType(child->schema[i].type, query.col_type))) {
+        return false;
+      }
+      SubtreePredicateQuery child_q = query;
+      child_q.binding = child->bindings[i];
+      return SubtreeAlreadySatisfiesPredicate(child, child_q, cte_producers);
+    }
+    return false;
+  };
+
+  // Helper checking a column query against a single expression (`PROJECTION`
+  // output or common `AGGREGATE` group-by key) mapped onto `child`.
+  auto check_mapped_col_expr = [&](const LogicalPlanNode* child,
+                                   const BoundExpr* expr,
+                                   bool allow_const_short_circuit) -> bool {
+    if (child == nullptr || expr == nullptr) {
+      return false;
+    }
+
+    if (expr->kind == BoundExprKind::COLUMN_REF) {
+      const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
+      if (ref.binding.IsValid() &&
+          SameExactLogicalType(ref.return_type, query.col_type)) {
+        SubtreePredicateQuery child_q = query;
+        child_q.binding = ref.binding;
+        return SubtreeAlreadySatisfiesPredicate(child, child_q, cte_producers);
+      }
+    }
+
+    if (allow_const_short_circuit && expr->kind == BoundExprKind::CONSTANT) {
+      const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+      if (query.kind == SubtreePredicateQuery::Kind::COL_EQ) {
+        return !v.IsNull() &&
+               SameExactLogicalType(v.Type(), query.constant->Type()) &&
+               EncodeCanonicalAsc(v) == EncodeCanonicalAsc(*query.constant);
+      }
+      return !v.IsNull() && SameExactLogicalType(v.Type(), query.col_type) &&
+             ValueSatisfiesBound(v, query.is_lower, *query.bound);
+    }
+
+    BinaryOp op = BinaryOp::EQ;
+    const Value* rhs_val = query.constant;
+    if (query.kind == SubtreePredicateQuery::Kind::COL_BOUND) {
+      op = query.is_lower
+               ? (query.bound->inclusive ? BinaryOp::GTE : BinaryOp::GT)
+               : (query.bound->inclusive ? BinaryOp::LTE : BinaryOp::LT);
+      rhs_val = &query.bound->value;
+    }
+
+    auto cmp_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
+        op, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
+        std::make_unique<BoundConstantExpr>(*rhs_val)));
+    if (cmp_expr == nullptr) {
+      return false;
+    }
+
+    if (allow_const_short_circuit &&
+        query.kind == SubtreePredicateQuery::Kind::COL_EQ &&
+        cmp_expr->kind == BoundExprKind::CONSTANT) {
+      const Value& v = static_cast<const BoundConstantExpr&>(*cmp_expr).value;
+      if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
+        return true;
+      }
+    }
+
+    return SubtreeAlreadySatisfiesPredicate(
+        child, SubtreePredicateQuery::ForExpr(*cmp_expr), cte_producers);
+  };
+
   switch (node->kind) {
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(*node);
-      if (filter.predicate != nullptr) {
+      if (query.kind == SubtreePredicateQuery::Kind::EXPR &&
+          filter.predicate != nullptr) {
         std::vector<const BoundExpr*> conjuncts;
         CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
         for (const BoundExpr* c : conjuncts) {
-          if (c != nullptr && BoundExprEquals(*c, target)) {
+          if (c != nullptr && BoundExprEquals(*c, *query.target_expr)) {
             return true;
           }
         }
       }
       return !filter.children.empty() &&
-             SubtreeAlreadyHasExprConjunct(filter.children[0].get(), target,
-                                           cte_producers);
+             SubtreeAlreadySatisfiesPredicate(filter.children[0].get(), query,
+                                              cte_producers);
     }
 
     case LogicalPlanKind::SORT:
@@ -389,506 +557,7 @@ bool SubtreeAlreadyHasExprConjunct(
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&
-             SubtreeAlreadyHasExprConjunct(node->children[0].get(), target,
-                                           cte_producers);
-
-    case LogicalPlanKind::CTE_ANCHOR: {
-      if (node->children.size() < 2) {
-        return false;
-      }
-      const auto& anc = static_cast<const LogicalCteAnchor&>(*node);
-      CteProducerMap local_prods;
-      if (cte_producers != nullptr) {
-        local_prods = *cte_producers;
-      }
-      if (anc.children[0] != nullptr) {
-        local_prods[anc.cte_id] = anc.children[0].get();
-      }
-      return SubtreeAlreadyHasExprConjunct(anc.children[1].get(), target,
-                                           &local_prods);
-    }
-
-    case LogicalPlanKind::CTE_SCAN: {
-      if (cte_producers == nullptr) {
-        return false;
-      }
-      const auto& scan = static_cast<const LogicalCteScan&>(*node);
-      const auto it = cte_producers->find(scan.cte_id);
-      if (it == cte_producers->end() || it->second == nullptr) {
-        return false;
-      }
-      const LogicalPlanNode& prod = *it->second;
-      if (scan.bindings.size() != prod.bindings.size() ||
-          prod.schema.size() != prod.bindings.size()) {
-        return false;
-      }
-      std::vector<std::unique_ptr<BoundExpr>> prod_refs;
-      prod_refs.reserve(prod.bindings.size());
-      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
-      remap.reserve(scan.bindings.size());
-      for (size_t i = 0; i < scan.bindings.size(); ++i) {
-        prod_refs.push_back(std::make_unique<BoundColumnRefExpr>(
-            prod.bindings[i], prod.schema[i].type, prod.schema[i].name));
-        remap.emplace(scan.bindings[i], prod_refs.back().get());
-      }
-      auto remapped = optimizer_detail::SubstituteColumnBindings(
-          target.Clone(), remap);
-      return remapped != nullptr &&
-             SubtreeAlreadyHasExprConjunct(&prod, *remapped, cte_producers);
-    }
-
-    case LogicalPlanKind::SUBQUERY: {
-      if (node->children.empty() || node->children[0] == nullptr) {
-        return false;
-      }
-      const LogicalPlanNode& child = *node->children[0];
-      if (node->bindings.size() != child.bindings.size() ||
-          child.schema.size() != child.bindings.size()) {
-        return false;
-      }
-      std::vector<std::unique_ptr<BoundExpr>> inner_refs;
-      inner_refs.reserve(child.bindings.size());
-      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> sub_map;
-      sub_map.reserve(node->bindings.size());
-      for (size_t i = 0; i < node->bindings.size(); ++i) {
-        inner_refs.push_back(std::make_unique<BoundColumnRefExpr>(
-            child.bindings[i], child.schema[i].type, child.schema[i].name));
-        sub_map.emplace(node->bindings[i], inner_refs.back().get());
-      }
-      auto remapped = optimizer_detail::SubstituteColumnBindings(
-          target.Clone(), sub_map);
-      return remapped != nullptr &&
-             SubtreeAlreadyHasExprConjunct(&child, *remapped, cte_producers);
-    }
-
-    case LogicalPlanKind::PROJECTION: {
-      const auto& proj = static_cast<const LogicalProjection&>(*node);
-      if (proj.children.empty() || proj.children[0] == nullptr) {
-        return false;
-      }
-      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
-      proj_map.reserve(proj.bindings.size());
-      for (size_t i = 0;
-           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
-        proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
-      }
-      auto folded = FoldConstantExpr(
-          optimizer_detail::SubstituteColumnBindings(target.Clone(), proj_map));
-      if (folded == nullptr) {
-        return false;
-      }
-      if (folded->kind == BoundExprKind::CONSTANT) {
-        const Value& v = static_cast<const BoundConstantExpr&>(*folded).value;
-        if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
-          return true;
-        }
-      }
-      return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *folded,
-                                           cte_producers);
-    }
-
-    case LogicalPlanKind::UNION: {
-      if (node->children.empty()) {
-        return false;
-      }
-      for (const auto& ch : node->children) {
-        if (ch == nullptr || ch->bindings.size() != node->bindings.size() ||
-            ch->schema.size() != ch->bindings.size()) {
-          return false;
-        }
-        std::vector<std::unique_ptr<BoundExpr>> ch_refs;
-        ch_refs.reserve(ch->bindings.size());
-        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
-        remap.reserve(node->bindings.size());
-        for (size_t i = 0; i < node->bindings.size(); ++i) {
-          ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
-              ch->bindings[i], ch->schema[i].type, ch->schema[i].name));
-          remap.emplace(node->bindings[i], ch_refs.back().get());
-        }
-        auto remapped = optimizer_detail::SubstituteColumnBindings(
-            target.Clone(), remap);
-        if (remapped == nullptr ||
-            !SubtreeAlreadyHasExprConjunct(ch.get(), *remapped,
-                                           cte_producers)) {
-          return false;
-        }
-      }
-      return true;
-    }
-
-    case LogicalPlanKind::SET_OP: {
-      const auto& so = static_cast<const LogicalSetOp&>(*node);
-      if (so.children.size() < 2 || so.children[0] == nullptr ||
-          so.children[1] == nullptr) {
-        return false;
-      }
-      auto check_branch = [&](const LogicalPlanNode* ch) {
-        if (ch == nullptr || ch->bindings.size() != so.bindings.size() ||
-            ch->schema.size() != ch->bindings.size()) {
-          return false;
-        }
-        std::vector<std::unique_ptr<BoundExpr>> ch_refs;
-        ch_refs.reserve(ch->bindings.size());
-        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> remap;
-        remap.reserve(so.bindings.size());
-        for (size_t i = 0; i < so.bindings.size(); ++i) {
-          ch_refs.push_back(std::make_unique<BoundColumnRefExpr>(
-              ch->bindings[i], ch->schema[i].type, ch->schema[i].name));
-          remap.emplace(so.bindings[i], ch_refs.back().get());
-        }
-        auto remapped = optimizer_detail::SubstituteColumnBindings(
-            target.Clone(), remap);
-        return remapped != nullptr &&
-               SubtreeAlreadyHasExprConjunct(ch, *remapped, cte_producers);
-      };
-      if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
-        return check_branch(so.children[0].get());
-      }
-      return check_branch(so.children[0].get()) ||
-             check_branch(so.children[1].get());
-    }
-
-    case LogicalPlanKind::AGGREGATE: {
-      const auto& agg = static_cast<const LogicalAggregate&>(*node);
-      if (agg.children.empty() || agg.children[0] == nullptr) {
-        return false;
-      }
-      const auto common_gb = CommonAggregateGroupByIndices(agg);
-      ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> gb_map;
-      for (size_t idx : common_gb) {
-        if (idx < agg.bindings.size() && idx < agg.group_by.size() &&
-            agg.group_by[idx] != nullptr) {
-          gb_map.emplace(agg.bindings[idx], agg.group_by[idx].get());
-        }
-      }
-      ankerl::unordered_dense::set<ColumnBinding> refs;
-      CollectReferencedBindings(&target, &refs);
-      if (refs.empty()) {
-        return false;
-      }
-      for (const ColumnBinding& b : refs) {
-        if (!gb_map.contains(b)) {
-          return false;
-        }
-      }
-      auto remapped = FoldConstantExpr(
-          optimizer_detail::SubstituteColumnBindings(target.Clone(), gb_map));
-      return remapped != nullptr &&
-             SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *remapped,
-                                           cte_producers);
-    }
-
-    case LogicalPlanKind::JOIN: {
-      const auto& j = static_cast<const LogicalJoin&>(*node);
-      if (j.children.size() < 2) {
-        return false;
-      }
-      if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
-        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target,
-                                             cte_producers) ||
-               SubtreeAlreadyHasExprConjunct(j.children[1].get(), target,
-                                             cte_producers);
-      }
-      if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
-          j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
-          j.join_type == JoinType::SINGLE) {
-        return SubtreeAlreadyHasExprConjunct(j.children[0].get(), target,
-                                             cte_producers);
-      }
-      if (j.join_type == JoinType::RIGHT) {
-        return SubtreeAlreadyHasExprConjunct(j.children[1].get(), target,
-                                             cte_producers);
-      }
-      return false;
-    }
-
-    default:
-      return false;
-  }
-}
-
-// Recursively verifies whether `node` already enforces `binding = constant`
-// (including through pushed-down filters inside transparent `JOIN`, `SUBQUERY`,
-// `PROJECTION`, `WINDOW`, `SORT`, `DISTINCT`, `CTE_ANCHOR`, and producer
-// subtrees behind `CTE_SCAN`), so repeated Stage 2 rewrite iterations never
-// duplicate derived constant filters or re-attach hoisted CTE filters.
-bool SubtreeAlreadyGuaranteesColEqConst(
-    const LogicalPlanNode* node, ColumnBinding binding, LogicalType col_type,
-    const Value& constant, const CteProducerMap* cte_producers = nullptr) {
-  if (node == nullptr) {
-    return false;
-  }
-
-  if (TopFiltersAlreadyHaveColEqConst(node, binding, constant)) {
-    return true;
-  }
-
-  switch (node->kind) {
-    case LogicalPlanKind::FILTER:
-      return !node->children.empty() &&
-             SubtreeAlreadyGuaranteesColEqConst(node->children[0].get(),
-                                                binding, col_type, constant,
-                                                cte_producers);
-
-    case LogicalPlanKind::SORT:
-    case LogicalPlanKind::DISTINCT:
-    case LogicalPlanKind::WINDOW:
-    case LogicalPlanKind::PARTITIONED_TOP_N:
-      return !node->children.empty() &&
-             SubtreeAlreadyGuaranteesColEqConst(node->children[0].get(),
-                                                binding, col_type, constant,
-                                                cte_producers);
-
-    case LogicalPlanKind::CTE_ANCHOR: {
-      if (node->children.size() < 2) {
-        return false;
-      }
-      const auto& anc = static_cast<const LogicalCteAnchor&>(*node);
-      CteProducerMap local_prods;
-      if (cte_producers != nullptr) {
-        local_prods = *cte_producers;
-      }
-      if (anc.children[0] != nullptr) {
-        local_prods[anc.cte_id] = anc.children[0].get();
-      }
-      return SubtreeAlreadyGuaranteesColEqConst(anc.children[1].get(), binding,
-                                                col_type, constant,
-                                                &local_prods);
-    }
-
-    case LogicalPlanKind::CTE_SCAN: {
-      if (cte_producers == nullptr) {
-        return false;
-      }
-      const auto& scan = static_cast<const LogicalCteScan&>(*node);
-      const auto it = cte_producers->find(scan.cte_id);
-      if (it == cte_producers->end() || it->second == nullptr) {
-        return false;
-      }
-      const LogicalPlanNode* prod = it->second;
-      for (size_t i = 0; i < scan.bindings.size() && i < prod->bindings.size() &&
-                         i < prod->schema.size();
-           ++i) {
-        if (scan.bindings[i] == binding &&
-            SameExactLogicalType(prod->schema[i].type, col_type)) {
-          return SubtreeAlreadyGuaranteesColEqConst(
-              prod, prod->bindings[i], col_type, constant, cte_producers);
-        }
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::SUBQUERY: {
-      if (node->children.empty() || node->children[0] == nullptr) {
-        return false;
-      }
-      const LogicalPlanNode& child = *node->children[0];
-      for (size_t i = 0; i < node->bindings.size() && i < child.bindings.size();
-           ++i) {
-        if (node->bindings[i] == binding) {
-          return SubtreeAlreadyGuaranteesColEqConst(
-              &child, child.bindings[i], col_type, constant, cte_producers);
-        }
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::PROJECTION: {
-      const auto& proj = static_cast<const LogicalProjection&>(*node);
-      if (proj.children.empty() || proj.children[0] == nullptr) {
-        return false;
-      }
-      for (size_t i = 0;
-           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
-        if (proj.bindings[i] != binding) {
-          continue;
-        }
-        const BoundExpr* expr = proj.expressions[i].get();
-        if (expr == nullptr) {
-          return false;
-        }
-        if (expr->kind == BoundExprKind::COLUMN_REF) {
-          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
-          if (ref.binding.IsValid() &&
-              SameExactLogicalType(ref.return_type, col_type)) {
-            return SubtreeAlreadyGuaranteesColEqConst(
-                proj.children[0].get(), ref.binding, col_type, constant,
-                cte_producers);
-          }
-        }
-        if (expr->kind == BoundExprKind::CONSTANT) {
-          const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
-          if (!v.IsNull() && SameExactLogicalType(v.Type(), constant.Type()) &&
-              EncodeCanonicalAsc(v) == EncodeCanonicalAsc(constant)) {
-            return true;
-          }
-          return false;
-        }
-        auto eq_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
-            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
-            std::make_unique<BoundConstantExpr>(constant)));
-        if (eq_expr == nullptr) {
-          return false;
-        }
-        if (eq_expr->kind == BoundExprKind::CONSTANT) {
-          const Value& v = static_cast<const BoundConstantExpr&>(*eq_expr).value;
-          if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
-            return true;
-          }
-        }
-        return SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *eq_expr,
-                                             cte_producers);
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::UNION: {
-      if (node->children.empty()) {
-        return false;
-      }
-      for (size_t i = 0; i < node->bindings.size(); ++i) {
-        if (node->bindings[i] != binding) {
-          continue;
-        }
-        for (const auto& ch : node->children) {
-          if (ch == nullptr || i >= ch->bindings.size() ||
-              i >= ch->schema.size() ||
-              !SameExactLogicalType(ch->schema[i].type, col_type) ||
-              !SubtreeAlreadyGuaranteesColEqConst(
-                  ch.get(), ch->bindings[i], col_type, constant,
-                  cte_producers)) {
-            return false;
-          }
-        }
-        return true;
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::SET_OP: {
-      const auto& so = static_cast<const LogicalSetOp&>(*node);
-      if (so.children.size() < 2 || so.children[0] == nullptr ||
-          so.children[1] == nullptr) {
-        return false;
-      }
-      for (size_t i = 0; i < so.bindings.size(); ++i) {
-        if (so.bindings[i] != binding) {
-          continue;
-        }
-        auto check_branch = [&](const LogicalPlanNode* ch) {
-          return ch != nullptr && i < ch->bindings.size() &&
-                 i < ch->schema.size() &&
-                 SameExactLogicalType(ch->schema[i].type, col_type) &&
-                 SubtreeAlreadyGuaranteesColEqConst(
-                     ch, ch->bindings[i], col_type, constant, cte_producers);
-        };
-        if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
-          return check_branch(so.children[0].get());
-        }
-        return check_branch(so.children[0].get()) ||
-               check_branch(so.children[1].get());
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::AGGREGATE: {
-      const auto& agg = static_cast<const LogicalAggregate&>(*node);
-      if (agg.children.empty() || agg.children[0] == nullptr) {
-        return false;
-      }
-      const auto common_gb = CommonAggregateGroupByIndices(agg);
-      for (size_t idx : common_gb) {
-        if (idx >= agg.bindings.size() || idx >= agg.group_by.size() ||
-            agg.bindings[idx] != binding || agg.group_by[idx] == nullptr) {
-          continue;
-        }
-        const BoundExpr* expr = agg.group_by[idx].get();
-        if (expr->kind == BoundExprKind::COLUMN_REF) {
-          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
-          if (ref.binding.IsValid() &&
-              SameExactLogicalType(ref.return_type, col_type)) {
-            return SubtreeAlreadyGuaranteesColEqConst(
-                agg.children[0].get(), ref.binding, col_type, constant,
-                cte_producers);
-          }
-        }
-        auto eq_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
-            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
-            std::make_unique<BoundConstantExpr>(constant)));
-        return eq_expr != nullptr &&
-               SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *eq_expr,
-                                             cte_producers);
-      }
-      return false;
-    }
-
-    case LogicalPlanKind::JOIN: {
-      const auto& j = static_cast<const LogicalJoin&>(*node);
-      if (j.children.size() < 2) {
-        return false;
-      }
-      if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
-        if (j.children[0] != nullptr &&
-            BindingsContain(j.children[0]->bindings, binding)) {
-          return SubtreeAlreadyGuaranteesColEqConst(
-              j.children[0].get(), binding, col_type, constant, cte_producers);
-        }
-        if (j.children[1] != nullptr &&
-            BindingsContain(j.children[1]->bindings, binding)) {
-          return SubtreeAlreadyGuaranteesColEqConst(
-              j.children[1].get(), binding, col_type, constant, cte_producers);
-        }
-        return false;
-      }
-      if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
-          j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
-          j.join_type == JoinType::SINGLE) {
-        return j.children[0] != nullptr &&
-               BindingsContain(j.children[0]->bindings, binding) &&
-               SubtreeAlreadyGuaranteesColEqConst(j.children[0].get(), binding,
-                                                  col_type, constant,
-                                                  cte_producers);
-      }
-      if (j.join_type == JoinType::RIGHT) {
-        return j.children[1] != nullptr &&
-               BindingsContain(j.children[1]->bindings, binding) &&
-               SubtreeAlreadyGuaranteesColEqConst(j.children[1].get(), binding,
-                                                  col_type, constant,
-                                                  cte_producers);
-      }
-      return false;
-    }
-
-    default:
-      return false;
-  }
-}
-
-// Recursively verifies whether `node` already enforces a range bound (or
-// constant equality) at least as tight as `target` on `binding`, penetrating
-// `CTE_SCAN` into `cte_producers` so hoisted CTE filters are never duplicated.
-bool SubtreeAlreadyGuaranteesColBound(
-    const LogicalPlanNode* node, ColumnBinding binding, LogicalType col_type,
-    bool is_lower, const EcRangeBound& target,
-    const CteProducerMap* cte_producers = nullptr) {
-  if (node == nullptr) {
-    return false;
-  }
-
-  if (TopFiltersAlreadyGuaranteeColBound(node, binding, col_type, is_lower,
-                                         target)) {
-    return true;
-  }
-
-  switch (node->kind) {
-    case LogicalPlanKind::FILTER:
-    case LogicalPlanKind::SORT:
-    case LogicalPlanKind::DISTINCT:
-    case LogicalPlanKind::WINDOW:
-    case LogicalPlanKind::PARTITIONED_TOP_N:
-      return !node->children.empty() &&
-             SubtreeAlreadyGuaranteesColBound(node->children[0].get(), binding,
-                                              col_type, is_lower, target,
+             SubtreeAlreadySatisfiesPredicate(node->children[0].get(), query,
                                               cte_producers);
 
     case LogicalPlanKind::CTE_ANCHOR: {
@@ -903,8 +572,7 @@ bool SubtreeAlreadyGuaranteesColBound(
       if (anc.children[0] != nullptr) {
         local_prods[anc.cte_id] = anc.children[0].get();
       }
-      return SubtreeAlreadyGuaranteesColBound(anc.children[1].get(), binding,
-                                              col_type, is_lower, target,
+      return SubtreeAlreadySatisfiesPredicate(anc.children[1].get(), query,
                                               &local_prods);
     }
 
@@ -917,34 +585,16 @@ bool SubtreeAlreadyGuaranteesColBound(
       if (it == cte_producers->end() || it->second == nullptr) {
         return false;
       }
-      const LogicalPlanNode* prod = it->second;
-      for (size_t i = 0; i < scan.bindings.size() && i < prod->bindings.size() &&
-                         i < prod->schema.size();
-           ++i) {
-        if (scan.bindings[i] == binding &&
-            SameExactLogicalType(prod->schema[i].type, col_type)) {
-          return SubtreeAlreadyGuaranteesColBound(
-              prod, prod->bindings[i], col_type, is_lower, target,
-              cte_producers);
-        }
-      }
-      return false;
+      return check_positional_child(scan, it->second,
+                                    /*check_child_type=*/true);
     }
 
     case LogicalPlanKind::SUBQUERY: {
       if (node->children.empty() || node->children[0] == nullptr) {
         return false;
       }
-      const LogicalPlanNode& child = *node->children[0];
-      for (size_t i = 0; i < node->bindings.size() && i < child.bindings.size();
-           ++i) {
-        if (node->bindings[i] == binding) {
-          return SubtreeAlreadyGuaranteesColBound(
-              &child, child.bindings[i], col_type, is_lower, target,
-              cte_producers);
-        }
-      }
-      return false;
+      return check_positional_child(*node, node->children[0].get(),
+                                    /*check_child_type=*/false);
     }
 
     case LogicalPlanKind::PROJECTION: {
@@ -952,38 +602,38 @@ bool SubtreeAlreadyGuaranteesColBound(
       if (proj.children.empty() || proj.children[0] == nullptr) {
         return false;
       }
-      for (size_t i = 0;
-           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
-        if (proj.bindings[i] != binding) {
-          continue;
+
+      if (query.kind == SubtreePredicateQuery::Kind::EXPR) {
+        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> proj_map;
+        proj_map.reserve(proj.bindings.size());
+        for (size_t i = 0;
+             i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+          proj_map.emplace(proj.bindings[i], proj.expressions[i].get());
         }
-        const BoundExpr* expr = proj.expressions[i].get();
-        if (expr == nullptr) {
+        auto folded = FoldConstantExpr(
+            optimizer_detail::SubstituteColumnBindings(
+                query.target_expr->Clone(), proj_map));
+        if (folded == nullptr) {
           return false;
         }
-        if (expr->kind == BoundExprKind::COLUMN_REF) {
-          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
-          if (ref.binding.IsValid() &&
-              SameExactLogicalType(ref.return_type, col_type)) {
-            return SubtreeAlreadyGuaranteesColBound(
-                proj.children[0].get(), ref.binding, col_type, is_lower, target,
-                cte_producers);
+        if (folded->kind == BoundExprKind::CONSTANT) {
+          const Value& v = static_cast<const BoundConstantExpr&>(*folded).value;
+          if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool()) {
+            return true;
           }
         }
-        if (expr->kind == BoundExprKind::CONSTANT) {
-          const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
-          return !v.IsNull() && SameExactLogicalType(v.Type(), col_type) &&
-                 ValueSatisfiesBound(v, is_lower, target);
+        return SubtreeAlreadySatisfiesPredicate(
+            proj.children[0].get(), SubtreePredicateQuery::ForExpr(*folded),
+            cte_producers);
+      }
+
+      for (size_t i = 0;
+           i < proj.bindings.size() && i < proj.expressions.size(); ++i) {
+        if (proj.bindings[i] == query.binding) {
+          return check_mapped_col_expr(proj.children[0].get(),
+                                       proj.expressions[i].get(),
+                                       /*allow_const_short_circuit=*/true);
         }
-        const BinaryOp op = is_lower
-                                ? (target.inclusive ? BinaryOp::GTE : BinaryOp::GT)
-                                : (target.inclusive ? BinaryOp::LTE : BinaryOp::LT);
-        auto cmp_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
-            op, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
-            std::make_unique<BoundConstantExpr>(target.value)));
-        return cmp_expr != nullptr &&
-               SubtreeAlreadyHasExprConjunct(proj.children[0].get(), *cmp_expr,
-                                             cte_producers);
       }
       return false;
     }
@@ -992,23 +642,13 @@ bool SubtreeAlreadyGuaranteesColBound(
       if (node->children.empty()) {
         return false;
       }
-      for (size_t i = 0; i < node->bindings.size(); ++i) {
-        if (node->bindings[i] != binding) {
-          continue;
+      for (const auto& ch : node->children) {
+        if (!check_positional_child(*node, ch.get(),
+                                    /*check_child_type=*/true)) {
+          return false;
         }
-        for (const auto& ch : node->children) {
-          if (ch == nullptr || i >= ch->bindings.size() ||
-              i >= ch->schema.size() ||
-              !SameExactLogicalType(ch->schema[i].type, col_type) ||
-              !SubtreeAlreadyGuaranteesColBound(
-                  ch.get(), ch->bindings[i], col_type, is_lower, target,
-                  cte_producers)) {
-            return false;
-          }
-        }
-        return true;
       }
-      return false;
+      return true;
     }
 
     case LogicalPlanKind::SET_OP: {
@@ -1017,25 +657,15 @@ bool SubtreeAlreadyGuaranteesColBound(
           so.children[1] == nullptr) {
         return false;
       }
-      for (size_t i = 0; i < so.bindings.size(); ++i) {
-        if (so.bindings[i] != binding) {
-          continue;
-        }
-        auto check_branch = [&](const LogicalPlanNode* ch) {
-          return ch != nullptr && i < ch->bindings.size() &&
-                 i < ch->schema.size() &&
-                 SameExactLogicalType(ch->schema[i].type, col_type) &&
-                 SubtreeAlreadyGuaranteesColBound(
-                     ch, ch->bindings[i], col_type, is_lower, target,
-                     cte_producers);
-        };
-        if (so.op == ast::SetOpKind::EXCEPT || so.op == ast::SetOpKind::EXCEPT_ALL) {
-          return check_branch(so.children[0].get());
-        }
-        return check_branch(so.children[0].get()) ||
-               check_branch(so.children[1].get());
+      if (so.op == ast::SetOpKind::EXCEPT ||
+          so.op == ast::SetOpKind::EXCEPT_ALL) {
+        return check_positional_child(so, so.children[0].get(),
+                                      /*check_child_type=*/true);
       }
-      return false;
+      return check_positional_child(so, so.children[0].get(),
+                                    /*check_child_type=*/true) ||
+             check_positional_child(so, so.children[1].get(),
+                                    /*check_child_type=*/true);
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -1044,30 +674,42 @@ bool SubtreeAlreadyGuaranteesColBound(
         return false;
       }
       const auto common_gb = CommonAggregateGroupByIndices(agg);
-      for (size_t idx : common_gb) {
-        if (idx >= agg.bindings.size() || idx >= agg.group_by.size() ||
-            agg.bindings[idx] != binding || agg.group_by[idx] == nullptr) {
-          continue;
-        }
-        const BoundExpr* expr = agg.group_by[idx].get();
-        if (expr->kind == BoundExprKind::COLUMN_REF) {
-          const auto& ref = static_cast<const BoundColumnRefExpr&>(*expr);
-          if (ref.binding.IsValid() &&
-              SameExactLogicalType(ref.return_type, col_type)) {
-            return SubtreeAlreadyGuaranteesColBound(
-                agg.children[0].get(), ref.binding, col_type, is_lower, target,
-                cte_producers);
+
+      if (query.kind == SubtreePredicateQuery::Kind::EXPR) {
+        ankerl::unordered_dense::map<ColumnBinding, const BoundExpr*> gb_map;
+        for (size_t idx : common_gb) {
+          if (idx < agg.bindings.size() && idx < agg.group_by.size() &&
+              agg.group_by[idx] != nullptr) {
+            gb_map.emplace(agg.bindings[idx], agg.group_by[idx].get());
           }
         }
-        const BinaryOp op = is_lower
-                                ? (target.inclusive ? BinaryOp::GTE : BinaryOp::GT)
-                                : (target.inclusive ? BinaryOp::LTE : BinaryOp::LT);
-        auto cmp_expr = FoldConstantExpr(std::make_unique<BoundBinaryExpr>(
-            op, LogicalType{TypeId::BOOLEAN}, expr->Clone(),
-            std::make_unique<BoundConstantExpr>(target.value)));
-        return cmp_expr != nullptr &&
-               SubtreeAlreadyHasExprConjunct(agg.children[0].get(), *cmp_expr,
-                                             cte_producers);
+        ankerl::unordered_dense::set<ColumnBinding> refs;
+        CollectReferencedBindings(query.target_expr, &refs);
+        if (refs.empty()) {
+          return false;
+        }
+        for (const ColumnBinding& b : refs) {
+          if (!gb_map.contains(b)) {
+            return false;
+          }
+        }
+        auto remapped = FoldConstantExpr(
+            optimizer_detail::SubstituteColumnBindings(
+                query.target_expr->Clone(), gb_map));
+        return remapped != nullptr &&
+               SubtreeAlreadySatisfiesPredicate(
+                   agg.children[0].get(),
+                   SubtreePredicateQuery::ForExpr(*remapped), cte_producers);
+      }
+
+      for (size_t idx : common_gb) {
+        if (idx < agg.bindings.size() && idx < agg.group_by.size() &&
+            agg.bindings[idx] == query.binding &&
+            agg.group_by[idx] != nullptr) {
+          return check_mapped_col_expr(agg.children[0].get(),
+                                       agg.group_by[idx].get(),
+                                       /*allow_const_short_circuit=*/false);
+        }
       }
       return false;
     }
@@ -1077,36 +719,28 @@ bool SubtreeAlreadyGuaranteesColBound(
       if (j.children.size() < 2) {
         return false;
       }
+      auto child_matches = [&](const LogicalPlanNode* ch) -> bool {
+        if (ch == nullptr) {
+          return false;
+        }
+        if (query.kind != SubtreePredicateQuery::Kind::EXPR &&
+            !BindingsContain(ch->bindings, query.binding)) {
+          return false;
+        }
+        return SubtreeAlreadySatisfiesPredicate(ch, query, cte_producers);
+      };
+
       if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
-        if (j.children[0] != nullptr &&
-            BindingsContain(j.children[0]->bindings, binding)) {
-          return SubtreeAlreadyGuaranteesColBound(
-              j.children[0].get(), binding, col_type, is_lower, target,
-              cte_producers);
-        }
-        if (j.children[1] != nullptr &&
-            BindingsContain(j.children[1]->bindings, binding)) {
-          return SubtreeAlreadyGuaranteesColBound(
-              j.children[1].get(), binding, col_type, is_lower, target,
-              cte_producers);
-        }
-        return false;
+        return child_matches(j.children[0].get()) ||
+               child_matches(j.children[1].get());
       }
       if (j.join_type == JoinType::LEFT || j.join_type == JoinType::SEMI ||
           j.join_type == JoinType::ANTI || j.join_type == JoinType::MARK ||
           j.join_type == JoinType::SINGLE) {
-        return j.children[0] != nullptr &&
-               BindingsContain(j.children[0]->bindings, binding) &&
-               SubtreeAlreadyGuaranteesColBound(j.children[0].get(), binding,
-                                                col_type, is_lower, target,
-                                                cte_producers);
+        return child_matches(j.children[0].get());
       }
       if (j.join_type == JoinType::RIGHT) {
-        return j.children[1] != nullptr &&
-               BindingsContain(j.children[1]->bindings, binding) &&
-               SubtreeAlreadyGuaranteesColBound(j.children[1].get(), binding,
-                                                col_type, is_lower, target,
-                                                cte_producers);
+        return child_matches(j.children[1].get());
       }
       return false;
     }
@@ -1114,6 +748,24 @@ bool SubtreeAlreadyGuaranteesColBound(
     default:
       return false;
   }
+}
+
+bool SubtreeAlreadyGuaranteesColEqConst(
+    const LogicalPlanNode* node, ColumnBinding binding, LogicalType col_type,
+    const Value& constant, const CteProducerMap* cte_producers = nullptr) {
+  return SubtreeAlreadySatisfiesPredicate(
+      node, SubtreePredicateQuery::ForColEq(binding, col_type, constant),
+      cte_producers);
+}
+
+bool SubtreeAlreadyGuaranteesColBound(
+    const LogicalPlanNode* node, ColumnBinding binding, LogicalType col_type,
+    bool is_lower, const EcRangeBound& target,
+    const CteProducerMap* cte_producers = nullptr) {
+  return SubtreeAlreadySatisfiesPredicate(
+      node,
+      SubtreePredicateQuery::ForColBound(binding, col_type, is_lower, target),
+      cte_producers);
 }
 
 // Wraps `node` with a `LogicalFilter` holding `preds` (merging into an

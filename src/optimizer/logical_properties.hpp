@@ -176,6 +176,19 @@ class LogicalPropertyDeriver {
  private:
   [[nodiscard]] LogicalProperties ComputeNode(const LogicalPlanNode& node);
 
+  // Domain-cohesive `ComputeNode` handlers keeping each operator family small
+  // and readable while sharing `Derive()`, `catalog_`, and `active_ctes_`.
+  [[nodiscard]] LogicalProperties ComputeScanNode(const LogicalPlanNode& node);
+  [[nodiscard]] LogicalProperties ComputeCteNode(const LogicalPlanNode& node);
+  [[nodiscard]] LogicalProperties ComputeFilterOrProjectionNode(
+      const LogicalPlanNode& node);
+  [[nodiscard]] LogicalProperties ComputeJoinOrInljNode(
+      const LogicalPlanNode& node);
+  [[nodiscard]] LogicalProperties ComputeAggregateOrWindowNode(
+      const LogicalPlanNode& node);
+  [[nodiscard]] LogicalProperties ComputeSetOpOrPassThroughNode(
+      const LogicalPlanNode& node);
+
   CatalogView catalog_;
   uint64_t snapshot_read_ts_ = std::numeric_limits<uint64_t>::max();
   CteLogicalPropertiesMap active_ctes_;

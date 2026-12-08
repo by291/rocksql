@@ -181,11 +181,62 @@ struct ColumnPruner {
   void PruneSubtree(LogicalPlanNode* node,
                     const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
                     bool preserve_all) {
-  if (node == nullptr) {
-    return;
+    if (node == nullptr) {
+      return;
+    }
+
+    switch (node->kind) {
+      case LogicalPlanKind::GET:
+      case LogicalPlanKind::VIRTUAL_SCAN:
+      case LogicalPlanKind::INDEX_SCAN:
+      case LogicalPlanKind::MULTI_INDEX_SCAN:
+      case LogicalPlanKind::TABLE_FUNC:
+      case LogicalPlanKind::VALUES:
+      case LogicalPlanKind::WORK_TABLE_SCAN:
+      case LogicalPlanKind::CTE_SCAN:
+      case LogicalPlanKind::CTE_ANCHOR:
+      case LogicalPlanKind::UNION:
+      case LogicalPlanKind::SET_OP:
+      case LogicalPlanKind::RECURSIVE_UNION:
+        PruneScanOrCteNode(node, needed_bindings, preserve_all);
+        return;
+
+      case LogicalPlanKind::FILTER:
+      case LogicalPlanKind::PROJECTION:
+      case LogicalPlanKind::SUBQUERY:
+        PruneProjectionOrFilterNode(node, needed_bindings, preserve_all);
+        return;
+
+      case LogicalPlanKind::JOIN:
+      case LogicalPlanKind::DEPENDENT_JOIN:
+      case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
+        PruneJoinOrDependentJoinNode(node, needed_bindings, preserve_all);
+        return;
+
+      case LogicalPlanKind::AGGREGATE:
+      case LogicalPlanKind::WINDOW:
+      case LogicalPlanKind::PARTITIONED_TOP_N:
+      case LogicalPlanKind::SORT:
+      case LogicalPlanKind::LIMIT:
+      case LogicalPlanKind::DISTINCT:
+      case LogicalPlanKind::LOCK_ROWS:
+        PruneAggregateOrWindowNode(node, needed_bindings, preserve_all);
+        return;
+
+      case LogicalPlanKind::INSERT:
+      case LogicalPlanKind::UPDATE:
+      case LogicalPlanKind::DELETE:
+        PruneDmlNode(node, needed_bindings);
+        return;
+    }
   }
 
-  switch (node->kind) {
+  // Prunes leaf scans (`GET`, `INDEX_SCAN`, `MULTI_INDEX_SCAN`, `VIRTUAL_SCAN`),
+  // CTE boundaries (`CTE_ANCHOR`/`CTE_SCAN`), and multi-branch set operations.
+  void PruneScanOrCteNode(LogicalPlanNode* node,
+                    const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
+                    bool preserve_all) {
+    switch (node->kind) {
     case LogicalPlanKind::GET:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::INDEX_SCAN:
@@ -345,6 +396,17 @@ struct ColumnPruner {
       return;
     }
 
+      default:
+        return;
+    }
+  }
+
+  // Prunes `FILTER`, `PROJECTION`, and `SUBQUERY` boundaries while keeping all
+  // predicate-referenced and derived-table-exposed bindings alive.
+  void PruneProjectionOrFilterNode(LogicalPlanNode* node,
+                    const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
+                    bool preserve_all) {
+    switch (node->kind) {
     case LogicalPlanKind::FILTER: {
       auto& filter = static_cast<LogicalFilter&>(*node);
       if (filter.children.empty() || filter.children[0] == nullptr) {
@@ -367,6 +429,131 @@ struct ColumnPruner {
       return;
     }
 
+
+    case LogicalPlanKind::PROJECTION: {
+      auto& proj = static_cast<LogicalProjection&>(*node);
+      if (proj.children.empty() || proj.children[0] == nullptr) {
+        return;
+      }
+
+      // Drop unused pure pass-through `BoundColumnRefExpr` columns on
+      // intermediate projections (e.g. decorrelation strip-projections) when
+      // `!preserve_all`, keeping root `SELECT` and DML schemas untouched.
+      if (!preserve_all && proj.expressions.size() == proj.bindings.size() &&
+          proj.schema.size() == proj.bindings.size()) {
+        bool all_pure_col_refs = !proj.expressions.empty();
+        bool has_unneeded = false;
+        for (size_t i = 0; i < proj.expressions.size(); ++i) {
+          if (proj.expressions[i] == nullptr ||
+              proj.expressions[i]->kind != BoundExprKind::COLUMN_REF) {
+            all_pure_col_refs = false;
+            break;
+          }
+          if (!needed_bindings.contains(proj.bindings[i])) {
+            has_unneeded = true;
+          }
+        }
+        if (all_pure_col_refs && has_unneeded) {
+          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
+          std::vector<ColumnSchema> new_schema;
+          std::vector<ColumnBinding> new_bindings;
+          new_exprs.reserve(needed_bindings.size());
+          new_schema.reserve(needed_bindings.size());
+          new_bindings.reserve(needed_bindings.size());
+          for (size_t i = 0; i < proj.expressions.size(); ++i) {
+            if (needed_bindings.contains(proj.bindings[i])) {
+              new_exprs.push_back(std::move(proj.expressions[i]));
+              new_schema.push_back(std::move(proj.schema[i]));
+              new_bindings.push_back(proj.bindings[i]);
+            }
+          }
+          proj.expressions = std::move(new_exprs);
+          proj.schema = std::move(new_schema);
+          proj.bindings = std::move(new_bindings);
+        }
+      }
+
+      ankerl::unordered_dense::set<ColumnBinding> child_needed;
+      for (const auto& expr : proj.expressions) {
+        CollectReferencedBindings(expr.get(), &child_needed);
+      }
+      PruneSubtree(proj.children[0].get(), child_needed,
+                   /*preserve_all=*/false);
+      return;
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      auto& sub = static_cast<LogicalSubquery&>(*node);
+      if (sub.children.empty() || sub.children[0] == nullptr) {
+        return;
+      }
+
+      const size_t prev_width = sub.bindings.size();
+      if (!preserve_all &&
+          sub.children[0]->kind == LogicalPlanKind::PROJECTION) {
+        auto& proj = static_cast<LogicalProjection&>(*sub.children[0]);
+        if (proj.schema.size() == prev_width &&
+            proj.bindings.size() == prev_width &&
+            proj.expressions.size() == prev_width &&
+            sub.schema.size() == prev_width) {
+          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
+          std::vector<ColumnSchema> new_proj_schema;
+          std::vector<ColumnBinding> new_proj_bindings;
+          std::vector<ColumnSchema> new_sub_schema;
+          std::vector<ColumnBinding> new_sub_bindings;
+          new_exprs.reserve(needed_bindings.size());
+          new_proj_schema.reserve(needed_bindings.size());
+          new_proj_bindings.reserve(needed_bindings.size());
+          new_sub_schema.reserve(needed_bindings.size());
+          new_sub_bindings.reserve(needed_bindings.size());
+
+          ankerl::unordered_dense::set<ColumnBinding> child_needed;
+          for (size_t i = 0; i < prev_width; ++i) {
+            if (!needed_bindings.contains(sub.bindings[i])) {
+              continue;
+            }
+            CollectReferencedBindings(proj.expressions[i].get(), &child_needed);
+            new_exprs.push_back(std::move(proj.expressions[i]));
+            new_proj_schema.push_back(std::move(proj.schema[i]));
+            new_proj_bindings.push_back(proj.bindings[i]);
+            new_sub_schema.push_back(std::move(sub.schema[i]));
+            new_sub_bindings.push_back(sub.bindings[i]);
+          }
+
+          proj.expressions = std::move(new_exprs);
+          proj.schema = std::move(new_proj_schema);
+          proj.bindings = std::move(new_proj_bindings);
+          sub.schema = std::move(new_sub_schema);
+          sub.bindings = std::move(new_sub_bindings);
+
+          if (!proj.children.empty() && proj.children[0] != nullptr) {
+            PruneSubtree(proj.children[0].get(), child_needed,
+                         /*preserve_all=*/false);
+          }
+          return;
+        }
+      }
+
+      // Blocking/non-projection boundary (`DISTINCT`, `LIMIT`, `AGGREGATE`,
+      // `SORT`, `UNION`, etc.): preserve all subquery output columns while
+      // still pruning unused underlying table columns inside the subquery.
+      ankerl::unordered_dense::set<ColumnBinding> all_child_bindings(
+          sub.children[0]->bindings.begin(), sub.children[0]->bindings.end());
+      PruneSubtree(sub.children[0].get(), all_child_bindings, preserve_all);
+      return;
+    }
+
+      default:
+        return;
+    }
+  }
+
+  // Prunes `JOIN`, `DEPENDENT_JOIN`, and `INDEX_NESTED_LOOP_JOIN` inputs while
+  // keeping join conditions, correlation keys, and INLJ probe keys live.
+  void PruneJoinOrDependentJoinNode(LogicalPlanNode* node,
+                    const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
+                    bool preserve_all) {
+    switch (node->kind) {
     case LogicalPlanKind::JOIN: {
       auto& join = static_cast<LogicalJoin&>(*node);
       if (join.children.size() < 2 || join.children[0] == nullptr ||
@@ -561,119 +748,17 @@ struct ColumnPruner {
       return;
     }
 
-    case LogicalPlanKind::PROJECTION: {
-      auto& proj = static_cast<LogicalProjection&>(*node);
-      if (proj.children.empty() || proj.children[0] == nullptr) {
+      default:
         return;
-      }
-
-      // Drop unused pure pass-through `BoundColumnRefExpr` columns on
-      // intermediate projections (e.g. decorrelation strip-projections) when
-      // `!preserve_all`, keeping root `SELECT` and DML schemas untouched.
-      if (!preserve_all && proj.expressions.size() == proj.bindings.size() &&
-          proj.schema.size() == proj.bindings.size()) {
-        bool all_pure_col_refs = !proj.expressions.empty();
-        bool has_unneeded = false;
-        for (size_t i = 0; i < proj.expressions.size(); ++i) {
-          if (proj.expressions[i] == nullptr ||
-              proj.expressions[i]->kind != BoundExprKind::COLUMN_REF) {
-            all_pure_col_refs = false;
-            break;
-          }
-          if (!needed_bindings.contains(proj.bindings[i])) {
-            has_unneeded = true;
-          }
-        }
-        if (all_pure_col_refs && has_unneeded) {
-          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
-          std::vector<ColumnSchema> new_schema;
-          std::vector<ColumnBinding> new_bindings;
-          new_exprs.reserve(needed_bindings.size());
-          new_schema.reserve(needed_bindings.size());
-          new_bindings.reserve(needed_bindings.size());
-          for (size_t i = 0; i < proj.expressions.size(); ++i) {
-            if (needed_bindings.contains(proj.bindings[i])) {
-              new_exprs.push_back(std::move(proj.expressions[i]));
-              new_schema.push_back(std::move(proj.schema[i]));
-              new_bindings.push_back(proj.bindings[i]);
-            }
-          }
-          proj.expressions = std::move(new_exprs);
-          proj.schema = std::move(new_schema);
-          proj.bindings = std::move(new_bindings);
-        }
-      }
-
-      ankerl::unordered_dense::set<ColumnBinding> child_needed;
-      for (const auto& expr : proj.expressions) {
-        CollectReferencedBindings(expr.get(), &child_needed);
-      }
-      PruneSubtree(proj.children[0].get(), child_needed,
-                   /*preserve_all=*/false);
-      return;
     }
+  }
 
-    case LogicalPlanKind::SUBQUERY: {
-      auto& sub = static_cast<LogicalSubquery&>(*node);
-      if (sub.children.empty() || sub.children[0] == nullptr) {
-        return;
-      }
-
-      const size_t prev_width = sub.bindings.size();
-      if (!preserve_all &&
-          sub.children[0]->kind == LogicalPlanKind::PROJECTION) {
-        auto& proj = static_cast<LogicalProjection&>(*sub.children[0]);
-        if (proj.schema.size() == prev_width &&
-            proj.bindings.size() == prev_width &&
-            proj.expressions.size() == prev_width &&
-            sub.schema.size() == prev_width) {
-          std::vector<std::unique_ptr<BoundExpr>> new_exprs;
-          std::vector<ColumnSchema> new_proj_schema;
-          std::vector<ColumnBinding> new_proj_bindings;
-          std::vector<ColumnSchema> new_sub_schema;
-          std::vector<ColumnBinding> new_sub_bindings;
-          new_exprs.reserve(needed_bindings.size());
-          new_proj_schema.reserve(needed_bindings.size());
-          new_proj_bindings.reserve(needed_bindings.size());
-          new_sub_schema.reserve(needed_bindings.size());
-          new_sub_bindings.reserve(needed_bindings.size());
-
-          ankerl::unordered_dense::set<ColumnBinding> child_needed;
-          for (size_t i = 0; i < prev_width; ++i) {
-            if (!needed_bindings.contains(sub.bindings[i])) {
-              continue;
-            }
-            CollectReferencedBindings(proj.expressions[i].get(), &child_needed);
-            new_exprs.push_back(std::move(proj.expressions[i]));
-            new_proj_schema.push_back(std::move(proj.schema[i]));
-            new_proj_bindings.push_back(proj.bindings[i]);
-            new_sub_schema.push_back(std::move(sub.schema[i]));
-            new_sub_bindings.push_back(sub.bindings[i]);
-          }
-
-          proj.expressions = std::move(new_exprs);
-          proj.schema = std::move(new_proj_schema);
-          proj.bindings = std::move(new_proj_bindings);
-          sub.schema = std::move(new_sub_schema);
-          sub.bindings = std::move(new_sub_bindings);
-
-          if (!proj.children.empty() && proj.children[0] != nullptr) {
-            PruneSubtree(proj.children[0].get(), child_needed,
-                         /*preserve_all=*/false);
-          }
-          return;
-        }
-      }
-
-      // Blocking/non-projection boundary (`DISTINCT`, `LIMIT`, `AGGREGATE`,
-      // `SORT`, `UNION`, etc.): preserve all subquery output columns while
-      // still pruning unused underlying table columns inside the subquery.
-      ankerl::unordered_dense::set<ColumnBinding> all_child_bindings(
-          sub.children[0]->bindings.begin(), sub.children[0]->bindings.end());
-      PruneSubtree(sub.children[0].get(), all_child_bindings, preserve_all);
-      return;
-    }
-
+  // Prunes `AGGREGATE`, `WINDOW`, `PARTITIONED_TOP_N`, `SORT`, `LIMIT`,
+  // `DISTINCT`, and `LOCK_ROWS` subtrees while preserving ordering/key inputs.
+  void PruneAggregateOrWindowNode(LogicalPlanNode* node,
+                    const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings,
+                    bool preserve_all) {
+    switch (node->kind) {
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       if (agg.children.empty() || agg.children[0] == nullptr) {
@@ -828,6 +913,17 @@ struct ColumnPruner {
       return;
     }
 
+      default:
+        return;
+    }
+  }
+
+  // Prunes `INSERT`, `UPDATE`, and `DELETE` input trees while preserving
+  // target PK/index/constraint/RETURNING columns.
+  void PruneDmlNode(
+      LogicalPlanNode* node,
+      const ankerl::unordered_dense::set<ColumnBinding>& needed_bindings) {
+    switch (node->kind) {
     case LogicalPlanKind::INSERT: {
       // `INSERT` consumes every output column of its child (`LogicalValues` or
       // the column-alignment `LogicalProjection` for `INSERT ... SELECT`), but
@@ -969,7 +1065,10 @@ struct ColumnPruner {
       }
       return;
     }
-  }
+
+      default:
+        return;
+    }
   }
 };
 

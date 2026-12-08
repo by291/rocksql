@@ -1049,6 +1049,52 @@ const LogicalProperties& LogicalPropertyDeriver::Derive(
 LogicalProperties LogicalPropertyDeriver::ComputeNode(
     const LogicalPlanNode& node) {
   switch (node.kind) {
+    case LogicalPlanKind::GET:
+    case LogicalPlanKind::VIRTUAL_SCAN:
+    case LogicalPlanKind::INDEX_SCAN:
+    case LogicalPlanKind::MULTI_INDEX_SCAN:
+    case LogicalPlanKind::VALUES:
+    case LogicalPlanKind::TABLE_FUNC:
+      return ComputeScanNode(node);
+
+    case LogicalPlanKind::CTE_ANCHOR:
+    case LogicalPlanKind::CTE_SCAN:
+    case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::WORK_TABLE_SCAN:
+      return ComputeCteNode(node);
+
+    case LogicalPlanKind::FILTER:
+    case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::SUBQUERY:
+      return ComputeFilterOrProjectionNode(node);
+
+    case LogicalPlanKind::JOIN:
+    case LogicalPlanKind::INDEX_NESTED_LOOP_JOIN:
+    case LogicalPlanKind::DEPENDENT_JOIN:
+      return ComputeJoinOrInljNode(node);
+
+    case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::WINDOW:
+    case LogicalPlanKind::PARTITIONED_TOP_N:
+    case LogicalPlanKind::DISTINCT:
+      return ComputeAggregateOrWindowNode(node);
+
+    case LogicalPlanKind::UNION:
+    case LogicalPlanKind::SET_OP:
+    case LogicalPlanKind::SORT:
+    case LogicalPlanKind::LOCK_ROWS:
+    case LogicalPlanKind::LIMIT:
+    case LogicalPlanKind::INSERT:
+    case LogicalPlanKind::UPDATE:
+    case LogicalPlanKind::DELETE:
+      return ComputeSetOpOrPassThroughNode(node);
+  }
+  return LogicalProperties{};
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::GET: {
       const auto& get = static_cast<const LogicalGet&>(node);
       LogicalProperties props;
@@ -1308,6 +1354,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return props;
     }
 
+    default:
+      return LogicalProperties{};
+  }
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeCteNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::CTE_ANCHOR: {
       const auto& anc = static_cast<const LogicalCteAnchor&>(node);
       if (anc.children.size() < 2 || anc.children[0] == nullptr ||
@@ -1436,6 +1490,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return fallback;
     }
 
+    default:
+      return LogicalProperties{};
+  }
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::FILTER: {
       const auto& filter = static_cast<const LogicalFilter&>(node);
       if (filter.children.empty() || filter.children[0] == nullptr) {
@@ -1682,6 +1744,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
           child, node.children[0]->bindings, node.bindings);
     }
 
+    default:
+      return LogicalProperties{};
+  }
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeJoinOrInljNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::JOIN: {
       const auto& join = static_cast<const LogicalJoin&>(node);
       if (join.children.size() < 2 || join.children[0] == nullptr ||
@@ -2145,6 +2215,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return out;
     }
 
+    default:
+      return LogicalProperties{};
+  }
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(node);
       if (agg.children.empty() || agg.children[0] == nullptr) {
@@ -2450,6 +2528,14 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return out;
     }
 
+    default:
+      return LogicalProperties{};
+  }
+}
+
+LogicalProperties LogicalPropertyDeriver::ComputeSetOpOrPassThroughNode(
+    const LogicalPlanNode& node) {
+  switch (node.kind) {
     case LogicalPlanKind::UNION: {
       LogicalProperties out;
       out.estimated_rows = 0.0;
@@ -2705,9 +2791,10 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       }
       return out;
     }
-  }
 
-  return LogicalProperties{};
+    default:
+      return LogicalProperties{};
+  }
 }
 
 }  // namespace rocksql
