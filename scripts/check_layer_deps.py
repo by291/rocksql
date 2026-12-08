@@ -1295,6 +1295,91 @@ def main() -> int:
             "all hash containers unified on ankerl::unordered_dense)"
         )
 
+    # 2y. Cost-model hygiene, exclusive physical cost annotation & HTAP access
+    #     path single-definition firewall:
+    #     - Zero non-comment references to retired `EstimateLegacyRangeFraction`
+    #       or `EstimateLimitRowsLocal` across `src/optimizer/`.
+    #     - Exclusive physical cost annotation (`physical_planner.cpp` only):
+    #       zero direct `->estimated_{rows,cost,startup_cost,row_width_bytes} =`
+    #       assignments inside the physical lowering TUs
+    #       (`physical_optimizer.cpp`, `physical_join_lowering.cpp`,
+    #       `physical_ordered_agg.cpp`).
+    #     - Single-definition check: `enum class StorageFormat` stays defined
+    #       strictly in `storage/storage_access.hpp`, and `struct
+    #       StorageAccessPath` stays defined strictly in
+    #       `planner/plan_types.hpp`.
+    retired_cost_re = re.compile(
+        r"\b(?:EstimateLegacyRangeFraction|EstimateLimitRowsLocal)\b"
+    )
+    posthoc_est_assign_re = re.compile(
+        r"->estimated_(?:rows|cost|startup_cost|row_width_bytes)\s*="
+    )
+    storage_format_def_re = re.compile(r"\benum\s+class\s+StorageFormat\b")
+    storage_access_path_def_re = re.compile(
+        r"\bstruct\s+StorageAccessPath\b\s*\{"
+    )
+
+    retired_cost_hits: list[str] = []
+    posthoc_est_hits: list[str] = []
+    storage_format_defs: list[str] = []
+    storage_access_path_defs: list[str] = []
+
+    phys_lowering_tus = {
+        "optimizer/physical_optimizer.cpp",
+        "optimizer/physical_join_lowering.cpp",
+        "optimizer/physical_ordered_agg.cpp",
+    }
+
+    for path in sorted(SRC_ROOT.rglob("*")):
+        if not path.is_file() or path.suffix not in {".hpp", ".cpp"}:
+            continue
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"), text
+        )
+
+        if rel.startswith("optimizer/") and retired_cost_re.search(code):
+            retired_cost_hits.append(rel)
+
+        if rel in phys_lowering_tus:
+            for match in posthoc_est_assign_re.finditer(code):
+                posthoc_est_hits.append(f"{rel}: {match.group(0).strip()}")
+
+        if storage_format_def_re.search(code):
+            storage_format_defs.append(rel)
+
+        if storage_access_path_def_re.search(code):
+            storage_access_path_defs.append(rel)
+
+    if (
+        retired_cost_hits
+        or posthoc_est_hits
+        or storage_format_defs != ["storage/storage_access.hpp"]
+        or storage_access_path_defs != ["planner/plan_types.hpp"]
+    ):
+        failures.append(
+            "Cost-model hygiene / HTAP access-path firewall (Rule 2y) "
+            "violations: "
+            f"retired_cost={retired_cost_hits}, "
+            f"posthoc_est_writes={posthoc_est_hits}, "
+            f"storage_format_defs={storage_format_defs}, "
+            f"storage_access_path_defs={storage_access_path_defs}"
+        )
+        print(
+            "  [FAIL] Rule 2y cost-model hygiene violations: "
+            f"retired_cost={retired_cost_hits}, "
+            f"posthoc_est_writes={posthoc_est_hits}, "
+            f"storage_format_defs={storage_format_defs}, "
+            f"storage_access_path_defs={storage_access_path_defs}"
+        )
+    else:
+        print(
+            "  [OK]   Cost-model hygiene & HTAP access-path firewall enforced "
+            "(zero legacy range/limit duplicates, zero post-hoc physical "
+            "estimated_* patches, single StorageFormat/StorageAccessPath defs)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
