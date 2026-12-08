@@ -1065,5 +1065,109 @@ TEST(CostModelFkTest, ReviewHardeningRegressions) {
   }
 }
 
+TEST(CostModelFkTest, UnifiedRangeJoinAndPartitionedTopNCostParity) {
+  const CostParameters params = kDefaultCostParameters;
+
+  // 1. `EstimateRangeJoinCost` matches `EstimatePhysicalNode(RANGE_JOIN)`
+  //    identically across both `LEFT` (`build_is_outer = true`) and `RIGHT`
+  //    (`build_is_outer = false`) orientations, parallel probe speedup, and
+  //    spill threshold reporting via `out_spilled`.
+  {
+    auto build = std::make_unique<PhysicalSeqScanNode>(
+        nullptr, std::vector<uint32_t>{},
+        std::vector<ColumnSchema>{{"lo", LogicalType{TypeId::INT4}},
+                                  {"hi", LogicalType{TypeId::INT4}}});
+    build->estimated_rows = 2000.0;
+    build->estimated_cost = 2000.0;
+    build->estimated_startup_cost = 0.0;
+    build->estimated_row_width_bytes = 128.0;
+
+    auto probe = std::make_unique<PhysicalSeqScanNode>(
+        nullptr, std::vector<uint32_t>{},
+        std::vector<ColumnSchema>{{"ts", LogicalType{TypeId::INT4}}});
+    probe->estimated_rows = 20000.0;
+    probe->estimated_cost = 20000.0;
+    probe->estimated_startup_cost = 0.0;
+    probe->estimated_row_width_bytes = 64.0;
+
+    const CostEstimate b_est{build->estimated_rows, build->estimated_cost,
+                             build->estimated_startup_cost};
+    const CostEstimate p_est{probe->estimated_rows, probe->estimated_cost,
+                             probe->estimated_startup_cost};
+
+    OptimizerContext octx;
+    octx.config.max_parallel_workers = 4;
+    octx.config.work_mem_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    for (JoinType jt : {JoinType::LEFT, JoinType::RIGHT}) {
+      auto rj = std::make_unique<PhysicalRangeJoinNode>(
+          jt, RangeJoinMode::INTERVAL,
+          std::vector<std::unique_ptr<PhysicalExpr>>{},
+          std::vector<std::unique_ptr<PhysicalExpr>>{},
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                                  "ts"),
+          std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                                  "lo"),
+          std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::INT4},
+                                                  "hi"),
+          BinaryOp::GTE, BinaryOp::LTE, nullptr, true,
+          std::vector<ColumnSchema>{{"lo", LogicalType{TypeId::INT4}},
+                                    {"hi", LogicalType{TypeId::INT4}},
+                                    {"ts", LogicalType{TypeId::INT4}}},
+          std::move(build), std::move(probe));
+
+      const CostEstimate phys_est = CostModel::EstimatePhysicalNode(*rj, octx);
+      bool spilled = true;
+      const bool build_is_outer = (jt == JoinType::LEFT);
+      const CostEstimate direct_est = CostModel::EstimateRangeJoinCost(
+          build_is_outer, RangeJoinMode::INTERVAL, b_est, p_est, phys_est.rows,
+          /*equi_sel=*/1.0, params, 128.0, 64.0, octx.config.work_mem_bytes,
+          octx.config.max_parallel_workers, /*probe_parallel_eligible=*/true,
+          &spilled);
+
+      EXPECT_FALSE(spilled);
+      EXPECT_DOUBLE_EQ(phys_est.cost, direct_est.cost);
+      EXPECT_DOUBLE_EQ(phys_est.startup_cost, direct_est.startup_cost);
+
+      // Tight `work_mem` triggers block spill and reports `*out_spilled = true`.
+      bool tight_spilled = false;
+      const CostEstimate spill_est = CostModel::EstimateRangeJoinCost(
+          build_is_outer, RangeJoinMode::INTERVAL, b_est, p_est, phys_est.rows,
+          /*equi_sel=*/1.0, params, 128.0, 64.0, /*work_mem_bytes=*/16384ULL,
+          octx.config.max_parallel_workers, /*probe_parallel_eligible=*/true,
+          &tight_spilled);
+      EXPECT_TRUE(tight_spilled);
+      EXPECT_GT(spill_est.cost, direct_est.cost);
+
+      // Reclaim children for next iteration.
+      build = std::unique_ptr<PhysicalSeqScanNode>(
+          static_cast<PhysicalSeqScanNode*>(rj->children[0].release()));
+      probe = std::unique_ptr<PhysicalSeqScanNode>(
+          static_cast<PhysicalSeqScanNode*>(rj->children[1].release()));
+    }
+  }
+
+  // 2. `EstimatePartitionedTopNCost` matches both in-memory heap and
+  //    spill-to-sort fallback identically.
+  {
+    const CostEstimate child_est{50000.0, 50000.0, 0.0};
+    const CostEstimate in_mem = CostModel::EstimatePartitionedTopNCost(
+        child_est, /*out_rows=*/500.0, /*limit_per_partition=*/5,
+        /*row_width_bytes=*/64.0, /*work_mem_bytes=*/64ULL * 1024ULL * 1024ULL,
+        params);
+    const CostEstimate spilled = CostModel::EstimatePartitionedTopNCost(
+        child_est, /*out_rows=*/500.0, /*limit_per_partition=*/5,
+        /*row_width_bytes=*/64.0, /*work_mem_bytes=*/1024ULL, params);
+    const CostEstimate sort_est = CostModel::EstimateSortCost(
+        child_est, params, 64.0, 1024ULL, /*max_parallel_workers=*/1,
+        /*child_parallel_eligible=*/false);
+
+    EXPECT_DOUBLE_EQ(in_mem.rows, 500.0);
+    EXPECT_DOUBLE_EQ(spilled.rows, 500.0);
+    EXPECT_DOUBLE_EQ(spilled.cost, sort_est.cost);
+    EXPECT_LT(in_mem.cost, spilled.cost);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

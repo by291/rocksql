@@ -345,6 +345,30 @@ class CostModel {
       uint32_t max_parallel_workers = 1,
       bool child_parallel_eligible = false) noexcept;
 
+  // Estimates `PartitionedTopN` (`ROW_NUMBER`/`RANK`/`DENSE_RANK` `<= k` per
+  // partition) cost using bounded per-partition heap math, falling back to
+  // external `EstimateSortCost` when `out_rows * (row_width_bytes + 64)`
+  // exceeds `work_mem_bytes`. Single source of truth for both logical and
+  // physical costing.
+  [[nodiscard]] static CostEstimate EstimatePartitionedTopNCost(
+      const CostEstimate& child_est, double out_rows,
+      int64_t limit_per_partition, double row_width_bytes = 64.0,
+      uint64_t work_mem_bytes = 0,
+      const CostParameters& params = kDefaultCostParameters) noexcept;
+
+  // Estimates `RangeJoin` (sorted build + Max-Hi segment tree interval/band
+  // join) cost with orientation-agnostic `build_is_outer`, `WidthFactor`-scaled
+  // block-spill penalty, and Amdahl parallel probe speedup. Single source of
+  // truth shared by `PhysicalJoinLowering` and `EstimatePhysicalNode`.
+  [[nodiscard]] static CostEstimate EstimateRangeJoinCost(
+      bool build_is_outer, RangeJoinMode mode, const CostEstimate& build_est,
+      const CostEstimate& probe_est, double out_rows, double equi_sel,
+      const CostParameters& params = kDefaultCostParameters,
+      double build_width_bytes = 64.0, double probe_width_bytes = 64.0,
+      uint64_t work_mem_bytes = 0, uint32_t max_parallel_workers = 1,
+      bool probe_parallel_eligible = false,
+      bool* out_spilled = nullptr) noexcept;
+
   // Estimates effective cost of pulling at most `fetch_rows` from a child
   // subtree, preserving full `startup_cost` and prorating streaming run cost
   // (`cost - startup_cost`) by `min(fetch_rows, child.rows) / child.rows`.

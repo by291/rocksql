@@ -551,6 +551,82 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
   return {};
 }
 
+// Computes combined equi-key selectivity across physical join key vectors
+// shared by `HASH_JOIN`, `MERGE_JOIN`, and `RANGE_JOIN` when `logical_props`
+// is absent.
+double EstimatePhysicalEquiKeysSelectivity(
+    const std::vector<std::unique_ptr<PhysicalExpr>>& left_keys,
+    const std::vector<std::unique_ptr<PhysicalExpr>>& right_keys,
+    const std::vector<bool>* null_safe_keys,
+    const std::vector<ColumnStatSource>& left_srcs,
+    const std::vector<ColumnStatSource>& right_srcs, double left_rows,
+    double right_rows, const CatalogView& catalog, uint64_t snapshot_read_ts) {
+  const size_t n_keys = std::min(left_keys.size(), right_keys.size());
+  if (n_keys == 0) {
+    return 1.0;
+  }
+
+  std::vector<EquiJoinPairSpec> equi_pairs;
+  equi_pairs.reserve(n_keys);
+  for (size_t i = 0; i < n_keys; ++i) {
+    const auto* l_ref = UnwrapCastColumnRef(left_keys[i].get());
+    const auto* r_ref = UnwrapCastColumnRef(right_keys[i].get());
+    const ColumnStatSource* l_src =
+        (l_ref != nullptr && l_ref->col_idx < left_srcs.size())
+            ? &left_srcs[l_ref->col_idx]
+            : nullptr;
+    const ColumnStatSource* r_src =
+        (r_ref != nullptr && r_ref->col_idx < right_srcs.size())
+            ? &right_srcs[r_ref->col_idx]
+            : nullptr;
+    const bool null_safe = (null_safe_keys != nullptr &&
+                            i < null_safe_keys->size() && (*null_safe_keys)[i]);
+    const bool fk_cast_safe =
+        (UnwrapLosslessJoinColRef(left_keys[i].get()) != nullptr &&
+         UnwrapLosslessJoinColRef(right_keys[i].get()) != nullptr);
+    equi_pairs.push_back(
+        EquiJoinPairSpec{l_src, r_src, null_safe, fk_cast_safe});
+  }
+
+  return EstimateEquiJoinPairsSelectivity(equi_pairs, left_rows, right_rows,
+                                          catalog, snapshot_read_ts);
+}
+
+// Maps `(join_type, l_rows, r_rows, total_sel)` to output cardinality for
+// physical join fallback estimation. `semi_uses_right` is `true` for
+// `HASH_JOIN` and `RANGE_JOIN` (`children[0]=Build`, `children[1]=Probe`) and
+// `false` for `MERGE_JOIN` (`children[0]=Left`, `children[1]=Right`).
+double EstimatePhysicalJoinRowsFromSelectivity(JoinType jt, double l_rows,
+                                               double r_rows, double total_sel,
+                                               bool semi_uses_right) noexcept {
+  const double left_clamped = std::max(0.0, l_rows);
+  const double right_clamped = std::max(0.0, r_rows);
+  const double inner_rows = left_clamped * right_clamped * total_sel;
+  const double semi_base = semi_uses_right ? right_clamped : left_clamped;
+
+  switch (jt) {
+    case JoinType::LEFT:
+      return std::max(left_clamped, inner_rows);
+    case JoinType::RIGHT:
+      return std::max(right_clamped, inner_rows);
+    case JoinType::FULL:
+      return std::max(std::max(left_clamped, right_clamped), inner_rows);
+    case JoinType::SEMI:
+      return std::min(semi_base, std::max(0.0, inner_rows));
+    case JoinType::ANTI:
+      return std::max(
+          0.0, semi_base - std::min(semi_base, std::max(0.0, inner_rows)));
+    case JoinType::MARK:
+    case JoinType::SINGLE:
+      return semi_base;
+    case JoinType::INNER:
+    case JoinType::CROSS:
+      return inner_rows;
+  }
+
+  return inner_rows;
+}
+
 std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesRoot(
     const PhysicalPlanNode& node, const CatalogView& catalog,
     const PhysicalCteStatsMap* cte_stats) {
@@ -773,20 +849,8 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                    part_ndv *
                        static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
       const double row_width = EstimatePhysicalOutputWidth(child, ctx);
-      const double mem_bytes = out_rows * (row_width + 64.0);
-      if (ctx.config.work_mem_bytes > 0 &&
-          mem_bytes > static_cast<double>(ctx.config.work_mem_bytes)) {
-        CostEstimate sort_est = EstimateSortCost(
-            ce, params, row_width, ctx.config.work_mem_bytes,
-            /*max_parallel_workers=*/1, /*child_parallel_eligible=*/false);
-        return CostEstimate{out_rows, sort_est.cost, sort_est.cost};
-      }
-      const double log_k = std::log2(
-          std::max(2.0, static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
-      const double cpu = child.estimated_rows * log_k *
-                         params.topn_heap_comparison_cost;
-      const double total = child.estimated_cost + cpu;
-      return CostEstimate{out_rows, total, total};
+      return EstimatePartitionedTopNCost(ce, out_rows, ptn.limit_k, row_width,
+                                         ctx.config.work_mem_bytes, params);
     }
 
     case PhysicalPlanKind::SET_OP: {
@@ -885,33 +949,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
           probe, catalog, ctx.physical_cte_stats, &next_scan_id);
 
-      double total_sel = 1.0;
-      const size_t n_keys = std::min(hj.build_keys.size(), hj.probe_keys.size());
-      std::vector<EquiJoinPairSpec> equi_pairs;
-      equi_pairs.reserve(n_keys);
-      for (size_t i = 0; i < n_keys; ++i) {
-        const auto* b_ref = UnwrapCastColumnRef(hj.build_keys[i].get());
-        const auto* p_ref = UnwrapCastColumnRef(hj.probe_keys[i].get());
-        const ColumnStatSource* b_src =
-            (b_ref != nullptr && b_ref->col_idx < build_srcs.size())
-                ? &build_srcs[b_ref->col_idx]
-                : nullptr;
-        const ColumnStatSource* p_src =
-            (p_ref != nullptr && p_ref->col_idx < probe_srcs.size())
-                ? &probe_srcs[p_ref->col_idx]
-                : nullptr;
-        const bool null_safe =
-            (i < hj.null_safe_keys.size() && hj.null_safe_keys[i]);
-        const bool fk_cast_safe =
-            (UnwrapLosslessJoinColRef(hj.build_keys[i].get()) != nullptr &&
-             UnwrapLosslessJoinColRef(hj.probe_keys[i].get()) != nullptr);
-        equi_pairs.push_back(
-            EquiJoinPairSpec{b_src, p_src, null_safe, fk_cast_safe});
-      }
-      if (!equi_pairs.empty()) {
-        total_sel *= EstimateEquiJoinPairsSelectivity(
-            equi_pairs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
-      }
+      double total_sel = EstimatePhysicalEquiKeysSelectivity(
+          hj.build_keys, hj.probe_keys, &hj.null_safe_keys, build_srcs,
+          probe_srcs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
 
       if (hj.residual_condition != nullptr) {
         // Evaluate `residual_condition` against pre-null-padding `build_srcs`
@@ -935,23 +975,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                          sel_cfg);
       }
 
-      const double inner_rows = b_est.rows * p_est.rows * total_sel;
-      double out_rows = inner_rows;
-      if (hj.join_type == JoinType::LEFT) {
-        out_rows = std::max(b_est.rows, inner_rows);
-      } else if (hj.join_type == JoinType::RIGHT) {
-        out_rows = std::max(p_est.rows, inner_rows);
-      } else if (hj.join_type == JoinType::FULL) {
-        out_rows = std::max(std::max(b_est.rows, p_est.rows), inner_rows);
-      } else if (hj.join_type == JoinType::SEMI) {
-        out_rows = std::min(p_est.rows, std::max(0.0, inner_rows));
-      } else if (hj.join_type == JoinType::ANTI) {
-        out_rows = std::max(
-            0.0, p_est.rows - std::min(p_est.rows, std::max(0.0, inner_rows)));
-      } else if (hj.join_type == JoinType::MARK ||
-                 hj.join_type == JoinType::SINGLE) {
-        out_rows = p_est.rows;
-      }
+      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+          hj.join_type, b_est.rows, p_est.rows, total_sel,
+          /*semi_uses_right=*/true);
 
       JoinCostContext join_ctx;
       join_ctx.catalog = catalog;
@@ -995,31 +1021,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       auto right_srcs = ResolvePhysicalColumnSourcesImpl(
           right, catalog, ctx.physical_cte_stats, &next_scan_id);
 
-      double total_sel = 1.0;
-      const size_t n_keys = std::min(mj.left_keys.size(), mj.right_keys.size());
-      std::vector<EquiJoinPairSpec> equi_pairs;
-      equi_pairs.reserve(n_keys);
-      for (size_t i = 0; i < n_keys; ++i) {
-        const auto* l_ref = UnwrapCastColumnRef(mj.left_keys[i].get());
-        const auto* r_ref = UnwrapCastColumnRef(mj.right_keys[i].get());
-        const ColumnStatSource* l_src =
-            (l_ref != nullptr && l_ref->col_idx < left_srcs.size())
-                ? &left_srcs[l_ref->col_idx]
-                : nullptr;
-        const ColumnStatSource* r_src =
-            (r_ref != nullptr && r_ref->col_idx < right_srcs.size())
-                ? &right_srcs[r_ref->col_idx]
-                : nullptr;
-        const bool fk_cast_safe =
-            (UnwrapLosslessJoinColRef(mj.left_keys[i].get()) != nullptr &&
-             UnwrapLosslessJoinColRef(mj.right_keys[i].get()) != nullptr);
-        equi_pairs.push_back(
-            EquiJoinPairSpec{l_src, r_src, /*null_safe=*/false, fk_cast_safe});
-      }
-      if (!equi_pairs.empty()) {
-        total_sel *= EstimateEquiJoinPairsSelectivity(
-            equi_pairs, l_est.rows, r_est.rows, catalog, ctx.snapshot_read_ts);
-      }
+      double total_sel = EstimatePhysicalEquiKeysSelectivity(
+          mj.left_keys, mj.right_keys, /*null_safe_keys=*/nullptr, left_srcs,
+          right_srcs, l_est.rows, r_est.rows, catalog, ctx.snapshot_read_ts);
 
       if (mj.residual_condition != nullptr) {
         std::vector<ColumnStatSource> cond_srcs;
@@ -1030,20 +1034,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                          sel_cfg);
       }
 
-      const double inner_rows = l_est.rows * r_est.rows * total_sel;
-      double out_rows = inner_rows;
-      if (mj.join_type == JoinType::LEFT) {
-        out_rows = std::max(l_est.rows, inner_rows);
-      } else if (mj.join_type == JoinType::RIGHT) {
-        out_rows = std::max(r_est.rows, inner_rows);
-      } else if (mj.join_type == JoinType::FULL) {
-        out_rows = std::max(std::max(l_est.rows, r_est.rows), inner_rows);
-      } else if (mj.join_type == JoinType::SEMI) {
-        out_rows = std::min(l_est.rows, std::max(0.0, inner_rows));
-      } else if (mj.join_type == JoinType::ANTI) {
-        out_rows = std::max(
-            0.0, l_est.rows - std::min(l_est.rows, std::max(0.0, inner_rows)));
-      }
+      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+          mj.join_type, l_est.rows, r_est.rows, total_sel,
+          /*semi_uses_right=*/false);
 
       return EstimateMergeJoinCost(l_est, r_est, out_rows, params);
     }
@@ -1070,34 +1063,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       // Compute equi-key selectivity (if present) alongside range & residual
       // selectivities to estimate both output rows and per-group binary-search
       // fan-in.
-      double equi_sel = 1.0;
-      const size_t n_equi =
-          std::min(rj.build_equi_keys.size(), rj.probe_equi_keys.size());
-      if (n_equi > 0) {
-        std::vector<EquiJoinPairSpec> equi_pairs;
-        equi_pairs.reserve(n_equi);
-        for (size_t i = 0; i < n_equi; ++i) {
-          const auto* b_ref = UnwrapCastColumnRef(rj.build_equi_keys[i].get());
-          const auto* p_ref = UnwrapCastColumnRef(rj.probe_equi_keys[i].get());
-          const ColumnStatSource* b_src =
-              (b_ref != nullptr && b_ref->col_idx < build_srcs.size())
-                  ? &build_srcs[b_ref->col_idx]
-                  : nullptr;
-          const ColumnStatSource* p_src =
-              (p_ref != nullptr && p_ref->col_idx < probe_srcs.size())
-                  ? &probe_srcs[p_ref->col_idx]
-                  : nullptr;
-          const bool fk_cast_safe =
-              (UnwrapLosslessJoinColRef(rj.build_equi_keys[i].get()) !=
-                   nullptr &&
-               UnwrapLosslessJoinColRef(rj.probe_equi_keys[i].get()) !=
-                   nullptr);
-          equi_pairs.push_back(
-              EquiJoinPairSpec{b_src, p_src, /*null_safe=*/false, fk_cast_safe});
-        }
-        equi_sel = EstimateEquiJoinPairsSelectivity(
-            equi_pairs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
-      }
+      const double equi_sel = EstimatePhysicalEquiKeysSelectivity(
+          rj.build_equi_keys, rj.probe_equi_keys, /*null_safe_keys=*/nullptr,
+          build_srcs, probe_srcs, b_est.rows, p_est.rows, catalog,
+          ctx.snapshot_read_ts);
 
       const double range_sel =
           (rj.mode == RangeJoinMode::INTERVAL) ? 0.09 : 0.33;
@@ -1121,25 +1090,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
                                          sel_cfg);
       }
 
-      const double build_rows = std::max(0.0, b_est.rows);
-      const double probe_rows = std::max(0.0, p_est.rows);
-      const double inner_rows = build_rows * probe_rows * total_sel;
-      double out_rows = inner_rows;
-      if (rj.join_type == JoinType::LEFT) {
-        out_rows = std::max(build_rows, inner_rows);
-      } else if (rj.join_type == JoinType::RIGHT) {
-        out_rows = std::max(probe_rows, inner_rows);
-      } else if (rj.join_type == JoinType::FULL) {
-        out_rows = std::max(std::max(build_rows, probe_rows), inner_rows);
-      } else if (rj.join_type == JoinType::SEMI) {
-        out_rows = std::min(probe_rows, std::max(0.0, inner_rows));
-      } else if (rj.join_type == JoinType::ANTI) {
-        out_rows = std::max(
-            0.0, probe_rows - std::min(probe_rows, std::max(0.0, inner_rows)));
-      }
+      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+          rj.join_type, b_est.rows, p_est.rows, total_sel,
+          /*semi_uses_right=*/true);
 
-      // Build sort + Max-Hi segment tree cost plus block-spill penalty when
-      // the build side exceeds half of `work_mem`.
       const double build_w =
           (build.estimated_row_width_bytes > 0.0)
               ? build.estimated_row_width_bytes
@@ -1148,60 +1102,16 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           (probe.estimated_row_width_bytes > 0.0)
               ? probe.estimated_row_width_bytes
               : EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
-      const double log_m = std::log2(std::max(2.0, build_rows));
-      const double group_rows =
-          std::max(2.0, build_rows * std::clamp(equi_sel, 0.0, 1.0));
-      const double log_group = std::log2(group_rows);
-
-      const double build_index_overhead =
-          (rj.mode == RangeJoinMode::INTERVAL) ? 24.0 : 8.0;
-      const double build_mem =
-          build_rows * (std::max(0.0, build_w) + build_index_overhead);
-      const uint64_t wm_bytes = ctx.config.work_mem_bytes;
-      const double spill_limit =
-          (wm_bytes > 0) ? std::max(1.0, static_cast<double>(wm_bytes) * 0.5)
-                         : 0.0;
-      const bool spilled = (spill_limit > 0.0 && build_mem > spill_limit);
-      const double num_blocks =
-          spilled ? std::max(2.0, std::ceil(build_mem / (spill_limit * 0.5)))
-                  : 1.0;
-
-      const double build_cpu =
-          build_rows * (params.hash_build_row_cost +
-                        (log_m + (rj.mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
-                            params.sort_comparison_cost);
-      double probe_cpu =
-          probe_rows * (params.hash_probe_row_cost +
-                        (log_group * num_blocks) * params.sort_comparison_cost) +
-          out_rows * params.join_output_row_cost;
-      double spill_io = 0.0;
-      if (spilled) {
-        spill_io = (build_rows * WidthFactor(build_w, params) * 2.0 +
-                    probe_rows * WidthFactor(probe_w, params) * num_blocks * 0.1) *
-                   params.spill_io_penalty;
-      }
-
       const bool build_outer =
           (rj.join_type == JoinType::LEFT || rj.join_type == JoinType::FULL);
-      const bool probe_par =
-          !build_outer && !spilled && !HasUnsafePhysicalRangeJoinExpr(rj) &&
+      const bool probe_par_cand =
+          !HasUnsafePhysicalRangeJoinExpr(rj) &&
           PhysicalSubtreeHasParallelSource(probe, &ctx);
-      if (probe_par && ctx.config.max_parallel_workers > 1u) {
-        const uint32_t dop = EffectiveParallelDop(
-            probe_rows, ctx.config.max_parallel_workers, params);
-        if (dop > 1u) {
-          const double par_probe =
-              probe_cpu / AmdahlSpeedup(dop, params) +
-              out_rows * params.parallel_tuple_cost;
-          probe_cpu = std::min(probe_cpu, par_probe);
-        }
-      }
 
-      const double startup_cost =
-          b_est.cost + build_cpu + p_est.startup_cost;
-      const double total_cost =
-          b_est.cost + p_est.cost + build_cpu + probe_cpu + spill_io;
-      return CostEstimate{out_rows, total_cost, startup_cost};
+      return EstimateRangeJoinCost(
+          build_outer, rj.mode, b_est, p_est, out_rows, equi_sel, params,
+          build_w, probe_w, ctx.config.work_mem_bytes,
+          ctx.config.max_parallel_workers, probe_par_cand);
     }
 
     case PhysicalPlanKind::ASOF_JOIN: {

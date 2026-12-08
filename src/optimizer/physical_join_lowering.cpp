@@ -1119,8 +1119,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
             hj_probe_rows * avg_bucket_chain * cost_params.nlj_pair_cost;
       }
 
-      // Compute RangeJoin candidate effective cost using identical build/probe
-      // cost formulas as `CostModel::EstimatePhysicalNode(RANGE_JOIN)`.
+      // Compute RangeJoin candidate effective cost via the unified
+      // `CostModel::EstimateRangeJoinCost` formula shared with
+      // `EstimatePhysicalNode(RANGE_JOIN)`.
       const bool rj_build_left =
           (join.join_type == JoinType::SEMI ||
            join.join_type == JoinType::ANTI)
@@ -1128,55 +1129,23 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
               : equi_band_spec->build_is_left;
       const CostEstimate& rj_b_est = rj_build_left ? l_base_est : r_base_est;
       const CostEstimate& rj_p_est = rj_build_left ? r_base_est : l_base_est;
-      const double rj_b_rows = std::max(0.0, rj_b_est.rows);
-      const double rj_p_rows = std::max(0.0, rj_p_est.rows);
       const double rj_b_w = rj_build_left ? left_row_width : right_row_width;
       const double rj_p_w = rj_build_left ? right_row_width : left_row_width;
-      const double log_m = std::log2(std::max(2.0, rj_b_rows));
-      const double log_g = std::log2(std::max(2.0, rj_b_rows * equi_sel));
-      const double overhead =
-          (equi_band_spec->mode == RangeJoinMode::INTERVAL) ? 24.0 : 8.0;
-      const double build_mem = rj_b_rows * (std::max(0.0, rj_b_w) + overhead);
-      const double spill_limit =
-          (lctx.opt_ctx.config.work_mem_bytes > 0)
-              ? std::max(1.0,
-                         static_cast<double>(lctx.opt_ctx.config.work_mem_bytes) *
-                             0.5)
-              : 0.0;
-      const bool rj_spilled = (spill_limit > 0.0 && build_mem > spill_limit);
-      const double num_blocks =
-          rj_spilled
-              ? std::max(2.0, std::ceil(build_mem / (spill_limit * 0.5)))
-              : 1.0;
-
-      const double rj_build_cpu =
-          rj_b_rows *
-          (cost_params.hash_build_row_cost +
-           (log_m +
-            (equi_band_spec->mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
-               cost_params.sort_comparison_cost);
-      const double rj_probe_cpu =
-          rj_p_rows * (cost_params.hash_probe_row_cost +
-                       (log_g * num_blocks) * cost_params.sort_comparison_cost) +
-          hash_est.rows * cost_params.join_output_row_cost;
-      const double rj_spill_io =
-          rj_spilled
-              ? (rj_b_rows * (rj_b_w / 64.0) * 2.0 +
-                 rj_p_rows * (rj_p_w / 64.0) * num_blocks * 0.1) *
-                    cost_params.spill_io_penalty
-              : 0.0;
-      const CostEstimate rj_est{
-          hash_est.rows,
-          rj_b_est.cost + rj_p_est.cost + rj_build_cpu + rj_probe_cpu +
-              rj_spill_io,
-          rj_b_est.cost + rj_build_cpu + rj_p_est.startup_cost};
       const bool rj_build_outer =
           (join.join_type == JoinType::FULL) ||
           (join.join_type == JoinType::LEFT && rj_build_left) ||
           (join.join_type == JoinType::RIGHT && !rj_build_left);
+      const bool rj_probe_par_cand =
+          rj_build_left ? right_par_eligible : left_par_eligible;
+      bool rj_spilled = false;
+      const CostEstimate rj_est = CostModel::EstimateRangeJoinCost(
+          rj_build_outer, equi_band_spec->mode, rj_b_est, rj_p_est,
+          hash_est.rows, equi_sel, cost_params, rj_b_w, rj_p_w,
+          lctx.opt_ctx.config.work_mem_bytes,
+          lctx.opt_ctx.config.max_parallel_workers, rj_probe_par_cand,
+          &rj_spilled);
       const bool rj_probe_par =
-          !rj_build_outer && !rj_spilled &&
-          (rj_build_left ? right_par_eligible : left_par_eligible);
+          !rj_build_outer && !rj_spilled && rj_probe_par_cand;
       range_eff_cost =
           effective_join_cost(rj_est, /*satisfies=*/false, rj_probe_par) +
           base_seqscan_penalty;

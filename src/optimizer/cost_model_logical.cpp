@@ -995,21 +995,11 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       }
       const CostEstimate ce = EstimateLogicalPlan(*ptn.children[0], ctx);
       const LogicalProperties& self_props = deriver.Derive(node);
-      const double out_rows = self_props.estimated_rows;
-      const double row_width = EstimateLogicalOutputWidth(*ptn.children[0], deriver);
-      const double mem_bytes = out_rows * (row_width + 64.0);
-      if (ctx.config.work_mem_bytes > 0 &&
-          mem_bytes > static_cast<double>(ctx.config.work_mem_bytes)) {
-        CostEstimate sort_est = EstimateSortCost(
-            ce, params, row_width, ctx.config.work_mem_bytes,
-            /*max_parallel_workers=*/1, /*child_parallel_eligible=*/false);
-        return CostEstimate{out_rows, sort_est.cost, sort_est.cost};
-      }
-      const double log_k = std::log2(
-          std::max(2.0, static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
-      const double cpu = ce.rows * log_k * params.topn_heap_comparison_cost;
-      const double total = ce.cost + cpu;
-      return CostEstimate{out_rows, total, total};
+      const double row_width =
+          EstimateLogicalOutputWidth(*ptn.children[0], deriver);
+      return EstimatePartitionedTopNCost(ce, self_props.estimated_rows,
+                                         ptn.limit_k, row_width,
+                                         ctx.config.work_mem_bytes, params);
     }
 
     case LogicalPlanKind::SET_OP: {
@@ -1111,11 +1101,13 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
       join_ctx.right_parallel_eligible =
           !unsafe_join_expr &&
           LogicalSubtreeHasParallelSource(*join.children[1], &ctx);
-      return EstimateLogicalJoinStep(join.join_type, l_est, r_est,
-                                     join.condition.get(), combined_stats,
-                                     has_equi, params,
-                                     SelectivityConfigFrom(ctx),
-                                     &join_ctx);
+      CostEstimate est = EstimateLogicalJoinStep(
+          join.join_type, l_est, r_est, join.condition.get(), combined_stats,
+          has_equi, params, SelectivityConfigFrom(ctx), &join_ctx);
+      if (deriver.Derive(node).known_empty) {
+        est.rows = 0.0;
+      }
+      return est;
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -1598,6 +1590,96 @@ CostEstimate CostModel::EstimateTopNHeapCost(
       child_est, params, row_width_bytes, work_mem_bytes, max_parallel_workers,
       child_parallel_eligible);
   return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
+}
+
+CostEstimate CostModel::EstimatePartitionedTopNCost(
+    const CostEstimate& child_est, double out_rows, int64_t limit_per_partition,
+    double row_width_bytes, uint64_t work_mem_bytes,
+    const CostParameters& params) noexcept {
+  const double clamped_out = std::max(0.0, out_rows);
+  const double mem_bytes =
+      clamped_out * (std::max(0.0, row_width_bytes) + 64.0);
+  if (work_mem_bytes > 0 && mem_bytes > static_cast<double>(work_mem_bytes)) {
+    const CostEstimate sort_est = EstimateSortCost(
+        child_est, params, row_width_bytes, work_mem_bytes,
+        /*max_parallel_workers=*/1, /*child_parallel_eligible=*/false);
+    return CostEstimate{clamped_out, sort_est.cost, sort_est.cost};
+  }
+
+  const double log_k = std::log2(
+      std::max(2.0, static_cast<double>(std::max<int64_t>(1, limit_per_partition))));
+  const double cpu =
+      std::max(0.0, child_est.rows) * log_k * params.topn_heap_comparison_cost;
+  const double total = child_est.cost + cpu;
+  return CostEstimate{clamped_out, total, total};
+}
+
+CostEstimate CostModel::EstimateRangeJoinCost(
+    bool build_is_outer, RangeJoinMode mode, const CostEstimate& build_est,
+    const CostEstimate& probe_est, double out_rows, double equi_sel,
+    const CostParameters& params, double build_width_bytes,
+    double probe_width_bytes, uint64_t work_mem_bytes,
+    uint32_t max_parallel_workers, bool probe_parallel_eligible,
+    bool* out_spilled) noexcept {
+  const double build_rows = std::max(0.0, build_est.rows);
+  const double probe_rows = std::max(0.0, probe_est.rows);
+  const double clamped_out = std::max(0.0, out_rows);
+
+  const double log_m = std::log2(std::max(2.0, build_rows));
+  const double group_rows =
+      std::max(2.0, build_rows * std::clamp(equi_sel, 0.0, 1.0));
+  const double log_group = std::log2(group_rows);
+
+  const double build_index_overhead =
+      (mode == RangeJoinMode::INTERVAL) ? 24.0 : 8.0;
+  const double build_mem =
+      build_rows * (std::max(0.0, build_width_bytes) + build_index_overhead);
+  const double spill_limit =
+      (work_mem_bytes > 0)
+          ? std::max(1.0, static_cast<double>(work_mem_bytes) * 0.5)
+          : 0.0;
+  const bool spilled = (spill_limit > 0.0 && build_mem > spill_limit);
+  if (out_spilled != nullptr) {
+    *out_spilled = spilled;
+  }
+
+  const double num_blocks =
+      spilled ? std::max(2.0, std::ceil(build_mem / (spill_limit * 0.5))) : 1.0;
+
+  // Build sort + Max-Hi segment tree cost.
+  const double build_cpu =
+      build_rows *
+      (params.hash_build_row_cost +
+       (log_m + (mode == RangeJoinMode::INTERVAL ? 2.0 : 1.0)) *
+           params.sort_comparison_cost);
+  double probe_cpu =
+      probe_rows * (params.hash_probe_row_cost +
+                    (log_group * num_blocks) * params.sort_comparison_cost) +
+      clamped_out * params.join_output_row_cost;
+
+  double spill_io = 0.0;
+  if (spilled) {
+    spill_io = (build_rows * WidthFactor(build_width_bytes, params) * 2.0 +
+                probe_rows * WidthFactor(probe_width_bytes, params) *
+                    num_blocks * 0.1) *
+               params.spill_io_penalty;
+  }
+
+  if (probe_parallel_eligible && !build_is_outer && !spilled &&
+      max_parallel_workers > 1u) {
+    const uint32_t dop =
+        EffectiveParallelDop(probe_rows, max_parallel_workers, params);
+    if (dop > 1u) {
+      const double par_probe = probe_cpu / AmdahlSpeedup(dop, params) +
+                               clamped_out * params.parallel_tuple_cost;
+      probe_cpu = std::min(probe_cpu, par_probe);
+    }
+  }
+
+  const double startup_cost = build_est.cost + build_cpu + probe_est.startup_cost;
+  const double total_cost =
+      build_est.cost + probe_est.cost + build_cpu + probe_cpu + spill_io;
+  return CostEstimate{clamped_out, total_cost, startup_cost};
 }
 
 CostEstimate CostModel::EstimateHashJoinStepCost(
