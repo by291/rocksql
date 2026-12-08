@@ -2171,5 +2171,223 @@ TEST(CacheIsolationClosure, MultiIndexScanDdlFkAndAqe2BypassBlockCache) {
   ASSERT_TRUE(sess->Execute("RESET enable_mergejoin").ok());
 }
 
+TEST(RuntimeDemotionTest,
+     ParallelSeqScanRespectsMidScanAndUpstreamDemotionCacheBypass) {
+  TempDirGuard dir("runtime_demotion_parallel_seqscan");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.block_cache_bytes = 2ULL * 1024ULL * 1024ULL;
+  cfg.max_query_memory_bytes = 32ULL * 1024ULL * 1024ULL;
+  cfg.worker_threads = 4;
+  cfg.olap_max_cores = 2;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto* eng = db->engine();
+  auto* raw_db = RocksEngineTestAccess::Db(eng);
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
+
+  // Seed a tiny analyzed table (`estimated_rows = 20 < 1000` so `PhysicalSeqScan`
+  // initializes `read_opts_ = kOltpScanReadOptions` with `fill_cache = true`),
+  // then grow it to 12,020 rows without re-`ANALYZE` across flushed SSTs.
+  ASSERT_TRUE(sess->Execute(
+                      "CREATE TABLE par_stale ("
+                      "id INT PRIMARY KEY, grp INT, pad TEXT)")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO par_stale "
+                      "SELECT g, g % 10, REPEAT('p', 220) "
+                      "FROM generate_series(1, 20) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE par_stale").ok());
+
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  for (int batch = 0; batch < 4; ++batch) {
+    const int lo = 21 + batch * 3000;
+    const int hi = lo + 2999;
+    ASSERT_TRUE(sess->Execute(
+                        "INSERT INTO par_stale "
+                        "SELECT g, g % 10, REPEAT('p', 220) "
+                        "FROM generate_series(" +
+                        std::to_string(lo) + ", " + std::to_string(hi) +
+                        ") AS g")
+                    .ok());
+    ASSERT_TRUE(
+        raw_db->Flush(flush_opts, RocksEngineTestAccess::CfData(eng)).ok());
+  }
+
+  // 1. Mid-scan demotion during parallel `SeqScan`: starts at `L0_OLTP` with
+  //    `fill_cache = true` (due to stale `estimated_rows = 20`), crosses 4,096
+  //    rows mid-scan, demotes `L0 -> L1`, and switches parallel iterators to
+  //    `fill_cache = false` (Mode A and/or Mode B).
+  {
+    const std::string sql =
+        "SELECT COUNT(*), SUM(LENGTH(pad)) FROM par_stale";
+    const auto sched_before = db->scheduler()->GetStats();
+    const uint64_t bypass_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+
+    const std::string exp = ExplainText(sess.get(), sql, /*analyze=*/true);
+    EXPECT_NE(exp.find("workers="), std::string::npos) << exp;
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 12020);
+    EXPECT_EQ(res.value()[0].rows[0][1].GetInt8(), 12020LL * 220LL);
+
+    EXPECT_GT(db->scheduler()->GetStats().demotions_l0_to_l1,
+              sched_before.demotions_l0_to_l1);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              bypass_before);
+  }
+
+  // 2. Upstream pipeline already demoted BEFORE `CreateGlobalState` opens
+  //    parallel `SeqScan`: even though `par_stale` still has `estimated_rows =
+  //    20`, `CreateGlobalState` immediately sees `IsWorkloadDemoted() == true`
+  //    and opens every Mode A / Mode B iterator with `fill_cache = false`.
+  {
+    const std::string sql =
+        "WITH upstream AS MATERIALIZED ("
+        "  SELECT g FROM generate_series(1, 5000) AS g"
+        ") "
+        "SELECT COUNT(*) FROM par_stale "
+        "WHERE grp < (SELECT COUNT(*) FROM upstream)";
+    const uint64_t bypass_before =
+        RocksEngineTestAccess::BypassCacheIteratorCalls(eng);
+    const std::string exp = ExplainText(sess.get(), sql, /*analyze=*/true);
+    EXPECT_NE(exp.find("workers="), std::string::npos) << exp;
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 12020);
+    EXPECT_GT(RocksEngineTestAccess::BypassCacheIteratorCalls(eng),
+              bypass_before);
+  }
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
+TEST(RuntimeDemotionTest,
+     HighFanoutNestedLoopJoinDemotesAndReparentsMemoryViaResumeCheckpoint) {
+  TempDirGuard dir("runtime_demotion_nlj_fanout");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.max_query_memory_bytes = 32ULL * 1024ULL * 1024ULL;
+  cfg.worker_threads = 4;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // Two tiny 100-row analyzed tables: neither input (nor their sum = 200 rows)
+  // comes anywhere near the 4,096-row demotion threshold, while their cross
+  // product emits 10,000 rows through `NestedLoopJoin` `HAVE_MORE_OUTPUT`
+  // resumes in `PipelineDriver::StepChunk`.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE nlj_a (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE nlj_b (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO nlj_a "
+                      "SELECT g, g FROM generate_series(1, 100) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute(
+                      "INSERT INTO nlj_b "
+                      "SELECT g, g FROM generate_series(1, 100) AS g")
+                  .ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE nlj_a").ok());
+  ASSERT_TRUE(sess->Execute("ANALYZE nlj_b").ok());
+
+  const std::string sql =
+      "SELECT a.id, b.id FROM nlj_a a CROSS JOIN nlj_b b";
+  const std::string plan = ExplainText(sess.get(), sql, /*analyze=*/false);
+  EXPECT_NE(plan.find("NestedLoopJoin"), std::string::npos) << plan;
+
+  const auto before = db->scheduler()->GetStats();
+  ASSERT_TRUE(sess->Parse("p_nlj", sql, {}).ok());
+  ASSERT_TRUE(sess->BindText("portal_nlj", "p_nlj", {}).ok());
+
+  auto fetch_page = [&](uint32_t page_limit, bool first_call,
+                        uint64_t* out_rows, bool* out_suspended) -> Status {
+    uint64_t fetched = 0;
+    bool is_first = first_call;
+    while (true) {
+      wire_detail::PgWireBatchSink sink;
+      auto b = sess->ExecutePortalBatch("portal_nlj", page_limit, is_first,
+                                        &fetched, sink);
+      if (!b.ok()) {
+        return b.status();
+      }
+      is_first = false;
+      if (b.value().finished || b.value().suspended) {
+        *out_rows = fetched;
+        *out_suspended = b.value().suspended;
+        return Status::Ok();
+      }
+    }
+  };
+
+  // First 500 output rows remain in `L0_OLTP`.
+  uint64_t total_rows = 0;
+  {
+    uint64_t fetched = 0;
+    bool suspended = false;
+    Status st = fetch_page(/*page_limit=*/500, /*first_call=*/true, &fetched,
+                           &suspended);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_TRUE(suspended);
+    EXPECT_EQ(fetched, 500u);
+    total_rows += fetched;
+    EXPECT_EQ(sess->PortalWorkloadTier("portal_nlj"), WorkloadTier::L0_OLTP);
+  }
+
+  // Next 5,000 output rows traverse `HAVE_MORE_OUTPUT` fan-out resumes past
+  // 4,096 rows -> MUST demote `L0_OLTP -> L1_INTERACTIVE` and reparent query
+  // memory out of `OLTP_SHIELDED` (`OltpShieldedBytes() == 0`).
+  {
+    uint64_t fetched = 0;
+    bool suspended = false;
+    Status st = fetch_page(/*page_limit=*/5000, /*first_call=*/false, &fetched,
+                           &suspended);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_TRUE(suspended);
+    EXPECT_EQ(fetched, 5000u);
+    total_rows += fetched;
+    EXPECT_GE(sess->PortalWorkloadTier("portal_nlj"),
+              WorkloadTier::L1_INTERACTIVE);
+    EXPECT_EQ(db->memory_pool()->OltpShieldedBytes(), 0u);
+    EXPECT_GT(db->scheduler()->GetStats().demotions_l0_to_l1,
+              before.demotions_l0_to_l1);
+  }
+
+  // Drain the remaining 4,500 rows to exact EOF.
+  {
+    uint64_t fetched = 0;
+    bool suspended = false;
+    Status st = fetch_page(/*page_limit=*/0, /*first_call=*/false, &fetched,
+                           &suspended);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_FALSE(suspended);
+    total_rows += fetched;
+  }
+  EXPECT_EQ(total_rows, 10000u);
+
+  ASSERT_TRUE(sess->ClosePortal("portal_nlj").ok());
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

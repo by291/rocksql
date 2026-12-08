@@ -127,9 +127,9 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
   plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid),
                          spill_compression, engine, &spill_scratch_pool_);
   vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid),
-                           engine);
+                           engine, &spill_scratch_pool_);
   target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid),
-                          engine);
+                          engine, &spill_scratch_pool_);
 }
 
 PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept { Reset(); }

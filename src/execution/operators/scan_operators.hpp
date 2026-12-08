@@ -435,6 +435,8 @@ struct SeqScanGlobalState final : public GlobalSourceState {
   // Mode A: skew-resilient work-stealing `[start_key, end_key)` morsels built
   // from SST interior splits + prefix-free midpoint bisection.
   ScanReadOptions read_opts = kOlapScanReadOptions;
+  bool has_read_opts_override = false;
+  std::string narrowed_end;
   bool use_range_morsels = false;
   DynamicRangeQueue range_queue;
 

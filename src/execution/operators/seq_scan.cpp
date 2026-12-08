@@ -1162,9 +1162,19 @@ class SeqScanWorkerSource final : public PhysicalSource {
       local_end_ = rng.end_key;
       rows_in_range_ = 0;
 
+      // Dynamically drop BlockCache fills for newly claimed ranges once the
+      // query has been demoted out of `L0_OLTP`, unless an explicit caller
+      // override pinned `read_opts`.
+      ScanReadOptions range_opts = global_->read_opts;
+      if (!global_->has_read_opts_override && range_opts.fill_cache &&
+          global_->exec_ctx != nullptr &&
+          global_->exec_ctx->IsWorkloadDemoted()) {
+        range_opts = kOlapScanReadOptions;
+      }
+      range_iter_fill_cache_ = range_opts.fill_cache;
+
       range_iter_ = global_->txn->ScanRangeNoSsi(
-          rng.start_key, rng.end_key, ScanDirection::FORWARD,
-          global_->read_opts);
+          rng.start_key, rng.end_key, ScanDirection::FORWARD, range_opts);
       if (!range_iter_) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1182,6 +1192,28 @@ class SeqScanWorkerSource final : public PhysicalSource {
   // dynamic work-stealing (`MaybeSplitActive`).
   [[nodiscard]] Result<FetchedRowBatch> FetchModeABatch(
       DataChunk* chunk, PhysicalSeqScan::RawRowArena* arena, size_t cap) {
+    // Dynamic mid-range cache-bypass switch: if runtime MLFQ demotion tripped
+    // while scanning a large SST range that opened with `fill_cache == true`,
+    // seamlessly reopen this worker's iterator at the next unread key with
+    // `kOlapScanReadOptions` (`fill_cache = false`).
+    if (!global_->has_read_opts_override && range_iter_fill_cache_ &&
+        global_->exec_ctx != nullptr &&
+        global_->exec_ctx->IsWorkloadDemoted() && range_iter_ != nullptr &&
+        range_iter_->Valid() && range_iter_->LogicalKey() < local_end_) {
+      std::string resume_key(range_iter_->LogicalKey());
+      range_iter_fill_cache_ = false;
+      range_iter_ = global_->txn->ScanRangeNoSsi(
+          resume_key, local_end_, ScanDirection::FORWARD, kOlapScanReadOptions);
+      if (!range_iter_) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "SeqScanWorkerSource failed to reopen demoted MVCC range iterator");
+      }
+      if (!range_iter_->status().ok()) {
+        return range_iter_->status();
+      }
+    }
+
     const bool two_stage = global_->use_two_stage;
     size_t mode_a_soft_limit = PhysicalSeqScan::RawRowArena::kMaxRetainedBytes;
     if (two_stage) {
@@ -1269,6 +1301,34 @@ class SeqScanWorkerSource final : public PhysicalSource {
         return err;
       }
 
+      // Dynamic Mode B cache-bypass switch under `iter_mu`: once runtime
+      // demotion trips mid-scan, reopen the shared iterator at the next unread
+      // key with `kOlapScanReadOptions` (`fill_cache = false`) while preserving
+      // the coordinator's narrowed key bounds and single SSI read registration.
+      if (!global_->has_read_opts_override && global_->read_opts.fill_cache &&
+          global_->exec_ctx != nullptr &&
+          global_->exec_ctx->IsWorkloadDemoted() &&
+          global_->shared_iter->Valid()) {
+        std::string resume_key(global_->shared_iter->LogicalKey());
+        global_->read_opts = kOlapScanReadOptions;
+        global_->shared_iter = global_->txn->ScanRangeNoSsi(
+            resume_key, global_->narrowed_end, ScanDirection::FORWARD,
+            global_->read_opts);
+        if (!global_->shared_iter) {
+          global_->iter_exhausted = true;
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "SeqScanWorkerSource failed to reopen demoted shared MVCC "
+              "iterator");
+        }
+        if (!global_->shared_iter->status().ok()) {
+          Status err = global_->shared_iter->status();
+          global_->shared_iter.reset();
+          global_->iter_exhausted = true;
+          return err;
+        }
+      }
+
       if (Status st = arena->ReserveRows(std::min<size_t>(cap, 16u));
           !st.ok()) {
         return st;
@@ -1316,6 +1376,7 @@ class SeqScanWorkerSource final : public PhysicalSource {
   std::string local_end_;
   uint64_t rows_in_range_ = 0;
   bool range_active_ = false;
+  bool range_iter_fill_cache_ = false;
 };
 
 }  // namespace
@@ -1351,7 +1412,12 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   global->pushed_filter =
       pushed_filter_ != nullptr ? pushed_filter_->Clone() : nullptr;
   global->filter_plan_node = filter_plan_node_;
+  global->has_read_opts_override = has_read_opts_override_;
   global->read_opts = read_opts_;
+  if (!has_read_opts_override_ && exec_ctx_ != nullptr &&
+      exec_ctx_->IsWorkloadDemoted()) {
+    global->read_opts = kOlapScanReadOptions;
+  }
 
   // 1. Resolve published Runtime Filters once on coordinator.
   if (scan_detail::ResolveActiveRuntimeFilters(
@@ -1373,6 +1439,7 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
     global->active_rfs.clear();
     return global;
   }
+  global->narrowed_end = narrowed_end;
 
   // 3. Build the two-stage late-materialization plan AFTER RF resolution so
   //    every worker shares the exact same immutable plan lock-free.

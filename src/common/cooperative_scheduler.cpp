@@ -993,6 +993,21 @@ void CooperativeScheduler::HandleEnterBlocking() noexcept {
         PlanControlWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
                                      &notify_control, &spawn_ticket);
       }
+
+      // Blocking on a control-lane worker also releases a shared
+      // `active_compute_` token. When no control worker was woken/spawned (or
+      // extra compute headroom remains for general-lane queues), wake or
+      // elastically spawn a general worker so queued `L0_OLTP`/`L1`/`L2` tasks
+      // are never stranded while control threads wait on locks or I/O.
+      const bool has_general_queue_work =
+          !l0_oltp_queue_.empty() || !l1_ring_.Empty() || !l2_ring_.Empty();
+      if (!spawn_ticket.active && HasEligibleGeneralTaskLocked() &&
+          (!notify_control ||
+           (has_general_queue_work &&
+            (active_compute_ + 1u) < compute_cores_))) {
+        (void)PlanGeneralWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
+                                           &notify_general, &spawn_ticket);
+      }
     } else {
       assert(general_running_ > 0u);
       --general_running_;
@@ -1749,17 +1764,39 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     SyncHotCountersLocked();
 
     const bool notify_resume = ShouldWakeYieldedLocked();
-    const bool notify_general =
-        sleeping_general_workers_ > 0u && HasEligibleGeneralTaskLocked();
+    bool notify_general = false;
+    SpawnTicket spawn_ticket;
+
+    // Control workers only pop `l0_control_queue_` on their next loop
+    // iteration. When releasing `active_compute_` opens compute headroom for
+    // general-lane work (and all existing general workers may be sleeping or
+    // blocked inside `ScopedBlockingWait`), wake or elastically spawn a
+    // general worker so queued `L0_OLTP`/`L1`/`L2` work is never stranded.
+    const bool control_will_self_drain =
+        !l0_control_queue_.empty() &&
+        control_running_ < l0_control_reserved_threads_;
+    const bool has_general_queue_work =
+        !l0_oltp_queue_.empty() || !l1_ring_.Empty() || !l2_ring_.Empty();
+    if (HasEligibleGeneralTaskLocked() &&
+        (!control_will_self_drain ||
+         (has_general_queue_work &&
+          (active_compute_ + 1u) < compute_cores_))) {
+      (void)PlanGeneralWakeOrSpawnLocked(/*allow_spawn=*/!stopping_,
+                                         &notify_general, &spawn_ticket);
+    }
+
     const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
 
-    if (notify_resume || notify_general || need_reap) {
+    if (notify_resume || notify_general || spawn_ticket.active || need_reap) {
       lk.unlock();
       if (notify_resume) {
         resume_cv_.notify_all();
       }
       if (notify_general) {
         general_cv_.notify_one();
+      }
+      if (spawn_ticket.active) {
+        (void)FinishSpawnWorker(spawn_ticket);
       }
       if (need_reap) {
         ReapExitedThreads();

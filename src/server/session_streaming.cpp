@@ -679,6 +679,12 @@ WorkloadTier Session::PortalWorkloadTier(
   return WorkloadTier::L0_OLTP;
 }
 
+bool Session::HasActivePortalStream(
+    const std::string& portal_name) const noexcept {
+  auto it = portals_.find(portal_name);
+  return it != portals_.end() && it->second.stream != nullptr;
+}
+
 // =============================================================================
 // Protocol-Agnostic Streaming Simple Query API
 // =============================================================================

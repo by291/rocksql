@@ -1541,5 +1541,260 @@ TEST(AsioServerTest,
   EXPECT_EQ(res.value().back().rows[0][0].GetInt4(), 2);
 }
 
+TEST(AsioServerTest,
+     SuspendedExtendedCursorResumesUnderQueueFullPreAndPostDemotion) {
+  ScopedTempDir tmp("suspended_cursor_bypass_cap");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.worker_threads = 2;
+  cfg.olap_max_cores = 1;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  constexpr size_t kCursorRows = 6000;
+  constexpr uint32_t kPageRows = 100;
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE cursor_t (id INT PRIMARY KEY, pad TEXT)")
+            .ok());
+    ASSERT_TRUE(setup->Execute(
+                         "INSERT INTO cursor_t "
+                         "SELECT g, repeat('c', 64) "
+                         "FROM generate_series(1, 6000) AS g")
+                    .ok());
+  }
+
+  ConcurrencyPolicy tight = ConcurrencyPolicy::Resolve(cfg);
+  tight.max_queued_tasks = 2;
+  db->resource_scheduler()->ReconfigureLimits(tight);
+  CooperativeScheduler* sched = db->scheduler();
+  ASSERT_NE(sched, nullptr);
+  sched->EnsureStarted();
+
+  const CooperativeSchedulerStats before_all = sched->GetStats();
+
+  asio::io_context io(/*concurrency_hint=*/1);
+  auto work_guard = asio::make_work_guard(io);
+  auto tracker = std::make_shared<InflightWireTaskTracker>();
+  std::atomic<bool> stop_requested{false};
+
+  SocketPairGuard sp;
+  const int dup_fd = ::dup(sp.fds[1]);
+  ASSERT_GE(dup_fd, 0);
+  auto stream = std::make_shared<wire_async::AsyncStream>(io);
+  stream->assign(asio::generic::stream_protocol(AF_UNIX, SOCK_STREAM), dup_fd);
+
+  asio::co_spawn(
+      io,
+      [stream, &db, sched, &stop_requested, tracker,
+       &work_guard]() -> asio::awaitable<void> {
+        ScopeExit on_exit([stream, &work_guard]() noexcept {
+          asio::error_code close_ec;
+          if (stream->is_open()) {
+            stream->shutdown(asio::socket_base::shutdown_both, close_ec);
+            stream->close(close_ec);
+          }
+          work_guard.reset();
+        });
+
+        co_await PgConnection::Serve(stream, /*backend_pid=*/6102,
+                                     /*secret_key=*/0x13572468u, "socketpair",
+                                     db.get(), *sched, stop_requested, tracker);
+      },
+      asio::detached);
+
+  std::thread io_thread([&io]() { io.run(); });
+
+  struct FloodState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> active{false};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> rejected{0};
+    std::atomic<uint64_t> completed{0};
+  };
+  auto flood = std::make_shared<FloodState>();
+
+  auto start_flood = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->active.store(true, std::memory_order_release);
+    }
+    flood->cv.notify_all();
+  };
+
+  auto pause_and_drain_flood = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->active.store(false, std::memory_order_release);
+    }
+    ASSERT_TRUE(WaitUntil([&]() {
+      const CooperativeSchedulerStats s = sched->GetStats();
+      return s.l0_oltp_queued == 0 && s.active_compute_threads == 0;
+    }));
+  };
+
+  std::thread oltp_flooder([sched, flood]() {
+    while (!flood->stop.load(std::memory_order_acquire)) {
+      {
+        std::unique_lock<std::mutex> lk(flood->mu);
+        flood->cv.wait(lk, [&]() {
+          return flood->stop.load(std::memory_order_acquire) ||
+                 flood->active.load(std::memory_order_acquire);
+        });
+        if (flood->stop.load(std::memory_order_acquire)) {
+          break;
+        }
+      }
+
+      for (int i = 0; i < 8; ++i) {
+        if (flood->stop.load(std::memory_order_acquire) ||
+            !flood->active.load(std::memory_order_acquire)) {
+          break;
+        }
+        const auto st = sched->TrySubmit(WorkloadTier::L0_OLTP, [flood]() {
+          std::this_thread::sleep_for(std::chrono::microseconds(400));
+          flood->completed.fetch_add(1, std::memory_order_relaxed);
+        });
+        if (st == CooperativeScheduler::SubmitStatus::QUEUE_FULL) {
+          flood->rejected.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+
+  ScopeExit stop_all([&]() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->stop.store(true, std::memory_order_release);
+      flood->active.store(false, std::memory_order_release);
+    }
+    flood->cv.notify_all();
+    if (oltp_flooder.joinable()) {
+      oltp_flooder.join();
+    }
+    stop_requested.store(true, std::memory_order_release);
+    if (sp.fds[0] >= 0) {
+      ::shutdown(sp.fds[0], SHUT_RDWR);
+    }
+    if (io_thread.joinable()) {
+      io_thread.join();
+    }
+    tracker->WaitDrained();
+  });
+
+  SendStartupV3(sp.fds[0], "cursor_user");
+  DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
+
+  // Open the streaming portal on an idle queue and suspend after 100 rows
+  // (still firmly in `WorkloadTier::L0_OLTP`, well below 4,096 rows / 5ms).
+  SendParseFrame(sp.fds[0], "s_cur", "SELECT id, pad FROM cursor_t", {});
+  SendBindFrame(sp.fds[0], "p_cur", "s_cur", {}, {}, {});
+  SendExecuteFrame(sp.fds[0], "p_cur", kPageRows);
+  SendSyncFrame(sp.fds[0]);
+
+  size_t total_rows = 0;
+  bool first_suspended = false;
+  while (true) {
+    WirePacket pkt;
+    ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+    if (pkt.type == 'D') {
+      ++total_rows;
+    } else if (pkt.type == 's') {
+      first_suspended = true;
+    } else if (pkt.type == 'E') {
+      auto fields = DecodeErrorFields(pkt.body);
+      FAIL() << "unexpected initial cursor error sqlstate=" << fields['C']
+             << " msg=" << fields['M'];
+    } else if (pkt.type == 'Z') {
+      break;
+    }
+  }
+  ASSERT_TRUE(first_suspended);
+  ASSERT_EQ(total_rows, kPageRows);
+
+  // Saturate the queue until `QUEUE_FULL` rejections are actively occurring,
+  // then resume `Execute("p_cur", max_rows = 100)` across BOTH pre-demotion
+  // `L0_OLTP` pages (rows 101..4096) AND post-demotion `L1_INTERACTIVE` pages
+  // (rows 4097..6000). Zero `53300` aborts may occur on any fetch.
+  const uint64_t rejected_before_resume = sched->GetStats().rejected_submissions;
+  start_flood();
+  const auto wait_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (sched->GetStats().rejected_submissions == rejected_before_resume &&
+         std::chrono::steady_clock::now() < wait_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_GT(sched->GetStats().rejected_submissions, rejected_before_resume);
+
+  uint32_t resume_calls = 0;
+  bool saw_command_complete = false;
+  while (!saw_command_complete) {
+    ++resume_calls;
+    SendExecuteFrame(sp.fds[0], "p_cur", kPageRows);
+    SendSyncFrame(sp.fds[0]);
+
+    size_t page_rows = 0;
+    bool page_suspended = false;
+    while (true) {
+      WirePacket pkt;
+      ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
+      if (pkt.type == 'D') {
+        ++page_rows;
+      } else if (pkt.type == 's') {
+        page_suspended = true;
+      } else if (pkt.type == 'C') {
+        saw_command_complete = true;
+      } else if (pkt.type == 'E') {
+        auto fields = DecodeErrorFields(pkt.body);
+        FAIL() << "unexpected cursor resume error on call " << resume_calls
+               << " sqlstate=" << fields['C'] << " msg=" << fields['M'];
+      } else if (pkt.type == 'Z') {
+        break;
+      }
+    }
+    total_rows += page_rows;
+    if (!saw_command_complete) {
+      ASSERT_TRUE(page_suspended);
+      ASSERT_EQ(page_rows, kPageRows);
+    }
+  }
+
+  pause_and_drain_flood();
+  EXPECT_EQ(total_rows, kCursorRows);
+  EXPECT_GE(resume_calls, 59u);
+
+  const CooperativeSchedulerStats after = sched->GetStats();
+  EXPECT_GT(after.demotions_l0_to_l1, before_all.demotions_l0_to_l1);
+  EXPECT_GT(after.rejected_submissions, rejected_before_resume);
+
+  SendCloseFrame(sp.fds[0], 'P', "p_cur");
+  SendCloseFrame(sp.fds[0], 'S', "s_cur");
+  SendSyncFrame(sp.fds[0]);
+  char final_status = '\0';
+  DrainQueryCheckingNoError(sp.fds[0], &final_status);
+  EXPECT_EQ(final_status, 'I');
+
+  {
+    std::lock_guard<std::mutex> lk(flood->mu);
+    flood->stop.store(true, std::memory_order_release);
+    flood->active.store(false, std::memory_order_release);
+  }
+  flood->cv.notify_all();
+  oltp_flooder.join();
+
+  SendTerminate(sp.fds[0]);
+  io_thread.join();
+  tracker->WaitDrained();
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -422,6 +422,12 @@ class Session {
   [[nodiscard]] WorkloadTier PortalWorkloadTier(
       const std::string& portal_name) const noexcept;
 
+  // Returns `true` iff `portal_name` currently owns an active open streaming
+  // executor (`portal.stream != nullptr`), including suspended `L0_OLTP`
+  // cursors awaiting subsequent `Execute(max_rows > 0)` fetches.
+  [[nodiscard]] bool HasActivePortalStream(
+      const std::string& portal_name) const noexcept;
+
  private:
   friend class TxnStatementScope;
 

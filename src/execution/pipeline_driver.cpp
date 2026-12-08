@@ -352,6 +352,17 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
         return op_res.status();
       }
 
+      // Account fan-out continuation chunks (`HAVE_MORE_OUTPUT` resumes) so
+      // high-fan-out operators (`NestedLoopJoin`, `RangeJoin`, skewed
+      // `HashJoinProbeOp`, `Window`) over small inputs still trigger runtime
+      // row/CPU demotion, memory reparenting, and 2ms cooperative yields.
+      if (resume_idx.has_value() && j == *resume_idx && exec_ctx_ != nullptr &&
+          exec_ctx_->state.workload_budget != nullptr) {
+        exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+            stage_out.size(), /*spilled_now=*/false, &budget_last_clock_ns_,
+            &budget_chunk_counter_);
+      }
+
       const OperatorResult tag = op_res.value();
       op_has_more_[j] = (tag == OperatorResult::HAVE_MORE_OUTPUT) ? 1u : 0u;
 

@@ -1065,16 +1065,19 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
     const bool batch_is_first = is_first_batch;
 
     // Dispatch continuation batches (`!batch_is_first`) — and subsequent
-    // cursor-style `Execute` calls on an already-demoted suspended portal —
-    // at `session_->PortalWorkloadTier(msg.portal_name)` with
-    // `bypass_queue_cap = true` so active portals never abort mid-stream with
-    // `53300` and never hijack `L0_TXN_CONTROL`.
+    // cursor-style `Execute` calls on any already-open suspended portal
+    // (`HasActivePortalStream`, whether still at `L0_OLTP` or already demoted
+    // to `L1_INTERACTIVE`/`L2_OLAP`) — at `PortalWorkloadTier(msg.portal_name)`
+    // with `bypass_queue_cap = true` so active cursors never abort mid-stream
+    // with `53300` and never hijack `L0_TXN_CONTROL`.
+    const bool active_portal_stream =
+        session_->HasActivePortalStream(msg.portal_name);
     const WorkloadTier portal_tier =
         session_->PortalWorkloadTier(msg.portal_name);
     WorkloadTier dispatch_tier = CurrentTaskTier();
     bool bypass_cap = false;
     uint64_t fair_key = 0;
-    if (!batch_is_first || portal_tier >= WorkloadTier::L1_INTERACTIVE) {
+    if (!batch_is_first || active_portal_stream) {
       dispatch_tier = portal_tier;
       bypass_cap = true;
       fair_key = portal_fair_key;

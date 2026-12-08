@@ -359,5 +359,53 @@ TEST(MemoryPoolTest, TrackedByteBufferAndReservationRaii) {
   EXPECT_EQ(root.TotalTrackedBytes(), 0u);
 }
 
+TEST(MemoryPoolTest,
+     ComputeArbitratedBudgetRespectsOltpUsedAndClampsWithoutUnderflow) {
+  // `global_limit = 200 MiB`, `oltp_shield = 100 MiB` -> `OlapCapBytes = 100
+  // MiB`, and `STANDARD` 85% soft spillable ceiling `eff_cap = 85 MiB`.
+  RootMemoryPool root(/*max_query_memory_bytes=*/200 * kMiB,
+                      /*oltp_shield_bytes=*/100 * kMiB);
+  ASSERT_EQ(root.OltpShieldBytes(), 100 * kMiB);
+  ASSERT_EQ(root.OlapCapBytes(), 100 * kMiB);
+
+  constexpr uint64_t kWorkMem = 64 * kMiB;
+  constexpr uint64_t kTinyWorkMem = 32 * kKiB;
+
+  // Baseline (`OltpShieldedBytes() == 0`): full `work_mem` fits inside `85 MiB`.
+  EXPECT_EQ(root.ComputeArbitratedBudget(kWorkMem, 0, MemoryClass::STANDARD),
+            kWorkMem);
+
+  OperatorMemoryPool oltp_op(&root, /*work_mem_bytes=*/0,
+                             /*is_spillable=*/false,
+                             MemoryClass::OLTP_SHIELDED);
+
+  // Moderate `OltpShieldedBytes() == 50 MiB`: `pool = 85 MiB - 50 MiB = 35 MiB`.
+  ASSERT_TRUE(oltp_op.TryReserveNonSpillable(50 * kMiB));
+  EXPECT_EQ(root.OltpShieldedBytes(), 50 * kMiB);
+  EXPECT_EQ(root.ComputeArbitratedBudget(kWorkMem, 0, MemoryClass::STANDARD),
+            35 * kMiB);
+
+  // Boundary `OltpShieldedBytes() == 90 MiB > eff_cap (85 MiB)`: MUST clamp
+  // `pool` to `0` (zero unsigned underflow) and return `kMinArbitratedWorkMemBytes`
+  // (or `work_mem` when `work_mem < kMinArbitratedWorkMemBytes`).
+  ASSERT_TRUE(oltp_op.TryReserveNonSpillable(40 * kMiB));
+  EXPECT_EQ(root.OltpShieldedBytes(), 90 * kMiB);
+  EXPECT_EQ(root.ComputeArbitratedBudget(kWorkMem, 0, MemoryClass::STANDARD),
+            RootMemoryPool::kMinArbitratedWorkMemBytes);
+  EXPECT_EQ(
+      root.ComputeArbitratedBudget(kTinyWorkMem, 0, MemoryClass::STANDARD),
+      kTinyWorkMem);
+
+  // Meanwhile an `OLTP_SHIELDED` caller within `oltp_shield_bytes_` (`90 <=
+  // 100 MiB`) keeps its full `work_mem` against `global_limit = 200 MiB`.
+  EXPECT_EQ(
+      root.ComputeArbitratedBudget(kWorkMem, 0, MemoryClass::OLTP_SHIELDED),
+      kWorkMem);
+
+  oltp_op.Release(90 * kMiB);
+  EXPECT_EQ(root.OltpShieldedBytes(), 0u);
+  EXPECT_EQ(root.TotalTrackedBytes(), 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -1549,4 +1549,217 @@ TEST(CooperativeSchedulerTest,
   sched.Stop();
 }
 
+// -----------------------------------------------------------------------------
+// 13. Control-Lane Block Entry & Exit Never Strand Queued L0_OLTP Tasks
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     ControlWorkerBlockAndExitNeverStrandQueuedL0Oltp) {
+  // Subcase A1: Control worker enters `ScopedBlockingWait` while
+  // `l0_control_queue_` is empty, a general worker is sleeping, and an
+  // `L0_OLTP` task was queued while `active_compute_ >= compute_cores_`.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 1;
+    cfg.max_threads = 4;
+    cfg.olap_max_cores = 1;
+    cfg.interactive_max_cores = 1;
+    cfg.l0_control_reserved_threads = 1;
+    cfg.lazy_start = false;
+
+    CooperativeScheduler sched(cfg);
+
+    TestLatch general_started(1);
+    TestGate release_general;
+    TestLatch ctrl_started(1);
+    TestGate ctrl_enter_block;
+    TestGate release_ctrl;
+    TestLatch ctrl_done(1);
+    TestLatch oltp_done(1);
+
+    // Occupy the single compute core on the general lane so the subsequent
+    // `L0_TXN_CONTROL` task spills onto the control-reserved lane.
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                general_started.CountDown();
+                                release_general.Wait();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(general_started.WaitFor(std::chrono::seconds(2)));
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                              [&]() {
+                                ctrl_started.CountDown();
+                                ctrl_enter_block.Wait();
+                                release_ctrl.WaitBlocking();
+                                ctrl_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(ctrl_started.WaitFor(std::chrono::seconds(2)));
+
+    // Finish the general task so the general worker goes to sleep while the
+    // control worker still holds `active_compute_ == 1 == compute_cores_`.
+    release_general.Open();
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto st = sched.GetStats();
+      return st.active_compute_threads == 1u && st.active_l2_threads == 0u;
+    }));
+
+    // Enqueue `L0_OLTP`: suppressed from waking the sleeping general worker
+    // because `active_compute_ == compute_cores_`.
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                release_ctrl.Open();
+                                oltp_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+    // Block the control worker in `ScopedBlockingWait` with empty
+    // `l0_control_queue_`: MUST wake the sleeping general worker immediately.
+    ctrl_enter_block.Open();
+    ASSERT_TRUE(oltp_done.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+
+    sched.Stop();
+  }
+
+  // Subcase A2: Control worker enters `ScopedBlockingWait` while ALL existing
+  // general workers are blocked in `ScopedBlockingWait`
+  // (`sleeping_general_workers_ == 0`, `general_threads_ < max_threads_`) and
+  // `L0_OLTP` is queued — MUST elastically spawn a general worker immediately.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 1;
+    cfg.max_threads = 4;
+    cfg.olap_max_cores = 1;
+    cfg.interactive_max_cores = 1;
+    cfg.l0_control_reserved_threads = 1;
+    cfg.lazy_start = false;
+
+    CooperativeScheduler sched(cfg);
+
+    TestLatch general_started(1);
+    TestGate general_enter_block;
+    TestGate release_general;
+    TestLatch general_done(1);
+    TestLatch ctrl_started(1);
+    TestGate ctrl_enter_block;
+    TestGate release_ctrl;
+    TestLatch ctrl_done(1);
+    TestLatch oltp_done(1);
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                general_started.CountDown();
+                                general_enter_block.Wait();
+                                release_general.WaitBlocking();
+                                general_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(general_started.WaitFor(std::chrono::seconds(2)));
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                              [&]() {
+                                ctrl_started.CountDown();
+                                ctrl_enter_block.Wait();
+                                release_ctrl.WaitBlocking();
+                                ctrl_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(ctrl_started.WaitFor(std::chrono::seconds(2)));
+
+    // Move the sole general worker into `ScopedBlockingWait` while the control
+    // worker continues holding `active_compute_ == 1 == compute_cores_`.
+    general_enter_block.Open();
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto st = sched.GetStats();
+      return st.blocked_threads == 1u && st.active_compute_threads == 1u;
+    }));
+
+    // Queue `L0_OLTP` while `active_compute_ == compute_cores_`.
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                release_ctrl.Open();
+                                release_general.Open();
+                                oltp_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+    // Block the control worker: MUST elastically spawn a general worker so
+    // `L0_OLTP` executes without waiting for either blocked thread.
+    ctrl_enter_block.Open();
+    ASSERT_TRUE(oltp_done.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(general_done.WaitFor(std::chrono::seconds(2)));
+
+    sched.Stop();
+  }
+
+  // Subcase B: Control worker EXITS normally while ALL existing general
+  // workers are blocked in `ScopedBlockingWait` (`sleeping_general_workers_ ==
+  // 0`, `general_threads_ < max_threads_`) and `L0_OLTP` is queued — MUST
+  // elastically spawn a general worker on exit without stranding `L0_OLTP`.
+  {
+    CooperativeSchedulerConfig cfg;
+    cfg.compute_cores = 1;
+    cfg.max_threads = 4;
+    cfg.olap_max_cores = 1;
+    cfg.interactive_max_cores = 1;
+    cfg.l0_control_reserved_threads = 1;
+    cfg.lazy_start = false;
+
+    CooperativeScheduler sched(cfg);
+
+    TestLatch general_started(1);
+    TestGate general_enter_block;
+    TestGate release_general;
+    TestLatch general_done(1);
+    TestLatch ctrl_started(1);
+    TestGate ctrl_exit_gate;
+    TestLatch ctrl_done(1);
+    TestLatch oltp_done(1);
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                general_started.CountDown();
+                                general_enter_block.Wait();
+                                release_general.WaitBlocking();
+                                general_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(general_started.WaitFor(std::chrono::seconds(2)));
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                              [&]() {
+                                ctrl_started.CountDown();
+                                ctrl_exit_gate.Wait();
+                                ctrl_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(ctrl_started.WaitFor(std::chrono::seconds(2)));
+
+    general_enter_block.Open();
+    ASSERT_TRUE(WaitUntil([&]() {
+      const auto st = sched.GetStats();
+      return st.blocked_threads == 1u && st.active_compute_threads == 1u;
+    }));
+
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                release_general.Open();
+                                oltp_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+    // Let the control worker complete normally: MUST spawn an elastic general
+    // worker so `L0_OLTP` runs and releases the blocked general worker.
+    ctrl_exit_gate.Open();
+    ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(oltp_done.WaitFor(std::chrono::seconds(2)));
+    ASSERT_TRUE(general_done.WaitFor(std::chrono::seconds(2)));
+
+    sched.Stop();
+  }
+}
+
 }  // namespace
