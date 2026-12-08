@@ -466,21 +466,19 @@ ankerl::unordered_dense::map<const LogicalPlanNode*, size_t> cache_index_;
 - `cache_index_` stores lightweight `(const LogicalPlanNode*, size_t)` pairs with cache-friendly open addressing.
 - `Clear()` clears both `cache_index_` and `cache_storage_`.
 
-#### B. Hot Optimizer Maps/Sets to Migrate
-Migrate internal hot maps/sets inside `src/optimizer/` `.cpp` files (and private `*_internal.hpp` structs) where no value address/reference is held across concurrent insertions:
-- `src/optimizer/logical_properties.hpp/.cpp` (`LogicalPropertyDeriver::cache_index_` + internal `ColumnBinding` / `uint64_t` maps/sets)
-- `src/optimizer/equivalence_class.hpp/.cpp` (`binding_to_id_`, `member_names`, local sets)
-- `src/optimizer/predicate_pushdown.cpp`
-- `src/optimizer/column_pruning.cpp`
-- `src/optimizer/constraint_rewrites.cpp`
-- `src/optimizer/subquery_decorrelate.cpp`
-- `src/optimizer/in_list_rewrite.cpp`
-- `src/optimizer/constant_folding.cpp`
-- `src/optimizer/outer_join_simplify.cpp`
-- `src/optimizer/join_order.cpp` (`dp` table, bitset/plan maps) & `src/optimizer/join_hypergraph.cpp`
-- `src/optimizer/selectivity_extended.cpp` & `src/optimizer/selectivity_join_index.cpp`
+#### B. Full `src/optimizer/` Hash Container Unification (Zero Dual-Container Mixing)
+Codebase audit confirms **zero** production files outside `src/optimizer/` depend on `LogicalProperties`, `CteLogicalPropertiesMap`, `EquivalenceClass`, or `CollectReferencedBindings` (only 2–3 unit tests touch them directly), while `src/optimizer/` has ~80 internal call sites of `CollectReferencedBindings` and dozens of `LogicalProperties::{Closure, HasUniqueKeySubsetOf, Determines}` calls.
 
-**Public API stability rule**: Keep public struct/function signatures in `optimizer.hpp`, `logical_properties.hpp` (`LogicalProperties` public fields like `unique_keys`, `non_null_cols`, `column_stats`, `CteLogicalPropertiesMap`), and `optimizer_context.hpp` compatible (or only migrate public types if every caller in `src/` and `tests/` is updated cleanly — **Builder Call**: keep public `LogicalProperties` / `optimizer.hpp` / `optimizer_internal.hpp` parameter types as `std::unordered_map`/`std::unordered_set` where external callers/tests pass `std::unordered_*`, and use `ankerl::unordered_dense::map/set` for all private/internal optimizer state & hot local tables!).
+Therefore, unify **all** optimizer hash maps and sets cleanly onto `ankerl::unordered_dense::map` / `ankerl::unordered_dense::set` across `src/optimizer/` (eliminating per-node `std::unordered_*` heap allocations AND avoiding any dual-container conversions):
+- **Optimizer headers**:
+  - `src/optimizer/optimizer.hpp`: `CollectReferencedBindings(const BoundExpr*, ankerl::unordered_dense::set<ColumnBinding>*)`
+  - `src/optimizer/logical_properties.hpp`: `LogicalProperties::non_null_bindings`, `HasUniqueKeySubsetOf`, `Closure`, `Determines`, `CteLogicalPropertiesMap::{cte_producers, work_table_producers}`, `LogicalPropertyDeriver::cache_index_` (paired with `std::deque<LogicalProperties> cache_storage_` for pointer/reference stability)
+  - `src/optimizer/equivalence_class.hpp`: `EquivalenceClass::member_names`, `EquivalenceClassSet::binding_to_id_`
+  - `src/optimizer/optimizer_internal.hpp`: `IsCongruentForSqlEquality`, `SubstituteColumnBindings`, `EstimateBestInljJoinCost`
+  - Private `*_internal.hpp` structs (`selectivity_internal.hpp`, `index_selection_internal.hpp`, `physical_optimizer_internal.hpp`, `cost_model_internal.hpp`) where no value address is held across insertions
+- **Optimizer `.cpp` files**: Migrate internal `std::unordered_map` / `std::unordered_set` across `src/optimizer/*.cpp` (keeping `std::unordered_map` ONLY if a local structure genuinely requires node/pointer stability across insertions, with an inline comment explaining why — zero such cases were found outside `LogicalPropertyDeriver::cache_`).
+- **External unit test updates**: Update the few unit test sites calling `CollectReferencedBindings` or `LogicalProperties::{Closure, HasUniqueKeySubsetOf, Determines}` (`tests/unit/column_binding_test.cpp`, `tests/unit/logical_properties_test.cpp`, `tests/unit/constraint_rewrites_test.cpp`) to use `ankerl::unordered_dense::set<ColumnBinding>`.
+- **Zero regressions on public `src/planner/` / `src/server/` APIs**: `src/planner/` and `src/server/` are untouched; `PhysicalCteStatsMap` / `cost_model.hpp` types referenced outside `src/optimizer/` (if any) stay consistent with their callers.
 
 ---
 
