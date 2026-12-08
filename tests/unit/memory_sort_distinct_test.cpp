@@ -12,12 +12,12 @@
 //      `SerializeChunkRow`, `AppendSerializedRow`, `DeserializeRowToBuffer`,
 //      `DeserializeRowToChunk`), PG total-order comparison, canonical PG
 //      hashing (`-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
-//      `JSONB '1' == '1.0'`), and exact `MemoryTracker` zero-leak accounting.
+//      `JSONB '1' == '1.0'`), and exact `OperatorMemoryPool` zero-leak accounting.
 //   3. `LinearProbingHashTable`: 100K insert/find/dedup accuracy, 2x rehashes,
-//      `NextGrowthBytes()`, and zero-leak `MemoryTracker` teardown.
-//   4. `MemoryManager`: concurrent multi-thread atomic reserve/release, peak
+//      `NextGrowthBytes()`, and zero-leak `OperatorMemoryPool` teardown.
+//   4. `RootMemoryPool`: concurrent multi-thread atomic reserve/release, peak
 //      watermarks, and `max_query_memory_bytes` enforcement.
-//   5. `TempBlockStream::NewRangeReader`: multi-run single-fd append,
+//   5. `SpillStream::NewRangeReader`: multi-run single-fd append,
 //      concurrent independent range reads, empty ranges, and invalid ranges.
 // =============================================================================
 
@@ -37,12 +37,12 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "catalog/catalog_types.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/row_codec.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
 
 namespace rocksql {
 namespace {
@@ -167,9 +167,10 @@ TEST(MemorySortDistinctUnitTest, DecodeLiveRowToChunkAllThirteenTypesAndErrors) 
 }
 
 TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRoundTrip) {
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   {
-    MemoryTracker tracker(&mgr, 4ULL * 1024ULL * 1024ULL);
+    OperatorMemoryPool tracker(&mgr, 4ULL * 1024ULL * 1024ULL,
+                               /*is_spillable=*/true);
     const std::vector<LogicalType> types = {
         LogicalType{TypeId::INT4},
         LogicalType{TypeId::TEXT},
@@ -215,8 +216,8 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
     col.AppendChunk(in);
     EXPECT_EQ(col.RowCount(), 3U);
     EXPECT_GT(col.ResidentBytes(), 90U * 1024U);
-    EXPECT_EQ(tracker.used_bytes(), col.ResidentBytes());
-    EXPECT_EQ(mgr.CurrentBytes(), col.ResidentBytes());
+    EXPECT_EQ(tracker.UsedBytes(), col.ResidentBytes());
+    EXPECT_EQ(mgr.QueryCurrentBytes(), col.ResidentBytes());
 
     // Verify GatherToChunk round-trip.
     DataChunk out;
@@ -295,9 +296,9 @@ TEST(MemorySortDistinctUnitTest, TupleDataCollectionInlineHeapLargeAndSpillRound
 
     col.Reset();
     col2.Reset();
-    EXPECT_EQ(tracker.used_bytes(), 0U);
+    EXPECT_EQ(tracker.UsedBytes(), 0U);
   }
-  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 }
 
 TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparison) {
@@ -378,9 +379,10 @@ TEST(MemorySortDistinctUnitTest, CanonicalPgHashingEqualityAndTotalOrderComparis
 }
 
 TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracking) {
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   {
-    MemoryTracker tracker(&mgr, 64ULL * 1024ULL * 1024ULL);
+    OperatorMemoryPool tracker(&mgr, 64ULL * 1024ULL * 1024ULL,
+                               /*is_spillable=*/true);
     LinearProbingHashTable ht(&tracker);
 
     const size_t kTotalKeys = 100000;
@@ -406,7 +408,7 @@ TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracki
     }
 
     EXPECT_EQ(ht.Size(), kTotalKeys);
-    EXPECT_EQ(tracker.used_bytes(), ht.MemoryBytes());
+    EXPECT_EQ(tracker.UsedBytes(), ht.MemoryBytes());
     EXPECT_GT(ht.MemoryBytes(), 0U);
 
     // Duplicate probe must return inserted == false and existing payload.
@@ -433,21 +435,23 @@ TEST(MemorySortDistinctUnitTest, LinearProbingHashTableHighVolumeAndMemoryTracki
 
     ht.Reset();
     EXPECT_EQ(ht.Size(), 0U);
-    EXPECT_EQ(tracker.used_bytes(), 0U);
+    EXPECT_EQ(tracker.UsedBytes(), 0U);
   }
-  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 }
 
-TEST(MemorySortDistinctUnitTest, MemoryManagerConcurrentReserveReleaseAndLimit) {
+TEST(MemorySortDistinctUnitTest, RootMemoryPoolConcurrentReserveReleaseAndLimit) {
   constexpr uint64_t kLimit = 1024ULL * 1024ULL;  // 1 MiB
-  MemoryManager mgr(kLimit);
+  RootMemoryPool mgr(kLimit);
 
-  EXPECT_TRUE(mgr.TryReserve(512 * 1024));
-  EXPECT_FALSE(mgr.TryReserve(600 * 1024));
-  EXPECT_TRUE(mgr.WouldExceedLimit(600 * 1024));
-  EXPECT_FALSE(mgr.WouldExceedLimit(512 * 1024));
-  mgr.Release(512 * 1024);
-  EXPECT_EQ(mgr.CurrentBytes(), 0U);
+  EXPECT_TRUE(mgr.TryReserve(512 * 1024, MemoryClass::STANDARD,
+                             /*is_spillable=*/true));
+  EXPECT_FALSE(mgr.TryReserve(600 * 1024, MemoryClass::STANDARD,
+                              /*is_spillable=*/true));
+  EXPECT_TRUE(mgr.WouldExceedLimit(600 * 1024, MemoryClass::STANDARD));
+  EXPECT_FALSE(mgr.WouldExceedLimit(512 * 1024, MemoryClass::STANDARD));
+  mgr.Release(512 * 1024, MemoryPoolKind::OLAP_SPILLABLE);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
 
   // Concurrent multi-thread reserve/release stress check.
   constexpr int kThreads = 4;
@@ -456,8 +460,8 @@ TEST(MemorySortDistinctUnitTest, MemoryManagerConcurrentReserveReleaseAndLimit) 
   for (int t = 0; t < kThreads; ++t) {
     workers.emplace_back([&mgr]() {
       for (int i = 0; i < kIters; ++i) {
-        mgr.ForceReserve(4096);
-        mgr.Release(4096);
+        mgr.ForceReserve(4096, MemoryPoolKind::OLAP_SPILLABLE);
+        mgr.Release(4096, MemoryPoolKind::OLAP_SPILLABLE);
       }
     });
   }
@@ -465,13 +469,13 @@ TEST(MemorySortDistinctUnitTest, MemoryManagerConcurrentReserveReleaseAndLimit) 
     th.join();
   }
 
-  EXPECT_EQ(mgr.CurrentBytes(), 0U);
-  EXPECT_GE(mgr.PeakBytes(), 4096U);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
+  EXPECT_GE(mgr.QueryPeakBytes(), 4096U);
 }
 
-TEST(MemorySortDistinctUnitTest, TempBlockStreamMultiRunNewRangeReader) {
+TEST(MemorySortDistinctUnitTest, SpillStreamMultiRunNewRangeReader) {
   ScopedSpillTempDir dir("range_reader");
-  TempBlockStream file(dir.path(), "runs");
+  SpillStream file(dir.path(), "runs");
 
   // Append 3 logical runs into a single file descriptor.
   struct RunRange {
@@ -496,7 +500,7 @@ TEST(MemorySortDistinctUnitTest, TempBlockStreamMultiRunNewRangeReader) {
   }
 
   // Open all 3 range readers simultaneously and interleave reads.
-  std::vector<TempBlockStream::Reader> readers;
+  std::vector<SpillStream::Reader> readers;
   for (const auto& r : ranges) {
     readers.push_back(file.NewRangeReader(r.start, r.end));
     ASSERT_TRUE(readers.back().status().ok());

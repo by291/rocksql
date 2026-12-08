@@ -24,8 +24,8 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -58,13 +58,14 @@ struct PipelineTelemetryTable;
 // Memory-bounded invariant: small/medium OLTP DMLs stay in memory inside
 // `chunks` tracked by `tracker` (zero serialization overhead). Once `tracker`
 // crosses `work_mem`, resident chunks are flushed in FIFO order into
-// `spill_file` (`TempBlockStream` with `LZ4`/`Zstd`) and subsequent rows
+// `spill_file` (`SpillStream` with `LZ4`/`Zstd`) and subsequent rows
 // stream via `spill_staging_chunk` so arbitrarily large `INSERT/UPDATE/DELETE
 // ... RETURNING` statements never OOM.
 struct DmlReturningState {
   // Declared FIRST so C++ reverse member destruction releases `chunks`,
-  // `spill_staging_chunk`, and `spill_file` strictly before `~MemoryTracker()`.
-  MemoryTracker tracker;
+  // `spill_staging_chunk`, and `spill_file` strictly before
+  // `~OperatorMemoryPool()`.
+  OperatorMemoryPool tracker;
   std::vector<LogicalType> output_types;
   RowLayout layout;
   const ExecContext* exec_ctx = nullptr;
@@ -76,9 +77,9 @@ struct DmlReturningState {
   uint64_t last_chunk_tracked_bytes = 0;
   uint64_t total_tracked_chunk_bytes = 0;
 
-  // Spill state used once `spilled == true` (`TempBlockStream`).
+  // Spill state used once `spilled == true` (`SpillStream`).
   DataChunk spill_staging_chunk;
-  TempBlockStream spill_file;
+  SpillStream spill_file;
   std::string ser_buf;
   bool spilled = false;
 
@@ -99,7 +100,7 @@ struct DmlReturningState {
   DmlReturningState& operator=(const DmlReturningState&) = delete;
 
   // Appends one affected user-visible row (`user_row.size() ==
-  // output_types.size()`), spilling to `TempBlockStream` when `work_mem` is
+  // output_types.size()`), spilling to `SpillStream` when `work_mem` is
   // exceeded (or returning `53200 OUT_OF_MEMORY` when non-spillable global RAM
   // is exhausted).
   [[nodiscard]] Status AppendRow(std::span<const Value> user_row);
@@ -123,7 +124,7 @@ struct DmlReturningState {
 };
 
 // Downstream pipeline source draining columnar `DataChunk`s (in-memory or
-// spilled FIFO `TempBlockStream`) emitted by a DML sink into an enclosing
+// spilled FIFO `SpillStream`) emitted by a DML sink into an enclosing
 // `PhysicalProjection(returning_exprs)`.
 class DmlReturningSource final : public PhysicalSource {
  public:
@@ -142,7 +143,7 @@ class DmlReturningSource final : public PhysicalSource {
   std::shared_ptr<DmlReturningState> state_;
   std::vector<LogicalType> output_types_;
   size_t chunk_cursor_ = 0;
-  std::optional<TempBlockStream::Reader> spill_reader_;
+  std::optional<SpillStream::Reader> spill_reader_;
 };
 
 // Pipeline sink validating `NOT NULL` (`23502`) and primary/unique key
@@ -290,7 +291,7 @@ class PhysicalUpdate final : public PhysicalSink {
   //   - `seen_target_pks_` enforces PostgreSQL's "update each target row at
   //     most once" rule when multiple `FROM` rows match the same target PK
   //     (lazily allocated ONLY when `has_from_clause_ == true`). Governed by
-  //     `MemoryTracker` with automatic `SortedSpillStore` overflow on large
+  //     `OperatorMemoryPool` with automatic `SortedSpillFile` overflow on large
   //     multi-table updates.
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
@@ -356,7 +357,7 @@ class PhysicalDelete final : public PhysicalSink {
   //     after target user columns for `RETURNING`.
   //   - `seen_target_pks_` deduplicates repeated target PK matches across
   //     multiple joined `USING` rows (lazily allocated ONLY when
-  //     `has_from_clause_ == true`, with automatic `SortedSpillStore` spill).
+  //     `has_from_clause_ == true`, with automatic `SortedSpillFile` spill).
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;

@@ -8,17 +8,17 @@
 // for multi-table `UPDATE ... FROM` and `DELETE ... USING` statements under
 // bounded memory:
 //   - Fast path (small/OLTP batches): O(1) in-memory `std::unordered_set`,
-//     tracked against `MemoryManager` via `MemoryTracker`.
+//     tracked against `RootMemoryPool` via `OperatorMemoryPool`.
 //   - Overflow path (large analytical/bulk DML): once `tracker_.ShouldSpill()`
 //     triggers and a `spill_dir` is available, flushes keys as sorted runs into
-//     `SortedSpillStore`, releases hash-bucket heap memory via swap-clear,
-//     probes disk runs via `SortedSpillStore::Contains()`, and auto-compacts
+//     `SortedSpillFile`, releases hash-bucket heap memory via swap-clear,
+//     probes disk runs via `SortedSpillFile::Contains()`, and auto-compacts
 //     when run count reaches `kMaxRunsBeforeCompaction`.
 //
 // Visibility Invariant:
 //   `dml_operators.hpp` holds `DmlTargetPkSet` strictly via an opaque
 //   `std::unique_ptr<DmlTargetPkSet>` PIMPL so `dml_operators.hpp` remains
-//   decoupled from `txn/spill_store.hpp`.
+//   decoupled from `common/io/sorted_spill_file.hpp`.
 // =============================================================================
 
 #include <cstdint>
@@ -35,7 +35,7 @@ class Transaction;
 
 class DmlTargetPkSet {
  public:
-  // Creates a deduplication set governed by `exec_ctx->services.memory_manager` /
+  // Creates a deduplication set governed by `exec_ctx->services.memory_pool` /
   // `work_mem_bytes` and falling back to `txn->spill_config()` for `spill_dir`
   // and `max_write_bytes`.
   DmlTargetPkSet(const ExecContext* exec_ctx, const Transaction* txn);

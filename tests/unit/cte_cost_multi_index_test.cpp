@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "optimizer/cte_cost_optimizer.hpp"
 #include "txn/txn_manager.hpp"
@@ -522,7 +522,7 @@ TEST(CteCostMultiIndexTest,
     ASSERT_EQ(qr_opt.rows.size(), 1u);
     ASSERT_EQ(qr_base.rows.size(), 1u);
     EXPECT_EQ(qr_opt.rows[0][0].GetInt8(), qr_base.rows[0][0].GetInt8());
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 
   // 2. MVCC snapshot gating: a secondary index created AFTER an open

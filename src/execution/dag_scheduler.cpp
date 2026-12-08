@@ -453,11 +453,11 @@ void PipelineExecutor::CloseStream() noexcept {
 }
 
 std::vector<DataChunk> PipelineExecutor::TakeResultChunks(
-    MemoryTracker* dst_tracker) {
+    OperatorMemoryPool* dst_pool) {
   if (result_sink_ == nullptr) {
     return {};
   }
-  return result_sink_->TakeChunks(dst_tracker);
+  return result_sink_->TakeChunks(dst_pool);
 }
 
 uint64_t PipelineExecutor::result_row_count() const noexcept {

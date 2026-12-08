@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -287,7 +288,7 @@ TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
     for (size_t i = 1500; i < 3000; ++i) {
       EXPECT_GE(r.rows[i][0].GetInt4(), 10001);
     }
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
   }
 
@@ -301,7 +302,7 @@ TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
       "SELECT id FROM (SELECT id, pad FROM ua1 UNION ALL "
       "                SELECT id, pad FROM ua2) u LIMIT 10;");
   ASSERT_EQ(r_lim.rows.size(), 10u);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(CountSpillFiles(dir_), 0u);
 }
 

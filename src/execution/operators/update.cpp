@@ -320,9 +320,7 @@ PhysicalUpdate::PhysicalUpdate(
                                  : SpillCompressionCodec::LZ4;
       slow_path_buffer_ = std::make_unique<UpdatePlanBuffer>(
           table_.get(), txn_, modifies_pk_, affected_index_indices_, spill_codec,
-          (exec_ctx_ != nullptr) ? exec_ctx_->services.memory_manager : nullptr,
-          ExecMemoryClass(exec_ctx_),
-          (exec_ctx_ != nullptr) ? exec_ctx_->services.temp_block_manager : nullptr);
+          exec_ctx_);
     }
 
     // Lazily instantiate `FkEnforcer` ONLY when this `UPDATE` assigns at least

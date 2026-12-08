@@ -670,7 +670,7 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
   EXPECT_EQ(ec_plan.find("Filter (", first_filter + 1), std::string::npos)
       << ec_plan;
 
-  // Shared single `MemoryTracker` across `RecursiveUnionSource`
+  // Shared single `OperatorMemoryPool` across `RecursiveUnionSource`
   // and `WorkingTableState`s bounds concurrent memory cleanly under tight
   // `work_mem = '64kB'` with zero leftover spill files.
   ExecOk(*sess, "SET work_mem = '64kB'");

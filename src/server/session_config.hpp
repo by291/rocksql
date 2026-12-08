@@ -27,7 +27,7 @@
 #include <vector>
 
 #include "common/config.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
 #include "common/timezone.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "txn/txn_types.hpp"

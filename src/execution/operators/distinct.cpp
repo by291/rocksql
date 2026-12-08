@@ -8,7 +8,7 @@
 //     NULL`, `-0.0 == +0.0`, `NaN == NaN`, `INTERVAL '1 mon' == '30 days'`,
 //     `JSONB '1' == '1.0'`), releasing hash-table RAM in `Finalize()`.
 //   - Spill path (Partitioned Grace Hash): upon exceeding `work_mem` (or
-//     `MemoryManager::max_query_memory_bytes`), lazily opens up to 16 partition
+//     `RootMemoryPool::max_query_memory_bytes`), lazily opens up to 16 partition
 //     files, migrates existing unique rows, releases in-memory RAM, and streams
 //     all subsequent rows directly to their target partition by upper hash bits.
 //   - Streaming `DistinctSource`: loads and deduplicates ONE partition at a
@@ -17,8 +17,9 @@
 //     `work_mem` (and holds > 1 unique row with `depth < kMaxPartitionDepth`),
 //     recursively re-partitions it into 16 deeper child partitions.
 //   - Deterministic teardown: `DistinctSource::Close()` and `~DistinctState()`
-//     unlink all active/pending partition files, release `MemoryTracker` bytes,
-//     and flush delta-only telemetry on completion, early `LIMIT`, or cancel.
+//     unlink all active/pending partition files, release `OperatorMemoryPool`
+//     bytes, and flush delta-only telemetry on completion, early `LIMIT`, or
+//     cancel.
 // =============================================================================
 
 #include "execution/operators/hash_agg_distinct_operators.hpp"
@@ -61,12 +62,16 @@ DistinctState::DistinctState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
                              const PhysicalPlanNode* node,
                              uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (work_mem_override > 0)
-                  ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
-                                      : kDefaultWorkMemBytes),
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx,
+          (work_mem_override > 0)
+              ? work_mem_override
+              : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                  : kDefaultWorkMemBytes),
+          ((work_mem_override > 0)
+               ? work_mem_override
+               : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                   : kDefaultWorkMemBytes)) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -124,7 +129,7 @@ Status DistinctSink::TransitionToSpill(std::string* jsonb_scratch,
   for (size_t p = 0; p < DistinctState::kNumPartitions; ++p) {
     state_->sink_partitions.emplace_back(
         state_->spill_dir, fmt::format("distinct_d0_p{}", p),
-        SpillCompressionForExec(exec_ctx_), TempBlockManagerForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
   }
 
   const RowLayout& layout = state_->layout;
@@ -270,7 +275,7 @@ Status DistinctSink::Finalize() {
   // Flush all non-empty spilled partitions onto `pending_partitions` so
   // `DistinctSource` deduplicates them one partition at a time.
   for (size_t p = 0; p < state_->sink_partitions.size(); ++p) {
-    TempBlockStream& part = state_->sink_partitions[p];
+    SpillStream& part = state_->sink_partitions[p];
     if (part.RecordCount() == 0) {
       part.Reset();
       continue;
@@ -280,8 +285,8 @@ Status DistinctSink::Finalize() {
       return st;
     }
 
-    state_->tracker.RecordSpill(part.TotalDiskBytes(), 1,
-                                part.TotalUncompressedBytes());
+    state_->tracker.RecordSpill(part.TotalUncompressedBytes(),
+                                part.TotalDiskBytes(), /*runs=*/1);
     state_->pending_partitions.push_back(
         DistinctState::PendingPartition{std::move(part), /*depth=*/0});
   }
@@ -327,9 +332,9 @@ Status DistinctSink::CombineTypedWorkers(
         any_spilled = true;
       }
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-          w->state_->tracker.peak_bytes() > 0) {
+          w->state_->tracker.PeakBytes() > 0) {
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
+            state_->plan_node, w->state_->tracker.PeakBytes(), 0, 0);
       }
     }
   }
@@ -356,7 +361,7 @@ Status DistinctSink::CombineTypedWorkers(
       for (size_t p = 0; p < local->sink_partitions.size() &&
                          p < state_->sink_partitions.size();
            ++p) {
-        TempBlockStream& src_part = local->sink_partitions[p];
+        SpillStream& src_part = local->sink_partitions[p];
         if (src_part.RecordCount() == 0) {
           src_part.Reset();
           continue;
@@ -364,7 +369,7 @@ Status DistinctSink::CombineTypedWorkers(
         if (Status st = src_part.Flush(); !st.ok()) {
           return st;
         }
-        TempBlockStream::Reader reader = src_part.NewReader();
+        SpillStream::Reader reader = src_part.NewReader();
         while (reader.Valid()) {
           if (Status st =
                   state_->sink_partitions[p].AppendRecord(reader.Payload());
@@ -376,7 +381,7 @@ Status DistinctSink::CombineTypedWorkers(
         if (!reader.status().ok()) {
           return reader.status();
         }
-        reader = TempBlockStream::Reader{};
+        reader = SpillStream::Reader{};
         src_part.Reset();
       }
       return Status::Ok();
@@ -549,7 +554,7 @@ Status LoadSingleDistinctPartition(
   bool split_triggered = false;
 
   {
-    TempBlockStream::Reader reader = part.file.NewReader();
+    SpillStream::Reader reader = part.file.NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -592,14 +597,14 @@ Status LoadSingleDistinctPartition(
       if (state->tuples->RowCount() > 1 &&
           part.depth < DistinctState::kMaxPartitionDepth &&
           state->tracker.ShouldSpill(growth_bytes)) {
-        std::vector<TempBlockStream> children;
+        std::vector<SpillStream> children;
         children.reserve(DistinctState::kNumPartitions);
         for (size_t c = 0; c < DistinctState::kNumPartitions; ++c) {
           children.emplace_back(
               state->spill_dir,
               fmt::format("distinct_d{}_p{}", part.depth + 1, c),
               SpillCompressionForExec(state->exec_ctx),
-              TempBlockManagerForExec(state->exec_ctx));
+              SpillEngineForExec(state->exec_ctx));
         }
 
         // 1. Spill all already-buffered unique rows from `state->tuples`.
@@ -664,7 +669,7 @@ Status LoadSingleDistinctPartition(
         state->ht.Reset();
         state->tuples->Reset();
 
-        for (TempBlockStream& child : children) {
+        for (SpillStream& child : children) {
           if (child.RecordCount() == 0) {
             child.Reset();
             continue;
@@ -672,8 +677,8 @@ Status LoadSingleDistinctPartition(
           if (Status st = child.Flush(); !st.ok()) {
             return st;
           }
-          state->tracker.RecordSpill(child.TotalDiskBytes(), 1,
-                                     child.TotalUncompressedBytes());
+          state->tracker.RecordSpill(child.TotalUncompressedBytes(),
+                                     child.TotalDiskBytes(), /*runs=*/1);
           out_children->push_back(DistinctState::PendingPartition{
               std::move(child), part.depth + 1});
         }
@@ -1025,8 +1030,8 @@ DistinctSource::CreateGlobalSourceState(const ParallelSourceRequest& req) {
                                  : kDefaultWorkMemBytes;
   const bool has_global_arbitration =
       state_->exec_ctx != nullptr &&
-      state_->exec_ctx->services.memory_manager != nullptr &&
-      state_->exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
+      state_->exec_ctx->services.memory_pool != nullptr &&
+      state_->exec_ctx->services.memory_pool->MaxQueryMemoryBytes() > 0;
   gs->worker_work_mem_bytes =
       (parent_wm == 0)
           ? 0

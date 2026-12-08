@@ -5,14 +5,15 @@
 // End-to-end embedded SQL integration tests for paged window spill:
 //   1. `ConcurrentSessionsCooperativeMemoryArbitration`:
 //      4 concurrent `Session`s running heavy `Sort`, `HashAgg`, and `HashJoin`
-//      under tight `DbConfig::max_query_memory_bytes = 512 KiB`, verifying
-//      exact results, cooperative spilling without starvation, and
-//      `CurrentBytes() == 0` + `ActiveSpillableTrackers() == 0`.
+//      under tight `DbConfig::max_query_memory_bytes = 1 MiB` (below the 2 MiB
+//      aggregate `4 x 512 KiB` session `work_mem`), verifying exact results,
+//      cooperative spilling without starvation, and `QueryCurrentBytes() == 0`
+//      + `ActiveSpillableGroups() == 0`.
 //   2. `SuspendedPortalChunkMaterializationWireAndEofCleanup`:
 //      In-txn streaming portal suspended -> materialized via interleaved DML
 //      and GUC change (`MaterializeSuspendedInTxnPortals()`) -> streamed via
 //      `ExecutePortalBatch()` (including non-UTC `TIMESTAMPTZ`) -> immediate
-//      `CurrentBytes() == 0` at EOF before `ClosePortal()`, and PG re-execute
+//      `QueryCurrentBytes() == 0` at EOF before `ClosePortal()`, and PG re-execute
 //      returns 0 rows + `SELECT <N>`.
 //   3. `OutOfCoreBlockPagedWindowSqlParityAndParallelSpill`:
 //      Full SQL parity (`work_mem = '64KB'` vs `'64MB'`, both `DOP = 0` and
@@ -36,6 +37,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/memory_pool.hpp"
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -124,7 +126,11 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
 
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
-  cfg.max_query_memory_bytes = 512ULL * 1024ULL;  // Tight 512 KiB global pool
+  // Tight 1 MiB unified global ceiling (`< 4 x 512 KiB = 2 MiB` aggregate
+  // requested `work_mem`), leaving room under unified `total_tracked_bytes_`
+  // enforcement for concurrent spillable stages + `q_agg`'s ~108 KiB
+  // non-spillable `QueryResultSink` output.
+  cfg.max_query_memory_bytes = 1024ULL * 1024ULL;
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -182,11 +188,11 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
     exp_join = ExecRows(ref.get(), q_join);
     exp_dist = ExecRows(ref.get(), q_dist);
   }
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 
   // Launch 4 concurrent sessions executing heavy Sort / HashAgg / HashJoin /
-  // Distinct concurrently under the shared 512 KiB ceiling.
+  // Distinct concurrently under the shared 1 MiB ceiling.
   const std::vector<std::pair<std::string, const std::vector<std::vector<Value>>*>>
       workloads = {
           {q_sort, &exp_sort},
@@ -196,12 +202,22 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
       };
 
   std::atomic<int> failures{0};
+  std::mutex err_mu;
+  std::string first_error;
   std::vector<std::thread> workers;
   workers.reserve(4);
   for (size_t tid = 0; tid < 4; ++tid) {
     workers.emplace_back([&, tid]() {
+      auto record_err = [&](std::string msg) {
+        std::lock_guard<std::mutex> lk(err_mu);
+        if (first_error.empty()) {
+          first_error = std::move(msg);
+        }
+      };
       auto sess = db->CreateSession();
-      if (!sess->Execute("SET work_mem = '512KB'").ok()) {
+      auto set_res = sess->Execute("SET work_mem = '512KB'");
+      if (!set_res.ok()) {
+        record_err("SET work_mem failed: " + set_res.status().message());
         ++failures;
         return;
       }
@@ -210,10 +226,16 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
         const auto& [sql, expected] = workloads[(tid + iter) % workloads.size()];
         auto res = sess->Execute(sql);
         if (!res.ok() || res.value().empty()) {
+          record_err("SQL failed (" + sql + "): " +
+                     (res.ok() ? std::string("empty result")
+                               : res.status().message()));
           ++failures;
           return;
         }
         if (res.value().back().rows != *expected) {
+          record_err("Row mismatch (" + sql + "): got " +
+                     std::to_string(res.value().back().rows.size()) +
+                     " vs expected " + std::to_string(expected->size()));
           ++failures;
           return;
         }
@@ -225,9 +247,9 @@ TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitra
     th.join();
   }
 
-  EXPECT_EQ(failures.load(), 0);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(failures.load(), 0) << first_error;
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -283,7 +305,7 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
               "INSERT INTO p_items VALUES "
               "(999, TIMESTAMP WITH TIME ZONE '2025-06-15 00:00:00+00', 'extra')")
           .ok());
-  EXPECT_GT(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Fetch remaining 50 rows directly from tracked chunks into PG Wire frames.
   uint64_t f2 = 0;
@@ -307,7 +329,7 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
   EXPECT_NE(wire_tail.find("SELECT 60"), std::string::npos);
 
   // Immediately upon EOF (BEFORE `ClosePortal()`), RAM MUST drop to 0!
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Re-executing the exhausted portal yields 0 rows + `SELECT 60`.
   uint64_t f3 = 0;
@@ -322,7 +344,7 @@ TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAnd
 
   ASSERT_TRUE(sess->ClosePortal("portal_tz").ok());
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -420,25 +442,25 @@ TEST(WindowPagedSpillIntegrationTest, OutOfCoreBlockPagedWindowSqlParityAndParal
     ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 0").ok());
     ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
     auto expected = ExecRows(sess.get(), sql);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Spilled sequential (`work_mem = '64KB'`, `DOP = 0`).
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
     auto spilled_seq = ExecRows(sess.get(), sql);
     ExpectRowsEqual(label + "_dop0_spilled", expected, spilled_seq);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Spilled parallel (`work_mem = '64KB'`, `DOP = 4` exercising
     // `PhysicalWindowOperator::CloneForWorker()` collision-free spill files!).
     ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
     auto spilled_par = ExecRows(sess.get(), sql);
     ExpectRowsEqual(label + "_dop4_spilled", expected, spilled_par);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Verify `EXPLAIN ANALYZE` reports `spill=` on the spilled window query.
     const std::string plan = ExplainAnalyzeText(sess.get(), sql);
     EXPECT_NE(plan.find("spill="), std::string::npos) << label << "\n" << plan;
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 }
 

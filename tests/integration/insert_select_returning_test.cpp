@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -744,7 +746,7 @@ TEST(InsertSelectReturningTest, DmlReturningTightWorkMemSpillAndCleanup) {
   MustExec(*env.session, "SET spill_compression = 'zstd'");
 
   // 1. Large `INSERT ... SELECT ... RETURNING` (> 300 KiB of wide rows) spills
-  //    `DmlReturningState` cleanly via `TempBlockStream`, preserves exact FIFO
+  //    `DmlReturningState` cleanly via `SpillStream`, preserves exact FIFO
   //    returning order, and leaves 0 tracked bytes and 0 active spill streams.
   QueryResult ins = MustExec(
       *env.session,
@@ -757,10 +759,9 @@ TEST(InsertSelectReturningTest, DmlReturningTightWorkMemSpillAndCleanup) {
   for (size_t i = 0; i < 1600; ++i) {
     EXPECT_EQ(ins.rows[i][0].GetInt4(), static_cast<int32_t>(i + 1));
   }
-  EXPECT_GT(env.db->temp_block_manager()->GetStats().total_spilled_bytes_disk,
-            0u);
-  EXPECT_EQ(env.db->temp_block_manager()->GetStats().active_stream_files, 0u);
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_GT(env.db->spill_engine()->GetStats().total_spilled_bytes_disk, 0u);
+  EXPECT_EQ(env.db->spill_engine()->GetStats().active_stream_files, 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // 2. Large `UPDATE ... RETURNING` and `DELETE ... RETURNING` under tight
   //    `work_mem` spill cleanly and preserve exact row count & cleanup.
@@ -769,15 +770,15 @@ TEST(InsertSelectReturningTest, DmlReturningTightWorkMemSpillAndCleanup) {
       "UPDATE ret_big SET pad = pad || '_u' RETURNING id, length(pad)");
   EXPECT_EQ(upd.command_tag, "UPDATE 1600");
   ASSERT_EQ(upd.rows.size(), 1600u);
-  EXPECT_EQ(env.db->temp_block_manager()->GetStats().active_stream_files, 0u);
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->spill_engine()->GetStats().active_stream_files, 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
 
   QueryResult del = MustExec(
       *env.session, "DELETE FROM ret_big RETURNING id, pad");
   EXPECT_EQ(del.command_tag, "DELETE 1600");
   ASSERT_EQ(del.rows.size(), 1600u);
-  EXPECT_EQ(env.db->temp_block_manager()->GetStats().active_stream_files, 0u);
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->spill_engine()->GetStats().active_stream_files, 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

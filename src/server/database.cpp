@@ -17,22 +17,22 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"
-#include "common/io/temp_block_manager.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 
 Database::Database(
     DbConfig config, std::string spill_dir, std::unique_ptr<RocksEngine> engine,
-    std::unique_ptr<MemoryManager> memory_manager,
-    std::unique_ptr<TempBlockManager> temp_block_manager,
+    std::unique_ptr<RootMemoryPool> memory_pool,
+    std::unique_ptr<SpillEngine> spill_engine,
     std::unique_ptr<TxnManager> txn_manager,
     std::unique_ptr<SessionRegistry> session_registry,
     std::unique_ptr<Catalog> catalog,
@@ -40,8 +40,8 @@ Database::Database(
     : config_(std::move(config)),
       spill_dir_(std::move(spill_dir)),
       engine_(std::move(engine)),
-      memory_manager_(std::move(memory_manager)),
-      temp_block_manager_(std::move(temp_block_manager)),
+      memory_pool_(std::move(memory_pool)),
+      spill_engine_(std::move(spill_engine)),
       txn_manager_(std::move(txn_manager)),
       session_registry_(std::move(session_registry)),
       catalog_(std::move(catalog)),
@@ -65,7 +65,7 @@ OlapAdmissionGate* Database::olap_gate() const noexcept {
 Database::~Database() {
   // Explicitly stop the intra-query parallel pool and join background
   // maintenance workers BEFORE `catalog_`, `session_registry_`,
-  // `txn_manager_`, `memory_manager_`, and `engine_` member destructors run.
+  // `txn_manager_`, `memory_pool_`, and `engine_` member destructors run.
   if (resource_scheduler_ != nullptr) {
     resource_scheduler_->Stop();
   }
@@ -115,7 +115,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   // Normalize HTAP RocksDB cache, write-buffer, unified total memory budget,
   // background job, and OLAP concurrency knobs strictly BEFORE opening
-  // `RocksEngine` or `MemoryManager`.
+  // `RocksEngine` or `RootMemoryPool`.
   if (normalized.total_memory_budget_bytes > 0) {
     const uint64_t total = std::clamp(normalized.total_memory_budget_bytes,
                                       kMinTotalMemoryBudgetBytes,
@@ -170,7 +170,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     if (normalized.max_query_memory_bytes == 0) {
       normalized.max_query_memory_bytes = std::min<uint64_t>(
           kMaxQueryMemoryCeiling,
-          std::max<uint64_t>(MemoryManager::kMinArbitratedWorkMemBytes,
+          std::max<uint64_t>(RootMemoryPool::kMinArbitratedWorkMemBytes,
                              total - storage_sum));
     } else if (normalized.max_query_memory_bytes > total - storage_sum) {
       return Status::Errorf(
@@ -223,17 +223,19 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     return cleanup_res.status();
   }
 
-  // Construct `MemoryManager` BEFORE `TxnManager` so `TxnWriteBuffer`s share
-  // its lock-free `TxnWriteMemoryCounter` (matching `Database`'s member
-  // destruction order where `txn_manager_` destructs before `memory_manager_`).
+  // Construct `RootMemoryPool` and `SpillEngine` BEFORE `TxnManager` so
+  // `TxnWriteBuffer`s bind to `MemoryPoolKind::TXN_WRITE` and `SpillEngine`
+  // (matching `Database`'s member destruction order where `txn_manager_`
+  // destructs before `spill_engine_` and `memory_pool_`).
   const uint64_t eff_oltp_shield =
       (normalized.max_query_memory_bytes > 0)
           ? std::min<uint64_t>(normalized.max_query_memory_bytes / 4u,
-                               MemoryManager::kMaxOltpShieldReserveBytes)
+                               RootMemoryPool::kMaxOltpShieldReserveBytes)
           : 0u;
-  auto memory_manager = std::make_unique<MemoryManager>(
+  auto memory_pool = std::make_unique<RootMemoryPool>(
       normalized.max_query_memory_bytes, eff_oltp_shield);
-  auto temp_block_manager = std::make_unique<TempBlockManager>(spill_dir);
+  auto spill_engine =
+      std::make_unique<SpillEngine>(SpillEngineConfig{.spill_dir = spill_dir});
 
   const GroupCommitConfig group_commit_config{
       .delay_us = normalized.group_commit_delay_us,
@@ -246,8 +248,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       .spill_dir = spill_dir,
   };
   auto txn_manager = std::make_unique<TxnManager>(
-      engine.get(), normalized.sync_wal, group_commit_config,
-      txn_buffer_config, memory_manager->txn_write_counter());
+      engine.get(), normalized.sync_wal, group_commit_config, txn_buffer_config,
+      memory_pool.get(), spill_engine.get());
   if (!txn_manager->init_status().ok()) {
     return txn_manager->init_status();
   }
@@ -289,8 +291,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   const uint64_t recovered_ts = txn_manager->CurrentTimestamp();
 
   auto db = std::unique_ptr<Database>(new Database(
-      normalized, spill_dir, std::move(engine), std::move(memory_manager),
-      std::move(temp_block_manager), std::move(txn_manager),
+      normalized, spill_dir, std::move(engine), std::move(memory_pool),
+      std::move(spill_engine), std::move(txn_manager),
       std::move(session_registry), std::move(catalog),
       std::move(resource_scheduler)));
 
@@ -335,14 +337,14 @@ DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
   snap.total_memory_budget_bytes = config_.total_memory_budget_bytes;
   snap.max_query_memory_bytes = config_.max_query_memory_bytes;
 
-  if (memory_manager_ != nullptr) {
-    snap.oltp_shield_bytes = memory_manager_->OltpShieldBytes();
-    snap.olap_spillable_bytes = memory_manager_->OlapSpillableBytes();
-    snap.oltp_shielded_bytes = memory_manager_->OltpShieldedBytes();
-    snap.non_spillable_bytes = memory_manager_->NonSpillableBytes();
-    snap.txn_write_bytes = memory_manager_->TxnWriteBytes();
-    snap.query_peak_bytes = memory_manager_->PeakBytes();
-    snap.active_spillable_trackers = memory_manager_->ActiveSpillableTrackers();
+  if (memory_pool_ != nullptr) {
+    snap.oltp_shield_bytes = memory_pool_->OltpShieldBytes();
+    snap.olap_spillable_bytes = memory_pool_->OlapSpillableBytes();
+    snap.oltp_shielded_bytes = memory_pool_->OltpShieldedBytes();
+    snap.non_spillable_bytes = memory_pool_->NonSpillableBytes();
+    snap.txn_write_bytes = memory_pool_->TxnWriteBytes();
+    snap.query_peak_bytes = memory_pool_->QueryPeakBytes();
+    snap.active_spillable_groups = memory_pool_->ActiveSpillableGroups();
   }
 
   if (engine_ != nullptr) {

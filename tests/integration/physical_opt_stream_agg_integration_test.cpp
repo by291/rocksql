@@ -27,7 +27,7 @@
 #include <vector>
 
 #include "common/value.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -138,7 +138,7 @@ TEST(PhysicalOptStreamAggIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNu
             7001);
   ExecOk(*sess, "SET enable_indexscan = on");
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
@@ -238,7 +238,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
     ASSERT_TRUE(sess->ClosePortal("p_dist_early").ok());
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
@@ -336,7 +336,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   }
 
   ExecOk(*sess, "SET plan_cache_mode = auto");
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
@@ -401,7 +401,7 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   }
   ExecOk(*sess2, "SET work_mem = '64MB'");
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }

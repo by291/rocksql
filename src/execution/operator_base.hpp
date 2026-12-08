@@ -37,8 +37,8 @@
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
+#include "common/memory_pool.hpp"
 #include "runtime/data_chunk.hpp"
-#include "common/memory_manager.hpp"
 #include "runtime/validity_mask.hpp"
 
 namespace rocksql {
@@ -481,12 +481,12 @@ class QueryResultSink final
   // Total accumulated logical row count across all coalesced chunks.
   [[nodiscard]] uint64_t total_rows() const noexcept { return total_rows_; }
 
-  // Moves accumulated owned `DataChunk`s out in O(1). When `dst_tracker !=
-  // nullptr`, transfers tracked bytes zero-spike via `TransferBytesTo()` so
+  // Moves accumulated owned `DataChunk`s out in O(1). When `dst_pool !=
+  // nullptr`, transfers tracked bytes zero-spike via `TransferTo()` so
   // suspended `Portal`s never lose continuous accounting; when `nullptr`,
   // releases `tracker_` immediately for embedded `Session::Execute()` callers.
   [[nodiscard]] std::vector<DataChunk> TakeChunks(
-      MemoryTracker* dst_tracker = nullptr) noexcept;
+      OperatorMemoryPool* dst_pool = nullptr) noexcept;
 
   // Materializes all buffered rows as `std::vector<std::vector<Value>>`,
   // clearing `chunks_` and releasing `tracker_` immediately.
@@ -494,7 +494,7 @@ class QueryResultSink final
 
   // Parallel worker support: spawns an independent worker-local chunk sink
   // sharing `exec_ctx_` and merges worker chunks in deterministic `worker_id`
-  // order via zero-spike `MemoryTracker::TransferBytesTo()`.
+  // order via zero-spike `OperatorMemoryPool::TransferTo()`.
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
 
  protected:
@@ -504,7 +504,7 @@ class QueryResultSink final
  private:
   const ExecContext* exec_ctx_ = nullptr;
   bool discard_results_ = false;
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   std::vector<DataChunk> chunks_;
   std::vector<LogicalType> column_types_;
   uint64_t total_rows_ = 0;

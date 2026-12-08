@@ -10,13 +10,13 @@
 //      64-byte-aligned RAII aggregate accumulator replacing both legacy
 //      `ScopedAggState` and `StreamingAggSlot`.
 //
-//   2. `WindowPartitionStore` (over `TempBlockManager`):
+//   2. `WindowPartitionStore` (over `SpillEngine`):
 //      Single-representation paged partition storage:
 //        - In-memory fast path keeps sealed `DataChunk` pages resident with
 //          zero serialization and zero disk I/O.
 //        - Oversized partitions cut pages in O(1) (`min = 1` row, bounded by
 //          both `target_page_bytes` and `max_page_rows`), destroy resident
-//          chunks strictly BEFORE calling `TempBlockManager::CreateBlock()`
+//          chunks strictly BEFORE calling `SpillEngine::CreateBlock()`
 //          (zero double-bill spike), and decode at most 2 spilled pages at a
 //          time (`PRIMARY` + `AUX`) with `AuxSwitchHook` ref-release discipline.
 //
@@ -61,7 +61,7 @@ constexpr uint32_t kActiveSyncRowStride = 64;
 }
 
 // Appends a length-prefixed serialized row (`[uint32_t len][row_bytes]`) onto
-// a block payload buffer destined for `TempBlockManager::CreateBlock`.
+// a block payload buffer destined for `SpillEngine::CreateBlock`.
 void AppendLengthPrefixedRow(std::string_view row_bytes,
                              std::vector<uint8_t>* out) {
   const uint32_t len = static_cast<uint32_t>(row_bytes.size());
@@ -182,14 +182,14 @@ ScopedAggState::~ScopedAggState() noexcept {
 
 WindowPartitionStore::WindowPartitionStore(
     const std::vector<LogicalType>& child_types, const RowLayout& child_layout,
-    MemoryTracker* tracker, const ExecContext* exec_ctx,
-    const std::string& spill_dir, TbmResolver tbm_resolver)
+    OperatorMemoryPool* tracker, const ExecContext* exec_ctx,
+    const std::string& spill_dir, SpillEngineResolver spill_engine_resolver)
     : child_types_(&child_types),
       child_layout_(&child_layout),
       tracker_(tracker),
       exec_ctx_(exec_ctx),
       spill_dir_(spill_dir),
-      tbm_resolver_(std::move(tbm_resolver)) {}
+      spill_engine_resolver_(std::move(spill_engine_resolver)) {}
 
 WindowPartitionStore::~WindowPartitionStore() noexcept { Reset(); }
 
@@ -268,20 +268,20 @@ void WindowPartitionStore::SealActiveResidentChunk() {
 
 Status WindowPartitionStore::CreateSpilledBlockPage(
     uint64_t start_row, uint32_t row_count, std::vector<uint8_t> block_buf,
-    TempBlockManager* tbm, std::vector<WindowPageMeta>* out) {
-  auto id_res = tbm->CreateBlock(std::move(block_buf), tracker_,
-                                 SpillCompressionForExec(exec_ctx_));
+    SpillEngine* spill_engine, std::vector<WindowPageMeta>* out) {
+  auto id_res = spill_engine->CreateBlock(std::move(block_buf), tracker_,
+                                          SpillCompressionForExec(exec_ctx_));
   if (!id_res.ok()) {
     return id_res.status();
   }
 
-  const TempBlockId block_id = id_res.value();
-  TempBlockHandle handle(tbm, block_id);
+  const SpillBlockId block_id = id_res.value();
+  SpillBlockHandle handle(spill_engine, block_id);
 
   // If cooperative pressure remains above `work_mem` after block creation,
   // explicitly evict this block so RAM returns strictly below budget.
   if (tracker_ != nullptr && tracker_->ShouldSpill()) {
-    if (Status st = tbm->EvictBlock(block_id); !st.ok()) {
+    if (Status st = spill_engine->EvictBlock(block_id); !st.ok()) {
       return st;
     }
   }
@@ -299,11 +299,11 @@ Status WindowPartitionStore::FlushActiveSpillPage() {
     return Status::Ok();
   }
 
-  TempBlockManager* tbm = tbm_resolver_();
-  if (tbm == nullptr) {
+  SpillEngine* spill_engine = spill_engine_resolver_();
+  if (spill_engine == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "WindowPartitionStore::FlushActiveSpillPage: missing TempBlockManager");
+        "WindowPartitionStore::FlushActiveSpillPage: missing SpillEngine");
   }
 
   const uint32_t rows = active_spill_rows_;
@@ -315,8 +315,8 @@ Status WindowPartitionStore::FlushActiveSpillPage() {
   active_page_start_row_ += rows;
   max_page_rows_observed_ = std::max(max_page_rows_observed_, rows);
 
-  return CreateSpilledBlockPage(start_row, rows, std::move(block_buf), tbm,
-                                &pages_);
+  return CreateSpilledBlockPage(start_row, rows, std::move(block_buf),
+                                spill_engine, &pages_);
 }
 
 Status WindowPartitionStore::TransitionToSpilled() {
@@ -324,11 +324,11 @@ Status WindowPartitionStore::TransitionToSpilled() {
     return Status::Ok();
   }
 
-  TempBlockManager* tbm = tbm_resolver_();
-  if (tbm == nullptr) {
+  SpillEngine* spill_engine = spill_engine_resolver_();
+  if (spill_engine == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "WindowPartitionStore::TransitionToSpilled: missing TempBlockManager");
+        "WindowPartitionStore::TransitionToSpilled: missing SpillEngine");
   }
 
   // Recompute `target_page_bytes_` from current cooperative `eff_wm` so any
@@ -336,7 +336,7 @@ Status WindowPartitionStore::TransitionToSpilled() {
   const uint64_t eff_wm =
       (tracker_ != nullptr && tracker_->EffectiveWorkMemBytes() > 0)
           ? tracker_->EffectiveWorkMemBytes()
-          : MemoryManager::kMinArbitratedWorkMemBytes;
+          : RootMemoryPool::kMinArbitratedWorkMemBytes;
   target_page_bytes_ =
       std::max<uint64_t>(kMinWindowPageTargetBytes, eff_wm / 8u);
 
@@ -405,7 +405,8 @@ Status WindowPartitionStore::TransitionToSpilled() {
     }
 
     // ZERO DOUBLE-BILL INVARIANT: destroy `p.resident_chunk` and release its
-    // tracked bytes strictly BEFORE creating the replacement `TempBlockHandle`s.
+    // tracked bytes strictly BEFORE creating the replacement
+    // `SpillBlockHandle`s.
     p.resident_chunk.reset();
     if (tracker_ != nullptr && p.resident_tracked_bytes > 0) {
       tracker_->Release(p.resident_tracked_bytes);
@@ -415,7 +416,7 @@ Status WindowPartitionStore::TransitionToSpilled() {
     for (SerializedSubPage& sub : sub_pages) {
       new_max_rows = std::max(new_max_rows, sub.row_count);
       if (Status st = CreateSpilledBlockPage(sub.start_row, sub.row_count,
-                                             std::move(sub.buf), tbm,
+                                             std::move(sub.buf), spill_engine,
                                              &spilled_pages);
           !st.ok()) {
         return st;
@@ -510,11 +511,12 @@ Status WindowPartitionStore::FinishIngestion() {
   // Ensure `spill=` telemetry is always recorded when spill mode was entered
   // (e.g., when resident pages shrank below `work_mem` after freeing chunk
   // slack during `TransitionToSpilled()`).
-  if (spilled_ && tracker_ != nullptr && tracker_->spilled_bytes() == 0 &&
+  if (spilled_ && tracker_ != nullptr && tracker_->SpilledBytesDisk() == 0 &&
       !pages_.empty() && pages_[0].block) {
-    TempBlockManager* tbm = tbm_resolver_();
-    if (tbm != nullptr) {
-      if (Status st = tbm->EvictBlock(pages_[0].block.id()); !st.ok()) {
+    SpillEngine* spill_engine = spill_engine_resolver_();
+    if (spill_engine != nullptr) {
+      if (Status st = spill_engine->EvictBlock(pages_[0].block.id());
+          !st.ok()) {
         return st;
       }
     }
@@ -593,21 +595,21 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
   }
 
   // 4. Miss: notify hook (for `AUX`) and release previous decoded chunk
-  //    strictly BEFORE pinning the incoming block from `TempBlockManager` so
+  //    strictly BEFORE pinning the incoming block from `SpillEngine` so
   //    old decoded RAM and incoming raw block bytes never overlap.
   if (slot == PinSlot::AUX) {
     NotifyAuxSwitch();
   }
   ReleaseSlot(slot);
 
-  TempBlockManager* tbm = tbm_resolver_();
-  if (tbm == nullptr) {
+  SpillEngine* spill_engine = spill_engine_resolver_();
+  if (spill_engine == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "WindowPartitionStore::LoadPage: missing TempBlockManager");
+        "WindowPartitionStore::LoadPage: missing SpillEngine");
   }
 
-  auto pin_res = tbm->PinBlock(meta.block.id());
+  auto pin_res = spill_engine->PinBlock(meta.block.id());
   if (!pin_res.ok()) {
     return pin_res.status();
   }
@@ -667,8 +669,8 @@ Result<const DataChunk*> WindowPartitionStore::LoadPage(uint32_t page_idx,
 
   ds.chunk.SetCardinality(loaded);
 
-  // Release the `TempBlockManager` pin BEFORE reserving decoded chunk bytes so
-  // TBM can freely evict the raw block under tight `work_mem`.
+  // Release the `SpillEngine` pin BEFORE reserving decoded chunk bytes so
+  // `SpillEngine` can freely evict the raw block under tight `work_mem`.
   guard.Reset();
 
   ds.tracked_bytes = EstimateChunkMemoryBytes(ds.chunk);
@@ -753,7 +755,7 @@ uint64_t WindowPageSegmentTree::EstimateFixedBytes(
 
 WindowPageSegmentTree::WindowPageSegmentTree(const AggregateExecSpec& spec,
                                              size_t page_count,
-                                             MemoryTracker* tracker)
+                                             OperatorMemoryPool* tracker)
     : spec_(spec), tracker_(tracker) {
   leaf_base_ = 1;
   while (leaf_base_ < page_count) {

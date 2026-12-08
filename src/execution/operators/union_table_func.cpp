@@ -6,7 +6,7 @@
 //   - `PhysicalTableFuncSource`: Generic `TableFunction` driver.
 //   - `UnionState` / `UnionSink` / `UnionSource`: Memory-tracked, spillable
 //     `UNION ALL` materialization pipeline breaker backed by compact columnar
-//     `TupleDataCollection`s and framed `TempBlockStream` (`LZ4`/`Zstd`).
+//     `TupleDataCollection`s and framed `SpillStream` (`LZ4`/`Zstd`).
 //     - Each DAG branch `bi` writes lock-free into its own `branches[bi]`
 //       buffer sharing a single `SpillableStageGroup`.
 //     - Parallel workers combine deterministically in `worker_id` order
@@ -14,7 +14,7 @@
 //       exceed `work_mem`.
 //     - `UnionSource` emits rows in exact deterministic branch order
 //       (`0 .. B-1`) via vectorized `GatherColumns` (in-memory) or
-//       `TempBlockStream::Reader` (spilled), with lock-free parallel range
+//       `SpillStream::Reader` (spilled), with lock-free parallel range
 //       slicing whenever all branches stay resident.
 // =============================================================================
 
@@ -33,6 +33,7 @@
 
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -170,8 +171,8 @@ namespace {
   if (ctx == nullptr) {
     return false;
   }
-  const TempBlockManager* tbm = ctx->services.temp_block_manager;
-  if (tbm != nullptr && !tbm->spill_dir().empty()) {
+  const SpillEngine* engine = SpillEngineForExec(ctx);
+  if (engine != nullptr && !engine->spill_dir().empty()) {
     return true;
   }
   return !ctx->config.spill_dir.empty();
@@ -182,14 +183,11 @@ namespace {
 UnionState::BranchBuffer::BranchBuffer(
     std::vector<LogicalType> types, const ExecContext* ctx,
     std::shared_ptr<SpillableStageGroup> group)
-    : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
-              CanSpillUnionContext(ctx) ? ctx->config.work_mem_bytes : 0,
-              ExecMemoryClass(ctx)),
-      layout(std::move(types)) {
-  if (group != nullptr) {
-    tracker.AttachStageGroup(std::move(group));
-  }
-}
+    : tracker(MakeOperatorPool(
+          ctx, CanSpillUnionContext(ctx) ? ctx->config.work_mem_bytes : 0u,
+          CanSpillUnionContext(ctx) && ctx->config.work_mem_bytes > 0u,
+          std::move(group))),
+      layout(std::move(types)) {}
 
 UnionState::BranchBuffer::~BranchBuffer() noexcept { Cleanup(); }
 
@@ -206,10 +204,10 @@ UnionState::UnionState(std::vector<LogicalType> types, const ExecContext* ctx,
       exec_ctx(ctx),
       telemetry(tel),
       plan_node(node) {
-  if (ctx != nullptr && ctx->services.memory_manager != nullptr &&
+  if (ctx != nullptr && ctx->services.memory_pool != nullptr &&
       CanSpillUnionContext(ctx)) {
     stage_group =
-        std::make_shared<SpillableStageGroup>(ctx->services.memory_manager);
+        std::make_shared<SpillableStageGroup>(ctx->services.memory_pool);
   }
 }
 
@@ -247,11 +245,10 @@ Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
 
   std::string dir;
   SpillCompressionCodec codec = SpillCompressionCodec::LZ4;
-  TempBlockManager* tbm = nullptr;
+  SpillEngine* engine = SpillEngineForExec(exec_ctx);
   if (exec_ctx != nullptr) {
-    tbm = exec_ctx->services.temp_block_manager;
-    dir = (tbm != nullptr && !tbm->spill_dir().empty())
-              ? tbm->spill_dir()
+    dir = (engine != nullptr && !engine->spill_dir().empty())
+              ? engine->spill_dir()
               : exec_ctx->config.spill_dir;
     codec = exec_ctx->config.spill_compression;
   }
@@ -262,7 +259,7 @@ Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
         "UNION spill requested without configured spill directory");
   }
 
-  buf->spill_file.Configure(std::move(dir), "union", codec, tbm);
+  buf->spill_file.Configure(std::move(dir), "union", codec, engine);
 
   if (buf->in_mem_tuples != nullptr) {
     const uint64_t n = buf->in_mem_tuples->RowCount();
@@ -323,7 +320,7 @@ Status UnionState::AppendChunkToBranch(BranchBuffer* buf,
   // `spill_dir`), enforce global `max_query_memory_bytes` before appending so
   // unbounded `UNION ALL` still fails cleanly with `53200 OUT_OF_MEMORY`.
   if (!CanSpill() && exec_ctx != nullptr &&
-      exec_ctx->services.memory_manager != nullptr) {
+      exec_ctx->services.memory_pool != nullptr) {
     const uint64_t est = EstimateChunkSlicePayloadBytes(chunk, 0, row_count);
     if (est > 0) {
       if (!buf->tracker.TryReserveNonSpillable(est)) {
@@ -363,9 +360,8 @@ Status UnionState::FinalizeBranch(BranchBuffer* buf) {
       return st;
     }
     if (buf->spill_file.TotalDiskBytes() > 0) {
-      buf->tracker.RecordSpill(buf->spill_file.TotalDiskBytes(),
-                               /*spill_runs=*/1,
-                               buf->spill_file.TotalUncompressedBytes());
+      buf->tracker.RecordSpill(buf->spill_file.TotalUncompressedBytes(),
+                               buf->spill_file.TotalDiskBytes(), /*runs=*/1);
     }
   }
 
@@ -379,10 +375,10 @@ void UnionState::ReportBranchTelemetry(BranchBuffer* buf) noexcept {
   }
 
   std::lock_guard<std::mutex> lk(tel_mu);
-  const uint64_t peak = buf->tracker.peak_bytes();
-  const uint64_t spilled_disk = buf->tracker.spilled_bytes();
-  const uint64_t spilled_raw = buf->tracker.spilled_uncompressed_bytes();
-  const uint32_t spill_runs = buf->tracker.spill_count();
+  const uint64_t peak = buf->tracker.PeakBytes();
+  const uint64_t spilled_disk = buf->tracker.SpilledBytesDisk();
+  const uint64_t spilled_raw = buf->tracker.SpilledBytesRaw();
+  const uint32_t spill_runs = buf->tracker.SpillCount();
 
   if (peak > 0 || spilled_disk > 0 || spill_runs > 0) {
     telemetry->RecordMemoryStats(plan_node, peak, spilled_disk, spill_runs,
@@ -545,10 +541,10 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
         any_spilled = true;
       }
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-          w->state_->legacy_branch->tracker.peak_bytes() > 0) {
+          w->state_->legacy_branch->tracker.PeakBytes() > 0) {
         std::lock_guard<std::mutex> lk(state_->tel_mu);
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, w->state_->legacy_branch->tracker.peak_bytes(),
+            state_->plan_node, w->state_->legacy_branch->tracker.PeakBytes(),
             0, 0);
       }
     }
@@ -572,7 +568,7 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
         if (Status st = src->spill_file.Flush(); !st.ok()) {
           return st;
         }
-        TempBlockStream::Reader reader = src->spill_file.NewReader();
+        SpillStream::Reader reader = src->spill_file.NewReader();
         if (!reader.status().ok()) {
           return reader.status();
         }
@@ -666,8 +662,8 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
       // `target` (safe because `target->tracker` uses `NON_SPILLABLE` bucket
       // whenever `!state_->CanSpill()`).
       if (!state_->CanSpill() && state_->exec_ctx != nullptr &&
-          state_->exec_ctx->services.memory_manager != nullptr) {
-        const uint64_t est = src->tracker.used_bytes();
+          state_->exec_ctx->services.memory_pool != nullptr) {
+        const uint64_t est = src->tracker.UsedBytes();
         if (est > 0) {
           if (!target->tracker.TryReserveNonSpillable(est)) {
             cleanup_workers();
@@ -812,7 +808,7 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
       continue;
     }
 
-    // Spilled branch path: stream deserialized records from `TempBlockStream`.
+    // Spilled branch path: stream deserialized records from `SpillStream`.
     if (!spill_reader_.has_value()) {
       spill_reader_.emplace(cur->spill_file.NewReader());
       if (!spill_reader_->status().ok()) {

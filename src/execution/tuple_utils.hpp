@@ -119,8 +119,8 @@ struct ProjectedColumnTarget {
 // Computes a deterministic owned-memory byte estimate for `chunk` across all
 // columns: fixed slot buffers, validity masks, variable-length `TEXT`/`BYTEA`/
 // `JSONB` string payload bytes, and recursive `ARRAY`/`STRUCT` child vectors.
-// Used for exact `MemoryTracker` accounting on `QueryResultSink`, materialized
-// `Portal`s, and `WindowPageCache`.
+// Used for exact `OperatorMemoryPool` accounting on `QueryResultSink`,
+// materialized `Portal`s, and `WindowPageCache`.
 [[nodiscard]] uint64_t EstimateChunkMemoryBytes(
     const DataChunk& chunk) noexcept;
 

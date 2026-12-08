@@ -77,15 +77,15 @@
 #include <string_view>
 #include <vector>
 
+#include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "common/timezone.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
 #include "optimizer/optimizer_context.hpp"
+#include "runtime/data_chunk.hpp"
 #include "planner/logical_plan.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/metadata_lock_planner.hpp"
@@ -484,20 +484,22 @@ class Session {
     std::optional<Status> failed_status;
     std::unique_ptr<StreamingQueryState> stream;
     std::vector<ColumnSchema> materialized_columns;
+
+    // Non-spillable query & operator pool accounting for `materialized_chunks`
+    // while this portal is suspended; released immediately at EOF
+    // (`!suspended`), on error/abort, on re-bind, or on `ClosePortal()` /
+    // `~Portal()`.
+    std::shared_ptr<QueryMemoryPool> materialized_query_pool;
+    std::unique_ptr<OperatorMemoryPool> materialized_pool;
     std::vector<DataChunk> materialized_chunks;
     std::string materialized_command_tag;
     size_t chunk_cursor = 0;
     size_t row_in_chunk_cursor = 0;
 
-    // Non-spillable tracker accounting for `materialized_chunks` while this
-    // portal is suspended; released immediately at EOF (`!suspended`), on
-    // error/abort, on re-bind, or on `ClosePortal()` / `~Portal()`.
-    std::unique_ptr<MemoryTracker> materialized_tracker;
-
     // Clears all materialized state (results, cursors, and tracked RAM).
     void ResetMaterializedState() noexcept;
 
-    // Releases materialized chunk buffers and `materialized_tracker` once
+    // Releases materialized chunk buffers and `materialized_pool` once
     // the portal reaches EOF while retaining `materialized_columns` and
     // `materialized_command_tag` for PostgreSQL re-execute semantics.
     void ReleaseMaterializedPayload() noexcept;

@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "planner/physical_expr.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "runtime/chunk_utils.hpp"
@@ -668,11 +668,11 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
   }
 
   // 1. Tight global memory limit (`32 KiB`) rejects oversized `VALUES` payload
-  //    cleanly with `53200 OUT_OF_MEMORY` and leaves `CurrentBytes() == 0`.
+  //    cleanly with `53200 OUT_OF_MEMORY` and leaves `QueryCurrentBytes() == 0`.
   {
-    MemoryManager tight_mgr(/*max_query_memory_bytes=*/32 * 1024);
+    RootMemoryPool tight_mgr(/*max_query_memory_bytes=*/32 * 1024);
     ExecContext ctx;
-    ctx.services.memory_manager = &tight_mgr;
+    ctx.services.memory_pool = &tight_mgr;
 
     PhysicalValues vals(types, &rows, &ctx);
     DataChunk out;
@@ -681,15 +681,15 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
     auto res = vals.GetData(&out);
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::OUT_OF_MEMORY);
-    EXPECT_EQ(tight_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(tight_mgr.QueryCurrentBytes(), 0u);
   }
 
   // 2. Sufficient memory limit evaluates both non-constant and constant cells
   //    and releases all tracked bytes cleanly upon EOF / `Close()`.
   {
-    MemoryManager ample_mgr(/*max_query_memory_bytes=*/4 * 1024 * 1024);
+    RootMemoryPool ample_mgr(/*max_query_memory_bytes=*/4 * 1024 * 1024);
     ExecContext ctx;
-    ctx.services.memory_manager = &ample_mgr;
+    ctx.services.memory_pool = &ample_mgr;
 
     PhysicalValues vals(types, &rows, &ctx);
     DataChunk out;
@@ -708,7 +708,7 @@ TEST(VectorExecTest, PhysicalValuesMemoryLimitAndLazyEval) {
       total_rows += out.size();
     }
     EXPECT_EQ(total_rows, 400u);
-    EXPECT_EQ(ample_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(ample_mgr.QueryCurrentBytes(), 0u);
   }
 }
 

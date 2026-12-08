@@ -24,18 +24,18 @@
 #include <string>
 #include <vector>
 
-#include "planner/physical_expr.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
-#include "runtime/tuple_data_collection.hpp"
 #include "function/aggregate_function.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
+#include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 
@@ -54,7 +54,7 @@ struct StreamAggDistinctTracker {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   explicit StreamAggDistinctTracker(RowLayout key_layout,
-                                    MemoryTracker* mem_tracker)
+                                    OperatorMemoryPool* mem_tracker)
       : layout(std::move(key_layout)),
         keys(std::make_unique<TupleDataCollection>(layout, mem_tracker)),
         ht(mem_tracker) {}
@@ -69,7 +69,7 @@ struct StreamAggDistinctTracker {
     if (keys != nullptr) {
       keys->Reset();
     }
-    for (TempBlockStream& part : spill_partitions) {
+    for (SpillStream& part : spill_partitions) {
       part.Reset();
     }
     spill_partitions.clear();
@@ -79,7 +79,7 @@ struct StreamAggDistinctTracker {
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> keys;
   LinearProbingHashTable ht;
-  std::vector<TempBlockStream> spill_partitions;
+  std::vector<SpillStream> spill_partitions;
   bool spilled = false;
 };
 
@@ -130,7 +130,7 @@ class PhysicalStreamAgg final : public PhysicalOperator {
                                                   size_t out_row);
 
   // Declared FIRST for safe RAII destruction ordering.
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;

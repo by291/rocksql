@@ -5,7 +5,7 @@
 // End-to-end integration tests for Stage-Boundary AQE and PSP caching:
 //   1. All four stage-boundary AQE mechanisms (`empty-build-skip`,
 //      `inlj-to-hashjoin`, `build-probe-swap`, `dop-adjusted`) with full
-//      result parity against `enable_aqe = off` and zero `MemoryManager` leaks.
+//      result parity against `enable_aqe = off` and zero `RootMemoryPool` leaks.
 //   2. Multi-variant Parameter-Sensitive Plan Cache (PSP) across skewed MCV
 //      equality, paired range `BETWEEN`, multi-table joins, streaming portals
 //      (`max_rows`), and `ANALYZE` / DDL / GUC invalidation.
@@ -23,7 +23,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -169,7 +169,7 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
                ") SELECT SUM(v) FROM c",
                "aqe=[dop-adjusted]");
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
@@ -272,7 +272,7 @@ TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
     EXPECT_EQ(res.value().rows[0][0].GetInt8(), 1);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

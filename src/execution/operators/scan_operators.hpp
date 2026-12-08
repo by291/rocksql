@@ -26,8 +26,8 @@
 
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -587,8 +587,9 @@ class PhysicalIndexScan final : public PhysicalSource {
 
 // Multi-index PK-RID merge scan combining `2..8` MVCC-visible index branches
 // via sorted deduplicated PK union (`BITMAP_OR`) or intersection (`BITMAP_AND`)
-// followed by clustered ascending PK base-table fetches, with `MemoryTracker`
-// `work_mem` fallback to full-width-filtered streaming `SeqScan`.
+// followed by clustered ascending PK base-table fetches, with
+// `OperatorMemoryPool` `work_mem` fallback to full-width-filtered streaming
+// `SeqScan`.
 class PhysicalMultiIndexScan final : public PhysicalSource {
  public:
   PhysicalMultiIndexScan(std::shared_ptr<const TableCatalogEntry> table,
@@ -624,7 +625,7 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
 
   // Declared FIRST so all tracked PK vectors release memory before `tracker_`
   // destructs.
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
 
   std::shared_ptr<const TableCatalogEntry> table_;
   MultiIndexCombineOp combine_op_ = MultiIndexCombineOp::BITMAP_OR;
@@ -666,9 +667,10 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
 //
 // Borrows `PhysicalValuesNode::rows` directly (zero 2x `CloneBoundRows` heap
 // spike) because every `PipelineExecutor` caller guarantees `PhysicalPlanNode`
-// outlives execution, accounts inline payload memory against `MemoryTracker`
-// (`TryReserveNonSpillable`), lazily allocates reusable `eval_vecs_` only when
-// non-constant cells are present, and checks cooperative cancellation.
+// outlives execution, accounts inline payload memory against
+// `OperatorMemoryPool` (`TryReserveNonSpillable`), lazily allocates reusable
+// `eval_vecs_` only when non-constant cells are present, and checks
+// cooperative cancellation.
 class PhysicalValues final : public PhysicalSource {
  public:
   PhysicalValues(
@@ -700,7 +702,7 @@ class PhysicalValues final : public PhysicalSource {
 
   // `tracker_` declared BEFORE `eval_vecs_` so vectors destruct before the
   // tracker releases accounted bytes.
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   std::vector<LogicalType> output_types_;
   const std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>* rows_ref_ =
       nullptr;
@@ -891,7 +893,7 @@ class PhysicalTableFuncSource final : public PhysicalSource {
 // Supports two modes:
 //   - Lock-free per-branch slots (`InitBranches(num_branches)`): each branch
 //     `bi` writes exclusively into `branches[bi]` (compact `TupleDataCollection`
-//     + `TempBlockStream` spill when `work_mem` is exceeded) so independent DAG
+//     + `SpillStream` spill when `work_mem` is exceeded) so independent DAG
 //     `UNION` branches run concurrently with zero mutex contention while
 //     preserving exact deterministic branch order `0 .. total_branches - 1`.
 //   - Legacy single-slot buffer (`legacy_branch`): preserved for direct unit
@@ -899,14 +901,14 @@ class PhysicalTableFuncSource final : public PhysicalSource {
 struct UnionState {
   // Independent memory-tracked + spillable buffer for one UNION branch (or the
   // legacy single-slot buffer). Pointer-stable via `std::unique_ptr` because
-  // `MemoryTracker` is non-movable.
+  // `OperatorMemoryPool` is non-movable.
   struct BranchBuffer {
     // Declared FIRST so C++ reverse member destruction frees `in_mem_tuples`
-    // and `spill_file` strictly before `~MemoryTracker()`.
-    MemoryTracker tracker;
+    // and `spill_file` strictly before `~OperatorMemoryPool()`.
+    OperatorMemoryPool tracker;
     RowLayout layout;
     std::unique_ptr<TupleDataCollection> in_mem_tuples;
-    TempBlockStream spill_file;
+    SpillStream spill_file;
     std::string ser_buf;
     bool spilled = false;
     uint64_t row_count = 0;
@@ -1013,7 +1015,7 @@ class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
 
 // Streaming source emitting concatenated rows from `UnionState` (either
 // gathered directly from in-memory `TupleDataCollection`s or streamed from
-// `TempBlockStream::Reader`s in deterministic branch order `0 .. B-1`).
+// `SpillStream::Reader`s in deterministic branch order `0 .. B-1`).
 class UnionSource final : public PhysicalSource {
  public:
   UnionSource(std::shared_ptr<UnionState> state,
@@ -1051,7 +1053,7 @@ class UnionSource final : public PhysicalSource {
   std::vector<LogicalType> output_types_;
   size_t branch_cursor_ = 0;
   uint64_t cursor_ = 0;
-  std::optional<TempBlockStream::Reader> spill_reader_;
+  std::optional<SpillStream::Reader> spill_reader_;
 };
 
 }  // namespace rocksql

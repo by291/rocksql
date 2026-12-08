@@ -15,7 +15,7 @@
 //   This internal header MUST NEVER be included by `dml_operators.hpp` or
 //   external modules; `PhysicalUpdate` holds `UpdatePlanBuffer` via an opaque
 //   `std::unique_ptr` PIMPL so `dml_operators.hpp` remains decoupled from
-//   `txn/spill_store.hpp`.
+//   `common/io/sorted_spill_file.hpp`.
 // =============================================================================
 
 #include <cstddef>
@@ -27,12 +27,13 @@
 #include <string_view>
 #include <vector>
 
+#include "common/io/sorted_spill_file.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/value.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operators/dml_operators.hpp"
 #include "execution/operators/epq_helpers.hpp"
-#include "txn/spill_store.hpp"
 
 namespace rocksql {
 
@@ -57,9 +58,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
       const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
       std::span<const size_t> affected_index_indices,
       SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4,
-      MemoryManager* memory_manager = nullptr,
-      MemoryClass mem_class = MemoryClass::STANDARD,
-      TempBlockManager* temp_block_manager = nullptr);
+      const ExecContext* exec_ctx = nullptr);
 
   ~UpdatePlanBuffer() noexcept;
 
@@ -83,7 +82,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   template <typename Fn>
   [[nodiscard]] Status ForEachPlan(Fn&& fn) {
     if (plans_spill_.RecordCount() > 0) {
-      TempBlockStream::Reader reader = plans_spill_.NewReader();
+      SpillStream::Reader reader = plans_spill_.NewReader();
       RowMutationPlan decoded;
       while (reader.Valid()) {
         if (Status dec_st = DecodePlan(reader.Payload(), &decoded);
@@ -144,7 +143,7 @@ struct PhysicalUpdate::UpdatePlanBuffer {
   [[nodiscard]] Status FlushTargets();
   void SyncTracker() noexcept;
 
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   const TableCatalogEntry* table_ = nullptr;
   Transaction* txn_ = nullptr;
   bool modifies_pk_ = false;
@@ -155,15 +154,15 @@ struct PhysicalUpdate::UpdatePlanBuffer {
 
   std::vector<RowMutationPlan> plans_mem_;
   size_t plans_mem_bytes_ = 0;
-  TempBlockStream plans_spill_;
+  SpillStream plans_spill_;
 
   std::set<std::string, std::less<>> vacated_mem_;
   size_t vacated_mem_bytes_ = 0;
-  SortedSpillStore vacated_spill_;
+  SortedSpillFile vacated_spill_;
 
   std::set<std::string, std::less<>> target_mem_;
   size_t target_mem_bytes_ = 0;
-  SortedSpillStore target_spill_;
+  SortedSpillFile target_spill_;
 
   uint64_t projected_write_bytes_ = 0;
   uint64_t row_count_ = 0;

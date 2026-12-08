@@ -9,9 +9,9 @@
 // Hard Invariants:
 //   - `HashAggState::DestroyActiveGroups()` invokes non-trivial aggregate
 //     `destroy` hooks strictly BEFORE `state_arena.Reset()`.
-//   - Every `TempBlockStream` created for distinct trackers, raw sink
+//   - Every `SpillStream` created for distinct trackers, raw sink
 //     partitions, or partial-aggregate partitions is wired to
-//     `TempBlockManagerForExec(state->exec_ctx)`.
+//     `SpillEngineForExec(state->exec_ctx)`.
 // =============================================================================
 
 #include "execution/operators/hash_agg_internal.hpp"
@@ -137,7 +137,7 @@ Status UpdateGroupAggregate(HashAggState* state, size_t agg_idx,
         &dt->spill_partitions, state->spill_dir,
         fmt::format("hashagg_dist_a{}", agg_idx), /*depth=*/0,
         HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
-        TempBlockManagerForExec(state->exec_ctx));
+        SpillEngineForExec(state->exec_ctx));
     dt->spilled = true;
   };
 
@@ -202,7 +202,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
     // Flush all non-empty top-level distinct spill files onto a local worklist.
     std::vector<HashAggState::PendingPartition> worklist;
-    for (TempBlockStream& part : dt->spill_partitions) {
+    for (SpillStream& part : dt->spill_partitions) {
       if (part.RecordCount() == 0) {
         part.Reset();
         continue;
@@ -210,10 +210,10 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       if (Status st = part.Flush(); !st.ok()) {
         return st;
       }
-      state->tracker.RecordSpill(part.TotalDiskBytes(), 1,
-                                 part.TotalUncompressedBytes());
+      state->tracker.RecordSpill(part.TotalUncompressedBytes(),
+                                 part.TotalDiskBytes(), /*runs=*/1);
       worklist.push_back(HashAggState::PendingPartition{
-          std::move(part), TempBlockStream{}, /*depth=*/0});
+          std::move(part), SpillStream{}, /*depth=*/0});
     }
     dt->spill_partitions.clear();
 
@@ -250,19 +250,19 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
 
       const uint64_t seed = HashSeedForDepth(part.depth + 1);
       bool part_frozen = false;
-      std::vector<TempBlockStream> child_parts;
+      std::vector<SpillStream> child_parts;
 
       auto freeze_distinct_part = [&]() {
         InitSpillPartitionFiles(
             &child_parts, state->spill_dir, fmt::format("hashagg_dist_a{}", j),
             part.depth + 1, HashAggState::kNumPartitions,
             SpillCompressionForExec(state->exec_ctx),
-            TempBlockManagerForExec(state->exec_ctx));
+            SpillEngineForExec(state->exec_ctx));
         part_frozen = true;
       };
 
       {
-        TempBlockStream::Reader reader = part.file.NewReader();
+        SpillStream::Reader reader = part.file.NewReader();
         if (!reader.status().ok()) {
           return reader.status();
         }
@@ -357,7 +357,7 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
       part.file.Reset();
 
       if (part_frozen) {
-        for (TempBlockStream& child : child_parts) {
+        for (SpillStream& child : child_parts) {
           if (child.RecordCount() == 0) {
             child.Reset();
             continue;
@@ -365,10 +365,10 @@ Status DrainSpilledDistinctTrackers(HashAggState* state) {
           if (Status st = child.Flush(); !st.ok()) {
             return st;
           }
-          state->tracker.RecordSpill(child.TotalDiskBytes(), 1,
-                                     child.TotalUncompressedBytes());
+          state->tracker.RecordSpill(child.TotalUncompressedBytes(),
+                                     child.TotalDiskBytes(), /*runs=*/1);
           worklist.push_back(HashAggState::PendingPartition{
-              std::move(child), TempBlockStream{}, part.depth + 1});
+              std::move(child), SpillStream{}, part.depth + 1});
         }
       }
     }
@@ -660,7 +660,7 @@ void EnsurePartialAggPartitions(HashAggState* state) {
       &state->partial_agg_partitions, state->spill_dir, "hashagg_pagg",
       /*depth=*/0, HashAggState::kNumPartitions,
       SpillCompressionForExec(state->exec_ctx),
-      TempBlockManagerForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx));
 }
 
 void EnsureGlobalPartialAggFile(HashAggState* state) {
@@ -671,7 +671,7 @@ void EnsureGlobalPartialAggFile(HashAggState* state) {
   state->partial_agg_partitions.emplace_back(
       state->spill_dir, "hashagg_pagg_global",
       SpillCompressionForExec(state->exec_ctx),
-      TempBlockManagerForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx));
 }
 
 // Serializes the single ungrouped global group (`src->groups[0]`) into
@@ -706,7 +706,7 @@ Status SpillUngroupedGlobalToPartial(HashAggState* src, HashAggState* dst,
 
 // Replays all spilled global partial aggregate records from `file` into
 // `state->groups[0]` via `deserialize` + `combine`, then unlinks `file`.
-Status ReplayUngroupedPartialFile(HashAggState* state, TempBlockStream* file) {
+Status ReplayUngroupedPartialFile(HashAggState* state, SpillStream* file) {
   if (file == nullptr || file->RecordCount() == 0) {
     if (file != nullptr) {
       file->Reset();
@@ -717,8 +717,8 @@ Status ReplayUngroupedPartialFile(HashAggState* state, TempBlockStream* file) {
   if (Status st = file->Flush(); !st.ok()) {
     return st;
   }
-  state->tracker.RecordSpill(file->TotalDiskBytes(), 1,
-                             file->TotalUncompressedBytes());
+  state->tracker.RecordSpill(file->TotalUncompressedBytes(),
+                             file->TotalDiskBytes(), /*runs=*/1);
 
   if (state->groups.empty()) {
     state->groups.emplace_back();
@@ -733,7 +733,7 @@ Status ReplayUngroupedPartialFile(HashAggState* state, TempBlockStream* file) {
   tmp_agg_buf.Allocate(state->group_state_bytes, state->group_state_align);
 
   {
-    TempBlockStream::Reader reader = file->NewReader();
+    SpillStream::Reader reader = file->NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -778,11 +778,11 @@ void EnsureSinkPartitions(HashAggState* state) {
   InitSpillPartitionFiles(
       &state->sink_partitions, state->spill_dir, "hashagg", /*depth=*/0,
       HashAggState::kNumPartitions, SpillCompressionForExec(state->exec_ctx),
-      TempBlockManagerForExec(state->exec_ctx));
+      SpillEngineForExec(state->exec_ctx));
 }
 
 // Streams all records from `src` into `dst`, then unlinks `src` immediately.
-Status CopySpillFileRecords(TempBlockStream* src, TempBlockStream* dst,
+Status CopySpillFileRecords(SpillStream* src, SpillStream* dst,
                             const ExecContext* exec_ctx) {
   if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
     if (src != nullptr) {
@@ -796,7 +796,7 @@ Status CopySpillFileRecords(TempBlockStream* src, TempBlockStream* dst,
   }
 
   {
-    TempBlockStream::Reader reader = src->NewReader();
+    SpillStream::Reader reader = src->NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -869,7 +869,7 @@ Status SpillResidentGroupsToPartialPartitions(HashAggState* src,
 // AggStateArena
 // =============================================================================
 
-AggStateArena::AggStateArena(MemoryTracker* tracker) noexcept
+AggStateArena::AggStateArena(OperatorMemoryPool* tracker) noexcept
     : tracker_(tracker) {}
 
 AggStateArena::~AggStateArena() noexcept { Reset(); }
@@ -968,12 +968,16 @@ HashAggState::HashAggState(const ExecContext* ctx,
                            detail::PipelineTelemetryTable* tel,
                            const PhysicalPlanNode* node,
                            uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (work_mem_override > 0)
-                  ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
-                                      : kDefaultWorkMemBytes),
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx,
+          (work_mem_override > 0)
+              ? work_mem_override
+              : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                  : kDefaultWorkMemBytes),
+          ((work_mem_override > 0)
+               ? work_mem_override
+               : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                   : kDefaultWorkMemBytes)) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),

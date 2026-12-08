@@ -222,21 +222,21 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
     auto expected = ExecRows(sess.get(), nlj_ref_sql);
     auto actual_mem = ExecRows(sess.get(), sql);
     ExpectRowsEqual(std::string(label) + "_inmem", expected, actual_mem);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Spilled (`work_mem = '64KB'`, `DOP = 0`): exercises multi-block spill!
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
     auto actual_spill = ExecRows(sess.get(), sql);
     ExpectRowsEqual(std::string(label) + "_spilled", expected, actual_spill);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Parallel probe (`work_mem = '64MB'`, `DOP = 4`): exercises parallel probe!
     ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
     ASSERT_TRUE(sess->Execute("SET max_parallel_workers_per_gather = 4").ok());
     auto actual_par = ExecRows(sess.get(), sql);
     ExpectRowsEqual(std::string(label) + "_parallel", expected, actual_par);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   };
 
   // 1. Pure INTERVAL (inclusive BETWEEN + non-equi residual filter + spanning
@@ -340,8 +340,8 @@ TEST(RangeAsOfJoinRfTest, RangeJoinSingleIneqIntervalEquiBandSpillAndParallelPar
   EXPECT_NE(spill_explain.find("runs="), std::string::npos) << spill_explain;
   ExpectRowsEqual("interval_full_true_spill", ExecRows(sess.get(), spill_ref),
                   ExecRows(sess.get(), spill_sql));
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -448,13 +448,13 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
     auto expected = ExecRows(sess.get(), ref_sql);
     auto actual_mem = ExecRows(sess.get(), sql);
     ExpectRowsEqual(std::string(label) + "_inmem", expected, actual_mem);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
     auto actual_spill = ExecRows(sess.get(), sql);
     ExpectRowsEqual(std::string(label) + "_spilled", expected, actual_spill);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   };
 
   // 1. LEFT JOIN LATERAL with `<=`, equi key `sym`, pure RHS filter `status > 0`,
@@ -583,8 +583,8 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
       << asof_spill_explain;
   ExpectRowsEqual("asof_wide_spill", ExecRows(sess.get(), asof_spill_ref),
                   ExecRows(sess.get(), asof_spill_sql));
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -593,7 +593,7 @@ TEST(RangeAsOfJoinRfTest, AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity
 // -----------------------------------------------------------------------------
 
 TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexScanPointPush) {
-  MemoryManager mem_mgr;
+  RootMemoryPool mem_mgr;
 
   // 1. Dense integer bitset (`distinct <= 128`, `span <= 4096`): 0% FP!
   {
@@ -619,7 +619,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
       EXPECT_EQ(rf.MayContainValue(Value::MakeInt4(v)), expected) << "v=" << v;
     }
   }
-  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
 
   // 2. Sparse exact IN-list (`span > 4096`, `distinct <= 128`): binary search
   //    exact mode with 0% FP and `dense_bitset_enabled == false`.
@@ -644,7 +644,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     EXPECT_FALSE(rf.MayContainValue(Value::MakeInt4(50000)));
     EXPECT_FALSE(rf.MayContainValue(Value::MakeInt4(99999)));
   }
-  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
 
   // 3. Parallel `MergeFrom()` overflow past `128` keys when neither worker
   //    initialized Bloom yet: MUST synthesize `BlockedBloomFilter` from union!
@@ -680,7 +680,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
       EXPECT_TRUE(a.MayContainValue(Value::MakeInt4(10000 + i * 10)));
     }
   }
-  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
 
   // 4. Multi-column composite RuntimeFilterState (exact mode <= 128 pairs):
   //    `(1, 10)` and `(2, 20)` present => `(1, 20)` MUST be rejected (0% FP)!
@@ -727,7 +727,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
     EXPECT_EQ(out_sel.indices[0], 0u);
     EXPECT_EQ(out_sel.indices[1], 3u);
   }
-  EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
 
   // 5. SQL `PhysicalIndexScan` exact IN-list point-lookup tightening on PK /
   //    UNIQUE index vs safe range-only tightening on non-unique secondary index.
@@ -785,7 +785,7 @@ TEST(RangeAsOfJoinRfTest, RuntimeFilterExactInListDenseBitsetCompositeAndIndexSc
   ASSERT_EQ(nu_rows.size(), 1u);
   // `rf_dim` has `k in {10, 100}` inside `[0, 499]`, each appearing 8 times in `g % 500` -> 16 rows.
   EXPECT_EQ(nu_rows[0][0].GetInt8(), 16);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // -----------------------------------------------------------------------------
@@ -932,8 +932,8 @@ TEST(RangeAsOfJoinRfTest, TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompo
     EXPECT_NE(exp.find("rf_filtered="), std::string::npos) << exp;
     auto rows = ExecRows(sess.get(), sql);
     ASSERT_EQ(rows.size(), 3u);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   }
 }
 
@@ -1109,8 +1109,8 @@ TEST(RangeAsOfJoinRfTest, ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRat
   }
 
   // 6. Clean memory accounting after all profiling runs.
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 // ============================================================================
@@ -1319,8 +1319,9 @@ TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
         << exp;
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  // Whole-branch cleanup verification:
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 }  // namespace

@@ -82,10 +82,10 @@ struct TxnManager::StagedTxnWrites {
   std::vector<std::pair<std::string, bool>> pending_in_batch_updates;
 };
 
-TxnManager::TxnManager(
-    RocksEngine* engine, bool sync_wal, GroupCommitConfig group_commit_config,
-    TxnBufferConfig txn_buffer_config,
-    std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter)
+TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
+                       GroupCommitConfig group_commit_config,
+                       TxnBufferConfig txn_buffer_config,
+                       RootMemoryPool* memory_pool, SpillEngine* spill_engine)
     : engine_(engine),
       sync_wal_(sync_wal),
       group_commit_config_(group_commit_config),
@@ -95,7 +95,8 @@ TxnManager::TxnManager(
       lock_manager_(std::make_shared<LockManager>()),
       ssi_manager_(std::make_shared<SsiManager>()),
       table_write_ts_tracker_(std::make_shared<TableWriteTsTracker>()),
-      write_mem_counter_(std::move(write_mem_counter)) {
+      memory_pool_(memory_pool),
+      spill_engine_(spill_engine) {
   // Clamp batch ceilings so programmatic callers passing 0 never wedge or spin
   // the group-commit drain loop (`always commit at least 1 txn per batch`).
   group_commit_config_.max_batch_size =
@@ -169,7 +170,7 @@ std::unique_ptr<Transaction> TxnManager::Begin(
   return std::unique_ptr<Transaction>(new Transaction(
       txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
       registry_, lock_manager_, ssi_manager_, table_write_ts_tracker_,
-      txn_buffer_config_, write_mem_counter_));
+      txn_buffer_config_, memory_pool_, spill_engine_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(

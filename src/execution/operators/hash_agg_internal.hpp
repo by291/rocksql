@@ -91,10 +91,11 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
   return state.group_ht.NextGrowthBytes() + arena_growth + group_vec_growth;
 }
 
-// Computes the per-worker `work_mem` budget for parallel radix combine or
-// parallel spilled partition draining. When global cooperative `MemoryManager`
-// arbitration is active, passes `parent_wm` directly so `MemoryManager` divides
-// the query pool once instead of double-dividing `(parent_wm / num_workers)`.
+// Computes the per-member `work_mem` budget for parallel radix combine or
+// parallel spilled partition draining. When global cooperative `RootMemoryPool`
+// arbitration is active, passes `parent_wm` directly so `RootMemoryPool`
+// divides the query pool once instead of double-dividing
+// `(parent_wm / num_workers)`.
 [[nodiscard]] inline uint64_t ComputeParallelWorkerWorkMem(
     const HashAggState& parent, uint32_t num_workers) noexcept {
   const uint32_t eff_w = std::max<uint32_t>(1, num_workers);
@@ -103,8 +104,8 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
                                  : kDefaultWorkMemBytes;
   const bool has_global_arbitration =
       parent.exec_ctx != nullptr &&
-      parent.exec_ctx->services.memory_manager != nullptr &&
-      parent.exec_ctx->services.memory_manager->MaxQueryMemoryBytes() > 0;
+      parent.exec_ctx->services.memory_pool != nullptr &&
+      parent.exec_ctx->services.memory_pool->MaxQueryMemoryBytes() > 0;
   if (parent_wm == 0) {
     return 0;
   }
@@ -299,12 +300,12 @@ void EnsureGlobalPartialAggFile(HashAggState* state);
                                                    std::string* rec_buf);
 
 [[nodiscard]] Status ReplayUngroupedPartialFile(HashAggState* state,
-                                                TempBlockStream* file);
+                                                SpillStream* file);
 
 void EnsureSinkPartitions(HashAggState* state);
 
-[[nodiscard]] Status CopySpillFileRecords(TempBlockStream* src,
-                                          TempBlockStream* dst,
+[[nodiscard]] Status CopySpillFileRecords(SpillStream* src,
+                                          SpillStream* dst,
                                           const ExecContext* exec_ctx);
 
 [[nodiscard]] Status SpillResidentGroupsToPartialPartitions(

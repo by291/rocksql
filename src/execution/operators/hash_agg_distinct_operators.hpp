@@ -16,17 +16,17 @@
 #include <string>
 #include <vector>
 
-#include "planner/physical_expr.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
-#include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
-#include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/operator_base.hpp"
+#include "planner/physical_expr.hpp"
+#include "runtime/data_chunk.hpp"
+#include "runtime/hash_table.hpp"
 #include "runtime/tuple_data_collection.hpp"
-#include "common/io/temp_block_manager.hpp"
 
 namespace rocksql {
 
@@ -49,7 +49,7 @@ struct DistinctState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    TempBlockStream file;
+    SpillStream file;
     uint32_t depth = 0;
   };
 
@@ -71,7 +71,7 @@ struct DistinctState {
     return (tuples != nullptr) ? tuples->RowCount() : uint64_t{0};
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -81,7 +81,7 @@ struct DistinctState {
   std::unique_ptr<TupleDataCollection> tuples;
   LinearProbingHashTable ht;
 
-  std::vector<TempBlockStream> sink_partitions;
+  std::vector<SpillStream> sink_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;
@@ -186,7 +186,7 @@ class AggStateArena {
   static constexpr size_t kInitialBlockBytes = 4 * 1024;
   static constexpr size_t kMaxBlockBytes = 64 * 1024;
 
-  explicit AggStateArena(MemoryTracker* tracker = nullptr) noexcept;
+  explicit AggStateArena(OperatorMemoryPool* tracker = nullptr) noexcept;
   ~AggStateArena() noexcept;
 
   AggStateArena(const AggStateArena&) = delete;
@@ -198,7 +198,7 @@ class AggStateArena {
   [[nodiscard]] uint8_t* Allocate(size_t slot_bytes, size_t slot_align);
 
   // Returns the exact number of bytes the next `Allocate(slot_bytes,
-  // slot_align)` call would reserve from `MemoryTracker` (`0` when
+  // slot_align)` call would reserve from `OperatorMemoryPool` (`0` when
   // `slot_bytes == 0` or when the active tail block already has sufficient
   // aligned capacity).
   [[nodiscard]] uint64_t NextBlockGrowthBytes(size_t slot_bytes,
@@ -223,7 +223,7 @@ class AggStateArena {
   [[nodiscard]] size_t ComputeNextBlockSize(size_t slot_bytes,
                                             size_t block_align) const noexcept;
 
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   std::vector<Block> blocks_;
   uint64_t tracked_bytes_ = 0;
 };
@@ -266,8 +266,8 @@ struct HashAggState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    TempBlockStream file;
-    TempBlockStream partial_agg_file;
+    SpillStream file;
+    SpillStream partial_agg_file;
     uint32_t depth = 0;
   };
 
@@ -275,7 +275,8 @@ struct HashAggState {
   // backing generalized `agg(DISTINCT ...)` for both global (`num_group_cols ==
   // 0`) and grouped aggregation.
   struct DistinctAggTracker {
-    explicit DistinctAggTracker(RowLayout key_layout, MemoryTracker* mem_tracker)
+    explicit DistinctAggTracker(RowLayout key_layout,
+                                OperatorMemoryPool* mem_tracker)
         : layout(std::move(key_layout)),
           keys(std::make_unique<TupleDataCollection>(layout, mem_tracker)),
           ht(mem_tracker) {}
@@ -291,7 +292,7 @@ struct HashAggState {
       if (keys != nullptr) {
         keys->Reset();
       }
-      for (TempBlockStream& part : spill_partitions) {
+      for (SpillStream& part : spill_partitions) {
         part.Reset();
       }
       spill_partitions.clear();
@@ -301,7 +302,7 @@ struct HashAggState {
     RowLayout layout;
     std::unique_ptr<TupleDataCollection> keys;
     LinearProbingHashTable ht;
-    std::vector<TempBlockStream> spill_partitions;
+    std::vector<SpillStream> spill_partitions;
     bool spilled = false;
   };
 
@@ -335,7 +336,7 @@ struct HashAggState {
   // Releases all active groups, result buffers, and `.spill` files cleanly.
   void Cleanup() noexcept;
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -391,8 +392,8 @@ struct HashAggState {
   // holds zero-copy finalized per-partition result collections
   // bound directly to `tracker` without single-threaded global re-hashing.
   std::vector<std::unique_ptr<TupleDataCollection>> partitioned_results;
-  std::vector<TempBlockStream> sink_partitions;
-  std::vector<TempBlockStream> partial_agg_partitions;
+  std::vector<SpillStream> sink_partitions;
+  std::vector<SpillStream> partial_agg_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t reported_spilled_bytes = 0;

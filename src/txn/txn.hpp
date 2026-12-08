@@ -42,6 +42,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "common/status.hpp"
+#include "storage/scan_options.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
@@ -404,7 +405,8 @@ class Transaction {
       std::shared_ptr<SsiManager> ssi_manager,
       std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker = nullptr,
       TxnBufferConfig txn_buffer_config = {},
-      std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter = nullptr);
+      RootMemoryPool* memory_pool = nullptr,
+      SpillEngine* spill_engine = nullptr);
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;

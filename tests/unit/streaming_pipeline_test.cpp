@@ -603,16 +603,16 @@ TEST(PipelineDriverTest, EarlyFinishDownstreamFanoutDrainAndSinkStop) {
 }
 
 TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap) {
-  // Configure a MemoryManager with non-zero `work_mem_bytes` and NO spill
+  // Configure a RootMemoryPool with non-zero `work_mem_bytes` and NO spill
   // directory (`!CanSpill()`). Both `DmlReturningState` and `UnionState` must
-  // use the `NON_SPILLABLE` bucket so `CurrentBytes()` returns strictly to 0
+  // use the `NON_SPILLABLE` tier so `QueryCurrentBytes()` returns strictly to 0
   // upon cleanup, and sources must clamp output batches to `chunk->capacity()`.
-  MemoryManager mem_mgr(/*max_query_memory_bytes=*/16ull * 1024 * 1024);
+  RootMemoryPool mem_mgr(/*max_query_memory_bytes=*/16ull * 1024 * 1024);
   ExecContext ctx;
-  ctx.services.memory_manager = &mem_mgr;
+  ctx.services.memory_pool = &mem_mgr;
   ctx.config.work_mem_bytes = 64ull * 1024;
   ctx.config.spill_dir.clear();
-  ctx.services.temp_block_manager = nullptr;
+  ctx.services.spill_engine = nullptr;
 
   const std::vector<LogicalType> types = {LogicalType{TypeId::INT4},
                                           LogicalType{TypeId::TEXT}};
@@ -626,7 +626,7 @@ TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap)
       ASSERT_TRUE(ret->AppendRow(row).ok());
     }
     ASSERT_TRUE(ret->MarkFinalized(200).ok());
-    EXPECT_GT(mem_mgr.CurrentBytes(), 0u);
+    EXPECT_GT(mem_mgr.QueryCurrentBytes(), 0u);
 
     DmlReturningSource src(ret);
     DataChunk out;
@@ -643,7 +643,7 @@ TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap)
     EXPECT_EQ(total, 200u);
     src.Close();
     ret.reset();
-    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
   }
 
   // 2. `UnionState` non-spillable accounting + small `chunk->capacity()` clamp.
@@ -661,7 +661,7 @@ TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap)
     in.SetCardinality(64);
     ASSERT_TRUE(sink.Consume(in).ok());
     ASSERT_TRUE(sink.Finalize().ok());
-    EXPECT_GT(mem_mgr.CurrentBytes(), 0u);
+    EXPECT_GT(mem_mgr.QueryCurrentBytes(), 0u);
 
     UnionSource src(ustate, types);
     DataChunk small_out;
@@ -679,7 +679,7 @@ TEST(PipelineDriverTest, NonSpillableUnionAndReturningZeroMemoryLeakAndSmallCap)
     EXPECT_EQ(total, 64u);
     src.Close();
     ustate.reset();
-    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
   }
 }
 

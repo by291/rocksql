@@ -27,8 +27,8 @@
 #include <tuple>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/exec_context.hpp"
@@ -107,8 +107,8 @@ struct HashJoinProbeLocalState {
 //
 // Member Destruction Order Invariant:
 //   `tracker` is declared FIRST so all collections/HTs/aux vectors release
-//   bytes before `tracker` destructs; all `TempBlockStream` members are
-//   declared BEFORE `TempBlockStream::Reader` members, and `Cleanup()`
+//   bytes before `tracker` destructs; all `SpillStream` members are
+//   declared BEFORE `SpillStream::Reader` members, and `Cleanup()`
 //   resets readers strictly before closing/unlinking spill files.
 struct HashJoinState {
   static constexpr size_t kNumPartitions = 16;
@@ -139,11 +139,20 @@ struct HashJoinState {
   // tracked bytes strictly before `part_tracker` destructs.
   struct BuildPartition {
     explicit BuildPartition(
-        MemoryManager* mgr = nullptr,
-        uint64_t work_mem_bytes = 0,
+        std::shared_ptr<QueryMemoryPool> query_pool,
+        uint64_t work_mem_bytes = 0, bool is_spillable = true,
+        std::shared_ptr<SpillableStageGroup> stage_group = nullptr)
+        : part_tracker(std::move(query_pool), work_mem_bytes, is_spillable,
+                       std::move(stage_group)),
+          build_ht(&part_tracker) {}
+
+    explicit BuildPartition(
+        RootMemoryPool* root = nullptr, uint64_t work_mem_bytes = 0,
+        bool is_spillable = true,
         MemoryClass mem_class = MemoryClass::STANDARD,
         std::shared_ptr<SpillableStageGroup> stage_group = nullptr)
-        : part_tracker(mgr, work_mem_bytes, mem_class, std::move(stage_group)),
+        : part_tracker(root, work_mem_bytes, is_spillable, mem_class,
+                       std::move(stage_group)),
           build_ht(&part_tracker) {}
     ~BuildPartition() noexcept { Reset(); }
 
@@ -183,7 +192,7 @@ struct HashJoinState {
       }
     }
 
-    MemoryTracker part_tracker;
+    OperatorMemoryPool part_tracker;
     std::unique_ptr<TupleDataCollection> build_tuples;
     LinearProbingHashTable build_ht;
     std::vector<KeyBucket> key_buckets;
@@ -194,8 +203,8 @@ struct HashJoinState {
   };
 
   struct PendingPair {
-    TempBlockStream build_file;
-    TempBlockStream probe_file;
+    SpillStream build_file;
+    SpillStream probe_file;
     uint32_t depth = 0;
   };
 
@@ -378,7 +387,7 @@ struct HashJoinState {
   // pairs, unmatched build rows, and `null_key_build_file`.
   [[nodiscard]] Result<SourceResult> NextSpilledOutputChunk(DataChunk* output);
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -424,9 +433,9 @@ struct HashJoinState {
   bool use_partitioned_build = false;
 
   // Spilled Grace-Hash partition files (declared BEFORE all `Reader`s).
-  std::vector<TempBlockStream> build_partitions;
-  std::vector<TempBlockStream> probe_partitions;
-  TempBlockStream null_key_build_file;
+  std::vector<SpillStream> build_partitions;
+  std::vector<SpillStream> probe_partitions;
+  SpillStream null_key_build_file;
   std::vector<PendingPair> pending_pairs;
 
   enum class SpillPhase : uint8_t {
@@ -441,15 +450,15 @@ struct HashJoinState {
   };
 
   SpillPhase spill_phase = SpillPhase::UNINITIALIZED;
-  TempBlockStream active_build_file;
-  TempBlockStream active_probe_file;
+  SpillStream active_build_file;
+  SpillStream active_probe_file;
   uint32_t active_pair_depth = 0;
   uint64_t active_pair_seed = 0;
   uint64_t active_unmatched_build_cursor = 0;
 
-  TempBlockStream::Reader active_build_reader;
-  TempBlockStream::Reader active_probe_reader;
-  TempBlockStream::Reader null_key_build_reader;
+  SpillStream::Reader active_build_reader;
+  SpillStream::Reader active_probe_reader;
+  SpillStream::Reader null_key_build_reader;
 
   HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
@@ -622,7 +631,7 @@ struct NestedLoopJoinState {
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -1050,7 +1059,7 @@ class MergeJoinSource final : public PhysicalSource {
                       size_t out_row) const;
   void ReportTelemetry() noexcept;
 
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
@@ -1071,8 +1080,8 @@ class MergeJoinSource final : public PhysicalSource {
   RowLayout::RowBuffer spill_right_row_buf_;
 
   // `group_spill_file_` declared BEFORE `group_spill_reader_`!
-  TempBlockStream group_spill_file_;
-  std::optional<TempBlockStream::Reader> group_spill_reader_;
+  SpillStream group_spill_file_;
+  std::optional<SpillStream::Reader> group_spill_reader_;
   std::unique_ptr<TupleDataCollection> right_group_tuples_;
   std::vector<uint8_t> right_matched_flags_;
   uint64_t matched_flags_tracked_bytes_ = 0;
@@ -1110,7 +1119,7 @@ class MergeJoinSource final : public PhysicalSource {
 //
 // Member declaration invariant: `tracker` is declared FIRST and
 // `build_spill_file` is declared BEFORE any reader so teardown releases all
-// memory back to `MemoryManager` and unlinks `.spill` files deterministically.
+// memory back to `RootMemoryPool` and unlinks `.spill` files deterministically.
 struct RangeJoinState {
   struct EquiGroup {
     uint32_t start = 0;
@@ -1157,7 +1166,7 @@ struct RangeJoinState {
   // matched bitsets, and temporary spill files.
   void Cleanup() noexcept;
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -1198,7 +1207,7 @@ struct RangeJoinState {
   uint64_t tracked_matched_bytes = 0;
 
   // Out-of-core block-spill state (`spilled == true`).
-  TempBlockStream build_spill_file;
+  SpillStream build_spill_file;
   std::vector<BuildBlockDesc> build_blocks;
   std::vector<std::vector<uint8_t>> spilled_build_matched;
   uint64_t tracked_spilled_matched_bytes = 0;

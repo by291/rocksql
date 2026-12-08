@@ -7,7 +7,7 @@
 //      (`max_parallel_workers_per_gather = 4`), streaming portal
 //      (`ExecutePortal` with `max_rows` pagination & early close), AQE-3
 //      build/probe swap, and spilled Grace-Hash paths under tight `work_mem`,
-//      verifying zero `MemoryManager` leaks after every query.
+//      verifying zero `RootMemoryPool` leaks after every query.
 //   2. Chained `LEFT JOIN` (`a LEFT JOIN (b LEFT JOIN c)` and
 //      `a LEFT JOIN (b INNER JOIN empty_c)`), parallel all-NULL-build `LEFT
 //      JOIN` Runtime Filter short-circuit drain, empty-build `LEFT JOIN` with
@@ -29,7 +29,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -197,7 +197,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   const auto seq_full = NormalizeRows(ExecQuery(sess, full_sql).rows);
   EXPECT_GT(seq_left.size(), 260u);
   EXPECT_GT(seq_full.size(), seq_left.size());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // 1b. Parallel execution (`max_parallel_workers_per_gather = 4`) with
   //     coordinator post-parallel `Drain()` and `enable_aqe = on`.
@@ -210,7 +210,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
       << par_left_explain;
   EXPECT_EQ(NormalizeRows(ExecQuery(sess, left_sql).rows), seq_left);
   EXPECT_EQ(NormalizeRows(ExecQuery(sess, full_sql).rows), seq_full);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // 1c. Spilled Grace-Hash path under tight `work_mem = 64kB` (sequential +
   //     parallel fallback) matches sequential reference bit-for-bit.
@@ -220,7 +220,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
       << spill_full_explain;
   EXPECT_EQ(NormalizeRows(ExecQuery(sess, left_sql).rows), seq_left);
   EXPECT_EQ(NormalizeRows(ExecQuery(sess, full_sql).rows), seq_full);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   ExecOk(sess, "RESET work_mem");
 
   // 1d. Streaming portal pagination (`ExecutePortal` with `max_rows = 123`)
@@ -242,7 +242,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   }
   EXPECT_EQ(NormalizeRows(streamed_full), seq_full);
   ASSERT_TRUE(sess.ClosePortal("p_full").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Early portal close after 10 rows of `LEFT JOIN` leaves zero leaked bytes.
   ASSERT_TRUE(sess.Parse("s_left", left_sql, {}).ok());
@@ -252,7 +252,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   EXPECT_TRUE(first_ten.value().suspended);
   EXPECT_EQ(first_ten.value().rows.size(), 10u);
   ASSERT_TRUE(sess.ClosePortal("p_left_early").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // 1e. AQE-3 build/probe swap on stale-stats `LEFT JOIN`: inflate small build
   //     table past 4x probe table without re-analyzing, verify exact parity!
@@ -279,7 +279,7 @@ TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAnd
   EXPECT_NE(aqe3_explain.find("build-probe-swap"), std::string::npos)
       << aqe3_explain;
   EXPECT_EQ(NormalizeRows(ExecQuery(sess, aqe3_sql).rows), aqe3_off);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -398,7 +398,7 @@ TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyS
   EXPECT_NE(limit_explain.find("Limit"), std::string::npos) << limit_explain;
   EXPECT_NE(limit_explain.find("actual rows=5"), std::string::npos)
       << limit_explain;
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -495,7 +495,7 @@ TEST(ExecHardeningIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemet
         << raw_explain;
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

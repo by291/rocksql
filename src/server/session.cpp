@@ -518,11 +518,11 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.seq_state == nullptr) {
     effective_ctx.services.seq_state = &seq_state_;
   }
-  if (effective_ctx.services.memory_manager == nullptr && db_ != nullptr) {
-    effective_ctx.services.memory_manager = db_->memory_manager();
+  if (effective_ctx.services.memory_pool == nullptr && db_ != nullptr) {
+    effective_ctx.services.memory_pool = db_->memory_pool();
   }
-  if (effective_ctx.services.temp_block_manager == nullptr && db_ != nullptr) {
-    effective_ctx.services.temp_block_manager = db_->temp_block_manager();
+  if (effective_ctx.services.spill_engine == nullptr && db_ != nullptr) {
+    effective_ctx.services.spill_engine = db_->spill_engine();
   }
   if (effective_ctx.config.spill_dir.empty() && db_ != nullptr &&
       !db_->spill_dir().empty()) {
@@ -1022,14 +1022,16 @@ void Session::Portal::ResetMaterializedState() noexcept {
   materialized_command_tag.clear();
   chunk_cursor = 0;
   row_in_chunk_cursor = 0;
-  materialized_tracker.reset();
+  materialized_pool.reset();
+  materialized_query_pool.reset();
 }
 
 void Session::Portal::ReleaseMaterializedPayload() noexcept {
   materialized_chunks.clear();
   chunk_cursor = 0;
   row_in_chunk_cursor = 0;
-  materialized_tracker.reset();
+  materialized_pool.reset();
+  materialized_query_pool.reset();
 }
 
 void Session::BeginStreamingStatementActivity(std::string_view sql_text) {

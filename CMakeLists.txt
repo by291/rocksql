@@ -71,10 +71,8 @@ add_library(rocksql_common STATIC
   src/common/composite_codec.cpp
   src/common/io/sorted_spill_file.cpp
   src/common/io/spill_engine.cpp
-  src/common/io/temp_block_manager.cpp
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
-  src/common/memory_manager.cpp
   src/common/memory_pool.cpp
   src/common/session_activity.cpp
   src/common/text_utils.cpp
@@ -126,7 +124,6 @@ add_library(rocksql_txn STATIC
   src/txn/commit_watermark_tracker.cpp
   src/txn/lock_manager.cpp
   src/txn/ssi_manager.cpp
-  src/txn/spill_store.cpp
   src/txn/txn_write_buffer.cpp
   src/txn/txn_write_buffer_codec.cpp
   src/txn/txn.cpp

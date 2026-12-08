@@ -214,7 +214,7 @@ BlockedBloomFilter& BlockedBloomFilter::operator=(
   return *this;
 }
 
-void BlockedBloomFilter::Init(size_t expected_keys, MemoryTracker* tracker,
+void BlockedBloomFilter::Init(size_t expected_keys, OperatorMemoryPool* tracker,
                               size_t max_bytes) {
   Reset();
   tracker_ = tracker;
@@ -429,10 +429,28 @@ bool BitsetContains(int64_t v, int64_t min_val,
 }  // namespace
 
 RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
-                                       MemoryManager* mem_mgr,
+                                       RootMemoryPool* mem_mgr,
                                        uint64_t work_mem_bytes,
                                        MemoryClass mem_class)
-    : tracker(mem_mgr, work_mem_bytes, mem_class),
+    : tracker(mem_mgr, work_mem_bytes, /*is_spillable=*/(work_mem_bytes > 0),
+              mem_class),
+      filter_id(id),
+      is_composite(false),
+      key_type(type),
+      single_key_layout(std::vector<LogicalType>{type}) {
+  if (!SupportsMinMax(type)) {
+    min_max_disabled = true;
+  }
+  if (!SupportsExactInList(type)) {
+    exact_overflowed = true;
+  }
+}
+
+RuntimeFilterState::RuntimeFilterState(
+    uint32_t id, LogicalType type,
+    std::shared_ptr<QueryMemoryPool> query_pool, uint64_t work_mem_bytes)
+    : tracker(std::move(query_pool), work_mem_bytes,
+              /*is_spillable=*/(work_mem_bytes > 0)),
       filter_id(id),
       is_composite(false),
       key_type(type),
@@ -447,10 +465,24 @@ RuntimeFilterState::RuntimeFilterState(uint32_t id, LogicalType type,
 
 RuntimeFilterState::RuntimeFilterState(uint32_t id,
                                        std::vector<LogicalType> key_types,
-                                       MemoryManager* mem_mgr,
+                                       RootMemoryPool* mem_mgr,
                                        uint64_t work_mem_bytes,
                                        MemoryClass mem_class)
-    : tracker(mem_mgr, work_mem_bytes, mem_class),
+    : tracker(mem_mgr, work_mem_bytes, /*is_spillable=*/(work_mem_bytes > 0),
+              mem_class),
+      filter_id(id),
+      is_composite(true),
+      key_type(key_types.empty() ? LogicalType{TypeId::INVALID} : key_types[0]),
+      single_key_layout(std::vector<LogicalType>{key_type}),
+      composite_key_types(std::move(key_types)),
+      composite_layout(composite_key_types),
+      min_max_disabled(true) {}
+
+RuntimeFilterState::RuntimeFilterState(
+    uint32_t id, std::vector<LogicalType> key_types,
+    std::shared_ptr<QueryMemoryPool> query_pool, uint64_t work_mem_bytes)
+    : tracker(std::move(query_pool), work_mem_bytes,
+              /*is_spillable=*/(work_mem_bytes > 0)),
       filter_id(id),
       is_composite(true),
       key_type(key_types.empty() ? LogicalType{TypeId::INVALID} : key_types[0]),

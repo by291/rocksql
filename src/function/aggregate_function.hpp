@@ -197,7 +197,7 @@ struct AggregateFunction {
   AggStateSerializeFn serialize = nullptr;
   AggStateDeserializeFn deserialize = nullptr;
 
-  // Optional dynamic heap-byte estimator for `MemoryTracker` accounting and
+  // Optional dynamic heap-byte estimator for `OperatorMemoryPool` accounting and
   // hot-group partial spill flushing in `HashAgg`.
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
 

@@ -95,14 +95,11 @@ class RootMemoryPool;
 class QueryMemoryPool;
 class OperatorMemoryPool;
 
-// Isolated inline namespace prevents duplicate linker symbols and ODR clashes
-// while legacy `MemoryManager` remains in `rocksql_common` before migration.
-inline namespace memory_pool_types {
-
 // Shared stage-level token binding a parallel coordinator `OperatorMemoryPool`
 // and all of its worker/partition child pools to one global arbitration slot
 // in `RootMemoryPool::active_spillable_groups_`.
-//
+inline namespace memory_pool_types {
+
 // Concurrency invariant: steady-state activations (`active_members >= 1`) and
 // deactivations (`active_members >= 2`) run lock-free via CAS; only `0 <-> 1`
 // boundary transitions acquire `edge_mu` so global slot registration matches

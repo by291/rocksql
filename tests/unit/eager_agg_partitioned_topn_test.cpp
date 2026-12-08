@@ -26,7 +26,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "parser/parser.hpp"
@@ -726,8 +726,8 @@ TEST(EagerAggPartitionedTopNTest,
     EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
   }
 
-  // Zero memory leaked in MemoryManager after all spilled queries complete.
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  // Zero memory leaked in RootMemoryPool after all spilled queries complete.
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================

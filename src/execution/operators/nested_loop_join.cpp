@@ -8,7 +8,7 @@
 //
 //   1. `NestedLoopBuildSink` (`children[1]` right side):
 //      Materializes all right-side tuples into compact block-allocated
-//      `TupleDataCollection` tracked by `MemoryTracker` (preserving exact row
+//      `TupleDataCollection` tracked by `OperatorMemoryPool` (preserving exact row
 //      cardinality even on 0-column pruned schemas via `RowLayout({})`),
 //      allocating tracked `right_matched` flags when `right_outer == true`.
 //
@@ -52,13 +52,13 @@ constexpr size_t kCancelCheckStride = 1024;
 // =============================================================================
 
 // `NestedLoopBuildSink` materializes the right side in RAM without spilling, so
-// account its tracker in `NON_SPILLABLE` (`work_mem_bytes = 0`) rather than
-// falsely inflating `MemoryManager::active_spillable_trackers_`.
+// account its tracker in `NON_SPILLABLE` (`is_spillable = false`) rather than
+// falsely inflating `RootMemoryPool::active_spillable_groups_`.
 NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              /*work_mem_bytes=*/0, ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                             /*is_spillable=*/false)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx) {}
@@ -70,8 +70,8 @@ void NestedLoopJoinState::ReportTelemetry() noexcept {
     return;
   }
 
-  if (tracker.peak_bytes() > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), 0, 0);
+  if (tracker.PeakBytes() > 0) {
+    telemetry->RecordMemoryStats(plan_node, tracker.PeakBytes(), 0, 0);
   }
 }
 

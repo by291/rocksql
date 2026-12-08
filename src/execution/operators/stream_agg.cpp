@@ -8,7 +8,7 @@
 //       input ordered by a permutation of `group_by`. Compares group keys
 //       directly via `RowLayout::EqualCompactRowRangeToVectors` (zero per-row
 //       `Value` boxing, exact PG distinctness across all types), tracks
-//       aggregate `dynamic_bytes` deltas on `MemoryTracker`, and drains
+//       aggregate `dynamic_bytes` deltas on `OperatorMemoryPool`, and drains
 //       spilled group-local `agg(DISTINCT ...)` partitions strictly BEFORE
 //       `spec.func->finalize()` on every group boundary and in `Drain()`.
 //   - `PhysicalSortedDistinct`:
@@ -70,10 +70,12 @@ PhysicalStreamAgg::PhysicalStreamAgg(
     std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
-                                     : kDefaultWorkMemBytes,
-               ExecMemoryClass(exec_ctx)),
+    : tracker_(MakeOperatorPool(
+          exec_ctx,
+          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                : kDefaultWorkMemBytes,
+          ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                 : kDefaultWorkMemBytes) > 0)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -337,7 +339,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
         &dt->spill_partitions, spill_dir_,
         fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
         /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), TempBlockManagerForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
     dt->spilled = true;
   }
 
@@ -366,7 +368,7 @@ Status PhysicalStreamAgg::UpdateActiveGroupAggregate(
         &dt->spill_partitions, spill_dir_,
         fmt::format("streamagg_dist_g{}_a{}", group_seq_, agg_idx),
         /*depth=*/0, StreamAggDistinctTracker::kNumPartitions,
-        SpillCompressionForExec(exec_ctx_), TempBlockManagerForExec(exec_ctx_));
+        SpillCompressionForExec(exec_ctx_), SpillEngineForExec(exec_ctx_));
     dt->spilled = true;
   }
 
@@ -378,7 +380,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
   std::string spill_buf;
 
   struct PendingDistPart {
-    TempBlockStream file;
+    SpillStream file;
     uint32_t depth = 0;
   };
 
@@ -393,7 +395,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
         (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
 
     std::vector<PendingDistPart> worklist;
-    for (TempBlockStream& part : dt->spill_partitions) {
+    for (SpillStream& part : dt->spill_partitions) {
       if (part.RecordCount() == 0) {
         part.Reset();
         continue;
@@ -401,8 +403,8 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
       if (Status st = part.Flush(); !st.ok()) {
         return st;
       }
-      tracker_.RecordSpill(part.TotalDiskBytes(), 1,
-                           part.TotalUncompressedBytes());
+      tracker_.RecordSpill(part.TotalUncompressedBytes(), part.TotalDiskBytes(),
+                           /*runs=*/1);
       worklist.push_back(PendingDistPart{std::move(part), /*depth=*/0});
     }
     dt->spill_partitions.clear();
@@ -444,10 +446,10 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
           !spill_dir_.empty() &&
           (next_depth < StreamAggDistinctTracker::kMaxPartitionDepth);
 
-      std::vector<TempBlockStream> child_parts;
+      std::vector<SpillStream> child_parts;
       bool resplit_active = false;
 
-      TempBlockStream::Reader reader = part.file.NewReader();
+      SpillStream::Reader reader = part.file.NewReader();
       if (!reader.status().ok()) {
         part.file.Reset();
         return reader.status();
@@ -479,7 +481,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
                 fmt::format("streamagg_dist_g{}_a{}", group_seq_, j),
                 next_depth, StreamAggDistinctTracker::kNumPartitions,
                 SpillCompressionForExec(exec_ctx_),
-                TempBlockManagerForExec(exec_ctx_));
+                SpillEngineForExec(exec_ctx_));
             resplit_active = true;
           }
 
@@ -544,7 +546,7 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
       part.file.Reset();
 
       if (resplit_active) {
-        for (TempBlockStream& cp : child_parts) {
+        for (SpillStream& cp : child_parts) {
           if (cp.RecordCount() == 0) {
             cp.Reset();
             continue;
@@ -553,8 +555,8 @@ Status PhysicalStreamAgg::DrainSpilledDistinctTrackers() {
             ResetSpillPartitionFiles(&child_parts);
             return st;
           }
-          tracker_.RecordSpill(cp.TotalDiskBytes(), 1,
-                               cp.TotalUncompressedBytes());
+          tracker_.RecordSpill(cp.TotalUncompressedBytes(), cp.TotalDiskBytes(),
+                               /*runs=*/1);
           worklist.push_back(PendingDistPart{std::move(cp), next_depth});
         }
       }

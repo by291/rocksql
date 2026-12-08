@@ -1760,11 +1760,11 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
 // =============================================================================
 
 TupleDataCollection::TupleDataCollection(std::vector<LogicalType> types,
-                                         MemoryTracker* tracker)
+                                         OperatorMemoryPool* tracker)
     : TupleDataCollection(RowLayout(std::move(types)), tracker) {}
 
 TupleDataCollection::TupleDataCollection(RowLayout layout,
-                                         MemoryTracker* tracker)
+                                         OperatorMemoryPool* tracker)
     : layout_(std::move(layout)), tracker_(tracker) {
   // Scale block granularity down (to min 4 KiB) when either per-operator
   // `work_mem` OR instance-wide `max_query_memory_bytes` is tight (e.g.,
@@ -1775,9 +1775,9 @@ TupleDataCollection::TupleDataCollection(RowLayout layout,
   uint64_t effective_budget = 0;
   if (tracker_ != nullptr) {
     effective_budget = tracker_->EffectiveWorkMemBytes();
-    if (tracker_->manager() != nullptr &&
-        tracker_->manager()->MaxQueryMemoryBytes() > 0) {
-      const uint64_t global_cap = tracker_->manager()->MaxQueryMemoryBytes();
+    if (tracker_->Root() != nullptr &&
+        tracker_->Root()->MaxQueryMemoryBytes() > 0) {
+      const uint64_t global_cap = tracker_->Root()->MaxQueryMemoryBytes();
       effective_budget = (effective_budget == 0)
                              ? global_cap
                              : std::min(effective_budget, global_cap);
@@ -2272,17 +2272,18 @@ void TupleDataCollection::GatherColumnsFromRowPtrs(
   }
 }
 
-void TupleDataCollection::RebindTracker(MemoryTracker* new_tracker) noexcept {
+void TupleDataCollection::RebindTracker(
+    OperatorMemoryPool* new_tracker) noexcept {
   if (tracker_ == new_tracker) {
     return;
   }
 
   if (tracked_bytes_ > 0) {
     if (tracker_ != nullptr && new_tracker != nullptr) {
-      // Zero-spike in-place byte handoff when both trackers share the same
-      // `MemoryManager`, avoiding 2x `PeakBytes()` inflation during parallel
-      // finalize transfers.
-      tracker_->TransferBytesTo(new_tracker, tracked_bytes_);
+      // Zero-spike in-place byte handoff when both pools share the same
+      // `RootMemoryPool`, avoiding 2x `QueryPeakBytes()` inflation during
+      // parallel finalize transfers.
+      tracker_->TransferTo(*new_tracker, tracked_bytes_);
     } else if (new_tracker != nullptr) {
       new_tracker->Reserve(tracked_bytes_);
     } else if (tracker_ != nullptr) {

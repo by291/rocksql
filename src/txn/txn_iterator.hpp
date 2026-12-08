@@ -36,6 +36,7 @@
 #include <string_view>
 
 #include "common/status.hpp"
+#include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn_write_buffer.hpp"
 

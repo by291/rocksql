@@ -23,8 +23,8 @@
 #include <string_view>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -75,7 +75,7 @@ struct CteMaterializeState {
     return total_rows;
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -83,7 +83,7 @@ struct CteMaterializeState {
 
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
-  TempBlockStream spill_file;
+  SpillStream spill_file;
   bool spilled = false;
   uint64_t total_rows = 0;
 
@@ -134,7 +134,7 @@ struct CteScanGlobalState final : public GlobalSourceState {
   std::atomic<uint64_t> next_row{0};
 
   std::mutex reader_mu;
-  std::optional<TempBlockStream::Reader> spill_reader;
+  std::optional<SpillStream::Reader> spill_reader;
   bool reader_exhausted = false;
 };
 
@@ -175,7 +175,7 @@ class CteScanSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
 
   std::shared_ptr<CteMaterializeState> state_;
-  std::optional<TempBlockStream::Reader> spill_reader_;
+  std::optional<SpillStream::Reader> spill_reader_;
   uint64_t cursor_ = 0;
   bool initialized_ = false;
   bool closed_ = false;
@@ -189,7 +189,7 @@ struct WorkingTableState {
                     const ExecContext* ctx = nullptr,
                     detail::PipelineTelemetryTable* tel = nullptr,
                     const PhysicalPlanNode* node = nullptr,
-                    MemoryTracker* external_tracker = nullptr);
+                    OperatorMemoryPool* external_tracker = nullptr);
   ~WorkingTableState() noexcept;
 
   WorkingTableState(const WorkingTableState&) = delete;
@@ -203,8 +203,8 @@ struct WorkingTableState {
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
 
-  std::optional<MemoryTracker> owned_tracker;
-  MemoryTracker* tracker = nullptr;
+  std::optional<OperatorMemoryPool> owned_tracker;
+  OperatorMemoryPool* tracker = nullptr;
   bool owns_tracker = true;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
@@ -213,7 +213,7 @@ struct WorkingTableState {
 
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
-  TempBlockStream spill_file;
+  SpillStream spill_file;
   std::string serialize_buf;
   bool spilled = false;
   uint64_t total_rows = 0;
@@ -244,7 +244,7 @@ class WorkTableScanSource final : public PhysicalSource {
   const ExecContext* exec_ctx_ = nullptr;
 
   std::shared_ptr<WorkingTableState> state_;
-  std::optional<TempBlockStream::Reader> spill_reader_;
+  std::optional<SpillStream::Reader> spill_reader_;
   uint64_t cursor_ = 0;
   bool initialized_ = false;
   bool closed_ = false;
@@ -292,11 +292,11 @@ class RecursiveUnionSource final : public PhysicalSource {
   [[nodiscard]] Status FinishIterationAndAdvance();
   [[nodiscard]] Status DedupSpilledIteration();
   [[nodiscard]] Status DedupPartitionRecursive(
-      TempBlockStream* seen_file, TempBlockStream* cand_file,
-      TempBlockStream* root_seen_append, uint32_t depth);
+      SpillStream* seen_file, SpillStream* cand_file,
+      SpillStream* root_seen_append, uint32_t depth);
   void ReportTelemetry() noexcept;
 
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   uint64_t cte_id_ = 0;
   bool union_all_ = true;
   std::vector<LogicalType> output_types_;
@@ -321,11 +321,11 @@ class RecursiveUnionSource final : public PhysicalSource {
 
   bool seen_spilled_ = false;
   uint64_t spill_emit_start_row_ = 0;
-  std::vector<TempBlockStream> seen_partitions_;
-  std::vector<TempBlockStream> cand_partitions_;
+  std::vector<SpillStream> seen_partitions_;
+  std::vector<SpillStream> cand_partitions_;
 
   uint64_t emit_cursor_ = 0;
-  std::optional<TempBlockStream::Reader> emit_spill_reader_;
+  std::optional<SpillStream::Reader> emit_spill_reader_;
 
   DataChunk scratch_chunk_;
   std::string jsonb_scratch_;

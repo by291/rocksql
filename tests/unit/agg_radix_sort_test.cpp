@@ -33,7 +33,7 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
@@ -564,10 +564,10 @@ TEST(AggRadixSortTest, BatchAggregateUpdateAndCombineParityAllTypesAndErrors) {
 TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning) {
   // 1. `AggStateArena` progressive block sizing (4 -> 8 -> 16 -> 32 -> 64 KiB
   //    cap), >64 KiB oversized slot, mixed alignment, zero-slot safety, pointer
-  //    stability, and exact `MemoryTracker` zero-leak accounting.
+  //    stability, and exact `OperatorMemoryPool` zero-leak accounting.
   {
-    MemoryManager mm(0);
-    MemoryTracker tracker(&mm, 1024 * 1024);
+    RootMemoryPool mm(0);
+    OperatorMemoryPool tracker(&mm, 1024 * 1024, /*is_spillable=*/true);
     AggStateArena arena(&tracker);
 
     EXPECT_EQ(arena.BlockCount(), 0u);
@@ -584,7 +584,7 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     std::memset(p0, 0x5A, 64);
     EXPECT_EQ(arena.BlockCount(), 1u);
     EXPECT_EQ(arena.ResidentBytes(), 4096u);
-    EXPECT_EQ(mm.CurrentBytes(), 4096u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 4096u);
 
     // Fits inside Block 1 -> NextBlockGrowthBytes == 0.
     EXPECT_EQ(arena.NextBlockGrowthBytes(64, 16), 0u);
@@ -644,7 +644,7 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     arena.Reset();
     EXPECT_EQ(arena.BlockCount(), 0u);
     EXPECT_EQ(arena.ResidentBytes(), 0u);
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 
   const auto& reg = FunctionRegistry::Instance();
@@ -710,9 +710,9 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
 
   // 2. Direct `HashAggSink` ungrouped global + zero-pinning check.
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
     ctx.config.work_mem_bytes = 256 * 1024;
     ctx.config.spill_dir = spill_root.string();
 
@@ -784,16 +784,16 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     EXPECT_EQ(out.data(1).GetInt8(0), exp_sum);
     EXPECT_EQ(out.data(2).GetInt8(0), exp_fsum);
     src.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 
   // 3. Direct `HashAggSink` 0-aggregate `GROUP BY` under tight `work_mem`
   //    (verifying `NextBlockGrowthBytes(0, ...)` and resident row tracking when
   //    `state_buf == nullptr`).
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
     ctx.config.work_mem_bytes = 8 * 1024;  // Tight enough to force Partition-Freeze.
     ctx.config.spill_dir = spill_root.string();
 
@@ -839,7 +839,7 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     std::sort(got_keys.begin(), got_keys.end());
     EXPECT_EQ(got_keys, expected_keys);
     src.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 
   // 4. Parallel `HashAggSink::CombineWorkerSinks` Case 2b with mixed `SUM`
@@ -847,9 +847,9 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
   //    `STRING_AGG` (`dynamic_bytes != nullptr`) under tight `work_mem` so
   //    Case 2b triggers mid-combine partial-agg spill and reconciles cleanly!
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
     ctx.config.work_mem_bytes = 24 * 1024;
     ctx.config.spill_dir = spill_root.string();
 
@@ -934,15 +934,15 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     }
     EXPECT_EQ(actual, expected);
     src.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 
   // 5. Direct `PhysicalStreamAgg` contiguous run-batching + `FILTER` +
-  //    `DISTINCT` + zero-pinning + `MemoryManager::CurrentBytes() == 0`.
+  //    `DISTINCT` + zero-pinning + `RootMemoryPool::QueryCurrentBytes() == 0`.
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
     ctx.config.work_mem_bytes = 256 * 1024;
     ctx.config.spill_dir = spill_root.string();
 
@@ -1063,7 +1063,7 @@ TEST(AggRadixSortTest, AggStateArenaHashAggAndStreamAggBatchParityAndZeroPinning
     EXPECT_EQ(out.data(8).GetInt8(0), 13);
 
     stream_agg.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 }
 
@@ -1426,11 +1426,11 @@ TEST(AggRadixSortTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
 
   // 3. Direct `SortSink` + `SortSource` stability on 10,000 heavily skewed rows
   //    (exact `FLOAT8` with `NaN`/`-0.0`, partial >16B shared-prefix `TEXT`,
-  //    `ORDER BY NULL`, and 0-payload sort) + zero `MemoryManager` leaks.
+  //    `ORDER BY NULL`, and 0-payload sort) + zero `RootMemoryPool` leaks.
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
     ctx.config.work_mem_bytes = 64 * 1024 * 1024;
 
     constexpr size_t kRows = 10000;
@@ -1522,15 +1522,15 @@ TEST(AggRadixSortTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
     }
     EXPECT_EQ(total, kRows);
     src.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
 
   // 4. `ORDER BY NULL` (`active_bytes == 0 && prefix_exact == true`) & 0-payload
   //    sort + `GatherToChunk` / `GatherRangeToChunk` > kStandardVectorSize.
   {
-    MemoryManager mm(0);
+    RootMemoryPool mm(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mm;
+    ctx.services.memory_pool = &mm;
 
     const std::vector<LogicalType> schema = {LogicalType{TypeId::INT8}};
     auto state = std::make_shared<SortState>(&ctx);
@@ -1560,7 +1560,7 @@ TEST(AggRadixSortTest, NormalizedSortPrefixAndStableMsdRadixSortAllTypes) {
       EXPECT_EQ(out.data(0).GetInt8(i), static_cast<int64_t>(200 - i));
     }
     src.Close();
-    EXPECT_EQ(mm.CurrentBytes(), 0u);
+    EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
   {
     // `GatherRangeToChunk` with count > kStandardVectorSize (1500 rows).

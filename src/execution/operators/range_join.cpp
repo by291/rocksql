@@ -8,7 +8,7 @@
 //
 //   1. Compact Build Materialization (`RangeJoinBuildSink`):
 //      Packs `[equi_keys..., build_lo_key, (build_hi_key?), payload...]` into a
-//      single `TupleDataCollection` tracked by `MemoryTracker`. When the build
+//      single `TupleDataCollection` tracked by `OperatorMemoryPool`. When the build
 //      side fits within `work_mem / 2`, sorts searchable row IDs by
 //      `(equi_keys... ASC, build_lo_key ASC)` under exact PostgreSQL total
 //      ordering (`FLOAT8 NaN` is NEVER dropped: `-Inf < finite < +Inf < NaN`),
@@ -18,7 +18,7 @@
 //
 //   2. Out-of-Core Block-Spill Fallback (`spilled == true`):
 //      When the build side exceeds `work_mem / 4`, flushes bounded frame-aligned
-//      build blocks (`<= eff_wm / 4`) into `TempBlockStream`. During probe,
+//      build blocks (`<= eff_wm / 4`) into `SpillStream`. During probe,
 //      buffers probe batches up to `<= eff_wm / 4` and streams each build block
 //      through its resident sorted index / Max-Hi tree, tracking per-probe
 //      matches across all blocks (`RIGHT`/`FULL`/`SEMI`/`ANTI`) and persisting
@@ -95,15 +95,16 @@ inline bool TestBit(const std::vector<uint8_t>& bits, uint64_t idx) noexcept {
 RangeJoinState::RangeJoinState(const ExecContext* ctx,
                                detail::PipelineTelemetryTable* tel,
                                const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                            : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
       spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}) {
   const uint64_t eff_wm =
-      std::max<uint64_t>(kMinWorkMemBytes, tracker.work_mem_bytes());
+      std::max<uint64_t>(kMinWorkMemBytes, tracker.WorkMemBytes());
   block_budget_bytes = std::max<uint64_t>(kMinWorkMemBytes / 4, eff_wm / 4);
 }
 
@@ -235,7 +236,7 @@ Status RangeJoinState::BuildIndexForResidentTuples() {
     build_seg(build_seg, 1u, 0u, n_valid);
   }
 
-  // Account exact index array footprints in `MemoryTracker`.
+  // Account exact index array footprints in `OperatorMemoryPool`.
   tracked_index_bytes =
       sorted_ids.capacity() * sizeof(uint32_t) +
       equi_groups.capacity() * sizeof(EquiGroup) +
@@ -255,7 +256,7 @@ Status RangeJoinState::FlushResidentBuildBlock() {
   if (!spilled) {
     build_spill_file.Configure(spill_dir, "range_join_build",
                                SpillCompressionForExec(exec_ctx),
-                               TempBlockManagerForExec(exec_ctx));
+                               SpillEngineForExec(exec_ctx));
     spilled = true;
   }
 
@@ -299,7 +300,7 @@ Status RangeJoinState::LoadSpilledBuildBlock(size_t block_idx) {
   build_tuples->Reset();
 
   const BuildBlockDesc& desc = build_blocks[block_idx];
-  TempBlockStream::Reader reader =
+  SpillStream::Reader reader =
       build_spill_file.NewRangeReader(desc.start_offset, desc.end_offset);
 
   uint64_t loaded = 0;
@@ -344,9 +345,9 @@ void RangeJoinState::ReportTelemetry() noexcept {
       (total_runs > reported_spill_runs) ? (total_runs - reported_spill_runs)
                                          : 0u;
 
-  if (tracker.peak_bytes() > 0 || delta_disk > 0 || delta_runs > 0 ||
+  if (tracker.PeakBytes() > 0 || delta_disk > 0 || delta_runs > 0 ||
       delta_uncomp > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), delta_disk,
+    telemetry->RecordMemoryStats(plan_node, tracker.PeakBytes(), delta_disk,
                                  delta_runs, delta_uncomp);
     reported_spilled_bytes += delta_disk;
     reported_spilled_uncompressed_bytes += delta_uncomp;
@@ -510,7 +511,7 @@ Result<SinkResult> RangeJoinBuildSink::Consume(const DataChunk& chunk) {
   for (size_t r = 0; r < row_count; ++r) {
     (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
 
-    // Flush bounded build blocks to `TempBlockStream` when resident data
+    // Flush bounded build blocks to `SpillStream` when resident data
     // exceeds either the per-block budget or the cooperative global arbitration
     // budget (`tracker.ShouldSpill()`).
     const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
@@ -545,7 +546,7 @@ Status RangeJoinBuildSink::Finalize() {
   const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
   const uint64_t eff_wm =
       std::max<uint64_t>(kMinWorkMemBytes,
-                         dyn_wm > 0 ? dyn_wm : state_->tracker.work_mem_bytes());
+                         dyn_wm > 0 ? dyn_wm : state_->tracker.WorkMemBytes());
   const uint64_t in_mem_limit =
       std::max<uint64_t>(kMinWorkMemBytes / 2, eff_wm / 2);
 
@@ -1690,7 +1691,7 @@ Result<OperatorResult> RangeJoinProbeOp::Drain(DataChunk* output) {
       state_->ClearIndex();
       state_->build_tuples->Reset();
       const auto& desc = state_->build_blocks[spill_drain_block_idx_];
-      TempBlockStream::Reader reader =
+      SpillStream::Reader reader =
           state_->build_spill_file.NewRangeReader(desc.start_offset,
                                                   desc.end_offset);
       while (reader.Valid()) {

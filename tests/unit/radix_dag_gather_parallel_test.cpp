@@ -29,7 +29,7 @@
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/join_operators.hpp"
@@ -162,9 +162,11 @@ TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock)
 }
 
 TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
-  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
-  MemoryTracker tracker_a(&mgr, 16ULL * 1024ULL * 1024ULL);
-  MemoryTracker tracker_b(&mgr, 16ULL * 1024ULL * 1024ULL);
+  RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
+  OperatorMemoryPool tracker_a(&mgr, 16ULL * 1024ULL * 1024ULL,
+                               /*is_spillable=*/true);
+  OperatorMemoryPool tracker_b(&mgr, 16ULL * 1024ULL * 1024ULL,
+                               /*is_spillable=*/true);
 
   std::vector<LogicalType> types = {
       LogicalType{TypeId::INT8},
@@ -190,14 +192,14 @@ TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRo
     ASSERT_EQ(coll.RowCount(), 2048u);
     const uint64_t bytes = coll.ResidentBytes();
     ASSERT_GT(bytes, 0u);
-    EXPECT_EQ(tracker_a.used_bytes(), bytes);
-    EXPECT_EQ(tracker_b.used_bytes(), 0u);
+    EXPECT_EQ(tracker_a.UsedBytes(), bytes);
+    EXPECT_EQ(tracker_b.UsedBytes(), 0u);
 
     // Transfer tracked ownership from `tracker_a` to `tracker_b` with zero copy.
     coll.RebindTracker(&tracker_b);
-    EXPECT_EQ(tracker_a.used_bytes(), 0u);
-    EXPECT_EQ(tracker_b.used_bytes(), bytes);
-    EXPECT_EQ(mgr.CurrentBytes(), bytes);
+    EXPECT_EQ(tracker_a.UsedBytes(), 0u);
+    EXPECT_EQ(tracker_b.UsedBytes(), bytes);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), bytes);
 
     // Verify `GatherColumnsFromRowPtrs` matches `GatherColumns`, including
     // `nullptr` sentinel entries emitting SQL NULLs.
@@ -228,9 +230,9 @@ TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRo
     EXPECT_EQ(out.data(1).GetText(3), "payload_long_string_2047");
   }
 
-  EXPECT_EQ(tracker_a.used_bytes(), 0u);
-  EXPECT_EQ(tracker_b.used_bytes(), 0u);
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(tracker_a.UsedBytes(), 0u);
+  EXPECT_EQ(tracker_b.UsedBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 // Minimal stub source and sink to verify `Pipeline::ExecuteParallel()` Step 7
@@ -734,7 +736,7 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
   EXPECT_EQ(query_one(q_idx, 4)[0].GetInt8(), 4800);
   ASSERT_TRUE(sess.Execute("RESET enable_seqscan").ok());
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   sess_opt.reset();
   db.reset();
   std::filesystem::remove_all(dir);
@@ -746,7 +748,7 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
 
 TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
-  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
 
   // Helper building a `HashAggSink` for `GROUP BY col0` computing
@@ -836,7 +838,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
   // declines (`false`) with zero `partitioned_results` allocation.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -869,7 +871,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
   // `partitioned_results`, and matches sequential `HashAgg` bit-for-bit.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -931,7 +933,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
   // verifies zero memory leaks and zero leftover `.spill` files.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -972,7 +974,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
     EXPECT_EQ(total_count_agg, 6000);
   }
 
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
   for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
     if (entry.path().extension() == ".spill") {
@@ -985,7 +987,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
 
 TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
-  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
 
   const std::vector<LogicalType> schema = {
@@ -1038,7 +1040,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
   // Case 1 (G1 Bypass): 500 rows < 4096 -> declines parallel finalize.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -1067,7 +1069,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
   // Stability + Partition-Aligned `SortSource`): 16,384 rows across 4 workers.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -1173,7 +1175,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
   // Case 3 (Spilled Parallel Run Flush): tight `work_mem = 64KB`.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -1222,7 +1224,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
     EXPECT_EQ(count, 6000u);
   }
 
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
   for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
     if (entry.path().extension() == ".spill") {
@@ -1239,7 +1241,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
 
 TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
-  MemoryManager mgr(64ULL * 1024ULL * 1024ULL);
+  RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   ParallelExecutor pool(/*num_threads=*/4);
 
   const std::vector<LogicalType> build_types = {
@@ -1411,7 +1413,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
   // Case 1 (G1 Bypass): 200 build rows < 4096 -> `use_partitioned_build == false`.
   {
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
     ctx.services.parallel_executor = &pool;
@@ -1448,7 +1450,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     const bool unique_keys = (jt == JoinType::SINGLE);
 
     ExecContext par_ctx;
-    par_ctx.services.memory_manager = &mgr;
+    par_ctx.services.memory_pool = &mgr;
     par_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     par_ctx.config.spill_dir = spill_dir.string();
     par_ctx.services.parallel_executor = &pool;
@@ -1489,7 +1491,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
 
     // Compare against 1-worker sequential build.
     ExecContext seq_ctx;
-    seq_ctx.services.memory_manager = &mgr;
+    seq_ctx.services.memory_pool = &mgr;
     seq_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     seq_ctx.config.spill_dir = spill_dir.string();
     auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
@@ -1509,7 +1511,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
   for (JoinType jt :
        {JoinType::INNER, JoinType::LEFT, JoinType::FULL, JoinType::ANTI}) {
     ExecContext par_ctx;
-    par_ctx.services.memory_manager = &mgr;
+    par_ctx.services.memory_pool = &mgr;
     par_ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     par_ctx.config.spill_dir = spill_dir.string();
     par_ctx.services.parallel_executor = &pool;
@@ -1536,7 +1538,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     par_state->Cleanup();
 
     ExecContext seq_ctx;
-    seq_ctx.services.memory_manager = &mgr;
+    seq_ctx.services.memory_pool = &mgr;
     seq_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     seq_ctx.config.spill_dir = spill_dir.string();
     auto seq_state = make_join_state(jt, &seq_ctx, /*with_rf=*/false);
@@ -1552,7 +1554,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     EXPECT_EQ(par_res, seq_res) << "Spilled JoinType=" << static_cast<int>(jt);
   }
 
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
   for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
     if (entry.path().extension() == ".spill") {
@@ -2091,7 +2093,7 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
 TEST(RadixDagGatherParallelTest,
      ParallelGatherYieldOnFullSuspendedPortalsAndPostGatherDrain) {
   ParallelExecutor pool(/*num_threads=*/2);
-  MemoryManager mgr(128ULL * 1024ULL * 1024ULL);
+  RootMemoryPool mgr(128ULL * 1024ULL * 1024ULL);
 
   // Synthetic parallelizable source emitting `total_rows` int4 rows across
   // chunks of `kStandardVectorSize`, verifying `req.for_streaming_gather == true`.
@@ -2209,7 +2211,7 @@ TEST(RadixDagGatherParallelTest,
   };
 
   auto ctx = std::make_shared<ExecContext>();
-  ctx->services.memory_manager = &mgr;
+  ctx->services.memory_pool = &mgr;
   ctx->services.parallel_executor = &pool;
   ctx->config.max_parallel_workers = 4;
   ctx->config.enable_aqe = true;
@@ -2411,7 +2413,7 @@ TEST(RadixDagGatherParallelTest,
     EXPECT_EQ(par_out.first, (jt == JoinType::LEFT) ? 6000u : 10000u);
   }
 
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
@@ -2472,7 +2474,7 @@ TEST(RadixDagGatherParallelTest, AdaptiveHashJoinParallelPartitionedBuildDoesNot
   EXPECT_EQ(r4[0][0].GetInt8(), 2000);
   EXPECT_EQ(r4, r1);
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   sess_opt.reset();
   db.reset();
   std::filesystem::remove_all(db_dir);

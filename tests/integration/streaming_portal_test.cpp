@@ -28,6 +28,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -517,11 +518,11 @@ TEST_F(StreamingPortalTest,
   EXPECT_FALSE(show_res.value().suspended);
   EXPECT_EQ(show_res.value().command_tag, "SHOW");
   ASSERT_EQ(show_res.value().rows.size(), 1u);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
   ASSERT_TRUE(sess->ClosePortal("p_show").ok());
 
   // 3. Verify `EXPLAIN` portal supports `max_rows=1` pagination over
-  //    `DataChunk`-only materialization, releases `materialized_tracker` at EOF,
+  //    `DataChunk`-only materialization, releases `materialized_pool` at EOF,
   //    and returns 0 rows + `EXPLAIN` on re-execute.
   ASSERT_TRUE(
       sess->Parse("s_exp", "EXPLAIN SELECT id, v FROM p_exp ORDER BY id", {})
@@ -532,7 +533,7 @@ TEST_F(StreamingPortalTest,
   ASSERT_TRUE(exp_page1.ok()) << exp_page1.status().message();
   EXPECT_TRUE(exp_page1.value().suspended);
   ASSERT_EQ(exp_page1.value().rows.size(), 1u);
-  EXPECT_GT(db_->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_GT(db_->memory_pool()->QueryCurrentBytes(), 0u);
 
   uint64_t exp_tail_rows = 0;
   wire_detail::PgWireBatchSink exp_sink;
@@ -544,7 +545,7 @@ TEST_F(StreamingPortalTest,
   EXPECT_FALSE(exp_tail.value().suspended);
   EXPECT_GT(exp_tail_rows, 0u);
   EXPECT_NE(exp_sink.TakeWireBytes().find("EXPLAIN"), std::string::npos);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Re-executing exhausted `EXPLAIN` portal yields 0 rows + `EXPLAIN`.
   auto exp_re = sess->ExecutePortal("p_exp", /*max_rows=*/0);

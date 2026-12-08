@@ -8,7 +8,7 @@
 //      `PhysicalMultiIndexScan` (`BITMAP_OR` / `BITMAP_AND`), and chunk-level
 //      `BKA-INLJ` (`INNER`/`LEFT`/`SEMI`/`ANTI` + `AdaptiveInljProbeOp`) with
 //      duplicate/NULL outer keys, RYOW writes/deletes, `SERIALIZABLE` SSI
-//      `40001` conflict detection, and zero `MemoryManager` leaks.
+//      `40001` conflict detection, and zero `RootMemoryPool` leaks.
 //   2. `PhysicalSeqScan` two-stage late materialization on wide `TEXT`/`JSONB`/
 //      `BYTEA` tables (both EXPLAIN-preserving fused `WHERE` and HashJoin RF,
 //      sequential & parallel `max_parallel_workers_per_gather = 4`, `ORDER BY`
@@ -33,7 +33,7 @@
 
 #include <rocksdb/options.h>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
@@ -305,7 +305,7 @@ TEST(StorageExecBkaIntegrationTest,
     EXPECT_EQ(s2_commit.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -446,7 +446,7 @@ TEST(StorageExecBkaIntegrationTest,
     ASSERT_TRUE(sess.ClosePortal("port_wide").ok());
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -560,7 +560,7 @@ TEST(StorageExecBkaIntegrationTest, PkPrefixRuntimeFilterRangeNarrowingAcrossFlu
   ExecOk(sess, "SET max_parallel_workers_per_gather = 4");
   EXPECT_TRUE(ExecQuery(sess, disjoint_sql).rows.empty());
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

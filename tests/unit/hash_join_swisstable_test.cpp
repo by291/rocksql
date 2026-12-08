@@ -7,7 +7,7 @@
 //     NEON / x86_64 SSE2) vs borrow-free portable 8B SWAR (`SwissGroupPortable`)
 //     lane-mask parity (including adjacent `(b, b^1)` salts), wrap-around tail
 //     mirroring, triangular probing, forced 64-bit hash collisions in
-//     `FindSingleHashCandidate`, and exact `MemoryTracker` byte accounting.
+//     `FindSingleHashCandidate`, and exact `OperatorMemoryPool` byte accounting.
 //   - Task 2+: Bit-exact `RowLayout::HashVectorTupleBatch`, column-major
 //     `TupleDataCollection::GatherColumns`, and vectorized `HashJoin` probe /
 //     prefetch / zero-copy projection / zero-pinning invariants.
@@ -30,7 +30,7 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "runtime/hash_table.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "runtime/tuple_data_collection.hpp"
 
@@ -120,12 +120,15 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
 
   // ---------------------------------------------------------------------------
   // 2. Dual-backend table parity (`Native` vs `Portable`), wrap-around tail
-  //    mirroring, `Reserve()`, multi-step `Rehash()`, and exact `MemoryTracker`
+  //    mirroring, `Reserve()`, multi-step `Rehash()`, and exact
+  //    `OperatorMemoryPool` byte accounting
   // ---------------------------------------------------------------------------
   {
-    MemoryManager mgr(0);
-    MemoryTracker tracker_native(&mgr, 64ULL * 1024ULL * 1024ULL);
-    MemoryTracker tracker_swar(&mgr, 64ULL * 1024ULL * 1024ULL);
+    RootMemoryPool mgr(0);
+    OperatorMemoryPool tracker_native(&mgr, 64ULL * 1024ULL * 1024ULL,
+                                      /*is_spillable=*/true);
+    OperatorMemoryPool tracker_swar(&mgr, 64ULL * 1024ULL * 1024ULL,
+                                    /*is_spillable=*/true);
 
     BasicLinearProbingHashTable<SwissGroupNative> ht_native(&tracker_native);
     BasicLinearProbingHashTable<SwissGroupPortable> ht_swar(&tracker_swar);
@@ -215,8 +218,8 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
 
     EXPECT_EQ(ht_native.Size(), kKeys + 40);
     EXPECT_EQ(ht_swar.Size(), kKeys + 40);
-    EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.used_bytes());
-    EXPECT_EQ(ht_swar.MemoryBytes(), tracker_swar.used_bytes());
+    EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.UsedBytes());
+    EXPECT_EQ(ht_swar.MemoryBytes(), tracker_swar.UsedBytes());
     EXPECT_EQ(ht_native.MemoryBytes(), ht_swar.MemoryBytes());
 
     // Verify lookups & `FindSingleHashCandidate` parity on present + absent keys.
@@ -253,41 +256,42 @@ TEST(HashJoinSwissTableTest, SwissTableSimdVsSwarParityWraparoundCollisionsAndMe
     }
 
     // Verify move construction, move assignment, and `SetTracker()` exact
-    // `MemoryTracker` byte accounting.
+    // `OperatorMemoryPool` byte accounting.
     {
       BasicLinearProbingHashTable<SwissGroupNative> moved_ctor(
           std::move(ht_native));
       EXPECT_EQ(moved_ctor.Size(), kKeys + 40);
-      EXPECT_EQ(moved_ctor.MemoryBytes(), tracker_native.used_bytes());
+      EXPECT_EQ(moved_ctor.MemoryBytes(), tracker_native.UsedBytes());
 
-      MemoryTracker tracker_moved(&mgr, 64ULL * 1024ULL * 1024ULL);
+      OperatorMemoryPool tracker_moved(&mgr, 64ULL * 1024ULL * 1024ULL,
+                                       /*is_spillable=*/true);
       BasicLinearProbingHashTable<SwissGroupNative> moved_assign(
           &tracker_moved);
       moved_assign = std::move(moved_ctor);
       EXPECT_EQ(moved_assign.Size(), kKeys + 40);
-      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_native.used_bytes());
+      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_native.UsedBytes());
 
       moved_assign.SetTracker(&tracker_moved);
-      EXPECT_EQ(tracker_native.used_bytes(), 0U);
-      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_moved.used_bytes());
+      EXPECT_EQ(tracker_native.UsedBytes(), 0U);
+      EXPECT_EQ(moved_assign.MemoryBytes(), tracker_moved.UsedBytes());
 
       ht_native = std::move(moved_assign);
       ht_native.SetTracker(&tracker_native);
-      EXPECT_EQ(tracker_moved.used_bytes(), 0U);
-      EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.used_bytes());
+      EXPECT_EQ(tracker_moved.UsedBytes(), 0U);
+      EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.UsedBytes());
     }
 
-    // Verify `Reserve()` and `Reset()` exact `MemoryTracker` zero release.
+    // Verify `Reserve()` and `Reset()` exact `OperatorMemoryPool` zero release.
     ht_native.Reserve(100'000);
     ht_swar.Reserve(100'000);
-    EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.used_bytes());
-    EXPECT_EQ(ht_swar.MemoryBytes(), tracker_swar.used_bytes());
+    EXPECT_EQ(ht_native.MemoryBytes(), tracker_native.UsedBytes());
+    EXPECT_EQ(ht_swar.MemoryBytes(), tracker_swar.UsedBytes());
 
     ht_native.Reset();
     ht_swar.Reset();
-    EXPECT_EQ(tracker_native.used_bytes(), 0U);
-    EXPECT_EQ(tracker_swar.used_bytes(), 0U);
-    EXPECT_EQ(mgr.CurrentBytes(), 0U);
+    EXPECT_EQ(tracker_native.UsedBytes(), 0U);
+    EXPECT_EQ(tracker_swar.UsedBytes(), 0U);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
   }
 
   // ---------------------------------------------------------------------------
@@ -757,7 +761,7 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
   };
 
   // Helper to run an in-memory `HashJoinBuildSink` + `HashJoinProbeOp` and
-  // verify both zero `MemoryManager` leaks and zero upstream `input` pinning
+  // verify both zero `RootMemoryPool` leaks and zero upstream `input` pinning
   // after `output.Reset()`.
   auto run_join = [&](JoinType jtype, bool build_outer, bool probe_outer,
                       bool output_build_first, bool mark_uncorr,
@@ -769,9 +773,9 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
                       std::unique_ptr<PhysicalExpr> mark_test,
                       std::vector<std::vector<Value>>* out_rows,
                       Status* out_status = nullptr) {
-    MemoryManager mgr(0);
+    RootMemoryPool mgr(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 32ULL * 1024ULL * 1024ULL;
 
     auto state = std::make_shared<HashJoinState>(&ctx);
@@ -853,7 +857,7 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
           EXPECT_FALSE(probe_chunk.data(c).HasSharedBuffer())
               << "Upstream probe column " << c << " pinned after error";
         }
-        EXPECT_EQ(mgr.CurrentBytes(), 0U);
+        EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
         return;
       }
 
@@ -890,7 +894,7 @@ TEST(HashJoinSwissTableTest, VectorizedHashJoinAllTypesPrefetchZeroCopyAndZeroPi
     if (out_status != nullptr) {
       *out_status = Status::Ok();
     }
-    EXPECT_EQ(mgr.CurrentBytes(), 0U);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
   };
 
   // ---------------------------------------------------------------------------

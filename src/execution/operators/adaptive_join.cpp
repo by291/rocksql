@@ -7,7 +7,7 @@
 //     in-place streaming `HashJoin` built on the inner table when actual outer
 //     rows explode (`>= 256`, `>= 4x` underestimate, `hj_cost < inlj_cost *
 //     0.80`), with exact schema alignment, zero-copy output projection/reorder,
-//     `work_mem` spill awareness, and full `MemoryManager` cleanup.
+//     `work_mem` spill awareness, and full `RootMemoryPool` cleanup.
 //   - AQE-3 (`AdaptiveHashJoinSource`): inspects materialized Build (and
 //     optional Probe) row counts at the stage boundary and flips Build/Probe
 //     orientation before building the hash table when `actual_build_rows >= 256`

@@ -11,7 +11,7 @@
 //      for cached `MultiIndexScan`.
 //   3. MVCC RYOW (uncommitted inserts/updates/deletes) and `SERIALIZABLE` SSI
 //      anomaly detection over `MultiIndexScan [BitmapOr]` and `[BitmapAnd]`.
-//   4. `EXPLAIN ANALYZE` telemetry & `MemoryManager::CurrentBytes() == 0`.
+//   4. `EXPLAIN ANALYZE` telemetry & `RootMemoryPool::QueryCurrentBytes() == 0`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -24,7 +24,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -174,7 +174,7 @@ TEST(OlapRewritesIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze
   ExecOk(sess, "RESET ALL");
   EXPECT_EQ(RowsToStrings(opt_cte), RowsToStrings(base_cte));
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 TEST(OlapRewritesIntegrationTest,
@@ -354,7 +354,7 @@ TEST(OlapRewritesIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
     ExecOk(s2, "ROLLBACK");
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

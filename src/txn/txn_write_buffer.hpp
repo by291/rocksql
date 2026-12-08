@@ -49,9 +49,10 @@
 #include <vector>
 
 #include "common/config.hpp"
-#include "common/memory_accounting.hpp"
+#include "common/io/sorted_spill_file.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
-#include "txn/spill_store.hpp"
 #include "txn/txn_types.hpp"
 
 namespace rocksql {
@@ -223,9 +224,9 @@ class TxnWriteBuffer {
     Status status_{};
   };
 
-  explicit TxnWriteBuffer(
-      uint64_t txn_id = 0, TxnBufferConfig config = {},
-      std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter = nullptr);
+  explicit TxnWriteBuffer(uint64_t txn_id = 0, TxnBufferConfig config = {},
+                          RootMemoryPool* root_pool = nullptr,
+                          SpillEngine* spill_engine = nullptr);
   ~TxnWriteBuffer() noexcept;
 
   TxnWriteBuffer(const TxnWriteBuffer&) = delete;
@@ -481,21 +482,22 @@ class TxnWriteBuffer {
 
   uint64_t txn_id_ = 0;
   TxnBufferConfig config_{};
-  std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter_;
+  RootMemoryPool* root_pool_ = nullptr;
+  SpillEngine* spill_engine_ = nullptr;
   size_t tracked_resident_bytes_ = 0;
 
   StmtMap stmt_mem_;
   size_t stmt_mem_bytes_ = 0;
-  SortedSpillStore stmt_spill_;
+  SortedSpillFile stmt_spill_;
   size_t stmt_payload_bytes_ = 0;
 
   ConflictTsMap stmt_conflict_ts_overrides_;
   size_t stmt_override_mem_bytes_ = 0;
-  SortedSpillStore stmt_override_spill_;
+  SortedSpillFile stmt_override_spill_;
 
   CommittedMap committed_mem_;
   size_t committed_mem_bytes_ = 0;
-  SortedSpillStore committed_spill_;
+  SortedSpillFile committed_spill_;
   size_t live_committed_count_ = 0;
   size_t committed_bytes_ = 0;
   uint64_t min_write_conflict_ts_ = std::numeric_limits<uint64_t>::max();

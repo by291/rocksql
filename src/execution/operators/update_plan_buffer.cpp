@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
@@ -100,11 +101,10 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
 PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
     const TableCatalogEntry* table, Transaction* txn, bool modifies_pk,
     std::span<const size_t> affected_index_indices,
-    SpillCompressionCodec spill_compression, MemoryManager* memory_manager,
-    MemoryClass mem_class, TempBlockManager* temp_block_manager)
-    : tracker_(memory_manager,
-               (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
-               mem_class),
+    SpillCompressionCodec spill_compression, const ExecContext* exec_ctx)
+    : tracker_(MakeOperatorPool(
+          exec_ctx, (txn != nullptr) ? txn->spill_config().spill_bytes : 0u,
+          (txn != nullptr && txn->spill_config().spill_bytes > 0u))),
       table_(table),
       txn_(txn),
       modifies_pk_(modifies_pk),
@@ -121,10 +121,13 @@ PhysicalUpdate::UpdatePlanBuffer::UpdatePlanBuffer(
   max_write_bytes_ = cfg.max_write_bytes;
 
   const uint64_t tid = txn_->txn_id();
+  SpillEngine* engine = SpillEngineForExec(exec_ctx);
   plans_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_plans", tid),
-                         spill_compression, temp_block_manager);
-  vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid));
-  target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid));
+                         spill_compression, engine);
+  vacated_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_vacated", tid),
+                           engine);
+  target_spill_.Configure(cfg.spill_dir, fmt::format("upd_{}_targets", tid),
+                          engine);
 }
 
 PhysicalUpdate::UpdatePlanBuffer::~UpdatePlanBuffer() noexcept { Reset(); }
@@ -332,7 +335,7 @@ void PhysicalUpdate::UpdatePlanBuffer::Reset() noexcept {
 
 void PhysicalUpdate::UpdatePlanBuffer::SyncTracker() noexcept {
   const uint64_t want = static_cast<uint64_t>(ResidentMemBytes());
-  const uint64_t cur = tracker_.used_bytes();
+  const uint64_t cur = tracker_.UsedBytes();
   if (want > cur) {
     tracker_.Reserve(want - cur);
   } else if (cur > want) {
@@ -354,7 +357,7 @@ size_t PhysicalUpdate::UpdatePlanBuffer::ComputePlanMemBytes(
 }
 
 // Table PK keys (`0x01...`) and each index's keys (`0x02 + tid + iid...`)
-// occupy disjoint keyspace prefixes, letting one `SortedSpillStore` hold all
+// occupy disjoint keyspace prefixes, letting one `SortedSpillFile` hold all
 // target keys while still reporting the exact violated constraint name.
 uint32_t PhysicalUpdate::UpdatePlanBuffer::ConstraintTagForKey(
     std::string_view key) const noexcept {
@@ -606,7 +609,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushVacated() {
   vacated_mem_bytes_ = 0;
   SyncTracker();
 
-  if (vacated_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
+  if (vacated_spill_.RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
     if (Status st = vacated_spill_.CompactRuns(/*merge_fn=*/nullptr);
         !st.ok()) {
       return st;
@@ -641,7 +644,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushTargets() {
   target_mem_bytes_ = 0;
   SyncTracker();
 
-  if (target_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
+  if (target_spill_.RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
     // Every run came from a `std::set`, so any collision encountered during
     // compaction proves two distinct rows in this statement targeted the same
     // PK or non-NULL unique index key. Never silently deduplicate!

@@ -31,7 +31,7 @@
 //      preserving `PgServer`'s pre-`Start()` all-zero `WorkerPoolStats`.
 //   4. `Stop()` stops `ParallelExecutor`, sets cooperative cancel/stop flags,
 //      and joins both maintenance threads strictly BEFORE `Database` tears
-//      down `catalog_`, `session_registry_`, `txn_manager_`, `memory_manager_`,
+//      down `catalog_`, `session_registry_`, `txn_manager_`, `memory_pool_`,
 //      and `engine_`. `Stop()` is idempotent and called from both `~Database()`
 //      and `~ResourceScheduler()`.
 // =============================================================================

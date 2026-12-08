@@ -341,11 +341,11 @@ class PipelineExecutor {
   void CloseStream() noexcept;
 
   // Moves accumulated owned `DataChunk`s out of the root `QueryResultSink` in
-  // O(1) without `Value` boxing. When `dst_tracker != nullptr`, transfers
-  // tracked bytes zero-spike onto `dst_tracker`; otherwise releases the
-  // execution-scoped tracker immediately.
+  // O(1) without `Value` boxing. When `dst_pool != nullptr`, transfers
+  // tracked bytes zero-spike onto `dst_pool`; otherwise releases the
+  // execution-scoped pool immediately.
   [[nodiscard]] std::vector<DataChunk> TakeResultChunks(
-      MemoryTracker* dst_tracker = nullptr);
+      OperatorMemoryPool* dst_pool = nullptr);
 
   // Returns total accumulated result row count in the root `QueryResultSink`
   // (0 for DML plans without `RETURNING` or after `TakeResultChunks()` /

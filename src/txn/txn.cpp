@@ -33,8 +33,8 @@ Transaction::Transaction(
     std::shared_ptr<LockManager> lock_manager,
     std::shared_ptr<SsiManager> ssi_manager,
     std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker,
-    TxnBufferConfig txn_buffer_config,
-    std::shared_ptr<TxnWriteMemoryCounter> write_mem_counter)
+    TxnBufferConfig txn_buffer_config, RootMemoryPool* memory_pool,
+    SpillEngine* spill_engine)
     : txn_id_(txn_id),
       read_ts_(read_ts),
       start_pg_usecs_(datetime_utils::CurrentUtcPgUsecs()),
@@ -48,8 +48,8 @@ Transaction::Transaction(
       lock_manager_(std::move(lock_manager)),
       ssi_manager_(std::move(ssi_manager)),
       table_write_ts_tracker_(std::move(table_write_ts_tracker)),
-      write_buffer_(txn_id, std::move(txn_buffer_config),
-                    std::move(write_mem_counter)) {}
+      write_buffer_(txn_id, std::move(txn_buffer_config), memory_pool,
+                    spill_engine) {}
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {

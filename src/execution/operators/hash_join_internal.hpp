@@ -107,21 +107,38 @@ inline constexpr size_t kCancelCheckStride = kSpillCancelCheckStride;
 // matching `spec` against `key_types`.
 [[nodiscard]] inline std::shared_ptr<RuntimeFilterState> MakeRuntimeFilterState(
     const RuntimeFilterBuildSpec& spec,
-    const std::vector<LogicalType>& key_types, MemoryManager* mem_mgr,
-    uint64_t work_mem_bytes, MemoryClass mem_class) {
+    const std::vector<LogicalType>& key_types, const ExecContext* exec_ctx,
+    uint64_t work_mem_bytes) {
+  const bool use_qp =
+      exec_ctx != nullptr && exec_ctx->state.query_memory_pool != nullptr &&
+      (exec_ctx->services.memory_pool == nullptr ||
+       exec_ctx->state.query_memory_pool->root() ==
+           exec_ctx->services.memory_pool);
+  RootMemoryPool* root =
+      (exec_ctx != nullptr) ? exec_ctx->services.memory_pool : nullptr;
+  const MemoryClass mem_class = ExecMemoryClass(exec_ctx);
   if (spec.IsComposite()) {
     std::vector<LogicalType> c_types;
     c_types.reserve(spec.build_key_indices.size());
     for (size_t kcol : spec.build_key_indices) {
       c_types.push_back(key_types[kcol]);
     }
-    return std::make_shared<RuntimeFilterState>(
-        spec.filter_id, std::move(c_types), mem_mgr, work_mem_bytes, mem_class);
+    return use_qp
+               ? std::make_shared<RuntimeFilterState>(
+                     spec.filter_id, std::move(c_types),
+                     exec_ctx->state.query_memory_pool, work_mem_bytes)
+               : std::make_shared<RuntimeFilterState>(
+                     spec.filter_id, std::move(c_types), root, work_mem_bytes,
+                     mem_class);
   }
 
-  return std::make_shared<RuntimeFilterState>(
-      spec.filter_id, key_types[spec.build_key_idx], mem_mgr, work_mem_bytes,
-      mem_class);
+  return use_qp
+             ? std::make_shared<RuntimeFilterState>(
+                   spec.filter_id, key_types[spec.build_key_idx],
+                   exec_ctx->state.query_memory_pool, work_mem_bytes)
+             : std::make_shared<RuntimeFilterState>(
+                   spec.filter_id, key_types[spec.build_key_idx], root,
+                   work_mem_bytes, mem_class);
 }
 
 // Feeds one compact build row into an incremental single-column or composite
@@ -522,7 +539,7 @@ struct KeyAndCombinedRefGuard {
 // Copies every binary record from `src` into `dst` (flushing `src` first if
 // needed and respecting cooperative cancellation).
 [[nodiscard]] inline Status CopyJoinSpillFileRecords(
-    TempBlockStream* src, TempBlockStream* dst, const ExecContext* exec_ctx) {
+    SpillStream* src, SpillStream* dst, const ExecContext* exec_ctx) {
   if (src == nullptr || dst == nullptr || src->RecordCount() == 0) {
     return Status::Ok();
   }
@@ -531,7 +548,7 @@ struct KeyAndCombinedRefGuard {
     return st;
   }
 
-  TempBlockStream::Reader reader = src->NewReader();
+  SpillStream::Reader reader = src->NewReader();
   if (!reader.status().ok()) {
     return reader.status();
   }
@@ -556,7 +573,7 @@ struct KeyAndCombinedRefGuard {
 // `reader` into `output`, padding all probe output columns with SQL NULLs.
 // Returns the number of rows written (`0` indicates clean EOF on `reader`).
 [[nodiscard]] inline Result<size_t> StreamUnmatchedSpillBuildBatch(
-    const HashJoinState& state, TempBlockStream::Reader& reader,
+    const HashJoinState& state, SpillStream::Reader& reader,
     DataChunk* output, size_t max_rows = kStandardVectorSize) {
   const size_t k = state.key_types.size();
   const size_t build_cols = state.build_types.size();

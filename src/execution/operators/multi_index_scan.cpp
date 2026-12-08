@@ -8,7 +8,7 @@
 //   - Phase 1: Evaluates each branch via shared `PhysicalIndexScan::
 //     EvaluateSpecRanges` + `BuildCoalescedScanRanges`, scans index entries
 //     under `txn_->ScanRange` (recording SSI SIRead locks), and collects
-//     encoded Primary Key byte keys governed by `MemoryTracker::TryReserve`.
+//     encoded Primary Key byte keys governed by `OperatorMemoryPool::TryReserve`.
 //     * `BITMAP_AND` 0-range short-circuit: immediately returns 0 rows if any
 //       branch evaluates to 0 ranges (e.g., `$1 = NULL` or inverted bounds).
 //     * `BITMAP_AND` 0-PK short-circuit: after running `ScanRange` (recording
@@ -64,10 +64,12 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
     const ExecContext* exec_ctx, std::vector<RuntimeFilterProbeSpec> rf_probes,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
-                                     : kDefaultWorkMemBytes,
-               ExecMemoryClass(exec_ctx)),
+    : tracker_(MakeOperatorPool(
+          exec_ctx,
+          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                : kDefaultWorkMemBytes,
+          ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                 : kDefaultWorkMemBytes) > 0)),
       table_(std::move(table)),
       combine_op_(combine_op),
       branches_(std::move(branches)),
@@ -127,7 +129,7 @@ void PhysicalMultiIndexScan::ReportTelemetry() noexcept {
   if (telemetry_reported_ || telemetry_ == nullptr || plan_node_ == nullptr) {
     return;
   }
-  const uint64_t peak = tracker_.peak_bytes();
+  const uint64_t peak = tracker_.PeakBytes();
   if (peak > 0) {
     telemetry_->RecordMemoryStats(plan_node_, peak, /*spilled_bytes=*/0,
                                   /*spill_runs=*/0);

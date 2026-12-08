@@ -8,7 +8,7 @@
 // compile-firewall Rule 2s in `scripts/check_layer_deps.py`).
 //
 // Declares the single unified paged partition store (`WindowPartitionStore`
-// over `TempBlockManager`), the single bottom-up page segment tree
+// over `SpillEngine`), the single bottom-up page segment tree
 // (`WindowPageSegmentTree`), the 64-byte-aligned RAII `ScopedAggState`, and
 // the single implementation of PostgreSQL `ROWS`/`GROUPS`/`RANGE` frame-bound
 // and `EXCLUDE` helpers implemented in `window_frame.cpp`.
@@ -26,8 +26,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -103,7 +103,7 @@ class ScopedAggState {
 };
 
 // -----------------------------------------------------------------------------
-// WindowPageMeta & WindowPartitionStore (over TempBlockManager)
+// WindowPageMeta & WindowPartitionStore (over SpillEngine)
 // -----------------------------------------------------------------------------
 
 struct WindowPageMeta {
@@ -122,11 +122,11 @@ struct WindowPageMeta {
   // Exactly one backing is populated once sealed:
   //   - In-memory fast path: `resident_chunk` holds decoded rows directly
   //     (zero serialization, zero disk I/O), tracked via `resident_tracked_bytes`.
-  //   - Spilled path: `block` owns a `TempBlockHandle` managed by
-  //     `TempBlockManager` (LRU eviction + compression governed by `tracker_`).
+  //   - Spilled path: `block` owns a `SpillBlockHandle` managed by
+  //     `SpillEngine` (LRU eviction + compression governed by `tracker_`).
   std::optional<DataChunk> resident_chunk;
   uint64_t resident_tracked_bytes = 0;
-  TempBlockHandle block;
+  SpillBlockHandle block;
 };
 
 // Single-representation paged storage for one window partition.
@@ -135,11 +135,11 @@ struct WindowPageMeta {
 //   - Resident `DataChunk`s, the active ingestion chunk, and the two spilled
 //     decode slots (`PRIMARY` and `AUX`) are all accounted against `tracker_`.
 //   - `TransitionToSpilled()` ALWAYS destroys `resident_chunk` and releases
-//     `resident_tracked_bytes` strictly BEFORE calling `tbm->CreateBlock(...)`
+//     `resident_tracked_bytes` strictly BEFORE calling `engine->CreateBlock(...)`
 //     (zero double-bill spike).
 //   - `LoadPage(p, slot)` ALWAYS invokes `aux_switch_hook_()` (when switching
 //     `AUX`) and releases the previous slot chunk strictly BEFORE pinning the
-//     incoming block from `TempBlockManager`.
+//     incoming block from `SpillEngine`.
 class WindowPartitionStore {
  public:
   enum class PinSlot : uint8_t { PRIMARY = 0, AUX = 1 };
@@ -148,13 +148,13 @@ class WindowPartitionStore {
   // Pass 2 consumers drop any shallow `VectorBuffer` refs and invalidate cached
   // auxiliary page indices.
   using AuxSwitchHook = std::function<void()>;
-  using TbmResolver = std::function<TempBlockManager*()>;
+  using SpillEngineResolver = std::function<SpillEngine*()>;
 
   WindowPartitionStore(const std::vector<LogicalType>& child_types,
-                       const RowLayout& child_layout, MemoryTracker* tracker,
-                       const ExecContext* exec_ctx,
+                       const RowLayout& child_layout,
+                       OperatorMemoryPool* tracker, const ExecContext* exec_ctx,
                        const std::string& spill_dir,
-                       TbmResolver tbm_resolver);
+                       SpillEngineResolver spill_engine_resolver);
   ~WindowPartitionStore() noexcept;
 
   WindowPartitionStore(const WindowPartitionStore&) = delete;
@@ -169,7 +169,7 @@ class WindowPartitionStore {
   void BeginPartition(uint64_t target_page_bytes, uint32_t max_page_rows);
 
   // Appends one row from `input` at `row_idx`, cutting pages in O(1) and
-  // transparently transitioning to `TempBlockManager` blocks if
+  // transparently transitioning to `SpillEngine` blocks if
   // `!spill_dir_.empty() && tracker_->ShouldSpill()`.
   [[nodiscard]] Status AppendRow(const DataChunk& input, size_t row_idx);
 
@@ -187,7 +187,7 @@ class WindowPartitionStore {
   // Releases both spilled decode slots (`PRIMARY` and `AUX`) immediately.
   void ReleaseDecodedSlots() noexcept;
 
-  // Releases all resident chunks, `TempBlockHandle`s, decoded slots, and
+  // Releases all resident chunks, `SpillBlockHandle`s, decoded slots, and
   // partition metadata (guaranteed `0` retained tracked bytes).
   void Reset() noexcept;
 
@@ -254,17 +254,17 @@ class WindowPartitionStore {
   [[nodiscard]] Status CreateSpilledBlockPage(uint64_t start_row,
                                               uint32_t row_count,
                                               std::vector<uint8_t> block_buf,
-                                              TempBlockManager* tbm,
+                                              SpillEngine* spill_engine,
                                               std::vector<WindowPageMeta>* out);
   void ReleaseSlot(PinSlot slot) noexcept;
   void NotifyAuxSwitch() noexcept;
 
   const std::vector<LogicalType>* child_types_ = nullptr;
   const RowLayout* child_layout_ = nullptr;
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   const ExecContext* exec_ctx_ = nullptr;
   std::string spill_dir_;
-  TbmResolver tbm_resolver_;
+  SpillEngineResolver spill_engine_resolver_;
   AuxSwitchHook aux_switch_hook_;
 
   // Page-cutting parameters for the current partition.
@@ -308,7 +308,7 @@ class WindowPageSegmentTree {
       const AggregateExecSpec& spec, size_t page_count) noexcept;
 
   WindowPageSegmentTree(const AggregateExecSpec& spec, size_t page_count,
-                        MemoryTracker* tracker);
+                        OperatorMemoryPool* tracker);
   ~WindowPageSegmentTree() noexcept;
 
   WindowPageSegmentTree(const WindowPageSegmentTree&) = delete;
@@ -347,7 +347,7 @@ class WindowPageSegmentTree {
   [[nodiscard]] const uint8_t* NodePtr(size_t idx) const noexcept;
 
   AggregateExecSpec spec_;
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   size_t leaf_base_ = 1;
   size_t stride_ = 0;
   size_t base_offset_ = 0;

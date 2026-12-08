@@ -36,6 +36,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -1093,7 +1094,7 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
 
   // 1. High fan-out `LATERAL generate_series` streamed through `DependentJoinOp`
   //    with early `LIMIT 15`: must stop after the first 15 rows and leave
-  //    `MemoryManager::CurrentBytes() == 0` with zero leaked `.spill` files.
+  //    `RootMemoryPool::QueryCurrentBytes() == 0` with zero leaked `.spill` files.
   {
     const std::string sql =
         "SELECT o.id, g.x FROM lat_outer o, generate_series(1, o.lim) g(x) "
@@ -1103,7 +1104,7 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
 
     QueryResult r = ExecOk(*s, sql);
     ASSERT_EQ(r.rows.size(), 15u);
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
     EXPECT_EQ(CountSpillFiles(dir_), 0u);
   }
 
@@ -1121,7 +1122,7 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
     EXPECT_EQ(r.rows[0][0].GetInt8(), 5001);
     EXPECT_EQ(r.rows[0][1].GetInt8(), 5000);
     EXPECT_EQ(r.rows[0][2].GetInt8(), 2LL * (2500LL * 2501LL / 2LL));
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
   }
 
   // 3. `SEMI` / `ANTI` / `MARK` (3VL) / `SINGLE` over large `DependentJoin`:
@@ -1153,7 +1154,7 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
         "SELECT o.id, (SELECT g.x FROM generate_series(1, o.lim) g(x)) "
         "FROM lat_outer o");
     EXPECT_EQ(single_err.sql_state(), SqlState::CARDINALITY_VIOLATION);
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
   }
 }
 

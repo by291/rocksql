@@ -1,6 +1,6 @@
 // =============================================================================
 // Unit tests for RockSQL
-//   MVCC Reverse Iteration (SortedSpillStore, SpillMergeCursor,
+//   MVCC Reverse Iteration (SortedSpillFile, SpillMergeCursor,
 //   TxnWriteBuffer::Iterator, TxnIterator, SSI SIRead) & Backward Index Scan
 // =============================================================================
 
@@ -26,7 +26,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/sorted_spill_file.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -60,15 +60,15 @@ KvList Reversed(KvList list) {
 }
 
 // =============================================================================
-// 1. SortedSpillStore & SpillMergeCursor Backward Exact Mirror Equivalence
+// 1. SortedSpillFile & SpillMergeCursor Backward Exact Mirror Equivalence
 // =============================================================================
 
 TEST(ReverseScanUnitTest,
-     SortedSpillStoreAndMergeCursorBackwardExactMirrorIncludingOversizedBlock) {
+     SortedSpillFileAndMergeCursorBackwardExactMirrorIncludingOversizedBlock) {
   const auto dir = FreshReverseDir("spill_store");
   std::filesystem::create_directories(dir);
 
-  SortedSpillStore store(dir.string(), "rev_test");
+  SortedSpillFile store(dir.string(), "rev_test");
 
   // Run 0: 400 keys spanning > 2 sparse 64 KiB blocks, plus an oversized 80 KiB
   // record in the middle to stress multi-block & >64 KiB backward block loads.

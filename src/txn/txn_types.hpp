@@ -7,7 +7,8 @@
 // Lightweight leaf header defining SQL transaction characteristics
 // (`IsolationLevel`, `AccessMode`, `TxnCharacteristics`) so upstream layers
 // (`parser`, `binder`, `server`) never need to include heavyweight `txn/txn.hpp`,
-// `txn/txn_write_buffer.hpp`, `txn/ssi_manager.hpp`, or `txn/spill_store.hpp`.
+// `txn/txn_write_buffer.hpp`, `txn/ssi_manager.hpp`, or
+// `common/io/sorted_spill_file.hpp`.
 //
 // Dependency Invariant:
 //   Depends ONLY on C++ standard library headers.

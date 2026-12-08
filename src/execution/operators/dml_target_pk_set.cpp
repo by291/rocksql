@@ -10,10 +10,11 @@
 #include <vector>
 
 #include "common/config.hpp"
-#include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
 #include "common/hash_utils.hpp"
-#include "txn/spill_store.hpp"
+#include "common/io/sorted_spill_file.hpp"
+#include "common/memory_pool.hpp"
+#include "execution/exec_context.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -34,9 +35,10 @@ struct TransparentStringEq {
 
 struct DmlTargetPkSet::Impl {
   explicit Impl(const ExecContext* exec_ctx, const Transaction* txn)
-      : tracker((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
-                ComputeBudgetBytes(exec_ctx, txn), ExecMemoryClass(exec_ctx)),
+      : tracker(MakeOperatorPool(exec_ctx, ComputeBudgetBytes(exec_ctx, txn),
+                               ComputeBudgetBytes(exec_ctx, txn) > 0)),
         spill_dir(ResolveSpillDir(exec_ctx, txn)),
+        spill_engine(SpillEngineForExec(exec_ctx)),
         max_write_bytes((txn != nullptr) ? txn->spill_config().max_write_bytes
                                          : 0u),
         txn_id((txn != nullptr) ? txn->txn_id() : 0u) {}
@@ -49,7 +51,7 @@ struct DmlTargetPkSet::Impl {
       spill_store->Reset();
       spill_store.reset();
     }
-    tracker.Release(tracker.used_bytes());
+    tracker.Release(tracker.UsedBytes());
   }
 
   static uint64_t ComputeBudgetBytes(const ExecContext* exec_ctx,
@@ -80,11 +82,12 @@ struct DmlTargetPkSet::Impl {
     }
 
     if (spill_store == nullptr) {
-      spill_store = std::make_unique<SortedSpillStore>();
-      spill_store->Configure(spill_dir, fmt::format("dml_seen_pk_{}", txn_id));
+      spill_store = std::make_unique<SortedSpillFile>();
+      spill_store->Configure(spill_dir, fmt::format("dml_seen_pk_{}", txn_id),
+                             spill_engine);
     }
 
-    // Sort in-memory PK keys ascending so `SortedSpillStore` builds an indexed
+    // Sort in-memory PK keys ascending so `SortedSpillFile` builds an indexed
     // immutable run searchable via binary search (`Contains`).
     std::vector<std::string> sorted_keys;
     sorted_keys.reserve(mem_set.size());
@@ -111,14 +114,14 @@ struct DmlTargetPkSet::Impl {
     const uint64_t bytes_after = spill_store->TotalDiskBytes();
     const uint64_t delta_disk =
         (bytes_after >= bytes_before) ? (bytes_after - bytes_before) : 0u;
-    tracker.RecordSpill(delta_disk, /*runs=*/1);
+    tracker.RecordSpill(delta_disk, delta_disk, /*runs=*/1);
 
     // Swap-clear releases `std::unordered_set` hash buckets back to the
     // allocator (unlike `.clear()`, which retains the bucket array in RSS).
     std::unordered_set<std::string, TransparentStringHash,
                        TransparentStringEq>()
         .swap(mem_set);
-    tracker.Release(tracker.used_bytes());
+    tracker.Release(tracker.UsedBytes());
 
     if (spill_store->RunCount() >= kDmlPkMaxRunsBeforeCompaction) {
       if (Status cmp_st = spill_store->CompactRuns(/*merge_fn=*/nullptr);
@@ -137,15 +140,16 @@ struct DmlTargetPkSet::Impl {
     return Status::Ok();
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   std::string spill_dir;
+  SpillEngine* spill_engine = nullptr;
   uint64_t max_write_bytes = 0;
   uint64_t txn_id = 0;
   uint64_t total_disk_bytes = 0;
 
   std::unordered_set<std::string, TransparentStringHash, TransparentStringEq>
       mem_set;
-  std::unique_ptr<SortedSpillStore> spill_store;
+  std::unique_ptr<SortedSpillFile> spill_store;
 };
 
 DmlTargetPkSet::DmlTargetPkSet(const ExecContext* exec_ctx,
@@ -177,7 +181,7 @@ Result<bool> DmlTargetPkSet::MarkAndCheckFirstSeen(std::string_view pk_key) {
       kHashNodeOverheadBytes;
 
   // 3. Cooperatively spill resident keys before exceeding `work_mem` or the
-  //    global `MemoryManager` budget.
+  //    global `RootMemoryPool` budget.
   if (!impl_->spill_dir.empty() && !impl_->mem_set.empty() &&
       impl_->tracker.ShouldSpill(entry_bytes)) {
     if (Status st = impl_->FlushMemSetToSpill(); !st.ok()) {
@@ -191,11 +195,11 @@ Result<bool> DmlTargetPkSet::MarkAndCheckFirstSeen(std::string_view pk_key) {
 }
 
 uint32_t DmlTargetPkSet::spill_count() const noexcept {
-  return (impl_ != nullptr) ? impl_->tracker.spill_count() : 0u;
+  return (impl_ != nullptr) ? impl_->tracker.SpillCount() : 0u;
 }
 
 uint64_t DmlTargetPkSet::resident_bytes() const noexcept {
-  return (impl_ != nullptr) ? impl_->tracker.used_bytes() : 0u;
+  return (impl_ != nullptr) ? impl_->tracker.UsedBytes() : 0u;
 }
 
 }  // namespace rocksql

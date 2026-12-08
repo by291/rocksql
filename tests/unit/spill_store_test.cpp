@@ -1,8 +1,9 @@
 // =============================================================================
-// tests/unit/spill_store_test.cpp — Unit Tests for SpillStore Primitives
+// tests/unit/spill_store_test.cpp — Unit Tests for SortedSpillFile Primitives
 // =============================================================================
 
-#include "txn/spill_store.hpp"
+#include "common/io/sorted_spill_file.hpp"
+#include "common/io/spill_engine.hpp"
 
 #include <gtest/gtest.h>
 
@@ -44,7 +45,7 @@ class ScopedTempDir {
   fs::path path_;
 };
 
-Status AppendMapRun(SortedSpillStore* store,
+Status AppendMapRun(SortedSpillFile* store,
                     const std::map<std::string, std::string>& entries) {
   auto it = entries.begin();
   return store->AppendSortedRun(
@@ -67,7 +68,7 @@ std::string MakeKey(int idx) {
 
 TEST(SpillStoreTest, SortedStoreMultiRunLookupRangeAndFencePruning) {
   ScopedTempDir tmp("multi_run");
-  SortedSpillStore store(tmp.path().string(), "txn_1_committed");
+  SortedSpillFile store(tmp.path().string(), "txn_1_committed");
 
   // Run 0 (oldest): keys k10..k30
   ASSERT_TRUE(AppendMapRun(&store,
@@ -179,11 +180,11 @@ TEST(SpillStoreTest, SortedStoreMultiRunLookupRangeAndFencePruning) {
 
 TEST(SpillStoreTest, OversizedRecordExceedingIoBufferAndSparseStride) {
   ScopedTempDir tmp("oversized");
-  SortedSpillStore store(tmp.path().string(), "txn_2_stmt");
+  SortedSpillFile store(tmp.path().string(), "txn_2_stmt");
 
   const std::string big_val(160 * 1024, 'X');
-  ASSERT_GT(big_val.size(), SortedSpillStore::kIoBufferBytes);
-  ASSERT_GT(big_val.size(), SortedSpillStore::kSparseIndexStrideBytes);
+  ASSERT_GT(big_val.size(), SortedSpillFile::kIoBufferBytes);
+  ASSERT_GT(big_val.size(), SortedSpillFile::kSparseIndexStrideBytes);
 
   std::string big_val_distinct = big_val;
   big_val_distinct[0] = 'A';
@@ -242,7 +243,7 @@ TEST(SpillStoreTest, OversizedRecordExceedingIoBufferAndSparseStride) {
 
 TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
   ScopedTempDir tmp("concurrent_cursors");
-  SortedSpillStore store(tmp.path().string(), "txn_3_committed");
+  SortedSpillFile store(tmp.path().string(), "txn_3_committed");
 
   // Populate enough records (~256 KiB) to span multiple 64 KiB sparse blocks
   // and 64 KiB read-ahead refills.
@@ -294,11 +295,11 @@ TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
 
 TEST(SpillStoreTest, AutoCompactionBoundsRunCountAndDropsMatchingEntries) {
   ScopedTempDir tmp("compact");
-  SortedSpillStore store(tmp.path().string(), "txn_4_committed");
+  SortedSpillFile store(tmp.path().string(), "txn_4_committed");
 
   constexpr int kRunCount = 20;
   ASSERT_GE(static_cast<size_t>(kRunCount),
-            SortedSpillStore::kMaxRunsBeforeCompaction);
+            SortedSpillFile::kMaxRunsBeforeCompaction);
 
   for (int r = 0; r < kRunCount; ++r) {
     std::map<std::string, std::string> entries;
@@ -444,12 +445,12 @@ TEST(SpillStoreTest, UndoSpillLogChunkLifoAndFtruncate) {
   EXPECT_FALSE(fs::exists(path));
 }
 
-TEST(SpillStoreTest, TempBlockStreamAppendAndMultiPassRead) {
+TEST(SpillStoreTest, SpillStreamAppendAndMultiPassRead) {
   ScopedTempDir tmp("seq_file");
   std::string saved_path;
 
   {
-    TempBlockStream seq(tmp.path().string(), "upd_7_plans");
+    SpillStream seq(tmp.path().string(), "upd_7_plans");
     EXPECT_EQ(seq.RecordCount(), 0u);
     EXPECT_EQ(seq.TotalDiskBytes(), 0u);
 
@@ -530,17 +531,17 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   //    without premature unlink or double-close.
   std::string sorted_path;
   {
-    SortedSpillStore src(tmp.path().string(), "move_sorted");
+    SortedSpillFile src(tmp.path().string(), "move_sorted");
     ASSERT_TRUE(AppendMapRun(&src, {{"k1", "v1"}, {"k2", "v2"}}).ok());
     sorted_path = src.file_path();
     ASSERT_TRUE(fs::exists(sorted_path));
 
-    SortedSpillStore moved_ctor(std::move(src));
+    SortedSpillFile moved_ctor(std::move(src));
     EXPECT_TRUE(src.file_path().empty());
     EXPECT_FALSE(src.HasRuns());
     EXPECT_TRUE(fs::exists(sorted_path));
 
-    SortedSpillStore moved_assign(tmp.path().string(), "dummy");
+    SortedSpillFile moved_assign(tmp.path().string(), "dummy");
     ASSERT_TRUE(AppendMapRun(&moved_assign, {{"old", "drop"}}).ok());
     const std::string replaced_path = moved_assign.file_path();
     ASSERT_TRUE(fs::exists(replaced_path));
@@ -554,7 +555,7 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   }
   EXPECT_FALSE(fs::exists(sorted_path));
 
-  // 2. UndoSpillLog and TempBlockStream move construction/assignment also
+  // 2. UndoSpillLog and SpillStream move construction/assignment also
   //    transfer fd & path ownership cleanly without premature unlink.
   std::string undo_path;
   {
@@ -580,14 +581,14 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
 
   std::string seq_path;
   {
-    TempBlockStream s1(tmp.path().string(), "move_seq");
+    SpillStream s1(tmp.path().string(), "move_seq");
     ASSERT_TRUE(s1.AppendRecord("rec_1").ok());
     seq_path = s1.file_path();
     ASSERT_TRUE(fs::exists(seq_path));
 
-    TempBlockStream s2(std::move(s1));
+    SpillStream s2(std::move(s1));
     EXPECT_TRUE(s1.file_path().empty());
-    TempBlockStream s3;
+    SpillStream s3;
     s3 = std::move(s2);
     EXPECT_TRUE(s2.file_path().empty());
     auto reader = s3.NewReader();
@@ -602,7 +603,7 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
   // 3. Empty sorted run must not open any file on disk; invalid spill_dir
   //    must return INTERNAL_ERROR cleanly.
   {
-    SortedSpillStore empty_store(tmp.path().string(), "lazy_empty");
+    SortedSpillFile empty_store(tmp.path().string(), "lazy_empty");
     ASSERT_TRUE(
         empty_store
             .AppendSortedRun([](std::string_view*, std::string_view*) {
@@ -616,7 +617,7 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
     {
       std::ofstream(blocker) << "block";
     }
-    SortedSpillStore bad_store(blocker.string(), "blocked");
+    SortedSpillFile bad_store(blocker.string(), "blocked");
     const Status bad_st = AppendMapRun(&bad_store, {{"k", "v"}});
     EXPECT_FALSE(bad_st.ok());
     EXPECT_EQ(bad_st.sql_state(), SqlState::INTERNAL_ERROR);
@@ -632,7 +633,7 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
 
 TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
   ScopedTempDir tmp("merge_cursor");
-  SortedSpillStore store(tmp.path().string(), "merge_runs");
+  SortedSpillFile store(tmp.path().string(), "merge_runs");
 
   ASSERT_TRUE(AppendMapRun(&store,
                            {
@@ -793,7 +794,7 @@ TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
 
   // 5. 0-run store + memory source yields bounded memory entries cleanly.
   {
-    SortedSpillStore empty_store(tmp.path().string(), "empty_runs");
+    SortedSpillFile empty_store(tmp.path().string(), "empty_runs");
     MapMemorySource mem_src(mem_entries);
     SpillMergeCursor mem_only(empty_store, MergeOrder::NEWEST_FIRST, "k10",
                               "k50", &mem_src);
@@ -809,7 +810,7 @@ TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
 
 TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
   ScopedTempDir tmp("merge_cursor_err");
-  SortedSpillStore store(tmp.path().string(), "corrupt_runs");
+  SortedSpillFile store(tmp.path().string(), "corrupt_runs");
 
   // Write a multi-block run (> 64 KiB) so initial construction succeeds on the
   // first read-ahead buffer and subsequent `Next()` triggers an EOF refill error
@@ -820,7 +821,7 @@ TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
   }
   ASSERT_TRUE(AppendMapRun(&store, big_run).ok());
   const uint64_t orig_size = fs::file_size(store.file_path());
-  ASSERT_GT(orig_size, SortedSpillStore::kIoBufferBytes);
+  ASSERT_GT(orig_size, SortedSpillFile::kIoBufferBytes);
 
   // Truncate inside the second 64 KiB block: cursor starts valid, then latches
   // error and stops yielding on `Next()`.
@@ -848,7 +849,7 @@ TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
 }
 
 // =============================================================================
-// Framed LZ4 Block Compression in TempBlockStream
+// Framed LZ4 Block Compression in SpillStream
 // =============================================================================
 
 namespace {
@@ -866,10 +867,10 @@ std::string MakeIncompressiblePayload(size_t len, uint32_t seed) {
 
 }  // namespace
 
-TEST(SpillStoreTest, TempBlockStreamLz4CompressionSavesDiskBytes) {
+TEST(SpillStoreTest, SpillStreamLz4CompressionSavesDiskBytes) {
   ScopedTempDir tmp("seq_lz4_compress");
-  TempBlockStream seq(tmp.path().string(), "lz4_rep",
-                          /*enable_compression=*/true);
+  SpillStream seq(tmp.path().string(), "lz4_rep",
+                  /*enable_compression=*/true);
   EXPECT_TRUE(seq.compression_enabled());
 
   std::vector<std::string> expected;
@@ -900,10 +901,10 @@ TEST(SpillStoreTest, TempBlockStreamLz4CompressionSavesDiskBytes) {
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, TempBlockStreamIncompressibleFallbackToRaw) {
+TEST(SpillStoreTest, SpillStreamIncompressibleFallbackToRaw) {
   ScopedTempDir tmp("seq_lz4_incomp");
-  TempBlockStream seq(tmp.path().string(), "lz4_rand",
-                          /*enable_compression=*/true);
+  SpillStream seq(tmp.path().string(), "lz4_rand",
+                  /*enable_compression=*/true);
 
   // Fill slightly more than two 64 KiB frames with high-entropy bytes so every
   // flushed frame falls back to `kFrameFlagRaw` rather than bloating.
@@ -931,9 +932,9 @@ TEST(SpillStoreTest, TempBlockStreamIncompressibleFallbackToRaw) {
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, TempBlockStreamCompressionDisabledMode) {
+TEST(SpillStoreTest, SpillStreamCompressionDisabledMode) {
   ScopedTempDir tmp("seq_lz4_disabled");
-  TempBlockStream seq;
+  SpillStream seq;
   seq.Configure(tmp.path().string(), "lz4_off", /*enable_compression=*/false);
   EXPECT_FALSE(seq.compression_enabled());
 
@@ -963,10 +964,10 @@ TEST(SpillStoreTest, TempBlockStreamCompressionDisabledMode) {
 }
 
 TEST(SpillStoreTest,
-     TempBlockStreamOversizedCompressedAndIncompressibleRecords) {
+     SpillStreamOversizedCompressedAndIncompressibleRecords) {
   ScopedTempDir tmp("seq_lz4_oversized");
-  TempBlockStream seq(tmp.path().string(), "lz4_big",
-                          /*enable_compression=*/true);
+  SpillStream seq(tmp.path().string(), "lz4_big",
+                  /*enable_compression=*/true);
 
   std::vector<std::string> expected;
   expected.push_back("head_small");
@@ -998,10 +999,10 @@ TEST(SpillStoreTest,
   EXPECT_EQ(idx, expected.size());
 }
 
-TEST(SpillStoreTest, TempBlockStreamCompressedMultiRunRangeReader) {
+TEST(SpillStoreTest, SpillStreamCompressedMultiRunRangeReader) {
   ScopedTempDir tmp("seq_lz4_multirun");
-  TempBlockStream seq(tmp.path().string(), "sort_runs",
-                          /*enable_compression=*/true);
+  SpillStream seq(tmp.path().string(), "sort_runs",
+                  /*enable_compression=*/true);
 
   struct RunRange {
     uint64_t start = 0;
@@ -1031,7 +1032,7 @@ TEST(SpillStoreTest, TempBlockStreamCompressedMultiRunRangeReader) {
 
   // Open all 3 range readers concurrently (interleaving `Next()` calls just
   // like K-way merge sort) and verify exact isolation per run.
-  std::vector<TempBlockStream::Reader> readers;
+  std::vector<SpillStream::Reader> readers;
   std::vector<size_t> cursors(runs.size(), 0);
   for (const RunRange& run : runs) {
     readers.push_back(seq.NewRangeReader(run.start, run.end));
@@ -1060,14 +1061,14 @@ TEST(SpillStoreTest, TempBlockStreamCompressedMultiRunRangeReader) {
   }
 }
 
-TEST(SpillStoreTest, TempBlockStreamCorruptFrameRejectedBeforeAllocation) {
+TEST(SpillStoreTest, SpillStreamCorruptFrameRejectedBeforeAllocation) {
   ScopedTempDir tmp("seq_lz4_corrupt");
 
   // Helper that writes a valid compressed file, patches bytes at `offset`,
   // and verifies `NewReader()` cleanly latches `INTERNAL_ERROR`.
   auto expect_corrupt_error = [&](const std::function<void(std::string*)>& mut) {
-    TempBlockStream seq(tmp.path().string(), "corrupt",
-                            /*enable_compression=*/true);
+    SpillStream seq(tmp.path().string(), "corrupt",
+                    /*enable_compression=*/true);
     for (int i = 0; i < 200; ++i) {
       ASSERT_TRUE(seq.AppendRecord(std::string(128, 'A')).ok());
     }
@@ -1080,7 +1081,7 @@ TEST(SpillStoreTest, TempBlockStreamCorruptFrameRejectedBeforeAllocation) {
       raw_file.assign(std::istreambuf_iterator<char>(in),
                       std::istreambuf_iterator<char>());
     }
-    ASSERT_GT(raw_file.size(), TempBlockStream::kFrameHeaderBytes + 4u);
+    ASSERT_GT(raw_file.size(), SpillStream::kFrameHeaderBytes + 4u);
 
     mut(&raw_file);
     {
@@ -1115,26 +1116,25 @@ TEST(SpillStoreTest, TempBlockStreamCorruptFrameRejectedBeforeAllocation) {
 
   // (c) Valid header + corrupted LZ4 compressed payload bytes.
   expect_corrupt_error([](std::string* bytes) {
-    for (size_t i = TempBlockStream::kFrameHeaderBytes;
-         i < bytes->size(); ++i) {
+    for (size_t i = SpillStream::kFrameHeaderBytes; i < bytes->size(); ++i) {
       (*bytes)[i] = static_cast<char>(~static_cast<uint8_t>((*bytes)[i]));
     }
   });
 }
 
-TEST(SpillStoreTest, TempBlockStreamRejectsPayloadAboveMaxFrameMinus4) {
+TEST(SpillStoreTest, SpillStreamRejectsPayloadAboveMaxFrameMinus4) {
   ScopedTempDir tmp("seq_lz4_limit");
-  TempBlockStream seq(tmp.path().string(), "limit",
-                          /*enable_compression=*/true);
+  SpillStream seq(tmp.path().string(), "limit",
+                  /*enable_compression=*/true);
 
   // Verify the frame raw-byte cap and construct a non-owning `string_view`
   // whose length exceeds `kMaxFrameRawBytes - 4` without allocating 256 MiB
   // (`AppendRecord` must reject on length before dereferencing data).
-  static_assert(TempBlockStream::kMaxFrameRawBytes ==
+  static_assert(SpillStream::kMaxFrameRawBytes ==
                 256ULL * 1024ULL * 1024ULL);
   const char dummy = 'x';
   const std::string_view oversized_view(
-      &dummy, TempBlockStream::kMaxFrameRawBytes - 3u);
+      &dummy, SpillStream::kMaxFrameRawBytes - 3u);
 
   const Status st = seq.AppendRecord(oversized_view);
   EXPECT_FALSE(st.ok());

@@ -4,15 +4,15 @@
 //
 // Implements `SortState`, `SortSink`, and `SortSource`:
 //   - Packs `[sort_keys..., payload_cols...]` into a single compact block-
-//     allocated `TupleDataCollection` tracked by `MemoryTracker`.
+//     allocated `TupleDataCollection` tracked by `OperatorMemoryPool`.
 //   - Fast in-memory & run-flush path: encodes 16-byte PG-exact normalized
 //     sort prefixes (`RowLayout::EncodeSortPrefix16`) and sorts `SortKeyEntry`
 //     via stable MSD 8-bit Radix Sort (`SortTupleIdsRadix`) with exact tie-
 //     breaking fallback, then gathers payload columns column-major into output
 //     `DataChunk`s with zero `Value` boxing.
 //   - External spill path: whenever resident memory exceeds `work_mem` (or
-//     `MemoryManager::max_query_memory_bytes`), sorts and flushes an immutable
-//     run into a single `TempBlockStream` (1 OS fd across arbitrary run
+//     `RootMemoryPool::max_query_memory_bytes`), sorts and flushes an immutable
+//     run into a single `SpillStream` (1 OS fd across arbitrary run
 //     counts). When more than `kMaxMergeFanIn` (`32`) runs accumulate,
 //     `Finalize()` compacts ALL runs in contiguous groups of up to 32 into a
 //     replacement file before opening the final streaming K-way min-heap.
@@ -20,9 +20,9 @@
 //     seq_in_run)` ascending, matching `std::stable_sort` across arbitrary
 //     multi-pass external merges.
 //   - Deterministic teardown: `SortSource::Close()` and `~SortState()` destroy
-//     all merge cursors, unlink `.spill` files, release `MemoryTracker` bytes,
-//     and flush delta-only telemetry on completion, early `LIMIT`, cancellation,
-//     or error.
+//     all merge cursors, unlink `.spill` files, release `OperatorMemoryPool`
+//     bytes, and flush delta-only telemetry on completion, early `LIMIT`,
+//     cancellation, or error.
 // =============================================================================
 
 #include "execution/operators/sort_topn_operators.hpp"
@@ -77,10 +77,10 @@ struct MergeHeapGreater {
   }
 };
 
-// Opens a bounded `TempBlockStream::Reader` for `run` and preloads its
+// Opens a bounded `SpillStream::Reader` for `run` and preloads its
 // first record into `cursor->current`. Returns `false` if the run is empty.
 [[nodiscard]] Result<bool> InitMergeCursor(
-    TempBlockStream* spill_file, const SortState::SortRun& run,
+    SpillStream* spill_file, const SortState::SortRun& run,
     const RowLayout& layout, SortState::MergeCursor* cursor) {
   cursor->run_id = run.run_id;
   cursor->seq_in_run = 0;
@@ -112,13 +112,13 @@ constexpr size_t kRadixSmallNDirectSortCutoff = 64;
 constexpr size_t kRadixSmallBucketCutoff = 32;
 
 // RAII memory-accounting guard for transient radix sort buffers so
-// `MemoryTracker` peak memory accurately records `2 * N * sizeof(SortKeyEntry)`
+// `OperatorMemoryPool` peak memory accurately records `2 * N * sizeof(SortKeyEntry)`
 // and releases exact bytes on every exit path.
 struct TrackerBytesGuard {
-  MemoryTracker* tracker = nullptr;
+  OperatorMemoryPool* tracker = nullptr;
   uint64_t bytes = 0;
 
-  TrackerBytesGuard(MemoryTracker* t, uint64_t b) noexcept
+  TrackerBytesGuard(OperatorMemoryPool* t, uint64_t b) noexcept
       : tracker(t), bytes(b) {
     if (tracker != nullptr && bytes > 0) {
       tracker->Reserve(bytes);
@@ -264,7 +264,7 @@ void MsdRadixSort(SortKeyEntry* entries, SortKeyEntry* scratch, size_t begin,
 void SortTupleIdsRadix(const TupleDataCollection& tuples,
                        const RowLayout& layout,
                        std::span<const SortOrderSpec> specs,
-                       MemoryTracker* tracker,
+                       OperatorMemoryPool* tracker,
                        std::vector<uint64_t>* out_perm) {
   const size_t n = static_cast<size_t>(tuples.RowCount());
   out_perm->resize(n);
@@ -323,9 +323,10 @@ void SortTupleIdsRadix(const TupleDataCollection& tuples,
 SortState::SortState(const ExecContext* ctx,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                            : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -339,11 +340,11 @@ void SortState::ReportTelemetry() noexcept {
                        &reported_spilled_uncompressed_bytes);
 }
 
-TempBlockStream& SortState::ActiveSpillFile() {
+SpillStream& SortState::ActiveSpillFile() {
   if (spill_files.empty()) {
     spill_files.emplace_back(spill_dir, "sort_runs",
                              SpillCompressionForExec(exec_ctx),
-                             TempBlockManagerForExec(exec_ctx));
+                             SpillEngineForExec(exec_ctx));
   }
   return spill_files[0];
 }
@@ -387,7 +388,7 @@ void SortState::Cleanup() noexcept {
   // closing and unlinking `spill_files`.
   merge_heap.clear();
   merge_cursors.clear();
-  for (TempBlockStream& sf : spill_files) {
+  for (SpillStream& sf : spill_files) {
     sf.Reset();
   }
   spill_files.clear();
@@ -483,7 +484,7 @@ Status SortSink::FlushInMemoryRun() {
     }
   }
 
-  TempBlockStream& sf = state_->ActiveSpillFile();
+  SpillStream& sf = state_->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
@@ -518,8 +519,8 @@ Status SortSink::FlushInMemoryRun() {
       .row_count = n,
       .run_id = state_->next_run_id++,
   });
-  state_->tracker.RecordSpill(end_offset - start_offset, 1,
-                              end_uncompressed - start_uncompressed);
+  state_->tracker.RecordSpill(end_uncompressed - start_uncompressed,
+                              end_offset - start_offset, /*runs=*/1);
 
   // Release all in-memory data and heap blocks immediately after flushing.
   state_->in_mem_tuples->Reset();
@@ -541,9 +542,9 @@ Status SortSink::CompactRunsIfNeeded() {
     // `kMaxMergeFanIn` (`32`) into a single fresh replacement file. Once every
     // group finishes and all local readers destruct, swapping `spill_file`
     // immediately closes and unlinks the superseded temp file.
-    TempBlockStream replacement(state_->spill_dir, "sort_compact",
-                                    SpillCompressionForExec(exec_ctx_),
-                                    TempBlockManagerForExec(exec_ctx_));
+    SpillStream replacement(state_->spill_dir, "sort_compact",
+                            SpillCompressionForExec(exec_ctx_),
+                            SpillEngineForExec(exec_ctx_));
     std::vector<SortState::SortRun> next_runs;
     next_runs.reserve((state_->runs.size() + SortState::kMaxMergeFanIn - 1) /
                       SortState::kMaxMergeFanIn);
@@ -629,13 +630,13 @@ Status SortSink::CompactRunsIfNeeded() {
           .row_count = merged_rows,
           .run_id = next_id++,
       });
-      state_->tracker.RecordSpill(end_offset - start_offset, 1,
-                                  end_uncompressed - start_uncompressed);
+      state_->tracker.RecordSpill(end_uncompressed - start_uncompressed,
+                                  end_offset - start_offset, /*runs=*/1);
     }
 
     // All `group_cursors` have exited scope cleanly; safe to replace & unlink
     // all superseded spill files.
-    for (TempBlockStream& sf : state_->spill_files) {
+    for (SpillStream& sf : state_->spill_files) {
       sf.Reset();
     }
     state_->spill_files.clear();
@@ -847,9 +848,9 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
         any_spilled = true;
       }
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-          w->state_->tracker.peak_bytes() > 0) {
+          w->state_->tracker.PeakBytes() > 0) {
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
+            state_->plan_node, w->state_->tracker.PeakBytes(), 0, 0);
       }
     }
   }
@@ -870,7 +871,7 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
     }
 
     const size_t file_offset = state_->spill_files.size();
-    for (TempBlockStream& sf : w->state_->spill_files) {
+    for (SpillStream& sf : w->state_->spill_files) {
       state_->spill_files.push_back(std::move(sf));
     }
     w->state_->spill_files.clear();
@@ -881,8 +882,9 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
       state_->runs.push_back(run);
     }
     state_->tracker.RecordSpill(
-        w->state_->tracker.spilled_bytes(), w->state_->tracker.spill_count(),
-        w->state_->tracker.spilled_uncompressed_bytes());
+        w->state_->tracker.SpilledBytesRaw(),
+        w->state_->tracker.SpilledBytesDisk(),
+        w->state_->tracker.SpillCount());
     w->state_->runs.clear();
     w->state_->Cleanup();
     return Status::Ok();
@@ -948,7 +950,7 @@ Status SortSink::CombineTypedWorkers(std::span<SortSink*> worker_sinks) {
         // `stage_group_`.
         const uint64_t stage_wm = state_->tracker.StageWorkMemBytes();
         if (!state_->spill_dir.empty() && stage_wm > 0 &&
-            state_->tracker.used_bytes() > stage_wm &&
+            state_->tracker.UsedBytes() > stage_wm &&
             state_->in_mem_tuples->RowCount() > 0) {
           if (Status st = FlushInMemoryRun(); !st.ok()) {
             w->state_->Cleanup();
@@ -1036,9 +1038,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
 
   for (SortSink* w : workers) {
     if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-        w->state_->tracker.peak_bytes() > 0) {
+        w->state_->tracker.PeakBytes() > 0) {
       state_->telemetry->RecordMemoryStats(
-          state_->plan_node, w->state_->tracker.peak_bytes(), 0, 0);
+          state_->plan_node, w->state_->tracker.PeakBytes(), 0, 0);
     }
   }
 
@@ -1107,7 +1109,7 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
     for (SortSink* w : workers) {
       if (!w->state_->runs.empty()) {
         const size_t file_offset = state_->spill_files.size();
-        for (TempBlockStream& sf : w->state_->spill_files) {
+        for (SpillStream& sf : w->state_->spill_files) {
           state_->spill_files.push_back(std::move(sf));
         }
         w->state_->spill_files.clear();
@@ -1118,9 +1120,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
           state_->runs.push_back(run);
         }
         state_->tracker.RecordSpill(
-            w->state_->tracker.spilled_bytes(),
-            w->state_->tracker.spill_count(),
-            w->state_->tracker.spilled_uncompressed_bytes());
+            w->state_->tracker.SpilledBytesRaw(),
+            w->state_->tracker.SpilledBytesDisk(),
+            w->state_->tracker.SpillCount());
         w->state_->runs.clear();
       }
       w->state_->Cleanup();

@@ -959,7 +959,7 @@ Status HashAggSink::Finalize() {
           (p < state_->partial_agg_partitions.size() &&
            state_->partial_agg_partitions[p].RecordCount() > 0);
 
-      TempBlockStream raw_file;
+      SpillStream raw_file;
       if (p < state_->sink_partitions.size()) {
         if (has_raw) {
           if (Status st = state_->sink_partitions[p].Flush(); !st.ok()) {
@@ -967,15 +967,15 @@ Status HashAggSink::Finalize() {
             return st;
           }
           state_->tracker.RecordSpill(
-              state_->sink_partitions[p].TotalDiskBytes(), 1,
-              state_->sink_partitions[p].TotalUncompressedBytes());
+              state_->sink_partitions[p].TotalUncompressedBytes(),
+              state_->sink_partitions[p].TotalDiskBytes(), /*runs=*/1);
           raw_file = std::move(state_->sink_partitions[p]);
         } else {
           state_->sink_partitions[p].Reset();
         }
       }
 
-      TempBlockStream partial_file;
+      SpillStream partial_file;
       if (p < state_->partial_agg_partitions.size()) {
         if (has_partial) {
           if (Status st = state_->partial_agg_partitions[p].Flush(); !st.ok()) {
@@ -983,8 +983,8 @@ Status HashAggSink::Finalize() {
             return st;
           }
           state_->tracker.RecordSpill(
-              state_->partial_agg_partitions[p].TotalDiskBytes(), 1,
-              state_->partial_agg_partitions[p].TotalUncompressedBytes());
+              state_->partial_agg_partitions[p].TotalUncompressedBytes(),
+              state_->partial_agg_partitions[p].TotalDiskBytes(), /*runs=*/1);
           partial_file = std::move(state_->partial_agg_partitions[p]);
         } else {
           state_->partial_agg_partitions[p].Reset();

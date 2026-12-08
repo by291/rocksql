@@ -25,7 +25,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/value.hpp"
 #include "ddl/ddl_context.hpp"
@@ -1299,7 +1299,7 @@ TEST(AlterTruncateCtasFkTest,
   // 1a. Full PK key-swap (`id -> 121 - id`): every new PK collides with an old
   //     PK; 2-stage spill rewrite must handle it cleanly with zero ghosts.
   env.MustExec("ALTER TABLE t ALTER COLUMN id TYPE INT USING (121 - id)");
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
 
   auto swap_check =
@@ -1315,23 +1315,23 @@ TEST(AlterTruncateCtasFkTest,
       env.ExecStatus("ALTER TABLE t ALTER COLUMN id TYPE INT USING (id % 10)")
           .sql_state(),
       SqlState::UNIQUE_VIOLATION);
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
 
   // 1c. `DROP CONSTRAINT t_pkey` -> `ADD PRIMARY KEY (id)` -> `DROP COLUMN id
   //     CASCADE` (all 3 are PK-changing spill rewrites!).
   env.MustExec("ALTER TABLE t DROP CONSTRAINT t_pkey");
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
 
   env.MustExec("ALTER TABLE t ADD PRIMARY KEY (id)");
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
 
   env.MustExec("ALTER TABLE t DROP COLUMN id CASCADE");
-  EXPECT_EQ(env.db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(env.db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(count_alter_spill_files(), 0u);
   EXPECT_EQ(env.MustExec("SELECT COUNT(*) FROM t").rows[0][0].GetInt8(), 120);
 
@@ -1406,7 +1406,8 @@ TEST(AlterTruncateCtasFkTest,
     ctx.catalog = env.db->catalog();
     ctx.txn = txn.get();
     ctx.activity = &act;
-    ctx.memory_manager = env.db->memory_manager();
+    ctx.memory_pool = env.db->memory_pool();
+    ctx.spill_engine = env.db->spill_engine();
     ctx.spill_dir = env.db->spill_dir();
 
     Result<ddl::DdlResult> res =

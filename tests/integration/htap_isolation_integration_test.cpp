@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "common/config.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -296,7 +296,7 @@ TEST(HtapIsolationIntegrationTest,
   EXPECT_EQ(olap_ops_done.load(std::memory_order_relaxed), 20);
   EXPECT_EQ(db->olap_gate()->active_count(), 0u);
   EXPECT_GT(db->olap_gate()->total_admitted(), 0u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Verify exact keyless insert + sequence integrity after the concurrent run.
   {

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/memory_pool.hpp"
 #include "common/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -243,8 +244,8 @@ TEST(RangeAsOfJoinRfIntegrationTest,
         << "worker " << tid << ": " << statuses[tid].message();
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   EXPECT_EQ(CountSpillFiles(db->spill_dir()), 0u);
 }
 
@@ -342,8 +343,8 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   EXPECT_EQ(tr_b_on.size(), 4u);
 
   ASSERT_TRUE(sess_b->Execute("ROLLBACK").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 }
 
 TEST(RangeAsOfJoinRfIntegrationTest,
@@ -415,8 +416,8 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   EXPECT_NE(lr_line.find("lock="), std::string::npos) << lr_line;
   EXPECT_EQ(lr_line.find("lock=0.00ms"), std::string::npos) << lr_line;
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   EXPECT_EQ(CountSpillFiles(db->spill_dir()), 0u);
 }
 

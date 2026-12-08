@@ -20,8 +20,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "execution/exec_context.hpp"
@@ -47,7 +47,7 @@ struct PipelineTelemetryTable;
 //   `tracker` is declared FIRST so child collections (`in_mem_tuples`) release
 //   their tracked bytes before `tracker` destructs. `spill_files` is declared
 //   BEFORE `merge_cursors` so `~SortState()` / `Cleanup()` destroys open
-//   `TempBlockStream::Reader`s before closing and unlinking `spill_files`.
+//   `SpillStream::Reader`s before closing and unlinking `spill_files`.
 struct SortState {
   static constexpr size_t kMaxMergeFanIn = 32;
   static constexpr uint32_t kChunkIdShift = 48;
@@ -84,7 +84,7 @@ struct SortState {
   };
 
   struct MergeCursor {
-    TempBlockStream::Reader reader;
+    SpillStream::Reader reader;
     RowLayout::RowBuffer current;
     uint32_t run_id = 0;
     uint64_t seq_in_run = 0;
@@ -107,7 +107,7 @@ struct SortState {
   void Cleanup() noexcept;
 
   // Returns the primary writable spill file (lazily creating slot 0).
-  [[nodiscard]] TempBlockStream& ActiveSpillFile();
+  [[nodiscard]] SpillStream& ActiveSpillFile();
   [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
     if (!finalized) {
       return std::nullopt;
@@ -115,7 +115,7 @@ struct SortState {
     return total_rows;
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -134,7 +134,7 @@ struct SortState {
 
   // Declared STRICTLY BEFORE `merge_cursors` so all open readers destruct
   // before any spill file closes/unlinks.
-  std::vector<TempBlockStream> spill_files;
+  std::vector<SpillStream> spill_files;
   std::vector<SortRun> runs;
   uint32_t next_run_id = 0;
 
@@ -151,7 +151,7 @@ struct SortState {
 
 // Blocking sort sink evaluating `order_by` key expressions, buffering compact
 // `[keys..., payload...]` rows into `TupleDataCollection`, spilling sorted runs
-// into a single `TempBlockStream` when `work_mem` is exceeded, and running
+// into a single `SpillStream` when `work_mem` is exceeded, and running
 // multi-pass K-way merge compaction in `Finalize()`.
 class SortSink final : public ParallelSinkBase<SortSink, SinkKind::SORT> {
  public:
@@ -338,7 +338,7 @@ struct TopNState {
     return rem;
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -515,7 +515,7 @@ struct PartitionedTopNState {
     return static_cast<uint64_t>(finalized_rows.size());
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;

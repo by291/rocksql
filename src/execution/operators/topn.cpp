@@ -8,13 +8,14 @@
 //   - Bounded max-heap path (`0 < limit && offset + limit <= kMaxTopNHeapRows`,
 //     checked without signed `int64_t` overflow UB):
 //       * Retains at most `K = offset + limit` compact rows in a non-movable
-//         `RowBuffer` slot pool governed by `MemoryTracker`.
+//         `RowBuffer` slot pool governed by `OperatorMemoryPool`.
 //       * Zero-allocation fast-reject compares incoming `Vector` keys directly
 //         against `heap.front()` via `RowLayout::CompareVectorsToCompactRow`
 //         before packing or reserving bytes.
 //       * Ties break by arrival `seq` (`lhs.seq < rhs.seq` in max-heap) so
 //         evictions and final ascending output match `std::stable_sort`.
-//       * If `MemoryTracker::TryReserve` fails mid-stream (`work_mem` exceeded),
+//       * If `OperatorMemoryPool::TryReserve` fails mid-stream (`work_mem`
+//         exceeded),
 //         sorts the current heap ascending, flushes it to `fallback_sort` as
 //         `SortRun 0` (`run_id = 0`), releases ALL heap memory BEFORE feeding
 //         the triggering and remaining rows into `SortSink` (`run_id >= 1`),
@@ -100,9 +101,10 @@ TopNState::TopNState(std::optional<int64_t> limit_val,
                      std::optional<int64_t> off_val, const ExecContext* ctx,
                      detail::PipelineTelemetryTable* tel,
                      const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                            : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -153,16 +155,16 @@ void TopNState::ReportTelemetry() noexcept {
     return;
   }
 
-  uint64_t peak = tracker.peak_bytes();
-  uint64_t total_spilled = tracker.spilled_bytes();
-  uint64_t total_uncompressed = tracker.spilled_uncompressed_bytes();
-  uint32_t total_runs = tracker.spill_count();
+  uint64_t peak = tracker.PeakBytes();
+  uint64_t total_spilled = tracker.SpilledBytesDisk();
+  uint64_t total_uncompressed = tracker.SpilledBytesRaw();
+  uint32_t total_runs = tracker.SpillCount();
 
   if (fallback_sort != nullptr) {
-    peak = std::max(peak, fallback_sort->tracker.peak_bytes());
-    total_spilled += fallback_sort->tracker.spilled_bytes();
-    total_uncompressed += fallback_sort->tracker.spilled_uncompressed_bytes();
-    total_runs += fallback_sort->tracker.spill_count();
+    peak = std::max(peak, fallback_sort->tracker.PeakBytes());
+    total_spilled += fallback_sort->tracker.SpilledBytesDisk();
+    total_uncompressed += fallback_sort->tracker.SpilledBytesRaw();
+    total_runs += fallback_sort->tracker.SpillCount();
   }
 
   const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
@@ -294,7 +296,7 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
       &src_topn->layout, src_topn->order_specs, &src_topn->slots};
   std::sort(live_heap.begin(), live_heap.end(), asc_comp);
 
-  TempBlockStream& sf = dst_sort->ActiveSpillFile();
+  SpillStream& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
@@ -330,8 +332,8 @@ Status TopNSink::FlushHeapToSortRun(SortState* dst_sort, TopNState* src_topn) {
       .row_count = static_cast<uint64_t>(live_heap.size()),
       .run_id = dst_sort->next_run_id++,
   });
-  dst_sort->tracker.RecordSpill(end_offset - start_offset, 1,
-                                end_uncompressed - start_uncompressed);
+  dst_sort->tracker.RecordSpill(end_uncompressed - start_uncompressed,
+                                end_offset - start_offset, /*runs=*/1);
   return Status::Ok();
 }
 
@@ -608,10 +610,10 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
         any_fallback = true;
       }
       if (state_->telemetry != nullptr && state_->plan_node != nullptr) {
-        uint64_t worker_peak = w->state_->tracker.peak_bytes();
+        uint64_t worker_peak = w->state_->tracker.PeakBytes();
         if (w->state_->fallback_sort != nullptr) {
-          worker_peak = std::max(worker_peak,
-                                 w->state_->fallback_sort->tracker.peak_bytes());
+          worker_peak = std::max(
+              worker_peak, w->state_->fallback_sort->tracker.PeakBytes());
         }
         if (worker_peak > 0) {
           state_->telemetry->RecordMemoryStats(state_->plan_node, worker_peak,
@@ -727,12 +729,12 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
       const uint64_t stage_wm = state_->tracker.StageWorkMemBytes();
       if (state_->slots.size() < state_->heap_capacity) {
         // `need_bytes` is already reserved in `w->state_->tracker` and is
-        // transferred zero-sum via `TransferBytesTo`, so compare coordinator
+        // transferred zero-sum via `TransferTo`, so compare coordinator
         // heap bytes against `stage_wm` without double-counting in
         // `WouldExceedLimit` or dividing by `W`.
         if (can_spill && stage_wm > 0 &&
-            (state_->tracker.used_bytes() > stage_wm ||
-             need_bytes > (stage_wm - state_->tracker.used_bytes()))) {
+            (state_->tracker.UsedBytes() > stage_wm ||
+             need_bytes > (stage_wm - state_->tracker.UsedBytes()))) {
           if (Status st = ensure_fallback_ready(); !st.ok()) {
             w->state_->Cleanup();
             state_->Cleanup();
@@ -750,7 +752,7 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
         }
         // Zero-spike ownership transfer from worker to coordinator within the
         // shared `SpillableStageGroup`.
-        w->state_->tracker.TransferBytesTo(&state_->tracker, need_bytes);
+        w->state_->tracker.TransferTo(state_->tracker, need_bytes);
         src_entry->seq = state_->next_seq++;
         const size_t dst_slot = state_->slots.size();
         state_->slots.push_back(std::move(src_entry));
@@ -774,8 +776,8 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
       if (need_bytes > old_bytes) {
         const uint64_t delta = need_bytes - old_bytes;
         if (can_spill && stage_wm > 0 &&
-            (state_->tracker.used_bytes() > stage_wm ||
-             delta > (stage_wm - state_->tracker.used_bytes()))) {
+            (state_->tracker.UsedBytes() > stage_wm ||
+             delta > (stage_wm - state_->tracker.UsedBytes()))) {
           if (Status st = ensure_fallback_ready(); !st.ok()) {
             w->state_->Cleanup();
             state_->Cleanup();
@@ -792,7 +794,7 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
         }
       }
       state_->tracker.Release(old_bytes);
-      w->state_->tracker.TransferBytesTo(&state_->tracker, need_bytes);
+      w->state_->tracker.TransferTo(state_->tracker, need_bytes);
       src_entry->seq = state_->next_seq++;
       std::pop_heap(state_->heap.begin(), state_->heap.end(), heap_comp);
       state_->slots[worst_slot] = std::move(src_entry);

@@ -3,14 +3,15 @@
 // =============================================================================
 //
 // Implements `PhysicalWindowOperator` using ONE unified paged evaluator over
-// `TempBlockManager` (`WindowPartitionStore` + `WindowPageSegmentTree` +
+// `SpillEngine` (`WindowPartitionStore` + `WindowPageSegmentTree` +
 // `ComputeFrameBounds` / `FindRangeOffsetBound` in `window_frame.cpp`):
 //
 //   - Zero serialization and zero disk I/O for partitions that fit in RAM
 //     (resident `DataChunk` pages returned in O(1) from `WindowPartitionStore`).
-//   - Transparent transition to `TempBlockManager` blocks with LZ4/Zstd
-//     compression and `MemoryTracker`-governed LRU eviction when `ShouldSpill()`
-//     fires (or clean in-memory stay when `spill_dir_` is empty).
+//   - Transparent transition to `SpillEngine` blocks with LZ4/Zstd
+//     compression and `OperatorMemoryPool`-governed LRU eviction when
+//     `ShouldSpill()` fires (or clean in-memory stay when `spill_dir_` is
+//     empty).
 //   - Unified Pass 1 (`PreparePartitionForEmit`) + Pass 2 (`EmitNextOutputBatch`)
 //     evaluating all 11 dedicated window functions and `AGGREGATE` windows
 //     (with O(N) `WHOLE_PARTITION` and `MONOTONIC_PREFIX` fast paths and
@@ -115,11 +116,12 @@ PhysicalWindowOperator::PhysicalWindowOperator(
     std::vector<LogicalType> child_types, std::vector<LogicalType> output_types,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager
-                                     : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
-                                     : kDefaultWorkMemBytes,
-               ExecMemoryClass(exec_ctx)),
+    : tracker_(MakeOperatorPool(
+          exec_ctx,
+          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                : kDefaultWorkMemBytes,
+          ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                 : kDefaultWorkMemBytes) > 0)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -198,32 +200,32 @@ PhysicalWindowOperator::PhysicalWindowOperator(
   }
 
   // Construct paired ingestion/emission `WindowPartitionStore`s sharing this
-  // operator's `TempBlockManager` resolver for O(1) partition handoff via swap.
-  auto tbm_resolver = [this]() -> TempBlockManager* {
-    return ResolveTempBlockManager();
+  // operator's `SpillEngine` resolver for O(1) partition handoff via swap.
+  auto engine_resolver = [this]() -> SpillEngine* {
+    return ResolveSpillEngine();
   };
   active_store_ = std::make_unique<WindowPartitionStore>(
       child_types_, child_layout_, &tracker_, exec_ctx_, spill_dir_,
-      tbm_resolver);
+      engine_resolver);
   emit_store_ = std::make_unique<WindowPartitionStore>(
       child_types_, child_layout_, &tracker_, exec_ctx_, spill_dir_,
-      tbm_resolver);
+      engine_resolver);
 }
 
 PhysicalWindowOperator::~PhysicalWindowOperator() noexcept { Close(); }
 
-TempBlockManager* PhysicalWindowOperator::ResolveTempBlockManager() {
-  if (TempBlockManager* ctx_tbm = TempBlockManagerForExec(exec_ctx_);
-      ctx_tbm != nullptr) {
-    return ctx_tbm;
+SpillEngine* PhysicalWindowOperator::ResolveSpillEngine() {
+  if (SpillEngine* ctx_engine = SpillEngineForExec(exec_ctx_);
+      ctx_engine != nullptr) {
+    return ctx_engine;
   }
   if (spill_dir_.empty()) {
     return nullptr;
   }
-  if (owned_tbm_ == nullptr) {
-    owned_tbm_ = std::make_unique<TempBlockManager>(spill_dir_);
+  if (owned_spill_engine_ == nullptr) {
+    owned_spill_engine_ = std::make_unique<SpillEngine>(spill_dir_);
   }
-  return owned_tbm_.get();
+  return owned_spill_engine_.get();
 }
 
 void PhysicalWindowOperator::ComputePartitionPageLimits(
@@ -1777,7 +1779,7 @@ std::unique_ptr<PhysicalOperator> PhysicalWindowOperator::CloneForWorker()
     cloned_wins.push_back(w.Clone());
   }
 
-  // Retains `exec_ctx_` (sharing `MemoryManager`, `TempBlockManager`, and one
+  // Retains `exec_ctx_` (sharing `RootMemoryPool`, `SpillEngine`, and one
   // stage-level `SpillableStageGroup` across worker clones) and thread-safe
   // `telemetry_` / `plan_node_` for spill/peak memory accounting.
   auto cloned = std::make_unique<PhysicalWindowOperator>(

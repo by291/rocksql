@@ -6,13 +6,13 @@
 //
 // Declares `PhysicalWindowOperator`, a streaming partition-by-partition
 // `PhysicalOperator` backed by a single unified paged evaluator over
-// `TempBlockManager` (zero transitive dependency on legacy `txn/spill_store.hpp`).
+// `SpillEngine`.
 //
 // Architecture:
 //   - Partitions that fit inside `work_mem` keep sealed `DataChunk` pages
 //     resident in RAM with zero serialization and zero disk I/O.
-//   - Oversized partitions seamlessly transition to `TempBlockManager` blocks
-//     with LZ4/Zstd compression and `MemoryTracker`-governed LRU eviction.
+//   - Oversized partitions seamlessly transition to `SpillEngine` blocks
+//     with LZ4/Zstd compression and `OperatorMemoryPool`-governed LRU eviction.
 //   - Pass 1 scans pages 0..P-1 once to compute peer-group boundaries,
 //     single-column `RANGE` non-NULL fences, whole-partition aggregates, and
 //     budget-governed `WindowPageSegmentTree` summaries for sliding frames.
@@ -29,8 +29,8 @@
 #include <string>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -61,9 +61,9 @@ class WindowPartitionStore;
 //
 // Member Destruction Order Invariant:
 //   1. `tracker_` is declared FIRST so it outlives every tracked allocation.
-//   2. `owned_tbm_` is declared strictly BEFORE `active_store_` and
-//      `emit_store_` so every `TempBlockHandle` destroys its block while the
-//      fallback `TempBlockManager` and `tracker_` are still alive.
+//   2. `owned_spill_engine_` is declared strictly BEFORE `active_store_` and
+//      `emit_store_` so every `SpillBlockHandle` destroys its block while the
+//      fallback `SpillEngine` and `tracker_` are still alive.
 //   3. `partition_by_`, `order_by_`, and `windows_` are declared strictly
 //      BEFORE `part_exec_`, `order_exec_`, and `win_slots_` so expression
 //      executors never dangle against destroyed `BoundExpr` ASTs.
@@ -121,7 +121,7 @@ class PhysicalWindowOperator final : public PhysicalOperator {
     return last_spilled_max_page_rows_;
   }
   [[nodiscard]] uint64_t peak_memory_bytes() const noexcept {
-    return tracker_.peak_bytes();
+    return tracker_.PeakBytes();
   }
 
  private:
@@ -134,10 +134,10 @@ class PhysicalWindowOperator final : public PhysicalOperator {
     std::optional<Vector> filter_vec;
   };
 
-  // Returns the active `TempBlockManager` for spill operations, lazily creating
-  // `owned_tbm_` only when `exec_ctx_->services.temp_block_manager == nullptr`
+  // Returns the active `SpillEngine` for spill operations, lazily creating
+  // `owned_spill_engine_` only when `exec_ctx_->services.spill_engine == nullptr`
   // and `spill_dir_` is non-empty.
-  [[nodiscard]] TempBlockManager* ResolveTempBlockManager();
+  [[nodiscard]] SpillEngine* ResolveSpillEngine();
 
   // Computes byte/row page-cutting limits for a newly starting partition from
   // the current cooperative `work_mem` budget and window frame characteristics.
@@ -163,12 +163,12 @@ class PhysicalWindowOperator final : public PhysicalOperator {
 
   // Mutable solely so `CloneForWorker() const` can lazily create and share
   // one `SpillableStageGroup` token across coordinator and worker clones.
-  mutable MemoryTracker tracker_;
+  mutable OperatorMemoryPool tracker_;
 
-  // Fallback operator-owned `TempBlockManager` used only when standalone unit
-  // tests construct `PhysicalWindowOperator` without a database-wide TBM.
+  // Fallback operator-owned `SpillEngine` used only when standalone unit
+  // tests construct `PhysicalWindowOperator` without a database-wide engine.
   // Declared strictly BEFORE `active_store_` and `emit_store_`.
-  std::unique_ptr<TempBlockManager> owned_tbm_;
+  std::unique_ptr<SpillEngine> owned_spill_engine_;
 
   detail::PipelineTelemetryTable* telemetry_ = nullptr;
   const PhysicalPlanNode* plan_node_ = nullptr;

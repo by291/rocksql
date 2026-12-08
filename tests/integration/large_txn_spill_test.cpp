@@ -613,7 +613,7 @@ TEST(LargeTxnSpillTest, PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) 
     // -------------------------------------------------------------------------
     // B. PK-shifting Slow Path (`UPDATE t SET id = id + 1`):
     //    600 rows under `spill_bytes = 4096` spill plans, vacated keys, and
-    //    target keys across > 16 runs (triggering `SortedSpillStore` run
+    //    target keys across > 16 runs (triggering `SortedSpillFile` run
     //    compaction in `UpdatePlanBuffer`), allow 599 overlapping vacated-key
     //    reuses across spilled runs, and unlink all `upd_*.spill` files on
     //    `Finalize()`.

@@ -4,9 +4,10 @@
 //
 // Evaluates inline `VALUES (...)` tuples directly from the borrowed
 // `PhysicalValuesNode::rows` matrix without deep-cloning AST expressions:
-//   - Accounts the inline constant payload footprint against `MemoryTracker`
-//     via `TryReserveNonSpillable()` on the first `GetData()` call so huge
-//     `VALUES` tables honor `max_query_memory_bytes` (`53200 out_of_memory`).
+//   - Accounts the inline constant payload footprint against
+//     `OperatorMemoryPool` via `TryReserveNonSpillable()` on the first
+//     `GetData()` call so huge `VALUES` tables honor `max_query_memory_bytes`
+//     (`53200 out_of_memory`).
 //   - Allocates per-column 1-row `eval_vecs_` lazily only when a non-`CONSTANT`
 //     cell is encountered, avoiding per-batch heap churn on pure-constant rows.
 //   - Checks cooperative cancellation (`ExecContext::CheckCancelled()`) per
@@ -29,7 +30,7 @@ constexpr size_t kCancelCheckCellStride = 1024;
 
 // Estimates the in-memory payload footprint of a constant `Value` (including
 // variable-length buffers and nested `ARRAY`/`STRUCT` elements) for
-// `MemoryTracker` admission accounting.
+// `OperatorMemoryPool` admission accounting.
 uint64_t EstimateValuePayloadBytes(const Value& val) noexcept {
   uint64_t bytes = sizeof(Value);
   if (val.IsNull()) {
@@ -69,9 +70,8 @@ PhysicalValues::PhysicalValues(
     std::vector<LogicalType> output_types,
     const std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>* rows,
     const ExecContext* exec_ctx)
-    : tracker_(exec_ctx != nullptr ? exec_ctx->services.memory_manager
-                                   : nullptr,
-               /*work_mem_bytes=*/0, ExecMemoryClass(exec_ctx)),
+    : tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                /*is_spillable=*/false)),
       output_types_(std::move(output_types)),
       rows_ref_(rows),
       exec_ctx_(exec_ctx) {

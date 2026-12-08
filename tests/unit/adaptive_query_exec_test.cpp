@@ -21,7 +21,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -220,7 +220,7 @@ TEST(AdaptiveQueryExecTest, EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGa
     ExecOk(s2, "ROLLBACK");
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -281,7 +281,7 @@ TEST(AdaptiveQueryExecTest, DynamicDopDowngradesSmallMaterializedCteAndScalesLar
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 22500);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -454,7 +454,7 @@ TEST(AdaptiveQueryExecTest, AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs
     ExecOk(sess, "RESET enable_seqscan");
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -615,7 +615,7 @@ TEST(AdaptiveQueryExecTest, AdaptiveHashJoinSwapsBuildAndProbeAcrossOuterJoins) 
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

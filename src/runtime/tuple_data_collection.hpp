@@ -28,7 +28,7 @@
 //      pointer-stable `HeapBlock`s (plus dedicated `large_heap_blocks_` for
 //      single values > 64 KiB). Supports O(1) random access via contiguous
 //      `uint64_t row_id`, direct `DataChunk` append/gather (respecting `FLAT`,
-//      `CONSTANT`, and `DICTIONARY` vectors), exact `MemoryTracker*` byte
+//      `CONSTANT`, and `DICTIONARY` vectors), exact `OperatorMemoryPool*` byte
 //      accounting, and binary-safe spill serialization.
 //
 //   3. `RowBuffer`:
@@ -47,7 +47,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "runtime/data_chunk.hpp"
@@ -350,7 +350,7 @@ class RowLayout {
 };
 
 // Block-allocated, pointer-stable collection of compact rows with exact
-// `MemoryTracker` byte accounting.
+// `OperatorMemoryPool` byte accounting.
 class TupleDataCollection {
  public:
   static constexpr size_t kDataBlockBytes = 64 * 1024;
@@ -361,9 +361,9 @@ class TupleDataCollection {
   static constexpr uint64_t kNullRowId = std::numeric_limits<uint64_t>::max();
 
   explicit TupleDataCollection(std::vector<LogicalType> types,
-                               MemoryTracker* tracker = nullptr);
+                               OperatorMemoryPool* tracker = nullptr);
   explicit TupleDataCollection(RowLayout layout,
-                               MemoryTracker* tracker = nullptr);
+                               OperatorMemoryPool* tracker = nullptr);
   ~TupleDataCollection() noexcept;
 
   TupleDataCollection(const TupleDataCollection&) = delete;
@@ -432,9 +432,10 @@ class TupleDataCollection {
       size_t dst_row_offset, size_t dst_col_offset);
 
   // Transfers accounting for currently resident bytes from the previous
-  // `MemoryTracker*` to `new_tracker` without copying or reallocating blocks
-  // (enabling zero-copy ownership handoff across worker/partition collections).
-  void RebindTracker(MemoryTracker* new_tracker) noexcept;
+  // `OperatorMemoryPool*` to `new_tracker` without copying or reallocating
+  // blocks (enabling zero-copy ownership handoff across worker/partition
+  // collections).
+  void RebindTracker(OperatorMemoryPool* new_tracker) noexcept;
 
   // Releases all data/heap blocks and returns exact tracked bytes to `tracker_`.
   void Reset() noexcept;
@@ -460,7 +461,7 @@ class TupleDataCollection {
   void TrackAdditionalBytes(uint64_t bytes) noexcept;
 
   RowLayout layout_;
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   size_t block_bytes_ = kDataBlockBytes;
   size_t heap_block_bytes_ = kHeapBlockBytes;
   size_t rows_per_block_ = 1;

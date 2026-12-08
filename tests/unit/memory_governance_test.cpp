@@ -4,8 +4,8 @@
 // =============================================================================
 //
 // Exercises all pillars with deterministic assertions:
-//   - H7.1: `alignas(64)` disjoint buckets in `MemoryManager`, 3x3
-//           `TransferCategoryBytes` accounting, race-free `SpillableStageGroup`
+//   - H7.1: `alignas(64)` disjoint tier counters in `RootMemoryPool`, 3x3
+//           `TransferTo` accounting, race-free `SpillableStageGroup`
 //           single-slot parallel registration + `stage_budget / members` cap.
 //   - H7.2: `MemoryClass::OLTP_SHIELDED` reserved headroom, protected floor
 //           (up to 512 KiB), `TryReserve` bypass under OLAP saturation, and
@@ -27,7 +27,8 @@
 #include "common/config.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"
@@ -46,11 +47,9 @@ constexpr uint64_t kKiB = 1024ULL;
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
 TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup) {
-  // 1. Verify cache-line alignment of `MemoryManager` and `TxnWriteMemoryCounter`.
-  static_assert(alignof(MemoryManager) >= 64,
-                "MemoryManager must be 64-byte cache-line aligned");
-  static_assert(alignof(TxnWriteMemoryCounter) >= 64,
-                "TxnWriteMemoryCounter must be 64-byte cache-line aligned");
+  // 1. Verify cache-line alignment of `RootMemoryPool` and `SpillableStageGroup`.
+  static_assert(alignof(RootMemoryPool) >= 64,
+                "RootMemoryPool must be 64-byte cache-line aligned");
   static_assert(alignof(SpillableStageGroup) >= 64,
                 "SpillableStageGroup must be 64-byte cache-line aligned");
 
@@ -58,91 +57,102 @@ TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup)
   EXPECT_EQ(SqlStateCode(SqlState::OUT_OF_MEMORY), "53200");
   EXPECT_EQ(SqlStateCode(SqlState::CANT_CHANGE_RUNTIME_PARAM), "55P02");
 
-  // 3. Verify 3x3 disjoint bucket transfers preserve exact `CurrentBytes()` and
-  //    never inflate `PeakBytes()`.
-  MemoryManager mgr(/*max_query_memory_bytes=*/4 * kMiB,
-                    /*oltp_shield_bytes=*/1 * kMiB);
+  // 3. Verify 3x3 disjoint tier transfers preserve exact `QueryCurrentBytes()`
+  //    and never inflate `QueryPeakBytes()`.
+  RootMemoryPool mgr(/*max_query_memory_bytes=*/4 * kMiB,
+                     /*oltp_shield_bytes=*/1 * kMiB);
   {
-    MemoryTracker olap(&mgr, 2 * kMiB, MemoryClass::STANDARD);
-    MemoryTracker oltp(&mgr, 1 * kMiB, MemoryClass::OLTP_SHIELDED);
-    MemoryTracker non_spill(&mgr, 0, MemoryClass::STANDARD);
+    OperatorMemoryPool olap(&mgr, 2 * kMiB, /*is_spillable=*/true,
+                            MemoryClass::STANDARD);
+    OperatorMemoryPool oltp(&mgr, 1 * kMiB, /*is_spillable=*/true,
+                            MemoryClass::OLTP_SHIELDED);
+    OperatorMemoryPool non_spill(&mgr, 0, /*is_spillable=*/false,
+                                 MemoryClass::STANDARD);
 
     olap.Reserve(200 * kKiB);
     EXPECT_EQ(mgr.OlapSpillableBytes(), 200 * kKiB);
     EXPECT_EQ(mgr.OltpShieldedBytes(), 0u);
     EXPECT_EQ(mgr.NonSpillableBytes(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 200 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 200 * kKiB);
 
     // OLAP_SPILLABLE -> OLTP_SHIELDED
-    olap.TransferBytesTo(&oltp, 80 * kKiB);
+    olap.TransferTo(oltp, 80 * kKiB);
     EXPECT_EQ(mgr.OlapSpillableBytes(), 120 * kKiB);
     EXPECT_EQ(mgr.OltpShieldedBytes(), 80 * kKiB);
-    EXPECT_EQ(mgr.SpillableBytes(), 200 * kKiB);
-    EXPECT_EQ(mgr.CurrentBytes(), 200 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.OlapSpillableBytes() + mgr.OltpShieldedBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 200 * kKiB);
 
     // OLTP_SHIELDED -> NON_SPILLABLE
-    oltp.TransferBytesTo(&non_spill, 50 * kKiB);
+    oltp.TransferTo(non_spill, 50 * kKiB);
     EXPECT_EQ(mgr.OltpShieldedBytes(), 30 * kKiB);
     EXPECT_EQ(mgr.NonSpillableBytes(), 50 * kKiB);
-    EXPECT_EQ(mgr.CurrentBytes(), 200 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 200 * kKiB);
 
     // NON_SPILLABLE -> OLAP_SPILLABLE
-    non_spill.TransferBytesTo(&olap, 50 * kKiB);
+    non_spill.TransferTo(olap, 50 * kKiB);
     EXPECT_EQ(mgr.OlapSpillableBytes(), 170 * kKiB);
     EXPECT_EQ(mgr.OltpShieldedBytes(), 30 * kKiB);
     EXPECT_EQ(mgr.NonSpillableBytes(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 200 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 200 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 200 * kKiB);
   }
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
-  EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
+  EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
 
   // 4. Verify `SpillableStageGroup` collapses 8 parallel workers into ONE
   //    global arbitration slot AND divides stage budget across active members
   //    to prevent `W * pool` overshoot.
   {
     auto stage_group = std::make_shared<SpillableStageGroup>(&mgr);
-    std::vector<std::unique_ptr<MemoryTracker>> workers;
+    std::vector<std::unique_ptr<OperatorMemoryPool>> workers;
     workers.reserve(8);
     for (int i = 0; i < 8; ++i) {
-      workers.push_back(std::make_unique<MemoryTracker>(
-          &mgr, 4 * kMiB, MemoryClass::STANDARD, stage_group));
+      workers.push_back(std::make_unique<OperatorMemoryPool>(
+          &mgr, 4 * kMiB, /*is_spillable=*/true, MemoryClass::STANDARD,
+          stage_group));
       workers.back()->Reserve(64 * kKiB);
     }
 
     EXPECT_EQ(stage_group->ActiveMemberCount(), 8u);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
 
-    // `olap_cap = 4 MiB - 1 MiB = 3 MiB`; divided across 8 active stage
-    // members => `3 MiB / 8 = 384 KiB` per worker (NOT `3 MiB` each!), while
-    // `StageWorkMemBytes()` returns the full un-divided `3 MiB` stage budget
-    // for coordinator-side post-parallel finalization (`Sort` / `HashJoin` /
-    // `TopN`).
-    EXPECT_EQ(workers[0]->EffectiveWorkMemBytes(), 384 * kKiB);
-    EXPECT_EQ(workers[0]->StageWorkMemBytes(), 3 * kMiB);
+    // `olap_cap = 4 MiB - 1 MiB = 3 MiB` with an 85% soft spill cushion for
+    // `STANDARD`; divided across 8 active stage members (NOT 8x full stage!),
+    // while `StageWorkMemBytes()` returns the full un-divided 85% stage
+    // budget for coordinator-side post-parallel finalization.
+    constexpr uint64_t kOlapCap = 3 * kMiB;
+    constexpr uint64_t kExpectedSoftCap =
+        (kOlapCap / RootMemoryPool::kOlapSpillSoftRatioDen) *
+            RootMemoryPool::kOlapSpillSoftRatioNum +
+        ((kOlapCap % RootMemoryPool::kOlapSpillSoftRatioDen) *
+         RootMemoryPool::kOlapSpillSoftRatioNum) /
+            RootMemoryPool::kOlapSpillSoftRatioDen;
+    EXPECT_EQ(workers[0]->EffectiveWorkMemBytes(), kExpectedSoftCap / 8u);
+    EXPECT_EQ(workers[0]->StageWorkMemBytes(), kExpectedSoftCap);
 
-    // Standalone tracker migrating into the group must never transiently dip
-    // `ActiveSpillableTrackers()` or leak slots.
-    MemoryTracker coord(&mgr, 4 * kMiB, MemoryClass::STANDARD);
+    // Standalone pool migrating into the group must never transiently dip
+    // `ActiveSpillableGroups()` or leak slots.
+    OperatorMemoryPool coord(&mgr, 4 * kMiB, /*is_spillable=*/true,
+                             MemoryClass::STANDARD);
     coord.Reserve(32 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 2u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 2u);
     coord.AttachStageGroup(stage_group);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
     EXPECT_EQ(stage_group->ActiveMemberCount(), 9u);
 
     // Transfer worker bytes into coordinator cleanly.
     for (auto& w : workers) {
-      w->TransferBytesTo(&coord, w->used_bytes());
+      w->TransferTo(coord, w->UsedBytes());
     }
     EXPECT_EQ(stage_group->ActiveMemberCount(), 1u);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
-    EXPECT_EQ(coord.used_bytes(), (8 * 64 + 32) * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
+    EXPECT_EQ(coord.UsedBytes(), (8 * 64 + 32) * kKiB);
   }
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
-  EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
+  EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
 
   // 5. Stress `SpillableStageGroup` concurrent `0 <-> 1` boundary transitions
   //    across 8 threads to prove zero leaked slots.
@@ -151,7 +161,8 @@ TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup)
     std::vector<std::thread> threads;
     for (int t = 0; t < 8; ++t) {
       threads.emplace_back([&]() {
-        MemoryTracker tr(&mgr, 1 * kMiB, MemoryClass::STANDARD, stress_group);
+        OperatorMemoryPool tr(&mgr, 1 * kMiB, /*is_spillable=*/true,
+                              MemoryClass::STANDARD, stress_group);
         for (int i = 0; i < 500; ++i) {
           tr.Reserve(4 * kKiB);
           tr.Release(4 * kKiB);
@@ -162,26 +173,28 @@ TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup)
       th.join();
     }
     EXPECT_EQ(stress_group->ActiveMemberCount(), 0u);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 }
 
 TEST(MemoryGovernanceTest, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) {
   // 4 MiB global cap with 1 MiB reserved OLTP shield -> OLAP cap is 3 MiB,
   // per-operator OLTP protected floor is 512 KiB.
-  MemoryManager mgr(/*max_query_memory_bytes=*/4 * kMiB,
-                    /*oltp_shield_bytes=*/1 * kMiB);
+  RootMemoryPool mgr(/*max_query_memory_bytes=*/4 * kMiB,
+                     /*oltp_shield_bytes=*/1 * kMiB);
 
   // Saturate the OLAP slice completely (`3 MiB`), plus even a transient OLAP
   // overshoot (`3.5 MiB`) simulating an incumbent before its next spill check.
-  MemoryTracker olap_heavy(&mgr, 4 * kMiB, MemoryClass::STANDARD);
+  OperatorMemoryPool olap_heavy(&mgr, 4 * kMiB, /*is_spillable=*/true,
+                                MemoryClass::STANDARD);
   olap_heavy.Reserve(3584 * kKiB);  // 3.5 MiB
   EXPECT_TRUE(olap_heavy.ShouldSpill(64 * kKiB));
 
   // An OLTP mini-breaker (`TopN LIMIT 50` or `MultiIndexScan`) stays shielded
   // up to `512 KiB`: `ShouldSpill` returns false and `TryReserve` succeeds!
-  MemoryTracker oltp_topn(&mgr, 4 * kMiB, MemoryClass::OLTP_SHIELDED);
+  OperatorMemoryPool oltp_topn(&mgr, 4 * kMiB, /*is_spillable=*/true,
+                               MemoryClass::OLTP_SHIELDED);
   EXPECT_FALSE(oltp_topn.ShouldSpill(300 * kKiB));
   EXPECT_TRUE(oltp_topn.TryReserve(300 * kKiB));
   EXPECT_EQ(mgr.OltpShieldedBytes(), 300 * kKiB);
@@ -192,14 +205,14 @@ TEST(MemoryGovernanceTest, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) 
   // cleanly into cooperative spilling rather than OOMing the server.
   EXPECT_TRUE(oltp_topn.ShouldSpill(64 * kKiB));
 
-  // Verify `TxnWriteMemoryCounter` pressure tightens OLAP arbitration while
-  // keeping `CurrentBytes()` strictly scoped to query memory.
-  mgr.txn_write_counter()->Add(2 * kMiB);
+  // Verify `TXN_WRITE` pressure tightens OLAP arbitration while
+  // keeping `QueryCurrentBytes()` strictly scoped to query memory.
+  mgr.ForceReserve(2 * kMiB, MemoryPoolKind::TXN_WRITE);
   EXPECT_EQ(mgr.TxnWriteBytes(), 2 * kMiB);
-  EXPECT_EQ(mgr.CurrentBytes(), 4084 * kKiB);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 4084 * kKiB);
   EXPECT_EQ(mgr.TotalTrackedBytes(), 4084 * kKiB + 2 * kMiB);
   EXPECT_TRUE(mgr.WouldExceedLimit(0, MemoryClass::STANDARD));
-  mgr.txn_write_counter()->Sub(2 * kMiB);
+  mgr.Release(2 * kMiB, MemoryPoolKind::TXN_WRITE);
   EXPECT_EQ(mgr.TxnWriteBytes(), 0u);
 
   // Verify `InspectPlanForOlap` classifies heavy DISTINCT and SET_OP as OLAP.
@@ -261,12 +274,12 @@ class TempDirGuard63 {
 }  // namespace
 
 TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
-  // 1. `QueryResultSink` zero-spike handoff via `TakeChunks(&dst_tracker)` and
+  // 1. `QueryResultSink` zero-spike handoff via `TakeChunks(&dst_pool)` and
   //    strict `53200 out_of_memory` enforcement on non-spillable overflow.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/128 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/128 * kKiB);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
 
     QueryResultSink sink(&ctx);
     const std::vector<LogicalType> text_col = {LogicalType{TypeId::TEXT}};
@@ -281,15 +294,16 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
     ASSERT_TRUE(sink.Consume(ch).ok());
     const uint64_t tracked = mgr.NonSpillableBytes();
     EXPECT_GT(tracked, 30 * kKiB);
-    const uint64_t peak_before_handoff = mgr.PeakBytes();
+    const uint64_t peak_before_handoff = mgr.QueryPeakBytes();
 
-    // Transfer chunks to an external portal tracker: ZERO peak spike, ZERO gap!
-    MemoryTracker portal_tracker(&mgr, /*work_mem_bytes=*/0);
-    std::vector<DataChunk> taken = sink.TakeChunks(&portal_tracker);
+    // Transfer chunks to an external portal pool: ZERO peak spike, ZERO gap!
+    OperatorMemoryPool portal_pool(&mgr, /*work_mem_bytes=*/0,
+                                   /*is_spillable=*/false);
+    std::vector<DataChunk> taken = sink.TakeChunks(&portal_pool);
     EXPECT_EQ(taken.size(), 1u);
-    EXPECT_EQ(portal_tracker.used_bytes(), tracked);
+    EXPECT_EQ(portal_pool.UsedBytes(), tracked);
     EXPECT_EQ(mgr.NonSpillableBytes(), tracked);
-    EXPECT_EQ(mgr.PeakBytes(), peak_before_handoff);
+    EXPECT_EQ(mgr.QueryPeakBytes(), peak_before_handoff);
 
     // Pumping additional chunks beyond 128 KiB must fail with `53200`.
     QueryResultSink overflow_sink(&ctx);
@@ -342,9 +356,9 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   // 2. `QueryResultSink` discard mode (`EXPLAIN ANALYZE`) tracks 0 bytes while
   //    counting all emitted rows accurately.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/64 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/64 * kKiB);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
 
     QueryResultSink discard_sink(&ctx, /*discard_results=*/true);
     const std::vector<LogicalType> text_col = {LogicalType{TypeId::TEXT}};
@@ -359,8 +373,8 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
       ASSERT_TRUE(discard_sink.Consume(ch).ok());
     }
     EXPECT_EQ(discard_sink.total_rows(), 512u);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
-    EXPECT_EQ(mgr.PeakBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 0u);
   }
 
   // 3. End-to-end `SubqueryExecCache` `53200 out_of_memory` enforcement and
@@ -393,16 +407,16 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   ASSERT_FALSE(sub_res.ok());
   EXPECT_EQ(sub_res.status().sql_state(), SqlState::OUT_OF_MEMORY)
       << sub_res.status().message();
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // `EXPLAIN ANALYZE` on a 500 KiB result set must SUCCEED under 256 KiB cap
   // because `QueryResultSink` discards rows on the fly (`discard_results=true`).
   auto exp_res = sess->Execute("EXPLAIN ANALYZE SELECT id, pad FROM big_sub");
   ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
-  // Suspended non-streaming multi-line `EXPLAIN` portal must track resident
-  // bytes in `NonSpillableBytes()` while suspended and drop to 0 upon EOF.
+  // Suspended non-streaming multi-line OLTP `EXPLAIN` portal tracks resident
+  // bytes in `OltpShieldedBytes()` while suspended and drops to 0 upon EOF.
   ASSERT_TRUE(
       sess->Parse("st_exp",
                   "EXPLAIN SELECT id, pad FROM big_sub ORDER BY pad", {})
@@ -411,13 +425,14 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   auto p1 = sess->ExecutePortal("p_exp", /*max_rows=*/1);
   ASSERT_TRUE(p1.ok()) << p1.status().message();
   EXPECT_TRUE(p1.value().suspended);
-  EXPECT_GT(db->memory_manager()->NonSpillableBytes(), 0u);
+  EXPECT_GT(db->memory_pool()->OltpShieldedBytes(), 0u);
+  EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
   auto p2 = sess->ExecutePortal("p_exp", /*max_rows=*/0);
   ASSERT_TRUE(p2.ok()) << p2.status().message();
   EXPECT_FALSE(p2.value().suspended);
-  EXPECT_EQ(db->memory_manager()->NonSpillableBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->OltpShieldedBytes(), 0u);
   ASSERT_TRUE(sess->ClosePortal("p_exp").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // `MaterializePortalStream` `53200 OUT_OF_MEMORY` inside an explicit `BEGIN`
   // transaction must abort the transaction (`25P02` on next command), release
@@ -442,7 +457,7 @@ TEST(MemoryGovernanceTest, H7PortalTransferNonSpillableCapAndExplainDiscard) {
   EXPECT_EQ(aborted.status().sql_state(), SqlState::IN_FAILED_SQL_TRANSACTION);
 
   ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   auto recovered = sess->Execute("SELECT 42");
   ASSERT_TRUE(recovered.ok()) << recovered.status().message();
   EXPECT_EQ(recovered.value().back().rows[0][0].GetInt4(), 42);
@@ -454,9 +469,9 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
   // 1. Direct unit stress of `DmlTargetPkSet` spilling across multiple runs +
   //    compaction (`RunCount >= 8`) with exact duplicate detection.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/512 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/512 * kKiB);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64 * kKiB;
     ctx.config.spill_dir = dir.Path() + "/tmp";
     std::filesystem::create_directories(ctx.config.spill_dir);
@@ -482,7 +497,7 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
         EXPECT_FALSE(dup.value());
       }
     }
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
     EXPECT_EQ(dir.CountSpillFiles(), 0u);
   }
 
@@ -522,14 +537,14 @@ TEST(MemoryGovernanceTest, H7DmlTargetPkSetSpillAndExactParity) {
       "FROM src WHERE tgt.id = src.k");
   ASSERT_TRUE(upd.ok()) << upd.status().message();
   EXPECT_EQ(upd.value().back().rows_affected, 1200u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
   auto del = sess->Execute(
       "DELETE FROM tgt USING src WHERE tgt.id = src.k");
   ASSERT_TRUE(del.ok()) << del.status().message();
   EXPECT_EQ(del.value().back().rows_affected, 1200u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
   auto rem = sess->Execute("SELECT COUNT(*) FROM tgt");
@@ -542,8 +557,8 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   const std::string spill_dir = dir.Path() + "/tmp";
   std::filesystem::create_directories(spill_dir);
 
-  auto counter = std::make_shared<TxnWriteMemoryCounter>();
-  counter->global_memory_cap_bytes = 256 * kKiB;
+  RootMemoryPool root_pool(/*max_query_memory_bytes=*/256 * kKiB);
+  SpillEngine spill_engine(spill_dir);
 
   TxnBufferConfig cfg;
   cfg.spill_bytes = 32 * kKiB;
@@ -551,15 +566,15 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
   cfg.spill_dir = spill_dir;
 
   {
-    TxnWriteBuffer buf1(/*txn_id=*/101, cfg, counter);
+    TxnWriteBuffer buf1(/*txn_id=*/101, cfg, &root_pool, &spill_engine);
     for (int i = 0; i < 60; ++i) {
       ASSERT_TRUE(buf1.BufferPut("k_" + std::to_string(i),
                                  std::string(200, 'V'),
                                  WriteIntent::INSERT)
                       .ok());
     }
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
-    EXPECT_GT(counter->Load(), 0u);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_GT(root_pool.TxnWriteBytes(), 0u);
 
     // Overwrite + delete + conflict_ts override + statement commit + savepoint
     // + spill + rollback-to-savepoint + release-savepoint.
@@ -568,12 +583,12 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
                     .ok());
     ASSERT_TRUE(buf1.BufferDelete("k_1").ok());
     ASSERT_TRUE(buf1.RecordReadCommittedConflictTs("k_2", 42).ok());
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
 
     ASSERT_TRUE(
         buf1.CommitStatement(/*stmt_read_ts=*/1, IsolationLevel::READ_COMMITTED)
             .ok());
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
 
     buf1.Savepoint("sp1");
     for (int i = 0; i < 200; ++i) {
@@ -584,47 +599,48 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
     ASSERT_TRUE(
         buf1.CommitStatement(/*stmt_read_ts=*/2, IsolationLevel::READ_COMMITTED)
             .ok());
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
     EXPECT_TRUE(buf1.HasSpilledData());
 
     ASSERT_TRUE(buf1.RollbackToSavepoint("sp1").ok());
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
 
     ASSERT_TRUE(buf1.ReleaseSavepoint("sp1").ok());
-    EXPECT_EQ(counter->Load(), buf1.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf1.GetStats().resident_mem_bytes);
 
     // Move constructor, move assignment, and self-move-assignment must never
-    // double-add or leak global counter bytes.
+    // double-add or leak `RootMemoryPool` `TXN_WRITE` bytes.
     TxnWriteBuffer buf2(std::move(buf1));
-    EXPECT_EQ(counter->Load(), buf2.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf2.GetStats().resident_mem_bytes);
 
-    TxnWriteBuffer buf3(/*txn_id=*/102, cfg, counter);
+    TxnWriteBuffer buf3(/*txn_id=*/102, cfg, &root_pool, &spill_engine);
     ASSERT_TRUE(
         buf3.BufferPut("other", std::string(100, 'O'), WriteIntent::INSERT)
             .ok());
     const uint64_t combined =
         buf2.GetStats().resident_mem_bytes + buf3.GetStats().resident_mem_bytes;
-    EXPECT_EQ(counter->Load(), combined);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), combined);
 
     buf3 = std::move(buf2);
-    EXPECT_EQ(counter->Load(), buf3.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf3.GetStats().resident_mem_bytes);
 
     TxnWriteBuffer* alias = &buf3;
     buf3 = std::move(*alias);
-    EXPECT_EQ(counter->Load(), buf3.GetStats().resident_mem_bytes);
+    EXPECT_EQ(root_pool.TxnWriteBytes(), buf3.GetStats().resident_mem_bytes);
   }
 
   // Destruction of all buffers must bring global counter back to exact 0.
-  EXPECT_EQ(counter->Load(), 0u);
+  EXPECT_EQ(root_pool.TxnWriteBytes(), 0u);
+  EXPECT_EQ(root_pool.TotalTrackedBytes(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
-  // Cooperative 50%-cap tightening: when global resident write-buffer bytes
-  // exceed 50% of `global_memory_cap_bytes`, a new buffer tightens its
+  // Cooperative 50%-cap tightening: when unified `RootMemoryPool` resident
+  // bytes exceed 50% of `MaxQueryMemoryBytes()`, a new buffer tightens its
   // effective spill threshold to `max(256 KiB, spill_bytes / 4)` and spills
   // well before reaching its configured `spill_bytes`.
   {
-    auto coop_counter = std::make_shared<TxnWriteMemoryCounter>();
-    coop_counter->global_memory_cap_bytes = 2 * kMiB;
+    RootMemoryPool coop_root(/*max_query_memory_bytes=*/2 * kMiB);
+    SpillEngine coop_spill(spill_dir);
 
     TxnBufferConfig coop_cfg;
     coop_cfg.spill_bytes = 2 * kMiB;
@@ -632,7 +648,7 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
     coop_cfg.spill_dir = spill_dir;
 
     // Below 50% (< 1 MiB): ~400 KiB stays completely in RAM without spilling.
-    TxnWriteBuffer buf_loose(/*txn_id=*/201, coop_cfg, coop_counter);
+    TxnWriteBuffer buf_loose(/*txn_id=*/201, coop_cfg, &coop_root, &coop_spill);
     for (int i = 0; i < 400; ++i) {
       ASSERT_TRUE(buf_loose
                       .BufferPut("loose_" + std::to_string(i),
@@ -641,10 +657,11 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
     }
     EXPECT_FALSE(buf_loose.HasSpilledData());
 
-    // Push global counter past 50% (`>= 1 MiB`): tightened threshold drops to
-    // `2 MiB / 4 = 512 KiB`, so ~700 KiB spills despite `spill_bytes = 2 MiB`.
-    coop_counter->Add(1 * kMiB);
-    TxnWriteBuffer buf_tight(/*txn_id=*/202, coop_cfg, coop_counter);
+    // Push unified total past 50% (`>= 1 MiB`) via concurrent query pressure:
+    // tightened threshold drops to `2 MiB / 4 = 512 KiB`, so ~700 KiB spills
+    // despite `spill_bytes = 2 MiB`.
+    coop_root.ForceReserve(1 * kMiB, MemoryPoolKind::OLAP_SPILLABLE);
+    TxnWriteBuffer buf_tight(/*txn_id=*/202, coop_cfg, &coop_root, &coop_spill);
     for (int i = 0; i < 700; ++i) {
       ASSERT_TRUE(buf_tight
                       .BufferPut("tight_" + std::to_string(i),
@@ -652,12 +669,12 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
                       .ok());
     }
     EXPECT_TRUE(buf_tight.HasSpilledData());
-    coop_counter->Sub(1 * kMiB);
+    coop_root.Release(1 * kMiB, MemoryPoolKind::OLAP_SPILLABLE);
   }
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
   // Verify live `Database` integration: open explicit `BEGIN` transaction keeps
-  // `CurrentBytes() == 0` while tracking resident bytes in `TxnWriteBytes()`,
+  // `QueryCurrentBytes() == 0` while tracking resident bytes in `TxnWriteBytes()`,
   // and returns to `0` on `COMMIT`.
   DbConfig db_cfg;
   db_cfg.data_dir = dir.Path();
@@ -675,14 +692,14 @@ TEST(MemoryGovernanceTest, H7TxnWriteBufferGlobalAccountingZeroDrift) {
                       "INSERT INTO tx_mem "
                       "SELECT g, repeat('T', 200) FROM generate_series(1, 50) g")
                   .ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_GT(db->memory_manager()->TxnWriteBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->TotalTrackedBytes(),
-            db->memory_manager()->TxnWriteBytes());
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_GT(db->memory_pool()->TxnWriteBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->TotalTrackedBytes(),
+            db->memory_pool()->TxnWriteBytes());
 
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->TxnWriteBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->TxnWriteBytes(), 0u);
 }
 
 TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
@@ -793,7 +810,7 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
   }
 
   // 4. Verify `NestedLoopJoin` (`work_mem=0`) does not inflate
-  //    `ActiveSpillableTrackers()` and `UpdatePlanBuffer` PK-update tracks &
+  //    `ActiveSpillableGroups()` and `UpdatePlanBuffer` PK-update tracks &
   //    releases memory cleanly (including after `UNIQUE_VIOLATION` rollback).
   {
     DbConfig nlj_cfg;
@@ -816,7 +833,7 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
                         "INSERT INTO nlj_b SELECT g, g FROM generate_series(1, 20) g")
                     .ok());
 
-    // Open a suspended non-equi `NestedLoopJoin` portal (`ActiveSpillableTrackers`
+    // Open a suspended non-equi `NestedLoopJoin` portal (`ActiveSpillableGroups`
     // must remain 0 because `NestedLoopJoinState` uses `work_mem_bytes = 0`).
     ASSERT_TRUE(
         sess->Parse("st_nlj",
@@ -827,20 +844,20 @@ TEST(MemoryGovernanceTest, H7UnifiedTotalMemoryBudgetSnapshotShowAndCli) {
     auto nlj_p = sess->ExecutePortal("p_nlj", /*max_rows=*/1);
     ASSERT_TRUE(nlj_p.ok()) << nlj_p.status().message();
     EXPECT_TRUE(nlj_p.value().suspended);
-    EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
     ASSERT_TRUE(sess->ClosePortal("p_nlj").ok());
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // PK-modifying `UPDATE` exercises `UpdatePlanBuffer` (both normal path and
     // intra-statement `UNIQUE_VIOLATION` early-return path) with zero drift.
     auto upd_ok = sess->Execute("UPDATE nlj_a SET id = id + 100");
     ASSERT_TRUE(upd_ok.ok()) << upd_ok.status().message();
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     auto upd_dup = sess->Execute("UPDATE nlj_a SET id = 999");
     ASSERT_FALSE(upd_dup.ok());
     EXPECT_EQ(upd_dup.status().sql_state(), SqlState::UNIQUE_VIOLATION);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 }
 

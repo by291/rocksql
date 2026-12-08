@@ -799,7 +799,7 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
       }
 
       // Normalize all non-streaming portal payloads (`SHOW`, `EXPLAIN`, etc.)
-      // into owned columnar `DataChunk`s tracked by `materialized_tracker`.
+      // into owned columnar `DataChunk`s tracked by `materialized_pool`.
       portal.ResetMaterializedState();
       std::vector<DataChunk> mat_chunks =
           !non_streaming.chunks.empty()
@@ -810,11 +810,12 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
       for (const DataChunk& c : mat_chunks) {
         mat_bytes += EstimateChunkMemoryBytes(c);
       }
-      if (mat_bytes > 0 && db_ != nullptr && db_->memory_manager() != nullptr) {
-        auto mat_tracker = std::make_unique<MemoryTracker>(
-            db_->memory_manager(), /*work_mem_bytes=*/0,
-            MemoryClass::OLTP_SHIELDED);
-        if (!mat_tracker->TryReserveNonSpillable(mat_bytes)) {
+      if (mat_bytes > 0 && db_ != nullptr && db_->memory_pool() != nullptr) {
+        auto mat_qp = std::make_shared<QueryMemoryPool>(
+            db_->memory_pool(), MemoryClass::OLTP_SHIELDED);
+        auto mat_pool = std::make_unique<OperatorMemoryPool>(
+            mat_qp, /*work_mem_bytes=*/0, /*is_spillable=*/false);
+        if (!mat_pool->TryReserveNonSpillable(mat_bytes)) {
           Status err = FailInTxn(Status::Error(
               SqlState::OUT_OF_MEMORY,
               "materialized portal buffer exceeded max_query_memory_bytes"));
@@ -823,7 +824,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
           LogQueryError("extended", sql, last_txn_id_, err, elapsed_ms());
           return err;
         }
-        portal.materialized_tracker = std::move(mat_tracker);
+        portal.materialized_query_pool = std::move(mat_qp);
+        portal.materialized_pool = std::move(mat_pool);
       }
       portal.materialized_columns = std::move(non_streaming.columns);
       portal.materialized_chunks = std::move(mat_chunks);
@@ -994,8 +996,8 @@ Result<StreamBatchStatus> Session::ExecutePortalWithSink(
   }
 
   const std::string tag = portal.materialized_command_tag;
-  // Release resident chunks & `MemoryTracker` immediately on EOF while keeping
-  // `materialized_columns` + `materialized_command_tag` so subsequent
+  // Release resident chunks & `OperatorMemoryPool` immediately on EOF while
+  // keeping `materialized_columns` + `materialized_command_tag` so subsequent
   // re-executions return 0 rows + tag.
   portal.ReleaseMaterializedPayload();
 

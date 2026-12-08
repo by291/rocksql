@@ -977,13 +977,13 @@ class PairSource final : public PhysicalSource {
 TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
   ScopedTestTempDir spill_tmp("task3_spills");
   ParallelExecutor par_exec(/*num_threads=*/4);
-  MemoryManager mem_mgr;
+  RootMemoryPool mem_mgr;
 
   ExecContext ctx;
   ctx.services.parallel_executor = &par_exec;
   ctx.config.max_parallel_workers = 4;
   ctx.config.enable_aqe = false;  // exercise parallel paths directly at unit scale
-  ctx.services.memory_manager = &mem_mgr;
+  ctx.services.memory_pool = &mem_mgr;
   ctx.config.work_mem_bytes = 4 * 1024 * 1024;
   ctx.config.spill_dir = spill_tmp.path();
 
@@ -1061,7 +1061,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       }
       EXPECT_EQ(total_sum, 6000);
       EXPECT_GT(tel.records[0].workers_used, 1u);
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
   }
 
@@ -1100,7 +1100,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       auto rows = qrs_ptr->TakeRows();
       EXPECT_EQ(rows.size(), 2000u);
       EXPECT_GT(tel.records[0].workers_used, 1u);
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
   }
 
@@ -1162,7 +1162,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       EXPECT_EQ(qrs_ptr->TakeRows().size(), 4096u);
 
       cstate->Cleanup();
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
   }
 
@@ -1211,7 +1211,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
             std::make_pair(out[i][0].GetInt4(), out[i][1].GetInt4());
         EXPECT_LE(prev, cur);
       }
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
 
     // 5b. Partition-aligned `SortSource` -> `PhysicalWindowOperator` (`ROW_NUMBER`).
@@ -1261,7 +1261,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
         // v is 1..16 per partition, so ROW_NUMBER() == v!
         EXPECT_EQ(r[2].GetInt8(), static_cast<int64_t>(r[1].GetInt4()));
       }
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
 
     // 5c. 1 giant partition collapses to `EffectiveWorkers == 1` sequential.
@@ -1292,7 +1292,7 @@ TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlign
       for (const auto& r : out) {
         EXPECT_EQ(r[2].GetInt8(), static_cast<int64_t>(r[1].GetInt4()));
       }
-      EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
     }
   }
 }
@@ -1423,7 +1423,7 @@ std::string CanonicalRowKey(const std::vector<Value>& row) {
 TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
   ScopedTestTempDir spill_tmp("task4_hj_spills");
   ParallelExecutor par_exec(/*num_threads=*/4);
-  MemoryManager mem_mgr;
+  RootMemoryPool mem_mgr;
 
   const std::vector<LogicalType> side_types{LogicalType{TypeId::INT4},
                                             LogicalType{TypeId::INT4}};
@@ -1458,7 +1458,7 @@ TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEig
     ctx.services.parallel_executor = &par_exec;
     ctx.config.max_parallel_workers = workers;
     ctx.config.enable_aqe = false;
-    ctx.services.memory_manager = &mem_mgr;
+    ctx.services.memory_pool = &mem_mgr;
     ctx.config.work_mem_bytes = 24 * 1024;  // force Grace-Hash build spill!
     ctx.config.spill_dir = spill_tmp.path();
 
@@ -1538,7 +1538,7 @@ TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEig
     auto par_out = run_join(jt, /*workers=*/4, &par_w);
     EXPECT_GT(par_w, 1u) << "JoinType=" << static_cast<int>(jt);
     EXPECT_EQ(par_out, seq_out) << "JoinType=" << static_cast<int>(jt);
-    EXPECT_EQ(mem_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mem_mgr.QueryCurrentBytes(), 0u);
   }
 
   // Zero leftover `.spill` files on disk after all 8 join types complete.

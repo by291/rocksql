@@ -28,7 +28,7 @@
 //     - `StreamRewriteNonPkTable` (1-pass `ScanPrefix` -> `BufferPut` +
 //       `HasPendingStatementWrite`): non-PK `ALTER COLUMN TYPE`, volatile /
 //       `SERIAL` / `IDENTITY` `ADD COLUMN`, or `UINT16_MAX` wrap-around rewrite
-//     - `StreamRewritePkChangingTable` (2-stage with `MemoryManager`-tracked
+//     - `StreamRewritePkChangingTable` (2-stage with `RootMemoryPool`-tracked
 //       RAII `SpillableRowStream` + `HasPendingStatementWrite` `23505` checks):
 //       `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`,
 //       `ADD COLUMN ... PRIMARY KEY`, or `ALTER COLUMN <pk> TYPE`
@@ -56,7 +56,7 @@
 #include <unordered_map>
 
 #include "common/binary_codec.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -67,7 +67,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/table_row_codec.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -75,6 +75,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "runtime/vector.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/physical_expr_lowering.hpp"
@@ -886,7 +887,7 @@ Status StreamValidateTableRows(
 // `StreamRewritePkChangingTable`.
 //
 // Memory & Disk Guarantees:
-//   - Tracks in-memory pairs strictly against `MemoryManager` + `work_mem_bytes`.
+//   - Tracks in-memory pairs strictly against `RootMemoryPool` + `work_mem_bytes`.
 //   - On hitting budget, spills seamlessly to a unique temp file under
 //     `spill_dir` (framing each record as `[u32 pk_len][pk][u32 row_len][row]`)
 //     and releases all buffered RAM immediately.
@@ -894,14 +895,18 @@ Status StreamValidateTableRows(
 //     and releases all tracked bytes BEFORE `tracker_` destroys.
 class SpillableRowStream {
  public:
-  SpillableRowStream(MemoryManager* memory_manager, uint64_t work_mem_bytes,
-                     std::string_view spill_dir,
-                     SpillCompressionCodec codec = SpillCompressionCodec::LZ4,
-                     TempBlockManager* temp_block_manager = nullptr) noexcept
-      : tracker_(memory_manager, work_mem_bytes),
-        spill_dir_(spill_dir),
-        codec_(codec),
-        temp_block_manager_(temp_block_manager) {}
+  explicit SpillableRowStream(const ExecContext* exec_ctx) noexcept
+      : tracker_(MakeOperatorPool(
+            exec_ctx,
+            (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                  : kDefaultWorkMemBytes,
+            ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                   : kDefaultWorkMemBytes) > 0)),
+        spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
+                                         : std::string{}),
+        codec_((exec_ctx != nullptr) ? exec_ctx->config.spill_compression
+                                     : SpillCompressionCodec::LZ4),
+        spill_engine_(SpillEngineForExec(exec_ctx)) {}
 
   ~SpillableRowStream() noexcept { Cleanup(); }
 
@@ -991,8 +996,7 @@ class SpillableRowStream {
     std::string dir = spill_dir_.empty()
                           ? std::filesystem::temp_directory_path().string()
                           : spill_dir_;
-    stream_.Configure(std::move(dir), "alter_pk_rewrite", codec_,
-                      temp_block_manager_);
+    stream_.Configure(std::move(dir), "alter_pk_rewrite", codec_, spill_engine_);
     spilled_ = true;
 
     for (const auto& [pk, row] : mem_rows_) {
@@ -1011,14 +1015,14 @@ class SpillableRowStream {
       tracker_.Release(mem_bytes_);
       mem_bytes_ = 0;
     }
-    tracker_.RecordSpill(stream_.TotalDiskBytes(),
-                         stream_.TotalUncompressedBytes());
+    tracker_.RecordSpill(stream_.TotalUncompressedBytes(),
+                         stream_.TotalDiskBytes(), /*runs=*/1);
     return Status::Ok();
   }
 
   Status WriteRecordToStream(std::string_view pk, std::string_view row) {
     // Pack `[pk_len: u32 LE][pk_bytes][row_bytes]` into one framed
-    // `TempBlockStream` record so both keys and rows inherit LZ4/Zstd framing.
+    // `SpillStream` record so both keys and rows inherit LZ4/Zstd framing.
     record_scratch_.clear();
     record_scratch_.resize(4u + pk.size() + row.size());
     binary_codec::EncodeU32Le(
@@ -1035,7 +1039,7 @@ class SpillableRowStream {
   }
 
   void Cleanup() noexcept {
-    reader_ = TempBlockStream::Reader{};
+    reader_ = SpillStream::Reader{};
     stream_.Reset();
     mem_rows_.clear();
     if (mem_bytes_ > 0) {
@@ -1046,18 +1050,18 @@ class SpillableRowStream {
 
   // Declare `tracker_` strictly BEFORE `mem_rows_` so cleanup always runs
   // while `tracker_` is alive.
-  MemoryTracker tracker_;
+  OperatorMemoryPool tracker_;
   std::string spill_dir_;
   SpillCompressionCodec codec_ = SpillCompressionCodec::LZ4;
-  TempBlockManager* temp_block_manager_ = nullptr;
+  SpillEngine* spill_engine_ = nullptr;
 
   std::vector<std::pair<std::string, std::string>> mem_rows_;
   uint64_t mem_bytes_ = 0;
   size_t read_idx_ = 0;
 
   bool spilled_ = false;
-  TempBlockStream stream_;
-  TempBlockStream::Reader reader_;
+  SpillStream stream_;
+  SpillStream::Reader reader_;
   std::string record_scratch_;
 };
 
@@ -1237,14 +1241,7 @@ Status StreamRewritePkChangingTable(
   std::vector<LogicalType> new_user_types;
   BuildTableTypes(new_tbl, &new_full_types, &new_full_indices, &new_user_types);
 
-  SpillableRowStream row_stream(
-      (exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
-      (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-      (exec_ctx != nullptr) ? std::string_view(exec_ctx->config.spill_dir)
-                            : std::string_view{},
-      (exec_ctx != nullptr) ? exec_ctx->config.spill_compression
-                            : SpillCompressionCodec::LZ4,
-      (exec_ctx != nullptr) ? exec_ctx->services.temp_block_manager : nullptr);
+  SpillableRowStream row_stream(exec_ctx);
 
   // --- Stage 1: Transform, spool new rows, and tombstone old PK keys ---
   {

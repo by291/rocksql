@@ -19,7 +19,7 @@
 //   3. Spilled Grace-Hash `HashJoin` partition-parallel probe & concurrent
 //      partition-pair drain across all join types (`INNER`, `LEFT`, `RIGHT`,
 //      `FULL`, `SEMI`, `ANTI`, `MARK`, `SINGLE`), streaming portal early close,
-//      and `db->memory_manager()->CurrentBytes() == 0`.
+//      and `db->memory_pool()->QueryCurrentBytes() == 0`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -34,7 +34,7 @@
 
 #include <rocksdb/options.h>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
@@ -251,7 +251,7 @@ TEST(NativeParallelIntegrationTest,
     ExecOk(sess, "SET enable_seqscan = on");
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -374,7 +374,7 @@ TEST(NativeParallelIntegrationTest,
     ExpectParallelEqualsSequential(sess, cte_sql, /*ordered=*/false);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -476,7 +476,7 @@ TEST(NativeParallelIntegrationTest,
   ExecOk(sess, "RESET work_mem");
   ExecOk(sess, "RESET enable_mergejoin");
   ExecOk(sess, "RESET enable_nestloop");
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

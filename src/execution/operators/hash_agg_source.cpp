@@ -92,19 +92,19 @@ Status LoadSingleHashAggPartition(
 
   const uint64_t seed = HashSeedForDepth(part.depth + 1);
   bool part_frozen = false;
-  std::vector<TempBlockStream> child_partitions;
-  std::vector<TempBlockStream> child_partial_partitions;
+  std::vector<SpillStream> child_partitions;
+  std::vector<SpillStream> child_partial_partitions;
 
   auto freeze_partition = [&]() {
     const SpillCompressionCodec compress =
         SpillCompressionForExec(state->exec_ctx);
-    TempBlockManager* tbm = TempBlockManagerForExec(state->exec_ctx);
+    SpillEngine* engine = SpillEngineForExec(state->exec_ctx);
     InitSpillPartitionFiles(&child_partitions, state->spill_dir, "hashagg",
                             part.depth + 1, HashAggState::kNumPartitions,
-                            compress, tbm);
+                            compress, engine);
     InitSpillPartitionFiles(&child_partial_partitions, state->spill_dir,
                             "hashagg_pagg", part.depth + 1,
-                            HashAggState::kNumPartitions, compress, tbm);
+                            HashAggState::kNumPartitions, compress, engine);
     part_frozen = true;
   };
 
@@ -116,7 +116,7 @@ Status LoadSingleHashAggPartition(
 
     RowLayout::RowBuffer key_buf;
     {
-      TempBlockStream::Reader p_reader = part.partial_agg_file.NewReader();
+      SpillStream::Reader p_reader = part.partial_agg_file.NewReader();
       if (!p_reader.status().ok()) {
         return p_reader.status();
       }
@@ -222,7 +222,7 @@ Status LoadSingleHashAggPartition(
   // Phase B: Replay spilled raw tuples (`part.file`) into the SAME
   // `state->group_ht` / `state->groups`.
   if (part.file.RecordCount() > 0) {
-    TempBlockStream::Reader reader = part.file.NewReader();
+    SpillStream::Reader reader = part.file.NewReader();
     if (!reader.status().ok()) {
       return reader.status();
     }
@@ -500,27 +500,27 @@ Status LoadSingleHashAggPartition(
       const bool has_raw = (child_partitions[c].RecordCount() > 0);
       const bool has_partial = (child_partial_partitions[c].RecordCount() > 0);
 
-      TempBlockStream raw_child;
+      SpillStream raw_child;
       if (has_raw) {
         if (Status st = child_partitions[c].Flush(); !st.ok()) {
           return st;
         }
         state->tracker.RecordSpill(
-            child_partitions[c].TotalDiskBytes(), 1,
-            child_partitions[c].TotalUncompressedBytes());
+            child_partitions[c].TotalUncompressedBytes(),
+            child_partitions[c].TotalDiskBytes(), /*runs=*/1);
         raw_child = std::move(child_partitions[c]);
       } else {
         child_partitions[c].Reset();
       }
 
-      TempBlockStream partial_child;
+      SpillStream partial_child;
       if (has_partial) {
         if (Status st = child_partial_partitions[c].Flush(); !st.ok()) {
           return st;
         }
         state->tracker.RecordSpill(
-            child_partial_partitions[c].TotalDiskBytes(), 1,
-            child_partial_partitions[c].TotalUncompressedBytes());
+            child_partial_partitions[c].TotalUncompressedBytes(),
+            child_partial_partitions[c].TotalDiskBytes(), /*runs=*/1);
         partial_child = std::move(child_partial_partitions[c]);
       } else {
         child_partial_partitions[c].Reset();

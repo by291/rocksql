@@ -9,7 +9,7 @@
 //   - `ddl::DdlResult`: minimal command tag + affected-row count returned to
 //     `Session`, avoiding any dependency on `server/session.hpp`'s `QueryResult`.
 //   - `ddl::DdlContext`: explicit non-owning handles (`Catalog*`,
-//     `Transaction*`, `SessionActivity*`, `MemoryManager*`, etc.) and narrow
+//     `Transaction*`, `SessionActivity*`, `RootMemoryPool*`, etc.) and narrow
 //     session configuration fields copied from `SessionConfig` so `src/ddl/`
 //     has ZERO `#include "server/..."` and ZERO wire-protocol dependencies.
 // =============================================================================
@@ -19,8 +19,8 @@
 #include <string_view>
 
 #include "catalog/catalog.hpp"
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
 #include "common/value.hpp"
 #include "execution/exec_context.hpp"
@@ -56,8 +56,8 @@ struct DdlContext {
   SessionActivity* activity = nullptr;
   SessionRegistry* session_registry = nullptr;
   SessionSequenceState* seq_state = nullptr;
-  MemoryManager* memory_manager = nullptr;
-  TempBlockManager* temp_block_manager = nullptr;
+  RootMemoryPool* memory_pool = nullptr;
+  SpillEngine* spill_engine = nullptr;
   ParallelExecutor* parallel_executor = nullptr;
   OlapAdmissionGate* olap_gate = nullptr;
 
@@ -112,11 +112,11 @@ struct DdlContext {
   if (effective_ctx.services.seq_state == nullptr) {
     effective_ctx.services.seq_state = ctx.seq_state;
   }
-  if (effective_ctx.services.memory_manager == nullptr) {
-    effective_ctx.services.memory_manager = ctx.memory_manager;
+  if (effective_ctx.services.memory_pool == nullptr) {
+    effective_ctx.services.memory_pool = ctx.memory_pool;
   }
-  if (effective_ctx.services.temp_block_manager == nullptr) {
-    effective_ctx.services.temp_block_manager = ctx.temp_block_manager;
+  if (effective_ctx.services.spill_engine == nullptr) {
+    effective_ctx.services.spill_engine = ctx.spill_engine;
   }
   if (effective_ctx.config.spill_dir.empty() && !ctx.spill_dir.empty()) {
     effective_ctx.config.spill_dir = std::string(ctx.spill_dir);

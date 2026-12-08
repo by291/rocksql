@@ -11,7 +11,7 @@
 //      (in-memory > 2048 groups + spilled `work_mem='64KB'`), large `HashJoin`
 //      (> 4096 build rows across all 8 join types + Runtime Filters + spilled),
 //      large `ORDER BY` (`Sort` in-memory + skewed prefix + spilled + `Window`),
-//      and `MemoryManager::CurrentBytes() == 0`.
+//      and `RootMemoryPool::QueryCurrentBytes() == 0`.
 //   2. `DagConcurrentStarJoinSnowflakeUnionAndCtes`:
 //      3-dimension star join (`enable_aqe=on`), snowflake RF join, AQE-1
 //      `small_empty JOIN HashAgg(big_probe)`, 4-branch `UNION ALL`, and
@@ -33,7 +33,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -256,7 +256,7 @@ TEST(RadixDagGatherIntegrationTest,
 
   ExecOk(sess, "RESET enable_mergejoin");
   ExecOk(sess, "RESET enable_nestloop");
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -347,7 +347,7 @@ TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) 
       "SELECT COUNT(*), SUM(c.v2 + b.v) FROM c JOIN b ON c.id = b.id",
       /*ordered=*/false);
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -471,7 +471,7 @@ TEST(RadixDagGatherIntegrationTest,
               RowsToText(expected.rows, /*sort_rows=*/true));
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

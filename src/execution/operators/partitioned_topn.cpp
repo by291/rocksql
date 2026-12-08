@@ -162,9 +162,10 @@ bool PartitionedTopNState::PeerKeyLess::operator()(const uint8_t* lhs,
 PartitionedTopNState::PartitionedTopNState(
     PartitionedTopNFunc fk, int64_t k, const ExecContext* ctx,
     detail::PipelineTelemetryTable* tel, const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                            : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -219,16 +220,16 @@ void PartitionedTopNState::ReportTelemetry() noexcept {
     return;
   }
 
-  uint64_t peak = tracker.peak_bytes();
-  uint64_t total_spilled = tracker.spilled_bytes();
-  uint64_t total_uncompressed = tracker.spilled_uncompressed_bytes();
-  uint32_t total_runs = tracker.spill_count();
+  uint64_t peak = tracker.PeakBytes();
+  uint64_t total_spilled = tracker.SpilledBytesDisk();
+  uint64_t total_uncompressed = tracker.SpilledBytesRaw();
+  uint32_t total_runs = tracker.SpillCount();
 
   if (fallback_sort != nullptr) {
-    peak = std::max(peak, fallback_sort->tracker.peak_bytes());
-    total_spilled += fallback_sort->tracker.spilled_bytes();
-    total_uncompressed += fallback_sort->tracker.spilled_uncompressed_bytes();
-    total_runs += fallback_sort->tracker.spill_count();
+    peak = std::max(peak, fallback_sort->tracker.PeakBytes());
+    total_spilled += fallback_sort->tracker.SpilledBytesDisk();
+    total_uncompressed += fallback_sort->tracker.SpilledBytesRaw();
+    total_runs += fallback_sort->tracker.SpillCount();
   }
 
   const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
@@ -385,7 +386,7 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
   const FallbackRun0Less comp{&state_->layout, state_->combined_specs};
   std::stable_sort(all_entries.begin(), all_entries.end(), comp);
 
-  TempBlockStream& sf = dst_sort->ActiveSpillFile();
+  SpillStream& sf = dst_sort->ActiveSpillFile();
   const uint64_t start_offset = sf.CurrentWriteOffset();
   const uint64_t start_uncompressed = sf.TotalUncompressedBytes();
   std::string rec_buf;
@@ -420,8 +421,8 @@ Status PartitionedTopNSink::FlushPartitionsToSortRun(SortState* dst_sort) {
       .row_count = static_cast<uint64_t>(all_entries.size()),
       .run_id = dst_sort->next_run_id++,
   });
-  dst_sort->tracker.RecordSpill(end_offset - start_offset, 1,
-                                end_uncompressed - start_uncompressed);
+  dst_sort->tracker.RecordSpill(end_uncompressed - start_uncompressed,
+                                end_offset - start_offset, /*runs=*/1);
   return Status::Ok();
 }
 

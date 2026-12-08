@@ -32,7 +32,7 @@
 
 #include "common/config.hpp"
 #include "common/jsonb_utils.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -199,14 +199,14 @@ TEST_F(AggJoinSpillTest,
   const QueryResult in_mem = ExecSingle(sess.get(), agg_sql);
   ASSERT_GT(in_mem.rows.size(), 650U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 2. Spilled Partition-Freeze HashAgg (`64kB`).
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   const QueryResult spilled = ExecSingle(sess.get(), agg_sql);
   ExpectPgEquivalentRows(spilled.rows, in_mem.rows);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 3. EXPLAIN ANALYZE on pure HashAgg confirms spill telemetry.
   const std::string plan = ExecExplainText(
@@ -216,14 +216,14 @@ TEST_F(AggJoinSpillTest,
   EXPECT_NE(plan.find("memory="), std::string::npos) << plan;
   EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 4. Early LIMIT 5 over spilled HashAgg cleans up completely.
   const QueryResult limited = ExecSingle(
       sess.get(), "SELECT k, COUNT(*) FROM agg_t GROUP BY k LIMIT 5");
   EXPECT_EQ(limited.rows.size(), 5U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 5. 0-row grouped vs ungrouped SQL semantics under tight work_mem.
   ASSERT_TRUE(sess->Execute("CREATE TABLE empty_agg (k TEXT, v INT)").ok());
@@ -235,7 +235,7 @@ TEST_F(AggJoinSpillTest,
   EXPECT_EQ(global_zero.rows[0][0].GetInt8(), 0);
   EXPECT_TRUE(global_zero.rows[0][1].IsNull());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -313,20 +313,20 @@ TEST_F(AggJoinSpillTest,
     ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
     const QueryResult mem = ExecSingle(sess.get(), sql);
     EXPECT_EQ(CountSpillFiles(), 0U);
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
     ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
     const QueryResult spill = ExecSingle(sess.get(), sql);
     ExpectPgEquivalentRows(spill.rows, mem.rows);
     EXPECT_EQ(CountSpillFiles(), 0U);
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
     if (require_spill) {
       const std::string plan = ExecExplainText(sess.get(), sql);
       EXPECT_NE(plan.find("HashJoin"), std::string::npos) << plan;
       EXPECT_NE(plan.find("spill="), std::string::npos) << plan;
       EXPECT_EQ(CountSpillFiles(), 0U);
-      EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+      EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
     }
   };
 
@@ -402,7 +402,7 @@ TEST_F(AggJoinSpillTest,
       "FROM hj_a a INNER JOIN hj_b b ON a.k = b.k LIMIT 7");
   EXPECT_EQ(lim_inner.rows.size(), 7U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   const QueryResult lim_full = ExecSingle(
       sess.get(),
@@ -410,7 +410,7 @@ TEST_F(AggJoinSpillTest,
       "FROM hj_a a FULL JOIN hj_b b ON a.k = b.k LIMIT 7");
   EXPECT_EQ(lim_full.rows.size(), 7U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   ASSERT_TRUE(
       sess->Parse("spilled_hj_stmt",
@@ -426,7 +426,7 @@ TEST_F(AggJoinSpillTest,
   EXPECT_EQ(partial.value().rows.size(), 5U);
   ASSERT_TRUE(sess->ClosePortal("spilled_hj_portal").ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -478,7 +478,7 @@ TEST_F(AggJoinSpillTest,
       "SELECT l.id, r.id FROM nlj_l l LEFT JOIN nlj_r r ON l.v < r.v");
   EXPECT_NE(rj_plan.find("RangeJoin"), std::string::npos) << rj_plan;
   EXPECT_NE(rj_plan.find("memory="), std::string::npos) << rj_plan;
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // Heavy build table forcing recursive `depth >= 1` Grace-Hash split + global
   // `max_query_memory_bytes` spilling even with default `work_mem = 4MB`!
@@ -507,7 +507,7 @@ TEST_F(AggJoinSpillTest,
   const std::string hj_plan = ExecExplainText(sess.get(), join_sql);
   EXPECT_NE(hj_plan.find("spill="), std::string::npos) << hj_plan;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -538,7 +538,7 @@ TEST_F(AggJoinSpillTest,
     EXPECT_EQ(agg_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
   }
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   auto join_cancel = sess->Execute(
       "SELECT a.id, b.id FROM c_t a INNER JOIN c_t b ON a.k = b.k, "
@@ -548,7 +548,7 @@ TEST_F(AggJoinSpillTest,
     EXPECT_EQ(join_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
   }
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -623,7 +623,7 @@ TEST_F(AggJoinSpillTest,
       EXPECT_NE(plan.find(required_plan_substr), std::string::npos) << plan;
     }
     EXPECT_EQ(CountSpillFiles(), 0U);
-    EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+    EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
   };
 
   // Composite multi-column key `(k1, k2)` + residual + `build_first=false`.
@@ -743,7 +743,7 @@ TEST_F(AggJoinSpillTest,
       "  ON l.k1 = r.k1 AND (1 / (l.v - r.v)) >= 0");
   EXPECT_FALSE(hj_err.ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   auto agg_err = sess->Execute(
       "SELECT repeat('O', 600) || '_' || (g % 250)::text AS k, "
@@ -753,7 +753,7 @@ TEST_F(AggJoinSpillTest,
       "GROUP BY repeat('O', 600) || '_' || (g % 250)::text");
   EXPECT_FALSE(agg_err.ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 6. Suspended `ClosePortal()` on BOTH spilled `HashAgg` and spilled `FULL JOIN`.
   ASSERT_TRUE(
@@ -769,7 +769,7 @@ TEST_F(AggJoinSpillTest,
   EXPECT_TRUE(agg_part.value().suspended);
   ASSERT_TRUE(sess->ClosePortal("spilled_agg_portal").ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   ASSERT_TRUE(
       sess->Parse("spilled_full_portal_stmt",
@@ -784,10 +784,10 @@ TEST_F(AggJoinSpillTest,
   EXPECT_TRUE(full_part.value().suspended);
   ASSERT_TRUE(sess->ClosePortal("spilled_full_portal").ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 7. `NestedLoopJoin` `INNER` (non-equi), `RIGHT`, `SEMI`, `ANTI`, and early
-  //    `LIMIT` with `MemoryManager::CurrentBytes() == 0` checks.
+  //    `LIMIT` with `RootMemoryPool::QueryCurrentBytes() == 0` checks.
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE nlj2_a (id INT PRIMARY KEY, v INT)").ok());
   ASSERT_TRUE(
@@ -804,21 +804,21 @@ TEST_F(AggJoinSpillTest,
                        "ON a.v < b.v")
                 .rows.size(),
             0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   EXPECT_GT(ExecSingle(sess.get(),
                        "SELECT a.id, b.id FROM nlj2_a a RIGHT JOIN nlj2_b b "
                        "ON a.v > b.v + 8")
                 .rows.size(),
             0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   EXPECT_GT(ExecSingle(sess.get(),
                        "SELECT a.id FROM nlj2_a a "
                        "WHERE EXISTS (SELECT 1 FROM nlj2_b b WHERE b.v > a.v)")
                 .rows.size(),
             0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   EXPECT_EQ(ExecSingle(sess.get(),
                        "SELECT a.id FROM nlj2_a a "
@@ -826,14 +826,14 @@ TEST_F(AggJoinSpillTest,
                        "                  WHERE b.v > a.v + 10)")
                 .rows.size(),
             6U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   EXPECT_EQ(ExecSingle(sess.get(),
                        "SELECT a.id, b.id FROM nlj2_a a FULL JOIN nlj2_b b "
                        "ON a.v < b.v LIMIT 4")
                 .rows.size(),
             4U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }

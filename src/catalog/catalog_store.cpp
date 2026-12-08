@@ -1689,7 +1689,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
 
   // Bounded streaming backfill: probe `txn->HasPendingStatementWrite(idx_key)`
   // (backed by spillable `stmt_mem_` + `stmt_spill_` under
-  // `TxnWriteMemoryCounter`) instead of maintaining an unbounded in-memory
+  // `RootMemoryPool::TxnWriteBytes()`) instead of maintaining an unbounded in-memory
   // `std::unordered_set<std::string>` of unique keys, with cooperative
   // cancellation checks every 256 rows.
   std::vector<LogicalType> full_schema;

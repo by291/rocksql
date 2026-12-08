@@ -87,9 +87,9 @@ Status HashAggSink::CombineTypedWorkers(std::span<HashAggSink*> worker_sinks) {
     // Fold worker peak memory into telemetry (spill bytes are accounted when
     // global `Finalize()` flushes combined partitions, avoiding double counts).
     if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-        local->tracker.peak_bytes() > 0) {
+        local->tracker.PeakBytes() > 0) {
       state_->telemetry->RecordMemoryStats(state_->plan_node,
-                                           local->tracker.peak_bytes(), 0, 0);
+                                           local->tracker.PeakBytes(), 0, 0);
     }
     locals.push_back(local);
   }
@@ -443,9 +443,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
   state_->total_input_rows += extra_input_rows;
   for (HashAggState* local : locals) {
     if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-        local->tracker.peak_bytes() > 0) {
+        local->tracker.PeakBytes() > 0) {
       state_->telemetry->RecordMemoryStats(state_->plan_node,
-                                           local->tracker.peak_bytes(), 0, 0);
+                                           local->tracker.PeakBytes(), 0, 0);
     }
   }
 
@@ -802,7 +802,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
           // Flush any depth-1 overflow partial partitions for `HashAggSource`.
           if (ps->spilled) {
             for (size_t sp = 0; sp < ps->partial_agg_partitions.size(); ++sp) {
-              TempBlockStream& pf = ps->partial_agg_partitions[sp];
+              SpillStream& pf = ps->partial_agg_partitions[sp];
               if (pf.RecordCount() == 0) {
                 pf.Reset();
                 continue;
@@ -815,7 +815,7 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
               part_spill_uncomp[p] += pf.TotalUncompressedBytes();
               ++part_spill_runs[p];
               part_pending[p].push_back(HashAggState::PendingPartition{
-                  TempBlockStream{}, std::move(pf), /*depth=*/1});
+                  SpillStream{}, std::move(pf), /*depth=*/1});
             }
             ps->partial_agg_partitions.clear();
           }
@@ -854,9 +854,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
   for (size_t p = 0; p < HashAggState::kNumPartitions; ++p) {
     if (part_states[p] != nullptr) {
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-          part_states[p]->tracker.peak_bytes() > 0) {
+          part_states[p]->tracker.PeakBytes() > 0) {
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, part_states[p]->tracker.peak_bytes(), 0, 0);
+            state_->plan_node, part_states[p]->tracker.PeakBytes(), 0, 0);
       }
       if (part_states[p]->active_results != nullptr &&
           part_states[p]->active_results->RowCount() > 0) {
@@ -868,8 +868,8 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
     }
     if (!part_pending[p].empty()) {
       state_->spilled = true;
-      state_->tracker.RecordSpill(part_spill_bytes[p], part_spill_runs[p],
-                                  part_spill_uncomp[p]);
+      state_->tracker.RecordSpill(part_spill_uncomp[p], part_spill_bytes[p],
+                                  part_spill_runs[p]);
       for (auto& pp : part_pending[p]) {
         state_->pending_partitions.push_back(std::move(pp));
       }

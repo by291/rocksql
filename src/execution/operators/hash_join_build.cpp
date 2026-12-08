@@ -9,7 +9,7 @@
 //     deterministic cleanup, and serial worker-state combination.
 //   - `HashJoinBuildSink`: vectorized build key evaluation, FIFO duplicate-key
 //     hash table insertion, mid-build spill transition into 16 lazy
-//     `TempBlockStream` partitions + `null_key_build_file`, incremental Runtime
+//     `SpillStream` partitions + `null_key_build_file`, incremental Runtime
 //     Filter construction & publication, and parallel 16-partition radix
 //     combine/finalize (`CombineAndFinalizeTypedParallel`).
 // =============================================================================
@@ -56,12 +56,16 @@ HashJoinState::HashJoinState(const ExecContext* ctx,
                              detail::PipelineTelemetryTable* tel,
                              const PhysicalPlanNode* node,
                              uint64_t work_mem_override)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (work_mem_override > 0)
-                  ? work_mem_override
-                  : ((ctx != nullptr) ? ctx->config.work_mem_bytes
-                                      : kDefaultWorkMemBytes),
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx,
+          (work_mem_override > 0)
+              ? work_mem_override
+              : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                  : kDefaultWorkMemBytes),
+          ((work_mem_override > 0)
+               ? work_mem_override
+               : ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                                   : kDefaultWorkMemBytes)) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -217,11 +221,11 @@ void HashJoinState::ReportTelemetry() noexcept {
 }
 
 void HashJoinState::Cleanup() noexcept {
-  // Always destroy all open `TempBlockStream::Reader`s strictly BEFORE
-  // resetting/unlinking any backing `TempBlockStream`s.
-  active_build_reader = TempBlockStream::Reader{};
-  active_probe_reader = TempBlockStream::Reader{};
-  null_key_build_reader = TempBlockStream::Reader{};
+  // Always destroy all open `SpillStream::Reader`s strictly BEFORE
+  // resetting/unlinking any backing `SpillStream`s.
+  active_build_reader = SpillStream::Reader{};
+  active_probe_reader = SpillStream::Reader{};
+  null_key_build_reader = SpillStream::Reader{};
 
   active_build_file.Reset();
   active_probe_file.Reset();
@@ -281,14 +285,14 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
                                                  std::string* spill_buf) {
   const ExecContext* ctx = (exec_ctx_ != nullptr) ? exec_ctx_ : state_->exec_ctx;
   const SpillCompressionCodec compress = SpillCompressionForExec(ctx);
-  TempBlockManager* tbm = TempBlockManagerForExec(ctx);
+  SpillEngine* engine = SpillEngineForExec(ctx);
 
   InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir, "hj_b",
                           /*depth=*/0, HashJoinState::kNumPartitions, compress,
-                          tbm);
+                          engine);
   if (state_->build_outer) {
     state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                          compress, tbm);
+                                          compress, engine);
   }
 
   const RowLayout& build_layout = state_->build_layout;
@@ -307,9 +311,8 @@ Status HashJoinBuildSink::TransitionBuildToSpill(std::string* jsonb_scratch,
     state_->spilled_rf_states.reserve(state_->rf_builds.size());
     for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
-      auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                       exec_ctx_->services.memory_manager, rf_wm,
-                                       state_->tracker.mem_class());
+      auto rf =
+          MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, rf_wm);
       rf->BeginIncrementalSpilled(rf_wm);
       state_->spilled_rf_states.push_back(std::move(rf));
     }
@@ -559,8 +562,8 @@ Status HashJoinBuildSink::Finalize() {
         return st;
       }
       state_->tracker.RecordSpill(
-          state_->null_key_build_file.TotalDiskBytes(), 1,
-          state_->null_key_build_file.TotalUncompressedBytes());
+          state_->null_key_build_file.TotalUncompressedBytes(),
+          state_->null_key_build_file.TotalDiskBytes(), /*runs=*/1);
     }
   }
 
@@ -573,11 +576,9 @@ Status HashJoinBuildSink::Finalize() {
             state_->spilled_rf_states[idx] != nullptr) {
           rf = state_->spilled_rf_states[idx];
         } else {
-          rf = MakeRuntimeFilterState(
-              state_->rf_builds[idx], state_->key_types,
-              exec_ctx_->services.memory_manager,
-              state_->tracker.EffectiveWorkMemBytes(),
-              state_->tracker.mem_class());
+          rf = MakeRuntimeFilterState(state_->rf_builds[idx], state_->key_types,
+                                      exec_ctx_,
+                                      state_->tracker.EffectiveWorkMemBytes());
         }
         rf->total_build_rows = state_->total_build_rows;
         rf->FinalizeExactOrBitset();
@@ -587,9 +588,8 @@ Status HashJoinBuildSink::Finalize() {
     } else if (state_->build_tuples != nullptr) {
       const uint64_t rf_wm = state_->tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-        auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                         exec_ctx_->services.memory_manager,
-                                         rf_wm, state_->tracker.mem_class());
+        auto rf =
+            MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, rf_wm);
         if (spec.IsComposite()) {
           rf->BuildCompositeFromInMemoryBuild(
               state_->build_layout, *state_->build_tuples,
@@ -679,8 +679,8 @@ Status HashJoinState::CombineBuildStates(
     build_has_null_key = build_has_null_key || local->build_has_null_key;
     any_spilled = any_spilled || local->spilled;
     if (telemetry != nullptr && plan_node != nullptr &&
-        local->tracker.peak_bytes() > 0) {
-      telemetry->RecordMemoryStats(plan_node, local->tracker.peak_bytes(), 0,
+        local->tracker.PeakBytes() > 0) {
+      telemetry->RecordMemoryStats(plan_node, local->tracker.PeakBytes(), 0,
                                    0);
     }
   }
@@ -700,20 +700,19 @@ Status HashJoinState::CombineBuildStates(
     }
 
     const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx);
-    TempBlockManager* tbm = TempBlockManagerForExec(exec_ctx);
+    SpillEngine* engine = SpillEngineForExec(exec_ctx);
     InitSpillPartitionFiles(&build_partitions, spill_dir, "hj_b", /*depth=*/0,
-                            kNumPartitions, compress, tbm);
+                            kNumPartitions, compress, engine);
     if (build_outer) {
-      null_key_build_file.Configure(spill_dir, "hj_b_null", compress, tbm);
+      null_key_build_file.Configure(spill_dir, "hj_b_null", compress, engine);
     }
 
     if (track_spilled_rf && spilled_rf_states.empty()) {
       spilled_rf_states.reserve(rf_builds.size());
       const uint64_t rf_wm = tracker.EffectiveWorkMemBytes();
       for (const RuntimeFilterBuildSpec& spec : rf_builds) {
-        auto rf = MakeRuntimeFilterState(spec, key_types,
-                                         exec_ctx->services.memory_manager,
-                                         rf_wm, tracker.mem_class());
+        auto rf =
+            MakeRuntimeFilterState(spec, key_types, exec_ctx, rf_wm);
         rf->BeginIncrementalSpilled(rf_wm);
         spilled_rf_states.push_back(std::move(rf));
       }
@@ -771,7 +770,7 @@ Status HashJoinState::CombineBuildStates(
       for (size_t p = 0; p < local->build_partitions.size() &&
                          p < build_partitions.size();
            ++p) {
-        TempBlockStream& src_part = local->build_partitions[p];
+        SpillStream& src_part = local->build_partitions[p];
         if (src_part.RecordCount() == 0) {
           src_part.Reset();
           continue;
@@ -1050,9 +1049,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
       state_->build_has_null_key = true;
     }
     if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-        local->tracker.peak_bytes() > 0) {
+        local->tracker.PeakBytes() > 0) {
       state_->telemetry->RecordMemoryStats(state_->plan_node,
-                                           local->tracker.peak_bytes(), 0, 0);
+                                           local->tracker.PeakBytes(), 0, 0);
     }
   }
 
@@ -1093,7 +1092,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   // ---------------------------------------------------------------------------
   if (must_spill) {
     const SpillCompressionCodec compress = SpillCompressionForExec(exec_ctx_);
-    TempBlockManager* tbm = TempBlockManagerForExec(exec_ctx_);
+    SpillEngine* engine = SpillEngineForExec(exec_ctx_);
 
     // Phase 1: Every non-spilled input state serializes and partitions its own
     // resident `build_tuples` into local `build_partitions[0..15]`,
@@ -1121,17 +1120,16 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
             InitSpillPartitionFiles(&src->build_partitions, state_->spill_dir,
                                     "hj_b", /*depth=*/0,
                                     HashJoinState::kNumPartitions, compress,
-                                    tbm);
+                                    engine);
             if (state_->build_outer) {
               src->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                                 compress, tbm);
+                                                 compress, engine);
             }
             if (want_rf && src->spilled_rf_states.empty()) {
               src->spilled_rf_states.reserve(state_->rf_builds.size());
               for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-                auto rf = MakeRuntimeFilterState(
-                    spec, state_->key_types, exec_ctx_->services.memory_manager,
-                    wm, state_->tracker.mem_class());
+                auto rf = MakeRuntimeFilterState(spec, state_->key_types,
+                                                 exec_ctx_, wm);
                 rf->BeginIncrementalSpilled(wm);
                 src->spilled_rf_states.push_back(std::move(rf));
               }
@@ -1197,12 +1195,12 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     if (state_->build_partitions.empty()) {
       InitSpillPartitionFiles(&state_->build_partitions, state_->spill_dir,
                               "hj_b", /*depth=*/0,
-                              HashJoinState::kNumPartitions, compress, tbm);
+                              HashJoinState::kNumPartitions, compress, engine);
     }
     if (state_->build_outer &&
         state_->null_key_build_file.RecordCount() == 0) {
       state_->null_key_build_file.Configure(state_->spill_dir, "hj_b_null",
-                                            compress, tbm);
+                                            compress, engine);
     }
 
     // Phase 2: Concurrently concatenate worker partition files `p in [0..15]`
@@ -1243,9 +1241,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
     if (want_rf && state_->spilled_rf_states.empty()) {
       state_->spilled_rf_states.reserve(state_->rf_builds.size());
       for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-        auto rf = MakeRuntimeFilterState(spec, state_->key_types,
-                                         exec_ctx_->services.memory_manager, wm,
-                                         state_->tracker.mem_class());
+        auto rf =
+            MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, wm);
         rf->BeginIncrementalSpilled(wm);
         state_->spilled_rf_states.push_back(std::move(rf));
       }
@@ -1359,9 +1356,17 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   state_->in_mem_partitions.clear();
   state_->in_mem_partitions.reserve(HashJoinState::kNumPartitions);
   for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
-    auto part = std::make_unique<HashJoinState::BuildPartition>(
-        state_->tracker.manager(), state_->tracker.work_mem_bytes(),
-        state_->tracker.mem_class(), stage_group);
+    auto part =
+        (state_->tracker.QueryPool() != nullptr &&
+         (state_->tracker.Root() == nullptr ||
+          state_->tracker.QueryPool()->root() == state_->tracker.Root()))
+            ? std::make_unique<HashJoinState::BuildPartition>(
+                  state_->tracker.QueryPool(), state_->tracker.WorkMemBytes(),
+                  state_->tracker.IsSpillable(), stage_group)
+            : std::make_unique<HashJoinState::BuildPartition>(
+                  state_->tracker.Root(), state_->tracker.WorkMemBytes(),
+                  state_->tracker.IsSpillable(), state_->tracker.MemClass(),
+                  stage_group);
     part->build_tuples = std::make_unique<TupleDataCollection>(
         build_layout, &part->part_tracker);
     state_->in_mem_partitions.push_back(std::move(part));
@@ -1399,9 +1404,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
           if (want_rf) {
             local_rfs.reserve(state_->rf_builds.size());
             for (const RuntimeFilterBuildSpec& spec : state_->rf_builds) {
-              auto rf = MakeRuntimeFilterState(
-                  spec, state_->key_types, exec_ctx_->services.memory_manager,
-                  wm, state_->tracker.mem_class());
+              auto rf =
+                  MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, wm);
               rf->BeginIncrementalSpilled(wm);
               local_rfs.push_back(std::move(rf));
             }
@@ -1505,9 +1509,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   if (want_rf) {
     for (size_t rf_i = 0; rf_i < state_->rf_builds.size(); ++rf_i) {
       const RuntimeFilterBuildSpec& spec = state_->rf_builds[rf_i];
-      auto merged_rf = MakeRuntimeFilterState(
-          spec, state_->key_types, exec_ctx_->services.memory_manager, wm,
-          state_->tracker.mem_class());
+      auto merged_rf =
+          MakeRuntimeFilterState(spec, state_->key_types, exec_ctx_, wm);
       merged_rf->BeginIncrementalSpilled(wm);
       for (size_t p = 0; p < HashJoinState::kNumPartitions; ++p) {
         if (rf_i < part_rfs[p].size() && part_rfs[p][rf_i] != nullptr) {
@@ -1526,7 +1529,7 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   uint64_t total_part_peak = 0;
   for (const auto& part : state_->in_mem_partitions) {
     if (part != nullptr) {
-      total_part_peak += part->part_tracker.peak_bytes();
+      total_part_peak += part->part_tracker.PeakBytes();
     }
   }
   if (state_->telemetry != nullptr && state_->plan_node != nullptr &&

@@ -34,9 +34,9 @@
 //     `TupleDataCollection` rows before key-equality verification.
 //
 // Memory Governance:
-//   Integrates directly with `MemoryTracker*`, accounting for the exact byte
-//   footprint `(capacity + 16) * sizeof(uint8_t) + capacity * sizeof(Slot)`
-//   across allocations, 2x rehashes, and `Reset()`.
+//   Integrates directly with `OperatorMemoryPool*`, accounting for the exact
+//   byte footprint `(capacity + 16) * sizeof(uint8_t) + capacity *
+//   sizeof(Slot)` across allocations, 2x rehashes, and `Reset()`.
 // =============================================================================
 
 #include <bit>
@@ -56,7 +56,7 @@
 #define ROCKSQL_SWISS_HAS_SSE2 1
 #endif
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 
 namespace rocksql {
 
@@ -282,7 +282,7 @@ class BasicLinearProbingHashTable {
   };
 
   explicit BasicLinearProbingHashTable(
-      MemoryTracker* tracker = nullptr) noexcept
+      OperatorMemoryPool* tracker = nullptr) noexcept
       : tracker_(tracker) {}
 
   ~BasicLinearProbingHashTable() noexcept { Reset(); }
@@ -318,7 +318,7 @@ class BasicLinearProbingHashTable {
   }
 
   // Rebinds the tracker (transferring any currently tracked bytes cleanly).
-  void SetTracker(MemoryTracker* tracker) noexcept {
+  void SetTracker(OperatorMemoryPool* tracker) noexcept {
     if (tracked_bytes_ > 0 && tracker_ != nullptr) {
       tracker_->Release(tracked_bytes_);
     }
@@ -336,7 +336,7 @@ class BasicLinearProbingHashTable {
 
   // Returns the exact byte footprint required by the next rehash (or 0 if the
   // next insertion will not grow), including the 16-byte mirrored control tail.
-  // Callers should pass this to `MemoryTracker::ShouldSpill(...)` BEFORE
+  // Callers should pass this to `OperatorMemoryPool::ShouldSpill(...)` BEFORE
   // inserting so spill-worthy operators flush prior to doubling the table.
   [[nodiscard]] uint64_t NextGrowthBytes() const noexcept {
     if (!NeedsGrow()) {
@@ -563,7 +563,8 @@ class BasicLinearProbingHashTable {
     }
   }
 
-  // Releases all bucket storage and returns tracked bytes to `MemoryTracker`.
+  // Releases all bucket storage and returns tracked bytes to
+  // `OperatorMemoryPool`.
   void Reset() noexcept {
     std::vector<uint8_t>().swap(salts_);
     std::vector<Slot>().swap(slots_);
@@ -609,7 +610,7 @@ class BasicLinearProbingHashTable {
   void Rehash(size_t new_capacity) {
     const uint64_t new_bytes = BytesForCapacity(new_capacity);
 
-    // Reserve new buffer bytes before allocating so `MemoryTracker::peak_bytes_`
+    // Reserve new buffer bytes before allocating so `OperatorMemoryPool::PeakBytes()`
     // captures the true transient peak while old and new tables coexist.
     if (tracker_ != nullptr) {
       tracker_->Reserve(new_bytes);
@@ -662,7 +663,7 @@ class BasicLinearProbingHashTable {
     }
   }
 
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   std::vector<uint8_t> salts_;
   std::vector<Slot> slots_;
   size_t capacity_ = 0;

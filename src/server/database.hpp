@@ -27,7 +27,7 @@
 #include <string_view>
 
 #include "common/config.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -35,11 +35,11 @@
 namespace rocksql {
 
 class Catalog;
-class MemoryManager;
 class OlapAdmissionGate;
 class ParallelExecutor;
 class ResourceScheduler;
 class RocksEngine;
+class RootMemoryPool;
 class StorageAccess;
 class Session;
 class TxnManager;
@@ -77,7 +77,7 @@ struct DatabaseMemorySnapshot {
   uint64_t non_spillable_bytes = 0;
   uint64_t txn_write_bytes = 0;
   uint64_t query_peak_bytes = 0;
-  uint32_t active_spillable_trackers = 0;
+  uint32_t active_spillable_groups = 0;
 
   uint64_t block_cache_usage_bytes = 0;
   uint64_t rocksdb_write_buffer_usage_bytes = 0;
@@ -125,11 +125,11 @@ class Database {
     return session_registry_.get();
   }
   [[nodiscard]] Catalog* catalog() const noexcept { return catalog_.get(); }
-  [[nodiscard]] MemoryManager* memory_manager() const noexcept {
-    return memory_manager_.get();
+  [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
+    return memory_pool_.get();
   }
-  [[nodiscard]] TempBlockManager* temp_block_manager() const noexcept {
-    return temp_block_manager_.get();
+  [[nodiscard]] SpillEngine* spill_engine() const noexcept {
+    return spill_engine_.get();
   }
   [[nodiscard]] ResourceScheduler* resource_scheduler() const noexcept {
     return resource_scheduler_.get();
@@ -142,15 +142,15 @@ class Database {
   [[nodiscard]] const DbConfig& config() const noexcept { return config_; }
 
   // Captures a consistent, lock-free snapshot of configured memory ceilings
-  // and live resident bytes across `MemoryManager`, `TxnWriteBuffer`, and
+  // and live resident bytes across `RootMemoryPool`, `TxnWriteBuffer`, and
   // RocksDB's `BlockCache` + `WriteBufferManager`.
   [[nodiscard]] DatabaseMemorySnapshot GetMemorySnapshot() const noexcept;
 
  private:
   Database(DbConfig config, std::string spill_dir,
            std::unique_ptr<RocksEngine> engine,
-           std::unique_ptr<MemoryManager> memory_manager,
-           std::unique_ptr<TempBlockManager> temp_block_manager,
+           std::unique_ptr<RootMemoryPool> memory_pool,
+           std::unique_ptr<SpillEngine> spill_engine,
            std::unique_ptr<TxnManager> txn_manager,
            std::unique_ptr<SessionRegistry> session_registry,
            std::unique_ptr<Catalog> catalog,
@@ -169,14 +169,15 @@ class Database {
   DbConfig config_;
   std::string spill_dir_;
 
-  // Declaration order ensures `memory_manager_` outlives all session/operator
-  // trackers, `catalog_` is destroyed before `session_registry_`, both
-  // `catalog_` and `txn_manager_` are destroyed before `engine_`, and
-  // `resource_scheduler_` is declared LAST so its worker and maintenance
-  // threads stop before any storage/txn/catalog object destructs.
+  // Declaration order ensures `memory_pool_` and `spill_engine_` outlive all
+  // session/operator trackers and spill streams, `catalog_` is destroyed before
+  // `session_registry_`, both `catalog_` and `txn_manager_` are destroyed
+  // before `engine_`, and `resource_scheduler_` is declared LAST so its worker
+  // and maintenance threads stop before any storage/txn/catalog object
+  // destructs.
   std::unique_ptr<RocksEngine> engine_;
-  std::unique_ptr<MemoryManager> memory_manager_;
-  std::unique_ptr<TempBlockManager> temp_block_manager_;
+  std::unique_ptr<RootMemoryPool> memory_pool_;
+  std::unique_ptr<SpillEngine> spill_engine_;
   std::unique_ptr<TxnManager> txn_manager_;
   std::unique_ptr<SessionRegistry> session_registry_;
   std::unique_ptr<Catalog> catalog_;

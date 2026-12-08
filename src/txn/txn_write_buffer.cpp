@@ -70,7 +70,7 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
 class StmtEntryCursor {
  public:
   StmtEntryCursor(std::map<std::string, WriteEntry, std::less<>>* mem,
-                  const SortedSpillStore& spill)
+                  const SortedSpillFile& spill)
       : mem_src_{mem->begin(), mem->end()},
         cursor_(spill, MergeOrder::OLDEST_FIRST, {}, {}, &mem_src_) {}
 
@@ -163,7 +163,7 @@ class StmtEntryCursor {
 class StmtOverrideCursor {
  public:
   StmtOverrideCursor(const std::map<std::string, uint64_t, std::less<>>& mem,
-                     const SortedSpillStore& spill)
+                     const SortedSpillFile& spill)
       : mem_src_{mem.begin(), mem.end()},
         has_any_(!mem.empty() || spill.HasRuns()) {
     if (has_any_) {
@@ -548,12 +548,13 @@ std::optional<uint64_t> TxnWriteBuffer::Iterator::ConflictTs() const noexcept {
 // TxnWriteBuffer
 // =============================================================================
 
-TxnWriteBuffer::TxnWriteBuffer(
-    uint64_t txn_id, TxnBufferConfig config,
-    std::shared_ptr<TxnWriteMemoryCounter> global_mem_counter)
+TxnWriteBuffer::TxnWriteBuffer(uint64_t txn_id, TxnBufferConfig config,
+                               RootMemoryPool* root_pool,
+                               SpillEngine* spill_engine)
     : txn_id_(txn_id),
       config_(std::move(config)),
-      global_mem_counter_(std::move(global_mem_counter)) {
+      root_pool_(root_pool),
+      spill_engine_(spill_engine) {
   // Spill stores are configured lazily in `EnsureSpillStoresConfigured()` on
   // first spill, eliminating 4 `spill_dir` string copies and
   // 4 `fmt::format` allocations on every read-only and non-spilling OLTP txn.
@@ -564,7 +565,8 @@ TxnWriteBuffer::~TxnWriteBuffer() noexcept { Clear(); }
 TxnWriteBuffer::TxnWriteBuffer(TxnWriteBuffer&& other) noexcept
     : txn_id_(other.txn_id_),
       config_(std::move(other.config_)),
-      global_mem_counter_(std::move(other.global_mem_counter_)),
+      root_pool_(other.root_pool_),
+      spill_engine_(other.spill_engine_),
       tracked_resident_bytes_(std::exchange(other.tracked_resident_bytes_, 0)),
       stmt_mem_(std::move(other.stmt_mem_)),
       stmt_mem_bytes_(std::exchange(other.stmt_mem_bytes_, 0)),
@@ -608,7 +610,8 @@ TxnWriteBuffer& TxnWriteBuffer::operator=(TxnWriteBuffer&& other) noexcept {
   Clear();
   txn_id_ = other.txn_id_;
   config_ = std::move(other.config_);
-  global_mem_counter_ = std::move(other.global_mem_counter_);
+  root_pool_ = other.root_pool_;
+  spill_engine_ = other.spill_engine_;
   tracked_resident_bytes_ = std::exchange(other.tracked_resident_bytes_, 0);
   stmt_mem_ = std::move(other.stmt_mem_);
   stmt_mem_bytes_ = std::exchange(other.stmt_mem_bytes_, 0);
@@ -644,13 +647,15 @@ void TxnWriteBuffer::EnsureSpillStoresConfigured() noexcept {
     return;
   }
   stmt_spill_.Configure(config_.spill_dir,
-                        fmt::format("txn_{}_stmt", txn_id_));
+                        fmt::format("txn_{}_stmt", txn_id_), spill_engine_);
   stmt_override_spill_.Configure(config_.spill_dir,
-                                 fmt::format("txn_{}_stmt_ts", txn_id_));
+                                 fmt::format("txn_{}_stmt_ts", txn_id_),
+                                 spill_engine_);
   committed_spill_.Configure(config_.spill_dir,
-                             fmt::format("txn_{}_committed", txn_id_));
+                             fmt::format("txn_{}_committed", txn_id_),
+                             spill_engine_);
   undo_spill_.Configure(config_.spill_dir,
-                        fmt::format("txn_{}_undo", txn_id_));
+                        fmt::format("txn_{}_undo", txn_id_), spill_engine_);
   spill_stores_configured_ = true;
 }
 
@@ -677,14 +682,13 @@ uint64_t TxnWriteBuffer::EffectiveSpillThresholdBytes() const noexcept {
   }
 
   // Cooperatively tighten per-transaction spill thresholds when aggregate
-  // global `TxnWriteBuffer` resident RAM reaches 50% of the instance cap so
+  // `RootMemoryPool` resident RAM reaches 50% of `MaxQueryMemoryBytes()` so
   // concurrent bulk writers flush early rather than starving query memory.
   // Always clamped `<= config_.spill_bytes` so tiny configured thresholds are
   // never inflated.
-  if (global_mem_counter_ != nullptr &&
-      global_mem_counter_->global_memory_cap_bytes > 0 &&
-      global_mem_counter_->Load() >=
-          (global_mem_counter_->global_memory_cap_bytes / 2u)) {
+  if (root_pool_ != nullptr && root_pool_->MaxQueryMemoryBytes() > 0u &&
+      root_pool_->TotalTrackedBytes() >=
+          (root_pool_->MaxQueryMemoryBytes() / 2u)) {
     constexpr uint64_t kTightFloor = 256ULL * 1024ULL;
     return std::min<uint64_t>(
         config_.spill_bytes,
@@ -694,7 +698,7 @@ uint64_t TxnWriteBuffer::EffectiveSpillThresholdBytes() const noexcept {
 }
 
 void TxnWriteBuffer::SyncGlobalMemoryAccounting() noexcept {
-  if (global_mem_counter_ == nullptr) {
+  if (root_pool_ == nullptr) {
     tracked_resident_bytes_ = 0;
     return;
   }
@@ -702,9 +706,13 @@ void TxnWriteBuffer::SyncGlobalMemoryAccounting() noexcept {
   const size_t cur = stmt_mem_bytes_ + stmt_override_mem_bytes_ +
                      committed_mem_bytes_ + undo_mem_bytes_;
   if (cur > tracked_resident_bytes_) {
-    global_mem_counter_->Add(cur - tracked_resident_bytes_);
+    root_pool_->ForceReserve(
+        static_cast<uint64_t>(cur - tracked_resident_bytes_),
+        MemoryPoolKind::TXN_WRITE);
   } else if (tracked_resident_bytes_ > cur) {
-    global_mem_counter_->Sub(tracked_resident_bytes_ - cur);
+    root_pool_->Release(
+        static_cast<uint64_t>(tracked_resident_bytes_ - cur),
+        MemoryPoolKind::TXN_WRITE);
   }
   tracked_resident_bytes_ = cur;
 }
@@ -787,7 +795,7 @@ Status TxnWriteBuffer::FlushStmt() {
   SyncGlobalMemoryAccounting();
   ++spill_count_;
 
-  if (stmt_spill_.RunCount() >= SortedSpillStore::kMaxRunsBeforeCompaction) {
+  if (stmt_spill_.RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
     Status compact_err = Status::Ok();
     const Status compact_st = stmt_spill_.CompactRuns(
         [&](std::string_view existing_val,
@@ -849,7 +857,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
   ++spill_count_;
 
   if (stmt_override_spill_.RunCount() >=
-      SortedSpillStore::kMaxRunsBeforeCompaction) {
+      SortedSpillFile::kMaxRunsBeforeCompaction) {
     Status compact_err = Status::Ok();
     const Status compact_st = stmt_override_spill_.CompactRuns(
         [&](std::string_view existing_val,
@@ -907,7 +915,7 @@ Status TxnWriteBuffer::FlushCommitted() {
   ++spill_count_;
 
   if (committed_spill_.RunCount() >=
-      SortedSpillStore::kMaxRunsBeforeCompaction) {
+      SortedSpillFile::kMaxRunsBeforeCompaction) {
     // Because every write into `committed_mem_` is pre-merged against older
     // runs and `CompactRuns` merges ALL runs into one, newest wins (`merge_fn =
     // nullptr`) and `ERASED` markers can be stripped completely (`drop_fn`).

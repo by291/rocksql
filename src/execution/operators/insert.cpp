@@ -18,6 +18,7 @@
 #include "execution/fk_enforcer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -35,8 +36,8 @@ namespace {
   if (ctx == nullptr) {
     return false;
   }
-  const TempBlockManager* tbm = ctx->services.temp_block_manager;
-  if (tbm != nullptr && !tbm->spill_dir().empty()) {
+  const SpillEngine* engine = SpillEngineForExec(ctx);
+  if (engine != nullptr && !engine->spill_dir().empty()) {
     return true;
   }
   return !ctx->config.spill_dir.empty();
@@ -48,9 +49,9 @@ DmlReturningState::DmlReturningState(std::vector<LogicalType> types,
                                      const ExecContext* ctx,
                                      detail::PipelineTelemetryTable* tel,
                                      const PhysicalPlanNode* node)
-    : tracker(ctx != nullptr ? ctx->services.memory_manager : nullptr,
-              CanSpillContext(ctx) ? ctx->config.work_mem_bytes : 0,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, CanSpillContext(ctx) ? ctx->config.work_mem_bytes : 0u,
+          CanSpillContext(ctx) && ctx->config.work_mem_bytes > 0u)),
       output_types(std::move(types)),
       layout(output_types),
       exec_ctx(ctx),
@@ -64,33 +65,9 @@ bool DmlReturningState::CanSpill() const noexcept {
 }
 
 void DmlReturningState::ReportTelemetry() noexcept {
-  if (telemetry == nullptr || plan_node == nullptr) {
-    return;
-  }
-
-  const uint64_t cur_spilled = tracker.spilled_bytes();
-  const uint64_t cur_uncomp = tracker.spilled_uncompressed_bytes();
-  const uint32_t cur_runs = tracker.spill_count();
-
-  const uint64_t delta_spilled = (cur_spilled > reported_spilled_bytes)
-                                     ? (cur_spilled - reported_spilled_bytes)
-                                     : 0;
-  const uint64_t delta_uncomp =
-      (cur_uncomp > reported_spilled_uncompressed_bytes)
-          ? (cur_uncomp - reported_spilled_uncompressed_bytes)
-          : 0;
-  const uint32_t delta_runs = (cur_runs > reported_spill_runs)
-                                  ? (cur_runs - reported_spill_runs)
-                                  : 0;
-
-  if (tracker.peak_bytes() > 0 || delta_spilled > 0 || delta_runs > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), delta_spilled,
-                                 delta_runs, delta_uncomp);
-  }
-
-  reported_spilled_bytes = cur_spilled;
-  reported_spilled_uncompressed_bytes = cur_uncomp;
-  reported_spill_runs = cur_runs;
+  ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
+                       &reported_spill_runs,
+                       &reported_spilled_uncompressed_bytes);
 }
 
 void DmlReturningState::Cleanup() noexcept {
@@ -145,11 +122,10 @@ Status DmlReturningState::SpillResidentToDisk() {
 
   std::string dir;
   SpillCompressionCodec codec = SpillCompressionCodec::LZ4;
-  TempBlockManager* tbm = nullptr;
+  SpillEngine* engine = SpillEngineForExec(exec_ctx);
   if (exec_ctx != nullptr) {
-    tbm = exec_ctx->services.temp_block_manager;
-    dir = (tbm != nullptr && !tbm->spill_dir().empty())
-              ? tbm->spill_dir()
+    dir = (engine != nullptr && !engine->spill_dir().empty())
+              ? engine->spill_dir()
               : exec_ctx->config.spill_dir;
     codec = exec_ctx->config.spill_compression;
   }
@@ -160,9 +136,9 @@ Status DmlReturningState::SpillResidentToDisk() {
         "DML RETURNING spill requested without configured spill directory");
   }
 
-  spill_file.Configure(std::move(dir), "dml_ret", codec, tbm);
+  spill_file.Configure(std::move(dir), "dml_ret", codec, engine);
 
-  // Serialize every resident chunk in strict FIFO order to `TempBlockStream`.
+  // Serialize every resident chunk in strict FIFO order to `SpillStream`.
   for (const DataChunk& c : chunks) {
     const size_t n = c.size();
     for (size_t r = 0; r < n; ++r) {
@@ -221,7 +197,7 @@ Status DmlReturningState::AppendRow(std::span<const Value> user_row) {
   assert(user_row.size() == output_types.size());
 
   // Spilled path: buffer into a single reusable `spill_staging_chunk` and
-  // flush to `TempBlockStream` whenever the chunk reaches `kStandardVectorSize`
+  // flush to `SpillStream` whenever the chunk reaches `kStandardVectorSize`
   // rows or exceeds a 1 MiB payload ceiling (bounding transient RAM on wide
   // TEXT/BYTEA/JSONB returning rows).
   if (spilled) {
@@ -322,8 +298,8 @@ Status DmlReturningState::MarkFinalized(uint64_t total_rows) {
       return st;
     }
     if (spill_file.TotalDiskBytes() > 0) {
-      tracker.RecordSpill(spill_file.TotalDiskBytes(), /*spill_runs=*/1,
-                          spill_file.TotalUncompressedBytes());
+      tracker.RecordSpill(spill_file.TotalUncompressedBytes(),
+                          spill_file.TotalDiskBytes(), /*runs=*/1);
     }
   } else if (!chunks.empty()) {
     if (Status st = ReconcileActiveChunkMemory(); !st.ok()) {
@@ -386,7 +362,7 @@ Result<SourceResult> DmlReturningSource::GetData(DataChunk* chunk) {
   }
 
   // Spilled FIFO path: stream up to `kStandardVectorSize` deserialized rows
-  // per batch directly from `TempBlockStream::Reader`.
+  // per batch directly from `SpillStream::Reader`.
   if (!spill_reader_.has_value()) {
     spill_reader_.emplace(state_->spill_file.NewReader());
     if (!spill_reader_->status().ok()) {

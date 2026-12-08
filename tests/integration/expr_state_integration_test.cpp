@@ -10,7 +10,7 @@
 //      `PartitionedTopN`, and `PhysicalWindowOperator` in-memory + spilled)
 //      exercising `LIKE`/`ILIKE`/RE2 `~`/`!~`/`~*`/`!~*`, `substring(... FROM)`,
 //      `regexp_replace`, `CASE`/`COALESCE` short-circuiting, NULL-before-regex
-//      validation, and zero `MemoryManager` leaks.
+//      validation, and zero `RootMemoryPool` leaks.
 //   2. Prepared statement `$1` pattern re-binding (`Parse` + `Bind` +
 //      `ExecutePortal`), sequential vs parallel (`DOP=4`) parity, and
 //      streaming portal pagination + early `ClosePortal`.
@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -346,7 +346,7 @@ TEST(ExprStateIntegrationTest,
   }
 
   // Zero memory leaked across all operators.
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 TEST(ExprStateIntegrationTest,
@@ -466,7 +466,7 @@ TEST(ExprStateIntegrationTest,
     ASSERT_TRUE(sess.ClosePortal("port_stream").ok());
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

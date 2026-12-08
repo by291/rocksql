@@ -141,7 +141,7 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
           : (caller_ctx != nullptr ? caller_ctx->services.catalog : nullptr);
 
   // Classify Heavy OLAP vs OLTP-shielded memory class strictly BEFORE
-  // constructing any operator or `MemoryTracker`, and propagate
+  // constructing any operator or `OperatorMemoryPool`, and propagate
   // `inside_olap_query` monotonically into nested subqueries.
   const bool heavy_olap =
       (plan != nullptr) &&
@@ -156,6 +156,18 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
       !effective->state.inside_olap_query &&
       !effective->state.olap_slot_acquired;
 
+  const MemoryClass query_mem_class = effective->MemoryClassForQuery();
+  if (effective->services.memory_pool != nullptr &&
+      (effective->state.query_memory_pool == nullptr ||
+       effective->state.query_memory_pool->root() !=
+           effective->services.memory_pool ||
+       (query_mem_class == MemoryClass::STANDARD &&
+        effective->state.query_memory_pool->mem_class() ==
+            MemoryClass::OLTP_SHIELDED))) {
+    effective->state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        effective->services.memory_pool, query_mem_class);
+  }
+
   PlanRegistryNeeds needs;
   if (plan != nullptr) {
     ScanPlanRegistryNeedsRec(plan, &needs);
@@ -167,8 +179,12 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
   }
 
   if (needs.subquery_cache && effective->state.subquery_cache == nullptr) {
-    effective->state.subquery_cache = std::make_shared<SubqueryExecCache>(
-        effective->services.memory_manager, ExecMemoryClass(effective.get()));
+    effective->state.subquery_cache =
+        (effective->state.query_memory_pool != nullptr)
+            ? std::make_shared<SubqueryExecCache>(
+                  effective->state.query_memory_pool)
+            : std::make_shared<SubqueryExecCache>(
+                  effective->services.memory_pool, query_mem_class);
   }
   if (needs.cte_registry && effective->state.cte_registry == nullptr) {
     effective->state.cte_registry = std::make_shared<CteExecRegistry>();

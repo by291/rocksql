@@ -9,12 +9,12 @@
 //   - Independent per-recursion-depth 64-bit hash seeds (`SpillHashSeedForDepth`)
 //   - Upper-bit partition routing orthogonal to `LinearProbingHashTable`'s lower
 //     bucket mask (`SpillPartitionOfHash`)
-//   - Bulk `TempBlockStream` initialization, flushing, one-shot spill telemetry
+//   - Bulk `SpillStream` initialization, flushing, one-shot spill telemetry
 //     recording, and deterministic reset helpers (`InitSpillPartitionFiles`,
 //     `FlushSpillPartitionFiles`, `FlushAndRecordSpillPartitions`,
 //     `ResetSpillPartitionFiles`)
 //   - Idempotent delta-only spill/memory telemetry reporting via
-//     `execution/spill_telemetry.hpp` (ZERO `txn/spill_store.hpp` dependency)
+//     `execution/spill_telemetry.hpp` (backed strictly by `SpillEngine`)
 // =============================================================================
 
 #include <fmt/format.h>
@@ -26,10 +26,10 @@
 #include <utility>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
 #include "execution/spill_telemetry.hpp"
 
 namespace rocksql {
@@ -51,15 +51,15 @@ inline constexpr size_t kSpillCancelCheckStride = 1024;
   return static_cast<size_t>((hash >> 32) % num_partitions);
 }
 
-// Initializes `num_partitions` lazy `TempBlockStream`s inside `out` named
+// Initializes `num_partitions` lazy `SpillStream`s inside `out` named
 // `<prefix>_d<depth>_p<i>`. Existing handles in `out` are reset first.
 inline void InitSpillPartitionFiles(
-    std::vector<TempBlockStream>* out, std::string_view spill_dir,
+    std::vector<SpillStream>* out, std::string_view spill_dir,
     std::string_view prefix, uint32_t depth = 0,
     size_t num_partitions = kDefaultSpillPartitions,
     SpillCompressionCodec codec = SpillCompressionCodec::LZ4,
-    TempBlockManager* manager = nullptr) {
-  for (TempBlockStream& part : *out) {
+    SpillEngine* engine = nullptr, OperatorMemoryPool* mem_pool = nullptr) {
+  for (SpillStream& part : *out) {
     part.Reset();
   }
   out->clear();
@@ -67,14 +67,14 @@ inline void InitSpillPartitionFiles(
   for (size_t p = 0; p < num_partitions; ++p) {
     out->emplace_back(std::string(spill_dir),
                       fmt::format("{}_d{}_p{}", prefix, depth, p), codec,
-                      manager);
+                      engine, mem_pool);
   }
 }
 
-// Flushes every non-empty `TempBlockStream` in `files`.
+// Flushes every non-empty `SpillStream` in `files`.
 [[nodiscard]] inline Status FlushSpillPartitionFiles(
-    std::vector<TempBlockStream>* files) {
-  for (TempBlockStream& part : *files) {
+    std::vector<SpillStream>* files) {
+  for (SpillStream& part : *files) {
     if (part.RecordCount() > 0) {
       if (Status st = part.Flush(); !st.ok()) {
         return st;
@@ -84,16 +84,17 @@ inline void InitSpillPartitionFiles(
   return Status::Ok();
 }
 
-// One-shot flush + `MemoryTracker::RecordSpill` for freshly written, unfiltered
-// partition vectors on a single owning thread (resets empty partitions).
+// One-shot flush + `OperatorMemoryPool::RecordSpill` for freshly written,
+// unfiltered partition vectors on a single owning thread (resets empty
+// partitions).
 //
 // WARNING: Do NOT call on streams that are appended & flushed across multiple
 // iterations (such as `RecursiveUnionSource::seen_partitions_`, which tracks
 // exact byte deltas), on pruned/filtered partition pairs where dropped empty-
 // match partitions must not be recorded, or concurrently across worker threads.
 [[nodiscard]] inline Status FlushAndRecordSpillPartitions(
-    std::vector<TempBlockStream>* files, MemoryTracker* tracker) {
-  for (TempBlockStream& part : *files) {
+    std::vector<SpillStream>* files, OperatorMemoryPool* tracker) {
+  for (SpillStream& part : *files) {
     if (part.RecordCount() == 0) {
       part.Reset();
       continue;
@@ -102,18 +103,17 @@ inline void InitSpillPartitionFiles(
       return st;
     }
     if (tracker != nullptr) {
-      tracker->RecordSpill(part.TotalDiskBytes(), /*runs=*/1,
-                           part.TotalUncompressedBytes());
+      tracker->RecordSpill(part.TotalUncompressedBytes(), part.TotalDiskBytes(),
+                           /*runs=*/1);
     }
   }
   return Status::Ok();
 }
 
-// Deterministically closes and unlinks every `TempBlockStream` in `files` and
+// Deterministically closes and unlinks every `SpillStream` in `files` and
 // clears the vector.
-inline void ResetSpillPartitionFiles(
-    std::vector<TempBlockStream>* files) noexcept {
-  for (TempBlockStream& part : *files) {
+inline void ResetSpillPartitionFiles(std::vector<SpillStream>* files) noexcept {
+  for (SpillStream& part : *files) {
     part.Reset();
   }
   files->clear();

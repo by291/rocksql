@@ -297,10 +297,11 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   StreamingQueryState* st = stream.get();
 
   // Accumulate all remaining rows into local owned, coalesced `DataChunk`s
-  // accounted in a local `MemoryTracker` (`work_mem = 0`) so:
+  // accounted in a local `OperatorMemoryPool` (`work_mem = 0, is_spillable =
+  // false`) so:
   //   1. Zero `ExtractChunkRow()` `Value` boxing happens during materialization.
   //   2. A mid-stream error or `AbortForTermination()` automatically destroys
-  //      `local_tracker` and releases 100% of tracked bytes without stranding
+  //      `local_pool` and releases 100% of tracked bytes without stranding
   //      partial rows inside `portal.materialized_result`.
   std::vector<ColumnSchema> columns = st->columns;
   std::vector<LogicalType> col_types;
@@ -309,11 +310,29 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     col_types.push_back(col.type);
   }
 
-  auto local_tracker = std::make_unique<MemoryTracker>(
-      db_ != nullptr ? db_->memory_manager() : nullptr, /*work_mem_bytes=*/0,
+  RootMemoryPool* const root_pool =
+      (db_ != nullptr) ? db_->memory_pool() : nullptr;
+  const MemoryClass portal_mem_class =
       (st->executor != nullptr && !st->executor->is_heavy_olap())
           ? MemoryClass::OLTP_SHIELDED
-          : MemoryClass::STANDARD);
+          : MemoryClass::STANDARD;
+  std::shared_ptr<QueryMemoryPool> local_query_pool =
+      (st->executor != nullptr && st->executor->shared_exec_ctx() != nullptr)
+          ? st->executor->shared_exec_ctx()->state.query_memory_pool
+          : nullptr;
+  if (local_query_pool == nullptr && root_pool != nullptr) {
+    local_query_pool =
+        std::make_shared<QueryMemoryPool>(root_pool, portal_mem_class);
+  }
+  auto local_pool =
+      (local_query_pool != nullptr)
+          ? std::make_unique<OperatorMemoryPool>(local_query_pool,
+                                                 /*work_mem_bytes=*/0,
+                                                 /*is_spillable=*/false)
+          : std::make_unique<OperatorMemoryPool>(root_pool,
+                                                 /*work_mem_bytes=*/0,
+                                                 /*is_spillable=*/false,
+                                                 portal_mem_class);
   std::vector<DataChunk> drained_chunks;
   uint64_t last_chunk_tracked_bytes = 0;
 
@@ -336,7 +355,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       const uint64_t incoming_est =
           EstimateChunkSlicePayloadBytes(src, start_row, count);
       if (incoming_est > 0 &&
-          !local_tracker->TryReserveNonSpillable(incoming_est)) {
+          !local_pool->TryReserveNonSpillable(incoming_est)) {
         return Status::Error(
             SqlState::OUT_OF_MEMORY,
             "materialized portal buffer exceeded max_query_memory_bytes");
@@ -348,9 +367,9 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
       const uint64_t expected_tracked =
           last_chunk_tracked_bytes + incoming_est;
       if (new_bytes > expected_tracked) {
-        local_tracker->Reserve(new_bytes - expected_tracked);
+        local_pool->Reserve(new_bytes - expected_tracked);
       } else if (new_bytes < expected_tracked) {
-        local_tracker->Release(expected_tracked - new_bytes);
+        local_pool->Release(expected_tracked - new_bytes);
       }
       last_chunk_tracked_bytes = new_bytes;
       return Status::Ok();
@@ -365,7 +384,7 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     AppendChunkRows(&owned, src, start_row, count);
 
     const uint64_t chunk_bytes = EstimateChunkMemoryBytes(owned);
-    if (!local_tracker->TryReserveNonSpillable(chunk_bytes)) {
+    if (!local_pool->TryReserveNonSpillable(chunk_bytes)) {
       return Status::Error(
           SqlState::OUT_OF_MEMORY,
           "materialized portal buffer exceeded max_query_memory_bytes");
@@ -477,7 +496,8 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     live->second.materialized_chunks = std::move(drained_chunks);
     live->second.materialized_command_tag = std::move(fin_res).value();
     if (!live->second.materialized_chunks.empty()) {
-      live->second.materialized_tracker = std::move(local_tracker);
+      live->second.materialized_query_pool = std::move(local_query_pool);
+      live->second.materialized_pool = std::move(local_pool);
     }
     live->second.executed = true;
     live->second.failed_status.reset();

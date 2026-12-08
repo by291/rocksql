@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/temp_block_manager_test.cpp — TempBlockManager & Spill Codec Tests
+// Unified SpillEngine, SpillStream & Spill Codec Unit Tests
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -14,8 +14,8 @@
 #include <thread>
 #include <vector>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -92,7 +92,7 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
   EXPECT_EQ(bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
   TempDirGuard dir("rocksql_tbm_codecs");
-  TempBlockManager mgr(dir.string());
+  SpillEngine mgr(dir.string());
 
   const std::vector<uint8_t> compressible = MakeCompressiblePayload(32768, 7);
   const std::vector<uint8_t> incompressible = MakeRandomPayload(8192, 42);
@@ -100,12 +100,12 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
   for (SpillCompressionCodec codec :
        {SpillCompressionCodec::NONE, SpillCompressionCodec::LZ4,
         SpillCompressionCodec::ZSTD}) {
-    auto id_res = mgr.CreateBlock(compressible, /*tracker=*/nullptr, codec);
+    auto id_res = mgr.CreateBlock(compressible, /*pool=*/nullptr, codec);
     ASSERT_TRUE(id_res.ok()) << id_res.status().message();
-    TempBlockHandle handle(&mgr, id_res.value());
+    SpillBlockHandle handle(&mgr, id_res.value());
 
     ASSERT_TRUE(mgr.EvictBlock(handle.id()).ok());
-    const TempBlockStats after_evict = mgr.GetStats();
+    const SpillEngineStats after_evict = mgr.GetStats();
     EXPECT_EQ(after_evict.resident_blocks, 0u);
     EXPECT_GT(CountSpillFiles(dir.path()), 0u);
 
@@ -126,8 +126,8 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
   // Verify Zstd achieves compression strictly smaller than raw on compressible
   // data and automatic raw fallback handles incompressible random data cleanly.
   {
-    TempBlockStream zstd_stream(dir.string(), "zstd_check",
-                                SpillCompressionCodec::ZSTD, &mgr);
+    SpillStream zstd_stream(dir.string(), "zstd_check",
+                            SpillCompressionCodec::ZSTD, &mgr);
     std::string comp_str(reinterpret_cast<const char*>(compressible.data()),
                          compressible.size());
     std::string rand_str(reinterpret_cast<const char*>(incompressible.data()),
@@ -164,53 +164,54 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
 }
 
 TEST(TempBlockManagerTest,
-     PerTrackerLruEvictionAndTwoPinProgressUnderTightBudget) {
+     PerPoolLruEvictionAndTwoPinProgressUnderTightBudget) {
   TempDirGuard dir("rocksql_tbm_lru");
-  TempBlockManager mgr(dir.string());
+  SpillEngine mgr(dir.string());
 
   // Budget of 10 KiB with 8 KiB blocks: at most 1 block fits cleanly via
   // `TryReserve`, yet 2 simultaneous pins MUST still make forward progress via
   // unconditional `Reserve` fallback after evicting all unpinned blocks.
-  MemoryManager mem_mgr(/*max_query_memory_bytes=*/0);
-  MemoryTracker tracker_a(&mem_mgr, /*work_mem_bytes=*/10 * 1024);
-  MemoryTracker tracker_b(&mem_mgr, /*work_mem_bytes=*/32 * 1024);
+  RootMemoryPool mem_mgr(/*max_query_memory_bytes=*/0);
+  OperatorMemoryPool pool_a(&mem_mgr, /*work_mem_bytes=*/10 * 1024,
+                            /*is_spillable=*/true);
+  OperatorMemoryPool pool_b(&mem_mgr, /*work_mem_bytes=*/32 * 1024,
+                            /*is_spillable=*/true);
 
   const std::vector<uint8_t> b_payload = MakeCompressiblePayload(8192, 99);
-  auto b_id =
-      mgr.CreateBlock(b_payload, &tracker_b, SpillCompressionCodec::LZ4);
+  auto b_id = mgr.CreateBlock(b_payload, &pool_b, SpillCompressionCodec::LZ4);
   ASSERT_TRUE(b_id.ok());
-  TempBlockHandle b_handle(&mgr, b_id.value());
-  const uint64_t tracker_b_used_before = tracker_b.used_bytes();
-  EXPECT_EQ(tracker_b_used_before, 8192u);
+  SpillBlockHandle b_handle(&mgr, b_id.value());
+  const uint64_t pool_b_used_before = pool_b.UsedBytes();
+  EXPECT_EQ(pool_b_used_before, 8192u);
 
   const std::vector<uint8_t> a1 = MakeCompressiblePayload(8192, 1);
   const std::vector<uint8_t> a2 = MakeCompressiblePayload(8192, 2);
   const std::vector<uint8_t> a3 = MakeCompressiblePayload(8192, 3);
 
-  auto id1 = mgr.CreateBlock(a1, &tracker_a, SpillCompressionCodec::ZSTD);
+  auto id1 = mgr.CreateBlock(a1, &pool_a, SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(id1.ok());
-  TempBlockHandle h1(&mgr, id1.value());
+  SpillBlockHandle h1(&mgr, id1.value());
 
-  // Creating `a2` exceeds `tracker_a`'s 10 KiB work_mem -> evicts unpinned `a1`
-  // strictly from `tracker_a` without touching `tracker_b`!
-  auto id2 = mgr.CreateBlock(a2, &tracker_a, SpillCompressionCodec::ZSTD);
+  // Creating `a2` exceeds `pool_a`'s 10 KiB work_mem -> evicts unpinned `a1`
+  // strictly from `pool_a` without touching `pool_b`!
+  auto id2 = mgr.CreateBlock(a2, &pool_a, SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(id2.ok());
-  TempBlockHandle h2(&mgr, id2.value());
-  EXPECT_EQ(tracker_b.used_bytes(), tracker_b_used_before);
+  SpillBlockHandle h2(&mgr, id2.value());
+  EXPECT_EQ(pool_b.UsedBytes(), pool_b_used_before);
   EXPECT_GE(mgr.GetStats().eviction_count, 1u);
-  // Regression check: `TempBlockManager` must pass `runs = 1` and exact
-  // uncompressed payload bytes (`8192`) to `MemoryTracker::RecordSpill`.
-  EXPECT_EQ(tracker_a.spill_count(), 1u);
-  EXPECT_EQ(tracker_a.spilled_uncompressed_bytes(), 8192u);
-  EXPECT_GT(tracker_a.spilled_bytes(), 0u);
-  EXPECT_LT(tracker_a.spilled_bytes(), tracker_a.spilled_uncompressed_bytes());
+  // Regression check: `SpillEngine` must pass `runs = 1` and exact
+  // uncompressed payload bytes (`8192`) to `OperatorMemoryPool::RecordSpill`.
+  EXPECT_EQ(pool_a.SpillCount(), 1u);
+  EXPECT_EQ(pool_a.SpilledBytesRaw(), 8192u);
+  EXPECT_GT(pool_a.SpilledBytesDisk(), 0u);
+  EXPECT_LT(pool_a.SpilledBytesDisk(), pool_a.SpilledBytesRaw());
 
-  auto id3 = mgr.CreateBlock(a3, &tracker_a, SpillCompressionCodec::ZSTD);
+  auto id3 = mgr.CreateBlock(a3, &pool_a, SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(id3.ok());
-  TempBlockHandle h3(&mgr, id3.value());
+  SpillBlockHandle h3(&mgr, id3.value());
 
   // Hold 2 simultaneous pins (`h1` and `h2`) whose combined 16 KiB exceeds
-  // `tracker_a`'s 10 KiB `work_mem`: `PinBlock` must evict unpinned `h3` and
+  // `pool_a`'s 10 KiB `work_mem`: `PinBlock` must evict unpinned `h3` and
   // over-reserve cleanly without returning `53200`.
   auto p1_res = mgr.PinBlock(h1.id());
   ASSERT_TRUE(p1_res.ok()) << p1_res.status().message();
@@ -224,9 +225,9 @@ TEST(TempBlockManagerTest,
                                  p2_res.value().data().end()),
             a2);
   EXPECT_EQ(mgr.GetStats().pinned_blocks, 2u);
-  EXPECT_EQ(tracker_b.used_bytes(), tracker_b_used_before);
+  EXPECT_EQ(pool_b.UsedBytes(), pool_b_used_before);
 
-  // Release pins and destroy handles strictly before `~MemoryTracker()`.
+  // Release pins and destroy handles strictly before `~OperatorMemoryPool()`.
   p2_res.value().Reset();
   p1_res.value().Reset();
   h3.Reset();
@@ -234,8 +235,8 @@ TEST(TempBlockManagerTest,
   h1.Reset();
   b_handle.Reset();
 
-  EXPECT_EQ(tracker_a.used_bytes(), 0u);
-  EXPECT_EQ(tracker_b.used_bytes(), 0u);
+  EXPECT_EQ(pool_a.UsedBytes(), 0u);
+  EXPECT_EQ(pool_b.UsedBytes(), 0u);
   EXPECT_EQ(mgr.GetStats().active_blocks, 0u);
   EXPECT_EQ(CountSpillFiles(dir.path()), 0u);
 }
@@ -281,7 +282,7 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
   EXPECT_EQ(bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
   // Trigger a PK-changing `ALTER TABLE` spill under `zstd` and tight `work_mem`
-  // so `SpillableRowStream` exercises `TempBlockStream` end-to-end.
+  // so `SpillableRowStream` exercises `SpillStream` end-to-end.
   ASSERT_TRUE(sess->Execute("SET spill_compression = 'zstd'").ok());
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   ASSERT_TRUE(
@@ -296,10 +297,10 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
           .ok());
 
   const uint64_t disk_before =
-      db->temp_block_manager()->GetStats().total_spilled_bytes_disk;
+      db->spill_engine()->GetStats().total_spilled_bytes_disk;
   ASSERT_TRUE(
       sess->Execute("ALTER TABLE t_spill ALTER COLUMN id TYPE BIGINT").ok());
-  const TempBlockStats stats_after = db->temp_block_manager()->GetStats();
+  const SpillEngineStats stats_after = db->spill_engine()->GetStats();
   EXPECT_GT(stats_after.total_spilled_bytes_disk, disk_before);
   EXPECT_LT(stats_after.total_spilled_bytes_disk - disk_before,
             stats_after.total_spilled_bytes_raw);
@@ -314,7 +315,7 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
 
 TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
   TempDirGuard dir("rocksql_tbm_conc_pin_evict");
-  TempBlockManager mgr(dir.path().string());
+  SpillEngine mgr(dir.path().string());
 
   constexpr size_t kBlockSize = 64 * 1024;
   std::vector<uint8_t> payload(kBlockSize);
@@ -326,19 +327,20 @@ TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
   // eviction rounds: verifies zero UAF on live `PinnedBlockGuard::data()`,
   // exact `resident_blocks`/`resident_bytes` accounting, and zero leaked
   // `.spill` files when `EvictBlock` races concurrently.
-  auto id_res = mgr.CreateBlock(payload, /*tracker=*/nullptr,
-                                SpillCompressionCodec::LZ4);
+  auto id_res =
+      mgr.CreateBlock(payload, /*pool=*/nullptr, SpillCompressionCodec::LZ4);
   ASSERT_TRUE(id_res.ok()) << id_res.status().message();
-  const TempBlockId bid = id_res.value();
+  const SpillBlockId bid = id_res.value();
 
-  // Also register a 0-byte tracked block to verify `EvictOldestUnpinnedForTracker`
+  // Also register a 0-byte tracked block to verify `EvictOldestUnpinnedForPool`
   // skips zero-byte entries rather than writing useless 9-byte files.
-  MemoryManager mem_mgr(/*global_limit=*/256 * 1024);
-  MemoryTracker zero_tracker(&mem_mgr, /*query_limit=*/64 * 1024);
+  RootMemoryPool mem_mgr(/*max_query_memory_bytes=*/256 * 1024);
+  OperatorMemoryPool zero_pool(&mem_mgr, /*work_mem_bytes=*/64 * 1024,
+                               /*is_spillable=*/true);
   auto zero_id_res =
-      mgr.CreateBlock({}, &zero_tracker, SpillCompressionCodec::LZ4);
+      mgr.CreateBlock({}, &zero_pool, SpillCompressionCodec::LZ4);
   ASSERT_TRUE(zero_id_res.ok());
-  const TempBlockId zero_bid = zero_id_res.value();
+  const SpillBlockId zero_bid = zero_id_res.value();
 
   constexpr int kThreads = 4;
   constexpr int kRounds = 25;
@@ -372,7 +374,7 @@ TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
     }
     ASSERT_FALSE(mismatch.load());
 
-    const TempBlockStats st = mgr.GetStats();
+    const SpillEngineStats st = mgr.GetStats();
     EXPECT_EQ(st.pinned_blocks, 0u);
     EXPECT_EQ(st.resident_blocks, 2u);
     EXPECT_EQ(st.resident_bytes, static_cast<uint64_t>(kBlockSize));
@@ -380,10 +382,10 @@ TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
 
   // Concurrent `EvictBlock` race on a fresh resident block must never leak
   // duplicate `.spill` files on disk.
-  auto race_id_res = mgr.CreateBlock(payload, /*tracker=*/nullptr,
+  auto race_id_res = mgr.CreateBlock(payload, /*pool=*/nullptr,
                                      SpillCompressionCodec::ZSTD);
   ASSERT_TRUE(race_id_res.ok());
-  const TempBlockId race_bid = race_id_res.value();
+  const SpillBlockId race_bid = race_id_res.value();
   {
     std::barrier evict_gate(kThreads);
     std::vector<std::thread> evictors;
@@ -403,12 +405,12 @@ TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
   mgr.DestroyBlock(bid);
   mgr.DestroyBlock(zero_bid);
 
-  const TempBlockStats final_st = mgr.GetStats();
+  const SpillEngineStats final_st = mgr.GetStats();
   EXPECT_EQ(final_st.active_blocks, 0u);
   EXPECT_EQ(final_st.resident_blocks, 0u);
   EXPECT_EQ(final_st.resident_bytes, 0u);
   EXPECT_EQ(final_st.pinned_blocks, 0u);
-  EXPECT_EQ(zero_tracker.used_bytes(), 0u);
+  EXPECT_EQ(zero_pool.UsedBytes(), 0u);
 
   // Confirm zero orphaned `.spill` files remain in the spill directory.
   size_t remaining_files = 0;

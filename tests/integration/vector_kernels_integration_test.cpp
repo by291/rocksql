@@ -14,7 +14,7 @@
 //      (`22003`, `22012`, `22P02`, `22007`, `2201B`).
 //   3. Parallel (`DOP=4`) vs sequential (`DOP=0`) exact parity, streaming
 //      portals (`Parse`/`Bind`/`ExecutePortal` + early `ClosePortal`), and zero
-//      `MemoryManager` leaks.
+//      `RootMemoryPool` leaks.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -27,7 +27,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -244,7 +244,7 @@ TEST(VectorKernelsIntegrationTest,
     EXPECT_TRUE(r.rows[0][2].IsNull());
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 TEST(VectorKernelsIntegrationTest,
@@ -319,7 +319,7 @@ TEST(VectorKernelsIntegrationTest,
   // Early close before draining remaining rows.
   ASSERT_TRUE(sess.ClosePortal("p52b_portal").ok());
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

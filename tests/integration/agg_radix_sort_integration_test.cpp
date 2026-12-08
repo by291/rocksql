@@ -19,7 +19,7 @@
 //   3. Tight `work_mem = '64KB'` Partition-Freeze `HashAgg` spill parity,
 //      parallel (`DOP=4`) vs sequential (`DOP=0`) exact parity (exercising
 //      `combine_batch` and mixed `dynamic_bytes` Case 2b), streaming portals
-//      with early `ClosePortal`, and `db->memory_manager()->CurrentBytes() == 0`.
+//      with early `ClosePortal`, and `db->memory_pool()->QueryCurrentBytes() == 0`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -34,7 +34,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -260,7 +260,7 @@ TEST(AggRadixSortIntegrationTest,
     EXPECT_EQ(ok_after.rows[0][0].GetInt8(), 2);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -373,7 +373,7 @@ TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherPari
   EXPECT_EQ(f8_res.rows.back()[0].GetFloat8(),
             -std::numeric_limits<double>::infinity());
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -467,7 +467,7 @@ TEST(AggRadixSortIntegrationTest, SpillParallelParityAndStreamingPortalZeroLeak)
   ASSERT_TRUE(sess.ClosePortal("p53b_portal").ok());
   ASSERT_TRUE(sess.CloseStatement("p53b_stmt").ok());
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

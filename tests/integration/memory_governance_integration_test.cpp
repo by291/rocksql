@@ -90,7 +90,7 @@ TEST(MemoryGovernanceIntegrationTest,
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
 
-  ASSERT_EQ(db->memory_manager()->OltpShieldBytes(), 512 * kKiB);
+  ASSERT_EQ(db->memory_pool()->OltpShieldBytes(), 512 * kKiB);
 
   {
     auto seed = db->CreateSession();
@@ -172,7 +172,7 @@ TEST(MemoryGovernanceIntegrationTest,
   // count rather than `W`-worker inflation.
   std::thread slot_observer([&]() {
     while (!stop_olap.load(std::memory_order_acquire)) {
-      const uint32_t cur = db->memory_manager()->ActiveSpillableTrackers();
+      const uint32_t cur = db->memory_pool()->ActiveSpillableGroups();
       uint32_t prev = max_observed_slots.load(std::memory_order_relaxed);
       while (cur > prev &&
              !max_observed_slots.compare_exchange_weak(
@@ -260,8 +260,8 @@ TEST(MemoryGovernanceIntegrationTest,
   EXPECT_EQ(snap.oltp_shielded_bytes, 0u);
   EXPECT_EQ(snap.non_spillable_bytes, 0u);
   EXPECT_EQ(snap.txn_write_bytes, 0u);
-  EXPECT_EQ(snap.active_spillable_trackers, 0u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(snap.active_spillable_groups, 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 }
 
@@ -292,7 +292,7 @@ TEST(MemoryGovernanceIntegrationTest,
           .ok());
 
   // Open an explicit write transaction and verify `GetMemorySnapshot()` shows
-  // live `txn_write_bytes > 0` while `CurrentBytes() == 0`, then returns to 0.
+  // live `txn_write_bytes > 0` while `QueryCurrentBytes() == 0`, then returns to 0.
   ASSERT_TRUE(sess->Execute("BEGIN").ok());
   ASSERT_TRUE(sess->Execute(
                       "INSERT INTO ub_t "
@@ -301,13 +301,13 @@ TEST(MemoryGovernanceIntegrationTest,
                   .ok());
   const DatabaseMemorySnapshot mid_snap = db->GetMemorySnapshot();
   EXPECT_GT(mid_snap.txn_write_bytes, 0u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   ASSERT_TRUE(sess->Execute("COMMIT").ok());
   const DatabaseMemorySnapshot end_snap = db->GetMemorySnapshot();
   EXPECT_EQ(end_snap.txn_write_bytes, 0u);
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 
   // Concurrent analytical + write storm under the unified 64 MiB budget must
@@ -340,9 +340,9 @@ TEST(MemoryGovernanceIntegrationTest,
     writer.join();
     EXPECT_EQ(worker_errors.load(), 0);
   }
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->TxnWriteBytes(), 0u);
-  EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->TxnWriteBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->ActiveSpillableGroups(), 0u);
 
   // Clean `53200 out_of_memory` recovery inside an explicit `BEGIN`
   // transaction on a tightly capped database (`max_query_memory_bytes = 256 KiB`).
@@ -380,7 +380,7 @@ TEST(MemoryGovernanceIntegrationTest,
               SqlState::IN_FAILED_SQL_TRANSACTION);
 
     ASSERT_TRUE(oom_sess->Execute("ROLLBACK").ok());
-    EXPECT_EQ(oom_db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(oom_db->memory_pool()->QueryCurrentBytes(), 0u);
     auto ok_after = oom_sess->Execute("SELECT COUNT(*) FROM oom_t");
     ASSERT_TRUE(ok_after.ok()) << ok_after.status().message();
     EXPECT_EQ(ok_after.value().back().rows[0][0].GetInt8(), 250);

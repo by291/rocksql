@@ -30,7 +30,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "execution/tuple_utils.hpp"
 #include "runtime/vector.hpp"
@@ -343,7 +343,7 @@ TEST(CompositeTypeCodecTest,
   //    `HashVectorTuple` and `HashCompactRow`, equality, and spill round-trip.
   const std::vector<LogicalType> types = {int_arr_t, pt_t};
   RowLayout layout(types);
-  MemoryTracker tracker(nullptr, 1024 * 1024);
+  OperatorMemoryPool tracker(nullptr, 1024 * 1024, /*is_spillable=*/true);
   TupleDataCollection col(layout, &tracker);
 
   DataChunk chunk;

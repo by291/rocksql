@@ -18,7 +18,7 @@
 //      bit-exact hash parity between in-memory and spilled runs.
 //   3. Parallel (`max_parallel_workers_per_gather = 4`) vs sequential (`0`)
 //      exact parity, streaming portals (`Parse`/`Bind`/`ExecutePortal` + early
-//      `ClosePortal`), and zero `MemoryManager` leaks (`CurrentBytes() == 0`).
+//      `ClosePortal`), and zero `RootMemoryPool` leaks (`QueryCurrentBytes() == 0`).
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -31,7 +31,7 @@
 #include <string_view>
 #include <vector>
 
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -350,7 +350,7 @@ TEST(HashJoinSwissTableIntegrationTest,
     EXPECT_LT(r_single.rows[0][1].GetInt8(), 3200);
   }
 
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================
@@ -440,7 +440,7 @@ TEST(HashJoinSwissTableIntegrationTest,
   EXPECT_EQ(RowsToText(spill_left.rows), RowsToText(seq_left.rows));
 
   // Restore generous `work_mem` and verify streaming portal pagination + early
-  // `ClosePortal` leaves zero leaked bytes in `MemoryManager`.
+  // `ClosePortal` leaves zero leaked bytes in `RootMemoryPool`.
   ExecOk(sess, "SET work_mem = '16MB'");
   const std::string portal_sql =
       "SELECT l.id, r.id, l.payload, r.payload "
@@ -461,7 +461,7 @@ TEST(HashJoinSwissTableIntegrationTest,
   EXPECT_TRUE(p2.value().suspended);
 
   ASSERT_TRUE(sess.ClosePortal("p53a_portal").ok());
-  EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 }  // namespace

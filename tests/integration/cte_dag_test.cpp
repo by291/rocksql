@@ -308,7 +308,7 @@ TEST_F(CteDagTest, SpilledMaterializedCteSelfJoinAndEarlyLimitCleanup) {
 
   // 2,500 wide rows (~150 bytes each -> ~375KB > 64KB work_mem) forces disk
   // spill; self-join exercises two concurrent positional-`pread()` readers on
-  // the exact same flushed `TempBlockStream`.
+  // the exact same flushed `SpillStream`.
   const std::string spill_sql =
       "WITH wide AS MATERIALIZED ("
       "  SELECT g AS id, repeat('x', 120) || g::text AS pad "

@@ -7,8 +7,8 @@
 // Carries execution-scoped runtime state down through `PipelineBuilder`,
 // physical operators, and `ExpressionExecutor`, split into three explicit
 // sub-structs:
-//   - `EngineServices`: database-lifetime services (`catalog`, `memory_manager`,
-//     `temp_block_manager`, `parallel_executor`, `olap_gate`)
+//   - `EngineServices`: database-lifetime services (`catalog`, `memory_pool`,
+//     `spill_engine`, `parallel_executor`, `olap_gate`)
 //   - `QueryConfig`: per-statement immutable configuration (`params`, `txn`,
 //     `timezone`, `search_path`, `work_mem`, spill codec, parallel/AQE knobs)
 //   - `QueryState`: mutable statement-execution state (`activity`,
@@ -29,16 +29,15 @@
 
 #include "catalog/catalog.hpp"
 #include "common/config.hpp"
-#include "common/io/temp_block_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
 #include "common/timezone.hpp"
 #include "common/value.hpp"
-#include "common/memory_manager.hpp"
 
 namespace rocksql {
 
 class Catalog;
-class MemoryManager;
 class OlapAdmissionGate;
 class ParallelExecutor;
 class Transaction;
@@ -85,16 +84,16 @@ struct CachedSubqueryResult {
 // callers can safely read cached outcomes outside `mu` without risk of pointer
 // invalidation across concurrent insertions/rehashes.
 struct SubqueryExecCache {
-  explicit SubqueryExecCache(
-      MemoryManager* mgr = nullptr,
-      MemoryClass mem_class = MemoryClass::STANDARD);
+  explicit SubqueryExecCache(RootMemoryPool* mgr = nullptr,
+                             MemoryClass mem_class = MemoryClass::STANDARD);
+  explicit SubqueryExecCache(std::shared_ptr<QueryMemoryPool> query_pool);
   ~SubqueryExecCache();
 
   SubqueryExecCache(const SubqueryExecCache&) = delete;
   SubqueryExecCache& operator=(const SubqueryExecCache&) = delete;
 
   mutable std::mutex mu;
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   std::unordered_map<uint64_t, std::shared_ptr<const CachedSubqueryResult>>
       uncorrelated_results;
 };
@@ -122,8 +121,8 @@ struct SessionSequenceState {
 // statement execution.
 struct EngineServices {
   Catalog* catalog = nullptr;
-  MemoryManager* memory_manager = nullptr;
-  TempBlockManager* temp_block_manager = nullptr;
+  RootMemoryPool* memory_pool = nullptr;
+  SpillEngine* spill_engine = nullptr;
   ParallelExecutor* parallel_executor = nullptr;
   OlapAdmissionGate* olap_gate = nullptr;
   SessionRegistry* session_registry = nullptr;
@@ -206,6 +205,11 @@ struct QueryState {
   // invocation so nested subplans never collide on `filter_id = 0, 1, ...`.
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
+  // Per-query hierarchical memory pool constructed in
+  // `PipelineBuilder::BuildExecutor()` according to workload class
+  // (`OLTP_SHIELDED` vs `STANDARD`) and shared across all operators/portals.
+  std::shared_ptr<QueryMemoryPool> query_memory_pool;
+
   // HTAP analytical admission re-entrancy & workload isolation markers:
   //   - `olap_slot_acquired`: set while this query holds an `OlapAdmissionGate`
   //     slot so nested subqueries/CTEs/parallel workers never self-deadlock.
@@ -273,10 +277,28 @@ struct ExecContext {
 };
 
 // Maps an `ExecContext` pointer to the corresponding `MemoryClass` for
-// spillable operator `MemoryTracker` construction.
+// operator pool construction.
 [[nodiscard]] inline MemoryClass ExecMemoryClass(
     const ExecContext* ctx) noexcept {
   return (ctx != nullptr) ? ctx->MemoryClassForQuery() : MemoryClass::STANDARD;
+}
+
+// Constructs an `OperatorMemoryPool` bound to `ctx->state.query_memory_pool`
+// when available (preserving dynamic reparenting and per-query tracking),
+// falling back to `ctx->services.memory_pool` for standalone unit tests.
+[[nodiscard]] inline OperatorMemoryPool MakeOperatorPool(
+    const ExecContext* ctx, uint64_t work_mem_bytes = 0,
+    bool is_spillable = true,
+    std::shared_ptr<SpillableStageGroup> stage_group = nullptr) noexcept {
+  if (ctx != nullptr && ctx->state.query_memory_pool != nullptr &&
+      (ctx->services.memory_pool == nullptr ||
+       ctx->state.query_memory_pool->root() == ctx->services.memory_pool)) {
+    return OperatorMemoryPool(ctx->state.query_memory_pool, work_mem_bytes,
+                              is_spillable, std::move(stage_group));
+  }
+  return OperatorMemoryPool(
+      (ctx != nullptr) ? ctx->services.memory_pool : nullptr, work_mem_bytes,
+      is_spillable, ExecMemoryClass(ctx), std::move(stage_group));
 }
 
 }  // namespace rocksql

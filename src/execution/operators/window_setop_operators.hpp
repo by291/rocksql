@@ -20,8 +20,8 @@
 #include <vector>
 
 #include "common/expr_enums.hpp"
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "common/status.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
@@ -53,8 +53,8 @@ struct SetOpState {
   static constexpr uint32_t kMaxPartitionDepth = 4;
 
   struct PendingPartition {
-    TempBlockStream left_file;
-    TempBlockStream right_file;
+    SpillStream left_file;
+    SpillStream right_file;
     uint32_t depth = 0;
   };
 
@@ -78,7 +78,7 @@ struct SetOpState {
     return in_mem_actual_rows;
   }
 
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -95,8 +95,8 @@ struct SetOpState {
   std::vector<int64_t> right_counts;
   uint64_t tracked_count_vec_bytes = 0;
 
-  std::vector<TempBlockStream> left_partitions;
-  std::vector<TempBlockStream> right_partitions;
+  std::vector<SpillStream> left_partitions;
+  std::vector<SpillStream> right_partitions;
   std::vector<PendingPartition> pending_partitions;
 
   uint64_t in_mem_actual_rows = 0;

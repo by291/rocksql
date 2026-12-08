@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Verifies executor hardening deliverables in isolation:
-//   - Task 2: `enable_spill_compression` GUC propagation, `MemoryTracker`
+//   - Task 2: `enable_spill_compression` GUC propagation, `OperatorMemoryPool`
 //     uncompressed spill byte accounting, and `EXPLAIN ANALYZE` `raw=...`
 //     formatting.
 //   - Task 3: Streaming `LEFT`/`FULL` `HashJoin` via `HashJoinProbeOp::Drain()`,
@@ -30,7 +30,7 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
@@ -154,23 +154,22 @@ TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
   EXPECT_EQ(raw_out.find("raw="), std::string::npos) << raw_out;
 }
 
-TEST(ExecHardeningTelemetryTest, MemoryTrackerRecordsUncompressedBytes) {
-  MemoryManager mgr(0);
-  MemoryTracker tracker(&mgr, 64u * 1024u);
+TEST(ExecHardeningTelemetryTest, MemoryPoolRecordsUncompressedBytes) {
+  RootMemoryPool mgr(0);
+  OperatorMemoryPool tracker(&mgr, 64u * 1024u, /*is_spillable=*/true);
 
   // Explicit uncompressed byte count tracks both compressed and logical totals.
-  tracker.RecordSpill(/*bytes=*/4096u, /*runs=*/1u,
-                      /*uncompressed_bytes=*/20000u);
-  EXPECT_EQ(tracker.spilled_bytes(), 4096u);
-  EXPECT_EQ(tracker.spill_count(), 1u);
-  EXPECT_EQ(tracker.spilled_uncompressed_bytes(), 20000u);
+  tracker.RecordSpill(/*raw_bytes=*/20000u, /*disk_bytes=*/4096u, /*runs=*/1u);
+  EXPECT_EQ(tracker.SpilledBytesDisk(), 4096u);
+  EXPECT_EQ(tracker.SpillCount(), 1u);
+  EXPECT_EQ(tracker.SpilledBytesRaw(), 20000u);
 
-  // Omitted `uncompressed_bytes` defaults to `bytes` so legacy callers stay
+  // Zero `raw_bytes` defaults to `disk_bytes` so un-compressed callers stay
   // self-consistent without reporting spurious savings.
-  tracker.RecordSpill(/*bytes=*/1024u, /*runs=*/2u);
-  EXPECT_EQ(tracker.spilled_bytes(), 5120u);
-  EXPECT_EQ(tracker.spill_count(), 3u);
-  EXPECT_EQ(tracker.spilled_uncompressed_bytes(), 21024u);
+  tracker.RecordSpill(/*raw_bytes=*/0u, /*disk_bytes=*/1024u, /*runs=*/2u);
+  EXPECT_EQ(tracker.SpilledBytesDisk(), 5120u);
+  EXPECT_EQ(tracker.SpillCount(), 3u);
+  EXPECT_EQ(tracker.SpilledBytesRaw(), 21024u);
 }
 
 TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
@@ -178,9 +177,9 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
 
   auto run_sort = [&](bool enable_compression, uint64_t* out_disk_bytes,
                       uint64_t* out_raw_bytes) {
-    MemoryManager mgr(0);
+    RootMemoryPool mgr(0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 32u * 1024u;
     ctx.config.spill_dir = tmp.path();
     ctx.config.spill_compression = enable_compression ? SpillCompressionCodec::LZ4
@@ -202,8 +201,8 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
     Pipeline sort_pipe(std::move(src), {}, std::move(sink));
     ASSERT_TRUE(sort_pipe.Execute().ok());
 
-    *out_disk_bytes = state->tracker.spilled_bytes();
-    *out_raw_bytes = state->tracker.spilled_uncompressed_bytes();
+    *out_disk_bytes = state->tracker.SpilledBytesDisk();
+    *out_raw_bytes = state->tracker.SpilledBytesRaw();
 
     // Drain sorted output and verify ascending order + zero memory leak.
     auto sort_src = std::make_unique<SortSource>(state, schema);
@@ -215,7 +214,7 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
     ASSERT_EQ(out_rows.size(), 1200u);
     EXPECT_EQ(out_rows.front()[0].GetInt4(), 1);
     EXPECT_EQ(out_rows.back()[0].GetInt4(), 1200);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   };
 
   uint64_t comp_disk = 0;
@@ -371,9 +370,9 @@ std::vector<std::vector<Value>> PullAllRows(Pipeline* pipe) {
 }  // namespace
 
 TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit) {
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   ExecContext ctx;
-  ctx.services.memory_manager = &mgr;
+  ctx.services.memory_pool = &mgr;
   ctx.config.work_mem_bytes = 4ULL * 1024ULL * 1024ULL;
 
   // 1. `LEFT` and `FULL` with NULL keys, duplicate keys, residual condition
@@ -484,13 +483,13 @@ TEST(ExecHardeningTelemetryTest, StreamingLeftAndFullHashJoinDrainAndEarlyLimit)
   }
 
   EXPECT_LE(pulled_rows, 64u);
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBuild) {
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   ExecContext ctx;
-  ctx.services.memory_manager = &mgr;
+  ctx.services.memory_pool = &mgr;
   ctx.config.enable_aqe = true;
 
   auto run_guarded = [&](bool streaming) {
@@ -563,7 +562,7 @@ TEST(ExecHardeningTelemetryTest, EmptyBuildGuardUpstreamOfLeftJoinStillDrainsBui
 
   run_guarded(/*streaming=*/false);
   run_guarded(/*streaming=*/true);
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
@@ -585,11 +584,11 @@ TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDr
   ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
   auto tbl = std::move(tbl_res).value();
 
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   ParallelExecutor par_exec(4);
 
   ExecContext ctx;
-  ctx.services.memory_manager = &mgr;
+  ctx.services.memory_pool = &mgr;
   ctx.services.parallel_executor = &par_exec;
   ctx.config.max_parallel_workers = 4;
   ctx.config.min_parallel_rows = 1;
@@ -635,17 +634,17 @@ TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDr
   };
   EXPECT_EQ(NormalizeIntRows(sink_ptr->TakeRows()), expected);
   ASSERT_TRUE(db->txn_manager()->Commit(rtxn.get()).ok());
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 TEST(ExecHardeningTelemetryTest, ParallelChainedLeftJoinsCombineCleanly) {
-  MemoryManager mgr(0);
+  RootMemoryPool mgr(0);
   ParallelExecutor par_exec(4);
 
   auto run_chained = [&](uint32_t max_workers) {
     auto cte_reg = std::make_shared<CteExecRegistry>();
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.services.parallel_executor = &par_exec;
     ctx.config.max_parallel_workers = max_workers;
     ctx.config.min_parallel_rows = 1;
@@ -719,7 +718,7 @@ TEST(ExecHardeningTelemetryTest, ParallelChainedLeftJoinsCombineCleanly) {
   const auto par_rows = run_chained(/*max_workers=*/4);
   ASSERT_EQ(seq_rows.size(), 120u);
   EXPECT_EQ(par_rows, seq_rows);
-  EXPECT_EQ(mgr.CurrentBytes(), 0u);
+  EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================

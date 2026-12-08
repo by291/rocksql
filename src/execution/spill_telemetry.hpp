@@ -4,16 +4,16 @@
 // execution/spill_telemetry.hpp — Lightweight Spill Exec & Telemetry Helpers
 // =============================================================================
 //
-// Decouples `TempBlockManager` / spill codec accessors and idempotent
-// `ReportSpillTelemetry()` from `txn/spill_store.hpp` so execution operators
-// backed by `TempBlockManager` / `TempBlockStream` carry zero transitive
+// Decouples `SpillEngine` / spill codec accessors and idempotent
+// `ReportSpillTelemetry()` from `common/io/sorted_spill_file.hpp` so execution
+// operators backed by `SpillEngine` / `SpillStream` carry zero transitive
 // dependency on transaction-layer spill primitives.
 // =============================================================================
 
 #include <cstdint>
 
-#include "common/io/temp_block_manager.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/exec_context.hpp"
 
 namespace rocksql {
@@ -28,12 +28,11 @@ struct PhysicalPlanNode;
                                : SpillCompressionCodec::LZ4;
 }
 
-// Returns the active `TempBlockManager*` from `exec_ctx` (or `nullptr` in
-// standalone unit tests).
-[[nodiscard]] inline TempBlockManager* TempBlockManagerForExec(
+// Returns the active `SpillEngine*` from `exec_ctx` (or `nullptr` in standalone
+// unit tests).
+[[nodiscard]] inline SpillEngine* SpillEngineForExec(
     const ExecContext* exec_ctx) noexcept {
-  return (exec_ctx != nullptr) ? exec_ctx->services.temp_block_manager
-                               : nullptr;
+  return (exec_ctx != nullptr) ? exec_ctx->services.spill_engine : nullptr;
 }
 
 // Returns true iff spill block compression is enabled in `exec_ctx`.
@@ -47,16 +46,16 @@ struct PhysicalPlanNode;
 template <typename TelemetryTable>
 inline void ReportSpillTelemetry(
     TelemetryTable* telemetry, const PhysicalPlanNode* plan_node,
-    const MemoryTracker& tracker, uint64_t* reported_spilled_bytes,
+    const OperatorMemoryPool& tracker, uint64_t* reported_spilled_bytes,
     uint32_t* reported_spill_runs,
     uint64_t* reported_spilled_uncompressed_bytes = nullptr) noexcept {
   if (telemetry == nullptr || plan_node == nullptr) {
     return;
   }
 
-  const uint64_t total_spilled = tracker.spilled_bytes();
-  const uint32_t total_runs = tracker.spill_count();
-  const uint64_t total_uncompressed = tracker.spilled_uncompressed_bytes();
+  const uint64_t total_spilled = tracker.SpilledBytesDisk();
+  const uint32_t total_runs = tracker.SpillCount();
+  const uint64_t total_uncompressed = tracker.SpilledBytesRaw();
   const uint64_t spilled_delta = (total_spilled >= *reported_spilled_bytes)
                                      ? (total_spilled - *reported_spilled_bytes)
                                      : 0;
@@ -72,9 +71,9 @@ inline void ReportSpillTelemetry(
             : 0;
   }
 
-  if (tracker.peak_bytes() > 0 || spilled_delta > 0 || runs_delta > 0 ||
+  if (tracker.PeakBytes() > 0 || spilled_delta > 0 || runs_delta > 0 ||
       uncompressed_delta > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.peak_bytes(), spilled_delta,
+    telemetry->RecordMemoryStats(plan_node, tracker.PeakBytes(), spilled_delta,
                                  runs_delta, uncompressed_delta);
   }
 

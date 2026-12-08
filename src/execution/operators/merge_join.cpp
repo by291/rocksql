@@ -13,7 +13,7 @@
 //   - Handles composite NULL keys safely by testing `CurrentKeyHasNull()`
 //     before comparing keys (NULL-containing keys can never match any row).
 //   - Buffers duplicate right-side key groups in a `TupleDataCollection`
-//     bounded by `MemoryTracker`, spilling seamlessly to `TempBlockStream`
+//     bounded by `OperatorMemoryPool`, spilling seamlessly to `SpillStream`
 //     when `work_mem` is exceeded and unlinking temp files as soon as the group
 //     completes or `Close()` runs.
 //   - Loops state transitions inside `GetData()` until at least one output row
@@ -191,10 +191,12 @@ MergeJoinSource::MergeJoinSource(
     std::unique_ptr<PhysicalExpr> residual_condition, const ExecContext* exec_ctx,
     detail::PipelineTelemetryTable* telemetry,
     const PhysicalPlanNode* plan_node)
-    : tracker_((exec_ctx != nullptr) ? exec_ctx->services.memory_manager : nullptr,
-               (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
-                                     : kDefaultWorkMemBytes,
-               ExecMemoryClass(exec_ctx)),
+    : tracker_(MakeOperatorPool(
+          exec_ctx,
+          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                : kDefaultWorkMemBytes,
+          ((exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
+                                 : kDefaultWorkMemBytes) > 0)),
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
@@ -336,7 +338,7 @@ Status MergeJoinSource::LoadRightGroup() {
         // `group_spill_file_` and reclaim `TupleDataCollection` memory!
         group_spill_file_.Configure(spill_dir_, "merge_join_grp",
                                     SpillCompressionForExec(exec_ctx_),
-                                    TempBlockManagerForExec(exec_ctx_));
+                                    SpillEngineForExec(exec_ctx_));
         spill_rec_buf_.reserve(right_layout_.row_width() + 64);
 
         const uint64_t buffered = right_group_tuples_->RowCount();
@@ -382,8 +384,8 @@ Status MergeJoinSource::LoadRightGroup() {
     if (Status st = group_spill_file_.Flush(); !st.ok()) {
       return st;
     }
-    tracker_.RecordSpill(group_spill_file_.TotalDiskBytes(), 1,
-                         group_spill_file_.TotalUncompressedBytes());
+    tracker_.RecordSpill(group_spill_file_.TotalUncompressedBytes(),
+                         group_spill_file_.TotalDiskBytes(), /*runs=*/1);
   }
 
   // Track per-row match flags for `RIGHT` / `FULL` outer emission.

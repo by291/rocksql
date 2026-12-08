@@ -87,9 +87,9 @@ std::vector<LogicalType> MakeSpillTypes(
 }
 
 // Flushes all currently resident `(left_counts[id], left_tuples[id])` rows into
-// 16 target `TempBlockStream`s using `seed`, freeing in-memory state.
+// 16 target `SpillStream`s using `seed`, freeing in-memory state.
 Status SpillResidentLeftToPartitions(
-    SetOpState* state, std::vector<TempBlockStream>* dst_partitions,
+    SetOpState* state, std::vector<SpillStream>* dst_partitions,
     uint64_t seed, std::string* jsonb_scratch, std::string* spill_buf) {
   const uint64_t row_count =
       (state->left_tuples != nullptr) ? state->left_tuples->RowCount() : 0;
@@ -161,9 +161,10 @@ SetOpState::SetOpState(SetOpKind set_op,
                        const ExecContext* ctx,
                        detail::PipelineTelemetryTable* tel,
                        const PhysicalPlanNode* node)
-    : tracker((ctx != nullptr) ? ctx->services.memory_manager : nullptr,
-              (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
-              ExecMemoryClass(ctx)),
+    : tracker(MakeOperatorPool(
+          ctx, (ctx != nullptr) ? ctx->config.work_mem_bytes : kDefaultWorkMemBytes,
+          ((ctx != nullptr) ? ctx->config.work_mem_bytes
+                            : kDefaultWorkMemBytes) > 0)),
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
@@ -295,7 +296,7 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
                               "setop_r", /*depth=*/0,
                               SetOpState::kNumPartitions,
                               SpillCompressionForExec(state_->exec_ctx),
-                              TempBlockManagerForExec(state_->exec_ctx));
+                              SpillEngineForExec(state_->exec_ctx));
     }
 
     std::vector<Vector> spill_vecs;
@@ -344,7 +345,7 @@ Result<SinkResult> SetOpSink::Consume(const DataChunk& chunk) {
     InitSpillPartitionFiles(&state_->left_partitions, state_->spill_dir,
                             "setop_l", /*depth=*/0, SetOpState::kNumPartitions,
                             SpillCompressionForExec(state_->exec_ctx),
-                            TempBlockManagerForExec(state_->exec_ctx));
+                            SpillEngineForExec(state_->exec_ctx));
     state_->spilled = true;
     return SpillResidentLeftToPartitions(
         state_.get(), &state_->left_partitions, seed0, &jsonb_scratch,
@@ -439,7 +440,7 @@ Status SetOpSink::Finalize() {
     // Left sink finished: flush left spill partitions so right sink can check
     // exact record counts (leaving files readable for `SetOpSource`).
     if (state_->spilled) {
-      for (TempBlockStream& part : state_->left_partitions) {
+      for (SpillStream& part : state_->left_partitions) {
         if (part.RecordCount() == 0) {
           part.Reset();
           continue;
@@ -448,8 +449,8 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
-        state_->tracker.RecordSpill(part.TotalDiskBytes(), 1,
-                                    part.TotalUncompressedBytes());
+        state_->tracker.RecordSpill(part.TotalUncompressedBytes(),
+                                    part.TotalDiskBytes(), /*runs=*/1);
       }
     }
     return Status::Ok();
@@ -477,7 +478,7 @@ Status SetOpSink::Finalize() {
   } else {
     const bool is_intersect = IsSetOpIntersect(state_->op);
     for (size_t p = 0; p < state_->left_partitions.size(); ++p) {
-      TempBlockStream& lf = state_->left_partitions[p];
+      SpillStream& lf = state_->left_partitions[p];
       if (lf.RecordCount() == 0) {
         lf.Reset();
         if (p < state_->right_partitions.size()) {
@@ -486,7 +487,7 @@ Status SetOpSink::Finalize() {
         continue;
       }
 
-      TempBlockStream rf;
+      SpillStream rf;
       if (p < state_->right_partitions.size()) {
         rf = std::move(state_->right_partitions[p]);
       }
@@ -496,8 +497,8 @@ Status SetOpSink::Finalize() {
           state_->Cleanup();
           return st;
         }
-        state_->tracker.RecordSpill(rf.TotalDiskBytes(), 1,
-                                    rf.TotalUncompressedBytes());
+        state_->tracker.RecordSpill(rf.TotalUncompressedBytes(),
+                                    rf.TotalDiskBytes(), /*runs=*/1);
       } else {
         rf.Reset();
         if (is_intersect) {
@@ -558,19 +559,19 @@ Status SetOpSource::LoadNextPartition() {
 
     const uint64_t seed = HashSeedForDepth(part.depth + 1);
     bool re_partitioned = false;
-    std::vector<TempBlockStream> child_left;
-    std::vector<TempBlockStream> child_right;
+    std::vector<SpillStream> child_left;
+    std::vector<SpillStream> child_right;
 
     auto start_repartition = [&]() -> Status {
       const SpillCompressionCodec compress =
           SpillCompressionForExec(state_->exec_ctx);
-      TempBlockManager* tbm = TempBlockManagerForExec(state_->exec_ctx);
+      SpillEngine* engine = SpillEngineForExec(state_->exec_ctx);
       InitSpillPartitionFiles(&child_left, state_->spill_dir, "setop_l",
                               part.depth + 1, SetOpState::kNumPartitions,
-                              compress, tbm);
+                              compress, engine);
       InitSpillPartitionFiles(&child_right, state_->spill_dir, "setop_r",
                               part.depth + 1, SetOpState::kNumPartitions,
-                              compress, tbm);
+                              compress, engine);
       re_partitioned = true;
       return SpillResidentLeftToPartitions(
           state_.get(), &child_left, seed, &jsonb_scratch, &spill_buf);
@@ -579,7 +580,7 @@ Status SetOpSource::LoadNextPartition() {
     // 1. Load left partition file into `left_tuples + ht + left_counts`
     //    (recursively re-partitioning if `work_mem` is exceeded with >1 key).
     {
-      TempBlockStream::Reader lreader = part.left_file.NewReader();
+      SpillStream::Reader lreader = part.left_file.NewReader();
       if (!lreader.status().ok()) {
         return lreader.status();
       }
@@ -681,7 +682,7 @@ Status SetOpSource::LoadNextPartition() {
     //    enqueue non-empty child pairs at `depth + 1`, and continue.
     if (re_partitioned) {
       if (part.right_file.RecordCount() > 0) {
-        TempBlockStream::Reader rreader = part.right_file.NewReader();
+        SpillStream::Reader rreader = part.right_file.NewReader();
         if (!rreader.status().ok()) {
           return rreader.status();
         }
@@ -741,15 +742,16 @@ Status SetOpSource::LoadNextPartition() {
         if (Status st = child_left[p].Flush(); !st.ok()) {
           return st;
         }
-        state_->tracker.RecordSpill(child_left[p].TotalDiskBytes(), 1,
-                                    child_left[p].TotalUncompressedBytes());
+        state_->tracker.RecordSpill(child_left[p].TotalUncompressedBytes(),
+                                    child_left[p].TotalDiskBytes(), /*runs=*/1);
 
         if (child_right[p].RecordCount() > 0) {
           if (Status st = child_right[p].Flush(); !st.ok()) {
             return st;
           }
-          state_->tracker.RecordSpill(child_right[p].TotalDiskBytes(), 1,
-                                      child_right[p].TotalUncompressedBytes());
+          state_->tracker.RecordSpill(child_right[p].TotalUncompressedBytes(),
+                                      child_right[p].TotalDiskBytes(),
+                                      /*runs=*/1);
         } else {
           child_right[p].Reset();
           if (is_intersect) {
@@ -771,7 +773,7 @@ Status SetOpSource::LoadNextPartition() {
     // 3. Probe resident left hash table with `part.right_file`, then unlink
     //    `right_file` and release `ht` RAM immediately.
     if (part.right_file.RecordCount() > 0) {
-      TempBlockStream::Reader rreader = part.right_file.NewReader();
+      SpillStream::Reader rreader = part.right_file.NewReader();
       if (!rreader.status().ok()) {
         return rreader.status();
       }

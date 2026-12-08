@@ -90,9 +90,8 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.activity = activity_.get();
   ctx.session_registry = (db_ != nullptr) ? db_->session_registry() : nullptr;
   ctx.seq_state = &seq_state_;
-  ctx.memory_manager = (db_ != nullptr) ? db_->memory_manager() : nullptr;
-  ctx.temp_block_manager =
-      (db_ != nullptr) ? db_->temp_block_manager() : nullptr;
+  ctx.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
+  ctx.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
   ctx.parallel_executor =
       (db_ != nullptr) ? db_->parallel_executor() : nullptr;
   ctx.olap_gate = (db_ != nullptr) ? db_->olap_gate() : nullptr;

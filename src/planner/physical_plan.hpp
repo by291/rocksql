@@ -248,7 +248,7 @@ struct PhysicalIndexScanNode : PhysicalPlanNode {
 
 // Multi-index PK-RID merge scan combining `2..8` index branches via sorted
 // deduplicated PK union (`BITMAP_OR`) or intersection (`BITMAP_AND`), with
-// `MemoryTracker` `work_mem` fallback to full-width-filtered `SeqScan`.
+// `OperatorMemoryPool` `work_mem` fallback to full-width-filtered `SeqScan`.
 struct PhysicalMultiIndexScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   MultiIndexCombineOp combine_op = MultiIndexCombineOp::BITMAP_OR;

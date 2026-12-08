@@ -30,18 +30,18 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/memory_pool.hpp"
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
-#include "common/memory_manager.hpp"
 #include "runtime/tuple_data_collection.hpp"
 
 namespace rocksql {
 
 // 64-byte cache-line-aligned Blocked Bloom Filter using 4 bit probes per
-// 64-bit canonical hash. All memory is reserved through `MemoryTracker` via
-// `TryReserve` so global `max_query_memory_bytes` caps degrade gracefully to
-// Min/Max without aborting queries.
+// 64-bit canonical hash. All memory is reserved through `OperatorMemoryPool`
+// via `TryReserve` so global `max_query_memory_bytes` caps degrade gracefully
+// to Min/Max without aborting queries.
 class BlockedBloomFilter {
  public:
   struct alignas(64) Block {
@@ -59,7 +59,7 @@ class BlockedBloomFilter {
   // Initializes a power-of-2 block array sized for `expected_keys` (~12 bits
   // per key, capped at `max_bytes`). On `TryReserve` failure, halves the block
   // count down to 1 block or disables the Bloom filter cleanly.
-  void Init(size_t expected_keys, MemoryTracker* tracker,
+  void Init(size_t expected_keys, OperatorMemoryPool* tracker,
             size_t max_bytes = 256ULL * 1024ULL);
 
   // Releases tracked bytes and disables the Bloom filter.
@@ -88,7 +88,7 @@ class BlockedBloomFilter {
   }
 
  private:
-  MemoryTracker* tracker_ = nullptr;
+  OperatorMemoryPool* tracker_ = nullptr;
   std::vector<Block> blocks_;
   size_t num_blocks_ = 0;
   uint64_t reserved_bytes_ = 0;
@@ -112,17 +112,23 @@ struct RuntimeFilterState {
   // dense `uint64_t` bitset (`<= 520` bytes per filter).
   static constexpr int64_t kMaxDenseBitsetSpan = 4096;
 
-  // Single-column Runtime Filter constructor.
+  // Single-column Runtime Filter constructors.
   explicit RuntimeFilterState(uint32_t id, LogicalType type,
-                              MemoryManager* mem_mgr = nullptr,
+                              RootMemoryPool* mem_mgr = nullptr,
                               uint64_t work_mem_bytes = kDefaultWorkMemBytes,
                               MemoryClass mem_class = MemoryClass::STANDARD);
+  RuntimeFilterState(uint32_t id, LogicalType type,
+                     std::shared_ptr<QueryMemoryPool> query_pool,
+                     uint64_t work_mem_bytes);
 
-  // Multi-column composite Runtime Filter constructor (`key_types.size() >= 2`).
+  // Multi-column composite Runtime Filter constructors (`key_types.size() >= 2`).
   explicit RuntimeFilterState(uint32_t id, std::vector<LogicalType> key_types,
-                              MemoryManager* mem_mgr = nullptr,
+                              RootMemoryPool* mem_mgr = nullptr,
                               uint64_t work_mem_bytes = kDefaultWorkMemBytes,
                               MemoryClass mem_class = MemoryClass::STANDARD);
+  RuntimeFilterState(uint32_t id, std::vector<LogicalType> key_types,
+                     std::shared_ptr<QueryMemoryPool> query_pool,
+                     uint64_t work_mem_bytes);
 
   ~RuntimeFilterState() noexcept;
 
@@ -213,7 +219,7 @@ struct RuntimeFilterState {
 
   // `tracker` MUST be declared FIRST so `bloom` and exact/bitset storage
   // release tracked bytes strictly before `tracker` destructs.
-  MemoryTracker tracker;
+  OperatorMemoryPool tracker;
 
   uint32_t filter_id = 0;
   bool is_composite = false;

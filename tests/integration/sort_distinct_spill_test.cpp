@@ -12,7 +12,7 @@
 //      all 13 types, NULL placement, multi-key stability, wide payloads, and
 //      > 32 runs exercising multi-pass compaction + `EXPLAIN ANALYZE` telemetry.
 //   3. Early `LIMIT` termination over spilled `Sort` & `Distinct` guaranteeing
-//      zero leaked `.spill` files and `MemoryManager::CurrentBytes() == 0`.
+//      zero leaked `.spill` files and `RootMemoryPool::QueryCurrentBytes() == 0`.
 //   4. Partitioned Grace-Hash `Distinct` equivalence (`work_mem = '64kB'` vs
 //      `'64MB'`) across NULLs, `-0.0`/`+0.0`/`NaN`, `INTERVAL '1 mon'` vs
 //      `'30 days'`, `JSONB '1'` vs `'1.0'`, and wide strings triggering
@@ -35,7 +35,7 @@
 
 #include "common/config.hpp"
 #include "common/jsonb_utils.hpp"
-#include "common/memory_manager.hpp"
+#include "common/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -274,14 +274,14 @@ TEST_F(SortDistinctSpillTest,
   const QueryResult in_mem = ExecSingle(sess.get(), query);
   ASSERT_EQ(in_mem.rows.size(), 1200U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 2. External spilled sort (`work_mem = '64kB'`).
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   const QueryResult spilled = ExecSingle(sess.get(), query);
   ExpectExactRows(spilled.rows, in_mem.rows);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 3. Stability check: sort by constant/low-cardinality key `grp` ONLY and
   // verify arrival order (`id` ascending from PK scan) is preserved identically
@@ -303,7 +303,7 @@ TEST_F(SortDistinctSpillTest,
   EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("runs="), std::string::npos) << plan_text;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 5. Early LIMIT 10 termination over spilled sort must return exact top-10
   // rows and immediately unlink all spill files & free memory.
@@ -313,7 +313,7 @@ TEST_F(SortDistinctSpillTest,
                                                  in_mem.rows.begin() + 10);
   ExpectExactRows(limited.rows, expected_top10);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -362,13 +362,13 @@ TEST_F(SortDistinctSpillTest,
   ASSERT_GT(in_mem.rows.size(), 400U);
   ASSERT_LT(in_mem.rows.size(), 500U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
   const QueryResult spilled = ExecSingle(sess.get(), query);
   ExpectPgEquivalentRows(spilled.rows, in_mem.rows);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // EXPLAIN ANALYZE on pure SELECT DISTINCT (without outer Sort) confirms
   // Distinct itself spilled and reported telemetry.
@@ -379,14 +379,14 @@ TEST_F(SortDistinctSpillTest,
   EXPECT_NE(plan_text.find("memory="), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // Early LIMIT 5 over spilled SELECT DISTINCT leaves zero temp files/memory.
   const QueryResult limited = ExecSingle(
       sess.get(), "SELECT DISTINCT k, f, iv, doc FROM dist_t LIMIT 5");
   EXPECT_EQ(limited.rows.size(), 5U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -415,7 +415,7 @@ TEST_F(SortDistinctSpillTest, GlobalMaxQueryMemoryForcesSpillCleanly) {
   const std::string plan_text = explain.rows[0][0].GetText();
   EXPECT_NE(plan_text.find("spill="), std::string::npos) << plan_text;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // Distinct must also spill cleanly under tight `max_query_memory_bytes`
   // without bogus runaway recursion or leaked temp files.
@@ -425,7 +425,7 @@ TEST_F(SortDistinctSpillTest, GlobalMaxQueryMemoryForcesSpillCleanly) {
   const std::string dist_plan = explain_dist.rows[0][0].GetText();
   EXPECT_NE(dist_plan.find("spill="), std::string::npos) << dist_plan;
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -465,7 +465,7 @@ TEST_F(SortDistinctSpillTest,
       ExecSingle(sess.get(), "SELECT DISTINCT payload FROM skew_dist");
   EXPECT_EQ(rows.rows.size(), 700U);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -498,7 +498,7 @@ TEST_F(SortDistinctSpillTest,
     EXPECT_EQ(sort_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
   }
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   auto dist_cancel = sess->Execute(
       "SELECT DISTINCT a.body || '_' || g::text "
@@ -508,7 +508,7 @@ TEST_F(SortDistinctSpillTest,
     EXPECT_EQ(dist_cancel.status().sql_state(), SqlState::QUERY_CANCELED);
   }
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }
@@ -554,7 +554,7 @@ TEST_F(SortDistinctSpillTest,
                 .GetInt8(),
             300);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 3. Spilled Distinct inside InitPlan subquery AND unexecuted SubPlan must
   // NEVER emit `(memory=...)` on `(never executed)`.
@@ -580,10 +580,10 @@ TEST_F(SortDistinctSpillTest,
       "WHERE d.body = (SELECT body FROM edge_t ORDER BY body DESC LIMIT 1)");
   EXPECT_EQ(initplan_res.rows[0][0].GetInt8(), 1);
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   // 4. Early ClosePortal while a spilled Sort streaming portal is suspended
-  // mid-stream must unlink all `.spill` files and drop CurrentBytes() to 0.
+  // mid-stream must unlink all `.spill` files and drop QueryCurrentBytes() to 0.
   ASSERT_TRUE(sess->Parse("spilled_sort_stmt",
                           "SELECT id, body FROM edge_t ORDER BY body DESC", {})
                   .ok());
@@ -596,7 +596,7 @@ TEST_F(SortDistinctSpillTest,
 
   ASSERT_TRUE(sess->ClosePortal("spilled_portal").ok());
   EXPECT_EQ(CountSpillFiles(), 0U);
-  EXPECT_EQ(db_->memory_manager()->CurrentBytes(), 0U);
+  EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0U);
 
   sess.reset();
 }

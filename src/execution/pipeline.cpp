@@ -36,8 +36,12 @@
 
 namespace rocksql {
 
-SubqueryExecCache::SubqueryExecCache(MemoryManager* mgr, MemoryClass mem_class)
-    : tracker(mgr, /*work_mem_bytes=*/0, mem_class) {}
+SubqueryExecCache::SubqueryExecCache(RootMemoryPool* mgr, MemoryClass mem_class)
+    : tracker(mgr, /*work_mem_bytes=*/0, /*is_spillable=*/false, mem_class) {}
+SubqueryExecCache::SubqueryExecCache(
+    std::shared_ptr<QueryMemoryPool> query_pool)
+    : tracker(std::move(query_pool), /*work_mem_bytes=*/0,
+              /*is_spillable=*/false) {}
 SubqueryExecCache::~SubqueryExecCache() = default;
 
 namespace detail {
@@ -85,8 +89,8 @@ QueryResultSink::QueryResultSink(const ExecContext* exec_ctx,
                                  bool discard_results)
     : exec_ctx_(exec_ctx),
       discard_results_(discard_results),
-      tracker_(exec_ctx != nullptr ? exec_ctx->services.memory_manager : nullptr,
-               /*work_mem_bytes=*/0, ExecMemoryClass(exec_ctx)) {}
+      tracker_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
+                                /*is_spillable=*/false)) {}
 
 Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
   const size_t row_count = chunk.size();
@@ -163,11 +167,11 @@ Result<SinkResult> QueryResultSink::Consume(const DataChunk& chunk) {
 Status QueryResultSink::Finalize() { return Status::Ok(); }
 
 std::vector<DataChunk> QueryResultSink::TakeChunks(
-    MemoryTracker* dst_tracker) noexcept {
-  if (dst_tracker != nullptr) {
-    tracker_.TransferBytesTo(dst_tracker, tracker_.used_bytes());
+    OperatorMemoryPool* dst_pool) noexcept {
+  if (dst_pool != nullptr) {
+    tracker_.TransferTo(*dst_pool, tracker_.UsedBytes());
   } else {
-    tracker_.Release(tracker_.used_bytes());
+    tracker_.Release(tracker_.UsedBytes());
   }
   total_rows_ = 0;
   last_chunk_tracked_bytes_ = 0;
@@ -188,7 +192,7 @@ std::vector<std::vector<Value>> QueryResultSink::TakeRows() {
     }
   }
 
-  tracker_.Release(tracker_.used_bytes());
+  tracker_.Release(tracker_.UsedBytes());
   chunks_.clear();
   total_rows_ = 0;
   last_chunk_tracked_bytes_ = 0;
@@ -208,7 +212,7 @@ Status QueryResultSink::CombineTypedWorkers(
   chunks_.reserve(chunks_.size() + extra_chunks);
 
   for (QueryResultSink* worker : worker_sinks) {
-    const uint64_t worker_bytes = worker->tracker_.used_bytes();
+    const uint64_t worker_bytes = worker->tracker_.UsedBytes();
 
     if (column_types_.empty() && !worker->column_types_.empty()) {
       column_types_ = worker->column_types_;
@@ -224,10 +228,10 @@ Status QueryResultSink::CombineTypedWorkers(
       total_rows_ += worker->total_rows_;
     }
 
-    // Transfer tracked bytes directly without inflating `PeakBytes()` or
-    // double-counting against `MemoryManager::MaxQueryMemoryBytes()`.
+    // Transfer tracked bytes directly without inflating `QueryPeakBytes()` or
+    // double-counting against `RootMemoryPool::MaxQueryMemoryBytes()`.
     if (worker_bytes > 0) {
-      worker->tracker_.TransferBytesTo(&tracker_, worker_bytes);
+      worker->tracker_.TransferTo(tracker_, worker_bytes);
     }
 
     worker->chunks_.clear();

@@ -187,7 +187,7 @@ TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
   auto engine = std::move(eng_res).value();
 
   // Configure a tiny `spill_bytes` threshold so we also verify RYOW shadowing
-  // when `TxnWriteBuffer` has spilled local writes to `SortedSpillStore`.
+  // when `TxnWriteBuffer` has spilled local writes to `SortedSpillFile`.
   TxnBufferConfig spill_cfg;
   spill_cfg.spill_dir = tmp.path() + "/tmp";
   spill_cfg.spill_bytes = 256;

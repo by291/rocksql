@@ -3,9 +3,9 @@
 // =============================================================================
 //
 // Exercises all subsystems:
-//   - Task 1: Wait-free cooperative `MemoryManager` dynamic arbitration
+//   - Task 1: Wait-free cooperative `RootMemoryPool` dynamic arbitration
 //             (`EffectiveWorkMemBytes`, non-zero floor guard, split spillable /
-//             non-spillable counters, `MemoryTracker::TransferBytesTo`).
+//             non-spillable counters, `OperatorMemoryPool::TransferTo`).
 //   - Task 2: Chunk memory estimation (`EstimateChunkMemoryBytes`), owned
 //             coalescing (`AppendChunkRows`), memory-tracked chunk-backed
 //             `QueryResultSink`, and zero-spike `CombineWorkerSinks`.
@@ -40,7 +40,8 @@
 #include "common/value.hpp"
 #include "runtime/data_chunk.hpp"
 #include "execution/exec_context.hpp"
-#include "common/memory_manager.hpp"
+#include "common/io/spill_engine.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/window_setop_operators.hpp"
 #include "execution/tuple_utils.hpp"
@@ -55,93 +56,105 @@ namespace rocksql {
 namespace {
 
 // -----------------------------------------------------------------------------
-// Task 1: Cooperative Wait-Free MemoryManager Arbitration & TransferBytesTo
+// Task 1: Cooperative Wait-Free RootMemoryPool Arbitration & TransferTo
 // -----------------------------------------------------------------------------
 
-TEST(WindowPagedSpillTest, MemoryManagerCooperativeArbitrationFloorTransferAndStress) {
+TEST(WindowPagedSpillTest, MemoryPoolCooperativeArbitrationFloorTransferAndStress) {
   constexpr uint64_t kKiB = 1024ULL;
 
   // 1. Unlimited fast path (`max_query_memory_bytes == 0`): zero registration
   //    overhead and `EffectiveWorkMemBytes() == work_mem_bytes()`.
   {
-    MemoryManager unlimited_mgr(/*max_query_memory_bytes=*/0);
-    MemoryTracker t(&unlimited_mgr, 256 * kKiB);
+    RootMemoryPool unlimited_mgr(/*max_query_memory_bytes=*/0);
+    OperatorMemoryPool t(&unlimited_mgr, 256 * kKiB, /*is_spillable=*/true);
 
     EXPECT_EQ(t.EffectiveWorkMemBytes(), 256 * kKiB);
-    EXPECT_EQ(unlimited_mgr.ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(unlimited_mgr.ActiveSpillableGroups(), 0u);
 
     t.Reserve(128 * kKiB);
-    EXPECT_EQ(unlimited_mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(unlimited_mgr.CurrentBytes(), 128 * kKiB);
+    EXPECT_EQ(unlimited_mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(unlimited_mgr.QueryCurrentBytes(), 128 * kKiB);
     EXPECT_EQ(t.EffectiveWorkMemBytes(), 256 * kKiB);
     EXPECT_FALSE(t.ShouldSpill(64 * kKiB));
     EXPECT_TRUE(t.ShouldSpill(200 * kKiB));
 
     t.Release(128 * kKiB);
-    EXPECT_EQ(unlimited_mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(unlimited_mgr.QueryCurrentBytes(), 0u);
   }
 
-  // 2. Cooperative multi-operator arbitration (`M = 512 KiB`, `W = 512 KiB`):
-  //    lone operator gets full 512 KiB; arriving peers tighten `EffectiveWorkMem`
-  //    fairly to `pool / N`, causing over-budget incumbents to spill proactively.
+  // 2. Cooperative multi-operator arbitration (`M = 512 KiB`, `W = 512 KiB`,
+  //    85% OLAP soft cushion `eff_cap = 445,644`): lone operator gets full soft
+  //    cap; arriving peers tighten `EffectiveWorkMem` fairly to `pool / N`,
+  //    causing over-budget incumbents to spill proactively.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/512 * kKiB);
-    MemoryTracker t1(&mgr, 512 * kKiB);
-    MemoryTracker t2(&mgr, 512 * kKiB);
-    MemoryTracker t3(&mgr, 512 * kKiB);
-    MemoryTracker t4(&mgr, 512 * kKiB);
+    constexpr uint64_t kGlobalCap = 512 * kKiB;
+    constexpr uint64_t kSoftCap =
+        (kGlobalCap / RootMemoryPool::kOlapSpillSoftRatioDen) *
+            RootMemoryPool::kOlapSpillSoftRatioNum +
+        ((kGlobalCap % RootMemoryPool::kOlapSpillSoftRatioDen) *
+         RootMemoryPool::kOlapSpillSoftRatioNum) /
+            RootMemoryPool::kOlapSpillSoftRatioDen;
 
-    // Unused trackers do not register until their `0 -> >0` transition.
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(t1.EffectiveWorkMemBytes(), 512 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/kGlobalCap);
+    OperatorMemoryPool t1(&mgr, 512 * kKiB, /*is_spillable=*/true);
+    OperatorMemoryPool t2(&mgr, 512 * kKiB, /*is_spillable=*/true);
+    OperatorMemoryPool t3(&mgr, 512 * kKiB, /*is_spillable=*/true);
+    OperatorMemoryPool t4(&mgr, 512 * kKiB, /*is_spillable=*/true);
+
+    // Unused pools do not register until their `0 -> >0` transition.
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(t1.EffectiveWorkMemBytes(), kSoftCap);
 
     t1.Reserve(300 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
-    EXPECT_EQ(mgr.SpillableBytes(), 300 * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
+    EXPECT_EQ(mgr.OlapSpillableBytes(), 300 * kKiB);
     EXPECT_EQ(mgr.NonSpillableBytes(), 0u);
-    EXPECT_EQ(t1.EffectiveWorkMemBytes(), 512 * kKiB);
+    EXPECT_EQ(t1.EffectiveWorkMemBytes(), kSoftCap);
     EXPECT_FALSE(t1.ShouldSpill(64 * kKiB));
 
-    // Three concurrent peers arrive (`N = 4`, `total_used > M / 2`): fair share
-    // tightens to `512 KiB / 4 = 128 KiB`, so `t1` (holding 300 KiB) sees
+    // Three concurrent peers arrive (`N = 4`, `total_used > eff_cap / 2`):
+    // fair share tightens to `kSoftCap / 4`, so `t1` (holding 300 KiB) sees
     // `ShouldSpill() == true` immediately while `t2..t4` still have headroom.
     t2.Reserve(32 * kKiB);
     t3.Reserve(32 * kKiB);
     t4.Reserve(32 * kKiB);
 
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 4u);
-    EXPECT_EQ(t1.EffectiveWorkMemBytes(), 128 * kKiB);
-    EXPECT_EQ(t2.EffectiveWorkMemBytes(), 128 * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 4u);
+    EXPECT_EQ(t1.EffectiveWorkMemBytes(), kSoftCap / 4u);
+    EXPECT_EQ(t2.EffectiveWorkMemBytes(), kSoftCap / 4u);
     EXPECT_TRUE(t1.ShouldSpill(0));
     EXPECT_FALSE(t2.ShouldSpill(32 * kKiB));
 
     // Releasing `t1` down to 0 unregisters it (`N = 3`) and immediately frees
-    // headroom back to remaining active trackers.
+    // headroom back to remaining active pools.
     t1.Release(300 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 3u);
-    EXPECT_GE(t2.EffectiveWorkMemBytes(), 512 * kKiB / 3);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 3u);
+    EXPECT_GE(t2.EffectiveWorkMemBytes(), kSoftCap / 3u);
 
     t2.Release(32 * kKiB);
     t3.Release(32 * kKiB);
     t4.Release(32 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 
-  // 3. Review Focus #1 — Non-zero floor guard & no 1-row spill thrash when
-  //    non-spillable RAM (`QueryResultSink`) temporarily exceeds `M`.
+  // 3. Non-zero floor guard & no 1-row spill thrash when non-spillable RAM
+  //    (`QueryResultSink`) temporarily exceeds `M`.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/512 * kKiB);
-    MemoryTracker non_spill(&mgr, /*work_mem_bytes=*/0);
-    MemoryTracker spill_op(&mgr, /*work_mem_bytes=*/512 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/512 * kKiB);
+    OperatorMemoryPool non_spill(&mgr, /*work_mem_bytes=*/0,
+                                 /*is_spillable=*/false);
+    OperatorMemoryPool spill_op(&mgr, /*work_mem_bytes=*/512 * kKiB,
+                                /*is_spillable=*/true);
 
     non_spill.Reserve(600 * kKiB);
     EXPECT_EQ(mgr.NonSpillableBytes(), 600 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
 
     // Must NEVER return 0 (`UNLIMITED` sentinel) or drop below `64 KiB` floor!
-    EXPECT_EQ(mgr.ComputeArbitratedBudget(512 * kKiB, 0),
-              MemoryManager::kMinArbitratedWorkMemBytes);
+    EXPECT_EQ(
+        mgr.ComputeArbitratedBudget(512 * kKiB, 0, MemoryClass::STANDARD),
+        RootMemoryPool::kMinArbitratedWorkMemBytes);
     EXPECT_EQ(spill_op.EffectiveWorkMemBytes(), 64 * kKiB);
 
     // Must NOT trigger 1-row thrash while `used + add <= min_floor (64 KiB)`,
@@ -152,83 +165,85 @@ TEST(WindowPagedSpillTest, MemoryManagerCooperativeArbitrationFloorTransferAndSt
     EXPECT_TRUE(spill_op.ShouldSpill(17 * kKiB));
 
     // Tiny explicit `work_mem < 64 KiB` is still strictly respected.
-    MemoryTracker tiny_op(&mgr, /*work_mem_bytes=*/16 * kKiB);
+    OperatorMemoryPool tiny_op(&mgr, /*work_mem_bytes=*/16 * kKiB,
+                               /*is_spillable=*/true);
     EXPECT_EQ(tiny_op.EffectiveWorkMemBytes(), 16 * kKiB);
     EXPECT_FALSE(tiny_op.ShouldSpill(16 * kKiB));
     EXPECT_TRUE(tiny_op.ShouldSpill(17 * kKiB));
 
     spill_op.Release(48 * kKiB);
     non_spill.Release(600 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 
-  // 4. Failed `TryReserve()` must NOT leak `ActiveSpillableTrackers()`.
+  // 4. Failed `TryReserve()` must NOT leak `ActiveSpillableGroups()`.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/128 * kKiB);
-    MemoryTracker holder(&mgr, 128 * kKiB);
-    MemoryTracker probe(&mgr, 128 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/128 * kKiB);
+    OperatorMemoryPool holder(&mgr, 128 * kKiB, /*is_spillable=*/true);
+    OperatorMemoryPool probe(&mgr, 128 * kKiB, /*is_spillable=*/true);
 
     ASSERT_TRUE(holder.TryReserve(100 * kKiB));
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
 
     EXPECT_FALSE(probe.TryReserve(64 * kKiB));
-    EXPECT_EQ(probe.used_bytes(), 0u);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    EXPECT_EQ(probe.UsedBytes(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
 
     holder.Release(100 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 
-  // 5. `TransferBytesTo()` moves bytes across trackers on the same
-  //    `MemoryManager` with ZERO `PeakBytes()` doubling.
+  // 5. `TransferTo()` moves bytes across pools on the same
+  //    `RootMemoryPool` with ZERO `QueryPeakBytes()` doubling.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/512 * kKiB);
-    MemoryTracker src(&mgr, 256 * kKiB);
-    MemoryTracker dst(&mgr, 256 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/512 * kKiB);
+    OperatorMemoryPool src(&mgr, 256 * kKiB, /*is_spillable=*/true);
+    OperatorMemoryPool dst(&mgr, 256 * kKiB, /*is_spillable=*/true);
 
     src.Reserve(100 * kKiB);
-    EXPECT_EQ(mgr.CurrentBytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
 
-    src.TransferBytesTo(&dst, 100 * kKiB);
-    EXPECT_EQ(src.used_bytes(), 0u);
-    EXPECT_EQ(dst.used_bytes(), 100 * kKiB);
-    EXPECT_EQ(dst.peak_bytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.CurrentBytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.PeakBytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 1u);
+    src.TransferTo(dst, 100 * kKiB);
+    EXPECT_EQ(src.UsedBytes(), 0u);
+    EXPECT_EQ(dst.UsedBytes(), 100 * kKiB);
+    EXPECT_EQ(dst.PeakBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 1u);
 
     // Cross-category transfer (spillable -> non-spillable) also preserves
-    // `CurrentBytes()` and `PeakBytes()` while updating split counters.
-    MemoryTracker non_spill_dst(&mgr, 0);
-    dst.TransferBytesTo(&non_spill_dst, 100 * kKiB);
-    EXPECT_EQ(dst.used_bytes(), 0u);
-    EXPECT_EQ(non_spill_dst.used_bytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.SpillableBytes(), 0u);
+    // `QueryCurrentBytes()` and `QueryPeakBytes()` while updating split counters.
+    OperatorMemoryPool non_spill_dst(&mgr, 0, /*is_spillable=*/false);
+    dst.TransferTo(non_spill_dst, 100 * kKiB);
+    EXPECT_EQ(dst.UsedBytes(), 0u);
+    EXPECT_EQ(non_spill_dst.UsedBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.OlapSpillableBytes(), 0u);
     EXPECT_EQ(mgr.NonSpillableBytes(), 100 * kKiB);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
-    EXPECT_EQ(mgr.PeakBytes(), 100 * kKiB);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
+    EXPECT_EQ(mgr.QueryPeakBytes(), 100 * kKiB);
   }
 
   // 6. 8-thread concurrent reserve/release/transfer stress test.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/1024 * kKiB);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/1024 * kKiB);
     std::vector<std::thread> threads;
     threads.reserve(8);
 
     for (int tid = 0; tid < 8; ++tid) {
       threads.emplace_back([&mgr, tid]() {
-        MemoryTracker a(&mgr, 256 * kKiB);
-        MemoryTracker b(&mgr, (tid % 2 == 0) ? 256 * kKiB : 0);
+        const bool b_spill = (tid % 2 == 0);
+        OperatorMemoryPool a(&mgr, 256 * kKiB, /*is_spillable=*/true);
+        OperatorMemoryPool b(&mgr, b_spill ? 256 * kKiB : 0, b_spill);
 
         for (int iter = 0; iter < 500; ++iter) {
           a.Reserve(4 * kKiB);
           (void)a.EffectiveWorkMemBytes();
           (void)a.ShouldSpill(8 * kKiB);
-          a.TransferBytesTo(&b, 2 * kKiB);
+          a.TransferTo(b, 2 * kKiB);
           a.Release(2 * kKiB);
           b.Release(2 * kKiB);
         }
@@ -239,10 +254,10 @@ TEST(WindowPagedSpillTest, MemoryManagerCooperativeArbitrationFloorTransferAndSt
       th.join();
     }
 
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
-    EXPECT_EQ(mgr.SpillableBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(mgr.OlapSpillableBytes(), 0u);
     EXPECT_EQ(mgr.NonSpillableBytes(), 0u);
-    EXPECT_EQ(mgr.ActiveSpillableTrackers(), 0u);
+    EXPECT_EQ(mgr.ActiveSpillableGroups(), 0u);
   }
 }
 
@@ -300,17 +315,17 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
   //    slots), exact `EstimateChunkMemoryBytes` accounting, and lazy `rows()`
   //    invalidation on subsequent `Consume()` / `TakeChunks()`.
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
 
     QueryResultSink sink(&ctx);
     DataChunk single = make_batch(1, 1);
     ASSERT_TRUE(sink.Consume(single).ok());
 
     EXPECT_EQ(sink.total_rows(), 1u);
-    EXPECT_GT(mgr.CurrentBytes(), 0u);
-    EXPECT_EQ(mgr.NonSpillableBytes(), mgr.CurrentBytes());
+    EXPECT_GT(mgr.QueryCurrentBytes(), 0u);
+    EXPECT_EQ(mgr.NonSpillableBytes(), mgr.QueryCurrentBytes());
 
     // Feed 50 small batches (10 rows each = 500 more rows): chunk 0 stayed
     // tight (cap == 1), chunk 1 allocates `kStandardVectorSize (1024)` and
@@ -321,11 +336,11 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
     }
     EXPECT_EQ(sink.total_rows(), 501u);
 
-    // `CurrentBytes()` must match exact sum of `EstimateChunkMemoryBytes` across
-    // all resident chunks, then drop immediately to 0 upon `TakeChunks()`.
-    const uint64_t bytes_before_take = mgr.CurrentBytes();
+    // `QueryCurrentBytes()` must match exact sum of `EstimateChunkMemoryBytes`
+    // across all resident chunks, then drop immediately to 0 upon `TakeChunks()`.
+    const uint64_t bytes_before_take = mgr.QueryCurrentBytes();
     std::vector<DataChunk> taken = sink.TakeChunks();
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
     EXPECT_EQ(sink.total_rows(), 0u);
     EXPECT_TRUE(sink.TakeRows().empty());
 
@@ -377,9 +392,9 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
 
   // 2. Zero-column chunks (e.g. pruned `SELECT 1` / `COUNT(*)` style batches).
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
 
     QueryResultSink sink(&ctx);
     DataChunk empty_cols;
@@ -389,20 +404,20 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
     ASSERT_TRUE(sink.Consume(empty_cols).ok());
     ASSERT_TRUE(sink.Consume(empty_cols).ok());
     EXPECT_EQ(sink.total_rows(), 32u);
-    EXPECT_GT(mgr.CurrentBytes(), 0u);
+    EXPECT_GT(mgr.QueryCurrentBytes(), 0u);
 
     auto rows = sink.TakeRows();
     EXPECT_EQ(rows.size(), 32u);
     EXPECT_TRUE(rows[0].empty());
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 
   // 3. Parallel `CreateWorkerSink()` + `CombineWorkerSinks()` across 4 workers:
-  //    deterministic `worker_id` ordering AND ZERO `PeakBytes()` doubling!
+  //    deterministic `worker_id` ordering AND ZERO `QueryPeakBytes()` doubling!
   {
-    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
 
     QueryResultSink coord_sink(&ctx);
     std::vector<std::unique_ptr<PhysicalSink>> worker_sinks;
@@ -416,22 +431,23 @@ TEST(WindowPagedSpillTest, QueryResultSinkChunkCoalescingMemoryTrackingAndZeroSp
     ASSERT_TRUE(worker_sinks[2]->Consume(make_batch(2000, 400)).ok());
     ASSERT_TRUE(worker_sinks[3]->Consume(make_batch(3000, 500)).ok());
 
-    const uint64_t bytes_before_combine = mgr.CurrentBytes();
-    const uint64_t peak_before_combine = mgr.PeakBytes();
+    const uint64_t bytes_before_combine = mgr.QueryCurrentBytes();
+    const uint64_t peak_before_combine = mgr.QueryPeakBytes();
     ASSERT_GT(bytes_before_combine, 0u);
     ASSERT_EQ(peak_before_combine, bytes_before_combine);
 
     ASSERT_TRUE(coord_sink.CombineWorkerSinks(&worker_sinks).ok());
     ASSERT_TRUE(coord_sink.Finalize().ok());
 
-    // Zero-spike transfer: `PeakBytes()` and `CurrentBytes()` MUST NOT double!
-    EXPECT_EQ(mgr.CurrentBytes(), bytes_before_combine);
-    EXPECT_EQ(mgr.PeakBytes(), peak_before_combine);
+    // Zero-spike transfer: `QueryPeakBytes()` and `QueryCurrentBytes()` MUST NOT
+    // double!
+    EXPECT_EQ(mgr.QueryCurrentBytes(), bytes_before_combine);
+    EXPECT_EQ(mgr.QueryPeakBytes(), peak_before_combine);
     EXPECT_EQ(coord_sink.total_rows(), 1200u);
 
     // Deterministic `worker_id` ordering (`0 -> 2 -> 3`).
     std::vector<DataChunk> combined = coord_sink.TakeChunks();
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
     ASSERT_EQ(combined.size(), 3u);
     EXPECT_EQ(combined[0].size(), 300u);
     EXPECT_EQ(combined[0].data(0).GetInt4(0), 100);
@@ -543,8 +559,8 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
   }
 
   // 2. Suspended in-txn streaming portal materialized via interleaved DML:
-  //    tracked in `MemoryManager::CurrentBytes() > 0` while suspended, then
-  //    immediately drops to `CurrentBytes() == 0` upon reaching EOF in
+  //    tracked in `RootMemoryPool::QueryCurrentBytes() > 0` while suspended,
+  //    then immediately drops to `QueryCurrentBytes() == 0` upon reaching EOF in
   //    `ExecutePortalBatch()` (even BEFORE `ClosePortal()`), and re-executing
   //    the exhausted portal yields 0 rows + `SELECT <N>` command tag.
   {
@@ -575,14 +591,14 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
                     .ok());
 
     // Insert 40 rows with substantial text payloads so materialized portal RAM
-    // is unmistakably non-zero in `MemoryManager`.
+    // is unmistakably non-zero in `RootMemoryPool`.
     ASSERT_TRUE(
         sess->Execute(
                 "INSERT INTO t "
                 "SELECT g, repeat('z', 256) || g::TEXT "
                 "FROM generate_series(1, 40) AS g")
             .ok());
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     ASSERT_TRUE(sess->Execute("BEGIN").ok());
     ASSERT_TRUE(sess->Parse("s1", "SELECT id, payload FROM t ORDER BY id", {})
@@ -605,7 +621,7 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     // memory-tracked `DataChunk`s.
     ASSERT_TRUE(
         sess->Execute("INSERT INTO t VALUES (999, 'interleaved')").ok());
-    EXPECT_GT(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Fetch 10 more rows from materialized chunks -> still suspended & tracked.
     uint64_t fetched2 = 0;
@@ -617,7 +633,7 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     EXPECT_TRUE(batch2.value().finished);
     EXPECT_TRUE(batch2.value().suspended);
     EXPECT_EQ(fetched2, 10u);
-    EXPECT_GT(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_GT(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Fetch remaining 25 rows to EOF (`max_rows = 0`).
     uint64_t fetched3 = 0;
@@ -639,8 +655,9 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     EXPECT_NE(final_wire.find("SELECT 40"), std::string::npos);
 
     // CRITICAL: Immediately upon EOF (BEFORE `ClosePortal()`), materialized
-    // chunks and `materialized_tracker` MUST be released (`CurrentBytes == 0`).
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    // chunks and `materialized_pool` MUST be released
+    // (`QueryCurrentBytes() == 0`).
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     // Re-executing the exhausted portal MUST still return 0 rows + `SELECT 40`.
     uint64_t re_fetched = 0;
@@ -653,11 +670,11 @@ TEST(WindowPagedSpillTest, PgWireChunkZeroCopyParityAndMaterializedPortalCleanup
     EXPECT_FALSE(re_exec.value().suspended);
     EXPECT_EQ(re_fetched, 0u);
     EXPECT_NE(re_sink.TakeWireBytes().find("SELECT 40"), std::string::npos);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
     ASSERT_TRUE(sess->ClosePortal("p1").ok());
     ASSERT_TRUE(sess->Execute("ROLLBACK").ok());
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 }
 
@@ -723,7 +740,7 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
   // 2. Verify `PhysicalWindowOperator` spilling a partition with wide 16 KiB
   //    TEXT rows under `work_mem = 64 KiB` cuts byte-bounded pages (`min = 1`
   //    row, NO 64-row minimum blowup!), emits exact rows, leaves 0 `.spill`
-  //    files, and returns `MemoryManager::CurrentBytes() == 0`.
+  //    files, and returns `RootMemoryPool::QueryCurrentBytes() == 0`.
   {
     const auto unique_tag =
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -740,9 +757,9 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
       }
     } cleanup{spill_dir};
 
-    MemoryManager mgr(/*max_query_memory_bytes=*/0);
+    RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;  // 64 KiB -> target_page_bytes = 8 KiB
     ctx.config.spill_dir = spill_dir.string();
 
@@ -813,7 +830,7 @@ TEST(WindowPagedSpillTest, MinMaxDynamicBytesAndWindowPagedSpillWideRowSlicing) 
     EXPECT_EQ(op.last_spilled_max_page_rows(), 1u);
 
     op.Close();
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
 
     // Zero orphaned `.spill` files in `spill_dir`.
     size_t leftover_files = 0;
@@ -865,13 +882,13 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
 
   auto check_parity = [&](std::string_view label, std::string_view sql) {
     ASSERT_TRUE(sess->Execute("SET work_mem = '64MB'").ok());
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u) << label;
     auto expected = exec_rows(sql);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u) << label;
 
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
     auto actual = exec_rows(sql);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u) << label;
 
     ASSERT_EQ(actual.size(), expected.size()) << label;
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -919,7 +936,7 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
   }
 
   // 1a. Strict Bounded-RAM Proof directly on `PhysicalWindowOperator` (isolating
-  //     the window operator's own `tracker_.peak_bytes()` from upstream Sort
+  //     the window operator's own `tracker_.PeakBytes()` from upstream Sort
   //     and downstream `QueryResultSink`!):
   //     4,000 rows x ~280B = ~1.2 MiB full partition in RAM; out-of-core paged
   //     sliding window under `work_mem = 64 KiB` MUST peak strictly < 50% of
@@ -942,9 +959,9 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
     };
 
     auto run_direct_sliding = [&](uint64_t work_mem, uint64_t* out_peak) {
-      MemoryManager mgr(/*max_query_memory_bytes=*/0);
+      RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
       ExecContext ctx;
-      ctx.services.memory_manager = &mgr;
+      ctx.services.memory_pool = &mgr;
       ctx.config.work_mem_bytes = work_mem;
       ctx.config.spill_dir = win_spill_dir.string();
 
@@ -1029,9 +1046,9 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
         }
       }
 
-      *out_peak = mgr.PeakBytes();
+      *out_peak = mgr.QueryPeakBytes();
       op.Close();
-      EXPECT_EQ(mgr.CurrentBytes(), 0u);
+      EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
       return results;
     };
 
@@ -1153,7 +1170,7 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
     ASSERT_FALSE(r_22013.ok());
     EXPECT_EQ(r_22013.status().sql_state(),
               SqlState::INVALID_PRECEDING_OR_FOLLOWING_SIZE);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 
   {
@@ -1164,7 +1181,7 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
     ASSERT_FALSE(r_2201g.ok());
     EXPECT_EQ(r_2201g.status().sql_state(),
               SqlState::INVALID_ARGUMENT_FOR_NTILE);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 
   {
@@ -1175,7 +1192,7 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
     ASSERT_FALSE(r_22014.ok());
     EXPECT_EQ(r_22014.status().sql_state(),
               SqlState::INVALID_ARGUMENT_FOR_NTH_VALUE);
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   }
 
   // Early `LIMIT 10` over a spilled sliding window must return exact rows and
@@ -1188,13 +1205,13 @@ TEST(WindowPagedSpillTest, OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedR
       "FROM w_main ORDER BY id LIMIT 10");
 }
 
-// Regression test for the unified paged Window evaluator over TempBlockManager:
+// Regression test for the unified paged Window evaluator over SpillEngine:
 //   1. Monotonic-prefix `RANGE`/`ROWS` crossing multi-page peer groups +
 //      whole-partition `COUNT(*) FILTER (WHERE ...)` parity between in-memory
 //      and spilled `work_mem = 64KB`.
 //   2. Empty `spill_dir` stays cleanly in memory when `work_mem` is exceeded
 //      and releases 100% of tracked bytes on `Close()`.
-//   3. Parallel partition-aligned `SortSource -> Window` with `TempBlockManager`
+//   3. Parallel partition-aligned `SortSource -> Window` with `SpillEngine`
 //      spill + early `LIMIT` cleans up all blocks and spill files cleanly.
 TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
   const auto unique_tag =
@@ -1215,9 +1232,9 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
   // 1. Empty `spill_dir` stays cleanly in memory without error even when
   //    partition RAM exceeds `work_mem = 64 KiB`.
   {
-    MemoryManager mgr(8ULL * 1024ULL * 1024ULL);
+    RootMemoryPool mgr(8ULL * 1024ULL * 1024ULL);
     ExecContext ctx;
-    ctx.services.memory_manager = &mgr;
+    ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     ctx.config.spill_dir = "";  // intentionally empty
 
@@ -1273,7 +1290,7 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
     EXPECT_EQ(op.last_spilled_page_count(), 0u);
 
     op.Close();
-    EXPECT_EQ(mgr.CurrentBytes(), 0u);
+    EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   }
 
   // 2 & 3. End-to-end SQL monotonic-prefix crossing-page peer groups +
@@ -1313,8 +1330,8 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
                     .ok());
     auto res = sess->Execute(sql);
     EXPECT_TRUE(res.ok()) << res.status().message();
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
-    EXPECT_EQ(db->temp_block_manager()->GetStats().active_blocks, 0u);
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+    EXPECT_EQ(db->spill_engine()->GetStats().active_blocks, 0u);
     if (!res.ok() || res.value().empty()) {
       return std::vector<std::vector<Value>>{};
     }
@@ -1350,7 +1367,7 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
 
   // Confirm zero leftover `.spill` files after all runs.
   const std::filesystem::path live_spill_dir(
-      db->temp_block_manager()->spill_dir());
+      db->spill_engine()->spill_dir());
   size_t leftover = 0;
   if (std::filesystem::exists(live_spill_dir)) {
     for (const auto& entry : std::filesystem::directory_iterator(live_spill_dir)) {
@@ -1362,7 +1379,7 @@ TEST(WindowPagedSpillTest, UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelE
 }
 
 TEST(WindowPagedSpillTest,
-     SpilledHashJoinAndHashAggReportTempBlockManagerStatsAndZeroLeaks) {
+     SpilledHashJoinAndHashAggReportSpillEngineStatsAndZeroLeaks) {
   const auto unique_tag = std::to_string(
       std::chrono::steady_clock::now().time_since_epoch().count());
   const std::filesystem::path db_dir =
@@ -1418,8 +1435,8 @@ TEST(WindowPagedSpillTest,
           .ok());
 
   auto assert_clean_resources = [&](std::string_view label) {
-    const auto st = db->temp_block_manager()->GetStats();
-    EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u) << label;
+    const auto st = db->spill_engine()->GetStats();
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u) << label;
     EXPECT_EQ(st.active_stream_files, 0u) << label;
     EXPECT_EQ(st.active_blocks, 0u) << label;
   };
@@ -1463,39 +1480,39 @@ TEST(WindowPagedSpillTest,
 
   // 1. Spilled HashJoin (sequential + parallel + early LIMIT): omit SQL
   //    `ORDER BY` so `HashJoin` is the SOLE spillable operator in the query and
-  //    `TempBlockManager::GetStats()` deltas strictly measure `HashJoin` spill.
+  //    `SpillEngine::GetStats()` deltas strictly measure `HashJoin` spill.
   const std::string hj_sql =
       "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
       "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k";
   const auto expected_hj = sort_rows(run_sql("64MB", 0, hj_sql, "hj_in_mem"));
 
-  const auto before_hj_seq = db->temp_block_manager()->GetStats();
+  const auto before_hj_seq = db->spill_engine()->GetStats();
   const auto spilled_hj_seq =
       sort_rows(run_sql("64KB", 0, hj_sql, "hj_spill_seq"));
-  const auto after_hj_seq = db->temp_block_manager()->GetStats();
+  const auto after_hj_seq = db->spill_engine()->GetStats();
   EXPECT_EQ(spilled_hj_seq, expected_hj);
   EXPECT_GT(after_hj_seq.total_spilled_bytes_disk,
             before_hj_seq.total_spilled_bytes_disk);
   EXPECT_GT(after_hj_seq.total_spilled_bytes_raw,
             before_hj_seq.total_spilled_bytes_raw);
 
-  const auto before_hj_par = db->temp_block_manager()->GetStats();
+  const auto before_hj_par = db->spill_engine()->GetStats();
   const auto spilled_hj_par =
       sort_rows(run_sql("64KB", 4, hj_sql, "hj_spill_par"));
-  const auto after_hj_par = db->temp_block_manager()->GetStats();
+  const auto after_hj_par = db->spill_engine()->GetStats();
   EXPECT_EQ(spilled_hj_par, expected_hj);
   EXPECT_GT(after_hj_par.total_spilled_bytes_disk,
             before_hj_par.total_spilled_bytes_disk);
   EXPECT_GT(after_hj_par.total_spilled_bytes_raw,
             before_hj_par.total_spilled_bytes_raw);
 
-  const auto before_hj_limit = db->temp_block_manager()->GetStats();
+  const auto before_hj_limit = db->spill_engine()->GetStats();
   const auto hj_limit = run_sql(
       "64KB", 0,
       "SELECT l.id, r.id, length(l.pad) + length(r.pad) "
       "FROM tbm_left l INNER JOIN tbm_right r ON l.k = r.k LIMIT 7",
       "hj_spill_limit");
-  const auto after_hj_limit = db->temp_block_manager()->GetStats();
+  const auto after_hj_limit = db->spill_engine()->GetStats();
   EXPECT_EQ(hj_limit.size(), 7u);
   EXPECT_GT(after_hj_limit.total_spilled_bytes_disk,
             before_hj_limit.total_spilled_bytes_disk);
@@ -1504,17 +1521,17 @@ TEST(WindowPagedSpillTest,
 
   // 2. Spilled HashAgg (grouped + COUNT(DISTINCT) + parallel + early LIMIT):
   //    omit SQL `ORDER BY` so `HashAgg` is the SOLE spillable operator in the
-  //    query and `TempBlockManager::GetStats()` deltas strictly measure
+  //    query and `SpillEngine::GetStats()` deltas strictly measure
   //    `HashAgg` spill.
   const std::string ha_sql =
       "SELECT k, pad, COUNT(*), SUM(v), COUNT(DISTINCT v) "
       "FROM tbm_left GROUP BY k, pad";
   const auto expected_ha = sort_rows(run_sql("64MB", 0, ha_sql, "ha_in_mem"));
 
-  const auto before_ha_seq = db->temp_block_manager()->GetStats();
+  const auto before_ha_seq = db->spill_engine()->GetStats();
   const auto spilled_ha_seq =
       sort_rows(run_sql("64KB", 0, ha_sql, "ha_spill_seq"));
-  const auto after_ha_seq = db->temp_block_manager()->GetStats();
+  const auto after_ha_seq = db->spill_engine()->GetStats();
   EXPECT_EQ(spilled_ha_seq, expected_ha);
   EXPECT_GT(after_ha_seq.total_spilled_bytes_disk,
             before_ha_seq.total_spilled_bytes_disk);
@@ -1526,22 +1543,22 @@ TEST(WindowPagedSpillTest,
       "FROM tbm_left GROUP BY k, pad";
   const auto expected_ha_par =
       sort_rows(run_sql("64MB", 0, ha_par_sql, "ha_par_in_mem"));
-  const auto before_ha_par = db->temp_block_manager()->GetStats();
+  const auto before_ha_par = db->spill_engine()->GetStats();
   const auto spilled_ha_par =
       sort_rows(run_sql("64KB", 4, ha_par_sql, "ha_spill_par"));
-  const auto after_ha_par = db->temp_block_manager()->GetStats();
+  const auto after_ha_par = db->spill_engine()->GetStats();
   EXPECT_EQ(spilled_ha_par, expected_ha_par);
   EXPECT_GT(after_ha_par.total_spilled_bytes_disk,
             before_ha_par.total_spilled_bytes_disk);
   EXPECT_GT(after_ha_par.total_spilled_bytes_raw,
             before_ha_par.total_spilled_bytes_raw);
 
-  const auto before_ha_limit = db->temp_block_manager()->GetStats();
+  const auto before_ha_limit = db->spill_engine()->GetStats();
   const auto ha_limit = run_sql(
       "64KB", 0,
       "SELECT k, pad, COUNT(*) FROM tbm_left GROUP BY k, pad LIMIT 5",
       "ha_spill_limit");
-  const auto after_ha_limit = db->temp_block_manager()->GetStats();
+  const auto after_ha_limit = db->spill_engine()->GetStats();
   EXPECT_EQ(ha_limit.size(), 5u);
   EXPECT_GT(after_ha_limit.total_spilled_bytes_disk,
             before_ha_limit.total_spilled_bytes_disk);
@@ -1550,7 +1567,7 @@ TEST(WindowPagedSpillTest,
 
   // Confirm zero leftover `.spill` files after all spilled join & agg runs.
   const std::filesystem::path live_spill_dir(
-      db->temp_block_manager()->spill_dir());
+      db->spill_engine()->spill_dir());
   size_t leftover = 0;
   if (std::filesystem::exists(live_spill_dir)) {
     for (const auto& entry :
