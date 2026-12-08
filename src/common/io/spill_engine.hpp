@@ -54,10 +54,6 @@
 
 namespace rocksql {
 
-// Isolated inline namespace prevents duplicate linker symbols and ODR clashes
-// while legacy spill headers remain linked before caller migration completes.
-inline namespace spill_engine_types {
-
 // Compression codec applied to spilled blocks and framed spill streams.
 enum class SpillCompressionCodec : uint8_t {
   NONE = 0,
@@ -133,8 +129,6 @@ void PreadBufInit(PreadBuffer* pb, int fd, uint64_t start_offset,
 
 }  // namespace io_detail
 
-}  // namespace spill_engine_types
-
 // Opaque handle identifying a managed block inside `SpillEngine`.
 using SpillBlockId = uint64_t;
 inline constexpr SpillBlockId kInvalidSpillBlockId = 0;
@@ -165,8 +159,6 @@ struct SpillEngineStats {
 
 class SpillEngine;
 
-inline namespace spill_engine_types {
-
 // RAII pin guard keeping a managed block resident in RAM until released.
 // While pinned, `data()` remains valid and immutable with zero lock contention.
 class PinnedBlockGuard {
@@ -191,7 +183,7 @@ class PinnedBlockGuard {
   void Reset() noexcept;
 
  private:
-  friend class ::rocksql::SpillEngine;
+  friend class SpillEngine;
 
   PinnedBlockGuard(SpillEngine* engine, SpillBlockId id, const uint8_t* ptr,
                    size_t len) noexcept
@@ -202,8 +194,6 @@ class PinnedBlockGuard {
   const uint8_t* ptr_ = nullptr;
   size_t len_ = 0;
 };
-
-}  // namespace spill_engine_types
 
 // Optional RAII owner for a `SpillBlockId` guaranteeing `DestroyBlock()` runs
 // deterministically on scope exit (strictly before `~OperatorMemoryPool()`).

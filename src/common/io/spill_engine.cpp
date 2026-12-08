@@ -162,10 +162,8 @@ Status DecompressBlockPayload(uint8_t flags, const uint8_t* stored_data,
 }  // namespace
 
 // =============================================================================
-// Shared POSIX Spill I/O Helpers & Codecs (`inline namespace spill_engine_types`)
+// Shared POSIX Spill I/O Helpers & Codecs
 // =============================================================================
-
-inline namespace spill_engine_types {
 
 namespace io_detail {
 
@@ -528,8 +526,6 @@ void PinnedBlockGuard::Reset() noexcept {
   ptr_ = nullptr;
   len_ = 0;
 }
-
-}  // namespace spill_engine_types
 
 // =============================================================================
 // SpillBlockHandle

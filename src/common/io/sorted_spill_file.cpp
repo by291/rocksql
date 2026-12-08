@@ -737,10 +737,8 @@ void SortedSpillFile::Reset() noexcept {
 }
 
 // =============================================================================
-// SpillMergeCursor & UndoSpillLog (`inline namespace spill_engine_types`)
+// SpillMergeCursor & UndoSpillLog
 // =============================================================================
-
-inline namespace spill_engine_types {
 
 struct SpillMergeCursor::HeapLess {
   const SpillMergeCursor* cursor = nullptr;
@@ -1073,7 +1071,5 @@ void UndoSpillLog::Reset() noexcept {
   total_record_count_ = 0;
   chunks_.clear();
 }
-
-}  // namespace spill_engine_types
 
 }  // namespace rocksql

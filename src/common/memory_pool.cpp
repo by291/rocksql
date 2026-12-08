@@ -30,8 +30,6 @@ namespace rocksql {
 // SpillableStageGroup
 // =============================================================================
 
-inline namespace memory_pool_types {
-
 void SpillableStageGroup::OnMemberActivate() noexcept {
   // Lock-free fast path whenever at least one sibling already keeps this stage
   // registered in `RootMemoryPool::active_spillable_groups_`.
@@ -81,8 +79,6 @@ void SpillableStageGroup::OnMemberDeactivate() noexcept {
     }
   }
 }
-
-}  // namespace memory_pool_types
 
 // =============================================================================
 // RootMemoryPool

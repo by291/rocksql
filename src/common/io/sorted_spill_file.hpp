@@ -208,10 +208,8 @@ class SortedSpillFile {
 };
 
 // =============================================================================
-// SpillMergeCursor & UndoSpillLog (`inline namespace spill_engine_types`)
+// SpillMergeCursor & UndoSpillLog
 // =============================================================================
-
-inline namespace spill_engine_types {
 
 // Generation tie-breaking order when multiple runs (or a run and an in-memory
 // source) hold identical keys during a `SpillMergeCursor` scan.
@@ -343,7 +341,5 @@ class UndoSpillLog {
   size_t total_record_count_ = 0;
   std::vector<ChunkMeta> chunks_;
 };
-
-}  // namespace spill_engine_types
 
 }  // namespace rocksql

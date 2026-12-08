@@ -98,7 +98,6 @@ class OperatorMemoryPool;
 // Shared stage-level token binding a parallel coordinator `OperatorMemoryPool`
 // and all of its worker/partition child pools to one global arbitration slot
 // in `RootMemoryPool::active_spillable_groups_`.
-inline namespace memory_pool_types {
 
 // Concurrency invariant: steady-state activations (`active_members >= 1`) and
 // deactivations (`active_members >= 2`) run lock-free via CAS; only `0 <-> 1`
@@ -118,8 +117,6 @@ struct SpillableStageGroup {
   void OnMemberActivate() noexcept;
   void OnMemberDeactivate() noexcept;
 };
-
-}  // namespace memory_pool_types
 
 // Database-wide root memory pool enforcing the unified atomic RAM ceiling and
 // coordinating elastic BlockCache sizing.
