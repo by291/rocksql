@@ -99,6 +99,10 @@ struct SessionActivitySnapshot {
   std::optional<int64_t> query_start_pg_usecs;
   int64_t state_change_pg_usecs = 0;
   std::optional<int64_t> backend_xid;
+  std::optional<std::string> wait_event_type;
+  std::optional<std::string> wait_event;
+  std::optional<std::string> workload_tier;
+  std::optional<int64_t> backend_xmin;
 };
 
 // Per-session cooperative cancellation, timeout, wakeup, and observability
@@ -185,12 +189,42 @@ class SessionActivity {
   void SetTerminateCallback(std::function<void()> cb);
   void ClearTerminateCallback() noexcept;
 
+  // Zero-allocation atomic wait-event, workload-tier, and snapshot-horizon
+  // updaters for `pg_catalog.pg_stat_activity`. `type`, `event`, and `tier`
+  // MUST point to static string literals (or `nullptr` to clear).
+  void SetWaitEvent(const char* type, const char* event) noexcept;
+  void ClearWaitEvent() noexcept;
+
+  [[nodiscard]] const char* wait_event_type() const noexcept {
+    return wait_event_type_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] const char* wait_event() const noexcept {
+    return wait_event_.load(std::memory_order_acquire);
+  }
+
+  void SetWorkloadTier(const char* tier) noexcept {
+    workload_tier_.store(tier, std::memory_order_release);
+  }
+
+  [[nodiscard]] const char* workload_tier() const noexcept {
+    return workload_tier_.load(std::memory_order_acquire);
+  }
+
+  void SetBackendXmin(uint64_t read_ts) noexcept {
+    backend_xmin_.store(read_ts, std::memory_order_release);
+  }
+
+  [[nodiscard]] uint64_t backend_xmin() const noexcept {
+    return backend_xmin_.load(std::memory_order_acquire);
+  }
+
   // Metadata updaters protected by `mu_` for `pg_catalog.pg_stat_activity`.
   void SetApplicationName(std::string app_name);
   void UpdateStateAndQuery(std::string_view state,
                            std::optional<std::string_view> query = std::nullopt,
                            bool update_query_start = true);
-  void OnTransactionStart(uint64_t backend_xid = 0);
+  void OnTransactionStart(uint64_t backend_xid = 0, uint64_t backend_xmin = 0);
   void OnTransactionEnd();
 
   // Returns a consistent point-in-time copy of all `pg_stat_activity` fields.
@@ -206,6 +240,14 @@ class SessionActivity {
   std::atomic<int64_t> statement_deadline_ns_{0};
   std::atomic<bool> query_active_{false};
   std::atomic<bool> terminated_{false};
+
+  // Lock-free zero-allocation observability pointers/watermarks (`const char*`
+  // values must have static storage duration). `wait_event_*_` are `mutable`
+  // so `SleepUntilInterruptible() const` can publish `("Timeout", "PgSleep")`.
+  mutable std::atomic<const char*> wait_event_type_{nullptr};
+  mutable std::atomic<const char*> wait_event_{nullptr};
+  std::atomic<const char*> workload_tier_{nullptr};
+  std::atomic<uint64_t> backend_xmin_{0};
 
   // Leaf mutex protecting `pg_stat_activity` metadata, `cancel_cv_`, and
   // wakeup callback slots. Never held while invoking callbacks.
@@ -225,6 +267,40 @@ class SessionActivity {
 
   std::function<void()> wait_cancel_cb_;
   std::function<void()> on_terminate_;
+};
+
+// RAII guard that publishes an atomic `(wait_event_type, wait_event)` pair on
+// `SessionActivity` for the lifetime of a blocking or throttled wait, saving
+// and restoring any enclosing wait event so nested waits remain exact.
+//
+// Zero heap allocation, zero mutex acquisition on entry or exit.
+class ScopedWaitEvent {
+ public:
+  ScopedWaitEvent(SessionActivity* activity, const char* type,
+                  const char* event) noexcept
+      : activity_(activity) {
+    if (activity_ != nullptr) {
+      prev_type_ = activity_->wait_event_type();
+      prev_event_ = activity_->wait_event();
+      activity_->SetWaitEvent(type, event);
+    }
+  }
+
+  ~ScopedWaitEvent() noexcept {
+    if (activity_ != nullptr) {
+      activity_->SetWaitEvent(prev_type_, prev_event_);
+    }
+  }
+
+  ScopedWaitEvent(const ScopedWaitEvent&) = delete;
+  ScopedWaitEvent& operator=(const ScopedWaitEvent&) = delete;
+  ScopedWaitEvent(ScopedWaitEvent&&) = delete;
+  ScopedWaitEvent& operator=(ScopedWaitEvent&&) = delete;
+
+ private:
+  SessionActivity* activity_ = nullptr;
+  const char* prev_type_ = nullptr;
+  const char* prev_event_ = nullptr;
 };
 
 // RAII guard that registers a wait-wakeup callback on `activity` before a

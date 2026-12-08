@@ -359,6 +359,17 @@ class QueryMemoryPool {
   // unchanged. Idempotent if already `STANDARD`.
   void ReparentToOlap() noexcept;
 
+  // Marks that at least one operator bound to this query has spilled to disk.
+  // Observed lock-free by `QueryExecutionBudget` to demote directly to
+  // `WorkloadTier::L2_OLAP`.
+  void MarkSpilled() noexcept {
+    has_spilled_.store(true, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool HasSpilled() const noexcept {
+    return has_spilled_.load(std::memory_order_relaxed);
+  }
+
  private:
   friend class OperatorMemoryPool;
 
@@ -367,6 +378,7 @@ class QueryMemoryPool {
   std::atomic<MemoryClass> mem_class_{MemoryClass::STANDARD};
   std::atomic<uint64_t> spillable_used_{0};
   std::atomic<uint64_t> non_spillable_used_{0};
+  std::atomic<bool> has_spilled_{false};
 };
 
 // Per-operator RAII memory & spill pool bound to either a `QueryMemoryPool` or

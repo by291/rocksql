@@ -1,0 +1,1189 @@
+// =============================================================================
+// tests/unit/cooperative_scheduler_test.cpp — CooperativeScheduler & Budget Tests
+// =============================================================================
+//
+// Verifies the core unified scheduling, runtime workload demotion, and atomic
+// wait-event primitives in `rocksql_common`:
+//   1. Strict 4-tier MLFQ priority order (`L0_TXN_CONTROL > L0_OLTP >
+//      L1_INTERACTIVE > L2_OLAP`) and `compute_cores` runnable cap.
+//   2. `olap_max_cores` cap enforcement and per-`fair_key` DRR fairness.
+//   3. Cooperative yield preempting `L2_OLAP` for waiting `L0_OLTP` with
+//      `("CPU", "OlapThrottle")` wait-event observability and seamless resume.
+//   4. Non-blocking `OnExitBlocking` lock-order safety + post-wait yield.
+//   5. Mid-flight demotion enforcing `olap_max_cores` via `ShouldYieldFast`
+//      even when `l0_waiting_count == 0`.
+//   6. `L0_TXN_CONTROL` elastic blocking compensation under full saturation.
+//   7. Nested `RunParallel` inline fallback and clean `Stop()` waking yielded
+//      workers with zero detached threads.
+//   8. Prompt cancellation wakeup (`< 50ms`) of yielded `L2_OLAP` workers under
+//      continuous `L0_OLTP` pressure.
+//   9. Queue backpressure (`QUEUE_FULL`), `L0_TXN_CONTROL` / `bypass_queue_cap`
+//      bypass, and live `ReconfigureLimits`.
+//  10. Lazy startup, zero-wait elastic thread reaping on workers, and exception
+//      token safety.
+//  11. `QueryExecutionBudget` runtime demotion (`L0 -> L1 -> L2`),
+//      `QueryMemoryPool::ReparentToOlap()`, `MarkSpilled()`, `SessionActivity`
+//      tier/wait-event/xmin updates, and off-pool safety.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/blocking_wait_scope.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
+#include "common/session_activity.hpp"
+#include "common/status.hpp"
+#include "common/workload_budget.hpp"
+
+namespace {
+
+using namespace rocksql;
+
+// Simple reusable latch for deterministic thread synchronization in tests.
+class TestLatch {
+ public:
+  explicit TestLatch(uint32_t expected) : remaining_(expected) {}
+
+  void CountDown() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (remaining_ > 0) {
+      --remaining_;
+      if (remaining_ == 0) {
+        cv_.notify_all();
+      }
+    }
+  }
+
+  bool WaitFor(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, timeout, [this]() { return remaining_ == 0; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  uint32_t remaining_ = 0;
+};
+
+// Simple manual-reset gate for releasing parked tasks cleanly.
+class TestGate {
+ public:
+  void Open() {
+    std::lock_guard<std::mutex> lk(mu_);
+    open_ = true;
+    cv_.notify_all();
+  }
+
+  void Wait() {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [this]() { return open_; });
+  }
+
+  void WaitBlocking() {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!open_) {
+      ScopedBlockingWait blocking_wait;
+      cv_.wait(lk, [this]() { return open_; });
+    }
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool open_ = false;
+};
+
+// Polls `predicate` until true or `timeout` elapses.
+template <typename Pred>
+bool WaitUntil(Pred&& predicate, std::chrono::milliseconds timeout =
+                                     std::chrono::milliseconds(3000)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return predicate();
+}
+
+// -----------------------------------------------------------------------------
+// 1. Priority Order & Compute Cores Cap
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, PriorityOrderAndComputeCoresCap) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 2;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 2;
+  cfg.interactive_max_cores = 2;
+  cfg.l0_control_reserved_threads = 2;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  // Part A: Saturate compute_cores = 2 with 2 non-blocking tasks, enqueue
+  // tasks across all 4 tiers while saturated, and verify strict dequeue order.
+  // Use a separate single-core scheduler so dequeue order is 100% deterministic.
+  {
+    CooperativeSchedulerConfig seq_cfg;
+    seq_cfg.compute_cores = 1;
+    seq_cfg.max_threads = 4;
+    seq_cfg.olap_max_cores = 1;
+    seq_cfg.interactive_max_cores = 1;
+    seq_cfg.l0_control_reserved_threads = 1;
+    seq_cfg.lazy_start = false;
+
+    CooperativeScheduler seq_sched(seq_cfg);
+
+    TestLatch blocker_started(1);
+    TestGate blocker_release;
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                  [&]() {
+                                    blocker_started.CountDown();
+                                    blocker_release.Wait();
+                                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(blocker_started.WaitFor(std::chrono::seconds(2)));
+
+    std::mutex order_mu;
+    std::vector<WorkloadTier> order;
+    TestLatch all_done(3);
+
+    auto record_task = [&](WorkloadTier t) {
+      return [&, t]() {
+        {
+          std::lock_guard<std::mutex> lk(order_mu);
+          order.push_back(t);
+        }
+        all_done.CountDown();
+      };
+    };
+
+    // Enqueue in reverse priority order: L2 -> L1 -> L0_OLTP.
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                  record_task(WorkloadTier::L2_OLAP), 1),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L1_INTERACTIVE,
+                                  record_task(WorkloadTier::L1_INTERACTIVE), 2),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                  record_task(WorkloadTier::L0_OLTP)),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+    // Enqueue L0_TXN_CONTROL: even while general core is busy, control lane
+    // runs immediately (higher priority than queued L0_OLTP / L1 / L2).
+    TestLatch ctrl_done(1);
+    std::atomic<bool> ctrl_ran_before_release{false};
+    ASSERT_EQ(seq_sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                                  [&]() {
+                                    ctrl_ran_before_release.store(
+                                        true, std::memory_order_release);
+                                    ctrl_done.CountDown();
+                                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+    ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+    EXPECT_TRUE(ctrl_ran_before_release.load(std::memory_order_acquire));
+
+    blocker_release.Open();
+    ASSERT_TRUE(all_done.WaitFor(std::chrono::seconds(2)));
+
+    ASSERT_EQ(order.size(), 3u);
+    EXPECT_EQ(order[0], WorkloadTier::L0_OLTP);
+    EXPECT_EQ(order[1], WorkloadTier::L1_INTERACTIVE);
+    EXPECT_EQ(order[2], WorkloadTier::L2_OLAP);
+
+    seq_sched.Stop();
+  }
+
+  // Part B: Verify `active_compute <= compute_cores` across concurrent L0_OLTP
+  // tasks on a 2-core scheduler.
+  std::atomic<uint32_t> running_now{0};
+  std::atomic<uint32_t> max_concurrent{0};
+  constexpr uint32_t kTasks = 24;
+  TestLatch done(kTasks);
+
+  for (uint32_t i = 0; i < kTasks; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                const uint32_t cur = running_now.fetch_add(
+                                                         1, std::memory_order_acq_rel) +
+                                                     1;
+                                uint32_t prev =
+                                    max_concurrent.load(std::memory_order_relaxed);
+                                while (cur > prev &&
+                                       !max_concurrent.compare_exchange_weak(
+                                           prev, cur, std::memory_order_relaxed)) {
+                                }
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(3));
+                                running_now.fetch_sub(1,
+                                                      std::memory_order_acq_rel);
+                                done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+
+  ASSERT_TRUE(done.WaitFor(std::chrono::seconds(5)));
+  EXPECT_LE(max_concurrent.load(), 2u);
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().active_compute_threads == 0u; }));
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 2. OLAP Max Cores Cap & Per-Fair-Key DRR Fairness
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, OlapMaxCoresAndDrrFairness) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 4;
+  cfg.max_threads = 16;
+  cfg.olap_max_cores = 2;
+  cfg.interactive_max_cores = 3;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  // RecommendedParallelWorkers caps at olap_max_cores across all tiers.
+  EXPECT_EQ(sched.RecommendedParallelWorkers(WorkloadTier::L0_OLTP, 8), 2u);
+  EXPECT_EQ(sched.RecommendedParallelWorkers(WorkloadTier::L2_OLAP, 8), 2u);
+  EXPECT_EQ(sched.RecommendedParallelWorkers(WorkloadTier::L2_OLAP, 1), 1u);
+
+  // Verify `active_l2 <= olap_max_cores` (2) even though `compute_cores == 4`.
+  std::atomic<uint32_t> l2_running{0};
+  std::atomic<uint32_t> l2_max_concurrent{0};
+  constexpr uint32_t kL2Tasks = 16;
+  TestLatch l2_done(kL2Tasks);
+
+  for (uint32_t i = 0; i < kL2Tasks; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                const uint32_t cur = l2_running.fetch_add(
+                                                         1, std::memory_order_acq_rel) +
+                                                     1;
+                                uint32_t prev = l2_max_concurrent.load(
+                                    std::memory_order_relaxed);
+                                while (cur > prev &&
+                                       !l2_max_concurrent.compare_exchange_weak(
+                                           prev, cur, std::memory_order_relaxed)) {
+                                }
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(4));
+                                l2_running.fetch_sub(1,
+                                                     std::memory_order_acq_rel);
+                                l2_done.CountDown();
+                              },
+                              /*fair_key=*/(i % 2) + 1),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(l2_done.WaitFor(std::chrono::seconds(5)));
+  EXPECT_LE(l2_max_concurrent.load(), 2u);
+
+  // Verify strict DRR round-robin interleaving across 2 fair_keys on 1 OLAP core.
+  CooperativeSchedulerConfig drr_cfg;
+  drr_cfg.compute_cores = 2;
+  drr_cfg.max_threads = 8;
+  drr_cfg.olap_max_cores = 1;
+  drr_cfg.lazy_start = false;
+  CooperativeScheduler drr_sched(drr_cfg);
+
+  TestLatch gate_started(1);
+  TestGate gate_open;
+  ASSERT_EQ(drr_sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                [&]() {
+                                  gate_started.CountDown();
+                                  gate_open.Wait();
+                                },
+                                /*fair_key=*/999),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(gate_started.WaitFor(std::chrono::seconds(2)));
+
+  std::mutex seq_mu;
+  std::vector<uint64_t> key_sequence;
+  TestLatch drr_done(8);
+  const uint64_t key_a = drr_sched.NextFairKey();
+  const uint64_t key_b = drr_sched.NextFairKey();
+
+  // Submit 4 tasks for key_a first, then 4 tasks for key_b.
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(drr_sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                  [&, key_a]() {
+                                    {
+                                      std::lock_guard<std::mutex> lk(seq_mu);
+                                      key_sequence.push_back(key_a);
+                                    }
+                                    drr_done.CountDown();
+                                  },
+                                  key_a),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(drr_sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                  [&, key_b]() {
+                                    {
+                                      std::lock_guard<std::mutex> lk(seq_mu);
+                                      key_sequence.push_back(key_b);
+                                    }
+                                    drr_done.CountDown();
+                                  },
+                                  key_b),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+
+  gate_open.Open();
+  ASSERT_TRUE(drr_done.WaitFor(std::chrono::seconds(5)));
+
+  ASSERT_EQ(key_sequence.size(), 8u);
+  // Strict alternation: A, B, A, B, A, B, A, B (zero FIFO head-of-line blocking).
+  for (size_t i = 0; i < key_sequence.size(); ++i) {
+    EXPECT_EQ(key_sequence[i], (i % 2 == 0) ? key_a : key_b);
+  }
+
+  drr_sched.Stop();
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 3. Cooperative Yield Preempts L2_OLAP for Waiting L0_OLTP
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, CooperativeYieldPreemptsL2ForWaitingL0) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 1;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.interactive_max_cores = 1;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+  SessionActivity activity(101, 0xBEEFu);
+  activity.BeginStatementExecution(0);
+  activity.SetWorkloadTier(WorkloadTierName(WorkloadTier::L2_OLAP));
+
+  TestLatch l2_started(1);
+  TestLatch l0_started(1);
+  TestGate l0_release;
+  TestLatch l2_finished(1);
+  std::atomic<bool> l2_saw_should_yield{false};
+  std::atomic<bool> l0_completed_before_l2_resumed{false};
+  std::atomic<bool> l0_done_flag{false};
+
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() {
+                              l2_started.CountDown();
+                              // Spin briefly until L0 arrives and ShouldYieldFast flips true.
+                              const auto deadline =
+                                  std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(2);
+                              while (std::chrono::steady_clock::now() <
+                                     deadline) {
+                                if (sched.ShouldYieldFast(
+                                        WorkloadTier::L2_OLAP)) {
+                                  l2_saw_should_yield.store(
+                                      true, std::memory_order_release);
+                                  sched.YieldIfHigherPriorityWaiting(
+                                      WorkloadTier::L2_OLAP, &activity);
+                                  break;
+                                }
+                                std::this_thread::yield();
+                              }
+                              l0_completed_before_l2_resumed.store(
+                                  l0_done_flag.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+                              l2_finished.CountDown();
+                            },
+                            /*fair_key=*/1),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(l2_started.WaitFor(std::chrono::seconds(2)));
+
+  // Submit an L0_OLTP task while L2_OLAP occupies the sole compute core.
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() {
+                              l0_started.CountDown();
+                              l0_release.Wait();
+                              l0_done_flag.store(true,
+                                                 std::memory_order_release);
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  // L2_OLAP must yield so L0_OLTP starts immediately!
+  ASSERT_TRUE(l0_started.WaitFor(std::chrono::seconds(2)));
+
+  // While L0_OLTP holds the compute core, L2_OLAP is parked on resume_cv_ and
+  // MUST expose wait event `("CPU", "OlapThrottle")` on `SessionActivity`.
+  ASSERT_TRUE(WaitUntil([&]() {
+    auto snap = activity.Snapshot();
+    return snap.wait_event_type.has_value() && snap.wait_event.has_value() &&
+           *snap.wait_event_type == "CPU" && *snap.wait_event == "OlapThrottle";
+  }));
+
+  // Let L0_OLTP finish; L2_OLAP must resume seamlessly and clear wait event.
+  l0_release.Open();
+  ASSERT_TRUE(l2_finished.WaitFor(std::chrono::seconds(2)));
+
+  EXPECT_TRUE(l2_saw_should_yield.load());
+  EXPECT_TRUE(l0_completed_before_l2_resumed.load());
+
+  auto final_snap = activity.Snapshot();
+  EXPECT_FALSE(final_snap.wait_event_type.has_value());
+  EXPECT_FALSE(final_snap.wait_event.has_value());
+
+  const auto stats = sched.GetStats();
+  EXPECT_GE(stats.cooperative_yields, 1u);
+
+  activity.EndStatementExecution();
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 4. OnExitBlocking Is Strictly Non-Blocking & Post-Wait Yield Enforces Cap
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     OnExitBlockingIsNonBlockingAndPostWaitYieldEnforcesCap) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 1;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.interactive_max_cores = 1;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  // External wait mutex simulating `LockManager` / `SsiManager` / `SessionActivity`
+  // where `ScopedBlockingWait` is constructed AND destroyed while holding `ext_mu`.
+  std::mutex ext_mu;
+  std::condition_variable ext_cv;
+  bool ext_ready = false;
+
+  TestLatch l2_blocked(1);
+  TestLatch l0_acquired_ext_mu(1);
+  TestLatch l2_dropped_ext_mu(1);
+  TestLatch l2_finished(1);
+  TestGate l0_release_core;
+  std::atomic<bool> l0_done_flag{false};
+  std::atomic<bool> l2_resumed_after_l0{false};
+
+  // L2_OLAP acquires `ext_mu` and blocks inside `ScopedBlockingWait`.
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() {
+                              {
+                                std::unique_lock<std::mutex> lk(ext_mu);
+                                l2_blocked.CountDown();
+                                {
+                                  ScopedBlockingWait blocking_wait;
+                                  ext_cv.wait(lk, [&]() { return ext_ready; });
+                                  // `~ScopedBlockingWait()` -> `OnExitBlocking`
+                                  // runs RIGHT HERE while `ext_mu` is STILL HELD!
+                                  // It MUST NOT park on `resume_cv_` or we
+                                  // would AB-BA deadlock with the L0 task
+                                  // trying to lock `ext_mu`!
+                                }
+                              }
+                              l2_dropped_ext_mu.CountDown();
+
+                              // Now outside `ext_mu`: because `active_compute >
+                              // compute_cores` (brief overcommit) or L0 is
+                              // active, post-wait yield parks cleanly until L0
+                              // finishes.
+                              if (sched.ShouldYieldFast(
+                                      WorkloadTier::L2_OLAP)) {
+                                sched.YieldIfHigherPriorityWaiting(
+                                    WorkloadTier::L2_OLAP);
+                              }
+                              l2_resumed_after_l0.store(
+                                  l0_done_flag.load(std::memory_order_acquire),
+                                  std::memory_order_release);
+                              l2_finished.CountDown();
+                            },
+                            /*fair_key=*/1),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(l2_blocked.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().blocked_threads == 1u; }));
+
+  // Submit an L0_OLTP task that wakes L2 (while holding the sole compute core)
+  // AND THEN tries to acquire `ext_mu`! If `OnExitBlocking` had blocked on
+  // `resume_cv_` waiting for L0 to finish, L0 would deadlock waiting for `ext_mu`!
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() {
+                              {
+                                std::lock_guard<std::mutex> lk(ext_mu);
+                                ext_ready = true;
+                              }
+                              ext_cv.notify_one();
+
+                              // Wait for L2 to exit `ScopedBlockingWait` and
+                              // drop `ext_mu`, proving zero AB-BA deadlock!
+                              ASSERT_TRUE(l2_dropped_ext_mu.WaitFor(
+                                  std::chrono::seconds(2)));
+                              {
+                                std::lock_guard<std::mutex> lk(ext_mu);
+                                l0_acquired_ext_mu.CountDown();
+                              }
+
+                              l0_release_core.Wait();
+                              l0_done_flag.store(true,
+                                                 std::memory_order_release);
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(l0_acquired_ext_mu.WaitFor(std::chrono::seconds(2)));
+
+  // While L0 holds the sole compute core, L2 must have yielded cleanly after
+  // dropping `ext_mu`.
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().cooperative_yields >= 1u; }));
+
+  l0_release_core.Open();
+  ASSERT_TRUE(l2_finished.WaitFor(std::chrono::seconds(2)));
+  EXPECT_TRUE(l2_resumed_after_l0.load());
+
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 5. Mid-Flight Demotion Enforces `olap_max_cores` Without L0 Waiters
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     MidFlightDemotionEnforcesOlapMaxCoresWithoutL0Waiters) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 4;
+  cfg.max_threads = 16;
+  cfg.olap_max_cores = 1;
+  cfg.interactive_max_cores = 3;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  TestLatch all_started(3);
+  TestLatch all_demoted(3);
+  TestGate proceed_to_yield;
+  TestLatch all_finished(3);
+
+  std::atomic<uint32_t> active_after_yield{0};
+  std::atomic<uint32_t> max_active_after_yield{0};
+
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_EQ(
+        sched.TrySubmit(WorkloadTier::L0_OLTP,
+                        [&]() {
+                          all_started.CountDown();
+                          // Demote mid-flight directly from L0_OLTP -> L2_OLAP
+                          // with zero L0 tasks queued (`l0_waiting_count == 0`).
+                          sched.OnThreadTierDemoted(WorkloadTier::L0_OLTP,
+                                                    WorkloadTier::L2_OLAP);
+                          all_demoted.CountDown();
+                          proceed_to_yield.Wait();
+
+                          // Excess workers MUST observe `ShouldYieldFast == true`
+                          // and park until `active_l2 <= 1`.
+                          if (sched.ShouldYieldFast(WorkloadTier::L2_OLAP)) {
+                            sched.YieldIfHigherPriorityWaiting(
+                                WorkloadTier::L2_OLAP);
+                          }
+
+                          const uint32_t cur =
+                              active_after_yield.fetch_add(
+                                  1, std::memory_order_acq_rel) +
+                              1;
+                          uint32_t prev = max_active_after_yield.load(
+                              std::memory_order_relaxed);
+                          while (cur > prev &&
+                                 !max_active_after_yield.compare_exchange_weak(
+                                     prev, cur, std::memory_order_relaxed)) {
+                          }
+                          std::this_thread::sleep_for(
+                              std::chrono::milliseconds(15));
+                          active_after_yield.fetch_sub(
+                              1, std::memory_order_acq_rel);
+                          all_finished.CountDown();
+                        }),
+        CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+
+  ASSERT_TRUE(all_started.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(all_demoted.WaitFor(std::chrono::seconds(2)));
+
+  // All 3 workers demoted to L2_OLAP while `l0_waiting_count == 0`.
+  EXPECT_EQ(sched.GetStats().active_l2_threads, 3u);
+  EXPECT_TRUE(sched.ShouldYieldFast(WorkloadTier::L2_OLAP));
+
+  proceed_to_yield.Open();
+  ASSERT_TRUE(all_finished.WaitFor(std::chrono::seconds(5)));
+
+  // Only 1 L2_OLAP worker at a time could proceed past the yield checkpoint!
+  EXPECT_EQ(max_active_after_yield.load(), 1u);
+  EXPECT_GE(sched.GetStats().cooperative_yields, 2u);
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().active_l2_threads == 0u; }));
+
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 6. L0_TXN_CONTROL Elastic Compensation Under Full Saturation
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     L0TxnControlElasticCompensationUnderOlapSaturation) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 2;
+  cfg.max_threads = 2;  // Tight ceiling: ALL general threads will be blocked!
+  cfg.olap_max_cores = 2;
+  cfg.interactive_max_cores = 2;
+  cfg.l0_control_reserved_threads = 2;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  TestLatch general_blocked(2);
+  TestGate release_general;
+  TestLatch general_done(2);
+
+  // Saturate ALL `max_threads = 2` general threads in `ScopedBlockingWait`.
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                              [&]() {
+                                general_blocked.CountDown();
+                                release_general.WaitBlocking();
+                                general_done.CountDown();
+                              },
+                              static_cast<uint64_t>(i + 1)),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(general_blocked.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().blocked_threads == 2u; }));
+
+  // Now submit 2 `L0_TXN_CONTROL` tasks that ALSO block in `ScopedBlockingWait`
+  // (occupying all `l0_control_reserved_threads = 2` baseline control slots).
+  TestLatch ctrl_blocked(2);
+  TestGate release_ctrl;
+  TestLatch ctrl_done(2);
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                              [&]() {
+                                ctrl_blocked.CountDown();
+                                release_ctrl.WaitBlocking();
+                                ctrl_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(ctrl_blocked.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().blocked_threads == 4u; }));
+
+  // Submit a 3rd `L0_TXN_CONTROL` task: control lane MUST elastically
+  // compensate past `l0_control_reserved_threads = 2` (up to `2 * 4 = 8`) and
+  // execute immediately to release all blocked threads (zero deadlock!).
+  TestLatch rescue_done(1);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                            [&]() {
+                              release_ctrl.Open();
+                              release_general.Open();
+                              rescue_done.CountDown();
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  ASSERT_TRUE(rescue_done.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(general_done.WaitFor(std::chrono::seconds(2)));
+
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 7. Nested RunParallel Falls Back Inline & Stop() Wakes Yielded Workers
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     NestedRunParallelFallsBackInlineAndStopWakesYieldedWorkers) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 2;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 2;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  // Outer RunParallel runs across workers; nested RunParallel inside worker
+  // sees `InParallelWorker() == true` and runs inline (`wid == 0`) with zero
+  // deadlock.
+  std::atomic<uint32_t> outer_ran{0};
+  std::atomic<uint32_t> inner_inline_ran{0};
+  std::atomic<bool> saw_in_parallel{false};
+
+  Status st = sched.RunParallel(
+      2, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+      [&](uint32_t /*wid*/) -> Status {
+        outer_ran.fetch_add(1, std::memory_order_relaxed);
+        if (CooperativeScheduler::InParallelWorker()) {
+          saw_in_parallel.store(true, std::memory_order_relaxed);
+        }
+        return sched.RunParallel(
+            4, WorkloadTier::L2_OLAP, []() { return Status::Ok(); },
+            [&](uint32_t inner_wid) -> Status {
+              EXPECT_EQ(inner_wid, 0u);
+              inner_inline_ran.fetch_add(1, std::memory_order_relaxed);
+              return Status::Ok();
+            });
+      });
+
+  EXPECT_TRUE(st.ok());
+  EXPECT_EQ(outer_ran.load(), 2u);
+  EXPECT_EQ(inner_inline_ran.load(), 2u);
+  EXPECT_TRUE(saw_in_parallel.load());
+  EXPECT_FALSE(CooperativeScheduler::InParallelWorker());
+
+  // Now park an L2_OLAP worker in `YieldIfHigherPriorityWaiting` under L0
+  // pressure, then call `Stop()` — `Stop()` MUST wake the yielded worker and
+  // join every thread cleanly.
+  CooperativeSchedulerConfig stop_cfg;
+  stop_cfg.compute_cores = 1;
+  stop_cfg.max_threads = 4;
+  stop_cfg.olap_max_cores = 1;
+  stop_cfg.lazy_start = false;
+
+  CooperativeScheduler stop_sched(stop_cfg);
+
+  TestLatch l2_ready(1);
+  TestLatch l0_running(1);
+  TestGate l0_release;
+  std::atomic<bool> l2_exited_yield{false};
+
+  ASSERT_EQ(stop_sched.TrySubmit(WorkloadTier::L2_OLAP,
+                                 [&]() {
+                                   l2_ready.CountDown();
+                                   while (!stop_sched.ShouldYieldFast(
+                                              WorkloadTier::L2_OLAP) &&
+                                          !stop_sched.IsStopping()) {
+                                     std::this_thread::yield();
+                                   }
+                                   stop_sched.YieldIfHigherPriorityWaiting(
+                                       WorkloadTier::L2_OLAP);
+                                   l2_exited_yield.store(
+                                       true, std::memory_order_release);
+                                 }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(l2_ready.WaitFor(std::chrono::seconds(2)));
+
+  ASSERT_EQ(stop_sched.TrySubmit(WorkloadTier::L0_OLTP,
+                                 [&]() {
+                                   l0_running.CountDown();
+                                   l0_release.Wait();
+                                 }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(l0_running.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return stop_sched.GetStats().cooperative_yields >= 1u; }));
+
+  // Release L0 slightly after Stop() starts so Stop() must wake the yielded L2
+  // worker directly while stopping.
+  std::thread releaser([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    l0_release.Open();
+  });
+
+  stop_sched.Stop();
+  releaser.join();
+
+  EXPECT_TRUE(stop_sched.IsStopping());
+  EXPECT_TRUE(l2_exited_yield.load());
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 8. Yielded L2 Worker Wakes Promptly on Cancel (< 50ms)
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, YieldedL2WorkerWakesPromptlyOnCancel) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 1;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  std::atomic<bool> cancel_flag{false};
+  TestLatch l2_started(1);
+  TestLatch l0_running(1);
+  TestGate l0_release;
+  TestLatch l2_woke(1);
+
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() {
+                              l2_started.CountDown();
+                              while (!sched.ShouldYieldFast(
+                                         WorkloadTier::L2_OLAP) &&
+                                     !cancel_flag.load(
+                                         std::memory_order_acquire)) {
+                                std::this_thread::yield();
+                              }
+                              sched.YieldIfHigherPriorityWaiting(
+                                  WorkloadTier::L2_OLAP, nullptr, &cancel_flag);
+                              l2_woke.CountDown();
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(l2_started.WaitFor(std::chrono::seconds(2)));
+
+  // Continuous L0_OLTP pressure keeping the sole compute core occupied.
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() {
+                              l0_running.CountDown();
+                              l0_release.Wait();
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(l0_running.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return sched.GetStats().cooperative_yields >= 1u; }));
+
+  // Flip `cancel_flag = true` while L0 is STILL occupying the core!
+  const auto cancel_start = std::chrono::steady_clock::now();
+  cancel_flag.store(true, std::memory_order_release);
+
+  ASSERT_TRUE(l2_woke.WaitFor(std::chrono::milliseconds(50)));
+  const auto wake_latency =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - cancel_start);
+  EXPECT_LT(wake_latency.count(), 50);
+
+  l0_release.Open();
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 9. Queue Backpressure, Bypass & ReconfigureLimits
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, QueueBackpressureBypassAndReconfigureLimits) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 1;
+  cfg.max_threads = 4;
+  cfg.olap_max_cores = 1;
+  cfg.interactive_max_cores = 1;
+  cfg.l0_control_reserved_threads = 1;
+  cfg.max_queued_tasks = 2;
+  cfg.lazy_start = false;
+
+  CooperativeScheduler sched(cfg);
+
+  TestLatch blocker_started(1);
+  TestGate blocker_release;
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() {
+                              blocker_started.CountDown();
+                              blocker_release.Wait();
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(blocker_started.WaitFor(std::chrono::seconds(2)));
+
+  // Fill the queue up to `max_queued_tasks = 2`.
+  TestLatch queued_done(3);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() { queued_done.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() { queued_done.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  // 3rd regular submission MUST be rejected with QUEUE_FULL.
+  EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP, []() {}),
+            CooperativeScheduler::SubmitStatus::QUEUE_FULL);
+  EXPECT_GE(sched.GetStats().rejected_submissions, 1u);
+
+  // `bypass_queue_cap = true` MUST still be ACCEPTED.
+  EXPECT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() { queued_done.CountDown(); }, 0,
+                            /*bypass_queue_cap=*/true),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+
+  // `L0_TXN_CONTROL` ALWAYS bypasses the queue cap and runs on control lane.
+  TestLatch ctrl_done(1);
+  EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_TXN_CONTROL,
+                            [&]() { ctrl_done.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(ctrl_done.WaitFor(std::chrono::seconds(2)));
+
+  blocker_release.Open();
+  ASSERT_TRUE(queued_done.WaitFor(std::chrono::seconds(2)));
+
+  // ReconfigureLimits safely updates compute_cores & olap_max_cores live.
+  CooperativeSchedulerConfig new_cfg;
+  new_cfg.compute_cores = 4;
+  new_cfg.max_threads = 12;
+  new_cfg.olap_max_cores = 3;
+  new_cfg.interactive_max_cores = 4;
+  new_cfg.max_queued_tasks = 64;
+  sched.ReconfigureLimits(new_cfg);
+
+  const auto updated = sched.GetStats();
+  EXPECT_EQ(updated.compute_cores, 4u);
+  EXPECT_EQ(updated.olap_max_cores, 3u);
+  EXPECT_EQ(updated.interactive_max_cores, 4u);
+  EXPECT_EQ(updated.max_threads, 12u);
+  EXPECT_EQ(sched.RecommendedParallelWorkers(WorkloadTier::L2_OLAP, 8), 3u);
+
+  // Verify 4 tasks can run concurrently after raising compute_cores to 4.
+  TestLatch four_started(4);
+  TestGate four_release;
+  TestLatch four_done(4);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                four_started.CountDown();
+                                four_release.Wait();
+                                four_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(four_started.WaitFor(std::chrono::seconds(2)));
+  four_release.Open();
+  ASSERT_TRUE(four_done.WaitFor(std::chrono::seconds(2)));
+
+  sched.Stop();
+  EXPECT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP, []() {}),
+            CooperativeScheduler::SubmitStatus::STOPPING);
+}
+
+// -----------------------------------------------------------------------------
+// 10. Lazy Start, Zero-Wait Reaping & Exception Safety
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest, LazyStartZeroWaitReapingAndExceptionSafety) {
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 2;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.idle_shrink_timeout_ms = 30;
+  cfg.lazy_start = true;
+
+  CooperativeScheduler sched(cfg);
+
+  // Lazy start spawns 0 OS threads before first submit.
+  EXPECT_EQ(sched.GetStats().live_os_threads, 0u);
+
+  // First submit lazily starts permanent core threads.
+  TestLatch first_done(1);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                            [&]() { first_done.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(first_done.WaitFor(std::chrono::seconds(2)));
+  EXPECT_EQ(sched.GetStats().live_os_threads, 2u);
+
+  // Force 2 elastic compensation threads by blocking both core threads.
+  TestLatch core_blocked(2);
+  TestGate release_cores;
+  TestLatch elastic_done(2);
+  TestLatch core_done(2);
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() {
+                                core_blocked.CountDown();
+                                release_cores.WaitBlocking();
+                                core_done.CountDown();
+                              }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(core_blocked.WaitFor(std::chrono::seconds(2)));
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().blocked_threads == 2u; }));
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sched.TrySubmit(WorkloadTier::L0_OLTP,
+                              [&]() { elastic_done.CountDown(); }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+  ASSERT_TRUE(elastic_done.WaitFor(std::chrono::seconds(2)));
+  EXPECT_GE(sched.GetStats().peak_os_threads, 3u);
+
+  release_cores.Open();
+  ASSERT_TRUE(core_done.WaitFor(std::chrono::seconds(2)));
+
+  // Wait for elastic threads to retire past `idle_shrink_timeout_ms = 30ms`.
+  ASSERT_TRUE(
+      WaitUntil([&]() { return sched.GetStats().live_os_threads == 2u; }));
+  EXPECT_GE(sched.GetStats().idle_retirements, 1u);
+
+  // Submit a throwing task to verify worker-side reaping and zero leaked tokens.
+  TestLatch throw_ran(1);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() {
+                              throw_ran.CountDown();
+                              throw std::runtime_error("simulated task error");
+                            }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(throw_ran.WaitFor(std::chrono::seconds(2)));
+
+  // Subsequent task must run cleanly with zero leaked compute/L2 tokens.
+  TestLatch post_throw(1);
+  ASSERT_EQ(sched.TrySubmit(WorkloadTier::L2_OLAP,
+                            [&]() { post_throw.CountDown(); }),
+            CooperativeScheduler::SubmitStatus::ACCEPTED);
+  ASSERT_TRUE(post_throw.WaitFor(std::chrono::seconds(2)));
+
+  ASSERT_TRUE(WaitUntil([&]() {
+    const auto s = sched.GetStats();
+    return s.active_compute_threads == 0u && s.active_l2_threads == 0u;
+  }));
+
+  sched.Stop();
+}
+
+// -----------------------------------------------------------------------------
+// 11. QueryExecutionBudget Demotion, Memory Reparenting & SessionActivity State
+// -----------------------------------------------------------------------------
+
+TEST(CooperativeSchedulerTest,
+     QueryExecutionBudgetDemotionReparentsMemoryAndSetsActivityTier) {
+  // Part A: Off-pool execution demotes cleanly, reparents QueryMemoryPool from
+  // OLTP_SHIELDED to STANDARD, updates SessionActivity::workload_tier, and
+  // leaves scheduler active counters untouched.
+  CooperativeSchedulerConfig cfg;
+  cfg.compute_cores = 2;
+  cfg.max_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.lazy_start = true;
+  CooperativeScheduler sched(cfg);
+
+  RootMemoryPool root_pool(/*max_query_memory_bytes=*/64ULL << 20,
+                           /*oltp_shield_bytes=*/8ULL << 20);
+  auto qpool =
+      std::make_shared<QueryMemoryPool>(&root_pool, MemoryClass::OLTP_SHIELDED);
+  OperatorMemoryPool op_pool(qpool, /*work_mem_bytes=*/4ULL << 20,
+                             /*is_spillable=*/true);
+  ASSERT_TRUE(op_pool.TryReserve(1ULL << 20));
+  EXPECT_EQ(root_pool.OltpShieldedBytes(), 1ULL << 20);
+  EXPECT_EQ(root_pool.OlapSpillableBytes(), 0u);
+
+  SessionActivity activity(202, 0xCAFEu);
+  activity.BeginStatementExecution(0);
+  activity.OnTransactionStart(/*backend_xid=*/55, /*backend_xmin=*/12345);
+  {
+    auto snap = activity.Snapshot();
+    ASSERT_TRUE(snap.backend_xid.has_value());
+    EXPECT_EQ(*snap.backend_xid, 55);
+    ASSERT_TRUE(snap.backend_xmin.has_value());
+    EXPECT_EQ(*snap.backend_xmin, 12345);
+  }
+
+  // Verify nested ScopedWaitEvent save/restore.
+  {
+    ScopedWaitEvent outer(&activity, "Lock", "relation");
+    auto s1 = activity.Snapshot();
+    ASSERT_TRUE(s1.wait_event_type.has_value());
+    EXPECT_EQ(*s1.wait_event_type, "Lock");
+    EXPECT_EQ(*s1.wait_event, "relation");
+    {
+      ScopedWaitEvent inner(&activity, "CPU", "OlapThrottle");
+      auto s2 = activity.Snapshot();
+      ASSERT_TRUE(s2.wait_event_type.has_value());
+      EXPECT_EQ(*s2.wait_event_type, "CPU");
+      EXPECT_EQ(*s2.wait_event, "OlapThrottle");
+    }
+    auto s3 = activity.Snapshot();
+    ASSERT_TRUE(s3.wait_event_type.has_value());
+    EXPECT_EQ(*s3.wait_event_type, "Lock");
+    EXPECT_EQ(*s3.wait_event, "relation");
+  }
+  EXPECT_FALSE(activity.Snapshot().wait_event_type.has_value());
+
+  QueryExecutionBudget budget(&sched, qpool, &activity, WorkloadTier::L0_OLTP);
+  EXPECT_EQ(budget.tier(), WorkloadTier::L0_OLTP);
+  EXPECT_FALSE(budget.IsDemoted());
+  ASSERT_TRUE(activity.Snapshot().workload_tier.has_value());
+  EXPECT_EQ(*activity.Snapshot().workload_tier, "L0_OLTP");
+
+  int64_t last_clock_ns = NowSteadyNs();
+  uint32_t chunk_counter = 0;
+
+  // Below 4096 rows -> stays L0_OLTP.
+  budget.OnBatchCheckpoint(/*rows_delta=*/100, /*spilled_now=*/false,
+                           &last_clock_ns, &chunk_counter);
+  EXPECT_EQ(budget.tier(), WorkloadTier::L0_OLTP);
+  EXPECT_EQ(root_pool.OltpShieldedBytes(), 1ULL << 20);
+
+  // Crossing 4096 rows triggers L0_OLTP -> L1_INTERACTIVE + ReparentToOlap()
+  // + SessionActivity::workload_tier == "L1_INTERACTIVE".
+  budget.OnBatchCheckpoint(/*rows_delta=*/4000, /*spilled_now=*/false,
+                           &last_clock_ns, &chunk_counter);
+  EXPECT_EQ(budget.tier(), WorkloadTier::L1_INTERACTIVE);
+  EXPECT_TRUE(budget.IsDemoted());
+  EXPECT_EQ(qpool->mem_class(), MemoryClass::STANDARD);
+  EXPECT_EQ(root_pool.OltpShieldedBytes(), 0u);
+  EXPECT_EQ(root_pool.OlapSpillableBytes(), 1ULL << 20);
+  ASSERT_TRUE(activity.Snapshot().workload_tier.has_value());
+  EXPECT_EQ(*activity.Snapshot().workload_tier, "L1_INTERACTIVE");
+
+  // Off-pool execution MUST NOT touch scheduler active counters or spawn threads.
+  EXPECT_EQ(sched.GetStats().live_os_threads, 0u);
+  EXPECT_EQ(sched.GetStats().active_compute_threads, 0u);
+  EXPECT_EQ(sched.GetStats().active_l1_threads, 0u);
+  EXPECT_EQ(sched.GetStats().demotions_l0_to_l1, 1u);
+
+  // `QueryMemoryPool::MarkSpilled()` triggers L1_INTERACTIVE -> L2_OLAP on the
+  // next checkpoint!
+  EXPECT_FALSE(qpool->HasSpilled());
+  qpool->MarkSpilled();
+  EXPECT_TRUE(qpool->HasSpilled());
+  budget.OnBatchCheckpoint(/*rows_delta=*/1, /*spilled_now=*/false,
+                           &last_clock_ns, &chunk_counter);
+  EXPECT_EQ(budget.tier(), WorkloadTier::L2_OLAP);
+  ASSERT_TRUE(activity.Snapshot().workload_tier.has_value());
+  EXPECT_EQ(*activity.Snapshot().workload_tier, "L2_OLAP");
+  EXPECT_EQ(sched.GetStats().demotions_l1_to_l2, 1u);
+
+  // Part B: Verify 5ms CPU threshold triggers L0 -> L1 and 65536 rows triggers
+  // L1 -> L2 independently.
+  SessionActivity activity2(203, 0xDEADu);
+  activity2.BeginStatementExecution(0);
+  auto qpool2 =
+      std::make_shared<QueryMemoryPool>(&root_pool, MemoryClass::OLTP_SHIELDED);
+  QueryExecutionBudget cpu_budget(&sched, qpool2, &activity2,
+                                  WorkloadTier::L0_OLTP);
+  int64_t cpu_last_ns = NowSteadyNs() - 6'000'000LL;  // 6ms ago
+  uint32_t cpu_chunks = WorkloadDemotionThresholds::kPollChunkStride - 1u;
+  cpu_budget.OnBatchCheckpoint(/*rows_delta=*/1, /*spilled_now=*/false,
+                               &cpu_last_ns, &cpu_chunks);
+  EXPECT_EQ(cpu_budget.tier(), WorkloadTier::L1_INTERACTIVE);
+  EXPECT_EQ(qpool2->mem_class(), MemoryClass::STANDARD);
+
+  cpu_budget.OnBatchCheckpoint(/*rows_delta=*/65'536, /*spilled_now=*/false,
+                               &cpu_last_ns, &cpu_chunks);
+  EXPECT_EQ(cpu_budget.tier(), WorkloadTier::L2_OLAP);
+
+  // EndStatementExecution clears workload_tier and wait events; OnTransactionEnd
+  // clears xact_start, backend_xid, and backend_xmin.
+  activity.EndStatementExecution();
+  activity.OnTransactionEnd();
+  auto idle_snap = activity.Snapshot();
+  EXPECT_FALSE(idle_snap.workload_tier.has_value());
+  EXPECT_FALSE(idle_snap.wait_event_type.has_value());
+  EXPECT_FALSE(idle_snap.wait_event.has_value());
+  EXPECT_FALSE(idle_snap.xact_start_pg_usecs.has_value());
+  EXPECT_FALSE(idle_snap.backend_xid.has_value());
+  EXPECT_FALSE(idle_snap.backend_xmin.has_value());
+
+  activity2.EndStatementExecution();
+  sched.Stop();
+}
+
+}  // namespace

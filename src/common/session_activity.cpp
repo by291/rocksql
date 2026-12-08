@@ -238,12 +238,38 @@ void SessionActivity::EndStatementExecution() noexcept {
   query_active_.store(false, std::memory_order_release);
   statement_deadline_ns_.store(0, std::memory_order_release);
 
+  // Clear active execution observability fields so idle sessions report NULL
+  // for `workload_tier`, `wait_event_type`, and `wait_event`.
+  workload_tier_.store(nullptr, std::memory_order_release);
+  ClearWaitEvent();
+
   cancel_reason_.store(static_cast<uint8_t>(CancelReason::NONE),
                        std::memory_order_seq_cst);
   if (terminated_.load(std::memory_order_seq_cst)) {
     cancel_reason_.store(static_cast<uint8_t>(CancelReason::TERMINATE),
                          std::memory_order_release);
   }
+}
+
+void SessionActivity::SetWaitEvent(const char* type,
+                                   const char* event) noexcept {
+  if (type == nullptr || event == nullptr || type[0] == '\0' ||
+      event[0] == '\0') {
+    ClearWaitEvent();
+    return;
+  }
+
+  // Publish `wait_event_` before `wait_event_type_` so concurrent readers
+  // acquiring `wait_event_type_` always observe a matching non-null `event`.
+  wait_event_.store(event, std::memory_order_release);
+  wait_event_type_.store(type, std::memory_order_release);
+}
+
+void SessionActivity::ClearWaitEvent() noexcept {
+  // Clear `wait_event_type_` first so concurrent `Snapshot()` readers never
+  // see a non-null type paired with a cleared null event.
+  wait_event_type_.store(nullptr, std::memory_order_release);
+  wait_event_.store(nullptr, std::memory_order_release);
 }
 
 Status SessionActivity::CheckCancelled() const noexcept {
@@ -353,10 +379,30 @@ Status SessionActivity::SleepUntilInterruptible(
     // Zero-polling OS sleep: wakes immediately when `RequestCancel()` or
     // `RequestTerminate()` sets `cancel_reason_`/`terminated_` and notifies
     // `cancel_cv_`, or when `min(wake_at, statement_deadline)` elapses.
-    // `ScopedBlockingWait` sits strictly past the zero-duration and
-    // pre-cancel fast paths above.
+    // `ScopedBlockingWait` and `ScopedWaitEvent` sit strictly past the
+    // zero-duration and pre-cancel fast paths above.
     {
       ScopedBlockingWait blocking_wait;
+      const char* prev_type = wait_event_type_.load(std::memory_order_acquire);
+      const char* prev_event = wait_event_.load(std::memory_order_acquire);
+      wait_event_.store("PgSleep", std::memory_order_release);
+      wait_event_type_.store("Timeout", std::memory_order_release);
+
+      struct RestoreSleepWait {
+        const SessionActivity* self;
+        const char* prev_type;
+        const char* prev_event;
+        ~RestoreSleepWait() noexcept {
+          if (prev_type == nullptr || prev_event == nullptr) {
+            self->wait_event_type_.store(nullptr, std::memory_order_release);
+            self->wait_event_.store(nullptr, std::memory_order_release);
+          } else {
+            self->wait_event_.store(prev_event, std::memory_order_release);
+            self->wait_event_type_.store(prev_type, std::memory_order_release);
+          }
+        }
+      } restore_wait{this, prev_type, prev_event};
+
       cancel_cv_.wait_until(lk, target, [this]() {
         return cancel_reason_.load(std::memory_order_acquire) !=
                    static_cast<uint8_t>(CancelReason::NONE) ||
@@ -410,7 +456,8 @@ void SessionActivity::UpdateStateAndQuery(std::string_view state,
   }
 }
 
-void SessionActivity::OnTransactionStart(uint64_t backend_xid) {
+void SessionActivity::OnTransactionStart(uint64_t backend_xid,
+                                         uint64_t backend_xmin) {
   const int64_t now_pg_usecs = CurrentPgTimestampUsecs();
   std::lock_guard<std::mutex> lk(mu_);
   xact_start_pg_usecs_ = now_pg_usecs;
@@ -419,15 +466,40 @@ void SessionActivity::OnTransactionStart(uint64_t backend_xid) {
   } else {
     backend_xid_.reset();
   }
+  backend_xmin_.store(backend_xmin, std::memory_order_release);
 }
 
 void SessionActivity::OnTransactionEnd() {
   std::lock_guard<std::mutex> lk(mu_);
   xact_start_pg_usecs_.reset();
   backend_xid_.reset();
+  backend_xmin_.store(0, std::memory_order_release);
 }
 
 SessionActivitySnapshot SessionActivity::Snapshot() const {
+  std::optional<std::string> wait_event_type_opt;
+  std::optional<std::string> wait_event_opt;
+  const char* we_type = wait_event_type_.load(std::memory_order_acquire);
+  if (we_type != nullptr && we_type[0] != '\0') {
+    const char* we_event = wait_event_.load(std::memory_order_acquire);
+    if (we_event != nullptr && we_event[0] != '\0') {
+      wait_event_type_opt.emplace(we_type);
+      wait_event_opt.emplace(we_event);
+    }
+  }
+
+  std::optional<std::string> workload_tier_opt;
+  const char* tier = workload_tier_.load(std::memory_order_acquire);
+  if (tier != nullptr && tier[0] != '\0') {
+    workload_tier_opt.emplace(tier);
+  }
+
+  std::optional<int64_t> backend_xmin_opt;
+  const uint64_t xmin = backend_xmin_.load(std::memory_order_acquire);
+  if (xmin != 0) {
+    backend_xmin_opt = static_cast<int64_t>(xmin);
+  }
+
   std::lock_guard<std::mutex> lk(mu_);
   return SessionActivitySnapshot{
       pid_,
@@ -442,6 +514,10 @@ SessionActivitySnapshot SessionActivity::Snapshot() const {
       query_start_pg_usecs_,
       state_change_pg_usecs_,
       backend_xid_,
+      std::move(wait_event_type_opt),
+      std::move(wait_event_opt),
+      std::move(workload_tier_opt),
+      backend_xmin_opt,
   };
 }
 

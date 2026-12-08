@@ -69,6 +69,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 add_library(rocksql_common STATIC
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
+  src/common/cooperative_scheduler.cpp
   src/common/io/sorted_spill_file.cpp
   src/common/io/spill_engine.cpp
   src/common/jsonb_utils.cpp
@@ -83,6 +84,7 @@ add_library(rocksql_common STATIC
   src/common/value_composite.cpp
   src/common/value_datetime.cpp
   src/common/value_numeric_cast.cpp
+  src/common/workload_budget.cpp
 )
 # Expose src/ publicly so all engine modules and tests include headers uniformly
 # as "common/status.hpp", "storage/key_codec.hpp", etc.
@@ -480,6 +482,7 @@ if(BUILD_TESTING)
   add_executable(rocksql_storage_txn_tests
     tests/unit/common_test.cpp
     tests/unit/common_utils_test.cpp
+    tests/unit/cooperative_scheduler_test.cpp
     tests/unit/storage_codec_test.cpp
     tests/unit/index_codec_range_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp

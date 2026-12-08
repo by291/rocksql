@@ -19,7 +19,8 @@ thread_local BlockingWaitHooks tls_hooks{};
 
 // Per-thread nesting depth across active `ScopedBlockingWait` guards.
 // Only `0 -> 1` invokes `on_enter` and only `1 -> 0` invokes `on_exit` so
-// nested blocking calls cannot over-report blocked threads to `WorkerPool`.
+// nested blocking calls cannot over-report blocked threads to
+// `CooperativeScheduler`.
 thread_local uint32_t tls_depth = 0;
 
 }  // namespace
