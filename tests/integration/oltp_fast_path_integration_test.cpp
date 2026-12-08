@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase6_2_integration_test.cpp — Phase 6.2 OLTP Fast-Path
+// tests/integration/oltp_fast_path_integration_test.cpp — OLTP Fast-Path
 // =============================================================================
 //
 // End-to-end integration tests exercising Phase 6.2 (H5 & H6) together:
@@ -57,7 +57,7 @@ class TempDbDir {
   std::filesystem::path path_;
 };
 
-TEST(Phase6_2IntegrationTest,
+TEST(OltpFastPathIntegrationTest,
      SteadyStateAutoAnalyzeAndInstantPkPlanCacheStability) {
   TempDbDir tmp("rocksql_p6_2_plan_cache_int");
 
@@ -170,7 +170,7 @@ TEST(Phase6_2IntegrationTest,
   EXPECT_EQ(st3->cache_invalidations, 1u);
 }
 
-TEST(Phase6_2IntegrationTest,
+TEST(OltpFastPathIntegrationTest,
      ConcurrentWideTableUpdateDeleteEpqAndSsiParity) {
   TempDbDir tmp("rocksql_p6_2_wide_dml_epq");
 
@@ -333,7 +333,7 @@ TEST(Phase6_2IntegrationTest,
   }
 }
 
-TEST(Phase6_2IntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
+TEST(OltpFastPathIntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
   TempDbDir tmp("rocksql_p6_2_arena_par");
 
   DbConfig cfg;

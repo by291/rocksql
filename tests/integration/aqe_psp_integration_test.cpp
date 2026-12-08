@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_5b_integration_test.cpp — Phase 4.5b Integration
+// tests/integration/aqe_psp_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end integration tests for Phase 4.5b:
@@ -90,7 +90,7 @@ std::vector<std::vector<std::string>> NormalizeRows(
   return out;
 }
 
-TEST(Phase45bIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
+TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
   auto db = OpenFreshDb("rocksql_p45b_int_aqe", /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -172,7 +172,7 @@ TEST(Phase45bIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
-TEST(Phase45bIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
+TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
   auto db = OpenFreshDb("rocksql_p45b_int_psp", /*max_parallel_workers=*/2);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());

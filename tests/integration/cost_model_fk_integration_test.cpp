@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_3b_integration_test.cpp
+// tests/integration/cost_model_fk_integration_test.cpp
 // =============================================================================
 //
 // End-to-end integration tests for Phase 4.3b (FK-PK Join Cardinality,
@@ -132,7 +132,7 @@ std::string ExtractFirstScanAfterHashJoin(const std::string& explain) {
   return "";
 }
 
-TEST(Phase43bIntegrationTest, CompositeFkJoinOrderAndCardinalityAccuracy) {
+TEST(CostModelFkIntegrationTest, CompositeFkJoinOrderAndCardinalityAccuracy) {
   const auto dir = MakeFreshDir("composite_fk");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -201,7 +201,7 @@ TEST(Phase43bIntegrationTest, CompositeFkJoinOrderAndCardinalityAccuracy) {
             250);
 }
 
-TEST(Phase43bIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
+TEST(CostModelFkIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
   const auto dir = MakeFreshDir("width_spill_shifts");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -297,7 +297,7 @@ TEST(Phase43bIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
   ExecOk(*sess, "RESET ALL");
 }
 
-TEST(Phase43bIntegrationTest,
+TEST(CostModelFkIntegrationTest,
      ParallelCostGucsPlanCacheInvalidationAndTableFuncJoinFlip) {
   const auto dir = MakeFreshDir("parallel_cache_tf");
   DbConfig cfg;

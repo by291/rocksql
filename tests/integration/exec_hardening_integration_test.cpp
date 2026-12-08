@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_1a_integration_test.cpp — Phase 5.1a Integration
+// tests/integration/exec_hardening_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.1a:
@@ -144,7 +144,7 @@ double ExtractFirstSpillBytes(const std::string& explain) {
 // 1. Streaming `LEFT` / `FULL` HashJoin: Parity, Parallel, Portal, AQE-3 & Spill
 // =============================================================================
 
-TEST(Phase51aIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill) {
+TEST(ExecHardeningIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill) {
   ScopedDbDir tmp("rocksql_p5_1a_int_outer_hj");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -287,7 +287,7 @@ TEST(Phase51aIntegrationTest, StreamingOuterHashJoinParityParallelPortalAndSpill
 //    RF Short-Circuit Drain & `LEFT`/`FULL JOIN ... LIMIT`
 // =============================================================================
 
-TEST(Phase51aIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyStop) {
+TEST(ExecHardeningIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyStop) {
   ScopedDbDir tmp("rocksql_p5_1a_int_chained_hj");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -405,7 +405,7 @@ TEST(Phase51aIntegrationTest, ChainedLeftJoinsEmptyBuildGuardAndLimitEarlyStop) 
 // 3. `enable_spill_compression` GUC & Compressed Spill Telemetry (`raw=...`)
 // =============================================================================
 
-TEST(Phase51aIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemetry) {
+TEST(ExecHardeningIntegrationTest, SpillCompressionGucLifecycleAndExplainTelemetry) {
   ScopedDbDir tmp("rocksql_p5_1a_int_spill_lz4");
   auto db = OpenDb(tmp.str(), /*max_parallel_workers=*/1);
   ASSERT_NE(db, nullptr);

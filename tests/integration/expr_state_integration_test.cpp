@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_2a_integration_test.cpp — Phase 5.2a Integration
+// tests/integration/expr_state_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.2a:
@@ -99,7 +99,7 @@ std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
   return out;
 }
 
-TEST(Phase52aIntegrationTest,
+TEST(ExprStateIntegrationTest,
      AllMigratedOperatorsPatternEnginesNullSafetyAndNoMemoryLeaks) {
   ScopedDbDir dir("rocksql_p52a_all_ops");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
@@ -349,7 +349,7 @@ TEST(Phase52aIntegrationTest,
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
-TEST(Phase52aIntegrationTest,
+TEST(ExprStateIntegrationTest,
      PreparedParamPatternRebindParallelParityAndStreamingPortal) {
   ScopedDbDir dir("rocksql_p52a_param_parallel_portal");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);

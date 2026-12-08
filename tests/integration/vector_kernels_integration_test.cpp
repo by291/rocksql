@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_2b_integration_test.cpp — Phase 5.2b Integration
+// tests/integration/vector_kernels_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.2b (Bottleneck E1-b):
@@ -107,7 +107,7 @@ std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
   return out;
 }
 
-TEST(Phase52bIntegrationTest,
+TEST(VectorKernelsIntegrationTest,
      FusedAndShortCircuitCastPipelinesFloat8SpecialsAndErrorStates) {
   ScopedDbDir dir("rocksql_p52b_core");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
@@ -247,7 +247,7 @@ TEST(Phase52bIntegrationTest,
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
-TEST(Phase52bIntegrationTest,
+TEST(VectorKernelsIntegrationTest,
      ParallelVsSequentialParityStreamingPortalAndZeroLeaks) {
   ScopedDbDir dir("rocksql_p52b_par");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);

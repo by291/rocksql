@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_5a_integration_test.cpp
+// tests/integration/olap_rewrites_integration_test.cpp
 // =============================================================================
 //
 // End-to-end embedded integration tests for Phase 4.5a:
@@ -85,7 +85,7 @@ std::vector<std::vector<std::string>> RowsToStrings(const QueryResult& qr) {
   return out;
 }
 
-TEST(Phase45aIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze) {
+TEST(OlapRewritesIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze) {
   auto db = OpenFreshDb("rocksql_p45a_int_synergy");
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
@@ -177,7 +177,7 @@ TEST(Phase45aIntegrationTest, CombinedFourPillarOlapSynergyAndExplainAnalyze) {
   EXPECT_EQ(db->memory_manager()->CurrentBytes(), 0u);
 }
 
-TEST(Phase45aIntegrationTest,
+TEST(OlapRewritesIntegrationTest,
      PreparedPlanCacheInvalidationAndMvccSnapshotGatingForMultiIndex) {
   auto db = OpenFreshDb("rocksql_p45a_int_plancache");
   ASSERT_NE(db, nullptr);
@@ -249,7 +249,7 @@ TEST(Phase45aIntegrationTest,
   ExecOk(s2, "COMMIT");
 }
 
-TEST(Phase45aIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
+TEST(OlapRewritesIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
   auto db = OpenFreshDb("rocksql_p45a_int_mvcc_ssi");
   ASSERT_NE(db, nullptr);
   Session s1(db.get());

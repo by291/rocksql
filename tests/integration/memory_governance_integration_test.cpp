@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase6_3_integration_test.cpp — Phase 6.3 HTAP Memory
+// tests/integration/memory_governance_integration_test.cpp — HTAP Memory
 //                                                   Governance Integration Tests
 // =============================================================================
 //
@@ -73,7 +73,7 @@ class TempDbDir63 {
   std::filesystem::path path_;
 };
 
-TEST(Phase6_3IntegrationTest,
+TEST(MemoryGovernanceIntegrationTest,
      MixedHtapMemoryStormOltpTopNZeroSpillsAndZeroLeaks) {
   TempDbDir63 dir("htap_mem_storm");
 
@@ -265,7 +265,7 @@ TEST(Phase6_3IntegrationTest,
   EXPECT_EQ(dir.CountSpillFiles(), 0u);
 }
 
-TEST(Phase6_3IntegrationTest,
+TEST(MemoryGovernanceIntegrationTest,
      UnifiedTotalMemoryBudgetCoordinatedStormAndOomRecovery) {
   TempDbDir63 dir("unified_budget");
 

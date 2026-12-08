@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_5a_integration_test.cpp — Phase 5.5a Integration Tests
+// tests/integration/window_paged_spill_integration_test.cpp — Integration Tests
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.5a (Bottleneck E5-b):
@@ -119,7 +119,7 @@ void ExpectRowsEqual(std::string_view label,
 // 1. Concurrent Multi-Session Cooperative Memory Arbitration
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitration) {
+TEST(WindowPagedSpillIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitration) {
   TempDbDir dir("rocksql_p55a_int_arb");
 
   DbConfig cfg;
@@ -234,7 +234,7 @@ TEST(Phase55aIntegrationTest, ConcurrentSessionsCooperativeMemoryArbitration) {
 // 2. Suspended Portal Chunk Materialization, Wire TZ & Immediate EOF Cleanup
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofCleanup) {
+TEST(WindowPagedSpillIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofCleanup) {
   TempDbDir dir("rocksql_p55a_int_portal");
 
   DbConfig cfg;
@@ -329,7 +329,7 @@ TEST(Phase55aIntegrationTest, SuspendedPortalChunkMaterializationWireAndEofClean
 // 3. Out-of-Core Block-Paged Window SQL Parity (DOP=0 & DOP=4 Parallel Spill)
 // -----------------------------------------------------------------------------
 
-TEST(Phase55aIntegrationTest, OutOfCoreBlockPagedWindowSqlParityAndParallelSpill) {
+TEST(WindowPagedSpillIntegrationTest, OutOfCoreBlockPagedWindowSqlParityAndParallelSpill) {
   TempDbDir dir("rocksql_p55a_int_win");
 
   DbConfig cfg;

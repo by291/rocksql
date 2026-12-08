@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_3a_integration_test.cpp
+// tests/integration/extended_stats_integration_test.cpp
 // =============================================================================
 //
 // End-to-end integration tests for Phase 4.3a (Extended Multi-Column
@@ -131,7 +131,7 @@ PortalExecuteResult RunPrepared(
 // 1. End-to-End Plan Shift: Join Build Flip & GROUP BY Cardinality
 // =============================================================================
 
-TEST(Phase43aIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
+TEST(ExtendedStatsIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
   const auto dir = MakeFreshDir("plan_shift");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -223,7 +223,7 @@ TEST(Phase43aIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
 // 2. `pg_statistic_ext` & `pg_stats_ext` SQL Introspection & RYOW
 // =============================================================================
 
-TEST(Phase43aIntegrationTest, PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
+TEST(ExtendedStatsIntegrationTest, PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
   const auto dir = MakeFreshDir("pg_catalog_views");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -344,7 +344,7 @@ TEST(Phase43aIntegrationTest, PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
 // 3. AUTO-ANALYZE Refresh & Prepared Generic Plan Cache Invalidation
 // =============================================================================
 
-TEST(Phase43aIntegrationTest,
+TEST(ExtendedStatsIntegrationTest,
      AutoAnalyzeRefreshesExtendedStatsAndInvalidatesPlanCache) {
   const auto dir = MakeFreshDir("auto_analyze_plan_cache");
   DbConfig cfg;
@@ -470,7 +470,7 @@ TEST(Phase43aIntegrationTest,
 // 4. Concurrent MDL Stress: CREATE/DROP STATISTICS + ANALYZE + SELECT
 // =============================================================================
 
-TEST(Phase43aIntegrationTest, ConcurrentMdlStressNoDeadlockAndCleanSerialization) {
+TEST(ExtendedStatsIntegrationTest, ConcurrentMdlStressNoDeadlockAndCleanSerialization) {
   const auto dir = MakeFreshDir("concurrent_mdl");
   DbConfig cfg;
   cfg.data_dir = dir.string();

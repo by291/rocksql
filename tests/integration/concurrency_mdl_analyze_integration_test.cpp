@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase6_4a_integration_test.cpp — Phase 6.4a HTAP Online
+// tests/integration/concurrency_mdl_analyze_integration_test.cpp — HTAP Online
 // MDL, Sharded SERIALIZABLE SSI & Short-Snapshot ANALYZE Integration Tests
 // =============================================================================
 //
@@ -90,7 +90,7 @@ void WaitUntilWaitingLockCount(LockManager* lm, size_t expected_waiting,
 // 1. HTAP Online MDL Matrix: CREATE INDEX, CREATE STATISTICS, ANALYZE & FK
 // =============================================================================
 
-TEST(Phase6_4aIntegrationTest,
+TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      HtapOnlineMdlCreateIndexStatsAnalyzeAndFkCascade) {
   const auto dir = FreshIntegDir("online_mdl_matrix");
 
@@ -201,7 +201,7 @@ TEST(Phase6_4aIntegrationTest,
 // 2. Long SERIALIZABLE OLAP Scan + 500 Concurrent SERIALIZABLE OLTP Commits
 // =============================================================================
 
-TEST(Phase6_4aIntegrationTest,
+TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      SerializableOlapScanWith500OltpCommitsBoundedAndCleanPrune) {
   const auto dir = FreshIntegDir("ssi_olap_oltp_storm");
 
@@ -290,7 +290,7 @@ TEST(Phase6_4aIntegrationTest,
 //    Concurrent `DROP`/`RENAME`, and Immediate `VACUUM` Reclamation
 // =============================================================================
 
-TEST(Phase6_4aIntegrationTest,
+TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      BareAnalyzeAndAutoAnalyzeShortSnapshotReleaseDropRenameAndVacuum) {
   const auto dir = FreshIntegDir("bare_analyze_short_snap");
 

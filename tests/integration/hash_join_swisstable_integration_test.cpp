@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_3a_integration_test.cpp — Phase 5.3a Integration
+// tests/integration/hash_join_swisstable_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.3a (Bottleneck E2-a:
@@ -108,7 +108,7 @@ std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
 //         Null-Safe Joins, Wide Probe Columns & High Fan-Out
 // =============================================================================
 
-TEST(Phase53aIntegrationTest,
+TEST(HashJoinSwissTableIntegrationTest,
      MultiBatchAllEightJoinTypesCompositeKeysWidePayloadAndFanOut) {
   ScopedDbDir dir("rocksql_p53a_all_joins");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
@@ -358,7 +358,7 @@ TEST(Phase53aIntegrationTest,
 //         Sequential Parity, Streaming Portals & Zero Memory Leaks
 // =============================================================================
 
-TEST(Phase53aIntegrationTest,
+TEST(HashJoinSwissTableIntegrationTest,
      GraceHashSpillParityParallelVsSequentialAndStreamingPortal) {
   ScopedDbDir dir("rocksql_p53a_spill_par");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);

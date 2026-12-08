@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_4a_integration_test.cpp — Phase 5.4a Integration
+// tests/integration/native_parallel_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.4a (Bottleneck E3-a:
@@ -135,7 +135,7 @@ void ExpectParallelEqualsSequential(Session& sess, std::string_view sql,
 // 1. Parallel `PhysicalIndexScan`, `preserve_order` Closure & G1 OLTP Guards
 // =============================================================================
 
-TEST(Phase54aIntegrationTest,
+TEST(NativeParallelIntegrationTest,
      ParallelIndexScanLargeInMultiRangeOrderPreservationAndG1Guards) {
   ScopedDbDir dir("rocksql_p5_4a_int_idx");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
@@ -258,7 +258,7 @@ TEST(Phase54aIntegrationTest,
 // 2. Parallel Post-Breaker Sources, Union, CTE, Window & G1/G2 AQE-4 Gating
 // =============================================================================
 
-TEST(Phase54aIntegrationTest,
+TEST(NativeParallelIntegrationTest,
      ParallelPostBreakerSourcesUnionCteWindowAndAqe4Threshold) {
   ScopedDbDir dir("rocksql_p5_4a_int_post");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
@@ -381,7 +381,7 @@ TEST(Phase54aIntegrationTest,
 // 3. Spilled Grace-Hash `HashJoin` Parallel Probe/Drain Parity & Zero Leaks
 // =============================================================================
 
-TEST(Phase54aIntegrationTest,
+TEST(NativeParallelIntegrationTest,
      SpilledHashJoinAllJoinTypesParallelParityAndZeroLeaks) {
   ScopedDbDir dir("rocksql_p5_4a_int_hj");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);

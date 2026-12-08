@@ -709,28 +709,28 @@ if(BUILD_TESTING)
     tests/integration/array_struct_test.cpp
     tests/integration/optimizer_guc_test.cpp
     tests/integration/cte_stats_propagation_test.cpp
-    tests/integration/phase4_2a_integration_test.cpp
-    tests/integration/phase4_2b_integration_test.cpp
-    tests/integration/phase4_3a_integration_test.cpp
-    tests/integration/phase4_3b_integration_test.cpp
-    tests/integration/phase4_4a_integration_test.cpp
-    tests/integration/phase4_4b_integration_test.cpp
-    tests/integration/phase4_5a_integration_test.cpp
-    tests/integration/phase4_5b_integration_test.cpp
-    tests/integration/phase5_1a_integration_test.cpp
-    tests/integration/phase5_1b_integration_test.cpp
-    tests/integration/phase5_2a_integration_test.cpp
-    tests/integration/phase5_2b_integration_test.cpp
-    tests/integration/phase5_3a_integration_test.cpp
-    tests/integration/phase5_3b_integration_test.cpp
-    tests/integration/phase5_4a_integration_test.cpp
-    tests/integration/phase5_4b_integration_test.cpp
-    tests/integration/phase5_5a_integration_test.cpp
-    tests/integration/phase5_5b_integration_test.cpp
-    tests/integration/phase6_1_integration_test.cpp
-    tests/integration/phase6_2_integration_test.cpp
-    tests/integration/phase6_3_integration_test.cpp
-    tests/integration/phase6_4a_integration_test.cpp
+    tests/integration/optimizer_rewrites_integration_test.cpp
+    tests/integration/constraint_rewrites_integration_test.cpp
+    tests/integration/extended_stats_integration_test.cpp
+    tests/integration/cost_model_fk_integration_test.cpp
+    tests/integration/physical_opt_stream_agg_integration_test.cpp
+    tests/integration/dphyp_pareto_join_order_integration_test.cpp
+    tests/integration/olap_rewrites_integration_test.cpp
+    tests/integration/aqe_psp_integration_test.cpp
+    tests/integration/exec_hardening_integration_test.cpp
+    tests/integration/storage_exec_bka_integration_test.cpp
+    tests/integration/expr_state_integration_test.cpp
+    tests/integration/vector_kernels_integration_test.cpp
+    tests/integration/hash_join_swisstable_integration_test.cpp
+    tests/integration/agg_radix_sort_integration_test.cpp
+    tests/integration/native_parallel_integration_test.cpp
+    tests/integration/radix_dag_gather_integration_test.cpp
+    tests/integration/window_paged_spill_integration_test.cpp
+    tests/integration/range_asof_join_rf_integration_test.cpp
+    tests/integration/htap_isolation_integration_test.cpp
+    tests/integration/oltp_fast_path_integration_test.cpp
+    tests/integration/memory_governance_integration_test.cpp
+    tests/integration/concurrency_mdl_analyze_integration_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE

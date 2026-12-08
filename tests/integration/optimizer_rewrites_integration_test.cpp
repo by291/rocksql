@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_2a_integration_test.cpp — Phase 4.2a End-to-End SQL
+// tests/integration/optimizer_rewrites_integration_test.cpp — End-to-End SQL
 // & EXPLAIN Integration Suite
 // =============================================================================
 
@@ -68,7 +68,7 @@ std::string MakeIntList(int start, int end, bool add_null = false) {
   return s;
 }
 
-TEST(Phase42aIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEndToEnd) {
+TEST(OptimizerRewritesIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEndToEnd) {
   auto dir = FreshTestDir("rocksql_p42a_int_pushdown");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -199,7 +199,7 @@ TEST(Phase42aIntegrationTest, CrossAggregateUnionSetOpAndCtePushdownEndToEnd) {
   }
 }
 
-TEST(Phase42aIntegrationTest, EcRangePropagationAndCnfFactoringEndToEnd) {
+TEST(OptimizerRewritesIntegrationTest, EcRangePropagationAndCnfFactoringEndToEnd) {
   auto dir = FreshTestDir("rocksql_p42a_int_ec_cnf");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -262,7 +262,7 @@ TEST(Phase42aIntegrationTest, EcRangePropagationAndCnfFactoringEndToEnd) {
   }
 }
 
-TEST(Phase42aIntegrationTest, LargeInAndNotInHashJoinParityEndToEnd) {
+TEST(OptimizerRewritesIntegrationTest, LargeInAndNotInHashJoinParityEndToEnd) {
   auto dir = FreshTestDir("rocksql_p42a_int_large_in");
   DbConfig cfg;
   cfg.data_dir = dir.string();

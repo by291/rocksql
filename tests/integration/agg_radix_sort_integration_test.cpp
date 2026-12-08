@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_3b_integration_test.cpp — Phase 5.3b Integration
+// tests/integration/agg_radix_sort_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.3b (Bottleneck E2-b:
@@ -123,7 +123,7 @@ std::string ExplainText(Session& sess, std::string_view sql) {
 //         Mixed Fallback Aggs, FILTER, DISTINCT, GROUPING SETS & Overflow
 // =============================================================================
 
-TEST(Phase53bIntegrationTest,
+TEST(AggRadixSortIntegrationTest,
      MultiBatchHashAggStreamAggAllAggregatesFilterDistinctAndGroupingSets) {
   ScopedDbDir dir("rocksql_p53b_agg_stream");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
@@ -267,7 +267,7 @@ TEST(Phase53bIntegrationTest,
 // Test 2: Multi-Batch Radix ORDER BY Across All Types, Skew, Spill & TopN
 // =============================================================================
 
-TEST(Phase53bIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherParity) {
+TEST(AggRadixSortIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherParity) {
   ScopedDbDir dir("rocksql_p53b_radix_sort");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
@@ -381,7 +381,7 @@ TEST(Phase53bIntegrationTest, RadixOrderByAllTypesSkewSpillTopNAndGatherParity) 
 //         Mixed `dynamic_bytes`), and Streaming Portal Early Close Zero-Leak
 // =============================================================================
 
-TEST(Phase53bIntegrationTest, SpillParallelParityAndStreamingPortalZeroLeak) {
+TEST(AggRadixSortIntegrationTest, SpillParallelParityAndStreamingPortalZeroLeak) {
   ScopedDbDir dir("rocksql_p53b_spill_parallel");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);

@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_2b_integration_test.cpp
+// tests/integration/constraint_rewrites_integration_test.cpp
 // =============================================================================
 //
 // End-to-end integration tests for Phase 4.2b (Constraint-Driven Semantic
@@ -130,7 +130,7 @@ std::vector<std::vector<std::string>> RunWithConstraintRewritesToggle(
 // 1. Combined Rewrites, Views, CTEs, Convergence & A/B Parity
 // =============================================================================
 
-TEST(Phase42bIntegrationTest,
+TEST(ConstraintRewritesIntegrationTest,
      CombinedConstraintRewritesViewsCtesAndConvergence) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("combined_parity");
@@ -227,7 +227,7 @@ TEST(Phase42bIntegrationTest,
 // 2. DML `UPDATE ... FROM` / `DELETE ... USING` `RETURNING` & `CHECK` Folding
 // =============================================================================
 
-TEST(Phase42bIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
+TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("dml_returning");
   cfg.sync_wal = false;
@@ -292,7 +292,7 @@ TEST(Phase42bIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
 // 3. MVCC `REPEATABLE READ` & Prepared Plan Cache Isolation
 // =============================================================================
 
-TEST(Phase42bIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIsolation) {
+TEST(ConstraintRewritesIntegrationTest, MvccRepeatableReadAndPreparedPlanCacheIsolation) {
   DbConfig cfg;
   cfg.data_dir = MakeFreshDir("mvcc_plan_cache");
   cfg.sync_wal = false;

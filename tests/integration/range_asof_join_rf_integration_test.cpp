@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_5b_integration_test.cpp — Phase 5.5b Integration Tests
+// tests/integration/range_asof_join_rf_integration_test.cpp — Integration Tests
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.5b:
@@ -107,7 +107,7 @@ size_t CountSpillFiles(const std::filesystem::path& spill_dir) {
   return count;
 }
 
-TEST(Phase55bIntegrationTest,
+TEST(RangeAsOfJoinRfIntegrationTest,
      RangeJoinAndAsOfJoinConcurrentSessionsSpillAndParallelParity) {
   TempDbDir dir("rocksql_p55b_int_range_asof");
   DbConfig cfg;
@@ -248,7 +248,7 @@ TEST(Phase55bIntegrationTest,
   EXPECT_EQ(CountSpillFiles(db->spill_dir()), 0u);
 }
 
-TEST(Phase55bIntegrationTest,
+TEST(RangeAsOfJoinRfIntegrationTest,
      EnhancedAndTransitiveCompositeRuntimeFiltersUnderMvcc) {
   TempDbDir dir("rocksql_p55b_int_rf_mvcc");
   DbConfig cfg;
@@ -346,7 +346,7 @@ TEST(Phase55bIntegrationTest,
   EXPECT_EQ(db->memory_manager()->ActiveSpillableTrackers(), 0u);
 }
 
-TEST(Phase55bIntegrationTest,
+TEST(RangeAsOfJoinRfIntegrationTest,
      ExplainAnalyzeBuffersLockWaitMultiGetAndSpillRatioEndToEnd) {
   TempDbDir dir("rocksql_p55b_int_buffers");
   DbConfig cfg;

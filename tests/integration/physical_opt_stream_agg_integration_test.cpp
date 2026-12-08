@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_4a_integration_test.cpp
+// tests/integration/physical_opt_stream_agg_integration_test.cpp
 // =============================================================================
 //
 // End-to-end embedded integration tests for Phase 4.4a:
@@ -70,7 +70,7 @@ std::string ExplainText(Session& sess, const std::string& sql,
   return out;
 }
 
-TEST(Phase44aIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNullableRows) {
+TEST(PhysicalOptStreamAggIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNullableRows) {
   const auto dir = MakeFreshDir("minmax_10k");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -143,7 +143,7 @@ TEST(Phase44aIntegrationTest, ExplainAnalyzeIndexMinMaxTenThousandNullableRows) 
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(Phase44aIntegrationTest,
+TEST(PhysicalOptStreamAggIntegrationTest,
      StreamingPortalPaginationAcrossStreamAggAndSortedDistinct) {
   const auto dir = MakeFreshDir("streaming_portal");
   DbConfig cfg;
@@ -243,7 +243,7 @@ TEST(Phase44aIntegrationTest,
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(Phase44aIntegrationTest,
+TEST(PhysicalOptStreamAggIntegrationTest,
      PreparedGenericPlanCacheStreamAggSortedDistinctAndIndexMinMax) {
   const auto dir = MakeFreshDir("plan_cache");
   DbConfig cfg;
@@ -341,7 +341,7 @@ TEST(Phase44aIntegrationTest,
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(Phase44aIntegrationTest,
+TEST(PhysicalOptStreamAggIntegrationTest,
      MvccSnapshotIndexGatingAndSqlStreamAggDistinctSpill) {
   const auto dir = MakeFreshDir("mvcc_and_spill");
   DbConfig cfg;

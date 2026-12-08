@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_1b_integration_test.cpp — Phase 5.1b Integration
+// tests/integration/storage_exec_bka_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.1b:
@@ -123,7 +123,7 @@ std::vector<std::vector<std::string>> RowsToText(
 // 1. Batched IndexScan, MultiIndexScan & BKA-INLJ Parity, RYOW, SSI & Leaks
 // =============================================================================
 
-TEST(Phase51bIntegrationTest,
+TEST(StorageExecBkaIntegrationTest,
      BatchedIndexMultiIndexAndBkaInljParityRyowSsiAndZeroLeaks) {
   ScopedDbDir dir("rocksql_p5_1b_int_index_bka");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
@@ -312,7 +312,7 @@ TEST(Phase51bIntegrationTest,
 // 2. Wide-Table Two-Stage Late Materialization, Parallel, Portal & EXPLAIN
 // =============================================================================
 
-TEST(Phase51bIntegrationTest,
+TEST(StorageExecBkaIntegrationTest,
      WideTableTwoStageLateMaterializationSequentialParallelPortalAndExplain) {
   ScopedDbDir dir("rocksql_p5_1b_int_late_mat");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
@@ -453,7 +453,7 @@ TEST(Phase51bIntegrationTest,
 // 3. PK-Prefix Min/Max RF Range Narrowing Across Flushed Multi-SST Tables
 // =============================================================================
 
-TEST(Phase51bIntegrationTest, PkPrefixRuntimeFilterRangeNarrowingAcrossFlushedSsts) {
+TEST(StorageExecBkaIntegrationTest, PkPrefixRuntimeFilterRangeNarrowingAcrossFlushedSsts) {
   ScopedDbDir dir("rocksql_p5_1b_int_pk_rf_narrow");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);

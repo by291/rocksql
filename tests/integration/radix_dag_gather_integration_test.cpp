@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase5_4b_integration_test.cpp — Phase 5.4b Integration
+// tests/integration/radix_dag_gather_integration_test.cpp — Integration
 // =============================================================================
 //
 // End-to-end embedded SQL integration tests for Phase 5.4b (Bottleneck E3-b:
@@ -136,7 +136,7 @@ void ExpectParallelEqualsSequential(Session& sess, std::string_view sql,
 // 1. Radix-Partitioned Parallel Finalize Parity: HashAgg, HashJoin, Sort/Window
 // =============================================================================
 
-TEST(Phase54bIntegrationTest,
+TEST(RadixDagGatherIntegrationTest,
      RadixParallelFinalizeParityAcrossHashAggHashJoinAndSort) {
   ScopedDbDir dir("rocksql_p54b_int_radix");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
@@ -263,7 +263,7 @@ TEST(Phase54bIntegrationTest,
 // 2. Concurrent DAG Execution: Star Join, Snowflake RF, UNION ALL & CTEs
 // =============================================================================
 
-TEST(Phase54bIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) {
+TEST(RadixDagGatherIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) {
   ScopedDbDir dir("rocksql_p54b_int_dag");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
@@ -354,7 +354,7 @@ TEST(Phase54bIntegrationTest, DagConcurrentStarJoinSnowflakeUnionAndCtes) {
 // 3. Streaming Portals: Yield-on-Full Parallel Gather Backpressure & Early Close
 // =============================================================================
 
-TEST(Phase54bIntegrationTest,
+TEST(RadixDagGatherIntegrationTest,
      StreamingPortalParallelGatherBackpressureAndSuspendedPortals) {
   ScopedDbDir dir("rocksql_p54b_int_gather");
   auto db = OpenDb(dir.str(), /*max_parallel_workers=*/2);

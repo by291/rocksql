@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase6_1_integration_test.cpp — Phase 6.1 HTAP Isolation
+// tests/integration/htap_isolation_integration_test.cpp — HTAP Isolation
 // =============================================================================
 //
 // Mixed-workload HTAP stress integration test exercising all four Phase 6.1
@@ -62,7 +62,7 @@ class TempDbDir {
   std::filesystem::path path_;
 };
 
-TEST(Phase6_1IntegrationTest,
+TEST(HtapIsolationIntegrationTest,
      MixedHtapStormOltpLatencyCacheGcAndCatalogNonBlocking) {
   TempDbDir tmp("rocksql_p6_1_htap_int");
 

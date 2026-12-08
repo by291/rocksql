@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/integration/phase4_4b_integration_test.cpp
+// tests/integration/dphyp_pareto_join_order_integration_test.cpp
 // =============================================================================
 //
 // End-to-end embedded integration tests for Phase 4.4b (DPhyp Hypergraph Join
@@ -92,7 +92,7 @@ std::vector<std::string> RowsToStrings(const QueryResult& qr) {
   return out;
 }
 
-TEST(Phase44bIntegrationTest, MixedOuterSemiAntiSqlEquivalenceGauntlet) {
+TEST(DphypParetoJoinOrderIntegrationTest, MixedOuterSemiAntiSqlEquivalenceGauntlet) {
   const auto dir = MakeFreshDir("outer_gauntlet");
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -205,7 +205,7 @@ TEST(Phase44bIntegrationTest, MixedOuterSemiAntiSqlEquivalenceGauntlet) {
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(Phase44bIntegrationTest,
+TEST(DphypParetoJoinOrderIntegrationTest,
      ParetoZeroSortRuntimeFilterTelemetryAndLargeJoinFallback) {
   const auto dir = MakeFreshDir("pareto_rf_scale");
   DbConfig cfg;
@@ -309,7 +309,7 @@ TEST(Phase44bIntegrationTest,
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(Phase44bIntegrationTest, PreparedGenericPlanCacheDphypAndParetoStability) {
+TEST(DphypParetoJoinOrderIntegrationTest, PreparedGenericPlanCacheDphypAndParetoStability) {
   const auto dir = MakeFreshDir("plan_cache");
   DbConfig cfg;
   cfg.data_dir = dir.string();
