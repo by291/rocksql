@@ -2111,6 +2111,64 @@ uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
   return row_id;
 }
 
+uint64_t TupleDataCollection::EstimateSerializedRowAdditionalBytes(
+    std::string_view bytes) const noexcept {
+  uint64_t additional = 0u;
+  const size_t block_idx = static_cast<size_t>(row_count_ / rows_per_block_);
+  if (block_idx >= data_blocks_.size()) {
+    additional += static_cast<uint64_t>(block_bytes_);
+  }
+  if (!layout_.has_varlen()) {
+    return additional;
+  }
+
+  const size_t bitmap_bytes = layout_.bitmap_bytes();
+  if (bytes.size() < bitmap_bytes) {
+    return additional;
+  }
+  const auto* base = reinterpret_cast<const uint8_t*>(bytes.data());
+  size_t pos = bitmap_bytes;
+  size_t rem_heap =
+      heap_blocks_.empty()
+          ? 0u
+          : (heap_blocks_.back().capacity - heap_blocks_.back().used);
+
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    const TypeId tid = layout_.types()[c].id;
+    if (tid == TypeId::SQL_NULL || RowLayout::IsNull(base, c)) {
+      continue;
+    }
+    if (layout_.types()[c].UsesCompactSlot()) {
+      if (bytes.size() - pos < 4u) {
+        break;
+      }
+      const uint32_t len = ReadU32Le(base + pos);
+      pos += 4u;
+      if (bytes.size() - pos < len) {
+        break;
+      }
+      pos += len;
+      if (len > CompactStringSlot::kInlineMaxBytes) {
+        if (len > heap_block_bytes_) {
+          additional += static_cast<uint64_t>(len);
+        } else if (len <= rem_heap) {
+          rem_heap -= len;
+        } else {
+          additional += static_cast<uint64_t>(heap_block_bytes_);
+          rem_heap = heap_block_bytes_ - len;
+        }
+      }
+    } else {
+      const size_t col_bytes = RowLayout::FixedColumnSize(tid);
+      if (bytes.size() - pos < col_bytes) {
+        break;
+      }
+      pos += col_bytes;
+    }
+  }
+  return additional;
+}
+
 Result<uint64_t> TupleDataCollection::AppendSerializedRow(
     std::string_view bytes) {
   const size_t bitmap_bytes = layout_.bitmap_bytes();

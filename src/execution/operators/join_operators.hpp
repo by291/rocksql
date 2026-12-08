@@ -491,6 +491,8 @@ struct HashJoinState {
   std::vector<uint8_t> skew_probe_state;
   uint64_t tracked_skew_probe_bytes = 0;
   uint64_t skew_probe_row_cursor = 0;
+  uint64_t skew_slice_count = 0;
+  uint64_t skew_max_build_rows = 0;
 
   uint64_t reported_spilled_bytes = 0;
   uint64_t reported_spilled_uncompressed_bytes = 0;

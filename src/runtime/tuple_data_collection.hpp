@@ -397,6 +397,12 @@ class TupleDataCollection {
   // `SerializeChunkRow` directly into the collection and returns its `row_id`.
   [[nodiscard]] Result<uint64_t> AppendSerializedRow(std::string_view bytes);
 
+  // Returns the additional block/heap bytes that `AppendSerializedRow(bytes)`
+  // will allocate from `tracker_`, returning `0` when the row fits inside
+  // existing `data_blocks_` and `heap_blocks_`.
+  [[nodiscard]] uint64_t EstimateSerializedRowAdditionalBytes(
+      std::string_view bytes) const noexcept;
+
   // Returns an O(1) pointer to compact row `row_id`.
   // Precondition: `row_id < RowCount()`.
   [[nodiscard]] const uint8_t* RowPtr(uint64_t row_id) const noexcept;

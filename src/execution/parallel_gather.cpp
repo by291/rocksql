@@ -430,63 +430,15 @@ Result<bool> Pipeline::TryInitParallelGather() {
     return false;
   }
 
-  const size_t required_partition_keys =
-      (!operators_.empty() && operators_[0] != nullptr)
-          ? operators_[0]->RequiredSourcePartitionKeyCount()
-          : 0;
-  const ParallelSourceRequest source_req{
-      num_workers, required_partition_keys, /*for_streaming_gather=*/true};
-
-  auto gs_res = source_->CreateGlobalSourceState(source_req);
-  if (!gs_res.ok()) {
-    return gs_res.status();
-  }
-  std::shared_ptr<GlobalSourceState> global_state = std::move(gs_res.value());
-  if (global_state == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Pipeline::TryInitParallelGather: null GlobalSourceState");
-  }
-
-  if (global_state->IsShortCircuited()) {
-    global_state->Close();
-    source_->Close();
-    stream_.source_short_circuited = true;
-    return false;
-  }
-
-  const uint32_t effective_workers =
-      std::min(num_workers, global_state->EffectiveWorkers(num_workers));
-  if (effective_workers <= 1) {
-    global_state->Close();
-    return false;
-  }
-
+  // Reserve ring-buffer chunk memory BEFORE calling `CreateGlobalSourceState()`
+  // so tight-budget serial fallbacks (`return false`) never run destructive
+  // coordinator state handoffs (e.g. spilled `HashAggSource` / `DistinctSource`
+  // moving `state_->pending_partitions`) before failing back to `GetData()`.
   std::unique_ptr<ParallelGatherState, ParallelGatherDeleter> g(
       new ParallelGatherState(exec_ctx_));
-  g->global_state = std::move(global_state);
   g->output_types = operators_.empty() ? source_->OutputTypes()
                                        : operators_.back()->OutputTypes();
-  g->effective_workers = effective_workers;
-  g->fair_key = exec_ctx_->services.parallel_executor->NextFairKey();
-  g->capacity = std::clamp<size_t>(static_cast<size_t>(effective_workers) * 2u,
-                                   4u, 16u);
-  g->high_water = g->capacity;
-  g->low_water = g->capacity / 2u;
-  g->remaining_workers = effective_workers;
 
-  for (const auto& op : operators_) {
-    if (op != nullptr && op->NeedsParallelDrain()) {
-      g->has_coordinator_drain = true;
-      break;
-    }
-  }
-
-  // Reserve pre-allocated ring chunk memory BEFORE allocating slots; when a
-  // root memory cap is configured, adapt ring capacity/worker count so ring
-  // buffers never starve the scan/workers (`<= 50%` of remaining budget), and
-  // cleanly fall back to serial 1-chunk streaming (`return false`) on
-  // exhaustion instead of raising `53200 OUT_OF_MEMORY`.
   uint64_t per_chunk_bytes = 0;
   {
     DataChunk sample_chunk;
@@ -509,8 +461,9 @@ Result<bool> Pipeline::TryInitParallelGather() {
     budget_ceiling = avail / 2u;
   }
 
-  size_t cur_cap = g->capacity;
-  uint32_t cur_workers = effective_workers;
+  size_t cur_cap =
+      std::clamp<size_t>(static_cast<size_t>(num_workers) * 2u, 4u, 16u);
+  uint32_t cur_workers = num_workers;
   while (per_chunk_bytes > 0u) {
     const size_t chunks = cur_cap + cur_workers + 1u;
     const uint64_t est = static_cast<uint64_t>(chunks) * per_chunk_bytes;
@@ -522,38 +475,80 @@ Result<bool> Pipeline::TryInitParallelGather() {
       continue;
     }
     if (cur_workers > 2u) {
-      cur_workers = 2u;
+      --cur_workers;
       continue;
     }
     break;
   }
 
-  // Note: `g->slots` holds `effective_workers` worker slots, while `source_`
-  // may already be sized for `effective_workers`. Only shrink `g->capacity` or
-  // bail cleanly to serial if minimum workers exceed headroom.
-  if (cur_workers < effective_workers) {
-    const uint64_t min_est =
-        static_cast<uint64_t>(cur_cap + effective_workers + 1u) *
-        per_chunk_bytes;
-    if (min_est > budget_ceiling) {
-      g->global_state->Close();
-      return false;
-    }
+  const size_t est_chunks = cur_cap + cur_workers + 1u;
+  const uint64_t est_ring_bytes =
+      static_cast<uint64_t>(est_chunks) * per_chunk_bytes;
+  if (est_ring_bytes > 0u &&
+      (est_ring_bytes > budget_ceiling ||
+       !g->tracker.TryReserveNonSpillable(est_ring_bytes))) {
+    return false;
   }
-  g->capacity = cur_cap;
+  g->reserved_ring_bytes = est_ring_bytes;
+
+  const size_t required_partition_keys =
+      (!operators_.empty() && operators_[0] != nullptr)
+          ? operators_[0]->RequiredSourcePartitionKeyCount()
+          : 0;
+  const ParallelSourceRequest source_req{
+      cur_workers, required_partition_keys, /*for_streaming_gather=*/true};
+
+  auto gs_res = source_->CreateGlobalSourceState(source_req);
+  if (!gs_res.ok()) {
+    return gs_res.status();
+  }
+  std::shared_ptr<GlobalSourceState> global_state = std::move(gs_res.value());
+  if (global_state == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Pipeline::TryInitParallelGather: null GlobalSourceState");
+  }
+
+  if (global_state->IsShortCircuited()) {
+    global_state->Close();
+    source_->Close();
+    stream_.source_short_circuited = true;
+    return false;
+  }
+
+  const uint32_t effective_workers =
+      std::min(cur_workers, global_state->EffectiveWorkers(cur_workers));
+  if (effective_workers <= 1) {
+    // Sources returning `EffectiveWorkers <= 1` (including single-partition
+    // `HashAggSource` / `DistinctSource`) preserve sequential state untouched.
+    global_state->Close();
+    return false;
+  }
+
+  g->global_state = std::move(global_state);
+  g->effective_workers = effective_workers;
+  g->fair_key = exec_ctx_->services.parallel_executor->NextFairKey();
+  g->capacity = std::min(
+      cur_cap,
+      std::clamp<size_t>(static_cast<size_t>(effective_workers) * 2u, 4u, 16u));
   g->high_water = g->capacity;
   g->low_water = std::max<size_t>(1u, g->capacity / 2u);
+  g->remaining_workers = effective_workers;
+
+  for (const auto& op : operators_) {
+    if (op != nullptr && op->NeedsParallelDrain()) {
+      g->has_coordinator_drain = true;
+      break;
+    }
+  }
 
   const size_t pool_chunks = g->capacity + effective_workers + 1u;
   const uint64_t ring_bytes =
       static_cast<uint64_t>(pool_chunks) * per_chunk_bytes;
-  if (ring_bytes > 0u &&
-      (ring_bytes > budget_ceiling ||
-       !g->tracker.TryReserveNonSpillable(ring_bytes))) {
-    g->global_state->Close();
-    return false;
+  if (g->reserved_ring_bytes > ring_bytes) {
+    g->tracker.Release(g->reserved_ring_bytes - ring_bytes);
+    g->reserved_ring_bytes = ring_bytes;
   }
-  g->reserved_ring_bytes = ring_bytes;
 
   // Pre-allocate bounded chunk free-list (`capacity + effective_workers + 1`)
   // so steady-state streaming Gather performs zero per-chunk heap allocations.

@@ -250,6 +250,9 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           ++loaded_rows;
 
           const std::string_view payload = active_build_reader.Payload();
+          const uint64_t tdc_add =
+              build_tuples->EstimateSerializedRowAdditionalBytes(payload);
+          const uint64_t ht_add = build_ht.NextGrowthBytes();
           const uint64_t next_buckets_bytes =
               (key_buckets.size() == key_buckets.capacity())
                   ? std::max<uint64_t>(
@@ -264,18 +267,35 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                         static_cast<uint64_t>(next_in_chain.capacity()) *
                             sizeof(uint64_t))
                   : 0u;
-          const uint64_t next_matched_bytes =
-              build_outer ? static_cast<uint64_t>(build_tuples->RowCount() + 1)
-                          : 0u;
-          const uint64_t est_next =
-              build_ht.NextGrowthBytes() + next_buckets_bytes +
-              next_chain_bytes + next_matched_bytes +
-              static_cast<uint64_t>(payload.size()) + 128u;
+          const uint64_t est_alloc =
+              tdc_add + ht_add + next_buckets_bytes + next_chain_bytes;
+          const uint64_t pending_matched =
+              build_outer ? (build_tuples->RowCount() + 1u) : 0u;
+          const uint64_t est_next = est_alloc + pending_matched;
 
-          const bool budget_hit =
-              tracker.ShouldSpill(est_next) ||
-              (tracker.Root() != nullptr &&
-               tracker.Root()->WouldExceedLimit(est_next, tracker.MemClass()));
+          // Evaluate per-slice `work_mem` strictly against resident slice
+          // working set (excluding constant `SpillStream::Reader` scratch
+          // buffers) so tight `work_mem <= 128 KiB` fills already-allocated
+          // blocks instead of breaking on Row 1, while gating impending block
+          // allocations against both `work_mem` and `RootMemoryPool`.
+          bool work_mem_hit = false;
+          if (tracker.WorkMemBytes() > 0u && tracker.IsSpillable() &&
+              est_alloc > 0u) {
+            const uint64_t slice_used =
+                build_tuples->ResidentBytes() + tracked_aux_bytes +
+                build_ht.MemoryBytes() +
+                (build_outer ? build_tuples->RowCount() : 0u);
+            const uint64_t eff_budget = tracker.EffectiveWorkMemBytes();
+            if (slice_used > eff_budget ||
+                est_alloc > (eff_budget - slice_used)) {
+              work_mem_hit = true;
+            }
+          }
+          const bool root_hit =
+              (est_alloc > 0u || build_outer) &&
+              tracker.Root() != nullptr &&
+              tracker.Root()->WouldExceedLimit(est_next, tracker.MemClass());
+          const bool budget_hit = work_mem_hit || root_hit;
 
           if (build_tuples->RowCount() > 0 && budget_hit) {
             if (!skew_slice_mode && build_ht.Size() > 1 &&
@@ -483,6 +503,12 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           skew_slice_has_more = false;
           active_build_reader = SpillStream::Reader{};
           active_build_file.Reset();
+        }
+
+        if (skew_slice_mode) {
+          ++skew_slice_count;
+          skew_max_build_rows = std::max<uint64_t>(
+              skew_max_build_rows, build_tuples->RowCount());
         }
 
         if (skew_slice_mode && skew_slice_has_more &&
