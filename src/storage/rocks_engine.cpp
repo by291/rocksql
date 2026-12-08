@@ -95,22 +95,57 @@ struct RocksEngine::Impl {
     db.reset();
   }
 
-  // Routes a logical key (or keyspace prefix) to its owning UDT Column Family:
+  // Routes a logical key (or keyspace prefix) to its owning UDT Column Family
+  // and canonical CF name:
   //   - `KeyCodec::kMetaPrefix  (0x03)` -> `cf_meta`
   //   - `KeyCodec::kIndexPrefix (0x02)` -> `cf_index`
   //   - otherwise (`0x01`)              -> `cf_data`
-  [[nodiscard]] rocksdb::ColumnFamilyHandle* DataCfForKey(
-      std::string_view logical_key) const noexcept {
+  [[nodiscard]] std::pair<rocksdb::ColumnFamilyHandle*, const char*>
+  DataCfAndNameForKey(std::string_view logical_key) const noexcept {
     if (!logical_key.empty()) {
       const uint8_t tag = static_cast<uint8_t>(logical_key[0]);
       if (tag == KeyCodec::kMetaPrefix) {
-        return cf_meta;
+        return {cf_meta, kCfMetaName};
       }
       if (tag == KeyCodec::kIndexPrefix) {
-        return cf_index;
+        return {cf_index, kCfIndexName};
       }
     }
-    return cf_data;
+    return {cf_data, kCfDataName};
+  }
+
+  [[nodiscard]] rocksdb::ColumnFamilyHandle* DataCfForKey(
+      std::string_view logical_key) const noexcept {
+    return DataCfAndNameForKey(logical_key).first;
+  }
+
+  // Issues a single `DB::CompactRange` call with cooperative cancellation and
+  // standardized `QUERY_CANCELED` / `INTERNAL_ERROR` mapping.
+  [[nodiscard]] Status CompactCfRange(
+      const rocksdb::CompactRangeOptions& compact_opts,
+      rocksdb::ColumnFamilyHandle* cf, const char* cf_name,
+      const rocksdb::Slice* begin, const rocksdb::Slice* end,
+      const char* op_name, std::atomic<bool>* canceled) const {
+    auto is_canceled = [&]() -> bool {
+      return canceled != nullptr && canceled->load(std::memory_order_acquire);
+    };
+    if (is_canceled()) {
+      return Status::Error(SqlState::QUERY_CANCELED,
+                           std::string("RocksDB ") + op_name + " canceled");
+    }
+
+    const rocksdb::Status st = db->CompactRange(compact_opts, cf, begin, end);
+    if (!st.ok()) {
+      if (is_canceled() && st.IsIncomplete()) {
+        return Status::Error(SqlState::QUERY_CANCELED,
+                             std::string("RocksDB ") + op_name + " canceled");
+      }
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          std::string("RocksDB ") + op_name + "(" + cf_name +
+              ") failed: " + st.ToString());
+    }
+    return Status::Ok();
   }
 
   // Returns the fixed prefix length for prefix-bloom-enabled CFs (`cf_data`
@@ -1096,50 +1131,77 @@ Status RocksEngine::AdvanceFullHistoryTsLow(uint64_t ts_low) {
 Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
   std::lock_guard<std::mutex> lock(compact_mu_);
 
-  auto check_canceled = [&]() -> bool {
-    return canceled != nullptr && canceled->load(std::memory_order_acquire);
-  };
-  if (check_canceled()) {
+  if (canceled != nullptr && canceled->load(std::memory_order_acquire)) {
     return Status::Error(SqlState::QUERY_CANCELED,
                          "RocksDB CompactData canceled");
   }
 
   rocksdb::CompactRangeOptions compact_opts;
-  compact_opts.exclusive_manual_compaction = true;
+  compact_opts.exclusive_manual_compaction = false;
   compact_opts.bottommost_level_compaction =
       rocksdb::BottommostLevelCompaction::kForceOptimized;
   compact_opts.max_subcompactions = 4;
   compact_opts.canceled = canceled;
 
-  auto compact_cf = [&](rocksdb::ColumnFamilyHandle* cf,
-                        const char* cf_name) -> Status {
-    if (check_canceled()) {
-      return Status::Error(SqlState::QUERY_CANCELED,
-                           "RocksDB CompactData canceled");
-    }
-
-    const rocksdb::Status st =
-        impl_->db->CompactRange(compact_opts, cf, nullptr, nullptr);
-    if (!st.ok()) {
-      if (check_canceled() && st.IsIncomplete()) {
-        return Status::Error(SqlState::QUERY_CANCELED,
-                             "RocksDB CompactData canceled");
-      }
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           std::string("RocksDB CompactData(") + cf_name +
-                               ") failed: " + st.ToString());
-    }
-    return Status::Ok();
+  const std::pair<rocksdb::ColumnFamilyHandle*, const char*> cfs[] = {
+      {impl_->cf_data, kCfDataName},
+      {impl_->cf_index, kCfIndexName},
+      {impl_->cf_meta, kCfMetaName},
   };
+  for (const auto& [cf, cf_name] : cfs) {
+    if (Status st = impl_->CompactCfRange(compact_opts, cf, cf_name, nullptr,
+                                          nullptr, "CompactData", canceled);
+        !st.ok()) {
+      return st;
+    }
+  }
 
-  if (Status st = compact_cf(impl_->cf_data, kCfDataName); !st.ok()) {
-    return st;
+  manual_full_compactions_.fetch_add(1, std::memory_order_acq_rel);
+  return Status::Ok();
+}
+
+Status RocksEngine::CompactKeyRanges(
+    std::span<const std::pair<std::string, std::string>> ranges,
+    std::atomic<bool>* canceled) {
+  if (canceled != nullptr && canceled->load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "RocksDB CompactKeyRanges canceled");
   }
-  if (Status st = compact_cf(impl_->cf_index, kCfIndexName); !st.ok()) {
-    return st;
+  if (ranges.empty()) {
+    return Status::Ok();
   }
-  if (Status st = compact_cf(impl_->cf_meta, kCfMetaName); !st.ok()) {
-    return st;
+
+  std::lock_guard<std::mutex> lock(compact_mu_);
+
+  rocksdb::CompactRangeOptions compact_opts;
+  compact_opts.exclusive_manual_compaction = false;
+  compact_opts.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForceOptimized;
+  compact_opts.canceled = canceled;
+
+  for (const auto& [start, end] : ranges) {
+    if (start.empty() && end.empty()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::CompactKeyRanges received unbounded empty range");
+    }
+    if (!end.empty() && start >= end) {
+      continue;
+    }
+
+    const std::string_view cf_hint = !start.empty() ? start : end;
+    const auto [cf, cf_name] = impl_->DataCfAndNameForKey(cf_hint);
+    const rocksdb::Slice start_slice(start.data(), start.size());
+    const rocksdb::Slice end_slice(end.data(), end.size());
+    const rocksdb::Slice* begin_ptr = start.empty() ? nullptr : &start_slice;
+    const rocksdb::Slice* end_ptr = end.empty() ? nullptr : &end_slice;
+
+    if (Status st = impl_->CompactCfRange(compact_opts, cf, cf_name, begin_ptr,
+                                          end_ptr, "CompactKeyRanges", canceled);
+        !st.ok()) {
+      return st;
+    }
+    targeted_range_compactions_.fetch_add(1, std::memory_order_acq_rel);
   }
 
   return Status::Ok();

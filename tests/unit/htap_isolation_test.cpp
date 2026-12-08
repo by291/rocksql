@@ -34,6 +34,7 @@
 #include <rocksdb/advanced_cache.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
+#include <rocksdb/table_properties.h>
 
 #include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
@@ -44,6 +45,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -398,50 +400,77 @@ TEST(HtapIsolationTest, H2SmartGcSkipsPinnedCompactionIncludingDeferredDrop) {
   ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = 20 WHERE id = 1").ok());
   const uint64_t ts_after_update = db->txn_manager()->CurrentTimestamp();
 
-  // Wait for initial background GC pass to advance `full_history_ts_low` and
-  // physically compact away the superseded version.
+  // Wait for initial background GC pass to advance `full_history_ts_low`
+  // WITHOUT running full-DB compaction, then run explicit `VACUUM` to establish
+  // the baseline 2 live SST entries across `gc_t` and `drop_t`.
   ASSERT_TRUE(wait_until(
-      [&]() {
-        return db->engine()->FullHistoryTsLow() > ts_after_update &&
-               total_sst_entries(RocksEngineTestAccess::CfData(db->engine())) ==
-                   2u;
-      },
+      [&]() { return db->engine()->FullHistoryTsLow() > ts_after_update; },
       std::chrono::seconds(2)));
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 0u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
+
+  ASSERT_TRUE(db->RunVacuum().ok());
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 1u);
+  EXPECT_EQ(total_sst_entries(RocksEngineTestAccess::CfData(db->engine())), 2u);
   std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
   const uint64_t ts_low_baseline = db->engine()->FullHistoryTsLow();
 
   // Pin an OLAP snapshot (`safe_gc_ts` frozen at `last_gc_safe_ts_`).
   // Run heavy OLTP updates AND a deferred `DROP TABLE drop_t`: background GC
-  // must skip compaction and leave both `FullHistoryTsLow()` and
-  // `PendingDeferredDropCount()` untouched while pinned!
+  // must skip both watermark advancement and deferred-drop reclamation while
+  // pinned!
   auto olap_snap = db->txn_manager()->Begin();
   for (int i = 0; i < 20; ++i) {
     ASSERT_TRUE(sess->Execute("UPDATE gc_t SET v = " + std::to_string(30 + i) +
                               " WHERE id = 1")
                     .ok());
   }
+  const uint32_t drop_tid =
+      db->catalog()->GetTable("public", "drop_t").value()->table_id;
+  const std::string drop_prefix = KeyCodec::EncodeTablePrefix(drop_tid);
   ASSERT_TRUE(sess->Execute("DROP TABLE drop_t").ok());
   const uint64_t ts_after_drop = db->txn_manager()->CurrentTimestamp();
 
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
   EXPECT_EQ(db->engine()->FullHistoryTsLow(), ts_low_baseline);
   EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 1u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
 
-  // Release the pinned OLAP snapshot: background GC wakes immediately, reclaims
-  // the deferred drop + all 20 accumulated obsolete MVCC versions down to 1 live
-  // SST entry!
+  // Release the pinned OLAP snapshot: background GC wakes immediately,
+  // advances `full_history_ts_low`, and reclaims `drop_t` via targeted range
+  // compaction (`manual_full_compactions()` remains unchanged at 1).
   db->txn_manager()->Abort(olap_snap.get());
   olap_snap.reset();
+
+  auto count_drop_keys = [&]() -> size_t {
+    const std::string upper = KeyCodec::PrefixUpperBound(drop_prefix);
+    auto it = db->engine()->NewStorageIterator(
+        drop_prefix, std::numeric_limits<uint64_t>::max(), drop_prefix, upper);
+    size_t count = 0;
+    for (it->Seek(drop_prefix); it->Valid(); it->Next()) {
+      ++count;
+    }
+    EXPECT_TRUE(it->status().ok());
+    return count;
+  };
 
   ASSERT_TRUE(wait_until(
       [&]() {
         return db->engine()->FullHistoryTsLow() > ts_after_drop &&
                db->catalog()->PendingDeferredDropCount() == 0u &&
-               total_sst_entries(RocksEngineTestAccess::CfData(db->engine())) ==
-                   1u;
+               db->engine()->targeted_range_compactions() >= 1u &&
+               count_drop_keys() == 0u;
       },
       std::chrono::seconds(2)));
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 1u);
+
+  // Explicit `VACUUM` physically collapses the remaining 20 accumulated live-
+  // table MVCC updates on `gc_t` down to 1 live SST entry.
+  ASSERT_TRUE(db->RunVacuum().ok());
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 2u);
+  EXPECT_EQ(total_sst_entries(RocksEngineTestAccess::CfData(db->engine())), 1u);
 }
 
 TEST(HtapIsolationTest, H2PrefixBloomConflictValidationAndCompactCancel) {
@@ -496,6 +525,228 @@ TEST(HtapIsolationTest, H2PrefixBloomConflictValidationAndCompactCancel) {
   Status cancel_st = db->engine()->CompactData(&pre_canceled);
   ASSERT_FALSE(cancel_st.ok());
   EXPECT_EQ(cancel_st.sql_state(), SqlState::QUERY_CANCELED);
+}
+
+TEST(SmartTwoModeGc, BackgroundTickAdvancesWatermarkWithoutFullDbCompaction) {
+  TempDirGuard dir("smart_gc_bg_watermark_only");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE oltp_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO oltp_t VALUES (1, 0)").ok());
+
+  for (int i = 1; i <= 500; ++i) {
+    ASSERT_TRUE(sess->Execute("UPDATE oltp_t SET v = " + std::to_string(i) +
+                              " WHERE id = 1")
+                    .ok());
+  }
+
+  const uint64_t ts_after_updates = db->txn_manager()->CurrentTimestamp();
+  const uint64_t ts_low_before = db->engine()->FullHistoryTsLow();
+
+  auto gc_res = db->RunGcNow();
+  ASSERT_TRUE(gc_res.ok()) << gc_res.status().message();
+
+  EXPECT_GT(db->engine()->FullHistoryTsLow(), ts_low_before);
+  EXPECT_GT(db->engine()->FullHistoryTsLow(), ts_after_updates);
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 0u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
+
+  auto sel = sess->Execute("SELECT v FROM oltp_t WHERE id = 1");
+  ASSERT_TRUE(sel.ok()) << sel.status().message();
+  ASSERT_EQ(sel.value()[0].rows.size(), 1u);
+  EXPECT_EQ(sel.value()[0].rows[0][0].GetInt4(), 500);
+
+  // Subsequent idle background GC tick must remain a zero-I/O no-op.
+  const uint64_t settled_ts_low = db->engine()->FullHistoryTsLow();
+  auto idle_gc = db->RunGcNow();
+  ASSERT_TRUE(idle_gc.ok()) << idle_gc.status().message();
+  EXPECT_EQ(db->engine()->FullHistoryTsLow(), settled_ts_low);
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 0u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
+}
+
+TEST(SmartTwoModeGc, DeferredDropTriggersTargetedRangeCompactionOnly) {
+  TempDirGuard dir("smart_gc_targeted_drop");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE keep_t (id INT PRIMARY KEY, v INT, pad TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO keep_t "
+              "SELECT g, g, REPEAT('k', 64) FROM generate_series(1, 100) AS g")
+          .ok());
+
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+                  .ok());
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE drop_t (id INT PRIMARY KEY, v INT, pad TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("CREATE INDEX idx_drop_v ON drop_t (v)").ok());
+  ASSERT_TRUE(
+      sess->Execute(
+              "INSERT INTO drop_t "
+              "SELECT g, g % 100, REPEAT('d', 256) "
+              "FROM generate_series(1, 1500) AS g")
+          .ok());
+
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(db->engine()))
+          .ok());
+
+  const uint32_t drop_tid =
+      db->catalog()->GetTable("public", "drop_t").value()->table_id;
+  const uint32_t drop_iid =
+      db->catalog()->GetIndex("public", "idx_drop_v").value().index_id;
+  const std::string drop_data_prefix = KeyCodec::EncodeTablePrefix(drop_tid);
+  const std::string drop_idx_prefix =
+      KeyCodec::EncodeIndexPrefix(drop_tid, drop_iid);
+
+  const uint64_t sst_bytes_before_drop =
+      db->engine()->GetStorageStats().total_sst_bytes;
+  ASSERT_GT(sst_bytes_before_drop, 0u);
+
+  ASSERT_TRUE(sess->Execute("DROP TABLE drop_t").ok());
+  EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);
+
+  auto gc_res = db->RunGcNow();
+  ASSERT_TRUE(gc_res.ok()) << gc_res.status().message();
+
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 0u);
+  EXPECT_GE(db->engine()->targeted_range_compactions(), 1u);
+  EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 0u);
+
+  // Dropped table data and secondary index SST bytes must be reclaimed.
+  const uint64_t sst_bytes_after_gc =
+      db->engine()->GetStorageStats().total_sst_bytes;
+  EXPECT_LT(sst_bytes_after_gc, sst_bytes_before_drop);
+
+  auto count_prefix_keys = [&](std::string_view prefix) -> size_t {
+    const std::string upper = KeyCodec::PrefixUpperBound(prefix);
+    auto it = db->engine()->NewStorageIterator(
+        prefix, std::numeric_limits<uint64_t>::max(), prefix, upper);
+    size_t count = 0;
+    for (it->Seek(prefix); it->Valid(); it->Next()) {
+      ++count;
+    }
+    EXPECT_TRUE(it->status().ok());
+    return count;
+  };
+  EXPECT_EQ(count_prefix_keys(drop_data_prefix), 0u);
+  EXPECT_EQ(count_prefix_keys(drop_idx_prefix), 0u);
+
+  // Surviving table remains untouched and readable.
+  auto keep_cnt = sess->Execute("SELECT COUNT(*) FROM keep_t");
+  ASSERT_TRUE(keep_cnt.ok()) << keep_cnt.status().message();
+  EXPECT_EQ(keep_cnt.value()[0].rows[0][0].GetInt8(), 100);
+}
+
+TEST(SmartTwoModeGc, ExplicitVacuumRunsNonExclusiveFullCompaction) {
+  TempDirGuard dir("smart_gc_explicit_vacuum");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE vac_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(sess->Execute("CREATE INDEX idx_vac_v ON vac_t (v)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO vac_t VALUES (1, 10), (2, 20), (3, 30)").ok());
+  for (int round = 1; round <= 10; ++round) {
+    ASSERT_TRUE(sess->Execute("UPDATE vac_t SET v = v + 1 WHERE id = 1").ok());
+  }
+  ASSERT_TRUE(sess->Execute("DELETE FROM vac_t WHERE id = 3").ok());
+
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+  ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                  ->Flush(flush_opts, RocksEngineTestAccess::CfData(db->engine()))
+                  .ok());
+  ASSERT_TRUE(
+      RocksEngineTestAccess::Db(db->engine())
+          ->Flush(flush_opts, RocksEngineTestAccess::CfIndex(db->engine()))
+          .ok());
+
+  // Background GC only advances the watermark without triggering full-DB
+  // compaction.
+  ASSERT_TRUE(db->RunGcNow().ok());
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 0u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
+
+  // Explicit SQL VACUUM triggers non-exclusive full compaction and physically
+  // purges obsolete MVCC versions and point tombstones across CFs.
+  ASSERT_TRUE(sess->Execute("VACUUM").ok());
+  EXPECT_EQ(db->engine()->manual_full_compactions(), 1u);
+  EXPECT_EQ(db->engine()->targeted_range_compactions(), 0u);
+
+  auto count_sst = [&](rocksdb::ColumnFamilyHandle* cf) {
+    rocksdb::TablePropertiesCollection props;
+    EXPECT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->GetPropertiesOfAllTables(cf, &props)
+                    .ok());
+    uint64_t entries = 0;
+    uint64_t deletions = 0;
+    for (const auto& [name, tp] : props) {
+      (void)name;
+      entries += tp->num_entries;
+      deletions += tp->num_deletions;
+    }
+    return std::pair<uint64_t, uint64_t>{entries, deletions};
+  };
+
+  const auto [data_entries, data_deletions] =
+      count_sst(RocksEngineTestAccess::CfData(db->engine()));
+  EXPECT_EQ(data_entries, 2u);
+  EXPECT_EQ(data_deletions, 0u);
+
+  const auto [idx_entries, idx_deletions] =
+      count_sst(RocksEngineTestAccess::CfIndex(db->engine()));
+  EXPECT_EQ(idx_entries, 2u);
+  EXPECT_EQ(idx_deletions, 0u);
+
+  auto sel = sess->Execute("SELECT id, v FROM vac_t ORDER BY id");
+  ASSERT_TRUE(sel.ok()) << sel.status().message();
+  ASSERT_EQ(sel.value()[0].rows.size(), 2u);
+  EXPECT_EQ(sel.value()[0].rows[0][0].GetInt4(), 1);
+  EXPECT_EQ(sel.value()[0].rows[0][1].GetInt4(), 20);
+  EXPECT_EQ(sel.value()[0].rows[1][0].GetInt4(), 2);
+  EXPECT_EQ(sel.value()[0].rows[1][1].GetInt4(), 20);
 }
 
 // =============================================================================

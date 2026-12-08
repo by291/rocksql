@@ -122,7 +122,7 @@ void DeferredDropQueue::OnCommitted(DeferredDropEntry entry) {
   pending_drops_.emplace(entry.drop_id, std::move(entry));
 }
 
-Result<size_t> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
+Result<ReclaimedDropResult> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "DeferredDropQueue::Reclaim called with null "
@@ -143,7 +143,7 @@ Result<size_t> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   }
 
   if (eligible.empty()) {
-    return size_t{0};
+    return ReclaimedDropResult{};
   }
 
   // Phase 2: Release `mu_` strictly BEFORE issuing RocksDB `WriteBatch` I/O so
@@ -152,10 +152,12 @@ Result<size_t> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
   // guarantees crash atomicity across WAL recovery.
   const uint64_t delete_ts = std::max(safe_gc_ts, engine_->FullHistoryTsLow());
 
+  std::vector<std::pair<std::string, std::string>> reclaimed_ranges;
   StorageWriteBatch batch = engine_->NewWriteBatch();
-  for (const DeferredDropEntry& entry : eligible) {
-    for (const auto& [start, end] : entry.data_delete_ranges) {
+  for (DeferredDropEntry& entry : eligible) {
+    for (auto& [start, end] : entry.data_delete_ranges) {
       batch.DeleteRangeUdt(start, end, delete_ts);
+      reclaimed_ranges.emplace_back(std::move(start), std::move(end));
     }
     batch.DeleteSys(GcDropKey(entry.drop_id));
   }
@@ -176,7 +178,10 @@ Result<size_t> DeferredDropQueue::Reclaim(uint64_t safe_gc_ts) {
     }
   }
 
-  return eligible.size();
+  ReclaimedDropResult result;
+  result.reclaimed_entries = eligible.size();
+  result.ranges = std::move(reclaimed_ranges);
+  return result;
 }
 
 size_t DeferredDropQueue::PendingCount() const {

@@ -45,6 +45,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status.hpp"
@@ -204,11 +205,31 @@ class RocksEngine final : public StorageAccess {
   // `ts_low <= FullHistoryTsLow()`.
   [[nodiscard]] Status AdvanceFullHistoryTsLow(uint64_t ts_low);
 
-  // Runs an exclusive manual compaction over all UDT column families with
+  // Runs a non-exclusive manual compaction over all UDT column families with
   // `bottommost_level_compaction = kForceOptimized` and
   // `max_subcompactions = 4`. Serialized by `compact_mu_` and cooperatively
-  // abortable via `canceled` (returning `SqlState::QUERY_CANCELED`).
+  // abortable via `canceled` (returning `SqlState::QUERY_CANCELED`). Increments
+  // `manual_full_compactions_` upon completion.
   [[nodiscard]] Status CompactData(std::atomic<bool>* canceled = nullptr);
+
+  // Runs a non-exclusive targeted manual compaction strictly over the supplied
+  // half-open `[start, end)` logical key ranges (routing `0x01 -> cf_data`,
+  // `0x02 -> cf_index`, `0x03 -> cf_meta`) with
+  // `bottommost_level_compaction = kForceOptimized`. Used by background GC to
+  // reclaim deferred-drop `DeleteRange` tombstones without running a full-DB
+  // compaction. Cooperatively abortable via `canceled`.
+  [[nodiscard]] Status CompactKeyRanges(
+      std::span<const std::pair<std::string, std::string>> ranges,
+      std::atomic<bool>* canceled = nullptr);
+
+  // Compaction counters distinguishing explicit full-DB sweeps (`CompactData`)
+  // from targeted deferred-drop range compactions (`CompactKeyRanges`).
+  [[nodiscard]] uint64_t manual_full_compactions() const noexcept {
+    return manual_full_compactions_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t targeted_range_compactions() const noexcept {
+    return targeted_range_compactions_.load(std::memory_order_acquire);
+  }
 
   // Point-reads, writes, deletes, or prefix-scans non-UDT `cf_sys` entries.
   [[nodiscard]] Result<std::optional<std::string>> GetSys(
@@ -302,6 +323,8 @@ class RocksEngine final : public StorageAccess {
   // `ts_low_mu_`) preserve monotonicity across partial-failure retries.
   std::atomic<uint64_t> ddl_delete_gen_{0};
   std::atomic<uint64_t> last_ts_low_{0};
+  std::atomic<uint64_t> manual_full_compactions_{0};
+  std::atomic<uint64_t> targeted_range_compactions_{0};
   uint64_t data_ts_low_ = 0;
   uint64_t index_ts_low_ = 0;
   uint64_t meta_ts_low_ = 0;

@@ -81,8 +81,9 @@ class DeferredDropQueue {
   // Snapshots eligible entries under shared `mu_`, releases `mu_` BEFORE
   // issuing one atomic `WriteBatch` (`DeleteRangeUdt` + `DeleteSys`), calls
   // `engine_->NotifyDataRangeDeleted()`, then erases reclaimed IDs under
-  // unique `mu_`. Returns the count of reclaimed entries.
-  [[nodiscard]] Result<size_t> Reclaim(uint64_t safe_gc_ts);
+  // unique `mu_`. Returns the reclaimed entry count together with all
+  // committed half-open `[start, end)` key ranges.
+  [[nodiscard]] Result<ReclaimedDropResult> Reclaim(uint64_t safe_gc_ts);
 
   // Returns the number of queued deferred drops in memory.
   [[nodiscard]] size_t PendingCount() const;

@@ -466,6 +466,10 @@ TEST(MvccGcTest, RejectsNullEngine) {
   auto res = MvccGc::RunOnce(nullptr, 10);
   EXPECT_FALSE(res.ok());
   EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+  auto wm_res = MvccGc::AdvanceWatermark(nullptr, 10);
+  EXPECT_FALSE(wm_res.ok());
+  EXPECT_EQ(wm_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
 
 TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
@@ -502,12 +506,15 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
 
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    while ((eng->FullHistoryTsLow() < 4u ||
-            InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries > 0u) &&
+    while (eng->FullHistoryTsLow() < 4u &&
            std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     EXPECT_GE(eng->FullHistoryTsLow(), 4u);
+    EXPECT_EQ(eng->manual_full_compactions(), 0u);
+    EXPECT_EQ(eng->targeted_range_compactions(), 0u);
+    ASSERT_TRUE(db->RunVacuum().ok());
+    EXPECT_EQ(eng->manual_full_compactions(), 1u);
     EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries, 0u);
     db.reset();
   }
@@ -659,7 +666,8 @@ TEST(MvccGcTest,
   EXPECT_EQ(eng->FullHistoryTsLow(), 0u);
   EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).file_count, 0u);
 
-  // DML commits wake background GC and compact obsolete versions down to 1 SST entry.
+  // DML commits wake background GC to advance `full_history_ts_low` with
+  // zero manual full-DB compaction I/O.
   auto sess = db->CreateSession();
   ASSERT_TRUE(
       sess->Execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").ok());
@@ -668,11 +676,10 @@ TEST(MvccGcTest,
   const uint64_t ts_after_dml = db->txn_manager()->CurrentTimestamp();
 
   ASSERT_TRUE(wait_until(
-      [&]() {
-        return eng->FullHistoryTsLow() > ts_after_dml &&
-               InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries == 1u;
-      },
+      [&]() { return eng->FullHistoryTsLow() > ts_after_dml; },
       std::chrono::seconds(2)));
+  EXPECT_EQ(eng->manual_full_compactions(), 0u);
+  EXPECT_EQ(eng->targeted_range_compactions(), 0u);
 
   auto sel = sess->Execute("SELECT v FROM t");
   ASSERT_TRUE(sel.ok());
@@ -688,8 +695,8 @@ TEST(MvccGcTest,
   EXPECT_EQ(eng->FullHistoryTsLow(), settled_ts_low);
   EXPECT_EQ(db->txn_manager()->CurrentTimestamp(), settled_cur_ts);
 
-  // Pin an OLAP snapshot and execute updates: background GC skips compaction
-  // while `safe_gc_ts` remains pinned at `settled_ts_low`.
+  // Pin an OLAP snapshot and execute updates: background GC skips watermark
+  // advancement while `safe_gc_ts` remains pinned at `settled_ts_low`.
   auto pinned = db->txn_manager()->Begin();
   ASSERT_TRUE(sess->Execute("UPDATE t SET v = 30 WHERE id = 1").ok());
   ASSERT_TRUE(sess->Execute("UPDATE t SET v = 40 WHERE id = 1").ok());
@@ -698,22 +705,30 @@ TEST(MvccGcTest,
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
   EXPECT_EQ(eng->FullHistoryTsLow(), settled_ts_low);
 
-  // Release the pinned snapshot: background GC wakes and reclaims all
-  // accumulated obsolete versions back down to 1 live SST entry.
+  // Release the pinned snapshot: background GC wakes and advances the watermark
+  // without running full-DB compaction; explicit `RunVacuum()` then collapses
+  // all accumulated obsolete versions back down to 1 live SST entry.
   db->txn_manager()->Abort(pinned.get());
   pinned.reset();
 
   ASSERT_TRUE(wait_until(
-      [&]() {
-        return eng->FullHistoryTsLow() > ts_after_pinned_updates &&
-               InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries == 1u;
-      },
+      [&]() { return eng->FullHistoryTsLow() > ts_after_pinned_updates; },
       std::chrono::seconds(2)));
+  EXPECT_EQ(eng->manual_full_compactions(), 0u);
+  EXPECT_EQ(eng->targeted_range_compactions(), 0u);
+
+  ASSERT_TRUE(db->RunVacuum().ok());
+  EXPECT_EQ(eng->manual_full_compactions(), 1u);
+  EXPECT_EQ(
+      InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_entries,
+      1u);
 
   // `DROP TABLE t` wakes background GC via `HasReclaimableDeferredDrops`,
   // emits UDT `DeleteRange`, bumps `ddl_delete_gen`, and physically compacts
-  // `cf_data` down to 0 entries and 0 range deletions!
+  // the dropped range via `CompactKeyRanges` (`targeted_range_compactions`)
+  // without issuing a full-DB compaction!
   const uint64_t ddl_gen_before = eng->ddl_delete_gen();
+  const uint64_t full_before_drop = eng->manual_full_compactions();
   ASSERT_TRUE(sess->Execute("DROP TABLE t").ok());
 
   ASSERT_TRUE(wait_until(
@@ -721,7 +736,72 @@ TEST(MvccGcTest,
         const CfSstStats sst = InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng));
         return eng->ddl_delete_gen() >= ddl_gen_before + 1 &&
                db->catalog()->PendingDeferredDropCount() == 0u &&
+               eng->targeted_range_compactions() >= 1u &&
                sst.num_entries == 0u && sst.num_range_deletions == 0u;
       },
       std::chrono::seconds(2)));
+  EXPECT_EQ(eng->manual_full_compactions(), full_before_drop);
+}
+
+TEST(MvccGcTest, CompactKeyRangesRoutesAllThreeColumnFamiliesAndSupportsCancel) {
+  TempDir tmp("rocksql_mvcc_gc_targeted_cf_routing");
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.gc_interval_ms = 0;
+  cfg.sync_wal = false;
+  auto db = Database::Open(cfg).value();
+  auto* eng = db->engine();
+
+  // Empty range list is a no-op with zero counter increments.
+  ASSERT_TRUE(eng->CompactKeyRanges({}).ok());
+  EXPECT_EQ(eng->targeted_range_compactions(), 0u);
+  EXPECT_EQ(eng->manual_full_compactions(), 0u);
+
+  // Pre-canceled flag aborts immediately with `QUERY_CANCELED`.
+  std::atomic<bool> pre_canceled{true};
+  const std::string pfx_data = KeyCodec::EncodeTablePrefix(900);
+  const std::string pfx_idx = KeyCodec::EncodeIndexPrefix(900, 1);
+  const std::string pfx_meta = KeyCodec::EncodeMetaTableKey(900);
+  const std::vector<std::pair<std::string, std::string>> ranges = {
+      {pfx_data, KeyCodec::PrefixUpperBound(pfx_data)},
+      {pfx_idx, KeyCodec::PrefixUpperBound(pfx_idx)},
+      {pfx_meta, KeyCodec::PrefixUpperBound(pfx_meta)},
+  };
+  Status canceled_st = eng->CompactKeyRanges(ranges, &pre_canceled);
+  ASSERT_FALSE(canceled_st.ok());
+  EXPECT_EQ(canceled_st.sql_state(), SqlState::QUERY_CANCELED);
+  EXPECT_EQ(eng->targeted_range_compactions(), 0u);
+
+  // Populate 1 entry + DeleteRange in each of cf_data (0x01), cf_index (0x02),
+  // and cf_meta (0x03), advance full_history_ts_low, and verify
+  // `CompactKeyRanges` purges entries across all three CFs.
+  const std::string k_data = MakeRowKey(900, 1);
+  const std::string k_idx = KeyCodec::EncodeNonUniqueIndexKey(
+      900, 1, std::vector<Value>{Value::MakeInt4(7)}, std::vector<bool>{false},
+      std::vector<Value>{Value::MakeInt4(1)});
+  const std::string k_meta = pfx_meta;
+
+  StorageWriteBatch put_batch = eng->NewWriteBatch();
+  put_batch.PutUdt(k_data, 1u, MakeRowVal(1));
+  put_batch.PutUdt(k_idx, 1u, KeyCodec::EncodeIndexValue(false, {}));
+  put_batch.PutUdt(k_meta, 1u, "meta_payload");
+  ASSERT_TRUE(eng->WriteBatch(&put_batch, false).ok());
+
+  StorageWriteBatch del_batch = eng->NewWriteBatch();
+  for (const auto& [s, e] : ranges) {
+    del_batch.DeleteRangeUdt(s, e, 2u);
+  }
+  ASSERT_TRUE(eng->WriteBatch(&del_batch, false).ok());
+  ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(3u).ok());
+
+  ASSERT_TRUE(eng->CompactKeyRanges(ranges).ok());
+  EXPECT_EQ(eng->targeted_range_compactions(), 3u);
+  EXPECT_EQ(eng->manual_full_compactions(), 0u);
+
+  EXPECT_FALSE(eng->GetAtTimestamp(k_data, 10u, nullptr).value());
+  EXPECT_FALSE(eng->GetAtTimestamp(k_idx, 10u, nullptr).value());
+  EXPECT_FALSE(eng->GetAtTimestamp(k_meta, 10u, nullptr).value());
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfData(eng)).num_range_deletions, 0u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfIndex(eng)).num_range_deletions, 0u);
+  EXPECT_EQ(InspectCfSstStats(eng, RocksEngineTestAccess::CfMeta(eng)).num_range_deletions, 0u);
 }

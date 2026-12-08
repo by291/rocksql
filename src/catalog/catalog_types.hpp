@@ -740,22 +740,34 @@ struct TableStats {
   bool operator==(const TableStats&) const = default;
 };
 
-// Persistent deferred physical drop record (`cf_meta["gc_drop:<20-digit-id>"]`).
+// Persistent deferred physical drop record (`cf_sys["gc_drop:<20-digit-id>"]`).
 //
 // Why deferred physical drops exist:
 //   Logical `DropTable` / `DropIndex` removes catalog metadata atomically and
-//   persists the half-open `cf_data` key ranges here together with a monotonic
-//   `drop_ts` (advancing `global_ts` when a `TxnManager` is attached). Physical
-//   `WriteBatch::DeleteRange` + `CompactData()` are deferred until
-//   `OldestActiveReadTs() >= drop_ts`, ensuring older active snapshots never
-//   read across deleted ranges beneath their read timestamp while still
-//   surviving crashes cleanly via `Catalog::Load()`.
+//   persists the half-open `cf_data` / `cf_index` key ranges here together with
+//   a monotonic `drop_ts` (advancing `global_ts` when a `TxnManager` is
+//   attached). Physical `WriteBatch::DeleteRange` + targeted compaction are
+//   deferred until `OldestActiveReadTs() >= drop_ts`, ensuring older active
+//   snapshots never read across deleted ranges beneath their read timestamp
+//   while still surviving crashes cleanly via `Catalog::Load()`.
 struct DeferredDropEntry {
   uint64_t drop_id = 0;
   uint64_t drop_ts = 0;
   std::vector<std::pair<std::string, std::string>> data_delete_ranges;
 
   bool operator==(const DeferredDropEntry&) const = default;
+};
+
+// Result returned by `DeferredDropQueue::Reclaim` and
+// `Catalog::ReclaimDeferredDrops`, capturing both the count of reclaimed
+// deferred-drop records and all half-open `[start, end)` key ranges committed
+// via `DeleteRangeUdt` so background GC can target compaction solely at
+// dropped key ranges.
+struct ReclaimedDropResult {
+  size_t reclaimed_entries = 0;
+  std::vector<std::pair<std::string, std::string>> ranges;
+
+  bool operator==(const ReclaimedDropResult&) const = default;
 };
 
 // Persistent catalog metadata for a user-visible SQL schema (`cf_meta["schema:<id>"]`).

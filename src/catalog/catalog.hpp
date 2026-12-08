@@ -151,7 +151,8 @@ class Catalog final : public TxnCommitParticipant {
 
   [[nodiscard]] static std::string GcDropMetaKey(uint64_t drop_id);
 
-  [[nodiscard]] Result<size_t> ReclaimDeferredDrops(uint64_t safe_gc_ts);
+  [[nodiscard]] Result<ReclaimedDropResult> ReclaimDeferredDrops(
+      uint64_t safe_gc_ts);
   [[nodiscard]] size_t PendingDeferredDropCount() const;
   [[nodiscard]] bool HasReclaimableDeferredDrops(uint64_t safe_gc_ts) const;
 

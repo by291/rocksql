@@ -138,7 +138,7 @@ std::string Catalog::GcDropMetaKey(uint64_t drop_id) {
   return DeferredDropQueue::GcDropKey(drop_id);
 }
 
-Result<size_t> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
+Result<ReclaimedDropResult> Catalog::ReclaimDeferredDrops(uint64_t safe_gc_ts) {
   return drop_queue_->Reclaim(safe_gc_ts);
 }
 

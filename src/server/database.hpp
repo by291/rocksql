@@ -104,10 +104,18 @@ class Database {
   [[nodiscard]] std::unique_ptr<Session> CreateSession(uint32_t conn_id = 0);
   [[nodiscard]] std::unique_ptr<Session> CreateSession(SessionInitInfo init);
 
-  // Executes a synchronous MVCC garbage-collection sweep up to the oldest
-  // active transaction snapshot (`txn_manager_->OldestActiveReadTs()`).
+  // Executes a synchronous explicit MVCC garbage-collection sweep (reclaiming
+  // eligible deferred drops, advancing `full_history_ts_low`, and running
+  // non-exclusive `CompactData`) up to `txn_manager_->OldestActiveReadTs()`.
   // Serialized with the background GC worker via `resource_scheduler_`.
   [[nodiscard]] Result<GcStats> RunVacuum();
+
+  // Executes one synchronous background-mode GC pass (reclaiming eligible
+  // deferred drops, advancing `full_history_ts_low` via
+  // `MvccGc::AdvanceWatermark`, and invoking targeted `CompactKeyRanges` ONLY
+  // when deferred-drop ranges were reclaimed — never calling `CompactData`).
+  // Serialized with the background GC worker via `resource_scheduler_`.
+  [[nodiscard]] Result<GcStats> RunGcNow();
 
   // Executes one synchronous `AUTO-ANALYZE` pass across all tables whose
   // committed modifications since their last `ANALYZE` satisfy the configured

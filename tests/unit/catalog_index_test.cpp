@@ -127,9 +127,12 @@ TEST(CatalogIndexTest, CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly
     EXPECT_EQ(cat->GetIndex("public", "idx_users_email").status().sql_state(),
               SqlState::UNDEFINED_OBJECT);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
-    ASSERT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
+    auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
+    ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 1u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
-    ASSERT_TRUE(eng->CompactData().ok());
+    ASSERT_TRUE(eng->CompactKeyRanges(reclaimed.value().ranges).ok());
 
     auto reader = mgr.Begin();
     {
@@ -528,9 +531,12 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
         test_helpers::TestDropTable(cat.get(), &mgr, "public", "t1", false)
             .ok());
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
-    ASSERT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
+    auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
+    ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 3u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
-    ASSERT_TRUE(eng->CompactData().ok());
+    ASSERT_TRUE(eng->CompactKeyRanges(reclaimed.value().ranges).ok());
 
     // t1 table & secondary index key ranges must all be purged; t2 untouched.
     EXPECT_EQ(CountCfDataPrefix(eng.get(), KeyCodec::EncodeTablePrefix(t1_id)), 0);

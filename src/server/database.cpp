@@ -367,6 +367,11 @@ Result<GcStats> Database::RunVacuum() {
       [this]() { return RunVacuumBody("vacuum"); });
 }
 
+Result<GcStats> Database::RunGcNow() {
+  return resource_scheduler_->RunGcSerialized(
+      [this]() { return RunVacuumBody("background"); });
+}
+
 Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();
   const uint64_t safe_gc_ts = txn_manager_->OldestActiveReadTs();
@@ -375,15 +380,13 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   // `DeleteRange` commits.
   const uint64_t current_ddl_gen = engine_->ddl_delete_gen();
 
-  // Smart HTAP background-GC gate: skip compaction with strictly zero RocksDB
-  // read/write I/O whenever NEITHER `safe_gc_ts` has advanced above the
-  // already-compacted watermark NOR any synchronous/reclaimable DDL drop
-  // ranges exist. This covers both:
+  // Smart HTAP background-GC gate: skip with zero RocksDB I/O whenever
+  // NEITHER `safe_gc_ts` has advanced above the already-processed watermark
+  // NOR any reclaimable/pending DDL drop ranges exist. This covers both:
   //   1. Idle DB (`safe_gc_ts == last_gc_safe_ts_`).
   //   2. Active OLTP commits while a long OLAP snapshot pins `safe_gc_ts` at
   //      or below `last_gc_safe_ts_` (where newly committed versions with
-  //      `commit_ts > safe_gc_ts` cannot be reclaimed yet, so compacting would
-  //      only burn I/O and stall OLTP writers).
+  //      `commit_ts > safe_gc_ts` cannot be reclaimed yet).
   // Explicit `VACUUM` (`trigger != "background"`) always runs unconditionally.
   const bool has_reclaimable_drops =
       catalog_->HasReclaimableDeferredDrops(safe_gc_ts);
@@ -404,9 +407,9 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   const auto t0 = std::chrono::steady_clock::now();
 
   // Reclaim eligible persistent deferred drops (`drop_ts <= safe_gc_ts`)
-  // strictly BEFORE `MvccGc::RunOnce(...)` so `RocksEngine::CompactData()`
-  // immediately compacts away the newly emitted `DeleteRange` tombstones and
-  // SST files in the same sweep.
+  // strictly BEFORE advancing the watermark / compacting so newly emitted
+  // `DeleteRange` tombstones are purged in the same sweep (targeted range
+  // compaction in background mode, full compaction in explicit `VACUUM`).
   auto drop_reclaim_res = catalog_->ReclaimDeferredDrops(safe_gc_ts);
   if (!drop_reclaim_res.ok()) {
     const double fail_ms =
@@ -421,27 +424,44 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
         drop_reclaim_res.status().message());
     return drop_reclaim_res.status();
   }
-  const size_t reclaimed_drops = drop_reclaim_res.value();
+  const ReclaimedDropResult& reclaim = drop_reclaim_res.value();
+  const size_t reclaimed_drops = reclaim.reclaimed_entries;
 
   // Capture `ddl_delete_gen` AFTER `ReclaimDeferredDrops()` emits its
-  // `DeleteRange` tombstones so this same compaction sweep absorbs them
-  // without triggering a redundant follow-up compaction on the next tick.
+  // `DeleteRange` tombstones so this sweep absorbs them without triggering a
+  // redundant follow-up pass on the next tick.
   const uint64_t post_reclaim_ddl_gen = engine_->ddl_delete_gen();
 
   // Because RocksDB's `full_history_ts_low` drops entries strictly `< ts_low`,
   // advance the idle watermark by +1 when no active transaction pins
   // `safe_gc_ts` so tombstones and deferred-drop `DeleteRange`s written at
-  // `ts == safe_gc_ts` are physically reclaimed in this same sweep.
+  // `ts == safe_gc_ts` are eligible for reclamation immediately.
   const uint64_t gc_ts_low = txn_manager_->TryAdvanceIdleWatermarkForGc(
       safe_gc_ts, /*force_bump=*/reclaimed_drops > 0);
 
-  // Compaction writes immutable SSTs and MANIFEST entries atomically without
-  // issuing WAL fsyncs, avoiding writer stalls. Background ticks pass
-  // `resource_scheduler_->gc_cancel_flag()` so `~Database()` aborts promptly.
+  // Two-mode smart GC:
+  //   - `"background"`: advance `full_history_ts_low` ONLY (organic rate-
+  //     limited RocksDB compactions prune live-table obsolete MVCC versions)
+  //     and issue non-exclusive `CompactKeyRanges` ONLY when deferred-drop
+  //     ranges were reclaimed. Never run full-DB `CompactData()` here.
+  //   - `"vacuum"`: explicit SQL `VACUUM` advances `full_history_ts_low` and
+  //     runs non-exclusive `CompactData(nullptr)` across all UDT CFs.
   std::atomic<bool>* cancel_flag =
       (trigger == "background") ? resource_scheduler_->gc_cancel_flag()
                                 : nullptr;
-  auto res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
+  Result<GcStats> res = Status::Ok();
+  if (trigger == "background") {
+    res = MvccGc::AdvanceWatermark(engine_.get(), gc_ts_low);
+    if (res.ok() && !reclaim.ranges.empty()) {
+      if (Status compact_st =
+              engine_->CompactKeyRanges(reclaim.ranges, cancel_flag);
+          !compact_st.ok()) {
+        res = compact_st;
+      }
+    }
+  } else {
+    res = MvccGc::RunOnce(engine_.get(), gc_ts_low, cancel_flag);
+  }
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0)
@@ -464,10 +484,10 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     return res.status();
   }
 
-  // Advance tracked watermarks ONLY after `ReclaimDeferredDrops()` and
-  // `RunOnce()` both succeed. Recording `gc_ts_low` (including any idle +1
-  // bump) prevents an idle background GC tick from re-triggering on its own
-  // watermark advancement.
+  // Advance tracked watermarks ONLY after `ReclaimDeferredDrops()` and the
+  // watermark / compaction pass succeed. Recording `gc_ts_low` (including any
+  // idle +1 bump) prevents an idle background GC tick from re-triggering on
+  // its own watermark advancement.
   last_gc_global_ts_ =
       std::max(last_gc_global_ts_, std::max(current_global_ts, gc_ts_low));
   last_gc_safe_ts_ = std::max(last_gc_safe_ts_, gc_ts_low);
@@ -475,13 +495,16 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
 
   const GcStats& stats = res.value();
   const bool reclaimed = (reclaimed_drops > 0 || safe_ts_advanced);
+  const size_t targeted_ranges =
+      (trigger == "background") ? reclaim.ranges.size() : size_t{0};
 
   // Explicit VACUUM or background sweeps that advanced the GC watermark or
   // reclaimed deferred drops log at INFO; no-op background ticks stay at DEBUG.
   if (trigger == "vacuum" || reclaimed) {
     spdlog::info(
-        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} elapsed_ms={:.2f}",
-        trigger, stats.safe_gc_ts, reclaimed_drops, elapsed_ms);
+        "mvcc_gc trigger={} safe_gc_ts={} reclaimed_drops={} "
+        "targeted_ranges={} elapsed_ms={:.2f}",
+        trigger, stats.safe_gc_ts, reclaimed_drops, targeted_ranges, elapsed_ms);
   } else {
     spdlog::debug(
         "mvcc_gc trigger={} safe_gc_ts={} elapsed_ms={:.2f}",

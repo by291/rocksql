@@ -396,7 +396,8 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     EXPECT_EQ(check_prefix_count(t1_id), 2);
     auto reclaimed = cat->ReclaimDeferredDrops(drop_ts);
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
-    EXPECT_EQ(reclaimed.value(), 1u);
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 1u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     EXPECT_FALSE(
         eng->GetSys("gc_drop:00000000000000000001").value().has_value());
@@ -811,7 +812,8 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
     auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
-    EXPECT_EQ(reclaimed.value(), 1u);
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 2u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     ASSERT_TRUE(eng->CompactData().ok());
 
@@ -1061,7 +1063,10 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
 
   ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
   EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
-  EXPECT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp()).value(), 1u);
+  EXPECT_EQ(cat->ReclaimDeferredDrops(mgr.CurrentTimestamp())
+                .value()
+                .reclaimed_entries,
+            1u);
   EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
   ASSERT_TRUE(eng->CompactData().ok());
 
@@ -1405,7 +1410,8 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
     EXPECT_FALSE(cat->HasReclaimableDeferredDrops(older_read_ts));
     auto early_reclaim = cat->ReclaimDeferredDrops(older_read_ts);
     ASSERT_TRUE(early_reclaim.ok()) << early_reclaim.status().message();
-    EXPECT_EQ(early_reclaim.value(), 0u);
+    EXPECT_EQ(early_reclaim.value().reclaimed_entries, 0u);
+    EXPECT_TRUE(early_reclaim.value().ranges.empty());
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
     EXPECT_EQ(CountDataKeysInPrefix(eng.get(),
                                     KeyCodec::EncodeTablePrefix(drop_tid)),
@@ -1433,7 +1439,8 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
 
     auto reclaimed = cat->ReclaimDeferredDrops(mgr.CurrentTimestamp());
     ASSERT_TRUE(reclaimed.ok()) << reclaimed.status().message();
-    EXPECT_EQ(reclaimed.value(), 1u);
+    EXPECT_EQ(reclaimed.value().reclaimed_entries, 1u);
+    EXPECT_EQ(reclaimed.value().ranges.size(), 2u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
     EXPECT_FALSE(
         eng->GetSys("gc_drop:00000000000000000001").value().has_value());
@@ -1661,7 +1668,8 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     // `cf_meta`) so obsolete `cf_meta` versions/tombstones for `drop_tid` are
     // physically purged.
     ASSERT_EQ(cat->PendingDeferredDropCount(), 1u);
-    ASSERT_EQ(cat->ReclaimDeferredDrops(drop_commit_ts).value(), 1u);
+    ASSERT_EQ(cat->ReclaimDeferredDrops(drop_commit_ts).value().reclaimed_entries,
+              1u);
     ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(drop_commit_ts + 1).ok());
     ASSERT_TRUE(eng->CompactData().ok());
 
