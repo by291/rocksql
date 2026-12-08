@@ -86,8 +86,10 @@ Result<SlotMap> BuildSlotMap(const std::vector<ColumnBinding>& bindings,
   return slots;
 }
 
-void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
-  const CostEstimate est = CostModel::EstimatePhysicalNode(*node, lctx.opt_ctx);
+void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
+                      const LogicalProperties* logical_props) {
+  const CostEstimate est =
+      CostModel::EstimatePhysicalNode(*node, lctx.opt_ctx, logical_props);
   node->estimated_rows = est.rows;
   node->estimated_cost = est.cost;
   node->estimated_startup_cost = est.startup_cost;
@@ -174,6 +176,29 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx) {
   const auto srcs = CostModel::ResolvePhysicalColumnSources(*node, lctx.opt_ctx);
   node->estimated_row_width_bytes =
       CostModel::EstimateSchemaRowWidthBytes(node->schema, srcs);
+}
+
+void AnnotateInljInnerScanCost(PhysicalIndexScanNode* inner_scan,
+                               double per_probe_rows,
+                               const LowerContext& lctx) {
+  if (inner_scan == nullptr || inner_scan->table == nullptr) {
+    return;
+  }
+
+  const std::optional<TableStats> inner_tbl_stats =
+      lctx.opt_ctx.catalog
+          ? lctx.opt_ctx.catalog.GetTableStats(inner_scan->table->table_id)
+          : std::nullopt;
+  const StorageAccessPath path = CostModel::BuildIndexScanAccessPath(
+      *inner_scan->table, inner_scan->spec, per_probe_rows, inner_tbl_stats,
+      inner_scan->preserve_order);
+  const CostEstimate est = CostModel::EstimateAccessPathCost(
+      path, lctx.opt_ctx.config.cost, /*max_parallel_workers=*/1u);
+
+  inner_scan->estimated_rows = est.rows;
+  inner_scan->estimated_cost = est.cost;
+  inner_scan->estimated_startup_cost = est.startup_cost;
+  inner_scan->estimated_row_width_bytes = path.table_row_width_bytes;
 }
 
 }  // namespace planner_detail

@@ -20,6 +20,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "optimizer/logical_properties.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/selectivity_estimator.hpp"
 
@@ -640,8 +641,9 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesRoot(
 using namespace cost_detail;
 using namespace optimizer_detail;
 
-CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
-                                             const OptimizerContext& ctx) {
+CostEstimate CostModel::EstimatePhysicalNode(
+    const PhysicalPlanNode& node, const OptimizerContext& ctx,
+    const LogicalProperties* logical_props) {
   const CatalogView& catalog = ctx.catalog;
   const CostParameters& params = ctx.config.cost;
   const SelectivityConfig sel_cfg = SelectivityConfigFrom(ctx);
@@ -650,8 +652,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
     case PhysicalPlanKind::SEQ_SCAN: {
       const auto& scan = static_cast<const PhysicalSeqScanNode&>(node);
       const double rows =
-          scan.table ? EstimateSeqScanRows(*scan.table, catalog)
-                     : kDefaultTableRows;
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : (scan.table ? EstimateSeqScanRows(*scan.table, catalog)
+                            : kDefaultTableRows);
       if (scan.table != nullptr) {
         const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
         const StorageAccessPath path = BuildSeqScanAccessPath(
@@ -668,7 +672,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {
       const auto& vs = static_cast<const PhysicalVirtualScanNode&>(node);
-      const double rows = EstimateVirtualTableRows(vs.virtual_table, catalog);
+      const double rows =
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : EstimateVirtualTableRows(vs.virtual_table, catalog);
       return CostEstimate{rows, EstimateSeqScanCost(rows, params)};
     }
 
@@ -677,13 +684,26 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       if (scan.table == nullptr) {
         return CostEstimate{1.0, params.index_seek_cost};
       }
-      const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
-      const double sel = EstimateIndexSpecSelectivity(*scan.table, scan.spec,
-                                                      catalog, sel_cfg);
-      double est_rows = base_rows * sel;
-      if (scan.spec.AllPointLookups()) {
-        est_rows = std::min(est_rows,
-                            static_cast<double>(scan.spec.ranges.size()));
+      double est_rows = 0.0;
+      if (logical_props != nullptr) {
+        // Consume logical cardinality directly, while still clamping unique
+        // point lookups by `ranges.size()` so un-analyzed PK/Unique tables do
+        // not inflate point-lookup scan rows from default filter selectivity.
+        est_rows =
+            logical_props->known_empty ? 0.0 : logical_props->estimated_rows;
+        if (scan.spec.AllPointLookups()) {
+          est_rows = std::min(est_rows,
+                              static_cast<double>(scan.spec.ranges.size()));
+        }
+      } else {
+        const double base_rows = EstimateSeqScanRows(*scan.table, catalog);
+        const double sel = EstimateIndexSpecSelectivity(*scan.table, scan.spec,
+                                                        catalog, sel_cfg);
+        est_rows = base_rows * sel;
+        if (scan.spec.AllPointLookups()) {
+          est_rows = std::min(est_rows,
+                              static_cast<double>(scan.spec.ranges.size()));
+        }
       }
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
       const StorageAccessPath path = BuildIndexScanAccessPath(
@@ -720,24 +740,30 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           combined_sel *= std::clamp(bsel, 0.0, 1.0);
         }
       }
-      if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
-        combined_sel = 1.0 - prod_miss;
-      }
-      double est_rows = std::max(1.0, base_rows * combined_sel);
-      if (scan.fallback_predicate != nullptr) {
-        std::vector<uint32_t> full_cols(scan.table->columns.size());
-        for (uint32_t c = 0; c < static_cast<uint32_t>(full_cols.size()); ++c) {
-          full_cols[c] = c;
+      double est_rows = 0.0;
+      if (logical_props != nullptr) {
+        est_rows = logical_props->estimated_rows;
+      } else {
+        if (scan.combine_op == MultiIndexCombineOp::BITMAP_OR) {
+          combined_sel = 1.0 - prod_miss;
         }
-        auto full_srcs =
-            BuildScanColumnSources(*scan.table, full_cols, catalog);
-        for (ColumnStatSource& s : full_srcs) {
-          s.scan_instance_id = 1;
+        est_rows = std::max(1.0, base_rows * combined_sel);
+        if (scan.fallback_predicate != nullptr) {
+          std::vector<uint32_t> full_cols(scan.table->columns.size());
+          for (uint32_t c = 0; c < static_cast<uint32_t>(full_cols.size());
+               ++c) {
+            full_cols[c] = c;
+          }
+          auto full_srcs =
+              BuildScanColumnSources(*scan.table, full_cols, catalog);
+          for (ColumnStatSource& s : full_srcs) {
+            s.scan_instance_id = 1;
+          }
+          const double pred_sel =
+              EstimateSelectivity(scan.fallback_predicate.get(), full_srcs,
+                                  sel_cfg);
+          est_rows = std::max(1.0, base_rows * pred_sel);
         }
-        const double pred_sel =
-            EstimateSelectivity(scan.fallback_predicate.get(), full_srcs,
-                                sel_cfg);
-        est_rows = std::max(1.0, base_rows * pred_sel);
       }
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
       const double table_width =
@@ -750,19 +776,28 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::VALUES: {
       const auto& vals = static_cast<const PhysicalValuesNode&>(node);
-      const double rows = static_cast<double>(vals.rows.size());
+      const double rows = (logical_props != nullptr)
+                              ? logical_props->estimated_rows
+                              : static_cast<double>(vals.rows.size());
       return CostEstimate{rows, rows * 0.5, 0.0};
     }
 
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
-      const TableFuncEstimate est =
-          EstimateTableFuncProperties(tf.func, tf.args, tf.schema);
-      return CostEstimate{est.estimated_rows, est.estimated_rows * 0.5, 0.0};
+      const double rows =
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : EstimateTableFuncProperties(tf.func, tf.args, tf.schema)
+                    .estimated_rows;
+      return CostEstimate{rows, rows * 0.5, 0.0};
     }
 
     case PhysicalPlanKind::CTE_SCAN: {
       const auto& cs = static_cast<const PhysicalCteScanNode&>(node);
+      if (logical_props != nullptr) {
+        const double rows = std::max(0.0, logical_props->estimated_rows);
+        return CostEstimate{rows, rows * 0.1, 0.0};
+      }
       if (ctx.physical_cte_stats != nullptr) {
         if (const auto it = ctx.physical_cte_stats->cte_producers.find(cs.cte_id);
             it != ctx.physical_cte_stats->cte_producers.end()) {
@@ -775,6 +810,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::WORK_TABLE_SCAN: {
       const auto& wts = static_cast<const PhysicalWorkTableScanNode&>(node);
+      if (logical_props != nullptr) {
+        const double rows = std::max(0.0, logical_props->estimated_rows);
+        return CostEstimate{rows, rows * 0.1, 0.0};
+      }
       if (ctx.physical_cte_stats != nullptr) {
         if (const auto it =
                 ctx.physical_cte_stats->work_table_producers.find(wts.cte_id);
@@ -793,8 +832,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const PhysicalPlanNode& prod = *node.children[0];
       const PhysicalPlanNode& cons = *node.children[1];
-      return CostEstimate{cons.estimated_rows,
-                          prod.estimated_cost + cons.estimated_cost,
+      const double rows = (logical_props != nullptr)
+                              ? logical_props->estimated_rows
+                              : cons.estimated_rows;
+      return CostEstimate{rows, prod.estimated_cost + cons.estimated_cost,
                           prod.estimated_cost + cons.estimated_startup_cost};
     }
 
@@ -805,7 +846,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const PhysicalPlanNode& anc = *node.children[0];
       const PhysicalPlanNode& rec = *node.children[1];
-      const double est_rows = std::max(1.0, anc.estimated_rows * 10.0);
+      const double est_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : std::max(1.0, anc.estimated_rows * 10.0);
       return CostEstimate{est_rows, anc.estimated_cost + rec.estimated_cost * 10.0,
                           anc.estimated_startup_cost};
     }
@@ -815,10 +858,14 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       if (win.children.empty() || win.children[0] == nullptr) {
         return CostEstimate{0.0, 0.0, 0.0};
       }
-      const double rows = win.children[0]->estimated_rows;
+      const double child_rows = win.children[0]->estimated_rows;
+      const double out_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : child_rows;
       const double win_cpu =
-          rows * 1.2 * static_cast<double>(std::max<size_t>(1, win.windows.size()));
-      return CostEstimate{rows, win.children[0]->estimated_cost + win_cpu,
+          child_rows * 1.2 *
+          static_cast<double>(std::max<size_t>(1, win.windows.size()));
+      return CostEstimate{out_rows, win.children[0]->estimated_cost + win_cpu,
                           win.children[0]->estimated_startup_cost};
     }
 
@@ -830,24 +877,29 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& child = *ptn.children[0];
       const CostEstimate ce{child.estimated_rows, child.estimated_cost,
                             child.estimated_startup_cost};
-      double part_ndv = 1.0;
-      if (!ptn.partition_by.empty()) {
-        const auto child_srcs = ResolvePhysicalColumnSourcesRoot(
-            child, catalog, ctx.physical_cte_stats);
-        std::vector<const PhysicalExpr*> part_exprs;
-        part_exprs.reserve(ptn.partition_by.size());
-        for (const auto& p : ptn.partition_by) {
-          part_exprs.push_back(p.get());
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        double part_ndv = 1.0;
+        if (!ptn.partition_by.empty()) {
+          const auto child_srcs = ResolvePhysicalColumnSourcesRoot(
+              child, catalog, ctx.physical_cte_stats);
+          std::vector<const PhysicalExpr*> part_exprs;
+          part_exprs.reserve(ptn.partition_by.size());
+          for (const auto& p : ptn.partition_by) {
+            part_exprs.push_back(p.get());
+          }
+          part_ndv = EstimateMultiColDistinctRowsPhysical(
+              part_exprs, child_srcs, child.estimated_rows,
+              sel_cfg.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
         }
-        part_ndv = EstimateMultiColDistinctRowsPhysical(
-            part_exprs, child_srcs, child.estimated_rows,
-            sel_cfg.enable_extended_stats, /*unknown_col_default_ndv=*/10.0);
+        out_rows = std::min(
+            child.estimated_rows,
+            std::max(1.0,
+                     part_ndv *
+                         static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
       }
-      const double out_rows = std::min(
-          child.estimated_rows,
-          std::max(1.0,
-                   part_ndv *
-                       static_cast<double>(std::max<int64_t>(1, ptn.limit_k))));
       const double row_width = EstimatePhysicalOutputWidth(child, ctx);
       return EstimatePartitionedTopNCost(ce, out_rows, ptn.limit_k, row_width,
                                          ctx.config.work_mem_bytes, params);
@@ -861,22 +913,27 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       }
       const double lr = s.children[0]->estimated_rows;
       const double rr = s.children[1]->estimated_rows;
-      const auto l_src_vec = ResolvePhysicalColumnSourcesRoot(
-          *s.children[0], catalog, ctx.physical_cte_stats);
-      const auto r_src_vec = ResolvePhysicalColumnSourcesRoot(
-          *s.children[1], catalog, ctx.physical_cte_stats);
-      std::vector<const ColumnStatSource*> l_ptrs;
-      l_ptrs.reserve(l_src_vec.size());
-      for (const ColumnStatSource& src : l_src_vec) {
-        l_ptrs.push_back(&src);
+      double est_rows = 0.0;
+      if (logical_props != nullptr) {
+        est_rows = logical_props->estimated_rows;
+      } else {
+        const auto l_src_vec = ResolvePhysicalColumnSourcesRoot(
+            *s.children[0], catalog, ctx.physical_cte_stats);
+        const auto r_src_vec = ResolvePhysicalColumnSourcesRoot(
+            *s.children[1], catalog, ctx.physical_cte_stats);
+        std::vector<const ColumnStatSource*> l_ptrs;
+        l_ptrs.reserve(l_src_vec.size());
+        for (const ColumnStatSource& src : l_src_vec) {
+          l_ptrs.push_back(&src);
+        }
+        std::vector<const ColumnStatSource*> r_ptrs;
+        r_ptrs.reserve(r_src_vec.size());
+        for (const ColumnStatSource& src : r_src_vec) {
+          r_ptrs.push_back(&src);
+        }
+        est_rows = EstimateSetOpRows(s.op, lr, rr, l_ptrs, r_ptrs,
+                                     sel_cfg.enable_extended_stats);
       }
-      std::vector<const ColumnStatSource*> r_ptrs;
-      r_ptrs.reserve(r_src_vec.size());
-      for (const ColumnStatSource& src : r_src_vec) {
-        r_ptrs.push_back(&src);
-      }
-      const double est_rows = EstimateSetOpRows(
-          s.op, lr, rr, l_ptrs, r_ptrs, sel_cfg.enable_extended_stats);
       const double total = s.children[0]->estimated_cost +
                            s.children[1]->estimated_cost + (lr + rr) * 1.5;
       return CostEstimate{est_rows, total, total};
@@ -897,7 +954,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
           total_cost += ch->estimated_cost;
         }
       }
-      return CostEstimate{total_rows, total_cost + total_rows * 0.05,
+      const double out_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : total_rows;
+      return CostEstimate{out_rows, total_cost + total_rows * 0.05,
                           first_startup};
     }
 
@@ -907,12 +967,17 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const PhysicalPlanNode& ch = *filter.children[0];
-      const auto col_srcs = ResolvePhysicalColumnSourcesRoot(
-          ch, catalog, ctx.physical_cte_stats);
-      const double sel =
-          EstimateSelectivity(filter.predicate.get(), col_srcs, sel_cfg);
-      return CostEstimate{ch.estimated_rows * sel,
-                          ch.estimated_cost + ch.estimated_rows * 0.1,
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        const auto col_srcs = ResolvePhysicalColumnSourcesRoot(
+            ch, catalog, ctx.physical_cte_stats);
+        const double sel =
+            EstimateSelectivity(filter.predicate.get(), col_srcs, sel_cfg);
+        out_rows = ch.estimated_rows * sel;
+      }
+      return CostEstimate{out_rows, ch.estimated_cost + ch.estimated_rows * 0.1,
                           ch.estimated_startup_cost};
     }
 
@@ -921,7 +986,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         return CostEstimate{0.0, 0.0, 0.0};
       }
       const PhysicalPlanNode& ch = *node.children[0];
-      return CostEstimate{ch.estimated_rows,
+      const double out_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : ch.estimated_rows;
+      return CostEstimate{out_rows,
                           ch.estimated_cost + ch.estimated_rows * 0.05,
                           ch.estimated_startup_cost};
     }
@@ -939,59 +1007,74 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate p_est{probe.estimated_rows, probe.estimated_cost,
                                probe.estimated_startup_cost};
 
-      // Reconstruct equi-pair selectivity over build_keys & probe_keys plus
-      // optional residual condition over `hj.schema`. Share one monotonic
-      // `next_scan_id` counter across both children so self-joins remain
-      // strictly isolated.
-      uint64_t next_scan_id = 0;
-      auto build_srcs = ResolvePhysicalColumnSourcesImpl(
-          build, catalog, ctx.physical_cte_stats, &next_scan_id);
-      auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
-          probe, catalog, ctx.physical_cte_stats, &next_scan_id);
+      double out_rows = 0.0;
+      double build_width = build.estimated_row_width_bytes;
+      double probe_width = probe.estimated_row_width_bytes;
 
-      double total_sel = EstimatePhysicalEquiKeysSelectivity(
-          hj.build_keys, hj.probe_keys, &hj.null_safe_keys, build_srcs,
-          probe_srcs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
-
-      if (hj.residual_condition != nullptr) {
-        // Evaluate `residual_condition` against pre-null-padding `build_srcs`
-        // and `probe_srcs` (which share `next_scan_id` for self-join isolation)
-        // because `ON` residuals are tested BEFORE outer-join NULL-padding.
-        std::vector<ColumnStatSource> cond_srcs;
-        cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
-        if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
-            hj.join_type == JoinType::MARK || !hj.output_build_first) {
-          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
-                           probe_srcs.end());
-          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
-                           build_srcs.end());
-        } else {
-          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
-                           build_srcs.end());
-          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
-                           probe_srcs.end());
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+        if (build_width <= 0.0) {
+          build_width = EstimatePhysicalOutputWidth(build, ctx);
         }
-        total_sel *= EstimateSelectivity(hj.residual_condition.get(), cond_srcs,
-                                         sel_cfg);
-      }
+        if (probe_width <= 0.0) {
+          probe_width = EstimatePhysicalOutputWidth(probe, ctx);
+        }
+      } else {
+        // Reconstruct equi-pair selectivity over build_keys & probe_keys plus
+        // optional residual condition over `hj.schema`. Share one monotonic
+        // `next_scan_id` counter across both children so self-joins remain
+        // strictly isolated.
+        uint64_t next_scan_id = 0;
+        auto build_srcs = ResolvePhysicalColumnSourcesImpl(
+            build, catalog, ctx.physical_cte_stats, &next_scan_id);
+        auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
+            probe, catalog, ctx.physical_cte_stats, &next_scan_id);
 
-      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
-          hj.join_type, b_est.rows, p_est.rows, total_sel,
-          /*semi_uses_right=*/true);
+        double total_sel = EstimatePhysicalEquiKeysSelectivity(
+            hj.build_keys, hj.probe_keys, &hj.null_safe_keys, build_srcs,
+            probe_srcs, b_est.rows, p_est.rows, catalog, ctx.snapshot_read_ts);
+
+        if (hj.residual_condition != nullptr) {
+          // Evaluate `residual_condition` against pre-null-padding `build_srcs`
+          // and `probe_srcs` (which share `next_scan_id` for self-join
+          // isolation) because `ON` residuals are tested BEFORE outer-join
+          // NULL-padding.
+          std::vector<ColumnStatSource> cond_srcs;
+          cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
+          if (hj.join_type == JoinType::SEMI || hj.join_type == JoinType::ANTI ||
+              hj.join_type == JoinType::MARK || !hj.output_build_first) {
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+          } else {
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+          }
+          total_sel *= EstimateSelectivity(hj.residual_condition.get(),
+                                           cond_srcs, sel_cfg);
+        }
+
+        out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+            hj.join_type, b_est.rows, p_est.rows, total_sel,
+            /*semi_uses_right=*/true);
+        if (build_width <= 0.0) {
+          build_width = EstimateSchemaRowWidthBytes(build.schema, build_srcs);
+        }
+        if (probe_width <= 0.0) {
+          probe_width = EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
+        }
+      }
 
       JoinCostContext join_ctx;
       join_ctx.catalog = catalog;
       join_ctx.snapshot_read_ts = ctx.snapshot_read_ts;
       join_ctx.work_mem_bytes = ctx.config.work_mem_bytes;
       join_ctx.max_parallel_workers = ctx.config.max_parallel_workers;
-      join_ctx.left_width_bytes =
-          (build.estimated_row_width_bytes > 0.0)
-              ? build.estimated_row_width_bytes
-              : EstimateSchemaRowWidthBytes(build.schema, build_srcs);
-      join_ctx.right_width_bytes =
-          (probe.estimated_row_width_bytes > 0.0)
-              ? probe.estimated_row_width_bytes
-              : EstimateSchemaRowWidthBytes(probe.schema, probe_srcs);
+      join_ctx.left_width_bytes = build_width;
+      join_ctx.right_width_bytes = probe_width;
       const bool unsafe_hj_expr = HasUnsafePhysicalHashJoinExpr(hj);
       join_ctx.left_parallel_eligible =
           !unsafe_hj_expr && PhysicalSubtreeHasParallelSource(build, &ctx);
@@ -1015,28 +1098,34 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate r_est{right.estimated_rows, right.estimated_cost,
                                right.estimated_startup_cost};
 
-      uint64_t next_scan_id = 0;
-      auto left_srcs = ResolvePhysicalColumnSourcesImpl(
-          left, catalog, ctx.physical_cte_stats, &next_scan_id);
-      auto right_srcs = ResolvePhysicalColumnSourcesImpl(
-          right, catalog, ctx.physical_cte_stats, &next_scan_id);
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        uint64_t next_scan_id = 0;
+        auto left_srcs = ResolvePhysicalColumnSourcesImpl(
+            left, catalog, ctx.physical_cte_stats, &next_scan_id);
+        auto right_srcs = ResolvePhysicalColumnSourcesImpl(
+            right, catalog, ctx.physical_cte_stats, &next_scan_id);
 
-      double total_sel = EstimatePhysicalEquiKeysSelectivity(
-          mj.left_keys, mj.right_keys, /*null_safe_keys=*/nullptr, left_srcs,
-          right_srcs, l_est.rows, r_est.rows, catalog, ctx.snapshot_read_ts);
+        double total_sel = EstimatePhysicalEquiKeysSelectivity(
+            mj.left_keys, mj.right_keys, /*null_safe_keys=*/nullptr, left_srcs,
+            right_srcs, l_est.rows, r_est.rows, catalog, ctx.snapshot_read_ts);
 
-      if (mj.residual_condition != nullptr) {
-        std::vector<ColumnStatSource> cond_srcs;
-        cond_srcs.reserve(left_srcs.size() + right_srcs.size());
-        cond_srcs.insert(cond_srcs.end(), left_srcs.begin(), left_srcs.end());
-        cond_srcs.insert(cond_srcs.end(), right_srcs.begin(), right_srcs.end());
-        total_sel *= EstimateSelectivity(mj.residual_condition.get(), cond_srcs,
-                                         sel_cfg);
+        if (mj.residual_condition != nullptr) {
+          std::vector<ColumnStatSource> cond_srcs;
+          cond_srcs.reserve(left_srcs.size() + right_srcs.size());
+          cond_srcs.insert(cond_srcs.end(), left_srcs.begin(), left_srcs.end());
+          cond_srcs.insert(cond_srcs.end(), right_srcs.begin(),
+                           right_srcs.end());
+          total_sel *= EstimateSelectivity(mj.residual_condition.get(),
+                                           cond_srcs, sel_cfg);
+        }
+
+        out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+            mj.join_type, l_est.rows, r_est.rows, total_sel,
+            /*semi_uses_right=*/false);
       }
-
-      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
-          mj.join_type, l_est.rows, r_est.rows, total_sel,
-          /*semi_uses_right=*/false);
 
       return EstimateMergeJoinCost(l_est, r_est, out_rows, params);
     }
@@ -1060,39 +1149,43 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
           probe, catalog, ctx.physical_cte_stats, &next_scan_id);
 
-      // Compute equi-key selectivity (if present) alongside range & residual
-      // selectivities to estimate both output rows and per-group binary-search
-      // fan-in.
+      // Equi-key selectivity is always needed for per-group binary-search
+      // fan-in sizing inside `EstimateRangeJoinCost`.
       const double equi_sel = EstimatePhysicalEquiKeysSelectivity(
           rj.build_equi_keys, rj.probe_equi_keys, /*null_safe_keys=*/nullptr,
           build_srcs, probe_srcs, b_est.rows, p_est.rows, catalog,
           ctx.snapshot_read_ts);
 
-      const double range_sel =
-          (rj.mode == RangeJoinMode::INTERVAL) ? 0.09 : 0.33;
-      double total_sel = equi_sel * range_sel;
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        const double range_sel =
+            (rj.mode == RangeJoinMode::INTERVAL) ? 0.09 : 0.33;
+        double total_sel = equi_sel * range_sel;
 
-      if (rj.residual_condition != nullptr) {
-        std::vector<ColumnStatSource> cond_srcs;
-        cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
-        if (rj.output_build_first) {
-          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
-                           build_srcs.end());
-          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
-                           probe_srcs.end());
-        } else {
-          cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
-                           probe_srcs.end());
-          cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
-                           build_srcs.end());
+        if (rj.residual_condition != nullptr) {
+          std::vector<ColumnStatSource> cond_srcs;
+          cond_srcs.reserve(build_srcs.size() + probe_srcs.size());
+          if (rj.output_build_first) {
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+          } else {
+            cond_srcs.insert(cond_srcs.end(), probe_srcs.begin(),
+                             probe_srcs.end());
+            cond_srcs.insert(cond_srcs.end(), build_srcs.begin(),
+                             build_srcs.end());
+          }
+          total_sel *= EstimateSelectivity(rj.residual_condition.get(),
+                                           cond_srcs, sel_cfg);
         }
-        total_sel *= EstimateSelectivity(rj.residual_condition.get(), cond_srcs,
-                                         sel_cfg);
-      }
 
-      const double out_rows = EstimatePhysicalJoinRowsFromSelectivity(
-          rj.join_type, b_est.rows, p_est.rows, total_sel,
-          /*semi_uses_right=*/true);
+        out_rows = EstimatePhysicalJoinRowsFromSelectivity(
+            rj.join_type, b_est.rows, p_est.rows, total_sel,
+            /*semi_uses_right=*/true);
+      }
 
       const double build_w =
           (build.estimated_row_width_bytes > 0.0)
@@ -1126,12 +1219,12 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate r_est{aj.children[1]->estimated_rows,
                                aj.children[1]->estimated_cost,
                                aj.children[1]->estimated_startup_cost};
-      // Each left row emits at most 1 output row (`LEFT` emits exactly `l_rows`,
-      // `INNER` emits at most `l_rows` when `r_rows > 0`).
       const double out_rows =
-          (aj.join_type == JoinType::LEFT)
-              ? std::max(0.0, l_est.rows)
-              : ((r_est.rows > 0.0) ? std::max(0.0, l_est.rows) : 0.0);
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : ((aj.join_type == JoinType::LEFT)
+                     ? std::max(0.0, l_est.rows)
+                     : ((r_est.rows > 0.0) ? std::max(0.0, l_est.rows) : 0.0));
       return EstimateMergeJoinCost(l_est, r_est, out_rows, params);
     }
 
@@ -1147,6 +1240,19 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate r_est{nlj.children[1]->estimated_rows,
                                nlj.children[1]->estimated_cost,
                                nlj.children[1]->estimated_startup_cost};
+      if (logical_props != nullptr) {
+        const double l_rows = std::max(0.0, l_est.rows);
+        const double r_rows = std::max(0.0, r_est.rows);
+        const double step_cost =
+            l_est.cost + r_est.cost + l_rows * r_rows * params.nlj_pair_cost;
+        const bool right_outer =
+            (nlj.join_type == JoinType::RIGHT ||
+             nlj.join_type == JoinType::FULL);
+        const double startup_cost =
+            right_outer ? step_cost : (r_est.cost + l_est.startup_cost);
+        return CostEstimate{logical_props->estimated_rows, step_cost,
+                            std::min(startup_cost, step_cost)};
+      }
       uint64_t next_scan_id = 0;
       auto combined = ResolvePhysicalColumnSourcesImpl(
           *nlj.children[0], catalog, ctx.physical_cte_stats, &next_scan_id);
@@ -1172,7 +1278,9 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const double l_rows = std::max(0.0, dj.children[0]->estimated_rows);
       const double r_rows = std::max(0.0, dj.children[1]->estimated_rows);
       double out_rows = l_rows;
-      if (dj.join_type == JoinType::INNER) {
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else if (dj.join_type == JoinType::INNER) {
         out_rows = l_rows * std::max(1.0, r_rows);
       } else if (dj.join_type == JoinType::LEFT) {
         out_rows = std::max(l_rows, l_rows * r_rows);
@@ -1206,35 +1314,41 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
 
       const double per_probe_rows = EstimateInljPerProbeRows(
           *inner_scan.table, inner_scan.spec, catalog, sel_cfg);
-      double residual_sel = 1.0;
-      if (inlj.inner_residual_filter != nullptr) {
-        const auto inner_srcs = ResolvePhysicalColumnSourcesRoot(
-            inner_scan, catalog, ctx.physical_cte_stats);
-        residual_sel *= EstimateSelectivity(inlj.inner_residual_filter.get(),
-                                            inner_srcs, sel_cfg);
-      }
-      if (inlj.residual_condition != nullptr) {
-        uint64_t next_scan_id = 0;
-        auto combined = ResolvePhysicalColumnSourcesImpl(
-            *inlj.children[0], catalog, ctx.physical_cte_stats, &next_scan_id);
-        auto inner_srcs = ResolvePhysicalColumnSourcesImpl(
-            inner_scan, catalog, ctx.physical_cte_stats, &next_scan_id);
-        combined.insert(combined.end(), inner_srcs.begin(), inner_srcs.end());
-        residual_sel *= EstimateSelectivity(inlj.residual_condition.get(),
-                                            combined, sel_cfg);
-      }
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        double residual_sel = 1.0;
+        if (inlj.inner_residual_filter != nullptr) {
+          const auto inner_srcs = ResolvePhysicalColumnSourcesRoot(
+              inner_scan, catalog, ctx.physical_cte_stats);
+          residual_sel *= EstimateSelectivity(inlj.inner_residual_filter.get(),
+                                              inner_srcs, sel_cfg);
+        }
+        if (inlj.residual_condition != nullptr) {
+          uint64_t next_scan_id = 0;
+          auto combined = ResolvePhysicalColumnSourcesImpl(
+              *inlj.children[0], catalog, ctx.physical_cte_stats,
+              &next_scan_id);
+          auto inner_srcs = ResolvePhysicalColumnSourcesImpl(
+              inner_scan, catalog, ctx.physical_cte_stats, &next_scan_id);
+          combined.insert(combined.end(), inner_srcs.begin(), inner_srcs.end());
+          residual_sel *= EstimateSelectivity(inlj.residual_condition.get(),
+                                              combined, sel_cfg);
+        }
 
-      const double matched_rows =
-          outer_est.rows * per_probe_rows * std::clamp(residual_sel, 0.0, 1.0);
-      double out_rows = matched_rows;
-      if (inlj.join_type == JoinType::LEFT) {
-        out_rows = std::max(outer_est.rows, matched_rows);
-      } else if (inlj.join_type == JoinType::SEMI) {
-        out_rows = std::min(outer_est.rows, std::max(0.0, matched_rows));
-      } else if (inlj.join_type == JoinType::ANTI) {
-        out_rows = std::max(
-            0.0,
-            outer_est.rows - std::min(outer_est.rows, std::max(0.0, matched_rows)));
+        const double matched_rows = outer_est.rows * per_probe_rows *
+                                    std::clamp(residual_sel, 0.0, 1.0);
+        out_rows = matched_rows;
+        if (inlj.join_type == JoinType::LEFT) {
+          out_rows = std::max(outer_est.rows, matched_rows);
+        } else if (inlj.join_type == JoinType::SEMI) {
+          out_rows = std::min(outer_est.rows, std::max(0.0, matched_rows));
+        } else if (inlj.join_type == JoinType::ANTI) {
+          out_rows = std::max(
+              0.0, outer_est.rows -
+                       std::min(outer_est.rows, std::max(0.0, matched_rows)));
+        }
       }
 
       const bool no_extra =
@@ -1275,6 +1389,13 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const bool child_par =
           !HasUnsafeAggExpr(agg.group_by, agg.aggregates) &&
           PhysicalSubtreeHasParallelSource(ch, &ctx);
+
+      if (logical_props != nullptr) {
+        return EstimateHashAggCost(
+            ch_est, logical_props->estimated_rows, set_count, has_distinct_agg,
+            out_width, child_width, ctx.config.work_mem_bytes,
+            ctx.config.max_parallel_workers, child_par, params);
+      }
 
       if (agg.group_by.empty()) {
         return EstimateHashAggCost(
@@ -1324,6 +1445,10 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& ch = *agg.children[0];
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
+      if (logical_props != nullptr) {
+        return EstimateStreamAggCost(ch_est, logical_props->estimated_rows,
+                                     params);
+      }
       if (agg.group_by.empty()) {
         return EstimateStreamAggCost(ch_est, 1.0, params);
       }
@@ -1351,11 +1476,15 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const bool child_par =
           !HasUnsafeOrderExpr(sort.order_by, nullptr, nullptr) &&
           PhysicalSubtreeHasParallelSource(ch, &ctx);
-      return EstimateSortCost(
+      CostEstimate est = EstimateSortCost(
           CostEstimate{ch.estimated_rows, ch.estimated_cost,
                        ch.estimated_startup_cost},
           params, sort_width, ctx.config.work_mem_bytes,
           ctx.config.max_parallel_workers, child_par);
+      if (logical_props != nullptr) {
+        est.rows = logical_props->estimated_rows;
+      }
+      return est;
     }
 
     case PhysicalPlanKind::TOP_N: {
@@ -1386,9 +1515,12 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         const CostEstimate heap_est = EstimateTopNHeapCost(
             ch_est, fetch_k, params, topn_width, ctx.config.work_mem_bytes,
             ctx.config.max_parallel_workers, child_par);
-        const double out_rows = std::min(
-            static_cast<double>(*const_limit),
-            std::max(0.0, ch_est.rows - static_cast<double>(*const_offset)));
+        const double out_rows =
+            (logical_props != nullptr)
+                ? logical_props->estimated_rows
+                : std::min(static_cast<double>(*const_limit),
+                           std::max(0.0, ch_est.rows -
+                                             static_cast<double>(*const_offset)));
         return CostEstimate{out_rows, heap_est.cost, heap_est.startup_cost};
       }
 
@@ -1397,8 +1529,11 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const CostEstimate sort_est = EstimateSortCost(
           ch_est, params, topn_width, ctx.config.work_mem_bytes,
           ctx.config.max_parallel_workers, child_par);
-      const double out_rows = EstimateLimitRows(ch_est.rows, topn.limit.get(),
-                                                topn.offset.get());
+      const double out_rows =
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : EstimateLimitRows(ch_est.rows, topn.limit.get(),
+                                  topn.offset.get());
       return CostEstimate{out_rows, sort_est.cost, sort_est.startup_cost};
     }
 
@@ -1410,7 +1545,28 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& ch = *lim.children[0];
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
-      return EstimateLimitCost(ch_est, lim.limit.get(), lim.offset.get());
+      CostEstimate est =
+          EstimateLimitCost(ch_est, lim.limit.get(), lim.offset.get());
+      if (logical_props != nullptr) {
+        est.rows = logical_props->estimated_rows;
+      }
+
+      // Guard against residual filter under-pricing (e.g., Index-Only MIN/MAX
+      // `Limit(1)` over a selective residual `Filter` whose estimated rows
+      // rounded to `0.0` over a non-empty scan): finding 1 match may scan the
+      // entire underlying index rather than stopping at `startup_cost`.
+      const bool known_empty =
+          (logical_props != nullptr && logical_props->known_empty);
+      const auto const_limit = ExtractConstLimitValue(lim.limit.get());
+      if (!known_empty && (!const_limit.has_value() || *const_limit > 0) &&
+          ch.kind == PhysicalPlanKind::FILTER && ch_est.rows <= 0.0 &&
+          !ch.children.empty() && ch.children[0] != nullptr &&
+          ch.children[0]->estimated_rows > 0.0) {
+        est.cost = ch_est.cost;
+        est.startup_cost = std::min(est.startup_cost, est.cost);
+      }
+
+      return est;
     }
 
     case PhysicalPlanKind::DISTINCT: {
@@ -1420,16 +1576,27 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& ch = *node.children[0];
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
-      const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
-          ch, catalog, ctx.physical_cte_stats);
-      const double dist_width = EstimateSchemaRowWidthBytes(ch.schema, ch_srcs);
       const bool child_par = PhysicalSubtreeHasParallelSource(ch, &ctx);
-      double out_rows = ch.estimated_rows * 0.7;
-      if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
-        if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
-                ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
-            ext_rows.has_value()) {
-          out_rows = *ext_rows;
+      double dist_width = ch.estimated_row_width_bytes;
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+        if (dist_width <= 0.0) {
+          dist_width = EstimatePhysicalOutputWidth(ch, ctx);
+        }
+      } else {
+        const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
+            ch, catalog, ctx.physical_cte_stats);
+        if (dist_width <= 0.0) {
+          dist_width = EstimateSchemaRowWidthBytes(ch.schema, ch_srcs);
+        }
+        out_rows = ch.estimated_rows * 0.7;
+        if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
+          if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
+                  ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
+              ext_rows.has_value()) {
+            out_rows = *ext_rows;
+          }
         }
       }
       return EstimateDistinctCost(ch_est, out_rows, dist_width,
@@ -1445,14 +1612,19 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const PhysicalPlanNode& ch = *node.children[0];
       const CostEstimate ch_est{ch.estimated_rows, ch.estimated_cost,
                                 ch.estimated_startup_cost};
-      const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
-          ch, catalog, ctx.physical_cte_stats);
-      double out_rows = ch.estimated_rows * 0.7;
-      if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
-        if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
-                ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
-            ext_rows.has_value()) {
-          out_rows = *ext_rows;
+      double out_rows = 0.0;
+      if (logical_props != nullptr) {
+        out_rows = logical_props->estimated_rows;
+      } else {
+        const auto ch_srcs = ResolvePhysicalColumnSourcesRoot(
+            ch, catalog, ctx.physical_cte_stats);
+        out_rows = ch.estimated_rows * 0.7;
+        if (sel_cfg.enable_extended_stats && ch.estimated_rows > 0.0) {
+          if (const auto ext_rows = EstimateDistinctNodeRowsPhysical(
+                  ch_srcs, ch.estimated_rows, sel_cfg.enable_extended_stats);
+              ext_rows.has_value()) {
+            out_rows = *ext_rows;
+          }
         }
       }
       return EstimateSortedDistinctCost(ch_est, out_rows, params);

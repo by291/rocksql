@@ -44,8 +44,10 @@ namespace rocksql {
 namespace physical_opt_detail {
 
 using optimizer_detail::ExprHasVolatileOrSubquery;
+using planner_detail::AnnotateInljInnerScanCost;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
+using planner_detail::LookupLogicalProps;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 
@@ -232,7 +234,7 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
       scan.table, std::move(phys_spec_res).value(), scan.projected_col_indices,
       scan.schema);
   scan_node->preserve_order = preserve_order;
-  AnnotateNodeCost(scan_node.get(), lctx);
+  AnnotateNodeCost(scan_node.get(), lctx, LookupLogicalProps(scan, lctx));
 
   if (enclosing_filter == nullptr) {
     return LoweredPlan{std::move(scan_node), std::move(base_props)};
@@ -251,7 +253,8 @@ Result<LoweredPlan> LowerIndexScanLeaf(const LogicalIndexScan& scan,
   auto filter_node = std::make_unique<PhysicalFilterNode>(
       std::move(pred_res).value(), enclosing_filter->schema,
       std::move(scan_node));
-  AnnotateNodeCost(filter_node.get(), lctx);
+  AnnotateNodeCost(filter_node.get(), lctx,
+                   LookupLogicalProps(*enclosing_filter, lctx));
 
   PhysicalProperties out_props = PropagateFilterProperties(
       base_props, enclosing_filter->predicate.get());
@@ -272,7 +275,7 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
   auto seq_node = std::make_unique<PhysicalSeqScanNode>(
       get.table, get.projected_col_indices, get.schema);
   PhysicalSeqScanNode* seq_ptr = seq_node.get();
-  AnnotateNodeCost(seq_node.get(), lctx);
+  AnnotateNodeCost(seq_node.get(), lctx, LookupLogicalProps(get, lctx));
 
   PhysicalProperties base_props = DeriveSeqScanProperties(get);
   std::unique_ptr<PhysicalPlanNode> base_node = std::move(seq_node);
@@ -294,7 +297,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     auto filter_node = std::make_unique<PhysicalFilterNode>(
         std::move(pred_res).value(), enclosing_filter->schema,
         std::move(base_node));
-    AnnotateNodeCost(filter_node.get(), lctx);
+    AnnotateNodeCost(filter_node.get(), lctx,
+                     LookupLogicalProps(*enclosing_filter, lctx));
     base_node = std::move(filter_node);
     base_props = PropagateFilterProperties(base_props,
                                            enclosing_filter->predicate.get());
@@ -392,7 +396,17 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
           get.projected_col_indices, get.schema);
       cand_scan->preserve_order = true;
       std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
-      AnnotateNodeCost(cand_node.get(), lctx);
+      // When a residual filter remains above `cand_node`, the pre-residual
+      // index scan produces a superset of the enclosing filter's output rows,
+      // so leave `logical_props = nullptr` for the scan and pass the enclosing
+      // filter's `LogicalProperties` to `res_filter` below.
+      const LogicalProperties* cand_props_lp =
+          (enclosing_filter == nullptr)
+              ? LookupLogicalProps(get, lctx)
+              : (base_cand->residual_predicate == nullptr
+                     ? LookupLogicalProps(*enclosing_filter, lctx)
+                     : nullptr);
+      AnnotateNodeCost(cand_node.get(), lctx, cand_props_lp);
 
       if (base_cand->residual_predicate != nullptr) {
         if (!get_slots.has_value()) {
@@ -410,7 +424,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
         auto res_filter = std::make_unique<PhysicalFilterNode>(
             std::move(res_pred_res).value(), enclosing_filter->schema,
             std::move(cand_node));
-        AnnotateNodeCost(res_filter.get(), lctx);
+        AnnotateNodeCost(res_filter.get(), lctx,
+                         LookupLogicalProps(*enclosing_filter, lctx));
         cand_node = std::move(res_filter);
       }
 
@@ -1103,7 +1118,7 @@ Result<LoweredPlan> LowerLogicalNode(
             std::move(phys_right_equi), std::move(phys_left_asof),
             std::move(phys_right_asof), std::move(asof_schema),
             std::move(left_low.node), std::move(right_low.node));
-        AnnotateNodeCost(asof_node.get(), lctx);
+        AnnotateNodeCost(asof_node.get(), lctx, LookupLogicalProps(dj, lctx));
 
         // Preserve left-side output ordering (As-Of emits rows in exact left
         // cursor order).
@@ -1151,7 +1166,7 @@ Result<LoweredPlan> LowerLogicalNode(
 
         auto proj_node = std::make_unique<PhysicalProjectionNode>(
             std::move(proj_exprs), dj.schema, std::move(asof_node));
-        AnnotateNodeCost(proj_node.get(), lctx);
+        AnnotateNodeCost(proj_node.get(), lctx, LookupLogicalProps(dj, lctx));
         return LoweredPlan{std::move(proj_node), std::move(out_props)};
       }
 
@@ -1266,33 +1281,10 @@ Result<LoweredPlan> LowerLogicalNode(
           inner_logical.table, std::move(phys_spec_res).value(),
           inner_logical.projected_col_indices, inner_logical.schema);
       if (inner_phys->table != nullptr) {
-        const CostParameters& cost_params = lctx.opt_ctx.config.cost;
         const double per_probe_rows = CostModel::EstimateInljPerProbeRows(
             *inner_phys->table, inner_phys->spec, lctx.opt_ctx.catalog,
             SelectivityConfigFrom(lctx.opt_ctx));
-        const bool no_extra =
-            !inner_phys->spec.index.has_value() || inner_phys->spec.is_covering;
-        const bool is_pk_point_get = !inner_phys->spec.index.has_value() &&
-                                     inner_phys->spec.AllPointLookups();
-        const std::optional<TableStats> inner_tbl_stats =
-            lctx.opt_ctx.catalog
-                ? lctx.opt_ctx.catalog.GetTableStats(
-                      inner_phys->table->table_id)
-                : std::nullopt;
-        const double inner_table_width = CostModel::EstimateTableRowWidthBytes(
-            *inner_phys->table, inner_tbl_stats);
-        const double inner_index_width = CostModel::EstimateIndexKeyWidthBytes(
-            *inner_phys->table, inner_phys->spec, inner_tbl_stats);
-        inner_phys->estimated_rows = per_probe_rows;
-        inner_phys->estimated_cost = CostModel::EstimateIndexScanCost(
-            per_probe_rows, no_extra, inner_phys->spec.ranges.size(),
-            cost_params, is_pk_point_get, inner_table_width, inner_index_width);
-        const double seek_unit = is_pk_point_get ? cost_params.point_get_cost
-                                                 : cost_params.index_seek_cost;
-        inner_phys->estimated_startup_cost =
-            seek_unit *
-            static_cast<double>(
-                std::max<size_t>(1, inner_phys->spec.ranges.size()));
+        AnnotateInljInnerScanCost(inner_phys.get(), per_probe_rows, lctx);
       }
 
       // Lower `inner_residual_filter` against `inner_slots`, and lower
@@ -1349,14 +1341,8 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::AGGREGATE: {
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
-      auto res = OptimizeAggregateNode(agg, required_order,
-                                       enclosing_limit_rows, lctx);
-      if (!res.ok()) {
-        return res.status();
-      }
-      phys = std::move(res.value().node);
-      out_props = std::move(res.value().props);
-      break;
+      return OptimizeAggregateNode(agg, required_order, enclosing_limit_rows,
+                                   lctx);
     }
 
     case LogicalPlanKind::WINDOW: {
@@ -1699,7 +1685,8 @@ Result<LoweredPlan> LowerLogicalNode(
               auto proj_node = std::make_unique<PhysicalProjectionNode>(
                   std::move(exprs_res).value(), strip_proj->schema,
                   std::move(lim_child));
-              AnnotateNodeCost(proj_node.get(), lctx);
+              AnnotateNodeCost(proj_node.get(), lctx,
+                               LookupLogicalProps(*strip_proj, lctx));
               lim_child = std::move(proj_node);
             }
 
@@ -1710,11 +1697,8 @@ Result<LoweredPlan> LowerLogicalNode(
               PropagateSmallLimitBatchCap(lim_node->children[0].get(),
                                           small_batch_cap);
             }
-            AnnotateNodeCost(lim_node.get(), lctx);
-            if (lctx.opt_ctx.logical_props != nullptr &&
-                lctx.opt_ctx.logical_props->Derive(logical).known_empty) {
-              lim_node->estimated_rows = 0.0;
-            }
+            AnnotateNodeCost(lim_node.get(), lctx,
+                             LookupLogicalProps(logical, lctx));
             return LoweredPlan{std::move(lim_node), std::move(lim_props)};
           }
 
@@ -1738,13 +1722,8 @@ Result<LoweredPlan> LowerLogicalNode(
           auto topn_node = std::make_unique<PhysicalTopNNode>(
               std::move(order_by_res).value(), std::move(limit_expr),
               std::move(offset_expr), std::move(sort_child.node));
-          AnnotateNodeCost(topn_node.get(), lctx);
-          const bool limit_known_empty =
-              lctx.opt_ctx.logical_props != nullptr &&
-              lctx.opt_ctx.logical_props->Derive(logical).known_empty;
-          if (limit_known_empty) {
-            topn_node->estimated_rows = 0.0;
-          }
+          AnnotateNodeCost(topn_node.get(), lctx,
+                           LookupLogicalProps(logical, lctx));
 
           if (strip_proj != nullptr) {
             auto proj_slots_res =
@@ -1762,10 +1741,8 @@ Result<LoweredPlan> LowerLogicalNode(
             auto proj_node = std::make_unique<PhysicalProjectionNode>(
                 std::move(exprs_res).value(), strip_proj->schema,
                 std::move(topn_node));
-            AnnotateNodeCost(proj_node.get(), lctx);
-            if (limit_known_empty) {
-              proj_node->estimated_rows = 0.0;
-            }
+            AnnotateNodeCost(proj_node.get(), lctx,
+                             LookupLogicalProps(logical, lctx));
             return LoweredPlan{std::move(proj_node), std::move(proj_props)};
           }
 
@@ -1791,14 +1768,8 @@ Result<LoweredPlan> LowerLogicalNode(
 
     case LogicalPlanKind::DISTINCT: {
       const auto& dist = static_cast<const LogicalDistinct&>(logical);
-      auto res = OptimizeDistinctNode(dist, required_order,
-                                      enclosing_limit_rows, lctx);
-      if (!res.ok()) {
-        return res.status();
-      }
-      phys = std::move(res.value().node);
-      out_props = std::move(res.value().props);
-      break;
+      return OptimizeDistinctNode(dist, required_order, enclosing_limit_rows,
+                                  lctx);
     }
 
     case LogicalPlanKind::LOCK_ROWS: {
@@ -2166,39 +2137,7 @@ Result<LoweredPlan> LowerLogicalNode(
         "Planner::CreatePhysicalPlan: unknown LogicalPlanKind");
   }
 
-  AnnotateNodeCost(phys.get(), lctx);
-
-  // Align 1:1 physical row estimates with pre-warmed `LogicalProperties` for
-  // already-unique `DISTINCT` and `known_empty` `HASH_AGG`/`SET_OP`/
-  // `RECURSIVE_UNION` so `LowerJoinNode` Build/Probe decisions match
-  // `JoinOrder`.
-  if (lctx.opt_ctx.logical_props != nullptr) {
-    const LogicalProperties& lp = lctx.opt_ctx.logical_props->Derive(logical);
-    if ((phys->kind == PhysicalPlanKind::DISTINCT ||
-         phys->kind == PhysicalPlanKind::SORTED_DISTINCT) &&
-        !phys->children.empty() && phys->children[0] != nullptr) {
-      if (lp.known_empty) {
-        phys->estimated_rows = 0.0;
-      } else if (logical.children.size() == 1 &&
-                 logical.children[0] != nullptr) {
-        const LogicalProperties& child_lp =
-            lctx.opt_ctx.logical_props->Derive(*logical.children[0]);
-        const ankerl::unordered_dense::set<ColumnBinding> all_cols(
-            logical.bindings.begin(), logical.bindings.end());
-        if (child_lp.max_one_row ||
-            child_lp.HasUniqueKeySubsetOf(all_cols, /*require_strict=*/true)) {
-          phys->estimated_rows = phys->children[0]->estimated_rows;
-        }
-      }
-    } else if (lp.known_empty &&
-               (phys->kind == PhysicalPlanKind::HASH_AGG ||
-                phys->kind == PhysicalPlanKind::STREAM_AGG ||
-                phys->kind == PhysicalPlanKind::SET_OP ||
-                phys->kind == PhysicalPlanKind::RECURSIVE_UNION ||
-                phys->kind == PhysicalPlanKind::LIMIT)) {
-      phys->estimated_rows = lp.estimated_rows;
-    }
-  }
+  AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(logical, lctx));
 
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -2208,16 +2147,18 @@ Result<LoweredPlan> LowerLogicalNode(
 Result<std::unique_ptr<PhysicalPlanNode>> PhysicalOptimizer::Optimize(
     const LogicalPlanNode& logical, const OptimizerContext& ctx,
     SubqueryCompileFn compile_subquery) {
-  // Pre-warm one scoped O(N) `LogicalPropertyDeriver` over the immutable
-  // logical tree when the caller has not already attached one.
+  // Always ensure a scoped O(N) `LogicalPropertyDeriver` is pre-warmed from
+  // `logical` root (even when caller attached an un-warmed deriver) so CTE /
+  // `RecursiveUnion` producer scopes and descendant cardinalities are cached
+  // before any physical node is costed.
   std::optional<LogicalPropertyDeriver> local_deriver;
   OptimizerContext lower_opt_ctx = ctx;
   if (lower_opt_ctx.logical_props == nullptr) {
     local_deriver.emplace(ctx.catalog, ctx.snapshot_read_ts, ctx.cte_props,
                           SelectivityConfigFrom(ctx));
-    (void)local_deriver->Derive(logical);
     lower_opt_ctx.logical_props = &(*local_deriver);
   }
+  (void)lower_opt_ctx.logical_props->Derive(logical);
 
   int merge_explore_budget = 16;
   planner_detail::LowerContext lctx{lower_opt_ctx, &merge_explore_budget, {}, compile_subquery};

@@ -41,6 +41,7 @@ namespace {
 using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
+using planner_detail::LookupLogicalProps;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 
@@ -393,7 +394,7 @@ Result<std::unique_ptr<PhysicalRangeJoinNode>> BuildPhysicalRangeJoinNode(
       spec.hi_op, CombinePhysicalAndConjuncts(std::move(residual_res).value()),
       output_build_first, join.schema, std::move(build_child),
       std::move(probe_child));
-  AnnotateNodeCost(rj_node.get(), lctx);
+  AnnotateNodeCost(rj_node.get(), lctx, LookupLogicalProps(join, lctx));
   return rj_node;
 }
 
@@ -602,7 +603,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         join.join_type, std::move(nlj_cond_res).value(),
         std::move(left_base.node), std::move(right_base.node), join.schema,
         std::move(nlj_mark_test_res).value(), join.mark_null_aware);
-    AnnotateNodeCost(nlj_node.get(), lctx);
+    AnnotateNodeCost(nlj_node.get(), lctx, LookupLogicalProps(join, lctx));
     return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
 
@@ -1229,7 +1230,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         std::move(merge_state->right_keys), std::move(aligned_order_specs),
         CombinePhysicalAndConjuncts(std::move(merge_state->residual)),
         join.schema, std::move(final_left), std::move(final_right));
-    AnnotateNodeCost(mj_node.get(), lctx);
+    AnnotateNodeCost(mj_node.get(), lctx, LookupLogicalProps(join, lctx));
     return LoweredPlan{std::move(mj_node), std::move(merge_state->props)};
   }
 
@@ -1251,7 +1252,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         join.join_type, std::move(nlj_cond_res).value(),
         std::move(left_base.node), std::move(right_base.node), join.schema,
         std::move(nlj_mark_test_res).value(), join.mark_null_aware);
-    AnnotateNodeCost(nlj_node.get(), lctx);
+    AnnotateNodeCost(nlj_node.get(), lctx, LookupLogicalProps(join, lctx));
     return LoweredPlan{std::move(nlj_node), PhysicalProperties{}};
   }
 
@@ -1314,7 +1315,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       join.schema, std::move(build_child), std::move(probe_child),
       std::move(logical_null_safe_keys), std::move(hash_mark_test),
       join.mark_null_aware, mark_uncorrelated_equi);
-  AnnotateNodeCost(hj_node.get(), lctx);
+  AnnotateNodeCost(hj_node.get(), lctx, LookupLogicalProps(join, lctx));
   return LoweredPlan{std::move(hj_node), PhysicalProperties{}};
 }
 

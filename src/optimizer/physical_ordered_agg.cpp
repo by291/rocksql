@@ -40,6 +40,7 @@ namespace {
 using optimizer_detail::ExprHasVolatileOrSubquery;
 using planner_detail::AnnotateNodeCost;
 using planner_detail::BuildSlotMap;
+using planner_detail::LookupLogicalProps;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 
@@ -655,7 +656,6 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         /*batch_rows_hint=*/has_residual ? 0u : 1u);
     scan_node->preserve_order = true;
     AnnotateNodeCost(scan_node.get(), lctx);
-    const double scan_est_rows = scan_node->estimated_rows;
 
     auto cand_slots_res = BuildSlotMap(final_bindings, "IndexMinMaxScan");
     if (!cand_slots_res.ok()) {
@@ -664,8 +664,6 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
     const SlotMap& cand_slots = cand_slots_res.value();
 
     std::unique_ptr<PhysicalPlanNode> limit_input = std::move(scan_node);
-    double filter_est_rows = scan_est_rows;
-    double filter_est_cost = limit_input->estimated_cost;
     if (has_residual) {
       auto res_pred = LowerBoundExprToPhysical(cand->residual_predicate.get(),
                                                cand_slots, lctx);
@@ -675,8 +673,6 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
       auto filter_node = std::make_unique<PhysicalFilterNode>(
           std::move(res_pred).value(), final_schema, std::move(limit_input));
       AnnotateNodeCost(filter_node.get(), lctx);
-      filter_est_rows = filter_node->estimated_rows;
-      filter_est_cost = filter_node->estimated_cost;
       limit_input = std::move(filter_node);
     }
 
@@ -684,13 +680,6 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt8(1)), nullptr,
         std::move(limit_input));
     AnnotateNodeCost(limit_node.get(), lctx);
-
-    // Guard against residual filter under-pricing: when `filter_est_rows <= 0`
-    // on a non-empty scan, `EstimateBoundedLimitCost` would return only
-    // `startup_cost` even though finding 1 match may scan the entire index.
-    if (has_residual && filter_est_rows <= 0.0 && scan_est_rows > 0.0) {
-      limit_node->estimated_cost = filter_est_cost;
-    }
 
     // Build single-row `PhysicalHashAggNode` evaluating `MIN/MAX(target)` over
     // the at-most-1 row emitted by `Limit(1)` (returns `[NULL]` on 0 rows).
@@ -707,7 +696,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
         std::vector<std::unique_ptr<PhysicalExpr>>{}, std::move(phys_aggs),
         agg.schema, std::move(limit_node), agg.grouping_sets,
         agg.grouping_func_args);
-    AnnotateNodeCost(agg_node.get(), lctx);
+    AnnotateNodeCost(agg_node.get(), lctx, LookupLogicalProps(agg, lctx));
 
     if (agg_node->estimated_cost < best_cost) {
       best_cost = agg_node->estimated_cost;
@@ -771,7 +760,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
       std::move(base_exprs_res.value().second), agg.schema,
       std::move(baseline_res.value().node), agg.grouping_sets,
       agg.grouping_func_args);
-  AnnotateNodeCost(hash_agg.get(), lctx);
+  AnnotateNodeCost(hash_agg.get(), lctx, LookupLogicalProps(agg, lctx));
 
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
@@ -892,7 +881,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
           std::move(sa_exprs_res.value().first),
           std::move(sa_exprs_res.value().second), agg.schema,
           std::move(probed_res.value().node));
-      AnnotateNodeCost(sa_node.get(), lctx);
+      AnnotateNodeCost(sa_node.get(), lctx, LookupLogicalProps(agg, lctx));
 
       PhysicalProperties sa_props =
           PropagateStreamAggProperties(probed_res.value().props, agg);
@@ -1007,7 +996,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
       auto sa_node = std::make_unique<PhysicalStreamAggNode>(
           std::move(hash_agg->group_by), std::move(hash_agg->aggregates),
           hash_agg->schema, std::move(hash_agg->children[0]));
-      AnnotateNodeCost(sa_node.get(), lctx);
+      AnnotateNodeCost(sa_node.get(), lctx, LookupLogicalProps(agg, lctx));
       return LoweredPlan{std::move(sa_node), std::move(winner_props)};
     }
 
@@ -1028,7 +1017,7 @@ Result<LoweredPlan> OptimizeAggregateNode(
       auto sa_node = std::make_unique<PhysicalStreamAggNode>(
           std::move(hash_agg->group_by), std::move(hash_agg->aggregates),
           hash_agg->schema, std::move(sort_node));
-      AnnotateNodeCost(sa_node.get(), lctx);
+      AnnotateNodeCost(sa_node.get(), lctx, LookupLogicalProps(agg, lctx));
       return LoweredPlan{std::move(sa_node), std::move(winner_props)};
     }
   }
@@ -1052,7 +1041,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
   PhysicalProperties baseline_props = std::move(baseline_res.value().props);
   auto hash_dist = std::make_unique<PhysicalDistinctNode>(
       std::move(baseline_res.value().node));
-  AnnotateNodeCost(hash_dist.get(), lctx);
+  AnnotateNodeCost(hash_dist.get(), lctx, LookupLogicalProps(dist, lctx));
 
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
@@ -1142,7 +1131,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
     if (DistinctOrderSatisfied(probed_res.value().props, dist.bindings)) {
       auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
           std::move(probed_res.value().node));
-      AnnotateNodeCost(sd_node.get(), lctx);
+      AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));
 
       PhysicalProperties sd_props =
           PropagateSortedDistinctProperties(probed_res.value().props);
@@ -1242,7 +1231,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
       MarkSubtreePreserveOrder(hash_dist->children[0].get());
       auto sd_node = std::make_unique<PhysicalSortedDistinctNode>(
           std::move(hash_dist->children[0]));
-      AnnotateNodeCost(sd_node.get(), lctx);
+      AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));
       return LoweredPlan{std::move(sd_node), std::move(winner_props)};
     }
 
@@ -1266,7 +1255,7 @@ Result<LoweredPlan> OptimizeDistinctNode(
 
       auto sd_node =
           std::make_unique<PhysicalSortedDistinctNode>(std::move(sort_node));
-      AnnotateNodeCost(sd_node.get(), lctx);
+      AnnotateNodeCost(sd_node.get(), lctx, LookupLogicalProps(dist, lctx));
       return LoweredPlan{std::move(sd_node), std::move(winner_props)};
     }
   }

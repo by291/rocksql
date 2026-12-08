@@ -31,6 +31,8 @@
 
 namespace rocksql {
 
+struct LogicalProperties;
+
 // Estimated output cardinality, total subtree cost, and startup cost (cost paid
 // before emitting the first output row — used for `LIMIT` early-stop pricing).
 struct CostEstimate {
@@ -311,9 +313,17 @@ class CostModel {
       const JoinCostContext* join_ctx = nullptr,
       std::optional<SelectivityConfig> sel_cfg_override = std::nullopt);
 
-  // Estimates physical node `(rows, cost)` given already-costed `node.children`.
+  // Estimates `(rows, total_cost, startup_cost)` for a physical plan node.
+  // When `logical_props != nullptr`, consumes `logical_props->estimated_rows`
+  // (which already reflects `known_empty`, `max_one_row`, strict `unique_keys`,
+  // FDs, and extended statistics) directly as the operator's output cardinality
+  // BEFORE computing `total_cost` and `startup_cost`, ensuring cost and row
+  // counts never diverge. When `logical_props == nullptr` (e.g., synthesized
+  // `PhysicalSortNode` enforcers or standalone test nodes), falls back to
+  // physical-only row estimation.
   [[nodiscard]] static CostEstimate EstimatePhysicalNode(
-      const PhysicalPlanNode& node, const OptimizerContext& ctx);
+      const PhysicalPlanNode& node, const OptimizerContext& ctx,
+      const LogicalProperties* logical_props = nullptr);
 
   // Extracts a non-negative compile-time constant integer from a `LIMIT` or
   // `OFFSET` `BoundExpr`, returning `std::nullopt` for dynamic expressions

@@ -1070,4 +1070,93 @@ TEST(ReviewFindingsRegressionSuite,
   }
 }
 
+TEST(LogicalPropertiesTest,
+     PhysicalCostingDrivenDirectlyByLogicalPropertiesWithoutPostHocPatching) {
+  auto dir = FreshTestDir("rocksql_lp_phys_cost_parity");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db = Database::Open(cfg).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE lp_t (id INT PRIMARY KEY, a INT NOT NULL, v INT)");
+  ExecOk(*sess,
+         "INSERT INTO lp_t SELECT g, g % 25, g FROM generate_series(1, 200) g");
+  ExecOk(*sess, "ANALYZE lp_t");
+
+  OptimizerContext ctx;
+  ctx.catalog = db->catalog()->View();
+
+  // 1. `DISTINCT` over strict PK uses exact child `estimated_rows` (200.0)
+  //    DURING cost computation rather than computing cost from 0.7x (140.0)
+  //    and patching `estimated_rows` afterward.
+  {
+    auto raw_dist = BuildLogicalSql(*db, "SELECT DISTINCT id FROM lp_t");
+    // Disable index scan so `PhysicalDistinctNode` (hash distinct) is chosen
+    // cleanly over `SeqScan` and we can verify exact `out_rows = 200.0` cost.
+    OptimizerContext hash_ctx = ctx;
+    hash_ctx.config.toggles.enable_indexscan = false;
+    hash_ctx.config.work_mem_bytes = 4096ULL;  // Tight enough that 200 vs 140
+                                               // produces distinct spill/hash cost.
+    auto phys_res = Planner::CreatePhysicalPlan(*raw_dist, hash_ctx);
+    ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
+    const PhysicalPlanNode* root = phys_res.value().get();
+    EXPECT_DOUBLE_EQ(root->estimated_rows, 200.0);
+
+    // Find the `DISTINCT` / `SORTED_DISTINCT` node and compare against direct
+    // `EstimatePhysicalNode(..., &lp)` vs `EstimatePhysicalNode(..., nullptr)`.
+    LogicalPropertyDeriver deriver(db->catalog()->View());
+    const LogicalProperties& lp = deriver.Derive(*raw_dist);
+    EXPECT_DOUBLE_EQ(lp.estimated_rows, 200.0);
+    const CostEstimate direct_with_lp =
+        CostModel::EstimatePhysicalNode(*root, hash_ctx, &lp);
+    EXPECT_DOUBLE_EQ(root->estimated_cost, direct_with_lp.cost);
+  }
+
+  // 2. `known_empty` `DISTINCT`, `HASH_AGG`, `LIMIT`, fused `TopN`, and
+  //    `SET_OP` all receive `estimated_rows == 0.0` directly from
+  //    `LogicalProperties` before operator cost calculation.
+  {
+    auto check_known_empty = [&](const std::string& sql) {
+      auto raw_lp = BuildLogicalSql(*db, sql);
+      auto phys_res = Planner::CreatePhysicalPlan(*raw_lp, ctx);
+      ASSERT_TRUE(phys_res.ok()) << sql << ": " << phys_res.status().message();
+      const PhysicalPlanNode& root = *phys_res.value();
+      EXPECT_DOUBLE_EQ(root.estimated_rows, 0.0) << sql;
+
+      LogicalPropertyDeriver deriver(db->catalog()->View());
+      const LogicalProperties& lp = deriver.Derive(*raw_lp);
+      EXPECT_TRUE(lp.known_empty) << sql;
+      const CostEstimate recomputed =
+          CostModel::EstimatePhysicalNode(root, ctx, &lp);
+      EXPECT_DOUBLE_EQ(root.estimated_cost, recomputed.cost) << sql;
+    };
+
+    check_known_empty("SELECT DISTINCT a FROM lp_t WHERE FALSE");
+    check_known_empty("SELECT a, COUNT(*) FROM lp_t WHERE FALSE GROUP BY a");
+    check_known_empty("SELECT a FROM lp_t WHERE FALSE LIMIT 5");
+    check_known_empty("SELECT a FROM lp_t WHERE FALSE ORDER BY a LIMIT 5");
+    check_known_empty(
+        "SELECT a FROM lp_t WHERE FALSE INTERSECT SELECT a FROM lp_t");
+  }
+
+  // 3. Un-warmed caller-supplied `LogicalPropertyDeriver` on a CTE query is
+  //    pre-warmed unconditionally by `PhysicalOptimizer::Optimize` so
+  //    `CTE_SCAN` inherits exact producer cardinality (not 100.0 fallback).
+  {
+    auto cte_lp = BuildLogicalSql(
+        *db,
+        "WITH c AS MATERIALIZED (SELECT id FROM lp_t) SELECT id FROM c");
+    LogicalPropertyDeriver unwarmed_deriver(db->catalog()->View());
+    OptimizerContext cte_ctx = ctx;
+    cte_ctx.logical_props = &unwarmed_deriver;
+
+    auto phys_res = Planner::CreatePhysicalPlan(*cte_lp, cte_ctx);
+    ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
+    EXPECT_DOUBLE_EQ(phys_res.value()->estimated_rows, 200.0);
+  }
+}
+
 }  // namespace
