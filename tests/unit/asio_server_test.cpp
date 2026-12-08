@@ -1242,6 +1242,7 @@ TEST(AsioServerTest,
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
 
+  constexpr size_t kStreamRows = 16000;
   {
     auto setup = db->CreateSession();
     ASSERT_TRUE(
@@ -1252,14 +1253,15 @@ TEST(AsioServerTest,
         setup
             ->Execute(
                 "INSERT INTO stream_big "
-                "SELECT g, repeat('x', 48) FROM generate_series(1, 10000) AS g")
+                "SELECT g, repeat('x', 48) FROM generate_series(1, 16000) AS g")
             .ok());
   }
 
-  // Reconfigure the shared `Database` scheduler with a very tight queue cap
-  // (`max_queued_tasks = 2`) so concurrent `L0_OLTP` bursts saturate the queue
-  // while multi-batch Simple and Extended streaming queries demote past 4,096
-  // rows and continue streaming batches `2..N` with zero `53300` errors.
+  // Reconfigure the shared `Database` scheduler with a tight queue cap
+  // (`max_queued_tasks = 2`) so concurrent `L0_OLTP` bursts deterministically
+  // saturate the queue (`QUEUE_FULL`) while multi-batch Simple and Extended
+  // streaming queries demote past 4,096 rows and continue streaming batches
+  // `2..N` with zero `53300` errors.
   ConcurrencyPolicy tight = ConcurrencyPolicy::Resolve(cfg);
   tight.max_queued_tasks = 2;
   db->resource_scheduler()->ReconfigureLimits(tight);
@@ -1267,13 +1269,12 @@ TEST(AsioServerTest,
   ASSERT_NE(sched, nullptr);
   sched->EnsureStarted();
 
-  const uint64_t demotions_before = sched->GetStats().demotions_l0_to_l1;
+  const CooperativeSchedulerStats before_all = sched->GetStats();
 
   asio::io_context io(/*concurrency_hint=*/1);
   auto work_guard = asio::make_work_guard(io);
   auto tracker = std::make_shared<InflightWireTaskTracker>();
   std::atomic<bool> stop_requested{false};
-  std::atomic<bool> load_stop{false};
 
   SocketPairGuard sp;
   const int dup_fd = ::dup(sp.fds[1]);
@@ -1302,26 +1303,81 @@ TEST(AsioServerTest,
 
   std::thread io_thread([&io]() { io.run(); });
 
-  // Concurrently fire periodic `L0_OLTP` bursts that saturate the tight
-  // `max_queued_tasks = 2` cap (causing `QUEUE_FULL` on excess `L0_OLTP`
-  // probes) while leaving brief pauses so demoted `L1_INTERACTIVE` / `L2_OLAP`
-  // streaming continuations make steady progress with zero `53300` aborts.
-  std::atomic<uint64_t> oltp_burst_completed{0};
-  std::thread oltp_flooder([&]() {
-    while (!load_stop.load(std::memory_order_acquire)) {
-      for (int i = 0; i < 4 && !load_stop.load(std::memory_order_acquire);
-           ++i) {
-        (void)sched->TrySubmit(WorkloadTier::L0_OLTP, [&]() {
-          std::this_thread::sleep_for(std::chrono::microseconds(150));
-          oltp_burst_completed.fetch_add(1, std::memory_order_relaxed);
+  // Heap-owned flood coordination state captured by value in every submitted
+  // lambda so an early `ASSERT_*` failure can never cause stack-use-after-scope
+  // while `db->scheduler()` still owns queued tasks.
+  struct FloodState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> active{false};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint64_t> rejected{0};
+  };
+  auto flood = std::make_shared<FloodState>();
+
+  auto start_flood = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->active.store(true, std::memory_order_release);
+    }
+    flood->cv.notify_all();
+  };
+
+  auto pause_and_drain_flood = [&]() {
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->active.store(false, std::memory_order_release);
+    }
+    ASSERT_TRUE(WaitUntil([&]() {
+      const CooperativeSchedulerStats s = sched->GetStats();
+      return s.l0_oltp_queued == 0 && s.active_compute_threads == 0;
+    }));
+  };
+
+  // Gated `L0_OLTP` burst generator: sleeps until `start_flood()` is called
+  // strictly AFTER Hop 1 of a streaming query is already admitted, then fires
+  // 8-task bursts (`400 us` each) into `compute_cores = 2, max_queued_tasks = 2`
+  // so excess `L0_OLTP` probes deterministically hit `QUEUE_FULL` while brief
+  // 1 ms pauses let demoted `L1_INTERACTIVE`/`L2_OLAP` continuations drain.
+  std::thread oltp_flooder([sched, flood]() {
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lk(flood->mu);
+        flood->cv.wait(lk, [&]() {
+          return flood->active.load(std::memory_order_acquire) ||
+                 flood->stop.load(std::memory_order_acquire);
         });
+        if (flood->stop.load(std::memory_order_acquire)) {
+          break;
+        }
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+      for (int i = 0; i < 8; ++i) {
+        if (flood->stop.load(std::memory_order_acquire) ||
+            !flood->active.load(std::memory_order_acquire)) {
+          break;
+        }
+        const auto st = sched->TrySubmit(WorkloadTier::L0_OLTP, [flood]() {
+          std::this_thread::sleep_for(std::chrono::microseconds(400));
+          flood->completed.fetch_add(1, std::memory_order_relaxed);
+        });
+        if (st == CooperativeScheduler::SubmitStatus::QUEUE_FULL) {
+          flood->rejected.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   });
 
   ScopeExit stop_all([&]() noexcept {
-    load_stop.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(flood->mu);
+      flood->stop.store(true, std::memory_order_release);
+      flood->active.store(false, std::memory_order_release);
+    }
+    flood->cv.notify_all();
     if (oltp_flooder.joinable()) {
       oltp_flooder.join();
     }
@@ -1338,14 +1394,22 @@ TEST(AsioServerTest,
   SendStartupV3(sp.fds[0], "stream_user");
   DrainHandshakeCaptureKey(sp.fds[0], nullptr, nullptr);
 
-  // 1. Multi-batch Simple Query (> 10,000 rows, demotes past 4,096 rows).
+  // 1. Multi-batch Simple Query (16,000 rows, demotes past 4,096 rows).
+  //    Hop 1 runs on an idle queue (zero flake risk); `start_flood()` triggers
+  //    immediately on `RowDescription` ('T') so batches `2..N` stream under
+  //    verified `QUEUE_FULL` saturation with zero `53300` errors.
+  const uint64_t rejected_before_simple = sched->GetStats().rejected_submissions;
   SendSimpleQuery(sp.fds[0], "SELECT id, pad FROM stream_big;");
   size_t simple_rows = 0;
+  bool simple_flood_started = false;
   char txn_status = '\0';
   while (true) {
     WirePacket pkt;
     ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
-    if (pkt.type == 'D') {
+    if (pkt.type == 'T' && !simple_flood_started) {
+      simple_flood_started = true;
+      start_flood();
+    } else if (pkt.type == 'D') {
       ++simple_rows;
     } else if (pkt.type == 'E') {
       auto fields = DecodeErrorFields(pkt.body);
@@ -1357,8 +1421,11 @@ TEST(AsioServerTest,
       break;
     }
   }
-  EXPECT_EQ(simple_rows, 10000u);
+  pause_and_drain_flood();
+  EXPECT_TRUE(simple_flood_started);
+  EXPECT_EQ(simple_rows, kStreamRows);
   EXPECT_EQ(txn_status, 'I');
+  EXPECT_GT(sched->GetStats().rejected_submissions, rejected_before_simple);
 
   // 2. Multi-batch Extended Query (`Parse` / `Bind` / `Execute(max_rows=0)` /
   //    `Sync`) inside an explicit `BEGIN` transaction — verifies that even an
@@ -1368,6 +1435,7 @@ TEST(AsioServerTest,
   DrainQueryCheckingNoError(sp.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'T');
 
+  const uint64_t rejected_before_ext = sched->GetStats().rejected_submissions;
   SendParseFrame(sp.fds[0], "s_big", "SELECT id, pad FROM stream_big", {});
   SendBindFrame(sp.fds[0], "p_big", "s_big", {}, {}, {});
   SendExecuteFrame(sp.fds[0], "p_big", 0);
@@ -1376,10 +1444,15 @@ TEST(AsioServerTest,
   SendSyncFrame(sp.fds[0]);
 
   size_t ext_rows = 0;
+  bool ext_flood_started = false;
   while (true) {
     WirePacket pkt;
     ASSERT_TRUE(TryReadBackendPacket(sp.fds[0], &pkt));
     if (pkt.type == 'D') {
+      if (!ext_flood_started) {
+        ext_flood_started = true;
+        start_flood();
+      }
       ++ext_rows;
     } else if (pkt.type == 'E') {
       auto fields = DecodeErrorFields(pkt.body);
@@ -1391,14 +1464,22 @@ TEST(AsioServerTest,
       break;
     }
   }
-  EXPECT_EQ(ext_rows, 10000u);
+  pause_and_drain_flood();
+  EXPECT_TRUE(ext_flood_started);
+  EXPECT_EQ(ext_rows, kStreamRows);
   EXPECT_EQ(txn_status, 'T');
+  EXPECT_GT(sched->GetStats().rejected_submissions, rejected_before_ext);
 
   SendSimpleQuery(sp.fds[0], "COMMIT;");
   DrainQueryCheckingNoError(sp.fds[0], &txn_status);
   ASSERT_EQ(txn_status, 'I');
 
-  load_stop.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(flood->mu);
+    flood->stop.store(true, std::memory_order_release);
+    flood->active.store(false, std::memory_order_release);
+  }
+  flood->cv.notify_all();
   oltp_flooder.join();
 
   SendTerminate(sp.fds[0]);
@@ -1406,8 +1487,10 @@ TEST(AsioServerTest,
   tracker->WaitDrained();
 
   const CooperativeSchedulerStats after = sched->GetStats();
-  EXPECT_GT(after.demotions_l0_to_l1, demotions_before);
-  EXPECT_GT(oltp_burst_completed.load(std::memory_order_relaxed), 0u);
+  EXPECT_GT(after.demotions_l0_to_l1, before_all.demotions_l0_to_l1);
+  EXPECT_GT(after.rejected_submissions, before_all.rejected_submissions);
+  EXPECT_GT(flood->completed.load(std::memory_order_relaxed), 0u);
+  EXPECT_GT(flood->rejected.load(std::memory_order_relaxed), 0u);
   EXPECT_FALSE(sched->IsStopping());
 }
 
