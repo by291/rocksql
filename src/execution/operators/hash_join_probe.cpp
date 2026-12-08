@@ -237,6 +237,94 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   // Resolve all bucket heads via two-stage prefetched SwissTable batch probe.
   ProbeKeysBatch(key_vecs, input_count, hash_seed, local);
 
+  auto compute_semi_anti_with_residual = [&]() -> Status {
+    InitResidualChunkFor(&local->cand_chunk);
+    local->semi_mark_state.assign(input_count, 0);
+    size_t p_cursor = 0;
+    uint64_t cur_node = kNoNext;
+    bool cur_init = false;
+
+    while (p_cursor < input_count) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          local->ResetCursor();
+          return st;
+        }
+      }
+
+      local->cand_build_indices.clear();
+      local->cand_probe_rows.clear();
+      local->probe_out_sel.indices.clear();
+
+      while (p_cursor < input_count &&
+             local->cand_build_indices.size() < kStandardVectorSize) {
+        if (local->semi_mark_state[p_cursor] != 0 ||
+            local->probe_heads[p_cursor] == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+          continue;
+        }
+
+        if (!cur_init) {
+          cur_node = local->probe_heads[p_cursor];
+          cur_init = true;
+        }
+
+        while (cur_node != kNoNext &&
+               local->cand_build_indices.size() < kStandardVectorSize) {
+          local->cand_build_indices.push_back(cur_node);
+          local->cand_probe_rows.push_back(p_cursor);
+          local->probe_out_sel.indices.push_back(
+              static_cast<uint32_t>(p_cursor));
+          cur_node = NextInChain(cur_node);
+        }
+
+        if (cur_node == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+        }
+      }
+
+      if (local->cand_build_indices.empty()) {
+        break;
+      }
+
+      local->cand_chunk.Reset();
+      const size_t cand_count = local->cand_build_indices.size();
+      const TimeZoneSpec* tz =
+          (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
+      if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                          local->probe_out_sel, cand_count,
+                                          &local->cand_chunk, 0, tz);
+          !st.ok()) {
+        local->ResetCursor();
+        return st;
+      }
+      if (build_cols > 0) {
+        GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                           &local->cand_chunk, 0, probe_cols,
+                           &local->gather_row_ptrs);
+      }
+      local->cand_chunk.SetCardinality(cand_count);
+
+      EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                  &local->residual_exec);
+      auto sel_res =
+          local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
+      if (!sel_res.ok()) {
+        local->ResetCursor();
+        return sel_res.status();
+      }
+
+      const size_t matched_count = sel_res.value();
+      for (size_t i = 0; i < matched_count; ++i) {
+        local->semi_mark_state[local->cand_probe_rows[local->residual_sel
+                                                          .get_index(i)]] = 1;
+      }
+    }
+    return Status::Ok();
+  };
+
   // Fast path without residual predicate: zero-copy slice qualifying probe rows
   // straight into `output` in a single pass.
   if (residual_condition == nullptr) {
@@ -267,91 +355,9 @@ Result<OperatorResult> HashJoinState::ProbeSemiAntiBatch(
   }
 
   // Residual-filter path: evaluate `(probe_row, build_row)` candidates in
-  // bounded `kStandardVectorSize` rounds against `local->cand_chunk`
-  // (`probe || build`) using zero-copy probe slicing + column-major build
-  // `GatherColumns`.
-  InitResidualChunkFor(&local->cand_chunk);
-  local->semi_mark_state.assign(input_count, 0);
-  size_t p_cursor = 0;
-  uint64_t cur_node = kNoNext;
-  bool cur_init = false;
-
-  while (p_cursor < input_count) {
-    if (exec_ctx != nullptr) {
-      if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-        local->ResetCursor();
-        return st;
-      }
-    }
-
-    local->cand_build_indices.clear();
-    local->cand_probe_rows.clear();
-    local->probe_out_sel.indices.clear();
-
-    while (p_cursor < input_count &&
-           local->cand_build_indices.size() < kStandardVectorSize) {
-      if (local->semi_mark_state[p_cursor] != 0 ||
-          local->probe_heads[p_cursor] == kNoNext) {
-        ++p_cursor;
-        cur_init = false;
-        continue;
-      }
-
-      if (!cur_init) {
-        cur_node = local->probe_heads[p_cursor];
-        cur_init = true;
-      }
-
-      while (cur_node != kNoNext &&
-             local->cand_build_indices.size() < kStandardVectorSize) {
-        local->cand_build_indices.push_back(cur_node);
-        local->cand_probe_rows.push_back(p_cursor);
-        local->probe_out_sel.indices.push_back(static_cast<uint32_t>(p_cursor));
-        cur_node = NextInChain(cur_node);
-      }
-
-      if (cur_node == kNoNext) {
-        ++p_cursor;
-        cur_init = false;
-      }
-    }
-
-    if (local->cand_build_indices.empty()) {
-      break;
-    }
-
-    local->cand_chunk.Reset();
-    const size_t cand_count = local->cand_build_indices.size();
-    const TimeZoneSpec* tz =
-        (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
-    if (Status st = ProjectProbeColumns(probe_payload_vecs,
-                                        local->probe_out_sel, cand_count,
-                                        &local->cand_chunk, 0, tz);
-        !st.ok()) {
-      local->ResetCursor();
-      return st;
-    }
-    if (build_cols > 0) {
-      GatherBuildColumns(local->cand_build_indices, k, build_cols,
-                         &local->cand_chunk, 0, probe_cols,
-                         &local->gather_row_ptrs);
-    }
-    local->cand_chunk.SetCardinality(cand_count);
-
-    EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
-                                &local->residual_exec);
-    auto sel_res =
-        local->residual_exec.Select(local->cand_chunk, &local->residual_sel);
-    if (!sel_res.ok()) {
-      local->ResetCursor();
-      return sel_res.status();
-    }
-
-    const size_t matched_count = sel_res.value();
-    for (size_t i = 0; i < matched_count; ++i) {
-      local->semi_mark_state[local->cand_probe_rows[local->residual_sel
-                                                        .get_index(i)]] = 1;
-    }
+  // bounded `kStandardVectorSize` rounds against `local->cand_chunk`.
+  if (Status st = compute_semi_anti_with_residual(); !st.ok()) {
+    return st;
   }
 
   local->probe_out_sel.indices.clear();
@@ -791,6 +797,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
   const size_t probe_cols = probe_types.size();
   const size_t build_offset = output_build_first ? 0 : probe_cols;
   const size_t probe_offset = output_build_first ? build_cols : 0;
+  const bool emit_unmatched_probe = probe_outer && !suppress_unmatched_probe;
 
   if (!local->has_active_probe_input) {
     ProbeKeysBatch(key_vecs, input_count, hash_seed, local);
@@ -820,7 +827,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
       if (local->chain_cursor == kNoNext) {
         const uint64_t head = local->probe_heads[local->probe_cursor];
         if (head == kNoNext) {
-          if (probe_outer) {
+          if (emit_unmatched_probe) {
             local->direct_unmatched_probes.push_back(local->probe_cursor);
             ++budget_used;
           }
@@ -839,7 +846,7 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
       }
 
       if (local->chain_cursor == kNoNext) {
-        if (probe_outer) {
+        if (emit_unmatched_probe) {
           local->finished_cand_probes.push_back(local->probe_cursor);
         }
         ++local->probe_cursor;
@@ -857,12 +864,13 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
 
       for (size_t i = 0; i < local->cand_build_indices.size(); ++i) {
         const uint64_t b_idx = local->cand_build_indices[i];
+        const size_t p_row = local->cand_probe_rows[i];
+        local->probe_matched[p_row] = 1;
         if (build_outer) {
           MarkBuildMatched(b_idx);
         }
         local->build_gather_ids.push_back(b_idx);
-        local->probe_out_sel.indices.push_back(
-            static_cast<uint32_t>(local->cand_probe_rows[i]));
+        local->probe_out_sel.indices.push_back(static_cast<uint32_t>(p_row));
       }
 
       for (size_t p_row : local->direct_unmatched_probes) {
@@ -972,6 +980,458 @@ Result<OperatorResult> HashJoinState::ProbeBatch(
     return OperatorResult::HAVE_MORE_OUTPUT;
   }
 
+  // Keep `local->probe_matched` intact only until `skew_probe_state` absorbs
+  // this chunk when `suppress_unmatched_probe` is set; otherwise reset now.
+  if (!suppress_unmatched_probe) {
+    local->ResetCursor();
+  } else {
+    local->has_active_probe_input = false;
+    local->probe_cursor = 0;
+    local->chain_cursor = kNoNext;
+    local->probe_heads.clear();
+    local->probe_has_null_key.clear();
+  }
+  return OperatorResult::NEED_MORE_INPUT;
+}
+
+Result<OperatorResult> HashJoinState::ProbeSkewSliceSpecialBatch(
+    std::span<const Vector> key_vecs,
+    std::span<const Vector> probe_payload_vecs, size_t input_count,
+    DataChunk* output, uint64_t hash_seed, uint64_t probe_start_row,
+    HashJoinProbeLocalState* local) {
+  output->Reset();
+  if (input_count == 0) {
+    local->ResetCursor();
+    output->SetCardinality(0);
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  auto test_skew_bit = [&](uint64_t g_row) noexcept -> bool {
+    const size_t idx = static_cast<size_t>(g_row >> 3);
+    if (idx >= skew_probe_state.size()) {
+      return false;
+    }
+    return (skew_probe_state[idx] & static_cast<uint8_t>(1u << (g_row & 7u))) !=
+           0u;
+  };
+  auto set_skew_bit = [&](uint64_t g_row) noexcept {
+    const size_t idx = static_cast<size_t>(g_row >> 3);
+    if (idx < skew_probe_state.size()) {
+      skew_probe_state[idx] |= static_cast<uint8_t>(1u << (g_row & 7u));
+    }
+  };
+  auto merge_mark_state = [&](uint64_t g_row, uint8_t st_val) noexcept {
+    const size_t byte_idx = static_cast<size_t>(g_row >> 2);
+    if (byte_idx >= skew_probe_state.size()) {
+      return;
+    }
+    const uint32_t shift = static_cast<uint32_t>((g_row & 3u) * 2u);
+    const uint8_t cur = static_cast<uint8_t>(
+        (skew_probe_state[byte_idx] >> shift) & 0x3u);
+    if (st_val > cur) {
+      skew_probe_state[byte_idx] = static_cast<uint8_t>(
+          (skew_probe_state[byte_idx] & ~(0x3u << shift)) |
+          ((st_val & 0x3u) << shift));
+    }
+  };
+
+  CandChunkRefGuard cand_guard{local};
+  const size_t k = key_types.size();
+  const size_t probe_cols = probe_types.size();
+  const size_t build_cols = build_types.size();
+  const TimeZoneSpec* tz =
+      (exec_ctx != nullptr) ? exec_ctx->TimeZone() : nullptr;
+
+  ProbeKeysBatch(key_vecs, input_count, hash_seed, local);
+
+  if (join_type == JoinType::SEMI || join_type == JoinType::ANTI) {
+    local->semi_mark_state.assign(input_count, 0);
+    if (residual_condition == nullptr) {
+      for (size_t r = 0; r < input_count; ++r) {
+        if (local->probe_heads[r] != kNoNext) {
+          local->semi_mark_state[r] = 1;
+        }
+      }
+    } else {
+      InitResidualChunkFor(&local->cand_chunk);
+      size_t p_cursor = 0;
+      uint64_t cur_node = kNoNext;
+      bool cur_init = false;
+      while (p_cursor < input_count) {
+        if (exec_ctx != nullptr) {
+          if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            local->ResetCursor();
+            return st;
+          }
+        }
+        local->cand_build_indices.clear();
+        local->cand_probe_rows.clear();
+        local->probe_out_sel.indices.clear();
+        while (p_cursor < input_count &&
+               local->cand_build_indices.size() < kStandardVectorSize) {
+          if (local->semi_mark_state[p_cursor] != 0 ||
+              local->probe_heads[p_cursor] == kNoNext) {
+            ++p_cursor;
+            cur_init = false;
+            continue;
+          }
+          if (!cur_init) {
+            cur_node = local->probe_heads[p_cursor];
+            cur_init = true;
+          }
+          while (cur_node != kNoNext &&
+                 local->cand_build_indices.size() < kStandardVectorSize) {
+            local->cand_build_indices.push_back(cur_node);
+            local->cand_probe_rows.push_back(p_cursor);
+            local->probe_out_sel.indices.push_back(
+                static_cast<uint32_t>(p_cursor));
+            cur_node = NextInChain(cur_node);
+          }
+          if (cur_node == kNoNext) {
+            ++p_cursor;
+            cur_init = false;
+          }
+        }
+        if (local->cand_build_indices.empty()) {
+          break;
+        }
+        local->cand_chunk.Reset();
+        const size_t cand_count = local->cand_build_indices.size();
+        if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                            local->probe_out_sel, cand_count,
+                                            &local->cand_chunk, 0, tz);
+            !st.ok()) {
+          local->ResetCursor();
+          return st;
+        }
+        if (build_cols > 0) {
+          GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                             &local->cand_chunk, 0, probe_cols,
+                             &local->gather_row_ptrs);
+        }
+        local->cand_chunk.SetCardinality(cand_count);
+        EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                    &local->residual_exec);
+        auto sel_res = local->residual_exec.Select(local->cand_chunk,
+                                                   &local->residual_sel);
+        if (!sel_res.ok()) {
+          local->ResetCursor();
+          return sel_res.status();
+        }
+        for (size_t i = 0; i < sel_res.value(); ++i) {
+          local->semi_mark_state
+              [local->cand_probe_rows[local->residual_sel.get_index(i)]] = 1;
+        }
+      }
+    }
+
+    if (join_type == JoinType::ANTI) {
+      for (size_t r = 0; r < input_count; ++r) {
+        if (local->semi_mark_state[r] != 0) {
+          set_skew_bit(probe_start_row + r);
+        }
+      }
+      output->SetCardinality(0);
+      local->ResetCursor();
+      return OperatorResult::NEED_MORE_INPUT;
+    }
+
+    local->probe_out_sel.indices.clear();
+    for (size_t r = 0; r < input_count; ++r) {
+      if (local->semi_mark_state[r] != 0 &&
+          !test_skew_bit(probe_start_row + r)) {
+        set_skew_bit(probe_start_row + r);
+        local->probe_out_sel.indices.push_back(static_cast<uint32_t>(r));
+      }
+    }
+    const size_t out_row = local->probe_out_sel.indices.size();
+    if (out_row > 0) {
+      if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                          local->probe_out_sel, out_row,
+                                          output, 0, tz);
+          !st.ok()) {
+        local->ResetCursor();
+        return st;
+      }
+    }
+    output->SetCardinality(out_row);
+    local->ResetCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  if (join_type == JoinType::MARK) {
+    local->semi_mark_state.assign(input_count, 0);
+    if (mark_uncorrelated_equi) {
+      if (total_build_rows == 0) {
+        std::fill(local->semi_mark_state.begin(), local->semi_mark_state.end(),
+                  uint8_t{0});
+      } else if (!HasAnyInMemoryBuildKeys() && build_has_null_key) {
+        std::fill(local->semi_mark_state.begin(), local->semi_mark_state.end(),
+                  uint8_t{1});
+      } else {
+        for (size_t r = 0; r < input_count; ++r) {
+          if (local->probe_has_null_key[r] != 0) {
+            local->semi_mark_state[r] = 1;
+          } else if (local->probe_heads[r] != kNoNext) {
+            local->semi_mark_state[r] = 2;
+          } else if (build_has_null_key) {
+            local->semi_mark_state[r] = 1;
+          } else {
+            local->semi_mark_state[r] = 0;
+          }
+        }
+      }
+    } else if (residual_condition == nullptr && !mark_null_aware) {
+      for (size_t r = 0; r < input_count; ++r) {
+        local->semi_mark_state[r] = (local->probe_heads[r] != kNoNext) ? 2 : 0;
+      }
+    } else {
+      InitResidualChunkFor(&local->cand_chunk);
+      size_t p_cursor = 0;
+      uint64_t cur_node = kNoNext;
+      bool cur_init = false;
+      while (p_cursor < input_count) {
+        if (exec_ctx != nullptr) {
+          if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            local->ResetCursor();
+            return st;
+          }
+        }
+        local->cand_build_indices.clear();
+        local->cand_probe_rows.clear();
+        local->probe_out_sel.indices.clear();
+        while (p_cursor < input_count &&
+               local->cand_build_indices.size() < kStandardVectorSize) {
+          if (local->semi_mark_state[p_cursor] == 2 ||
+              local->probe_heads[p_cursor] == kNoNext) {
+            ++p_cursor;
+            cur_init = false;
+            continue;
+          }
+          if (!cur_init) {
+            cur_node = local->probe_heads[p_cursor];
+            cur_init = true;
+          }
+          while (cur_node != kNoNext &&
+                 local->cand_build_indices.size() < kStandardVectorSize) {
+            local->cand_build_indices.push_back(cur_node);
+            local->cand_probe_rows.push_back(p_cursor);
+            local->probe_out_sel.indices.push_back(
+                static_cast<uint32_t>(p_cursor));
+            cur_node = NextInChain(cur_node);
+          }
+          if (cur_node == kNoNext) {
+            ++p_cursor;
+            cur_init = false;
+          }
+        }
+        if (local->cand_build_indices.empty()) {
+          break;
+        }
+        local->cand_chunk.Reset();
+        const size_t cand_count = local->cand_build_indices.size();
+        if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                            local->probe_out_sel, cand_count,
+                                            &local->cand_chunk, 0, tz);
+            !st.ok()) {
+          local->ResetCursor();
+          return st;
+        }
+        if (build_cols > 0) {
+          GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                             &local->cand_chunk, 0, probe_cols,
+                             &local->gather_row_ptrs);
+        }
+        local->cand_chunk.SetCardinality(cand_count);
+        size_t surviving_count = cand_count;
+        if (residual_condition != nullptr) {
+          EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                      &local->residual_exec);
+          auto sel_res = local->residual_exec.Select(local->cand_chunk,
+                                                     &local->residual_sel);
+          if (!sel_res.ok()) {
+            local->ResetCursor();
+            return sel_res.status();
+          }
+          surviving_count = sel_res.value();
+        } else {
+          local->residual_sel.indices.clear();
+          local->residual_sel.reserve(cand_count);
+          for (size_t i = 0; i < cand_count; ++i) {
+            local->residual_sel.indices.push_back(static_cast<uint32_t>(i));
+          }
+        }
+        if (surviving_count == 0) {
+          continue;
+        }
+        if (!mark_null_aware || mark_test_expr == nullptr) {
+          for (size_t i = 0; i < surviving_count; ++i) {
+            local->semi_mark_state
+                [local->cand_probe_rows[local->residual_sel.get_index(i)]] = 2;
+          }
+        } else {
+          DataChunk test_chunk;
+          test_chunk.Reference(local->cand_chunk);
+          if (surviving_count < cand_count) {
+            test_chunk.Slice(local->residual_sel, surviving_count);
+          }
+          EnsureLocalResidualExecutor(*mark_test_expr, exec_ctx,
+                                      &local->mark_test_exec);
+          if (Status st = local->mark_test_exec.EvaluateExpression(
+                  0, test_chunk, &local->mark_test_vec);
+              !st.ok()) {
+            local->ResetCursor();
+            return st;
+          }
+          for (size_t i = 0; i < surviving_count; ++i) {
+            const size_t p_row =
+                local->cand_probe_rows[local->residual_sel.get_index(i)];
+            if (local->mark_test_vec.type().id == TypeId::SQL_NULL ||
+                local->mark_test_vec.IsNull(i)) {
+              if (local->semi_mark_state[p_row] == 0) {
+                local->semi_mark_state[p_row] = 1;
+              }
+            } else if (local->mark_test_vec.GetBool(i)) {
+              local->semi_mark_state[p_row] = 2;
+            }
+          }
+          local->mark_test_vec.ReleaseSharedRef();
+        }
+      }
+    }
+    for (size_t r = 0; r < input_count; ++r) {
+      merge_mark_state(probe_start_row + r, local->semi_mark_state[r]);
+    }
+    output->SetCardinality(0);
+    local->ResetCursor();
+    return OperatorResult::NEED_MORE_INPUT;
+  }
+
+  // `JoinType::SINGLE`: check intra-slice and cross-slice cardinality <= 1,
+  // emitting newly matched pairs immediately and leaving unmatched probe rows
+  // for post-slice `EMIT_SKEW_UNMATCHED_PROBE`.
+  local->single_matched_build.assign(input_count, kNoNext);
+  if (residual_condition == nullptr) {
+    for (size_t r = 0; r < input_count; ++r) {
+      const uint64_t head = local->probe_heads[r];
+      if (head == kNoNext) {
+        continue;
+      }
+      if (NextInChain(head) != kNoNext ||
+          test_skew_bit(probe_start_row + r)) {
+        local->ResetCursor();
+        return Status::Error(
+            SqlState::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression");
+      }
+      local->single_matched_build[r] = head;
+    }
+  } else {
+    InitResidualChunkFor(&local->cand_chunk);
+    local->semi_mark_state.assign(input_count, 0);
+    size_t p_cursor = 0;
+    uint64_t cur_node = kNoNext;
+    bool cur_init = false;
+    while (p_cursor < input_count) {
+      if (exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          local->ResetCursor();
+          return st;
+        }
+      }
+      local->cand_build_indices.clear();
+      local->cand_probe_rows.clear();
+      local->probe_out_sel.indices.clear();
+      while (p_cursor < input_count &&
+             local->cand_build_indices.size() < kStandardVectorSize) {
+        if (local->probe_heads[p_cursor] == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+          continue;
+        }
+        if (!cur_init) {
+          cur_node = local->probe_heads[p_cursor];
+          cur_init = true;
+        }
+        while (cur_node != kNoNext &&
+               local->cand_build_indices.size() < kStandardVectorSize) {
+          local->cand_build_indices.push_back(cur_node);
+          local->cand_probe_rows.push_back(p_cursor);
+          local->probe_out_sel.indices.push_back(
+              static_cast<uint32_t>(p_cursor));
+          cur_node = NextInChain(cur_node);
+        }
+        if (cur_node == kNoNext) {
+          ++p_cursor;
+          cur_init = false;
+        }
+      }
+      if (local->cand_build_indices.empty()) {
+        break;
+      }
+      local->cand_chunk.Reset();
+      const size_t cand_count = local->cand_build_indices.size();
+      if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                          local->probe_out_sel, cand_count,
+                                          &local->cand_chunk, 0, tz);
+          !st.ok()) {
+        local->ResetCursor();
+        return st;
+      }
+      if (build_cols > 0) {
+        GatherBuildColumns(local->cand_build_indices, k, build_cols,
+                           &local->cand_chunk, 0, probe_cols,
+                           &local->gather_row_ptrs);
+      }
+      local->cand_chunk.SetCardinality(cand_count);
+      EnsureLocalResidualExecutor(*residual_condition, exec_ctx,
+                                  &local->residual_exec);
+      auto sel_res = local->residual_exec.Select(local->cand_chunk,
+                                                 &local->residual_sel);
+      if (!sel_res.ok()) {
+        local->ResetCursor();
+        return sel_res.status();
+      }
+      for (size_t i = 0; i < sel_res.value(); ++i) {
+        const size_t cand_idx = local->residual_sel.get_index(i);
+        const size_t p_row = local->cand_probe_rows[cand_idx];
+        if (++local->semi_mark_state[p_row] > 1 ||
+            test_skew_bit(probe_start_row + p_row)) {
+          local->ResetCursor();
+          return Status::Error(
+              SqlState::CARDINALITY_VIOLATION,
+              "more than one row returned by a subquery used as an expression");
+        }
+        local->single_matched_build[p_row] =
+            local->cand_build_indices[cand_idx];
+      }
+    }
+  }
+
+  local->build_gather_ids.clear();
+  local->probe_out_sel.indices.clear();
+  for (size_t r = 0; r < input_count; ++r) {
+    if (local->single_matched_build[r] != kNoNext) {
+      set_skew_bit(probe_start_row + r);
+      local->probe_out_sel.indices.push_back(static_cast<uint32_t>(r));
+      local->build_gather_ids.push_back(local->single_matched_build[r]);
+    }
+  }
+  const size_t out_row = local->probe_out_sel.indices.size();
+  if (out_row > 0) {
+    if (Status st = ProjectProbeColumns(probe_payload_vecs,
+                                        local->probe_out_sel, out_row, output,
+                                        0, tz);
+        !st.ok()) {
+      local->ResetCursor();
+      return st;
+    }
+    if (build_cols > 0) {
+      GatherBuildColumns(local->build_gather_ids, k, build_cols, output, 0,
+                         probe_cols, &local->gather_row_ptrs);
+    }
+  }
+  output->SetCardinality(out_row);
   local->ResetCursor();
   return OperatorResult::NEED_MORE_INPUT;
 }

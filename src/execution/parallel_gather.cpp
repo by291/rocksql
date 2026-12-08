@@ -21,6 +21,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,13 +29,21 @@
 #include <vector>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/memory_pool.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "execution/parallel_executor.hpp"
+#include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 
 struct Pipeline::ParallelGatherState {
   static constexpr size_t kGatherBurstChunks = 2;
+
+  explicit ParallelGatherState(const ExecContext* ctx)
+      : tracker(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
+                                 /*is_spillable=*/false)) {}
+
+  ~ParallelGatherState() noexcept { ReleaseRingBuffers(); }
 
   struct WorkerSlot {
     // Declared BEFORE `driver` so `source` and `ops` outlive `driver` during
@@ -51,6 +60,9 @@ struct Pipeline::ParallelGatherState {
     bool finished = false;
   };
 
+  // Declared strictly FIRST so ring buffers and worker slots release tracked
+  // memory before `tracker` destructs.
+  OperatorMemoryPool tracker;
   std::shared_ptr<GlobalSourceState> global_state;
   std::vector<LogicalType> output_types;
   uint32_t effective_workers = 0;
@@ -60,6 +72,7 @@ struct Pipeline::ParallelGatherState {
   size_t low_water = 2;
   bool has_coordinator_drain = false;
   bool workers_telemetry_recorded = false;
+  uint64_t reserved_ring_bytes = 0;
 
   std::vector<WorkerSlot> slots;
 
@@ -70,6 +83,18 @@ struct Pipeline::ParallelGatherState {
   std::vector<DataChunk> free_chunks;
   DataChunk consumer_chunk;
   bool has_consumer_chunk = false;
+
+  void ReleaseRingBuffers() noexcept {
+    consumer_chunk.Clear();
+    has_consumer_chunk = false;
+    ready_queue.clear();
+    free_chunks.clear();
+    slots.clear();
+    if (reserved_ring_bytes > 0) {
+      tracker.Release(reserved_ring_bytes);
+      reserved_ring_bytes = 0;
+    }
+  }
 
   size_t remaining_workers = 0;
   size_t active_in_flight = 0;
@@ -438,7 +463,7 @@ Result<bool> Pipeline::TryInitParallelGather() {
   }
 
   std::unique_ptr<ParallelGatherState, ParallelGatherDeleter> g(
-      new ParallelGatherState());
+      new ParallelGatherState(exec_ctx_));
   g->global_state = std::move(global_state);
   g->output_types = operators_.empty() ? source_->OutputTypes()
                                        : operators_.back()->OutputTypes();
@@ -457,9 +482,81 @@ Result<bool> Pipeline::TryInitParallelGather() {
     }
   }
 
+  // Reserve pre-allocated ring chunk memory BEFORE allocating slots; when a
+  // root memory cap is configured, adapt ring capacity/worker count so ring
+  // buffers never starve the scan/workers (`<= 50%` of remaining budget), and
+  // cleanly fall back to serial 1-chunk streaming (`return false`) on
+  // exhaustion instead of raising `53200 OUT_OF_MEMORY`.
+  uint64_t per_chunk_bytes = 0;
+  {
+    DataChunk sample_chunk;
+    sample_chunk.Initialize(g->output_types, kStandardVectorSize);
+    per_chunk_bytes = EstimateChunkMemoryBytes(sample_chunk);
+    sample_chunk.Clear();
+  }
+
+  uint64_t budget_ceiling = std::numeric_limits<uint64_t>::max();
+  if (exec_ctx_->services.memory_pool != nullptr &&
+      exec_ctx_->services.memory_pool->MaxQueryMemoryBytes() > 0u) {
+    const RootMemoryPool* root = exec_ctx_->services.memory_pool;
+    const uint64_t tier_cap =
+        (g->tracker.MemClass() == MemoryClass::STANDARD &&
+         root->OlapCapBytes() > 0u)
+            ? root->OlapCapBytes()
+            : root->MaxQueryMemoryBytes();
+    const uint64_t used = root->TotalTrackedBytes();
+    const uint64_t avail = (tier_cap > used) ? (tier_cap - used) : 0u;
+    budget_ceiling = avail / 2u;
+  }
+
+  size_t cur_cap = g->capacity;
+  uint32_t cur_workers = effective_workers;
+  while (per_chunk_bytes > 0u) {
+    const size_t chunks = cur_cap + cur_workers + 1u;
+    const uint64_t est = static_cast<uint64_t>(chunks) * per_chunk_bytes;
+    if (est <= budget_ceiling) {
+      break;
+    }
+    if (cur_cap > 2u) {
+      cur_cap = std::max<size_t>(2u, cur_cap / 2u);
+      continue;
+    }
+    if (cur_workers > 2u) {
+      cur_workers = 2u;
+      continue;
+    }
+    break;
+  }
+
+  // Note: `g->slots` holds `effective_workers` worker slots, while `source_`
+  // may already be sized for `effective_workers`. Only shrink `g->capacity` or
+  // bail cleanly to serial if minimum workers exceed headroom.
+  if (cur_workers < effective_workers) {
+    const uint64_t min_est =
+        static_cast<uint64_t>(cur_cap + effective_workers + 1u) *
+        per_chunk_bytes;
+    if (min_est > budget_ceiling) {
+      g->global_state->Close();
+      return false;
+    }
+  }
+  g->capacity = cur_cap;
+  g->high_water = g->capacity;
+  g->low_water = std::max<size_t>(1u, g->capacity / 2u);
+
+  const size_t pool_chunks = g->capacity + effective_workers + 1u;
+  const uint64_t ring_bytes =
+      static_cast<uint64_t>(pool_chunks) * per_chunk_bytes;
+  if (ring_bytes > 0u &&
+      (ring_bytes > budget_ceiling ||
+       !g->tracker.TryReserveNonSpillable(ring_bytes))) {
+    g->global_state->Close();
+    return false;
+  }
+  g->reserved_ring_bytes = ring_bytes;
+
   // Pre-allocate bounded chunk free-list (`capacity + effective_workers + 1`)
   // so steady-state streaming Gather performs zero per-chunk heap allocations.
-  const size_t pool_chunks = g->capacity + effective_workers + 1u;
   g->free_chunks.resize(pool_chunks);
   for (DataChunk& c : g->free_chunks) {
     c.Initialize(g->output_types, kStandardVectorSize);
@@ -576,10 +673,7 @@ void Pipeline::CloseParallelGather() noexcept {
     source_->Close();
   }
 
-  g->consumer_chunk.Clear();
-  g->ready_queue.clear();
-  g->free_chunks.clear();
-  g->slots.clear();
+  g->ReleaseRingBuffers();
   gather_.reset();
 }
 

@@ -214,6 +214,54 @@ void HashJoinState::ReleaseInMemoryBuild() noexcept {
   use_partitioned_build = false;
 }
 
+void HashJoinState::AllocateSkewProbeState(uint64_t probe_rows,
+                                           Status* out_status) noexcept {
+  // Preserve `skew_slice_mode` and `skew_slice_has_more` here; only clear any
+  // prior cross-slice bitmap before allocating the fresh slice-tracking bitmap.
+  ReleaseSkewProbeBitmap();
+  if (probe_rows == 0 || !NeedsCrossSliceProbeTracking()) {
+    if (out_status != nullptr) {
+      *out_status = Status::Ok();
+    }
+    return;
+  }
+
+  const uint64_t bits_per_row = (join_type == JoinType::MARK) ? 2ULL : 1ULL;
+  const uint64_t need_bytes = (probe_rows * bits_per_row + 7ULL) / 8ULL;
+  if (need_bytes > 0 && !tracker.TryReserveNonSpillable(need_bytes)) {
+    if (out_status != nullptr) {
+      *out_status = Status::Errorf(
+          SqlState::OUT_OF_MEMORY,
+          "HashJoin skew slice probe bitmap exceeded memory cap ({} bytes)",
+          need_bytes);
+    }
+    return;
+  }
+
+  tracked_skew_probe_bytes = need_bytes;
+  skew_probe_state.assign(static_cast<size_t>(need_bytes), 0);
+  if (out_status != nullptr) {
+    *out_status = Status::Ok();
+  }
+}
+
+void HashJoinState::ReleaseSkewProbeBitmap() noexcept {
+  std::vector<uint8_t>().swap(skew_probe_state);
+  if (tracked_skew_probe_bytes > 0) {
+    tracker.Release(tracked_skew_probe_bytes);
+    tracked_skew_probe_bytes = 0;
+  }
+}
+
+void HashJoinState::ReleaseSkewSliceState() noexcept {
+  ReleaseSkewProbeBitmap();
+  skew_slice_mode = false;
+  skew_slice_has_more = false;
+  suppress_unmatched_probe = false;
+  skew_probe_row_cursor = 0;
+  spilled_probe_batch_start_row = 0;
+}
+
 void HashJoinState::ReportTelemetry() noexcept {
   ReportSpillTelemetry(telemetry, plan_node, tracker, &reported_spilled_bytes,
                        &reported_spill_runs,
@@ -242,6 +290,7 @@ void HashJoinState::Cleanup() noexcept {
   spilled_rf_states.clear();
 
   ReleaseInMemoryBuild();
+  ReleaseSkewSliceState();
   ResetActiveProbeCursor();
   spilled_probe_batch_active = false;
   spill_phase = SpillPhase::DONE;
@@ -458,6 +507,17 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         continue;
       }
 
+      if (state_->spill_dir.empty() && state_->tracker.Root() != nullptr &&
+          state_->tracker.Root()->MaxQueryMemoryBytes() > 0 &&
+          state_->tracker.Root()->WouldExceedLimit(
+              state_->build_ht.NextGrowthBytes() + 128,
+              state_->tracker.MemClass())) {
+        state_->Cleanup();
+        return Status::Error(
+            SqlState::OUT_OF_MEMORY,
+            "HashJoin build exceeded memory cap without spill directory");
+      }
+
       (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
       state_->next_in_chain.push_back(HashJoinState::kNoNext);
       state_->SyncAuxTrackedBytes();
@@ -517,6 +577,17 @@ Result<SinkResult> HashJoinBuildSink::Consume(const DataChunk& chunk) {
         return st;
       }
       continue;
+    }
+
+    if (state_->spill_dir.empty() && state_->tracker.Root() != nullptr &&
+        state_->tracker.Root()->MaxQueryMemoryBytes() > 0 &&
+        state_->tracker.Root()->WouldExceedLimit(
+            state_->build_ht.NextGrowthBytes() + 128,
+            state_->tracker.MemClass())) {
+      state_->Cleanup();
+      return Status::Error(
+          SqlState::OUT_OF_MEMORY,
+          "HashJoin build exceeded memory cap without spill directory");
     }
 
     const uint64_t row_id =

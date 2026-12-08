@@ -383,6 +383,12 @@ class TupleDataCollection {
   // Appends all rows `[0 .. chunk.size())` of `chunk`.
   void AppendChunk(const DataChunk& chunk);
 
+  // Bounded variants enforcing `OperatorMemoryPool` capacity BEFORE allocating
+  // new data or heap blocks, returning `SqlState::OUT_OF_MEMORY` (`53200`) on
+  // cap overflow with zero leaked reservations.
+  [[nodiscard]] Status TryAppendRow(const DataChunk& chunk, size_t chunk_row);
+  [[nodiscard]] Status TryAppendChunk(const DataChunk& chunk);
+
   // Appends a compact row sharing the identical `RowLayout` (copying fixed
   // bytes + out-of-line varlen arena slices with zero `Value` boxing).
   [[nodiscard]] uint64_t AppendCompactRow(const uint8_t* src_row);
@@ -454,10 +460,15 @@ class TupleDataCollection {
     size_t used = 0;
   };
 
-  [[nodiscard]] uint8_t* AllocateRowSlot();
-  [[nodiscard]] const char* CopyVarLenToArena(std::string_view sv);
-  void WriteVectorCell(uint8_t* row_ptr, size_t col, const Vector& vec,
-                       size_t row_idx);
+  [[nodiscard]] Status AllocateRowSlotImpl(bool enforce_cap,
+                                           uint8_t** out_slot);
+  [[nodiscard]] Status CopyVarLenToArenaImpl(bool enforce_cap,
+                                               std::string_view sv,
+                                               const char** out_ptr);
+  [[nodiscard]] Status WriteVectorCellImpl(bool enforce_cap, uint8_t* row_ptr,
+                                             size_t col, const Vector& vec,
+                                             size_t row_idx);
+  [[nodiscard]] Status TryTrackAdditionalBytes(uint64_t bytes) noexcept;
   void TrackAdditionalBytes(uint64_t bytes) noexcept;
 
   RowLayout layout_;

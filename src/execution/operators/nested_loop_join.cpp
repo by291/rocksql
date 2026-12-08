@@ -30,6 +30,7 @@
 #include "execution/operators/join_operators.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -38,12 +39,24 @@
 
 #include "execution/expression_executor.hpp"
 #include "execution/pipeline.hpp"
+#include "execution/spill_telemetry.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
 namespace {
 
 constexpr size_t kCancelCheckStride = 1024;
+
+[[nodiscard]] bool CanSpillNljContext(const ExecContext* ctx) noexcept {
+  if (ctx == nullptr) {
+    return false;
+  }
+  const SpillEngine* engine = SpillEngineForExec(ctx);
+  if (engine != nullptr && !engine->spill_dir().empty()) {
+    return true;
+  }
+  return !ctx->config.spill_dir.empty();
+}
 
 }  // namespace
 
@@ -52,16 +65,22 @@ constexpr size_t kCancelCheckStride = 1024;
 // =============================================================================
 
 // `NestedLoopBuildSink` materializes the right side in RAM without spilling, so
-// account its tracker in `NON_SPILLABLE` (`is_spillable = false`) rather than
-// falsely inflating `RootMemoryPool::active_spillable_groups_`.
+// `tracker` accounts into `NON_SPILLABLE` (`is_spillable = false`).
+// `probe_spill_tracker` accounts `RIGHT`/`FULL` probe output materialization
+// lazily so `INNER`/`LEFT`/`SEMI`/`ANTI` joins pay zero spill-group overhead.
 NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
                                          detail::PipelineTelemetryTable* tel,
                                          const PhysicalPlanNode* node)
     : tracker(MakeOperatorPool(ctx, /*work_mem_bytes=*/0,
-                             /*is_spillable=*/false)),
+                               /*is_spillable=*/false)),
+      probe_spill_tracker(MakeOperatorPool(
+          ctx,
+          CanSpillNljContext(ctx) ? ctx->config.work_mem_bytes : 0u,
+          CanSpillNljContext(ctx) && ctx->config.work_mem_bytes > 0u)),
       telemetry(tel),
       plan_node(node),
-      exec_ctx(ctx) {}
+      exec_ctx(ctx),
+      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}) {}
 
 NestedLoopJoinState::~NestedLoopJoinState() noexcept { Cleanup(); }
 
@@ -70,9 +89,143 @@ void NestedLoopJoinState::ReportTelemetry() noexcept {
     return;
   }
 
-  if (tracker.PeakBytes() > 0) {
-    telemetry->RecordMemoryStats(plan_node, tracker.PeakBytes(), 0, 0);
+  const uint64_t peak = tracker.PeakBytes() + probe_spill_tracker.PeakBytes();
+  const uint64_t total_spilled = probe_spill_tracker.SpilledBytesDisk();
+  const uint32_t total_runs = probe_spill_tracker.SpillCount();
+  const uint64_t total_uncompressed = probe_spill_tracker.SpilledBytesRaw();
+
+  const uint64_t spilled_delta = (total_spilled >= reported_spilled_bytes)
+                                     ? (total_spilled - reported_spilled_bytes)
+                                     : 0;
+  const uint32_t runs_delta = (total_runs >= reported_spill_runs)
+                                  ? (total_runs - reported_spill_runs)
+                                  : 0;
+  const uint64_t uncompressed_delta =
+      (total_uncompressed >= reported_spilled_uncompressed_bytes)
+          ? (total_uncompressed - reported_spilled_uncompressed_bytes)
+          : 0;
+
+  if (peak > 0 || spilled_delta > 0 || runs_delta > 0 ||
+      uncompressed_delta > 0) {
+    telemetry->RecordMemoryStats(plan_node, peak, spilled_delta, runs_delta,
+                                 uncompressed_delta);
   }
+
+  reported_spilled_bytes = total_spilled;
+  reported_spill_runs = total_runs;
+  reported_spilled_uncompressed_bytes = total_uncompressed;
+}
+
+bool NestedLoopJoinState::CanSpillProbeOutput() const noexcept {
+  return CanSpillNljContext(exec_ctx) &&
+         probe_spill_tracker.WorkMemBytes() > 0u;
+}
+
+Status NestedLoopJoinState::SpillProbeOutputToDisk() {
+  if (probe_spilled) {
+    return Status::Ok();
+  }
+
+  SpillEngine* engine = SpillEngineForExec(exec_ctx);
+  std::string dir =
+      (engine != nullptr && !engine->spill_dir().empty())
+          ? engine->spill_dir()
+          : spill_dir;
+  if (dir.empty() && exec_ctx != nullptr) {
+    dir = exec_ctx->config.spill_dir;
+  }
+  if (dir.empty()) {
+    return Status::Error(
+        SqlState::OUT_OF_MEMORY,
+        "NestedLoopJoin probe output exceeded memory limit without spill dir");
+  }
+
+  probe_spill_file.Configure(std::move(dir), "nlj_probe",
+                             SpillCompressionForExec(exec_ctx), engine,
+                             &probe_spill_tracker);
+
+  if (probe_output_tuples != nullptr) {
+    const uint64_t n = probe_output_tuples->RowCount();
+    for (uint64_t r = 0; r < n; ++r) {
+      if ((r % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
+        if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+          return st;
+        }
+      }
+      if (Status st = probe_output_layout.SerializeRow(
+              probe_output_tuples->RowPtr(r), &probe_ser_buf);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = probe_spill_file.AppendRecord(probe_ser_buf); !st.ok()) {
+        return st;
+      }
+    }
+    probe_output_tuples->Reset();
+  }
+
+  probe_spilled = true;
+  return Status::Ok();
+}
+
+Status NestedLoopJoinState::AppendProbeOutputChunk(const DataChunk& chunk) {
+  const size_t row_count = chunk.size();
+  if (row_count == 0) {
+    return Status::Ok();
+  }
+
+  if (!probe_output_layout_init) {
+    probe_output_layout = RowLayout(output_types);
+    probe_output_tuples = std::make_unique<TupleDataCollection>(
+        probe_output_layout, &probe_spill_tracker);
+    probe_output_layout_init = true;
+  }
+
+  const bool can_spill = CanSpillProbeOutput();
+  for (size_t r = 0; r < row_count; ++r) {
+    if (probe_spilled) {
+      if (Status st = probe_output_layout.SerializeChunkRow(chunk, r,
+                                                            &probe_ser_buf);
+          !st.ok()) {
+        return st;
+      }
+      if (Status st = probe_spill_file.AppendRecord(probe_ser_buf); !st.ok()) {
+        return st;
+      }
+      ++probe_output_row_count;
+      continue;
+    }
+
+    Status append_st = probe_output_tuples->TryAppendRow(chunk, r);
+    if (!append_st.ok()) {
+      if (can_spill && append_st.sql_state() == SqlState::OUT_OF_MEMORY) {
+        if (Status spill_st = SpillProbeOutputToDisk(); !spill_st.ok()) {
+          return spill_st;
+        }
+        if (Status st = probe_output_layout.SerializeChunkRow(chunk, r,
+                                                              &probe_ser_buf);
+            !st.ok()) {
+          return st;
+        }
+        if (Status st = probe_spill_file.AppendRecord(probe_ser_buf);
+            !st.ok()) {
+          return st;
+        }
+        ++probe_output_row_count;
+        continue;
+      }
+      return append_st;
+    }
+
+    ++probe_output_row_count;
+    if (can_spill && probe_spill_tracker.ShouldSpill()) {
+      if (Status spill_st = SpillProbeOutputToDisk(); !spill_st.ok()) {
+        return spill_st;
+      }
+    }
+  }
+
+  return Status::Ok();
 }
 
 void NestedLoopJoinState::Cleanup() noexcept {
@@ -86,7 +239,11 @@ void NestedLoopJoinState::Cleanup() noexcept {
     tracked_matched_bytes = 0;
   }
 
-  probe_output_chunks.clear();
+  if (probe_output_tuples != nullptr) {
+    probe_output_tuples->Reset();
+  }
+  probe_spill_file.Reset();
+  std::string().swap(probe_ser_buf);
   ReportTelemetry();
   closed = true;
 }
@@ -136,17 +293,42 @@ Result<SinkResult> NestedLoopBuildSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  state_->right_tuples->AppendChunk(chunk);
+  if (Status st = state_->right_tuples->TryAppendChunk(chunk); !st.ok()) {
+    state_->Cleanup();
+    return st;
+  }
 
   if (state_->right_outer) {
-    state_->right_matched.resize(
-        static_cast<size_t>(state_->right_tuples->RowCount()), 0);
-    const uint64_t new_bytes =
-        static_cast<uint64_t>(state_->right_matched.capacity());
-    if (new_bytes > state_->tracked_matched_bytes) {
-      state_->tracker.Reserve(new_bytes - state_->tracked_matched_bytes);
-      state_->tracked_matched_bytes = new_bytes;
+    const size_t need_rows =
+        static_cast<size_t>(state_->right_tuples->RowCount());
+    if (need_rows > state_->right_matched.capacity()) {
+      const size_t target_cap = std::max(
+          need_rows,
+          state_->right_matched.capacity() == 0
+              ? size_t{64}
+              : state_->right_matched.capacity() * 2u);
+      const uint64_t want = static_cast<uint64_t>(target_cap);
+      if (want > state_->tracked_matched_bytes) {
+        const uint64_t delta = want - state_->tracked_matched_bytes;
+        if (!state_->tracker.TryReserveNonSpillable(delta)) {
+          state_->Cleanup();
+          return Status::Errorf(
+              SqlState::OUT_OF_MEMORY,
+              "NestedLoopJoin build match bitmap exceeded memory cap ({} "
+              "bytes)",
+              delta);
+        }
+        state_->tracked_matched_bytes = want;
+      }
+      state_->right_matched.reserve(target_cap);
+      const uint64_t actual =
+          static_cast<uint64_t>(state_->right_matched.capacity());
+      if (actual > state_->tracked_matched_bytes) {
+        state_->tracker.Reserve(actual - state_->tracked_matched_bytes);
+        state_->tracked_matched_bytes = actual;
+      }
     }
+    state_->right_matched.resize(need_rows, 0);
   }
 
   return SinkResult::NEED_MORE_INPUT;
@@ -830,11 +1012,26 @@ Result<SinkResult> NestedLoopProbeSink::Consume(const DataChunk& chunk) {
     }
   }
 
-  if (Status st = CollectProbeOperatorChunks(
-          &probe_op_, chunk, state_->output_types, &state_->probe_output_chunks);
-      !st.ok()) {
-    state_->Cleanup();
-    return st;
+  DataChunk out_chunk;
+  out_chunk.Initialize(state_->output_types, kStandardVectorSize);
+
+  while (true) {
+    auto res = probe_op_.Execute(chunk, &out_chunk);
+    if (!res.ok()) {
+      state_->Cleanup();
+      return res.status();
+    }
+
+    if (out_chunk.size() > 0) {
+      if (Status st = state_->AppendProbeOutputChunk(out_chunk); !st.ok()) {
+        state_->Cleanup();
+        return st;
+      }
+    }
+
+    if (res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+      break;
+    }
   }
 
   return SinkResult::NEED_MORE_INPUT;
@@ -847,6 +1044,20 @@ Status NestedLoopProbeSink::Finalize() {
         "NestedLoopProbeSink::Finalize called with null state");
   }
 
+  if (state_->probe_spilled) {
+    if (Status st = state_->probe_spill_file.Flush(); !st.ok()) {
+      state_->Cleanup();
+      return st;
+    }
+    if (state_->probe_spill_file.TotalDiskBytes() > 0 ||
+        state_->probe_spill_file.TotalUncompressedBytes() > 0) {
+      state_->probe_spill_tracker.RecordSpill(
+          state_->probe_spill_file.TotalUncompressedBytes(),
+          state_->probe_spill_file.TotalDiskBytes(), /*runs=*/1);
+    }
+  }
+
+  state_->ReportTelemetry();
   state_->probe_finalized = true;
   return Status::Ok();
 }
@@ -859,6 +1070,8 @@ NestedLoopUnmatchedSource::NestedLoopUnmatchedSource(
     std::shared_ptr<NestedLoopJoinState> state,
     std::vector<LogicalType> output_types)
     : state_(std::move(state)), output_types_(std::move(output_types)) {}
+
+NestedLoopUnmatchedSource::~NestedLoopUnmatchedSource() noexcept { Close(); }
 
 Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
   if (chunk == nullptr || state_ == nullptr || !state_->build_finalized ||
@@ -881,14 +1094,77 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
 
   if (state_->exec_ctx != nullptr) {
     if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-      state_->Cleanup();
+      Close();
       return st;
     }
   }
 
-  if (DrainBufferedDataChunk(&state_->probe_output_chunks, &probe_chunk_cursor_,
-                             chunk)) {
-    return SourceResult::HAVE_MORE_OUTPUT;
+  const size_t ncols = output_types_.size();
+  const size_t batch_cap =
+      std::min<size_t>(kStandardVectorSize, chunk->capacity());
+
+  if (state_->probe_output_row_count > 0 &&
+      probe_row_cursor_ < state_->probe_output_row_count) {
+    if (!state_->probe_spilled) {
+      if (state_->probe_output_tuples != nullptr &&
+          probe_row_cursor_ < state_->probe_output_tuples->RowCount()) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(
+            batch_cap,
+            state_->probe_output_tuples->RowCount() - probe_row_cursor_));
+        if (take > 0) {
+          std::array<uint64_t, kStandardVectorSize> row_ids;
+          for (size_t i = 0; i < take; ++i) {
+            row_ids[i] = probe_row_cursor_ + static_cast<uint64_t>(i);
+          }
+          state_->probe_output_tuples->GatherColumns(
+              std::span<const uint64_t>(row_ids.data(), take), 0, ncols, chunk,
+              0, 0);
+          probe_row_cursor_ += static_cast<uint64_t>(take);
+          chunk->SetCardinality(take);
+          if (probe_row_cursor_ >= state_->probe_output_tuples->RowCount()) {
+            state_->probe_output_tuples->Reset();
+          }
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+      }
+    } else {
+      if (!probe_spill_reader_.has_value()) {
+        probe_spill_reader_.emplace(state_->probe_spill_file.NewReader());
+        if (!probe_spill_reader_->status().ok()) {
+          Status err = probe_spill_reader_->status();
+          Close();
+          return err;
+        }
+      }
+
+      size_t out_idx = 0;
+      while (out_idx < batch_cap && probe_spill_reader_->Valid()) {
+        if (Status st = state_->probe_output_layout.DeserializeRowToChunk(
+                probe_spill_reader_->Payload(), 0, ncols, chunk, out_idx);
+            !st.ok()) {
+          Close();
+          return st;
+        }
+        ++out_idx;
+        ++probe_row_cursor_;
+        probe_spill_reader_->Next();
+      }
+      if (!probe_spill_reader_->status().ok()) {
+        Status err = probe_spill_reader_->status();
+        Close();
+        return err;
+      }
+      if (out_idx > 0) {
+        if (!probe_spill_reader_->Valid()) {
+          probe_spill_reader_.reset();
+          state_->probe_spill_file.Reset();
+        }
+        chunk->SetCardinality(out_idx);
+        return SourceResult::HAVE_MORE_OUTPUT;
+      }
+      probe_spill_reader_.reset();
+      state_->probe_spill_file.Reset();
+    }
   }
 
   const size_t left_cols = state_->left_types.size();
@@ -901,7 +1177,7 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
     if ((right_cursor_ % kCancelCheckStride) == 0 &&
         state_->exec_ctx != nullptr) {
       if (Status st = state_->exec_ctx->CheckCancelled(); !st.ok()) {
-        state_->Cleanup();
+        Close();
         return st;
       }
     }
@@ -922,18 +1198,19 @@ Result<SourceResult> NestedLoopUnmatchedSource::GetData(DataChunk* chunk) {
   }
 
   if (out_row == 0) {
-    state_->Cleanup();
+    Close();
     return SourceResult::FINISHED;
   }
 
   chunk->SetCardinality(out_row);
   if (right_cursor_ >= right_count) {
-    state_->Cleanup();
+    Close();
   }
   return SourceResult::HAVE_MORE_OUTPUT;
 }
 
 void NestedLoopUnmatchedSource::Close() noexcept {
+  probe_spill_reader_.reset();
   if (state_ != nullptr) {
     state_->Cleanup();
   }

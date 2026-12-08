@@ -1831,6 +1831,25 @@ TupleDataCollection& TupleDataCollection::operator=(
   return *this;
 }
 
+Status TupleDataCollection::TryTrackAdditionalBytes(uint64_t bytes) noexcept {
+  if (bytes == 0u) {
+    return Status::Ok();
+  }
+  if (tracker_ != nullptr) {
+    const bool ok = tracker_->IsSpillable()
+                        ? tracker_->TryReserve(bytes)
+                        : tracker_->TryReserveNonSpillable(bytes);
+    if (!ok) {
+      return Status::Errorf(
+          SqlState::OUT_OF_MEMORY,
+          "TupleDataCollection exceeded memory pool limit reserving {} bytes",
+          bytes);
+    }
+  }
+  tracked_bytes_ += bytes;
+  return Status::Ok();
+}
+
 void TupleDataCollection::TrackAdditionalBytes(uint64_t bytes) noexcept {
   tracked_bytes_ += bytes;
   if (tracker_ != nullptr) {
@@ -1838,59 +1857,126 @@ void TupleDataCollection::TrackAdditionalBytes(uint64_t bytes) noexcept {
   }
 }
 
-uint8_t* TupleDataCollection::AllocateRowSlot() {
+Status TupleDataCollection::AllocateRowSlotImpl(bool enforce_cap,
+                                                uint8_t** out_slot) {
   const size_t block_idx = static_cast<size_t>(row_count_ / rows_per_block_);
   const size_t offset_in_block =
       static_cast<size_t>(row_count_ % rows_per_block_) * layout_.row_width();
 
   if (block_idx >= data_blocks_.size()) {
-    auto block = std::make_unique<uint8_t[]>(block_bytes_);
-    data_blocks_.push_back(std::move(block));
-    TrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
+    if (enforce_cap) {
+      if (Status st = TryTrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
+          !st.ok()) {
+        return st;
+      }
+      std::unique_ptr<uint8_t[]> block(new (std::nothrow) uint8_t[block_bytes_]);
+      if (!block) {
+        tracked_bytes_ -= static_cast<uint64_t>(block_bytes_);
+        if (tracker_ != nullptr) {
+          tracker_->Release(static_cast<uint64_t>(block_bytes_));
+        }
+        return Status::Error(SqlState::OUT_OF_MEMORY,
+                             "TupleDataCollection data block allocation failed");
+      }
+      data_blocks_.push_back(std::move(block));
+    } else {
+      auto block = std::make_unique<uint8_t[]>(block_bytes_);
+      data_blocks_.push_back(std::move(block));
+      TrackAdditionalBytes(static_cast<uint64_t>(block_bytes_));
+    }
   }
 
   uint8_t* slot = data_blocks_[block_idx].get() + offset_in_block;
   std::memset(slot, 0, layout_.row_width());
-  return slot;
+  *out_slot = slot;
+  return Status::Ok();
 }
 
-const char* TupleDataCollection::CopyVarLenToArena(std::string_view sv) {
+Status TupleDataCollection::CopyVarLenToArenaImpl(bool enforce_cap,
+                                                  std::string_view sv,
+                                                  const char** out_ptr) {
   assert(sv.size() > CompactStringSlot::kInlineMaxBytes);
 
   // Oversized single values (> `heap_block_bytes_`) get a dedicated allocation
   // so standard heap blocks never waste trailing space.
   if (sv.size() > heap_block_bytes_) {
+    if (enforce_cap) {
+      if (Status st = TryTrackAdditionalBytes(static_cast<uint64_t>(sv.size()));
+          !st.ok()) {
+        return st;
+      }
+      std::unique_ptr<char[]> buf(new (std::nothrow) char[sv.size()]);
+      if (!buf) {
+        tracked_bytes_ -= static_cast<uint64_t>(sv.size());
+        if (tracker_ != nullptr) {
+          tracker_->Release(static_cast<uint64_t>(sv.size()));
+        }
+        return Status::Error(SqlState::OUT_OF_MEMORY,
+                             "TupleDataCollection varlen block allocation failed");
+      }
+      std::memcpy(buf.get(), sv.data(), sv.size());
+      *out_ptr = buf.get();
+      large_heap_blocks_.push_back(std::move(buf));
+      return Status::Ok();
+    }
+
     auto buf = std::make_unique<char[]>(sv.size());
     std::memcpy(buf.get(), sv.data(), sv.size());
     const char* ptr = buf.get();
     large_heap_blocks_.push_back(std::move(buf));
     TrackAdditionalBytes(static_cast<uint64_t>(sv.size()));
-    return ptr;
+    *out_ptr = ptr;
+    return Status::Ok();
   }
 
   if (heap_blocks_.empty() ||
       heap_blocks_.back().capacity - heap_blocks_.back().used < sv.size()) {
-    HeapBlock block;
-    block.data = std::make_unique<char[]>(heap_block_bytes_);
-    block.capacity = heap_block_bytes_;
-    block.used = 0;
-    heap_blocks_.push_back(std::move(block));
-    TrackAdditionalBytes(static_cast<uint64_t>(heap_block_bytes_));
+    if (enforce_cap) {
+      if (Status st =
+              TryTrackAdditionalBytes(static_cast<uint64_t>(heap_block_bytes_));
+          !st.ok()) {
+        return st;
+      }
+      std::unique_ptr<char[]> data(new (std::nothrow) char[heap_block_bytes_]);
+      if (!data) {
+        tracked_bytes_ -= static_cast<uint64_t>(heap_block_bytes_);
+        if (tracker_ != nullptr) {
+          tracker_->Release(static_cast<uint64_t>(heap_block_bytes_));
+        }
+        return Status::Error(SqlState::OUT_OF_MEMORY,
+                             "TupleDataCollection heap block allocation failed");
+      }
+      HeapBlock block;
+      block.data = std::move(data);
+      block.capacity = heap_block_bytes_;
+      block.used = 0;
+      heap_blocks_.push_back(std::move(block));
+    } else {
+      HeapBlock block;
+      block.data = std::make_unique<char[]>(heap_block_bytes_);
+      block.capacity = heap_block_bytes_;
+      block.used = 0;
+      heap_blocks_.push_back(std::move(block));
+      TrackAdditionalBytes(static_cast<uint64_t>(heap_block_bytes_));
+    }
   }
 
   HeapBlock& active = heap_blocks_.back();
   char* dst = active.data.get() + active.used;
   std::memcpy(dst, sv.data(), sv.size());
   active.used += sv.size();
-  return dst;
+  *out_ptr = dst;
+  return Status::Ok();
 }
 
-void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
-                                          const Vector& vec, size_t row_idx) {
+Status TupleDataCollection::WriteVectorCellImpl(bool enforce_cap,
+                                                uint8_t* row_ptr, size_t col,
+                                                const Vector& vec,
+                                                size_t row_idx) {
   const TypeId tid = layout_.types()[col].id;
   if (tid == TypeId::SQL_NULL || vec.IsNull(row_idx)) {
     RowLayout::SetNull(row_ptr, col);
-    return;
+    return Status::Ok();
   }
 
   uint8_t* col_ptr = row_ptr + layout_.column_offset(col);
@@ -1902,7 +1988,7 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
         }
         WritePod<StorageT>(col_ptr, v);
       })) {
-    return;
+    return Status::Ok();
   }
 
   if (layout_.types()[col].UsesCompactSlot()) {
@@ -1917,36 +2003,69 @@ void TupleDataCollection::WriteVectorCell(uint8_t* row_ptr, size_t col,
     if (sv.size() <= CompactStringSlot::kInlineMaxBytes) {
       CompactStringSlot::WriteInline(col_ptr, sv);
     } else {
-      const char* heap_ptr = CopyVarLenToArena(sv);
+      const char* heap_ptr = nullptr;
+      if (Status st = CopyVarLenToArenaImpl(enforce_cap, sv, &heap_ptr);
+          !st.ok()) {
+        return st;
+      }
       CompactStringSlot::WriteOutOfLine(col_ptr, sv, heap_ptr);
     }
-    return;
+    return Status::Ok();
   }
 
   RowLayout::SetNull(row_ptr, col);
+  return Status::Ok();
 }
 
 uint64_t TupleDataCollection::AppendRow(const DataChunk& chunk,
                                         size_t chunk_row) {
   assert(chunk.column_count() == layout_.column_count());
-  uint8_t* slot = AllocateRowSlot();
+  uint8_t* slot = nullptr;
+  (void)AllocateRowSlotImpl(/*enforce_cap=*/false, &slot);
   const uint64_t row_id = row_count_++;
 
   for (size_t c = 0; c < layout_.column_count(); ++c) {
-    WriteVectorCell(slot, c, chunk.data(c), chunk_row);
+    (void)WriteVectorCellImpl(/*enforce_cap=*/false, slot, c, chunk.data(c),
+                              chunk_row);
   }
 
   return row_id;
 }
 
+Status TupleDataCollection::TryAppendRow(const DataChunk& chunk,
+                                         size_t chunk_row) {
+  if (chunk.column_count() != layout_.column_count()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TupleDataCollection::TryAppendRow column count mismatch");
+  }
+
+  uint8_t* slot = nullptr;
+  if (Status st = AllocateRowSlotImpl(/*enforce_cap=*/true, &slot); !st.ok()) {
+    return st;
+  }
+
+  for (size_t c = 0; c < layout_.column_count(); ++c) {
+    if (Status st = WriteVectorCellImpl(/*enforce_cap=*/true, slot, c,
+                                        chunk.data(c), chunk_row);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  ++row_count_;
+  return Status::Ok();
+}
+
 uint64_t TupleDataCollection::AppendRowFromVectors(std::span<const Vector> cols,
                                                    size_t row_idx) {
   assert(cols.size() == layout_.column_count());
-  uint8_t* slot = AllocateRowSlot();
+  uint8_t* slot = nullptr;
+  (void)AllocateRowSlotImpl(/*enforce_cap=*/false, &slot);
   const uint64_t row_id = row_count_++;
 
   for (size_t c = 0; c < cols.size(); ++c) {
-    WriteVectorCell(slot, c, cols[c], row_idx);
+    (void)WriteVectorCellImpl(/*enforce_cap=*/false, slot, c, cols[c], row_idx);
   }
 
   return row_id;
@@ -1958,9 +2077,19 @@ void TupleDataCollection::AppendChunk(const DataChunk& chunk) {
   }
 }
 
+Status TupleDataCollection::TryAppendChunk(const DataChunk& chunk) {
+  for (size_t r = 0; r < chunk.size(); ++r) {
+    if (Status st = TryAppendRow(chunk, r); !st.ok()) {
+      return st;
+    }
+  }
+  return Status::Ok();
+}
+
 uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
   const uint64_t row_id = row_count_;
-  uint8_t* dst = AllocateRowSlot();
+  uint8_t* dst = nullptr;
+  (void)AllocateRowSlotImpl(/*enforce_cap=*/false, &dst);
   std::memcpy(dst, src_row, layout_.row_width());
 
   if (layout_.has_varlen()) {
@@ -1969,7 +2098,8 @@ uint64_t TupleDataCollection::AppendCompactRow(const uint8_t* src_row) {
           !RowLayout::IsNull(src_row, c)) {
         const std::string_view sv = layout_.GetStringView(src_row, c);
         if (sv.size() > CompactStringSlot::kInlineMaxBytes) {
-          const char* heap_ptr = CopyVarLenToArena(sv);
+          const char* heap_ptr = nullptr;
+          (void)CopyVarLenToArenaImpl(/*enforce_cap=*/false, sv, &heap_ptr);
           CompactStringSlot::WriteOutOfLine(dst + layout_.column_offset(c), sv,
                                             heap_ptr);
         }
@@ -2027,7 +2157,8 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
                          "corrupt spill row: trailing unread bytes");
   }
 
-  uint8_t* slot = AllocateRowSlot();
+  uint8_t* slot = nullptr;
+  (void)AllocateRowSlotImpl(/*enforce_cap=*/false, &slot);
   const uint64_t row_id = row_count_++;
   if (bitmap_bytes > 0) {
     std::memcpy(slot, base, bitmap_bytes);
@@ -2054,7 +2185,8 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
       if (len <= CompactStringSlot::kInlineMaxBytes) {
         CompactStringSlot::WriteInline(col_dst, sv);
       } else {
-        const char* heap_ptr = CopyVarLenToArena(sv);
+        const char* heap_ptr = nullptr;
+        (void)CopyVarLenToArenaImpl(/*enforce_cap=*/false, sv, &heap_ptr);
         CompactStringSlot::WriteOutOfLine(col_dst, sv, heap_ptr);
       }
     } else {

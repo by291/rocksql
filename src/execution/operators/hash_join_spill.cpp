@@ -128,6 +128,12 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
   std::string jsonb_scratch;
   std::string spill_buf;
 
+  const auto needs_final_skew_probe_pass = [&]() noexcept -> bool {
+    return skew_slice_mode &&
+           (probe_outer || join_type == JoinType::ANTI ||
+            join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+  };
+
   while (true) {
     if (exec_ctx != nullptr) {
       if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
@@ -147,6 +153,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         active_build_file.Reset();
         active_probe_file.Reset();
         ReleaseInMemoryBuild();
+        ReleaseSkewSliceState();
         ResetActiveProbeCursor();
         spilled_probe_batch_active = false;
 
@@ -209,32 +216,70 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           break;
         }
 
-        // Load `active_build_file` into `build_tuples` + `build_ht`, triggering
-        // recursive Grace-Hash re-partitioning if `build_ht.Size() > 1` and
-        // `work_mem` is exceeded (`depth < kMaxPartitionDepth`).
+        active_build_reader = active_build_file.NewReader();
+        if (!active_build_reader.status().ok()) {
+          Status err = active_build_reader.status();
+          Cleanup();
+          return err;
+        }
+        skew_slice_mode = false;
+        skew_slice_has_more = true;
+        spill_phase = SpillPhase::LOAD_NEXT_BUILD_SLICE;
+        break;
+      }
+
+      case SpillPhase::LOAD_NEXT_BUILD_SLICE: {
+        // Load the next bounded slice from `active_build_reader` into
+        // `build_tuples` + `build_ht`. When `ShouldSpill` / `global_limit_` is
+        // reached:
+        //   - Recursive 16-way split if multi-key & `depth < kMaxPartitionDepth`
+        //     and we have not yet entered BNL slice mode;
+        //   - Otherwise freeze this bounded build slice in RAM and stream
+        //     `active_probe_file` against it (BNL build-slice mode) so even
+        //     100% single-key skew stays strictly within `work_mem` & cap.
         bool split_triggered = false;
-        {
-          SpillStream::Reader b_reader = active_build_file.NewReader();
-          if (!b_reader.status().ok()) {
-            Status err = b_reader.status();
-            Cleanup();
-            return err;
-          }
+        size_t loaded_rows = 0;
 
-          size_t loaded_rows = 0;
-          while (b_reader.Valid()) {
-            if ((loaded_rows % kCancelCheckStride) == 0 &&
-                exec_ctx != nullptr) {
-              if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
-                Cleanup();
-                return st;
-              }
+        while (active_build_reader.Valid()) {
+          if ((loaded_rows % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
+            if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+              Cleanup();
+              return st;
             }
-            ++loaded_rows;
+          }
+          ++loaded_rows;
 
-            if (build_ht.Size() > 1 &&
-                active_pair_depth < kMaxPartitionDepth &&
-                tracker.ShouldSpill(build_ht.NextGrowthBytes() + 32)) {
+          const std::string_view payload = active_build_reader.Payload();
+          const uint64_t next_buckets_bytes =
+              (key_buckets.size() == key_buckets.capacity())
+                  ? std::max<uint64_t>(
+                        sizeof(KeyBucket) * 16u,
+                        static_cast<uint64_t>(key_buckets.capacity()) *
+                            sizeof(KeyBucket))
+                  : 0u;
+          const uint64_t next_chain_bytes =
+              (next_in_chain.size() == next_in_chain.capacity())
+                  ? std::max<uint64_t>(
+                        sizeof(uint64_t) * 16u,
+                        static_cast<uint64_t>(next_in_chain.capacity()) *
+                            sizeof(uint64_t))
+                  : 0u;
+          const uint64_t next_matched_bytes =
+              build_outer ? static_cast<uint64_t>(build_tuples->RowCount() + 1)
+                          : 0u;
+          const uint64_t est_next =
+              build_ht.NextGrowthBytes() + next_buckets_bytes +
+              next_chain_bytes + next_matched_bytes +
+              static_cast<uint64_t>(payload.size()) + 128u;
+
+          const bool budget_hit =
+              tracker.ShouldSpill(est_next) ||
+              (tracker.Root() != nullptr &&
+               tracker.Root()->WouldExceedLimit(est_next, tracker.MemClass()));
+
+          if (build_tuples->RowCount() > 0 && budget_hit) {
+            if (!skew_slice_mode && build_ht.Size() > 1 &&
+                active_pair_depth < kMaxPartitionDepth) {
               std::vector<SpillStream> child_builds;
               std::vector<SpillStream> child_probes;
               const SpillCompressionCodec compress =
@@ -274,7 +319,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               // 2. Re-partition remaining unread build records directly.
               RowLayout::RowBuffer tmp_buf;
               size_t b_rem = 0;
-              while (b_reader.Valid()) {
+              while (active_build_reader.Valid()) {
                 if ((b_rem % kCancelCheckStride) == 0 && exec_ctx != nullptr) {
                   if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
                     Cleanup();
@@ -282,7 +327,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                   }
                 }
                 ++b_rem;
-                const std::string_view raw = b_reader.Payload();
+                const std::string_view raw = active_build_reader.Payload();
                 if (Status st =
                         build_layout.DeserializeRowToBuffer(raw, &tmp_buf);
                     !st.ok()) {
@@ -297,10 +342,10 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                   Cleanup();
                   return st;
                 }
-                b_reader.Next();
+                active_build_reader.Next();
               }
-              if (!b_reader.status().ok()) {
-                Status err = b_reader.status();
+              if (!active_build_reader.status().ok()) {
+                Status err = active_build_reader.status();
                 Cleanup();
                 return err;
               }
@@ -350,6 +395,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
                 }
               }
 
+              active_build_reader = SpillStream::Reader{};
               ReleaseInMemoryBuild();
 
               // Flush and record ONLY surviving partition pairs (never record
@@ -394,40 +440,61 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               break;
             }
 
-            auto id_res = build_tuples->AppendSerializedRow(b_reader.Payload());
-            if (!id_res.ok()) {
-              Cleanup();
-              return id_res.status();
-            }
-            const uint64_t row_id = id_res.value();
-            next_in_chain.push_back(kNoNext);
-
-            const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
-            const uint64_t h = build_layout.HashCompactRowRange(
-                row_ptr, 0, k, active_pair_seed, &jsonb_scratch);
-            LinkBuildRowInHt(this, row_id, h, row_ptr);
-            SyncAuxTrackedBytes();
-
-            b_reader.Next();
+            // Single-key skew or max depth reached: pause build reading here
+            // and stream `active_probe_file` against this bounded build slice.
+            skew_slice_mode = true;
+            skew_slice_has_more = true;
+            break;
           }
 
-          if (!split_triggered && !b_reader.status().ok()) {
-            Status err = b_reader.status();
+          auto id_res = build_tuples->AppendSerializedRow(payload);
+          if (!id_res.ok()) {
             Cleanup();
-            return err;
+            return id_res.status();
           }
+          const uint64_t row_id = id_res.value();
+          next_in_chain.push_back(kNoNext);
+
+          const uint8_t* row_ptr = build_tuples->RowPtr(row_id);
+          const uint64_t h = build_layout.HashCompactRowRange(
+              row_ptr, 0, k, active_pair_seed, &jsonb_scratch);
+          LinkBuildRowInHt(this, row_id, h, row_ptr);
+          SyncAuxTrackedBytes();
+
+          active_build_reader.Next();
         }
 
-        // Both build & probe local readers have exited scope cleanly.
-        active_build_file.Reset();
         if (split_triggered) {
+          active_build_reader = SpillStream::Reader{};
+          active_build_file.Reset();
           active_probe_file.Reset();
+          skew_slice_has_more = false;
           ReportTelemetry();
+          spill_phase = SpillPhase::LOAD_NEXT_PAIR;
           break;
         }
 
-        // Allocate the fixed-size atomic match bitmap once the spilled build
-        // partition fits completely in memory.
+        if (!active_build_reader.Valid()) {
+          if (!active_build_reader.status().ok()) {
+            Status err = active_build_reader.status();
+            Cleanup();
+            return err;
+          }
+          skew_slice_has_more = false;
+          active_build_reader = SpillStream::Reader{};
+          active_build_file.Reset();
+        }
+
+        if (skew_slice_mode && skew_slice_has_more &&
+            NeedsCrossSliceProbeTracking() && skew_probe_state.empty()) {
+          Status skew_st;
+          AllocateSkewProbeState(active_probe_file.RecordCount(), &skew_st);
+          if (!skew_st.ok()) {
+            Cleanup();
+            return skew_st;
+          }
+        }
+
         if (build_outer && build_tuples != nullptr) {
           AllocateBuildMatched(static_cast<size_t>(build_tuples->RowCount()));
         }
@@ -439,6 +506,9 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
           return err;
         }
         spilled_probe_batch_active = false;
+        skew_probe_row_cursor = 0;
+        spilled_probe_batch_start_row = 0;
+        ResetActiveProbeCursor();
         ReportTelemetry();
         spill_phase = SpillPhase::PROBE_ACTIVE_PAIR;
         break;
@@ -532,6 +602,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
       case SpillPhase::PROBE_ACTIVE_PAIR: {
         if (!spilled_probe_batch_active) {
           spilled_probe_chunk.Reset();
+          spilled_probe_batch_start_row = skew_probe_row_cursor;
           size_t p_rows = 0;
           while (active_probe_reader.Valid() && p_rows < kStandardVectorSize) {
             if (Status st = probe_layout.DeserializeRowToChunkAt(
@@ -543,6 +614,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               return st;
             }
             ++p_rows;
+            ++skew_probe_row_cursor;
             active_probe_reader.Next();
           }
           if (!active_probe_reader.status().ok()) {
@@ -553,7 +625,7 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
 
           if (p_rows == 0) {
             active_probe_reader = SpillStream::Reader{};
-            active_probe_file.Reset();
+            suppress_unmatched_probe = false;
 
             // Release hash index immediately; retain `build_tuples` +
             // `build_matched` only when `build_outer` needs unmatched emission.
@@ -567,7 +639,22 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
               spill_phase = SpillPhase::EMIT_UNMATCHED_BUILD;
             } else {
               ReleaseInMemoryBuild();
-              spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+              if (skew_slice_has_more) {
+                spill_phase = SpillPhase::LOAD_NEXT_BUILD_SLICE;
+              } else if (needs_final_skew_probe_pass()) {
+                active_probe_reader = active_probe_file.NewReader();
+                if (!active_probe_reader.status().ok()) {
+                  Status err = active_probe_reader.status();
+                  Cleanup();
+                  return err;
+                }
+                skew_probe_row_cursor = 0;
+                spill_phase = SpillPhase::EMIT_SKEW_UNMATCHED_PROBE;
+              } else {
+                active_probe_file.Reset();
+                ReleaseSkewSliceState();
+                spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+              }
             }
             break;
           }
@@ -581,9 +668,39 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         const std::span<const Vector> payload_span =
             spilled_probe_chunk.columns().subspan(k, probe_cols);
 
-        auto probe_res = ProbeBatch(
-            key_span, payload_span, spilled_probe_chunk.size(), output,
-            active_pair_seed, &spilled_probe_local);
+        const bool use_skew_special =
+            skew_slice_mode &&
+            (join_type == JoinType::SEMI || join_type == JoinType::ANTI ||
+             join_type == JoinType::MARK || join_type == JoinType::SINGLE);
+        Result<OperatorResult> probe_res = OperatorResult::NEED_MORE_INPUT;
+        if (use_skew_special) {
+          probe_res = ProbeSkewSliceSpecialBatch(
+              key_span, payload_span, spilled_probe_chunk.size(), output,
+              active_pair_seed, spilled_probe_batch_start_row,
+              &spilled_probe_local);
+        } else {
+          suppress_unmatched_probe = (skew_slice_mode && probe_outer);
+          probe_res = ProbeBatch(
+              key_span, payload_span, spilled_probe_chunk.size(), output,
+              active_pair_seed, &spilled_probe_local);
+          if (probe_res.ok() && suppress_unmatched_probe &&
+              probe_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
+            const size_t n = spilled_probe_local.probe_matched.size();
+            for (size_t r = 0; r < n; ++r) {
+              if (spilled_probe_local.probe_matched[r] != 0) {
+                const uint64_t g_row = spilled_probe_batch_start_row + r;
+                const size_t idx = static_cast<size_t>(g_row >> 3);
+                if (idx < skew_probe_state.size()) {
+                  skew_probe_state[idx] |=
+                      static_cast<uint8_t>(1u << (g_row & 7u));
+                }
+              }
+            }
+            spilled_probe_local.probe_matched.clear();
+          }
+          suppress_unmatched_probe = false;
+        }
+
         if (!probe_res.ok()) {
           Cleanup();
           return probe_res.status();
@@ -639,6 +756,107 @@ Result<SourceResult> HashJoinState::NextSpilledOutputChunk(DataChunk* output) {
         }
 
         ReleaseInMemoryBuild();
+        if (skew_slice_has_more) {
+          spill_phase = SpillPhase::LOAD_NEXT_BUILD_SLICE;
+        } else if (needs_final_skew_probe_pass()) {
+          active_probe_reader = active_probe_file.NewReader();
+          if (!active_probe_reader.status().ok()) {
+            Status err = active_probe_reader.status();
+            Cleanup();
+            return err;
+          }
+          skew_probe_row_cursor = 0;
+          spill_phase = SpillPhase::EMIT_SKEW_UNMATCHED_PROBE;
+        } else {
+          active_probe_file.Reset();
+          ReleaseSkewSliceState();
+          spill_phase = SpillPhase::LOAD_NEXT_PAIR;
+        }
+        break;
+      }
+
+      case SpillPhase::EMIT_SKEW_UNMATCHED_PROBE: {
+        output->Reset();
+        size_t out_row = 0;
+        const bool is_anti = (join_type == JoinType::ANTI);
+        const bool is_mark = (join_type == JoinType::MARK);
+        const bool is_single = (join_type == JoinType::SINGLE);
+
+        while (active_probe_reader.Valid() && out_row < kStandardVectorSize) {
+          const uint64_t g_row = skew_probe_row_cursor++;
+          if (is_mark) {
+            if (Status st = probe_layout.DeserializeRowToChunkAt(
+                    active_probe_reader.Payload(), k, probe_cols, output,
+                    out_row, 0);
+                !st.ok()) {
+              Cleanup();
+              return st;
+            }
+            const size_t byte_idx = static_cast<size_t>(g_row >> 2);
+            const uint32_t shift = static_cast<uint32_t>((g_row & 3u) * 2u);
+            const uint8_t m_st =
+                (byte_idx < skew_probe_state.size())
+                    ? static_cast<uint8_t>(
+                          (skew_probe_state[byte_idx] >> shift) & 0x3u)
+                    : uint8_t{0};
+            Vector& mark_out = output->data(probe_cols);
+            if (m_st == 2u) {
+              mark_out.SetBool(out_row, true);
+            } else if (m_st == 1u) {
+              mark_out.SetNull(out_row);
+            } else {
+              mark_out.SetBool(out_row, false);
+            }
+            ++out_row;
+          } else {
+            const size_t b_idx = static_cast<size_t>(g_row >> 3);
+            const bool matched =
+                (b_idx < skew_probe_state.size()) &&
+                ((skew_probe_state[b_idx] &
+                  static_cast<uint8_t>(1u << (g_row & 7u))) != 0u);
+            if (!matched) {
+              if (is_single) {
+                if (Status st = probe_layout.DeserializeRowToChunkAt(
+                        active_probe_reader.Payload(), k, probe_cols, output,
+                        out_row, 0);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+                if (build_cols > 0) {
+                  NullPadChunkCols(output, out_row, probe_cols, build_cols);
+                }
+              } else {
+                if (!is_anti && build_cols > 0) {
+                  NullPadChunkCols(output, out_row, build_offset, build_cols);
+                }
+                if (Status st = probe_layout.DeserializeRowToChunkAt(
+                        active_probe_reader.Payload(), k, probe_cols, output,
+                        out_row, is_anti ? 0 : probe_offset);
+                    !st.ok()) {
+                  Cleanup();
+                  return st;
+                }
+              }
+              ++out_row;
+            }
+          }
+          active_probe_reader.Next();
+        }
+
+        if (!active_probe_reader.status().ok()) {
+          Status err = active_probe_reader.status();
+          Cleanup();
+          return err;
+        }
+        if (out_row > 0) {
+          output->SetCardinality(out_row);
+          return SourceResult::HAVE_MORE_OUTPUT;
+        }
+
+        active_probe_reader = SpillStream::Reader{};
+        active_probe_file.Reset();
+        ReleaseSkewSliceState();
         spill_phase = SpillPhase::LOAD_NEXT_PAIR;
         break;
       }

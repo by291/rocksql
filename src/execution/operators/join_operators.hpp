@@ -381,11 +381,27 @@ struct HashJoinState {
            join_type == JoinType::MARK || join_type == JoinType::SINGLE;
   }
 
+  [[nodiscard]] bool NeedsCrossSliceProbeTracking() const noexcept {
+    return PreservesUnmatchedProbe() || join_type == JoinType::SEMI;
+  }
+
+  void AllocateSkewProbeState(uint64_t probe_rows, Status* out_status) noexcept;
+  void ReleaseSkewProbeBitmap() noexcept;
+  void ReleaseSkewSliceState() noexcept;
+
   void ResetActiveProbeCursor() noexcept { spilled_probe_local.ResetCursor(); }
 
   // Streams the next output batch across spilled Grace Hash Join partition
   // pairs, unmatched build rows, and `null_key_build_file`.
   [[nodiscard]] Result<SourceResult> NextSpilledOutputChunk(DataChunk* output);
+
+  // Evaluates `SEMI`/`ANTI`/`MARK`/`SINGLE` against the active build slice when
+  // single-key skew / max-depth forces bounded BNL multi-slice streaming.
+  [[nodiscard]] Result<OperatorResult> ProbeSkewSliceSpecialBatch(
+      std::span<const Vector> key_vecs,
+      std::span<const Vector> probe_payload_vecs, size_t input_count,
+      DataChunk* output, uint64_t hash_seed, uint64_t probe_start_row,
+      HashJoinProbeLocalState* local);
 
   OperatorMemoryPool tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
@@ -441,10 +457,12 @@ struct HashJoinState {
   enum class SpillPhase : uint8_t {
     UNINITIALIZED = 0,
     LOAD_NEXT_PAIR,
+    LOAD_NEXT_BUILD_SLICE,
     STREAM_EMPTY_PROBE_BUILD,
     STREAM_EMPTY_BUILD_PROBE,
     PROBE_ACTIVE_PAIR,
     EMIT_UNMATCHED_BUILD,
+    EMIT_SKEW_UNMATCHED_PROBE,
     STREAM_NULL_KEY_BUILD,
     DONE,
   };
@@ -463,6 +481,16 @@ struct HashJoinState {
   HashJoinProbeLocalState spilled_probe_local;
   DataChunk spilled_probe_chunk;
   bool spilled_probe_batch_active = false;
+  uint64_t spilled_probe_batch_start_row = 0;
+
+  // Bounded BNL build-slice state for un-splittable single-key skew or
+  // `depth >= kMaxPartitionDepth` partitions exceeding `work_mem` / query cap.
+  bool skew_slice_mode = false;
+  bool skew_slice_has_more = false;
+  bool suppress_unmatched_probe = false;
+  std::vector<uint8_t> skew_probe_state;
+  uint64_t tracked_skew_probe_bytes = 0;
+  uint64_t skew_probe_row_cursor = 0;
 
   uint64_t reported_spilled_bytes = 0;
   uint64_t reported_spilled_uncompressed_bytes = 0;
@@ -630,8 +658,14 @@ struct NestedLoopJoinState {
 
   void ReportTelemetry() noexcept;
   void Cleanup() noexcept;
+  [[nodiscard]] Status AppendProbeOutputChunk(const DataChunk& chunk);
+  [[nodiscard]] Status SpillProbeOutputToDisk();
+  [[nodiscard]] bool CanSpillProbeOutput() const noexcept;
 
+  // Declared strictly FIRST so all collections and `SpillStream`s release
+  // memory before their owning `OperatorMemoryPool` destructs.
   OperatorMemoryPool tracker;
+  OperatorMemoryPool probe_spill_tracker;
   detail::PipelineTelemetryTable* telemetry = nullptr;
   const PhysicalPlanNode* plan_node = nullptr;
   const ExecContext* exec_ctx = nullptr;
@@ -647,7 +681,20 @@ struct NestedLoopJoinState {
   std::unique_ptr<TupleDataCollection> right_tuples;
   std::vector<uint8_t> right_matched;
   uint64_t tracked_matched_bytes = 0;
-  std::vector<DataChunk> probe_output_chunks;
+
+  // Memory-tracked and spillable `RIGHT`/`FULL` probe-phase output buffer
+  // backed by `TupleDataCollection` and `SpillStream`.
+  std::string spill_dir;
+  RowLayout probe_output_layout;
+  bool probe_output_layout_init = false;
+  std::unique_ptr<TupleDataCollection> probe_output_tuples;
+  SpillStream probe_spill_file;
+  std::string probe_ser_buf;
+  bool probe_spilled = false;
+  uint64_t probe_output_row_count = 0;
+  uint64_t reported_spilled_bytes = 0;
+  uint64_t reported_spilled_uncompressed_bytes = 0;
+  uint32_t reported_spill_runs = 0;
 
   bool build_finalized = false;
   bool probe_finalized = false;
@@ -744,6 +791,7 @@ class NestedLoopUnmatchedSource final : public PhysicalSource {
  public:
   NestedLoopUnmatchedSource(std::shared_ptr<NestedLoopJoinState> state,
                             std::vector<LogicalType> output_types);
+  ~NestedLoopUnmatchedSource() noexcept override;
 
   [[nodiscard]] const std::vector<LogicalType>& OutputTypes()
       const noexcept override {
@@ -756,7 +804,8 @@ class NestedLoopUnmatchedSource final : public PhysicalSource {
  private:
   std::shared_ptr<NestedLoopJoinState> state_;
   std::vector<LogicalType> output_types_;
-  size_t probe_chunk_cursor_ = 0;
+  std::optional<SpillStream::Reader> probe_spill_reader_;
+  uint64_t probe_row_cursor_ = 0;
   uint64_t right_cursor_ = 0;
 };
 
