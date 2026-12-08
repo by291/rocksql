@@ -652,110 +652,146 @@ TEST(PgStatActivityAndSchedulerStatsTest,
     ASSERT_NE(sched, nullptr);
     sched->EnsureStarted();
 
-    std::mutex mu;
-    std::condition_variable cv;
-    bool l2_started = false;
-    bool allow_l2_yield = false;
-    bool l0_ran = false;
-    bool l2_done = false;
+    // Heap-own all synchronization primitives and `synthetic_activity` in a
+    // `shared_ptr` captured by value by every submitted lambda so neither
+    // post-unlock `cv.notify_all()` nor an early `ASSERT_*` failure can ever
+    // cause a stack-use-after-scope.
+    struct YieldSyncState {
+      std::mutex mu;
+      std::condition_variable cv;
+      bool l2_started = false;
+      bool allow_l2_yield = false;
+      bool l0_ran = false;
+      bool l2_done = false;
+      int blockers_submitted = 0;
+      int blockers_entered = 0;
+      int blockers_exited = 0;
+      bool l2_submitted = false;
+      std::atomic<bool> release_blockers{false};
+      SessionActivity synthetic_activity{4599};
+    };
 
-    SessionActivity synthetic_activity(4599);
-    synthetic_activity.BeginStatementExecution(0);
+    auto state = std::make_shared<YieldSyncState>();
+    state->synthetic_activity.BeginStatementExecution(0);
+
+    // Guarantee every submitted blocker and L2 task unblocks and drains on all
+    // exit paths, including early `ASSERT_*` failures.
+    struct YieldCleanupGuard {
+      std::shared_ptr<YieldSyncState> st;
+      ~YieldCleanupGuard() {
+        st->release_blockers.store(true, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(st->mu);
+          st->allow_l2_yield = true;
+          st->cv.notify_all();
+        }
+        std::unique_lock<std::mutex> lk(st->mu);
+        st->cv.wait_for(lk, std::chrono::seconds(5), [&]() {
+          return st->blockers_exited >= st->blockers_submitted &&
+                 (!st->l2_submitted || st->l2_done);
+        });
+        st->synthetic_activity.EndStatementExecution();
+      }
+    } cleanup{state};
 
     // Saturate the remaining 3 compute cores temporarily with blocking L0 tasks
     // while 1 L2 task yields for a queued L0 task so `l0_waiting_count_ > 0`.
-    std::atomic<int> blockers_entered{0};
-    std::atomic<int> blockers_exited{0};
-    std::atomic<bool> release_blockers{false};
-
     for (int i = 0; i < 3; ++i) {
-      ASSERT_EQ(sched->TrySubmit(
-                    WorkloadTier::L0_OLTP,
-                    [&]() {
-                      blockers_entered.fetch_add(1, std::memory_order_release);
-                      while (!release_blockers.load(std::memory_order_acquire)) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                      }
-                      blockers_exited.fetch_add(1, std::memory_order_release);
-                    }),
-                CooperativeScheduler::SubmitStatus::ACCEPTED);
+      const auto st_submit = sched->TrySubmit(
+          WorkloadTier::L0_OLTP,
+          [state]() {
+            {
+              std::lock_guard<std::mutex> lk(state->mu);
+              ++state->blockers_entered;
+              state->cv.notify_all();
+            }
+            while (!state->release_blockers.load(std::memory_order_acquire)) {
+              std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+              std::lock_guard<std::mutex> lk(state->mu);
+              ++state->blockers_exited;
+              state->cv.notify_all();
+            }
+          });
+      if (st_submit == CooperativeScheduler::SubmitStatus::ACCEPTED) {
+        std::lock_guard<std::mutex> lk(state->mu);
+        ++state->blockers_submitted;
+      }
+      ASSERT_EQ(st_submit, CooperativeScheduler::SubmitStatus::ACCEPTED);
     }
-
-    const auto spin_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (blockers_entered.load(std::memory_order_acquire) < 3 &&
-           std::chrono::steady_clock::now() < spin_deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_EQ(blockers_entered.load(std::memory_order_acquire), 3);
-
-    ASSERT_EQ(sched->TrySubmit(
-                  WorkloadTier::L2_OLAP,
-                  [&]() {
-                    {
-                      std::lock_guard<std::mutex> lk(mu);
-                      l2_started = true;
-                    }
-                    cv.notify_all();
-                    {
-                      std::unique_lock<std::mutex> lk(mu);
-                      cv.wait(lk, [&]() { return allow_l2_yield; });
-                    }
-                    sched->YieldIfHigherPriorityWaiting(
-                        WorkloadTier::L2_OLAP, &synthetic_activity);
-                    {
-                      std::lock_guard<std::mutex> lk(mu);
-                      l2_done = true;
-                    }
-                    cv.notify_all();
-                  },
-                  /*fair_key=*/1),
-              CooperativeScheduler::SubmitStatus::ACCEPTED);
 
     {
-      std::unique_lock<std::mutex> lk(mu);
-      ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5),
-                              [&]() { return l2_started; }));
+      std::unique_lock<std::mutex> lk(state->mu);
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return state->blockers_entered == 3; }));
+    }
+
+    {
+      const auto l2_submit = sched->TrySubmit(
+          WorkloadTier::L2_OLAP,
+          [state, sched]() {
+            {
+              std::lock_guard<std::mutex> lk(state->mu);
+              state->l2_started = true;
+              state->cv.notify_all();
+            }
+            {
+              std::unique_lock<std::mutex> lk(state->mu);
+              state->cv.wait(lk, [&]() { return state->allow_l2_yield; });
+            }
+            sched->YieldIfHigherPriorityWaiting(
+                WorkloadTier::L2_OLAP, &state->synthetic_activity);
+            {
+              std::lock_guard<std::mutex> lk(state->mu);
+              state->l2_done = true;
+              state->cv.notify_all();
+            }
+          },
+          /*fair_key=*/1);
+      if (l2_submit == CooperativeScheduler::SubmitStatus::ACCEPTED) {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->l2_submitted = true;
+      }
+      ASSERT_EQ(l2_submit, CooperativeScheduler::SubmitStatus::ACCEPTED);
+    }
+
+    {
+      std::unique_lock<std::mutex> lk(state->mu);
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return state->l2_started; }));
     }
 
     // Submit an `L0_OLTP` task: all 4 compute cores are busy, so it queues
     // (`l0_waiting_count_ == 1`) until the L2 worker yields its token!
     ASSERT_EQ(sched->TrySubmit(WorkloadTier::L0_OLTP,
-                               [&]() {
-                                 {
-                                   std::lock_guard<std::mutex> lk(mu);
-                                   l0_ran = true;
-                                 }
-                                 cv.notify_all();
+                               [state]() {
+                                 std::lock_guard<std::mutex> lk(state->mu);
+                                 state->l0_ran = true;
+                                 state->cv.notify_all();
                                }),
               CooperativeScheduler::SubmitStatus::ACCEPTED);
 
     {
-      std::lock_guard<std::mutex> lk(mu);
-      allow_l2_yield = true;
+      std::lock_guard<std::mutex> lk(state->mu);
+      state->allow_l2_yield = true;
+      state->cv.notify_all();
     }
-    cv.notify_all();
 
     {
-      std::unique_lock<std::mutex> lk(mu);
-      ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5),
-                              [&]() { return l0_ran; }));
+      std::unique_lock<std::mutex> lk(state->mu);
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return state->l0_ran; }));
     }
-    release_blockers.store(true, std::memory_order_release);
+    state->release_blockers.store(true, std::memory_order_release);
 
     {
-      std::unique_lock<std::mutex> lk(mu);
-      ASSERT_TRUE(cv.wait_for(lk, std::chrono::seconds(5),
-                              [&]() { return l2_done; }));
+      std::unique_lock<std::mutex> lk(state->mu);
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return state->l2_done; }));
+      ASSERT_TRUE(state->cv.wait_for(lk, std::chrono::seconds(5),
+                                     [&]() { return state->blockers_exited == 3; }));
     }
-    const auto exit_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (blockers_exited.load(std::memory_order_acquire) < 3 &&
-           std::chrono::steady_clock::now() < exit_deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_EQ(blockers_exited.load(std::memory_order_acquire), 3);
-    synthetic_activity.EndStatementExecution();
   }
 
   {
