@@ -129,7 +129,9 @@ def parse_cmake_executable_sources(
     cleaned = "\n".join(stripped_lines)
 
     pattern = re.compile(
-        r"\badd_executable\s*\(\s*" + re.escape(target_name) + r"\b([^)]*)\)",
+        r'\badd_executable\s*\(\s*"?'
+        + re.escape(target_name)
+        + r'"?(?=\s|\))([^)]*)\)',
         re.DOTALL,
     )
     match = pattern.search(cleaned)
@@ -1130,15 +1132,36 @@ def main() -> int:
                 unit_target_missing.append(f"{target_name}:{rel_src}")
                 continue
 
-            # Compute full transitive local include closure for this test TU
-            # by expanding every direct `#include "..."` through `memo_local`.
-            direct_incs, _ = parse_includes(src_path)
-            closure: set[str] = set()
-            for inc in direct_incs:
-                closure.add(inc)
-                closure.update(memo_local.get(inc, ()))
+            # Compute full transitive local include closure for this test TU,
+            # traversing both `src/` headers (via `memo_local`) and any nested
+            # test-local `.hpp` helpers under `tests/` so indirect leaks through
+            # helper headers (e.g., `wire_test_utils.hpp`) cannot bypass Rule 2w.
+            tu_closure: set[str] = set()
+            visited_test_files: set[pathlib.Path] = {src_path.resolve()}
+            worklist: list[pathlib.Path] = [src_path]
 
-            for inc in sorted(closure):
+            while worklist:
+                cur_file = worklist.pop()
+                direct_incs, _ = parse_includes(cur_file)
+                for inc in direct_incs:
+                    tu_closure.add(inc)
+                    if inc in memo_local:
+                        tu_closure.update(memo_local[inc])
+                        continue
+
+                    # Resolve sibling or repo-relative test-local headers.
+                    for candidate in (cur_file.parent / inc, REPO_ROOT / inc):
+                        resolved = candidate.resolve()
+                        if (
+                            resolved.is_file()
+                            and resolved not in visited_test_files
+                            and tests_root.resolve() in resolved.parents
+                        ):
+                            visited_test_files.add(resolved)
+                            worklist.append(resolved)
+                            break
+
+            for inc in sorted(tu_closure):
                 if module_of(inc) in forbidden_mods or inc in forbidden_hdrs:
                     unit_target_header_leaks.append(
                         f"{target_name} ({rel_src}) -> {inc}"
