@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <filesystem>
 #include <system_error>
 #include <thread>
@@ -26,7 +27,10 @@
 #include <rocksdb/iterator.h>
 #include <rocksdb/metadata.h>
 #include <rocksdb/options.h>
+#include <rocksdb/rate_limiter.h>
 #include <rocksdb/slice.h>
+#include <rocksdb/slice_transform.h>
+#include <rocksdb/statistics.h>
 #include <rocksdb/table.h>
 #include <rocksdb/write_batch.h>
 #include <rocksdb/write_buffer_manager.h>
@@ -42,10 +46,14 @@ namespace rocksql {
 // =============================================================================
 
 struct RocksEngine::Impl {
+  static constexpr size_t kDataPrefixBytes = 6u;
+  static constexpr size_t kIndexPrefixBytes = 9u;
+
   // Declared BEFORE `db` so C++ reverse member destruction destroys `db`
-  // before `block_cache` and `write_buffer_manager`.
+  // before `block_cache`, `write_buffer_manager`, and `statistics`.
   std::shared_ptr<rocksdb::Cache> block_cache;
   std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager;
+  std::shared_ptr<rocksdb::Statistics> statistics;
 
   std::unique_ptr<rocksdb::DB> db;
   rocksdb::ColumnFamilyHandle* cf_default = nullptr;
@@ -103,6 +111,21 @@ struct RocksEngine::Impl {
       }
     }
     return cf_data;
+  }
+
+  // Returns the fixed prefix length for prefix-bloom-enabled CFs (`cf_data`
+  // uses 6-byte `[0x01][table_id:4B][0x00]`; `cf_index` uses 9-byte
+  // `[0x02][table_id:4B][index_id:4B]`), or `0` for CFs without a prefix
+  // extractor (`cf_meta`, `cf_sys`).
+  [[nodiscard]] size_t PrefixLenForCf(
+      const rocksdb::ColumnFamilyHandle* cf) const noexcept {
+    if (cf == cf_data) {
+      return kDataPrefixBytes;
+    }
+    if (cf == cf_index) {
+      return kIndexPrefixBytes;
+    }
+    return 0u;
   }
 };
 
@@ -252,8 +275,29 @@ Result<uint64_t> DecodeTsLowBuffer(const std::string& buf) {
   return ts;
 }
 
+// Enables RocksDB prefix-bloom seeks (`prefix_same_as_start = true`,
+// `total_order_seek = false`) strictly when iterating FORWARD inside a single
+// table or index prefix; backward scans (`SeekToLast()` / `Prev()`), short
+// keys, unbounded ranges, and cross-prefix spans always use total-order seek.
+bool ShouldUsePrefixSeek(size_t prefix_len, ScanDirection direction,
+                         std::string_view lower_bound,
+                         std::string_view upper_bound) noexcept {
+  if (prefix_len == 0u || direction != ScanDirection::FORWARD) {
+    return false;
+  }
+  if (lower_bound.size() < prefix_len || upper_bound.empty()) {
+    return false;
+  }
+
+  const std::string_view lower_prefix = lower_bound.substr(0, prefix_len);
+  if (upper_bound.starts_with(lower_prefix)) {
+    return true;
+  }
+  return upper_bound == KeyCodec::PrefixUpperBound(lower_prefix);
+}
+
 // RocksDB-backed concrete implementation of `StorageIterator` for UDT column
-// families (`cf_data` and `cf_index`).
+// families (`cf_data`, `cf_index`, and `cf_meta`).
 //
 // Member Lifetime Invariant:
 //   `ts_buf_`, `lower_bound_buf_`, `upper_bound_buf_`, and their corresponding
@@ -263,8 +307,9 @@ Result<uint64_t> DecodeTsLowBuffer(const std::string& buf) {
 class RocksStorageIterator final : public StorageIterator {
  public:
   RocksStorageIterator(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf,
-                       uint64_t read_ts, std::string_view start_key,
-                       std::string_view end_key, ScanReadOptions scan_opts)
+                       size_t prefix_len, uint64_t read_ts,
+                       std::string_view start_key, std::string_view end_key,
+                       ScanReadOptions scan_opts, ScanDirection direction)
       : lower_bound_buf_(start_key), upper_bound_buf_(end_key) {
     rocksdb::EncodeU64Ts(read_ts, &ts_buf_);
     ts_slice_ = rocksdb::Slice(ts_buf_);
@@ -276,6 +321,14 @@ class RocksStorageIterator final : public StorageIterator {
     read_opts.auto_readahead_size = scan_opts.auto_readahead;
     if (scan_opts.readahead_size > 0) {
       read_opts.readahead_size = scan_opts.readahead_size;
+    }
+
+    if (ShouldUsePrefixSeek(prefix_len, direction, start_key, end_key)) {
+      read_opts.prefix_same_as_start = true;
+      read_opts.total_order_seek = false;
+    } else {
+      read_opts.prefix_same_as_start = false;
+      read_opts.total_order_seek = true;
     }
 
     if (!lower_bound_buf_.empty()) {
@@ -572,7 +625,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   uint32_t eff_bg_jobs = opts.max_background_jobs;
   if (eff_bg_jobs == 0) {
     const unsigned int hw = std::thread::hardware_concurrency();
-    eff_bg_jobs = std::clamp<uint32_t>(hw / 2u, 2u, 4u);
+    eff_bg_jobs = std::clamp<uint32_t>(hw, 4u, 8u);
   } else {
     eff_bg_jobs = std::clamp<uint32_t>(eff_bg_jobs, 1u,
                                        kMaxRocksDbBackgroundJobs);
@@ -594,28 +647,84 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
         "support");
   }
 
-  // Create one explicit shared LRU Block Cache across all column families and
-  // one independent `WriteBufferManager` (`cache = nullptr`) so OLTP write
-  // memtables are bounded without silently evicting hot OLTP read blocks.
+  // Create one explicit shared LRU Block Cache reserving 25% for high-priority
+  // index/filter blocks and 75% for hot OLTP data blocks, plus one independent
+  // stalling `WriteBufferManager` (`cache = nullptr`, `allow_stall = true`) so
+  // OLTP write bursts stay strictly bounded without evicting hot read blocks.
+  rocksdb::LRUCacheOptions cache_opts;
+  cache_opts.capacity = static_cast<size_t>(eff_block_cache_bytes);
+  cache_opts.high_pri_pool_ratio = 0.25;
   std::shared_ptr<rocksdb::Cache> block_cache =
-      rocksdb::NewLRUCache(static_cast<size_t>(eff_block_cache_bytes));
+      rocksdb::NewLRUCache(cache_opts);
+
   auto write_buffer_manager = std::make_shared<rocksdb::WriteBufferManager>(
-      static_cast<size_t>(eff_write_buffer_bytes), /*cache=*/nullptr);
+      static_cast<size_t>(eff_write_buffer_bytes), /*cache=*/nullptr,
+      /*allow_stall=*/true);
+
+  auto statistics = rocksdb::CreateDBStatistics();
+  if (statistics != nullptr) {
+    statistics->set_stats_level(rocksdb::StatsLevel::kExceptDetailedTimers);
+  }
 
   rocksdb::DBOptions db_options;
   db_options.create_if_missing = true;
   db_options.create_missing_column_families = true;
   db_options.write_buffer_manager = write_buffer_manager;
+  db_options.statistics = statistics;
   db_options.max_background_jobs = static_cast<int>(eff_bg_jobs);
 
   // Native RocksDB UDT handles version ordering and `full_history_ts_low`
   // pruning internally without a stateful single-threaded CompactionFilter,
   // unlocking parallel subcompactions across large LSM ranges.
-  db_options.max_subcompactions = 4;
+  db_options.max_subcompactions =
+      std::clamp<uint32_t>(eff_bg_jobs / 2u, 1u, 4u);
+
+  // Smooth OS page-cache writeback to prevent latency spikes during large
+  // compaction or WAL flushes.
+  constexpr uint64_t kSyncChunkBytes = 1ULL << 20;  // 1 MiB
+  db_options.bytes_per_sync = kSyncChunkBytes;
+  db_options.wal_bytes_per_sync = kSyncChunkBytes;
+
+  const uint64_t eff_rate_limit =
+      std::min(opts.rate_limit_bytes_per_sec, kMaxRocksDbRateLimitBytesPerSec);
+  if (eff_rate_limit > 0) {
+    db_options.rate_limiter.reset(rocksdb::NewGenericRateLimiter(
+        static_cast<int64_t>(eff_rate_limit),
+        /*refill_period_us=*/100'000,
+        /*fairness=*/10,
+        rocksdb::RateLimiter::Mode::kWritesOnly,
+        /*auto_tuned=*/true));
+  }
+
+  constexpr uint64_t kOneMiB = 1ULL << 20;
+  constexpr uint64_t kFourMiB = 4ULL << 20;
+  constexpr uint64_t kSixtyFourMiB = 64ULL << 20;
+  const size_t sys_meta_wbs = static_cast<size_t>(
+      std::clamp<uint64_t>(eff_write_buffer_bytes / 16u, kOneMiB, kFourMiB));
+  const size_t data_index_wbs = static_cast<size_t>(
+      std::clamp<uint64_t>(eff_write_buffer_bytes / 4u, kFourMiB, kSixtyFourMiB));
+
+  auto configure_active_table_factory =
+      [&](rocksdb::ColumnFamilyOptions* cf_opts, size_t block_size_bytes,
+          int bloom_bits_per_key) {
+        rocksdb::BlockBasedTableOptions table_opts;
+        table_opts.block_size = block_size_bytes;
+        table_opts.filter_policy.reset(rocksdb::NewBloomFilterPolicy(
+            bloom_bits_per_key, /*use_block_based_builder=*/false));
+        table_opts.whole_key_filtering = true;
+        table_opts.block_cache = block_cache;
+        table_opts.cache_index_and_filter_blocks = true;
+        table_opts.cache_index_and_filter_blocks_with_high_priority = true;
+        table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
+        cf_opts->table_factory.reset(
+            rocksdb::NewBlockBasedTableFactory(table_opts));
+      };
 
   // Non-UDT options for the unused `default` RocksDB sentinel CF.
   rocksdb::ColumnFamilyOptions cf_default_options;
   cf_default_options.compression = rocksdb::kLZ4Compression;
+  cf_default_options.write_buffer_size = static_cast<size_t>(kOneMiB);
+  cf_default_options.max_write_buffer_number = 2;
 
   rocksdb::BlockBasedTableOptions cf_default_table_opts;
   cf_default_table_opts.block_cache = block_cache;
@@ -627,17 +736,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   //     reads of `meta:last_commit_ts`, `seq_val:<sid>`, and `stats:<tid>`.
   rocksdb::ColumnFamilyOptions cf_sys_options;
   cf_sys_options.compression = rocksdb::kLZ4Compression;
-
-  rocksdb::BlockBasedTableOptions cf_sys_table_opts;
-  cf_sys_table_opts.block_size = kCfIndexBlockSizeBytes;
-  cf_sys_table_opts.filter_policy.reset(
-      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
-  cf_sys_table_opts.whole_key_filtering = true;
-  cf_sys_table_opts.block_cache = block_cache;
-  cf_sys_table_opts.cache_index_and_filter_blocks = true;
-  cf_sys_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
-  cf_sys_options.table_factory.reset(
-      rocksdb::NewBlockBasedTableFactory(cf_sys_table_opts));
+  cf_sys_options.write_buffer_size = sys_meta_wbs;
+  cf_sys_options.max_write_buffer_number = 2;
+  configure_active_table_factory(&cf_sys_options, kCfIndexBlockSizeBytes, 10);
 
   // `cf_meta` (MVCC-versioned catalog definitions, `0x03` prefix):
   //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
@@ -648,23 +749,15 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   cf_meta_options.num_levels = 7;
   cf_meta_options.compression = rocksdb::kLZ4Compression;
   cf_meta_options.bottommost_compression = rocksdb::kLZ4Compression;
-
-  rocksdb::BlockBasedTableOptions cf_meta_table_opts;
-  cf_meta_table_opts.block_size = kCfIndexBlockSizeBytes;
-  cf_meta_table_opts.filter_policy.reset(
-      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
-  cf_meta_table_opts.whole_key_filtering = true;
-  cf_meta_table_opts.block_cache = block_cache;
-  cf_meta_table_opts.cache_index_and_filter_blocks = true;
-  cf_meta_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
-  cf_meta_options.table_factory.reset(
-      rocksdb::NewBlockBasedTableFactory(cf_meta_table_opts));
+  cf_meta_options.write_buffer_size = sys_meta_wbs;
+  cf_meta_options.max_write_buffer_number = 2;
+  configure_active_table_factory(&cf_meta_options, kCfIndexBlockSizeBytes, 10);
 
   // `cf_data` (table rows, `0x01` prefix):
   //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
+  //   - 6-byte fixed prefix extractor (`[0x01][table_id: 4B BE][0x00]`) +
+  //     10-bit Whole-Key Full Bloom Filter (`whole_key_filtering = true`).
   //   - 16 KiB data blocks for HTAP sequential scan density.
-  //   - 10-bit Whole-Key Full Bloom Filter (`whole_key_filtering = true`)
-  //     accelerated directly by `DB::Get` and `DB::MultiGet`.
   //   - Tiered compression: L0/L1 LZ4 (hot OLTP) + L2..L6/bottommost ZSTD
   //     (warm/cold HTAP storage density).
   rocksdb::ColumnFamilyOptions cf_data_options;
@@ -682,40 +775,28 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
       rocksdb::kZSTD,            // L6
   };
   cf_data_options.bottommost_compression = rocksdb::kZSTD;
-
-  rocksdb::BlockBasedTableOptions cf_data_table_opts;
-  cf_data_table_opts.block_size = kCfDataBlockSizeBytes;
-  cf_data_table_opts.filter_policy.reset(
-      rocksdb::NewBloomFilterPolicy(10, /*use_block_based_builder=*/false));
-  cf_data_table_opts.whole_key_filtering = true;
-  cf_data_table_opts.block_cache = block_cache;
-  cf_data_table_opts.cache_index_and_filter_blocks = true;
-  cf_data_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
-  cf_data_options.table_factory.reset(
-      rocksdb::NewBlockBasedTableFactory(cf_data_table_opts));
+  cf_data_options.write_buffer_size = data_index_wbs;
+  cf_data_options.max_write_buffer_number = 4;
+  cf_data_options.prefix_extractor.reset(
+      rocksdb::NewFixedPrefixTransform(Impl::kDataPrefixBytes));
+  configure_active_table_factory(&cf_data_options, kCfDataBlockSizeBytes, 10);
 
   // `cf_index` (secondary & unique index entries, `0x02` prefix):
   //   - Native 64-bit User-Defined Timestamps (`BytewiseComparatorWithU64Ts`).
-  //   - 4 KiB data blocks + 14-bit Whole-Key Full Bloom Filter tuned for
-  //     high-selectivity OLTP index point probes and short range lookups.
-  //   - All-level LZ4 to keep index decompression latency minimal.
+  //   - 9-byte fixed prefix extractor (`[0x02][table_id:4B][index_id:4B]`) +
+  //     14-bit Whole-Key Full Bloom Filter tuned for high-selectivity probes.
+  //   - 4 KiB data blocks + all-level LZ4 to keep index decompression minimal.
   rocksdb::ColumnFamilyOptions cf_index_options;
   cf_index_options.comparator = rocksdb::BytewiseComparatorWithU64Ts();
   cf_index_options.persist_user_defined_timestamps = true;
   cf_index_options.num_levels = 7;
   cf_index_options.compression = rocksdb::kLZ4Compression;
   cf_index_options.bottommost_compression = rocksdb::kLZ4Compression;
-
-  rocksdb::BlockBasedTableOptions cf_index_table_opts;
-  cf_index_table_opts.block_size = kCfIndexBlockSizeBytes;
-  cf_index_table_opts.filter_policy.reset(
-      rocksdb::NewBloomFilterPolicy(14, /*use_block_based_builder=*/false));
-  cf_index_table_opts.whole_key_filtering = true;
-  cf_index_table_opts.block_cache = block_cache;
-  cf_index_table_opts.cache_index_and_filter_blocks = true;
-  cf_index_table_opts.pin_l0_filter_and_index_blocks_in_cache = true;
-  cf_index_options.table_factory.reset(
-      rocksdb::NewBlockBasedTableFactory(cf_index_table_opts));
+  cf_index_options.write_buffer_size = data_index_wbs;
+  cf_index_options.max_write_buffer_number = 4;
+  cf_index_options.prefix_extractor.reset(
+      rocksdb::NewFixedPrefixTransform(Impl::kIndexPrefixBytes));
+  configure_active_table_factory(&cf_index_options, kCfIndexBlockSizeBytes, 14);
 
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
       {rocksdb::kDefaultColumnFamilyName, cf_default_options},
@@ -830,6 +911,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   auto impl = std::make_unique<Impl>();
   impl->block_cache = std::move(block_cache);
   impl->write_buffer_manager = std::move(write_buffer_manager);
+  impl->statistics = std::move(statistics);
   impl->db = std::move(db);
   impl->cf_default = cf_default;
   impl->cf_meta = cf_meta;
@@ -867,6 +949,80 @@ uint64_t RocksEngine::WriteBufferUsageBytes() const noexcept {
   return (impl_ != nullptr && impl_->write_buffer_manager != nullptr)
              ? impl_->write_buffer_manager->memory_usage()
              : 0u;
+}
+
+void RocksEngine::SetBlockCacheCapacity(size_t new_capacity_bytes) noexcept {
+  if (impl_ != nullptr && impl_->block_cache != nullptr) {
+    impl_->block_cache->SetCapacity(new_capacity_bytes);
+  }
+}
+
+RocksStorageStats RocksEngine::GetStorageStats() const noexcept {
+  RocksStorageStats stats;
+  stats.block_cache_capacity_bytes = BlockCacheCapacityBytes();
+  stats.block_cache_usage_bytes = BlockCacheUsageBytes();
+  stats.write_buffer_capacity_bytes = WriteBufferCapacityBytes();
+  stats.write_buffer_usage_bytes = WriteBufferUsageBytes();
+
+  if (impl_ == nullptr) {
+    return stats;
+  }
+
+  if (impl_->statistics != nullptr) {
+    stats.block_cache_hits =
+        impl_->statistics->getTickerCount(rocksdb::BLOCK_CACHE_HIT);
+    stats.block_cache_misses =
+        impl_->statistics->getTickerCount(rocksdb::BLOCK_CACHE_MISS);
+  }
+
+  if (impl_->db == nullptr) {
+    return stats;
+  }
+
+  const std::string l0_prop =
+      rocksdb::DB::Properties::kNumFilesAtLevelPrefix + "0";
+  std::string prop_str;
+  for (rocksdb::ColumnFamilyHandle* cf :
+       {impl_->cf_data, impl_->cf_index, impl_->cf_meta, impl_->cf_sys}) {
+    if (cf == nullptr) {
+      continue;
+    }
+    if (impl_->db->GetProperty(cf, l0_prop, &prop_str)) {
+      uint64_t l0_val = 0;
+      const char* begin = prop_str.data();
+      const char* end = begin + prop_str.size();
+      const auto [ptr, ec] = std::from_chars(begin, end, l0_val);
+      if (ec == std::errc{} && ptr == end) {
+        stats.l0_file_count += l0_val;
+      }
+    }
+    uint64_t val = 0;
+    if (impl_->db->GetIntProperty(
+            cf, rocksdb::DB::Properties::kEstimatePendingCompactionBytes,
+            &val)) {
+      stats.pending_compaction_bytes += val;
+    }
+    if (impl_->db->GetIntProperty(
+            cf, rocksdb::DB::Properties::kIsWriteStopped, &val) &&
+        val != 0) {
+      stats.is_write_stopped = true;
+    }
+    if (impl_->db->GetIntProperty(
+            cf, rocksdb::DB::Properties::kActualDelayedWriteRate, &val)) {
+      stats.delayed_write_rate_bps =
+          std::max(stats.delayed_write_rate_bps, val);
+    }
+    if (impl_->db->GetIntProperty(
+            cf, rocksdb::DB::Properties::kTotalSstFilesSize, &val)) {
+      stats.total_sst_bytes += val;
+    }
+    if (impl_->db->GetIntProperty(
+            cf, rocksdb::DB::Properties::kCurSizeAllMemTables, &val)) {
+      stats.cur_size_all_mem_tables += val;
+    }
+  }
+
+  return stats;
 }
 
 void RocksEngine::NotifyDataRangeDeleted() noexcept {
@@ -1243,12 +1399,21 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
   const rocksdb::Slice start_ts_slice(start_ts_buf);
   const rocksdb::Slice end_ts_slice(end_ts_buf);
 
+  rocksdb::ColumnFamilyHandle* cf = impl_->DataCfForKey(logical_key);
+  const size_t prefix_len = impl_->PrefixLenForCf(cf);
+
   rocksdb::ReadOptions read_opts;
   read_opts.iter_start_ts = &start_ts_slice;
   read_opts.timestamp = &end_ts_slice;
+  if (prefix_len > 0u && logical_key.size() >= prefix_len) {
+    read_opts.prefix_same_as_start = true;
+    read_opts.total_order_seek = false;
+  } else {
+    read_opts.prefix_same_as_start = false;
+    read_opts.total_order_seek = true;
+  }
 
-  std::unique_ptr<rocksdb::Iterator> iter(
-      impl_->db->NewIterator(read_opts, impl_->DataCfForKey(logical_key)));
+  std::unique_ptr<rocksdb::Iterator> iter(impl_->db->NewIterator(read_opts, cf));
   if (!iter) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -1290,10 +1455,12 @@ Result<bool> RocksEngine::HasPutInTimestampRange(std::string_view logical_key,
 
 std::unique_ptr<StorageIterator> RocksEngine::NewStorageIterator(
     std::string_view cf_key_hint, uint64_t read_ts, std::string_view start_key,
-    std::string_view end_key, ScanReadOptions scan_opts) const {
+    std::string_view end_key, ScanReadOptions scan_opts,
+    ScanDirection direction) const {
+  rocksdb::ColumnFamilyHandle* cf = impl_->DataCfForKey(cf_key_hint);
   return std::make_unique<RocksStorageIterator>(
-      impl_->db.get(), impl_->DataCfForKey(cf_key_hint), read_ts, start_key,
-      end_key, scan_opts);
+      impl_->db.get(), cf, impl_->PrefixLenForCf(cf), read_ts, start_key,
+      end_key, scan_opts, direction);
 }
 
 // =============================================================================

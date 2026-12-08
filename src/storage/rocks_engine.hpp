@@ -12,11 +12,11 @@
 // Data is partitioned across four dedicated Column Families alongside RocksDB's
 // required `default` Column Family:
 //   - `cf_data`  (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned table rows
-//                (`0x01` prefix), 16 KiB data blocks, 10-bit Whole-Key Full
-//                Bloom Filter, L0/L1 LZ4 + L2..L6/bottommost ZSTD.
+//                (`0x01` prefix), 16 KiB data blocks, 6-byte Prefix + 10-bit
+//                Whole-Key Full Bloom Filter, L0/L1 LZ4 + L2..L6/bottommost ZSTD.
 //   - `cf_index` (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned secondary
 //                & unique index entries (`0x02` prefix), 4 KiB data blocks,
-//                14-bit Whole-Key Full Bloom Filter, all-level LZ4.
+//                9-byte Prefix + 14-bit Whole-Key Full Bloom Filter, all-level LZ4.
 //   - `cf_sys`   (non-UDT, LZ4, 10-bit Bloom): Non-transactional runtime
 //                watermarks (`meta:last_commit_ts`, sequence counters, stats,
 //                deferred drops, bootstrap sentinel).
@@ -58,11 +58,30 @@ class RocksEngineTestAccess;
 
 // Tuning options for `RocksEngine::Open`. Zero values select safe HTAP
 // defaults (128 MiB shared LRU block cache, 64 MiB independent write-buffer
-// budget, and `clamp(hardware_concurrency / 2, 2, 4)` background jobs).
+// budget, `clamp(hardware_concurrency, 4, 8)` background jobs, and unthrottled
+// background writes when `rate_limit_bytes_per_sec == 0`).
 struct RocksEngineOptions {
   uint64_t block_cache_bytes = 0;
   uint64_t write_buffer_bytes = 0;
   uint32_t max_background_jobs = 0;
+  uint64_t rate_limit_bytes_per_sec = 0;
+};
+
+// Live snapshot of RocksDB cache, write-buffer, SST, and stall telemetry
+// collected by `RocksEngine::GetStorageStats()`.
+struct RocksStorageStats {
+  uint64_t block_cache_capacity_bytes = 0;
+  uint64_t block_cache_usage_bytes = 0;
+  uint64_t block_cache_hits = 0;
+  uint64_t block_cache_misses = 0;
+  uint64_t write_buffer_capacity_bytes = 0;
+  uint64_t write_buffer_usage_bytes = 0;
+  uint64_t l0_file_count = 0;
+  uint64_t pending_compaction_bytes = 0;
+  bool is_write_stopped = false;
+  uint64_t delayed_write_rate_bps = 0;
+  uint64_t total_sst_bytes = 0;
+  uint64_t cur_size_all_mem_tables = 0;
 };
 
 // Opaque, RocksDB-free atomic write batch bound to a `RocksEngine` instance.
@@ -146,11 +165,14 @@ class RocksEngine final : public StorageAccess {
     return data_dir_;
   }
 
-  // Shared block-cache and write-buffer-manager telemetry (bytes).
+  // Shared block-cache and write-buffer-manager telemetry (bytes) and elastic
+  // cache resizing.
   [[nodiscard]] uint64_t BlockCacheCapacityBytes() const noexcept;
   [[nodiscard]] uint64_t BlockCacheUsageBytes() const noexcept;
   [[nodiscard]] uint64_t WriteBufferCapacityBytes() const noexcept;
   [[nodiscard]] uint64_t WriteBufferUsageBytes() const noexcept;
+  void SetBlockCacheCapacity(size_t new_capacity_bytes) noexcept;
+  [[nodiscard]] RocksStorageStats GetStorageStats() const noexcept;
 
   // Constructs a new `StorageWriteBatch` bound to this engine.
   [[nodiscard]] StorageWriteBatch NewWriteBatch() const {
@@ -239,11 +261,13 @@ class RocksEngine final : public StorageAccess {
   // Opens a RocksDB-free `StorageIterator` over the UDT CF owning
   // `cf_key_hint`, scoped to MVCC snapshot `read_ts` and logical key bounds
   // `[start_key, end_key)` (empty `start_key`/`end_key` denotes unbounded end),
-  // applying HTAP cache/readahead hints from `scan_opts`.
+  // applying HTAP cache/readahead hints from `scan_opts` and prefix-bloom vs
+  // total-order seek selection for `direction`.
   [[nodiscard]] std::unique_ptr<StorageIterator> NewStorageIterator(
       std::string_view cf_key_hint, uint64_t read_ts,
       std::string_view start_key, std::string_view end_key,
-      ScanReadOptions scan_opts = kOltpScanReadOptions) const;
+      ScanReadOptions scan_opts = kOltpScanReadOptions,
+      ScanDirection direction = ScanDirection::FORWARD) const;
 
   // Inspects `cf_data` SST metadata to collect up to `max_splits - 1` sorted,
   // deduplicated **interior** logical split keys strictly inside table

@@ -41,6 +41,8 @@ inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
     16ULL * 1024ULL * 1024ULL * 1024ULL;
 
 inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
+inline constexpr uint64_t kMaxRocksDbRateLimitBytesPerSec =
+    10ULL * 1024ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
 
 // Unified instance memory budget bounds: `0` disables
@@ -207,13 +209,17 @@ struct DbConfig {
   //     `[4 MiB, 16 GiB]`). Accounted independently of `block_cache_bytes` so
   //     OLTP write bursts do not silently evict hot OLTP read blocks.
   //   - `rocksdb_max_background_jobs`: RocksDB background flush + compaction
-  //     concurrency (`0` = auto `clamp(hw / 2, 2, 4)`; range `[0, 64]`).
+  //     concurrency (`0` = auto `clamp(hw, 4, 8)`; range `[0, 64]`).
+  //   - `rocksdb_rate_limit_bytes_per_sec`: RocksDB background flush &
+  //     compaction write rate ceiling in bytes/sec (`0` = disabled in embedded
+  //     `DbConfig{}` for deterministic unit tests; range `[0, 10 GiB/s]`).
   //   - `max_concurrent_olap_queries`: maximum concurrent heavy analytical
   //     queries admitted simultaneously across all sessions (`0` = auto
   //     `max(1, core_worker_threads / 2)`; range `[0, 1024]`).
   uint64_t block_cache_bytes = kDefaultBlockCacheBytes;
   uint64_t rocksdb_write_buffer_bytes = kDefaultRocksDbWriteBufferBytes;
   uint32_t rocksdb_max_background_jobs = 0;
+  uint64_t rocksdb_rate_limit_bytes_per_sec = 0;
   uint32_t max_concurrent_olap_queries = 0;
 
   // Optional unified instance memory ceiling coordinating RocksDB caches/

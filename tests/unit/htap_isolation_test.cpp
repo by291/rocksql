@@ -153,7 +153,7 @@ TEST(HtapIsolationTest, H1RocksEngineConfigAndCliValidation) {
   const rocksdb::DBOptions db_opts =
       RocksEngineTestAccess::Db(eng.get())->GetDBOptions();
   EXPECT_EQ(db_opts.max_background_jobs, 3);
-  EXPECT_EQ(db_opts.max_subcompactions, 4u);
+  EXPECT_EQ(db_opts.max_subcompactions, 1u);
 
   // 2. Verify CLI flag parsing and bounds validation (including `0` defaults).
   {

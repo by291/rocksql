@@ -65,7 +65,7 @@ TxnIterator::TxnIterator(const RocksEngine* engine,
       !start_key_.empty() ? std::string_view(start_key_)
                           : std::string_view(end_key_);
   db_iter_ = engine->NewStorageIterator(cf_hint, read_ts, start_key_, end_key_,
-                                        scan_read_opts);
+                                        scan_read_opts, dir_);
   if (!db_iter_) {
     status_ = Status::Error(
         SqlState::INTERNAL_ERROR,

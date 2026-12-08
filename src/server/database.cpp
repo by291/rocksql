@@ -200,6 +200,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   normalized.rocksdb_max_background_jobs = std::min(
       normalized.rocksdb_max_background_jobs, kMaxRocksDbBackgroundJobs);
+  normalized.rocksdb_rate_limit_bytes_per_sec = std::min(
+      normalized.rocksdb_rate_limit_bytes_per_sec,
+      kMaxRocksDbRateLimitBytesPerSec);
   normalized.max_concurrent_olap_queries = std::min(
       normalized.max_concurrent_olap_queries, kMaxConcurrentOlapQueriesCeiling);
 
@@ -207,6 +210,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       .block_cache_bytes = normalized.block_cache_bytes,
       .write_buffer_bytes = normalized.rocksdb_write_buffer_bytes,
       .max_background_jobs = normalized.rocksdb_max_background_jobs,
+      .rate_limit_bytes_per_sec = normalized.rocksdb_rate_limit_bytes_per_sec,
   };
   auto engine_res = RocksEngine::Open(normalized.data_dir, rocks_opts);
   if (!engine_res.ok()) {

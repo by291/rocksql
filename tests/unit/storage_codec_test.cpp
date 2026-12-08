@@ -4,21 +4,34 @@
 //   - RocksEngine (cf_meta / cf_data creation, reopening, WriteBatch, GetMeta, NewDataIterator)
 
 #include <gtest/gtest.h>
+#include <rocksdb/advanced_cache.h>
 #include <rocksdb/comparator.h>
+#include <rocksdb/db.h>
+#include <rocksdb/options.h>
+#include <rocksdb/rate_limiter.h>
+#include <rocksdb/slice_transform.h>
+#include <rocksdb/statistics.h>
 #include <rocksdb/table.h>
+#include <rocksdb/write_buffer_manager.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
@@ -392,7 +405,13 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
 
   // Verify DB-level parallel subcompactions enabled by native UDT.
   auto* db = RocksEngineTestAccess::Db(eng.get());
-  EXPECT_EQ(db->GetDBOptions().max_subcompactions, 4u);
+  const uint32_t expected_bg_jobs =
+      std::clamp<uint32_t>(std::thread::hardware_concurrency(), 4u, 8u);
+  const uint32_t expected_subcompactions =
+      std::clamp<uint32_t>(expected_bg_jobs / 2u, 1u, 4u);
+  EXPECT_EQ(db->GetDBOptions().max_background_jobs,
+            static_cast<int>(expected_bg_jobs));
+  EXPECT_EQ(db->GetDBOptions().max_subcompactions, expected_subcompactions);
 
   // Verify `cf_data` UDT comparator, tiered compression (L0/L1 LZ4, L2+/bottommost Zstd),
   // 16 KiB block size, and Whole-Key Full Bloom Filter.
@@ -889,4 +908,432 @@ TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
     EXPECT_EQ(visited, types.size());
     EXPECT_TRUE(read_cursor.empty());
   }
+}
+
+TEST(RocksEngineHtapTuningTest,
+     PrefixExtractorForwardBackwardAndUpperBoundExactness) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_rocks_prefix_bloom_test";
+  std::filesystem::remove_all(tmp);
+
+  auto eng_res = RocksEngine::Open(tmp.string());
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto eng = std::move(eng_res).value();
+
+  auto* db = RocksEngineTestAccess::Db(eng.get());
+  ASSERT_NE(db, nullptr);
+
+  // Verify fixed prefix extractors on `cf_data` (6B) and `cf_index` (9B), while
+  // preserving whole-key Bloom filtering and leaving `cf_meta`/`cf_sys`
+  // without a prefix extractor.
+  {
+    const rocksdb::Options data_opts =
+        db->GetOptions(RocksEngineTestAccess::CfData(eng.get()));
+    ASSERT_NE(data_opts.prefix_extractor, nullptr);
+    EXPECT_FALSE(data_opts.prefix_extractor->InDomain(rocksdb::Slice("12345")));
+    EXPECT_TRUE(data_opts.prefix_extractor->InDomain(rocksdb::Slice("123456")));
+    EXPECT_EQ(
+        data_opts.prefix_extractor->Transform(rocksdb::Slice("123456789")),
+        rocksdb::Slice("123456"));
+    const auto* data_bbto =
+        data_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+    ASSERT_NE(data_bbto, nullptr);
+    EXPECT_TRUE(data_bbto->whole_key_filtering);
+
+    const rocksdb::Options index_opts =
+        db->GetOptions(RocksEngineTestAccess::CfIndex(eng.get()));
+    ASSERT_NE(index_opts.prefix_extractor, nullptr);
+    EXPECT_FALSE(
+        index_opts.prefix_extractor->InDomain(rocksdb::Slice("12345678")));
+    EXPECT_TRUE(
+        index_opts.prefix_extractor->InDomain(rocksdb::Slice("123456789")));
+    EXPECT_EQ(
+        index_opts.prefix_extractor->Transform(rocksdb::Slice("1234567890ab")),
+        rocksdb::Slice("123456789"));
+    const auto* index_bbto =
+        index_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+    ASSERT_NE(index_bbto, nullptr);
+    EXPECT_TRUE(index_bbto->whole_key_filtering);
+
+    const rocksdb::Options meta_opts =
+        db->GetOptions(RocksEngineTestAccess::CfMeta(eng.get()));
+    EXPECT_EQ(meta_opts.prefix_extractor, nullptr);
+
+    const rocksdb::Options sys_opts =
+        db->GetOptions(RocksEngineTestAccess::CfSys(eng.get()));
+    EXPECT_EQ(sys_opts.prefix_extractor, nullptr);
+  }
+
+  // Populate 3 tables (`cf_data`) and 3 secondary indexes (`cf_index`) flushed
+  // across separate SSTs so prefix bloom filters are exercised on disk.
+  struct KvPair {
+    std::string key;
+    std::string val;
+  };
+  constexpr uint32_t kTableIds[3] = {10, 11, 12};
+  constexpr uint32_t kIndexIds[3] = {1, 2, 3};
+  constexpr int32_t kRowsPerTable = 10;
+
+  std::vector<std::vector<KvPair>> table_rows(3);
+  std::vector<std::vector<KvPair>> index_rows(3);
+  std::vector<KvPair> all_data_rows;
+
+  TxnManager mgr(eng.get(), /*sync_wal=*/false);
+  rocksdb::FlushOptions flush_opts;
+  flush_opts.wait = true;
+
+  for (size_t t = 0; t < 3; ++t) {
+    auto txn = mgr.Begin();
+    for (int32_t i = 0; i < kRowsPerTable; ++i) {
+      std::string dk = KeyCodec::EncodeTableLogicalKey(
+          kTableIds[t], std::vector<Value>{Value::MakeInt4(i)});
+      std::string dv = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeInt4(static_cast<int32_t>(t * 100 + i))});
+      ASSERT_TRUE(txn->BufferPut(dk, dv, WriteIntent::INSERT).ok());
+      table_rows[t].push_back({dk, dv});
+      all_data_rows.push_back({std::move(dk), std::move(dv)});
+
+      std::string ik = KeyCodec::EncodeNonUniqueIndexKey(
+          kTableIds[t], kIndexIds[t], std::vector<Value>{Value::MakeInt4(i * 10)},
+          std::vector<bool>{false}, std::vector<Value>{Value::MakeInt4(i)});
+      std::string iv = KeyCodec::EncodeIndexValue(false, {});
+      ASSERT_TRUE(txn->BufferPut(ik, iv, WriteIntent::INSERT).ok());
+      index_rows[t].push_back({std::move(ik), std::move(iv)});
+    }
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(mgr.Commit(txn.get()).ok());
+
+    ASSERT_TRUE(
+        db->Flush(flush_opts, RocksEngineTestAccess::CfData(eng.get())).ok());
+    ASSERT_TRUE(
+        db->Flush(flush_opts, RocksEngineTestAccess::CfIndex(eng.get())).ok());
+  }
+
+  // Also persist a catalog key in `cf_meta` to verify non-prefixed CF scans.
+  const std::string meta_k = KeyCodec::EncodeMetaTableKey(10);
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    wb.PutUdt(meta_k, /*ts=*/1, "meta_payload");
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+  }
+
+  const uint64_t read_ts = mgr.CurrentTimestamp();
+
+  auto collect_storage_fwd =
+      [&](std::string_view hint, std::string_view start_key,
+          std::string_view end_key) -> std::vector<KvPair> {
+    auto it = eng->NewStorageIterator(hint, read_ts, start_key, end_key,
+                                      kOltpScanReadOptions,
+                                      ScanDirection::FORWARD);
+    EXPECT_NE(it, nullptr);
+    if (start_key.empty()) {
+      it->SeekToFirst();
+    } else {
+      it->Seek(start_key);
+    }
+    std::vector<KvPair> out;
+    while (it->Valid()) {
+      out.push_back({std::string(it->Key()), std::string(it->Value())});
+      it->Next();
+    }
+    EXPECT_TRUE(it->status().ok()) << it->status().message();
+    return out;
+  };
+
+  auto collect_storage_bwd =
+      [&](std::string_view hint, std::string_view start_key,
+          std::string_view end_key) -> std::vector<KvPair> {
+    auto it = eng->NewStorageIterator(hint, read_ts, start_key, end_key,
+                                      kOltpScanReadOptions,
+                                      ScanDirection::BACKWARD);
+    EXPECT_NE(it, nullptr);
+    it->SeekToLast();
+    std::vector<KvPair> out;
+    while (it->Valid()) {
+      out.push_back({std::string(it->Key()), std::string(it->Value())});
+      it->Prev();
+    }
+    EXPECT_TRUE(it->status().ok()) << it->status().message();
+    return out;
+  };
+
+  auto expect_kv_eq = [](const std::vector<KvPair>& actual,
+                         const std::vector<KvPair>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_EQ(actual[i].key, expected[i].key);
+      EXPECT_EQ(actual[i].val, expected[i].val);
+    }
+  };
+
+  // 1 & 2. Forward & backward full-table scans on all 3 tables (both direct
+  // `NewStorageIterator` and `TxnIterator` via `Transaction::ScanRange`).
+  auto reader = mgr.Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+  for (size_t t = 0; t < 3; ++t) {
+    const std::string pfx = KeyCodec::EncodeTablePrefix(kTableIds[t]);
+    const std::string upper = KeyCodec::PrefixUpperBound(pfx);
+
+    std::vector<KvPair> rev_expected = table_rows[t];
+    std::reverse(rev_expected.begin(), rev_expected.end());
+
+    expect_kv_eq(collect_storage_fwd(pfx, pfx, upper), table_rows[t]);
+    expect_kv_eq(collect_storage_bwd(pfx, pfx, upper), rev_expected);
+
+    // Intra-prefix sub-range forward & backward scans.
+    const std::string sub_lo = table_rows[t][2].key;
+    const std::string sub_hi = table_rows[t][7].key;
+    std::vector<KvPair> sub_expected(table_rows[t].begin() + 2,
+                                     table_rows[t].begin() + 7);
+    std::vector<KvPair> sub_rev = sub_expected;
+    std::reverse(sub_rev.begin(), sub_rev.end());
+    expect_kv_eq(collect_storage_fwd(pfx, sub_lo, sub_hi), sub_expected);
+    expect_kv_eq(collect_storage_bwd(pfx, sub_lo, sub_hi), sub_rev);
+
+    auto txn_fwd = reader->ScanRange(pfx, upper, ScanDirection::FORWARD);
+    std::vector<KvPair> txn_fwd_out;
+    for (; txn_fwd->Valid(); txn_fwd->Next()) {
+      txn_fwd_out.push_back(
+          {std::string(txn_fwd->LogicalKey()), std::string(txn_fwd->Value())});
+    }
+    ASSERT_TRUE(txn_fwd->status().ok()) << txn_fwd->status().message();
+    expect_kv_eq(txn_fwd_out, table_rows[t]);
+
+    auto txn_bwd = reader->ScanRange(pfx, upper, ScanDirection::BACKWARD);
+    std::vector<KvPair> txn_bwd_out;
+    for (; txn_bwd->Valid(); txn_bwd->Next()) {
+      txn_bwd_out.push_back(
+          {std::string(txn_bwd->LogicalKey()), std::string(txn_bwd->Value())});
+    }
+    ASSERT_TRUE(txn_bwd->status().ok()) << txn_bwd->status().message();
+    expect_kv_eq(txn_bwd_out, rev_expected);
+  }
+
+  // 3. Forward & backward full-index scans + point `GetAtTimestamp` /
+  // `MultiGetAtTimestamp` / `HasPutInTimestampRange` exactness.
+  for (size_t t = 0; t < 3; ++t) {
+    const std::string ipfx =
+        KeyCodec::EncodeIndexPrefix(kTableIds[t], kIndexIds[t]);
+    const std::string iupper = KeyCodec::PrefixUpperBound(ipfx);
+
+    std::vector<KvPair> rev_expected = index_rows[t];
+    std::reverse(rev_expected.begin(), rev_expected.end());
+
+    expect_kv_eq(collect_storage_fwd(ipfx, ipfx, iupper), index_rows[t]);
+    expect_kv_eq(collect_storage_bwd(ipfx, ipfx, iupper), rev_expected);
+
+    auto txn_bwd = reader->ScanRange(ipfx, iupper, ScanDirection::BACKWARD);
+    std::vector<KvPair> txn_bwd_out;
+    for (; txn_bwd->Valid(); txn_bwd->Next()) {
+      txn_bwd_out.push_back(
+          {std::string(txn_bwd->LogicalKey()), std::string(txn_bwd->Value())});
+    }
+    ASSERT_TRUE(txn_bwd->status().ok()) << txn_bwd->status().message();
+    expect_kv_eq(txn_bwd_out, rev_expected);
+  }
+
+  {
+    std::string val_out;
+    uint64_t commit_ts = 0;
+    auto got = eng->GetAtTimestamp(table_rows[1][4].key, read_ts, &val_out,
+                                   &commit_ts);
+    ASSERT_TRUE(got.ok()) << got.status().message();
+    EXPECT_TRUE(got.value());
+    EXPECT_EQ(val_out, table_rows[1][4].val);
+
+    const std::string missing_key = KeyCodec::EncodeTableLogicalKey(
+        kTableIds[1], std::vector<Value>{Value::MakeInt4(9999)});
+    auto miss = eng->GetAtTimestamp(missing_key, read_ts, &val_out);
+    ASSERT_TRUE(miss.ok());
+    EXPECT_FALSE(miss.value());
+
+    std::vector<std::string_view> mg_keys = {
+        table_rows[0][3].key,
+        missing_key,
+        table_rows[2][7].key,
+        index_rows[1][5].key,
+    };
+    std::vector<std::optional<std::string>> mg_vals;
+    std::vector<uint64_t> mg_ts;
+    std::vector<bool> mg_found;
+    ASSERT_TRUE(
+        eng->MultiGetAtTimestamp(mg_keys, read_ts, &mg_vals, &mg_ts, &mg_found)
+            .ok());
+    ASSERT_EQ(mg_found.size(), 4u);
+    EXPECT_TRUE(mg_found[0] && mg_vals[0] == table_rows[0][3].val);
+    EXPECT_FALSE(mg_found[1]);
+    EXPECT_TRUE(mg_found[2] && mg_vals[2] == table_rows[2][7].val);
+    EXPECT_TRUE(mg_found[3] && mg_vals[3] == index_rows[1][5].val);
+
+    auto has_put = eng->HasPutInTimestampRange(table_rows[0][0].key, 1, read_ts);
+    ASSERT_TRUE(has_put.ok());
+    EXPECT_TRUE(has_put.value());
+    auto no_put = eng->HasPutInTimestampRange(missing_key, 1, read_ts);
+    ASSERT_TRUE(no_put.ok());
+    EXPECT_FALSE(no_put.value());
+  }
+
+  // 4. Unbounded and cross-prefix scans across all 3 tables return all rows.
+  {
+    std::vector<KvPair> all_rev = all_data_rows;
+    std::reverse(all_rev.begin(), all_rev.end());
+
+    const std::string pfx0 = KeyCodec::EncodeTablePrefix(kTableIds[0]);
+    const std::string upper2 =
+        KeyCodec::PrefixUpperBound(KeyCodec::EncodeTablePrefix(kTableIds[2]));
+
+    expect_kv_eq(collect_storage_fwd(pfx0, "", ""), all_data_rows);
+    expect_kv_eq(collect_storage_bwd(pfx0, "", ""), all_rev);
+    expect_kv_eq(collect_storage_fwd(pfx0, pfx0, upper2), all_data_rows);
+    expect_kv_eq(collect_storage_bwd(pfx0, pfx0, upper2), all_rev);
+
+    const std::string meta_pfx = KeyCodec::EncodeMetaPrefix();
+    const std::string meta_upper = KeyCodec::EncodeMetaPrefixUpperBound();
+    auto meta_res = collect_storage_fwd(meta_pfx, meta_pfx, meta_upper);
+    ASSERT_EQ(meta_res.size(), 1u);
+    EXPECT_EQ(meta_res[0].key, meta_k);
+    EXPECT_EQ(meta_res[0].val, "meta_payload");
+  }
+
+  mgr.Abort(reader.get());
+  eng.reset();
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(RocksEngineHtapTuningTest,
+     ElasticBlockCacheResizeAndStorageStatsReporting) {
+  const auto tmp = std::filesystem::temp_directory_path() /
+                   "rocksql_rocks_htap_stats_test";
+  std::filesystem::remove_all(tmp);
+
+  constexpr uint64_t kCache16MiB = 16ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kCache8MiB = 8ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kWbm16MiB = 16ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t kRate50MiBps = 50ULL * 1024ULL * 1024ULL;
+
+  const RocksEngineOptions opts{
+      .block_cache_bytes = kCache16MiB,
+      .write_buffer_bytes = kWbm16MiB,
+      .max_background_jobs = 4,
+      .rate_limit_bytes_per_sec = kRate50MiBps,
+  };
+  auto eng_res = RocksEngine::Open(tmp.string(), opts);
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto eng = std::move(eng_res).value();
+
+  auto* db = RocksEngineTestAccess::Db(eng.get());
+  ASSERT_NE(db, nullptr);
+  const rocksdb::DBOptions db_opts = db->GetDBOptions();
+  ASSERT_NE(db_opts.rate_limiter, nullptr);
+  // With `auto_tuned = true`, RocksDB `GenericRateLimiter` starts at
+  // `rate_limit / 2` and scales dynamically in `[rate_limit / 20, rate_limit]`.
+  EXPECT_EQ(db_opts.rate_limiter->GetBytesPerSecond(),
+            static_cast<int64_t>(kRate50MiBps / 2u));
+  EXPECT_EQ(db_opts.bytes_per_sync, 1ULL << 20);
+  EXPECT_EQ(db_opts.wal_bytes_per_sync, 1ULL << 20);
+  ASSERT_NE(db_opts.statistics, nullptr);
+  EXPECT_EQ(db_opts.statistics->get_stats_level(),
+            rocksdb::StatsLevel::kExceptDetailedTimers);
+  EXPECT_EQ(db_opts.max_background_jobs, 4);
+  EXPECT_EQ(db_opts.max_subcompactions, 2u);
+
+  for (rocksdb::ColumnFamilyHandle* cf : {
+           RocksEngineTestAccess::CfData(eng.get()),
+           RocksEngineTestAccess::CfIndex(eng.get()),
+           RocksEngineTestAccess::CfMeta(eng.get()),
+           RocksEngineTestAccess::CfSys(eng.get()),
+       }) {
+    const rocksdb::Options cf_opts = db->GetOptions(cf);
+    const auto* bbto =
+        cf_opts.table_factory->GetOptions<rocksdb::BlockBasedTableOptions>();
+    ASSERT_NE(bbto, nullptr);
+    EXPECT_TRUE(bbto->cache_index_and_filter_blocks);
+    EXPECT_TRUE(bbto->cache_index_and_filter_blocks_with_high_priority);
+    EXPECT_TRUE(bbto->pin_l0_filter_and_index_blocks_in_cache);
+  }
+
+  // Verify per-CF memtable sizing derived from `kWbm16MiB`.
+  {
+    const rocksdb::Options default_opts =
+        db->GetOptions(db->DefaultColumnFamily());
+    EXPECT_EQ(default_opts.write_buffer_size, 1ULL << 20);
+    EXPECT_EQ(default_opts.max_write_buffer_number, 2);
+
+    const rocksdb::Options sys_opts =
+        db->GetOptions(RocksEngineTestAccess::CfSys(eng.get()));
+    EXPECT_EQ(sys_opts.write_buffer_size, 1ULL << 20);
+    EXPECT_EQ(sys_opts.max_write_buffer_number, 2);
+
+    const rocksdb::Options meta_opts =
+        db->GetOptions(RocksEngineTestAccess::CfMeta(eng.get()));
+    EXPECT_EQ(meta_opts.write_buffer_size, 1ULL << 20);
+    EXPECT_EQ(meta_opts.max_write_buffer_number, 2);
+
+    const rocksdb::Options data_opts =
+        db->GetOptions(RocksEngineTestAccess::CfData(eng.get()));
+    EXPECT_EQ(data_opts.write_buffer_size, 4ULL << 20);
+    EXPECT_EQ(data_opts.max_write_buffer_number, 4);
+
+    const rocksdb::Options index_opts =
+        db->GetOptions(RocksEngineTestAccess::CfIndex(eng.get()));
+    EXPECT_EQ(index_opts.write_buffer_size, 4ULL << 20);
+    EXPECT_EQ(index_opts.max_write_buffer_number, 4);
+  }
+
+  // Write rows, flush to L0 SSTs, and read rows to populate block cache stats.
+  const std::string payload(256, 'A');
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    for (int32_t i = 0; i < 64; ++i) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          1, std::vector<Value>{Value::MakeInt4(i)});
+      std::string val = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i), Value::MakeText(payload)});
+      wb.PutUdt(lk, /*ts=*/1, val);
+    }
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+    rocksdb::FlushOptions fo;
+    fo.wait = true;
+    ASSERT_TRUE(
+        db->Flush(fo, RocksEngineTestAccess::CfData(eng.get())).ok());
+  }
+
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int32_t i = 0; i < 64; ++i) {
+      std::string lk = KeyCodec::EncodeTableLogicalKey(
+          1, std::vector<Value>{Value::MakeInt4(i)});
+      std::string val;
+      auto res = eng->GetAtTimestamp(lk, /*read_ts=*/1, &val);
+      ASSERT_TRUE(res.ok());
+      ASSERT_TRUE(res.value());
+    }
+  }
+
+  // Write one unflushed row so active memtable telemetry is also populated.
+  {
+    StorageWriteBatch wb = eng->NewWriteBatch();
+    wb.PutUdt(KeyCodec::EncodeTableLogicalKey(
+                  1, std::vector<Value>{Value::MakeInt4(999)}),
+              /*ts=*/2,
+              RowCodec::EncodeLiveRow(
+                  1, std::vector<Value>{Value::MakeInt4(999),
+                                        Value::MakeText(payload)}));
+    ASSERT_TRUE(eng->WriteBatch(&wb, /*sync_wal=*/false).ok());
+  }
+
+  const RocksStorageStats stats = eng->GetStorageStats();
+  EXPECT_EQ(stats.block_cache_capacity_bytes, kCache16MiB);
+  EXPECT_EQ(stats.write_buffer_capacity_bytes, kWbm16MiB);
+  EXPECT_GT(stats.block_cache_hits + stats.block_cache_misses, 0u);
+  EXPECT_GT(stats.total_sst_bytes, 0u);
+  EXPECT_GT(stats.l0_file_count, 0u);
+  EXPECT_GT(stats.cur_size_all_mem_tables, 0u);
+  EXPECT_FALSE(stats.is_write_stopped);
+
+  eng->SetBlockCacheCapacity(kCache8MiB);
+  EXPECT_EQ(eng->BlockCacheCapacityBytes(), kCache8MiB);
+  EXPECT_EQ(eng->GetStorageStats().block_cache_capacity_bytes, kCache8MiB);
+
+  eng.reset();
+  std::filesystem::remove_all(tmp);
 }
