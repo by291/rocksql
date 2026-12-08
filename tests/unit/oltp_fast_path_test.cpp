@@ -581,7 +581,8 @@ TEST(OltpFastPathTest, H6OptimizerOltpFastPathAndSafetyGuards) {
       sess->Execute("CREATE TABLE chk_t (id INT PRIMARY KEY, v INT CHECK (v > 0))")
           .ok());
 
-  auto run_opt = [&](std::string_view sql) -> OptimizerStats {
+  auto run_opt = [&](std::string_view sql)
+      -> std::pair<OptimizerStats, std::unique_ptr<LogicalPlanNode>> {
     auto parsed = Parser::Parse(sql);
     EXPECT_TRUE(parsed.ok()) << parsed.status().message();
     auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
@@ -595,44 +596,67 @@ TEST(OltpFastPathTest, H6OptimizerOltpFastPathAndSafetyGuards) {
     ctx.stats = &stats;
     auto opt = Optimizer::Optimize(std::move(logical).value(), ctx);
     EXPECT_NE(opt, nullptr);
-    return stats;
+    return {stats, std::move(opt)};
+  };
+
+  auto has_empty_values = [](const LogicalPlanNode* node) -> bool {
+    return node != nullptr &&
+           AnyLogicalPlanNode(*node, [](const LogicalPlanNode& n) {
+             return n.kind == LogicalPlanKind::VALUES &&
+                    static_cast<const LogicalValues&>(n).rows.empty();
+           });
   };
 
   // 1. Simple single-table PK SELECT, UPDATE, DELETE, and INSERT VALUES MUST
-  //    take the OLTP fast path (`rewrite_iterations == 0`).
+  //    converge in a single feature-gated dirty-flag iteration (`== 1`) with
+  //    zero false-positive mutations.
   {
-    auto st_sel = run_opt("SELECT v FROM fast_t WHERE id = 1 + 2");
-    EXPECT_EQ(st_sel.rewrite_iterations, 0u);
+    auto [st_sel, p_sel] = run_opt("SELECT v FROM fast_t WHERE id = 1 + 2");
+    EXPECT_EQ(st_sel.rewrite_iterations, 1u);
     EXPECT_TRUE(st_sel.rewrite_converged);
 
-    auto st_upd = run_opt("UPDATE fast_t SET v = 99 WHERE id = 5");
-    EXPECT_EQ(st_upd.rewrite_iterations, 0u);
+    auto [st_upd, p_upd] = run_opt("UPDATE fast_t SET v = 99 WHERE id = 5");
+    EXPECT_EQ(st_upd.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_upd.rewrite_converged);
 
-    auto st_del = run_opt("DELETE FROM fast_t WHERE id = 5");
-    EXPECT_EQ(st_del.rewrite_iterations, 0u);
+    auto [st_del, p_del] = run_opt("DELETE FROM fast_t WHERE id = 5");
+    EXPECT_EQ(st_del.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_del.rewrite_converged);
 
-    auto st_ins = run_opt("INSERT INTO fast_t VALUES (1, 10)");
-    EXPECT_EQ(st_ins.rewrite_iterations, 0u);
+    auto [st_ins, p_ins] = run_opt("INSERT INTO fast_t VALUES (1, 10)");
+    EXPECT_EQ(st_ins.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_ins.rewrite_converged);
   }
 
-  // 2. Safety guards: CHECK constraints, same-column contradictions, `IS NULL`,
-  //    `NOT IN`, and joins MUST fall through to the full Stage 2 optimizer
-  //    (`rewrite_iterations >= 1`).
+  // 2. Safety invariants: CHECK contradictions, same-column contradictions,
+  //    PK `IS NULL`, `NOT IN`, and joins all run cleanly through the unified
+  //    feature-gated Stage 2 loop and produce the expected optimized plans.
   {
-    EXPECT_GE(run_opt("SELECT v FROM chk_t WHERE v < 0").rewrite_iterations,
-              1u);
-    EXPECT_GE(run_opt("SELECT v FROM fast_t WHERE id = 1 AND id = 2")
-                  .rewrite_iterations,
-              1u);
-    EXPECT_GE(run_opt("SELECT v FROM fast_t WHERE id IS NULL").rewrite_iterations,
-              1u);
-    EXPECT_GE(
-        run_opt("SELECT v FROM fast_t WHERE id NOT IN (1, 2)").rewrite_iterations,
-        1u);
-    EXPECT_GE(
-        run_opt("SELECT a.id FROM fast_t a JOIN fast_t b ON a.id = b.id")
-            .rewrite_iterations,
-        1u);
+    auto [st_chk, p_chk] = run_opt("SELECT v FROM chk_t WHERE v < 0");
+    EXPECT_GE(st_chk.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_chk.rewrite_converged);
+    EXPECT_TRUE(has_empty_values(p_chk.get()));
+
+    auto [st_contra, p_contra] =
+        run_opt("SELECT v FROM fast_t WHERE id = 1 AND id = 2");
+    EXPECT_GE(st_contra.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_contra.rewrite_converged);
+    EXPECT_TRUE(has_empty_values(p_contra.get()));
+
+    auto [st_null, p_null] = run_opt("SELECT v FROM fast_t WHERE id IS NULL");
+    EXPECT_GE(st_null.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_null.rewrite_converged);
+    EXPECT_TRUE(has_empty_values(p_null.get()));
+
+    auto [st_notin, p_notin] =
+        run_opt("SELECT v FROM fast_t WHERE id NOT IN (1, 2)");
+    EXPECT_GE(st_notin.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_notin.rewrite_converged);
+
+    auto [st_join, p_join] =
+        run_opt("SELECT a.id FROM fast_t a JOIN fast_t b ON a.id = b.id");
+    EXPECT_GE(st_join.rewrite_iterations, 1u);
+    EXPECT_TRUE(st_join.rewrite_converged);
   }
 }
 

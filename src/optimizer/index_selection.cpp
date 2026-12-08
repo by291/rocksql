@@ -190,7 +190,7 @@ bool AreBoundExprsEquivalentForIndex(const BoundExpr& a,
 
 // Safety caps on compile-time `OR` / `IN` multi-range expansion so massive
 // lists fall back gracefully to `SeqScan` rather than blowing up plan size.
-constexpr size_t kMaxIndexOrBranches = 1024;
+using optimizer_detail::kMaxIndexOrBranches;
 constexpr size_t kMaxIndexCrossProductBranches = 64;
 
 // Normalized indexable constraint extracted from one conjunct over `LogicalGet`:
@@ -2097,15 +2097,6 @@ std::unique_ptr<LogicalPlanNode> SelectIndexesInSubtree(
 std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
   return SelectIndexesInSubtree(std::move(plan), nullptr, false, ctx);
-}
-
-std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-    uint64_t snapshot_read_ts) {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  return SelectIndexesInPlan(std::move(plan), ctx);
 }
 
 std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(

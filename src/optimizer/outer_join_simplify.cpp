@@ -131,7 +131,8 @@ std::vector<std::unique_ptr<BoundExpr>> FilterContextBySide(
 // Top-down recursive outer-join simplifier. `above_preds` holds read-only
 // flattened AND conjuncts known to evaluate to `TRUE` above `node`.
 void SimplifyRecursive(LogicalPlanNode* node,
-                       std::vector<std::unique_ptr<BoundExpr>> above_preds) {
+                       std::vector<std::unique_ptr<BoundExpr>> above_preds,
+                       bool* changed) {
   if (node == nullptr) {
     return;
   }
@@ -149,7 +150,8 @@ void SimplifyRecursive(LogicalPlanNode* node,
         }
       }
       if (!filter.children.empty()) {
-        SimplifyRecursive(filter.children[0].get(), std::move(above_preds));
+        SimplifyRecursive(filter.children[0].get(), std::move(above_preds),
+                          changed);
       }
       return;
     }
@@ -198,7 +200,8 @@ void SimplifyRecursive(LogicalPlanNode* node,
         }
       }
 
-      SimplifyRecursive(proj.children[0].get(), std::move(mapped_preds));
+      SimplifyRecursive(proj.children[0].get(), std::move(mapped_preds),
+                        changed);
       return;
     }
 
@@ -208,7 +211,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
       }
       LogicalPlanNode* inner = node->children[0].get();
       if (SubqueryHasSimplificationBarrier(inner)) {
-        SimplifyRecursive(inner, {});
+        SimplifyRecursive(inner, {}, changed);
         return;
       }
 
@@ -247,7 +250,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
         }
       }
 
-      SimplifyRecursive(inner, std::move(mapped_preds));
+      SimplifyRecursive(inner, std::move(mapped_preds), changed);
       return;
     }
 
@@ -269,6 +272,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
           AnyPredicateRejectsNulls(above_preds, right_bindings);
 
       // Apply sound outer-join downgrades based on null-rejection above `join`.
+      const JoinType prev_type = join.join_type;
       if (join.join_type == JoinType::LEFT && rejects_right) {
         join.join_type = JoinType::INNER;
       } else if (join.join_type == JoinType::RIGHT && rejects_left) {
@@ -285,6 +289,9 @@ void SimplifyRecursive(LogicalPlanNode* node,
           // right columns are NULL) while preserving unmatched right rows.
           join.join_type = JoinType::RIGHT;
         }
+      }
+      if (join.join_type != prev_type && changed != nullptr) {
+        *changed = true;
       }
 
       // Collect read-only flattened `ON` conjuncts for cascading into children.
@@ -315,8 +322,9 @@ void SimplifyRecursive(LogicalPlanNode* node,
           left_ctx.push_back(p->Clone());
           right_ctx.push_back(p->Clone());
         }
-        SimplifyRecursive(join.children[0].get(), std::move(left_ctx));
-        SimplifyRecursive(join.children[1].get(), std::move(right_ctx));
+        SimplifyRecursive(join.children[0].get(), std::move(left_ctx), changed);
+        SimplifyRecursive(join.children[1].get(), std::move(right_ctx),
+                          changed);
       } else if (join.join_type == JoinType::LEFT ||
                  join.join_type == JoinType::SEMI ||
                  join.join_type == JoinType::ANTI) {
@@ -326,24 +334,25 @@ void SimplifyRecursive(LogicalPlanNode* node,
         // zero matches to the outer `LEFT`/`SEMI`/`ANTI` join, so `on_preds`
         // is sound read-only null-rejection context for `right`!
         auto left_ctx = FilterContextBySide(above_preds, left_bindings);
-        SimplifyRecursive(join.children[0].get(), std::move(left_ctx));
-        SimplifyRecursive(join.children[1].get(), std::move(on_preds));
+        SimplifyRecursive(join.children[0].get(), std::move(left_ctx), changed);
+        SimplifyRecursive(join.children[1].get(), std::move(on_preds), changed);
       } else if (join.join_type == JoinType::RIGHT) {
         // Symmetric mirror of `LEFT`.
         auto right_ctx = FilterContextBySide(above_preds, right_bindings);
-        SimplifyRecursive(join.children[0].get(), std::move(on_preds));
-        SimplifyRecursive(join.children[1].get(), std::move(right_ctx));
+        SimplifyRecursive(join.children[0].get(), std::move(on_preds), changed);
+        SimplifyRecursive(join.children[1].get(), std::move(right_ctx),
+                          changed);
       } else if (join.join_type == JoinType::MARK ||
                  join.join_type == JoinType::SINGLE) {
         // NEVER downgrade `MARK` or `SINGLE` to `INNER`: `MARK` preserves all
         // left rows with a 2VL/3VL flag and `SINGLE` enforces SQLSTATE `21000`.
         auto left_ctx = FilterContextBySide(above_preds, left_bindings);
-        SimplifyRecursive(join.children[0].get(), std::move(left_ctx));
-        SimplifyRecursive(join.children[1].get(), {});
+        SimplifyRecursive(join.children[0].get(), std::move(left_ctx), changed);
+        SimplifyRecursive(join.children[1].get(), {}, changed);
       } else {
         // Remaining `FULL` join: neither side's NULL-padded rows can be dropped.
-        SimplifyRecursive(join.children[0].get(), {});
-        SimplifyRecursive(join.children[1].get(), {});
+        SimplifyRecursive(join.children[0].get(), {}, changed);
+        SimplifyRecursive(join.children[1].get(), {}, changed);
       }
       return;
     }
@@ -355,8 +364,8 @@ void SimplifyRecursive(LogicalPlanNode* node,
         const std::unordered_set<ColumnBinding> left_bindings(
             dj.children[0]->bindings.begin(), dj.children[0]->bindings.end());
         auto left_ctx = FilterContextBySide(above_preds, left_bindings);
-        SimplifyRecursive(dj.children[0].get(), std::move(left_ctx));
-        SimplifyRecursive(dj.children[1].get(), {});
+        SimplifyRecursive(dj.children[0].get(), std::move(left_ctx), changed);
+        SimplifyRecursive(dj.children[1].get(), {}, changed);
       }
       return;
     }
@@ -365,14 +374,16 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::LOCK_ROWS:
       if (!node->children.empty()) {
-        SimplifyRecursive(node->children[0].get(), std::move(above_preds));
+        SimplifyRecursive(node->children[0].get(), std::move(above_preds),
+                          changed);
       }
       return;
 
     case LogicalPlanKind::CTE_ANCHOR:
       if (node->children.size() >= 2) {
-        SimplifyRecursive(node->children[0].get(), {});
-        SimplifyRecursive(node->children[1].get(), std::move(above_preds));
+        SimplifyRecursive(node->children[0].get(), {}, changed);
+        SimplifyRecursive(node->children[1].get(), std::move(above_preds),
+                          changed);
       }
       return;
 
@@ -388,7 +399,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE:
       for (const auto& ch : node->children) {
-        SimplifyRecursive(ch.get(), {});
+        SimplifyRecursive(ch.get(), {}, changed);
       }
       return;
 
@@ -544,13 +555,18 @@ bool RejectsNulls(
 
 std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan) {
+  return SimplifyOuterJoinsInPlan(std::move(plan), nullptr);
+}
+
+std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed) {
   if (plan == nullptr) {
     return nullptr;
   }
 
   // Walk the top-level logical plan tree top-down; nested subqueries inside
   // `BoundSubqueryExpr` are optimized independently when compiled.
-  SimplifyRecursive(plan.get(), {});
+  SimplifyRecursive(plan.get(), {}, changed);
   return plan;
 }
 

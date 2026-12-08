@@ -656,4 +656,89 @@ TEST(OptimizerContextRewriteLoopTest, LogicalPlanVisitorAndSharedHelpers) {
   EXPECT_EQ(postorder[2], LogicalPlanKind::LIMIT);
 }
 
+TEST(OptimizerContextRewriteLoopTest,
+     PreJoinOrderLargeInPreservesSiblingPkIndexAndReordersGlobally) {
+  auto dir = FreshTestDir("rocksql_pre_join_large_in");
+  DbConfig cfg;
+  cfg.data_dir = dir.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok());
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE t_in (id INT PRIMARY KEY, u INT, pad TEXT)");
+  ExecOk(*sess, "CREATE TABLE t_dim (k INT PRIMARY KEY, label TEXT)");
+  ExecOk(*sess,
+         "INSERT INTO t_in SELECT g, g % 500, 'pad_' || g::TEXT "
+         "FROM generate_series(1, 500) AS g");
+  ExecOk(*sess,
+         "INSERT INTO t_dim SELECT g, 'dim_' || g::TEXT "
+         "FROM generate_series(1, 500) AS g");
+  ExecOk(*sess, "ANALYZE t_in");
+  ExecOk(*sess, "ANALYZE t_dim");
+
+  std::string in_list;
+  for (int i = 1; i <= 80; ++i) {
+    if (i > 1) in_list += ", ";
+    in_list += std::to_string(i);
+  }
+
+  OptimizerContext ctx;
+  ctx.catalog = db->catalog()->View();
+
+  // 1. Sibling PK predicate written AFTER an unindexed large `IN` MUST flush
+  //    below the inserted `SEMI` join onto `LogicalGet` so `SelectIndexesInPlan`
+  //    still picks a PK `IndexScan` alongside the hash `SEMI` join.
+  {
+    const std::string sql =
+        "SELECT id, pad FROM t_in WHERE u IN (" + in_list + ") AND id = 5";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
+      return n.kind == LogicalPlanKind::INDEX_SCAN;
+    }));
+
+    const std::string exp = ExplainSqlWithCtx(*db, sql, ctx);
+    EXPECT_NE(exp.find("IndexScan"), std::string::npos) << exp;
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    ASSERT_EQ(res.value()[0].rows.size(), 1u);
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt4(), 5);
+  }
+
+  // 2. Indexed column `IN` list (`<= 1024` branches) MUST NOT be prematurely
+  //    rewritten to a `SEMI` join; `SelectIndexesInPlan` absorbs it into a
+  //    multi-range PK `IndexScan`.
+  {
+    const std::string sql = "SELECT id, pad FROM t_in WHERE id IN (" + in_list + ")";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
+      return n.kind == LogicalPlanKind::INDEX_SCAN;
+    }));
+  }
+
+  // 3. Multi-table join + unindexed large `IN` rewrites to a `SEMI` join
+  //    before `ReorderJoinsInPlan` and executes with exact results.
+  {
+    const std::string sql =
+        "SELECT t_in.id, t_dim.label "
+        "FROM t_in JOIN t_dim ON t_in.id = t_dim.k "
+        "WHERE t_in.u IN (" + in_list + ")";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+
+    auto res = sess->Execute(sql);
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows.size(), 80u);
+  }
+}
+
 }  // namespace

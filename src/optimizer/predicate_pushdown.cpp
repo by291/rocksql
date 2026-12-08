@@ -634,23 +634,24 @@ void CollectCteConsumerSites(std::unique_ptr<LogicalPlanNode>* slot,
 // Deduplicates structurally identical non-volatile, subquery-free AND-conjuncts
 // in-place (preserving original left-to-right order). In SQL 3VL, `x AND x` is
 // identical to `x` (including runtime faults on the same rows) whenever `x` is
-// deterministic and side-effect free.
-void DeduplicateSafeConjuncts(std::vector<std::unique_ptr<BoundExpr>>* preds) {
+// deterministic and side-effect free. Returns true iff at least one duplicate
+// conjunct was removed.
+bool DeduplicateSafeConjuncts(std::vector<std::unique_ptr<BoundExpr>>* preds) {
   if (preds == nullptr || preds->size() <= 1) {
-    return;
+    return false;
   }
 
   std::vector<std::unique_ptr<BoundExpr>> unique_preds;
   unique_preds.reserve(preds->size());
+  bool removed_dup = false;
+
   for (auto& p : *preds) {
     if (p == nullptr) {
       continue;
     }
     const bool safe_to_dedup =
         !optimizer_detail::ExprHasVolatile(p.get()) &&
-        !AnyBoundExpr(*p, [](const BoundExpr& n) {
-          return n.kind == BoundExprKind::SUBQUERY;
-        });
+        !optimizer_detail::ExprHasSubquery(p.get());
     bool is_dup = false;
     if (safe_to_dedup) {
       for (const auto& existing : unique_preds) {
@@ -662,18 +663,29 @@ void DeduplicateSafeConjuncts(std::vector<std::unique_ptr<BoundExpr>>* preds) {
     }
     if (!is_dup) {
       unique_preds.push_back(std::move(p));
+    } else {
+      removed_dup = true;
     }
   }
   *preds = std::move(unique_preds);
+  return removed_dup;
+}
+
+inline void MarkChanged(bool* changed) noexcept {
+  if (changed != nullptr) {
+    *changed = true;
+  }
 }
 
 std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
     std::unique_ptr<LogicalPlanNode> node,
-    std::vector<std::unique_ptr<BoundExpr>> preds) {
+    std::vector<std::unique_ptr<BoundExpr>> preds, bool* changed = nullptr) {
   if (preds.empty() || node == nullptr) {
     return node;
   }
-  DeduplicateSafeConjuncts(&preds);
+  if (DeduplicateSafeConjuncts(&preds)) {
+    MarkChanged(changed);
+  }
   if (preds.empty()) {
     return node;
   }
@@ -684,15 +696,16 @@ std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
 std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     std::unique_ptr<LogicalPlanNode> node,
     std::vector<std::unique_ptr<BoundExpr>> incoming_preds,
-    bool has_above_guard = false);
+    bool has_above_guard = false, bool* changed = nullptr);
 
 std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     std::unique_ptr<LogicalJoin> join,
     std::vector<std::unique_ptr<BoundExpr>> incoming_preds,
-    bool has_above_guard) {
+    bool has_above_guard, bool* changed) {
   if (join->children.size() < 2 || join->children[0] == nullptr ||
       join->children[1] == nullptr) {
-    return WrapWithFilterIfNonEmpty(std::move(join), std::move(incoming_preds));
+    return WrapWithFilterIfNonEmpty(std::move(join), std::move(incoming_preds),
+                                    changed);
   }
 
   const std::unordered_set<ColumnBinding> left_bindings(
@@ -700,9 +713,12 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
   const std::unordered_set<ColumnBinding> right_bindings(
       join->children[1]->bindings.begin(), join->children[1]->bindings.end());
   const bool had_on_cond = (join->condition != nullptr);
+  const JoinType prev_join_type = join->join_type;
+  const size_t orig_in_count = incoming_preds.size();
 
   std::vector<std::unique_ptr<BoundExpr>> on_preds;
   FlattenAndConjuncts(std::move(join->condition), &on_preds);
+  const size_t orig_on_count = on_preds.size();
 
   std::vector<std::unique_ptr<BoundExpr>> left_push;
   std::vector<std::unique_ptr<BoundExpr>> right_push;
@@ -843,6 +859,16 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
     }
   }
 
+  // Report mutation iff any predicate moved across the join boundary (into
+  // left/right children, from WHERE into ON, or from ON into stay_above) or
+  // `CROSS` was upgraded to `INNER`.
+  if (!left_push.empty() || !right_push.empty() ||
+      new_on_preds.size() != orig_on_count ||
+      stay_above.size() != orig_in_count ||
+      join->join_type != prev_join_type) {
+    MarkChanged(changed);
+  }
+
   auto has_unsafe_pred =
       [](const std::vector<std::unique_ptr<BoundExpr>>& preds) {
         for (const auto& p : preds) {
@@ -857,10 +883,11 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       };
   const bool child_guard = has_above_guard || has_unsafe_pred(stay_above) ||
                            has_unsafe_pred(new_on_preds);
-  join->children[0] = PushDownRecursive(std::move(join->children[0]),
-                                        std::move(left_push), child_guard);
+  join->children[0] = PushDownRecursive(
+      std::move(join->children[0]), std::move(left_push), child_guard, changed);
   join->children[1] = PushDownRecursive(std::move(join->children[1]),
-                                        std::move(right_push), child_guard);
+                                        std::move(right_push), child_guard,
+                                        changed);
   join->schema = LogicalJoin::JoinOutputSchema(
       join->join_type, join->children[0]->schema, join->children[1]->schema,
       join->mark_col_name);
@@ -877,13 +904,14 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
         std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
   }
 
-  return WrapWithFilterIfNonEmpty(std::move(join), std::move(stay_above));
+  return WrapWithFilterIfNonEmpty(std::move(join), std::move(stay_above),
+                                  changed);
 }
 
 std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     std::unique_ptr<LogicalPlanNode> node,
     std::vector<std::unique_ptr<BoundExpr>> incoming_preds,
-    bool has_above_guard) {
+    bool has_above_guard, bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -904,14 +932,19 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         return filter;
       }
 
+      const bool merged_filters =
+          !incoming_preds.empty() || filter->predicate == nullptr;
       std::vector<std::unique_ptr<BoundExpr>> merged;
       FlattenAndConjuncts(std::move(filter->predicate), &merged);
       for (auto& p : incoming_preds) {
         FlattenAndConjuncts(std::move(p), &merged);
       }
-      DeduplicateSafeConjuncts(&merged);
+      const bool deduped = DeduplicateSafeConjuncts(&merged);
+      if (merged_filters || deduped) {
+        MarkChanged(changed);
+      }
       return PushDownRecursive(std::move(filter->children[0]),
-                               std::move(merged), has_above_guard);
+                               std::move(merged), has_above_guard, changed);
     }
 
     case LogicalPlanKind::PROJECTION: {
@@ -925,9 +958,13 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           const bool child_guard =
               has_above_guard || !incoming_preds.empty();
           proj.children[0] = PushDownRecursive(std::move(proj.children[0]), {},
-                                               child_guard);
+                                               child_guard, changed);
           return WrapWithFilterIfNonEmpty(std::move(node),
-                                           std::move(incoming_preds));
+                                           std::move(incoming_preds), changed);
+        }
+
+        if (!incoming_preds.empty()) {
+          MarkChanged(changed);
         }
 
         std::unordered_map<ColumnBinding, const BoundExpr*> proj_map;
@@ -946,8 +983,9 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           pushed.push_back(std::move(sub));
         }
 
-        proj.children[0] = PushDownRecursive(
-            std::move(proj.children[0]), std::move(pushed), has_above_guard);
+        proj.children[0] =
+            PushDownRecursive(std::move(proj.children[0]), std::move(pushed),
+                              has_above_guard, changed);
       }
       return node;
     }
@@ -957,7 +995,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           static_cast<LogicalSubquery*>(node.release()));
       if (sub->children.empty() || sub->children[0] == nullptr) {
         return WrapWithFilterIfNonEmpty(std::move(sub),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       // Push outer predicates into the subquery ONLY when no hard barrier
@@ -971,10 +1009,10 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           sub->bindings.size() != inner_bindings.size() ||
           inner_schema.size() != inner_bindings.size()) {
         const bool child_guard = has_above_guard || !incoming_preds.empty();
-        sub->children[0] =
-            PushDownRecursive(std::move(sub->children[0]), {}, child_guard);
+        sub->children[0] = PushDownRecursive(std::move(sub->children[0]), {},
+                                             child_guard, changed);
         return WrapWithFilterIfNonEmpty(std::move(sub),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       const bool has_cross_boundary =
@@ -1029,10 +1067,13 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       if (to_forward.empty()) {
         // Inner filters inside `sub->children[0]` always execute before
         // `stay_above`, so `stay_above` does not guard internal child pushdown.
-        sub->children[0] =
-            PushDownRecursive(std::move(sub->children[0]), {}, has_above_guard);
-        return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above));
+        sub->children[0] = PushDownRecursive(std::move(sub->children[0]), {},
+                                             has_above_guard, changed);
+        return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above),
+                                        changed);
       }
+
+      MarkChanged(changed);
 
       // Translate outer references to `sub->bindings[i]` into inner references
       // targeting `inner_bindings[i]` (also lifting any depth-1 outer refs
@@ -1061,15 +1102,19 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // `stay_above` predicates (e.g. `WHERE sub.a = 1 AND sub.s > 10`).
       sub->children[0] = PushDownRecursive(std::move(sub->children[0]),
                                            std::move(rewritten_preds),
-                                           has_above_guard);
-      return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above));
+                                           has_above_guard, changed);
+      return WrapWithFilterIfNonEmpty(std::move(sub), std::move(stay_above),
+                                      changed);
     }
 
     case LogicalPlanKind::SORT: {
       if (!node->children.empty() && node->children[0] != nullptr) {
+        if (!incoming_preds.empty()) {
+          MarkChanged(changed);
+        }
         node->children[0] = PushDownRecursive(
             std::move(node->children[0]), std::move(incoming_preds),
-            has_above_guard);
+            has_above_guard, changed);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
@@ -1110,14 +1155,19 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
+      if (!push_down.empty()) {
+        MarkChanged(changed);
+      }
+
       if (!node->children.empty() && node->children[0] != nullptr) {
         node->children[0] = PushDownRecursive(std::move(node->children[0]),
                                               std::move(push_down),
-                                              has_above_guard);
+                                              has_above_guard, changed);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::WINDOW: {
@@ -1172,12 +1222,18 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
+      if (!push_down.empty()) {
+        MarkChanged(changed);
+      }
+
       if (!win.children.empty() && win.children[0] != nullptr) {
         const bool child_guard = has_above_guard || !keep_above.empty();
-        win.children[0] = PushDownRecursive(
-            std::move(win.children[0]), std::move(push_down), child_guard);
+        win.children[0] =
+            PushDownRecursive(std::move(win.children[0]), std::move(push_down),
+                              child_guard, changed);
       }
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::PARTITIONED_TOP_N: {
@@ -1237,19 +1293,25 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
+      if (!push_down.empty()) {
+        MarkChanged(changed);
+      }
+
       if (!ptn.children.empty() && ptn.children[0] != nullptr) {
         const bool child_guard = has_above_guard || !keep_above.empty();
-        ptn.children[0] = PushDownRecursive(
-            std::move(ptn.children[0]), std::move(push_down), child_guard);
+        ptn.children[0] =
+            PushDownRecursive(std::move(ptn.children[0]), std::move(push_down),
+                              child_guard, changed);
       }
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::AGGREGATE: {
       auto& agg = static_cast<LogicalAggregate&>(*node);
       if (agg.children.empty() || agg.children[0] == nullptr) {
         return WrapWithFilterIfNonEmpty(std::move(node),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       // Compute the intersection of `group_by` indices active in EVERY
@@ -1351,27 +1413,33 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
-      agg.children[0] = PushDownRecursive(
-          std::move(agg.children[0]), std::move(push_down), has_above_guard);
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      if (!push_down.empty()) {
+        MarkChanged(changed);
+      }
+
+      agg.children[0] =
+          PushDownRecursive(std::move(agg.children[0]), std::move(push_down),
+                            has_above_guard, changed);
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::LOCK_ROWS: {
       if (!node->children.empty() && node->children[0] != nullptr) {
         const bool child_guard = has_above_guard || !incoming_preds.empty();
-        node->children[0] =
-            PushDownRecursive(std::move(node->children[0]), {}, child_guard);
+        node->children[0] = PushDownRecursive(std::move(node->children[0]), {},
+                                              child_guard, changed);
       }
       return WrapWithFilterIfNonEmpty(std::move(node),
-                                       std::move(incoming_preds));
+                                       std::move(incoming_preds), changed);
     }
 
     case LogicalPlanKind::JOIN: {
       auto join = std::unique_ptr<LogicalJoin>(
           static_cast<LogicalJoin*>(node.release()));
       return PushDownIntoJoin(std::move(join), std::move(incoming_preds),
-                              has_above_guard);
+                              has_above_guard, changed);
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -1379,7 +1447,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       if (dj.children.size() < 2 || dj.children[0] == nullptr ||
           dj.children[1] == nullptr) {
         return WrapWithFilterIfNonEmpty(std::move(node),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       const std::unordered_set<ColumnBinding> left_bindings(
@@ -1415,17 +1483,23 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
-      dj.children[0] = PushDownRecursive(std::move(dj.children[0]),
-                                         std::move(left_push), has_above_guard);
-      dj.children[1] =
-          PushDownRecursive(std::move(dj.children[1]), {}, /*has_above_guard=*/true);
+      if (!left_push.empty()) {
+        MarkChanged(changed);
+      }
+
+      dj.children[0] =
+          PushDownRecursive(std::move(dj.children[0]), std::move(left_push),
+                            has_above_guard, changed);
+      dj.children[1] = PushDownRecursive(std::move(dj.children[1]), {},
+                                         /*has_above_guard=*/true, changed);
       dj.schema = LogicalJoin::JoinOutputSchema(
           dj.join_type, dj.children[0]->schema, dj.children[1]->schema,
           dj.mark_col_name);
       dj.bindings = LogicalJoin::JoinOutputBindings(
           dj.join_type, dj.children[0]->bindings, dj.children[1]->bindings,
           dj.mark_binding);
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(stay_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(stay_above),
+                                      changed);
     }
 
     case LogicalPlanKind::GET:
@@ -1438,14 +1512,18 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::TABLE_FUNC:
     case LogicalPlanKind::VALUES:
       return WrapWithFilterIfNonEmpty(std::move(node),
-                                       std::move(incoming_preds));
+                                       std::move(incoming_preds), changed);
 
     case LogicalPlanKind::CTE_ANCHOR: {
       auto& anc = static_cast<LogicalCteAnchor&>(*node);
       if (anc.children.size() < 2 || anc.children[0] == nullptr ||
           anc.children[1] == nullptr) {
         return WrapWithFilterIfNonEmpty(std::move(node),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
+      }
+
+      if (!incoming_preds.empty()) {
+        MarkChanged(changed);
       }
 
       // Step 1: Push outer predicates into the consumer first so every
@@ -1453,7 +1531,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
       // in a `LogicalFilter` directly atop its `LogicalCteScan`.
       anc.children[1] = PushDownRecursive(
           std::move(anc.children[1]), std::move(incoming_preds),
-          has_above_guard);
+          has_above_guard, changed);
 
       // Step 2: Hoist safe predicates from consumer `LogicalCteScan` sites
       // into `producer` ONLY for auto-materialized, non-recursive,
@@ -1609,6 +1687,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           // they are evaluated once in the producer and Stage 2 converges
           // cleanly without re-hoisting on the next iteration.
           if (!hoisted_preds.empty()) {
+            MarkChanged(changed);
             for (size_t s = 0; s < sites.size(); ++s) {
               std::unordered_set<size_t> remove_indices;
               for (size_t k = 0; k < site_info[s].remapped_safe.size(); ++k) {
@@ -1642,7 +1721,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
 
       anc.children[0] = PushDownRecursive(std::move(anc.children[0]),
                                           std::move(hoisted_preds),
-                                          /*has_above_guard=*/true);
+                                          /*has_above_guard=*/true, changed);
       return node;
     }
 
@@ -1672,11 +1751,11 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         const bool child_guard = has_above_guard || !incoming_preds.empty();
         for (auto& ch : node->children) {
           if (ch != nullptr) {
-            ch = PushDownRecursive(std::move(ch), {}, child_guard);
+            ch = PushDownRecursive(std::move(ch), {}, child_guard, changed);
           }
         }
         return WrapWithFilterIfNonEmpty(std::move(node),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       const std::unordered_set<ColumnBinding> out_binding_set(
@@ -1717,6 +1796,10 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
+      if (!pushable.empty()) {
+        MarkChanged(changed);
+      }
+
       for (auto& ch : node->children) {
         std::vector<std::unique_ptr<BoundExpr>> branch_preds;
         if (!pushable.empty()) {
@@ -1736,10 +1819,11 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           }
         }
         ch = PushDownRecursive(std::move(ch), std::move(branch_preds),
-                               has_above_guard);
+                               has_above_guard, changed);
       }
 
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::SET_OP: {
@@ -1776,11 +1860,11 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         const bool child_guard = has_above_guard || !incoming_preds.empty();
         for (auto& ch : node->children) {
           if (ch != nullptr) {
-            ch = PushDownRecursive(std::move(ch), {}, child_guard);
+            ch = PushDownRecursive(std::move(ch), {}, child_guard, changed);
           }
         }
         return WrapWithFilterIfNonEmpty(std::move(node),
-                                         std::move(incoming_preds));
+                                         std::move(incoming_preds), changed);
       }
 
       const std::unordered_set<ColumnBinding> out_binding_set(
@@ -1831,6 +1915,10 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
         }
       }
 
+      if (!pushable.empty()) {
+        MarkChanged(changed);
+      }
+
       for (auto& ch : node->children) {
         std::vector<std::unique_ptr<BoundExpr>> branch_preds;
         if (!pushable.empty()) {
@@ -1850,21 +1938,22 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
           }
         }
         ch = PushDownRecursive(std::move(ch), std::move(branch_preds),
-                               has_above_guard);
+                               has_above_guard, changed);
       }
 
-      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above));
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
     }
 
     case LogicalPlanKind::RECURSIVE_UNION: {
       const bool child_guard = has_above_guard || !incoming_preds.empty();
       for (auto& ch : node->children) {
         if (ch != nullptr) {
-          ch = PushDownRecursive(std::move(ch), {}, child_guard);
+          ch = PushDownRecursive(std::move(ch), {}, child_guard, changed);
         }
       }
       return WrapWithFilterIfNonEmpty(std::move(node),
-                                       std::move(incoming_preds));
+                                       std::move(incoming_preds), changed);
     }
 
     case LogicalPlanKind::INSERT:
@@ -1872,10 +1961,11 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     case LogicalPlanKind::DELETE:
       if (!node->children.empty() && node->children[0] != nullptr) {
         node->children[0] = PushDownRecursive(std::move(node->children[0]), {},
-                                              /*has_above_guard=*/false);
+                                              /*has_above_guard=*/false,
+                                              changed);
       }
       return WrapWithFilterIfNonEmpty(std::move(node),
-                                       std::move(incoming_preds));
+                                       std::move(incoming_preds), changed);
   }
 
   return node;
@@ -1960,8 +2050,14 @@ bool IsCongruentForSqlEquality(
 }  // namespace optimizer_detail
 
 std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed) {
+  return PushDownRecursive(std::move(plan), {}, /*has_above_guard=*/false,
+                           changed);
+}
+
+std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
     std::unique_ptr<LogicalPlanNode> plan) {
-  return PushDownRecursive(std::move(plan), {});
+  return PushDownPredicatesInPlan(std::move(plan), nullptr);
 }
 
 }  // namespace rocksql

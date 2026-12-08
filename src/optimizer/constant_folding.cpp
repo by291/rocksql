@@ -444,7 +444,8 @@ bool IsSafeToHoistBoolConjunct(const BoundExpr* expr) noexcept {
 }
 
 // Forward declaration for recursive simplification after CNF factoring.
-std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b);
+std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
+                                            bool* changed);
 
 // Extracts structurally identical, pure, fault-safe conjuncts common to ALL
 // disjuncts of a `BoolOp::OR` expression:
@@ -463,7 +464,7 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b);
 //      unsafe (e.g., `x <> 0 OR (x <> 0 AND 10 / y > 1)`), abort factoring
 //      completely so `SimplifyBoolExpr` cannot reorder `TRUE` after the fault.
 std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
-    std::unique_ptr<BoundBoolExpr> or_expr) {
+    std::unique_ptr<BoundBoolExpr> or_expr, bool* changed) {
   constexpr size_t kMaxCnfDisjuncts = 64;
   constexpr size_t kMaxCnfConjunctsPerDisjunct = 64;
 
@@ -587,6 +588,10 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
     }
   }
 
+  if (changed != nullptr) {
+    *changed = true;
+  }
+
   // Materialize hoisted common factors preserving original left-to-right order.
   std::vector<std::unique_ptr<BoundExpr>> out_and_args;
   out_and_args.reserve(common.size() + (any_disjunct_empty ? 0u : 1u));
@@ -607,8 +612,10 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
       residual_disjuncts.push_back(CombineAndConjuncts(std::move(rem_conjs)));
     }
 
-    auto residual_or = SimplifyBoolExpr(std::make_unique<BoundBoolExpr>(
-        BoolOp::OR, std::move(residual_disjuncts)));
+    auto residual_or = SimplifyBoolExpr(
+        std::make_unique<BoundBoolExpr>(BoolOp::OR,
+                                        std::move(residual_disjuncts)),
+        changed);
     out_and_args.push_back(std::move(residual_or));
   }
 
@@ -616,7 +623,8 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
     return std::move(out_and_args[0]);
   }
   return SimplifyBoolExpr(
-      std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(out_and_args)));
+      std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(out_and_args)),
+      changed);
 }
 
 // Simplifies `BoundBoolExpr` under SQL three-valued logic:
@@ -627,12 +635,20 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
 //     subtrees cannot fault at runtime)
 //   - Double negation (`NOT (NOT x) -> x`)
 //   - Fault-safe `OR` CNF common-factor extraction & absorption
-std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
+std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b,
+                                            bool* changed) {
+  auto mark_changed = [changed]() noexcept {
+    if (changed != nullptr) {
+      *changed = true;
+    }
+  };
+
   if (b->op == BoolOp::NOT) {
     if (b->args.empty() || b->args[0] == nullptr) {
       return b;
     }
     if (b->args[0]->kind == BoundExprKind::CONSTANT) {
+      mark_changed();
       const Value& v =
           static_cast<const BoundConstantExpr&>(*b->args[0]).value;
       if (v.IsNull()) {
@@ -644,6 +660,7 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
     if (b->args[0]->kind == BoundExprKind::BOOL) {
       auto& inner = static_cast<BoundBoolExpr&>(*b->args[0]);
       if (inner.op == BoolOp::NOT && !inner.args.empty()) {
+        mark_changed();
         return std::move(inner.args[0]);
       }
     }
@@ -651,10 +668,12 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
   }
 
   // Flatten nested same-kind connectives (`(a AND b) AND c -> AND(a, b, c)`).
+  bool flattened_nested = false;
   std::vector<std::unique_ptr<BoundExpr>> flat;
   for (auto& arg : b->args) {
     if (arg != nullptr && arg->kind == BoundExprKind::BOOL &&
         static_cast<const BoundBoolExpr&>(*arg).op == b->op) {
+      flattened_nested = true;
       auto& nested = static_cast<BoundBoolExpr&>(*arg);
       for (auto& na : nested.args) {
         flat.push_back(std::move(na));
@@ -663,11 +682,16 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
       flat.push_back(std::move(arg));
     }
   }
+  if (flattened_nested) {
+    mark_changed();
+  }
 
   if (b->op == BoolOp::AND) {
     bool saw_false = false;
     bool saw_null = false;
     bool any_unsafe = false;
+    size_t false_count = 0;
+    bool dropped_true = false;
     std::vector<std::unique_ptr<BoundExpr>> kept;
 
     for (auto& arg : flat) {
@@ -679,8 +703,11 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
           kept.push_back(std::move(arg));
         } else if (!v.GetBool()) {
           saw_false = true;
+          ++false_count;
+        } else {
+          // Constant TRUE is dropped (`x AND TRUE -> x`).
+          dropped_true = true;
         }
-        // Constant TRUE is dropped (`x AND TRUE -> x`).
       } else {
         if (optimizer_detail::MayRaiseRuntimeError(arg.get())) {
           any_unsafe = true;
@@ -690,17 +717,26 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
     }
 
     if (saw_false && (!any_unsafe || kept.empty())) {
+      mark_changed();
       return std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
     }
     if (saw_false) {
+      if (false_count > 1) {
+        mark_changed();
+      }
       kept.push_back(
           std::make_unique<BoundConstantExpr>(Value::MakeBool(false)));
     }
+    if (dropped_true) {
+      mark_changed();
+    }
     if (kept.empty()) {
+      mark_changed();
       return std::make_unique<BoundConstantExpr>(
           saw_null ? Value::Null(TypeId::BOOLEAN) : Value::MakeBool(true));
     }
     if (kept.size() == 1) {
+      mark_changed();
       return std::move(kept[0]);
     }
     b->args = std::move(kept);
@@ -711,6 +747,8 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
   bool saw_true = false;
   bool saw_null = false;
   bool any_unsafe = false;
+  size_t true_count = 0;
+  bool dropped_false = false;
   std::vector<std::unique_ptr<BoundExpr>> kept;
 
   for (auto& arg : flat) {
@@ -722,8 +760,11 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
         kept.push_back(std::move(arg));
       } else if (v.GetBool()) {
         saw_true = true;
+        ++true_count;
+      } else {
+        // Constant FALSE is dropped (`x OR FALSE -> x`).
+        dropped_false = true;
       }
-      // Constant FALSE is dropped (`x OR FALSE -> x`).
     } else {
       if (optimizer_detail::MayRaiseRuntimeError(arg.get())) {
         any_unsafe = true;
@@ -733,35 +774,49 @@ std::unique_ptr<BoundExpr> SimplifyBoolExpr(std::unique_ptr<BoundBoolExpr> b) {
   }
 
   if (saw_true && (!any_unsafe || kept.empty())) {
+    mark_changed();
     return std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
   }
   if (saw_true) {
+    if (true_count > 1) {
+      mark_changed();
+    }
     kept.push_back(
         std::make_unique<BoundConstantExpr>(Value::MakeBool(true)));
   }
+  if (dropped_false) {
+    mark_changed();
+  }
   if (kept.empty()) {
+    mark_changed();
     return std::make_unique<BoundConstantExpr>(
         saw_null ? Value::Null(TypeId::BOOLEAN) : Value::MakeBool(false));
   }
   if (kept.size() == 1) {
+    mark_changed();
     return std::move(kept[0]);
   }
 
   b->args = std::move(kept);
-  return TryExtractOrCommonFactors(std::move(b));
+  return TryExtractOrCommonFactors(std::move(b), changed);
 }
 
-}  // namespace
-
-std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
+std::unique_ptr<BoundExpr> FoldConstantExprInternal(
+    std::unique_ptr<BoundExpr> expr, bool* changed) {
   if (expr == nullptr) {
     return nullptr;
   }
 
+  auto mark_changed = [changed]() noexcept {
+    if (changed != nullptr) {
+      *changed = true;
+    }
+  };
+
   // Fold all immediate children bottom-up within the current query scope
   // (intentionally stopping at `BoundSubqueryExpr::subquery`).
-  ForEachChildExprMut(*expr, [](std::unique_ptr<BoundExpr>& child) {
-    child = FoldConstantExpr(std::move(child));
+  ForEachChildExprMut(*expr, [changed](std::unique_ptr<BoundExpr>& child) {
+    child = FoldConstantExprInternal(std::move(child), changed);
   });
 
   switch (expr->kind) {
@@ -777,6 +832,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
 
     case BoundExprKind::UNARY: {
       if (auto folded = TryFoldUnary(static_cast<const BoundUnaryExpr&>(*expr))) {
+        mark_changed();
         return folded;
       }
       return expr;
@@ -785,6 +841,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     case BoundExprKind::BINARY: {
       if (auto folded =
               TryFoldBinary(static_cast<const BoundBinaryExpr&>(*expr))) {
+        mark_changed();
         return folded;
       }
       return expr;
@@ -793,7 +850,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
     case BoundExprKind::BOOL: {
       auto bool_owner = std::unique_ptr<BoundBoolExpr>(
           static_cast<BoundBoolExpr*>(expr.release()));
-      return SimplifyBoolExpr(std::move(bool_owner));
+      return SimplifyBoolExpr(std::move(bool_owner), changed);
     }
 
     case BoundExprKind::NULL_TEST: {
@@ -803,6 +860,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
             static_cast<const BoundConstantExpr&>(*nt.arg).value.IsNull();
         const bool res =
             (nt.op == NullTestOp::IS_NULL) ? is_null : !is_null;
+        mark_changed();
         return std::make_unique<BoundConstantExpr>(Value::MakeBool(res));
       }
       return expr;
@@ -827,6 +885,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
         }
         auto cast_res = src.CastTo(c.return_type);
         if (cast_res.ok()) {
+          mark_changed();
           return std::make_unique<BoundConstantExpr>(
               std::move(cast_res.value()));
         }
@@ -846,6 +905,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
             static_cast<const BoundConstantExpr&>(*w.cond).value;
         if (!cond_val.IsNull() && cond_val.GetBool()) {
           if (w.result != nullptr && w.result->kind == BoundExprKind::CONSTANT) {
+            mark_changed();
             return std::move(w.result);
           }
           all_false_or_null = false;
@@ -855,10 +915,12 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
 
       if (all_false_or_null) {
         if (cs.else_expr == nullptr) {
+          mark_changed();
           return std::make_unique<BoundConstantExpr>(
               Value::Null(cs.return_type));
         }
         if (cs.else_expr->kind == BoundExprKind::CONSTANT) {
+          mark_changed();
           return std::move(cs.else_expr);
         }
       }
@@ -875,11 +937,13 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
         }
         const Value& v = static_cast<const BoundConstantExpr&>(*arg).value;
         if (!v.IsNull()) {
+          mark_changed();
           return std::move(arg);
         }
       }
 
       if (all_null) {
+        mark_changed();
         return std::make_unique<BoundConstantExpr>(Value::Null(co.return_type));
       }
       return expr;
@@ -899,6 +963,7 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
       if (all_const && sf.func != nullptr &&
           IsConstantFoldable(sf.func->volatility)) {
         if (auto folded = TryFoldViaExecutor(sf)) {
+          mark_changed();
           return folded;
         }
       }
@@ -909,27 +974,41 @@ std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
   return expr;
 }
 
+}  // namespace
+
+std::unique_ptr<BoundExpr> FoldConstantExpr(std::unique_ptr<BoundExpr> expr) {
+  return FoldConstantExprInternal(std::move(expr), nullptr);
+}
+
 std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     std::unique_ptr<LogicalPlanNode> node) {
+  return FoldConstantsAndSimplifyPlan(std::move(node), nullptr);
+}
+
+std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
+    std::unique_ptr<LogicalPlanNode> node, bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
 
   for (auto& child : node->children) {
-    child = FoldConstantsAndSimplifyPlan(std::move(child));
+    child = FoldConstantsAndSimplifyPlan(std::move(child), changed);
   }
 
-  ForEachLogicalNodeExprMut(*node, [](std::unique_ptr<BoundExpr>& slot) {
-    slot = FoldConstantExpr(std::move(slot));
+  ForEachLogicalNodeExprMut(*node, [changed](std::unique_ptr<BoundExpr>& slot) {
+    slot = FoldConstantExprInternal(std::move(slot), changed);
   });
 
   if (node->kind == LogicalPlanKind::LIMIT) {
     auto& lim = static_cast<LogicalLimit&>(*node);
     // Normalize a folded constant `NULL` to `nullptr` (unlimited / zero offset).
-    auto normalize_null_limit = [](std::unique_ptr<BoundExpr>& slot) {
+    auto normalize_null_limit = [changed](std::unique_ptr<BoundExpr>& slot) {
       if (slot != nullptr && slot->kind == BoundExprKind::CONSTANT &&
           static_cast<const BoundConstantExpr&>(*slot).value.IsNull()) {
         slot.reset();
+        if (changed != nullptr) {
+          *changed = true;
+        }
       }
     };
     normalize_null_limit(lim.limit);
@@ -939,6 +1018,9 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     // expressions fold away both clauses, avoiding empty `Limit ()` in EXPLAIN.
     if (lim.limit == nullptr && lim.offset == nullptr &&
         !lim.children.empty() && lim.children[0] != nullptr) {
+      if (changed != nullptr) {
+        *changed = true;
+      }
       return std::move(lim.children[0]);
     }
     return node;
@@ -957,6 +1039,9 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       // `ColumnBinding` vector so upstream projections, joins, and aggregates
       // still resolve every column binding during physical lowering.
       if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && !v.GetBool()) {
+        if (changed != nullptr) {
+          *changed = true;
+        }
         return std::make_unique<LogicalValues>(
             filter->children[0]->schema,
             std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
@@ -967,6 +1052,9 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
       // `SELECT ... WHERE TRUE` tests remain unchanged).
       if (!v.IsNull() && v.Type().id == TypeId::BOOLEAN && v.GetBool() &&
           filter->children[0]->kind != LogicalPlanKind::VALUES) {
+        if (changed != nullptr) {
+          *changed = true;
+        }
         return std::move(filter->children[0]);
       }
     }

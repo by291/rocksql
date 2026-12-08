@@ -110,54 +110,63 @@ class Optimizer {
 // `subquery_decorrelate.cpp`):
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
-// Phase 4.2b Stage 2 pass applying MVCC-safe constraint-driven semantic
-// rewrites (redundant LEFT/RIGHT & FK+NOT NULL INNER join elimination,
-// redundant DISTINCT elimination, GROUP BY FD key pruning, and 3VL CHECK
-// contradiction pruning).
+// Stage 2 pass applying MVCC-safe constraint-driven semantic rewrites
+// (redundant LEFT/RIGHT & FK+NOT NULL INNER join elimination, redundant
+// DISTINCT elimination, GROUP BY FD key pruning, and 3VL CHECK contradiction
+// pruning).
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed);
 
-// Phase 4.5a Stage 2 rewrite pass turning top-K `ROW_NUMBER`/`RANK`/
-// `DENSE_RANK` window filters into `LogicalPartitionedTopN`.
+// Stage 2 rewrite pass turning top-K `ROW_NUMBER`/`RANK`/`DENSE_RANK` window
+// filters into `LogicalPartitionedTopN`.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed);
 
-// Phase 4.5a Stage 2.5 CBO pass deciding materialization vs consumer inlining
-// for multi-ref non-recursive CTEs via symmetric post-index preview costing.
+// Stage 2.5 CBO pass deciding materialization vs consumer inlining for
+// multi-ref non-recursive CTEs via symmetric post-index preview costing.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> OptimizeCteDecisionsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
-// Phase 4.5a Stage 2.5 CBO pass pushing algebraic partial aggregation below
-// `INNER` and `LEFT` joins onto high-fan-in children prior to Stage 3 join
-// ordering.
+// Stage 2.5 CBO pass pushing algebraic partial aggregation below `INNER` and
+// `LEFT` joins onto high-fan-in children prior to Stage 3 join ordering.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEagerAggregationInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> SelectIndexesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-    uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
 
-// Stage 3 post-index rewrite upgrading remaining large homogeneous constant
+// Stage 3 pre-join-order rewrite upgrading large homogeneous constant
 // `IN (...)` (`OR` of `=`) and `NOT IN (...)` (`AND` of `<>`) chains into
-// `LogicalJoin(SEMI/ANTI, ..., LogicalValues)` when `enable_hashjoin` is on.
+// `LogicalJoin(SEMI/ANTI, ..., LogicalValues)` when `enable_hashjoin` is on
+// (preserving index-eligible `IN` lists `<= kMaxIndexOrBranches` for
+// `SelectIndexesInPlan`).
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RewriteLargeInListsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 

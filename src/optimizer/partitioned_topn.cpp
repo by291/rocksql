@@ -328,13 +328,14 @@ std::optional<LocatedWindow> LocateEligibleWindow(
 }
 
 std::unique_ptr<LogicalPlanNode> RewriteRecursive(
-    std::unique_ptr<LogicalPlanNode> node, const OptimizerContext& ctx) {
+    std::unique_ptr<LogicalPlanNode> node, const OptimizerContext& ctx,
+    bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
 
   for (auto& ch : node->children) {
-    ch = RewriteRecursive(std::move(ch), ctx);
+    ch = RewriteRecursive(std::move(ch), ctx, changed);
   }
 
   if (node->kind != LogicalPlanKind::FILTER) {
@@ -386,6 +387,9 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
       }
     }
     filter.predicate = CombineAndConjuncts(std::move(conjuncts));
+    if (changed != nullptr) {
+      *changed = true;
+    }
     return node;
   }
 
@@ -435,6 +439,9 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
   if (ctx.stats != nullptr) {
     ++ctx.stats->partitioned_topn_rewrites;
   }
+  if (changed != nullptr) {
+    *changed = true;
+  }
 
   if (remaining.empty()) {
     // Cleanly unwrap `LogicalFilter` when every conjunct was consumed.
@@ -449,10 +456,16 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
 
 std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
+  return RewritePartitionedTopNInPlan(std::move(plan), ctx, nullptr);
+}
+
+std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed) {
   if (plan == nullptr || !ctx.config.toggles.enable_partitioned_topn) {
     return plan;
   }
-  return RewriteRecursive(std::move(plan), ctx);
+  return RewriteRecursive(std::move(plan), ctx, changed);
 }
 
 }  // namespace rocksql

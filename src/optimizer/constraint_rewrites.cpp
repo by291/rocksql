@@ -1801,7 +1801,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
     const BindingSet& non_substitutable, bool block_all_substitutions,
     bool preserve_all, bool parent_requires_positional_order,
     const OptimizerContext& ctx, CteLogicalPropertiesMap* cte_props,
-    BindingReplacementMap* out_subs) {
+    BindingReplacementMap* out_subs, bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -1840,7 +1840,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(proj.children[0]), child_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
             /*parent_requires_positional_order=*/false, ctx, cte_props,
-            &child_subs);
+            &child_subs, changed);
         ApplyBindingReplacementsToNode(&proj, child_subs);
 
         // If an unreferenced pure output expression referenced a binding from
@@ -1867,6 +1867,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           if (dangling) {
             proj.expressions[i] = std::make_unique<BoundConstantExpr>(
                 Value::Null(proj.schema[i].type));
+            if (changed != nullptr) {
+              *changed = true;
+            }
           }
         }
       }
@@ -1884,7 +1887,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         filt.children[0] = RewriteNode(
             std::move(filt.children[0]), child_needed, non_substitutable,
             block_all_substitutions || has_subq, preserve_all || has_subq,
-            parent_requires_positional_order, ctx, cte_props, &child_subs);
+            parent_requires_positional_order, ctx, cte_props, &child_subs,
+            changed);
         ApplyBindingReplacementsToNode(&filt, child_subs);
         filt.schema = filt.children[0]->schema;
         filt.bindings = filt.children[0]->bindings;
@@ -1892,7 +1896,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           out_subs->emplace(k, std::move(v));
         }
       }
-      return TryPruneFilterOverGetByCheckConstraints(std::move(node), ctx);
+      const LogicalPlanNode* orig_ptr = node.get();
+      auto out = TryPruneFilterOverGetByCheckConstraints(std::move(node), ctx);
+      if (out.get() != orig_ptr && changed != nullptr) {
+        *changed = true;
+      }
+      return out;
     }
 
     case LogicalPlanKind::SORT:
@@ -1911,7 +1920,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         node->children[0] = RewriteNode(
             std::move(node->children[0]), child_needed, non_substitutable,
             block_all_substitutions || has_subq, preserve_all || has_subq,
-            parent_requires_positional_order, ctx, cte_props, &child_subs);
+            parent_requires_positional_order, ctx, cte_props, &child_subs,
+            changed);
         ApplyBindingReplacementsToNode(node.get(), child_subs);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
@@ -1951,7 +1961,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(win.children[0]), child_needed, non_substitutable,
             block_all_substitutions || has_subq, preserve_all || has_subq,
             /*parent_requires_positional_order=*/false, ctx, cte_props,
-            &child_subs);
+            &child_subs, changed);
         ApplyBindingReplacementsToNode(&win, child_subs);
 
         win.schema = win.children[0]->schema;
@@ -1982,7 +1992,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(sub.children[0]), child_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/false, preserve_all,
             /*parent_requires_positional_order=*/true, ctx, cte_props,
-            &child_subs);
+            &child_subs, changed);
       }
       return node;
     }
@@ -1995,11 +2005,16 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(node->children[0]), child_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/true, /*preserve_all=*/true,
             /*parent_requires_positional_order=*/true, ctx, cte_props,
-            &child_subs);
+            &child_subs, changed);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
       }
-      return TryEliminateRedundantDistinct(std::move(node), ctx, *cte_props);
+      const LogicalPlanNode* orig_ptr = node.get();
+      auto out = TryEliminateRedundantDistinct(std::move(node), ctx, *cte_props);
+      if (out.get() != orig_ptr && changed != nullptr) {
+        *changed = true;
+      }
+      return out;
     }
 
     case LogicalPlanKind::AGGREGATE: {
@@ -2019,12 +2034,22 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(agg.children[0]), child_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
             /*parent_requires_positional_order=*/false, ctx, cte_props,
-            &child_subs);
+            &child_subs, changed);
         ApplyBindingReplacementsToNode(&agg, child_subs);
       }
-      return TryPruneGroupByFunctionalDeps(
+      const LogicalPlanNode* orig_ptr = node.get();
+      const size_t orig_gb_size = agg.group_by.size();
+      auto out = TryPruneGroupByFunctionalDeps(
           std::move(node), needed_above, preserve_all,
           parent_requires_positional_order, ctx, *cte_props);
+      if (changed != nullptr &&
+          (out.get() != orig_ptr ||
+           (out != nullptr && out->kind == LogicalPlanKind::AGGREGATE &&
+            static_cast<const LogicalAggregate&>(*out).group_by.size() !=
+                orig_gb_size))) {
+        *changed = true;
+      }
+      return out;
     }
 
     case LogicalPlanKind::JOIN: {
@@ -2045,7 +2070,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
                            block_all_substitutions || has_subq,
                            preserve_all || has_subq,
                            /*parent_requires_positional_order=*/false, ctx,
-                           cte_props, &child_subs);
+                           cte_props, &child_subs, changed);
         }
       }
       ApplyBindingReplacementsToNode(&join, child_subs);
@@ -2063,6 +2088,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       // Attempt Rewrite 1 (`LEFT` / `RIGHT` elimination) and Rewrite 2
       // (`FK + NOT NULL` `INNER` elimination) after children have been
       // simplified.
+      const LogicalPlanNode* orig_ptr = node.get();
       BindingReplacementMap self_subs;
       std::unique_ptr<LogicalPlanNode> out = TryEliminateOuterJoin(
           std::move(node), needed_above, preserve_all,
@@ -2072,6 +2098,9 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(out), needed_above, non_substitutable,
             block_all_substitutions, preserve_all,
             parent_requires_positional_order, ctx, *cte_props, &self_subs);
+      }
+      if (out.get() != orig_ptr && changed != nullptr) {
+        *changed = true;
       }
 
       // Compose transitive substitutions: if `child_subs` mapped `a -> b` and
@@ -2115,7 +2144,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
               std::move(dj.children[0]), child_needed, child_non_sub,
               block_all_substitutions || has_subq, preserve_all || has_subq,
               /*parent_requires_positional_order=*/false, ctx, cte_props,
-              &child_subs);
+              &child_subs, changed);
         }
         if (dj.children[1] != nullptr) {
           BindingReplacementMap rhs_subs;
@@ -2123,7 +2152,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
               std::move(dj.children[1]), child_needed, child_non_sub,
               /*block_all_substitutions=*/true, /*preserve_all=*/true,
               /*parent_requires_positional_order=*/false, ctx, cte_props,
-              &rhs_subs);
+              &rhs_subs, changed);
         }
         ApplyBindingReplacementsToNode(&dj, child_subs);
         if (dj.children[0] != nullptr && dj.children[1] != nullptr) {
@@ -2165,7 +2194,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             /*block_all_substitutions=*/body_has_subq,
             preserve_all || body_has_subq,
             /*parent_requires_positional_order=*/true, ctx, cte_props,
-            &prod_subs);
+            &prod_subs, changed);
 
         auto prev_it = cte_props->cte_producers.find(anc.cte_id);
         std::optional<CteProducerProperties> saved_prev;
@@ -2182,7 +2211,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         anc.children[1] = RewriteNode(
             std::move(anc.children[1]), needed_above, non_substitutable,
             block_all_substitutions, preserve_all,
-            parent_requires_positional_order, ctx, cte_props, out_subs);
+            parent_requires_positional_order, ctx, cte_props, out_subs,
+            changed);
 
         if (saved_prev.has_value()) {
           cte_props->cte_producers[anc.cte_id] = std::move(*saved_prev);
@@ -2207,7 +2237,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(ru.children[0]), base_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/true, /*preserve_all=*/true,
             /*parent_requires_positional_order=*/true, ctx, cte_props,
-            &dummy_subs);
+            &dummy_subs, changed);
 
         auto prev_it = cte_props->work_table_producers.find(ru.cte_id);
         std::optional<CteProducerProperties> saved_prev;
@@ -2231,7 +2261,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
             std::move(ru.children[1]), rec_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/true, /*preserve_all=*/true,
             /*parent_requires_positional_order=*/true, ctx, cte_props,
-            &dummy_subs);
+            &dummy_subs, changed);
 
         if (saved_prev.has_value()) {
           cte_props->work_table_producers[ru.cte_id] = std::move(*saved_prev);
@@ -2252,7 +2282,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
                            /*block_all_substitutions=*/true,
                            /*preserve_all=*/true,
                            /*parent_requires_positional_order=*/true, ctx,
-                           cte_props, &dummy_subs);
+                           cte_props, &dummy_subs, changed);
         }
       }
       return node;
@@ -2273,7 +2303,8 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
         lr.children[0] = RewriteNode(
             std::move(lr.children[0]), child_needed, /*non_substitutable=*/{},
             /*block_all_substitutions=*/true, /*preserve_all=*/true,
-            parent_requires_positional_order, ctx, cte_props, &dummy_subs);
+            parent_requires_positional_order, ctx, cte_props, &dummy_subs,
+            changed);
         lr.schema = lr.children[0]->schema;
         lr.bindings = lr.children[0]->bindings;
       }
@@ -2332,7 +2363,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           std::move(upd.children[0]), child_needed, child_non_sub,
           /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
           /*parent_requires_positional_order=*/false, ctx, cte_props,
-          &child_subs);
+          &child_subs, changed);
       ApplyBindingReplacementsToNode(&upd, child_subs);
 
       // Compact `LogicalUpdate::bindings`/`schema` suffix (`[user_cols..]`) so
@@ -2396,7 +2427,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
           std::move(del.children[0]), child_needed, child_non_sub,
           /*block_all_substitutions=*/has_subq, /*preserve_all=*/has_subq,
           /*parent_requires_positional_order=*/false, ctx, cte_props,
-          &child_subs);
+          &child_subs, changed);
       ApplyBindingReplacementsToNode(&del, child_subs);
 
       if (del.has_from_clause && del.has_returning &&
@@ -2432,7 +2463,7 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
                            /*block_all_substitutions=*/true,
                            /*preserve_all=*/true,
                            /*parent_requires_positional_order=*/true, ctx,
-                           cte_props, &dummy_subs);
+                           cte_props, &dummy_subs, changed);
         }
       }
       return node;
@@ -2457,6 +2488,12 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
 
 std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
+  return ApplyConstraintRewritesInPlan(std::move(plan), ctx, nullptr);
+}
+
+std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed) {
   if (plan == nullptr) {
     return nullptr;
   }
@@ -2468,7 +2505,7 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
   return RewriteNode(std::move(plan), root_needed, /*non_substitutable=*/{},
                      /*block_all_substitutions=*/false, /*preserve_all=*/false,
                      /*parent_requires_positional_order=*/true, ctx, &cte_props,
-                     &root_subs);
+                     &root_subs, changed);
 }
 
 }  // namespace rocksql

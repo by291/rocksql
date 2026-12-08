@@ -2,13 +2,14 @@
 // optimizer/in_list_rewrite.cpp — Large `IN` / `NOT IN` -> Hash Semi/Anti Join
 // =============================================================================
 //
-// Stage 3 post-index rewrite (`RewriteLargeInListsInPlan`) running directly
-// after `SelectIndexesInPlan`:
+// Stage 3 pre-join-order rewrite (`RewriteLargeInListsInPlan`) running
+// directly BEFORE `ReorderJoinsInPlan` and `SelectIndexesInPlan`:
 //
 //   1. Positive `IN` (`lhs = c1 OR lhs = c2 OR ... OR lhs = cN`):
-//      When left un-absorbed by `SelectIndexesInPlan` (either unindexed with
-//      deduplicated constant count `>= large_in_hash_join_threshold`, or
-//      exceeding `kMaxIndexOrBranches = 1024`), rewrites into:
+//      When NOT absorbable by a PK or visible secondary index multi-range scan
+//      (`CanIndexAbsorbInList` returns `false`, e.g., unindexed column or raw
+//      disjunct count `> kMaxIndexOrBranches = 1024`) and deduplicated constant
+//      count `>= large_in_hash_join_threshold`, rewrites into:
 //        `LogicalJoin(JoinType::SEMI, lhs = __in_val, child, LogicalValues)`
 //      ignoring SQL `NULL` constants inside the `OR` list (exact SQL 3VL in
 //      `WHERE` context).
@@ -23,15 +24,17 @@
 //                     LogicalFilter(lhs IS NOT NULL, child), LogicalValues)`
 //        strictly preserving SQL 3VL rejection of `lhs IS NULL` rows.
 //
-// Safety Invariants:
+// Safety & Ordering Invariants:
 //   - Respects `ctx.config.toggles.enable_hashjoin`: no-op when disabled so we
 //     never force an `O(rows * N)` NestedLoopJoin over `Values`.
 //   - Preserves sort elimination: skips rewriting a `LogicalFilter` whose
 //     direct scan child (`LogicalIndexScan` or PK/indexed `LogicalGet`) already
 //     satisfies an enclosing `OrderSpec` (`ORDER BY ... [LIMIT]`).
-//   - Preserves fault & volatility evaluation order: rejects faulting LHS
-//     expressions (`MayRaiseRuntimeError(lhs)`) and flushes preceding conjuncts
-//     into a `LogicalFilter` BELOW the inserted `SEMI`/`ANTI` join.
+//   - Preserves indexability & join-graph contiguity: flushes ALL safe
+//     non-rewritten conjuncts preceding the first unsafe conjunct BELOW all
+//     inserted `SEMI`/`ANTI` joins (so `WHERE u IN (1..100) AND id = 5` keeps
+//     `id = 5` directly on `LogicalGet` for `SelectIndexesInPlan`), and keeps
+//     unsafe + trailing conjuncts ABOVE.
 // =============================================================================
 
 #include "optimizer/optimizer.hpp"
@@ -280,8 +283,148 @@ std::unique_ptr<LogicalValues> MakeConstantValuesNode(
 // (allowing SQL `NULL` constants) and deduplicates non-NULL values in O(N).
 struct MatchedInOr {
   const BoundExpr* lhs = nullptr;
+  size_t raw_disjunct_count = 0;
   std::vector<Value> dedup_values;
 };
+
+// Resolves `binding` in `get.bindings` to its physical table column index, or
+// `std::nullopt` if not found or if it refers to the synthetic hidden `_rowid`.
+std::optional<uint32_t> ResolveIndexableTableCol(
+    const LogicalGet& get, ColumnBinding binding) noexcept {
+  if (get.table == nullptr) {
+    return std::nullopt;
+  }
+  for (size_t i = 0; i < get.bindings.size() &&
+                     i < get.projected_col_indices.size();
+       ++i) {
+    if (get.bindings[i] == binding) {
+      const uint32_t col_idx = get.projected_col_indices[i];
+      if (optimizer_detail::IsHiddenRowIdColumn(*get.table, col_idx)) {
+        return std::nullopt;
+      }
+      return col_idx;
+    }
+  }
+  return std::nullopt;
+}
+
+// Returns true iff `SelectIndexesInPlan` can absorb a positive `IN` (`OR`
+// chain) on `lhs` with `raw_disjunct_count` branches into a multi-range
+// `IndexScan` on `child` (`LogicalGet`):
+//   1. `enable_indexscan` is enabled.
+//   2. `raw_disjunct_count <= optimizer_detail::kMaxIndexOrBranches` (matching
+//      `index_selection.cpp`'s raw disjunct cutoff before deduplication).
+//   3. `child` is a `LogicalGet` with a non-null table catalog entry.
+//   4. `lhs` is a direct `BoundColumnRefExpr` targeting a non-`_rowid` column
+//      of `child` that appears in the PK or a visible secondary index whose
+//      strictly preceding prefix key columns all carry equality conjuncts
+//      (`col = const|param`) in `conjuncts`.
+bool CanIndexAbsorbInList(
+    const LogicalPlanNode* child, const BoundExpr* lhs,
+    size_t raw_disjunct_count,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
+    const OptimizerContext& ctx) {
+  if (!ctx.config.toggles.enable_indexscan ||
+      raw_disjunct_count > optimizer_detail::kMaxIndexOrBranches ||
+      child == nullptr || child->kind != LogicalPlanKind::GET ||
+      lhs == nullptr || lhs->kind != BoundExprKind::COLUMN_REF) {
+    return false;
+  }
+
+  const auto& get = static_cast<const LogicalGet&>(*child);
+  if (get.table == nullptr) {
+    return false;
+  }
+
+  const auto target_col_opt = ResolveIndexableTableCol(
+      get, static_cast<const BoundColumnRefExpr&>(*lhs).binding);
+  if (!target_col_opt.has_value()) {
+    return false;
+  }
+  const uint32_t target_col = *target_col_opt;
+
+  // Collect all table columns pinned by a non-NULL equality conjunct
+  // (`col = const|param`) in the same `LogicalFilter` so composite index
+  // prefixes (`WHERE prefix = 1 AND target IN (...)`) are recognized.
+  std::unordered_set<uint32_t> eq_cols;
+  auto is_non_null_scalar = [](const BoundExpr* e) noexcept {
+    if (e == nullptr) {
+      return false;
+    }
+    if (e->kind == BoundExprKind::PARAM) {
+      return true;
+    }
+    if (e->kind == BoundExprKind::CONSTANT) {
+      return !static_cast<const BoundConstantExpr&>(*e).value.IsNull();
+    }
+    return false;
+  };
+
+  for (const auto& conj : conjuncts) {
+    if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*conj);
+    if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
+      continue;
+    }
+
+    const BoundColumnRefExpr* col_ref = nullptr;
+    if (bin.left->kind == BoundExprKind::COLUMN_REF &&
+        is_non_null_scalar(bin.right.get())) {
+      col_ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+    } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
+               is_non_null_scalar(bin.left.get())) {
+      col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+    }
+    if (col_ref == nullptr) {
+      continue;
+    }
+
+    if (const auto eq_col = ResolveIndexableTableCol(get, col_ref->binding);
+        eq_col.has_value()) {
+      eq_cols.insert(*eq_col);
+    }
+  }
+
+  auto index_can_absorb = [&](const std::vector<uint32_t>& key_cols) noexcept {
+    for (size_t k = 0; k < key_cols.size(); ++k) {
+      if (key_cols[k] == target_col) {
+        for (size_t p = 0; p < k; ++p) {
+          if (!eq_cols.contains(key_cols[p])) {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Check clustered primary key (excluding synthetic hidden `_rowid` tables).
+  if (!get.table->has_hidden_rowid && !get.table->pk_col_indices.empty() &&
+      index_can_absorb(get.table->pk_col_indices)) {
+    return true;
+  }
+
+  // Check every snapshot-visible secondary index.
+  for (const IndexCatalogEntry& idx : get.table->indexes) {
+    if (idx.created_commit_ts > ctx.snapshot_read_ts ||
+        idx.key_columns.empty()) {
+      continue;
+    }
+    std::vector<uint32_t> key_cols;
+    key_cols.reserve(idx.key_columns.size());
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      key_cols.push_back(kc.col_idx);
+    }
+    if (index_can_absorb(key_cols)) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 std::optional<MatchedInOr> TryMatchLargeInOr(
     const BoundExpr* conj,
@@ -351,7 +494,7 @@ std::optional<MatchedInOr> TryMatchLargeInOr(
   if (common_lhs == nullptr || dedup_vals.size() < threshold) {
     return std::nullopt;
   }
-  return MatchedInOr{common_lhs, std::move(dedup_vals)};
+  return MatchedInOr{common_lhs, disjuncts.size(), std::move(dedup_vals)};
 }
 
 std::unique_ptr<LogicalPlanNode> FlushPendingFilter(
@@ -425,50 +568,54 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
     }
   }
 
-  // Second pass: walk `conjuncts` left-to-right so every preceding safe
-  // conjunct flushes into a `LogicalFilter` BELOW any inserted `SEMI`/`ANTI`
-  // join, while trailing conjuncts stay ABOVE.
-  //
-  // Once ANY unsafe conjunct (`MayRaiseRuntimeError`, `VOLATILE`, or
-  // `SUBQUERY`) has been seen in `conjuncts`, stop rewriting subsequent
-  // `IN`/`NOT IN` conjuncts in this filter: `PhysicalPlanner`'s
-  // `AttachRuntimeFilters` pushes `SEMI`-join Bloom/MinMax filters past
-  // intermediate `PhysicalFilter` nodes down to leaf scans, which would bypass
-  // a preceding faulting/volatile conjunct like `10 / x > 1 AND u IN (...)`.
-  std::unique_ptr<LogicalPlanNode> cur_child = std::move(filter->children[0]);
-  std::vector<std::unique_ptr<BoundExpr>> pending;
-  bool any_rewritten = false;
-  bool saw_preceding_unsafe = false;
+  // Second pass: split `conjuncts` at the first unsafe conjunct
+  // (`MayRaiseRuntimeError`, `VOLATILE`, `SUBQUERY`, or `PARAM`):
+  //   - Prefix `[0, first_unsafe)`: safe conjuncts. Rewritten `IN`/`NOT IN`
+  //     groups are queued as contiguous `SEMI`/`ANTI` joins, while ALL
+  //     non-rewritten safe conjuncts (even those written after a rewritten `IN`
+  //     conjunct, e.g., `WHERE u IN (1..100) AND id = 5`) flush BELOW the
+  //     inserted joins onto `LogicalGet` so `SelectIndexesInPlan` still sees
+  //     index predicates directly on the base scan and `HypergraphBuilder`
+  //     receives a contiguous join stack.
+  //   - Suffix `[first_unsafe, N)`: NEVER rewritten and kept ABOVE all
+  //     inserted joins so runtime filters (`AttachRuntimeFilters`) never
+  //     bypass a preceding faulting/volatile guard like `10 / x > 1 AND u IN`.
+  struct PendingJoin {
+    JoinType join_type = JoinType::SEMI;
+    std::unique_ptr<BoundExpr> lhs;
+    std::vector<Value> dedup_values;
+  };
+
+  size_t first_unsafe = conjuncts.size();
+  for (size_t k = 0; k < conjuncts.size(); ++k) {
+    if (IsUnsafeConjunct(conjuncts[k].get())) {
+      first_unsafe = k;
+      break;
+    }
+  }
+
+  const LogicalPlanNode* base_child = filter->children[0].get();
+  std::vector<std::unique_ptr<BoundExpr>> below_preds;
+  std::vector<std::unique_ptr<BoundExpr>> above_preds;
+  std::vector<PendingJoin> joins_to_insert;
 
   size_t i = 0;
-  while (i < conjuncts.size()) {
-    if (saw_preceding_unsafe) {
-      pending.push_back(std::move(conjuncts[i]));
-      ++i;
-      continue;
-    }
-
-    // Pattern A: positive `IN` (`OR` of `lhs = const`).
+  while (i < first_unsafe) {
+    // Pattern A: positive `IN` (`OR` of `lhs = const`), skipped when a PK or
+    // visible secondary index can absorb it as a multi-range `IndexScan`.
     if (auto matched =
             TryMatchLargeInOr(conjuncts[i].get(), child_bindings, threshold)) {
-      cur_child = FlushPendingFilter(std::move(cur_child), &pending);
-
-      auto values_node = MakeConstantValuesNode(matched->lhs->return_type,
-                                                matched->dedup_values);
-      auto join_cond = std::make_unique<BoundBinaryExpr>(
-          BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, matched->lhs->Clone(),
-          std::make_unique<BoundColumnRefExpr>(
-              values_node->bindings[0], matched->lhs->return_type, "__in_val"));
-
-      cur_child = std::make_unique<LogicalJoin>(
-          JoinType::SEMI, std::move(join_cond), std::move(cur_child),
-          std::move(values_node));
-      any_rewritten = true;
-      ++i;
-      continue;
+      if (!CanIndexAbsorbInList(base_child, matched->lhs,
+                                matched->raw_disjunct_count, conjuncts, ctx)) {
+        joins_to_insert.push_back(PendingJoin{
+            JoinType::SEMI, matched->lhs->Clone(),
+            std::move(matched->dedup_values)});
+        ++i;
+        continue;
+      }
     }
 
-    // Pattern B: contiguous negative `NOT IN` run (`lhs <> c1 AND lhs <> c2 ...`).
+    // Pattern B: contiguous negative `NOT IN` run (`lhs <> c1 AND lhs <> c2`).
     const BoundExpr* first_lhs = nullptr;
     const BoundConstantExpr* first_cst = nullptr;
     if (MatchColOpConst(conjuncts[i].get(), BinaryOp::NEQ, &first_lhs,
@@ -481,7 +628,7 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
       std::unordered_set<std::string> seen_encoded;
       std::vector<Value> dedup_vals;
 
-      while (run_end < conjuncts.size()) {
+      while (run_end < first_unsafe) {
         const BoundExpr* cur_lhs = nullptr;
         const BoundConstantExpr* cur_cst = nullptr;
         if (!MatchColOpConst(conjuncts[run_end].get(), BinaryOp::NEQ, &cur_lhs,
@@ -504,52 +651,59 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
       }
 
       if (!saw_null && dedup_vals.size() >= threshold) {
-        // Flush preceding conjuncts + SQL 3VL `lhs IS NOT NULL` guard below
-        // the `ANTI` join so rows with `lhs IS NULL` are strictly rejected!
-        pending.push_back(std::make_unique<BoundNullTestExpr>(
+        // Queue SQL 3VL `lhs IS NOT NULL` guard below the `ANTI` join so rows
+        // with `lhs IS NULL` are strictly rejected.
+        below_preds.push_back(std::make_unique<BoundNullTestExpr>(
             NullTestOp::IS_NOT_NULL, first_lhs->Clone()));
-        cur_child = FlushPendingFilter(std::move(cur_child), &pending);
-
-        auto values_node =
-            MakeConstantValuesNode(first_lhs->return_type, dedup_vals);
-        auto join_cond = std::make_unique<BoundBinaryExpr>(
-            BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, first_lhs->Clone(),
-            std::make_unique<BoundColumnRefExpr>(
-                values_node->bindings[0], first_lhs->return_type, "__in_val"));
-
-        cur_child = std::make_unique<LogicalJoin>(
-            JoinType::ANTI, std::move(join_cond), std::move(cur_child),
-            std::move(values_node));
-        any_rewritten = true;
+        joins_to_insert.push_back(PendingJoin{
+            JoinType::ANTI, first_lhs->Clone(), std::move(dedup_vals)});
         i = run_end;
         continue;
       }
 
       // Below threshold or contains NULL with unsafe sibling: preserve verbatim.
       for (size_t k = i; k < run_end; ++k) {
-        if (IsUnsafeConjunct(conjuncts[k].get())) {
-          saw_preceding_unsafe = true;
-        }
-        pending.push_back(std::move(conjuncts[k]));
+        below_preds.push_back(std::move(conjuncts[k]));
       }
       i = run_end;
       continue;
     }
 
-    if (IsUnsafeConjunct(conjuncts[i].get())) {
-      saw_preceding_unsafe = true;
-    }
-    pending.push_back(std::move(conjuncts[i]));
+    below_preds.push_back(std::move(conjuncts[i]));
     ++i;
   }
 
-  if (!any_rewritten) {
-    filter->predicate = CombineAndConjuncts(std::move(pending));
-    filter->children[0] = std::move(cur_child);
+  for (size_t k = first_unsafe; k < conjuncts.size(); ++k) {
+    above_preds.push_back(std::move(conjuncts[k]));
+  }
+
+  if (joins_to_insert.empty()) {
+    // No rewrite occurred: restore original conjunct list intact.
+    for (auto& p : above_preds) {
+      below_preds.push_back(std::move(p));
+    }
+    filter->predicate = CombineAndConjuncts(std::move(below_preds));
     return filter;
   }
 
-  return FlushPendingFilter(std::move(cur_child), &pending);
+  // Materialize:
+  //   `above_preds` -> contiguous `SEMI`/`ANTI` joins -> `below_preds` -> child
+  std::unique_ptr<LogicalPlanNode> cur_child = std::move(filter->children[0]);
+  cur_child = FlushPendingFilter(std::move(cur_child), &below_preds);
+
+  for (PendingJoin& pj : joins_to_insert) {
+    auto values_node =
+        MakeConstantValuesNode(pj.lhs->return_type, pj.dedup_values);
+    auto join_cond = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::EQ, LogicalType{TypeId::BOOLEAN}, std::move(pj.lhs),
+        std::make_unique<BoundColumnRefExpr>(
+            values_node->bindings[0], values_node->schema[0].type, "__in_val"));
+    cur_child = std::make_unique<LogicalJoin>(
+        pj.join_type, std::move(join_cond), std::move(cur_child),
+        std::move(values_node));
+  }
+
+  return FlushPendingFilter(std::move(cur_child), &above_preds);
 }
 
 std::unique_ptr<LogicalPlanNode> RewriteRecursive(

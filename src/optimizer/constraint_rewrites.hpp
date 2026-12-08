@@ -25,5 +25,8 @@ namespace rocksql {
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyConstraintRewritesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed);
 
 }  // namespace rocksql

@@ -2530,13 +2530,4 @@ std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
   return OptimizeNode(std::move(plan), OrderSpec{}, ctx);
 }
 
-std::unique_ptr<LogicalPlanNode> ReorderJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-    uint64_t snapshot_read_ts) {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  return ReorderJoinsInPlan(std::move(plan), ctx);
-}
-
 }  // namespace rocksql

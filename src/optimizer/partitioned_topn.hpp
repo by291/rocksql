@@ -24,5 +24,8 @@ namespace rocksql {
 // and fault-safely simplifying `effective_k <= 0` conjuncts to `FALSE`.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> RewritePartitionedTopNInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed);
 
 }  // namespace rocksql

@@ -143,5 +143,7 @@ class EquivalenceClassSet {
 // filters down to base relations for `IndexSelection`.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
 }  // namespace rocksql

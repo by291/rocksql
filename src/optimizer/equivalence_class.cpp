@@ -1121,7 +1121,7 @@ bool SubtreeAlreadyGuaranteesColBound(
 // on that subtree so derived constant filters reach underlying `LogicalGet`s.
 std::unique_ptr<LogicalPlanNode> AttachAndPushDerivedFilters(
     std::unique_ptr<LogicalPlanNode> node,
-    std::vector<std::unique_ptr<BoundExpr>> preds) {
+    std::vector<std::unique_ptr<BoundExpr>> preds, bool* changed) {
   if (node == nullptr || preds.empty()) {
     return node;
   }
@@ -1131,9 +1131,13 @@ std::unique_ptr<LogicalPlanNode> AttachAndPushDerivedFilters(
     return node;
   }
 
+  if (changed != nullptr) {
+    *changed = true;
+  }
+
   auto wrapped =
       std::make_unique<LogicalFilter>(std::move(combined), std::move(node));
-  return PushDownPredicatesInPlan(std::move(wrapped));
+  return PushDownPredicatesInPlan(std::move(wrapped), changed);
 }
 
 // Extracts all `(binding -> constant)` bindings guaranteed by `ec` (when `!ec.HasAnyContradiction()`).
@@ -1335,7 +1339,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     std::unique_ptr<LogicalPlanNode> node,
     const ConstantBindingMap& outer_constants,
     const RangeBoundBindingMap& outer_bounds,
-    const CteProducerMap* cte_producers);
+    const CteProducerMap* cte_producers, bool* changed);
 
 // Collects all `INNER`/`CROSS` `LogicalJoin` `ON` equalities/ranges and
 // leaf-level pushed `LogicalFilter` equalities/ranges across a maximal
@@ -1385,7 +1389,7 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
     std::unique_ptr<LogicalPlanNode> node,
     const ConstantBindingMap& region_consts,
     const RangeBoundBindingMap& region_bounds,
-    const CteProducerMap* cte_producers) {
+    const CteProducerMap* cte_producers, bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -1397,10 +1401,10 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
         join->join_type == JoinType::CROSS) {
       join->children[0] = ApplyConstraintsToInnerRegionLeaves(
           std::move(join->children[0]), region_consts, region_bounds,
-          cte_producers);
+          cte_producers, changed);
       join->children[1] = ApplyConstraintsToInnerRegionLeaves(
           std::move(join->children[1]), region_consts, region_bounds,
-          cte_producers);
+          cte_producers, changed);
       return join;
     }
     node = std::move(join);
@@ -1413,7 +1417,8 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
                                   cte_producers, &derived);
 
   if (!derived.empty()) {
-    node = AttachAndPushDerivedFilters(std::move(node), std::move(derived));
+    node = AttachAndPushDerivedFilters(std::move(node), std::move(derived),
+                                       changed);
   }
 
   // Recurse into barrier leaves (e.g. `LEFT`/`RIGHT`/`SEMI`/`ANTI` joins,
@@ -1442,22 +1447,23 @@ std::unique_ptr<LogicalPlanNode> ApplyConstraintsToInnerRegionLeaves(
       cur->children[0] = ApplyEcRecursive(
           std::move(cur->children[0]),
           child_is_leaf ? ConstantBindingMap{} : leaf_consts,
-          child_is_leaf ? RangeBoundBindingMap{} : leaf_bounds, cte_producers);
+          child_is_leaf ? RangeBoundBindingMap{} : leaf_bounds, cte_producers,
+          changed);
     }
     return node;
   }
 
   if (node->kind == LogicalPlanKind::JOIN) {
     return ApplyEcRecursive(std::move(node), leaf_consts, leaf_bounds,
-                            cte_producers);
+                            cte_producers, changed);
   }
 
   if (node->kind == LogicalPlanKind::CTE_ANCHOR && node->children.size() >= 2) {
-    return ApplyEcRecursive(std::move(node), {}, {}, cte_producers);
+    return ApplyEcRecursive(std::move(node), {}, {}, cte_producers, changed);
   }
 
   for (auto& ch : node->children) {
-    ch = ApplyEcRecursive(std::move(ch), {}, {}, cte_producers);
+    ch = ApplyEcRecursive(std::move(ch), {}, {}, cte_producers, changed);
   }
   return node;
 }
@@ -1469,13 +1475,16 @@ std::unique_ptr<LogicalPlanNode> ProcessInnerRegion(
     std::unique_ptr<LogicalPlanNode> root,
     const ConstantBindingMap& outer_constants,
     const RangeBoundBindingMap& outer_bounds,
-    const CteProducerMap* cte_producers) {
+    const CteProducerMap* cte_producers, bool* changed) {
   EquivalenceClassSet ec;
   SeedEcWithOuterConstraints(outer_constants, outer_bounds, &ec);
 
   CollectInnerRegionConstraints(root.get(), &ec);
 
   if (ec.HasAnyContradiction() && !InnerRegionHasUnsafePredicates(root.get())) {
+    if (changed != nullptr) {
+      *changed = true;
+    }
     // Root `WHERE` / `INNER` contradiction guarantees 0 rows when no sibling
     // faulting/volatile/subquery predicate exists; preserve exact output
     // `schema` and `bindings` for parent operators (including ungrouped
@@ -1505,13 +1514,14 @@ std::unique_ptr<LogicalPlanNode> ProcessInnerRegion(
     if (!cur->children.empty() && cur->children[0] != nullptr) {
       cur->children[0] = ApplyConstraintsToInnerRegionLeaves(
           std::move(cur->children[0]), region_consts, region_bounds,
-          cte_producers);
+          cte_producers, changed);
     }
     return root;
   }
 
   return ApplyConstraintsToInnerRegionLeaves(std::move(root), region_consts,
-                                             region_bounds, cte_producers);
+                                             region_bounds, cte_producers,
+                                             changed);
 }
 
 // Handles `LEFT`, `RIGHT`, `SEMI`, `ANTI`, and `FULL` joins with strict
@@ -1521,7 +1531,7 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
     std::unique_ptr<LogicalJoin> join,
     const ConstantBindingMap& outer_constants,
     const RangeBoundBindingMap& outer_bounds,
-    const CteProducerMap* cte_producers) {
+    const CteProducerMap* cte_producers, bool* changed) {
   if (join->children.size() < 2 || join->children[0] == nullptr ||
       join->children[1] == nullptr) {
     return join;
@@ -1539,10 +1549,11 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
             ? RangeBoundBindingMap{}
             : FilterBoundsForBindings(outer_bounds,
                                       join->children[0]->bindings);
-    join->children[0] = ApplyEcRecursive(
-        std::move(join->children[0]), left_consts, left_bounds, cte_producers);
-    join->children[1] =
-        ApplyEcRecursive(std::move(join->children[1]), {}, {}, cte_producers);
+    join->children[0] = ApplyEcRecursive(std::move(join->children[0]),
+                                         left_consts, left_bounds,
+                                         cte_producers, changed);
+    join->children[1] = ApplyEcRecursive(std::move(join->children[1]), {}, {},
+                                         cte_producers, changed);
     return join;
   }
 
@@ -1581,6 +1592,21 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
       !ExprContainsUnsafeForEcFold(join->condition.get()) &&
       !TopFiltersHaveUnsafePredicates(join->children[preserved_idx].get()) &&
       !TopFiltersHaveUnsafePredicates(join->children[inner_idx].get())) {
+    // Only mark changed if `join->condition` is not already `FALSE`.
+    const bool already_false =
+        join->condition != nullptr &&
+        join->condition->kind == BoundExprKind::CONSTANT &&
+        !static_cast<const BoundConstantExpr&>(*join->condition)
+             .value.IsNull() &&
+        static_cast<const BoundConstantExpr&>(*join->condition)
+                .value.Type()
+                .id == TypeId::BOOLEAN &&
+        !static_cast<const BoundConstantExpr&>(*join->condition)
+             .value.GetBool();
+    if (!already_false && changed != nullptr) {
+      *changed = true;
+    }
+
     // Contradiction inside `ON` of `LEFT` / `RIGHT` / `SEMI` / `ANTI` (with no
     // unsafe sibling predicates): NEVER replace the join itself with empty
     // `LogicalValues` — that would illegally drop unmatched preserved rows!
@@ -1588,9 +1614,9 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
     join->condition = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
     join->children[preserved_idx] = ApplyEcRecursive(
         std::move(join->children[preserved_idx]), preserved_outer_consts,
-        preserved_outer_bounds, cte_producers);
+        preserved_outer_bounds, cte_producers, changed);
     join->children[inner_idx] = ApplyEcRecursive(
-        std::move(join->children[inner_idx]), {}, {}, cte_producers);
+        std::move(join->children[inner_idx]), {}, {}, cte_producers, changed);
     return join;
   }
 
@@ -1608,7 +1634,8 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
 
   if (!derived_for_inner.empty()) {
     join->children[inner_idx] = AttachAndPushDerivedFilters(
-        std::move(join->children[inner_idx]), std::move(derived_for_inner));
+        std::move(join->children[inner_idx]), std::move(derived_for_inner),
+        changed);
   }
 
   // 4. Recurse independently into both sides with isolated constraint scopes.
@@ -1618,10 +1645,10 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
       FilterBoundsForBindings(on_bounds, join->children[inner_idx]->bindings);
   join->children[preserved_idx] = ApplyEcRecursive(
       std::move(join->children[preserved_idx]), preserved_outer_consts,
-      preserved_outer_bounds, cte_producers);
+      preserved_outer_bounds, cte_producers, changed);
   join->children[inner_idx] = ApplyEcRecursive(
       std::move(join->children[inner_idx]), inner_scoped_consts,
-      inner_scoped_bounds, cte_producers);
+      inner_scoped_bounds, cte_producers, changed);
   return join;
 }
 
@@ -1629,7 +1656,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     std::unique_ptr<LogicalPlanNode> node,
     const ConstantBindingMap& outer_constants,
     const RangeBoundBindingMap& outer_bounds,
-    const CteProducerMap* cte_producers) {
+    const CteProducerMap* cte_producers, bool* changed) {
   if (node == nullptr) {
     return nullptr;
   }
@@ -1641,10 +1668,10 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       if (join->join_type == JoinType::INNER ||
           join->join_type == JoinType::CROSS) {
         return ProcessInnerRegion(std::move(join), outer_constants,
-                                  outer_bounds, cte_producers);
+                                  outer_bounds, cte_producers, changed);
       }
       return ProcessOuterOrSemiJoin(std::move(join), outer_constants,
-                                    outer_bounds, cte_producers);
+                                    outer_bounds, cte_producers, changed);
     }
 
     case LogicalPlanKind::DEPENDENT_JOIN: {
@@ -1656,11 +1683,11 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
               outer_bounds, node->children[0]->bindings);
           node->children[0] = ApplyEcRecursive(
               std::move(node->children[0]), left_consts, left_bounds,
-              cte_producers);
+              cte_producers, changed);
         }
         if (node->children[1] != nullptr) {
           node->children[1] = ApplyEcRecursive(
-              std::move(node->children[1]), {}, {}, cte_producers);
+              std::move(node->children[1]), {}, {}, cte_producers, changed);
         }
       }
       return node;
@@ -1678,7 +1705,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         const auto& j = static_cast<const LogicalJoin&>(*below);
         if (j.join_type == JoinType::INNER || j.join_type == JoinType::CROSS) {
           return ProcessInnerRegion(std::move(node), outer_constants,
-                                    outer_bounds, cte_producers);
+                                    outer_bounds, cte_producers, changed);
         }
       }
 
@@ -1689,6 +1716,9 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       CollectTopFilterConstraints(node.get(), &local_ec);
       if (local_ec.HasAnyContradiction() &&
           !TopFiltersHaveUnsafePredicates(node.get())) {
+        if (changed != nullptr) {
+          *changed = true;
+        }
         return std::make_unique<LogicalValues>(
             node->schema,
             std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
@@ -1711,8 +1741,8 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         node->children[0] = ApplyEcRecursive(
             std::move(node->children[0]),
             child_is_leaf ? ConstantBindingMap{} : next_consts,
-            child_is_leaf ? RangeBoundBindingMap{} : next_bounds,
-            cte_producers);
+            child_is_leaf ? RangeBoundBindingMap{} : next_bounds, cte_producers,
+            changed);
       }
 
       // Materialize any EC-derived constraints targeting columns already
@@ -1727,6 +1757,9 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         CollectDerivedPredicatesForNode(&filter, next_consts, next_bounds,
                                         cte_producers, &derived_here);
         if (!derived_here.empty()) {
+          if (changed != nullptr) {
+            *changed = true;
+          }
           std::vector<std::unique_ptr<BoundExpr>> merged;
           if (filter.predicate != nullptr) {
             merged.push_back(std::move(filter.predicate));
@@ -1745,7 +1778,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
       if (anc.children.size() >= 2) {
         if (anc.children[0] != nullptr) {
           anc.children[0] = ApplyEcRecursive(std::move(anc.children[0]), {}, {},
-                                             cte_producers);
+                                             cte_producers, changed);
         }
         // Register the (already EC-processed) producer before descending into
         // the consumer so `SubtreeAlreadyGuarantees*` inspects hoisted CTE
@@ -1760,7 +1793,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
         }
         if (anc.children[1] != nullptr) {
           anc.children[1] = ApplyEcRecursive(std::move(anc.children[1]), {}, {},
-                                             &local_prods);
+                                             &local_prods, changed);
         }
       }
       return node;
@@ -1783,7 +1816,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::UPDATE:
     case LogicalPlanKind::DELETE:
       for (auto& ch : node->children) {
-        ch = ApplyEcRecursive(std::move(ch), {}, {}, cte_producers);
+        ch = ApplyEcRecursive(std::move(ch), {}, {}, cte_producers, changed);
       }
       return node;
 
@@ -1799,6 +1832,9 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
                                         outer_bounds, cte_producers,
                                         &derived_leaf);
         if (!derived_leaf.empty()) {
+          if (changed != nullptr) {
+            *changed = true;
+          }
           return std::make_unique<LogicalFilter>(
               CombineAndConjuncts(std::move(derived_leaf)), std::move(node));
         }
@@ -2158,10 +2194,15 @@ bool EquivalenceClassSet::HasAnyContradiction() const noexcept {
 
 std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
     std::unique_ptr<LogicalPlanNode> plan) {
+  return ApplyEquivalenceClassesInPlan(std::move(plan), nullptr);
+}
+
+std::unique_ptr<LogicalPlanNode> ApplyEquivalenceClassesInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed) {
   if (plan == nullptr) {
     return nullptr;
   }
-  return ApplyEcRecursive(std::move(plan), {}, {}, nullptr);
+  return ApplyEcRecursive(std::move(plan), {}, {}, nullptr, changed);
 }
 
 }  // namespace rocksql

@@ -55,5 +55,7 @@ namespace rocksql {
 // or outer `ON` predicates.
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan);
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
+    std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
 }  // namespace rocksql

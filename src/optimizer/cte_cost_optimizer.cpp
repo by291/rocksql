@@ -854,35 +854,9 @@ bool InlineCteScansInPlace(std::unique_ptr<LogicalPlanNode>* slot,
 // subtree so consumer-specific predicates push into cloned base scans.
 std::unique_ptr<LogicalPlanNode> NormalizeInlinedSubtree(
     std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx) {
-  if (plan == nullptr) {
-    return nullptr;
-  }
-  plan = SimplifyOuterJoinsInPlan(std::move(plan));
-  if (plan == nullptr) {
-    return nullptr;
-  }
-  plan = PushDownPredicatesInPlan(std::move(plan));
-  if (plan == nullptr) {
-    return nullptr;
-  }
-  plan = ApplyEquivalenceClassesInPlan(std::move(plan));
-  if (plan == nullptr) {
-    return nullptr;
-  }
-  if (ctx.config.enable_constraint_rewrites) {
-    plan = ApplyConstraintRewritesInPlan(std::move(plan), ctx);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-  }
-  if (ctx.config.toggles.enable_partitioned_topn) {
-    plan = RewritePartitionedTopNInPlan(std::move(plan), ctx);
-    if (plan == nullptr) {
-      return nullptr;
-    }
-  }
-  plan = FoldConstantsAndSimplifyPlan(std::move(plan));
-  return plan;
+  bool dummy_changed = false;
+  return optimizer_detail::RunStage2RewriteIteration(
+      std::move(plan), ctx, &dummy_changed, /*force_fold=*/true);
 }
 
 std::unique_ptr<LogicalPlanNode> OptimizeCteRecursive(

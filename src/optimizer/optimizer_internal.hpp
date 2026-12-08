@@ -31,6 +31,46 @@
 namespace rocksql::optimizer_detail {
 
 // -----------------------------------------------------------------------------
+// Shared Optimizer Limits & Structural Plan Feature Gating
+// -----------------------------------------------------------------------------
+
+// Maximum raw `OR`/`IN` disjunct count eligible for multi-range `IndexScan`
+// absorption (shared between `in_list_rewrite.cpp` and `index_selection.cpp`
+// so pre-join-order `RewriteLargeInListsInPlan` and `SelectIndexesInPlan`
+// agree identically on the multi-range cutoff).
+inline constexpr size_t kMaxIndexOrBranches = 1024;
+
+// Lightweight single-pass structural summary of a logical plan tree used to
+// skip inapplicable optimizer passes in O(1) without any brittle OLTP
+// whitelist.
+struct PlanFeatures {
+  bool has_subquery_expr = false;   // Any BoundExprKind::SUBQUERY in any node.
+  bool has_dependent_join = false;  // Any LogicalPlanKind::DEPENDENT_JOIN.
+  bool has_join = false;            // Any JOIN / DEPENDENT_JOIN / INLJ.
+  bool has_outer_join = false;      // Any LEFT / RIGHT / FULL join.
+  bool has_filter = false;          // Any FILTER (or non-null DML where).
+  bool has_non_get_filter = false;  // Any FILTER whose direct child != GET.
+  bool has_window = false;          // Any WINDOW node.
+  bool has_aggregate = false;       // Any AGGREGATE node.
+  bool has_distinct = false;        // Any DISTINCT node.
+  bool has_cte = false;             // Any CTE_ANCHOR / RECURSIVE_UNION / CTE_SCAN.
+  bool has_in_or_neq = false;       // Any OR or NEQ inside a FILTER predicate.
+};
+
+// Scans `root` once with zero heap allocations to populate `PlanFeatures`.
+[[nodiscard]] PlanFeatures CollectPlanFeatures(
+    const LogicalPlanNode* root) noexcept;
+
+// Executes one bounded Stage 2 rewrite iteration (`SimplifyOuterJoins ->
+// PushDownPredicates -> ApplyEquivalenceClasses -> ApplyConstraintRewrites ->
+// RewritePartitionedTopN -> FoldConstantsAndSimplifyPlan`), gating each pass
+// on `CollectPlanFeatures` and setting `*changed = true` iff any pass mutated
+// the tree. Shared by `Optimizer::Optimize` and `cte_cost_optimizer.cpp`.
+[[nodiscard]] std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
+    std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx,
+    bool* changed, bool force_fold = false);
+
+// -----------------------------------------------------------------------------
 // Shared Predicate, Comparison & Catalog Statistics Helpers
 // -----------------------------------------------------------------------------
 
