@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Declares zero-breaker streaming ordered aggregation and duplicate-elimination
-// `PhysicalOperator`s (Phase 4.4a):
+// `PhysicalOperator`s:
 //   - `PhysicalStreamAgg`:
 //       O(1)-memory-per-group streaming `GROUP BY` operator over an input
 //       already ordered by a permutation of `group_by`. Uses `RowLayout`

@@ -104,7 +104,7 @@ class CteMaterializeSink final
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
   [[nodiscard]] Status Finalize() override;
 
-  // Native parallel sink contract (Phase 5.4a): merges worker-local CTE states
+  // Native parallel sink contract: merges worker-local CTE states
   // (in-memory or spilled) in deterministic `worker_id` order before
   // `Finalize()` flushes and exposes the single `CteMaterializeState`.
   [[nodiscard]] std::unique_ptr<PhysicalSink> CreateWorkerSink() const override;
@@ -152,7 +152,7 @@ class CteScanSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* output) override;
   void Close() noexcept override;
 
-  // Native parallel source contract (Phase 5.4a).
+  // Native parallel source contract.
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
   // Looks up exact materialized row count directly via `exec_ctx_->state.cte_registry`
   // so `Pipeline::Execute()` can inspect it before the first `GetData()` call.

@@ -726,7 +726,7 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
       return st;
     }
 
-    // Phase 6.2 H6.5b: zero-full-row-boxing streaming fast path strictly
+    // Zero-full-row-boxing streaming fast path strictly
     // guarded on single-table non-PK, non-UNIQUE-index updates without CHECK
     // constraints, FK checks, or `RETURNING`. Encodes directly from columnar
     // `DataChunk` + `assigned_vecs` via `RowCodec::LiveRowBuilder` and reuses

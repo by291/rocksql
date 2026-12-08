@@ -80,7 +80,7 @@ struct CostParameters {
   double parallel_setup_cost = 1000.0;  // Worker spawn & barrier setup overhead
   double parallel_tuple_cost = 0.1;     // Per-tuple worker->coordinator combine
 
-  // Calibrated Phase 4.3b storage, width, spill, and parallelism weights:
+  // Calibrated storage, width, spill, and parallelism weights:
   double baseline_row_width_bytes = 64.0;  // Reference narrow OLTP tuple width
   double row_width_cost_weight = 0.5;      // Width scaling slope above baseline
   double point_get_cost = 1.5;             // RocksDB Bloom PK Point-Get cost
@@ -88,7 +88,7 @@ struct CostParameters {
   double parallel_efficiency = 0.75;       // Amdahl efficiency per extra worker
   double min_parallel_rows = 4096.0;       // Min rows before parallel speedup
 
-  // Calibrated Phase 4.4a streaming ordered operator weights:
+  // Calibrated streaming ordered operator weights:
   double stream_agg_row_cost = 0.6;        // Streaming ordered GROUP BY CPU/row
   double sorted_distinct_row_cost = 0.4;   // Streaming ordered DISTINCT CPU/row
 
@@ -147,12 +147,12 @@ struct OptimizerConfig {
   // oversized `IN` / `NOT IN` predicate into `HashJoin(SEMI/ANTI, Values)`.
   uint32_t large_in_hash_join_threshold = 64;
 
-  // Enables Phase 4.2b constraint-driven semantic rewrites (redundant outer &
+  // Enables constraint-driven semantic rewrites (redundant outer &
   // FK inner join elimination, redundant DISTINCT elimination, GROUP BY FD key
   // pruning, and 3VL CHECK-constraint contradiction pruning).
   bool enable_constraint_rewrites = true;
 
-  // Enables Phase 4.3a multi-column extended statistics (`mcv`, `dependencies`,
+  // Enables multi-column extended statistics (`mcv`, `dependencies`,
   // `ndistinct`) and exponential-backoff multi-predicate selectivity fallback.
   bool enable_extended_stats = true;
   bool enable_exponential_backoff = true;

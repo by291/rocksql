@@ -76,7 +76,7 @@ struct HashJoinProbeLocalState {
   SelectionVector residual_sel;
   Vector mark_test_vec{LogicalType{TypeId::BOOLEAN}, kStandardVectorSize};
 
-  // Phase 5.3a reusable vectorized probe, two-stage prefetch, and column-major
+  // Reusable vectorized probe, two-stage prefetch, and column-major
   // gather scratch buffers (worker-local; zero shared mutation across parallel
   // probe threads and zero per-chunk heap allocations after warmup).
   std::vector<uint64_t> probe_hashes;
@@ -134,7 +134,7 @@ struct HashJoinState {
   };
 
   // Independent Radix-partitioned in-memory build sub-table populated in
-  // parallel by `HashJoinBuildSink::CombineAndFinalizeParallel` (Phase 5.4b).
+  // parallel by `HashJoinBuildSink::CombineAndFinalizeParallel`.
   // `part_tracker` is declared FIRST so `build_tuples` and `build_ht` release
   // tracked bytes strictly before `part_tracker` destructs.
   struct BuildPartition {
@@ -467,7 +467,7 @@ struct HashJoinState {
   // returns `SourceResult::FINISHED` without closing `local_state_`.
   bool keep_open_on_empty_pairs = false;
 
-  // Phase 5.4a parallel spilled Grace-Hash synchronization:
+  // Parallel spilled Grace-Hash synchronization:
   //   - `probe_part_mu`: 16-way lock striping protecting chunk-batched writes
   //     into `probe_partitions[p]` during parallel probe partitioning.
   //   - `parallel_drain_mu`: protects claiming/pushing `pending_pairs` during
@@ -552,7 +552,7 @@ class HashJoinProbeOp final : public PhysicalOperator {
   [[nodiscard]] Result<OperatorResult> Drain(DataChunk* output) override;
   void Close() noexcept override;
 
-  // Native parallel operator contract (Phase 5.4a):
+  // Native parallel operator contract:
   //   - In-memory: lock-free concurrent probing; coordinator post-parallel
   //     `Drain()` emits unmatched `LEFT`/`FULL` build rows.
   //   - Spilled: chunk-batched 16-way lock-striped probe partitioning followed

@@ -2,7 +2,7 @@
 // optimizer/selectivity_extended.cpp — Multi-Column & Predicate Selectivity
 // =============================================================================
 //
-// Implements Phase 4.3a multi-column extended statistics (`MCV -> Dependencies
+// Implements multi-column extended statistics (`MCV -> Dependencies
 // -> Exponential Backoff`), predicate tree selectivity (`AND`/`OR`/`NOT`/`IN`/
 // `BETWEEN`/`IS NULL`), and single-range index scan selectivity across both
 // physical (`col_idx`) and logical (`ColumnBinding`) plan representations.

@@ -1168,7 +1168,7 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     };
 
     // Build full base-table `LogicalColumnStatMap` so `EstimateLogicalSelectivity`
-    // and `EstimateLogicalAndConjunctsSelectivity` leverage Phase 4.3a extended
+    // and `EstimateLogicalAndConjunctsSelectivity` leverage extended
     // stats (`mcv`, `dependencies`) and exponential backoff.
     LogicalColumnStatMap full_logical_stats;
     full_logical_stats.reserve(get.table->columns.size());

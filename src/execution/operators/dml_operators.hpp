@@ -291,7 +291,7 @@ class PhysicalUpdate final : public PhysicalSink {
   //     most once" rule when multiple `FROM` rows match the same target PK
   //     (lazily allocated ONLY when `has_from_clause_ == true`). Governed by
   //     `MemoryTracker` with automatic `SortedSpillStore` overflow on large
-  //     multi-table updates (Phase 6.3 H7.3).
+  //     multi-table updates.
   bool has_from_clause_ = false;
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;

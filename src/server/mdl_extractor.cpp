@@ -764,8 +764,8 @@ class MdlCollector {
                     /*check_virtual_unqualified=*/true);
         }
 
-        // Bare `ANALYZE;` intentionally emits zero upfront MDL targets
-        // (Phase 6.4a H9-a): `Session::ExecuteAnalyze` acquires
+        // Bare `ANALYZE;` intentionally emits zero upfront MDL targets:
+        // `Session::ExecuteAnalyze` acquires
         // `SCHEMA(ACCESS_SHARE)` + `TABLE(SHARE_UPDATE_EXCLUSIVE)` dynamically
         // one table at a time and releases each table's MDL and MVCC snapshot
         // before advancing, preventing whole-database lock holds.

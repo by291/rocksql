@@ -844,7 +844,7 @@ struct ColumnPruner {
           return;
         }
 
-        // Phase 6.2 H6.5a: single-table `DELETE` only needs primary key
+        // Single-table `DELETE` only needs primary key
         // columns (including hidden `_rowid`), all secondary/unique index key
         // columns, incoming FK referenced columns, and any columns referenced
         // by an enclosing `RETURNING` projection (`WHERE` columns are added

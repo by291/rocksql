@@ -1,11 +1,11 @@
 #pragma once
 
 // =============================================================================
-// optimizer/constraint_rewrites.hpp — Phase 4.2b Constraint-Driven Rewrites
+// optimizer/constraint_rewrites.hpp — Constraint-Driven Rewrites
 // =============================================================================
 //
 // Declares Stage 2's constraint-driven semantic optimization pass
-// (`ApplyConstraintRewritesInPlan`), powered by Phase 4.1b's MVCC-aware
+// (`ApplyConstraintRewritesInPlan`), powered by MVCC-aware
 // `LogicalProperties` (`unique_keys`, `non_null_bindings`,
 // `functional_dependencies`, `max_one_row`) and catalog constraints
 // (`PRIMARY KEY`, `UNIQUE`, `FOREIGN KEY`, `NOT NULL`, `CHECK`):

@@ -222,7 +222,7 @@ class ResultBatchSink {
 };
 
 // Fused single-hop result for the first statement of a Simple Query
-// (`Session::ExecuteSimpleQueryFirstStep`, Phase 6.2 H6.2). Combines
+// (`Session::ExecuteSimpleQueryFirstStep`). Combines
 // `BeginSimpleQueryStream` + `StartNextSimpleStatement` + first bounded batch
 // push into `first_batch_sink` (for streaming `SELECT`/`RETURNING`) inside ONE
 // `WorkerPool` task so single-statement OLTP queries complete in 1 hop instead

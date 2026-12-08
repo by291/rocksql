@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Collects persistent optimizer statistics (`TableStats` / `ColumnStats`) for a
-// single relation using a decoupled two-phase pipeline (Phase 6.4a H9-a):
+// single relation using a decoupled two-phase pipeline:
 //
 //   - Phase 1 (`ScanAndSampleTable`): Scans live committed rows under a short
 //     pinned `READ_ONLY` `REPEATABLE_READ` MVCC snapshot, accumulating exact

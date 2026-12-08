@@ -146,7 +146,7 @@ class PhysicalSeqScan final : public PhysicalSource {
     return filter_plan_node_;
   }
 
-  // Adaptive batch sizing (Phase 6.2 H6.4): honor small `LIMIT + OFFSET`
+  // Adaptive batch sizing: honor small `LIMIT + OFFSET`
   // (`<= 16`) strictly when no pushed filter or Runtime Filter probes can turn
   // the scan into a selective bulk filter pass.
   [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
@@ -157,7 +157,7 @@ class PhysicalSeqScan final : public PhysicalSource {
     return kStandardVectorSize;
   }
 
-  // Native parallel source contract (Phase 5.4a & Phase 6.2 H6.4).
+  // Native parallel source contract.
   [[nodiscard]] bool SupportsParallel() const noexcept override {
     if (preserve_order_) {
       return false;
@@ -198,11 +198,10 @@ class PhysicalSeqScan final : public PhysicalSource {
   using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;
 
   // Reusable contiguous byte arena replacing per-row `std::vector<std::string>`
-  // allocations in sequential Path A and parallel Mode A/B scans (Phase 6.2
-  // H6.5c). Calling `Clear()` preserves heap capacity across batches (`<= 16
-  // MiB`) while keeping copied row payloads 100% safe against `TxnIterator::
-  // Value()` invalidation across `Next()` (including `BACKWARD` and spilled
-  // iterators).
+  // allocations in sequential Path A and parallel Mode A/B scans. Calling
+  // `Clear()` preserves heap capacity across batches (`<= 16 MiB`) while
+  // keeping copied row payloads 100% safe against `TxnIterator::Value()`
+  // invalidation across `Next()` (including `BACKWARD` and spilled iterators).
   struct RawRowSpan {
     size_t offset = 0;
     size_t length = 0;
@@ -422,7 +421,7 @@ class PhysicalIndexScan final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
-  // Adaptive batch sizing (Phase 6.2 H6.4): small point-lookup sets (`<= 16`
+  // Adaptive batch sizing: small point-lookup sets (`<= 16`
   // keys) and unfiltered small-`LIMIT` / `Index-Only MIN/MAX` seeks use tight
   // `DataChunk` capacities instead of 1024-slot buffers.
   [[nodiscard]] size_t PreferredBatchCapacity() const noexcept override {
@@ -437,7 +436,7 @@ class PhysicalIndexScan final : public PhysicalSource {
     return cap;
   }
 
-  // Native parallel source contract (Phase 5.4a & Phase 6.2 H5.1):
+  // Native parallel source contract:
   //   - Disabled when `preserve_order_` is true (parent depends on index order)
   //     or `max_batch_rows_ > 0` (`Index-Only MIN/MAX` / small-LIMIT seek).
   //   - Statically disabled for small point-lookup sets (`AllPointLookups()`

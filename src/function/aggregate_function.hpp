@@ -201,7 +201,7 @@ struct AggregateFunction {
   // hot-group partial spill flushing in `HashAgg`.
   AggStateDynamicBytesFn dynamic_bytes = nullptr;
 
-  // Optional vectorized batch update & combine callbacks (Phase 5.3b). When
+  // Optional vectorized batch update & combine callbacks. When
   // `nullptr`, `HashAgg` and `PhysicalStreamAgg` automatically fall back to
   // per-row `update` / `combine`.
   AggStateUpdateBatchFn update_batch = nullptr;

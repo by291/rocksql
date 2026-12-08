@@ -1,8 +1,8 @@
 // =============================================================================
-// optimizer/constraint_rewrites.cpp — Phase 4.2b Constraint-Driven Rewrites
+// optimizer/constraint_rewrites.cpp — Constraint-Driven Rewrites
 // =============================================================================
 //
-// Stage 2 semantic optimization pass driven by Phase 4.1b's MVCC-aware
+// Stage 2 semantic optimization pass driven by MVCC-aware
 // `LogicalProperties` and catalog constraints (`PK`, `UNIQUE`, `FK`,
 // `NOT NULL`, `CHECK`):
 //

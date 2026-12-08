@@ -115,7 +115,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
 
   // Normalize HTAP RocksDB cache, write-buffer, unified total memory budget,
   // background job, and OLAP concurrency knobs strictly BEFORE opening
-  // `RocksEngine` or `MemoryManager` (Phase 6.1 H1 + Phase 6.3 H7.5).
+  // `RocksEngine` or `MemoryManager`.
   if (normalized.total_memory_budget_bytes > 0) {
     const uint64_t total = std::clamp(normalized.total_memory_budget_bytes,
                                       kMinTotalMemoryBudgetBytes,
@@ -585,7 +585,7 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
       continue;
     }
 
-    // Run the unified two-phase short-snapshot statistics refresh (H9-a):
+    // Run the unified two-phase short-snapshot statistics refresh:
     // MDL stays owned exclusively by `owner_guard` while `RunTableAnalyzePass`
     // opens/commits its short `READ_ONLY` Phase 1 snapshot and then performs
     // pure-CPU stats building + `cf_sys` persistence with `force_bump_version =

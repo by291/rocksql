@@ -294,7 +294,7 @@ Status Session::Parse(const std::string& stmt_name, std::string_view sql,
   }
 
   // Retain the validated `BoundStatement` inside `PlanCacheState` for single-use
-  // reuse on run #1 / one-shot unnamed statements (Phase 6.2 H6.2), skipping
+  // reuse on run #1 / one-shot unnamed statements, skipping
   // redundant `Binder::BindWithParams` when DDL epoch / `search_path` /
   // `timezone` / `param_types` remain unchanged and no overlay is active.
   const bool bind_cacheable =

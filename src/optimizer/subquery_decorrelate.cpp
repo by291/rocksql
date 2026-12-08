@@ -1790,7 +1790,7 @@ std::unique_ptr<LogicalPlanNode> UnnestDependentJoin(
     return fast_out;
   }
 
-  // Case 1.5 (Phase 5.5b): Canonical PostgreSQL As-Of `LATERAL ... LIMIT 1`.
+  // Case 1.5: Canonical PostgreSQL As-Of `LATERAL ... LIMIT 1`.
   // Keep `LogicalDependentJoin` intact (avoiding quadratic Neumann-Kemper
   // domain cross-product materialization) so `PredicatePushdown`,
   // `ColumnPruning`, and `PhysicalOptimizer::TryLowerAsOfJoin` lower it into

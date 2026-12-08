@@ -148,7 +148,7 @@ class PhysicalSource {
   // bypassing the shared Block Cache.
   virtual void PreferCachedReads() noexcept {}
 
-  // --- Adaptive Batch Sizing (Phase 6.2 H6.4) --------------------------------
+  // --- Adaptive Batch Sizing --------------------------------
 
   // Returns this source's preferred sequential `DataChunk` capacity (`1..1024`).
   // OLTP point lookups, small `VALUES`, and unfiltered small-`LIMIT` scans
@@ -157,7 +157,7 @@ class PhysicalSource {
     return kStandardVectorSize;
   }
 
-  // --- Native Parallel Source Lifecycle (Phase 5.4a) -------------------------
+  // --- Native Parallel Source Lifecycle -------------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
 
@@ -261,7 +261,7 @@ class PhysicalOperator {
   // `Pipeline::ComputeSequentialBatchCapacity()` without RTTI/`dynamic_cast`.
   [[nodiscard]] virtual bool IsNonExpanding() const noexcept { return false; }
 
-  // --- Native Parallel Operator Lifecycle (Phase 5.4a) -----------------------
+  // --- Native Parallel Operator Lifecycle -----------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
 
@@ -347,7 +347,7 @@ class PhysicalSink {
   // Flushes/finalizes sink state after the pipeline finishes draining.
   [[nodiscard]] virtual Status Finalize() = 0;
 
-  // --- Native Parallel Sink Lifecycle (Phase 5.4a) ---------------------------
+  // --- Native Parallel Sink Lifecycle ---------------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }
 
@@ -368,7 +368,7 @@ class PhysicalSink {
         "PhysicalSink::CombineWorkerSinks called on non-parallel sink");
   }
 
-  // Optional parallel combine + finalize contract (Phase 5.4b).
+  // Optional parallel combine + finalize contract.
   // Invoked by `Pipeline::ExecuteParallel()` after all parallel worker stages
   // (and any post-parallel drains) complete:
   //   - Returning `true` signals that this sink completed BOTH combining

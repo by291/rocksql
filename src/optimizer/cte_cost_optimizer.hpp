@@ -4,7 +4,7 @@
 // optimizer/cte_cost_optimizer.hpp — Cost-Based CTE Materialization vs Inlining
 // =============================================================================
 //
-// Phase 4.5a Stage 2.5 CBO pass upgrading multi-ref non-recursive CTEs from
+// Stage 2.5 CBO pass upgrading multi-ref non-recursive CTEs from
 // rule-based materialization to symmetric post-index-preview cost comparison,
 // honoring `AS MATERIALIZED`, `AS NOT MATERIALIZED`, recursive CTEs, and
 // `VOLATILE` / subquery / DML safety barriers.

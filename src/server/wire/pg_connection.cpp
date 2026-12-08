@@ -941,7 +941,7 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
-  // Phase 6.2 H6.2 — Single-Hop Simple Query Fusion:
+  // Single-Hop Simple Query Fusion:
   //   Parse + start statement #1 + (for streaming `SELECT`/`RETURNING`) pull
   //   and wire-encode the first bounded batch inside ONE `WorkerPool` task.
   //   Single-statement OLTP point `SELECT` and DML complete in 1 hop; multi-

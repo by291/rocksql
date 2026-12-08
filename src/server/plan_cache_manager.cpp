@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Implements `PlanCacheManager::PreparePlan` and `BuildOptimizerContext`,
-// including Generic vs Custom plan caching, Phase 4.5b Parameter-Sensitive
+// including Generic vs Custom plan caching, Parameter-Sensitive
 // Plan (PSP) sensitivity analysis & bucketed LRU variant caching, and
 // MVCC/stats/GUC invalidation using `ankerl::unordered_dense`.
 // =============================================================================
@@ -104,7 +104,7 @@ bool ExprContainsSubquery(const BoundExpr* expr) noexcept {
 // `$p` binding a PK column) covering EVERY column of the table's explicit
 // PRIMARY KEY.
 //
-// Why this matters (Phase 6.2 H5.4):
+// Why this matters:
 //   Unique PK columns have empty MCV lists (`any_duplicate == false` in
 //   `stats_analyzer.cpp`), so `PspDispatcher` marks `WHERE pk = $1`
 //   non-sensitive. Without this fast path, every new prepared PK lookup/DML
@@ -477,8 +477,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
   }
 
-  // Single-use consumer for `Session::Parse()`'s cached `BoundStatement`
-  // (Phase 6.2 H6.2). Validates `(ddl_epoch, search_path, timezone,
+  // Single-use consumer for `Session::Parse()`'s cached `BoundStatement`.
+  // Validates `(ddl_epoch, search_path, timezone,
   // param_types)` and always clears `cached_parse_bind` on consumption or
   // staleness so no moved-out or outdated `BoundStatement` can ever be reused.
   auto take_cached_parse_bind = [&]() -> std::unique_ptr<BoundStatement> {
@@ -684,7 +684,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
   }
 
   // 3. `auto` with parameters:
-  //    - Fast path A (Phase 6.2 H5.4): If a unique-PK point lookup already
+  //    - Fast path A: If a unique-PK point lookup already
   //      adopted `generic_plan` directly (`custom_plan_count == 0`), reuse it
   //      immediately without re-binding or checking PSP.
   if (plan_cache->generic_plan.has_value() &&
@@ -704,7 +704,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
                          plan_cache->generic_plan->bound_kind);
   }
 
-  //    - Phase 4.5b PSP path (when `enable_psp_cache = on`): lazily analyze
+  //    - PSP path (when `enable_psp_cache = on`): lazily analyze
   //      parameter sensitivity once per valid cache epoch. Sensitive statements
   //      route to a bounded multi-variant LRU cache (`kMaxPspVariants = 8`)
   //      keyed by 2-bit-per-parameter selectivity buckets, compiling reusable
@@ -812,7 +812,7 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     }
   }
 
-  //    - Fast path B (Phase 6.2 H5.4): On run #1 of a non-PSP-sensitive
+  //    - Fast path B: On run #1 of a non-PSP-sensitive
   //      parameterized statement, immediately adopt a cached Generic Plan when
   //      the statement is a guaranteed single-table full-PK equality lookup /
   //      DML (`WHERE pk = $1`), skipping the 5-run custom-plan warmup tax.

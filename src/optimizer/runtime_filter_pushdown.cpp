@@ -532,8 +532,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
 
 namespace {
 
-// Minimum estimated probe-side scan rows before attaching a Runtime Filter
-// (Phase 6.2 H5.3). Small OLTP probe scans (`< 256` rows) and `< 256`-key
+// Minimum estimated probe-side scan rows before attaching a Runtime Filter.
+// Small OLTP probe scans (`< 256` rows) and `< 256`-key
 // point lookups never recoup RF build/publish/probe overhead, except when the
 // build side is estimated empty (`< 1.0` row) where RF enables `IsAlwaysFalse()`
 // zero-I/O short-circuiting.
@@ -660,7 +660,7 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         }
       }
 
-      // Multi-column composite RF emission (Phase 5.5b): whenever `>= 2`
+      // Multi-column composite RF emission: whenever `>= 2`
       // distinct non-null-safe equi keys trace to the SAME probe scan leaf,
       // attach one additional composite RF eliminating cross-pair false
       // positives right inside the scan!

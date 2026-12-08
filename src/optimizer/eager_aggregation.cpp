@@ -2,7 +2,7 @@
 // optimizer/eager_aggregation.cpp — Cost-Based Eager Aggregation Pass
 // =============================================================================
 //
-// Phase 4.5a Stage 2.5 CBO pass pushing algebraic partial aggregation below
+// Stage 2.5 CBO pass pushing algebraic partial aggregation below
 // `INNER` and `LEFT` joins onto a high-fan-in child relation `F` prior to
 // Stage 3 DPhyp join ordering:
 //

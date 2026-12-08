@@ -4,7 +4,7 @@
 // optimizer/partitioned_topn.hpp — Partitioned Top-N Window Rewrite Pass
 // =============================================================================
 //
-// Phase 4.5a Stage 2 rewrite pass detecting top-K ranking filters (`<= K`,
+// Stage 2 rewrite pass detecting top-K ranking filters (`<= K`,
 // `< K`, `= K`) above a single-function `LogicalWindow` (`ROW_NUMBER`, `RANK`,
 // or `DENSE_RANK`) across transparent `LogicalSubquery`, volatile/fault-free
 // `LogicalProjection`, and volatile/fault-free `LogicalFilter` layers,

@@ -168,7 +168,7 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
-  // Phase 6.2 H6.5a: zero-full-row-boxing fast path when `table_` has no
+  // Zero-full-row-boxing fast path when `table_` has no
   // secondary indexes, no incoming FKs, and no `RETURNING` clause — extract
   // ONLY the primary key values directly from `target_col_slots_` without
   // allocating or populating a `total_cols`-wide `std::vector<Value>`.

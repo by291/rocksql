@@ -35,7 +35,7 @@ struct PhysicalPlanNode;
 // `loops` counts how many times the operator's owning plan tree was invoked
 // (`1` for top-level operators, `0` for unexecuted/short-circuited subplans,
 // `N` for correlated subplans executed across `N` outer rows).
-// Bitmask of Stage-Boundary AQE (Phase 4.5b) adaptive actions recorded on an
+// Bitmask of Stage-Boundary AQE adaptive actions recorded on an
 // operator during `EXPLAIN ANALYZE` execution.
 enum class AqeActionFlags : uint8_t {
   NONE = 0,
@@ -58,7 +58,7 @@ struct OperatorTelemetry {
   uint64_t rf_filtered_rows = 0;
   uint8_t aqe_flags = 0;
 
-  // Phase 5.5b fine-grained execution profiling (`EXPLAIN (ANALYZE, BUFFERS)`).
+  // Fine-grained execution profiling (`EXPLAIN (ANALYZE, BUFFERS)`).
   double io_wait_ms = 0.0;            // RocksDB block read I/O wall time (ms)
   double lock_wait_ms = 0.0;          // Row-lock acquisition wait time (ms)
   uint64_t multiget_calls = 0;        // Transaction::MultiGet batch calls

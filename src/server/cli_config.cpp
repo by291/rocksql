@@ -277,7 +277,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->capture_default_str();
 
   // HTAP storage cache, write-buffer, background job, and OLAP concurrency
-  // isolation knobs (Phase 6.1).
+  // isolation knobs.
   CLI::Option* opt_block_cache_bytes =
       app.add_option("--block-cache-bytes", cfg.block_cache_bytes,
                      "RocksDB shared LRU block cache budget in bytes "

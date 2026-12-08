@@ -463,7 +463,7 @@ class CostModel {
       const PhysicalPlanNode& node, const OptimizerContext* ctx = nullptr);
 
   // ---------------------------------------------------------------------------
-  // Row-Width & Index-Key-Width Estimation (Phase 4.3b)
+  // Row-Width & Index-Key-Width Estimation
   // ---------------------------------------------------------------------------
 
   // Returns the width-scaling multiplier `>= 1.0` for `row_width_bytes`

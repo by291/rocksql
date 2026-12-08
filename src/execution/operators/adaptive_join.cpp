@@ -1,5 +1,5 @@
 // =============================================================================
-// execution/operators/adaptive_join.cpp — Phase 4.5b Stage-Boundary AQE Joins
+// execution/operators/adaptive_join.cpp — Stage-Boundary AQE Joins
 // =============================================================================
 //
 // Implements:
@@ -619,7 +619,7 @@ Status AdaptiveHashJoinSource::EnsureInitialized() {
 
   // Empty-build short-circuit after build finalization (I4): catches builds
   // whose rows were all NULL on non-null-safe join keys (checking both legacy
-  // `build_ht` and Phase 5.4b 16-partition `in_mem_partitions` via
+  // `build_ht` and 16-partition `in_mem_partitions` via
   // `HasAnyInMemoryBuildKeys()`) before lowering or executing unmaterialized
   // probe dependency pipelines.
   if (!do_swap && (exec_ctx_ == nullptr || exec_ctx_->config.enable_aqe) &&

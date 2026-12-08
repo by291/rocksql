@@ -43,7 +43,7 @@ inline constexpr uint64_t kMaxRocksDbWriteBufferBytes =
 inline constexpr uint32_t kMaxRocksDbBackgroundJobs = 64;
 inline constexpr uint32_t kMaxConcurrentOlapQueriesCeiling = 1024;
 
-// Unified instance memory budget bounds (Phase 6.3 H7.5): `0` disables
+// Unified instance memory budget bounds: `0` disables
 // top-level coordination (legacy independent-knob mode); when non-zero,
 // must be in `[32 MiB, 256 GiB]`.
 inline constexpr uint64_t kMinTotalMemoryBudgetBytes =
@@ -199,7 +199,7 @@ struct DbConfig {
   bool enable_runtime_filter = true;
 
   // HTAP storage cache, write-buffer, background job, and OLAP concurrency
-  // isolation knobs (Phase 6.1):
+  // isolation knobs:
   //   - `block_cache_bytes`: RocksDB shared LRU block cache budget across all
   //     column families (`0` = 128 MiB default; range `[1 MiB, 64 GiB]`).
   //   - `rocksdb_write_buffer_bytes`: RocksDB shared `WriteBufferManager`

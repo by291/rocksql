@@ -555,7 +555,7 @@ TxnWriteBuffer::TxnWriteBuffer(
       config_(std::move(config)),
       global_mem_counter_(std::move(global_mem_counter)) {
   // Spill stores are configured lazily in `EnsureSpillStoresConfigured()` on
-  // first spill (Phase 6.2 H6.3), eliminating 4 `spill_dir` string copies and
+  // first spill, eliminating 4 `spill_dir` string copies and
   // 4 `fmt::format` allocations on every read-only and non-spilling OLTP txn.
 }
 

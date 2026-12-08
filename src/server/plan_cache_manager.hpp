@@ -4,7 +4,7 @@
 // server/plan_cache_manager.hpp — Prepared Statement Plan Cache & PSP Dispatch
 // =============================================================================
 //
-// Owns PostgreSQL-style Generic vs Custom plan caching, Phase 4.5b Parameter-
+// Owns PostgreSQL-style Generic vs Custom plan caching, Parameter-
 // Sensitive Plan (PSP) sensitivity profiling & LRU multi-variant caching, and
 // single-use `Parse()` -> run-#1 `BoundStatement` reuse — completely decoupled
 // from `Session`.
@@ -78,8 +78,8 @@ struct PlanCacheState {
   PlanCacheState();
   ~PlanCacheState();
 
-  // Single-use validated `BoundStatement` captured during `Session::Parse()`
-  // (Phase 6.2 H6.2), reused on run #1 when `(ddl_epoch, search_path,
+  // Single-use validated `BoundStatement` captured during `Session::Parse()`,
+  // reused on run #1 when `(ddl_epoch, search_path,
   // timezone, param_types)` match and no uncommitted catalog writes exist.
   struct CachedParseBind {
     std::unique_ptr<BoundStatement> bound;
@@ -103,7 +103,7 @@ struct PlanCacheState {
   uint64_t custom_plan_count = 0;
   double total_custom_cost = 0.0;
 
-  // Phase 4.5b Parameter-Sensitive Plan Cache (PSP) multi-variant LRU cache
+  // Parameter-Sensitive Plan Cache (PSP) multi-variant LRU cache
   // (most-recently-used at `back()`, evict `front()` at `kMaxPspVariants`).
   bool psp_profile_computed = false;
   PspStatementProfile psp_profile;

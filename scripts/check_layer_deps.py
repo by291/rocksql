@@ -33,7 +33,7 @@ DOMAIN_MODULES = {
     "server",
 }
 
-# Wave 1c transitive fan-in ceilings across all `src/**/*.cpp` translation units.
+# Transitive fan-in ceilings across all `src/**/*.cpp` translation units.
 FAN_IN_CEILINGS_PCT: dict[str, float] = {
     "txn/spill_store.hpp": 25.0,
     "txn/txn.hpp": 20.0,
@@ -408,7 +408,7 @@ def main() -> int:
     else:
         print("  [OK]   zero references to deleted dead headers")
 
-    # 2i. Wave 2a module isolation:
+    # 2i. `src/ddl/` and `src/execution/stats/` module isolation:
     #     - `src/ddl/` must have ZERO transitive `server/` or PG wire includes.
     #     - `src/execution/stats/` must have ZERO transitive `server/` or
     #       `optimizer/` includes.
@@ -438,7 +438,7 @@ def main() -> int:
     else:
         print("  [OK]   src/execution/stats/ has zero transitive server/ or optimizer/ includes")
 
-    # 2j. Wave 2b `server/wire/` isolation:
+    # 2j. `server/wire/` isolation:
     #     Only `src/server/wire/*` and `src/main.cpp` may transitively include
     #     any `server/wire/*` header. All non-wire `src/server/*` files (and
     #     every lower layer) must stay 100% protocol-agnostic.
@@ -455,7 +455,7 @@ def main() -> int:
     else:
         print("  [OK]   server/wire/* is strictly confined to src/server/wire/ and src/main.cpp")
 
-    # 2k. Wave 2b `<asio/...>` strict confinement:
+    # 2k. `<asio/...>` strict confinement:
     #     Transitive `<asio/...>` includes are confined strictly to the async
     #     wire runtime files inside `src/server/wire/` (`pg_wire_async.hpp`,
     #     `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_server.cpp`) — zero
@@ -480,7 +480,7 @@ def main() -> int:
     else:
         print("  [OK]   <asio/...> is strictly confined to src/server/wire/ async files")
 
-    # 2l. Wave 2b `server/session_internal.hpp` privacy & `olap_admission_gate.hpp`
+    # 2l. `server/session_internal.hpp` privacy & `olap_admission_gate.hpp`
     #     decoupling: `session_internal.hpp` must NEVER be included by
     #     `session.hpp`, any `server/wire/*` file, or any file outside `server/`.
     session_internal_leaks = sorted(
@@ -500,11 +500,11 @@ def main() -> int:
     )
     if session_internal_leaks or olap_gate_leaks:
         failures.append(
-            f"Wave 2b header privacy violation: session_internal_leaks={session_internal_leaks}, "
+            f"Server/OLAP header privacy violation: session_internal_leaks={session_internal_leaks}, "
             f"olap_gate_leaks={olap_gate_leaks}"
         )
         print(
-            f"  [FAIL] Wave 2b privacy violations: {session_internal_leaks + olap_gate_leaks}"
+            f"  [FAIL] Server/OLAP header privacy violations: {session_internal_leaks + olap_gate_leaks}"
         )
     else:
         print(

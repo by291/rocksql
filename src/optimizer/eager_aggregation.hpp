@@ -4,7 +4,7 @@
 // optimizer/eager_aggregation.hpp — Cost-Based Eager Aggregation Pass
 // =============================================================================
 //
-// Phase 4.5a Stage 2.5 CBO pass pushing algebraic partial aggregation
+// Stage 2.5 CBO pass pushing algebraic partial aggregation
 // (`SUM`, `COUNT`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`, `AVG` on
 // `INT4`/`INT8`/`FLOAT8`, and pure `GROUP BY` deduplication) below `INNER` and
 // `LEFT` joins onto high-fan-in child relations before Stage 3 DPhyp join

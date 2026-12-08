@@ -61,7 +61,7 @@ struct SortState {
   }
 
   // O(1) compact row lookup supporting both single-collection `in_mem_tuples`
-  // and zero-copy multi-worker `chunked_tuples` (Phase 5.4b).
+  // and zero-copy multi-worker `chunked_tuples`.
   [[nodiscard]] const uint8_t* RowPtrAt(uint64_t packed_id) const noexcept {
     if (!chunked_tuples.empty()) {
       const size_t cidx = static_cast<size_t>(packed_id >> kChunkIdShift);
@@ -127,7 +127,7 @@ struct SortState {
   RowLayout layout;
   std::unique_ptr<TupleDataCollection> in_mem_tuples;
   // Populated by zero-copy parallel `SortSink::CombineAndFinalizeParallel`
-  // (Phase 5.4b) so worker `TupleDataCollection`s transfer ownership without
+  // so worker `TupleDataCollection`s transfer ownership without
   // row-by-row copying; `sorted_perm` entries pack `(chunk_idx << 48) | row`.
   std::vector<std::unique_ptr<TupleDataCollection>> chunked_tuples;
   std::vector<uint64_t> sorted_perm;
@@ -214,7 +214,7 @@ class SortSource final : public PhysicalSource {
     window_partition_key_count_ = k;
   }
 
-  // Native parallel source contract (Phase 5.4a):
+  // Native parallel source contract:
   //   - In-memory sorted output ONLY (`state_->runs.empty()`); spilled external
   //     K-way merge stays cleanly sequential.
   //   - Preserves exact global `ORDER BY` via contiguous worker-ID slicing

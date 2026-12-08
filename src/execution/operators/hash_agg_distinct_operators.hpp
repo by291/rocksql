@@ -136,7 +136,7 @@ class DistinctSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
-  // Native parallel source contract (Phase 5.4a):
+  // Native parallel source contract:
   //   - In-memory: lock-free concurrent `GatherRangeToChunk` across workers.
   //   - Spilled: concurrent `PendingPartition` draining with worker-scaled
   //     `work_mem_bytes = max(kMinWorkMemBytes, parent / effective_workers)`.
@@ -387,8 +387,8 @@ struct HashAggState {
   uint64_t tracked_agg_dynamic_bytes = 0;
 
   std::unique_ptr<TupleDataCollection> active_results;
-  // Populated by Radix-partitioned parallel `HashAggSink::CombineAndFinalizeParallel`
-  // (Phase 5.4b): holds zero-copy finalized per-partition result collections
+  // Populated by Radix-partitioned parallel `HashAggSink::CombineAndFinalizeParallel`:
+  // holds zero-copy finalized per-partition result collections
   // bound directly to `tracker` without single-threaded global re-hashing.
   std::vector<std::unique_ptr<TupleDataCollection>> partitioned_results;
   std::vector<TempBlockStream> sink_partitions;
@@ -493,7 +493,7 @@ class HashAggSource final : public PhysicalSource {
   [[nodiscard]] Result<SourceResult> GetData(DataChunk* chunk) override;
   void Close() noexcept override;
 
-  // Native parallel source contract (Phase 5.4a):
+  // Native parallel source contract:
   //   - In-memory: lock-free concurrent `GatherRangeToChunk` across workers.
   //   - Spilled: concurrent `PendingPartition` draining with worker-scaled
   //     `work_mem_bytes = max(kMinWorkMemBytes, parent / effective_workers)`.

@@ -2012,7 +2012,7 @@ CostEstimate CostModel::EstimateMergeJoinCost(
 }
 
 // -----------------------------------------------------------------------------
-// Row-Width & Index-Key-Width Estimation (Phase 4.3b)
+// Row-Width & Index-Key-Width Estimation
 // -----------------------------------------------------------------------------
 
 double CostModel::EstimateTableRowWidthBytes(

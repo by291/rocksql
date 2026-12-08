@@ -6,7 +6,7 @@
 //
 // Header-only internal templates implementing hoisted unary, binary arithmetic,
 // binary comparison, `TEXT`/`BYTEA` `CONCAT`, and `IS [NOT] DISTINCT FROM`
-// kernels for RockSQL's ExpressionExecutor (Phase 5.2b, Bottleneck E1-b).
+// kernels for RockSQL's ExpressionExecutor.
 //
 // Design Principles:
 //   - Hoist `(TypeId, Op, Layout, AllValid)` dispatch strictly OUTSIDE inner
@@ -1493,7 +1493,7 @@ void EvalDistinctTypedLoop(bool want_distinct, const Vector& left_vec,
 }
 
 // =============================================================================
-// Fused Direct-to-`SelectionVector` Predicate Kernels (Phase 5.2b Task 4)
+// Fused Direct-to-`SelectionVector` Predicate Kernels
 // =============================================================================
 
 namespace kernel_detail {

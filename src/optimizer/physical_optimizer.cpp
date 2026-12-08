@@ -52,9 +52,9 @@ using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 
 // Maximum `limit + offset` threshold for propagating a small per-batch row cap
-// onto an unfiltered leaf `PhysicalSeqScanNode` or `PhysicalIndexScanNode`
-// (Phase 6.2 H6.4). Keeps small-LIMIT OLTP probes on compact `<= 16`-row
-// `DataChunk`s without fragmenting larger OLAP scans.
+// onto an unfiltered leaf `PhysicalSeqScanNode` or `PhysicalIndexScanNode`.
+// Keeps small-LIMIT OLTP probes on compact `<= 16`-row `DataChunk`s without
+// fragmenting larger OLAP scans.
 constexpr size_t kMaxSmallLimitBatchCap = 16;
 
 // Walks strictly through pass-through `{PROJECTION, LIMIT}` nodes below a
@@ -1004,7 +1004,7 @@ Result<LoweredPlan> LowerLogicalNode(
             "LowerLogicalNode: LogicalDependentJoin requires 2 children");
       }
 
-      // Phase 5.5b: Lower canonical PostgreSQL `LATERAL ... LIMIT 1` As-Of
+      // Lower canonical PostgreSQL `LATERAL ... LIMIT 1` As-Of
       // joins directly into streaming `PhysicalAsOfJoinNode` with automatic
       // sort elimination on pre-ordered scans (zero custom SQL syntax).
       if (auto asof_pat = optimizer_detail::ExtractAsOfLateralPattern(dj);
@@ -1562,7 +1562,7 @@ Result<LoweredPlan> LowerLogicalNode(
             static_cast<double>(*const_offset) + *enclosing_limit_rows;
       }
 
-      // Compute small bounded `limit + offset` batch cap (`1..16`) for H6.4
+      // Compute small bounded `limit + offset` batch cap (`1..16`)
       // adaptive `DataChunk` sizing on unfiltered pass-through leaf scans.
       size_t small_batch_cap = 0;
       if (const_limit.has_value() && const_offset.has_value() &&
@@ -2065,7 +2065,7 @@ Result<LoweredPlan> LowerLogicalNode(
           }
         }
       } else if (!del.has_from_clause && del.table != nullptr) {
-        // Phase 6.2 H6.5a: single-table `DELETE` may receive a column-pruned
+        // Single-table `DELETE` may receive a column-pruned
         // child chunk. Map each table column `c` to its physical slot in
         // `child`, or `UINT32_MAX` when pruned out by `PruneColumnsInPlan`.
         const size_t total = del.table->columns.size();

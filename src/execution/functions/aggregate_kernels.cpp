@@ -2423,7 +2423,7 @@ uint64_t DynamicBytesArrayAggState(const AggregateExecSpec& /*spec*/,
 // value comparisons, skipping all subsequent inputs once `has_value == true`.
 // Supports every RockSQL `LogicalType` (scalars, `NUMERIC`, `TEXT`, `JSONB`,
 // `ARRAY`, `STRUCT`), parallel `Combine`, and `work_mem` HashAgg spill.
-// Also serves as the zero-comparison carrier for Phase 4.2b `GROUP BY`
+// Also serves as the zero-comparison carrier for `GROUP BY`
 // functional-dependency key pruning.
 
 struct AnyValueState {

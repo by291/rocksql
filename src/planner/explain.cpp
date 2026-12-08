@@ -1672,7 +1672,7 @@ void AppendPlanLines(
       }
     }
 
-    // Phase 5.5b fine-grained execution profiling annotations appended strictly
+    // Fine-grained execution profiling annotations appended strictly
     // after `(aqe=[...])` for executed operators so all existing EXPLAIN
     // ANALYZE substring assertions remain intact.
     if (!never_executed) {

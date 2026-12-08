@@ -64,7 +64,7 @@ struct AutoAnalyzeStats {
 
 // Snapshot of instance-wide configured memory budgets and live resident usage
 // across RocksDB storage caches, query execution buckets, and transaction write
-// buffers (Phase 6.3 H7.5).
+// buffers.
 struct DatabaseMemorySnapshot {
   uint64_t total_memory_budget_bytes = 0;
   uint64_t max_query_memory_bytes = 0;

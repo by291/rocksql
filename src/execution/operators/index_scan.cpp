@@ -1254,7 +1254,7 @@ void ApplyRuntimeFiltersToRangesShared(
       continue;
     }
 
-    // 2. Exact IN-list point-lookup tightening (Phase 5.5b):
+    // 2. Exact IN-list point-lookup tightening:
     //    Convert a single non-point range into sorted `is_point_lookup = true`
     //    lookups (executed via ONE batched `Transaction::MultiGet`) STRICTLY
     //    when:
