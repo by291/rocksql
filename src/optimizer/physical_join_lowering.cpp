@@ -1278,24 +1278,37 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     // `LIMIT` proration (`EstimateBoundedLimitCost`) preserves mandatory
     // hash-table build `startup_cost` instead of subtracting unprorated probe
     // savings from an already-prorated limit cost.
+    //
+    // Note: For build-outer joins (`LEFT` with left-build, `RIGHT` with
+    // right-build, `FULL`), `cand_step_est.startup_cost == cand_step_est.cost`
+    // because unmatched build rows cannot emit until probing completes. Floor
+    // those against `cand_build_node.estimated_cost + 0.01` and keep
+    // `rf_step_est.startup_cost == rf_step_est.cost` so RF reduces the probe
+    // phase while `LIMIT` still preserves the full blocking cost.
+    const bool cand_build_outer =
+        (join.join_type == JoinType::FULL) ||
+        (join.join_type == JoinType::LEFT && actual_build_is_left) ||
+        (join.join_type == JoinType::RIGHT && !actual_build_is_left);
     const double raw_rf_savings = EstimatePhysicalHashJoinRfSavings(
         cand_phys_jt, cand_spilled, cand_build_node, cand_probe_node,
         cand_build_keys, cand_probe_keys, cand_probe_slots,
         logical_null_safe_keys, cand_build_stats, cand_probe_stats,
         lctx.opt_ctx);
     const double min_total_cost =
-        std::max(cand_step_est.startup_cost, cand_build_node.estimated_cost) +
+        (cand_build_outer
+             ? cand_build_node.estimated_cost
+             : std::max(cand_step_est.startup_cost,
+                        cand_build_node.estimated_cost)) +
         0.01;
     const double max_deductible =
         std::max(0.0, cand_step_est.cost - min_total_cost);
     const double applied_rf = std::min(raw_rf_savings, max_deductible);
     CostEstimate rf_step_est = cand_step_est;
     rf_step_est.cost = std::max(min_total_cost, cand_step_est.cost - applied_rf);
+    if (cand_build_outer) {
+      rf_step_est.startup_cost = rf_step_est.cost;
+    }
 
-    const bool cand_build_outer =
-        (join.join_type == JoinType::FULL) ||
-        (join.join_type == JoinType::LEFT && actual_build_is_left) ||
-        (join.join_type == JoinType::RIGHT && !actual_build_is_left);
     const bool cand_probe_par =
         !cand_build_outer && !cand_spilled &&
         (actual_build_is_left ? right_par_eligible : left_par_eligible);

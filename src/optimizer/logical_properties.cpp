@@ -1349,6 +1349,24 @@ LogicalProperties LogicalPropertyDeriver::ComputeFilterOrProjectionNode(
                                    &props.non_null_bindings);
       ExtractFdsFromPredicate(filter.predicate.get(),
                               &props.functional_dependencies);
+
+      // If every column of any catalog/derived unique key is pinned to a
+      // non-NULL constant (e.g. `PK = c` or `UNIQUE = c`), at most one row can
+      // survive regardless of whether the table has been `ANALYZE`d.
+      if (!props.unique_keys.empty() && !props.column_stats.empty()) {
+        ankerl::unordered_dense::set<ColumnBinding> pinned_cols;
+        for (const auto& [b, src] : props.column_stats) {
+          if (src.pinned_constant.has_value() &&
+              !src.pinned_constant->IsNull()) {
+            pinned_cols.insert(b);
+          }
+        }
+        if (!pinned_cols.empty() &&
+            props.HasUniqueKeySubsetOf(pinned_cols, /*require_strict=*/false)) {
+          props.max_one_row = true;
+          props.estimated_rows = std::min(props.estimated_rows, 1.0);
+        }
+      }
       return props;
     }
 

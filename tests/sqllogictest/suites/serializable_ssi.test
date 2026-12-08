@@ -252,8 +252,8 @@ connection default
 query T nosort
 EXPLAIN SELECT id FROM emp WHERE dept = 'legal'
 ----
-Projection (id) (cost=377.00 rows=300)
-  -> IndexScan on emp using idx_emp_dept (range, covering=true, cond=[dept = 'legal'], cols=[id]) (cost=362.00 rows=300)
+Projection (id) (cost=127.00 rows=100)
+  -> IndexScan on emp using idx_emp_dept (range, covering=true, cond=[dept = 'legal'], cols=[id, dept]) (cost=122.00 rows=100)
 
 connection s1
 

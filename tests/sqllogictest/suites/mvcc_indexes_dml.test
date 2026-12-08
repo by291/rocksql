@@ -225,14 +225,14 @@ ROLLBACK
 query T nosort
 EXPLAIN SELECT id, score FROM items WHERE grp = 10
 ----
-Projection (id, score) (cost=377.00 rows=300)
-  -> IndexScan on items using idx_grp_score_desc (range, covering=true, cond=[grp = 10], cols=[id, score]) (cost=362.00 rows=300)
+Projection (id, score) (cost=127.00 rows=100)
+  -> IndexScan on items using idx_grp_score_desc (range, covering=true, cond=[grp = 10], cols=[id, grp, score]) (cost=122.00 rows=100)
 
 query T nosort
 EXPLAIN SELECT id, note FROM items WHERE code = 'c3_new'
 ----
 Projection (id, note) (cost=7.17 rows=1)
-  -> IndexScan on items using idx_code_uniq (point, covering=false, cond=[code = 'c3_new'], cols=[id, note]) (cost=7.12 rows=1)
+  -> IndexScan on items using idx_code_uniq (point, covering=false, cond=[code = 'c3_new'], cols=[id, code, note]) (cost=7.12 rows=1)
 
 statement ok
 CREATE TABLE big_tbl (id INT PRIMARY KEY, grp INT)
@@ -262,7 +262,7 @@ query T nosort
 EXPLAIN SELECT grp FROM big_tbl WHERE id = 5
 ----
 Projection (grp) (cost=2.75 rows=1)
-  -> IndexScan on big_tbl using PRIMARY (point, covering=false, cond=[id = 5], cols=[grp]) (cost=2.70 rows=1)
+  -> IndexScan on big_tbl using PRIMARY (point, covering=false, cond=[id = 5], cols=[id, grp]) (cost=2.70 rows=1)
 
 query T nosort
 EXPLAIN SELECT b.id, t.label
