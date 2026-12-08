@@ -27,7 +27,6 @@
 
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
-#include "execution/olap_admission_gate.hpp"
 
 #include <algorithm>
 #include <chrono>

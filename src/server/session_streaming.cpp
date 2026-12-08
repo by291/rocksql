@@ -35,7 +35,6 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "execution/olap_admission_gate.hpp"
 #include "common/logging.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
@@ -312,14 +311,13 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
 
   RootMemoryPool* const root_pool =
       (db_ != nullptr) ? db_->memory_pool() : nullptr;
+  const std::shared_ptr<ExecContext> exec_ctx =
+      (st->executor != nullptr) ? st->executor->shared_exec_ctx() : nullptr;
   const MemoryClass portal_mem_class =
-      (st->executor != nullptr && !st->executor->is_heavy_olap())
-          ? MemoryClass::OLTP_SHIELDED
-          : MemoryClass::STANDARD;
+      (exec_ctx != nullptr) ? exec_ctx->MemoryClassForQuery()
+                            : MemoryClass::OLTP_SHIELDED;
   std::shared_ptr<QueryMemoryPool> local_query_pool =
-      (st->executor != nullptr && st->executor->shared_exec_ctx() != nullptr)
-          ? st->executor->shared_exec_ctx()->state.query_memory_pool
-          : nullptr;
+      (exec_ctx != nullptr) ? exec_ctx->state.query_memory_pool : nullptr;
   if (local_query_pool == nullptr && root_pool != nullptr) {
     local_query_pool =
         std::make_shared<QueryMemoryPool>(root_pool, portal_mem_class);
@@ -413,36 +411,13 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
   st->current_chunk.Clear();
   st->chunk_cursor = 0;
 
-  // Drain all remaining chunks from `executor` under one burst-scoped
-  // `OlapAdmissionGuard` if this stream is a Heavy OLAP query. Always release
-  // the slot BEFORE `AbortStreamingState` / `FinishStreamingState` /
-  // `stream.reset()` so neither commit/rollback I/O nor executor teardown runs
-  // while holding an analytical concurrency slot.
-  OlapAdmissionGuard olap_burst_guard;
+  // Drain all remaining chunks from `executor` (runtime MLFQ demotion and
+  // cooperative yielding execute transparently inside `PullNextChunk()`).
   while (!st->stream_exhausted && st->executor != nullptr) {
-    if (!olap_burst_guard.holds_slot() && st->executor->is_heavy_olap() &&
-        db_ != nullptr && db_->olap_gate() != nullptr) {
-      auto guard_res =
-          db_->olap_gate()->Acquire(st->executor->shared_exec_ctx());
-      if (!guard_res.ok()) {
-        Status err = guard_res.status();
-        olap_burst_guard.Release();
-        AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
-        stream.reset();
-        if (auto live = portals_.find(portal_name); live != portals_.end()) {
-          live->second.ResetMaterializedState();
-          live->second.failed_status = err;
-        }
-        return err;
-      }
-      olap_burst_guard = std::move(guard_res).value();
-    }
-
     DataChunk chunk;
     auto pull_res = st->executor->PullNextChunk(&chunk);
     if (!pull_res.ok()) {
       Status err = pull_res.status();
-      olap_burst_guard.Release();
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
 
@@ -464,7 +439,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     const size_t n = chunk.size();
     if (Status app_st = append_slice(chunk, /*start_row=*/0, n);
         !app_st.ok()) {
-      olap_burst_guard.Release();
       AbortStreamingState(st, /*fail_in_txn=*/!st->is_idle_autocommit());
       stream.reset();
       if (auto live = portals_.find(portal_name); live != portals_.end()) {
@@ -476,7 +450,6 @@ Status Session::MaterializePortalStream(const std::string& portal_name) {
     st->total_rows_emitted += n;
   }
 
-  olap_burst_guard.Release();
   auto fin_res = FinishStreamingState(st);
   stream.reset();
   if (!fin_res.ok()) {
@@ -585,26 +558,6 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
       (rows_fetched_this_execute != nullptr) ? *rows_fetched_this_execute : 0;
   const TimeZoneSpec* const tz = config_.effective().timezone_spec.get();
 
-  // Hold `OlapAdmissionGuard` strictly for this active chunk-pull burst (both
-  // main batch pulls AND any portal `max_rows` lookahead peek) and ALWAYS
-  // release it BEFORE returning to callers so idle client think-time, network
-  // backpressure, or commit/rollback I/O never pins an analytical slot.
-  OlapAdmissionGuard olap_burst_guard;
-
-  auto ensure_olap_slot = [&]() -> Status {
-    if (!olap_burst_guard.holds_slot() && state->executor != nullptr &&
-        state->executor->is_heavy_olap() && db_ != nullptr &&
-        db_->olap_gate() != nullptr) {
-      auto guard_res =
-          db_->olap_gate()->Acquire(state->executor->shared_exec_ctx());
-      if (!guard_res.ok()) {
-        return guard_res.status();
-      }
-      olap_burst_guard = std::move(guard_res).value();
-    }
-    return Status::Ok();
-  };
-
   while (!sink.ShouldYieldBatch() &&
          (max_rows == 0 || fetched_so_far < static_cast<uint64_t>(max_rows))) {
     if (state->chunk_cursor >= state->current_chunk.size()) {
@@ -613,14 +566,8 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
         break;
       }
 
-      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
-        olap_burst_guard.Release();
-        return slot_st;
-      }
-
       auto pull_res = state->executor->PullNextChunk(&state->current_chunk);
       if (!pull_res.ok()) {
-        olap_burst_guard.Release();
         return pull_res.status();
       }
 
@@ -664,7 +611,6 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
                        state->chunk_cursor >= state->current_chunk.size());
 
   if (!at_eof && !hit_max_rows) {
-    olap_burst_guard.Release();
     return StreamPullOutcome::YIELD_BATCH;
   }
 
@@ -675,13 +621,8 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
     if (state->chunk_cursor < state->current_chunk.size()) {
       has_more = true;
     } else if (!state->stream_exhausted && state->executor != nullptr) {
-      if (Status slot_st = ensure_olap_slot(); !slot_st.ok()) {
-        olap_burst_guard.Release();
-        return slot_st;
-      }
       auto peek_res = state->executor->PullNextChunk(&state->current_chunk);
       if (!peek_res.ok()) {
-        olap_burst_guard.Release();
         return peek_res.status();
       }
       state->chunk_cursor = 0;
@@ -693,13 +634,49 @@ Result<Session::StreamPullOutcome> Session::PullStreamingBatch(
       }
     }
 
-    olap_burst_guard.Release();
     return has_more ? StreamPullOutcome::PORTAL_SUSPENDED
                     : StreamPullOutcome::STREAM_EOF;
   }
 
-  olap_burst_guard.Release();
   return StreamPullOutcome::STREAM_EOF;
+}
+
+WorkloadTier Session::ActiveStreamWorkloadTier() const noexcept {
+  if (simple_stream_ != nullptr && simple_stream_->active_stmt != nullptr &&
+      simple_stream_->active_stmt->executor != nullptr) {
+    const auto& ctx = simple_stream_->active_stmt->executor->shared_exec_ctx();
+    if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
+      return ctx->state.workload_budget->tier();
+    }
+  }
+
+  WorkloadTier highest = WorkloadTier::L0_OLTP;
+  for (const auto& [name, portal] : portals_) {
+    (void)name;
+    if (portal.stream != nullptr && portal.stream->executor != nullptr) {
+      const auto& ctx = portal.stream->executor->shared_exec_ctx();
+      if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
+        const WorkloadTier t = ctx->state.workload_budget->tier();
+        if (static_cast<uint8_t>(t) > static_cast<uint8_t>(highest)) {
+          highest = t;
+        }
+      }
+    }
+  }
+  return highest;
+}
+
+WorkloadTier Session::PortalWorkloadTier(
+    const std::string& portal_name) const noexcept {
+  auto it = portals_.find(portal_name);
+  if (it != portals_.end() && it->second.stream != nullptr &&
+      it->second.stream->executor != nullptr) {
+    const auto& ctx = it->second.stream->executor->shared_exec_ctx();
+    if (ctx != nullptr && ctx->state.workload_budget != nullptr) {
+      return ctx->state.workload_budget->tier();
+    }
+  }
+  return WorkloadTier::L0_OLTP;
 }
 
 // =============================================================================

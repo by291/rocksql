@@ -23,7 +23,7 @@
 //     to build an immutable per-txn RYOW `CatalogSnapshot`, cached under leaf
 //     `ryow_cache_mu_` keyed by `(txn_id, meta_mutation_epoch, ddl_epoch)`.
 //     Guarding the cache with `ryow_cache_mu_` ensures concurrent
-//     `ParallelExecutor` worker threads sharing one uncommitted DDL
+//     `CooperativeScheduler` worker threads sharing one uncommitted DDL
 //     `Transaction*` are 100% TSan-safe.
 //   - Commit-time validation, `pending_*_commit_ts_stamp` stamping, `cf_meta`
 //     UDT staging, `cf_sys` staging, and snapshot publication run through

@@ -208,8 +208,8 @@ struct DbConfig {
   double auto_analyze_scale_factor = 0.1;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
-  //   - `parallel_query_threads`: fixed background thread count owned by
-  //     `Database::parallel_executor()` (`0` = auto `clamp(hw, 2, 8)`).
+  //   - `parallel_query_threads`: intra-query parallel worker hint
+  //     (`0` = auto).
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.
   //   - `enable_runtime_filter`: session GUC default (`on`/`off`).
   uint32_t parallel_query_threads = 0;

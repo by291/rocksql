@@ -10,8 +10,7 @@
 #include <cstdint>
 #include <utility>
 
-#include "execution/olap_admission_gate.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/blocking_wait_scope.hpp"
 #include "server/worker_pool.hpp"
 
 namespace rocksql {
@@ -28,10 +27,19 @@ ResourceScheduler::ResourceScheduler(const DbConfig& config,
                                      ConcurrencyPolicy policy)
     : config_(config),
       policy_(policy),
-      parallel_executor_(
-          std::make_unique<ParallelExecutor>(policy_.parallel_query_threads)),
-      olap_gate_(std::make_unique<OlapAdmissionGate>(
-          policy_.max_concurrent_olap, policy_.max_olap_waiters)) {}
+      scheduler_(std::make_unique<CooperativeScheduler>(
+          CooperativeSchedulerConfig{
+              .compute_cores = policy_.core_worker_threads,
+              .max_threads = policy_.max_worker_threads,
+              .olap_max_cores = std::clamp<uint32_t>(
+                  policy_.max_concurrent_olap, 1u,
+                  std::max<uint32_t>(1u, policy_.core_worker_threads)),
+              .interactive_max_cores = 0,
+              .l0_control_reserved_threads = policy_.reserved_high_threads,
+              .max_queued_tasks = policy_.max_queued_tasks,
+              .idle_shrink_timeout_ms = policy_.worker_idle_shrink_ms,
+              .lazy_start = true,
+          })) {}
 
 ResourceScheduler::~ResourceScheduler() { Stop(); }
 
@@ -67,8 +75,59 @@ void ResourceScheduler::RunGcNow() {
 
 void ResourceScheduler::RunAutoAnalyzeNow() {
   std::lock_guard<std::mutex> lock(auto_analyze_run_mu_);
-  if (auto_analyze_tick_fn_) {
-    auto_analyze_tick_fn_();
+  if (!auto_analyze_tick_fn_ ||
+      auto_analyze_stop_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+
+  // Dispatch onto `CooperativeScheduler` at `WorkloadTier::L2_OLAP` so
+  // background `AUTO-ANALYZE` runs strictly inside `olap_max_cores` and yields
+  // cooperatively to waiting `L0_OLTP` queries while keeping
+  // `auto_analyze_thread_` a lightweight periodic timer thread.
+  struct AutoAnalyzeCompletion {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto completion = std::make_shared<AutoAnalyzeCompletion>();
+  const uint64_t fair_key = scheduler_->NextFairKey();
+
+  const auto submit_st = scheduler_->TrySubmit(
+      WorkloadTier::L2_OLAP,
+      [this, completion]() {
+        struct DoneGuard {
+          std::shared_ptr<AutoAnalyzeCompletion> st;
+          ~DoneGuard() noexcept {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->done = true;
+            st->cv.notify_all();
+          }
+        } guard{completion};
+
+        if (!auto_analyze_stop_.load(std::memory_order_acquire)) {
+          auto_analyze_tick_fn_();
+        }
+      },
+      fair_key, /*bypass_queue_cap=*/true);
+
+  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(completion->mu);
+  while (!completion->done) {
+    lk.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      lk.lock();
+      completion->cv.wait(lk, [&]() { return completion->done; });
+      lk.unlock();
+    }
+    lk.lock();
   }
 }
 
@@ -93,14 +152,16 @@ void ResourceScheduler::Stop() {
   auto_analyze_cv_.notify_all();
   gc_cv_.notify_all();
 
-  // Stop the intra-query parallel worker pool first so no helper threads remain
-  // active before maintenance threads and database subsystems tear down.
-  if (parallel_executor_ != nullptr) {
-    parallel_executor_->Stop();
-  }
-
+  // Join `auto_analyze_thread_` and `gc_thread_` strictly BEFORE stopping
+  // `scheduler_` so any active `AUTO-ANALYZE` task running on
+  // `CooperativeScheduler` sees `auto_analyze_stop_`, completes cleanly, and
+  // unblocks `auto_analyze_thread_.join()` before worker threads tear down.
   StopAutoAnalyzeThread();
   StopGcThread();
+
+  if (scheduler_ != nullptr) {
+    scheduler_->Stop();
+  }
 }
 
 std::unique_ptr<WorkerPool> ResourceScheduler::CreateWorkerPool(
@@ -121,16 +182,8 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
   ResourceSchedulerSnapshot snap;
   snap.policy = policy_;
 
-  if (parallel_executor_ != nullptr) {
-    snap.parallel_executor_threads = parallel_executor_->thread_count();
-  }
-
-  if (olap_gate_ != nullptr) {
-    snap.olap_active_count = olap_gate_->active_count();
-    snap.olap_waiting_count = olap_gate_->waiting_count();
-    snap.olap_total_admitted = olap_gate_->total_admitted();
-    snap.olap_total_waited = olap_gate_->total_waited();
-    snap.olap_total_rejected = olap_gate_->total_rejected();
+  if (scheduler_ != nullptr) {
+    snap.scheduler_stats = scheduler_->GetStats();
   }
 
   snap.gc_thread_running = gc_thread_running_.load(std::memory_order_acquire);

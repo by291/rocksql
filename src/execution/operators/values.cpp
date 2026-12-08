@@ -229,6 +229,11 @@ Result<SourceResult> PhysicalValues::GetData(DataChunk* chunk) {
 
   row_cursor_ += batch_size;
   chunk->SetCardinality(batch_size);
+  if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+    exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+        batch_size, /*spilled_now=*/false, &budget_last_clock_ns_,
+        &budget_chunk_counter_);
+  }
   return SourceResult::HAVE_MORE_OUTPUT;
 }
 

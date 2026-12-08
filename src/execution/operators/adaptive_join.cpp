@@ -207,7 +207,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
              scan_detail::kColdScanCacheBypassRows) ||
         (inner_plan_node_ != nullptr &&
          inner_plan_node_->estimated_rows >=
-             scan_detail::kColdScanCacheBypassRows);
+             scan_detail::kColdScanCacheBypassRows) ||
+        (exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted());
     inlj_op_ = std::make_unique<IndexNestedLoopProbeOp>(
         join_type_, output_outer_first_, outer_types_, inner_types_,
         output_types_, inner_table_, inner_spec_.Clone(), inner_projected_cols_,

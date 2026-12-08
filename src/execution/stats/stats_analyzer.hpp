@@ -169,10 +169,15 @@ struct TableAnalyzeSample {
 //
 // Returns `Status::Error(SqlState::QUERY_CANCELED, ...)` promptly if
 // `exec_ctx->CheckCancelled()` trips or `*stop_flag` becomes `true`.
+// When `workload_budget` (or `exec_ctx->state.workload_budget`) is non-null,
+// invokes `OnBatchCheckpoint()` every `kAnalyzeCancelCheckStride` rows so
+// background `AUTO-ANALYZE` (`L2_OLAP`) and large manual `ANALYZE` runs yield
+// cooperatively to waiting `L0_OLTP` queries.
 [[nodiscard]] Result<TableAnalyzeSample> ScanAndSampleTable(
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,
-    const std::atomic<bool>* stop_flag = nullptr);
+    const std::atomic<bool>* stop_flag = nullptr,
+    QueryExecutionBudget* workload_budget = nullptr);
 
 // Phase 2: Pure-CPU MCV, equi-depth histogram, and multi-column extended
 // statistics construction from `sample` with zero `Transaction` or storage
@@ -183,14 +188,16 @@ struct TableAnalyzeSample {
 [[nodiscard]] Result<TableStats> BuildTableStatsFromSample(
     const TableCatalogEntry& table, TableAnalyzeSample sample,
     const ExecContext* exec_ctx = nullptr,
-    const std::atomic<bool>* stop_flag = nullptr);
+    const std::atomic<bool>* stop_flag = nullptr,
+    QueryExecutionBudget* workload_budget = nullptr);
 
 // Convenience wrapper combining `ScanAndSampleTable` +
 // `BuildTableStatsFromSample` for unit tests and single-call callers.
 [[nodiscard]] Result<TableStats> AnalyzeSingleTable(
     const Transaction& txn, const TableCatalogEntry& table,
     const ExecContext* exec_ctx = nullptr,
-    const std::atomic<bool>* stop_flag = nullptr);
+    const std::atomic<bool>* stop_flag = nullptr,
+    QueryExecutionBudget* workload_budget = nullptr);
 
 // Execution options for `RunTableAnalyzePass()`, unifying manual `ANALYZE`
 // (`Session::ExecuteAnalyze`) and background `AUTO-ANALYZE`
@@ -198,6 +205,7 @@ struct TableAnalyzeSample {
 struct AnalyzeRunOptions {
   const ExecContext* exec_ctx = nullptr;
   const std::atomic<bool>* stop_flag = nullptr;
+  QueryExecutionBudget* workload_budget = nullptr;
   uint32_t session_pid = 0;
 
   // Manual `ANALYZE` always bumps `stats_version` so plan caches refresh;

@@ -158,7 +158,14 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
     initialized_ = true;
   }
 
-  return func_->scan(state_.get(), chunk);
+  auto res = func_->scan(state_.get(), chunk);
+  if (res.ok() && chunk->size() > 0 && exec_ctx_ != nullptr &&
+      exec_ctx_->state.workload_budget != nullptr) {
+    exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+        chunk->size(), /*spilled_now=*/false, &budget_last_clock_ns_,
+        &budget_chunk_counter_);
+  }
+  return res;
 }
 
 // -----------------------------------------------------------------------------

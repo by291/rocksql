@@ -479,9 +479,9 @@ def main() -> int:
     else:
         print("  [OK]   <asio/...> is strictly confined to src/server/wire/ async files")
 
-    # 2l. `server/session_internal.hpp` privacy & `olap_admission_gate.hpp`
-    #     decoupling: `session_internal.hpp` must NEVER be included by
-    #     `session.hpp`, any `server/wire/*` file, or any file outside `server/`.
+    # 2l. `server/session_internal.hpp` privacy: `session_internal.hpp` must
+    #     NEVER be included by `session.hpp`, any `server/wire/*` file, or any
+    #     file outside `server/`.
     session_internal_leaks = sorted(
         rel
         for rel, incs in memo_local.items()
@@ -492,23 +492,16 @@ def main() -> int:
             or not rel.startswith("server/")
         )
     )
-    olap_gate_leaks = sorted(
-        inc
-        for inc in memo_local.get("execution/olap_admission_gate.hpp", set())
-        if inc.startswith("binder/") or inc.startswith("planner/")
-    )
-    if session_internal_leaks or olap_gate_leaks:
+    if session_internal_leaks:
         failures.append(
-            f"Server/OLAP header privacy violation: session_internal_leaks={session_internal_leaks}, "
-            f"olap_gate_leaks={olap_gate_leaks}"
+            f"Server header privacy violation: session_internal_leaks={session_internal_leaks}"
         )
         print(
-            f"  [FAIL] Server/OLAP header privacy violations: {session_internal_leaks + olap_gate_leaks}"
+            f"  [FAIL] Server header privacy violations: {session_internal_leaks}"
         )
     else:
         print(
-            "  [OK]   server/session_internal.hpp is private to non-wire src/server/ "
-            "and olap_admission_gate.hpp has zero binder/planner includes"
+            "  [OK]   server/session_internal.hpp is private to non-wire src/server/"
         )
 
     # 2m. `src/execution/` must never include `parser/parser.hpp` or
@@ -547,8 +540,6 @@ def main() -> int:
         "common/blocking_wait_scope.cpp",
         "common/cooperative_scheduler.cpp",
         "common/jsonb_utils.cpp",
-        "execution/olap_admission_gate.hpp",
-        "execution/parallel_executor.cpp",
         "execution/functions/math_kernels.cpp",
         "execution/functions/string_kernels.cpp",
     }

@@ -307,8 +307,7 @@ class PipelineExecutor {
       const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
       PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
       PhysicalDelete* delete_sink,
-      std::shared_ptr<DmlReturningState> dml_returning_state = nullptr,
-      bool is_heavy_olap = false);
+      std::shared_ptr<DmlReturningState> dml_returning_state = nullptr);
 
   PipelineExecutor(const PipelineExecutor&) = delete;
   PipelineExecutor& operator=(const PipelineExecutor&) = delete;
@@ -376,21 +375,13 @@ class PipelineExecutor {
     return stage_meta_;
   }
 
-  // True iff `IsHeavyOlapPlan()` classified this query as analytical so
-  // `Execute()`, `ExecuteDependencies()`, and streaming pull bursts acquire
-  // an `OlapAdmissionGate` slot while active.
-  [[nodiscard]] bool is_heavy_olap() const noexcept { return is_heavy_olap_; }
-
-  // Returns the mutable effective `ExecContext` owned by this executor so
-  // streaming burst `OlapAdmissionGuard` scopes can toggle `olap_slot_acquired`
-  // cleanly across nested operators/subqueries during the active burst.
+  // Returns the mutable effective `ExecContext` owned by this executor.
   [[nodiscard]] ExecContext* mutable_exec_ctx() noexcept {
     return exec_ctx_.get();
   }
 
-  // Returns the shared handle to the executor's `ExecContext` so
-  // `OlapAdmissionGuard` holds a `std::weak_ptr<ExecContext>` and can never
-  // dangle if the streaming executor is torn down before guard destruction.
+  // Returns the shared handle to the executor's `ExecContext` (retaining
+  // `query_memory_pool` and `workload_budget` across suspended portals).
   [[nodiscard]] const std::shared_ptr<ExecContext>& shared_exec_ctx()
       const noexcept {
     return exec_ctx_;
@@ -416,7 +407,6 @@ class PipelineExecutor {
   PhysicalUpdate* update_sink_ = nullptr;
   PhysicalDelete* delete_sink_ = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state_;
-  bool is_heavy_olap_ = false;
   bool executed_ = false;
   bool dependencies_executed_ = false;
 };

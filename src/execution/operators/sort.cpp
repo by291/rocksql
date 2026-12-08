@@ -42,7 +42,7 @@
 #include <vector>
 
 #include "execution/expression_executor.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 
 namespace rocksql {
@@ -993,8 +993,8 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
   // nested pool calls, empty ORDER BY, or small row counts.
   constexpr uint64_t kMinParallelFinalizeRows = 4096;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
-      exec_ctx_->services.parallel_executor == nullptr ||
-      ParallelExecutor::InParallelWorker() || state_->order_specs.empty()) {
+      exec_ctx_->services.scheduler == nullptr ||
+      CooperativeScheduler::InParallelWorker() || state_->order_specs.empty()) {
     return false;
   }
 
@@ -1056,8 +1056,12 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
   const RowLayout& layout = state_->layout;
   const std::span<const SortOrderSpec> specs(state_->order_specs);
   const SortPrefixPlan plan = layout.BuildSortPrefixPlan(specs);
-  const uint32_t pool_workers = std::min<uint32_t>(
-      effective_workers, exec_ctx_->services.parallel_executor->max_concurrency());
+  const uint32_t pool_workers =
+      exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(), effective_workers);
+  auto check_cancelled = [ctx = exec_ctx_]() -> Status {
+    return (ctx != nullptr) ? ctx->CheckCancelled() : Status::Ok();
+  };
 
   // Determine whether the combined in-memory sort + radix working set exceeds
   // the whole-stage arbitrated budget (not `stage_budget / W`, since
@@ -1092,8 +1096,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
           std::min<size_t>(pool_workers, flush_targets.size()));
       std::atomic<size_t> next_target{0};
 
-      Status flush_st = exec_ctx_->services.parallel_executor->RunParallel(
-          flush_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+      Status flush_st = exec_ctx_->services.scheduler->RunParallel(
+          flush_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+          [&](uint32_t /*wid*/) -> Status {
             while (true) {
               const size_t idx =
                   next_target.fetch_add(1, std::memory_order_relaxed);
@@ -1193,8 +1198,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
       std::min<size_t>(pool_workers, num_chunks));
   std::atomic<size_t> next_enc{0};
 
-  Status enc_st = exec_ctx_->services.parallel_executor->RunParallel(
-      enc_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status enc_st = exec_ctx_->services.scheduler->RunParallel(
+      enc_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         while (true) {
           const size_t c = next_enc.fetch_add(1, std::memory_order_relaxed);
           if (c >= num_chunks) {
@@ -1249,8 +1255,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
   std::vector<SortKeyEntry> entries(static_cast<size_t>(total_rows));
 
   std::atomic<size_t> next_scat{0};
-  Status scat_st = exec_ctx_->services.parallel_executor->RunParallel(
-      enc_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status scat_st = exec_ctx_->services.scheduler->RunParallel(
+      enc_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         while (true) {
           const size_t c = next_scat.fetch_add(1, std::memory_order_relaxed);
           if (c >= num_chunks) {
@@ -1365,8 +1372,9 @@ Result<bool> SortSink::CombineAndFinalizeTypedParallel(
       std::min<size_t>(pool_workers, tasks.size()));
   std::atomic<size_t> next_task{0};
 
-  Status sort_st = exec_ctx_->services.parallel_executor->RunParallel(
-      sort_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status sort_st = exec_ctx_->services.scheduler->RunParallel(
+      sort_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         std::vector<SortKeyEntry> local_scratch;
 
         while (true) {

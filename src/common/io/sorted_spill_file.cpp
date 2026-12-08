@@ -24,10 +24,12 @@ namespace rocksql {
 // =============================================================================
 
 SortedSpillFile::SortedSpillFile(std::string spill_dir, std::string file_prefix,
-                                 SpillEngine* engine)
+                                 SpillEngine* engine,
+                                 OperatorMemoryPool* mem_pool)
     : spill_dir_(std::move(spill_dir)),
       file_prefix_(std::move(file_prefix)),
-      engine_(engine) {}
+      engine_(engine),
+      mem_pool_(mem_pool) {}
 
 SortedSpillFile::~SortedSpillFile() noexcept { Reset(); }
 
@@ -37,6 +39,7 @@ SortedSpillFile::SortedSpillFile(SortedSpillFile&& other) noexcept
       file_path_(std::move(other.file_path_)),
       fd_(std::exchange(other.fd_, -1)),
       engine_(std::exchange(other.engine_, nullptr)),
+      mem_pool_(std::exchange(other.mem_pool_, nullptr)),
       total_disk_bytes_(std::exchange(other.total_disk_bytes_, 0)),
       runs_(std::move(other.runs_)) {}
 
@@ -51,17 +54,20 @@ SortedSpillFile& SortedSpillFile::operator=(SortedSpillFile&& other) noexcept {
   file_path_ = std::move(other.file_path_);
   fd_ = std::exchange(other.fd_, -1);
   engine_ = std::exchange(other.engine_, nullptr);
+  mem_pool_ = std::exchange(other.mem_pool_, nullptr);
   total_disk_bytes_ = std::exchange(other.total_disk_bytes_, 0);
   runs_ = std::move(other.runs_);
   return *this;
 }
 
 void SortedSpillFile::Configure(std::string spill_dir, std::string file_prefix,
-                                SpillEngine* engine) noexcept {
+                                SpillEngine* engine,
+                                OperatorMemoryPool* mem_pool) noexcept {
   Reset();
   spill_dir_ = std::move(spill_dir);
   file_prefix_ = std::move(file_prefix);
   engine_ = engine;
+  mem_pool_ = mem_pool;
 }
 
 Status SortedSpillFile::AppendSortedRun(
@@ -244,6 +250,11 @@ Status SortedSpillFile::AppendSortedRun(
     const uint64_t written = cur_offset - run.start_offset;
     engine_->RecordSpillWrite(written, written);
   }
+  if (mem_pool_ != nullptr && cur_offset > run.start_offset) {
+    if (const auto& qpool = mem_pool_->QueryPool(); qpool != nullptr) {
+      qpool->MarkSpilled();
+    }
+  }
   return Status::Ok();
 }
 
@@ -349,7 +360,7 @@ Status SortedSpillFile::CompactRuns(
     return cursor.status();
   }
 
-  SortedSpillFile compacted(spill_dir_, file_prefix_, engine_);
+  SortedSpillFile compacted(spill_dir_, file_prefix_, engine_, mem_pool_);
   std::string merged_key;
   std::string merged_val;
 

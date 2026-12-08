@@ -42,7 +42,7 @@
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/window_setop_operators.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/runtime_filter.hpp"
 #include "function/function_registry.hpp"
@@ -363,9 +363,10 @@ class MockSumSink final : public PhysicalSink {
 };
 
 TEST(NativeParallelExecTest, NativeVirtualParallelInterfacesMockPipelineAndFallback) {
-  ParallelExecutor pool(4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   ExecContext ctx;
-  ctx.services.parallel_executor = &pool;
+  ctx.services.scheduler = &pool;
   ctx.config.max_parallel_workers = 4;
   ctx.config.enable_aqe = true;
   ctx.config.min_parallel_rows = 4096.0;
@@ -692,9 +693,10 @@ TEST(NativeParallelExecTest,
     EXPECT_TRUE(engine->CollectRangeSplitKeys(pk_end, pk_start, 8).empty());
   }
 
-  ParallelExecutor par_exec(/*num_threads=*/4);
+  CooperativeScheduler par_exec(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   ExecContext par_ctx;
-  par_ctx.services.parallel_executor = &par_exec;
+  par_ctx.services.scheduler = &par_exec;
   par_ctx.config.max_parallel_workers = 4;
 
   ExecContext seq_ctx;
@@ -976,11 +978,12 @@ class PairSource final : public PhysicalSource {
 
 TEST(NativeParallelExecTest, ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
   ScopedTestTempDir spill_tmp("task3_spills");
-  ParallelExecutor par_exec(/*num_threads=*/4);
+  CooperativeScheduler par_exec(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   RootMemoryPool mem_mgr;
 
   ExecContext ctx;
-  ctx.services.parallel_executor = &par_exec;
+  ctx.services.scheduler = &par_exec;
   ctx.config.max_parallel_workers = 4;
   ctx.config.enable_aqe = false;  // exercise parallel paths directly at unit scale
   ctx.services.memory_pool = &mem_mgr;
@@ -1422,7 +1425,8 @@ std::string CanonicalRowKey(const std::vector<Value>& row) {
 
 TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
   ScopedTestTempDir spill_tmp("task4_hj_spills");
-  ParallelExecutor par_exec(/*num_threads=*/4);
+  CooperativeScheduler par_exec(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   RootMemoryPool mem_mgr;
 
   const std::vector<LogicalType> side_types{LogicalType{TypeId::INT4},
@@ -1455,7 +1459,7 @@ TEST(NativeParallelExecTest, SpilledHashJoinPartitionParallelProbeAndDrainAllEig
 
   auto run_join = [&](JoinType jt, uint32_t workers, uint32_t* out_probe_w) {
     ExecContext ctx;
-    ctx.services.parallel_executor = &par_exec;
+    ctx.services.scheduler = &par_exec;
     ctx.config.max_parallel_workers = workers;
     ctx.config.enable_aqe = false;
     ctx.services.memory_pool = &mem_mgr;

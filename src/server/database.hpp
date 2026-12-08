@@ -14,7 +14,7 @@
 //   `engine_` MUST be declared first and `session_registry_` MUST be declared
 //   BEFORE `catalog_` so neither `engine_` nor `session_registry_` ever dangles
 //   while `Catalog` tears down. Similarly, `resource_scheduler_` owns the
-//   intra-query `ParallelExecutor` and periodic background GC / `AUTO-ANALYZE`
+//   unified `CooperativeScheduler` and periodic background GC / `AUTO-ANALYZE`
 //   threads that access `catalog_`, `txn_manager_`, and `engine_`, so
 //   `resource_scheduler_` MUST be declared LAST and `~Database()` MUST call
 //   `resource_scheduler_->Stop()` strictly BEFORE any owned subsystem tears
@@ -36,8 +36,7 @@
 namespace rocksql {
 
 class Catalog;
-class OlapAdmissionGate;
-class ParallelExecutor;
+class CooperativeScheduler;
 class ResourceScheduler;
 class RocksEngine;
 class RootMemoryPool;
@@ -145,8 +144,7 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] ResourceScheduler* resource_scheduler() const noexcept {
     return resource_scheduler_.get();
   }
-  [[nodiscard]] ParallelExecutor* parallel_executor() const noexcept;
-  [[nodiscard]] OlapAdmissionGate* olap_gate() const noexcept;
+  [[nodiscard]] CooperativeScheduler* scheduler() const noexcept;
   [[nodiscard]] const std::string& spill_dir() const noexcept {
     return spill_dir_;
   }

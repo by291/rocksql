@@ -528,18 +528,11 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
       !db_->spill_dir().empty()) {
     effective_ctx.config.spill_dir = db_->spill_dir();
   }
-  if (allow_parallel) {
-    if (effective_ctx.services.parallel_executor == nullptr && db_ != nullptr) {
-      effective_ctx.services.parallel_executor = db_->parallel_executor();
-    }
-    effective_ctx.config.max_parallel_workers = eff.optimizer.max_parallel_workers;
-  } else {
-    effective_ctx.services.parallel_executor = nullptr;
-    effective_ctx.config.max_parallel_workers = 0;
+  if (effective_ctx.services.scheduler == nullptr && db_ != nullptr) {
+    effective_ctx.services.scheduler = db_->scheduler();
   }
-  if (effective_ctx.services.olap_gate == nullptr && db_ != nullptr) {
-    effective_ctx.services.olap_gate = db_->olap_gate();
-  }
+  effective_ctx.config.max_parallel_workers =
+      allow_parallel ? eff.optimizer.max_parallel_workers : 0;
 
   effective_ctx.config.timezone = eff.timezone_spec;
   effective_ctx.config.search_path = eff.search_path_snapshot;

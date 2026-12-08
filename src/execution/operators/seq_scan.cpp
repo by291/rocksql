@@ -702,6 +702,12 @@ class SeqScanBatchKernel {
         return SourceResult::FINISHED;
       }
 
+      if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+        exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+            batch.row_count, /*spilled_now=*/false, &budget_last_clock_ns_,
+            &budget_chunk_counter_);
+      }
+
       uint64_t batch_rf_filtered = 0;
       double batch_filter_ms = 0.0;
       Result<bool> keep_res = false;
@@ -784,6 +790,8 @@ class SeqScanBatchKernel {
   uint64_t local_filter_rows_ = 0;
   double local_filter_ms_ = 0.0;
   bool telemetry_flushed_ = false;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
   RocksPerfAccum perf_accum_;
 };
 
@@ -914,6 +922,12 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
       kernel_->ConfigureLateMat(&early_targets_, &late_targets_, &active_rfs_,
                                 use_two_stage_);
 
+      narrowed_end_ = narrowed_end;
+      if (!has_read_opts_override_ && exec_ctx_ != nullptr &&
+          exec_ctx_->IsWorkloadDemoted()) {
+        read_opts_ = kOlapScanReadOptions;
+      }
+
       iter_ = txn_->ScanRange(narrowed_start, narrowed_end,
                               ScanDirection::FORWARD, read_opts_);
       if (!iter_) {
@@ -935,6 +949,27 @@ Result<SourceResult> PhysicalSeqScan::GetData(DataChunk* chunk) {
   auto fetch_serial =
       [&](DataChunk* dst, RawRowArena* arena,
           size_t cap) -> Result<FetchedRowBatch> {
+    // Dynamic cache-bypass switch: if runtime MLFQ demotion tripped on a prior
+    // batch while scanning an unanalyzed or underestimated table with
+    // `fill_cache == true`, seamlessly reopen the forward iterator from the
+    // next unread key with `kOlapScanReadOptions` (`fill_cache = false`).
+    if (!has_read_opts_override_ && read_opts_.fill_cache &&
+        exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted() &&
+        iter_ != nullptr && iter_->Valid()) {
+      std::string resume_key(iter_->LogicalKey());
+      read_opts_ = kOlapScanReadOptions;
+      iter_ = txn_->ScanRangeNoSsi(resume_key, narrowed_end_,
+                                   ScanDirection::FORWARD, read_opts_);
+      if (!iter_) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalSeqScan failed to reopen demoted MVCC range iterator");
+      }
+      if (!iter_->status().ok()) {
+        return iter_->status();
+      }
+    }
+
     if (use_two_stage_) {
       // Path A: decode `early_targets_` inline zero-copy directly from
       // `iter_->Value()` BEFORE `iter_->Next()` and append raw bytes to

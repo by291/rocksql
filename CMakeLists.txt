@@ -287,8 +287,6 @@ add_library(rocksql_execution STATIC
   src/execution/functions/string_kernels.cpp
   src/execution/functions/table_kernels.cpp
   src/execution/fk_enforcer.cpp
-  src/execution/olap_plan_classifier.cpp
-  src/execution/parallel_executor.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp
   src/execution/pipeline_driver.cpp

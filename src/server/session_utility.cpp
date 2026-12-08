@@ -92,9 +92,7 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.seq_state = &seq_state_;
   ctx.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
   ctx.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
-  ctx.parallel_executor =
-      (db_ != nullptr) ? db_->parallel_executor() : nullptr;
-  ctx.olap_gate = (db_ != nullptr) ? db_->olap_gate() : nullptr;
+  ctx.scheduler = (db_ != nullptr) ? db_->scheduler() : nullptr;
   ctx.spill_dir = (db_ != nullptr) ? std::string_view(db_->spill_dir())
                                    : std::string_view{};
   ctx.timezone = eff.timezone_spec;
@@ -186,8 +184,19 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
   }
 
   const auto& analyze_stmt = static_cast<const ast::AnalyzeStmt&>(stmt);
-  const ExecContext analyze_ctx =
+  ExecContext analyze_ctx =
       BuildExecContext(/*base_ctx=*/nullptr, /*allow_parallel=*/false);
+  if (analyze_ctx.services.memory_pool != nullptr &&
+      analyze_ctx.state.query_memory_pool == nullptr) {
+    analyze_ctx.state.query_memory_pool = std::make_shared<QueryMemoryPool>(
+        analyze_ctx.services.memory_pool, MemoryClass::OLTP_SHIELDED);
+  }
+  if (analyze_ctx.state.workload_budget == nullptr) {
+    analyze_ctx.state.workload_budget = std::make_shared<QueryExecutionBudget>(
+        analyze_ctx.services.scheduler, analyze_ctx.state.query_memory_pool,
+        analyze_ctx.services.activity, WorkloadTier::L0_OLTP,
+        /*cancel_flag=*/nullptr);
+  }
 
   uint64_t total_rows = 0;
   size_t analyzed_tables = 0;

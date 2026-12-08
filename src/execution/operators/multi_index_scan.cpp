@@ -353,7 +353,7 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
     vec.erase(std::unique(vec.begin(), vec.end()), vec.end());
 
     if (*configured == 0) {
-      file->Configure(dir, prefix, engine);
+      file->Configure(dir, prefix, engine, &tracker_);
       *configured = 1;
     }
 
@@ -486,8 +486,12 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
       }
 
       for (const PhysicalIndexScan::ScanRange& rng : scan_ranges) {
+        const ScanReadOptions branch_opts =
+            (exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted())
+                ? kOlapScanReadOptions
+                : read_opts_;
         auto iter = txn_->ScanRange(rng.start_key, rng.end_key,
-                                    ScanDirection::FORWARD, read_opts_);
+                                    ScanDirection::FORWARD, branch_opts);
         if (!iter) {
           release_temp();
           return Status::Error(
@@ -506,6 +510,12 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
             if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
               release_temp();
               return st;
+            }
+            if (total_scanned > 1 &&
+                exec_ctx_->state.workload_budget != nullptr) {
+              exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+                  kCancelCheckStride, /*spilled_now=*/false,
+                  &budget_last_clock_ns_, &budget_chunk_counter_);
             }
           }
 
@@ -822,6 +832,11 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
     if (raw_rows == 0) {
       break;
     }
+    if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+      exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+          raw_rows, /*spilled_now=*/false, &budget_last_clock_ns_,
+          &budget_chunk_counter_);
+    }
     fallback_scratch_.SetCardinality(raw_rows);
 
     if (fallback_predicate_ == nullptr ||
@@ -956,6 +971,12 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
       }
     }
     chunk->SetCardinality(batch_len);
+    if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr &&
+        batch_len > 0) {
+      exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+          batch_len, /*spilled_now=*/false, &budget_last_clock_ns_,
+          &budget_chunk_counter_);
+    }
     return Status::Ok();
   };
 
@@ -1177,6 +1198,7 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
         }
         const ScanReadOptions mget_opts =
             (read_opts_.fill_cache &&
+             (exec_ctx_ == nullptr || !exec_ctx_->IsWorkloadDemoted()) &&
              merged_pk_keys_.size() <
                  static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
                 ? read_opts_
@@ -1210,6 +1232,11 @@ Result<SourceResult> PhysicalMultiIndexScan::GetData(DataChunk* chunk) {
 
     if (batch_len == 0) {
       break;
+    }
+    if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+      exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+          batch_len, /*spilled_now=*/false, &budget_last_clock_ns_,
+          &budget_chunk_counter_);
     }
     chunk->SetCardinality(batch_len);
 

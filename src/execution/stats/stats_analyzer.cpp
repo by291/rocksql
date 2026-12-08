@@ -913,7 +913,15 @@ void BuildMultiColMcv(
 
 Result<TableAnalyzeSample> ScanAndSampleTable(
     const Transaction& txn, const TableCatalogEntry& table,
-    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag,
+    QueryExecutionBudget* workload_budget) {
+  QueryExecutionBudget* const effective_budget =
+      (workload_budget != nullptr)
+          ? workload_budget
+          : ((exec_ctx != nullptr) ? exec_ctx->state.workload_budget.get()
+                                   : nullptr);
+  int64_t budget_last_clock_ns = 0;
+  uint32_t budget_chunk_counter = 0;
   if (Status st = Catalog::CheckTableSnapshotCompatible(table, txn); !st.ok()) {
     return st;
   }
@@ -1019,6 +1027,11 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     if ((out.row_count % kAnalyzeCancelCheckStride) == 0) {
       if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
         return st;
+      }
+      if (effective_budget != nullptr && out.row_count > 0) {
+        effective_budget->OnBatchCheckpoint(
+            kAnalyzeCancelCheckStride, /*spilled_now=*/false,
+            &budget_last_clock_ns, &budget_chunk_counter);
       }
     }
 
@@ -1250,7 +1263,15 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
 
 Result<TableStats> BuildTableStatsFromSample(
     const TableCatalogEntry& table, TableAnalyzeSample sample,
-    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag,
+    QueryExecutionBudget* workload_budget) {
+  QueryExecutionBudget* const effective_budget =
+      (workload_budget != nullptr)
+          ? workload_budget
+          : ((exec_ctx != nullptr) ? exec_ctx->state.workload_budget.get()
+                                   : nullptr);
+  int64_t budget_last_clock_ns = 0;
+  uint32_t budget_chunk_counter = 0;
   if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
     return st;
   }
@@ -1405,6 +1426,12 @@ Result<TableStats> BuildTableStatsFromSample(
       if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
         return st;
       }
+      if (effective_budget != nullptr) {
+        effective_budget->OnBatchCheckpoint(/*rows_delta=*/0,
+                                            /*spilled_now=*/false,
+                                            &budget_last_clock_ns,
+                                            &budget_chunk_counter);
+      }
 
       std::vector<size_t> stat_slots;
       std::vector<const ColumnStats*> stat_cs;
@@ -1460,13 +1487,15 @@ Result<TableStats> BuildTableStatsFromSample(
 Result<TableStats> AnalyzeSingleTable(const Transaction& txn,
                                       const TableCatalogEntry& table,
                                       const ExecContext* exec_ctx,
-                                      const std::atomic<bool>* stop_flag) {
-  auto sample_res = ScanAndSampleTable(txn, table, exec_ctx, stop_flag);
+                                      const std::atomic<bool>* stop_flag,
+                                      QueryExecutionBudget* workload_budget) {
+  auto sample_res =
+      ScanAndSampleTable(txn, table, exec_ctx, stop_flag, workload_budget);
   if (!sample_res.ok()) {
     return sample_res.status();
   }
   return BuildTableStatsFromSample(table, std::move(sample_res.value()),
-                                   exec_ctx, stop_flag);
+                                   exec_ctx, stop_flag, workload_budget);
 }
 
 Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
@@ -1493,8 +1522,8 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
     *opts.out_txn_id = txn->txn_id();
   }
 
-  auto sample_res =
-      ScanAndSampleTable(*txn, table, opts.exec_ctx, opts.stop_flag);
+  auto sample_res = ScanAndSampleTable(*txn, table, opts.exec_ctx,
+                                       opts.stop_flag, opts.workload_budget);
   if (!sample_res.ok()) {
     txn_mgr.Abort(txn.get());
     txn.reset();
@@ -1511,7 +1540,8 @@ Result<TableStats> RunTableAnalyzePass(Catalog& catalog, TxnManager& txn_mgr,
   // Phase 2: pure-CPU MCV, histogram, and extended-stats construction followed
   // by persistent `cf_sys` stats publication with zero active MVCC snapshot.
   auto stats_res = BuildTableStatsFromSample(
-      table, std::move(sample_res.value()), opts.exec_ctx, opts.stop_flag);
+      table, std::move(sample_res.value()), opts.exec_ctx, opts.stop_flag,
+      opts.workload_budget);
   if (!stats_res.ok()) {
     return stats_res.status();
   }

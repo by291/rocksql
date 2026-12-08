@@ -18,7 +18,7 @@
 //      independent + chained materialized CTEs with exact parity & zero leaks.
 //   3. `StreamingPortalParallelGatherBackpressureAndSuspendedPortals`:
 //      12 concurrently suspended `Session::ExecutePortal(max_rows=50)` portals
-//      on a 2-thread `ParallelExecutor` + concurrent parallel session query +
+//      on a 2-core `CooperativeScheduler` + concurrent parallel session query +
 //      early `ClosePortal` + `LEFT JOIN` post-gather `Drain()` + zero leaks.
 // =============================================================================
 

@@ -8,10 +8,10 @@
 // physical operators, and `ExpressionExecutor`, split into three explicit
 // sub-structs:
 //   - `EngineServices`: database-lifetime services (`catalog`, `memory_pool`,
-//     `spill_engine`, `parallel_executor`, `olap_gate`)
+//     `spill_engine`, `scheduler`)
 //   - `QueryConfig`: per-statement immutable configuration (`params`, `txn`,
 //     `timezone`, `search_path`, `work_mem`, spill codec, parallel/AQE knobs)
-//   - `QueryState`: mutable statement-execution state (`activity`,
+//   - `QueryState`: mutable statement-execution state (`workload_budget`,
 //     `subquery_cache`, `cte_states`, `outer_rows`, telemetry accumulators)
 //
 // Parameterized unit tests and simple callers can construct a minimal context
@@ -34,12 +34,12 @@
 #include "common/session_activity.hpp"
 #include "common/timezone.hpp"
 #include "common/value.hpp"
+#include "common/workload_budget.hpp"
 
 namespace rocksql {
 
 class Catalog;
-class OlapAdmissionGate;
-class ParallelExecutor;
+class CooperativeScheduler;
 class Transaction;
 
 struct CteMaterializeState;
@@ -123,8 +123,7 @@ struct EngineServices {
   Catalog* catalog = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
-  ParallelExecutor* parallel_executor = nullptr;
-  OlapAdmissionGate* olap_gate = nullptr;
+  CooperativeScheduler* scheduler = nullptr;
   SessionRegistry* session_registry = nullptr;
   SessionActivity* activity = nullptr;
   SessionSequenceState* seq_state = nullptr;
@@ -206,20 +205,14 @@ struct QueryState {
   std::shared_ptr<RuntimeFilterRegistry> runtime_filters;
 
   // Per-query hierarchical memory pool constructed in
-  // `PipelineBuilder::BuildExecutor()` according to workload class
-  // (`OLTP_SHIELDED` vs `STANDARD`) and shared across all operators/portals.
+  // `PipelineBuilder::BuildExecutor()` starting at `OLTP_SHIELDED` and
+  // atomically reparented to `STANDARD` on runtime MLFQ demotion.
   std::shared_ptr<QueryMemoryPool> query_memory_pool;
 
-  // HTAP analytical admission re-entrancy & workload isolation markers:
-  //   - `olap_slot_acquired`: set while this query holds an `OlapAdmissionGate`
-  //     slot so nested subqueries/CTEs/parallel workers never self-deadlock.
-  //   - `inside_olap_query`: monotonic flag set at `PipelineBuilder` startup
-  //     whenever this plan or any enclosing root plan is classified Heavy OLAP.
-  //   - `is_oltp_shielded`: true iff this execution is a light non-OLAP query
-  //     eligible for `MemoryClass::OLTP_SHIELDED` small-operator RAM protection.
-  bool olap_slot_acquired = false;
-  bool inside_olap_query = false;
-  bool is_oltp_shielded = false;
+  // Per-query runtime workload budget tracking cumulative scanned rows, CPU
+  // time, and spill signals across operators, parallel helpers, nested
+  // subqueries/CTEs, and suspended streaming portals.
+  std::shared_ptr<QueryExecutionBudget> workload_budget;
 };
 
 // Per-execution runtime state threaded into `PipelineBuilder`, physical
@@ -269,10 +262,29 @@ struct ExecContext {
     return rocksql::CatalogView(services.catalog, config.txn, sp);
   }
 
+  // Returns the current runtime MLFQ workload tier (defaults to `L0_OLTP`).
+  [[nodiscard]] WorkloadTier CurrentWorkloadTier() const noexcept {
+    return (state.workload_budget != nullptr) ? state.workload_budget->tier()
+                                              : WorkloadTier::L0_OLTP;
+  }
+
+  // Returns `true` once runtime execution cost has demoted this query out of
+  // `L0_OLTP` into `L1_INTERACTIVE` or `L2_OLAP`.
+  [[nodiscard]] bool IsWorkloadDemoted() const noexcept {
+    return state.workload_budget != nullptr &&
+           state.workload_budget->IsDemoted();
+  }
+
   // Returns `MemoryClass::OLTP_SHIELDED` or `MemoryClass::STANDARD`.
   [[nodiscard]] MemoryClass MemoryClassForQuery() const noexcept {
-    return state.is_oltp_shielded ? MemoryClass::OLTP_SHIELDED
-                                  : MemoryClass::STANDARD;
+    if (state.query_memory_pool != nullptr) {
+      return state.query_memory_pool->mem_class();
+    }
+    if (state.workload_budget != nullptr) {
+      return state.workload_budget->IsDemoted() ? MemoryClass::STANDARD
+                                                : MemoryClass::OLTP_SHIELDED;
+    }
+    return MemoryClass::STANDARD;
   }
 };
 

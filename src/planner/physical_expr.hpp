@@ -7,8 +7,7 @@
 // Execution-ready expression IR produced once during physical lowering
 // (`optimizer/physical_expr_lowering.{hpp,cpp}`) and consumed by
 // `PhysicalPlanNode`, `FormatExplainTree`, `ExpressionExecutor`, physical
-// operators, `PipelineBuilder`, `FkEnforcer`, `AqeSafetyGates`, and
-// `OlapPlanClassifier`.
+// operators, `PipelineBuilder`, `FkEnforcer`, and `AqeSafetyGates`.
 //
 // Architectural Cut:
 //   - Strictly 13 executable `PhysicalExprKind` variants (logical-only

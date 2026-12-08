@@ -9,9 +9,12 @@
 //     CREATE INDEX backfills.
 //   - H2: Background `GcLoop` (50ms ticks) running alongside pinned OLAP
 //     snapshots and continuous OLTP updates + Prefix-Bloom conflict checks.
-//   - H3: Bounded `OlapAdmissionGate` (`max_concurrent_olap_queries = 2`) with
-//     concurrent OLAP storm, `PortalSuspended` streaming cursor, and parallel
-//     `HashJoin`/`HashAgg`/`Sort` alongside auto-commit OLTP threads.
+//   - H3: Unified `CooperativeScheduler` with runtime MLFQ demotion
+//     (`L0_OLTP -> L1_INTERACTIVE -> L2_OLAP`), `olap_max_cores = 2`,
+//     concurrent OLAP storm (analyzed + unanalyzed tables, `BEGIN; <OLAP>`,
+//     `generate_series`), `PortalSuspended` streaming cursor with zero
+//     mid-stream `53300`, and parallel `HashJoin`/`HashAgg`/`Sort` alongside
+//     auto-commit OLTP threads.
 //   - H4: O(1) reverse-FK lookups on OLTP `UPDATE`s, non-blocking `CREATE INDEX`
 //     & `ANALYZE`, and per-object `_rowid` / `SEQUENCE` chunk rollovers.
 // =============================================================================
@@ -30,8 +33,8 @@
 #include <vector>
 
 #include "common/config.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
-#include "execution/olap_admission_gate.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
@@ -294,8 +297,13 @@ TEST(HtapIsolationIntegrationTest,
   ASSERT_TRUE(errors.empty()) << errors[0];
   EXPECT_EQ(oltp_ops_done.load(std::memory_order_relaxed), 120);
   EXPECT_EQ(olap_ops_done.load(std::memory_order_relaxed), 20);
-  EXPECT_EQ(db->olap_gate()->active_count(), 0u);
-  EXPECT_GT(db->olap_gate()->total_admitted(), 0u);
+  const CooperativeSchedulerStats sched_stats = db->scheduler()->GetStats();
+  // Background `AUTO-ANALYZE` (`auto_analyze_interval_ms = 50`) may still be
+  // executing a periodic `L2_OLAP` pass within `olap_max_cores`.
+  EXPECT_LE(sched_stats.active_compute_threads, sched_stats.compute_cores);
+  EXPECT_EQ(sched_stats.active_l1_threads, 0u);
+  EXPECT_LE(sched_stats.active_l2_threads, sched_stats.olap_max_cores);
+  EXPECT_GT(sched_stats.demotions_l0_to_l1, 0u);
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 
   // Verify exact keyless insert + sequence integrity after the concurrent run.

@@ -10,7 +10,7 @@
 // `DriverDrainPolicy::WORKER_LOCAL_ONLY` and pulls bursts of at most
 // `kGatherBurstChunks` chunks via `NextChunkSwap()` — yielding its pool thread
 // immediately whenever `ready_queue.size() >= high_water` so the shared
-// `ParallelExecutor` pool never deadlocks even with thousands of suspended
+// `CooperativeScheduler` pool never deadlocks even with thousands of suspended
 // portals.
 // =============================================================================
 
@@ -29,9 +29,8 @@
 #include <vector>
 
 #include "common/blocking_wait_scope.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
-#include "execution/olap_admission_gate.hpp"
-#include "execution/parallel_executor.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql {
@@ -212,7 +211,7 @@ struct Pipeline::ParallelGatherState {
     }
 
     // Decide post-burst transition: finish/close, yield-on-full (ZERO pool
-    // thread blocking!), or re-enqueue onto `ParallelExecutor` for DRR rotation.
+    // thread blocking!), or re-enqueue onto `CooperativeScheduler` for DRR rotation.
     if (worker_eof || g->cancelled.load(std::memory_order_acquire)) {
       CloseWorkerSlot(&slot);
       std::lock_guard<std::mutex> lk(g->mu);
@@ -264,8 +263,8 @@ struct Pipeline::ParallelGatherState {
       return;
     }
 
-    const bool submitted = exec_ctx->services.parallel_executor->SubmitAsync(
-        g->fair_key, [g, wid, exec_ctx]() {
+    const bool submitted = exec_ctx->services.scheduler->SubmitAsync(
+        exec_ctx->CurrentWorkloadTier(), g->fair_key, [g, wid, exec_ctx]() {
           RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx);
         });
     if (!submitted) {
@@ -304,8 +303,8 @@ struct Pipeline::ParallelGatherState {
     lk->unlock();
     std::vector<size_t> failed;
     for (size_t wid : to_launch) {
-      const bool submitted = exec_ctx->services.parallel_executor->SubmitAsync(
-          g->fair_key, [g, wid, exec_ctx]() {
+      const bool submitted = exec_ctx->services.scheduler->SubmitAsync(
+          exec_ctx->CurrentWorkloadTier(), g->fair_key, [g, wid, exec_ctx]() {
             RunWorkerBurst(g, wid, /*on_pool_thread=*/true, exec_ctx);
           });
       if (!submitted) {
@@ -333,17 +332,19 @@ void Pipeline::ParallelGatherDeleter::operator()(
 }
 
 bool Pipeline::CanParallelizeStreamingGather() const noexcept {
-  if (exec_ctx_ == nullptr || exec_ctx_->services.parallel_executor == nullptr ||
+  if (exec_ctx_ == nullptr || exec_ctx_->services.scheduler == nullptr ||
       exec_ctx_->config.max_parallel_workers <= 1) {
     return false;
   }
   if (worker_budget_override_ == 1) {
     return false;
   }
-  if (ParallelExecutor::InParallelWorker()) {
+  if (CooperativeScheduler::InParallelWorker()) {
     return false;
   }
-  if (exec_ctx_->services.parallel_executor->max_concurrency() <= 1) {
+  if (exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(),
+          exec_ctx_->config.max_parallel_workers) <= 1) {
     return false;
   }
   if (source_ == nullptr || !source_->SupportsParallel()) {
@@ -393,12 +394,9 @@ Result<bool> Pipeline::TryInitParallelGather() {
   if (worker_budget_override_ > 0) {
     effective_cap = std::min(effective_cap, worker_budget_override_);
   }
-  uint32_t pool_cap = exec_ctx_->services.parallel_executor->max_concurrency();
-  if (exec_ctx_->services.olap_gate != nullptr) {
-    pool_cap = std::min(
-        pool_cap, exec_ctx_->services.olap_gate->RecommendedWorkerCap(pool_cap));
-  }
-  uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
+  uint32_t num_workers =
+      exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(), effective_cap);
 
   // Unified Stage-Boundary AQE-4 + G1 materialized-row threshold check.
   if (exec_ctx_->config.enable_aqe) {
@@ -527,7 +525,7 @@ Result<bool> Pipeline::TryInitParallelGather() {
 
   g->global_state = std::move(global_state);
   g->effective_workers = effective_workers;
-  g->fair_key = exec_ctx_->services.parallel_executor->NextFairKey();
+  g->fair_key = exec_ctx_->services.scheduler->NextFairKey();
   g->capacity = std::min(
       cur_cap,
       std::clamp<size_t>(static_cast<size_t>(effective_workers) * 2u, 4u, 16u));

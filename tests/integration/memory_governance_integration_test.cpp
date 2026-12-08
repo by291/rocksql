@@ -700,8 +700,7 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
     ctx.services.catalog = db->catalog();
     ctx.services.memory_pool = db->memory_pool();
     ctx.services.spill_engine = db->spill_engine();
-    ctx.services.parallel_executor = db->parallel_executor();
-    ctx.services.olap_gate = db->olap_gate();
+    ctx.services.scheduler = db->scheduler();
     ctx.config.txn = txn.get();
     ctx.config.max_parallel_workers = 4;
     ctx.config.min_parallel_rows = 4096.0;
@@ -880,8 +879,7 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
     }
 
     ExecContext gather_ctx = build_ctx;
-    gather_ctx.services.parallel_executor = db->parallel_executor();
-    gather_ctx.services.olap_gate = db->olap_gate();
+    gather_ctx.services.scheduler = db->scheduler();
     gather_ctx.config.max_parallel_workers = 4;
 
     Pipeline g_pipe(
@@ -971,8 +969,7 @@ TEST(MemoryBlindSpots, ParallelGatherFallsBackToSerialWhenCapExhausted) {
     }
 
     ExecContext gather_ctx = build_ctx;
-    gather_ctx.services.parallel_executor = db->parallel_executor();
-    gather_ctx.services.olap_gate = db->olap_gate();
+    gather_ctx.services.scheduler = db->scheduler();
     gather_ctx.config.max_parallel_workers = 4;
 
     Pipeline g_pipe(std::make_unique<DistinctSource>(dist_state, dist_types),

@@ -435,8 +435,8 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
     }
 
     if (rhs == nullptr) {
-      // Copy `*ctx` in full so new `ExecContext` fields (`olap_gate`,
-      // `olap_slot_acquired`, `inside_olap_query`, etc.) propagate
+      // Copy `*ctx` in full so shared `ExecContext` handles (`scheduler`,
+      // `workload_budget`, `query_memory_pool`, etc.) propagate
       // automatically, clearing only `outer_rows` (uncorrelated) and
       // `runtime_filters` (fresh per plan).
       ExecContext uncorr_ctx = *ctx;
@@ -540,10 +540,10 @@ Status EvalSubquery(const PhysicalSubqueryExpr& sub, const DataChunk& chunk,
 
   const std::vector<LogicalType> chunk_types = chunk.types();
 
-  // Copy `*ctx` in full so `olap_gate`, `olap_slot_acquired`, and all session
-  // pointers propagate into correlated inner plans; override only `outer_rows`,
-  // `max_parallel_workers = 0` (avoiding per-row dispatch churn), and fresh
-  // `runtime_filters`.
+  // Copy `*ctx` in full so `scheduler`, `workload_budget`, `query_memory_pool`,
+  // and all session pointers propagate into correlated inner plans; override
+  // only `outer_rows`, `max_parallel_workers = 0` (avoiding per-row dispatch
+  // churn), and fresh `runtime_filters`.
   ExecContext row_ctx = *ctx;
   row_ctx.state.outer_rows = &outer_stack;
   row_ctx.config.max_parallel_workers = 0;

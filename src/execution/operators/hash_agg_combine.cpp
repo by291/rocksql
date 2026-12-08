@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 
 namespace rocksql {
@@ -388,8 +388,8 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
   // or below the minimum parallel-finalize group threshold.
   constexpr size_t kMinParallelFinalizeGroups = 2048;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
-      exec_ctx_->services.parallel_executor == nullptr ||
-      ParallelExecutor::InParallelWorker() || state_->NumKeyCols() == 0) {
+      exec_ctx_->services.scheduler == nullptr ||
+      CooperativeScheduler::InParallelWorker() || state_->NumKeyCols() == 0) {
     return false;
   }
 
@@ -460,9 +460,12 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
     inputs.push_back(local);
   }
 
-  const uint32_t pool_workers = std::min<uint32_t>(
-      effective_workers,
-      exec_ctx_->services.parallel_executor->max_concurrency());
+  const uint32_t pool_workers =
+      exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(), effective_workers);
+  auto check_cancelled = [ctx = exec_ctx_]() -> Status {
+    return (ctx != nullptr) ? ctx->CheckCancelled() : Status::Ok();
+  };
 
   // ---------------------------------------------------------------------------
   // Path A: Spilled Parallel Radix Combine & Finalize
@@ -474,8 +477,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
         std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
-    Status p1_st = exec_ctx_->services.parallel_executor->RunParallel(
-        spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+    Status p1_st = exec_ctx_->services.scheduler->RunParallel(
+        spill_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+        [&](uint32_t /*wid*/) -> Status {
           std::string jsonb_scratch;
           std::string key_buf;
           std::string agg_buf;
@@ -514,8 +518,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
         std::min<size_t>(pool_workers, HashAggState::kNumPartitions));
     std::atomic<size_t> next_part{0};
 
-    Status p2_st = exec_ctx_->services.parallel_executor->RunParallel(
-        merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+    Status p2_st = exec_ctx_->services.scheduler->RunParallel(
+        merge_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+        [&](uint32_t /*wid*/) -> Status {
           while (true) {
             const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
             if (p >= HashAggState::kNumPartitions) {
@@ -582,8 +587,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
       std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
-  Status hash_st = exec_ctx_->services.parallel_executor->RunParallel(
-      hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status hash_st = exec_ctx_->services.scheduler->RunParallel(
+      hash_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
           const size_t idx =
@@ -645,8 +651,9 @@ Result<bool> HashAggSink::CombineAndFinalizeTypedParallel(
   auto stage_group = state_->tracker.EnsureStageGroup();
   std::atomic<size_t> next_part{0};
 
-  Status part_st = exec_ctx_->services.parallel_executor->RunParallel(
-      part_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status part_st = exec_ctx_->services.scheduler->RunParallel(
+      part_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         std::string key_buf;
         std::string agg_buf;

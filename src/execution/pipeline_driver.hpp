@@ -244,6 +244,11 @@ class PipelineDriver {
   std::vector<uint8_t> op_has_more_;
   std::vector<uint8_t> op_finished_;
   detail::LocalTelemetry local_tel_;
+
+  // Per-driver amortized runtime workload checkpoint state (zero clock
+  // syscalls on single-chunk OLTP paths; yields cooperatively once demoted).
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
 };
 
 }  // namespace rocksql

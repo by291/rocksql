@@ -283,7 +283,7 @@ struct HashJoinState {
   // Marks build row `b_idx` matched using read-before-write relaxed atomics so
   // concurrent parallel probe workers avoid MESI cache-line ping-pong on hot
   // build keys. Visibility into coordinator `Drain()` is guaranteed by the
-  // mutex/CV join barrier at the end of `ParallelExecutor::RunParallel()`.
+  // mutex/CV join barrier at the end of `CooperativeScheduler::RunParallel()`.
   void MarkBuildMatched(uint64_t b_idx) const noexcept {
     if (use_partitioned_build) {
       const size_t p = static_cast<size_t>(b_idx >> kPartShift);

@@ -688,7 +688,9 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
     OnBatchKeysCollectedFn&& on_batch_keys_collected,
     OnCancelledFn&& on_cancelled,
     TrackedReservation* keys_res = nullptr,
-    const std::vector<std::string>* point_keys = nullptr) {
+    const std::vector<std::string>* point_keys = nullptr,
+    int64_t* budget_last_clock_ns = nullptr,
+    uint32_t* budget_chunk_counter = nullptr) {
   constexpr size_t kRangeCancelStride = 256;
   static const std::vector<std::string> kEmptyKeys;
   const std::vector<std::string>& pkeys =
@@ -829,7 +831,11 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       if (perf_accum != nullptr) {
         perf_accum->RecordMultiGet(pk_views.size());
       }
-      auto base_res = ctx.txn->MultiGet(pk_views, ctx.read_opts);
+      const ScanReadOptions base_opts =
+          (exec_ctx != nullptr && exec_ctx->IsWorkloadDemoted())
+              ? kOlapScanReadOptions
+              : ctx.read_opts;
+      auto base_res = ctx.txn->MultiGet(pk_views, base_opts);
       if (!base_res.ok()) {
         clear_batch_pk_keys();
         on_cancelled();
@@ -908,6 +914,13 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
         return SourceResult::FINISHED;
       }
       chunk->SetCardinality(row_count);
+    }
+
+    if (exec_ctx != nullptr && exec_ctx->state.workload_budget != nullptr &&
+        chunk->size() > 0) {
+      exec_ctx->state.workload_budget->OnBatchCheckpoint(
+          chunk->size(), /*spilled_now=*/false, budget_last_clock_ns,
+          budget_chunk_counter);
     }
 
     if (scan_detail::ApplyRuntimeFiltersToChunk(
@@ -1189,8 +1202,9 @@ Status PhysicalIndexScan::BatchPointLookup(
 
   const ScanReadOptions eff_read_opts =
       (!has_read_opts_override_ &&
-       unique_keys.size() >=
-           static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+       ((exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted()) ||
+        unique_keys.size() >=
+            static_cast<size_t>(scan_detail::kColdScanCacheBypassRows)))
           ? kOlapScanReadOptions
           : read_opts_;
 
@@ -1237,6 +1251,13 @@ Status PhysicalIndexScan::BatchPointLookup(
 
   if (out_total_hits != nullptr) {
     *out_total_hits = total_hits;
+  }
+
+  if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr &&
+      outer_count > 0) {
+    exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+        outer_count, /*spilled_now=*/false, &budget_last_clock_ns_,
+        &budget_chunk_counter_);
   }
   return Status::Ok();
 }
@@ -1672,8 +1693,9 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 
   const ScanReadOptions eff_read_opts =
       (!has_read_opts_override_ &&
-       point_keys_.size() >=
-           static_cast<size_t>(scan_detail::kColdScanCacheBypassRows))
+       ((exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted()) ||
+        point_keys_.size() >=
+            static_cast<size_t>(scan_detail::kColdScanCacheBypassRows)))
           ? kOlapScanReadOptions
           : read_opts_;
 
@@ -1798,6 +1820,12 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 
   if (row_count == 0) {
     return SourceResult::FINISHED;
+  }
+
+  if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+    exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+        row_count, /*spilled_now=*/false, &budget_last_clock_ns_,
+        &budget_chunk_counter_);
   }
 
   chunk->SetCardinality(row_count);
@@ -2011,6 +2039,11 @@ Status PhysicalIndexScan::InitRangeScans() {
 Status PhysicalIndexScan::AdvanceToNextValidRange() {
   iter_.reset();
 
+  if (!has_read_opts_override_ && exec_ctx_ != nullptr &&
+      exec_ctx_->IsWorkloadDemoted()) {
+    read_opts_ = kOlapScanReadOptions;
+  }
+
   while (range_cursor_ < scan_ranges_.size()) {
     const ScanRange& rng = scan_ranges_[range_cursor_++];
     iter_ = txn_->ScanRange(rng.start_key, rng.end_key, spec_.scan_direction,
@@ -2067,6 +2100,29 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
 
   uint64_t batch_rf_filtered = 0;
   auto ensure_valid_iter = [&]() -> Result<TxnIterator*> {
+    // Dynamic cache-bypass switch: if runtime demotion tripped mid-range while
+    // scanning forward with `fill_cache == true`, reopen from the next unread
+    // key with `kOlapScanReadOptions` (`fill_cache = false`).
+    if (!has_read_opts_override_ && read_opts_.fill_cache &&
+        exec_ctx_ != nullptr && exec_ctx_->IsWorkloadDemoted() &&
+        spec_.scan_direction == ScanDirection::FORWARD && iter_ != nullptr &&
+        iter_->Valid() && range_cursor_ > 0 &&
+        range_cursor_ <= scan_ranges_.size()) {
+      std::string resume_key(iter_->LogicalKey());
+      read_opts_ = kOlapScanReadOptions;
+      iter_ = txn_->ScanRangeNoSsi(resume_key,
+                                   scan_ranges_[range_cursor_ - 1].end_key,
+                                   ScanDirection::FORWARD, read_opts_);
+      if (!iter_) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalIndexScan failed to reopen demoted MVCC range iterator");
+      }
+      if (!iter_->status().ok()) {
+        return iter_->status();
+      }
+    }
+
     if (iter_ == nullptr || !iter_->Valid()) {
       if (Status st = AdvanceToNextValidRange(); !st.ok()) {
         return st;
@@ -2081,7 +2137,8 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       decode_ctx, batch_cap, active_rfs_, exec_ctx_, chunk, &batch_pk_keys_,
       &rf_jsonb_scratch_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
       &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook,
-      on_cancelled, &keys_res_, &point_keys_);
+      on_cancelled, &keys_res_, &point_keys_, &budget_last_clock_ns_,
+      &budget_chunk_counter_);
 
   if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);
@@ -2323,6 +2380,12 @@ class IndexScanWorkerSource final : public PhysicalSource {
     if (row_count == 0) {
       return SourceResult::FINISHED;
     }
+    if (global_->exec_ctx != nullptr &&
+        global_->exec_ctx->state.workload_budget != nullptr) {
+      global_->exec_ctx->state.workload_budget->OnBatchCheckpoint(
+          row_count, /*spilled_now=*/false, &budget_last_clock_ns_,
+          &budget_chunk_counter_);
+    }
     chunk->SetCardinality(row_count);
     return SourceResult::HAVE_MORE_OUTPUT;
   }
@@ -2408,7 +2471,9 @@ class IndexScanWorkerSource final : public PhysicalSource {
         &batch_pk_keys_, &rf_jsonb_scratch_,
         global_->telemetry != nullptr ? &perf_accum_ : nullptr,
         &local_rf_filtered_rows_, ensure_valid_iter, on_row_advanced,
-        on_batch_keys_collected, on_cancelled, &keys_res_);
+        on_batch_keys_collected, on_cancelled, &keys_res_,
+        /*point_keys=*/nullptr, &budget_last_clock_ns_,
+        &budget_chunk_counter_);
   }
 
   std::shared_ptr<IndexScanGlobalState> global_;
@@ -2417,6 +2482,8 @@ class IndexScanWorkerSource final : public PhysicalSource {
   std::string local_end_;
   uint64_t rows_in_range_ = 0;
   bool range_active_ = false;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
   OperatorMemoryPool tracker_;
   TrackedReservation keys_res_;
   std::vector<std::string> batch_pk_keys_;

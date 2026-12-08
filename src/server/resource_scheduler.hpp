@@ -5,13 +5,13 @@
 //                                 Coordinator
 // =============================================================================
 //
-// Owns and coordinates all execution pools, admission control, and periodic
-// background maintenance threads for a single `Database` instance:
-//   - `ConcurrencyPolicy`: resolved, overflow-safe sizing policy shared with
-//     `PgServer`'s lazily created `WorkerPool`.
-//   - `ParallelExecutor`: dedicated intra-query morsel-parallel thread pool.
-//   - `OlapAdmissionGate`: HTAP analytical concurrency gate protecting OLTP
-//     latency headroom.
+// Owns and coordinates all execution pools and periodic background maintenance
+// threads for a single `Database` instance:
+//   - `ConcurrencyPolicy`: resolved, overflow-safe sizing policy shared across
+//     the scheduler and server configuration.
+//   - `CooperativeScheduler`: single unified core-aligned MLFQ scheduler
+//     serving intra-query parallel pipelines/gathers, background `AUTO-ANALYZE`
+//     at `WorkloadTier::L2_OLAP`, and (once wire cutover lands) wire sessions.
 //   - Background Maintenance Loops: periodic MVCC GC (`gc_thread_`) and
 //     `AUTO-ANALYZE` (`auto_analyze_thread_`) with cooperative shutdown flags
 //     (`gc_cancel_requested_`, `auto_analyze_stop_`) and serialized manual
@@ -19,20 +19,19 @@
 //     `RunGcNow`, `RunAutoAnalyzeNow`).
 //
 // Strict Lifecycle & TSan Ordering Invariants:
-//   1. Constructor constructs `ParallelExecutor` and `OlapAdmissionGate` ONLY —
-//      it does NOT spawn `gc_thread_` or `auto_analyze_thread_`, and it NEVER
-//      spawns a `WorkerPool`.
+//   1. Constructor constructs `CooperativeScheduler` (`lazy_start = true`) ONLY
+//      — it does NOT spawn OS worker threads, `gc_thread_`, or
+//      `auto_analyze_thread_`.
 //   2. `Database::Open()` emits `spdlog::info("database_opened ...")` strictly
 //      BEFORE calling `StartMaintenance(...)` so `spdlog`'s default logger
 //      initialization happens-before `pthread_create` (TSan clean).
-//   3. `CreateWorkerPool(...)` lazily constructs an eager-start `WorkerPool`
-//      when `PgServer::Start()` begins serving wire connections, keeping
-//      embedded `Database::Open()` free of unnecessary wire worker threads and
-//      preserving `PgServer`'s pre-`Start()` all-zero `WorkerPoolStats`.
-//   4. `Stop()` stops `ParallelExecutor`, sets cooperative cancel/stop flags,
-//      and joins both maintenance threads strictly BEFORE `Database` tears
-//      down `catalog_`, `session_registry_`, `txn_manager_`, `memory_pool_`,
-//      and `engine_`. `Stop()` is idempotent and called from both `~Database()`
+//   3. `CreateWorkerPool(...)` remains temporarily available for `PgServer`
+//      until wire-layer cutover onto `CooperativeScheduler`.
+//   4. `Stop()` signals cooperative cancel/stop flags and joins
+//      `auto_analyze_thread_` and `gc_thread_` strictly BEFORE calling
+//      `scheduler_->Stop()`, so an active `L2_OLAP` `AUTO-ANALYZE` task always
+//      observes `auto_analyze_stop_` and completes cleanly before the scheduler
+//      tears down. `Stop()` is idempotent and called from both `~Database()`
 //      and `~ResourceScheduler()`.
 // =============================================================================
 
@@ -46,31 +45,25 @@
 #include <utility>
 
 #include "common/config.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 
 namespace rocksql {
 
-class OlapAdmissionGate;
-class ParallelExecutor;
 class WorkerPool;
 
-// Consistent observability snapshot of resolved concurrency budgets, live OLAP
-// admission counters, and background maintenance worker state.
+// Consistent observability snapshot of resolved concurrency budgets, live
+// `CooperativeScheduler` counters, and background maintenance worker state.
 struct ResourceSchedulerSnapshot {
   ConcurrencyPolicy policy;
-  uint32_t parallel_executor_threads = 0;
-  uint32_t olap_active_count = 0;
-  uint32_t olap_waiting_count = 0;
-  uint64_t olap_total_admitted = 0;
-  uint64_t olap_total_waited = 0;
-  uint64_t olap_total_rejected = 0;
+  CooperativeSchedulerStats scheduler_stats;
   bool gc_thread_running = false;
   bool auto_analyze_thread_running = false;
 };
 
 class ResourceScheduler {
  public:
-  // Constructs `ParallelExecutor` and `OlapAdmissionGate` from `policy`.
+  // Constructs `CooperativeScheduler` (`lazy_start = true`) from `policy`.
   // Does NOT spawn background maintenance threads until `StartMaintenance()`.
   ResourceScheduler(const DbConfig& config, ConcurrencyPolicy policy);
 
@@ -112,8 +105,8 @@ class ResourceScheduler {
   // `auto_analyze_run_mu_`.
   void RunAutoAnalyzeNow();
 
-  // Stops `ParallelExecutor`, signals cooperative shutdown flags, and joins
-  // `auto_analyze_thread_` and `gc_thread_`. Idempotent.
+  // Signals cooperative shutdown flags, joins `auto_analyze_thread_` and
+  // `gc_thread_`, and then stops `CooperativeScheduler`. Idempotent.
   void Stop();
 
   // Lazily constructs an adaptive `WorkerPool` sized via
@@ -121,11 +114,8 @@ class ResourceScheduler {
   [[nodiscard]] std::unique_ptr<WorkerPool> CreateWorkerPool(
       uint32_t override_core = 0, uint32_t override_max = 0) const;
 
-  [[nodiscard]] ParallelExecutor* parallel_executor() const noexcept {
-    return parallel_executor_.get();
-  }
-  [[nodiscard]] OlapAdmissionGate* olap_gate() const noexcept {
-    return olap_gate_.get();
+  [[nodiscard]] CooperativeScheduler* scheduler() const noexcept {
+    return scheduler_.get();
   }
   [[nodiscard]] const ConcurrencyPolicy& policy() const noexcept {
     return policy_;
@@ -150,8 +140,7 @@ class ResourceScheduler {
   DbConfig config_;
   ConcurrencyPolicy policy_;
 
-  std::unique_ptr<ParallelExecutor> parallel_executor_;
-  std::unique_ptr<OlapAdmissionGate> olap_gate_;
+  std::unique_ptr<CooperativeScheduler> scheduler_;
 
   // Serializes `StartMaintenance()` and `Stop()` transitions.
   mutable std::mutex lifecycle_mu_;

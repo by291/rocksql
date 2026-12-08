@@ -29,8 +29,7 @@
 namespace rocksql {
 
 class Catalog;
-class OlapAdmissionGate;
-class ParallelExecutor;
+class CooperativeScheduler;
 class SessionRegistry;
 class Transaction;
 
@@ -58,8 +57,7 @@ struct DdlContext {
   SessionSequenceState* seq_state = nullptr;
   RootMemoryPool* memory_pool = nullptr;
   SpillEngine* spill_engine = nullptr;
-  ParallelExecutor* parallel_executor = nullptr;
-  OlapAdmissionGate* olap_gate = nullptr;
+  CooperativeScheduler* scheduler = nullptr;
 
   std::string_view spill_dir;
   std::shared_ptr<const TimeZoneSpec> timezone;
@@ -121,11 +119,8 @@ struct DdlContext {
   if (effective_ctx.config.spill_dir.empty() && !ctx.spill_dir.empty()) {
     effective_ctx.config.spill_dir = std::string(ctx.spill_dir);
   }
-  if (allow_parallel && effective_ctx.services.parallel_executor == nullptr) {
-    effective_ctx.services.parallel_executor = ctx.parallel_executor;
-  }
-  if (effective_ctx.services.olap_gate == nullptr) {
-    effective_ctx.services.olap_gate = ctx.olap_gate;
+  if (allow_parallel && effective_ctx.services.scheduler == nullptr) {
+    effective_ctx.services.scheduler = ctx.scheduler;
   }
 
   if (effective_ctx.config.timezone == nullptr && ctx.timezone != nullptr) {

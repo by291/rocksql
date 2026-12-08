@@ -1210,6 +1210,12 @@ void OperatorMemoryPool::RecordSpill(uint64_t raw_bytes, uint64_t disk_bytes,
                                std::memory_order_relaxed);
   spilled_bytes_disk_.fetch_add(disk_bytes, std::memory_order_relaxed);
   spill_count_.fetch_add(runs, std::memory_order_relaxed);
+
+  // Propagate spill signal onto the owning `QueryMemoryPool` so
+  // `QueryExecutionBudget` demotes the query straight to `L2_OLAP`.
+  if (query_pool_ != nullptr) {
+    query_pool_->MarkSpilled();
+  }
 }
 
 // =============================================================================

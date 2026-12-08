@@ -973,6 +973,9 @@ Status SpillEngine::EvictUnlinkedEntryLocked(std::unique_lock<std::mutex>& lk,
                                      std::memory_order_relaxed);
   if (pool != nullptr) {
     pool->RecordSpill(static_cast<uint64_t>(raw_len), disk_bytes, /*runs=*/1);
+    if (const auto& qpool = pool->QueryPool(); qpool != nullptr) {
+      qpool->MarkSpilled();
+    }
     if (release_bytes > 0u) {
       pool->Release(release_bytes);
     }
@@ -1069,6 +1072,9 @@ Result<SpillBlockId> SpillEngine::CreateBlock(std::vector<uint8_t> raw_bytes,
                                        std::memory_order_relaxed);
     if (pool != nullptr) {
       pool->RecordSpill(static_cast<uint64_t>(raw_len), disk_bytes, /*runs=*/1);
+      if (const auto& qpool = pool->QueryPool(); qpool != nullptr) {
+        qpool->MarkSpilled();
+      }
     }
     raw_bytes.clear();
     raw_bytes.shrink_to_fit();
@@ -1582,6 +1588,11 @@ Status SpillStream::WriteFramedBlock(const uint8_t* raw_data, size_t raw_len) {
   if (engine_ != nullptr) {
     engine_->RecordSpillWrite(frame_disk_bytes,
                               static_cast<uint64_t>(raw_len));
+  }
+  if (mem_pool_ != nullptr) {
+    if (const auto& qpool = mem_pool_->QueryPool(); qpool != nullptr) {
+      qpool->MarkSpilled();
+    }
   }
   return Status::Ok();
 }

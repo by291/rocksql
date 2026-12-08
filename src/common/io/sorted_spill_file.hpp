@@ -120,7 +120,8 @@ class SortedSpillFile {
 
   SortedSpillFile() = default;
   SortedSpillFile(std::string spill_dir, std::string file_prefix,
-                  SpillEngine* engine = nullptr);
+                  SpillEngine* engine = nullptr,
+                  OperatorMemoryPool* mem_pool = nullptr);
   ~SortedSpillFile() noexcept;
 
   SortedSpillFile(const SortedSpillFile&) = delete;
@@ -129,9 +130,11 @@ class SortedSpillFile {
   SortedSpillFile& operator=(SortedSpillFile&& other) noexcept;
 
   // Resets any existing spill file and configures future lazy opens to use
-  // `<spill_dir>/<file_prefix>_<seq>.spill`, optionally governed by `engine`.
+  // `<spill_dir>/<file_prefix>_<seq>.spill`, optionally governed by `engine`
+  // and reporting first spill onto `mem_pool->QueryPool()`.
   void Configure(std::string spill_dir, std::string file_prefix,
-                 SpillEngine* engine = nullptr) noexcept;
+                 SpillEngine* engine = nullptr,
+                 OperatorMemoryPool* mem_pool = nullptr) noexcept;
 
   // Writes a new ascending-key sorted run produced by `next_fn`.
   // Empty runs (0 records produced) are a no-op and never open a temp file.
@@ -203,6 +206,7 @@ class SortedSpillFile {
   std::string file_path_;
   int fd_ = -1;
   SpillEngine* engine_ = nullptr;
+  OperatorMemoryPool* mem_pool_ = nullptr;
   uint64_t total_disk_bytes_ = 0;
   std::vector<RunMeta> runs_;
 };

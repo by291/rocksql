@@ -377,6 +377,7 @@ class PhysicalSeqScan final : public PhysicalSource {
   // infallible and any RocksDB scan error propagates cleanly via `Result`.
   ScanReadOptions read_opts_ = kOltpScanReadOptions;
   bool has_read_opts_override_ = false;
+  std::string narrowed_end_;
   std::unique_ptr<TxnIterator> iter_;
   bool initialized_ = false;
 };
@@ -683,6 +684,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   bool preserve_order_ = false;
   ScanReadOptions read_opts_ = kOltpScanReadOptions;
   bool has_read_opts_override_ = false;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
   RocksPerfAccum perf_accum_;
 };
 
@@ -767,6 +770,8 @@ class PhysicalMultiIndexScan final : public PhysicalSource {
   uint32_t reported_spill_runs_ = 0;
   uint64_t reported_spilled_uncompressed_bytes_ = 0;
   bool telemetry_reported_ = false;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
   RocksPerfAccum perf_accum_;
 };
 
@@ -820,6 +825,8 @@ class PhysicalValues final : public PhysicalSource {
   size_t row_cursor_ = 0;
   uint64_t reserved_bytes_ = 0;
   bool memory_accounted_ = false;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
 };
 
 // Vectorized row filter using `ExpressionExecutor::Select` and zero-copy lazy
@@ -993,6 +1000,8 @@ class PhysicalTableFuncSource final : public PhysicalSource {
   bool initialized_ = false;
   std::optional<Status> init_error_;
   std::unique_ptr<TableFuncState> state_;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
 };
 
 // Shared memory-tracked and spillable materialization buffer owned jointly by

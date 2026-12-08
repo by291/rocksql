@@ -337,6 +337,8 @@ class RecursiveUnionSource final : public PhysicalSource {
   uint64_t reported_spilled_bytes_ = 0;
   uint64_t reported_spilled_uncompressed_bytes_ = 0;
   uint32_t reported_spill_runs_ = 0;
+  int64_t budget_last_clock_ns_ = 0;
+  uint32_t budget_chunk_counter_ = 0;
   bool closed_ = false;
 };
 

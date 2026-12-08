@@ -10,10 +10,10 @@
 //   - H2: Prefix-Bloom OLTP conflict checks (`NewPointDataIterator`), smart
 //     `GcLoop` skipping wasted compactions while pinned by OLAP snapshots
 //     (including deferred drops), and cooperative shutdown cancellation.
-//   - H3: `OlapAdmissionGate` concurrency cap, bounded waiter queue (`53300`),
-//     `ScopedBlockingWait` coverage, nested subquery/CTE re-entrancy safety,
-//     `PortalSuspended` burst release, `LIMIT` classification, and OLTP
-//     responsiveness under an OLAP storm.
+//   - H3: Runtime MLFQ workload demotion (`QueryExecutionBudget` on
+//     `CooperativeScheduler`), atomic `QueryMemoryPool::ReparentToOlap()`,
+//     dynamic `fill_cache = false` on unanalyzed tables, TVF/recursive-CTE/spill
+//     demotion, `BEGIN; <OLAP>` non-starvation, and `L2_OLAP` `AUTO-ANALYZE`.
 //   - H4: O(1) reverse FK index parity across DDL/overlay mutations, plus
 //     non-blocking `Catalog::UpdateTableStats`, `CreateIndex`, `AllocateRowId`,
 //     and `NextVal`/`SetVal` race & restart safety.
@@ -39,8 +39,10 @@
 #include "catalog/catalog.hpp"
 #include "common/blocking_wait_scope.hpp"
 #include "common/config.hpp"
+#include "common/cooperative_scheduler.hpp"
+#include "common/memory_pool.hpp"
 #include "common/session_activity.hpp"
-#include "execution/olap_admission_gate.hpp"
+#include "common/workload_budget.hpp"
 #include "server/cli_config.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
@@ -752,205 +754,21 @@ TEST(SmartTwoModeGc, ExplicitVacuumRunsNonExclusiveFullCompaction) {
 }
 
 // =============================================================================
-// H3: OlapAdmissionGate Concurrency, Waiter Cap, Cancel, Re-Entrancy & Portals
+// Runtime MLFQ Workload Demotion, Dynamic Cache Bypass & AUTO-ANALYZE Isolation
 // =============================================================================
 
-TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
-  OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/2);
-  EXPECT_EQ(gate.waiting_count(), 0u);
-
-  // 1. Acquire slot 1 on coordinator thread; verify both same-thread nested
-  //    re-entry AND cross-thread `ExecContext::olap_slot_acquired` propagation
-  //    return a no-op guard with zero deadlock.
-  ExecContext outer_ctx;
-  auto g1_res = gate.Acquire(&outer_ctx);
-  ASSERT_TRUE(g1_res.ok()) << g1_res.status().message();
-  EXPECT_TRUE(g1_res.value().holds_slot());
-  EXPECT_TRUE(outer_ctx.state.olap_slot_acquired);
-  EXPECT_EQ(gate.active_count(), 1u);
-
-  {
-    auto nested_same = gate.Acquire(&outer_ctx);
-    ASSERT_TRUE(nested_same.ok());
-    EXPECT_FALSE(nested_same.value().holds_slot());
-    EXPECT_EQ(gate.active_count(), 1u);
-  }
-
-  {
-    std::atomic<bool> helper_ok{false};
-    std::thread helper([&]() {
-      auto nested_worker = gate.Acquire(&outer_ctx);
-      helper_ok.store(nested_worker.ok() && !nested_worker.value().holds_slot(),
-                      std::memory_order_release);
-    });
-    helper.join();
-    EXPECT_TRUE(helper_ok.load(std::memory_order_acquire));
-  }
-
-  // 2. Spawn 2 waiters (saturating `max_queued_waiters == 2`) with blocking
-  //    wait hooks installed so we also verify `ScopedBlockingWait` fires.
-  struct HookCounters {
-    std::atomic<int> enters{0};
-    std::atomic<int> exits{0};
-  } counters;
-
-  BlockingWaitHooks hooks{
-      .on_enter =
-          [](void* ctx) noexcept {
-            static_cast<HookCounters*>(ctx)->enters.fetch_add(
-                1, std::memory_order_acq_rel);
-          },
-      .on_exit =
-          [](void* ctx) noexcept {
-            static_cast<HookCounters*>(ctx)->exits.fetch_add(
-                1, std::memory_order_acq_rel);
-          },
-      .ctx = &counters,
-  };
-
-  SessionActivity cancel_act(101, 1);
-  cancel_act.BeginStatementExecution(/*statement_timeout_ms=*/0);
-  ExecContext cancel_ctx;
-  cancel_ctx.services.activity = &cancel_act;
-
-  std::atomic<bool> w1_done{false};
-  Status w1_status = Status::Ok();
-  std::thread w1([&]() {
-    ScopedBlockingWaitHooks install(hooks);
-    auto res = gate.Acquire(&cancel_ctx);
-    w1_status = res.ok() ? Status::Ok() : res.status();
-    w1_done.store(true, std::memory_order_release);
-  });
-
-  std::atomic<bool> w2_acquired{false};
-  std::thread w2([&]() {
-    ScopedBlockingWaitHooks install(hooks);
-    ExecContext ctx2;
-    auto res = gate.Acquire(&ctx2);
-    if (res.ok() && res.value().holds_slot()) {
-      w2_acquired.store(true, std::memory_order_release);
-    }
-  });
-
-  // Wait until both waiters have entered `ScopedBlockingWait`.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while (counters.enters.load(std::memory_order_acquire) < 2 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  ASSERT_GE(counters.enters.load(std::memory_order_acquire), 2);
-  EXPECT_EQ(gate.waiting_count(), 2u);
-
-  // 3. A 3rd waiter exceeds `max_queued_waiters == 2` and fails immediately
-  //    with PostgreSQL `53300` (`TOO_MANY_CONNECTIONS`) on a fresh thread.
-  {
-    Status overflow_st = Status::Ok();
-    std::thread overflow([&]() {
-      ExecContext ctx3;
-      auto res = gate.Acquire(&ctx3);
-      overflow_st = res.ok() ? Status::Ok() : res.status();
-    });
-    overflow.join();
-    ASSERT_FALSE(overflow_st.ok());
-    EXPECT_EQ(overflow_st.sql_state(), SqlState::TOO_MANY_CONNECTIONS);
-    EXPECT_GE(gate.total_rejected(), 1u);
-  }
-
-  // 4. Cancel waiter 1: must wake within 10ms slice and exit with `57014`.
-  cancel_act.RequestCancel();
-  w1.join();
-  EXPECT_TRUE(w1_done.load(std::memory_order_acquire));
-  EXPECT_EQ(w1_status.sql_state(), SqlState::QUERY_CANCELED);
-  EXPECT_EQ(gate.waiting_count(), 1u);
-
-  // 5. Release slot 1: waiter 2 wakes up, acquires and releases cleanly, and
-  //    every `on_enter` matches its `on_exit`.
-  g1_res.value().Release();
-  w2.join();
-  EXPECT_TRUE(w2_acquired.load(std::memory_order_acquire));
-  EXPECT_EQ(gate.active_count(), 0u);
-  EXPECT_EQ(gate.waiting_count(), 0u);
-  EXPECT_FALSE(outer_ctx.state.olap_slot_acquired);
-  EXPECT_EQ(counters.enters.load(std::memory_order_acquire),
-            counters.exits.load(std::memory_order_acquire));
-
-  // 6. Verify proportional DOP cap scaling.
-  {
-    OlapAdmissionGate multi_gate(/*max_concurrent=*/4, /*max_queued_waiters=*/8);
-    EXPECT_EQ(multi_gate.RecommendedWorkerCap(8), 8u);
-    ExecContext c_a;
-    ExecContext c_b;
-    auto ga = multi_gate.Acquire(&c_a);
-    ASSERT_TRUE(ga.ok());
-    std::atomic<uint32_t> cap_at_two{0};
-    std::thread t_b([&]() {
-      auto gb = multi_gate.Acquire(&c_b);
-      if (gb.ok()) {
-        cap_at_two.store(multi_gate.RecommendedWorkerCap(8),
-                         std::memory_order_release);
-      }
-    });
-    t_b.join();
-    EXPECT_EQ(cap_at_two.load(std::memory_order_acquire), 4u);
-  }
-
-  // 7. Verify `ResourceSchedulerSnapshot::olap_waiting_count` mirrors live
-  //    `OlapAdmissionGate::waiting_count()` while a query waits and resets to 0.
-  {
-    DbConfig sched_cfg;
-    sched_cfg.worker_threads = 2;
-    sched_cfg.max_worker_threads = 4;
-    sched_cfg.parallel_query_threads = 2;
-    sched_cfg.max_concurrent_olap_queries = 1;
-    sched_cfg.gc_interval_ms = 0;
-    sched_cfg.auto_analyze_interval_ms = 0;
-
-    const ConcurrencyPolicy policy = ConcurrencyPolicy::Resolve(sched_cfg, 4);
-    ResourceScheduler scheduler(sched_cfg, policy);
-    ASSERT_NE(scheduler.olap_gate(), nullptr);
-    EXPECT_EQ(scheduler.GetSnapshot().olap_waiting_count, 0u);
-
-    ExecContext holder_ctx;
-    auto holder = scheduler.olap_gate()->Acquire(&holder_ctx);
-    ASSERT_TRUE(holder.ok()) << holder.status().message();
-    EXPECT_EQ(scheduler.olap_gate()->active_count(), 1u);
-
-    std::atomic<bool> waiter_done{false};
-    std::thread waiter([&]() {
-      ExecContext waiter_ctx;
-      auto g = scheduler.olap_gate()->Acquire(&waiter_ctx);
-      waiter_done.store(g.ok() && g.value().holds_slot(),
-                        std::memory_order_release);
-    });
-
-    const auto wait_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (scheduler.olap_gate()->waiting_count() < 1u &&
-           std::chrono::steady_clock::now() < wait_deadline) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EXPECT_EQ(scheduler.olap_gate()->waiting_count(), 1u);
-    const ResourceSchedulerSnapshot waiting_snap = scheduler.GetSnapshot();
-    EXPECT_EQ(waiting_snap.olap_active_count, 1u);
-    EXPECT_EQ(waiting_snap.olap_waiting_count, 1u);
-
-    holder.value().Release();
-    waiter.join();
-    EXPECT_TRUE(waiter_done.load(std::memory_order_acquire));
-    const ResourceSchedulerSnapshot idle_snap = scheduler.GetSnapshot();
-    EXPECT_EQ(idle_snap.olap_active_count, 0u);
-    EXPECT_EQ(idle_snap.olap_waiting_count, 0u);
-  }
-}
-
-TEST(HtapIsolationTest, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
-  TempDirGuard dir("h3_olap_exec");
+TEST(RuntimeDemotionTest,
+     UnanalyzedLargeScanDemotesL0ToL1ToL2ReparentsMemoryAndBypassesCache) {
+  TempDirGuard dir("runtime_demotion_unanalyzed");
 
   DbConfig cfg;
   cfg.data_dir = dir.Path();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
-  cfg.max_concurrent_olap_queries = 1;  // Strict single-slot stress test
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.block_cache_bytes = 1ULL * 1024ULL * 1024ULL;
+  cfg.max_query_memory_bytes = 32ULL * 1024ULL * 1024ULL;
+  cfg.worker_threads = 4;
 
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -958,146 +776,453 @@ TEST(HtapIsolationTest, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease)
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
 
-  ASSERT_NE(db->olap_gate(), nullptr);
-  EXPECT_EQ(db->olap_gate()->max_concurrent(), 1u);
+  ASSERT_NE(db->scheduler(), nullptr);
+  ASSERT_NE(db->memory_pool(), nullptr);
+
+  // Create a hot OLTP table and a large UNANALYZED table (68,000 rows, zero
+  // ANALYZE so planner sees default table cardinality).
+  ASSERT_TRUE(
+      s1->Execute("CREATE TABLE hot_oltp (id INT PRIMARY KEY, pad TEXT)").ok());
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO hot_oltp "
+                  "SELECT g, repeat('H', 120) FROM generate_series(1, 32) AS g")
+          .ok());
+  ASSERT_TRUE(s1->Execute("ANALYZE hot_oltp").ok());
 
   ASSERT_TRUE(
       s1->Execute(
-            "CREATE TABLE big_t (id INT PRIMARY KEY, grp INT, v INT)")
+            "CREATE TABLE unanalyzed_big ("
+            "id INT PRIMARY KEY, grp INT, v INT, pad TEXT)")
+          .ok());
+  // Insert in two batches so insert DML stays fast and leaves `unanalyzed_big`
+  // completely unanalyzed.
+  ASSERT_TRUE(
+      s1->Execute("INSERT INTO unanalyzed_big "
+                  "SELECT g, g % 20, g * 2, repeat('U', 40) "
+                  "FROM generate_series(1, 34000) AS g")
           .ok());
   ASSERT_TRUE(
-      s1->Execute(
-            "INSERT INTO big_t "
-            "SELECT g, g % 20, g * 2 FROM generate_series(1, 5000) AS g")
+      s1->Execute("INSERT INTO unanalyzed_big "
+                  "SELECT g, g % 20, g * 2, repeat('U', 40) "
+                  "FROM generate_series(34001, 68000) AS g")
           .ok());
-  ASSERT_TRUE(s1->Execute("ANALYZE big_t").ok());
-
-  const uint64_t admitted_before_limit = db->olap_gate()->total_admitted();
-
-  // 1. Small unfiltered `LIMIT 5` and PK point lookup must NOT be classified
-  //    as Heavy OLAP (zero `OlapAdmissionGate` acquisitions).
   {
-    auto lim = s1->Execute("SELECT id, grp FROM big_t LIMIT 5");
-    ASSERT_TRUE(lim.ok()) << lim.status().message();
-    ASSERT_EQ(lim.value()[0].rows.size(), 5u);
+    rocksdb::FlushOptions flush_opts;
+    flush_opts.wait = true;
+    ASSERT_TRUE(RocksEngineTestAccess::Db(db->engine())
+                    ->Flush(flush_opts,
+                            RocksEngineTestAccess::CfData(db->engine()))
+                    .ok());
+  }
 
-    auto pt = s1->Execute("SELECT v FROM big_t WHERE id = 42");
+  // 1. Short OLTP point lookup and `LIMIT 5` stay strictly in `L0_OLTP` with
+  //    ZERO runtime demotions.
+  const auto before_oltp = db->scheduler()->GetStats();
+  {
+    auto pt = s1->Execute("SELECT pad FROM hot_oltp WHERE id = 7");
     ASSERT_TRUE(pt.ok()) << pt.status().message();
     ASSERT_EQ(pt.value()[0].rows.size(), 1u);
 
-    EXPECT_EQ(db->olap_gate()->total_admitted(), admitted_before_limit);
+    auto lim = s1->Execute("SELECT id, grp FROM unanalyzed_big LIMIT 5");
+    ASSERT_TRUE(lim.ok()) << lim.status().message();
+    ASSERT_EQ(lim.value()[0].rows.size(), 5u);
   }
+  const auto after_oltp = db->scheduler()->GetStats();
+  EXPECT_EQ(after_oltp.demotions_l0_to_l1, before_oltp.demotions_l0_to_l1);
+  EXPECT_EQ(after_oltp.demotions_l1_to_l2, before_oltp.demotions_l1_to_l2);
 
-  // 2. Heavy OLAP query with nested CTE + uncorrelated subquery MUST NOT
-  //    self-deadlock when `max_concurrent_olap_queries == 1`.
-  {
-    auto nested_res = s1->Execute(
-        "WITH big_cte AS (SELECT id, grp, v FROM big_t) "
-        "SELECT COUNT(*) FROM big_cte "
-        "WHERE grp IN (SELECT DISTINCT grp FROM big_t WHERE grp < 5)");
-    ASSERT_TRUE(nested_res.ok()) << nested_res.status().message();
-    ASSERT_EQ(nested_res.value()[0].rows.size(), 1u);
-    EXPECT_EQ(nested_res.value()[0].rows[0][0].GetInt8(), 1250);
-    EXPECT_GT(db->olap_gate()->total_admitted(), admitted_before_limit);
-    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
-  }
+  // 2. Stream an index range scan over the UNANALYZED table with a selective
+  //    predicate so the scan starts with `L0_OLTP`, `OLTP_SHIELDED`, and
+  //    `fill_cache = true`:
+  //      - After fetching 500 rows: still `L0_OLTP`.
+  //      - Past 4,096 scanned rows: demotes `L0 -> L1`, calls
+  //        `QueryMemoryPool::ReparentToOlap()` (vacating `OltpShieldedBytes()`),
+  //        and dynamically switches subsequent reads to `fill_cache = false`.
+  //      - Past 65,536 scanned rows: demotes `L1 -> L2` and retains `L2_OLAP`
+  //        on `ActiveStreamWorkloadTier()` with zero mid-stream `53300`.
+  const auto before_stream = db->scheduler()->GetStats();
+  ASSERT_TRUE(
+      s1->Parse("p_unanalyzed",
+                "SELECT id, grp, v FROM unanalyzed_big WHERE id > 0", {})
+          .ok());
+  ASSERT_TRUE(s1->BindText("portal_u", "p_unanalyzed", {}).ok());
 
-  // 3. Extended Query `PortalSuspended` (`max_rows = 5`) on a Heavy OLAP query
-  //    MUST release its `OlapAdmissionGate` slot before returning `suspended`,
-  //    allowing `s2` to execute another Heavy OLAP query immediately without
-  //    deadlocking even with `max_concurrent_olap_queries == 1`.
-  {
-    ASSERT_TRUE(s1->Parse("p_olap", "SELECT id, grp, v FROM big_t", {}).ok());
-    ASSERT_TRUE(s1->BindText("portal_olap", "p_olap", {}).ok());
-
+  auto fetch_portal_page = [&](uint32_t page_limit, bool first_call,
+                               uint64_t* out_rows,
+                               bool* out_suspended) -> Status {
     uint64_t fetched = 0;
-    wire_detail::PgWireBatchSink sink1;
-    auto batch1 = s1->ExecutePortalBatch("portal_olap", /*max_rows=*/5,
-                                         /*is_first_batch=*/true, &fetched,
-                                         sink1);
-    ASSERT_TRUE(batch1.ok()) << batch1.status().message();
-    EXPECT_TRUE(batch1.value().suspended);
-    EXPECT_EQ(fetched, 5u);
-
-    // Crucial invariant: suspended portal holds ZERO OLAP admission slots!
-    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
-
-    auto s2_olap = s2->Execute("SELECT COUNT(*), SUM(v) FROM big_t");
-    ASSERT_TRUE(s2_olap.ok()) << s2_olap.status().message();
-    EXPECT_EQ(s2_olap.value()[0].rows[0][0].GetInt8(), 5000);
-    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
-
-    // Verify that a subsequent `ExecutePortalBatch` which drains the exact
-    // residual rows of chunk 0 (`1024 - 5 = 1019`) and triggers ONLY the
-    // chunk-boundary lookahead peek still acquires `OlapAdmissionGate`.
-    {
-      const uint64_t waited_before = db->olap_gate()->total_waited();
-      ExecContext blocker_ctx;
-      auto blocker = db->olap_gate()->Acquire(&blocker_ctx);
-      ASSERT_TRUE(blocker.ok()) << blocker.status().message();
-
-      std::atomic<bool> peek_done{false};
-      uint64_t fetched2 = 0;
-      Result<StreamBatchStatus> batch2 = Status::Ok();
-      wire_detail::PgWireBatchSink sink2;
-      std::thread t_peek([&]() {
-        batch2 = s1->ExecutePortalBatch("portal_olap", /*max_rows=*/1019,
-                                        /*is_first_batch=*/false, &fetched2,
-                                        sink2);
-        peek_done.store(true, std::memory_order_release);
-      });
-
-      const auto wait_deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(2);
-      while (db->olap_gate()->total_waited() == waited_before &&
-             !peek_done.load(std::memory_order_acquire) &&
-             std::chrono::steady_clock::now() < wait_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    bool is_first = first_call;
+    while (true) {
+      wire_detail::PgWireBatchSink sink;
+      auto b = s1->ExecutePortalBatch("portal_u", page_limit, is_first,
+                                      &fetched, sink);
+      if (!b.ok()) {
+        return b.status();
       }
-      EXPECT_GT(db->olap_gate()->total_waited(), waited_before);
-      EXPECT_FALSE(peek_done.load(std::memory_order_acquire));
-
-      blocker.value().Release();
-      t_peek.join();
-
-      ASSERT_TRUE(batch2.ok()) << batch2.status().message();
-      EXPECT_TRUE(batch2.value().suspended);
-      EXPECT_EQ(fetched2, 1019u);
-      EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+      is_first = false;
+      if (b.value().finished || b.value().suspended) {
+        *out_rows = fetched;
+        *out_suspended = b.value().suspended;
+        return Status::Ok();
+      }
     }
+  };
 
-    // Cleanly close the suspended portal.
-    ASSERT_TRUE(s1->ClosePortal("portal_olap").ok());
-    EXPECT_EQ(db->olap_gate()->active_count(), 0u);
+  {
+    uint64_t fetched = 0;
+    bool suspended = false;
+    Status st = fetch_portal_page(/*page_limit=*/500, /*first_call=*/true,
+                                  &fetched, &suspended);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_TRUE(suspended);
+    EXPECT_EQ(fetched, 500u);
+    EXPECT_EQ(s1->PortalWorkloadTier("portal_u"), WorkloadTier::L0_OLTP);
+    EXPECT_EQ(s1->ActiveStreamWorkloadTier(), WorkloadTier::L0_OLTP);
   }
+
+  // Pull 4,600 more rows (total 5,100 > 4,096) -> must demote to at least L1,
+  // vacate `OltpShieldedBytes()`, and switch iterator to `fill_cache = false`.
+  {
+    uint64_t fetched = 0;
+    bool suspended = false;
+    Status st = fetch_portal_page(/*page_limit=*/4600, /*first_call=*/false,
+                                  &fetched, &suspended);
+    ASSERT_TRUE(st.ok()) << st.message();
+    EXPECT_TRUE(suspended);
+    EXPECT_EQ(fetched, 4600u);
+    EXPECT_GE(s1->PortalWorkloadTier("portal_u"), WorkloadTier::L1_INTERACTIVE);
+    EXPECT_GE(s1->ActiveStreamWorkloadTier(), WorkloadTier::L1_INTERACTIVE);
+    EXPECT_EQ(db->memory_pool()->OltpShieldedBytes(), 0u);
+    EXPECT_GT(db->scheduler()->GetStats().demotions_l0_to_l1,
+              before_stream.demotions_l0_to_l1);
+  }
+
+  // Warm `hot_oltp` into BlockCache, then drain the remaining ~63,000 rows of
+  // the demoted unanalyzed scan -> demotes to `L2_OLAP` and hot OLTP lookup
+  // stays cached (dynamic `fill_cache = false` prevents cache thrash).
+  {
+    for (int i = 1; i <= 32; ++i) {
+      ASSERT_TRUE(
+          s2->Execute("SELECT pad FROM hot_oltp WHERE id = " +
+                      std::to_string(i))
+              .ok());
+    }
+    const std::string warm_exp = ExplainText(
+        s2.get(), "SELECT id, pad FROM hot_oltp WHERE id IN (1, 8, 16, 24, 32)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(warm_exp.find("cache_miss=0"), std::string::npos) << warm_exp;
+
+    uint64_t total_rest = 0;
+    while (true) {
+      uint64_t fetched = 0;
+      bool suspended = false;
+      Status st = fetch_portal_page(/*page_limit=*/8192, /*first_call=*/false,
+                                    &fetched, &suspended);
+      ASSERT_TRUE(st.ok()) << st.message();
+      total_rest += fetched;
+      if (!suspended) {
+        break;
+      }
+      if (5100u + total_rest >= 66000u) {
+        EXPECT_EQ(s1->PortalWorkloadTier("portal_u"), WorkloadTier::L2_OLAP);
+      }
+    }
+    EXPECT_EQ(5100u + total_rest, 68000u);
+    EXPECT_GT(db->scheduler()->GetStats().demotions_l1_to_l2,
+              before_stream.demotions_l1_to_l2);
+
+    const std::string after_exp = ExplainText(
+        s2.get(), "SELECT id, pad FROM hot_oltp WHERE id IN (1, 8, 16, 24, 32)",
+        /*analyze=*/true, /*buffers=*/true);
+    EXPECT_NE(after_exp.find("cache_miss=0"), std::string::npos) << after_exp;
+  }
+
+  ASSERT_TRUE(s1->ClosePortal("portal_u").ok());
+  EXPECT_EQ(s1->ActiveStreamWorkloadTier(), WorkloadTier::L0_OLTP);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
-TEST(HtapIsolationTest, H2OlapAdmissionGuardSafeAfterExecContextDestroyed) {
-  OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/4);
-  {
-    auto ctx = std::make_shared<ExecContext>();
-    auto guard_res = gate.Acquire(ctx);
-    ASSERT_TRUE(guard_res.ok()) << guard_res.status().message();
-    EXPECT_TRUE(guard_res.value().holds_slot());
-    EXPECT_TRUE(ctx->state.olap_slot_acquired);
-    EXPECT_EQ(gate.active_count(), 1u);
+TEST(RuntimeDemotionTest,
+     GeneratorTvfRecursiveCteAndTightWorkMemSpillDemoteToL2Olap) {
+  TempDirGuard dir("runtime_demotion_tvf_cte_spill");
 
-    // Destroy the `ExecContext` BEFORE `OlapAdmissionGuard` destructs (simulating
-    // early `StreamingQueryState` / `PipelineExecutor` teardown on EOF or error).
-    // `Release()` must lock its `std::weak_ptr<ExecContext>`, skip touching the
-    // expired context, and still cleanly release the slot and thread depth.
-    ctx.reset();
-    guard_res.value().Release();
-    EXPECT_EQ(gate.active_count(), 0u);
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.max_query_memory_bytes = 32ULL * 1024ULL * 1024ULL;
+  cfg.worker_threads = 4;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // 1. Table-valued function `generate_series(1, 100000)` has ZERO table rows
+  //    yet must demote `L0 -> L1 -> L2`.
+  {
+    const auto before = db->scheduler()->GetStats();
+    auto res =
+        sess->Execute("SELECT COUNT(*) FROM generate_series(1, 100000) AS g");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 100000);
+
+    const auto after = db->scheduler()->GetStats();
+    EXPECT_GT(after.demotions_l0_to_l1, before.demotions_l0_to_l1);
+    EXPECT_GT(after.demotions_l1_to_l2, before.demotions_l1_to_l2);
   }
 
-  // Subsequent acquisition on the same thread must succeed (verifying thread
-  // depth and gate slot counters were both restored cleanly).
-  auto ctx2 = std::make_shared<ExecContext>();
-  auto guard2 = gate.Acquire(ctx2);
-  ASSERT_TRUE(guard2.ok()) << guard2.status().message();
-  EXPECT_TRUE(guard2.value().holds_slot());
-  EXPECT_EQ(gate.active_count(), 1u);
+  // 2. Recursive CTE with zero table scans must demote `L0 -> L1 -> L2`.
+  {
+    const auto before = db->scheduler()->GetStats();
+    auto res = sess->Execute(
+        "WITH RECURSIVE cnt(n) AS ("
+        "  SELECT 1 "
+        "  UNION ALL "
+        "  SELECT n + 1 FROM cnt WHERE n < 70000"
+        ") SELECT COUNT(*) FROM cnt");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    EXPECT_EQ(res.value()[0].rows[0][0].GetInt8(), 70000);
+
+    const auto after = db->scheduler()->GetStats();
+    EXPECT_GT(after.demotions_l0_to_l1, before.demotions_l0_to_l1);
+    EXPECT_GT(after.demotions_l1_to_l2, before.demotions_l1_to_l2);
+  }
+
+  // 3. Spill-triggered immediate demotion to `L2_OLAP` on a small row count
+  //    (`< 4,096` rows!) when `work_mem` is tight on `Sort` and `HashAgg`.
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE spill_small (id INT PRIMARY KEY, k INT, "
+                    "payload TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO spill_small "
+                    "SELECT g, g % 1500, repeat('S', 256) || g::TEXT "
+                    "FROM generate_series(1, 1500) AS g")
+          .ok());
+  ASSERT_TRUE(sess->Execute("SET work_mem = '64kB'").ok());
+
+  {
+    const auto before = db->scheduler()->GetStats();
+    auto sort_res = sess->Execute(
+        "SELECT id, payload FROM spill_small ORDER BY payload DESC");
+    ASSERT_TRUE(sort_res.ok()) << sort_res.status().message();
+    EXPECT_EQ(sort_res.value()[0].rows.size(), 1500u);
+
+    const auto after = db->scheduler()->GetStats();
+    EXPECT_GT(after.demotions_l1_to_l2, before.demotions_l1_to_l2);
+  }
+
+  {
+    const auto before = db->scheduler()->GetStats();
+    auto agg_res = sess->Execute(
+        "SELECT payload, COUNT(*) FROM spill_small GROUP BY payload");
+    ASSERT_TRUE(agg_res.ok()) << agg_res.status().message();
+    EXPECT_EQ(agg_res.value()[0].rows.size(), 1500u);
+
+    const auto after = db->scheduler()->GetStats();
+    EXPECT_GT(after.demotions_l1_to_l2, before.demotions_l1_to_l2);
+  }
+
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
+TEST(RuntimeDemotionTest,
+     BeginExplicitTxnHeavyOlapDemotesAndDoesNotStarveOltpCommits) {
+  TempDirGuard dir("runtime_demotion_in_txn_olap");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.worker_threads = 2;
+  cfg.max_concurrent_olap_queries = 1;  // olap_max_cores = 1
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  CooperativeScheduler* sched = db->scheduler();
+  ASSERT_NE(sched, nullptr);
+
+  {
+    auto setup = db->CreateSession();
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE txn_oltp (id INT PRIMARY KEY, v INT)")
+            .ok());
+    ASSERT_TRUE(
+        setup->Execute("INSERT INTO txn_oltp "
+                       "SELECT g, 0 FROM generate_series(1, 20) AS g")
+            .ok());
+    ASSERT_TRUE(
+        setup->Execute("CREATE TABLE txn_big (id INT PRIMARY KEY, v INT)").ok());
+    ASSERT_TRUE(
+        setup->Execute("INSERT INTO txn_big "
+                       "SELECT g, g % 100 FROM generate_series(1, 20000) AS g")
+            .ok());
+  }
+
+  const auto before = sched->GetStats();
+  std::atomic<bool> olap_done{false};
+  std::atomic<int> oltp_commits{0};
+  std::atomic<bool> any_error{false};
+  std::mutex done_mu;
+  std::condition_variable done_cv;
+  int completed_olap = 0;
+
+  // Dispatch 2 concurrent `BEGIN; <heavy OLAP>; COMMIT;` sessions onto
+  // `CooperativeScheduler` starting in `L0_TXN_CONTROL` (the exact priority
+  // hijacking scenario). Both must demote out of L0 within 4,096 rows / 5ms
+  // CPU and cooperatively yield to concurrent OLTP `COMMIT`s!
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sched->TrySubmit(
+                  WorkloadTier::L0_TXN_CONTROL,
+                  [&]() {
+                    auto s = db->CreateSession();
+                    if (!s->Execute("BEGIN").ok()) {
+                      any_error.store(true, std::memory_order_release);
+                    }
+                    auto r = s->Execute(
+                        "SELECT COUNT(*), SUM(v) FROM txn_big "
+                        "UNION ALL "
+                        "SELECT COUNT(*), SUM(g) FROM generate_series(1, 80000) "
+                        "AS g");
+                    if (!r.ok()) {
+                      any_error.store(true, std::memory_order_release);
+                    }
+                    if (!s->Execute("COMMIT").ok()) {
+                      any_error.store(true, std::memory_order_release);
+                    }
+                    std::lock_guard<std::mutex> lk(done_mu);
+                    if (++completed_olap == 2) {
+                      olap_done.store(true, std::memory_order_release);
+                      done_cv.notify_all();
+                    }
+                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+
+  // Concurrently dispatch 10 short OLTP transactions (`BEGIN; UPDATE; COMMIT;`)
+  // onto `L0_OLTP` / `L0_TXN_CONTROL` and verify every single one finishes
+  // cleanly without starving behind the `BEGIN; <heavy OLAP>` sessions.
+  std::atomic<int> oltp_finished{0};
+  std::mutex oltp_mu;
+  std::condition_variable oltp_cv;
+  for (int i = 1; i <= 10; ++i) {
+    ASSERT_EQ(sched->TrySubmit(
+                  WorkloadTier::L0_OLTP,
+                  [&, i]() {
+                    auto s = db->CreateSession();
+                    auto r = s->Execute("BEGIN; UPDATE txn_oltp SET v = v + 1 "
+                                        "WHERE id = " +
+                                        std::to_string(i) + "; COMMIT;");
+                    if (r.ok()) {
+                      oltp_commits.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                      any_error.store(true, std::memory_order_release);
+                    }
+                    if (oltp_finished.fetch_add(1, std::memory_order_acq_rel) +
+                            1 ==
+                        10) {
+                      std::lock_guard<std::mutex> lk(oltp_mu);
+                      oltp_cv.notify_all();
+                    }
+                  }),
+              CooperativeScheduler::SubmitStatus::ACCEPTED);
+  }
+
+  {
+    std::unique_lock<std::mutex> lk(oltp_mu);
+    ASSERT_TRUE(oltp_cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+      return oltp_finished.load(std::memory_order_acquire) == 10;
+    }));
+  }
+  {
+    std::unique_lock<std::mutex> lk(done_mu);
+    ASSERT_TRUE(done_cv.wait_for(lk, std::chrono::seconds(10), [&]() {
+      return olap_done.load(std::memory_order_acquire);
+    }));
+  }
+
+  EXPECT_FALSE(any_error.load(std::memory_order_acquire));
+  EXPECT_EQ(oltp_commits.load(std::memory_order_relaxed), 10);
+  const auto after = sched->GetStats();
+  EXPECT_GT(after.demotions_l0_to_l1, before.demotions_l0_to_l1);
+  EXPECT_GT(after.demotions_l1_to_l2, before.demotions_l1_to_l2);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
+}
+
+TEST(RuntimeDemotionTest, AutoAnalyzeRunsAtL2OlapOnCooperativeScheduler) {
+  TempDirGuard dir("runtime_demotion_auto_analyze");
+
+  DbConfig cfg;
+  cfg.data_dir = dir.Path();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 50;
+  cfg.auto_analyze_threshold = 10;
+  cfg.worker_threads = 4;
+  cfg.max_concurrent_olap_queries = 1;  // olap_max_cores = 1
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  CooperativeScheduler* sched = db->scheduler();
+  ASSERT_NE(sched, nullptr);
+  EXPECT_EQ(sched->GetStats().olap_max_cores, 1u);
+
+  // Verify `ResourceScheduler::RunAutoAnalyzeNow()` dispatches its tick onto
+  // `CooperativeScheduler` at `WorkloadTier::L2_OLAP` (observing `active_l2 ==
+  // 1` and `active_l2 <= olap_max_cores` while running).
+  {
+    DbConfig unit_cfg;
+    unit_cfg.worker_threads = 4;
+    unit_cfg.max_concurrent_olap_queries = 1;
+    unit_cfg.gc_interval_ms = 0;
+    unit_cfg.auto_analyze_interval_ms = 0;
+    ResourceScheduler rs(unit_cfg, ConcurrencyPolicy::Resolve(unit_cfg, 4));
+
+    std::atomic<uint32_t> observed_l2{0};
+    std::atomic<uint32_t> observed_cap{0};
+    rs.StartMaintenance(nullptr, [&]() {
+      const auto st = rs.scheduler()->GetStats();
+      observed_l2.store(st.active_l2_threads, std::memory_order_release);
+      observed_cap.store(st.olap_max_cores, std::memory_order_release);
+    });
+    rs.RunAutoAnalyzeNow();
+    EXPECT_EQ(observed_l2.load(std::memory_order_acquire), 1u);
+    EXPECT_EQ(observed_cap.load(std::memory_order_acquire), 1u);
+    rs.Stop();
+  }
+
+  // Trigger real background `AUTO-ANALYZE` on a populated table and verify
+  // stats arrive cleanly and `Database` teardown stops `auto_analyze_thread_`
+  // strictly before `CooperativeScheduler::Stop()` without deadlocking.
+  auto sess = db->CreateSession();
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE aa_t (id INT PRIMARY KEY, v INT)").ok());
+  ASSERT_TRUE(
+      sess->Execute("INSERT INTO aa_t "
+                    "SELECT g, g % 50 FROM generate_series(1, 2000) AS g")
+          .ok());
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool stats_ready = false;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto tbl_res = db->catalog()->GetTable("public", "aa_t");
+    if (tbl_res.ok() && tbl_res.value()) {
+      auto stats = db->catalog()->GetTableStats(tbl_res.value()->table_id);
+      if (stats.has_value() && stats->row_count == 2000u) {
+        stats_ready = true;
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(stats_ready);
+  EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
 }
 
 // =============================================================================

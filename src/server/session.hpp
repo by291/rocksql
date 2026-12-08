@@ -411,12 +411,23 @@ class Session {
   // Returns PostgreSQL v3 ReadyForQuery status byte: 'I', 'T', or 'E'.
   [[nodiscard]] char TransactionStatusChar() const noexcept;
 
+  // Returns the live runtime MLFQ `WorkloadTier` of the currently active
+  // Simple Query stream or highest-tier suspended portal stream (defaults to
+  // `WorkloadTier::L0_OLTP`). Used to schedule streaming continuation batches
+  // at their actual demoted tier.
+  [[nodiscard]] WorkloadTier ActiveStreamWorkloadTier() const noexcept;
+
+  // Returns the live runtime MLFQ `WorkloadTier` of the named streaming
+  // portal (defaults to `WorkloadTier::L0_OLTP` if absent or non-streaming).
+  [[nodiscard]] WorkloadTier PortalWorkloadTier(
+      const std::string& portal_name) const noexcept;
+
  private:
   friend class TxnStatementScope;
 
   // Builds an effective `ExecContext` by layering this session's activity,
-  // registry, sequence state, memory governance, parallel executor, OLAP
-  // admission gate, and active execution GUCs onto `base_ctx`.
+  // registry, sequence state, memory governance, cooperative scheduler, and
+  // active execution GUCs onto `base_ctx`.
   [[nodiscard]] ExecContext BuildExecContext(
       const ExecContext* base_ctx = nullptr,
       bool allow_parallel = true) noexcept;
@@ -594,8 +605,7 @@ class Session {
   };
 
   // Shared streaming chunk-slice puller unifying Simple Query and Portal
-  // streaming loops under one `OlapAdmissionGuard` burst discipline and exact
-  // `max_rows` 1-chunk lookahead boundary check.
+  // streaming loops with exact `max_rows` 1-chunk lookahead boundary check.
   [[nodiscard]] Result<StreamPullOutcome> PullStreamingBatch(
       StreamingQueryState* state, uint32_t max_rows, bool is_portal,
       uint64_t* rows_fetched_this_execute, ResultBatchSink& sink);

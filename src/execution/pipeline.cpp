@@ -28,11 +28,10 @@
 #include <utility>
 #include <vector>
 
-#include "planner/physical_expr_visitor.hpp"
-#include "execution/olap_admission_gate.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/operators/join_operators.hpp"
-#include "execution/parallel_executor.hpp"
 #include "execution/tuple_utils.hpp"
+#include "planner/physical_expr_visitor.hpp"
 
 namespace rocksql {
 
@@ -395,17 +394,19 @@ size_t Pipeline::ComputeSequentialBatchCapacity() const noexcept {
 // =============================================================================
 
 bool Pipeline::CanParallelizePipeline() const noexcept {
-  if (exec_ctx_ == nullptr || exec_ctx_->services.parallel_executor == nullptr ||
+  if (exec_ctx_ == nullptr || exec_ctx_->services.scheduler == nullptr ||
       exec_ctx_->config.max_parallel_workers <= 1) {
     return false;
   }
   if (worker_budget_override_ == 1) {
     return false;
   }
-  if (ParallelExecutor::InParallelWorker()) {
+  if (CooperativeScheduler::InParallelWorker()) {
     return false;
   }
-  if (exec_ctx_->services.parallel_executor->max_concurrency() <= 1) {
+  if (exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(),
+          exec_ctx_->config.max_parallel_workers) <= 1) {
     return false;
   }
 
@@ -690,8 +691,12 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
     return driver.RunToSink(local_sink, sink_plan_node_);
   };
 
-  Status par_st = exec_ctx_->services.parallel_executor->RunParallel(
-      effective_workers, exec_ctx_, worker_fn);
+  auto check_cancelled = [ctx = exec_ctx_]() -> Status {
+    return (ctx != nullptr) ? ctx->CheckCancelled() : Status::Ok();
+  };
+  Status par_st = exec_ctx_->services.scheduler->RunParallel(
+      effective_workers, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      worker_fn);
 
   // Release shared scan iterators/readers and worker stages strictly after all
   // workers have unwound. Keep coordinator `operators_` open until after any
@@ -828,8 +833,9 @@ Result<bool> Pipeline::ExecuteParallel(uint32_t num_workers) {
         return driver.RunToSink(local_sink, sink_plan_node_);
       };
 
-      Status drain_par_st = exec_ctx_->services.parallel_executor->RunParallel(
-          drain_workers, exec_ctx_, drain_worker_fn);
+      Status drain_par_st = exec_ctx_->services.scheduler->RunParallel(
+          drain_workers, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+          drain_worker_fn);
       drain_stages.clear();
       if (!drain_par_st.ok()) {
         close_coordinator_ops();
@@ -1074,13 +1080,9 @@ Status Pipeline::Execute() {
     if (worker_budget_override_ > 0) {
       effective_cap = std::min(effective_cap, worker_budget_override_);
     }
-    uint32_t pool_cap = exec_ctx_->services.parallel_executor->max_concurrency();
-    if (exec_ctx_->services.olap_gate != nullptr) {
-      pool_cap = std::min(
-          pool_cap,
-          exec_ctx_->services.olap_gate->RecommendedWorkerCap(pool_cap));
-    }
-    uint32_t num_workers = std::min<uint32_t>(effective_cap, pool_cap);
+    uint32_t num_workers =
+        exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+            exec_ctx_->CurrentWorkloadTier(), effective_cap);
 
     // Unified Stage-Boundary AQE-4 + OLTP Protection Guardrails (G1 & G2):
     // dynamically size DOP for any materialized source reporting exact

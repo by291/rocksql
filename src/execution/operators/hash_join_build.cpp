@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 
 namespace rocksql {
@@ -1070,8 +1070,8 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   // nested pool workers, or small build sides (`< 4096` rows).
   constexpr uint64_t kMinParallelFinalizeRows = 4096;
   if (effective_workers <= 1 || exec_ctx_ == nullptr ||
-      exec_ctx_->services.parallel_executor == nullptr ||
-      ParallelExecutor::InParallelWorker() || !state_->layouts_initialized) {
+      exec_ctx_->services.scheduler == nullptr ||
+      CooperativeScheduler::InParallelWorker() || !state_->layouts_initialized) {
     return false;
   }
 
@@ -1150,9 +1150,12 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
   const bool want_rf = exec_ctx_->config.enable_runtime_filter &&
                        exec_ctx_->state.runtime_filters != nullptr &&
                        !state_->rf_builds.empty();
-  const uint32_t pool_workers = std::min<uint32_t>(
-      effective_workers,
-      exec_ctx_->services.parallel_executor->max_concurrency());
+  const uint32_t pool_workers =
+      exec_ctx_->services.scheduler->RecommendedParallelWorkers(
+          exec_ctx_->CurrentWorkloadTier(), effective_workers);
+  auto check_cancelled = [ctx = exec_ctx_]() -> Status {
+    return (ctx != nullptr) ? ctx->CheckCancelled() : Status::Ok();
+  };
 
   // Estimate combined in-memory hash + tuple working set against the
   // whole-stage arbitrated budget (not `stage_budget / W`, since
@@ -1179,8 +1182,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
         std::min<size_t>(pool_workers, inputs.size()));
     std::atomic<size_t> next_in{0};
 
-    Status p1_st = exec_ctx_->services.parallel_executor->RunParallel(
-        spill_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+    Status p1_st = exec_ctx_->services.scheduler->RunParallel(
+        spill_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+        [&](uint32_t /*wid*/) -> Status {
           std::string jsonb_scratch;
           std::string spill_buf;
 
@@ -1289,8 +1293,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
         std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
     std::atomic<size_t> next_part{0};
 
-    Status p2_st = exec_ctx_->services.parallel_executor->RunParallel(
-        merge_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+    Status p2_st = exec_ctx_->services.scheduler->RunParallel(
+        merge_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+        [&](uint32_t /*wid*/) -> Status {
           while (true) {
             const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);
             if (p >= HashJoinState::kNumPartitions) {
@@ -1380,8 +1385,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
       std::min<size_t>(pool_workers, num_inputs));
   std::atomic<size_t> next_hash_in{0};
 
-  Status hash_st = exec_ctx_->services.parallel_executor->RunParallel(
-      hash_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status hash_st = exec_ctx_->services.scheduler->RunParallel(
+      hash_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
           const size_t idx =
@@ -1460,8 +1466,9 @@ Result<bool> HashJoinBuildSink::CombineAndFinalizeTypedParallel(
       std::min<size_t>(pool_workers, HashJoinState::kNumPartitions));
   std::atomic<size_t> next_part{0};
 
-  Status build_st = exec_ctx_->services.parallel_executor->RunParallel(
-      build_w, exec_ctx_, [&](uint32_t /*wid*/) -> Status {
+  Status build_st = exec_ctx_->services.scheduler->RunParallel(
+      build_w, exec_ctx_->CurrentWorkloadTier(), check_cancelled,
+      [&](uint32_t /*wid*/) -> Status {
         std::string jsonb_scratch;
         while (true) {
           const size_t p = next_part.fetch_add(1, std::memory_order_relaxed);

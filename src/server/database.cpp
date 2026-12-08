@@ -54,14 +54,8 @@ StorageAccess* Database::storage_access() const noexcept {
   return engine_.get();
 }
 
-ParallelExecutor* Database::parallel_executor() const noexcept {
-  return (resource_scheduler_ != nullptr)
-             ? resource_scheduler_->parallel_executor()
-             : nullptr;
-}
-
-OlapAdmissionGate* Database::olap_gate() const noexcept {
-  return (resource_scheduler_ != nullptr) ? resource_scheduler_->olap_gate()
+CooperativeScheduler* Database::scheduler() const noexcept {
+  return (resource_scheduler_ != nullptr) ? resource_scheduler_->scheduler()
                                           : nullptr;
 }
 
@@ -386,8 +380,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       });
 
   // Resolve unified concurrency & maintenance budgets from `normalized` and
-  // instantiate `ResourceScheduler` (constructs `ParallelExecutor` and
-  // `OlapAdmissionGate`; maintenance threads start strictly AFTER the startup
+  // instantiate `ResourceScheduler` (constructs lazy `CooperativeScheduler`;
+  // maintenance threads start strictly AFTER the startup
   // log below so `spdlog` initializes before `pthread_create`).
   const ConcurrencyPolicy concurrency_policy =
       ConcurrencyPolicy::Resolve(normalized);
@@ -819,19 +813,33 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
       continue;
     }
 
-    // Run the unified two-phase short-snapshot statistics refresh:
-    // MDL stays owned exclusively by `owner_guard` while `RunTableAnalyzePass`
-    // opens/commits its short `READ_ONLY` Phase 1 snapshot and then performs
-    // pure-CPU stats building + `cf_sys` persistence with `force_bump_version =
-    // false` so steady-state OLTP avoids plan-cache thrash.
+    // Run the unified two-phase short-snapshot statistics refresh at
+    // `WorkloadTier::L2_OLAP` (`MemoryClass::STANDARD`) so background
+    // `AUTO-ANALYZE` never consumes `OLTP_SHIELDED` RAM and yields every
+    // `<= 2ms` to waiting `L0_OLTP` queries while MDL stays owned exclusively
+    // by `owner_guard`.
     ExecContext auto_analyze_ctx;
     auto_analyze_ctx.services.catalog = catalog_.get();
     auto_analyze_ctx.services.memory_pool = memory_pool_.get();
+    auto_analyze_ctx.services.scheduler =
+        (resource_scheduler_ != nullptr) ? resource_scheduler_->scheduler()
+                                         : nullptr;
     auto_analyze_ctx.config.work_mem_bytes = config_.work_mem_bytes;
+    if (memory_pool_ != nullptr) {
+      auto_analyze_ctx.state.query_memory_pool =
+          std::make_shared<QueryMemoryPool>(memory_pool_.get(),
+                                            MemoryClass::STANDARD);
+    }
+    auto_analyze_ctx.state.workload_budget =
+        std::make_shared<QueryExecutionBudget>(
+            auto_analyze_ctx.services.scheduler,
+            auto_analyze_ctx.state.query_memory_pool, /*activity=*/nullptr,
+            WorkloadTier::L2_OLAP, stop_flag);
 
     AnalyzeRunOptions opts;
     opts.exec_ctx = &auto_analyze_ctx;
     opts.stop_flag = stop_flag;
+    opts.workload_budget = auto_analyze_ctx.state.workload_budget.get();
     opts.session_pid = 0;
     opts.force_bump_version = false;
 

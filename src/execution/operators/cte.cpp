@@ -1657,6 +1657,11 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
         next_working_table_->in_mem_tuples->GatherRangeToChunk(
             emit_cursor_, take, 0, layout_.column_count(), output);
         emit_cursor_ += take;
+        if (exec_ctx_->state.workload_budget != nullptr) {
+          exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+              take, /*spilled_now=*/false, &budget_last_clock_ns_,
+              &budget_chunk_counter_);
+        }
         return SourceResult::HAVE_MORE_OUTPUT;
       }
 
@@ -1682,6 +1687,11 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
 
       output->SetCardinality(produced);
       if (produced > 0) {
+        if (exec_ctx_->state.workload_budget != nullptr) {
+          exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+              produced, /*spilled_now=*/false, &budget_last_clock_ns_,
+              &budget_chunk_counter_);
+        }
         return SourceResult::HAVE_MORE_OUTPUT;
       }
       emit_cursor_ = next_working_table_->total_rows;
@@ -1726,6 +1736,11 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
         return st;
       }
       *output = std::move(scratch_chunk_);
+      if (exec_ctx_->state.workload_budget != nullptr) {
+        exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+            output->size(), /*spilled_now=*/false, &budget_last_clock_ns_,
+            &budget_chunk_counter_);
+      }
       return SourceResult::HAVE_MORE_OUTPUT;
     }
 
@@ -1735,6 +1750,11 @@ Result<SourceResult> RecursiveUnionSource::GetData(DataChunk* output) {
         !st.ok()) {
       Close();
       return st;
+    }
+    if (exec_ctx_->state.workload_budget != nullptr) {
+      exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+          scratch_chunk_.size(), /*spilled_now=*/false, &budget_last_clock_ns_,
+          &budget_chunk_counter_);
     }
     if (output->size() > 0) {
       return SourceResult::HAVE_MORE_OUTPUT;

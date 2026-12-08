@@ -233,6 +233,12 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
           return drain_res.status();
         }
 
+        if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+          exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+              /*rows_delta=*/0, /*spilled_now=*/false, &budget_last_clock_ns_,
+              &budget_chunk_counter_);
+        }
+
         if (drain_res.value() != OperatorResult::HAVE_MORE_OUTPUT) {
           ++drain_op_idx_;
         }
@@ -276,6 +282,12 @@ Result<DataChunk*> PipelineDriver::StepChunk() {
 
         if (!src_res.ok()) {
           return src_res.status();
+        }
+
+        if (exec_ctx_ != nullptr && exec_ctx_->state.workload_budget != nullptr) {
+          exec_ctx_->state.workload_budget->OnBatchCheckpoint(
+              /*rows_delta=*/0, /*spilled_now=*/false, &budget_last_clock_ns_,
+              &budget_chunk_counter_);
         }
 
         if (src_res.value() == SourceResult::FINISHED) {

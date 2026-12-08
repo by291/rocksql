@@ -84,7 +84,7 @@ struct DmlTargetPkSet::Impl {
     if (spill_store == nullptr) {
       spill_store = std::make_unique<SortedSpillFile>();
       spill_store->Configure(spill_dir, fmt::format("dml_seen_pk_{}", txn_id),
-                             spill_engine);
+                             spill_engine, &tracker);
     }
 
     // Sort in-memory PK keys ascending so `SortedSpillFile` builds an indexed

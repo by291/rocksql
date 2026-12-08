@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Exercises all subsystems:
-//   - Task 1: DRR fair `ParallelExecutor` (`NextFairKey` / `SubmitAsync`),
+//   - DRR fair `CooperativeScheduler` (`NextFairKey` / `SubmitAsync`),
 //             `TupleDataCollection::RebindTracker` & `GatherColumnsFromRowPtrs`,
 //             and `PhysicalSink::CombineAndFinalizeParallel` native hook.
 // =============================================================================
@@ -35,7 +35,7 @@
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/range_split_utils.hpp"
 #include "runtime/tuple_data_collection.hpp"
@@ -52,11 +52,13 @@ namespace rocksql {
 namespace {
 
 // -----------------------------------------------------------------------------
-// Task 1: DRR Fair ParallelExecutor, TupleDataCollection & CombineAndFinalizeParallel
+// DRR Fair CooperativeScheduler, TupleDataCollection & CombineAndFinalizeParallel
 // -----------------------------------------------------------------------------
 
-TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock) {
-  ParallelExecutor pool(/*num_threads=*/2);
+TEST(RadixDagGatherParallelTest,
+     CooperativeSchedulerDrrFairnessAndAsyncNonDeadlock) {
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 2, .olap_max_cores = 2, .lazy_start = false});
 
   const uint64_t key_heavy = pool.NextFairKey();
   const uint64_t key_short = pool.NextFairKey();
@@ -72,11 +74,12 @@ TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock)
   std::atomic<uint32_t> gate_arrived{0};
 
   for (int i = 0; i < 2; ++i) {
-    ASSERT_TRUE(pool.SubmitAsync(pool.NextFairKey(), [&]() {
-      gate_arrived.fetch_add(1, std::memory_order_acq_rel);
-      std::unique_lock<std::mutex> lk(gate_mu);
-      gate_cv.wait(lk, [&]() { return gate_open; });
-    }));
+    ASSERT_TRUE(pool.SubmitAsync(
+        WorkloadTier::L2_OLAP, pool.NextFairKey(), [&]() {
+          gate_arrived.fetch_add(1, std::memory_order_acq_rel);
+          std::unique_lock<std::mutex> lk(gate_mu);
+          gate_cv.wait(lk, [&]() { return gate_open; });
+        }));
   }
 
   while (gate_arrived.load(std::memory_order_acquire) < 2) {
@@ -96,7 +99,7 @@ TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock)
 
   // Enqueue 16 slow tasks under `key_heavy` first.
   for (uint32_t i = 0; i < kHeavyTasks; ++i) {
-    ASSERT_TRUE(pool.SubmitAsync(key_heavy, [&]() {
+    ASSERT_TRUE(pool.SubmitAsync(WorkloadTier::L2_OLAP, key_heavy, [&]() {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
       if (heavy_done.fetch_add(1, std::memory_order_acq_rel) + 1 ==
           kHeavyTasks) {
@@ -110,17 +113,18 @@ TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock)
   // Under FIFO they would wait until all 16 heavy tasks started; under DRR
   // round-robin they interleave immediately with `key_heavy`.
   for (uint32_t i = 0; i < kShortTasks; ++i) {
-    ASSERT_TRUE(pool.SubmitAsync(key_short, [&, i]() {
+    ASSERT_TRUE(pool.SubmitAsync(WorkloadTier::L2_OLAP, key_short, [&, i]() {
       if (i == 0) {
         // Verify nested `RunParallel` inside a `SubmitAsync` worker executes
         // inline without self-deadlock.
-        EXPECT_TRUE(ParallelExecutor::InParallelWorker());
+        EXPECT_TRUE(CooperativeScheduler::InParallelWorker());
         std::atomic<uint32_t> inner_calls{0};
-        Status st = pool.RunParallel(4, nullptr, [&](uint32_t wid) {
-          EXPECT_EQ(wid, 0u);
-          inner_calls.fetch_add(1, std::memory_order_relaxed);
-          return Status::Ok();
-        });
+        Status st = pool.RunParallel(
+            4, WorkloadTier::L2_OLAP, nullptr, [&](uint32_t wid) {
+              EXPECT_EQ(wid, 0u);
+              inner_calls.fetch_add(1, std::memory_order_relaxed);
+              return Status::Ok();
+            });
         EXPECT_TRUE(st.ok());
         EXPECT_EQ(inner_calls.load(), 1u);
         nested_ran_inline.store(true, std::memory_order_release);
@@ -158,7 +162,8 @@ TEST(RadixDagGatherParallelTest, ParallelExecutorDrrFairnessAndAsyncNonDeadlock)
 
   // Submitting after `Stop()` must cleanly return `false`.
   pool.Stop();
-  EXPECT_FALSE(pool.SubmitAsync(pool.NextFairKey(), []() {}));
+  EXPECT_FALSE(
+      pool.SubmitAsync(WorkloadTier::L2_OLAP, pool.NextFairKey(), []() {}));
 }
 
 TEST(RadixDagGatherParallelTest, TupleDataCollectionRebindTrackerAndGatherFromRowPtrs) {
@@ -385,11 +390,12 @@ class StubParallelFinalizeSink final : public PhysicalSink {
 };
 
 TEST(RadixDagGatherParallelTest, PipelineCallsCombineAndFinalizeParallelHook) {
-  ParallelExecutor pool(/*num_threads=*/4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   auto run_case = [&](bool handle_parallel) -> StubSinkCounters {
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     StubSinkCounters counters;
@@ -579,8 +585,10 @@ TEST(RadixDagGatherParallelTest, DynamicRangeQueueSkewWorkStealingAndNoWaitMode)
     }
     std::atomic<uint32_t> workers_with_work{0};
 
-    ParallelExecutor pool(/*num_threads=*/4);
-    Status st = pool.RunParallel(4, nullptr, [&](uint32_t wid) -> Status {
+    CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
+    Status st = pool.RunParallel(
+        4, WorkloadTier::L2_OLAP, nullptr, [&](uint32_t wid) -> Status {
       uint64_t local_processed = 0;
       KeyRange rng;
       while (queue.ClaimRange(wid, &rng)) {
@@ -749,7 +757,8 @@ TEST(RadixDagGatherParallelTest, ParallelSeqScanAndIndexScanDynamicSplitPrefixFr
 TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
   const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
-  ParallelExecutor pool(/*num_threads=*/4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   // Helper building a `HashAggSink` for `GROUP BY col0` computing
   // `COUNT(col1), SUM(col1), AVG(col1), STRING_AGG(col2, ',')`.
@@ -841,7 +850,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<HashAggState>(&ctx);
@@ -874,7 +883,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto par_state = std::make_shared<HashAggState>(&ctx);
@@ -936,7 +945,7 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto par_state = std::make_shared<HashAggState>(&ctx);
@@ -988,7 +997,8 @@ TEST(RadixDagGatherParallelTest, HashAggRadixParallelFinalizeInMemorySpilledAndG
 TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
   const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
-  ParallelExecutor pool(/*num_threads=*/4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   const std::vector<LogicalType> schema = {
       LogicalType{TypeId::INT8},  // key (skewed prefix / duplicates / NULLs)
@@ -1043,7 +1053,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
@@ -1072,7 +1082,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
@@ -1178,7 +1188,7 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto state = std::make_shared<SortState>(&ctx);
@@ -1242,7 +1252,8 @@ TEST(RadixDagGatherParallelTest, SortRadixParallelFinalizeZeroCopySkewStabilityA
 TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
   const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
-  ParallelExecutor pool(/*num_threads=*/4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   const std::vector<LogicalType> build_types = {
       LogicalType{TypeId::INT4},  // bk
@@ -1416,7 +1427,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 8ULL * 1024ULL * 1024ULL;
     ctx.config.spill_dir = spill_dir.string();
-    ctx.services.parallel_executor = &pool;
+    ctx.services.scheduler = &pool;
     ctx.config.max_parallel_workers = 4;
 
     auto state = make_join_state(JoinType::INNER, &ctx, /*with_rf=*/false);
@@ -1453,7 +1464,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     par_ctx.services.memory_pool = &mgr;
     par_ctx.config.work_mem_bytes = 16ULL * 1024ULL * 1024ULL;
     par_ctx.config.spill_dir = spill_dir.string();
-    par_ctx.services.parallel_executor = &pool;
+    par_ctx.services.scheduler = &pool;
     par_ctx.config.max_parallel_workers = 4;
     par_ctx.state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
 
@@ -1514,7 +1525,7 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
     par_ctx.services.memory_pool = &mgr;
     par_ctx.config.work_mem_bytes = 64ULL * 1024ULL;
     par_ctx.config.spill_dir = spill_dir.string();
-    par_ctx.services.parallel_executor = &pool;
+    par_ctx.services.scheduler = &pool;
     par_ctx.config.max_parallel_workers = 4;
     par_ctx.state.runtime_filters = std::make_shared<RuntimeFilterRegistry>();
 
@@ -1571,7 +1582,8 @@ TEST(RadixDagGatherParallelTest, HashJoinRadixParallelBuildAllEightTypesRfAndSpi
 
 TEST(RadixDagGatherParallelTest,
      PipelineExecutorDagRunsIndependentBranchesConcurrentlyAndSerializesDeps) {
-  ParallelExecutor pool(/*num_threads=*/4);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   // Synthetic source invoking a callback once and emitting 1 dummy row.
   class CallbackSource final : public PhysicalSource {
@@ -1650,7 +1662,7 @@ TEST(RadixDagGatherParallelTest,
     };
 
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
@@ -1693,7 +1705,7 @@ TEST(RadixDagGatherParallelTest,
   {
     std::vector<int> order;
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
@@ -1726,7 +1738,7 @@ TEST(RadixDagGatherParallelTest,
     std::atomic<int> active_parallel{0};
     std::atomic<bool> serial_saw_zero_active{false};
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
@@ -1772,7 +1784,7 @@ TEST(RadixDagGatherParallelTest,
     std::atomic<int> in_flight{0};
     std::atomic<bool> root_ran{false};
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
@@ -1858,7 +1870,7 @@ TEST(RadixDagGatherParallelTest,
     };
 
     auto ctx = std::make_shared<ExecContext>();
-    ctx->services.parallel_executor = &pool;
+    ctx->services.scheduler = &pool;
     ctx->config.max_parallel_workers = 4;
 
     std::vector<PipelineExecutor::PipelineStage> stages;
@@ -2092,7 +2104,8 @@ TEST(RadixDagGatherParallelTest, SqlStarJoinSnowflakeRfUnionAndIndependentCtesDa
 
 TEST(RadixDagGatherParallelTest,
      ParallelGatherYieldOnFullSuspendedPortalsAndPostGatherDrain) {
-  ParallelExecutor pool(/*num_threads=*/2);
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 2, .olap_max_cores = 2, .lazy_start = false});
   RootMemoryPool mgr(128ULL * 1024ULL * 1024ULL);
 
   // Synthetic parallelizable source emitting `total_rows` int4 rows across
@@ -2212,7 +2225,7 @@ TEST(RadixDagGatherParallelTest,
 
   auto ctx = std::make_shared<ExecContext>();
   ctx->services.memory_pool = &mgr;
-  ctx->services.parallel_executor = &pool;
+  ctx->services.scheduler = &pool;
   ctx->config.max_parallel_workers = 4;
   ctx->config.enable_aqe = true;
   ctx->config.min_parallel_rows = 2000.0;
@@ -2256,7 +2269,9 @@ TEST(RadixDagGatherParallelTest,
     std::atomic<uint32_t> work_done{0};
     const auto t0 = std::chrono::steady_clock::now();
     Status par_st = pool.RunParallel(
-        2, ctx.get(), [&](uint32_t) -> Status {
+        2, WorkloadTier::L2_OLAP,
+        [c = ctx.get()]() { return c->CheckCancelled(); },
+        [&](uint32_t) -> Status {
           work_done.fetch_add(1, std::memory_order_relaxed);
           return Status::Ok();
         });

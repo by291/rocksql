@@ -35,7 +35,7 @@
 #include "execution/operators/join_operators.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/runtime_filter.hpp"
 #include "execution/tuple_utils.hpp"
@@ -585,11 +585,12 @@ TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDr
   auto tbl = std::move(tbl_res).value();
 
   RootMemoryPool mgr(0);
-  ParallelExecutor par_exec(4);
+  CooperativeScheduler par_exec(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   ExecContext ctx;
   ctx.services.memory_pool = &mgr;
-  ctx.services.parallel_executor = &par_exec;
+  ctx.services.scheduler = &par_exec;
   ctx.config.max_parallel_workers = 4;
   ctx.config.min_parallel_rows = 1;
   ctx.config.enable_runtime_filter = true;
@@ -639,13 +640,14 @@ TEST(ExecHardeningTelemetryTest, ParallelLeftJoinAllNullBuildShortCircuitStillDr
 
 TEST(ExecHardeningTelemetryTest, ParallelChainedLeftJoinsCombineCleanly) {
   RootMemoryPool mgr(0);
-  ParallelExecutor par_exec(4);
+  CooperativeScheduler par_exec(CooperativeSchedulerConfig{
+      .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
 
   auto run_chained = [&](uint32_t max_workers) {
     auto cte_reg = std::make_shared<CteExecRegistry>();
     ExecContext ctx;
     ctx.services.memory_pool = &mgr;
-    ctx.services.parallel_executor = &par_exec;
+    ctx.services.scheduler = &par_exec;
     ctx.config.max_parallel_workers = max_workers;
     ctx.config.min_parallel_rows = 1;
     ctx.config.enable_aqe = false;

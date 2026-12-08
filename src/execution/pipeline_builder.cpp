@@ -30,7 +30,6 @@
 
 #include "planner/physical_expr_visitor.hpp"
 #include "execution/expression_executor.hpp"
-#include "execution/olap_plan_classifier.hpp"
 #include "execution/runtime_filter.hpp"
 #include "txn/txn.hpp"
 
@@ -118,13 +117,14 @@ void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
 }
 
 // Materializes a shared effective `ExecContext` carrying `txn`, `catalog`,
-// inherited `params` / `outer_rows`, early OLAP/OLTP memory-class tagging, and
-// ONLY the statement-scoped registries actually referenced by `plan`. Always
-// isolates `runtime_filters` per plan execution so nested subplans never
-// collide on `filter_id = 0, 1, ...`.
+// inherited `params` / `outer_rows`, runtime `QueryExecutionBudget` &
+// `QueryMemoryPool` (starting at `L0_OLTP` / `OLTP_SHIELDED` unless inherited
+// from an enclosing parent query), and ONLY the statement-scoped registries
+// actually referenced by `plan`. Always isolates `runtime_filters` per plan
+// execution so nested subplans never collide on `filter_id = 0, 1, ...`.
 std::shared_ptr<ExecContext> MakeEffectiveExecContext(
     Transaction* txn, Catalog* catalog, const ExecContext* caller_ctx,
-    const PhysicalPlanNode* plan, bool* out_is_heavy_olap = nullptr) {
+    const PhysicalPlanNode* plan) {
   auto effective = std::make_shared<ExecContext>();
   if (caller_ctx != nullptr) {
     *effective = *caller_ctx;
@@ -140,33 +140,33 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
           ? catalog
           : (caller_ctx != nullptr ? caller_ctx->services.catalog : nullptr);
 
-  // Classify Heavy OLAP vs OLTP-shielded memory class strictly BEFORE
-  // constructing any operator or `OperatorMemoryPool`, and propagate
-  // `inside_olap_query` monotonically into nested subqueries.
-  const bool heavy_olap =
-      (plan != nullptr) &&
-      IsHeavyOlapPlan(*plan, effective->config.min_parallel_rows);
-  if (out_is_heavy_olap != nullptr) {
-    *out_is_heavy_olap = heavy_olap;
-  }
-  effective->state.inside_olap_query =
-      (caller_ctx != nullptr && caller_ctx->state.inside_olap_query) ||
-      heavy_olap;
-  effective->state.is_oltp_shielded =
-      !effective->state.inside_olap_query &&
-      !effective->state.olap_slot_acquired;
+  // Every top-level query enters at `WorkloadTier::L0_OLTP` with
+  // `MemoryClass::OLTP_SHIELDED` and demotes dynamically at runtime once
+  // scanned rows, CPU time, or spill hooks cross MLFQ thresholds. Nested
+  // subqueries, CTEs, and recursive iterations inherit the enclosing parent's
+  // `query_memory_pool` and `workload_budget` directly via `*effective = *caller_ctx`.
+  const MemoryClass init_mem_class =
+      (effective->state.workload_budget != nullptr &&
+       effective->state.workload_budget->IsDemoted())
+          ? MemoryClass::STANDARD
+          : MemoryClass::OLTP_SHIELDED;
 
-  const MemoryClass query_mem_class = effective->MemoryClassForQuery();
   if (effective->services.memory_pool != nullptr &&
       (effective->state.query_memory_pool == nullptr ||
        effective->state.query_memory_pool->root() !=
-           effective->services.memory_pool ||
-       (query_mem_class == MemoryClass::STANDARD &&
-        effective->state.query_memory_pool->mem_class() ==
-            MemoryClass::OLTP_SHIELDED))) {
+           effective->services.memory_pool)) {
     effective->state.query_memory_pool = std::make_shared<QueryMemoryPool>(
-        effective->services.memory_pool, query_mem_class);
+        effective->services.memory_pool, init_mem_class);
   }
+
+  if (effective->state.workload_budget == nullptr) {
+    effective->state.workload_budget = std::make_shared<QueryExecutionBudget>(
+        effective->services.scheduler, effective->state.query_memory_pool,
+        effective->services.activity, WorkloadTier::L0_OLTP,
+        /*cancel_flag=*/nullptr);
+  }
+
+  const MemoryClass query_mem_class = effective->MemoryClassForQuery();
 
   PlanRegistryNeeds needs;
   if (plan != nullptr) {
@@ -673,9 +673,8 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
   std::unique_ptr<detail::PipelineTelemetryTable> owned_telemetry;
   detail::PipelineTelemetryTable* active_telemetry = nullptr;
 
-  bool is_heavy_olap = false;
   std::shared_ptr<ExecContext> effective_ctx =
-      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan, &is_heavy_olap);
+      MakeEffectiveExecContext(txn, catalog, exec_ctx, &plan);
 
   // Three telemetry modes: borrowed (nested subplan), owned (top-level EXPLAIN
   // ANALYZE), or disabled (explicitly null out inherited pointer).
@@ -750,7 +749,7 @@ Result<std::unique_ptr<PipelineExecutor>> PipelineBuilder::BuildExecutor(
       std::move(stages), std::move(owned_telemetry), active_telemetry,
       std::move(effective_ctx), effective_root->kind, effective_root,
       root.result_sink, root.insert_sink, root.update_sink, root.delete_sink,
-      std::move(root.dml_returning_state), is_heavy_olap);
+      std::move(root.dml_returning_state));
 }
 
 Status PipelineBuilder::BuildSubplanChain(

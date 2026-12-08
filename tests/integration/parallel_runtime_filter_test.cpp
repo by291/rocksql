@@ -4,7 +4,7 @@
 //
 // End-to-end integration tests for (Morsel-Driven Intra-Query
 // Parallelism + Blocked Bloom & Min/Max Runtime Filter Pushdown):
-//   1. `ParallelExecutor`: pool saturation & deadlock-freedom (8 concurrent
+//   1. `CooperativeScheduler`: pool saturation & deadlock-freedom (8 concurrent
 //      sessions on a 2-thread pool), nested call inline guard, error latching,
 //      and cooperative `57014` cancellation.
 //   2. Runtime Filter pushdown: empty / all-NULL build instant short-circuit,
@@ -47,7 +47,7 @@
 #include "catalog/catalog.hpp"
 #include "common/session_activity.hpp"
 #include "execution/exec_context.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
@@ -193,15 +193,17 @@ class ParallelRuntimeFilterTest : public ::testing::Test {
 };
 
 // -----------------------------------------------------------------------------
-// 1. ParallelExecutor Saturation, Nested Guard, Error Propagation & Cancel
+// 1. CooperativeScheduler Saturation, Nested Guard, Error Propagation & Cancel
 // -----------------------------------------------------------------------------
 
 TEST_F(ParallelRuntimeFilterTest,
-       ParallelExecutorSaturationNestedErrorAndCancel) {
-  ParallelExecutor pool(/*num_threads=*/2);
+       CooperativeSchedulerSaturationNestedErrorAndCancel) {
+  CooperativeScheduler pool(CooperativeSchedulerConfig{
+      .compute_cores = 2, .olap_max_cores = 2, .lazy_start = false});
 
   // 1a. Pool saturation & deadlock-freedom: 8 concurrent callers each request
-  //     4 workers on a 2-thread pool. Help-execution guarantees progress.
+  //     4 workers on a 2-core scheduler. Caller-participates + blocking wait
+  //     compensation guarantees progress.
   {
     constexpr int kSessions = 8;
     constexpr uint32_t kWorkers = 4;
@@ -213,13 +215,15 @@ TEST_F(ParallelRuntimeFilterTest,
       threads.emplace_back([&, s]() {
         std::atomic<uint64_t> sum{0};
         Status st = pool.RunParallel(
-            kWorkers, nullptr, [&](uint32_t wid) -> Status {
+            kWorkers, WorkloadTier::L2_OLAP, nullptr,
+            [&](uint32_t wid) -> Status {
               // Exercise nested call guard inside worker thread: must run
               // inline without re-enqueuing or deadlocking.
-              EXPECT_TRUE(ParallelExecutor::InParallelWorker());
+              EXPECT_TRUE(CooperativeScheduler::InParallelWorker());
               std::atomic<uint32_t> nested_hits{0};
               Status nested_st = pool.RunParallel(
-                  3, nullptr, [&](uint32_t nwid) -> Status {
+                  3, WorkloadTier::L2_OLAP, nullptr,
+                  [&](uint32_t nwid) -> Status {
                     EXPECT_EQ(nwid, 0u);
                     nested_hits.fetch_add(1, std::memory_order_relaxed);
                     return Status::Ok();
@@ -246,15 +250,16 @@ TEST_F(ParallelRuntimeFilterTest,
   // 1b. Error propagation latches first error and waits for all active workers.
   {
     std::atomic<int> finished_workers{0};
-    Status st = pool.RunParallel(4, nullptr, [&](uint32_t wid) -> Status {
-      if (wid == 1) {
-        finished_workers.fetch_add(1, std::memory_order_relaxed);
-        return Status::Error(SqlState::DIVISION_BY_ZERO, "boom");
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-      finished_workers.fetch_add(1, std::memory_order_relaxed);
-      return Status::Ok();
-    });
+    Status st = pool.RunParallel(
+        4, WorkloadTier::L2_OLAP, nullptr, [&](uint32_t wid) -> Status {
+          if (wid == 1) {
+            finished_workers.fetch_add(1, std::memory_order_relaxed);
+            return Status::Error(SqlState::DIVISION_BY_ZERO, "boom");
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          finished_workers.fetch_add(1, std::memory_order_relaxed);
+          return Status::Ok();
+        });
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::DIVISION_BY_ZERO);
     EXPECT_GE(finished_workers.load(), 1);
@@ -268,9 +273,9 @@ TEST_F(ParallelRuntimeFilterTest,
     ExecContext ctx;
     ctx.services.activity = activity.get();
 
-    Status st = pool.RunParallel(4, &ctx, [&](uint32_t) -> Status {
-      return ctx.CheckCancelled();
-    });
+    Status st = pool.RunParallel(
+        4, WorkloadTier::L2_OLAP, [&]() { return ctx.CheckCancelled(); },
+        [&](uint32_t) -> Status { return ctx.CheckCancelled(); });
     EXPECT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
   }
@@ -923,7 +928,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
   ExecOk(*sess, "ANALYZE tz_events");
 
   // Finding 1 (Critical): Session `TimeZone` (`ScopedTimeZone` TLS) MUST
-  // propagate to every `ParallelExecutor` helper thread so `TIMESTAMPTZ` casts,
+  // propagate to every `CooperativeScheduler` helper thread so `TIMESTAMPTZ` casts,
   // `EXTRACT`, and predicates produce uniform session-timezone results across
   // all morsels (never falling back to UTC on helper threads).
   {
@@ -954,7 +959,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
 
   // Finding 2 (Important): Session `search_path` (`ScopedSearchPath`) and
   // uncommitted catalog overlay (`ScopedCatalogTxnView`) TLS MUST propagate to
-  // every `ParallelExecutor` helper thread.
+  // every `CooperativeScheduler` helper thread.
   {
     ExecOk(*sess, "CREATE SCHEMA par_s1");
     ExecOk(*sess, "SET search_path = par_s1, public");

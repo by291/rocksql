@@ -9,7 +9,7 @@
 //           single-slot parallel registration + `stage_budget / members` cap.
 //   - H7.2: `MemoryClass::OLTP_SHIELDED` reserved headroom, protected floor
 //           (up to 512 KiB), `TryReserve` bypass under OLAP saturation, and
-//           monotonic `inside_olap_query` propagation.
+//           runtime `QueryMemoryPool::ReparentToOlap()` demotion.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -31,8 +31,6 @@
 #include "common/status.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/fk_enforcer.hpp"
-#include "execution/olap_admission_gate.hpp"
-#include "execution/olap_plan_classifier.hpp"
 #include "execution/operator_base.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
@@ -266,23 +264,23 @@ TEST(MemoryGovernanceTest, H7OltpShieldedFloorAndTryReserveUnderOlapSaturation) 
   mgr.Release(2 * kMiB, MemoryPoolKind::TXN_WRITE);
   EXPECT_EQ(mgr.TxnWriteBytes(), 0u);
 
-  // Verify `InspectPlanForOlap` classifies heavy DISTINCT and SET_OP as OLAP.
-  auto make_scan = [](double rows) {
-    auto scan = std::make_unique<PhysicalPlanNode>(PhysicalPlanKind::SEQ_SCAN,
-                                                   std::vector<ColumnSchema>{});
-    scan->estimated_rows = rows;
-    return scan;
-  };
+  // Verify runtime `QueryExecutionBudget` demotion reparents an
+  // `OLTP_SHIELDED` query into `STANDARD` (`OLAP_SPILLABLE`) once scanned
+  // rows cross `kL0ToL1ScanRows`.
+  auto qpool =
+      std::make_shared<QueryMemoryPool>(&mgr, MemoryClass::OLTP_SHIELDED);
+  OperatorMemoryPool demotable_op(qpool, 4 * kMiB, /*is_spillable=*/true);
+  EXPECT_TRUE(demotable_op.TryReserve(128 * kKiB));
+  EXPECT_EQ(qpool->mem_class(), MemoryClass::OLTP_SHIELDED);
 
-  PhysicalPlanNode distinct_plan(PhysicalPlanKind::DISTINCT, {});
-  distinct_plan.estimated_rows = 5000.0;
-  distinct_plan.children.push_back(make_scan(5000.0));
-  EXPECT_TRUE(IsHeavyOlapPlan(distinct_plan, 4096.0));
-
-  PhysicalPlanNode setop_plan(PhysicalPlanKind::SET_OP, {});
-  setop_plan.estimated_rows = 5000.0;
-  setop_plan.children.push_back(make_scan(5000.0));
-  EXPECT_TRUE(IsHeavyOlapPlan(setop_plan, 4096.0));
+  QueryExecutionBudget budget(/*scheduler=*/nullptr, qpool,
+                              /*activity=*/nullptr, WorkloadTier::L0_OLTP);
+  int64_t last_clock = 0;
+  uint32_t chunk_cnt = 0;
+  budget.OnBatchCheckpoint(WorkloadDemotionThresholds::kL0ToL1ScanRows,
+                           /*spilled_now=*/false, &last_clock, &chunk_cnt);
+  EXPECT_EQ(budget.tier(), WorkloadTier::L1_INTERACTIVE);
+  EXPECT_EQ(qpool->mem_class(), MemoryClass::STANDARD);
 }
 
 namespace {

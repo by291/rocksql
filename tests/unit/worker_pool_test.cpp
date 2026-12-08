@@ -31,8 +31,7 @@
 
 #include "common/blocking_wait_scope.hpp"
 #include "common/config.hpp"
-#include "execution/olap_admission_gate.hpp"
-#include "execution/parallel_executor.hpp"
+#include "common/cooperative_scheduler.hpp"
 #include "server/concurrency_policy.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/worker_pool.hpp"
@@ -641,16 +640,18 @@ TEST(WorkerPoolTest, ResourceSchedulerLifecycleMaintenanceAndLazyWorkerPool) {
   const ConcurrencyPolicy policy = ConcurrencyPolicy::Resolve(cfg, 4);
   ResourceScheduler scheduler(cfg, policy);
 
-  ASSERT_NE(scheduler.parallel_executor(), nullptr);
-  ASSERT_NE(scheduler.olap_gate(), nullptr);
-  EXPECT_EQ(scheduler.parallel_executor()->thread_count(), 2u);
-  EXPECT_EQ(scheduler.olap_gate()->max_concurrent(), 1u);
+  ASSERT_NE(scheduler.scheduler(), nullptr);
+  EXPECT_EQ(scheduler.scheduler()->GetStats().compute_cores, 2u);
+  EXPECT_EQ(scheduler.scheduler()->GetStats().olap_max_cores, 1u);
 
-  // Before StartMaintenance(), no background maintenance threads are running.
+  // Before StartMaintenance(), no background maintenance threads are running,
+  // and `CooperativeScheduler` starts lazily with zero live OS threads.
   const ResourceSchedulerSnapshot before_snap = scheduler.GetSnapshot();
   EXPECT_FALSE(before_snap.gc_thread_running);
   EXPECT_FALSE(before_snap.auto_analyze_thread_running);
-  EXPECT_EQ(before_snap.parallel_executor_threads, 2u);
+  EXPECT_EQ(before_snap.scheduler_stats.compute_cores, 2u);
+  EXPECT_EQ(before_snap.scheduler_stats.olap_max_cores, 1u);
+  EXPECT_EQ(before_snap.scheduler_stats.live_os_threads, 0u);
 
   std::atomic<int> gc_ticks{0};
   std::atomic<int> analyze_ticks{0};
