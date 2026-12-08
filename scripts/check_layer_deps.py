@@ -1194,6 +1194,107 @@ def main() -> int:
             "frontend_opt binaries isolated)"
         )
 
+    # 2x. Optimizer private analysis headers & rewrite hygiene:
+    #     - `optimizer/value_domain.hpp` and `optimizer/expr_properties.hpp`
+    #       are strictly private to internal `src/optimizer/*` files (excluding
+    #       `optimizer/optimizer.hpp`) and `tests/unit/*` — zero transitive
+    #       includes from `optimizer/optimizer.hpp` or any non-`optimizer/`
+    #       file under `src/`.
+    #     - Zero non-comment references to retired `SignatureHasher`,
+    #       `PlanRewriteSignature`, or `is_simple_oltp_plan` across
+    #       `src/optimizer/`.
+    #     - Zero local C++ definitions of retired duplicate expression walkers
+    #       outside `src/optimizer/expr_properties.{hpp,cpp}` (anchored to full
+    #       function definitions so specialized `ExprContainsVolatileRecursive`
+    #       and call sites never false-positive).
+    #     - Zero `std::unordered_map` / `std::unordered_set` regressions across
+    #       `src/optimizer/` (all optimizer hash containers stay unified on
+    #       `ankerl::unordered_dense`).
+    opt_private_headers = {
+        "optimizer/value_domain.hpp",
+        "optimizer/expr_properties.hpp",
+    }
+    opt_private_leaks = sorted(
+        f"{rel} -> {inc}"
+        for rel, incs in memo_local.items()
+        if (not rel.startswith("optimizer/") or rel == "optimizer/optimizer.hpp")
+        for inc in incs
+        if inc in opt_private_headers
+    )
+
+    retired_opt_re = re.compile(
+        r"\b(?:SignatureHasher|PlanRewriteSignature|is_simple_oltp_plan)\b"
+    )
+    dup_walker_def_re = re.compile(
+        r"\b(?:bool|void)\s+(?:"
+        r"ExprContainsSubquery|"
+        r"ExprContainsVolatile|"
+        r"ExprContainsVolatileScalar|"
+        r"ExprContainsVolatileOrSubquery|"
+        r"ExprContainsOuterColRef|"
+        r"HasVolatileScalarFunc|"
+        r"MayRaiseRuntimeErrorAllowingParam|"
+        r"CollectOrDisjunctViews"
+        r")\s*\("
+    )
+    std_unordered_re = re.compile(
+        r"(?:\bstd::unordered_(?:map|set)\b|#\s*include\s*<unordered_(?:map|set)>)"
+    )
+
+    retired_opt_hits: list[str] = []
+    dup_walker_hits: list[str] = []
+    opt_std_unordered_hits: list[str] = []
+
+    opt_dir = SRC_ROOT / "optimizer"
+    for path in sorted(opt_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in {".hpp", ".cpp"}:
+            continue
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"), text
+        )
+
+        if retired_opt_re.search(code):
+            retired_opt_hits.append(rel)
+
+        if rel not in {
+            "optimizer/expr_properties.hpp",
+            "optimizer/expr_properties.cpp",
+        }:
+            for match in dup_walker_def_re.finditer(code):
+                dup_walker_hits.append(f"{rel}: {match.group(0).strip()}")
+
+        if std_unordered_re.search(code):
+            opt_std_unordered_hits.append(rel)
+
+    if (
+        opt_private_leaks
+        or retired_opt_hits
+        or dup_walker_hits
+        or opt_std_unordered_hits
+    ):
+        failures.append(
+            "Optimizer hygiene / private header (Rule 2x) violations: "
+            f"private_leaks={opt_private_leaks}, "
+            f"retired_rewrite={retired_opt_hits}, "
+            f"dup_walkers={dup_walker_hits}, "
+            f"std_unordered={opt_std_unordered_hits}"
+        )
+        print(
+            "  [FAIL] Rule 2x optimizer hygiene violations: "
+            f"private_leaks={opt_private_leaks}, "
+            f"retired_rewrite={retired_opt_hits}, "
+            f"dup_walkers={dup_walker_hits}, "
+            f"std_unordered={opt_std_unordered_hits}"
+        )
+    else:
+        print(
+            "  [OK]   Optimizer hygiene enforced (value_domain/expr_properties "
+            "private, zero retired signature/OLTP-whitelist/dup walkers, "
+            "all hash containers unified on ankerl::unordered_dense)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
