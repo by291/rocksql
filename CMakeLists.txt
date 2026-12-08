@@ -734,6 +734,7 @@ if(BUILD_TESTING)
     tests/integration/window_paged_spill_integration_test.cpp
     tests/integration/range_asof_join_rf_integration_test.cpp
     tests/integration/htap_isolation_integration_test.cpp
+    tests/integration/htap_p99_isolation_test.cpp
     tests/integration/oltp_fast_path_integration_test.cpp
     tests/integration/memory_governance_integration_test.cpp
     tests/integration/concurrency_mdl_analyze_integration_test.cpp
