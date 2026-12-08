@@ -140,11 +140,13 @@ struct TableAnalyzeSample {
     row_sample = std::move(other.row_sample);
     tracked_accs_bytes = other.tracked_accs_bytes;
     tracked_row_sample_bytes = other.tracked_row_sample_bytes;
+    row_sample_capped = other.row_sample_capped;
     other.table_id = 0;
     other.user_col_count = 0;
     other.row_count = 0;
     other.tracked_accs_bytes = 0;
     other.tracked_row_sample_bytes = 0;
+    other.row_sample_capped = false;
     return *this;
   }
 
@@ -155,6 +157,7 @@ struct TableAnalyzeSample {
     accs.shrink_to_fit();
     tracked_accs_bytes = 0;
     tracked_row_sample_bytes = 0;
+    row_sample_capped = false;
     reservation.Reset();
   }
 };

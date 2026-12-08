@@ -2,16 +2,18 @@
 // server/guc_registry.cpp — Table-Driven PostgreSQL GUC Registry Implementation
 // =============================================================================
 //
-// Implements all 45 supported configuration parameters behind a single
+// Implements all 47 supported configuration descriptors (48 map keys including
+// the `"time zone"` alias) behind a single
 // `ankerl::unordered_dense::map<std::string_view, const GucDescriptor*>` table:
-//   - 28 writable parameters (plus `"time zone"` alias for `"timezone"`)
-//   - 10 startup-read-only parameters (`max_query_memory`,
+//   - 30 writable `USERSET` parameters (plus `"time zone"` alias for
+//     `"timezone"`)
+//   - 10 startup-read-only `POSTMASTER_RO` parameters (`max_query_memory`,
 //     `total_memory_budget`, `block_cache_bytes`, `rocksdb_write_buffer_bytes`,
 //     `rocksdb_max_background_jobs`, `rocksdb_rate_limit_bytes_per_sec`,
 //     `temp_file_limit`, `spill_io_limit_bytes_per_sec`, `gc_interval_ms`,
 //     `auto_analyze_interval_ms`)
-//   - 7 internal-read-only parameters (`server_version`, `transaction_*`,
-//     `default_transaction_*`)
+//   - 7 internal-read-only `INTERNAL_RO` parameters (`server_version`,
+//     `transaction_*`, `default_transaction_*`)
 // =============================================================================
 
 #include "server/guc_registry.hpp"
@@ -626,7 +628,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                              &SessionGucs::idle_in_txn_timeout_ms));
   d.push_back(MakeTimeoutGuc("lock_timeout", &SessionGucs::lock_timeout_ms));
 
-  // --- 2. Memory & Parallelism (2 writable + 2 startup-RO) -----------------
+  // --- 2. Memory & Parallelism (2 writable + 10 startup-RO) ----------------
   d.push_back(GucDescriptor{
       "work_mem",
       GucMutability::USERSET,

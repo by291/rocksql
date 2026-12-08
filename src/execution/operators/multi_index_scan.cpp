@@ -381,8 +381,6 @@ Status PhysicalMultiIndexScan::InitializeAndCollectPks() {
     tracker_.RecordSpill(raw_bytes, disk_delta, 1u);
 
     if (file->RunCount() >= SortedSpillFile::kMaxRunsBeforeCompaction) {
-      const uint64_t c_st_raw = raw_bytes;
-      (void)c_st_raw;
       Status c_st = file->CompactRuns(
           [](std::string_view, std::string_view) { return std::string{}; });
       if (!c_st.ok()) {

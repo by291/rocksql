@@ -5,10 +5,10 @@
 // =============================================================================
 //
 // Centralizes parsing, validation, formatting, mutability checks, and alias
-// dispatch for all 45 supported PostgreSQL configuration parameters (28
-// writable + `"time zone"` alias, 10 startup-read-only `55P02`, and 7 internal
-// read-only `0A000`) inside a single `ankerl::unordered_dense`-indexed
-// descriptor table.
+// dispatch for all 47 supported PostgreSQL configuration descriptors (30
+// writable `USERSET`, 10 startup-read-only `POSTMASTER_RO` `55P02`, and 7
+// internal-read-only `INTERNAL_RO` `0A000`, plus the `"time zone"` alias for 48
+// map keys) inside a single `ankerl::unordered_dense`-indexed descriptor table.
 //
 // Keeping GUC metadata declarative decouples `Session` from ~700 lines of
 // procedural `if/else if` branching and prepares cleanly for future

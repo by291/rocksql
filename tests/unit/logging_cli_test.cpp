@@ -1082,6 +1082,23 @@ TEST(CliConfigHtapDefaults,
   EXPECT_TRUE(cfg_wbm.rocksdb_write_buffer_bytes_explicit);
 }
 
+TEST(CliConfigHtapDefaults,
+     ExplicitTotalBudgetRetainsExplicitMaxQueryMemory) {
+  ScopedClearRocksqlEnv clear_env;
+
+  constexpr uint64_t k1GiB = 1024ULL * 1024ULL * 1024ULL;
+  constexpr uint64_t k64MiB = 64ULL * 1024ULL * 1024ULL;
+
+  DbConfig cfg;
+  const CliParseResult res = RunCli(
+      {"rocksql-server", "--total-memory-budget=1GiB",
+       "--max-query-memory=64MiB"},
+      &cfg);
+  ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+  EXPECT_EQ(cfg.total_memory_budget_bytes, k1GiB);
+  EXPECT_EQ(cfg.max_query_memory_bytes, k64MiB);
+}
+
 TEST(CliConfigHtapDefaults, ExplicitZeroDisablesAutoDefaults) {
   ScopedClearRocksqlEnv clear_env;
 

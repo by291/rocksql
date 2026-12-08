@@ -42,7 +42,9 @@
 #include "common/session_activity.hpp"
 #include "execution/olap_admission_gate.hpp"
 #include "server/cli_config.hpp"
+#include "server/concurrency_policy.hpp"
 #include "server/database.hpp"
+#include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
 #include "storage/key_codec.hpp"
@@ -755,6 +757,7 @@ TEST(SmartTwoModeGc, ExplicitVacuumRunsNonExclusiveFullCompaction) {
 
 TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   OlapAdmissionGate gate(/*max_concurrent=*/1, /*max_queued_waiters=*/2);
+  EXPECT_EQ(gate.waiting_count(), 0u);
 
   // 1. Acquire slot 1 on coordinator thread; verify both same-thread nested
   //    re-entry AND cross-thread `ExecContext::olap_slot_acquired` propagation
@@ -836,6 +839,7 @@ TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   ASSERT_GE(counters.enters.load(std::memory_order_acquire), 2);
+  EXPECT_EQ(gate.waiting_count(), 2u);
 
   // 3. A 3rd waiter exceeds `max_queued_waiters == 2` and fails immediately
   //    with PostgreSQL `53300` (`TOO_MANY_CONNECTIONS`) on a fresh thread.
@@ -857,6 +861,7 @@ TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   w1.join();
   EXPECT_TRUE(w1_done.load(std::memory_order_acquire));
   EXPECT_EQ(w1_status.sql_state(), SqlState::QUERY_CANCELED);
+  EXPECT_EQ(gate.waiting_count(), 1u);
 
   // 5. Release slot 1: waiter 2 wakes up, acquires and releases cleanly, and
   //    every `on_enter` matches its `on_exit`.
@@ -864,27 +869,78 @@ TEST(HtapIsolationTest, H3OlapAdmissionGateBoundsQueueCancelAndReentrancy) {
   w2.join();
   EXPECT_TRUE(w2_acquired.load(std::memory_order_acquire));
   EXPECT_EQ(gate.active_count(), 0u);
+  EXPECT_EQ(gate.waiting_count(), 0u);
   EXPECT_FALSE(outer_ctx.state.olap_slot_acquired);
   EXPECT_EQ(counters.enters.load(std::memory_order_acquire),
             counters.exits.load(std::memory_order_acquire));
 
   // 6. Verify proportional DOP cap scaling.
-  OlapAdmissionGate multi_gate(/*max_concurrent=*/4, /*max_queued_waiters=*/8);
-  EXPECT_EQ(multi_gate.RecommendedWorkerCap(8), 8u);
-  ExecContext c_a;
-  ExecContext c_b;
-  auto ga = multi_gate.Acquire(&c_a);
-  ASSERT_TRUE(ga.ok());
-  std::atomic<uint32_t> cap_at_two{0};
-  std::thread t_b([&]() {
-    auto gb = multi_gate.Acquire(&c_b);
-    if (gb.ok()) {
-      cap_at_two.store(multi_gate.RecommendedWorkerCap(8),
-                       std::memory_order_release);
+  {
+    OlapAdmissionGate multi_gate(/*max_concurrent=*/4, /*max_queued_waiters=*/8);
+    EXPECT_EQ(multi_gate.RecommendedWorkerCap(8), 8u);
+    ExecContext c_a;
+    ExecContext c_b;
+    auto ga = multi_gate.Acquire(&c_a);
+    ASSERT_TRUE(ga.ok());
+    std::atomic<uint32_t> cap_at_two{0};
+    std::thread t_b([&]() {
+      auto gb = multi_gate.Acquire(&c_b);
+      if (gb.ok()) {
+        cap_at_two.store(multi_gate.RecommendedWorkerCap(8),
+                         std::memory_order_release);
+      }
+    });
+    t_b.join();
+    EXPECT_EQ(cap_at_two.load(std::memory_order_acquire), 4u);
+  }
+
+  // 7. Verify `ResourceSchedulerSnapshot::olap_waiting_count` mirrors live
+  //    `OlapAdmissionGate::waiting_count()` while a query waits and resets to 0.
+  {
+    DbConfig sched_cfg;
+    sched_cfg.worker_threads = 2;
+    sched_cfg.max_worker_threads = 4;
+    sched_cfg.parallel_query_threads = 2;
+    sched_cfg.max_concurrent_olap_queries = 1;
+    sched_cfg.gc_interval_ms = 0;
+    sched_cfg.auto_analyze_interval_ms = 0;
+
+    const ConcurrencyPolicy policy = ConcurrencyPolicy::Resolve(sched_cfg, 4);
+    ResourceScheduler scheduler(sched_cfg, policy);
+    ASSERT_NE(scheduler.olap_gate(), nullptr);
+    EXPECT_EQ(scheduler.GetSnapshot().olap_waiting_count, 0u);
+
+    ExecContext holder_ctx;
+    auto holder = scheduler.olap_gate()->Acquire(&holder_ctx);
+    ASSERT_TRUE(holder.ok()) << holder.status().message();
+    EXPECT_EQ(scheduler.olap_gate()->active_count(), 1u);
+
+    std::atomic<bool> waiter_done{false};
+    std::thread waiter([&]() {
+      ExecContext waiter_ctx;
+      auto g = scheduler.olap_gate()->Acquire(&waiter_ctx);
+      waiter_done.store(g.ok() && g.value().holds_slot(),
+                        std::memory_order_release);
+    });
+
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (scheduler.olap_gate()->waiting_count() < 1u &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-  });
-  t_b.join();
-  EXPECT_EQ(cap_at_two.load(std::memory_order_acquire), 4u);
+    EXPECT_EQ(scheduler.olap_gate()->waiting_count(), 1u);
+    const ResourceSchedulerSnapshot waiting_snap = scheduler.GetSnapshot();
+    EXPECT_EQ(waiting_snap.olap_active_count, 1u);
+    EXPECT_EQ(waiting_snap.olap_waiting_count, 1u);
+
+    holder.value().Release();
+    waiter.join();
+    EXPECT_TRUE(waiter_done.load(std::memory_order_acquire));
+    const ResourceSchedulerSnapshot idle_snap = scheduler.GetSnapshot();
+    EXPECT_EQ(idle_snap.olap_active_count, 0u);
+    EXPECT_EQ(idle_snap.olap_waiting_count, 0u);
+  }
 }
 
 TEST(HtapIsolationTest, H3OlapNestedSubqueryLimitAndPortalSuspendedBurstRelease) {
