@@ -1483,9 +1483,25 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
   }
 
   // Compare `SeqScan` (row or columnar access path) vs best single-index vs
-  // best `MultiIndexScan`.
+  // best `MultiIndexScan`. Because `SelectIndexesInPlan` runs before
+  // `PruneColumnsInPlan`, compute the pre-pruning needed column set (matching
+  // `FinalizeCandidateEval`) so `COLUMNAR_PAX` seq-scan costing reflects true
+  // projected-column width (zero effect on `ROW_ROCKSDB`).
+  std::set<uint32_t> seq_needed_set = parent_needed_table_cols;
+  ankerl::unordered_dense::set<ColumnBinding> filter_bindings;
+  for (const auto& c : conjuncts) {
+    CollectReferencedBindings(c.get(), &filter_bindings);
+  }
+  for (const ColumnBinding& b : filter_bindings) {
+    if (b.table_index == get.table_index) {
+      seq_needed_set.insert(b.column_index);
+    }
+  }
+  const std::vector<uint32_t> seq_needed_cols(seq_needed_set.begin(),
+                                              seq_needed_set.end());
+
   const StorageAccessPath seq_path = CostModel::BuildSeqScanAccessPath(
-      *get.table, get.projected_col_indices, table_rows, tbl_stats);
+      *get.table, seq_needed_cols, table_rows, tbl_stats);
   const double seq_cost =
       CostModel::EstimateAccessPathCost(seq_path, cost_params,
                                         ctx.config.max_parallel_workers)

@@ -1312,9 +1312,11 @@ def main() -> int:
         r"\b(?:EstimateLegacyRangeFraction|EstimateLimitRowsLocal)\b"
     )
     posthoc_est_assign_re = re.compile(
-        r"->estimated_(?:rows|cost|startup_cost|row_width_bytes)\s*="
+        r"->estimated_(?:rows|cost|startup_cost|row_width_bytes)\s*=(?!=)"
     )
-    storage_format_def_re = re.compile(r"\benum\s+class\s+StorageFormat\b")
+    storage_format_def_re = re.compile(
+        r"\benum\s+class\s+StorageFormat\b(?:\s*:\s*[\w:]+)?\s*\{"
+    )
     storage_access_path_def_re = re.compile(
         r"\bstruct\s+StorageAccessPath\b\s*\{"
     )

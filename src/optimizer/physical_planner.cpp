@@ -198,7 +198,10 @@ void AnnotateInljInnerScanCost(PhysicalIndexScanNode* inner_scan,
   inner_scan->estimated_rows = est.rows;
   inner_scan->estimated_cost = est.cost;
   inner_scan->estimated_startup_cost = est.startup_cost;
-  inner_scan->estimated_row_width_bytes = path.table_row_width_bytes;
+  const auto srcs =
+      CostModel::ResolvePhysicalColumnSources(*inner_scan, lctx.opt_ctx);
+  inner_scan->estimated_row_width_bytes =
+      CostModel::EstimateSchemaRowWidthBytes(inner_scan->schema, srcs);
 }
 
 }  // namespace planner_detail
