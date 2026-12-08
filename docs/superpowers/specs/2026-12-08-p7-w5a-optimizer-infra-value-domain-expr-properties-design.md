@@ -1,7 +1,7 @@
 # Phase 7 Wave 5a Design Spec: Optimizer Rewrite Loop, `ValueDomain`, `ExprProperties`, `unordered_dense` & Mega-Function Decomposition
 
 - **Date**: 2026-12-08
-- **Status**: Ready for Approval (Builder-Reviewed — all 9 findings integrated)
+- **Status**: Completed (`1851dcb`)
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R5` (part 1 — rewrite convergence & mega-function decomposition), `R16-intervals` (unified `ValueDomain` + `ExprProperties`), `C.5` (`ankerl::unordered_dense` in `src/optimizer/`)
 - **Predecessor**: [Wave 4c](2026-12-08-p7-w4c-test-consolidation-and-unit-binary-split-design.md) (`Completed`, `465e9bf`)
@@ -544,3 +544,22 @@ Add **Rule `2x`** to `scripts/check_layer_deps.py`:
    - **Gate 2**: `cmake --build --preset default -j8` (`0` warnings) + `ctest --preset default -LE e2e --output-on-failure -j4` (100% PASS) + `ctest --preset default -L e2e --output-on-failure` (100% PASS).
    - **Gate 3**: `cmake --build --preset asan-ubsan -j8` (`0` warnings) + `ctest --preset asan-ubsan -L "frontend_opt|engine_unit" --output-on-failure -j4` (0 ASan/UBSan errors, 0 leaks — specifically stressing `LogicalPropertyDeriver` `std::deque` + `unordered_dense` cache stability!).
    - **Gate 4**: `cmake --build --preset tsan -j8` (`0` warnings) + `ctest --preset tsan -L "frontend_opt|execution" --output-on-failure -j4` (0 data races).
+
+---
+
+## 6. Verification Summary
+
+All 7 implementation tasks, adversarial whole-branch review fixes, and all 4 fresh sequential verification gates passed strictly after final code commit `1851dcb`:
+
+- **Commits**:
+  - `7e7d8b2`: Unified `ExprProperties` bitmask analysis (`expr_properties.{hpp,cpp}`), retiring ~20 duplicate walkers, 3 `CollectOrDisjunctViews` copies, and 3 `FlipComparisonOp` copies.
+  - `413f49c`: Unified `ValueDomain` constant interval & contradiction solver (`value_domain.{hpp,cpp}`) across `equivalence_class.cpp`, `constraint_rewrites.cpp`, `selectivity_{scalar,extended}.cpp`, and `index_selection.cpp`.
+  - `42533d3`: Threaded `bool* changed` across all 6 Stage 2 rewrite passes, deleted `SignatureHasher`/`PlanRewriteSignature` (~709L) and `is_simple_oltp_plan` (~181L), introduced zero-allocation `CollectPlanFeatures` + shared `RunStage2RewriteIteration`, reordered `RewriteLargeInListsInPlan` before `ReorderJoinsInPlan` with `CanIndexAbsorbInList` + safe-prefix flushing, and retired 2 dead `(CatalogView, ts)` overloads.
+  - `53f431d`: Unified all `src/optimizer/` hash containers onto `ankerl::unordered_dense::map`/`set` (with `std::deque<LogicalProperties>` + `ankerl::unordered_dense::map<const LogicalPlanNode*, size_t>` pointer-stable cache in `LogicalPropertyDeriver`).
+  - `5c1926c`: Decomposed the 4 >700L monoliths (`LogicalPropertyDeriver::ComputeNode`, `PushDownRecursive`, `PushDependentJoin`, `ColumnPruner::PruneSubtree`) into cohesive domain handlers and collapsed the 3-way `SubtreeAlready*` helpers in `equivalence_class.cpp` into one `SubtreeAlreadySatisfiesPredicate`.
+  - `0006ad9`: Enforced private analysis headers, zero retired rewrite/walker definitions, and `ankerl::unordered_dense` uniformity in `scripts/check_layer_deps.py` Rule `2x`.
+  - `7353748` / `1851dcb`: Adversarial review fixes (immutable safe-prefix `CollectSafeEqualityPrefixCols` for composite `IN` index absorption, non-pinned `[C, C]` vs `<> C` contradiction check in `ValueDomain::RefreshState`, `INNER` join `WHERE`/`ON` swap dirty-flag detection, single-pass `IsUnsafePushdownExpr`, canonical constant comparison without self-aliasing, regression unit tests, and sanitizer-aware timing headroom in `DphypParetoJoinOrderTest`).
+- **Gate 1 (`check_layer_deps.py`)**: PASS — 173 headers, 200 TUs, Rules `2a`–`2x` all `[OK]`, `0` SCCs.
+- **Gate 2 (`default` `-O2`)**: Build `0` warnings; `ctest -LE e2e -j4` **900/900 PASS** (100%); `ctest -L e2e` **1/1 `e2e_pytest` (100/100) PASS**.
+- **Gate 3 (`asan-ubsan`)**: Build `0` warnings; `ctest -L "frontend_opt|engine_unit" -j4` **261/261 PASS** (0 ASan/UBSan errors, 0 leaks).
+- **Gate 4 (`tsan`)**: Build `0` warnings; `ctest -L "frontend_opt|execution" -j4` **145/145 PASS** (0 data races).
