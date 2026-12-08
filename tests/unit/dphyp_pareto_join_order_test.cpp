@@ -43,6 +43,21 @@
 namespace rocksql {
 namespace {
 
+// Anti-stall wall-clock ceiling for DPhyp / GOO scalability tests. Keeps the
+// strict 500 ms bound in regular builds while allowing 5x headroom under
+// ASan/UBSan/TSan instrumentation.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr double kMaxDphypOptimizeMs = 2500.0;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr double kMaxDphypOptimizeMs = 2500.0;
+#else
+constexpr double kMaxDphypOptimizeMs = 500.0;
+#endif
+#else
+constexpr double kMaxDphypOptimizeMs = 500.0;
+#endif
+
 using optimizer_detail::ApplicableSplit;
 using optimizer_detail::FullNodeMask;
 using optimizer_detail::IsJoinAssociative;
@@ -565,7 +580,7 @@ TEST(DphypParetoJoinOrderTest, DphypScalabilityTwelveAndSixteenTableJoins) {
     auto opt = env.OptimizeSql(sql, cfg);
     EXPECT_FALSE(opt.stats.join_dp_used_fallback);
     EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
-    EXPECT_LT(opt.elapsed_ms, 500.0);
+    EXPECT_LT(opt.elapsed_ms, kMaxDphypOptimizeMs);
 
     QueryResult res = env.MustExec(sql);
     ASSERT_EQ(res.rows.size(), 1u);
@@ -593,7 +608,7 @@ TEST(DphypParetoJoinOrderTest, DphypScalabilityTwelveAndSixteenTableJoins) {
     auto opt = env.OptimizeSql(sql, cfg);
     EXPECT_FALSE(opt.stats.join_dp_used_fallback);
     EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
-    EXPECT_LT(opt.elapsed_ms, 500.0);
+    EXPECT_LT(opt.elapsed_ms, kMaxDphypOptimizeMs);
 
     QueryResult res = env.MustExec(sql);
     ASSERT_EQ(res.rows.size(), 1u);
@@ -617,7 +632,7 @@ TEST(DphypParetoJoinOrderTest, DphypScalabilityTwelveAndSixteenTableJoins) {
     auto opt = env.OptimizeSql(sql, cfg);
     EXPECT_FALSE(opt.stats.join_dp_used_fallback);
     EXPECT_GT(opt.stats.join_dp_csg_cmp_pairs, 0u);
-    EXPECT_LT(opt.elapsed_ms, 500.0);
+    EXPECT_LT(opt.elapsed_ms, kMaxDphypOptimizeMs);
 
     QueryResult res = env.MustExec(sql);
     ASSERT_EQ(res.rows.size(), 1u);
@@ -709,7 +724,7 @@ TEST(DphypParetoJoinOrderTest,
     OptimizerConfig cfg;
     auto opt = env.OptimizeSql(sql, cfg);
     EXPECT_TRUE(opt.stats.join_dp_used_fallback);
-    EXPECT_LT(opt.elapsed_ms, 500.0);
+    EXPECT_LT(opt.elapsed_ms, kMaxDphypOptimizeMs);
 
     QueryResult res = env.MustExec(sql);
     ASSERT_EQ(res.rows.size(), 1u);
