@@ -545,6 +545,7 @@ def main() -> int:
     thread_local_re = re.compile(r"\bthread_local\b")
     tls_allowlist = {
         "common/blocking_wait_scope.cpp",
+        "common/cooperative_scheduler.cpp",
         "common/jsonb_utils.cpp",
         "execution/olap_admission_gate.hpp",
         "execution/parallel_executor.cpp",
@@ -591,7 +592,7 @@ def main() -> int:
     else:
         print(
             "  [OK]   zero session/query TLS guards and all thread_local uses "
-            "confined to the 6-file mechanical allowlist"
+            "confined to the mechanical allowlist"
         )
 
     # 2o. Unified `TempBlockManager` spill I/O firewall: `src/ddl/` and

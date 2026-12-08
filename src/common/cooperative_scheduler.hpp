@@ -226,6 +226,17 @@ class CooperativeScheduler {
   // `compute_cores` / `interactive_max_cores` / `olap_max_cores` is exceeded.
   [[nodiscard]] bool ShouldYieldFast(WorkloadTier current_tier) const noexcept;
 
+  // Lock-free check returning `true` iff `current_tier` (`L1_INTERACTIVE` or
+  // `L2_OLAP`) or total `active_compute` is actively above its hard core cap.
+  [[nodiscard]] bool IsOverCoreCapFast(
+      WorkloadTier current_tier) const noexcept;
+
+  // Fast-path sync for sibling parallel workers sharing a demoted
+  // `QueryExecutionBudget`: transfers this worker thread's compute-token
+  // accounting up to `target_tier` without double-counting query-level
+  // demotion telemetry. Pure thread-local no-op when off-pool or already synced.
+  void SyncCurrentThreadTier(WorkloadTier target_tier) noexcept;
+
   // Cooperatively releases this worker's compute token and parks on
   // `resume_cv_` until higher-priority `L0` work drains and tier caps allow
   // resumption (or `Stop()` / `cancel_flag` / `activity` cancellation fires).
@@ -319,6 +330,7 @@ class CooperativeScheduler {
   [[nodiscard]] bool HasEligibleGeneralTaskLocked() const noexcept;
   [[nodiscard]] bool ShouldYieldLocked(WorkloadTier tier) const noexcept;
   [[nodiscard]] bool CanResumeLocked(WorkloadTier tier) const noexcept;
+  [[nodiscard]] bool ShouldWakeYieldedLocked() const noexcept;
   [[nodiscard]] bool TryPopGeneralTaskLocked(std::function<void()>* out_task,
                                              WorkloadTier* out_tier);
 

@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "common/cooperative_scheduler.hpp"
 #include "common/memory_pool.hpp"
@@ -117,6 +118,11 @@ class QueryExecutionBudget {
   std::atomic<uint64_t> cpu_ns_{0};
   std::atomic<bool> spilled_{false};
   std::atomic<int64_t> last_yield_ns_{0};
+
+  // Serializes rare demotion publications to `SessionActivity::SetWorkloadTier`
+  // so concurrent `L0->L1` and `L1->L2` transitions on sibling parallel workers
+  // can never overwrite `workload_tier_` backward.
+  std::mutex activity_tier_mu_;
 };
 
 }  // namespace rocksql

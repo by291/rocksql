@@ -14,6 +14,11 @@
 
 namespace rocksql {
 
+static_assert(WorkloadDemotionThresholds::kPollChunkStride > 0u &&
+                  (WorkloadDemotionThresholds::kPollChunkStride &
+                   (WorkloadDemotionThresholds::kPollChunkStride - 1u)) == 0u,
+              "kPollChunkStride must be a non-zero power of two");
+
 QueryExecutionBudget::QueryExecutionBudget(
     CooperativeScheduler* scheduler,
     std::weak_ptr<QueryMemoryPool> query_memory_pool, SessionActivity* activity,
@@ -45,6 +50,14 @@ void QueryExecutionBudget::OnBatchCheckpoint(uint64_t rows_delta,
   }
 
   WorkloadTier cur_tier = tier_.load(std::memory_order_acquire);
+
+  // Sync sibling parallel workers' thread-local scheduler tier whenever
+  // another worker sharing this budget already demoted `tier_`, BEFORE probing
+  // `ShouldYieldFast()` so core caps (`olap_max_cores`, `interactive_max_cores`)
+  // reflect all active siblings accurately.
+  if (cur_tier >= WorkloadTier::L1_INTERACTIVE && scheduler_ != nullptr) {
+    scheduler_->SyncCurrentThreadTier(cur_tier);
+  }
 
   bool did_spill = spilled_now || spilled_.load(std::memory_order_relaxed);
   if (spilled_now) {
@@ -90,15 +103,17 @@ void QueryExecutionBudget::OnBatchCheckpoint(uint64_t rows_delta,
   EvaluateDemotion(total_rows, total_cpu_ns, did_spill);
 
   cur_tier = tier_.load(std::memory_order_acquire);
-  if (cur_tier >= WorkloadTier::L1_INTERACTIVE && scheduler_ != nullptr &&
-      scheduler_->ShouldYieldFast(cur_tier)) {
-    const int64_t yield_now_ns =
-        (sampled_now_ns != 0) ? sampled_now_ns : NowSteadyNs();
-    MaybeYield(yield_now_ns);
-    if (local_last_clock_ns != nullptr) {
-      // Refresh local clock after yielding so parked wait time is never
-      // billed to cumulative query CPU time.
-      *local_last_clock_ns = NowSteadyNs();
+  if (cur_tier >= WorkloadTier::L1_INTERACTIVE && scheduler_ != nullptr) {
+    scheduler_->SyncCurrentThreadTier(cur_tier);
+    if (scheduler_->ShouldYieldFast(cur_tier)) {
+      const int64_t yield_now_ns =
+          (sampled_now_ns != 0) ? sampled_now_ns : NowSteadyNs();
+      MaybeYield(yield_now_ns);
+      if (local_last_clock_ns != nullptr) {
+        // Refresh local clock after yielding so parked wait time is never
+        // billed to cumulative query CPU time.
+        *local_last_clock_ns = NowSteadyNs();
+      }
     }
   }
 }
@@ -120,15 +135,22 @@ void QueryExecutionBudget::MaybeYield(int64_t now_ns) {
     return;
   }
 
+  scheduler_->SyncCurrentThreadTier(cur);
+
   if (!scheduler_->ShouldYieldFast(cur)) {
     return;
   }
 
-  const int64_t last_yield = last_yield_ns_.load(std::memory_order_relaxed);
-  if (last_yield != 0 && now_ns > last_yield &&
-      static_cast<uint64_t>(now_ns - last_yield) <
-          WorkloadDemotionThresholds::kYieldQuantumNs) {
-    return;
+  // Enforce the `2ms` quantum slice for `L0` preemption, but never defer
+  // yielding when this worker's tier or total compute actively breaches its
+  // hard core cap (e.g., sibling parallel workers demoting concurrently).
+  if (!scheduler_->IsOverCoreCapFast(cur)) {
+    const int64_t last_yield = last_yield_ns_.load(std::memory_order_relaxed);
+    if (last_yield != 0 && now_ns > last_yield &&
+        static_cast<uint64_t>(now_ns - last_yield) <
+            WorkloadDemotionThresholds::kYieldQuantumNs) {
+      return;
+    }
   }
 
   scheduler_->YieldIfHigherPriorityWaiting(cur, activity_, cancel_flag_);
@@ -183,7 +205,12 @@ void QueryExecutionBudget::ApplyDemotionSideEffects(
   }
 
   if (activity_ != nullptr) {
-    activity_->SetWorkloadTier(WorkloadTierName(new_tier));
+    // Serialize publication and re-read `tier_` so concurrent `L0->L1` and
+    // `L1->L2` transitions on sibling parallel workers can never overwrite
+    // `SessionActivity::workload_tier_` backward.
+    std::lock_guard<std::mutex> lk(activity_tier_mu_);
+    const WorkloadTier latest = tier_.load(std::memory_order_acquire);
+    activity_->SetWorkloadTier(WorkloadTierName(latest));
   }
 
   if (scheduler_ != nullptr) {

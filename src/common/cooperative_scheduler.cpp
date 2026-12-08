@@ -417,14 +417,10 @@ uint32_t CooperativeScheduler::RecommendedParallelWorkers(
   return std::min(requested_max, olap_cap);
 }
 
-bool CooperativeScheduler::ShouldYieldFast(
+bool CooperativeScheduler::IsOverCoreCapFast(
     WorkloadTier current_tier) const noexcept {
   if (current_tier < WorkloadTier::L1_INTERACTIVE) {
     return false;
-  }
-
-  if (hot_state_.l0_waiting_count.load(std::memory_order_relaxed) > 0u) {
-    return true;
   }
 
   const uint32_t active_compute =
@@ -448,6 +444,32 @@ bool CooperativeScheduler::ShouldYieldFast(
   const uint32_t interactive_max =
       hot_state_.interactive_max_cores.load(std::memory_order_relaxed);
   return (active_l1 + active_l2) > interactive_max;
+}
+
+bool CooperativeScheduler::ShouldYieldFast(
+    WorkloadTier current_tier) const noexcept {
+  if (current_tier < WorkloadTier::L1_INTERACTIVE) {
+    return false;
+  }
+
+  if (hot_state_.l0_waiting_count.load(std::memory_order_relaxed) > 0u) {
+    return true;
+  }
+
+  return IsOverCoreCapFast(current_tier);
+}
+
+void CooperativeScheduler::SyncCurrentThreadTier(
+    WorkloadTier target_tier) noexcept {
+  // Thread-local fast path: off-pool threads or already-synced workers pay
+  // zero atomics and zero mutex acquisitions.
+  if (g_tls_state.scheduler != this || !g_tls_state.holding_token ||
+      g_tls_state.current_tier >= target_tier) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu_);
+  SyncThreadTierLocked(target_tier);
 }
 
 CooperativeSchedulerStats CooperativeScheduler::GetStats() const noexcept {
@@ -591,75 +613,109 @@ Status CooperativeScheduler::RunParallel(
   group->check_cancelled = &check_cancelled;
   group->total_workers = requested_workers;
   const uint32_t helper_count = requested_workers - 1;
-  group->remaining_tasks = helper_count;
 
   const uint64_t fair_key = NextFairKey();
+  const bool caller_on_pool = (g_tls_state.scheduler == this);
 
   std::vector<SpawnTicket> spawn_tickets;
-  bool enqueued = false;
+  uint32_t effective_helpers = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!stopping_) {
-      if (!started_) {
-        ReserveInitialCoreThreadsLocked(&spawn_tickets);
-      }
-
-      for (uint32_t i = 0; i < helper_count; ++i) {
-        auto helper = [group]() {
-          ScopedParallelWorkerGuard guard;
-          const uint32_t wid =
-              group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);
-          if (wid < group->total_workers) {
-            group->RunWorkerSlot(wid);
-          }
-
-          std::lock_guard<std::mutex> done_lk(group->done_mu);
-          --group->remaining_tasks;
-          if (group->remaining_tasks == 0) {
-            group->done_cv.notify_one();
-          }
-        };
-
-        switch (tier) {
-          case WorkloadTier::L0_TXN_CONTROL:
-            l0_control_queue_.push_back(std::move(helper));
-            break;
-          case WorkloadTier::L0_OLTP:
-            l0_oltp_queue_.push_back(std::move(helper));
-            break;
-          case WorkloadTier::L1_INTERACTIVE:
-            l1_ring_.Push(fair_key, std::move(helper));
-            break;
-          case WorkloadTier::L2_OLAP:
-            l2_ring_.Push(fair_key, std::move(helper));
-            break;
+      // Compute how many spare (idle or spawnable) worker threads can actually
+      // service queued helper callbacks without stranding `done_cv`:
+      //   - On a 1-core pool where the caller already holds the sole compute
+      //     token, running inline avoids an unnecessary elastic spawn.
+      //   - When `general_threads_ >= max_threads_` and every other general
+      //     thread is busy/blocked/yielded (`avail == 0`), `spare_workers == 0`,
+      //     preventing self-deadlock under tight `max_threads` ceilings or
+      //     concurrent `RunParallel` callers.
+      uint32_t spare_workers = 0;
+      if (caller_on_pool && compute_cores_ <= 1u &&
+          tier != WorkloadTier::L0_TXN_CONTROL) {
+        spare_workers = 0u;
+      } else if (!started_) {
+        spare_workers = compute_cores_;
+      } else {
+        const uint32_t general_avail = AvailableGeneralLocked();
+        const uint32_t general_spawnable =
+            (max_threads_ > general_threads_)
+                ? (max_threads_ - general_threads_)
+                : 0u;
+        spare_workers = general_avail + general_spawnable;
+        if (tier == WorkloadTier::L0_TXN_CONTROL) {
+          const uint32_t ctrl_avail = AvailableControlLocked();
+          const uint32_t ctrl_spawnable =
+              (control_max_threads_ > control_threads_)
+                  ? (control_max_threads_ - control_threads_)
+                  : 0u;
+          spare_workers += ctrl_avail + ctrl_spawnable;
         }
       }
 
-      SyncHotCountersLocked();
+      effective_helpers = std::min(helper_count, spare_workers);
+      if (effective_helpers > 0u) {
+        group->remaining_tasks = effective_helpers;
+        if (!started_) {
+          ReserveInitialCoreThreadsLocked(&spawn_tickets);
+        }
 
-      // If permanent core threads were already started and some are blocked or
-      // yielded, spawn elastic general threads up to eligible demand.
-      if (spawn_tickets.empty()) {
-        const size_t eligible = EligibleGeneralDemandLocked();
-        const uint32_t avail = AvailableGeneralLocked();
-        if (eligible > avail) {
-          size_t deficit = eligible - avail;
-          while (deficit > 0 && general_threads_ < max_threads_) {
-            spawn_tickets.push_back(ReserveWorkerSlotLocked(
-                /*is_control=*/false, /*is_core=*/false,
-                /*count_as_elastic=*/true));
-            --deficit;
+        for (uint32_t i = 0; i < effective_helpers; ++i) {
+          auto helper = [group]() {
+            ScopedParallelWorkerGuard guard;
+            const uint32_t wid =
+                group->next_worker_id.fetch_add(1, std::memory_order_acq_rel);
+            if (wid < group->total_workers) {
+              group->RunWorkerSlot(wid);
+            }
+
+            std::lock_guard<std::mutex> done_lk(group->done_mu);
+            --group->remaining_tasks;
+            if (group->remaining_tasks == 0) {
+              group->done_cv.notify_one();
+            }
+          };
+
+          switch (tier) {
+            case WorkloadTier::L0_TXN_CONTROL:
+              l0_control_queue_.push_back(std::move(helper));
+              break;
+            case WorkloadTier::L0_OLTP:
+              l0_oltp_queue_.push_back(std::move(helper));
+              break;
+            case WorkloadTier::L1_INTERACTIVE:
+              l1_ring_.Push(fair_key, std::move(helper));
+              break;
+            case WorkloadTier::L2_OLAP:
+              l2_ring_.Push(fair_key, std::move(helper));
+              break;
+          }
+        }
+
+        SyncHotCountersLocked();
+
+        // If permanent core threads were already started and some are blocked
+        // or yielded, spawn elastic general threads up to eligible demand.
+        if (spawn_tickets.empty()) {
+          const size_t eligible = EligibleGeneralDemandLocked();
+          const uint32_t avail = AvailableGeneralLocked();
+          if (eligible > avail) {
+            size_t deficit = eligible - avail;
+            while (deficit > 0 && general_threads_ < max_threads_) {
+              spawn_tickets.push_back(ReserveWorkerSlotLocked(
+                  /*is_control=*/false, /*is_core=*/false,
+                  /*count_as_elastic=*/true));
+              --deficit;
+            }
           }
         }
       }
-
-      enqueued = true;
     }
   }
 
-  if (!enqueued) {
-    // Scheduler is stopping: run every worker slot inline deterministically.
+  if (effective_helpers == 0u) {
+    // Scheduler is stopping or has zero spare worker capacity: execute every
+    // requested worker inline on the calling thread deterministically.
     ScopedParallelWorkerGuard guard;
     for (uint32_t wid = 0; wid < requested_workers; ++wid) {
       group->RunWorkerSlot(wid);
@@ -827,8 +883,9 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
   if (notify_control) {
     control_cv_.notify_one();
   }
+  bool spawn_failed = false;
   if (spawn_ticket.active) {
-    (void)FinishSpawnWorker(spawn_ticket);
+    spawn_failed = !FinishSpawnWorker(spawn_ticket);
   }
 
   {
@@ -837,9 +894,12 @@ void CooperativeScheduler::YieldIfHigherPriorityWaiting(
       if (stopping_ || is_cancelled()) {
         return true;
       }
-      // Guard against OS thread-spawn failure stranding `l0_oltp_queue_`.
+      // Guard against stranding `l0_oltp_queue_` when all other general threads
+      // are blocked (zero idle/running general threads and either at
+      // `max_threads_` or our elastic thread spawn failed under OS pressure).
       if (!is_control && !l0_oltp_queue_.empty() && general_running_ == 0u &&
-          AvailableGeneralLocked() == 0u && general_threads_ >= max_threads_) {
+          AvailableGeneralLocked() == 0u &&
+          (general_threads_ >= max_threads_ || spawn_failed)) {
         return true;
       }
       return CanResumeLocked(effective_tier);
@@ -942,13 +1002,7 @@ void CooperativeScheduler::HandleEnterBlocking() noexcept {
     }
 
     SyncHotCountersLocked();
-
-    const uint32_t yielded_total =
-        yielded_general_threads_ + yielded_control_threads_;
-    if (yielded_total > 0u && l0_control_queue_.empty() &&
-        l0_oltp_queue_.empty() && active_compute_ < compute_cores_) {
-      notify_resume = true;
-    }
+    notify_resume = ShouldWakeYieldedLocked();
   }
 
   // Wake waiters and spawn any elastic worker strictly after unlocking `mu_`.
@@ -1136,6 +1190,34 @@ bool CooperativeScheduler::CanResumeLocked(WorkloadTier tier) const noexcept {
     return active_l2_ < olap_max_cores_;
   }
   return (active_l1_ + active_l2_) < interactive_max_cores_;
+}
+
+bool CooperativeScheduler::ShouldWakeYieldedLocked() const noexcept {
+  const uint32_t yielded_total =
+      yielded_general_threads_ + yielded_control_threads_;
+  if (yielded_total == 0u) {
+    return false;
+  }
+
+  // Normal wake: higher-priority `L0` queues drained and compute tokens are
+  // available for yielded `L1`/`L2` workers.
+  if (l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
+      active_compute_ < compute_cores_) {
+    return true;
+  }
+
+  // Stranding-prevention wake: all non-yielded general threads are blocked
+  // (`general_running_ == 0`, `AvailableGeneralLocked() == 0`) and we have hit
+  // `max_threads_` with `l0_oltp_queue_` waiting. Wake a yielded general worker
+  // so it can finish its task (releasing any locks held across yield) and
+  // return to the worker loop to drain `l0_oltp_queue_`.
+  if (yielded_general_threads_ > 0u && !l0_oltp_queue_.empty() &&
+      general_running_ == 0u && AvailableGeneralLocked() == 0u &&
+      general_threads_ >= max_threads_) {
+    return true;
+  }
+
+  return false;
 }
 
 bool CooperativeScheduler::TryPopGeneralTaskLocked(
@@ -1351,6 +1433,7 @@ bool CooperativeScheduler::FinishSpawnWorker(
   }
 
   bool notify_lifecycle = false;
+  bool notify_resume = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (!spawn_ok) {
@@ -1370,6 +1453,13 @@ bool CooperativeScheduler::FinishSpawnWorker(
         peak_os_threads_ =
             std::max(ticket.prev_peak, general_threads_ + control_threads_);
       }
+      // If elastic thread creation failed while yielded workers were waiting
+      // for the new thread to drain `l0_oltp_queue_`, wake `resume_cv_` so no
+      // yielded worker can remain stranded.
+      if (!ticket.is_control && yielded_general_threads_ > 0u &&
+          general_running_ == 0u && AvailableGeneralLocked() == 0u) {
+        notify_resume = true;
+      }
     }
 
     assert(pending_spawns_ > 0u);
@@ -1379,6 +1469,9 @@ bool CooperativeScheduler::FinishSpawnWorker(
     }
   }
 
+  if (notify_resume) {
+    resume_cv_.notify_all();
+  }
   if (notify_lifecycle) {
     lifecycle_cv_.notify_all();
   }
@@ -1554,11 +1647,7 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core) {
     DecrementTierCounterLocked(finish_tier);
     SyncHotCountersLocked();
 
-    const bool notify_resume =
-        (yielded_general_threads_ + yielded_control_threads_) > 0u &&
-        l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
-        active_compute_ < compute_cores_;
-
+    const bool notify_resume = ShouldWakeYieldedLocked();
     const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
     if (notify_resume || need_reap) {
       lk.unlock();
@@ -1647,10 +1736,7 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     DecrementTierCounterLocked(finish_tier);
     SyncHotCountersLocked();
 
-    const bool notify_resume =
-        (yielded_general_threads_ + yielded_control_threads_) > 0u &&
-        l0_control_queue_.empty() && l0_oltp_queue_.empty() &&
-        active_compute_ < compute_cores_;
+    const bool notify_resume = ShouldWakeYieldedLocked();
     const bool notify_general =
         sleeping_general_workers_ > 0u && HasEligibleGeneralTaskLocked();
     const bool need_reap = !stopping_ && !exited_worker_ids_.empty();
