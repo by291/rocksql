@@ -416,7 +416,24 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
   static const std::vector<std::string> kEmptyKeys;
   const std::vector<std::string>& other =
       (batch_keys != nullptr) ? *batch_keys : kEmptyKeys;
-  out_keys->clear();
+  auto clear_out_keys = [&]() noexcept {
+    out_keys->clear();
+    std::vector<std::string>().swap(*out_keys);
+    (void)SyncKeyVecReservation(*out_keys, other, keys_res);
+  };
+  clear_out_keys();
+
+  const uint64_t pre_total =
+      static_cast<uint64_t>(resolved.size()) * sizeof(std::string) +
+      EstimateKeyVecBytes(other);
+  if (keys_res != nullptr && pre_total > kIndexScanKeyTrackThresholdBytes) {
+    const uint64_t cur = keys_res->reserved_bytes();
+    if (pre_total > cur) {
+      if (Status st = keys_res->TryAdd(pre_total - cur); !st.ok()) {
+        return st;
+      }
+    }
+  }
   out_keys->reserve(resolved.size());
 
   for (const PhysicalIndexScan::ResolvedRange& rng : resolved) {
@@ -434,6 +451,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
     std::string encoded_key;
     if (!spec.index.has_value()) {
       if (rng.eq_prefix.size() != table.pk_col_indices.size()) {
+        clear_out_keys();
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalIndexScan: PK point lookup arity mismatch");
@@ -443,6 +461,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
     } else {
       const IndexCatalogEntry& idx = *spec.index;
       if (!idx.is_unique || rng.eq_prefix.size() != idx.key_columns.size()) {
+        clear_out_keys();
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "PhysicalIndexScan: secondary point lookup requires full unique "
@@ -458,9 +477,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
         (large_key || (out_keys->size() & 255u) == 0u)) {
       if (Status st = SyncKeyVecReservation(*out_keys, other, keys_res);
           !st.ok()) {
-        out_keys->clear();
-        std::vector<std::string>().swap(*out_keys);
-        (void)SyncKeyVecReservation(*out_keys, other, keys_res);
+        clear_out_keys();
         return st;
       }
     }
@@ -477,9 +494,7 @@ constexpr uint64_t kIndexScanKeyTrackThresholdBytes = 64ULL << 10;
   if (keys_res != nullptr) {
     if (Status st = SyncKeyVecReservation(*out_keys, other, keys_res);
         !st.ok()) {
-      out_keys->clear();
-      std::vector<std::string>().swap(*out_keys);
-      (void)SyncKeyVecReservation(*out_keys, other, keys_res);
+      clear_out_keys();
       return st;
     }
   }
@@ -671,12 +686,22 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
     EnsureValidIterFn&& ensure_valid_iter, OnRowAdvancedFn&& on_row_advanced,
     OnBatchKeysCollectedFn&& on_batch_keys_collected,
     OnCancelledFn&& on_cancelled,
-    TrackedReservation* keys_res = nullptr) {
+    TrackedReservation* keys_res = nullptr,
+    const std::vector<std::string>* point_keys = nullptr) {
   constexpr size_t kRangeCancelStride = 256;
+  static const std::vector<std::string> kEmptyKeys;
+  const std::vector<std::string>& pkeys =
+      (point_keys != nullptr) ? *point_keys : kEmptyKeys;
+  auto clear_batch_pk_keys = [&]() noexcept {
+    batch_pk_keys->clear();
+    std::vector<std::string>().swap(*batch_pk_keys);
+    (void)SyncKeyVecReservation(pkeys, *batch_pk_keys, keys_res);
+  };
 
   while (true) {
     if (exec_ctx != nullptr) {
       if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+        clear_batch_pk_keys();
         on_cancelled();
         return st;
       }
@@ -686,6 +711,8 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
 
     auto first_it_res = ensure_valid_iter();
     if (!first_it_res.ok()) {
+      clear_batch_pk_keys();
+      on_cancelled();
       return first_it_res.status();
     }
     TxnIterator* it = first_it_res.value();
@@ -699,12 +726,29 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       // (parallel split hook) BEFORE base-table I/O, then fetch base rows via
       // ONE batched `Transaction::MultiGet`.
       batch_pk_keys->clear();
+      if (keys_res != nullptr) {
+        const uint64_t pre_total =
+            EstimateKeyVecBytes(pkeys) +
+            static_cast<uint64_t>(batch_cap) * sizeof(std::string);
+        if (pre_total > kIndexScanKeyTrackThresholdBytes) {
+          const uint64_t cur = keys_res->reserved_bytes();
+          if (pre_total > cur) {
+            if (Status st = keys_res->TryAdd(pre_total - cur); !st.ok()) {
+              clear_batch_pk_keys();
+              on_cancelled();
+              return st;
+            }
+          }
+        }
+      }
       batch_pk_keys->reserve(batch_cap);
 
+      uint64_t unsynced_pk_bytes = 0u;
       while (batch_pk_keys->size() < batch_cap) {
         if ((batch_pk_keys->size() % kRangeCancelStride) == 0 &&
             batch_pk_keys->size() > 0 && exec_ctx != nullptr) {
           if (Status st = exec_ctx->CheckCancelled(); !st.ok()) {
+            clear_batch_pk_keys();
             on_cancelled();
             return st;
           }
@@ -712,6 +756,8 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
 
         auto it_res = ensure_valid_iter();
         if (!it_res.ok()) {
+          clear_batch_pk_keys();
+          on_cancelled();
           return it_res.status();
         }
         it = it_res.value();
@@ -725,29 +771,49 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
                 ctx.index->is_unique, ctx.idx_types, *ctx.idx_is_desc,
                 ctx.pk_types, &table_pk_key);
             !st.ok()) {
+          clear_batch_pk_keys();
+          on_cancelled();
           return st;
         }
 
+        const uint64_t pk_cap =
+            static_cast<uint64_t>(table_pk_key.capacity());
         batch_pk_keys->push_back(std::move(table_pk_key));
+        unsynced_pk_bytes += pk_cap;
+        if (keys_res != nullptr &&
+            (pk_cap >= 4096u || unsynced_pk_bytes >= 4096u ||
+             (batch_pk_keys->size() & 63u) == 0u)) {
+          if (Status st =
+                  SyncKeyVecReservation(pkeys, *batch_pk_keys, keys_res);
+              !st.ok()) {
+            clear_batch_pk_keys();
+            on_cancelled();
+            return st;
+          }
+          unsynced_pk_bytes = 0u;
+        }
         on_row_advanced();
 
         it->Next();
         if (!it->status().ok()) {
-          return it->status();
+          Status err = it->status();
+          clear_batch_pk_keys();
+          on_cancelled();
+          return err;
         }
       }
 
       on_batch_keys_collected();
 
       if (batch_pk_keys->empty()) {
+        clear_batch_pk_keys();
         return SourceResult::FINISHED;
       }
       if (keys_res != nullptr) {
-        static const std::vector<std::string> kEmptyKeys;
         if (Status st =
-                SyncKeyVecReservation(kEmptyKeys, *batch_pk_keys, keys_res);
+                SyncKeyVecReservation(pkeys, *batch_pk_keys, keys_res);
             !st.ok()) {
-          batch_pk_keys->clear();
+          clear_batch_pk_keys();
           on_cancelled();
           return st;
         }
@@ -764,6 +830,8 @@ template <typename EnsureValidIterFn, typename OnRowAdvancedFn,
       }
       auto base_res = ctx.txn->MultiGet(pk_views);
       if (!base_res.ok()) {
+        clear_batch_pk_keys();
+        on_cancelled();
         return base_res.status();
       }
       const auto& base_rows = base_res.value();
@@ -1983,7 +2051,7 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
       decode_ctx, batch_cap, active_rfs_, exec_ctx_, chunk, &batch_pk_keys_,
       &rf_jsonb_scratch_, telemetry_ != nullptr ? &perf_accum_ : nullptr,
       &batch_rf_filtered, ensure_valid_iter, noop_hook, noop_hook,
-      on_cancelled, &keys_res_);
+      on_cancelled, &keys_res_, &point_keys_);
 
   if (batch_rf_filtered > 0 && telemetry_ != nullptr && plan_node_ != nullptr) {
     telemetry_->AddRfFilteredRows(plan_node_, batch_rf_filtered);

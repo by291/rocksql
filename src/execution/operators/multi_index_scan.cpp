@@ -977,7 +977,9 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataSpilled(DataChunk* chunk) {
     chunk->Reset();
     batch_pks.clear();
 
-    if (combine_op_ == MultiIndexCombineOp::BITMAP_OR) {
+    // Consume `or_cursor` whenever present (covering both `BITMAP_OR` spill
+    // merges and Phase 2 `BITMAP_AND` intersection overflows).
+    if (spill_state_->or_cursor != nullptr) {
       SpillMergeCursor* cur = spill_state_->or_cursor.get();
       while (cur != nullptr && batch_pks.size() < batch_cap) {
         if (!cur->status().ok()) {

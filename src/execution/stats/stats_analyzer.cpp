@@ -228,6 +228,83 @@ struct GroupedSampleEntry {
   return Status::Ok();
 }
 
+// Attempts to reserve capacity + element heap bytes in a Vitter reservoir
+// vector while keeping fallback growth steps strictly smaller than the failed
+// primary target and signaling `*out_capped` / `*out_oom` even when empty.
+template <typename ElemT>
+[[nodiscard]] bool TryPrepareSampleAppend(
+    std::vector<ElemT>* vec, uint64_t elem_heap_bytes, uint64_t soft_budget,
+    size_t max_rows, TrackedReservation* res, uint64_t* tracked_bytes,
+    bool* out_capped, bool* out_oom) {
+  *out_capped = false;
+  *out_oom = false;
+
+  if (!vec->empty() &&
+      res->reserved_bytes() + elem_heap_bytes >= soft_budget) {
+    *out_capped = true;
+    return false;
+  }
+
+  if (vec->size() == vec->capacity()) {
+    const size_t cur_cap = vec->capacity();
+    const size_t next_cap =
+        std::min<size_t>(max_rows, std::max<size_t>(16u, cur_cap * 2u));
+
+    bool last_failed_oom = false;
+    auto try_reserve_cap = [&](size_t target_cap) -> bool {
+      if (target_cap <= cur_cap) {
+        return false;
+      }
+      const uint64_t cap_delta =
+          static_cast<uint64_t>(target_cap - cur_cap) * sizeof(ElemT);
+      if (res->reserved_bytes() + cap_delta + elem_heap_bytes > soft_budget) {
+        last_failed_oom = false;
+        return false;
+      }
+      if (!res->TryAdd(cap_delta + elem_heap_bytes).ok()) {
+        last_failed_oom = true;
+        return false;
+      }
+      *tracked_bytes += cap_delta + elem_heap_bytes;
+      vec->reserve(target_cap);
+      return true;
+    };
+
+    if (!try_reserve_cap(next_cap)) {
+      const size_t step = (next_cap > cur_cap)
+                              ? std::max<size_t>(1u, (next_cap - cur_cap) / 4u)
+                              : 0u;
+      const size_t fallback_cap = std::min<size_t>(max_rows, cur_cap + step);
+      bool ok = (fallback_cap < next_cap) && try_reserve_cap(fallback_cap);
+      if (!ok && cur_cap == 0u && fallback_cap > 1u) {
+        ok = try_reserve_cap(1u);
+      }
+      if (!ok) {
+        if (vec->empty() && last_failed_oom) {
+          *out_oom = true;
+        } else {
+          *out_capped = true;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (elem_heap_bytes > 0u) {
+    if (!res->TryAdd(elem_heap_bytes).ok()) {
+      if (vec->empty()) {
+        *out_oom = true;
+      } else {
+        *out_capped = true;
+      }
+      return false;
+    }
+    *tracked_bytes += elem_heap_bytes;
+  }
+  return true;
+}
+
 // Builds `cs->mcv` and `cs->histogram_bounds` from one column's reservoir
 // sample, using canonical `KeyCodec::EncodeValueAsc` ordering throughout and
 // sorting directly in-place (zero duplicate `unordered_map<std::string, size_t>`
@@ -1040,50 +1117,19 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
         ++acc.summary_seen;
         if (!acc.sample_capped && acc.sample.size() < kAnalyzeSampleRows) {
           const uint64_t val_heap = EstimateValueHeapBytes(val);
-          bool can_append =
-              acc.sample.empty() ||
-              (out.reservation.reserved_bytes() + val_heap <
-               reservoir_soft_budget);
-          if (can_append && acc.sample.size() == acc.sample.capacity()) {
-            size_t next_cap = std::min<size_t>(
-                kAnalyzeSampleRows,
-                std::max<size_t>(16u, acc.sample.capacity() * 2u));
-            uint64_t cap_delta =
-                static_cast<uint64_t>(next_cap - acc.sample.capacity()) *
-                sizeof(Value);
-            if (out.reservation.reserved_bytes() + cap_delta + val_heap >
-                    reservoir_soft_budget ||
-                !out.reservation.TryAdd(cap_delta + val_heap).ok()) {
-              next_cap = std::min<size_t>(kAnalyzeSampleRows,
-                                          acc.sample.capacity() + 64u);
-              cap_delta =
-                  static_cast<uint64_t>(next_cap - acc.sample.capacity()) *
-                  sizeof(Value);
-              if (out.reservation.reserved_bytes() + cap_delta + val_heap >
-                      reservoir_soft_budget ||
-                  !out.reservation.TryAdd(cap_delta + val_heap).ok()) {
-                can_append = false;
-              }
-            }
-            if (can_append) {
-              acc.tracked_sample_bytes += cap_delta + val_heap;
-              acc.sample.reserve(next_cap);
-            }
-          } else if (can_append && val_heap > 0u) {
-            if (!out.reservation.TryAdd(val_heap).ok()) {
-              can_append = false;
-            } else {
-              acc.tracked_sample_bytes += val_heap;
-            }
-          }
-          if (can_append) {
+          bool capped = false;
+          bool oom = false;
+          if (TryPrepareSampleAppend(&acc.sample, val_heap,
+                                     reservoir_soft_budget, kAnalyzeSampleRows,
+                                     &out.reservation, &acc.tracked_sample_bytes,
+                                     &capped, &oom)) {
             acc.sample.push_back(val);
-          } else if (!acc.sample.empty()) {
-            acc.sample_capped = true;
-          } else if (val_heap > 0u) {
+          } else if (oom) {
             return Status::Error(
                 SqlState::OUT_OF_MEMORY,
-                "StatsAnalyzer memory pool exhausted buffering first sample");
+                "StatsAnalyzer memory pool exhausted buffering sample");
+          } else if (capped) {
+            acc.sample_capped = true;
           }
         } else if (acc.sample_capped ||
                    acc.sample.size() >= kAnalyzeSampleRows) {
@@ -1145,45 +1191,19 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
       if (!out.row_sample_capped && out.row_sample.size() < kAnalyzeSampleRows) {
         RowReservoirEntry entry = make_row_entry();
         const uint64_t entry_bytes = EstimateRowReservoirEntryBytes(entry);
-        bool can_append =
-            out.row_sample.empty() ||
-            (out.reservation.reserved_bytes() + entry_bytes <
-             reservoir_soft_budget);
-        if (can_append && out.row_sample.size() == out.row_sample.capacity()) {
-          size_t next_cap = std::min<size_t>(
-              kAnalyzeSampleRows,
-              std::max<size_t>(16u, out.row_sample.capacity() * 2u));
-          uint64_t cap_delta =
-              static_cast<uint64_t>(next_cap - out.row_sample.capacity()) *
-              sizeof(RowReservoirEntry);
-          if (out.reservation.reserved_bytes() + cap_delta + entry_bytes >
-                  reservoir_soft_budget ||
-              !out.reservation.TryAdd(cap_delta + entry_bytes).ok()) {
-            next_cap = std::min<size_t>(kAnalyzeSampleRows,
-                                        out.row_sample.capacity() + 64u);
-            cap_delta =
-                static_cast<uint64_t>(next_cap - out.row_sample.capacity()) *
-                sizeof(RowReservoirEntry);
-            if (out.reservation.reserved_bytes() + cap_delta + entry_bytes >
-                    reservoir_soft_budget ||
-                !out.reservation.TryAdd(cap_delta + entry_bytes).ok()) {
-              can_append = false;
-            }
-          }
-          if (can_append) {
-            out.tracked_row_sample_bytes += cap_delta + entry_bytes;
-            out.row_sample.reserve(next_cap);
-          }
-        } else if (can_append && entry_bytes > 0u) {
-          if (!out.reservation.TryAdd(entry_bytes).ok()) {
-            can_append = false;
-          } else {
-            out.tracked_row_sample_bytes += entry_bytes;
-          }
-        }
-        if (can_append) {
+        bool capped = false;
+        bool oom = false;
+        if (TryPrepareSampleAppend(&out.row_sample, entry_bytes,
+                                   reservoir_soft_budget, kAnalyzeSampleRows,
+                                   &out.reservation,
+                                   &out.tracked_row_sample_bytes, &capped,
+                                   &oom)) {
           out.row_sample.push_back(std::move(entry));
-        } else if (!out.row_sample.empty()) {
+        } else if (oom) {
+          return Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "StatsAnalyzer memory pool exhausted buffering row sample");
+        } else if (capped) {
           out.row_sample_capped = true;
         }
       } else if (out.row_sample_capped ||
