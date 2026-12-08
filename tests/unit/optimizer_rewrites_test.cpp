@@ -1497,6 +1497,21 @@ TEST(OptimizerRewritesTest, UnifiedValueDomainBoundsPinningAndContradictions) {
     EXPECT_FALSE(
         b1.ValueSatisfies(Value::MakeBytea(std::string("\x01\x05", 2))));
   }
+
+  // 6. Non-pinned singleton `[5, 5]` combined with `<> 5` MUST be detected as
+  //    contradicted even when `pin_singleton == false`, and `ImpliesComparison`
+  //    MUST return `false` on contradicted domains.
+  {
+    ValueDomain dom;
+    dom.TightenLower(Value::MakeInt4(5), /*inclusive=*/true,
+                     /*pin_singleton=*/false);
+    dom.TightenUpper(Value::MakeInt4(5), /*inclusive=*/true,
+                     /*pin_singleton=*/false);
+    dom.AddNotEqual(Value::MakeInt4(5));
+    EXPECT_TRUE(dom.IsContradicted());
+    EXPECT_FALSE(dom.ImpliesComparison(BinaryOp::EQ, Value::MakeInt4(5)));
+    EXPECT_FALSE(dom.ImpliesComparison(BinaryOp::NEQ, Value::MakeInt4(5)));
+  }
 }
 
 }  // namespace

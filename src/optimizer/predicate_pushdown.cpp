@@ -677,6 +677,20 @@ inline void MarkChanged(bool* changed) noexcept {
   }
 }
 
+// Single-pass safety check for predicate pushdown guards (volatile function,
+// nested subquery, or potentially faulting scalar/operator/param expression).
+inline bool IsUnsafePushdownExpr(const BoundExpr* expr) noexcept {
+  if (expr == nullptr) {
+    return false;
+  }
+  const uint32_t props = optimizer_detail::ComputeExprProperties(expr);
+  return optimizer_detail::HasAnyExprProp(
+      props, optimizer_detail::kExprPropVolatile |
+                 optimizer_detail::kExprPropSubquery |
+                 optimizer_detail::kExprPropMayFaultCore |
+                 optimizer_detail::kExprPropParam);
+}
+
 std::unique_ptr<LogicalPlanNode> WrapWithFilterIfNonEmpty(
     std::unique_ptr<LogicalPlanNode> node,
     std::vector<std::unique_ptr<BoundExpr>> preds, bool* changed = nullptr) {
@@ -724,18 +738,16 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
   std::vector<std::unique_ptr<BoundExpr>> right_push;
   std::vector<std::unique_ptr<BoundExpr>> new_on_preds;
   std::vector<std::unique_ptr<BoundExpr>> stay_above;
+  bool moved_between_where_and_on = false;
 
   if (join->join_type == JoinType::INNER ||
       join->join_type == JoinType::CROSS) {
     // Combine WHERE and ON conjuncts freely for INNER/CROSS joins. Because
     // expressions carry stable `ColumnBinding`s, right-only predicates push
-    // directly into `children[1]` with zero column-index shifting.
-    std::vector<std::unique_ptr<BoundExpr>> all_preds;
-    all_preds.reserve(incoming_preds.size() + on_preds.size());
-    for (auto& p : incoming_preds) all_preds.push_back(std::move(p));
-    for (auto& p : on_preds) all_preds.push_back(std::move(p));
-
-    for (auto& p : all_preds) {
+    // directly into `children[1]` with zero column-index shifting. Classify
+    // `incoming_preds` and `on_preds` separately so swapping equal counts of
+    // WHERE <-> ON conjuncts is still detected as a real mutation.
+    auto route_inner_pred = [&](std::unique_ptr<BoundExpr> p, bool from_where) {
       const auto [uses_left, uses_right] =
           ClassifySides(p.get(), left_bindings, right_bindings);
       if (uses_left && !uses_right) {
@@ -743,10 +755,23 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       } else if (!uses_left && uses_right) {
         right_push.push_back(std::move(p));
       } else if (uses_left && uses_right) {
+        if (from_where) {
+          moved_between_where_and_on = true;
+        }
         new_on_preds.push_back(std::move(p));
       } else {
+        if (!from_where) {
+          moved_between_where_and_on = true;
+        }
         stay_above.push_back(std::move(p));
       }
+    };
+
+    for (auto& p : incoming_preds) {
+      route_inner_pred(std::move(p), /*from_where=*/true);
+    }
+    for (auto& p : on_preds) {
+      route_inner_pred(std::move(p), /*from_where=*/false);
     }
 
     if (!new_on_preds.empty()) {
@@ -819,9 +844,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
       if (p == nullptr) {
         continue;
       }
-      const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                            optimizer_detail::ExprHasSubquery(p.get()) ||
-                            optimizer_detail::MayRaiseRuntimeError(p.get());
+      const bool p_unsafe = IsUnsafePushdownExpr(p.get());
       ankerl::unordered_dense::set<ColumnBinding> refs;
       CollectReferencedBindings(p.get(), &refs);
       const bool uses_mark =
@@ -863,6 +886,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
   // left/right children, from WHERE into ON, or from ON into stay_above) or
   // `CROSS` was upgraded to `INNER`.
   if (!left_push.empty() || !right_push.empty() ||
+      moved_between_where_and_on ||
       new_on_preds.size() != orig_on_count ||
       stay_above.size() != orig_in_count ||
       join->join_type != prev_join_type) {
@@ -872,10 +896,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoJoin(
   auto has_unsafe_pred =
       [](const std::vector<std::unique_ptr<BoundExpr>>& preds) {
         for (const auto& p : preds) {
-          if (p != nullptr &&
-              (optimizer_detail::ExprHasVolatile(p.get()) ||
-               optimizer_detail::ExprHasSubquery(p.get()) ||
-               optimizer_detail::MayRaiseRuntimeError(p.get()))) {
+          if (IsUnsafePushdownExpr(p.get())) {
             return true;
           }
         }
@@ -961,9 +982,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoSubquery(
       if (p == nullptr) {
         continue;
       }
-      const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                            optimizer_detail::ExprHasSubquery(p.get()) ||
-                            optimizer_detail::MayRaiseRuntimeError(p.get());
+      const bool p_unsafe = IsUnsafePushdownExpr(p.get());
       if (saw_unsafe || p_unsafe) {
         stay_above.push_back(std::move(p));
         if (p_unsafe) {
@@ -1060,9 +1079,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDistinctOrWindow(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                              optimizer_detail::ExprHasSubquery(p.get()) ||
-                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        const bool p_unsafe = IsUnsafePushdownExpr(p.get());
         if (saw_unsafe || p_unsafe ||
             !IsCongruentForSqlEquality(p.get(), non_exact_cols)) {
           keep_above.push_back(std::move(p));
@@ -1300,9 +1317,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoAggregate(
       continue;
     }
 
-    const bool p_unsafe = optimizer_detail::ExprHasVolatile(pred.get()) ||
-                          optimizer_detail::ExprHasSubquery(pred.get()) ||
-                          optimizer_detail::MayRaiseRuntimeError(pred.get());
+    const bool p_unsafe = IsUnsafePushdownExpr(pred.get());
 
     // Strict soundness checks (single left-to-right pass):
     //   1. Never push past an earlier unsafe conjunct (`saw_unsafe`), and
@@ -1379,9 +1394,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDependentJoin(
     if (p == nullptr) {
       continue;
     }
-    const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                          optimizer_detail::ExprHasSubquery(p.get()) ||
-                          optimizer_detail::MayRaiseRuntimeError(p.get());
+    const bool p_unsafe = IsUnsafePushdownExpr(p.get());
     ankerl::unordered_dense::set<ColumnBinding> refs;
     CollectReferencedBindings(p.get(), &refs);
     const bool uses_mark =
@@ -1521,8 +1534,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoCteAnchor(
           if (c == nullptr) {
             continue;
           }
-          if (optimizer_detail::ExprHasVolatile(c) || optimizer_detail::ExprHasSubquery(c) ||
-              optimizer_detail::MayRaiseRuntimeError(c)) {
+          if (IsUnsafePushdownExpr(c)) {
             // Stop scanning past the first unsafe conjunct so hoisting
             // never reorders a safe predicate ahead of a volatile/faulting
             // conjunct.
@@ -1686,9 +1698,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoSetOpOrUnion(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                              optimizer_detail::ExprHasSubquery(p.get()) ||
-                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        const bool p_unsafe = IsUnsafePushdownExpr(p.get());
         if (saw_unsafe || p_unsafe) {
           keep_above.push_back(std::move(p));
           if (p_unsafe) {
@@ -1802,9 +1812,7 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoSetOpOrUnion(
         if (p == nullptr) {
           continue;
         }
-        const bool p_unsafe = optimizer_detail::ExprHasVolatile(p.get()) ||
-                              optimizer_detail::ExprHasSubquery(p.get()) ||
-                              optimizer_detail::MayRaiseRuntimeError(p.get());
+        const bool p_unsafe = IsUnsafePushdownExpr(p.get());
         bool can_push = !saw_unsafe && !p_unsafe &&
                         IsCongruentForSqlEquality(p.get(), non_exact_cols);
         if (can_push) {

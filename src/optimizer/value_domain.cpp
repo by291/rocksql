@@ -204,13 +204,21 @@ void ValueDomain::RefreshState(bool pin_singleton) {
       return;
     }
 
-    // Tight singleton `[C, C]` implies `col = C`: pin `eq_const_` when
-    // requested so downstream equality propagation and point lookups fire.
-    if (pin_singleton && cmp == 0 && lower_->inclusive && upper_->inclusive) {
-      if (!eq_const_.has_value()) {
-        eq_const_ = lower_->value;
-      } else if (CompareNonNullPgValues(*eq_const_, lower_->value) != 0) {
+    // Tight singleton `[C, C]` implies `col = C`: unconditionally verify that
+    // `C` is not excluded by `neq_consts_` (even when `pin_singleton == false`
+    // so `x >= 5 AND x <= 5 AND x <> 5` is always detected as contradicted!),
+    // then pin `eq_const_` when requested.
+    if (cmp == 0 && lower_->inclusive && upper_->inclusive) {
+      if (!ValueSatisfiesBounds(lower_->value)) {
         contradicted_ = true;
+        return;
+      }
+      if (pin_singleton) {
+        if (!eq_const_.has_value()) {
+          eq_const_ = lower_->value;
+        } else if (CompareNonNullPgValues(*eq_const_, lower_->value) != 0) {
+          contradicted_ = true;
+        }
       }
     }
   }

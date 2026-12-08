@@ -739,6 +739,76 @@ TEST(OptimizerContextRewriteLoopTest,
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(res.value()[0].rows.size(), 80u);
   }
+
+  // 4. Composite index `(a, b)`: natural-order `WHERE a = 1 AND b IN (1..80)`
+  //    MUST preserve the composite multi-range `IndexScan` (NOT move `a = 1`
+  //    away before checking `CanIndexAbsorbInList` and wrongly emit a `SEMI`
+  //    join!).
+  ExecOk(*sess, "CREATE TABLE t_comp (a INT, b INT, pad TEXT, PRIMARY KEY (a, b))");
+  ExecOk(*sess,
+         "INSERT INTO t_comp SELECT (g % 5) + 1, g, 'c_' || g::TEXT "
+         "FROM generate_series(1, 500) AS g");
+  ExecOk(*sess, "ANALYZE t_comp");
+  {
+    const std::string sql =
+        "SELECT a, b, pad FROM t_comp WHERE a = 1 AND b IN (" + in_list + ")";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+    EXPECT_TRUE(AnyLogicalPlanNode(*opt, [](const LogicalPlanNode& n) {
+      return n.kind == LogicalPlanKind::INDEX_SCAN;
+    }));
+  }
+
+  // 5. Oversized indexed `IN` list (`1100 > kMaxIndexOrBranches = 1024`) MUST
+  //    rewrite to a hash `SEMI` join because `SelectIndexesInPlan` rejects
+  //    multi-range `OR` chains exceeding 1024 raw disjuncts.
+  {
+    std::string huge_in;
+    for (int i = 1; i <= 1100; ++i) {
+      if (i > 1) huge_in += ", ";
+      huge_in += std::to_string(i);
+    }
+    const std::string sql = "SELECT id FROM t_in WHERE id IN (" + huge_in + ")";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_TRUE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+  }
+
+  // 6. Sort-elimination guard: `WHERE u IN (1..80) ORDER BY id LIMIT 10` on
+  //    PK-ordered `t_in` MUST NOT wrap `LogicalGet` in a `SEMI` join (which
+  //    would destroy PK order and force an explicit `Sort`).
+  {
+    const std::string sql =
+        "SELECT id, pad FROM t_in WHERE u IN (" + in_list +
+        ") ORDER BY id LIMIT 10";
+    auto opt = OptimizeSql(*db, sql, ctx);
+    ASSERT_NE(opt, nullptr);
+    EXPECT_FALSE(LogicalPlanHasJoinType(opt.get(), JoinType::SEMI));
+
+    const std::string exp = ExplainSqlWithCtx(*db, sql, ctx);
+    EXPECT_EQ(exp.find("Sort"), std::string::npos) << exp;
+  }
+
+  // 7. Dirty-flag soundness in `PushDownPredicatesInPlan`: swapping equal
+  //    counts of `WHERE` (`t_in.id = t_dim.k`) and `ON` (`1 = 1`) conjuncts on
+  //    an `INNER JOIN` MUST report `changed == true`.
+  {
+    const std::string sql =
+        "SELECT t_in.id FROM t_in INNER JOIN t_dim ON (1 = 1) "
+        "WHERE t_in.id = t_dim.k";
+    auto parsed = Parser::Parse(sql);
+    ASSERT_TRUE(parsed.ok()) << parsed.status().message();
+    auto bound = Binder::Bind(*parsed.value()[0], db->catalog()->View());
+    ASSERT_TRUE(bound.ok()) << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    ASSERT_TRUE(logical.ok()) << logical.status().message();
+
+    bool changed = false;
+    auto pushed = PushDownPredicatesInPlan(std::move(logical).value(), &changed);
+    ASSERT_NE(pushed, nullptr);
+    EXPECT_TRUE(changed);
+  }
 }
 
 }  // namespace

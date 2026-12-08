@@ -309,45 +309,22 @@ std::optional<uint32_t> ResolveIndexableTableCol(
   return std::nullopt;
 }
 
-// Returns true iff `SelectIndexesInPlan` can absorb a positive `IN` (`OR`
-// chain) on `lhs` with `raw_disjunct_count` branches into a multi-range
-// `IndexScan` on `child` (`LogicalGet`):
-//   1. `enable_indexscan` is enabled.
-//   2. `raw_disjunct_count <= optimizer_detail::kMaxIndexOrBranches` (matching
-//      `index_selection.cpp`'s raw disjunct cutoff before deduplication).
-//   3. `child` is a `LogicalGet` with a non-null table catalog entry.
-//   4. `lhs` is a direct `BoundColumnRefExpr` targeting a non-`_rowid` column
-//      of `child` that appears in the PK or a visible secondary index whose
-//      strictly preceding prefix key columns all carry equality conjuncts
-//      (`col = const|param`) in `conjuncts`.
-bool CanIndexAbsorbInList(
-    const LogicalPlanNode* child, const BoundExpr* lhs,
-    size_t raw_disjunct_count,
-    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts,
-    const OptimizerContext& ctx) {
-  if (!ctx.config.toggles.enable_indexscan ||
-      raw_disjunct_count > optimizer_detail::kMaxIndexOrBranches ||
-      child == nullptr || child->kind != LogicalPlanKind::GET ||
-      lhs == nullptr || lhs->kind != BoundExprKind::COLUMN_REF) {
-    return false;
+// Collects all non-`_rowid` table columns pinned by a non-NULL equality
+// conjunct (`col = const|param`) across the safe prefix `conjuncts[0..limit)`
+// BEFORE any conjuncts are moved out during `RewriteFilterNode`.
+ankerl::unordered_dense::set<uint32_t> CollectSafeEqualityPrefixCols(
+    const LogicalPlanNode* child,
+    const std::vector<std::unique_ptr<BoundExpr>>& conjuncts, size_t limit) {
+  ankerl::unordered_dense::set<uint32_t> eq_cols;
+  if (child == nullptr || child->kind != LogicalPlanKind::GET) {
+    return eq_cols;
   }
 
   const auto& get = static_cast<const LogicalGet&>(*child);
   if (get.table == nullptr) {
-    return false;
+    return eq_cols;
   }
 
-  const auto target_col_opt = ResolveIndexableTableCol(
-      get, static_cast<const BoundColumnRefExpr&>(*lhs).binding);
-  if (!target_col_opt.has_value()) {
-    return false;
-  }
-  const uint32_t target_col = *target_col_opt;
-
-  // Collect all table columns pinned by a non-NULL equality conjunct
-  // (`col = const|param`) in the same `LogicalFilter` so composite index
-  // prefixes (`WHERE prefix = 1 AND target IN (...)`) are recognized.
-  ankerl::unordered_dense::set<uint32_t> eq_cols;
   auto is_non_null_scalar = [](const BoundExpr* e) noexcept {
     if (e == nullptr) {
       return false;
@@ -361,7 +338,8 @@ bool CanIndexAbsorbInList(
     return false;
   };
 
-  for (const auto& conj : conjuncts) {
+  for (size_t k = 0; k < limit && k < conjuncts.size(); ++k) {
+    const auto& conj = conjuncts[k];
     if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
       continue;
     }
@@ -387,12 +365,49 @@ bool CanIndexAbsorbInList(
       eq_cols.insert(*eq_col);
     }
   }
+  return eq_cols;
+}
+
+// Returns true iff `SelectIndexesInPlan` can absorb a positive `IN` (`OR`
+// chain) on `lhs` with `raw_disjunct_count` branches into a multi-range
+// `IndexScan` on `child` (`LogicalGet`):
+//   1. `enable_indexscan` is enabled.
+//   2. `raw_disjunct_count <= optimizer_detail::kMaxIndexOrBranches` (matching
+//      `index_selection.cpp`'s raw disjunct cutoff before deduplication).
+//   3. `child` is a `LogicalGet` with a non-null table catalog entry.
+//   4. `lhs` is a direct `BoundColumnRefExpr` targeting a non-`_rowid` column
+//      of `child` that appears in the PK or a visible secondary index whose
+//      strictly preceding prefix key columns all appear in `safe_eq_cols`
+//      (precomputed from the immutable safe prefix before moving conjuncts).
+bool CanIndexAbsorbInList(
+    const LogicalPlanNode* child, const BoundExpr* lhs,
+    size_t raw_disjunct_count,
+    const ankerl::unordered_dense::set<uint32_t>& safe_eq_cols,
+    const OptimizerContext& ctx) {
+  if (!ctx.config.toggles.enable_indexscan ||
+      raw_disjunct_count > optimizer_detail::kMaxIndexOrBranches ||
+      child == nullptr || child->kind != LogicalPlanKind::GET ||
+      lhs == nullptr || lhs->kind != BoundExprKind::COLUMN_REF) {
+    return false;
+  }
+
+  const auto& get = static_cast<const LogicalGet&>(*child);
+  if (get.table == nullptr) {
+    return false;
+  }
+
+  const auto target_col_opt = ResolveIndexableTableCol(
+      get, static_cast<const BoundColumnRefExpr&>(*lhs).binding);
+  if (!target_col_opt.has_value()) {
+    return false;
+  }
+  const uint32_t target_col = *target_col_opt;
 
   auto index_can_absorb = [&](const std::vector<uint32_t>& key_cols) noexcept {
     for (size_t k = 0; k < key_cols.size(); ++k) {
       if (key_cols[k] == target_col) {
         for (size_t p = 0; p < k; ++p) {
-          if (!eq_cols.contains(key_cols[p])) {
+          if (!safe_eq_cols.contains(key_cols[p])) {
             return false;
           }
         }
@@ -596,6 +611,13 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
   }
 
   const LogicalPlanNode* base_child = filter->children[0].get();
+  // Snapshot equality-pinned columns strictly over the safe prefix
+  // `conjuncts[0..first_unsafe)` BEFORE the loop moves elements into
+  // `below_preds`, so natural-order `WHERE a = 1 AND b IN (...)` composite
+  // indexes are preserved and post-unsafe equalities are never consulted.
+  const ankerl::unordered_dense::set<uint32_t> safe_eq_cols =
+      CollectSafeEqualityPrefixCols(base_child, conjuncts, first_unsafe);
+
   std::vector<std::unique_ptr<BoundExpr>> below_preds;
   std::vector<std::unique_ptr<BoundExpr>> above_preds;
   std::vector<PendingJoin> joins_to_insert;
@@ -607,7 +629,8 @@ std::unique_ptr<LogicalPlanNode> RewriteFilterNode(
     if (auto matched =
             TryMatchLargeInOr(conjuncts[i].get(), child_bindings, threshold)) {
       if (!CanIndexAbsorbInList(base_child, matched->lhs,
-                                matched->raw_disjunct_count, conjuncts, ctx)) {
+                                matched->raw_disjunct_count, safe_eq_cols,
+                                ctx)) {
         joins_to_insert.push_back(PendingJoin{
             JoinType::SEMI, matched->lhs->Clone(),
             std::move(matched->dedup_values)});

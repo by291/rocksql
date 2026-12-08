@@ -54,7 +54,8 @@ using optimizer_detail::ValueDomain;
 
 // Builds a `ValueDomain` snapshot from `cls` for unified bound tightening,
 // singleton pinning, and contradiction detection.
-ValueDomain BuildDomainFromEcClass(const EquivalenceClass& cls) {
+ValueDomain BuildDomainFromEcClass(const EquivalenceClass& cls,
+                                   bool pin_singleton = false) {
   ValueDomain dom;
   if (cls.has_contradiction) {
     dom.MarkContradicted();
@@ -64,13 +65,28 @@ ValueDomain BuildDomainFromEcClass(const EquivalenceClass& cls) {
   }
   if (cls.lower_bound.has_value()) {
     dom.TightenLower(cls.lower_bound->value, cls.lower_bound->inclusive,
-                     /*pin_singleton=*/false);
+                     pin_singleton);
   }
   if (cls.upper_bound.has_value()) {
     dom.TightenUpper(cls.upper_bound->value, cls.upper_bound->inclusive,
-                     /*pin_singleton=*/false);
+                     pin_singleton);
   }
   return dom;
+}
+
+// Compares two non-NULL same-type constants canonically without allocating
+// encoded key strings for orderable scalar types (e.g., `-0.0 == +0.0`), while
+// falling back to `EncodeCanonicalAsc` for non-orderable types (`JSONB`, etc.).
+bool SameCanonicalConstant(const Value& a, const Value& b) {
+  if (IsOrderableDomainType(a.Type()) && SameExactLogicalType(a.Type(), b.Type())) {
+    if (optimizer_detail::IsFloatNanValue(a) ||
+        optimizer_detail::IsFloatNanValue(b)) {
+      return optimizer_detail::IsFloatNanValue(a) &&
+             optimizer_detail::IsFloatNanValue(b);
+    }
+    return CompareNonNullPgValues(a, b) == 0;
+  }
+  return EncodeCanonicalAsc(a) == EncodeCanonicalAsc(b);
 }
 
 // Returns true iff a non-NULL value `val` satisfies a lower or upper bound.
@@ -1548,10 +1564,9 @@ size_t EquivalenceClassSet::EnsureBinding(ColumnBinding b, LogicalType type,
 void EquivalenceClassSet::AddConstantToClass(size_t root_id,
                                              const Value& constant) {
   EquivalenceClass& cls = classes_[root_id];
-  const std::string new_enc = EncodeCanonicalAsc(constant);
 
   for (const Value& existing : cls.constants) {
-    if (EncodeCanonicalAsc(existing) == new_enc) {
+    if (SameCanonicalConstant(existing, constant)) {
       CheckClassContradiction(root_id);
       return;  // Already present canonically (e.g. `-0.0 == +0.0`).
     }
@@ -1586,14 +1601,10 @@ void EquivalenceClassSet::MergeUpperBound(size_t root_id,
 
 void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
   EquivalenceClass& cls = classes_[root_id];
-  ValueDomain dom = BuildDomainFromEcClass(cls);
 
   // Re-evaluate singleton pinning (`col >= C AND col <= C` -> pin `col = C`)
   // and bound/constant consistency via unified `ValueDomain`.
-  if (dom.lower().has_value()) {
-    dom.TightenLower(dom.lower()->value, dom.lower()->inclusive,
-                     /*pin_singleton=*/true);
-  }
+  const ValueDomain dom = BuildDomainFromEcClass(cls, /*pin_singleton=*/true);
 
   if (dom.IsContradicted()) {
     cls.has_contradiction = true;
@@ -1602,10 +1613,9 @@ void EquivalenceClassSet::CheckClassContradiction(size_t root_id) {
 
   if (dom.eq_const().has_value()) {
     const Value& pinned = *dom.eq_const();
-    const std::string enc = EncodeCanonicalAsc(pinned);
     bool already_pinned = false;
     for (const Value& existing : cls.constants) {
-      if (EncodeCanonicalAsc(existing) == enc) {
+      if (SameCanonicalConstant(existing, pinned)) {
         already_pinned = true;
         break;
       }
