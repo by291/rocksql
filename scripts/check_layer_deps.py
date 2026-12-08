@@ -1382,6 +1382,66 @@ def main() -> int:
             "estimated_* patches, single StorageFormat/StorageAccessPath defs)"
         )
 
+    # 2z. Pure Logical IR & retired Stage 3 physical-pass firewall:
+    #     - Zero non-comment occurrences of retired physical logical-plan
+    #       structs/hints (`LogicalIndexScan`, `LogicalMultiIndexScan`,
+    #       `LogicalIndexNestedLoopJoin`, `JoinOrderHint`, `prefer_pk_order`,
+    #       `order_hint`, `order_hint_credit`) or retired `LogicalPlanKind`
+    #       enumerators (`INDEX_SCAN`, `MULTI_INDEX_SCAN`,
+    #       `INDEX_NESTED_LOOP_JOIN`) across `src/`.
+    #     - Zero non-comment occurrences of retired logical-phase physical
+    #       selection passes (`SelectIndexesInPlan`, `FinalizeCoveringFlags`,
+    #       `TrySelectInljForJoin`) across `src/optimizer/`.
+    retired_logical_phys_re = re.compile(
+        r"\b(?:LogicalIndexScan|LogicalMultiIndexScan|"
+        r"LogicalIndexNestedLoopJoin|JoinOrderHint|prefer_pk_order|"
+        r"order_hint|order_hint_credit)\b|"
+        r"LogicalPlanKind::(?:INDEX_SCAN|MULTI_INDEX_SCAN|"
+        r"INDEX_NESTED_LOOP_JOIN)\b"
+    )
+    retired_opt_pass_re = re.compile(
+        r"\b(?:SelectIndexesInPlan|FinalizeCoveringFlags|"
+        r"TrySelectInljForJoin)\b"
+    )
+
+    retired_logical_phys_hits: list[str] = []
+    retired_opt_pass_hits: list[str] = []
+
+    for path in sorted(SRC_ROOT.rglob("*")):
+        if not path.is_file() or path.suffix not in {".hpp", ".cpp"}:
+            continue
+        rel = path.relative_to(SRC_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        code = comment_re.sub(
+            lambda m: "\n" * m.group(0).count("\n"), text
+        )
+
+        for match in retired_logical_phys_re.finditer(code):
+            retired_logical_phys_hits.append(f"{rel}: {match.group(0)}")
+
+        if rel.startswith("optimizer/"):
+            for match in retired_opt_pass_re.finditer(code):
+                retired_opt_pass_hits.append(f"{rel}: {match.group(0)}")
+
+    if retired_logical_phys_hits or retired_opt_pass_hits:
+        failures.append(
+            "Pure Logical IR / retired physical-pass firewall (Rule 2z) "
+            "violations: "
+            f"retired_logical_phys={retired_logical_phys_hits}, "
+            f"retired_opt_passes={retired_opt_pass_hits}"
+        )
+        print(
+            "  [FAIL] Rule 2z pure logical IR violations: "
+            f"retired_logical_phys={retired_logical_phys_hits}, "
+            f"retired_opt_passes={retired_opt_pass_hits}"
+        )
+    else:
+        print(
+            "  [OK]   Pure Logical IR & retired physical-pass firewall enforced "
+            "(zero LogicalIndexScan/MultiIndexScan/INLJ/hints in src/, zero "
+            "SelectIndexesInPlan/FinalizeCoveringFlags/TrySelectInljForJoin)"
+        )
+
     # 3. Compute & enforce module-level dependency graph SCC ceiling (0 SCCs).
     mod_nodes: set[str] = set()
     mod_edges: dict[str, set[str]] = defaultdict(set)
