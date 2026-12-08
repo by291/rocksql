@@ -232,7 +232,7 @@ TEST_F(PlanCacheTest, AutoWarmupGenericAdoptionAndCostRejection) {
   EXPECT_EQ(z_stats2->generic_plan_executions, 2u);
 
   // --- (b1) Parameterized unique-PK equality adopts Generic Plan on run #1 ---
-  // (Phase 6.2 H5.4: a full-PK equality predicate has an invariant point-lookup
+  // (a full-PK equality predicate has an invariant point-lookup
   // plan regardless of parameter value, skipping the 5-run custom warmup.)
   ASSERT_TRUE(
       sess->Parse("pk_lookup", "SELECT payload FROM items WHERE id = $1", {})

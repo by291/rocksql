@@ -2,7 +2,7 @@
 // tests/unit/extended_stats_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.3a (Extended Multi-Column Statistics):
+// Unit tests for Extended Multi-Column Statistics:
 //   - Task 1: Catalog metadata (`ExtendedStatDef`, `ExtendedStatData`),
 //     transactional DDL overlay & savepoints, pure-in-memory commit pruning,
 //     RYOW `GetTableStats` on `cleared_stats_table_ids`, JSON persistence &

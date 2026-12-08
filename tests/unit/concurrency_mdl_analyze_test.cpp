@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/unit/concurrency_mdl_analyze_test.cpp — Phase 6.4a Sharded Locks, Registry, SSI &
+// tests/unit/concurrency_mdl_analyze_test.cpp — Sharded Locks, Registry, SSI &
 // Two-Phase Short-Snapshot ANALYZE Unit Tests
 // =============================================================================
 //
-// Verifies all Phase 6.4a (H8.1–H8.4 & H9-a) core invariants:
+// Verifies sharded lock, registry, SSI, MDL, and two-phase ANALYZE core invariants:
 //   - H8.1 / H8.2:
 //       * Exact 6x6 symmetric PostgreSQL lock conflict matrix
 //         (`LockModesConflict`), `LockDominatedByMask`, and `MergeLockMode`

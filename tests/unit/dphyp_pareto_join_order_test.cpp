@@ -2,8 +2,8 @@
 // tests/unit/dphyp_pareto_join_order_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.4b (DPhyp Hypergraph Join Reordering & Property-Aware
-// Pareto DP):
+// Unit tests for DPhyp Hypergraph Join Reordering & Property-Aware
+// Pareto DP:
 //   - Task 1: `JoinHypergraph`, Moerkotte–Neumann CD-C conflict truth tables
 //     (MN13 Tables 2–4), degenerate/faulting guards, scoped `InnerEcGroup`,
 //     lossless `RIGHT -> LEFT` tagging, and UB-free `uint64_t` bit helpers.

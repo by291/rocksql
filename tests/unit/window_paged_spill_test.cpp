@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/window_paged_spill_test.cpp — Phase 5.5a Unit Tests
+// tests/unit/window_paged_spill_test.cpp — Paged Window Spill Unit Tests
 // =============================================================================
 //
-// Exercises all Phase 5.5a subsystems (Bottleneck E5-b):
+// Exercises all subsystems:
 //   - Task 1: Wait-free cooperative `MemoryManager` dynamic arbitration
 //             (`EffectiveWorkMemBytes`, non-zero floor guard, split spillable /
 //             non-spillable counters, `MemoryTracker::TransferBytesTo`).

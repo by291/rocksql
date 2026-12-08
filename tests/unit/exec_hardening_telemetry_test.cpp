@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/exec_hardening_telemetry_test.cpp — Phase 5.1a Execution Unit Tests
+// tests/unit/exec_hardening_telemetry_test.cpp — Execution Unit Tests
 // =============================================================================
 //
-// Verifies Phase 5.1a executor hardening deliverables in isolation:
+// Verifies executor hardening deliverables in isolation:
 //   - Task 2: `enable_spill_compression` GUC propagation, `MemoryTracker`
 //     uncompressed spill byte accounting, and `EXPLAIN ANALYZE` `raw=...`
 //     formatting.

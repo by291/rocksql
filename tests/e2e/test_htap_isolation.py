@@ -2,7 +2,7 @@
 # tests/e2e/test_htap_isolation.py — Live Wire E2E Test
 # =============================================================================
 #
-# Verifies Phase 6.1 HTAP Isolation Bleed-Stop over live PostgreSQL v3 wire:
+# Verifies HTAP Isolation Bleed-Stop over live PostgreSQL v3 wire:
 #   - Explicit `--block-cache-bytes`, `--rocksdb-write-buffer-bytes`,
 #     `--rocksdb-background-jobs`, and `--max-concurrent-olap-queries` flags.
 #   - Concurrent `psycopg` OLAP storm (`HashJoin`/`HashAgg`/`Sort`),

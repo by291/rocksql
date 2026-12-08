@@ -2,7 +2,7 @@
 # tests/e2e/test_vector_kernels.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.2b end-to-end against live `rocksql-server` over the
+# Verifies SIMD vector kernels & fused selection end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. Multi-batch (> 2500 rows) chained conjunctive `WHERE` `AND` filters with
 #      short-circuited `100 / denom >= 10` division guards, `IS NOT NULL`,

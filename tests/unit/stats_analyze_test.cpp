@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 3 Task 4:
+// Unit tests for RockSQL ANALYZE & statistics collection:
 //   Persistent Table Statistics (TableStats / ColumnStats) & ANALYZE Collection
 // =============================================================================
 
@@ -623,7 +623,7 @@ TEST(StatsAnalyzeTest,
           stop.store(true);
           break;
         }
-        // Phase 6.4a H9-a: bare `ANALYZE;` intentionally uses a separate
+        // bare `ANALYZE;` intentionally uses a separate
         // short-lived MVCC snapshot per table (unpinning `snap_a` before
         // scanning `snap_b` so GC is never pinned across the whole database).
         // Therefore each individual table's snapshot MUST be internally

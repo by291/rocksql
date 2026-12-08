@@ -2,9 +2,9 @@
 # tests/e2e/test_native_parallel_exec.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.4a (Native GlobalSourceState / PhysicalSource /
+# Verifies Native GlobalSourceState / PhysicalSource /
 # PhysicalOperator / PhysicalSink Parallel Interfaces, Full-Operator
-# Parallelism & OLTP Protection Guardrails G1/G2) end-to-end against live
+# Parallelism & OLTP Protection Guardrails G1/G2 end-to-end against live
 # `rocksql-server` over the PostgreSQL v3 wire protocol:
 #   1. OLTP Guardrail G1: single PK lookup and small `IN` list stay strictly
 #      sequential (zero `workers=` telemetry in `EXPLAIN ANALYZE`).

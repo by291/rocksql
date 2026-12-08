@@ -2,9 +2,9 @@
 # tests/e2e/test_agg_radix_sort.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.3b (Batch `HashAgg` + `AggStateArena`, Run-Batched
+# Verifies Batch `HashAgg` + `AggStateArena`, Run-Batched
 # `PhysicalStreamAgg`, 16B Normalized Sort Prefixes + Stable MSD Radix `Sort`,
-# and Column-Major `GatherToChunk` / `GatherRangeToChunk`) end-to-end against
+# and Column-Major `GatherToChunk` / `GatherRangeToChunk` end-to-end against
 # live `rocksql-server` over the PostgreSQL v3 wire protocol:
 #   1. Multi-batch (> 3500 rows) ungrouped & grouped `HashAgg` and ordered
 #      `StreamAgg` (`EXPLAIN` verified) across all 7 batch aggregates +

@@ -1572,7 +1572,7 @@ TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
 }
 
 // =============================================================================
-// Wave 1c Option B Regression Tests (UDT cf_meta GC, Bounded Spill Backfill,
+// Option B Regression Tests (UDT cf_meta GC, Bounded Spill Backfill,
 // 64-Chunk Sequence Rollover & Cooperative Cancellation)
 // =============================================================================
 

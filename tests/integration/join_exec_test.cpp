@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 3 Task 7:
+// Integration tests for RockSQL join execution:
 //   - `PhysicalHashJoin` (INNER / LEFT / RIGHT / FULL, CBO build-side flip with
 //     `output_build_first == false`, NULL key non-matching + outer preservation,
 //     residual non-equi conditions, composite keys, FLOAT8 -0.0/NaN, > 1024
@@ -645,10 +645,10 @@ TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
     EXPECT_EQ(nested_right_outer.value().rows[1][0].GetInt4(), 43);
     EXPECT_EQ(nested_right_outer.value().rows[1][1].GetInt4(), 43);
 
-    // Project `e2.tag` (preventing Phase 4.2b redundant `LEFT JOIN`
+    // Project `e2.tag` (preventing redundant `LEFT JOIN`
     // elimination) and reference both nullable and preserved sides in the top
     // equi-join predicate (`COALESCE(lhs.k, rhs.id) = COALESCE(e2.id, e1.id)`)
-    // so Phase 4.4b's DPhyp outer-join reordering cannot legally flatten the
+    // so DPhyp outer-join reordering cannot legally flatten the
     // two outer joins, guaranteeing a genuine bushy execution tree.
     auto bushy = RunJoinQuery(
         db.get(),

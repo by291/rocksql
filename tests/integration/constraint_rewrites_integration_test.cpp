@@ -2,8 +2,8 @@
 // tests/integration/constraint_rewrites_integration_test.cpp
 // =============================================================================
 //
-// End-to-end integration tests for Phase 4.2b (Constraint-Driven Semantic
-// Rewrites):
+// End-to-end integration tests for Constraint-Driven Semantic
+// Rewrites:
 //   1. `CombinedConstraintRewritesViewsCtesAndConvergence`:
 //      Multi-table star schema (`regions <- customers <- orders`), views, CTEs,
 //      combined `LEFT JOIN` + 2-hop `FK` `INNER JOIN` + `DISTINCT` + `GROUP BY`

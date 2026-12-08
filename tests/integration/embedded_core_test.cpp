@@ -1,4 +1,4 @@
-// Integration tests for RockSQL Milestone 1 vertical embedded execution path:
+// Integration tests for RockSQL vertical embedded execution path:
 //   - Push-based Pipeline (`SeqScan` / `Values` -> `Filter` -> `Projection` -> `Sink`)
 //   - Multi-batch scans (> kStandardVectorSize = 1024) & empty post-filter chunks
 //   - Zero-column pruned scans (`SELECT 1 FROM t`) & table-less `SELECT`

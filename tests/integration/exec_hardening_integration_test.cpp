@@ -2,7 +2,7 @@
 // tests/integration/exec_hardening_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.1a:
+// End-to-end embedded SQL integration tests for executor hardening & spill telemetry:
 //   1. Streaming `LEFT JOIN` and `FULL JOIN` parity across sequential, parallel
 //      (`max_parallel_workers_per_gather = 4`), streaming portal
 //      (`ExecutePortal` with `max_rows` pagination & early close), AQE-3

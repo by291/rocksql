@@ -2,7 +2,7 @@
 // tests/unit/constraint_rewrites_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.2b (Constraint-Driven Semantic Rewrites):
+// Unit tests for Constraint-Driven Semantic Rewrites:
 //   - Task 1: MVCC commit timestamps on CHECK, FOREIGN KEY, and NOT NULL
 //     constraints, JSON persistence, `LogicalProperties` snapshot gating, and
 //     Plan Cache `min_compatible_read_ts` / constraint visibility safety.

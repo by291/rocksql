@@ -2,7 +2,7 @@
 # tests/e2e/test_range_asof_join_rf.py — Live Wire E2E
 # =============================================================================
 #
-# End-to-end live `rocksql-server` PostgreSQL v3 wire tests for Phase 5.5b:
+# End-to-end live `rocksql-server` PostgreSQL v3 wire tests for Range/As-Of joins and RF:
 #   1. `PhysicalRangeJoin`: interval `BETWEEN` and equi+band joins with
 #      `work_mem = '64KB'` spill parity and `EXPLAIN ANALYZE` verification.
 #   2. `PhysicalAsOfJoin`: standard PG `LEFT JOIN LATERAL (... ORDER BY ts

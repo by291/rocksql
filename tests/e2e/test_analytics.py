@@ -153,8 +153,8 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
         ]
 
     # 4. EXPLAIN ANALYZE over multi-pipeline query reports actual rows and
-    #    per-operator + total timing across TopN/HashAgg/HashJoin (Phase 4.2b
-    #    eliminates the redundant `Distinct` above `GROUP BY tier_label`),
+    #    per-operator + total timing across TopN/HashAgg/HashJoin
+    #    (constraint rewrites eliminate the redundant `Distinct` above `GROUP BY tier_label`),
     #    while a genuinely non-unique `SELECT DISTINCT` preserves `Distinct`
     #    telemetry.
     explain_analyze_sql = (

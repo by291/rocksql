@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/hash_join_swisstable_test.cpp — Phase 5.3a Unit Tests
+// tests/unit/hash_join_swisstable_test.cpp — SwissTable HashJoin Unit Tests
 // =============================================================================
 //
-// Verifies Phase 5.3a deliverables in isolation:
+// Verifies SwissTable & vectorized HashJoin components in isolation:
 //   - Task 1: 16-byte tail-mirrored SwissTable SIMD (`SwissGroupNative`: ARM64
 //     NEON / x86_64 SSE2) vs borrow-free portable 8B SWAR (`SwissGroupPortable`)
 //     lane-mask parity (including adjacent `(b, b^1)` salts), wrap-around tail

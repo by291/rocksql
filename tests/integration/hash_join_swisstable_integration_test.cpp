@@ -2,7 +2,7 @@
 // tests/integration/hash_join_swisstable_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.3a (Bottleneck E2-a:
+// End-to-end embedded SQL integration tests for SwissTable vectorized HashJoin:
 // 16B SwissTable SIMD Hash Table & Vectorized HashJoin Probe / Prefetching):
 //   1. Multi-batch (> 3000 rows) SQL queries across ALL 8 join types (`INNER`,
 //      `LEFT`, `RIGHT`, `FULL`, `SEMI`/`IN`, `ANTI`/`NOT IN` with NULLs,

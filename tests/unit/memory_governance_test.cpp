@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/unit/memory_governance_test.cpp — Phase 6.3 Unified Memory Governance & OLTP
+// tests/unit/memory_governance_test.cpp — Unified Memory Governance & OLTP
 //                                Shielded Cooperative Arbitration Unit Tests
 // =============================================================================
 //
-// Exercises all Phase 6.3 (H7) pillars with deterministic assertions:
+// Exercises all pillars with deterministic assertions:
 //   - H7.1: `alignas(64)` disjoint buckets in `MemoryManager`, 3x3
 //           `TransferCategoryBytes` accounting, race-free `SpillableStageGroup`
 //           single-slot parallel registration + `stage_budget / members` cap.
@@ -54,7 +54,7 @@ TEST(MemoryGovernanceTest, H7MemoryManagerAlignmentDisjointBucketsAndStageGroup)
   static_assert(alignof(SpillableStageGroup) >= 64,
                 "SpillableStageGroup must be 64-byte cache-line aligned");
 
-  // 2. Verify SQLSTATE codes added in Phase 6.3.
+  // 2. Verify memory-governance SQLSTATE codes.
   EXPECT_EQ(SqlStateCode(SqlState::OUT_OF_MEMORY), "53200");
   EXPECT_EQ(SqlStateCode(SqlState::CANT_CHANGE_RUNTIME_PARAM), "55P02");
 

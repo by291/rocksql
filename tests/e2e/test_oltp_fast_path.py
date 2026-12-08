@@ -2,7 +2,7 @@
 # tests/e2e/test_oltp_fast_path.py — Live Wire E2E Test
 # =============================================================================
 #
-# Exercises Phase 6.2 (H5 & H6) end-to-end over live PostgreSQL v3 TCP wire:
+# Exercises OLTP hot-path optimizations end-to-end over live PostgreSQL v3 TCP wire:
 #   - Single-hop Simple Query SELECT / INSERT / UPDATE / DELETE, immediate
 #     error deferral before RowDescription, multi-statement scripts, and large
 #     multi-batch streaming SELECT (> 2,500 rows).

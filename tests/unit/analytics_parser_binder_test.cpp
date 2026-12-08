@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 3 Task 3: Parser & Binder Extensions
+// Unit tests for RockSQL Parser & Binder Extensions
 // =============================================================================
 //
 // Covers:

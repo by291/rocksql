@@ -2,8 +2,8 @@
 # tests/e2e/test_hash_join_swisstable.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.3a (16B SwissTable SIMD Hash Table & Vectorized HashJoin
-# Probe / Prefetching) end-to-end against live `rocksql-server` over the
+# Verifies 16B SwissTable SIMD Hash Table & Vectorized HashJoin
+# Probe / Prefetching end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. Multi-batch (> 3000 rows) joins across `INNER`, `LEFT`, `RIGHT`, `FULL`,
 #      `SEMI` (`IN`), `ANTI` (`NOT EXISTS`), `MARK` (3VL `IN` with NULLs), and

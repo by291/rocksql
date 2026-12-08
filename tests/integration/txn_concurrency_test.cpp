@@ -2,7 +2,7 @@
 // tests/integration/txn_concurrency_test.cpp — Explicit Txns, GC & Concurrency
 // =============================================================================
 //
-// Pins Milestone 2 transaction & concurrency invariants:
+// Pins transaction & concurrency invariants:
 //   - MVCC GC (`VACUUM`) respects pinned snapshot `read_ts`
 //     across explicit `BEGIN` ... `ROLLBACK` and reclaims old versions/tombstones
 //     once no active snapshot needs them.

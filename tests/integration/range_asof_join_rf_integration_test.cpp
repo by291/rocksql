@@ -2,7 +2,7 @@
 // tests/integration/range_asof_join_rf_integration_test.cpp — Integration Tests
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.5b:
+// End-to-end embedded SQL integration tests for RangeJoin, As-Of Join, and transitive RF:
 //   1. `RangeJoinAndAsOfJoinConcurrentSessionsSpillAndParallelParity`:
 //      Concurrent sessions running `PhysicalRangeJoin` (interval + equi+band,
 //      spilled `work_mem='64KB'` and parallel `DOP=4`) alongside

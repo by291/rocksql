@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 4 Task 3:
+// Integration tests for RockSQL CTEs and derived tables:
 //   - Derived tables (`FROM (SELECT ...) AS sub [(col_aliases...)]`)
 //   - Non-recursive CTEs (`WITH [c [(col_aliases...)] AS (...), ...] SELECT ...`)
 //   - Lexical CTE scoping, shadowing, duplicate/forward/recursive rejections

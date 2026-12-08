@@ -2,7 +2,7 @@
 # tests/e2e/test_exec_hardening.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.1a end-to-end against live `rocksql-server` over the
+# Verifies executor hardening & spill telemetry end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. `enable_spill_compression` GUC lifecycle (`SHOW`/`SET`/`SET LOCAL`/
 #      `ROLLBACK`/`RESET`) and `EXPLAIN ANALYZE` `spill=... runs=... raw=...`

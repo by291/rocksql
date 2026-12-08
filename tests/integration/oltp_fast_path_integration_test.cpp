@@ -2,7 +2,7 @@
 // tests/integration/oltp_fast_path_integration_test.cpp — OLTP Fast-Path
 // =============================================================================
 //
-// End-to-end integration tests exercising Phase 6.2 (H5 & H6) together:
+// End-to-end integration tests exercising OLTP fast-path optimizations together:
 //   1. Steady-state AUTO-ANALYZE zero-invalidation stability + instant unique-PK
 //      Generic Plan adoption (`0` custom warmups) + material growth invalidation.
 //   2. Concurrent wide-table (40-col) UPDATE + column-pruned DELETE under

@@ -2,7 +2,7 @@
 // tests/integration/htap_isolation_integration_test.cpp — HTAP Isolation
 // =============================================================================
 //
-// Mixed-workload HTAP stress integration test exercising all four Phase 6.1
+// Mixed-workload HTAP stress integration test exercising all four isolation
 // pillars simultaneously:
 //   - H1: Tight 4 MiB shared RocksDB Block Cache + 8 MiB WriteBufferManager +
 //     cold `fill_cache = false` scans for OLAP, ANALYZE, AUTO-ANALYZE, and

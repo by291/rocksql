@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/adaptive_query_exec_test.cpp — Phase 4.5b Stage-Boundary AQE Tests
+// tests/unit/adaptive_query_exec_test.cpp — Stage-Boundary AQE Tests
 // =============================================================================
 //
 // Tests:
@@ -81,7 +81,7 @@ std::string ExplainText(Session& sess, std::string_view sql,
 }
 
 // =============================================================================
-// Task 1: Phase 4.5b GUCs (`enable_aqe`, `enable_psp_cache`)
+// Task 1: GUCs (`enable_aqe`, `enable_psp_cache`)
 // =============================================================================
 
 TEST(AdaptiveQueryExecTest, AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {

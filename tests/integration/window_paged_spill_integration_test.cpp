@@ -2,7 +2,7 @@
 // tests/integration/window_paged_spill_integration_test.cpp — Integration Tests
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.5a (Bottleneck E5-b):
+// End-to-end embedded SQL integration tests for paged window spill:
 //   1. `ConcurrentSessionsCooperativeMemoryArbitration`:
 //      4 concurrent `Session`s running heavy `Sort`, `HashAgg`, and `HashJoin`
 //      under tight `DbConfig::max_query_memory_bytes = 512 KiB`, verifying

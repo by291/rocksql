@@ -3,7 +3,7 @@
 //                                                   Governance Integration Tests
 // =============================================================================
 //
-// End-to-end multi-session integration verification for Phase 6.3 (H7):
+// End-to-end multi-session integration verification for unified memory governance:
 //   1. `MixedHtapMemoryStormOltpTopNZeroSpillsAndZeroLeaks`: concurrent heavy
 //      parallel OLAP (`HashAgg` / `Sort` / `HashJoin`) saturating a tight
 //      `max_query_memory_bytes = 2 MiB` alongside OLTP `TopN LIMIT 20`,

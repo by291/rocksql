@@ -2,8 +2,7 @@
 # tests/e2e/test_window_paged_spill.py — Live Wire E2E
 # =============================================================================
 #
-# End-to-end live `rocksql-server` PostgreSQL v3 wire tests for Phase 5.5a
-# (Bottleneck E5-b):
+# End-to-end live `rocksql-server` PostgreSQL v3 wire tests for paged window spill:
 #   1. Large multi-chunk zero-copy result set delivery + timezone-aware
 #      `TIMESTAMPTZ` formatting (`SET TIME ZONE '+08:00'`).
 #   2. Suspended Extended Query portal + interleaved DML triggering

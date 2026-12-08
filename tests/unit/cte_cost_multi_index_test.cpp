@@ -2,7 +2,7 @@
 // tests/unit/cte_cost_multi_index_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.5a Pillars 3 & 4:
+// Unit tests for Cost-Based CTE Inlining & Multi-Index Scans:
 //   - Task 3: Cost-Based CTE Materialization vs Inlining (`cte_cost_optimizer`):
 //     symmetric post-index preview comparison, multi-ref selective inlining vs
 //     heavy shared aggregation materialization, `AS MATERIALIZED` fence,

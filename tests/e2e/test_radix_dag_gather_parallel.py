@@ -2,9 +2,9 @@
 # tests/e2e/test_radix_dag_gather_parallel.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.4b (Radix-Partitioned Parallel Finalize, Dependency-Driven
+# Verifies Radix-Partitioned Parallel Finalize, Dependency-Driven
 # DAG Pipeline Scheduler, Yield-on-Full Bounded Parallel Streaming Gather &
-# Fair Multi-Query Pool) end-to-end against live `rocksql-server` over the
+# Fair Multi-Query Pool end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. Large parallel `HashAgg` (> 2048 groups), `HashJoin` (> 4096 build rows,
 #      all major join types), and `Sort`/`Window` (> 4096 rows) in-memory and

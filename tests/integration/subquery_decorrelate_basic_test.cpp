@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 4 Task 5:
+// Integration tests for RockSQL basic subquery decorrelation:
 //   - Subquery Decorrelation (`Optimizer::DecorrelateSubqueries`)
 //   - `JoinType::SEMI` and `JoinType::ANTI` across Logical/Physical plans
 //   - `HashJoin [SEMI]` / `HashJoin [ANTI]` execution (deduplicated matches,

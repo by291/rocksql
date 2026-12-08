@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 4 Task 1: Positional Parameters ($1..$n)
+// Unit tests for RockSQL Positional Parameters ($1..$n)
 // =============================================================================
 //
 // Covers:

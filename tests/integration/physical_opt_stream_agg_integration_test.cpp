@@ -2,7 +2,7 @@
 // tests/integration/physical_opt_stream_agg_integration_test.cpp
 // =============================================================================
 //
-// End-to-end embedded integration tests for Phase 4.4a:
+// End-to-end embedded integration tests for StreamAgg, SortedDistinct, and Index-Only MIN/MAX:
 //   1. `EXPLAIN ANALYZE` telemetry on 10,000-row nullable table proving exact
 //      `actual rows=1` on `Index-Only MIN/MAX` (`ASC`, `DESC`, `UNIQUE`,
 //      composite prefix) and `enable_indexscan = off` fallback.

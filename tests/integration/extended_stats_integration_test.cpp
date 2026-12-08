@@ -2,8 +2,8 @@
 // tests/integration/extended_stats_integration_test.cpp
 // =============================================================================
 //
-// End-to-end integration tests for Phase 4.3a (Extended Multi-Column
-// Statistics):
+// End-to-end integration tests for Extended Multi-Column
+// Statistics:
 //   1. `EndToEndPlanShiftJoinBuildFlipAndGroupBy`:
 //      Correlated filter on `t_big (city, province)` joined with `t_mid`:
 //      before `CREATE STATISTICS` (with independent multiplication), the

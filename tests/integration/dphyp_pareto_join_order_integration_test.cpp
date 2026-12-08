@@ -2,8 +2,8 @@
 // tests/integration/dphyp_pareto_join_order_integration_test.cpp
 // =============================================================================
 //
-// End-to-end embedded integration tests for Phase 4.4b (DPhyp Hypergraph Join
-// Reordering, Property-Aware Pareto DP & Expected Runtime Filter Costing):
+// End-to-end embedded integration tests for DPhyp Hypergraph Join
+// Reordering, Property-Aware Pareto DP & Expected Runtime Filter Costing:
 //   1. Mixed `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI` SQL equivalence
 //      gauntlet with NULLs, duplicate keys, `IS NOT DISTINCT FROM`, `COALESCE`,
 //      degenerate `ON 1 = 2`, and cross-operator toggle invariance

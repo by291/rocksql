@@ -2,7 +2,7 @@
 # tests/e2e/test_physical_opt_stream_agg.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 4.4a end-to-end against live `rocksql-server` over PostgreSQL
+# Verifies StreamAgg, SortedDistinct, and Index-Only MIN/MAX end-to-end against live `rocksql-server` over PostgreSQL
 # wire protocol (`psycopg`):
 #   1. Cost-based `PhysicalStreamAgg` over covering index (forward & backward,
 #      zero `Sort`), plus `LIMIT` early-stop.

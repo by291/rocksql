@@ -2,7 +2,7 @@
 // tests/integration/aqe_psp_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end integration tests for Phase 4.5b:
+// End-to-end integration tests for Stage-Boundary AQE and PSP caching:
 //   1. All four stage-boundary AQE mechanisms (`empty-build-skip`,
 //      `inlj-to-hashjoin`, `build-probe-swap`, `dop-adjusted`) with full
 //      result parity against `enable_aqe = off` and zero `MemoryManager` leaks.

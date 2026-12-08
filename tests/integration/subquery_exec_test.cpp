@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 4 Task 4:
+// Integration tests for RockSQL subquery execution:
 //   - Expression Subqueries: EXISTS / NOT EXISTS, IN / NOT IN / = ANY, Scalar
 //   - 3-valued NULL logic for IN / NOT IN (empty RHS, NULL in RHS, NULL on LHS)
 //   - Cardinality violation (SQLSTATE 21000) for multi-row scalar subqueries

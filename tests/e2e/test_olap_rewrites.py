@@ -2,9 +2,9 @@
 # tests/e2e/test_olap_rewrites.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies all four Phase 4.5a pillars end-to-end against live `rocksql-server`
+# Verifies all four pillars end-to-end against live `rocksql-server`
 # over PostgreSQL wire protocol (`psycopg`):
-#   1. All four Phase 4.5a GUC toggles (`SET` / `SHOW` / `RESET`).
+#   1. All four GUC toggles (`SET` / `SHOW` / `RESET`).
 #   2. Cost-Based Eager Aggregation (`PartialAgg` pushed below `JOIN`, exact
 #      128-bit `AVG(BIGINT)` and `LEFT JOIN` parity).
 #   3. Partitioned Top-N (`ROW_NUMBER` / `RANK` / `DENSE_RANK` `<= K`, tie
@@ -33,7 +33,7 @@ def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
 def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
-            # 1. Verify all four Phase 4.5a GUC toggles over wire protocol.
+            # 1. Verify all four GUC toggles over wire protocol.
             for guc in (
                 "enable_eager_aggregation",
                 "enable_partitioned_topn",

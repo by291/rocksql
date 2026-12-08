@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/radix_dag_gather_parallel_test.cpp — Phase 5.4b Unit Tests
+// tests/unit/radix_dag_gather_parallel_test.cpp — Radix Finalize & DAG Scheduler Unit Tests
 // =============================================================================
 //
-// Exercises all Phase 5.4b subsystems:
+// Exercises all subsystems:
 //   - Task 1: DRR fair `ParallelExecutor` (`NextFairKey` / `SubmitAsync`),
 //             `TupleDataCollection::RebindTracker` & `GatherColumnsFromRowPtrs`,
 //             and `PhysicalSink::CombineAndFinalizeParallel` native hook.

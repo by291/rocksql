@@ -1,5 +1,5 @@
 # =============================================================================
-# tests/e2e/test_extended_stats.py — Phase 4.3a Extended Statistics Wire E2E
+# tests/e2e/test_extended_stats.py — Extended Statistics Wire E2E
 # =============================================================================
 #
 # Verifies end-to-end against live `rocksql-server` over PostgreSQL wire

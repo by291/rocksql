@@ -2,7 +2,7 @@
 # tests/e2e/test_aqe_and_psp.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 4.5b (Stage-Boundary AQE + Parameter-Sensitive Plan Cache)
+# Verifies Stage-Boundary AQE + Parameter-Sensitive Plan Cache
 # end-to-end against live `rocksql-server` over PostgreSQL v3 wire protocol:
 #   1. `enable_aqe` and `enable_psp_cache` GUCs (`SHOW` / `SET` / `RESET` /
 #      transactional `SET LOCAL`).
@@ -40,7 +40,7 @@ def _explain(
 def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
-            # 1. Verify Phase 4.5b GUCs over wire protocol.
+            # 1. Verify AQE and PSP cache GUCs over wire protocol.
             for guc in ("enable_aqe", "enable_psp_cache"):
                 cur.execute(f"SHOW {guc}")
                 assert cur.fetchone() == ("on",)
@@ -85,7 +85,7 @@ def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             cur.execute(aqe1_sql)
             assert cur.fetchone() == (0,)
 
-            # AQE-3: build-probe-swap (reference `d.lbl` so Phase 4.2b
+            # AQE-3: build-probe-swap (reference `d.lbl` so constraint rewrites
             # redundant LEFT JOIN elimination keeps the join!)
             aqe3_sql = (
                 "WITH b AS MATERIALIZED (SELECT id, k, v FROM e2e_stale) "
@@ -121,7 +121,7 @@ def test_aqe_and_psp_live_wire(server: RockSqlServer) -> None:
             assert aqe2_on == aqe2_off
 
             # AQE-4: dop-adjusted on small materialized CTE.
-            # Phase 5.4a parallelizes the upstream `CteMaterializeSink` producer
+            # Native parallel execution parallelizes the upstream `CteMaterializeSink` producer
             # pipeline (`SeqScan on e2e_stale` -> `CTEAnchor`), so we scope the
             # sequential (`workers=` absent) and `aqe=[dop-adjusted]` checks to
             # the 10-row `CTEScan` -> `HashAgg` consumer pipeline.

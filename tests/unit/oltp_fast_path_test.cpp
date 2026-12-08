@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/unit/oltp_fast_path_test.cpp — Phase 6.2 OLTP Fast-Path & Cost/Cache Tests
+// tests/unit/oltp_fast_path_test.cpp — OLTP Fast-Path & Cost/Cache Tests
 // =============================================================================
 //
-// Unit tests covering Phase 6.2 (H5 & H6) HTAP hot-path optimizations:
-//   - H5.1: Static `PhysicalIndexScan::SupportsParallel()` point-lookup gate,
+// Unit tests covering HTAP hot-path optimizations:
+//   - Static `PhysicalIndexScan::SupportsParallel` point-lookup gate,
 //           range fallback bound caching, direct `Transaction::Get()` on 1-key
 //           PK & unique secondary lookups, and `chunk->capacity()` clamping.
 //   - H5.2: Clustered PK range scan cost calibration (`seq_page_cost = 1.0` +
@@ -98,7 +98,7 @@ std::string ExplainText(Session* sess, std::string_view sql,
 }
 
 // =============================================================================
-// H5.1: PhysicalIndexScan Static Parallel Gate, Direct Get() & Capacity Clamp
+// PhysicalIndexScan Static Parallel Gate, Direct Get & Capacity Clamp
 // =============================================================================
 
 TEST(OltpFastPathTest, H5IndexScanStaticParallelGateAndDirectGet) {

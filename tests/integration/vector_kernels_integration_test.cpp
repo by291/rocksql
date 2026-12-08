@@ -2,7 +2,7 @@
 // tests/integration/vector_kernels_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.2b (Bottleneck E1-b):
+// End-to-end embedded SQL integration tests for SIMD vector kernels:
 //   1. Multi-batch (> 2500 rows) chained conjunctive `WHERE` `AND` filters
 //      combining integer/float/numeric/date/timestamp/text comparisons,
 //      `IS NOT NULL`, `IS [NOT] DISTINCT FROM`, `LIKE`/`ILIKE`, RE2 `~`, and

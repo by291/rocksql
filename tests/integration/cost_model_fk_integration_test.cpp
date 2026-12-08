@@ -2,9 +2,9 @@
 // tests/integration/cost_model_fk_integration_test.cpp
 // =============================================================================
 //
-// End-to-end integration tests for Phase 4.3b (FK-PK Join Cardinality,
+// End-to-end integration tests for FK-PK Join Cardinality,
 // Row-Width / RocksDB LSM / `work_mem` Spill / Parallel DOP Cost Model, and
-// `TABLE_FUNC` / `SET_OP` Calibration):
+// `TABLE_FUNC` / `SET_OP` Calibration:
 //   1. `CompositeFkJoinOrderAndCardinalityAccuracy`:
 //      Verifies composite FK-PK join cardinality estimation (`~500` rows vs
 //      independent under-estimation), filtered parent scaling, and exact query

@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 2 SQL Parser & Binder Extensions
+// Unit tests for RockSQL SQL Parser & Binder Extensions
 // =============================================================================
 //
 // Covers:

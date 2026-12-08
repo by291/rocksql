@@ -848,7 +848,7 @@ TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
 }
 
 // =============================================================================
-// Phase 5.1a — Framed LZ4 Block Compression in TempBlockStream
+// Framed LZ4 Block Compression in TempBlockStream
 // =============================================================================
 
 namespace {

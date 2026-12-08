@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/storage_exec_bka_test.cpp — Phase 5.1b Storage & Exec Tests
+// tests/unit/storage_exec_bka_test.cpp — Storage & Exec Tests
 // =============================================================================
 //
-// Verifies Phase 5.1b storage-execution synergy deliverables in isolation:
+// Verifies storage-execution synergy deliverables in isolation:
 //   - Task 1: `cf_data` MVCC prefix Bloom filter (`MvccLogicalKeyPrefixTransform`),
 //     `NewDataIterator` (`total_order_seek = true`) vs `NewPointDataIterator`,
 //     and MVCC/RYOW/SSI-safe `Transaction::MultiGet()`.

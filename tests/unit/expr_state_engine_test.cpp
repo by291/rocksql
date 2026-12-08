@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/expr_state_engine_test.cpp — Phase 5.2a Expression Engine Tests
+// tests/unit/expr_state_engine_test.cpp — Expression Engine Tests
 // =============================================================================
 //
-// Verifies Phase 5.2a deliverables in isolation:
+// Verifies stateful expression engine components in isolation:
 //   - Task 1: `UnifiedVectorFormat`, `Vector::ToUnifiedFormat()`, and
 //     `Vector::ReleaseSharedRef()` (preventing cross-chunk CoW buffer pinning).
 //   - Task 2: `CompiledLikePattern` (6 fast-path kinds + UTF-8/escape parity)

@@ -2,11 +2,11 @@
 // tests/integration/olap_rewrites_integration_test.cpp
 // =============================================================================
 //
-// End-to-end embedded integration tests for Phase 4.5a:
+// End-to-end embedded integration tests for OLAP rewrites (eager agg, partitioned TopN, CTE cost, multi-index):
 //   1. Combined 4-pillar OLAP/OLTP synergy: Cost-Based CTE inlining + Eager
 //      Aggregation pushdown + Partitioned Top-N (`ROW_NUMBER`/`RANK` <= K) +
 //      Multi-Index `BitmapOr`/`BitmapAnd` with exact parity vs all-toggles-OFF.
-//   2. Prepared Generic Plan Cache invalidation across all 4 Phase 4.5a GUCs
+//   2. Prepared Generic Plan Cache invalidation across all 4 GUCs
 //      and `PlanCache` MVCC snapshot gating (`CollectPlanMaxIndexCreatedCommitTs`)
 //      for cached `MultiIndexScan`.
 //   3. MVCC RYOW (uncommitted inserts/updates/deletes) and `SERIALIZABLE` SSI

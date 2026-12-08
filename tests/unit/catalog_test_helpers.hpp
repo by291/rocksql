@@ -6,7 +6,7 @@
 //
 // Provides thin RAII transactional DDL wrappers around `Catalog::*InTxn(...)`
 // + `TxnManager::Commit(txn, catalog)` for unit and integration tests after
-// Wave 1c deleted legacy non-transactional `Catalog::Create*/Drop*/Alter*`
+// deleted legacy non-transactional `Catalog::Create*/Drop*/Alter*`
 // entry points.
 //
 // Two overload families are provided:

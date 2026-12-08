@@ -2,7 +2,7 @@
 // tests/integration/native_parallel_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.4a (Bottleneck E3-a:
+// End-to-end embedded SQL integration tests for native parallel execution:
 // Native `GlobalSourceState` / `PhysicalSource` / `PhysicalOperator` /
 // `PhysicalSink` Parallel Interfaces, Full-Operator Parallelism & OLTP
 // Protection Guardrails G1/G2):

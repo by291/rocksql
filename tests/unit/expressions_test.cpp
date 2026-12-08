@@ -1,4 +1,4 @@
-// Unit and end-to-end SQL expression tests for Milestone 3 Task 2:
+// Unit and end-to-end SQL expression tests for scalar functions, casts, and operators:
 //   - NUMERIC / DECIMAL[(p[,s])], DATE, TIMESTAMP parsing & TIMESTAMPTZ rejection
 //   - Exact checked NUMERIC(p, s) arithmetic (+, -, *, /, %), overflow & div-zero
 //   - DATE/TIMESTAMP comparisons and DATE +/- INT4, DATE - DATE arithmetic

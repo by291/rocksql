@@ -2,7 +2,7 @@
 # tests/e2e/test_expr_state_engine.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.2a end-to-end against live `rocksql-server` over the
+# Verifies stateful expression evaluation end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. Parameterized `LIKE` / `ILIKE` / RE2 `~` / `!~` / `~*` / `!~*` with
 #      prepared-statement `$1` pattern re-binding over multi-batch tables.

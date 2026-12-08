@@ -2,7 +2,7 @@
 # tests/e2e/test_memory_governance.py — Live Wire E2E Test
 # =============================================================================
 #
-# Exercises Phase 6.3 (H7 Unified Memory Governance & OLTP-Shielded Arbitration)
+# Exercises Unified Memory Governance & OLTP-Shielded Arbitration
 # over live PostgreSQL v3 TCP wire:
 #   1. `--total-memory-budget=67108864` (64 MiB): verifies `SHOW
 #      total_memory_budget` / `SHOW max_query_memory`, `55P02` rejection on

@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/vector_kernels_test.cpp — Phase 5.2b Vector Kernel Tests
+// tests/unit/vector_kernels_test.cpp — Vector Kernel Tests
 // =============================================================================
 //
-// Verifies Phase 5.2b deliverables in isolation:
+// Verifies SIMD vector kernels & fused selection in isolation:
 //   - Task 1: Shared unboxed `rocksql::scalar_cast` helpers and vectorized
 //     unboxed `CAST` (`expr_detail::EvalCastVectorized`) parity against
 //     `Value::CastTo`, boundary errors (`22003`, `22P02`, `22007`),

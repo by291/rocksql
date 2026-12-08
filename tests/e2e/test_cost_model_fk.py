@@ -2,7 +2,7 @@
 # tests/e2e/test_cost_model_fk.py — Cost Model & FK-PK Wire E2E
 # =============================================================================
 #
-# Verifies Phase 4.3b end-to-end against live `rocksql-server` over PostgreSQL
+# Verifies FK-PK cardinality & cost-model GUCs end-to-end against live `rocksql-server` over PostgreSQL
 # wire protocol (`psycopg`):
 #   1. `parallel_setup_cost` and `parallel_tuple_cost` GUCs (`SHOW`, `SET`,
 #      `SET LOCAL` savepoint rollback, `RESET`, and SQLSTATE `22023` error).

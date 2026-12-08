@@ -465,7 +465,7 @@ TEST_F(AggJoinSpillTest,
       "ORDER BY l.id ASC NULLS LAST, r.id ASC NULLS LAST");
   EXPECT_EQ(nlj_full.rows.size(), 35U);
 
-  // Phase 5.5b: ordered inequality `l.v < r.v` lowers to `RangeJoin`, while
+  // ordered inequality `l.v < r.v` lowers to `RangeJoin`, while
   // non-ordered `l.v <> r.v` continues to exercise compact `NestedLoopJoin`.
   const std::string nlj_plan = ExecExplainText(
       sess.get(),

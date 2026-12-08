@@ -2,8 +2,8 @@
 // tests/unit/physical_opt_stream_agg_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.4a (PhysicalOptimizer Decoupling, PhysicalStreamAgg,
-// PhysicalSortedDistinct, and Index-Only MIN/MAX Single-Seek):
+// Unit tests for PhysicalOptimizer, PhysicalStreamAgg,
+// PhysicalSortedDistinct, and Index-Only MIN/MAX Single-Seek:
 //   - Task 2: Direct operator, spill, Drain/Close, EXPLAIN, cost model, and
 //     zero-breaker pipeline compilation tests for `PhysicalStreamAgg` and
 //     `PhysicalSortedDistinct`.

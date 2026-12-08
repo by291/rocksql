@@ -1,4 +1,4 @@
-// Unit tests for Milestone 3 Task 1: Extended Types (NUMERIC(p,s), DATE, TIMESTAMP)
+// Unit tests for Extended Types (NUMERIC(p,s), DATE, TIMESTAMP)
 // across Status, LogicalType, Value, KeyCodec, RowCodec, Catalog, Vector, and PgWire.
 
 #include <gtest/gtest.h>

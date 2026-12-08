@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/psp_plan_cache_test.cpp — Phase 4.5b PSP Cache Unit Tests
+// tests/unit/psp_plan_cache_test.cpp — PSP Cache Unit Tests
 // =============================================================================
 //
 // Tests:

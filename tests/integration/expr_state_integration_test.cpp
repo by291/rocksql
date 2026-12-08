@@ -2,7 +2,7 @@
 // tests/integration/expr_state_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.2a:
+// End-to-end embedded SQL integration tests for stateful expression evaluation:
 //   1. All 14 migrated hot-path execution operators (`PhysicalSeqScan` fused
 //      filter, `PhysicalFilter`, `PhysicalProjection`, `PhysicalMultiIndexScan`,
 //      `HashJoin`, `NestedLoopJoin`, `IndexNestedLoopJoin`, `MergeJoin`,

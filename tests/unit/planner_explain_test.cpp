@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 2 Planner:
+// Unit tests for RockSQL Planner:
 //   - Index selection RBO (PK point/range, unique/secondary prefix matching,
 //     candidate ranking, flipped comparisons, bound tightening)
 //   - Residual filter soundness (NULL comparisons, !=, non-leading columns,

@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/htap_isolation_test.cpp — Phase 6.1 HTAP Isolation Bleed-Stop Unit Tests
+// tests/unit/htap_isolation_test.cpp — HTAP Isolation Bleed-Stop Unit Tests
 // =============================================================================
 //
-// Validates all four Phase 6.1 pillars:
+// Validates all four pillars:
 //   - H1: RocksDB shared LRU Block Cache, independent WriteBufferManager,
 //     CLI/env validation, and `ScanReadOptions` (`fill_cache = false`,
 //     `auto_readahead = true`) protecting hot OLTP cache residency during

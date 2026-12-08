@@ -2,7 +2,7 @@
 // tests/integration/storage_exec_bka_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.1b:
+// End-to-end embedded SQL integration tests for MVCC MultiGet, BKA-INLJ, and late materialization:
 //   1. Batched `PhysicalIndexScan` (PK `IN (...)` ASC/DESC, non-covering
 //      secondary index range `ASC`/`DESC` with `ORDER BY` sort elimination),
 //      `PhysicalMultiIndexScan` (`BITMAP_OR` / `BITMAP_AND`), and chunk-level

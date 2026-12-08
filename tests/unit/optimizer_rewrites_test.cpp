@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/optimizer_rewrites_test.cpp — Phase 4.2a Optimizer Rewrites Unit
+// tests/unit/optimizer_rewrites_test.cpp — Optimizer Rewrites Unit
 // Tests
 // =============================================================================
 
@@ -501,7 +501,7 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
     OptimizerContext ctx;
     ctx.catalog = db->catalog()->View();
     // Keep auto-materialized CTE anchors intact to verify Stage 2 predicate
-    // pushdown into `LogicalCteAnchor` (prior to Phase 4.5a CBO inlining).
+    // pushdown into `LogicalCteAnchor` (prior to CBO inlining).
     ctx.config.toggles.enable_cost_based_cte = false;
 
     // (a) Two-ref DEFAULT CTE where second branch folds to empty via FALSE ->
@@ -766,7 +766,7 @@ TEST(OptimizerRewritesTest,
     ctx.catalog = db->catalog()->View();
     ctx.stats = &stats;
     // Keep auto-materialized CTE anchor intact to verify Stage 2 pushdown
-    // idempotency (prior to Phase 4.5a CBO inlining of 1-ref anchors).
+    // idempotency (prior to CBO inlining of 1-ref anchors).
     ctx.config.toggles.enable_cost_based_cte = false;
 
     auto opt = OptimizeSql(

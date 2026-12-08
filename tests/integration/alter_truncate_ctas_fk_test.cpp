@@ -954,7 +954,7 @@ TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
 }
 
 // =============================================================================
-// Wave 2a: O(1) Metadata-Only `ADD/DROP COLUMN`, Multi-Version Evolution,
+// O(1) Metadata-Only `ADD/DROP COLUMN`, Multi-Version Evolution,
 // Spilled PK-Changing Streaming Rewrites, `UINT16_MAX` Wrap, & Cancellation
 // =============================================================================
 

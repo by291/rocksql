@@ -258,7 +258,7 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
 
   // Named `ANALYZE` emits upfront `SHARE_UPDATE_EXCLUSIVE`; bare `ANALYZE;`
   // emits empty upfront targets because `Session::ExecuteAnalyze` acquires
-  // per-table dynamic MDL one table at a time (Phase 6.4a H9-a).
+  // per-table dynamic MDL one table at a time.
   {
     auto named = ParseOne("ANALYZE s1.c_tbl");
     std::vector<MdlLockTarget> exp_named = {

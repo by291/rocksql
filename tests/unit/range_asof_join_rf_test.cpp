@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/range_asof_join_rf_test.cpp — Phase 5.5b Unit Tests
+// tests/unit/range_asof_join_rf_test.cpp — RangeJoin, As-Of Join & RF Unit Tests
 // =============================================================================
 //
-// Exercises all Phase 5.5b Executor v2 capabilities:
+// Exercises all Executor v2 capabilities:
 //   - Task 1: `PhysicalRangeJoin` (`SINGLE_INEQ`, `INTERVAL` Max-Hi Segment
 //             Tree, equi+band, all 6 join types, PG `FLOAT8 NaN` total order,
 //             `work_mem` block-spill, and parallel probe).

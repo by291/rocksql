@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 4 Task 6:
+// Integration tests for RockSQL virtual pg_catalog views:
 //   - Virtual `pg_catalog` tables (`pg_class`, `pg_namespace`, `pg_attribute`,
 //     `pg_type`, `pg_index`, `pg_am`, `pg_attrdef`, `pg_collation`,
 //     `pg_constraint`, `pg_inherits`, `pg_tablespace`)

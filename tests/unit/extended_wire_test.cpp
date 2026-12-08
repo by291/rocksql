@@ -2,7 +2,7 @@
 // tests/unit/extended_wire_test.cpp — PG v3 Extended Query Protocol Tests
 // =============================================================================
 //
-// Verifies Milestone 4 Task 2 across three layers:
+// Verifies Extended Query Protocol across three layers:
 //   1. `PgWire` Extended Query frontend/backend codecs & malformed-packet
 //      framing recovery (`08P01` `PROTOCOL_VIOLATION`) over `socketpair()`.
 //   2. `Session` prepared statements, parameter text binding, `Describe`,

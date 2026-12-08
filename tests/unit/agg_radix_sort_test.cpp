@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/agg_radix_sort_test.cpp — Phase 5.3b Unit Tests
+// tests/unit/agg_radix_sort_test.cpp — Batch HashAgg & Radix Sort Unit Tests
 // =============================================================================
 //
-// Verifies Phase 5.3b deliverables in isolation:
+// Verifies batch HashAgg & radix-sort components in isolation:
 //   - Task 1: `AggregateFunction::update_batch` and `combine_batch` exact
 //     parity against scalar `update` / `combine` across all 7 core aggregates
 //     (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BOOL_AND`, `BOOL_OR`), all types,

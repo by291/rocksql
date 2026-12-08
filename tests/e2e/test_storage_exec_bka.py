@@ -2,7 +2,7 @@
 # tests/e2e/test_storage_exec_bka.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 5.1b end-to-end against live `rocksql-server` over the
+# Verifies MVCC MultiGet, BKA-INLJ, and late materialization end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
 #   1. Batched PK `IN (...)`, non-covering secondary index range `ASC`/`DESC`
 #      with sort elimination, and `PhysicalMultiIndexScan` (`OR` / `AND`).

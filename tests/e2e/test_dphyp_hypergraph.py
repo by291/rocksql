@@ -2,7 +2,7 @@
 # tests/e2e/test_dphyp_hypergraph.py — Live Wire E2E
 # =============================================================================
 #
-# Verifies Phase 4.4b end-to-end against live `rocksql-server` over PostgreSQL
+# Verifies DPhyp hypergraph join ordering end-to-end against live `rocksql-server` over PostgreSQL
 # wire protocol (`psycopg`):
 #   1. Cross-outer-join DPhyp reordering `(a LEFT b) INNER c -> (a INNER c)
 #      LEFT b` with exact NULL-padded rows + `FULL OUTER JOIN` counterexample

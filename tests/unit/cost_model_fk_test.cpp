@@ -2,8 +2,8 @@
 // tests/unit/cost_model_fk_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.3b (FK-PK Cardinality & Storage / Memory /
-// Parallel-Aware Cost Model):
+// Unit tests for FK-PK Cardinality & Storage / Memory /
+// Parallel-Aware Cost Model:
 //   - Task 1: `ColumnStats::avg_width` collection across scalar/wide/composite
 //     types, JSON persistence & legacy compatibility, and tuple/index width
 //     estimators (`EstimateTableRowWidthBytes`, `EstimateSchemaRowWidthBytes`,
@@ -489,7 +489,7 @@ TEST(CostModelFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
   //    - `wide_small`: 100 rows x ~1,500B (~155 KiB > 64 KiB -> SPILLS as Build)
   //    - `narrow_more`: 150 rows x ~32B (~12 KiB <= 64 KiB -> FITS in memory!)
   //    Row-count-only orientation picks `wide_small` as Build (and spills);
-  //    Phase 4.3b flips Build side to `narrow_more`!
+  //    flips Build side to `narrow_more`!
   ExecOk(*sess,
          "CREATE TABLE wide_small ("
          "  id INT PRIMARY KEY,"

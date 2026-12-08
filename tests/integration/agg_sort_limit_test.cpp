@@ -1,5 +1,5 @@
 // =============================================================================
-// Integration tests for RockSQL Milestone 3 Task 6:
+// Integration tests for RockSQL aggregation, sorting, and limit execution:
 //   - Multi-pipeline DAG execution (`PipelineExecutor` + `OperatorTelemetry`)
 //   - `OperatorResult::HAVE_MORE_OUTPUT` fan-out streaming in `Pipeline::Execute`
 //   - `PhysicalHashAgg` (empty table ungrouped vs grouped, NULL == NULL,

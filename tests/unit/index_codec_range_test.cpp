@@ -1,4 +1,4 @@
-// Unit tests for Milestone 2 Task 1:
+// Unit tests for index key codec & range encoding:
 //   - SQLSTATE mappings (25P02, 25001, 42704, 42710)
 //   - KeyCodec DESC encoding/decoding (NULLS FIRST across all scalar types & multi-chunk TEXT)
 //   - Secondary/unique index key & value codecs, PG NULL semantics, DecodeTablePkValues

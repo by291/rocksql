@@ -3,7 +3,7 @@
 // MDL, Sharded SERIALIZABLE SSI & Short-Snapshot ANALYZE Integration Tests
 // =============================================================================
 //
-// End-to-end embedded integration verification for Phase 6.4a:
+// End-to-end embedded integration verification for sharded concurrency, MDL, and two-phase ANALYZE:
 //   1. HTAP Online MDL Matrix:
 //        - Long OLAP `SELECT` (`ACCESS_SHARE`) + concurrent `CREATE INDEX`
 //          (`SHARE_ROW_EXCLUSIVE`) + concurrent OLTP `SELECT` (`ACCESS_SHARE`)

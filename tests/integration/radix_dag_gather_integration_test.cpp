@@ -2,7 +2,7 @@
 // tests/integration/radix_dag_gather_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.4b (Bottleneck E3-b:
+// End-to-end embedded SQL integration tests for radix finalize, DAG scheduler, and fair pool:
 // Radix-Partitioned Parallel Finalize, Dependency-Driven DAG Pipeline
 // Scheduler, Yield-on-Full Bounded Parallel Streaming Gather & Fair Multi-Query
 // Pool):

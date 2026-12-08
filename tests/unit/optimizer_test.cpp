@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for RockSQL Milestone 3 Task 5:
+// Unit tests for RockSQL logical & physical optimizer:
 //   - Outer join predicate pushdown soundness (INNER/CROSS/LEFT/RIGHT/FULL)
 //   - Constant folding & boolean simplification (short-circuiting, identity laws)
 //   - Stats-aware CBO access-path costing (SeqScan vs IndexScan, covering vs
@@ -249,7 +249,7 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
 
   // 5. Pure CROSS and non-range non-equi joins lower to
   //    PhysicalNestedLoopJoinNode; ordered inequality joins (`<`) lower to
-  //    PhysicalRangeJoinNode (Phase 5.5b).
+  //    PhysicalRangeJoinNode.
   {
     auto p_cross = plan_phys("SELECT a.id, b.id FROM a CROSS JOIN b");
     EXPECT_EQ(p_cross->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN);
@@ -699,7 +699,7 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   ASSERT_NE(topn->order_by[0].expr, nullptr);
   EXPECT_EQ(topn->order_by[0].expr->kind, PhysicalExprKind::COLUMN_REF);
 
-  // Phase 4.2b eliminates the redundant `DISTINCT` above `GROUP BY d.name`
+  // eliminates the redundant `DISTINCT` above `GROUP BY d.name`
   // because `d.name` is already a strict unique key of the aggregate output.
   ASSERT_EQ(topn->children[0]->kind, PhysicalPlanKind::PROJECTION);
   const auto* proj =
@@ -722,7 +722,7 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   EXPECT_EQ(agg->aggregates.size(), 2u);
 
   // Verify column pruning inside emp (only dept_id and sal needed; id & age pruned!).
-  // Phase 4.2a EC range propagation pushes `d.id > 0` one-way into `emp` as a
+  // EC range propagation pushes `d.id > 0` one-way into `emp` as a
   // `PhysicalFilterNode(e.dept_id > 0)` above `PhysicalSeqScanNode(emp)`.
   const auto* hj = static_cast<const PhysicalHashJoinNode*>(agg->children[0].get());
   ASSERT_EQ(hj->kind, PhysicalPlanKind::HASH_JOIN);
@@ -752,7 +752,7 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
   };
   std::string exp_an = Planner::FormatExplain(*phys, &stats);
   EXPECT_NE(exp_an.find("TopN"), std::string::npos) << exp_an;
-  // Redundant `DISTINCT` over `GROUP BY d.name` is eliminated in Phase 4.2b.
+  // Redundant `DISTINCT` over `GROUP BY d.name` is eliminated by constraint rewrites.
   EXPECT_EQ(exp_an.find("Distinct"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashAgg"), std::string::npos) << exp_an;
   EXPECT_NE(exp_an.find("HashJoin"), std::string::npos) << exp_an;

@@ -2,8 +2,8 @@
 // tests/unit/eager_agg_partitioned_topn_test.cpp
 // =============================================================================
 //
-// Unit tests for Phase 4.5a Pillars 1 & 2:
-//   - Task 1: Phase 4.5a GUC toggles (`enable_eager_aggregation`,
+// Unit tests for Eager Aggregation & Partitioned TopN:
+//   - Task 1: GUC toggles (`enable_eager_aggregation`,
 //     `enable_partitioned_topn`, `enable_cost_based_cte`,
 //     `enable_multi_index_scan`) + Cost-Based Eager Aggregation (`INNER`,
 //     `LEFT` LHS/RHS, 1:M multiplicity, exact 128-bit `AVG(INT8)` overflow
@@ -147,7 +147,7 @@ QueryResult AssertEagerAggMatchesBaseline(Session& sess, std::string_view sql) {
 }
 
 // =============================================================================
-// Task 1: Phase 4.5a GUC Toggles
+// Task 1: GUC Toggles
 // =============================================================================
 
 TEST(EagerAggPartitionedTopNTest, OlapRewriteGucTogglesSetShowResetAndLocal) {

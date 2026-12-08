@@ -2,7 +2,7 @@
 // tests/integration/agg_radix_sort_integration_test.cpp — Integration
 // =============================================================================
 //
-// End-to-end embedded SQL integration tests for Phase 5.3b (Bottleneck E2-b:
+// End-to-end embedded SQL integration tests for batch HashAgg & radix sort:
 // Batch `HashAgg` (`update_batch`/`combine_batch` + Progressive `AggStateArena`),
 // Run-Batched `PhysicalStreamAgg`, 16B Normalized Sort Prefixes + Stable MSD
 // Radix `Sort`, and Column-Major `GatherToChunk` / `GatherRangeToChunk`):

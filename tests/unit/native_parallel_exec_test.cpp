@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/native_parallel_exec_test.cpp — Phase 5.4a Unit Tests
+// tests/unit/native_parallel_exec_test.cpp — Native Parallel Exec Unit Tests
 // =============================================================================
 //
-// Verifies Phase 5.4a deliverables in isolation:
+// Verifies native parallel source/operator/sink interfaces in isolation:
 //   - Task 1: Native virtual parallel lifecycle contracts (`GlobalSourceState`,
 //     `ParallelSourceRequest`, `PhysicalSource`/`PhysicalOperator`/
 //     `PhysicalSink` virtual hooks) driving custom mock operators with zero
