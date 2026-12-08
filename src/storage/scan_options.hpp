@@ -10,21 +10,16 @@
 // headers into upstream layers.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers (zero RocksDB or `txn/`
-//   dependencies).
+//   Depends ONLY on C++ standard library headers and `common/scan_direction.hpp`
+//   (zero RocksDB or `txn/` dependencies).
 // =============================================================================
 
 #include <cstddef>
 #include <cstdint>
 
-namespace rocksql {
+#include "common/scan_direction.hpp"
 
-// Logical key scan direction shared across spilled runs, `TxnWriteBuffer`,
-// `TxnIterator`, `Transaction::ScanRange`, and `IndexScanSpec`.
-enum class ScanDirection : uint8_t {
-  FORWARD = 0,
-  BACKWARD = 1,
-};
+namespace rocksql {
 
 // Storage scan I/O hint propagated through `Transaction::Scan*` and
 // `TxnIterator` so cold full-table OLAP scans, `ANALYZE`, `AUTO-ANALYZE`, and

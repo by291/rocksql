@@ -85,6 +85,7 @@ enum class SqlState {
   INVALID_SAVEPOINT_SPECIFICATION,      // 3B001: invalid_savepoint_specification
   SERIALIZATION_FAILURE,                // 40001: serialization_failure (MVCC write-write conflict)
   DEADLOCK_DETECTED,                    // 40P01: deadlock_detected
+  DISK_FULL,                            // 53100: disk_full
   OUT_OF_MEMORY,                        // 53200: out_of_memory
   TOO_MANY_CONNECTIONS,                 // 53300: too_many_connections
   CONFIGURATION_LIMIT_EXCEEDED,         // 53400: configuration_limit_exceeded
@@ -221,6 +222,8 @@ enum class SqlState {
       return "40001";
     case SqlState::DEADLOCK_DETECTED:
       return "40P01";
+    case SqlState::DISK_FULL:
+      return "53100";
     case SqlState::OUT_OF_MEMORY:
       return "53200";
     case SqlState::TOO_MANY_CONNECTIONS:

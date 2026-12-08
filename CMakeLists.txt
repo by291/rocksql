@@ -50,7 +50,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 # =============================================================================
 # Full-Stack Acyclic Static Library DAG (14 Libraries, 0 SCCs)
 # =============================================================================
-#   rocksql_common        (PUBLIC: fmt, spdlog, xxHash; PRIVATE: simdjson, re2, lz4, zstd)
+#   rocksql_common        (PUBLIC: fmt, spdlog, xxHash, unordered_dense; PRIVATE: simdjson, re2, lz4, zstd)
 #     ├── rocksql_runtime
 #     ├── rocksql_function
 #     ├── rocksql_parser  (PRIVATE: libpg-query)
@@ -69,6 +69,8 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 add_library(rocksql_common STATIC
   src/common/blocking_wait_scope.cpp
   src/common/composite_codec.cpp
+  src/common/io/sorted_spill_file.cpp
+  src/common/io/spill_engine.cpp
   src/common/io/temp_block_manager.cpp
   src/common/jsonb_utils.cpp
   src/common/logging.cpp
@@ -95,6 +97,7 @@ target_link_libraries(rocksql_common
     fmt::fmt
     spdlog::spdlog
     xxHash::xxhash
+    unordered_dense::unordered_dense
   PRIVATE
     simdjson::simdjson
     re2::re2
@@ -484,6 +487,7 @@ if(BUILD_TESTING)
     tests/unit/index_codec_range_test.cpp
     tests/unit/commit_watermark_tracker_test.cpp
     tests/unit/spill_store_test.cpp
+    tests/unit/spill_engine_test.cpp
     tests/unit/txn_write_buffer_test.cpp
     tests/unit/txn_mvcc_test.cpp
     tests/unit/lock_manager_test.cpp
