@@ -75,9 +75,12 @@ Database::~Database() {
   if (txn_manager_ != nullptr) {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
   }
-  // Detach the elastic BlockCache hook BEFORE `engine_` or `spill_engine_`
-  // begins tearing down so no residual memory release can invoke a stale
-  // `RocksEngine*`.
+  // Detach telemetry provider and elastic BlockCache hook strictly BEFORE
+  // `engine_` or `spill_engine_` begins tearing down so no concurrent scan or
+  // residual memory release can access a stale subsystem pointer.
+  if (catalog_ != nullptr) {
+    catalog_->SetTelemetryProvider(nullptr);
+  }
   if (memory_pool_ != nullptr) {
     memory_pool_->ClearElasticCacheHook();
   }
@@ -399,6 +402,7 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::move(engine), std::move(memory_pool), std::move(spill_engine),
       std::move(txn_manager), std::move(session_registry), std::move(catalog),
       std::move(resource_scheduler)));
+  db->catalog_->SetTelemetryProvider(db.get());
 
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(
@@ -475,6 +479,92 @@ DatabaseMemorySnapshot Database::GetMemorySnapshot() const noexcept {
   }
 
   return snap;
+}
+
+std::vector<MemoryPoolSnapshotRow> Database::SnapshotMemoryPools() const {
+  if (memory_pool_ == nullptr) {
+    return {};
+  }
+
+  const std::vector<MemoryPoolTierStats> tiers = memory_pool_->SnapshotTiers();
+  const uint32_t active_groups = memory_pool_->ActiveSpillableGroups();
+  const uint64_t elastic_cache = memory_pool_->CurrentElasticCacheBytes();
+
+  std::vector<MemoryPoolSnapshotRow> rows;
+  rows.reserve(tiers.size());
+  for (const MemoryPoolTierStats& tier : tiers) {
+    MemoryPoolSnapshotRow row;
+    row.pool_name = tier.name;
+    row.used_bytes = tier.used_bytes;
+    row.peak_bytes = tier.peak_bytes;
+    row.limit_bytes = tier.limit_bytes;
+    row.active_spillable_groups =
+        (tier.kind == MemoryPoolKind::ROOT ||
+         tier.kind == MemoryPoolKind::OLAP_SPILLABLE)
+            ? active_groups
+            : 0u;
+    row.elastic_block_cache_bytes =
+        (tier.kind == MemoryPoolKind::ROOT) ? elastic_cache : 0u;
+    rows.push_back(std::move(row));
+  }
+  return rows;
+}
+
+StorageStatsSnapshot Database::SnapshotStorageStats() const {
+  StorageStatsSnapshot out;
+  out.block_cache_min_bytes = block_cache_min_bytes_;
+  out.block_cache_max_bytes = block_cache_max_bytes_;
+
+  if (engine_ != nullptr) {
+    const RocksStorageStats rs = engine_->GetStorageStats();
+    out.block_cache_capacity_bytes = rs.block_cache_capacity_bytes;
+    out.block_cache_usage_bytes = rs.block_cache_usage_bytes;
+    out.block_cache_hits = rs.block_cache_hits;
+    out.block_cache_misses = rs.block_cache_misses;
+    out.write_buffer_capacity_bytes = rs.write_buffer_capacity_bytes;
+    out.write_buffer_usage_bytes = rs.write_buffer_usage_bytes;
+    out.l0_file_count = rs.l0_file_count;
+    out.pending_compaction_bytes = rs.pending_compaction_bytes;
+    out.is_write_stopped = rs.is_write_stopped;
+    out.delayed_write_rate_bps = rs.delayed_write_rate_bps;
+    out.total_sst_bytes = rs.total_sst_bytes;
+    out.full_history_ts_low = engine_->FullHistoryTsLow();
+  }
+
+  if (txn_manager_ != nullptr) {
+    out.current_ts = txn_manager_->CurrentTimestamp();
+    out.oldest_active_read_ts = txn_manager_->OldestActiveReadTs();
+  }
+
+  if (catalog_ != nullptr) {
+    out.pending_deferred_drops =
+        static_cast<uint64_t>(catalog_->PendingDeferredDropCount());
+  }
+
+  return out;
+}
+
+SpillStatsSnapshot Database::SnapshotSpillStats() const {
+  SpillStatsSnapshot out;
+  if (spill_engine_ == nullptr) {
+    return out;
+  }
+
+  const SpillEngineStats ss = spill_engine_->GetStats();
+  out.active_blocks = ss.active_blocks;
+  out.resident_blocks = ss.resident_blocks;
+  out.pinned_blocks = ss.pinned_blocks;
+  out.resident_bytes = ss.resident_bytes;
+  out.live_disk_bytes = ss.live_disk_bytes;
+  out.max_disk_bytes = ss.max_disk_bytes;
+  out.total_spilled_bytes_disk = ss.total_spilled_bytes_disk;
+  out.total_spilled_bytes_raw = ss.total_spilled_bytes_raw;
+  out.eviction_count = ss.eviction_count;
+  out.reload_count = ss.reload_count;
+  out.active_stream_files = ss.active_stream_files;
+  out.active_sorted_files = ss.active_sorted_files;
+  out.write_rate_limit_bps = ss.write_rate_limit_bps;
+  return out;
 }
 
 Result<GcStats> Database::RunVacuum() {

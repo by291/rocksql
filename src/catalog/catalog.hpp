@@ -43,6 +43,7 @@ class Catalog;
 class CatalogStore;
 class CatalogView;
 class DeferredDropQueue;
+class EngineTelemetryProvider;
 class LockManager;
 class RocksEngine;
 class SequenceManager;
@@ -145,6 +146,13 @@ class Catalog final : public TxnCommitParticipant {
   }
   [[nodiscard]] SsiManager* ssi_manager() const noexcept {
     return ssi_manager_;
+  }
+
+  void SetTelemetryProvider(EngineTelemetryProvider* provider) noexcept {
+    telemetry_provider_ = provider;
+  }
+  [[nodiscard]] EngineTelemetryProvider* telemetry_provider() const noexcept {
+    return telemetry_provider_;
   }
 
   // --- Deferred Physical Drop Queue ----------------------------------------
@@ -442,6 +450,7 @@ class Catalog final : public TxnCommitParticipant {
   SessionRegistry* session_registry_ = nullptr;
   LockManager* lock_manager_ = nullptr;
   SsiManager* ssi_manager_ = nullptr;
+  EngineTelemetryProvider* telemetry_provider_ = nullptr;
 };
 
 // Lightweight, zero-allocation value handle binding a `Catalog` to an explicit
@@ -702,6 +711,9 @@ class CatalogView {
   }
   [[nodiscard]] SsiManager* ssi_manager() const noexcept {
     return catalog_->ssi_manager();
+  }
+  [[nodiscard]] EngineTelemetryProvider* telemetry_provider() const noexcept {
+    return catalog_->telemetry_provider();
   }
 
  private:

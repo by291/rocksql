@@ -14,9 +14,14 @@
 //   3. `pg_index`         — primary-key and secondary index key metadata
 //   4. `pg_stat_activity` — live session states, timestamps, XIDs, and queries
 //   5. `pg_locks`         — live row-level locks & SSI `SIReadLock` predicates
-//   6. `pg_attrdef`       — column default expressions
-//   7. `pg_constraint`    — PK, UNIQUE, CHECK, FK constraints
-//   8. `pg_views`         — user views
+//   6. `pg_attrdef`            — column default expressions
+//   7. `pg_constraint`         — PK, UNIQUE, CHECK, FK constraints
+//   8. `pg_views`              — user views
+//   9. `pg_statistic_ext`      — extended statistics definitions
+//  10. `pg_stats_ext`          — formatted extended statistics summaries
+//  11. `rocksql_memory_pools`  — live memory pool tier usage & elastic cache
+//  12. `rocksql_storage_stats` — live RocksDB cache, WBM, compaction, & GC watermarks
+//  13. `rocksql_spill_stats`   — live spill block, disk quota, & rate-limit telemetry
 //
 // Each relation keeps its column schema, row-count estimator, and row
 // synthesizer immediately adjacent so column alignment can be verified at a
@@ -29,12 +34,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/engine_telemetry.hpp"
 #include "common/session_activity.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
@@ -1556,6 +1563,159 @@ std::vector<std::vector<Value>> MaterializePgStatsExt(
   return rows;
 }
 
+// =============================================================================
+// 11. rocksql_memory_pools / rocksql_storage_stats / rocksql_spill_stats
+// =============================================================================
+
+int64_t ClampUint64ToInt8(uint64_t value) noexcept {
+  constexpr uint64_t kMaxSigned =
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+  return static_cast<int64_t>(std::min(value, kMaxSigned));
+}
+
+int32_t ClampUint32ToInt4(uint32_t value) noexcept {
+  constexpr uint32_t kMaxSigned =
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  return static_cast<int32_t>(std::min(value, kMaxSigned));
+}
+
+const VirtualColumnDef kRocksqlMemoryPoolsCols[] = {
+    {"pool_name", LogicalType{TypeId::TEXT}},
+    {"used_bytes", LogicalType{TypeId::INT8}},
+    {"peak_bytes", LogicalType{TypeId::INT8}},
+    {"limit_bytes", LogicalType{TypeId::INT8}},
+    {"active_spillable_groups", LogicalType{TypeId::INT4}},
+    {"elastic_block_cache_bytes", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlMemoryPoolsRows(const CatalogView& /*catalog*/) noexcept {
+  return 6.0;
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlMemoryPools(
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<MemoryPoolSnapshotRow> snaps =
+      catalog.telemetry_provider()->SnapshotMemoryPools();
+  rows.reserve(snaps.size());
+  for (const MemoryPoolSnapshotRow& snap : snaps) {
+    const std::vector<Value> full_row = {
+        Value::MakeText(snap.pool_name),
+        Value::MakeInt8(ClampUint64ToInt8(snap.used_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(snap.peak_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(snap.limit_bytes)),
+        Value::MakeInt4(ClampUint32ToInt4(snap.active_spillable_groups)),
+        Value::MakeInt8(ClampUint64ToInt8(snap.elastic_block_cache_bytes)),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+const VirtualColumnDef kRocksqlStorageStatsCols[] = {
+    {"block_cache_capacity_bytes", LogicalType{TypeId::INT8}},
+    {"block_cache_min_bytes", LogicalType{TypeId::INT8}},
+    {"block_cache_max_bytes", LogicalType{TypeId::INT8}},
+    {"block_cache_usage_bytes", LogicalType{TypeId::INT8}},
+    {"block_cache_hits", LogicalType{TypeId::INT8}},
+    {"block_cache_misses", LogicalType{TypeId::INT8}},
+    {"write_buffer_capacity_bytes", LogicalType{TypeId::INT8}},
+    {"write_buffer_usage_bytes", LogicalType{TypeId::INT8}},
+    {"l0_file_count", LogicalType{TypeId::INT8}},
+    {"pending_compaction_bytes", LogicalType{TypeId::INT8}},
+    {"is_write_stopped", LogicalType{TypeId::BOOLEAN}},
+    {"delayed_write_rate_bps", LogicalType{TypeId::INT8}},
+    {"total_sst_bytes", LogicalType{TypeId::INT8}},
+    {"current_ts", LogicalType{TypeId::INT8}},
+    {"oldest_active_read_ts", LogicalType{TypeId::INT8}},
+    {"full_history_ts_low", LogicalType{TypeId::INT8}},
+    {"pending_deferred_drops", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlSingleRow(const CatalogView& /*catalog*/) noexcept {
+  return 1.0;
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlStorageStats(
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const StorageStatsSnapshot s =
+      catalog.telemetry_provider()->SnapshotStorageStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_capacity_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_min_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_max_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_usage_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_hits)),
+      Value::MakeInt8(ClampUint64ToInt8(s.block_cache_misses)),
+      Value::MakeInt8(ClampUint64ToInt8(s.write_buffer_capacity_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.write_buffer_usage_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.l0_file_count)),
+      Value::MakeInt8(ClampUint64ToInt8(s.pending_compaction_bytes)),
+      Value::MakeBool(s.is_write_stopped),
+      Value::MakeInt8(ClampUint64ToInt8(s.delayed_write_rate_bps)),
+      Value::MakeInt8(ClampUint64ToInt8(s.total_sst_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.current_ts)),
+      Value::MakeInt8(ClampUint64ToInt8(s.oldest_active_read_ts)),
+      Value::MakeInt8(ClampUint64ToInt8(s.full_history_ts_low)),
+      Value::MakeInt8(ClampUint64ToInt8(s.pending_deferred_drops)),
+  };
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
+}
+
+const VirtualColumnDef kRocksqlSpillStatsCols[] = {
+    {"active_blocks", LogicalType{TypeId::INT8}},
+    {"resident_blocks", LogicalType{TypeId::INT8}},
+    {"pinned_blocks", LogicalType{TypeId::INT8}},
+    {"resident_bytes", LogicalType{TypeId::INT8}},
+    {"live_disk_bytes", LogicalType{TypeId::INT8}},
+    {"max_disk_bytes", LogicalType{TypeId::INT8}},
+    {"total_spilled_bytes_disk", LogicalType{TypeId::INT8}},
+    {"total_spilled_bytes_raw", LogicalType{TypeId::INT8}},
+    {"eviction_count", LogicalType{TypeId::INT8}},
+    {"reload_count", LogicalType{TypeId::INT8}},
+    {"active_stream_files", LogicalType{TypeId::INT8}},
+    {"active_sorted_files", LogicalType{TypeId::INT8}},
+    {"write_rate_limit_bps", LogicalType{TypeId::INT8}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlSpillStats(
+    const CatalogView& catalog, std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const SpillStatsSnapshot s =
+      catalog.telemetry_provider()->SnapshotSpillStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt8(ClampUint64ToInt8(s.active_blocks)),
+      Value::MakeInt8(ClampUint64ToInt8(s.resident_blocks)),
+      Value::MakeInt8(ClampUint64ToInt8(s.pinned_blocks)),
+      Value::MakeInt8(ClampUint64ToInt8(s.resident_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.live_disk_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.max_disk_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(s.total_spilled_bytes_disk)),
+      Value::MakeInt8(ClampUint64ToInt8(s.total_spilled_bytes_raw)),
+      Value::MakeInt8(ClampUint64ToInt8(s.eviction_count)),
+      Value::MakeInt8(ClampUint64ToInt8(s.reload_count)),
+      Value::MakeInt8(ClampUint64ToInt8(s.active_stream_files)),
+      Value::MakeInt8(ClampUint64ToInt8(s.active_sorted_files)),
+      Value::MakeInt8(ClampUint64ToInt8(s.write_rate_limit_bps)),
+  };
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1645,6 +1805,27 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgStatsExtCols,
       .estimate_rows = &EstimatePgStatisticExtRows,
       .materialize = &MaterializePgStatsExt,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_memory_pools",
+      .columns = kRocksqlMemoryPoolsCols,
+      .estimate_rows = &EstimateRocksqlMemoryPoolsRows,
+      .materialize = &MaterializeRocksqlMemoryPools,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_storage_stats",
+      .columns = kRocksqlStorageStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlStorageStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_spill_stats",
+      .columns = kRocksqlSpillStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlSpillStats,
   });
 }
 

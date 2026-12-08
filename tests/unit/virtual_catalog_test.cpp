@@ -57,10 +57,10 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 24 PostgreSQL compatibility virtual relations must be registered
-  // (including live `pg_namespace`, `pg_views`, `pg_statistic_ext`, and
-  // `pg_stats_ext`).
-  EXPECT_EQ(all.size(), 24u);
+  // All 27 PostgreSQL compatibility and telemetry virtual relations must be
+  // registered (including live `pg_namespace`, `pg_views`, `pg_statistic_ext`,
+  // `pg_stats_ext`, and `rocksql_*` telemetry views).
+  EXPECT_EQ(all.size(), 27u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -430,4 +430,186 @@ TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
   ASSERT_TRUE(s1->Execute("COMMIT").ok());
   ddl_waiter.join();
   ASSERT_TRUE(ddl_thread_res.ok()) << ddl_thread_res.status().message();
+}
+
+TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
+  const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
+
+  const VirtualTable* mem_tbl = registry.Lookup("rocksql_memory_pools");
+  const VirtualTable* stg_tbl = registry.Lookup("rocksql_storage_stats");
+  const VirtualTable* spl_tbl = registry.Lookup("rocksql_spill_stats");
+  ASSERT_NE(mem_tbl, nullptr);
+  ASSERT_NE(stg_tbl, nullptr);
+  ASSERT_NE(spl_tbl, nullptr);
+
+  // Verify exact column schemas against specification.
+  const std::vector<std::pair<std::string_view, TypeId>> expected_mem_cols = {
+      {"pool_name", TypeId::TEXT},
+      {"used_bytes", TypeId::INT8},
+      {"peak_bytes", TypeId::INT8},
+      {"limit_bytes", TypeId::INT8},
+      {"active_spillable_groups", TypeId::INT4},
+      {"elastic_block_cache_bytes", TypeId::INT8},
+  };
+  ASSERT_EQ(mem_tbl->columns.size(), expected_mem_cols.size());
+  for (size_t i = 0; i < expected_mem_cols.size(); ++i) {
+    EXPECT_EQ(mem_tbl->columns[i].name, expected_mem_cols[i].first);
+    EXPECT_EQ(mem_tbl->columns[i].type.id, expected_mem_cols[i].second);
+  }
+
+  const std::vector<std::pair<std::string_view, TypeId>> expected_stg_cols = {
+      {"block_cache_capacity_bytes", TypeId::INT8},
+      {"block_cache_min_bytes", TypeId::INT8},
+      {"block_cache_max_bytes", TypeId::INT8},
+      {"block_cache_usage_bytes", TypeId::INT8},
+      {"block_cache_hits", TypeId::INT8},
+      {"block_cache_misses", TypeId::INT8},
+      {"write_buffer_capacity_bytes", TypeId::INT8},
+      {"write_buffer_usage_bytes", TypeId::INT8},
+      {"l0_file_count", TypeId::INT8},
+      {"pending_compaction_bytes", TypeId::INT8},
+      {"is_write_stopped", TypeId::BOOLEAN},
+      {"delayed_write_rate_bps", TypeId::INT8},
+      {"total_sst_bytes", TypeId::INT8},
+      {"current_ts", TypeId::INT8},
+      {"oldest_active_read_ts", TypeId::INT8},
+      {"full_history_ts_low", TypeId::INT8},
+      {"pending_deferred_drops", TypeId::INT8},
+  };
+  ASSERT_EQ(stg_tbl->columns.size(), expected_stg_cols.size());
+  for (size_t i = 0; i < expected_stg_cols.size(); ++i) {
+    EXPECT_EQ(stg_tbl->columns[i].name, expected_stg_cols[i].first);
+    EXPECT_EQ(stg_tbl->columns[i].type.id, expected_stg_cols[i].second);
+  }
+
+  const std::vector<std::pair<std::string_view, TypeId>> expected_spl_cols = {
+      {"active_blocks", TypeId::INT8},
+      {"resident_blocks", TypeId::INT8},
+      {"pinned_blocks", TypeId::INT8},
+      {"resident_bytes", TypeId::INT8},
+      {"live_disk_bytes", TypeId::INT8},
+      {"max_disk_bytes", TypeId::INT8},
+      {"total_spilled_bytes_disk", TypeId::INT8},
+      {"total_spilled_bytes_raw", TypeId::INT8},
+      {"eviction_count", TypeId::INT8},
+      {"reload_count", TypeId::INT8},
+      {"active_stream_files", TypeId::INT8},
+      {"active_sorted_files", TypeId::INT8},
+      {"write_rate_limit_bps", TypeId::INT8},
+  };
+  ASSERT_EQ(spl_tbl->columns.size(), expected_spl_cols.size());
+  for (size_t i = 0; i < expected_spl_cols.size(); ++i) {
+    EXPECT_EQ(spl_tbl->columns[i].name, expected_spl_cols[i].first);
+    EXPECT_EQ(spl_tbl->columns[i].type.id, expected_spl_cols[i].second);
+  }
+
+  constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+  ScopedVirtualTestDir dir("rocksql_telemetry_views_test");
+  DbConfig cfg;
+  cfg.data_dir = dir.path.string();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.total_memory_budget_bytes = 64ULL * kMiB;
+  cfg.temp_file_limit_bytes = 256ULL * kMiB;
+  cfg.spill_io_limit_bytes_per_sec = 50ULL * kMiB;
+  cfg.rocksdb_rate_limit_bytes_per_sec = 100ULL * kMiB;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  ASSERT_TRUE(
+      sess->Execute("CREATE TABLE tel_t (id INT PRIMARY KEY, v TEXT)").ok());
+  ASSERT_TRUE(sess->Execute("INSERT INTO tel_t VALUES (1, 'alpha')").ok());
+  ASSERT_TRUE(sess->Execute("SELECT v FROM tel_t WHERE id = 1").ok());
+
+  // 1. pg_catalog.rocksql_memory_pools -> 6 tier rows.
+  auto mem_res = sess->Execute("SELECT * FROM pg_catalog.rocksql_memory_pools");
+  ASSERT_TRUE(mem_res.ok()) << mem_res.status().message();
+  ASSERT_EQ(mem_res.value().size(), 1u);
+  const auto& mem_rows = mem_res.value()[0].rows;
+  ASSERT_EQ(mem_rows.size(), 6u);
+
+  const std::vector<std::string> expected_tiers = {
+      "root",          "oltp_shielded", "olap_spillable",
+      "non_spillable", "txn_write",     "columnar_cache",
+  };
+  for (size_t i = 0; i < expected_tiers.size(); ++i) {
+    ASSERT_EQ(mem_rows[i].size(), 6u);
+    EXPECT_EQ(mem_rows[i][0].GetText(), expected_tiers[i]);
+    EXPECT_FALSE(mem_rows[i][1].IsNull());
+    EXPECT_FALSE(mem_rows[i][2].IsNull());
+    EXPECT_FALSE(mem_rows[i][3].IsNull());
+    EXPECT_FALSE(mem_rows[i][4].IsNull());
+    EXPECT_FALSE(mem_rows[i][5].IsNull());
+  }
+  EXPECT_EQ(mem_rows[0][3].GetInt8(), static_cast<int64_t>(32ULL * kMiB));
+  EXPECT_EQ(mem_rows[0][5].GetInt8(), static_cast<int64_t>(32ULL * kMiB));
+
+  // 2. pg_catalog.rocksql_storage_stats -> 1 summary row with live bounds.
+  auto stg_res =
+      sess->Execute("SELECT * FROM pg_catalog.rocksql_storage_stats");
+  ASSERT_TRUE(stg_res.ok()) << stg_res.status().message();
+  ASSERT_EQ(stg_res.value().size(), 1u);
+  ASSERT_EQ(stg_res.value()[0].rows.size(), 1u);
+  const auto& stg_row = stg_res.value()[0].rows[0];
+  ASSERT_EQ(stg_row.size(), 17u);
+  for (size_t i = 0; i < stg_row.size(); ++i) {
+    EXPECT_FALSE(stg_row[i].IsNull()) << "column " << i;
+  }
+  EXPECT_EQ(stg_row[0].GetInt8(), static_cast<int64_t>(32ULL * kMiB));
+  EXPECT_EQ(stg_row[1].GetInt8(), static_cast<int64_t>(16ULL * kMiB));
+  EXPECT_EQ(stg_row[2].GetInt8(), static_cast<int64_t>(32ULL * kMiB));
+  EXPECT_GT(stg_row[13].GetInt8(), 0);  // current_ts > 0 after DDL/DML
+
+  // 3. pg_catalog.rocksql_spill_stats -> 1 summary row.
+  auto spl_res = sess->Execute("SELECT * FROM pg_catalog.rocksql_spill_stats");
+  ASSERT_TRUE(spl_res.ok()) << spl_res.status().message();
+  ASSERT_EQ(spl_res.value().size(), 1u);
+  ASSERT_EQ(spl_res.value()[0].rows.size(), 1u);
+  const auto& spl_row = spl_res.value()[0].rows[0];
+  ASSERT_EQ(spl_row.size(), 13u);
+  for (size_t i = 0; i < spl_row.size(); ++i) {
+    EXPECT_FALSE(spl_row[i].IsNull()) << "column " << i;
+  }
+  EXPECT_EQ(spl_row[5].GetInt8(), static_cast<int64_t>(256ULL * kMiB));
+  EXPECT_EQ(spl_row[12].GetInt8(), static_cast<int64_t>(50ULL * kMiB));
+
+  // 4. POSTMASTER_RO SHOW GUCs & 55P02 rejection on SET.
+  auto check_show = [&](const std::string& guc) -> std::string {
+    auto r = sess->Execute("SHOW " + guc);
+    EXPECT_TRUE(r.ok()) << guc << ": " << (r.ok() ? "" : r.status().message());
+    if (!r.ok() || r.value().empty() || r.value()[0].rows.empty()) {
+      return {};
+    }
+    return r.value()[0].rows[0][0].GetText();
+  };
+
+  EXPECT_EQ(check_show("block_cache_bytes"), "32MB");
+  EXPECT_EQ(check_show("temp_file_limit"), "256MB");
+  EXPECT_EQ(check_show("rocksdb_rate_limit_bytes_per_sec"),
+            std::to_string(100ULL * kMiB));
+  EXPECT_EQ(check_show("spill_io_limit_bytes_per_sec"),
+            std::to_string(50ULL * kMiB));
+  EXPECT_FALSE(check_show("rocksdb_write_buffer_bytes").empty());
+  EXPECT_EQ(check_show("rocksdb_max_background_jobs"), "0");
+  EXPECT_EQ(check_show("gc_interval_ms"), "0");
+  EXPECT_EQ(check_show("auto_analyze_interval_ms"), "0");
+
+  for (const char* ro_guc : {
+           "block_cache_bytes",
+           "rocksdb_write_buffer_bytes",
+           "rocksdb_max_background_jobs",
+           "rocksdb_rate_limit_bytes_per_sec",
+           "temp_file_limit",
+           "spill_io_limit_bytes_per_sec",
+           "gc_interval_ms",
+           "auto_analyze_interval_ms",
+       }) {
+    auto set_res = sess->Execute(std::string("SET ") + ro_guc + " = '1'");
+    ASSERT_FALSE(set_res.ok()) << ro_guc;
+    EXPECT_EQ(set_res.status().sql_state(), SqlState::CANT_CHANGE_RUNTIME_PARAM)
+        << ro_guc;
+  }
 }

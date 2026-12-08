@@ -27,6 +27,7 @@
 #include <string_view>
 
 #include "common/config.hpp"
+#include "common/engine_telemetry.hpp"
 #include "common/io/spill_engine.hpp"
 #include "common/session_activity.hpp"
 #include "common/status.hpp"
@@ -85,7 +86,7 @@ struct DatabaseMemorySnapshot {
   uint64_t rocksdb_write_buffer_usage_bytes = 0;
 };
 
-class Database {
+class Database final : public EngineTelemetryProvider {
  public:
   ~Database();
 
@@ -155,6 +156,13 @@ class Database {
   // and live resident bytes across `RootMemoryPool`, `TxnWriteBuffer`, and
   // RocksDB's `BlockCache` + `WriteBufferManager`.
   [[nodiscard]] DatabaseMemorySnapshot GetMemorySnapshot() const noexcept;
+
+  // `EngineTelemetryProvider` implementation backing live
+  // `pg_catalog.rocksql_{memory_pools,storage_stats,spill_stats}` views.
+  [[nodiscard]] std::vector<MemoryPoolSnapshotRow> SnapshotMemoryPools()
+      const override;
+  [[nodiscard]] StorageStatsSnapshot SnapshotStorageStats() const override;
+  [[nodiscard]] SpillStatsSnapshot SnapshotSpillStats() const override;
 
  private:
   Database(DbConfig config, std::string spill_dir,
