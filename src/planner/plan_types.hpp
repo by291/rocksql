@@ -75,6 +75,55 @@ inline constexpr double kTupleHeaderOverheadBytes = 24.0;
     const TableCatalogEntry& table,
     const std::optional<TableStats>& tbl_stats) noexcept;
 
+// Estimates average byte width of ONLY `projected_col_indices` (omitting the
+// row-store 24B `kTupleHeaderOverheadBytes`), floored at 4.0B for 0-column
+// `COUNT(*)` scans. Used by columnar/PAX access paths so I/O scales linearly
+// with projected columns rather than full table width.
+[[nodiscard]] double EstimateProjectedColumnsWidthBytes(
+    const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices,
+    const std::optional<TableStats>& tbl_stats) noexcept;
+
+// -----------------------------------------------------------------------------
+// Dual-Format Storage Access-Path Descriptor
+// -----------------------------------------------------------------------------
+
+// Classifies the physical table/index access strategy evaluated by `CostModel`
+// and lowered into scan nodes, decoupling storage-engine assumptions from
+// generic cost formulas.
+enum class AccessPathKind : uint8_t {
+  ROW_SEQ_SCAN = 0,              // Full clustered row-store table scan (`cf_data`)
+  PK_POINT_GET = 1,              // Clustered PK point lookup (`Get` / `MultiGet`)
+  PK_RANGE_SCAN = 2,             // Clustered PK contiguous range scan (`cf_data`)
+  SECONDARY_INDEX_COVERING = 3,  // Index-only secondary scan (`cf_index`)
+  SECONDARY_INDEX_LOOKUP = 4,    // Secondary scan (`cf_index`) + PK lookup (`cf_data`)
+  COLUMNAR_SCAN = 5,             // Projected-column scan over columnar/PAX row groups
+};
+
+// Format-agnostic scan access-path descriptor replacing scattered boolean flags
+// (`is_pk_point_get`, `is_pk_range`, `no_extra_lookup`) and hardcoded full-row
+// width assumptions across `CostModel`, `IndexSelection`, and `PhysicalOptimizer`.
+struct StorageAccessPath {
+  StorageFormat format = StorageFormat::ROW_ROCKSDB;
+  AccessPathKind kind = AccessPathKind::ROW_SEQ_SCAN;
+
+  double estimated_scan_rows = 1.0;
+  size_t range_count = 1;
+
+  // Full row width in bytes (used for row-store `cf_data` reads & base lookups).
+  double table_row_width_bytes = 64.0;
+  // Effective width read per row by this path:
+  //   - `ROW_SEQ_SCAN` / `PK_*`: `table_row_width_bytes`
+  //   - `SECONDARY_INDEX_*`: index key entry width
+  //   - `COLUMNAR_SCAN`: projected columns width ONLY (no 24B row header)
+  double access_width_bytes = 64.0;
+
+  // Fraction of row groups pruned by columnar min/max zone maps (`[0.0, 1.0)`).
+  double zone_map_skip_ratio = 0.0;
+  bool preserves_order = false;
+  bool supports_parallel = true;
+};
+
 // -----------------------------------------------------------------------------
 // Index-Scan & Operator Discriminator Types
 // -----------------------------------------------------------------------------

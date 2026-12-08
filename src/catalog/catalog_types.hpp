@@ -36,6 +36,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "storage/row_codec.hpp"
+#include "storage/storage_access.hpp"
 
 namespace rocksql {
 
@@ -445,6 +446,11 @@ struct TableCatalogEntry {
   // `cf_data`. Cleared on any full-table rewrite.
   std::vector<SchemaVersionEntry> schema_history = {};
 
+  // Persisted physical storage engine format backing this table. Defaults to
+  // `ROW_ROCKSDB` (RocksDB clustered row store); `COLUMNAR_PAX` enables
+  // projected-column scan costing and `[columnar]` EXPLAIN annotation.
+  StorageFormat storage_format = StorageFormat::ROW_ROCKSDB;
+
   // Derived, non-persisted zero-allocation lookup table built deterministically
   // from `(columns, schema_history)` by `RefreshEvolutionLayouts()`. Sorted
   // ascending by `RowVersionLayout::schema_version`.
@@ -465,7 +471,8 @@ struct TableCatalogEntry {
            check_constraints == o.check_constraints &&
            foreign_keys == o.foreign_keys &&
            extended_stats == o.extended_stats &&
-           schema_history == o.schema_history;
+           schema_history == o.schema_history &&
+           storage_format == o.storage_format;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,

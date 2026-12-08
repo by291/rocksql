@@ -1949,3 +1949,51 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
 
   std::filesystem::remove_all(tmp);
 }
+
+TEST(CatalogTest, TableStorageFormatProtobufRoundTripAndValidation) {
+  TableCatalogEntry row_tbl;
+  row_tbl.table_id = 42;
+  row_tbl.schema_name = "public";
+  row_tbl.table_name = "metrics";
+  row_tbl.schema_version = 1;
+  row_tbl.next_col_id = 2;
+  row_tbl.columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "val", LogicalType{TypeId::INT8}, true},
+  };
+  row_tbl.pk_col_indices = {0};
+
+  // 1. Default `ROW_ROCKSDB` omits proto3 tag 18 on the wire and round-trips
+  //    cleanly (matching legacy catalog entries persisted before tag 18).
+  EXPECT_EQ(row_tbl.storage_format, StorageFormat::ROW_ROCKSDB);
+  auto row_bytes = catalog_detail::SerializeTableProto(row_tbl);
+  ASSERT_TRUE(row_bytes.ok()) << row_bytes.status().message();
+  auto row_dec = catalog_detail::DeserializeTableProto(row_bytes.value(), 42);
+  ASSERT_TRUE(row_dec.ok()) << row_dec.status().message();
+  EXPECT_EQ(row_dec.value().storage_format, StorageFormat::ROW_ROCKSDB);
+  EXPECT_EQ(row_dec.value(), row_tbl);
+
+  // 2. `COLUMNAR_PAX` persists via tag 18, round-trips faithfully, and is
+  //    distinguished by `TableCatalogEntry::operator==`.
+  TableCatalogEntry col_tbl = row_tbl;
+  col_tbl.storage_format = StorageFormat::COLUMNAR_PAX;
+  EXPECT_FALSE(col_tbl == row_tbl);
+
+  auto col_bytes = catalog_detail::SerializeTableProto(col_tbl);
+  ASSERT_TRUE(col_bytes.ok()) << col_bytes.status().message();
+  auto col_dec = catalog_detail::DeserializeTableProto(col_bytes.value(), 42);
+  ASSERT_TRUE(col_dec.ok()) << col_dec.status().message();
+  EXPECT_EQ(col_dec.value().storage_format, StorageFormat::COLUMNAR_PAX);
+  EXPECT_EQ(col_dec.value(), col_tbl);
+
+  // 3. Unknown future `storage_format` enum value (tag 18 varint = 99) must
+  //    fail cleanly with `INTERNAL_ERROR`.
+  std::string corrupt_bytes = row_bytes.value();
+  // Protobuf wire tag `(18 << 3) | 0 = 144` -> varint `0x90 0x01`, value `99`.
+  corrupt_bytes.push_back(static_cast<char>(0x90));
+  corrupt_bytes.push_back(static_cast<char>(0x01));
+  corrupt_bytes.push_back(static_cast<char>(99));
+  auto bad_dec = catalog_detail::DeserializeTableProto(corrupt_bytes, 42);
+  EXPECT_FALSE(bad_dec.ok());
+  EXPECT_EQ(bad_dec.status().sql_state(), SqlState::INTERNAL_ERROR);
+}

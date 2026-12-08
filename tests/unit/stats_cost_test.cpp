@@ -25,6 +25,7 @@
 #include "common/type.hpp"
 #include "common/value.hpp"
 #include "optimizer/cost_model.hpp"
+#include "planner/explain.hpp"
 #include "planner/logical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 
@@ -685,6 +686,160 @@ TEST(StatsCostUnitTest, MinMaxOnlyRangeSelectivityUnifiedAcrossTypes) {
                           Value::MakeInt4(20), true, Value::MakeInt4(50), true),
                 0.09, 1e-6);
   }
+}
+
+TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
+  const CostParameters params = kDefaultCostParameters;
+
+  // 1. Verify bit-identical `EstimateAccessPathCost` parity with legacy
+  //    `EstimateSeqScanCost` and `EstimateIndexScanCost` for all `ROW_ROCKSDB`
+  //    access kinds across sequential and parallel worker counts.
+  for (uint32_t workers : {1u, 4u}) {
+    const double rows = 50000.0;
+    const double tbl_w = 200.0;
+    const double idx_w = 40.0;
+
+    StorageAccessPath seq_path;
+    seq_path.format = StorageFormat::ROW_ROCKSDB;
+    seq_path.kind = AccessPathKind::ROW_SEQ_SCAN;
+    seq_path.estimated_scan_rows = rows;
+    seq_path.table_row_width_bytes = tbl_w;
+    seq_path.access_width_bytes = tbl_w;
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateAccessPathCost(seq_path, params, workers).cost,
+        CostModel::EstimateSeqScanCost(rows, params, tbl_w, workers));
+
+    StorageAccessPath pk_pt;
+    pk_pt.kind = AccessPathKind::PK_POINT_GET;
+    pk_pt.estimated_scan_rows = 3.0;
+    pk_pt.range_count = 3;
+    pk_pt.table_row_width_bytes = tbl_w;
+    pk_pt.access_width_bytes = tbl_w;
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateAccessPathCost(pk_pt, params, workers).cost,
+        CostModel::EstimateIndexScanCost(3.0, true, 3, params,
+                                         /*is_pk_point_get=*/true, tbl_w, idx_w,
+                                         /*is_pk_range=*/false, workers));
+
+    StorageAccessPath pk_rng;
+    pk_rng.kind = AccessPathKind::PK_RANGE_SCAN;
+    pk_rng.estimated_scan_rows = rows;
+    pk_rng.range_count = 2;
+    pk_rng.table_row_width_bytes = tbl_w;
+    pk_rng.access_width_bytes = tbl_w;
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateAccessPathCost(pk_rng, params, workers).cost,
+        CostModel::EstimateIndexScanCost(rows, true, 2, params,
+                                         /*is_pk_point_get=*/false, tbl_w,
+                                         idx_w, /*is_pk_range=*/true, workers));
+
+    StorageAccessPath sec_cov;
+    sec_cov.kind = AccessPathKind::SECONDARY_INDEX_COVERING;
+    sec_cov.estimated_scan_rows = rows;
+    sec_cov.range_count = 2;
+    sec_cov.table_row_width_bytes = tbl_w;
+    sec_cov.access_width_bytes = idx_w;
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateAccessPathCost(sec_cov, params, workers).cost,
+        CostModel::EstimateIndexScanCost(rows, true, 2, params,
+                                         /*is_pk_point_get=*/false, tbl_w,
+                                         idx_w, /*is_pk_range=*/false,
+                                         workers));
+
+    StorageAccessPath sec_lkp;
+    sec_lkp.kind = AccessPathKind::SECONDARY_INDEX_LOOKUP;
+    sec_lkp.estimated_scan_rows = rows;
+    sec_lkp.range_count = 2;
+    sec_lkp.table_row_width_bytes = tbl_w;
+    sec_lkp.access_width_bytes = idx_w;
+    EXPECT_DOUBLE_EQ(
+        CostModel::EstimateAccessPathCost(sec_lkp, params, workers).cost,
+        CostModel::EstimateIndexScanCost(rows, false, 2, params,
+                                         /*is_pk_point_get=*/false, tbl_w,
+                                         idx_w, /*is_pk_range=*/false,
+                                         workers));
+  }
+
+  // 2. Verify `COLUMNAR_PAX` projected-column linear width scaling (including
+  //    narrow `< 64B` tables with zero `WidthFactor` cliff), `zone_map_skip_ratio`,
+  //    and row-store comparison.
+  auto make_ten_col_table = [](StorageFormat fmt) {
+    auto tbl = std::make_shared<TableCatalogEntry>();
+    tbl->table_id = 77;
+    tbl->schema_name = "public";
+    tbl->table_name = "fact";
+    tbl->schema_version = 1;
+    tbl->storage_format = fmt;
+    for (uint32_t i = 0; i < 10; ++i) {
+      tbl->columns.push_back(
+          ColumnDef{i, "c" + std::to_string(i), LogicalType{TypeId::INT4},
+                    false});
+    }
+    tbl->pk_col_indices = {0};
+    return tbl;
+  };
+
+  auto row_tbl = make_ten_col_table(StorageFormat::ROW_ROCKSDB);
+  auto col_tbl = make_ten_col_table(StorageFormat::COLUMNAR_PAX);
+
+  // Empty projection floors at 4.0B; 1 INT4 col = 4.0B; 10 INT4 cols = 40.0B.
+  EXPECT_DOUBLE_EQ(
+      EstimateProjectedColumnsWidthBytes(*col_tbl, {}, std::nullopt), 4.0);
+  EXPECT_DOUBLE_EQ(
+      EstimateProjectedColumnsWidthBytes(*col_tbl, {0}, std::nullopt), 4.0);
+  const std::vector<uint32_t> all_cols = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  EXPECT_DOUBLE_EQ(
+      EstimateProjectedColumnsWidthBytes(*col_tbl, all_cols, std::nullopt),
+      40.0);
+
+  const StorageAccessPath row_1col = CostModel::BuildSeqScanAccessPath(
+      *row_tbl, {0}, 100000.0, std::nullopt);
+  const StorageAccessPath col_1col = CostModel::BuildSeqScanAccessPath(
+      *col_tbl, {0}, 100000.0, std::nullopt);
+  const StorageAccessPath col_10col = CostModel::BuildSeqScanAccessPath(
+      *col_tbl, all_cols, 100000.0, std::nullopt);
+  const StorageAccessPath col_1col_zmap = CostModel::BuildSeqScanAccessPath(
+      *col_tbl, {0}, 100000.0, std::nullopt, /*supports_parallel=*/true,
+      /*zone_map_skip_ratio=*/0.75);
+
+  const double c_row = CostModel::EstimateAccessPathCost(row_1col, params).cost;
+  const double c_col1 =
+      CostModel::EstimateAccessPathCost(col_1col, params).cost;
+  const double c_col10 =
+      CostModel::EstimateAccessPathCost(col_10col, params).cost;
+  const double c_col1_zmap =
+      CostModel::EstimateAccessPathCost(col_1col_zmap, params).cost;
+
+  EXPECT_LT(c_col1, c_col10);
+  EXPECT_LT(c_col10, c_row);
+  EXPECT_LT(c_col1_zmap, c_col1);
+
+  // 3. Verify `EXPLAIN` emits `[columnar]` ONLY for `COLUMNAR_PAX` in both
+  //    `SEQ_SCAN` branches (with and without `rf_probes`), leaving `ROW_ROCKSDB`
+  //    EXPLAIN 100% unchanged.
+  std::vector<ColumnSchema> scan_schema = {{"c0", LogicalType{TypeId::INT4}}};
+  PhysicalSeqScanNode row_scan(row_tbl, {0}, scan_schema);
+  PhysicalSeqScanNode col_scan(col_tbl, {0}, scan_schema);
+
+  const std::string row_explain = FormatExplainTree(row_scan);
+  const std::string col_explain = FormatExplainTree(col_scan);
+  EXPECT_EQ(row_explain.find("[columnar]"), std::string::npos);
+  EXPECT_NE(col_explain.find("SeqScan on fact (cols=[c0]) [columnar]"),
+            std::string::npos)
+      << col_explain;
+
+  RuntimeFilterProbeSpec rf;
+  rf.filter_id = 1;
+  rf.probe_col_idx = 0;
+  rf.table_col_idx = 0;
+  row_scan.rf_probes.push_back(rf);
+  col_scan.rf_probes.push_back(rf);
+
+  const std::string row_rf_explain = FormatExplainTree(row_scan);
+  const std::string col_rf_explain = FormatExplainTree(col_scan);
+  EXPECT_EQ(row_rf_explain.find("[columnar]"), std::string::npos);
+  EXPECT_NE(col_rf_explain.find("rf=[rf#1(c0)]) [columnar]"), std::string::npos)
+      << col_rf_explain;
 }
 
 }  // namespace

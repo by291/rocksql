@@ -526,6 +526,11 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     }
   }
 
+  // Persist storage format explicitly (`0 = ROW_ROCKSDB`, `1 = COLUMNAR_PAX`).
+  // Proto3 default `0` guarantees seamless backward compatibility with older
+  // catalog records that omit tag 18.
+  doc.set_storage_format(static_cast<uint32_t>(entry.storage_format));
+
   return SerializeProtoStrict(doc, "TableCatalogEntry");
 }
 
@@ -565,6 +570,12 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
         SqlState::INTERNAL_ERROR,
         "Catalog: table metadata has zero columns");
   }
+  if (doc.storage_format() >
+      static_cast<uint32_t>(StorageFormat::COLUMNAR_PAX)) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported storage_format in Protobuf table metadata");
+  }
 
   TableCatalogEntry entry;
   entry.table_id = doc.table_id();
@@ -576,6 +587,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       doc.pending_min_compatible_read_ts_stamp();
   entry.pk_constraint_name = doc.pk_constraint_name();
   entry.has_hidden_rowid = doc.has_hidden_rowid();
+  entry.storage_format = static_cast<StorageFormat>(doc.storage_format());
 
   entry.columns.reserve(static_cast<size_t>(doc.columns_size()));
   std::unordered_set<uint32_t> seen_col_ids;

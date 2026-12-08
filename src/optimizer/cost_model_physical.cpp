@@ -576,14 +576,16 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
       const double rows =
           scan.table ? EstimateSeqScanRows(*scan.table, catalog)
                      : kDefaultTableRows;
-      double row_width = 64.0;
       if (scan.table != nullptr) {
         const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-        row_width = EstimateTableRowWidthBytes(*scan.table, tbl_stats);
+        const StorageAccessPath path = BuildSeqScanAccessPath(
+            *scan.table, scan.projected_col_indices, rows, tbl_stats);
+        return EstimateAccessPathCost(path, params,
+                                      ctx.config.max_parallel_workers);
       }
       return CostEstimate{
           rows,
-          EstimateSeqScanCost(rows, params, row_width,
+          EstimateSeqScanCost(rows, params, 64.0,
                               ctx.config.max_parallel_workers),
           0.0};
     }
@@ -607,32 +609,11 @@ CostEstimate CostModel::EstimatePhysicalNode(const PhysicalPlanNode& node,
         est_rows = std::min(est_rows,
                             static_cast<double>(scan.spec.ranges.size()));
       }
-      const bool no_extra =
-          !scan.spec.index.has_value() || scan.spec.is_covering;
-      const bool is_pk_point_get =
-          !scan.spec.index.has_value() && scan.spec.AllPointLookups();
-      const bool is_pk_range =
-          !scan.spec.index.has_value() && !is_pk_point_get;
-      const bool parallel_eligible =
-          !scan.preserve_order &&
-          !(scan.spec.AllPointLookups() &&
-            scan.spec.ranges.size() < kMinParallelIndexPointKeys);
-      const uint32_t par_workers =
-          parallel_eligible ? ctx.config.max_parallel_workers : 1u;
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-      const double table_width =
-          EstimateTableRowWidthBytes(*scan.table, tbl_stats);
-      const double index_width =
-          EstimateIndexKeyWidthBytes(*scan.table, scan.spec, tbl_stats);
-      const double total_cost = EstimateIndexScanCost(
-          est_rows, no_extra, scan.spec.ranges.size(), params, is_pk_point_get,
-          table_width, index_width, is_pk_range, par_workers);
-      const double seek_unit =
-          is_pk_point_get ? params.point_get_cost : params.index_seek_cost;
-      const double startup =
-          seek_unit *
-          static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
-      return CostEstimate{est_rows, total_cost, std::min(startup, total_cost)};
+      const StorageAccessPath path = BuildIndexScanAccessPath(
+          *scan.table, scan.spec, est_rows, tbl_stats, scan.preserve_order);
+      return EstimateAccessPathCost(path, params,
+                                    ctx.config.max_parallel_workers);
     }
 
     case PhysicalPlanKind::MULTI_INDEX_SCAN: {

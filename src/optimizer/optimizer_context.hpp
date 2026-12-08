@@ -92,6 +92,11 @@ struct CostParameters {
   double stream_agg_row_cost = 0.6;        // Streaming ordered GROUP BY CPU/row
   double sorted_distinct_row_cost = 0.4;   // Streaming ordered DISTINCT CPU/row
 
+  // Columnar/PAX scan coefficients (used when `StorageAccessPath::kind ==
+  // AccessPathKind::COLUMNAR_SCAN`; inactive for `ROW_ROCKSDB`).
+  double columnar_scan_row_cost = 0.25;
+  double columnar_rowgroup_overhead_cost = 0.5;
+
   bool operator==(const CostParameters&) const = default;
 };
 

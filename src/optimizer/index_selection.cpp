@@ -678,19 +678,12 @@ void FinalizeCandidateEval(
                         static_cast<double>(eval->spec.ranges.size()));
   }
   eval->est_scan_rows = est_rows;
-  const double table_width =
-      CostModel::EstimateTableRowWidthBytes(table, tbl_stats);
-  const double index_width =
-      CostModel::EstimateIndexKeyWidthBytes(table, eval->spec, tbl_stats);
-  const bool is_pk_range = eval->is_pk && !eval->is_pk_point;
-  const uint32_t par_workers =
-      (!get.prefer_pk_order &&
-       !(all_points && eval->spec.ranges.size() < kMinParallelIndexPointKeys))
-          ? max_parallel_workers
-          : 1u;
-  eval->est_cost = CostModel::EstimateIndexScanCost(
-      est_rows, eval->no_extra_lookup, eval->spec.ranges.size(), cost_params,
-      eval->is_pk_point, table_width, index_width, is_pk_range, par_workers);
+  const StorageAccessPath path = CostModel::BuildIndexScanAccessPath(
+      table, eval->spec, est_rows, tbl_stats, get.prefer_pk_order,
+      eval->no_extra_lookup);
+  eval->est_cost =
+      CostModel::EstimateAccessPathCost(path, cost_params, max_parallel_workers)
+          .cost;
 }
 
 // Evaluates a single-range index candidate from top-level non-OR `conjuncts`.
@@ -1489,10 +1482,14 @@ std::unique_ptr<LogicalPlanNode> SelectBestIndexForGetFilter(
     }
   }
 
-  // Compare `SeqScan` vs best single-index vs best `MultiIndexScan`.
+  // Compare `SeqScan` (row or columnar access path) vs best single-index vs
+  // best `MultiIndexScan`.
+  const StorageAccessPath seq_path = CostModel::BuildSeqScanAccessPath(
+      *get.table, get.projected_col_indices, table_rows, tbl_stats);
   const double seq_cost =
-      CostModel::EstimateSeqScanCost(table_rows, cost_params, table_width,
-                                     ctx.config.max_parallel_workers) +
+      CostModel::EstimateAccessPathCost(seq_path, cost_params,
+                                        ctx.config.max_parallel_workers)
+          .cost +
       (ctx.config.toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
 
   const double best_single_cost =

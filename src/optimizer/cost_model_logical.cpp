@@ -372,25 +372,220 @@ double CostModel::WidthFactor(double row_width_bytes,
   return 1.0 + std::max(0.0, params.row_width_cost_weight) * excess;
 }
 
+namespace {
+
+template <typename ExprT>
+StorageAccessPath BuildIndexScanAccessPathImpl(
+    const TableCatalogEntry& table, const IndexScanSpecT<ExprT>& spec,
+    double scan_rows, const std::optional<TableStats>& tbl_stats,
+    bool preserve_order, std::optional<bool> is_covering_override) {
+  const bool is_pk = !spec.index.has_value();
+  const bool all_points = spec.AllPointLookups();
+  const bool is_covering = is_covering_override.value_or(spec.is_covering);
+
+  StorageAccessPath path;
+  path.format = table.storage_format;
+  path.estimated_scan_rows = std::max(0.0, scan_rows);
+  path.range_count = spec.ranges.size();
+  path.table_row_width_bytes =
+      CostModel::EstimateTableRowWidthBytes(table, tbl_stats);
+  path.preserves_order = preserve_order;
+  path.supports_parallel =
+      !preserve_order &&
+      !(all_points && spec.ranges.size() < kMinParallelIndexPointKeys);
+
+  if (is_pk && all_points) {
+    path.kind = AccessPathKind::PK_POINT_GET;
+    path.access_width_bytes = path.table_row_width_bytes;
+  } else if (is_pk) {
+    path.kind = AccessPathKind::PK_RANGE_SCAN;
+    path.access_width_bytes = path.table_row_width_bytes;
+  } else if (is_covering) {
+    path.kind = AccessPathKind::SECONDARY_INDEX_COVERING;
+    path.access_width_bytes =
+        CostModel::EstimateIndexKeyWidthBytes(table, spec, tbl_stats);
+  } else {
+    path.kind = AccessPathKind::SECONDARY_INDEX_LOOKUP;
+    path.access_width_bytes =
+        CostModel::EstimateIndexKeyWidthBytes(table, spec, tbl_stats);
+  }
+
+  return path;
+}
+
+}  // namespace
+
+StorageAccessPath CostModel::BuildSeqScanAccessPath(
+    const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices, double scan_rows,
+    const std::optional<TableStats>& tbl_stats, bool supports_parallel,
+    double zone_map_skip_ratio) {
+  StorageAccessPath path;
+  path.format = table.storage_format;
+  path.estimated_scan_rows = std::max(0.0, scan_rows);
+  path.range_count = 1;
+  path.table_row_width_bytes = EstimateTableRowWidthBytes(table, tbl_stats);
+  path.zone_map_skip_ratio = std::clamp(zone_map_skip_ratio, 0.0, 1.0);
+  path.preserves_order = false;
+  path.supports_parallel = supports_parallel;
+
+  if (table.storage_format == StorageFormat::COLUMNAR_PAX) {
+    path.kind = AccessPathKind::COLUMNAR_SCAN;
+    path.access_width_bytes = EstimateProjectedColumnsWidthBytes(
+        table, projected_col_indices, tbl_stats);
+  } else {
+    path.kind = AccessPathKind::ROW_SEQ_SCAN;
+    path.access_width_bytes = path.table_row_width_bytes;
+  }
+
+  return path;
+}
+
+StorageAccessPath CostModel::BuildIndexScanAccessPath(
+    const TableCatalogEntry& table, const IndexScanSpec& spec, double scan_rows,
+    const std::optional<TableStats>& tbl_stats, bool preserve_order,
+    std::optional<bool> is_covering_override) {
+  return BuildIndexScanAccessPathImpl(table, spec, scan_rows, tbl_stats,
+                                      preserve_order, is_covering_override);
+}
+
+StorageAccessPath CostModel::BuildIndexScanAccessPath(
+    const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+    double scan_rows, const std::optional<TableStats>& tbl_stats,
+    bool preserve_order, std::optional<bool> is_covering_override) {
+  return BuildIndexScanAccessPathImpl(table, spec, scan_rows, tbl_stats,
+                                      preserve_order, is_covering_override);
+}
+
+CostEstimate CostModel::EstimateAccessPathCost(
+    const StorageAccessPath& path, const CostParameters& params,
+    uint32_t max_parallel_workers) noexcept {
+  const double clamped = std::max(0.0, path.estimated_scan_rows);
+
+  switch (path.kind) {
+    case AccessPathKind::ROW_SEQ_SCAN: {
+      const double seq_cost =
+          clamped * params.seq_page_cost *
+          WidthFactor(path.table_row_width_bytes, params);
+
+      // Charge `parallel_setup_cost` once at the parallel pipeline source while
+      // keeping `startup_cost == 0.0` so `LIMIT K` never pays false startup
+      // distortion. Never price parallel slower than sequential execution.
+      if (!path.supports_parallel) {
+        return CostEstimate{clamped, seq_cost, 0.0};
+      }
+      const uint32_t dop =
+          EffectiveParallelDop(clamped, max_parallel_workers, params);
+      if (dop <= 1u) {
+        return CostEstimate{clamped, seq_cost, 0.0};
+      }
+      const double par_cost =
+          params.parallel_setup_cost + seq_cost / AmdahlSpeedup(dop, params);
+      return CostEstimate{clamped, std::min(seq_cost, par_cost), 0.0};
+    }
+
+    case AccessPathKind::PK_POINT_GET: {
+      // Primary-key point lookups use RocksDB Bloom-filtered `DB::Get`
+      // directly against the base row (no parallel speedup applied).
+      const double seeks =
+          static_cast<double>(std::max<size_t>(1, path.range_count));
+      const double total_cost =
+          seeks * params.point_get_cost +
+          clamped * params.index_covering_row_cost *
+              WidthFactor(path.table_row_width_bytes, params);
+      const double startup_cost =
+          std::min(seeks * params.point_get_cost, total_cost);
+      return CostEstimate{clamped, total_cost, startup_cost};
+    }
+
+    case AccessPathKind::PK_RANGE_SCAN:
+    case AccessPathKind::SECONDARY_INDEX_COVERING:
+    case AccessPathKind::SECONDARY_INDEX_LOOKUP: {
+      // Clustered RocksDB PK range scans read `cf_data` sequentially using
+      // `table_row_width_bytes`. Covering secondary indexes scan compact
+      // `cf_index` entries (`access_width_bytes`), while non-covering lookups
+      // perform a random base-row lookup per matched row
+      // (`table_row_width_bytes`).
+      const double seeks =
+          static_cast<double>(std::max<size_t>(1, path.range_count));
+      double row_cost = 0.0;
+      if (path.kind == AccessPathKind::PK_RANGE_SCAN) {
+        row_cost = params.seq_page_cost *
+                   WidthFactor(path.table_row_width_bytes, params);
+      } else if (path.kind == AccessPathKind::SECONDARY_INDEX_COVERING) {
+        row_cost = params.index_covering_row_cost *
+                   WidthFactor(path.access_width_bytes, params);
+      } else {
+        row_cost = params.random_page_cost *
+                   WidthFactor(path.table_row_width_bytes, params);
+      }
+
+      const double scan_cost =
+          clamped * row_cost + params.index_seek_cost * seeks;
+      double total_cost = scan_cost;
+
+      // Apply the same Amdahl parallel speedup as `ROW_SEQ_SCAN` for eligible
+      // multi-worker range scans.
+      if (path.supports_parallel) {
+        const uint32_t dop =
+            EffectiveParallelDop(clamped, max_parallel_workers, params);
+        if (dop > 1u) {
+          const double par_cost = params.parallel_setup_cost +
+                                  scan_cost / AmdahlSpeedup(dop, params);
+          total_cost = std::min(scan_cost, par_cost);
+        }
+      }
+
+      const double startup_cost =
+          std::min(params.index_seek_cost * seeks, total_cost);
+      return CostEstimate{clamped, total_cost, startup_cost};
+    }
+
+    case AccessPathKind::COLUMNAR_SCAN: {
+      // Columnar/PAX scans scale linearly with projected column width (without
+      // `WidthFactor`'s 64B floor cliff) and discount row groups skipped by
+      // min/max zone maps.
+      const double effective_rows =
+          clamped * std::clamp(1.0 - path.zone_map_skip_ratio, 0.0, 1.0);
+      const double width_ratio =
+          std::max(4.0, path.access_width_bytes) /
+          std::max(1.0, params.baseline_row_width_bytes);
+      double scan_cost =
+          effective_rows * params.columnar_scan_row_cost * width_ratio;
+
+      if (path.supports_parallel) {
+        const uint32_t dop =
+            EffectiveParallelDop(effective_rows, max_parallel_workers, params);
+        if (dop > 1u) {
+          const double par_cost = params.parallel_setup_cost +
+                                  scan_cost / AmdahlSpeedup(dop, params);
+          scan_cost = std::min(scan_cost, par_cost);
+        }
+      }
+
+      const double total_cost =
+          scan_cost + params.columnar_rowgroup_overhead_cost;
+      const double startup_cost =
+          std::min(params.columnar_rowgroup_overhead_cost, total_cost);
+      return CostEstimate{clamped, total_cost, startup_cost};
+    }
+  }
+
+  return CostEstimate{clamped, 0.0, 0.0};
+}
+
 double CostModel::EstimateSeqScanCost(double table_rows,
                                       const CostParameters& params,
                                       double row_width_bytes,
                                       uint32_t max_parallel_workers) noexcept {
-  const double clamped = std::max(0.0, table_rows);
-  const double seq_cost =
-      clamped * params.seq_page_cost * WidthFactor(row_width_bytes, params);
-
-  // Charge `parallel_setup_cost` once at the parallel pipeline source while
-  // keeping `startup_cost == 0.0` so `LIMIT K` never pays false startup
-  // distortion. Never price parallel slower than sequential execution.
-  const uint32_t dop =
-      EffectiveParallelDop(clamped, max_parallel_workers, params);
-  if (dop <= 1u) {
-    return seq_cost;
-  }
-  const double par_cost =
-      params.parallel_setup_cost + seq_cost / AmdahlSpeedup(dop, params);
-  return std::min(seq_cost, par_cost);
+  StorageAccessPath path;
+  path.format = StorageFormat::ROW_ROCKSDB;
+  path.kind = AccessPathKind::ROW_SEQ_SCAN;
+  path.estimated_scan_rows = table_rows;
+  path.table_row_width_bytes = row_width_bytes;
+  path.access_width_bytes = row_width_bytes;
+  path.supports_parallel = true;
+  return EstimateAccessPathCost(path, params, max_parallel_workers).cost;
 }
 
 double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
@@ -401,44 +596,28 @@ double CostModel::EstimateIndexScanCost(double est_rows, bool no_extra_lookup,
                                         double index_width_bytes,
                                         bool is_pk_range,
                                         uint32_t max_parallel_workers) noexcept {
-  const double clamped = std::max(0.0, est_rows);
-  const double seeks = static_cast<double>(std::max<size_t>(1, range_count));
+  StorageAccessPath path;
+  path.format = StorageFormat::ROW_ROCKSDB;
+  path.estimated_scan_rows = est_rows;
+  path.range_count = range_count;
+  path.table_row_width_bytes = table_width_bytes;
+  path.supports_parallel = true;
 
-  // Primary-key point lookups use RocksDB Bloom-filtered `DB::Get`
-  // (`point_get_cost`) directly against the base row.
   if (is_pk_point_get) {
-    return seeks * params.point_get_cost +
-           clamped * params.index_covering_row_cost *
-               WidthFactor(table_width_bytes, params);
+    path.kind = AccessPathKind::PK_POINT_GET;
+    path.access_width_bytes = table_width_bytes;
+  } else if (is_pk_range) {
+    path.kind = AccessPathKind::PK_RANGE_SCAN;
+    path.access_width_bytes = table_width_bytes;
+  } else if (no_extra_lookup) {
+    path.kind = AccessPathKind::SECONDARY_INDEX_COVERING;
+    path.access_width_bytes = index_width_bytes;
+  } else {
+    path.kind = AccessPathKind::SECONDARY_INDEX_LOOKUP;
+    path.access_width_bytes = index_width_bytes;
   }
 
-  // Clustered RocksDB PK range scans read the exact same `cf_data` SST keyspace
-  // sequentially as `SeqScan` (`seq_page_cost = 1.0`, scaled by
-  // `table_width_bytes`). Covering secondary indexes scan compact index entries
-  // (`index_covering_row_cost = 1.2`, scaled by `index_width_bytes`), while
-  // non-covering lookups perform a random point-Get per matched row.
-  const double row_cost =
-      is_pk_range
-          ? (params.seq_page_cost * WidthFactor(table_width_bytes, params))
-          : (no_extra_lookup
-                 ? (params.index_covering_row_cost *
-                    WidthFactor(index_width_bytes, params))
-                 : (params.random_page_cost *
-                    WidthFactor(table_width_bytes, params)));
-  const double scan_cost = clamped * row_cost + params.index_seek_cost * seeks;
-
-  // Apply the same Amdahl parallel speedup as `EstimateSeqScanCost` for
-  // eligible multi-worker range scans so `SelectIndexesForFilterGet` does not
-  // reject a selective PK range scan in favor of a full-table parallel SeqScan.
-  const uint32_t dop =
-      EffectiveParallelDop(clamped, max_parallel_workers, params);
-  if (dop <= 1u) {
-    return scan_cost;
-  }
-
-  const double par_cost =
-      params.parallel_setup_cost + scan_cost / AmdahlSpeedup(dop, params);
-  return std::min(scan_cost, par_cost);
+  return EstimateAccessPathCost(path, params, max_parallel_workers).cost;
 }
 
 double CostModel::EstimateMultiIndexScanCost(
@@ -659,17 +838,25 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
     case LogicalPlanKind::GET: {
       const auto& get = static_cast<const LogicalGet&>(node);
       const LogicalProperties& props = deriver.Derive(node);
-      double row_width = 64.0;
+      CostEstimate est;
       if (get.table != nullptr) {
         const auto tbl_stats = LookupTableStats(get.table.get(), catalog);
-        row_width = EstimateTableRowWidthBytes(*get.table, tbl_stats);
+        const StorageAccessPath path = BuildSeqScanAccessPath(
+            *get.table, get.projected_col_indices, props.estimated_rows,
+            tbl_stats);
+        est = EstimateAccessPathCost(path, params,
+                                     ctx.config.max_parallel_workers);
+      } else {
+        est = CostEstimate{
+            props.estimated_rows,
+            EstimateSeqScanCost(props.estimated_rows, params, 64.0,
+                                ctx.config.max_parallel_workers),
+            0.0};
       }
-      double cost = EstimateSeqScanCost(props.estimated_rows, params, row_width,
-                                        ctx.config.max_parallel_workers);
       if (!ctx.config.toggles.enable_seqscan) {
-        cost += params.disable_cost;
+        est.cost += params.disable_cost;
       }
-      return CostEstimate{props.estimated_rows, cost, 0.0};
+      return est;
     }
 
     case LogicalPlanKind::VIRTUAL_SCAN: {
@@ -684,32 +871,12 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
         return CostEstimate{1.0, params.index_seek_cost};
       }
       const LogicalProperties& props = deriver.Derive(node);
-      const bool no_extra =
-          !scan.spec.index.has_value() || scan.spec.is_covering;
-      const bool is_pk_point_get =
-          !scan.spec.index.has_value() && scan.spec.AllPointLookups();
-      const bool is_pk_range =
-          !scan.spec.index.has_value() && !is_pk_point_get;
-      const bool parallel_eligible =
-          !(scan.spec.AllPointLookups() &&
-            scan.spec.ranges.size() < kMinParallelIndexPointKeys);
-      const uint32_t par_workers =
-          parallel_eligible ? ctx.config.max_parallel_workers : 1u;
       const auto tbl_stats = LookupTableStats(scan.table.get(), catalog);
-      const double table_width =
-          EstimateTableRowWidthBytes(*scan.table, tbl_stats);
-      const double index_width =
-          EstimateIndexKeyWidthBytes(*scan.table, scan.spec, tbl_stats);
-      const double total_cost = EstimateIndexScanCost(
-          props.estimated_rows, no_extra, scan.spec.ranges.size(), params,
-          is_pk_point_get, table_width, index_width, is_pk_range, par_workers);
-      const double seek_unit =
-          is_pk_point_get ? params.point_get_cost : params.index_seek_cost;
-      const double startup =
-          seek_unit *
-          static_cast<double>(std::max<size_t>(1, scan.spec.ranges.size()));
-      return CostEstimate{props.estimated_rows, total_cost,
-                          std::min(startup, total_cost)};
+      const StorageAccessPath path = BuildIndexScanAccessPath(
+          *scan.table, scan.spec, props.estimated_rows, tbl_stats,
+          /*preserve_order=*/false);
+      return EstimateAccessPathCost(path, params,
+                                    ctx.config.max_parallel_workers);
     }
 
     case LogicalPlanKind::MULTI_INDEX_SCAN: {

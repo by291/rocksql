@@ -594,11 +594,17 @@ std::string FormatNodeLine(
       const std::string_view tbl =
           scan.table ? std::string_view(scan.table->table_name)
                      : std::string_view("<unknown>");
+      const std::string_view format_suffix =
+          (scan.table != nullptr &&
+           scan.table->storage_format == StorageFormat::COLUMNAR_PAX)
+              ? std::string_view(" [columnar]")
+              : std::string_view("");
       if (scan.rf_probes.empty()) {
         return fmt::format(
-            "SeqScan on {} (cols={})", tbl,
+            "SeqScan on {} (cols={}){}", tbl,
             FormatColumnList(scan.table.get(), scan.projected_col_indices,
-                             scan.schema));
+                             scan.schema),
+            format_suffix);
       }
       std::vector<std::string> rf_items;
       rf_items.reserve(scan.rf_probes.size());
@@ -607,10 +613,10 @@ std::string FormatNodeLine(
             FormatRfProbeLabel(rf, scan.schema, scan.table.get()));
       }
       return fmt::format(
-          "SeqScan on {} (cols={}, rf=[{}])", tbl,
+          "SeqScan on {} (cols={}, rf=[{}]){}", tbl,
           FormatColumnList(scan.table.get(), scan.projected_col_indices,
                            scan.schema),
-          fmt::join(rf_items, ", "));
+          fmt::join(rf_items, ", "), format_suffix);
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN: {

@@ -31,9 +31,11 @@
 namespace rocksql {
 
 // Identifies the physical storage representation backing a `StorageAccess`
-// instance (reserved for future HTAP columnar/PAX engines alongside RocksDB).
+// instance or `TableCatalogEntry` (enabling dual-format HTAP cost modeling and
+// future columnar/PAX storage engines alongside RocksDB).
 enum class StorageFormat : uint8_t {
   ROW_ROCKSDB = 0,
+  COLUMNAR_PAX = 1,
 };
 
 // RocksDB-free snapshot range iterator abstraction backing `TxnIterator` and

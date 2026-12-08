@@ -151,6 +151,38 @@ class CostModel {
       double index_width_bytes = 64.0, bool is_pk_range = false,
       uint32_t max_parallel_workers = 1) noexcept;
 
+  // Builds a format-aware `StorageAccessPath` for a table scan (`ROW_SEQ_SCAN`
+  // for `ROW_ROCKSDB`, `COLUMNAR_SCAN` with projected-column width for
+  // `COLUMNAR_PAX`).
+  [[nodiscard]] static StorageAccessPath BuildSeqScanAccessPath(
+      const TableCatalogEntry& table,
+      const std::vector<uint32_t>& projected_col_indices, double scan_rows,
+      const std::optional<TableStats>& tbl_stats, bool supports_parallel = true,
+      double zone_map_skip_ratio = 0.0);
+
+  // Builds a `StorageAccessPath` for an index scan (`PK_POINT_GET`,
+  // `PK_RANGE_SCAN`, `SECONDARY_INDEX_COVERING`, or `SECONDARY_INDEX_LOOKUP`).
+  // `is_covering_override` allows `IndexSelection` to supply pre-pruning
+  // covering analysis before `PruneColumnsInPlan` populates `spec.is_covering`.
+  [[nodiscard]] static StorageAccessPath BuildIndexScanAccessPath(
+      const TableCatalogEntry& table, const IndexScanSpec& spec,
+      double scan_rows, const std::optional<TableStats>& tbl_stats,
+      bool preserve_order = false,
+      std::optional<bool> is_covering_override = std::nullopt);
+  [[nodiscard]] static StorageAccessPath BuildIndexScanAccessPath(
+      const TableCatalogEntry& table, const PhysicalIndexScanSpec& spec,
+      double scan_rows, const std::optional<TableStats>& tbl_stats,
+      bool preserve_order = false,
+      std::optional<bool> is_covering_override = std::nullopt);
+
+  // Unified access-path cost model for row-store (`ROW_ROCKSDB`) and
+  // columnar/PAX (`COLUMNAR_PAX`) scan paths. Returns `{scan_rows, total_cost,
+  // startup_cost}`.
+  [[nodiscard]] static CostEstimate EstimateAccessPathCost(
+      const StorageAccessPath& path,
+      const CostParameters& params = kDefaultCostParameters,
+      uint32_t max_parallel_workers = 1) noexcept;
+
   // Estimates total cost of a `MultiIndexScan` (`BITMAP_OR` or `BITMAP_AND`)
   // combining per-branch index collection, PK sort/merge, and clustered PK
   // base-table fetches (skipped when `zero_col_projection == true`).

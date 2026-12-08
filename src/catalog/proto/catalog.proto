@@ -218,6 +218,7 @@ message TableCatalogEntryPb {
   repeated ExtendedStatDefPb extended_stats = 15;
   bool pending_min_compatible_read_ts_stamp = 16;
   repeated SchemaVersionEntryPb schema_history = 17;
+  uint32 storage_format = 18;
 }
 
 // =============================================================================

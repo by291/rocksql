@@ -85,4 +85,43 @@ double EstimateTableRowWidthBytes(
   return width;
 }
 
+double EstimateProjectedColumnsWidthBytes(
+    const TableCatalogEntry& table,
+    const std::vector<uint32_t>& projected_col_indices,
+    const std::optional<TableStats>& tbl_stats) noexcept {
+  // Columnar/PAX scans read strictly the requested column streams without the
+  // row-store 24B per-tuple header. Floor at 4.0B so 0-column `COUNT(*)`
+  // scans still account for lightweight row-group visibility/bitmap metadata.
+  constexpr double kMinColumnarScanWidthBytes = 4.0;
+  double width = 0.0;
+
+  for (uint32_t col_idx : projected_col_indices) {
+    if (col_idx >= table.columns.size()) {
+      continue;
+    }
+
+    const ColumnDef& col = table.columns[col_idx];
+    if (table.has_hidden_rowid && col.name == "_rowid") {
+      width += 8.0;
+      continue;
+    }
+
+    double col_w = static_cast<double>(DefaultTypeWidthBytes(col.type));
+    double null_frac = 0.0;
+    if (tbl_stats.has_value()) {
+      if (const ColumnStats* cs = FindTableColumnStats(*tbl_stats, col.col_id);
+          cs != nullptr) {
+        if (cs->avg_width > 0) {
+          col_w = static_cast<double>(cs->avg_width);
+        }
+        null_frac = std::clamp(cs->null_frac, 0.0, 1.0);
+      }
+    }
+
+    width += std::max(1.0, (1.0 - null_frac) * col_w);
+  }
+
+  return std::max(kMinColumnarScanWidthBytes, width);
+}
+
 }  // namespace rocksql
