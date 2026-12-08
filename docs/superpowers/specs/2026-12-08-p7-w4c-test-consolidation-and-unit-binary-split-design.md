@@ -1,7 +1,7 @@
 # Phase 7 Wave 4c Design Spec: Domain Test Suite Consolidation & Per-Subsystem Unit Binaries
 
 - **Date**: 2026-12-08
-- **Status**: Ready for Approval (Builder-Reviewed — all 4 findings integrated)
+- **Status**: Completed (2026-12-08)
 - **Parent Roadmap**: [2026-12-06-architecture-clean-slate-htap-roadmap.md](2026-12-06-architecture-clean-slate-htap-roadmap.md)
 - **Targets**: `R18-tests` (retire all 62 `phase*`-numbered test files and `Phase*` suite/function names across `tests/unit/`, `tests/integration/`, and `tests/e2e/`; split monolithic `rocksql_unit_tests` into 5 layer-linked subsystem unit test binaries aligned with the 14-library acyclic CMake DAG)
 - **Predecessor**: [Wave 4b](2026-12-08-p7-w4b-physical-expr-and-acyclic-cmake-dag-design.md) (`Completed`, `d5c3398`)
@@ -221,3 +221,16 @@ Add **Rule `2w`** to `scripts/check_layer_deps.py`:
 4. **Sanitizer Sanity Gates**:
    - `ctest --preset asan-ubsan -L execution --output-on-failure -j4` and `-L storage_txn` (verifying both lower-layer binaries clean under ASan+UBSan).
    - `ctest --preset tsan -L execution --output-on-failure -j4` (verifying parallel execution unit binary clean under TSan).
+
+---
+
+## 6. Verification Summary
+
+All 4 final verification and sanitizer gates passed strictly sequentially after the final code edit (`0663d44`), with zero edits to production `src/` files:
+
+| Gate | Command / Scope | Result |
+| :--- | :--- | :--- |
+| **1. Compile Firewall & Test Hygiene** | `python3 scripts/check_layer_deps.py` (Rules `2a`–`2w`, including recursive test-local `.hpp` traversal across `rocksql_storage_txn_tests`, `rocksql_execution_tests`, `rocksql_frontend_opt_tests`) | **PASS** (Rules `2a`–`2w` OK, `0` module SCCs) |
+| **2. Default Build & Full Regression** | `cmake --build --preset default -j8` + `ctest --preset default -LE e2e -j4` + `ctest --preset default -L e2e` | **PASS** (`0` warnings; **897/897** non-E2E in `62.93s` — `storage_txn: 140`, `execution: 72`, `frontend_opt: 73`, `server_wire: 137`, `engine_unit: 185` -> `unit: 607`, `integration: 270`, `slt: 20`; `e2e_pytest` **1/1** / `100` pytest cases in `18.76s`) |
+| **3. ASan + UBSan Preset** | `cmake --build --preset asan-ubsan -j8` + `ctest --preset asan-ubsan -L "storage_txn\|execution" -j4` | **PASS** (`0` warnings; **212/212** PASS in `11.30s` — `140` `storage_txn` + `72` `execution`, `0` errors, `0` leaks) |
+| **4. TSan Preset** | `cmake --build --preset tsan -j8` + `ctest --preset tsan -L execution -j4` | **PASS** (`0` warnings; **72/72** PASS in `6.40s`, `0` data races) |
